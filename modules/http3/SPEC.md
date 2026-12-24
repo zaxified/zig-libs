@@ -198,16 +198,35 @@ has to survive coming first (an event descriptor does).
 | delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout` |
 | gone | both directions over **and** the handler returned **and** `.gone` told | the record is freed |
 
-What cuts it short: the client's reset (an answer already complete still goes, as over HTTP/2) or `stopBody`; a handler
+What cuts it short: the client's reset (an answer the transport has whole still goes; one that is staged, whole or
+not, goes with the request) or `stopBody`; a handler
 that fails before its head (500) or behind it (H3_INTERNAL_ERROR); a head that is no message (H3_INTERNAL_ERROR, told to
-`on_error`); a clock (H3_REQUEST_CANCELLED). The handler's next write or read then fails. A request rejected with
-H3_REQUEST_REJECTED has started no handler, so it may be sent again.
+`on_error`); a clock (H3_REQUEST_CANCELLED). The handler's next write or read then fails.
+
+**Rejected means not processed.** After H3_REQUEST_REJECTED, or a GOAWAY id not above it, a client may send the request
+again, also a POST. So the server says it only of a request that no handler has seen and none can see later. The places
+where it does, and why that holds:
+
+| Place | Why no handler |
+|---|---|
+| the session: an id the final GOAWAY excludes, or no memory for the stream | the request is never reported, so there is no job |
+| `.head` is not admitted: too many records, an id in use, no memory | no job is made |
+| the dispatcher refuses, or a job cannot be prepared for it | the job is removed in the section of the gate that tried |
+| the drain turns away those that wait | only jobs that were never dispatched, removed in one section of the gate |
+| `unread_timeout` of a request that waits | looked at and removed in one section of the gate: a handler that returns starts the next one, so between two sections this one might begin |
+
+The final GOAWAY names the first id that was not accepted: every id below it was reported. Anything new that rejects has
+to remove the job in the section of the gate that decides; the tests hold every seed to it.
+
+**An answer that is over ends the request too.** A client may go on sending after an early answer. The server stops it
+(H3_NO_ERROR), whatever made the response end; and the clocks stop any request that is answered and has no handler
+left, so that no path leaves one open for ever and keeps a drain from ending.
 
 ### Bounds of the server
 
 | What a peer or a handler does | Bound (default) | At the bound |
 |---|---|---|
-| a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431 |
+| a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431, with a body also when the method is not known: it may be in what was not read, so an answer to HEAD can have one here |
 | a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
 | a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
@@ -219,6 +238,7 @@ H3_REQUEST_REJECTED has started no handler, so it may be sent again.
 | cancels while handlers run (CVE-2023-44487) | records ≤ `limits.max_streams_bidi` + `max_concurrent_handlers`; `limits.resets` | rejected; connection closed |
 | requests of one connection | `max_requests` 10 000, as over HTTP/2 | drained |
 | one connection beside others | a turn: 8 rounds, 256 KiB | `.again` |
+| responses beside uploads | half of what is left of a turn's octets is kept for bodies while a request still brings one; what they do not use goes to the responses in the next round | the response goes on in the next turn |
 
 The row of waiting requests is there against a deadlock. Handlers are few and may wait for their bodies; the octets
 of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more
@@ -243,7 +263,8 @@ The contract shows no round trip time, hence the constant.
 handler may take it for where the connection was begun: with early data, or before the path was validated, the address
 can be forged, so nothing is to be granted because of it alone; and after a migration the client is elsewhere.
 
-**Leaving a response open** (`ResponseWriter.detach`) needs a response that has begun; otherwise it ends. The request may
+**Leaving a response open** (`ResponseWriter.detach`) needs a response that has begun and `Options.on_detached`, without
+which nobody could go on with it; otherwise the response ends. The request may
 still arrive (the end of a GET may come later than its head): the client is asked to stop with H3_NO_ERROR, and neither
 what it sends all the same nor its reset touches the response.
 

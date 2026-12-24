@@ -234,6 +234,16 @@ pub fn Rig(comptime T: type) type {
             var unread: usize = 0;
             for (c.jobs.values()) |*job| unread += job.owed;
             try std.testing.expectEqual(unread, c.unread_total);
+            // An owner told to sleep without a limit: whatever is open waits for a handler, for the
+            // application or for the peer's next octet, never for this server.
+            if (r.turn_was != .wait or c.left or c.want.load(.acquire) or c.nextDeadline() != null) return;
+            if (c.phase != .serving and c.phase != .final and c.phase != .closing) return error.DrainWithoutDeadline;
+            if (c.phase == .final and c.outs.items.len == 0) return error.DrainWithoutDeadline;
+            if (c.opts.write_timeout == 0 or c.opts.delivery_timeout == 0) return;
+            for (c.outs.items) |o| {
+                if (c.jobs.contains(o.id) or (o.detached and !o.fin and !o.ended) or (o.over and o.read_over)) continue;
+                return error.NothingEndsIt;
+            }
         }
 
         /// For a test that failed.

@@ -107,9 +107,11 @@ fn over(comptime T: type, arena: std.mem.Allocator, sc: scenarios.Scenario, prob
     }).text(arena);
 }
 
-/// Of a request that is all there a stop may come too late to be told.
-fn withoutStop(sc: scenarios.Scenario, text: []const u8) []const u8 {
-    return if (sc.open) text else std.mem.cutSuffix(u8, text, " | stop") orelse text;
+/// `text` without its stop, if it may be missing: of a request that is all there one that is
+/// `expected` may come too late to be told. One that is not expected stays in the text.
+fn withoutStop(sc: scenarios.Scenario, expected: []const u8, text: []const u8) []const u8 {
+    if (sc.open or !std.mem.endsWith(u8, expected, " | stop")) return text;
+    return std.mem.cutSuffix(u8, text, " | stop") orelse text;
 }
 
 test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
@@ -125,11 +127,13 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
         // A reset may overtake the head too.
         const cut = std.mem.find(u8, expected, "reset ");
         if (cut == null or !std.mem.eql(u8, got, expected[cut.?..]))
-            try testing.expectEqualStrings(withoutStop(sc, expected), withoutStop(sc, got));
+            try testing.expectEqualStrings(withoutStop(sc, expected, expected), withoutStop(sc, expected, got));
         // `on_error` hears the same. What the session finds malformed never becomes a request.
         var probe_h2: scenarios.Probe = .{};
-        const other = try scenarios.overH2(arena, sc, &probe_h2, io, true);
-        if (sc.want_h3 == null and !malformed and cut == null) try testing.expectEqualStrings(withoutStop(sc, other), withoutStop(sc, got));
+        // With a dispatcher HTTP/2 keeps no response open.
+        const leaves = sc.handler == &scenarios.handlers.leavesOpen;
+        const other = try scenarios.overH2(arena, sc, &probe_h2, if (leaves) null else io, !leaves);
+        if (sc.want_h3 == null and !malformed and cut == null) try testing.expectEqualStrings(withoutStop(sc, expected, other), withoutStop(sc, expected, got));
         if (malformed) continue;
         try testing.expectEqual(probe_h2.errors.load(.monotonic), probe.errors.load(.monotonic));
         try testing.expectEqual(probe_h2.status.load(.monotonic), probe.status.load(.monotonic));

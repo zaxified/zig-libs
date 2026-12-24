@@ -303,10 +303,8 @@ pub fn ServerConnection(comptime T: type) type {
                 .body_timeout = options.limits.body_timeout,
             };
             // The core looks at them when it takes the first request. A 431 may go out before that.
-            for ([_]*?[]const u8{ &c.opts.server_name, &c.opts.alt_svc }) |v| if (v.*) |x| {
-                const value = std.mem.trim(u8, x, " \t");
-                v.* = if (value.len != 0 and http.h1.isValidFieldValue(value)) value else null;
-            };
+            c.opts.server_name = mux.usableValue(options.server_name);
+            c.opts.alt_svc = mux.usableValue(options.alt_svc);
         }
 
         /// Returns when no handler runs any more; after `Turn.done` that is at once.
@@ -388,7 +386,12 @@ pub fn ServerConnection(comptime T: type) type {
                 var progress = c.takeEvents(q);
                 if (c.left) break;
                 progress = c.exchange() or progress;
+                // Half of it is kept for bodies while there are any: a response written faster than
+                // this comes round would leave them nothing, turn after turn.
+                const kept = if (c.bringsBody()) budget / 2 else 0;
+                budget -= kept;
                 progress = c.send(q, &budget) or progress;
+                budget += kept;
                 progress = c.receive(q, &budget) or progress;
                 c.settle();
                 c.tellDetached();
@@ -504,7 +507,7 @@ pub fn ServerConnection(comptime T: type) type {
                 },
                 .reset => |x| if (c.find(@backingInt(x.id))) |o| {
                     o.read_over = true;
-                    // A response that is finished still goes.
+                    // An answer the transport has whole still goes.
                     if (!o.fin_given or !c.session.sending(x.id)) c.lose(o) else c.loseJob(o);
                 },
                 .stopped, .failed => |x| if (c.find(@backingInt(x.id))) |o| {
@@ -849,6 +852,11 @@ pub fn ServerConnection(comptime T: type) type {
 
         // ── receiving ───────────────────────────────────────────────────────
 
+        fn bringsBody(c: *const Self) bool {
+            for (c.outs.items) |o| if (o.more_body and !o.read_over) return true;
+            return false;
+        }
+
         fn receive(c: *Self, q: *T, budget: *usize) bool {
             var any = false;
             var scratch: [piece]u8 = undefined;
@@ -903,30 +911,25 @@ pub fn ServerConnection(comptime T: type) type {
 
         // ── time ────────────────────────────────────────────────────────────
 
-        const Clock = struct { at: u64, why: u62 = code.request_cancelled };
-
-        fn clockOf(c: *const Self, o: *const Out) ?Clock {
+        /// When the owner gives `o` up.
+        fn clockOf(c: *const Self, o: *const Out) ?u64 {
             if (o.over) return null;
             var at: ?u64 = null;
-            var why: u62 = code.request_cancelled;
             const l = &c.opts;
             if (o.stuck_since) |t| if (l.write_timeout != 0) {
                 at = t +| l.write_timeout;
             };
             if (o.fin_given and l.delivery_timeout != 0) at = o.finished_at +| l.delivery_timeout;
-            if (o.unread_since) |t| {
-                at = @min(at orelse std.math.maxInt(u64), t +| l.unread_timeout);
-                if (o.unstarted) why = code.request_rejected;
-            }
-            return if (at) |t| .{ .at = t, .why = why } else null;
+            if (o.unread_since) |t| at = @min(at orelse std.math.maxInt(u64), t +| l.unread_timeout);
+            return at;
         }
 
         /// A body the server collects and that brings nothing.
-        fn bodyClock(c: *Self, o: *const Out) ?Clock {
+        fn bodyClock(c: *Self, o: *const Out) ?u64 {
             if (c.body_timeout == 0 or o.read_over or o.over) return null;
             const job = c.jobs.getPtr(o.id) orelse return null;
             if (job.streaming or job.over_cap) return null;
-            return .{ .at = o.last_in +| c.body_timeout };
+            return o.last_in +| c.body_timeout;
         }
 
         /// A running handler has no octets of its request left to read, and the transport has none. With the gate
@@ -984,10 +987,22 @@ pub fn ServerConnection(comptime T: type) type {
                 c.gate.lock();
                 c.watchUnread(o, starving);
                 const body = c.bodyClock(o);
+                if (o.unstarted) if (o.unread_since) |t| if (c.now >= t +| c.opts.unread_timeout) {
+                    // It has no handler, and here, before the gate opens, it gets out of reach of any:
+                    // a handler that returns starts the next one. The client may send it again.
+                    c.refuse(o.id);
+                    o.unread_since = null;
+                    any = true;
+                };
+                // Answered, no handler left, and the request goes on: nobody else ends that.
+                if (o.over and !o.read_over and !c.jobs.contains(o.id)) {
+                    o.stop_reading = true;
+                    any = true;
+                }
                 c.gate.unlock();
-                for ([_]?Clock{ c.clockOf(o), body }) |k| if (k) |clock| {
-                    if (c.now < clock.at or o.over) continue;
-                    c.giveUp(q, o, clock.why);
+                for ([_]?u64{ c.clockOf(o), body }) |k| if (k) |at| {
+                    if (c.now < at or o.over) continue;
+                    c.giveUp(q, o, code.request_cancelled);
                     any = true;
                 };
             }
@@ -998,8 +1013,8 @@ pub fn ServerConnection(comptime T: type) type {
         fn nextClock(c: *Self) ?u64 {
             if (c.left) return null;
             var best: ?u64 = c.session.nextDeadline(c.now);
-            for (c.outs.items) |o| for ([_]?Clock{ c.clockOf(o), c.bodyClock(o) }) |k| if (k) |clock| {
-                best = @min(best orelse clock.at, clock.at);
+            for (c.outs.items) |o| for ([_]?u64{ c.clockOf(o), c.bodyClock(o) }) |k| if (k) |at| {
+                best = @min(best orelse at, at);
             };
             switch (c.phase) {
                 .announced, .lingering => {

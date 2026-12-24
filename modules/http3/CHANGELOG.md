@@ -5,8 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-23** — **BEHAVIOURAL:** a handler may leave its response open (`detach`) before the
-  request has ended: the client is asked to stop with H3_NO_ERROR. The response was ended instead.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE** (code of this section): in `ServerConnection` a
+  request that waited too long for a handler can no longer get one after it was rejected as not
+  processed; an answer with `connection: close` stops the upload behind it, so the drain ends;
+  half of a turn is kept for bodies.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the requests that every protocol of `http.mux`
   answers alike run over `ServerConnection` too, beside a real HTTP/2 run of each; a 431
   carries the fields of every answer (`date`, `server`, `alt-svc`).

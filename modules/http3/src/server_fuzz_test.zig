@@ -40,6 +40,7 @@ const Label = enum {
     waited_for_room,
     waited_for_body,
     owner_woken,
+    answer_ends_connection,
     turned_away,
     cancelled,
     response_stopped,
@@ -95,6 +96,8 @@ const Plan = struct {
     fails_at: ?u32 = null,
     detaches: bool = false,
     trailers: bool = false,
+    /// Its answer ends the connection.
+    closes: bool = false,
 
     // the client
     id: ?StreamId = null,
@@ -142,6 +145,7 @@ const Plan = struct {
         if (chance(src, 8)) p.fails_at = upTo(src, longest);
         p.detaches = chance(src, 5);
         p.trailers = chance(src, 4);
+        p.closes = chance(src, 12);
         return p;
     }
 
@@ -156,6 +160,8 @@ const World = struct {
     plans: []Plan,
     wrong: ?anyerror = null,
     streams: ?http.mux.Detached = null,
+    /// A handler asked for the end of the connection.
+    closes: bool = false,
 
     fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, e: server.DetachedEvent) void {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -197,6 +203,10 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
     errdefer p.failed = true;
     if (p.pauses) w.baton.pause();
     if (p.trailers) try rw.declareTrailers(&.{"x-end"});
+    if (p.closes) {
+        w.closes = true;
+        try rw.setHeader("connection", "close");
+    }
     var buf: [1500]u8 = undefined;
     const enough: u32 = switch (p.reads) {
         .nothing => 0,
@@ -263,7 +273,7 @@ fn Run(comptime T: type, comptime Src: type) type {
 
         /// Nothing cut a request short that was not its own affair.
         fn calm(s: *const Self) bool {
-            return !s.crowded and !s.silent and !s.drained and !s.closed and !s.memory;
+            return !s.crowded and !s.silent and !s.drained and !s.closed and !s.memory and !s.w.closes;
         }
 
         fn owner(s: *Self, for_no_reason: bool) void {
@@ -579,6 +589,7 @@ fn Run(comptime T: type, comptime Src: type) type {
                 if (p.reads == .all and p.got != p.body) return error.BodyShort;
                 mark(.whole);
                 if (p.echo and p.got > 0) mark(.echoed);
+                if (p.closes) mark(.answer_ends_connection);
                 if (p.open == 1) mark(.detached);
                 if (p.trailers and !p.detaches) {
                     if (!std.mem.endsWith(u8, x.fields.items, "x-end: 7\n")) return error.TrailersLost;

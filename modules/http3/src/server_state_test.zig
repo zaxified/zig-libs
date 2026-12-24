@@ -11,6 +11,7 @@ const session = @import("session.zig");
 const code = @import("error_code.zig");
 const harness = @import("server_harness.zig");
 const raw = @import("session_harness.zig");
+const transport = @import("transport.zig");
 const Rig = harness.Rig;
 const StreamsTransport = harness.both[0];
 const SocketModel = harness.both[1];
@@ -115,6 +116,9 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         return error.Broken;
     }
     if (is(req, "/101")) return rw.setStatus(101);
+    if (is(req, "/count")) { // answers without reading
+        return rw.writeAll("ok");
+    }
     if (is(req, "/close")) {
         try rw.setHeader("connection", "close");
         return rw.writeAll("bye");
@@ -574,6 +578,126 @@ test "requests without a handler do not keep the window from the one that runs" 
     }
 }
 
+/// The test transport, with a place to run something inside `reset`: the owner holds no lock there,
+/// so a handler's thread may do anything at that moment.
+fn Hooked(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const caps = T.caps;
+        inner: *T,
+        tasks: *harness.Tasks,
+        fired: bool = false,
+
+        pub fn event(s: *Self) ?transport.Event {
+            return s.inner.event();
+        }
+        pub fn acceptStream(s: *Self, d: transport.Dir) transport.AcceptError!?transport.StreamId {
+            return s.inner.acceptStream(d);
+        }
+        pub fn openStream(s: *Self, d: transport.Dir) transport.OpenError!transport.StreamId {
+            return s.inner.openStream(d);
+        }
+        pub fn peek(s: *Self, id: transport.StreamId) transport.ReadError!transport.Readable {
+            return s.inner.peek(id);
+        }
+        pub fn consume(s: *Self, id: transport.StreamId, n: usize) void {
+            s.inner.consume(id, n);
+        }
+        pub fn write(s: *Self, id: transport.StreamId, b: []const u8) transport.WriteError!usize {
+            return s.inner.write(id, b);
+        }
+        pub fn writeBorrowed(s: *Self, id: transport.StreamId, b: []const u8, r: transport.Release) transport.WriteError!usize {
+            return s.inner.writeBorrowed(id, b, r);
+        }
+        pub fn finish(s: *Self, id: transport.StreamId) transport.FinishError!void {
+            return s.inner.finish(id);
+        }
+        pub fn reset(s: *Self, id: transport.StreamId, c: u62) void {
+            if (c == code.request_rejected and !s.fired) {
+                s.fired = true;
+                _ = s.tasks.one(); // the running handler returns now
+            }
+            s.inner.reset(id, c);
+        }
+        pub fn stopSending(s: *Self, id: transport.StreamId, c: u62) void {
+            s.inner.stopSending(id, c);
+        }
+        pub fn setPriority(s: *Self, id: transport.StreamId, p: transport.Priority) void {
+            s.inner.setPriority(id, p);
+        }
+        pub fn close(s: *Self, c: u62, why: []const u8) void {
+            s.inner.close(c, why);
+        }
+        pub fn alpn(s: *const Self) []const u8 {
+            return s.inner.alpn();
+        }
+        pub fn peer(s: *const Self) ?transport.Address {
+            return s.inner.peer();
+        }
+        pub fn earlyData(s: *const Self) bool {
+            return s.inner.earlyData();
+        }
+    };
+}
+
+test "a request rejected as not processed has started no handler, and starts none" {
+    inline for (both) |T| {
+        errdefer std.debug.print("{s}\n", .{@typeName(T)});
+        const W = Hooked(T);
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        // The rig's own server is not used: the one below runs over the transport with the hook.
+        try r.init(.{ .options = p.options() });
+        defer r.deinit();
+        r.asleep = true;
+        r.auto = false;
+        var tasks: harness.Tasks = .{ .gpa = testing.allocator };
+        defer tasks.deinit();
+        var w: W = .{ .inner = r.h.t(.server), .tasks = &tasks };
+        var o = p.options();
+        o.stream_request = always;
+        o.max_unread_stream = 1024;
+        o.dispatcher = tasks.dispatcher();
+        o.dispatcher.?.max_concurrent_handlers = 1;
+        var c: server.ServerConnection(W) = undefined;
+        try c.init(testing.allocator, o);
+        defer {
+            c.abandon();
+            _ = tasks.work();
+            c.deinit();
+        }
+        const go = struct {
+            fn go(rig: *Rig(T), conn: *server.ServerConnection(W), q: *W) !void {
+                for (0..200) |_| {
+                    _ = try rig.h.turn();
+                    _ = conn.drive(q, rig.h.now);
+                }
+            }
+        }.go;
+        try go(&r, &c, &w);
+        const running = try r.request(&postTo("/count"), false);
+        try go(&r, &c, &w);
+        const waits = try r.request(&postTo("/count"), false);
+        const body: [4000]u8 = @splat('b');
+        var sent: usize = 0;
+        while (sent < 2000) {
+            sent += try r.h.ses(.client).sendData(r.h.t(.client), waits, body[sent..], false, r.h.now);
+            try go(&r, &c, &w);
+        }
+        try testing.expectEqual(@as(u32, 0), p.entered.load(.monotonic));
+        r.h.now += 61 * second;
+        try go(&r, &c, &w);
+        // The running one returned while the client was being told.
+        try testing.expect(w.fired);
+        _ = tasks.work();
+        try go(&r, &c, &w);
+        try testing.expectEqual(@as(?u62, code.request_rejected), lost(r.seen(waits)));
+        try testing.expectEqualStrings("ok", r.seen(running).body.items);
+        try testing.expectEqual(@as(u32, 1), p.entered.load(.monotonic));
+    }
+}
+
 test "a transport that stopped receiving is asked again once its octets are taken" {
     // One message fills the buffer: a frame whose body is all the handler may have at once, and the
     // header of the next. That header alone keeps the transport from receiving, and taking it is no
@@ -774,6 +898,57 @@ test "a drain: two GOAWAYs, what runs finishes, then the close" {
         try testing.expectEqualSlices(u62, p.opened.items, p.gone.items);
         try r.empty();
     };
+}
+
+test "a drain ends though a client goes on with an upload that was answered early" {
+    // The answer itself ends the connection, or somebody else does.
+    inline for (both) |T| for ([_]bool{ true, false }) |by_answer| {
+        errdefer std.debug.print("{s}, by its answer {}\n", .{ @typeName(T), by_answer });
+        var p: Probe = .{};
+        defer p.deinit();
+        var o = p.options();
+        o.stream_request = always;
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        const id = try r.request(&if (by_answer) postTo("/close") else postTo("/ignore"), false);
+        r.send(id, "some of it", false) catch |e| if (e != error.Stopped) return e;
+        try r.run();
+        try testing.expectEqualStrings(if (by_answer) "bye" else "enough", r.seen(id).body.items);
+        try testing.expect(r.seen(id).ended);
+        // With a code of its own when a write of the client's found out first.
+        try testing.expect(r.seen(id).stopped != null);
+        if (!by_answer) r.conn.drain();
+        for (0..3) |_| try r.wait(second);
+        try testing.expectEqual(.done, r.turn_was);
+    };
+}
+
+test "a request that is answered and has no handler left is stopped, whatever left it so" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var o = p.options();
+        o.stream_request = always;
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = o, .max_handlers = 1 });
+        defer r.deinit();
+        r.auto = false;
+        _ = try r.request(&get, true);
+        const id = try r.request(&postTo("/up"), false);
+        try r.run();
+        // No path of the server leads here: the record is over, its job gone, the request open.
+        r.conn.gate.lock();
+        http.mux.Mux(@TypeOf(r.conn)).removeJob(&r.conn, @backingInt(id));
+        r.conn.gate.unlock();
+        r.conn.find(@backingInt(id)).?.over = true;
+        r.conn.retired = false;
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.no_error), r.seen(id).stopped);
+        try testing.expectEqual(null, r.conn.find(@backingInt(id)));
+        try testing.expect(r.tasks.work());
+        try r.run();
+    }
 }
 
 test "an idle connection is drained in two seconds" {
@@ -1053,6 +1228,40 @@ test "a turn has a bound in octets" {
     r.auto = true;
     try r.run();
     try r.empty();
+}
+
+test "a response that never runs dry leaves uploads their share of a turn" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var o = p.options();
+    o.stream_request = always;
+    o.max_staged_stream = 1 << 20;
+    o.max_staged = 4 << 20;
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = o, .config = .{ .stream_buffer = 8 << 20, .connection_buffer = 16 << 20 } });
+    defer r.deinit();
+    const events = @backingInt(try r.request(&to("/events"), true));
+    try r.run();
+    r.auto = false;
+    const up = try r.request(&postTo("/up"), false);
+    try r.run();
+    const body: [8000]u8 = @splat('b');
+    var sent: usize = 0;
+    r.asleep = true;
+    while (sent < body.len) {
+        sent += try r.h.ses(.client).sendData(r.h.t(.client), up, body[sent..], true, r.h.now);
+        for (0..100) |_| _ = try r.h.turn();
+    }
+    try testing.expectEqual(@as(usize, 0), r.conn.unread_total);
+    // More than a turn takes, and the transport has room for all of it.
+    const block: [64 * 1024]u8 = @splat('e');
+    while (r.conn.find(events).?.held <= server.turn_octets) try p.streams.?.push(events, &block);
+    try testing.expectEqual(.again, r.drive());
+    try testing.expectEqual(@as(usize, body.len), r.conn.unread_total);
+    r.asleep = false;
+    r.auto = true;
+    try r.run();
+    try testing.expectEqualStrings(&body, r.seen(up).body.items);
 }
 
 test "the answers wait in the order of their urgency" {

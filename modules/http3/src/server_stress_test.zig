@@ -92,8 +92,6 @@ fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
 fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
     const w: *World = @ptrCast(@alignCast(req.context.?));
     if (std.mem.eql(u8, req.path, "/events")) {
-        // Only a request that is whole can be left open.
-        _ = try req.reader().discardRemaining();
         try rw.writeAll(event);
         return rw.detach();
     }
@@ -210,6 +208,84 @@ fn run(comptime T: type, io: ?std.Io, seed: u64, total: u32) !void {
         if (w.word.load(.acquire) == seen and !r.conn.wanted()) return error.NeverWoken;
     }
     try testing.expect(!w.mixed.load(.acquire));
+}
+
+/// Which requests a handler has seen, by the number of their stream.
+const Entered = struct {
+    seen: [4096]std.atomic.Value(bool) = @splat(.init(false)),
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn one(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const e: *Entered = @ptrCast(@alignCast(req.context.?));
+        e.seen[@intCast(req.stream_id.? / 4)].store(true, .release);
+        _ = e.count.fetchAdd(1, .release);
+        var octet: [1]u8 = undefined;
+        try req.reader().readSliceAll(&octet);
+        try rw.writeAll("ok");
+    }
+};
+
+/// One handler at a time. It returns at about the moment the clock of the request behind it runs out,
+/// and its thread starts what is next.
+fn rejections(comptime T: type, rounds: u32) !void {
+    const e = try testing.allocator.create(Entered);
+    defer testing.allocator.destroy(e);
+    e.* = .{};
+    var r: Rig(T) = undefined;
+    try r.init(.{
+        .options = .{ .handler = Entered.one, .context = e, .stream_request = always, .max_unread_stream = 1000, .unread_timeout = 1000 },
+        .threads = true,
+        .max_handlers = 1,
+    });
+    defer r.deinit();
+    var prng: std.Random.DefaultPrng = .init(rounds);
+    const body: [4000]u8 = @splat('b');
+    const waits = try testing.allocator.alloc(harness.StreamId, rounds);
+    defer testing.allocator.free(waits);
+    for (waits, 0..) |*id, round| {
+        errdefer {
+            std.debug.print("round {d}\n", .{round});
+            r.dump();
+        }
+        const before = e.count.load(.acquire);
+        const runs = try r.request(&harness.post, false);
+        try r.until(&e.count, before + 1);
+        id.* = try r.request(&harness.post, false);
+        try r.send(id.*, &body, false);
+        for (0..100_000) |_| {
+            if (r.conn.find(@backingInt(id.*))) |o| if (o.held_back) break;
+            _ = try r.turn();
+        } else return error.NeverHeldBack;
+        const at = prng.random().uintLessThan(u32, 6);
+        var turns: u32 = 0;
+        const x = r.seen(id.*);
+        while (!x.ended and x.reset == null and x.failed == null) : (turns += 1) {
+            if (turns == at) try r.send(runs, "g", true);
+            r.h.now += 400;
+            _ = try r.turn();
+            if (turns > 5_000_000) return error.NeverHappens;
+        }
+        if (turns <= at) try r.send(runs, "g", true);
+        for (0..5_000_000) |_| {
+            if (r.seen(runs).ended) break;
+            _ = try r.turn();
+        } else return error.NeverHappens;
+    }
+    try r.run();
+    for (waits) |id| {
+        const x = r.seen(id);
+        const had = e.seen[@intCast(@backingInt(id) / 4)].load(.acquire);
+        const why = x.reset orelse x.failed;
+        // One that had just begun runs out of the same time, and is told so with another code.
+        try testing.expectEqual(had, x.ended or why == code.request_cancelled);
+        if (!had) try testing.expectEqual(@as(?u62, code.request_rejected), why);
+    }
+}
+
+test "threads: a request is rejected as not processed, or a handler has it, never both" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const total: u32 = if (testing.environ.getPosix("HTTP3_STRESS")) |t| try std.fmt.parseInt(u32, t, 10) else 200;
+    inline for (both) |T| try rejections(T, @min(total, 2000));
 }
 
 test "threads that run at once, and an owner that sleeps until it is woken" {
