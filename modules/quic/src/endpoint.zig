@@ -27,6 +27,7 @@ const routes_mod = @import("endpoint_routes.zig");
 const answers = @import("endpoint_answers.zig");
 const token_mod = @import("token.zig");
 const burn = @import("burn.zig");
+const KeyRing = @import("keys.zig").KeyRing;
 const TimerHeap = @import("timer_heap.zig").TimerHeap;
 const TransportError = @import("error_code.zig").TransportError;
 const Connection = connection.Connection;
@@ -98,6 +99,11 @@ pub const Config = struct {
     answers_per_second: u32 = 100,
     /// Retries. More, because a client that gets none has no other way in.
     retries_per_second: u32 = 10_000,
+    /// With several workers: Initials of unknown clients that are tried with the keys of a new one,
+    /// because their connection ID names another worker, so many in a second. The next ones count as
+    /// new clients untried. 0: none is tried, and a handshake whose packets begin to arrive at another
+    /// worker may fail.
+    trials_per_second: u32 = 2000,
     /// Memory of ended connections that is kept for new ones.
     spare_connections: u16 = 64,
     pool: Pool.Options = .{},
@@ -120,7 +126,7 @@ pub const Config = struct {
         if (c.max_connections == 0 or c.max_connections > 1 << 24 or
             c.workers == 0 or c.workers > 256 or c.worker >= c.workers or
             (c.keys.token == null and (c.workers != 1 or c.keys.token_before != null)) or
-            c.answers_per_second > std.time.ns_per_s or c.retries_per_second > std.time.ns_per_s) return error.InvalidConfig;
+            @max(c.answers_per_second, c.retries_per_second, c.trials_per_second) > std.time.ns_per_s) return error.InvalidConfig;
         if (c.cid_len > types.max_cid_len or c.cid_len < 8) {
             if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
         }
@@ -138,6 +144,9 @@ pub const Batch = struct {
     ecn: types.Ecn = .not_ect,
     bytes: []u8,
     segment_size: usize = 0,
+    /// From another worker of this process, as its `Outcome.other_worker` had it; never set for what a
+    /// socket gave. Such a datagram is for a connection that is here, or for nobody.
+    handed: bool = false,
     /// Octets `receive` has dealt with.
     at: usize = 0,
 
@@ -155,9 +164,9 @@ pub const Outcome = union(enum) {
     incoming: WaitingId,
     /// To be sent, from the buffer given. When the socket is full, lost like any datagram.
     reply: Transmit,
-    /// For `receive` of the endpoint with this `Config.worker`. That one never passes it on: the octet
-    /// that named it says the same there.
-    other_worker: struct { worker: u8, datagram: connection.Datagram },
+    /// For `receive` of the endpoint with this `Config.worker`, as it is but for `bytes`, which may be a
+    /// copy elsewhere. That one never passes it on. If the worker is no more, drop it.
+    other_worker: struct { worker: u8, batch: Batch },
 };
 
 /// What is known of a client before anything is made for it. Its server name is not: that would take
@@ -229,6 +238,12 @@ pub const Stats = struct {
     junk: u64 = 0,
     /// Datagrams for another worker.
     handed_over: u64 = 0,
+    /// Datagrams from another worker for no connection that is here.
+    dropped_handed: u64 = 0,
+    /// Initials tried with the keys of a new client, `Config.trials_per_second`, and those there was no
+    /// trial left for.
+    trials: u64 = 0,
+    untried: u64 = 0,
     /// Answers sent, by kind.
     retries: u64 = 0,
     negotiations: u64 = 0,
@@ -387,6 +402,7 @@ pub const Endpoint = struct {
     resets: Bucket = .{},
     refusals: Bucket = .{},
     retries: Bucket = .{},
+    trying: Bucket = .{},
     counters: Stats = .{},
 
     const max_own = 4;
@@ -470,7 +486,7 @@ pub const Endpoint = struct {
                 e.counters.dropped_malformed += 1;
                 continue;
             }
-            const o = if (d.bytes[0] & 0x80 == 0) e.short(now, &d, reply) else e.long(now, &d, reply);
+            const o = if (d.bytes[0] & 0x80 == 0) e.short(now, &d, batch.handed, reply) else e.long(now, &d, batch.handed, reply);
             if (o) |x| return x;
         }
         return null;
@@ -479,7 +495,7 @@ pub const Endpoint = struct {
     /// In this order: our connection IDs, or without any the peer's address; the reset token of a
     /// peer, before the worker, because the octet that names one is random in a reset; another worker;
     /// and nobody's, which is answered with a reset.
-    fn short(e: *Endpoint, now: Instant, d: *const connection.Datagram, reply: *[max_reply]u8) ?Outcome {
+    fn short(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
         const n = e.cfg.cid_len;
         if (d.bytes.len < 1 + @as(usize, n)) {
             e.counters.dropped_malformed += 1;
@@ -491,7 +507,7 @@ pub const Endpoint = struct {
             const tail = d.bytes[d.bytes.len - 16 ..][0..16];
             if (e.findReset(e.routes.ofReset(tail, &d.remote), tail, &d.remote)) |i| return e.feed(now, i, d);
         }
-        if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
+        if (!handed) if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
         // Without the fixed bit it may be another protocol on this port.
         if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
             e.counters.dropped_unknown += 1;
@@ -506,12 +522,17 @@ pub const Endpoint = struct {
         return answer(d.local, d.remote, answers.reset(reply, d.bytes.len, &token, &noise));
     }
 
-    fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, reply: *[max_reply]u8) ?Outcome {
+    fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
         const h = Invariant.read(d.bytes) orelse {
             e.counters.dropped_malformed += 1;
             return null;
         };
         if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| return e.feed(now, i, d);
+        // Nobody new comes in this way, and nobody is answered.
+        if (handed) {
+            e.counters.dropped_handed += 1;
+            return null;
+        }
         // Version Negotiation of somebody we have not asked is never answered (RFC 9000 §6.1).
         if (!e.cfg.server or h.version == 0) {
             e.counters.dropped_unknown += 1;
@@ -541,11 +562,12 @@ pub const Endpoint = struct {
                     },
                     else => return e.feed(now, ref.slot, d),
                 };
-                if (p == .initial) return e.firstContact(now, hash, d, &p.initial, reply);
+                if (p == .initial) {
+                    if (e.otherWorker(h.dcid)) |w| if (e.followsAnswer(now, d, &p.initial)) return e.handOver(w, d);
+                    return e.firstContact(now, hash, d, &p.initial, reply);
+                }
             },
-            // It is addressed to a connection ID that a server made, so the octet means something. An
-            // Initial never goes to another worker: its octet is the client's own, and a flood of them
-            // could be aimed at one worker.
+            // It is addressed to a connection ID that a server made, so the octet means something.
             .handshake => if (e.otherWorker(h.dcid)) |w| return e.handOver(w, d),
             else => {},
         }
@@ -553,9 +575,25 @@ pub const Endpoint = struct {
         return null;
     }
 
+    /// An Initial nobody here knows, whose connection ID names another worker. Made up by a new client,
+    /// or by that worker for one that now arrives here? The keys tell: they come from the connection ID
+    /// the client made up, or from that of a Retry, so only as long as it uses that one do they fit.
+    fn followsAnswer(e: *Endpoint, now: Instant, d: *const connection.Datagram, p: *const packet.Long) bool {
+        if (d.bytes.len < min_initial or p.bytes.len > e.pool.chunk_size) return false;
+        const copy = if (e.trying.take(now, e.cfg.trials_per_second)) e.pool.get() catch null else null;
+        const to = copy orelse {
+            e.counters.untried += 1;
+            return false;
+        };
+        defer e.pool.put(to, p.bytes.len);
+        e.counters.trials += 1;
+        @memcpy(to[0..p.bytes.len], p.bytes);
+        return !KeyRing.opensAlone(p.version, p.dcid, to[0..p.bytes.len], p.pn_offset);
+    }
+
     fn handOver(e: *Endpoint, worker: u8, d: *const connection.Datagram) Outcome {
         e.counters.handed_over += 1;
-        return .{ .other_worker = .{ .worker = worker, .datagram = d.* } };
+        return .{ .other_worker = .{ .worker = worker, .batch = .{ .local = d.local, .remote = d.remote, .ecn = d.ecn, .bytes = d.bytes, .handed = true } } };
     }
 
     fn feed(e: *Endpoint, now: Instant, i: u32, d: *const connection.Datagram) ?Outcome {

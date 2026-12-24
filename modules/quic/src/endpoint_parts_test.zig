@@ -406,3 +406,29 @@ test "answers: a reset looks like a short packet and is shorter than what it ans
         try testing.expectEqualSlices(u8, &t, bytes[bytes.len - 16 ..]);
     }
 }
+
+// ── whose Initial it is ─────────────────────────────────────────────────────
+
+test "endpoint: an Initial opens with the keys of the connection ID it carries, or it is no new client's" {
+    const KeyRing = @import("keys.zig").KeyRing;
+    for ([_]quic_crypto.Version{ .v1, .v2 }) |version| for ([_]bool{ true, false }) |own| {
+        var ring: KeyRing = .init(testing.allocator, version);
+        defer ring.deinit();
+        // What a client made up, and what its server answered with.
+        try ring.installInitial(.client, "made up!");
+        const dcid = if (own) "made up!" else "answered";
+        var buf: [1200]u8 = @splat(0);
+        const w = try packet.writeLong(&buf, .{ .version = version, .type = .initial, .dcid = dcid, .scid = "client", .pn = 3, .pn_len = 2 });
+        const payload_len = buf.len - w.len - 16;
+        try packet.setLength(&buf, w, payload_len + 16);
+        try testing.expectEqual(buf.len, try ring.seal(.initial, &buf, w, payload_len, 3));
+        const sent = buf;
+        try testing.expectEqual(own, KeyRing.opensAlone(version, dcid, &buf, w.pn_offset));
+        // Nor with one octet of it changed, nor too short to have a sample for its header protection.
+        buf = sent;
+        buf[1199] ^= 1;
+        try testing.expect(!KeyRing.opensAlone(version, dcid, &buf, w.pn_offset));
+        buf = sent;
+        try testing.expect(!KeyRing.opensAlone(version, dcid, buf[0 .. w.pn_offset + packet.min_protected_len - 1], w.pn_offset));
+    };
+}

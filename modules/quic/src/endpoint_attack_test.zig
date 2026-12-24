@@ -41,6 +41,7 @@ test "attack: a flood of Initials from everywhere, at four workers and aimed at 
         c.retry_from = retry_from;
         c.drop_from = drop_from;
         c.max_waiting = 8;
+        c.trials_per_second = 1000;
         var r: Rig = try .init(.{ .server = c, .workers = 4, .clients = 2 });
         defer r.deinit();
         const t = r.t;
@@ -86,14 +87,23 @@ test "attack: a flood of Initials from everywhere, at four workers and aimed at 
         }
         var over: u64 = 0;
         var retries: u64 = 0;
+        var trials: u64 = 0;
+        var nobody: u64 = 0;
         for (t.hosts[0].workers) |*w| {
-            over += w.e.stats().handed_over;
-            retries += w.e.stats().retries;
+            const s = w.e.stats();
+            over += s.handed_over;
+            retries += s.retries;
+            trials += s.trials;
+            nobody += s.dropped_handed;
+            // A tenth of a second's worth at once, and then so many in each of the two seconds.
+            try testing.expect(s.trials <= 100 + 2 * 1000 + 10);
         }
         if (stats()) std.debug.print("flood{s}: {d} datagrams, {d} retries, {d} octets half open at most, {d} in use, {d} in {d} out\n", .{ if (aimed) ", aimed" else "", k, retries, most, in_use, octets[0], octets[1] });
         try testing.expect(k > 15_000 and retries > 10_000);
-        // An Initial never goes to another worker, whatever its octets name.
-        try testing.expectEqual(before, over);
+        // What names one worker and is junk goes there, as fast as it may be tried. It takes no place there:
+        // that worker has no more half-open connections and clients that wait than the others, above.
+        if (aimed) try testing.expect(trials > 1000);
+        try testing.expectEqual(over - before, nobody);
         try testing.expect(most <= retry_from.octets + 64 * 1024);
         try testing.expect(in_use <= retry_from.octets + 256 * 1024);
         // Nobody is flooded through us: under a quarter of what came.

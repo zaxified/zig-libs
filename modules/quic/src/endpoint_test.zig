@@ -172,7 +172,7 @@ test "endpoint: any town, 30 seeds or QUIC_ENDPOINT_SEEDS" {
     const first = try std.fmt.parseInt(u64, it.next() orelse "0", 10);
     var sums: Sums = .{};
     for (first..first + count) |seed| anyTown(w, t, seed, &sums) catch |err| {
-        std.debug.print("town seed {d}: {t}\n", .{ seed, err });
+        std.debug.print("town seed {d}: {t}, a client closed with {?x}\n", .{ seed, err, t.fault });
         return err;
     };
     if (count == 30) return;

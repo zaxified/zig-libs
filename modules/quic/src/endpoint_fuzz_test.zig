@@ -38,6 +38,9 @@ const Label = enum {
     validated,
     negotiated,
     handed_over,
+    handed_to_nobody,
+    tried,
+    untried,
     junk,
     full,
     early_dropped,
@@ -115,7 +118,7 @@ fn Run(comptime S: type) type {
         }
 
         fn arrive(r: *Self, w: *Worker, from: Address, bytes: []u8, segment: usize) !void {
-            var b: endpoint.Batch = .{ .local = w.host.address, .remote = from, .ecn = @fromBackingInt(r.src.value(u2)), .bytes = bytes, .segment_size = segment };
+            var b: endpoint.Batch = .{ .local = w.host.address, .remote = from, .ecn = @fromBackingInt(r.src.value(u2)), .bytes = bytes, .segment_size = segment, .handed = r.src.value(u4) == 0 };
             try r.t.receive(w, &b, false);
         }
 
@@ -272,6 +275,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .cid_len = ([_]u8{ 8, 8, 12, 20 })[src.index(4)],
         .answers_per_second = ([_]u32{ 0, 10, 100, 1000 })[src.index(4)],
         .retries_per_second = ([_]u32{ 0, 10, 10_000, 10_000 })[src.index(4)],
+        .trials_per_second = ([_]u32{ 0, 10, 10_000, 10_000 })[src.index(4)],
         .spare_connections = @intCast(src.index(3)),
         .pool = .{ .max_free = @intCast(src.index(4)) },
         .unix_at_zero = if (src.index(8) == 0) @bitCast(src.value(u64)) else 1_797_984_000,
@@ -364,25 +368,32 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     // Nothing more happens to them, and all of them come to an end. Those that stay go by their timer.
     t.o.loss = 0;
     t.o.full = 0;
-    // A round trip that seemed long because time jumped makes the idle time as long: three probe timeouts.
-    var most: u64 = 200_000 * ms;
-    for (t.workers) |*x| for (x.e.slots) |*y| if (y.c) |c| {
-        most = @max(most, 200_000 * ms +| 8 *| c.recovery.probeTimeout());
-    };
-    t.finish(most) catch |e| if (e != error.NothingWaitedFor and e != error.NeverOver) return e;
+    // A round trip that seemed long because time jumped makes the idle time as long: three probe timeouts. The
+    // answer to a packet from before a jump may still come and make them longer, so they are asked again.
+    for (0..4) |_| {
+        var most: u64 = 200_000 * ms;
+        for (t.workers) |*x| for (x.e.slots) |*y| if (y.c) |c| {
+            most = @max(most, 200_000 * ms +| 8 *| c.recovery.probeTimeout());
+        };
+        if (t.finish(most)) break else |e| switch (e) {
+            error.NothingWaitedFor => break,
+            error.NeverOver => {},
+            else => return e,
+        }
+    }
     try r.check();
     for (t.workers) |*x| {
         for (x.e.waiting, 0..) |*y, i| if (y.used) x.e.ignore(.{ .index = @intCast(i), .generation = y.generation });
         const s = x.e.stats();
         if (s.connections != 0) {
-            for (x.e.slots, 0..) |*y, i| if (y.c) |c| std.debug.print("at {d}: slot {d} of worker {d} at port {d}: {t}, {t}, half open {}, next {?d}, sent {d}, received {d}, ready {}, blocked {}\n", .{
-                t.now, i, x.cfg.worker, x.host.address.getPort(), c.state, y.list, y.half_open, c.nextTimeout(), c.stats.packets_sent, c.stats.packets_received, x.e.ready.first != std.math.maxInt(u32), x.e.blocked,
+            for (x.e.slots, 0..) |*y, i| if (y.c) |c| std.debug.print("at {d}: slot {d} of worker {d} at port {d}: {t}, {t}, half open {}, next {?d}, probe timeout {d}, sent {d}, received {d}, ready {}, blocked {}\n", .{
+                t.now, i, x.cfg.worker, x.host.address.getPort(), c.state, y.list, y.half_open, c.nextTimeout(), c.recovery.probeTimeout(), c.stats.packets_sent, c.stats.packets_received, x.e.ready.first != std.math.maxInt(u32), x.e.blocked,
             });
             return error.NeverOver;
         }
         if (x.e.inUse() != 0 or x.e.routes.len != 0 or x.e.timers.len != 0 or s.half_open.octets != 0) return error.SomethingLeft;
         if (x.e.nextTimeout() != null) return error.WaitsForNothing;
-        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
+        inline for (.{ .{ "retries", .retried }, .{ "negotiations", .negotiated }, .{ "handed_over", .handed_over }, .{ "dropped_handed", .handed_to_nobody }, .{ "trials", .tried }, .{ "untried", .untried }, .{ "junk", .junk }, .{ "dropped_full", .full }, .{ "dropped_early", .early_dropped }, .{ "dropped_waiting", .waiting_dropped }, .{ "unsaid", .unsaid } }) |y| if (@field(s, y[0]) != 0) mark(y[1]);
     }
     for (t.ends.items) |end| switch (end) {
         .running => {},

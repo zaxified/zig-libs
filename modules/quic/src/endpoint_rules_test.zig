@@ -357,6 +357,7 @@ test "endpoint: a configuration nobody can work with is refused at the start" {
         Bad.of("max_waiting", 0),                    Bad.of("workers", 2),                                                  Bad.of("answers_per_second", 1_000_000_001),
         Bad.of("retries_per_second", 1_000_000_001), Bad.of("pool", quic.pool.Pool.Options{ .chunk_size = 1199 }),          Bad.of("keys", endpoint.Config.Keys{ .token_before = &key }),
         Bad.of("workers", 257),                      Bad.of("connection", &quic.connection.Config{ .max_datagram = 1199 }), Bad.of("connection", &quic.connection.Config{ .handshake = .{ .client_message = 1 } }),
+        Bad.of("trials_per_second", 1_000_000_001),
     };
     bad[15].keys.token = &key;
     for (&bad, 0..) |*c, i| {
@@ -616,7 +617,7 @@ test "endpoint: the reset of a peer finds its connection by token and address, b
     // From somebody else it is a datagram for the other worker, though the token is right.
     var o = r.hit(e, from(1), reset).?;
     try testing.expectEqual(@as(u8, 1), o.other_worker.worker);
-    try testing.expect(o.other_worker.datagram.bytes.ptr == &x);
+    try testing.expect(o.other_worker.batch.bytes.ptr == &x);
     // A token that is not one, from the right address.
     x[59] ^= 1;
     try testing.expect(r.hit(e, server_at, reset).? == .other_worker);
@@ -696,6 +697,189 @@ test "endpoint: a client whose address changes during its handshake: what the wr
     try testing.expectEqual(@as(u32, 0), wrong.e.stats().half_open.handshakes);
     try testing.expectEqual(@as(usize, 0), wrong.e.inUse());
     try testing.expect(!r.clientOf(n).isOver());
+}
+
+/// The answer of a server is lost, and with it what the client says to that. Then the client hears from it
+/// for the first time, but only that it began: the rest waits until the server hears from the client.
+fn halfHeard(r: *Rig) !u32 {
+    const n = try r.t.connect(0, .{});
+    try r.t.settle();
+    r.t.o.loss = 1000;
+    // The probe timeout of the client is over, that of the server is not.
+    try r.t.run(1005 * ms);
+    r.t.o.loss = 0;
+    try testing.expectEqual(@as(u64, 0), r.clientOf(n).stats.packets_received);
+    return n;
+}
+
+test "endpoint: a handshake goes on when the group of workers changes in the middle of it" {
+    var r: Rig = try .init(.{ .workers = 3 });
+    defer r.deinit();
+    const n = try halfHeard(&r);
+    // What the client sends arrives at another socket now, and names the worker that answered.
+    r.t.shift +%= 1;
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[n]);
+    var sum: endpoint.Stats = .{};
+    for (r.t.hosts[0].workers) |*w| {
+        const s = w.e.stats();
+        sum.accepted += s.accepted;
+        sum.handed_over += s.handed_over;
+        sum.trials += s.trials;
+        sum.dropped_handed += s.dropped_handed;
+    }
+    try testing.expectEqual(@as(u64, 1), sum.accepted);
+    try testing.expect(sum.trials >= 1 and sum.handed_over >= sum.trials);
+    try testing.expectEqual(@as(u64, 0), sum.dropped_handed);
+}
+
+test "endpoint: a client whose port changes in the middle of its handshake is known, but has to begin again" {
+    var r: Rig = try .init(.{ .workers = 3 });
+    defer r.deinit();
+    const n = try halfHeard(&r);
+    // Its server's first words arrive, and it answers from another port.
+    try r.t.run(5 * ms + 5 * ms);
+    r.t.o.loss = 1000;
+    try r.t.run(10 * ms);
+    try testing.expect(r.clientOf(n).stats.packets_received != 0);
+    const bytes = for (0..4) |_| {
+        r.t.now = @max(r.t.now, r.clientOf(n).nextTimeout().?);
+        r.clientOf(n).handleTimeout(r.t.now);
+        if (try r.transmit(n)) |x| break x;
+    } else unreachable;
+    const right = for (r.t.hosts[0].workers) |*w| {
+        if (w.e.stats().accepted != 0) break w;
+    } else unreachable;
+    const other = &r.t.hosts[0].workers[(right.cfg.worker + 1) % 3];
+    const o = r.hit(other.e, from(9), bytes).?.other_worker;
+    try testing.expectEqual(right.cfg.worker, o.worker);
+    const c = right.e.slots[0].c.?;
+    const before = c.stats;
+    var b = o.batch;
+    try testing.expect(right.e.receive(r.t.now, &b, &r.reply) == null);
+    // The way of a connection changes when it can be tried, and not before its handshake is over.
+    try testing.expectEqual(before.dropped_address + 1, c.stats.dropped_address);
+    try testing.expectEqual(before.packets_received, c.stats.packets_received);
+    try testing.expectEqual(@as(u64, 0), right.e.stats().dropped_handed);
+}
+
+test "endpoint: the token of a Retry is good at a worker that did not send it" {
+    var r: Rig = try .init(.{ .workers = 2, .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    const n = try r.t.connect(0, .{});
+    // The Retry is under way when the group changes: the client's answer names the other worker.
+    try r.t.run(15 * ms);
+    r.t.shift +%= 1;
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[n]);
+    const one = r.t.hosts[0].workers[0].e.stats();
+    const two = r.t.hosts[0].workers[1].e.stats();
+    try testing.expectEqual(@as(u64, 1), one.accepted + two.accepted);
+    try testing.expectEqual(@as(u64, 1), one.retries + two.retries);
+    try testing.expect(one.retries != one.accepted);
+    try testing.expect(one.trials + two.trials >= 1);
+}
+
+test "endpoint: a new client is a new client, whatever worker its connection ID names" {
+    var r: Rig = try .init(.{ .workers = 2, .server = serverWith(.{ .trials_per_second = 20 }) });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    // One whose own octet names the other worker.
+    const name = r.t.hosts[0].workers[1].cfg.worker ^ w.cfg.cid_mask;
+    var x: [1200]u8 = undefined;
+    while (true) {
+        const sent = try r.initial(.{});
+        x = sent[0..1200].*;
+        if (x[6] == name) break;
+        for (r.t.hosts[1].workers[0].apps) |*a| if (a.used) r.t.hosts[1].workers[0].let(a.handle);
+    }
+    try testing.expect(r.hit(w.e, from(1), r.copy(&x)).? == .incoming);
+    try testing.expectEqual(@as(u64, 1), w.e.stats().trials);
+    // One octet spoiled, and it is a packet of somebody the other worker may know.
+    x[1100] ^= 1;
+    const o = r.hit(w.e, from(2), r.copy(&x)).?.other_worker;
+    try testing.expectEqual(@as(u8, 1), o.worker);
+    try testing.expect(o.batch.handed and o.batch.bytes.len == 1200 and o.batch.at == 0);
+    // As it came: the trial was made on a copy.
+    try testing.expectEqualSlices(u8, &x, o.batch.bytes);
+    // Too small for any Initial: no trial.
+    try testing.expect(r.hit(w.e, from(2), r.copy(x[0..1199])) == null);
+    // 0-RTT alone: nothing to try it with.
+    x[0] = 0xd0;
+    try testing.expect(r.hit(w.e, from(3), r.copy(&x)) == null);
+    try testing.expectEqual(@as(u64, 2), w.e.stats().trials);
+    // Two at once, the tenth of a second's worth. Later ones are taken for new clients.
+    x[0] = 0xc0;
+    try testing.expect(r.hit(w.e, from(4), r.copy(&x)).? == .incoming);
+    try testing.expectEqual(@as(u64, 1), w.e.stats().untried);
+    r.t.now += second;
+    try testing.expect(r.hit(w.e, from(5), r.copy(&x)).? == .other_worker);
+    try testing.expectEqual(@as(u64, 3), w.e.stats().trials);
+    try testing.expectEqual(@as(u64, 2), w.e.stats().handed_over);
+}
+
+test "endpoint: what another worker hands over is for a connection that is here, or for nobody" {
+    const key: token.Key = @splat(0x44);
+    var c = base;
+    c.keys.reset = &key;
+    var r: Rig = try .init(.{ .workers = 3, .server = c });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[1];
+    const e = w.e;
+    const Hand = struct {
+        fn over(rig: *Rig, to: *endpoint.Endpoint, bytes: []u8) ?endpoint.Outcome {
+            var b: endpoint.Batch = .{ .local = server_at, .remote = from(1), .bytes = bytes, .handed = true };
+            return to.receive(rig.t.now, &b, &rig.reply);
+        }
+    };
+    // A client's good first Initial; a version nobody speaks; a Handshake packet for a third worker.
+    const sent = try r.initial(.{});
+    const x: [1200]u8 = sent[0..1200].*;
+    try testing.expect(Hand.over(&r, e, r.copy(&x)) == null);
+    var y = x;
+    std.mem.writeInt(u32, y[1..5], 0x1a2a3a4a, .big);
+    try testing.expect(Hand.over(&r, e, r.copy(&y)) == null);
+    y = x;
+    y[0] = 0xe0;
+    y[6] = w.cfg.cid_mask ^ 2;
+    try testing.expect(Hand.over(&r, e, r.copy(&y)) == null);
+    var s = e.stats();
+    try testing.expectEqual(@as(u64, 3), s.dropped_handed);
+    try testing.expectEqual(@as(u64, 0), s.trials + s.negotiations + s.retries + s.waiting + s.handed_over);
+    // A short header is for a connection that has gone, perhaps with the process that had it: its peer is
+    // told. The octet of a third worker sends it nowhere.
+    for ([_]u8{ 1, 2 }) |named| {
+        const cid = [8]u8{ w.cfg.cid_mask ^ named, 2, 3, 4, 5, 6, 7, 8 };
+        var z: [60]u8 = undefined;
+        const o = Hand.over(&r, e, stray(&z, &cid)).?.reply;
+        var want: [16]u8 = undefined;
+        token.reset(&want, &key, &cid);
+        try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
+    }
+    s = e.stats();
+    try testing.expectEqual(@as(u64, 2), s.resets);
+    try testing.expectEqual(@as(u64, 0), s.handed_over);
+}
+
+test "endpoint: a server that comes back with fewer workers says so for those that are no more" {
+    const key: token.Key = @splat(0x44);
+    var c = base;
+    c.keys.reset = &key;
+    var r: Rig = try .init(.{ .workers = 3, .server = c });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const cid = [8]u8{ w.cfg.cid_mask ^ 2, 2, 3, 4, 5, 6, 7, 8 };
+    var x: [60]u8 = undefined;
+    // As long as there are three, it is for the third to answer.
+    const o = r.hit(w.e, from(1), stray(&x, &cid)).?.other_worker;
+    try testing.expectEqual(@as(u8, 2), o.worker);
+    var b = o.batch;
+    try testing.expect(r.t.hosts[0].workers[2].e.receive(r.t.now, &b, &r.reply).? == .reply);
+    w.cfg.workers = 2;
+    const said = r.hit(w.e, from(1), stray(&x, &cid)).?.reply;
+    var want: [16]u8 = undefined;
+    token.reset(&want, &key, &cid);
+    try testing.expectEqualSlices(u8, &want, r.reply[said.len - 16 ..][0..16]);
 }
 
 // ── connection IDs ──────────────────────────────────────────────────────────

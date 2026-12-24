@@ -45,7 +45,7 @@ var batch: quic.endpoint.Batch = .{ .local = local_address, .remote = from, .ecn
 while (e.receive(now, &batch, &reply)) |outcome| switch (outcome) {
     .incoming => |id| _ = try e.accept(now, id, .{ .tls = &tls_config }), // or `refuse`, `retry`, `ignore`; now or later
     .reply => |t| send(reply[0..t.len], t.remote),
-    .other_worker => |x| ..., // several workers on one port: to `receive` of that one
+    .other_worker => |x| ..., // several workers on one port: `x.batch` to `receive` of that one
 };
 // 2. Everybody whose turn it is.
 while (e.next(now)) |h| {
@@ -67,7 +67,7 @@ while (e.next(now)) |h| {
   connection reaches its own host.
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
   octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
-  the same is handed over once.
+  the same is handed over once, also in the middle of a handshake, so workers may come and go.
 - **Several connections of one client** in a day: keep the token of `Notice.new_token` and give it to the next `connect`.
 - Bounds, the order of calls with reasons, and what one connection costs: [`SPEC.md`](SPEC.md) § Endpoint. The last part of
   `example/main.zig` is a server and its clients.

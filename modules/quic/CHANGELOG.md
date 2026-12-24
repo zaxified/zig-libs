@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release): a handshake goes on when the group of workers changes in the
+  middle of it. An Initial that names another worker is tried with the keys of a new client, and handed over if they do
+  not fit; before, the worker it arrived at took it for a new client, and a handshake that had lost a packet failed after
+  ten seconds. `Outcome.other_worker` has a `batch` to pass on, with `Batch.handed` set, instead of a `datagram`; new are
+  `Config.trials_per_second` and `Stats.trials`, `untried` and `dropped_handed`.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the constant-time harness drives an endpoint too: tokens and stateless
   resets with both keys tainted, no branch on a key, natively and on a CPU without AES instructions.
 - **2026-12-24** — **ADDITIVE:** `quic.Endpoint`: what one UDP socket, or one worker's share of a port, needs around

@@ -696,7 +696,7 @@ One turn of a driver:
 
 1. Wait for the socket, until `nextTimeout`. If the socket was full and takes datagrams again: `writable`.
 2. For each batch that came: `receive` until null. A `reply` is sent, or lost if the socket is full; an `other_worker` goes to
-   `receive` of that worker's endpoint, as a batch of its own; an `incoming` is decided, now or later.
+   `receive` of that worker's endpoint, as the batch it is, `handed` included (its octets may be copied), or nowhere if that worker is no more; an `incoming` is decided, now or later.
 3. `next` until null, and for each connection it names: `get`; `notice`, the session, `event`; **one** batch of `transmit`; then
    `wake` if there was one, or `hold` if the socket took no more; then `rearm`. When it is `finished` and its `closed` was taken: `release`.
 
@@ -741,7 +741,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 |---|---|---|
 | short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 22 octets or more with the fixed bit |
 | long header | 1. a connection ID of ours · 2. version: unknown and 1200 octets or more | Version Negotiation |
-| — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: a new client; 0-RTT: dropped |
+| — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: 4. a worker the first octet names, if the packet does not open with keys from the connection ID it carries; else a new client. 0-RTT: dropped |
 | — Handshake | 3. a worker the first octet names | dropped |
 | — Retry, Version Negotiation | | dropped: we have not asked (a client's connection has a row 1) |
 
@@ -757,11 +757,22 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
   A reset the *kernel* steered to the socket of another worker by that octet is lost there: that worker knows no such token. The next packet of
   the connection, a probe at the latest, brings another reset with other octets, so the connection still learns it soon; if every one of them were lost, its idle timer
   ends it.
-- **A hand-over happens once.** Only packets with a connection ID that a server made are handed over: short headers and Handshake packets. The octet that names the other
-  worker says the same there, so that one never passes it on (`Stats.handed_over`). An Initial or 0-RTT never is: its octet is the client's own, and a flood
-  could be aimed at one worker by content. When a client's Initials reach two workers (its address changed, or the group of sockets did), the
-  second worker takes it for a new client. The client goes on with the one it hears first; what the other made is a half-open connection like any, counted in
+- **A hand-over happens once.** `Outcome.other_worker` has a `Batch` with `handed` set, which exists between the workers of one process only and is never read from the
+  wire. The worker that gets one looks for a connection that is there. It passes nothing on, takes no new client and sends no Retry and no Version Negotiation; what is for nobody is counted
+  (`Stats.dropped_handed`). One thing is still answered: a short header, with a reset within the usual rate and size. After a restart, where the kernel steers by address only, that is how a client learns
+  that its connection is gone. When the server came back with fewer workers, the octet names nobody and the worker that got the packet answers itself.
+- **Initials that name another worker are tried first.** Their octet may be the client's own, or that of the worker that answered it. The keys tell the two apart: a client's
+  Initials are protected with keys from the connection ID it made up, or from that of a Retry, and still are when it has changed to its server's (RFC 9001 §5.2). So one that opens with the keys of the connection ID it
+  carries is from a new client; one that does not is handed over. This is needed when the group of sockets changes in the middle of a handshake, as at any restart of a worker: with the answer
+  lost, the client goes on to send Initials to the worker it heard first, and they arrive at another. Taken for a new client there, it would be stuck until its handshake timer ends it.
+- **What a trial costs** is one derivation of keys and one AEAD, on a copy (→ *What it costs*), for Initials of 1200 octets that nobody here knows and that name another worker: one in 256 of new clients for each worker, and whatever a flood
+  sends. `Config.trials_per_second` (2,000, or 1.3 % of the time of a worker) bounds it; beyond it such an Initial counts as a new client (`Stats.untried`). A new client that comes in after its trial has the same keys derived a second
+  time, in `Connection.init`: passing them there would be a way into `KeyRing` for one client in 256. These keys are not cleared: whoever sees the packet can make them.
+- **0-RTT alone** that names another worker cannot be tried, its keys are secret; it is dropped like any without a connection, and the client sends its data again.
+- **Two workers may still take the same client in**, when its first Initial arrives at one and its repetition at another. The client goes on with the one it hears first; what the other made is a half-open connection like any, counted in
   its octets and handshakes, and ends by `handshake_timeout_ms` (10 s) at the latest.
+- **A client whose port changes during its handshake** is found by its connection ID, at whatever worker it arrives. But a connection takes nothing from another address yet (→ *Backlog*, paths), and RFC 9000 §9 allows
+  no migration before the handshake is confirmed: unless the old address comes back, the handshake ends by its timer.
 - **Every connection ID of ours** is random from the generator, but for the first octet in a group of workers: `worker ^ cid_mask`, as `udpio` steers by.
 
 ### Bounds
@@ -775,11 +786,12 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than its cause, so at most 21 in a row; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
+| — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
 | — | amplification | every answer without a connection is under a third of the 1200 octets it needs, a reset shorter than its cause | — |
 
 The rates allow a tenth of a second's worth at once. Retry has its own, 10,000 a second: with the 100 of the others the defence would lock out the clients
-it is there for.
+it is there for. Trials have theirs, so that a flood cannot take the Retries away with them, or the other way round.
 
 ### Tokens and stateless resets
 
@@ -838,11 +850,28 @@ Time (`zig build bench-quic`, `BENCH_ENDPOINT=100,100000`; ReleaseFast, i7-7920H
 | routing alone: the connection of a connection ID | 27 ns, 98 cycles | 138 ns, 502 cycles |
 | a datagram of 60 octets that does not authenticate, and the turn it gives: `receive`, `next`, `get`, `transmit`, `rearm` | 184 ns | 902 ns |
 | a datagram for nobody: three searches, no reset within the rate | 83 ns | 190 ns |
+| an Initial that names another worker, tried and handed over | 6.5 µs, 24,900 cycles | not measured, no search depends on it |
 | `nextTimeout` | 2.7 ns | 2.7 ns |
 | another deadline for one connection, in the heap | 18 ns | 34 ns |
 
 Nothing walks over connections: a search for a name nobody has looks at eight places on average in a table as full as it gets, with 3,000 rows and with 96,000 (a test counts them). What is left between the
 columns is supposed to be cache misses, which were not measured: the 100,000 connections of this benchmark hold 1.1 GB, and each one is drawn at random.
+
+### Verification of the endpoint
+
+- **Towns** (`endpoint_test.zig`, `sim/town.zig`): one server host with up to 8 workers and up to 4 client hosts, real TLS, up to 300 connections at once, loss of up to 10 %, reordering, duplicates, batches with
+  datagrams of several connections, sockets that are full, Retry, tokens of an earlier connection, 0-RTT, connection IDs retired between rounds, and a kernel whose choice of a worker changes in the middle. After each: every connection at an end it may have, no row, no
+  timer and no octet left. 10,000 seeds, 172,828 connections, 40,078 hand-overs and 27,531 Retries, 209 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
+  10,000 failed for 14 seeds, and 400 had shown nothing: twelve were handshakes stuck when the group of workers changed (→ *Initials that name another worker*), two the retired connection IDs of the *Backlog*.
+- **Rules** one by one with datagrams moved by hand (`endpoint_rules_test.zig`, `endpoint_load_test.zig`), parts against a model or a second implementation (`endpoint_parts_test.zig`), and an allocator that fails at each step of `init`, admission and
+  `connect`.
+- **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.
+- **Against quic-go**: three cases of `tools/interop.zig`, → *Verification of the connection*.
+- **Fuzz** `quic-endpoint` (`endpoint_fuzz_test.zig`): datagrams of any content, true ones changed, time that jumps, a server that starts again with nothing, keys exchanged, sockets full, an allocator that fails, and the owner's calls in any order
+  with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 9,000 seeds in 62 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
+- **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
+  neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
+- **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
 
 ### What paths and sockets will add, and where
 
@@ -983,6 +1012,9 @@ not change.
   means keeping a lost record's descriptors until recovery forgets the packet. Measure first, over a
   connection: the share of records reported lost that are acknowledged later, at which reordering depth (packets),
   and the stream octets retransmitted for them per connection; the cost is 32 octets per frame for as long.
+- **Which connection IDs of the peer were retired, for paths.** `connection_ids.Remote` knows it by one number, `retired_below`, which is enough for Retire Prior To. A client that changes paths and retires one out of that order must
+  remember it: a NEW_CONNECTION_ID that comes again for it, sent once more by a peer that took the first for lost, would count as new and may end the connection with CONNECTION_ID_LIMIT_ERROR. The simulation did exactly that, twice in 10,000 runs,
+  with a change of path of its own making.
 - **Paths**: what they add and where, → *What the paths add* and, for the endpoint, *What paths and sockets will add*.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
