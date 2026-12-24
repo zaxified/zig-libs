@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-23 (898/1021, 123 eq) · src 5b3e5c6b3428b992
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (1020/1150, 130 eq) · src be99d5833473b2ed
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -38,14 +38,15 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 ## Design & invariants
 Submodules: `Client` / `Server` (h1), `h1` (parser), `hpack` + `h2` + `h2_server` + `h2_client`
-(HTTP/2), `proxy` (reverse-proxy handler) + `h2_upstream` (h2 upstream pool) + `bufpool` (shared
+(HTTP/2), `mux` (requests, responses and handlers of a multiplexed protocol without its framing;
+`h2_server` serves through it), `proxy` (reverse-proxy handler) + `h2_upstream` (h2 upstream pool) + `bufpool` (shared
 client buffer pool), plus request/response feature layers `conditional`, `body`, `multipart`, `sse`,
 `range`, `conneg`, `gzip`, `problem`. One `test { _ = … }` aggregator pulls every submodule's tests (the dark-tests
 rule). Same handler serves h1 and h2 — h2 pseudo-headers map to the stock `Request`, the
 `ResponseWriter` is re-framed as HEADERS+DATA; h2 is opt-in (`enable_h2c`), off by default so the h1
 path is byte-for-byte unchanged. Streaming + backpressure: `ResponseWriter.flush()` for incremental
 output; bodies stream with flow control. **h2 server streaming, both directions:** the h1→h2
-re-framing runs *as the response is written* (`h2_server.Framer`, a `std.Io.Writer` `ResponseWriter`
+re-framing runs *as the response is written* (`Framer` in `mux.zig`, a `std.Io.Writer` `ResponseWriter`
 drains into) rather than over a staged copy — deliberately ONE response engine, so every
 `ResponseWriter` feature (gzip/range/conditional/conneg/trailers) is inherited rather than
 reimplemented, and a response inside `response_buffer_size` is still framed byte-identically
@@ -54,7 +55,7 @@ framing mode inside `ResponseWriter` — were rejected as, respectively, two eng
 protocol branch through the type every h1 handler runs through. The cost: a handler failing after
 part of the body is on the wire gets RST_STREAM(INTERNAL_ERROR), not a rewritten 500. Request bodies
 buffer to END_STREAM by default and stream per-route via `Options.h2_stream_request`
-(`h2_server.StreamBody`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and 400
+(`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and 400
 (§8.1.1 content-length vs DATA total) both need the whole body, and both survive on the streaming
 surface as read failures. **Receive-window policy is surface-dependent and must be:** buffered
 bodies credit WINDOW_UPDATE on *arrival* (consumption-based crediting would withhold the credit the
@@ -665,6 +666,16 @@ under *Anchoring*.
   1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
   stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
   answer, because a network answer to HEAD already has an empty body and no decoder.
+- **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
+  `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the once-per-connection checks, the end of a
+  connection, the results of the seam functions on both sides): 129 mutants, 122 killed, 7 equivalent, 0 open. The first
+  runs left 36 of them alive; eleven new tests and two more cases closed all but the seven: two guards on refusals that
+  the same critical section excludes, a guard behind `ResponseWriter.end`, a check `h2` repeats, the reset check of a
+  detach without threads, a count read by nobody any more, and the flag that keeps an idempotent check from running
+  twice. One surviving condition was dead code and is gone. Of the mutants earlier runs had made in the moved code, the
+  64 whose text is there exactly once ran again at their new place: 50 killed, 14 equivalent as before, each reason
+  checked against the code of today. The other 39 stand by the move itself: their lines moved without a change, no
+  existing test was edited, and the corpus sends the same octets.
 - **Delta mutation 2026-11-28** (the 18 commits since the 2026-11-19 card: `held.zig` and `tls_listener.zig` whole, PROXY
   protocol on accept, the h2 client's shared sessions, h2 CONNECT, h2 upstream trailers and retirement, the Client round
   tripper, the h1 framing fixes, `Request.is_tls`, the on_head hook; the two pure refactors got no mutants): 423 mutants
@@ -771,7 +782,7 @@ same thread).
   pivot is used; `69` is right today, `70`-`76` already are not — an obsolete format nobody sends.
 - **A pool of per-connection h2 request-arena spares** — tried and removed (see *Design & invariants* and
   `CHANGELOG.md` before proposing it again).
-- **HTTP/3 (QUIC)** *(survey 2026-09-30)*: Go's stdlib, the reference, has none either (QUIC is `golang.org/x/net/quic`, not `net/http`), hyper needs separate crates (`h3`, `quinn`), and HTTP/3 needs QUIC, a transport of its own (UDP, TLS 1.3 handshake integration, loss recovery), which this module does not have;
+- **HTTP/3 (QUIC) in this module** *(survey 2026-09-30)*: Go's stdlib, the reference, has none either (QUIC is `golang.org/x/net/quic`, not `net/http`), hyper needs separate crates (`h3`, `quinn`), and HTTP/3 needs QUIC, a transport of its own (UDP, TLS 1.3 handshake integration, loss recovery), which this module does not have;
   listed so the gap is on record.
 - **`ResponseWriter.header_buf` as a 4 KiB inline hole**: the writer is ~6 KB, 4 KiB of it `header_buf`, of which a
   small response touches a few dozen bytes; on a fiber-per-connection server the untouched tail costs a stack page per
@@ -843,19 +854,67 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
   (`Conn.read_timed_out`, checked before the parked `Canceled`), the connection is never pooled. A cancelation during the
   read is recorded in `sr.err` as std does and stays `error.Canceled`.
 
+## The seam for multiplexed protocols (`mux.zig`)
+
+`mux.Mux(Session)` is everything between "a field section arrived" and "octets of the response go out" that is not about
+one protocol: the rules for a head, `Host`/`:authority`, the length and path rules, 415 and gzip bodies, the caps,
+dispatching to handlers, `Request`/`ResponseWriter`, compression, trailers, `alt_svc`, the server's own answers, the
+hooks. `Session` is a connection of the protocol. `h2_server` is the first; frames, HPACK, flow control, SETTINGS,
+GOAWAY, stream states and the rate limits stayed there. The contract is at `Mux`: who runs what, what is called with the
+lock held, who wakes a waiting handler, each function. `checkTransport` holds a session to it when it is compiled and
+names the piece that is missing or of another type.
+
+What an HTTP/3 session has to give:
+
+- an owner task that never waits: it hands arrivals over (`admit`, `takeBody`, `takeTrailers`, `dropJob`), announces them,
+  and carries off what handlers staged. `Mux` never makes it wait; handlers wait in `Gate`;
+- `sendFields` / `sendData` / `sendEnd` that stage a bounded amount and say how much (a short write is normal), QPACK
+  encoding included; no order between streams is assumed;
+- `abort`, `refuse`, `stopReading`, `overCap` as RESET_STREAM / STOP_SENDING with its own codes. An abort may lose octets
+  that were flushed but not sent, unlike over HTTP/2;
+- `credit` / `released` as MAX_STREAM_DATA / MAX_DATA;
+- `Admission.early_data` for a request whose octets came in 0-RTT packets.
+
+What HTTP/2 does for itself, and an HTTP/3 session has to do too: bound the requests open at once; wake its own owner when
+a handler staged something; when `gate.closing` is set, take no more requests and end the connection once no handler runs;
+refuse options without a dispatcher where the connection is made; `abort` an answer there is no room for. A `server_name` or
+`alt_svc` that cannot go on the wire needs nothing: the first `admit` drops it.
+
+`protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_test.zig` runs one list of requests over
+HTTP/2 and over a connection with these semantics, made for the test.
+
+`Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
+`push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before
+the move, and a server that only speaks HTTP/2 did not grow.
+
 ## Backlog / deferred
 
+- **Three defects of the HTTP/2 server, found by the octet corpus** (2026-12-23), to be fixed once for HTTP/2 and
+  HTTP/3 (`mux.zig`); each is recorded as it is in `src/h2_corpus_test.zig`, so the fix changes hashes there:
+  - an error the server answers by itself (400, 413, 415, 500, 501 ...) to a HEAD request carries its text as DATA
+    (RFC 9110 section 9.3.2: no content);
+  - a handler that sets a 1xx status gets it sent as the final head, with END_STREAM (RFC 9113 section 8.1: an interim
+    response never ends the stream);
+  - a response that fails after its head went out, while the request is still arriving, resets the stream twice, with
+    INTERNAL_ERROR and then with NO_ERROR (RFC 9113 section 5.1).
+- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading, beside those three): the handler's read fails, but
+  if the handler ignores that and answers, the head goes out and the stream gets neither an end nor a reset. Over a
+  session without `pump` the core resets it (`finishJob`); HTTP/2 kept its octets.
+- **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
+  `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
+- **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a
+  receive window of memory for as long as it runs. The owner of a connection can bound it (`Job.owed` with the gate held,
+  then `dropJob`); see "Received octets that nobody reads" at `mux.Mux`.
 - **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
-  the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2; the HTTP/2
-  side needs the mark taken when the request's frames arrive, not when a dispatched handler runs, so it goes with the
-  work that takes the h2 core apart for HTTP/3.
+  the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
+  the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the
+  TLS stream.
 - **A streamed synthetic body cannot say it was canceled** (2026-12-23): `SyntheticBody.reader` reports
   `error.ReadFailed` only, so a `RoundTripper` over its own transport cannot surface `error.Canceled` from a body read.
 - **`Client.Proto` has no HTTP/3 member** (2026-12-23): a synthetic response says `.http1_1`.
-- **Public types HTTP/3 will still have to change** (2026-12-23): `Detached` is `h2_server.Detached` and holds an HTTP/2
-  `Session`, so a detached stream over HTTP/3 needs either an interface there or a second type; `RoundTripRequest.body`
-  is a slice and `round_tripper` does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no
-  streamed upload and `ProxyHandler` cannot use it.
+- **Public types HTTP/3 will still have to change** (2026-12-23): `RoundTripRequest.body` is a slice and `round_tripper`
+  does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no streamed upload and `ProxyHandler`
+  cannot use it.
 
 ## Anchoring
 
