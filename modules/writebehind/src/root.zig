@@ -2559,6 +2559,11 @@ const FailingSink = struct {
     /// unlike `fail_n`/`reject_key`, which only ever gate `write`, this is
     /// the only way to make a delete never durably land).
     fail_delete: bool = false,
+    /// First octets of key and value of the first accepted writes, in order.
+    /// `get` shows the last write only, which a pool worker may already have
+    /// replaced when the synchronous path returns.
+    accepted: [8][2]u8 = undefined,
+    accepted_n: usize = 0,
 
     fn deinit(self: *FailingSink) void {
         var it = self.map.iterator();
@@ -2587,6 +2592,10 @@ const FailingSink = struct {
         if (self.seen <= self.fail_n) return error.SinkRejected;
         if (self.reject_key) |rk| {
             if (std.mem.eql(u8, rk, key)) return error.SinkRejected;
+        }
+        if (self.accepted_n < self.accepted.len and key.len != 0 and value.len != 0) {
+            self.accepted[self.accepted_n] = .{ key[0], value[0] };
+            self.accepted_n += 1;
         }
         // An existing key keeps its own storage (`fetchPut` would leave the
         // map pointing at a key this function had just freed).
@@ -4297,11 +4306,13 @@ test "F5b review 2: the waiting set is fixed at the start of a synchronous pass,
     try testing.expectEqualStrings("2", rig.sink.get("b").?);
     try testing.expect(rig.sink.get("a") == null);
     try testing.expectEqual(@as(usize, 0), c.wal.leasedCount());
-    // The next pass sees the lapse: "a" goes oldest first, then its newer one.
+    // The next pass sees the lapse: "a" goes oldest first, then its newer one
+    // (which a pool worker may write before `syncFlush` is back).
     try testing.expectEqual(Coordinator.SyncResult.landed, c.syncFlush(false));
-    try testing.expectEqualStrings("1", rig.sink.get("a").?);
+    try testing.expect(rig.sink.get("a") != null);
     try c.flushAll();
     try testing.expectEqualStrings("3", rig.sink.get("a").?);
+    try testing.expectEqualSlices([2]u8, &.{ "b2".*, "a1".*, "a3".* }, rig.sink.accepted[0..rig.sink.accepted_n]);
     try testing.expectEqual(@as(usize, 0), c.pendingCount());
 }
 
