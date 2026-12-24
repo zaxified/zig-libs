@@ -1088,7 +1088,6 @@ pub fn Session(comptime T: type) type {
             st.reader = reader;
             st.declared +|= h.len;
             st.left = h.len;
-            st.announced = false;
             return fed.used;
         }
 
@@ -1098,7 +1097,8 @@ pub fn Session(comptime T: type) type {
             if (s.dead()) return error.Closed;
             const st = s.find(id) orelse return error.UnknownStream;
             var filled: usize = 0;
-            while (filled < out.len and !st.read_over and st.state == .data) {
+            // Also over the header of a next DATA frame, when the frame before ended with a chunk.
+            while (filled < out.len and !st.read_over and (st.state == .data or (filled != 0 and st.state == .header))) {
                 const from = s.source(q, st);
                 // All DATA frames that are whole in what is there, with one call of the transport:
                 // frames of a few octets would else cost a turn of `next` each.
@@ -1116,7 +1116,7 @@ pub fn Session(comptime T: type) type {
                 }
                 if (at == 0) break;
                 s.used(q, st, from, at);
-                if (st.left == 0) st.state = .header;
+                st.state = if (st.left == 0) .header else .data;
             }
             if (filled != 0) {
                 st.last_in = now;
@@ -1563,7 +1563,7 @@ pub fn Session(comptime T: type) type {
             if (st.out.items.len != 0) {
                 const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| switch (err) {
                     error.OutOfMemory => return s.outOfMemory(q),
-                    error.Stopped => return s.stoppedByWrite(q, st),
+                    error.Stopped, error.UnknownStream => return s.stoppedByWrite(q, st),
                     else => return wait(st),
                 };
                 st.out_at += n;
@@ -1573,18 +1573,20 @@ pub fn Session(comptime T: type) type {
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
                 q.finish(st.id) catch |err| switch (err) {
-                    error.Stopped => return s.stoppedByWrite(q, st),
+                    error.Stopped, error.UnknownStream => return s.stoppedByWrite(q, st),
                     else => return wait(st),
                 };
                 st.fin_sent = true;
             }
         }
 
-        /// The transport refused our octets: the peer stopped them. Its event may have gone by
-        /// already (the stream was accepted late), so this is where it is told, with a code of our
-        /// own; the event, if it still comes, finds the writing over.
+        /// The transport refused our octets: the peer stopped them, or the stream is gone already.
+        /// The event may have gone by (the stream was accepted late), so this is where it is told,
+        /// with a code of our own; the event, if it still comes, finds the writing over.
         fn stoppedByWrite(s: *Self, q: *T, st: *Stream) void {
             s.peerStop(q, st, code.request_cancelled);
+            // Also when that was one too many, and the connection is closed.
+            s.endWriting(st);
         }
 
         fn wait(st: *Stream) void {
@@ -1694,7 +1696,7 @@ pub fn Session(comptime T: type) type {
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
                 const n = q.write(id, bytes[done..][0..want]) catch |err| {
-                    if (err == error.Stopped) s.stoppedByWrite(q, st);
+                    if (err == error.Stopped or err == error.UnknownStream) s.stoppedByWrite(q, st);
                     if (done != 0) {
                         queue(st);
                         break;
