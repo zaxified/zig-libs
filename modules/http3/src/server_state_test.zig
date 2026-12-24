@@ -716,6 +716,39 @@ test "half a head ends though the server keeps the window shut: a minute later t
     }
 }
 
+test "half a head has its ten seconds where the request that held back is gone and only its handler is left" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(StreamsTransport) = undefined;
+    var o = p.options();
+    o.stream_request = always;
+    o.max_unread_stream = 1;
+    try r.init(.{ .options = o, .client = patient, .threads = true });
+    defer r.deinit();
+    defer p.go.store(true, .release);
+    errdefer r.dump();
+    const first = try r.request(&postTo("/idle"), false);
+    try r.until(&p.entered, 1);
+    try r.send(first, "some octets", false);
+    for (0..50) |_| _ = try r.turn();
+    const q = r.h.t(.client);
+    const half = try q.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 6), try q.write(half, "\x01\x40\x41\x00\x00\xd1"));
+    for (0..50) |_| _ = try r.turn();
+    try testing.expect(r.conn.find(@backingInt(first)).?.held_back);
+    r.h.ses(.client).abort(q, first, code.request_cancelled);
+    for (0..50) |_| _ = try r.turn();
+    // The record stays for the handler, which has not returned.
+    try testing.expect(r.conn.find(@backingInt(first)) != null);
+    try testing.expectEqual(@as(usize, 1), r.conn.session.live());
+    r.h.now += 9 * second;
+    for (0..50) |_| _ = try r.turn();
+    try testing.expectEqual(@as(usize, 1), r.conn.session.live());
+    r.h.now += second;
+    for (0..50) |_| _ = try r.turn();
+    try testing.expectEqual(@as(usize, 0), r.conn.session.live());
+}
+
 test "octets for others that come in, and a handler with nothing more to read, leave the waiting ones alone" {
     var p: Probe = .{};
     defer p.deinit();
@@ -1947,7 +1980,7 @@ test "calls of http.mux: a response given up under its handler has no clock any 
 }
 
 test "calls of http.mux: a stream there is no memory for ends by itself" {
-    const Case = enum { head, answer, request };
+    const Case = enum { head, data, answer, request };
     inline for (both) |T| for (std.enums.values(Case)) |what| for (0..if (what == .request) 60 else 1) |n| {
         errdefer std.debug.print("{t} {d}\n", .{ what, n });
         var p: Probe = .{};
@@ -1969,14 +2002,18 @@ test "calls of http.mux: a stream there is no memory for ends by itself" {
         }
         const long: [3000]u8 = @splat('t');
         c.gate.lock();
+        if (what == .data) try testing.expectEqual(.ok, c.sendFields(@backingInt(id), &Calls(T).ok, false));
         failing.fail_index = failing.alloc_index + @intFromBool(what == .answer);
         switch (what) {
             .head => try testing.expectEqual(.gone, c.sendFields(@backingInt(id), &Calls(T).ok, false)),
+            .data => try testing.expectEqual(.gone, c.sendData(@backingInt(id), &long, false)),
             .answer => _ = c.sendAnswer(@backingInt(id), &Calls(T).ok, &long),
             .request => unreachable,
         }
         c.gate.unlock();
         try testing.expect(failing.has_induced_failure);
+        // The owner has all the memory it wants, and nothing of its own to give the stream up for.
+        failing.fail_index = std.math.maxInt(usize);
         for (0..20) |_| _ = try r.turn();
         // The handler has not returned yet.
         try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(id)));

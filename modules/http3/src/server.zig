@@ -835,7 +835,7 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// Octets of a request stay in the transport because there is no place for them here.
         fn holdsBack(c: *const Self) bool {
-            for (c.outs.items) |o| if (o.held_back and !o.read_over and !o.over) return true;
+            for (c.outs.items) |o| if (o.held_back and !o.read_over) return true;
             return false;
         }
 
