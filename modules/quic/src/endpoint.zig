@@ -381,6 +381,8 @@ pub const Endpoint = struct {
     seen: usize = 0,
 
     close_by: ?Instant = null,
+    /// `next` was asked after `close_by`: `nextTimeout` names it no more.
+    close_told: bool = false,
     negotiations: Bucket = .{},
     resets: Bucket = .{},
     refusals: Bucket = .{},
@@ -1105,6 +1107,7 @@ pub const Endpoint = struct {
     /// one turn of each other one.
     pub fn next(e: *Endpoint, now: Instant) ?Handle {
         e.settle();
+        if (e.close_by) |by| e.close_told = by <= now;
         // One each time, so neither what comes nor what is due can hold up the other.
         if (e.timers.first()) |t| if (t.at <= now) {
             e.timers.remove(t.slot);
@@ -1163,12 +1166,13 @@ pub const Endpoint = struct {
 
     /// When to call `next` if nothing comes before; 0, which is now, while a connection waits for its
     /// turn. Null: nothing to wait for. While the socket is full only those count that are not held:
-    /// a driver that waits for the socket is not woken for something it could not send.
+    /// a driver that waits for the socket is not woken for something it could not send. After `next` gave
+    /// null it is in the future, whatever the owner did or left undone.
     pub fn nextTimeout(e: *const Endpoint) ?Instant {
         if (e.ready.first != none or (!e.blocked and e.held.first != none)) return 0;
         const t = if (e.timers.first()) |x| x.at else null;
         const by = e.close_by orelse return t;
-        return if (e.used == 0) t else @min(by, t orelse by);
+        return if (e.used == 0 or e.close_told) t else @min(by, t orelse by);
     }
 
     fn push(e: *Endpoint, i: u32) void {

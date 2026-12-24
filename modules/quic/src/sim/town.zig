@@ -143,8 +143,8 @@ pub const Worker = struct {
             n += 1;
             if (n > 200_000) return error.NeverQuiet;
         }
-        // The time to close is over: `deinit` is next, which lets go of all that are left.
-        if (w.e.closed(t.now)) for (w.e.slots, 0..) |*s, i| if (s.c != null) w.let(.{ .index = @intCast(i), .generation = s.generation });
+        // Every turn did what was due, or this driver would be back at once, for ever. That holds for an
+        // endpoint whose time to close is over as well, though its owner should have asked `closed`.
         if (w.e.nextTimeout()) |at| if (at <= t.now) return error.TimerNotInFuture;
     }
 

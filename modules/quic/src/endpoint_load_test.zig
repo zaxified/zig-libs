@@ -545,7 +545,15 @@ test "endpoint: the time to close is a bound, whatever peers do" {
     try testing.expectEqual(@as(?u64, by), e.nextTimeout());
     try testing.expect(!e.closed(by - 1) and e.closed(by));
     try testing.expectEqual(@as(u32, 1), e.stats().connections);
-    // `deinit` takes the rest.
+    // `deinit` is next and takes the rest. A driver that does not ask `closed` and goes on is not told
+    // the same time again and again: that was 266 s of a simulation in steps of a nanosecond.
+    try testing.expect(e.next(by) == null);
+    const later = e.nextTimeout().?;
+    try testing.expect(later > by);
+    // The connection has a time of its own, and with it everything is over.
+    const h = e.next(later).?;
+    e.rearm(h);
+    try testing.expect(e.get(h).?.finished() and e.nextTimeout() == null);
 }
 
 test "endpoint: the sums of what ended" {
