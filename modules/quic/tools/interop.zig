@@ -396,7 +396,12 @@ fn judge(case: *const Case, all: []const One, said: []const u8) !void {
             if (!x.fin or !x.finished) return error.Incomplete;
             if (case.side == .client and x.read != case.down) return error.Incomplete;
         }
-        if (o.c.stats.dropped_refused != 0 or o.c.stats.glitches != 0) return error.Suspicious;
+        // A short piece of a stream that comes before what it follows is a glitch, and legal: quic-go
+        // had one in 5 of 87 runs of `client`. More than a few would mean we mistake a good peer.
+        if (o.c.stats.dropped_refused != 0 or o.c.stats.glitches > 8) {
+            std.debug.print("     {}\n", .{o.c.stats});
+            return error.Suspicious;
+        }
         if (case.want.early and i != 0 and !o.early) return error.NoEarlyData;
         if (o.c.stats.key_updates < case.want.updates) return error.NoKeyUpdate;
         if (case.want.retry != (o.c.retry_scid != null)) return error.NoRetry;

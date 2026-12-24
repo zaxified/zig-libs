@@ -2712,6 +2712,12 @@ interop_take_one() {
         prog_args=(--python "$safelink_peer/bin/python")
         [[ -s "$safelink_peer/urltestdata.json" ]] && prog_args+=(--wpt "$safelink_peer/urltestdata.json")
     fi
+    # qpack's corpus and foreign decoder, built by its tools/peers.sh; called bare
+    # it only prints its usage (full CI 51616169196).
+    if [[ "$m" == qpack ]]; then
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-qpack-peers" timeout -k 10 600 modules/qpack/tools/peers.sh
+        prog_args=(--qifs .interop-peers/qpack/qifs --decoder .interop-peers/qpack/build/bin/interop-decode)
+    fi
     # ⭐ `--check` ON CI (2026-10-07): a program that has it compares the
     # re-taken anchor with the committed one. Without it the run rewrites
     # the committed vectors on the runner and only the peer's own verdict
