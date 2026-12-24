@@ -368,6 +368,8 @@ pub fn Session(comptime T: type) type {
         }
 
         fn destroy(s: *Self, st: *Stream) void {
+            // A priority kept for a head that was never read.
+            _ = s.takeUpdate(st.id);
             s.held -= st.held();
             st.payload.deinit(s.gpa);
             st.taken.deinit(s.gpa);
@@ -617,6 +619,7 @@ pub fn Session(comptime T: type) type {
             const after_goaway = if (s.goaway_sent) |g| @backingInt(id) >= g else false;
             const st: ?*Stream = if (after_goaway) null else s.add(id) catch null;
             const new = st orelse {
+                _ = s.takeUpdate(id);
                 q.reset(id, code.request_rejected);
                 q.stopSending(id, code.request_rejected);
                 return;

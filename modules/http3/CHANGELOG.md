@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session` forgets the PRIORITY_UPDATE of a request whose head
+  was never read; `max_priority_updates` of them made it drop every later early one.
 - **2026-12-23** — **BUG FIX:** `Session`: what was sent of its QPACK and control streams is
   freed also while something is still waiting; a slow peer made the buffer grow without end.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the SPEC and the declarations say what an
