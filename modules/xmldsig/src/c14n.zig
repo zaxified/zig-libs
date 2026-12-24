@@ -26,6 +26,7 @@
 //! elements as explicit start+end tag pairs) are shared by both families.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const xml = @import("xml");
 
 pub const xml_ns = xml.xml_ns;
@@ -115,7 +116,8 @@ fn canonicalizeCounted(alloc: std.mem.Allocator, root: *const xml.Element, optio
     // The PrefixList as a set: below the apex only a prefix DECLARED on the
     // element can be novel (see `gatherNsExclusive`), so the per-element cost is
     // the element's own declarations, not the list length.
-    var prefix_set: std.StringHashMapUnmanaged(void) = .empty;
+    // Both tables are keyed: the prefixes are the document's.
+    var prefix_set: keyedhash.StringMap(void) = .empty;
     defer prefix_set.deinit(alloc);
     var default_listed = false;
     if (options.mode.isExclusive()) {
@@ -158,7 +160,7 @@ const RenderedNs = struct {
     /// prefix -> index of its topmost entry. A linear scan from the top made
     /// every lookup O(entries on the output path) = O(depth x declarations),
     /// and exclusive C14N does one lookup per attribute and per listed prefix.
-    top: std.StringHashMapUnmanaged(usize) = .empty,
+    top: keyedhash.StringMap(usize) = .empty,
     stats: ?*Stats = null,
 
     fn deinit(self: *RenderedNs, alloc: std.mem.Allocator) void {
@@ -207,7 +209,7 @@ const Writer = struct {
     out: *std.ArrayList(u8),
     rendered: *RenderedNs,
     options: Options,
-    prefix_set: *const std.StringHashMapUnmanaged(void),
+    prefix_set: *const keyedhash.StringMap(void),
     default_listed: bool,
     stats: ?*Stats = null,
 
@@ -1027,4 +1029,29 @@ test "canonicalize: CDATA line endings are normalised to LF" {
 
 test "canonicalize: a PrefixList token `xmlns` renders nothing" {
     try expectC14n("<a xmlns:p=\"urn:p\"><b/></a>", "b", .{ .mode = .exclusive, .inclusive_prefixes = &.{ "xmlns", "p" } }, "<b xmlns:p=\"urn:p\"></b>");
+}
+
+test "hash flooding: namespace prefixes chosen to collide stay cheap" {
+    const gpa = std.testing.allocator;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    try doc.appendSlice(gpa, "<r");
+    const n = 2000;
+    var have: usize = 0;
+    var i: u64 = 0;
+    var buf: [32]u8 = undefined;
+    while (have < n) : (i += 1) {
+        const prefix = try std.mem.print(&buf, "p{d}", .{i});
+        // One probe chain under the unseeded Wyhash the tables used.
+        if (std.hash.Wyhash.hash(0, prefix) & 0xfff != 0) continue;
+        try doc.print(gpa, " xmlns:{s}=\"u\" {s}:{s}=\"\"", .{ prefix, prefix, prefix });
+        have += 1;
+    }
+    try doc.appendSlice(gpa, "/>");
+    var parsed = try xml.parse(gpa, doc.items, .{ .max_attributes = 3 * n });
+    defer parsed.deinit();
+    keyedhash.test_compares = 0;
+    const out = try canonicalize(gpa, parsed.root, .{ .mode = .exclusive });
+    defer gpa.free(out);
+    try std.testing.expect(keyedhash.test_compares < 32 * n);
 }

@@ -5,6 +5,62 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the session's fuzz harness also puts a
+  server with a QPACK dynamic table against bare octets, heard partly after a close.
+- **2026-12-23** — **BUG FIX:** `Session` forgets the PRIORITY_UPDATE of a request whose head
+  was never read; `max_priority_updates` of them made it drop every later early one.
+- **2026-12-23** — **BUG FIX:** `Session`: what was sent of its QPACK and control streams is
+  freed also while something is still waiting; a slow peer made the buffer grow without end.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the SPEC and the declarations say what an
+  error of `sendData` may leave owed, that an untaken answer has no clock, and what `.head`
+  with `end` does not promise.
+- **2026-12-23** — **BUG FIX:** `Session`: a write the transport refuses as stopped ends the
+  writing there and tells `.stopped`. Before, the session waited for a `stop_sending` that
+  could have gone by already (a stream accepted late), and the stream stayed for ever.
+- **2026-12-23** — **BEHAVIOURAL:** `Session.readBody` goes on over the DATA frames that
+  follow while `out` has room, so a body cut into tiny frames no longer costs a turn of
+  `next` per frame.
+- **2026-12-23** — **BUG FIX:** `Session`: a refused CONNECT may have trailers (the client
+  closed the connection with H3_FRAME_UNEXPECTED); a finished answer is no longer reset when
+  the client resets only its request.
+- **2026-12-23** — **BUG FIX:** `Session` with a QPACK dynamic table: after the peer closed,
+  acknowledgments waiting to be sent no longer drop the heads and trailers read then (their
+  memory was lost too). After a close of its own the session tells no `.head`.
+- **2026-12-23** — **BUG FIX (security):** `Session`: a message the server gives up because of
+  what the client sent counts against `Limits.resets` like the client's own reset. Before, a
+  client could start handlers without end by sending requests the server had to reset
+  (MadeYouReset, CVE-2025-8671).
+- **2026-12-23** — **BUG FIX:** `Session`: a lack of memory while a head or trailer section
+  is queued no longer leaves the QPACK encoder counting that section as sent.
+- **2026-12-23** — **BUG FIX:** `Session`: a PRIORITY_UPDATE that arrives before the
+  request's head is read is no longer overwritten by the head's `priority` field.
+- **2026-12-23** — **BUG FIX:** `Session` applies `body_timeout` to a request whose trailers
+  wait for the QPACK table; such a stream had no clock and was held for as long as the
+  connection lived.
+- **2026-12-23** — **BUG FIX:** `Session`: an error of the peer found in what had arrived
+  before the peer closed now ends that stream (`.failed`). Before, a message cut inside a
+  frame got no event at all, and octets behind or inside a forbidden frame were read on, so
+  that `.head`, `.body` or `.goaway` could come out of them.
+- **2026-12-23** — **BUG FIX:** `Session.sendData` no longer returns an error after it
+  took a part of the octets (a caller offering them again sent them twice): it returns
+  how many it took.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** more tests of the session: refused
+  early data, ends of streams and connections, the clocks, lack of memory, and the
+  field and message parsers at their bounds.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `Session` loses statements that
+  changed nothing: its own timer and queue counter (`next` and `nextDeadline` now read
+  the clocks of the streams alone), and state set again where it already stood.
+- **2026-12-23** — **BUG FIX:** `Session` enforces `body_timeout` on a request whose
+  trailers waited for the QPACK table for longer than the timeout; before, such a
+  stream was never timed out and `nextDeadline` kept returning a time already past.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the session is tested against
+  frames written by another implementation, quic-go.
+- **2026-12-23** — **ADDITIVE:** `Limits.max_decoder_backlog`, the QPACK
+  acknowledgments a peer may leave untaken. An idle session takes under 1 KiB: the
+  QPACK decoder is made only with a dynamic table or instructions from the peer.
+- **2026-12-23** — **ADDITIVE:** `Session(T)`, HTTP/3 over a transport for both sides:
+  control and QPACK streams, frames, field sections, SETTINGS, GOAWAY, priorities,
+  bounds on what a peer can cost. New dependency: `qpack`.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** less code in the test session, more
   tests of it.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** the contract's rules say more of a

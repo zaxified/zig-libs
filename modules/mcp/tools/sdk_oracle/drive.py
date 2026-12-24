@@ -193,7 +193,9 @@ def main():
                     "-Mroot=modules/mcp/tools/sdk_oracle/server.zig",
                     "--dep", "jsontext", "--dep", "yaml", "-Mmcp=modules/mcp/src/root.zig",
                     "-Mjsontext=modules/jsontext/src/root.zig",
+                    "--dep", "keyedhash",
                     "-Myaml=modules/yaml/src/root.zig",
+                    "-Mkeyedhash=modules/keyedhash/src/root.zig",
                     f"-femit-bin={BIN}"], check=True)
     asyncio.run(teeth())
     for era in ("session", "modern"):

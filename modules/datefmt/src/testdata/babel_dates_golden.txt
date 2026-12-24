@@ -76,11 +76,11 @@ F	ann_NG	medium	2026-05-01	2026 M05 1
 F	ann_NG	long	2026-05-01	2026 M05 1
 F	ann_NG	full	2026-05-01	2026 M05 1, Fri
 F	apc	short	2026-12-25	2026-12-25
-F	apc	medium	2026-12-25	2026 M12 25
+F	apc	medium	2026-12-25	2026 كانون الأول 25
 F	apc	long	2026-12-25	2026 كانون الأول 25
 F	apc	full	2026-12-25	2026 كانون الأول 25, الجمعة
 F	apc_SY	short	2026-05-01	2026-05-01
-F	apc_SY	medium	2026-05-01	2026 M05 1
+F	apc_SY	medium	2026-05-01	2026 أيار 1
 F	apc_SY	long	2026-05-01	2026 أيار 1
 F	apc_SY	full	2026-05-01	2026 أيار 1, الجمعة
 F	ar	short	2026-05-01	1‏/5‏/2026
@@ -476,11 +476,11 @@ F	bg_BG	medium	0905-06-03	3.06.905 г.
 F	bg_BG	long	0905-06-03	3 юни 905 г.
 F	bg_BG	full	0905-06-03	сряда, 3 юни 905 г.
 F	bgc	short	9999-12-31	9999-12-31
-F	bgc	medium	9999-12-31	9999 M12 31
+F	bgc	medium	9999-12-31	9999 दिसंबर 31
 F	bgc	long	9999-12-31	9999 दिसंबर 31
 F	bgc	full	9999-12-31	9999 दिसंबर 31, शुक्रवार
 F	bgc_IN	short	0001-01-01	1-01-01
-F	bgc_IN	medium	0001-01-01	1 M01 1
+F	bgc_IN	medium	0001-01-01	1 जनवरी 1
 F	bgc_IN	long	0001-01-01	1 जनवरी 1
 F	bgc_IN	full	0001-01-01	1 जनवरी 1, सोमवार
 F	bgn	short	0905-06-03	905-06-03
@@ -508,11 +508,11 @@ F	bgn_PK	medium	2026-04-30	2026 M04 30
 F	bgn_PK	long	2026-04-30	2026 M04 30
 F	bgn_PK	full	2026-04-30	2026 M04 30, Thu
 F	bho	short	2026-06-15	2026-06-15
-F	bho	medium	2026-06-15	2026 M06 15
+F	bho	medium	2026-06-15	2026 जून 15
 F	bho	long	2026-06-15	2026 जून 15
 F	bho	full	2026-06-15	2026 जून 15, सोमबार
 F	bho_IN	short	2026-09-07	2026-09-07
-F	bho_IN	medium	2026-09-07	2026 M09 7
+F	bho_IN	medium	2026-09-07	2026 सितम्बर 7
 F	bho_IN	long	2026-09-07	2026 सितम्बर 7
 F	bho_IN	full	2026-09-07	2026 सितम्बर 7, सोमबार
 F	blo	short	2026-05-01	5/1/2026
@@ -712,11 +712,11 @@ F	ca_IT	medium	0001-01-01	1 de gen. 1
 F	ca_IT	long	0001-01-01	1 de gener del 1
 F	ca_IT	full	0001-01-01	dilluns, 1 de gener del 1
 F	cad	short	2026-10-10	10/10/26
-F	cad	medium	2026-10-10	M10 10, 2026
+F	cad	medium	2026-10-10	Nípbaatiˀtiˀ 10, 2026
 F	cad	long	2026-10-10	Nípbaatiˀtiˀ 10, 2026
 F	cad	full	2026-10-10	Inikuˀtiˀtiˀ, Nípbaatiˀtiˀ 10, 2026
 F	cad_US	short	2026-01-02	1/2/26
-F	cad_US	medium	2026-01-02	M01 2, 2026
+F	cad_US	medium	2026-01-02	Cháykáhday Haˀimay 2, 2026
 F	cad_US	long	2026-01-02	Cháykáhday Haˀimay 2, 2026
 F	cad_US	full	2026-01-02	Dissik’an hayashuh, Cháykáhday Haˀimay 2, 2026
 F	cch	short	2026-12-25	26/12/25
@@ -780,23 +780,23 @@ F	chr_US	medium	2024-02-29	ᎧᎦ 29, 2024
 F	chr_US	long	2024-02-29	ᎧᎦᎵ 29, 2024
 F	chr_US	full	2024-02-29	ᏅᎩᏁᎢᎦ, ᎧᎦᎵ 29, 2024
 F	cic	short	0905-06-03	6/3/05
-F	cic	medium	0905-06-03	M06 3, 905
+F	cic	medium	0905-06-03	Choon 3, 905
 F	cic	long	0905-06-03	Choon 3, 905
 F	cic	full	0905-06-03	Winstiʼ, Choon 3, 905
 F	cic_US	short	2026-11-11	11/11/26
-F	cic_US	medium	2026-11-11	M11 11, 2026
+F	cic_US	medium	2026-11-11	Nofimpaʼ 11, 2026
 F	cic_US	long	2026-11-11	Nofimpaʼ 11, 2026
 F	cic_US	full	2026-11-11	Winstiʼ, Nofimpaʼ 11, 2026
 F	ckb	short	2026-10-10	2026-10-10
-F	ckb	medium	2026-10-10	2026 M10 10
+F	ckb	medium	2026-10-10	2026 تشرینی یەکەم 10
 F	ckb	long	2026-10-10	10ی تشرینی یەکەمی 2026
 F	ckb	full	2026-10-10	2026 تشرینی یەکەم 10, شەممە
 F	ckb_IQ	short	2026-10-10	2026-10-10
-F	ckb_IQ	medium	2026-10-10	2026 M10 10
+F	ckb_IQ	medium	2026-10-10	2026 تشرینی یەکەم 10
 F	ckb_IQ	long	2026-10-10	10ی تشرینی یەکەمی 2026
 F	ckb_IQ	full	2026-10-10	2026 تشرینی یەکەم 10, شەممە
 F	ckb_IR	short	0001-01-01	1-01-01
-F	ckb_IR	medium	0001-01-01	1 M01 1
+F	ckb_IR	medium	0001-01-01	1 کانوونی دووەم 1
 F	ckb_IR	long	0001-01-01	1ی کانوونی دووەمی 1
 F	ckb_IR	full	0001-01-01	1 کانوونی دووەم 1, دووشەممە
 F	co	short	2026-05-01	01/05/2026
@@ -2376,55 +2376,55 @@ F	ff	medium	2026-10-10	10 yar, 2026
 F	ff	long	2026-10-10	10 yarkomaa 2026
 F	ff	full	2026-10-10	hoore-biir 10 yarkomaa 2026
 F	ff_Adlm	short	0905-06-03	3-6-905
-F	ff_Adlm	medium	0905-06-03	3 M06⹁ 905
+F	ff_Adlm	medium	0905-06-03	3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm	long	0905-06-03	3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm	full	0905-06-03	𞤐𞤶𞤫𞤧𞤤𞤢𞥄𞤪𞤫 3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm_BF	short	9999-12-31	31-12-9999
-F	ff_Adlm_BF	medium	9999-12-31	31 M12⹁ 9999
+F	ff_Adlm_BF	medium	9999-12-31	31 𞤄𞤮𞤱𞤼𞤮⹁ 9999
 F	ff_Adlm_BF	long	9999-12-31	31 𞤄𞤮𞤱𞤼𞤮⹁ 9999
 F	ff_Adlm_BF	full	9999-12-31	𞤃𞤢𞤱𞤲𞤣𞤫 31 𞤄𞤮𞤱𞤼𞤮⹁ 9999
 F	ff_Adlm_CM	short	2026-05-01	1-5-2026
-F	ff_Adlm_CM	medium	2026-05-01	1 M05⹁ 2026
+F	ff_Adlm_CM	medium	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_CM	long	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_CM	full	2026-05-01	𞤃𞤢𞤱𞤲𞤣𞤫 1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_GH	short	2024-02-29	29-2-2024
-F	ff_Adlm_GH	medium	2024-02-29	29 M02⹁ 2024
+F	ff_Adlm_GH	medium	2024-02-29	29 𞤕𞤮𞤤𞤼𞤮⹁ 2024
 F	ff_Adlm_GH	long	2024-02-29	29 𞤕𞤮𞤤𞤼𞤮⹁ 2024
 F	ff_Adlm_GH	full	2024-02-29	𞤐𞤢𞥄𞤧𞤢𞥄𞤲𞤣𞤫 29 𞤕𞤮𞤤𞤼𞤮⹁ 2024
 F	ff_Adlm_GM	short	2026-11-11	11-11-2026
-F	ff_Adlm_GM	medium	2026-11-11	11 M11⹁ 2026
+F	ff_Adlm_GM	medium	2026-11-11	11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_GM	long	2026-11-11	11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_GM	full	2026-11-11	𞤐𞤶𞤫𞤧𞤤𞤢𞥄𞤪𞤫 11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_GN	short	0905-06-03	3-6-905
-F	ff_Adlm_GN	medium	0905-06-03	3 M06⹁ 905
+F	ff_Adlm_GN	medium	0905-06-03	3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm_GN	long	0905-06-03	3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm_GN	full	0905-06-03	𞤐𞤶𞤫𞤧𞤤𞤢𞥄𞤪𞤫 3 𞤑𞤮𞤪𞤧𞤮⹁ 905
 F	ff_Adlm_GW	short	2026-11-11	11-11-2026
-F	ff_Adlm_GW	medium	2026-11-11	11 M11⹁ 2026
+F	ff_Adlm_GW	medium	2026-11-11	11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_GW	long	2026-11-11	11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_GW	full	2026-11-11	𞤐𞤶𞤫𞤧𞤤𞤢𞥄𞤪𞤫 11 𞤔𞤮𞤤𞤮⹁ 2026
 F	ff_Adlm_LR	short	2026-08-31	31-8-2026
-F	ff_Adlm_LR	medium	2026-08-31	31 M08⹁ 2026
+F	ff_Adlm_LR	medium	2026-08-31	31 𞤔𞤵𞤳𞤮⹁ 2026
 F	ff_Adlm_LR	long	2026-08-31	31 𞤔𞤵𞤳𞤮⹁ 2026
 F	ff_Adlm_LR	full	2026-08-31	𞤀𞥄𞤩𞤵𞤲𞥋𞤣𞤫 31 𞤔𞤵𞤳𞤮⹁ 2026
 F	ff_Adlm_MR	short	2026-05-01	1-5-2026
-F	ff_Adlm_MR	medium	2026-05-01	1 M05⹁ 2026
+F	ff_Adlm_MR	medium	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_MR	long	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_MR	full	2026-05-01	𞤃𞤢𞤱𞤲𞤣𞤫 1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_NE	short	2026-10-10	10-10-2026
-F	ff_Adlm_NE	medium	2026-10-10	10 M10⹁ 2026
+F	ff_Adlm_NE	medium	2026-10-10	10 𞤒𞤢𞤪𞤳𞤮⹁ 2026
 F	ff_Adlm_NE	long	2026-10-10	10 𞤒𞤢𞤪𞤳𞤮⹁ 2026
 F	ff_Adlm_NE	full	2026-10-10	𞤖𞤮𞤪𞤦𞤭𞤪𞥆𞤫 10 𞤒𞤢𞤪𞤳𞤮⹁ 2026
 F	ff_Adlm_NG	short	2026-05-01	1-5-2026
-F	ff_Adlm_NG	medium	2026-05-01	1 M05⹁ 2026
+F	ff_Adlm_NG	medium	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_NG	long	2026-05-01	1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_NG	full	2026-05-01	𞤃𞤢𞤱𞤲𞤣𞤫 1 𞤁𞤵𞥅𞤶𞤮⹁ 2026
 F	ff_Adlm_SL	short	2026-06-15	15-6-2026
-F	ff_Adlm_SL	medium	2026-06-15	15 M06⹁ 2026
+F	ff_Adlm_SL	medium	2026-06-15	15 𞤑𞤮𞤪𞤧𞤮⹁ 2026
 F	ff_Adlm_SL	long	2026-06-15	15 𞤑𞤮𞤪𞤧𞤮⹁ 2026
 F	ff_Adlm_SL	full	2026-06-15	𞤀𞥄𞤩𞤵𞤲𞥋𞤣𞤫 15 𞤑𞤮𞤪𞤧𞤮⹁ 2026
 F	ff_Adlm_SN	short	0001-01-01	1-1-1
-F	ff_Adlm_SN	medium	0001-01-01	1 M01⹁ 1
+F	ff_Adlm_SN	medium	0001-01-01	1 𞤅𞤭𞥅𞤤𞤮⹁ 1
 F	ff_Adlm_SN	long	0001-01-01	1 𞤅𞤭𞥅𞤤𞤮⹁ 1
 F	ff_Adlm_SN	full	0001-01-01	𞤀𞥄𞤩𞤵𞤲𞥋𞤣𞤫 1 𞤅𞤭𞥅𞤤𞤮⹁ 1
 F	ff_Latn	short	2024-02-29	29/2/2024
@@ -2876,15 +2876,15 @@ F	gd_GB	medium	2026-07-04	4mh Iuch 2026
 F	gd_GB	long	2026-07-04	4mh dhen Iuchar 2026
 F	gd_GB	full	2026-07-04	DiSathairne, 4mh dhen Iuchar 2026
 F	gez	short	2026-02-14	14/02/26
-F	gez	medium	2026-02-14	14-M02-2026
+F	gez	medium	2026-02-14	14-ከተተ-2026
 F	gez	long	2026-02-14	14 ከተተ 2026
 F	gez	full	2026-02-14	ቀዳሚት፥ 14 ከተተ መዓልት 2026 ዓ/ም
 F	gez_ER	short	2026-11-11	11/11/26
-F	gez_ER	medium	2026-11-11	11-M11-2026
+F	gez_ER	medium	2026-11-11	11-ኀደረ-2026
 F	gez_ER	long	2026-11-11	11 ኀደረ 2026
 F	gez_ER	full	2026-11-11	ራብዕ፥ 11 ኀደረ መዓልት 2026 ዓ/ም
 F	gez_ET	short	2026-02-14	14/02/26
-F	gez_ET	medium	2026-02-14	14-M02-2026
+F	gez_ET	medium	2026-02-14	14-ከተተ-2026
 F	gez_ET	long	2026-02-14	14 ከተተ 2026
 F	gez_ET	full	2026-02-14	ቀዳሚት፥ 14 ከተተ መዓልት 2026 ዓ/ም
 F	gl	short	2026-11-11	11/11/26
@@ -2896,11 +2896,11 @@ F	gl_ES	medium	2026-06-15	15 de xuño de 2026
 F	gl_ES	long	2026-06-15	15 de xuño de 2026
 F	gl_ES	full	2026-06-15	luns, 15 de xuño de 2026
 F	gn	short	2026-11-11	2026-11-11
-F	gn	medium	2026-11-11	2026 M11 11
+F	gn	medium	2026-11-11	2026 Jasypateĩ 11
 F	gn	long	2026-11-11	2026 Jasypateĩ 11
 F	gn	full	2026-11-11	2026 Jasypateĩ 11, Ararundy
 F	gn_PY	short	2026-06-15	2026-06-15
-F	gn_PY	medium	2026-06-15	2026 M06 15
+F	gn_PY	medium	2026-06-15	2026 Jasypoteĩ 15
 F	gn_PY	long	2026-06-15	2026 Jasypoteĩ 15
 F	gn_PY	full	2026-06-15	2026 Jasypoteĩ 15, Arakõi
 F	gsw	short	2026-01-02	02.01.26
@@ -3132,15 +3132,15 @@ F	hi_Latn_IN	medium	2024-02-29	29 Feb, 2024
 F	hi_Latn_IN	long	2024-02-29	29 February, 2024
 F	hi_Latn_IN	full	2024-02-29	Guruwaar, 29 February 2024
 F	hnj	short	2026-01-02	2026-01-02
-F	hnj	medium	2026-01-02	2026 M01 2
+F	hnj	medium	2026-01-02	2026 𞄆𞄬 2
 F	hnj	long	2026-01-02	2026 𞄆𞄬 2
 F	hnj	full	2026-01-02	2026 𞄆𞄬 2, Fri
 F	hnj_Hmnp	short	2026-03-09	2026-03-09
-F	hnj_Hmnp	medium	2026-03-09	2026 M03 9
+F	hnj_Hmnp	medium	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9
 F	hnj_Hmnp	long	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9
 F	hnj_Hmnp	full	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9, Mon
 F	hnj_Hmnp_US	short	2026-03-09	2026-03-09
-F	hnj_Hmnp_US	medium	2026-03-09	2026 M03 9
+F	hnj_Hmnp_US	medium	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9
 F	hnj_Hmnp_US	long	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9
 F	hnj_Hmnp_US	full	2026-03-09	2026 𞄒𞄫𞄰𞄒𞄪𞄱 9, Mon
 F	hr	short	2026-01-02	02. 01. 2026.
@@ -3404,11 +3404,11 @@ F	ig_NG	medium	2026-10-10	10 Ọkt 2026
 F	ig_NG	long	2026-10-10	10 Ọktoba 2026
 F	ig_NG	full	2026-10-10	Satọdee, 10 Ọktoba 2026
 F	ii	short	2024-02-29	2024-02-29
-F	ii	medium	2024-02-29	2024 M02 29
+F	ii	medium	2024-02-29	2024 ꑍꆪ 29
 F	ii	long	2024-02-29	2024 ꑍꆪ 29
 F	ii	full	2024-02-29	2024 ꑍꆪ 29, ꆏꊂꇖ
 F	ii_CN	short	2026-01-02	2026-01-02
-F	ii_CN	medium	2026-01-02	2026 M01 2
+F	ii_CN	medium	2026-01-02	2026 ꋍꆪ 2
 F	ii_CN	long	2026-01-02	2026 ꋍꆪ 2
 F	ii_CN	full	2026-01-02	2026 ꋍꆪ 2, ꆏꊂꉬ
 F	io	short	0001-01-01	1-01-01
@@ -3512,11 +3512,11 @@ F	it_VA	medium	2026-11-11	11 nov 2026
 F	it_VA	long	2026-11-11	11 novembre 2026
 F	it_VA	full	2026-11-11	mercoledì 11 novembre 2026
 F	iu	short	2026-04-30	04/30/2026
-F	iu	medium	2026-04-30	M04 30, 2026
+F	iu	medium	2026-04-30	ᐊᐃᑉᐳᓗ 30, 2026
 F	iu	long	2026-04-30	ᐊᐃᑉᐳᓗ 30, 2026
 F	iu	full	2026-04-30	ᓯᑕᒻᒥᖅ, ᐊᐃᑉᐳᓗ 30, 2026
 F	iu_CA	short	2026-09-07	09/07/2026
-F	iu_CA	medium	2026-09-07	M09 7, 2026
+F	iu_CA	medium	2026-09-07	ᓯᑎᐱᕆ 7, 2026
 F	iu_CA	long	2026-09-07	ᓯᑎᐱᕆ 7, 2026
 F	iu_CA	full	2026-09-07	ᓇᒡᒐᔾᔭᐅ, ᓯᑎᐱᕆ 7, 2026
 F	iu_Latn	short	0905-06-03	905-06-03
@@ -3608,11 +3608,11 @@ F	jbo_001	medium	2026-02-14	2026 M02 14
 F	jbo_001	long	2026-02-14	2026 M02 14
 F	jbo_001	full	2026-02-14	2026 M02 14, Sat
 F	jgo	short	2024-02-29	2024-02-29
-F	jgo	medium	2024-02-29	2024 M02 29
+F	jgo	medium	2024-02-29	2024 Pɛsaŋ Pɛ́pá 29
 F	jgo	long	2024-02-29	2024 Pɛsaŋ Pɛ́pá 29
 F	jgo	full	2024-02-29	Tɔ́sɛdɛ, 2024 Pɛsaŋ Pɛ́pá 29
 F	jgo_CM	short	2026-10-10	2026-10-10
-F	jgo_CM	medium	2026-10-10	2026 M10 10
+F	jgo_CM	medium	2026-10-10	2026 Pɛsaŋ Nɛgɛ́m 10
 F	jgo_CM	long	2026-10-10	2026 Pɛsaŋ Nɛgɛ́m 10
 F	jgo_CM	full	2026-10-10	Sásidɛ, 2026 Pɛsaŋ Nɛgɛ́m 10
 F	jmc	short	1999-12-31	31/12/1999
@@ -3828,11 +3828,11 @@ F	kk_KZ	medium	0905-06-03	905 ж. 03 мау.
 F	kk_KZ	long	0905-06-03	905 ж. 3 маусым
 F	kk_KZ	full	0905-06-03	905 ж. 3 маусым, сәрсенбі
 F	kkj	short	2026-08-31	31/08 2026
-F	kkj	medium	2026-08-31	31 M08 2026
+F	kkj	medium	2026-08-31	31 fɛ 2026
 F	kkj	long	2026-08-31	31 fɛ 2026
 F	kkj	full	2026-08-31	lundi 31 fɛ 2026
 F	kkj_CM	short	2026-07-04	04/07 2026
-F	kkj_CM	medium	2026-07-04	4 M07 2026
+F	kkj_CM	medium	2026-07-04	4 kuŋgwɛ 2026
 F	kkj_CM	long	2026-07-04	4 kuŋgwɛ 2026
 F	kkj_CM	full	2026-07-04	mɔnɔ sɔndi 04 kuŋgwɛ 2026
 F	kl	short	2026-06-15	2026-06-15
@@ -3852,11 +3852,11 @@ F	kln_KE	medium	2026-02-14	14 Ngat 2026
 F	kln_KE	long	2026-02-14	14 Ng’atyaato 2026
 F	kln_KE	full	2026-02-14	Kolo, 14 Ng’atyaato 2026
 F	km	short	2026-08-31	31/8/26
-F	km	medium	2026-08-31	31 M08 2026
+F	km	medium	2026-08-31	31 សីហា 2026
 F	km	long	2026-08-31	31 សីហា 2026
 F	km	full	2026-08-31	ច័ន្ទ 31 សីហា 2026
 F	km_KH	short	2026-03-09	9/3/26
-F	km_KH	medium	2026-03-09	9 M03 2026
+F	km_KH	medium	2026-03-09	9 មីនា 2026
 F	km_KH	long	2026-03-09	9 មីនា 2026
 F	km_KH	full	2026-03-09	ច័ន្ទ 9 មីនា 2026
 F	kn	short	2026-08-31	31/8/26
@@ -3948,15 +3948,15 @@ F	ko_KR	medium	2026-07-04	2026. 7. 4.
 F	ko_KR	long	2026-07-04	2026년 7월 4일
 F	ko_KR	full	2026-07-04	2026년 7월 4일 토요일
 F	kok	short	2026-10-10	10-10-26
-F	kok	medium	2026-10-10	10-M10-2026
+F	kok	medium	2026-10-10	10-ऑक्टोबर-2026
 F	kok	long	2026-10-10	10 ऑक्टोबर 2026
 F	kok	full	2026-10-10	शेनवार 10 ऑक्टोबर 2026
 F	kok_Deva	short	2026-05-01	1-5-26
-F	kok_Deva	medium	2026-05-01	1-M05-2026
+F	kok_Deva	medium	2026-05-01	1-मे-2026
 F	kok_Deva	long	2026-05-01	1 मे 2026
 F	kok_Deva	full	2026-05-01	शुक्रार 1 मे 2026
 F	kok_Deva_IN	short	2026-12-25	25-12-26
-F	kok_Deva_IN	medium	2026-12-25	25-M12-2026
+F	kok_Deva_IN	medium	2026-12-25	25-डिसेंबर-2026
 F	kok_Deva_IN	long	2026-12-25	25 डिसेंबर 2026
 F	kok_Deva_IN	full	2026-12-25	शुक्रार 25 डिसेंबर 2026
 F	kok_Latn	short	2026-03-09	9-3-26
@@ -4068,11 +4068,11 @@ F	kxv_Orya_IN	medium	2026-07-04	4 ଆସାଡ଼ି 2026
 F	kxv_Orya_IN	long	2026-07-04	4 ଆସାଡ଼ି ଲେଞ୍ଜୁ 2026
 F	kxv_Orya_IN	full	2026-07-04	ସାନି ୱାରା, 4 ଆସାଡ଼ି ଲେଞ୍ଜୁ 2026
 F	kxv_Telu	short	2026-12-25	25/12/26
-F	kxv_Telu	medium	2026-12-25	25 M12 2026
+F	kxv_Telu	medium	2026-12-25	25 పుసు 2026
 F	kxv_Telu	long	2026-12-25	25 పుసు 2026
 F	kxv_Telu	full	2026-12-25	నుక్ వరా, 25 పుసు 2026
 F	kxv_Telu_IN	short	2026-02-14	14/2/26
-F	kxv_Telu_IN	medium	2026-02-14	14 M02 2026
+F	kxv_Telu_IN	medium	2026-02-14	14 గుండు 2026
 F	kxv_Telu_IN	long	2026-02-14	14 గుండు 2026
 F	kxv_Telu_IN	full	2026-02-14	సానివరా, 14 గుండు 2026
 F	ky	short	0905-06-03	3/6/05
@@ -4124,11 +4124,11 @@ F	lij_IT	medium	1999-12-31	31 de dex. do 1999
 F	lij_IT	long	1999-12-31	31 de dexembre do 1999
 F	lij_IT	full	1999-12-31	venardì 31 de dexembre do 1999
 F	lkt	short	2024-02-29	2/29/24
-F	lkt	medium	2024-02-29	M02 29, 2024
+F	lkt	medium	2024-02-29	Thiyóȟeyuŋka Wí 29, 2024
 F	lkt	long	2024-02-29	Thiyóȟeyuŋka Wí 29, 2024
 F	lkt	full	2024-02-29	Aŋpétutopa, Thiyóȟeyuŋka Wí 29, 2024
 F	lkt_US	short	0905-06-03	6/3/05
-F	lkt_US	medium	0905-06-03	M06 3, 905
+F	lkt_US	medium	0905-06-03	Wípazukȟa-wašté Wí 3, 905
 F	lkt_US	long	0905-06-03	Wípazukȟa-wašté Wí 3, 905
 F	lkt_US	full	0905-06-03	Aŋpétuyamni, Wípazukȟa-wašté Wí 3, 905
 F	lld	short	0905-06-03	03.06.05
@@ -4140,11 +4140,11 @@ F	lld_IT	medium	2026-04-30	30 d’aurí 2026
 F	lld_IT	long	2026-04-30	30 d’aurí 2026
 F	lld_IT	full	2026-04-30	jöbia, 30 d’aurí dl 2026
 F	lmo	short	0001-01-01	1-01-01
-F	lmo	medium	0001-01-01	1 M01 1
+F	lmo	medium	0001-01-01	1 sginer 1
 F	lmo	long	0001-01-01	1 sginer 1
 F	lmo	full	0001-01-01	1 sginer 1, lundì
 F	lmo_IT	short	2026-10-10	2026-10-10
-F	lmo_IT	medium	2026-10-10	2026 M10 10
+F	lmo_IT	medium	2026-10-10	2026 otover 10
 F	lmo_IT	long	2026-10-10	2026 otover 10
 F	lmo_IT	full	2026-10-10	2026 otover 10, sabet
 F	ln	short	2026-10-10	10/10/2026
@@ -4176,15 +4176,15 @@ F	lo_LA	medium	2026-02-14	14 ກ.ພ. 2026
 F	lo_LA	long	2026-02-14	14 ກຸມພາ 2026
 F	lo_LA	full	2026-02-14	ວັນເສົາ, 14 ກຸມພາ 2026
 F	lrc	short	2026-01-02	2026-01-02
-F	lrc	medium	2026-01-02	2026 M01 2
+F	lrc	medium	2026-01-02	2026 جانڤیە 2
 F	lrc	long	2026-01-02	2026 جانڤیە 2
 F	lrc	full	2026-01-02	2026 جانڤیە 2, Fri
 F	lrc_IQ	short	2026-03-09	2026-03-09
-F	lrc_IQ	medium	2026-03-09	2026 M03 9
+F	lrc_IQ	medium	2026-03-09	2026 مارس 9
 F	lrc_IQ	long	2026-03-09	2026 مارس 9
 F	lrc_IQ	full	2026-03-09	2026 مارس 9, Mon
 F	lrc_IR	short	2026-10-10	2026-10-10
-F	lrc_IR	medium	2026-10-10	2026 M10 10
+F	lrc_IR	medium	2026-10-10	2026 ئوکتوڤر 10
 F	lrc_IR	long	2026-10-10	2026 ئوکتوڤر 10
 F	lrc_IR	full	2026-10-10	2026 ئوکتوڤر 10, Sat
 F	lt	short	2026-01-02	2026-01-02
@@ -4260,11 +4260,11 @@ F	lt_LT	medium	2026-03-09	2026-03-09
 F	lt_LT	long	2026-03-09	2026 m. kovo 9 d.
 F	lt_LT	full	2026-03-09	2026 m. kovo 9 d., pirmadienis
 F	ltg	short	2026-05-01	2026-05-01
-F	ltg	medium	2026-05-01	2026 M05 1
+F	ltg	medium	2026-05-01	2026 majs 1
 F	ltg	long	2026-05-01	2026 majs 1
 F	ltg	full	2026-05-01	2026 majs 1, pīktdīne
 F	ltg_LV	short	2026-12-25	2026-12-25
-F	ltg_LV	medium	2026-12-25	2026 M12 25
+F	ltg_LV	medium	2026-12-25	2026 decembris 25
 F	ltg_LV	long	2026-12-25	2026 decembris 25
 F	ltg_LV	full	2026-12-25	2026 decembris 25, pīktdīne
 F	lu	short	2026-09-07	7/9/2026
@@ -4640,11 +4640,11 @@ F	mua_CM	medium	2026-04-30	30 FMF 2026
 F	mua_CM	long	2026-04-30	30 Fĩi Marfoo 2026
 F	mua_CM	full	2026-04-30	Comkaldǝɓlii 30 Fĩi Marfoo 2026
 F	mus	short	0001-01-01	1/1/01
-F	mus	medium	0001-01-01	M01 1, 1
+F	mus	medium	0001-01-01	Rvfo Cuse 1, 1
 F	mus	long	0001-01-01	Rvfo Cuse 1, 1
 F	mus	full	0001-01-01	Enhvteceskv, Rvfo Cuse 1, 1
 F	mus_US	short	9999-12-31	12/31/99
-F	mus_US	medium	9999-12-31	M12 31, 9999
+F	mus_US	medium	9999-12-31	Rvfo Rakko 31, 9999
 F	mus_US	long	9999-12-31	Rvfo Rakko 31, 9999
 F	mus_US	full	9999-12-31	Nak Okkoskv Nettv, Rvfo Rakko 31, 9999
 F	my	short	2026-08-31	31/8/26
@@ -4656,19 +4656,19 @@ F	my_MM	medium	2026-02-14	2026 ဖေ 14
 F	my_MM	long	2026-02-14	2026 ဖေဖော်ဝါရီ 14
 F	my_MM	full	2026-02-14	2026 ဖေဖော်ဝါရီ 14 စနေ
 F	myv	short	2026-09-07	2026-09-07
-F	myv	medium	2026-09-07	2026 M09 7
+F	myv	medium	2026-09-07	2026 таштамков 7
 F	myv	long	2026-09-07	2026 таштамков 7
 F	myv	full	2026-09-07	2026 таштамков 7, атяньчистэ
 F	myv_RU	short	2026-07-04	2026-07-04
-F	myv_RU	medium	2026-07-04	2026 M07 4
+F	myv_RU	medium	2026-07-04	2026 медьков 4
 F	myv_RU	long	2026-07-04	2026 медьков 4
 F	myv_RU	full	2026-07-04	2026 медьков 4, шлямочистэ
 F	mzn	short	2024-02-29	2024-02-29
-F	mzn	medium	2024-02-29	2024 M02 29
+F	mzn	medium	2024-02-29	2024 فوریه 29
 F	mzn	long	2024-02-29	2024 فوریه 29
 F	mzn	full	2024-02-29	2024 فوریه 29, Thu
 F	mzn_IR	short	2026-12-25	2026-12-25
-F	mzn_IR	medium	2026-12-25	2026 M12 25
+F	mzn_IR	medium	2026-12-25	2026 دسامبر 25
 F	mzn_IR	long	2026-12-25	2026 دسامبر 25
 F	mzn_IR	full	2026-12-25	2026 دسامبر 25, Fri
 F	naq	short	2026-12-25	25/12/2026
@@ -4776,15 +4776,15 @@ F	nds_NL	medium	2026-02-14	14. Feb. 2026
 F	nds_NL	long	2026-02-14	14. Februaar 2026
 F	nds_NL	full	2026-02-14	Sünnavend, de 14. Februaar 2026
 F	ne	short	2026-02-14	26/2/14
-F	ne	medium	2026-02-14	2026 M02 14
+F	ne	medium	2026-02-14	2026 फेब्रुअरी 14
 F	ne	long	2026-02-14	2026 फेब्रुअरी 14
 F	ne	full	2026-02-14	2026 फेब्रुअरी 14, शनिबार
 F	ne_IN	short	2026-09-07	26/9/7
-F	ne_IN	medium	2026-09-07	2026 M09 7
+F	ne_IN	medium	2026-09-07	2026 सेप्टेम्बर 7
 F	ne_IN	long	2026-09-07	2026 सेप्टेम्बर 7
 F	ne_IN	full	2026-09-07	2026 सेप्टेम्बर 7, सोमबार
 F	ne_NP	short	0001-01-01	01/1/1
-F	ne_NP	medium	0001-01-01	1 M01 1
+F	ne_NP	medium	0001-01-01	1 जनवरी 1
 F	ne_NP	long	0001-01-01	1 जनवरी 1
 F	ne_NP	full	0001-01-01	1 जनवरी 1, सोमबार
 F	nl	short	2026-01-02	02-01-2026
@@ -4900,11 +4900,11 @@ F	nn_NO	medium	2026-08-31	31. aug. 2026
 F	nn_NO	long	2026-08-31	31. august 2026
 F	nn_NO	full	2026-08-31	måndag 31. august 2026
 F	nnh	short	1999-12-31	31/12/99
-F	nnh	medium	1999-12-31	31 M12, 1999
+F	nnh	medium	1999-12-31	31 saŋ lùm, 1999
 F	nnh	long	1999-12-31	lyɛ̌ʼ 31 na saŋ lùm, 1999
 F	nnh	full	1999-12-31	mvfò màga lyɛ̌ʼ , lyɛ̌ʼ 31 na saŋ lùm, 1999
 F	nnh_CM	short	2026-09-07	07/09/26
-F	nnh_CM	medium	2026-09-07	7 M09, 2026
+F	nnh_CM	medium	2026-09-07	7 saŋ ngwɔ̀ʼ mbÿɛ, 2026
 F	nnh_CM	long	2026-09-07	lyɛ̌ʼ 7 na saŋ ngwɔ̀ʼ mbÿɛ, 2026
 F	nnh_CM	full	2026-09-07	mvfò lyɛ̌ʼ , lyɛ̌ʼ 7 na saŋ ngwɔ̀ʼ mbÿɛ, 2026
 F	no	short	2026-04-30	30.04.2026
@@ -4992,11 +4992,11 @@ F	om_KE	medium	2026-02-14	Gur 14, 2026
 F	om_KE	long	2026-02-14	Guraandhala 14, 2026
 F	om_KE	full	2026-02-14	Sanbata, Guraandhala 14, 2026
 F	or	short	2026-07-04	7/4/26
-F	or	medium	2026-07-04	M07 4, 2026
+F	or	medium	2026-07-04	ଜୁଲାଇ 4, 2026
 F	or	long	2026-07-04	ଜୁଲାଇ 4, 2026
 F	or	full	2026-07-04	ଶନିବାର, ଜୁଲାଇ 4, 2026
 F	or_IN	short	2026-05-01	5/1/26
-F	or_IN	medium	2026-05-01	M05 1, 2026
+F	or_IN	medium	2026-05-01	ମଇ 1, 2026
 F	or_IN	long	2026-05-01	ମଇ 1, 2026
 F	or_IN	full	2026-05-01	ଶୁକ୍ରବାର, ମଇ 1, 2026
 F	os	short	2026-06-15	15.06.26
@@ -5024,11 +5024,11 @@ F	pa	medium	9999-12-31	31 ਦਸੰ 9999
 F	pa	long	9999-12-31	31 ਦਸੰਬਰ 9999
 F	pa	full	9999-12-31	ਸ਼ੁੱਕਰਵਾਰ, 31 ਦਸੰਬਰ 9999
 F	pa_Arab	short	1999-12-31	31/12/1999
-F	pa_Arab	medium	1999-12-31	31 M12 1999
+F	pa_Arab	medium	1999-12-31	31 دسمبر 1999
 F	pa_Arab	long	1999-12-31	31 دسمبر 1999
 F	pa_Arab	full	1999-12-31	جمعہ, 31 دسمبر 1999
 F	pa_Arab_PK	short	2024-02-29	29/02/2024
-F	pa_Arab_PK	medium	2024-02-29	29 M02 2024
+F	pa_Arab_PK	medium	2024-02-29	29 فروری 2024
 F	pa_Arab_PK	long	2024-02-29	29 فروری 2024
 F	pa_Arab_PK	full	2024-02-29	جمعرات, 29 فروری 2024
 F	pa_Guru	short	2026-02-14	14/2/26
@@ -5060,11 +5060,11 @@ F	pcm_NG	medium	2026-04-30	30 Épr 2026
 F	pcm_NG	long	2026-04-30	30 Éprel 2026
 F	pcm_NG	full	2026-04-30	Tọ́zdè, 30 Éprel 2026
 F	pis	short	9999-12-31	9999-12-31
-F	pis	medium	9999-12-31	9999 M12 31
+F	pis	medium	9999-12-31	9999 Disemba 31
 F	pis	long	9999-12-31	9999 Disemba 31
 F	pis	full	9999-12-31	9999 Disemba 31, Fraede
 F	pis_SB	short	2026-06-15	2026-06-15
-F	pis_SB	medium	2026-06-15	2026 M06 15
+F	pis_SB	medium	2026-06-15	2026 Jun 15
 F	pis_SB	long	2026-06-15	2026 Jun 15
 F	pis_SB	full	2026-06-15	2026 Jun 15, Mande
 F	pl	short	2026-01-02	2.01.2026
@@ -5148,15 +5148,15 @@ F	prg_PL	medium	2026-02-14	14.02 st. 2026
 F	prg_PL	long	2026-02-14	2026 mettas 14. wassarins
 F	prg_PL	full	2026-02-14	sabattika, 2026 mettas 14. wassarins
 F	ps	short	2026-05-01	2026/5/1
-F	ps	medium	2026-05-01	2026 M05 1
+F	ps	medium	2026-05-01	2026 مۍ 1
 F	ps	long	2026-05-01	2026 مۍ 1
 F	ps	full	2026-05-01	جمعه د 2026 د مۍ 1
 F	ps_AF	short	2026-12-25	2026/12/25
-F	ps_AF	medium	2026-12-25	2026 M12 25
+F	ps_AF	medium	2026-12-25	2026 دسمبر 25
 F	ps_AF	long	2026-12-25	2026 دسمبر 25
 F	ps_AF	full	2026-12-25	جمعه د 2026 د دسمبر 25
 F	ps_PK	short	0001-01-01	1/1/1
-F	ps_PK	medium	0001-01-01	1 M01 1
+F	ps_PK	medium	0001-01-01	1 جنوري 1
 F	ps_PK	long	0001-01-01	1 جنوري 1
 F	ps_PK	full	0001-01-01	دونۍ د 1 د جنوري 1
 F	pt	short	2026-07-04	04/07/2026
@@ -5300,11 +5300,11 @@ F	quc_GT	medium	2026-11-11	2026 M11 11
 F	quc_GT	long	2026-11-11	2026 M11 11
 F	quc_GT	full	2026-11-11	2026 M11 11, Wed
 F	raj	short	2026-08-31	2026-08-31
-F	raj	medium	2026-08-31	2026 M08 31
+F	raj	medium	2026-08-31	2026 अगस्त 31
 F	raj	long	2026-08-31	2026 अगस्त 31
 F	raj	full	2026-08-31	2026 अगस्त 31, सोमवार
 F	raj_IN	short	2026-06-15	2026-06-15
-F	raj_IN	medium	2026-06-15	2026 M06 15
+F	raj_IN	medium	2026-06-15	2026 जून 15
 F	raj_IN	long	2026-06-15	2026 जून 15
 F	raj_IN	full	2026-06-15	2026 जून 15, सोमवार
 F	rhg	short	2026-10-10	2026-10-10
@@ -5608,15 +5608,15 @@ F	scn_IT	medium	2026-09-07	7 sit 2026
 F	scn_IT	long	2026-09-07	7 sittèmmiru 2026
 F	scn_IT	full	2026-09-07	lunnidìa 7 sittèmmiru 2026
 F	sd	short	2026-10-10	2026-10-10
-F	sd	medium	2026-10-10	2026 M10 10
+F	sd	medium	2026-10-10	2026 آڪٽوبر 10
 F	sd	long	2026-10-10	2026 آڪٽوبر 10
 F	sd	full	2026-10-10	ڇنڇر, آڪٽوبر 10, 2026
 F	sd_Arab	short	2026-12-25	2026-12-25
-F	sd_Arab	medium	2026-12-25	2026 M12 25
+F	sd_Arab	medium	2026-12-25	2026 ڊسمبر 25
 F	sd_Arab	long	2026-12-25	2026 ڊسمبر 25
 F	sd_Arab	full	2026-12-25	جمعو, ڊسمبر 25, 2026
 F	sd_Arab_PK	short	1999-12-31	1999-12-31
-F	sd_Arab_PK	medium	1999-12-31	1999 M12 31
+F	sd_Arab_PK	medium	1999-12-31	1999 ڊسمبر 31
 F	sd_Arab_PK	long	1999-12-31	1999 ڊسمبر 31
 F	sd_Arab_PK	full	1999-12-31	جمعو, ڊسمبر 31, 1999
 F	sd_Deva	short	2026-09-07	9/7/26
@@ -5800,11 +5800,11 @@ F	sk_SK	medium	2026-07-04	4. 7. 2026
 F	sk_SK	long	2026-07-04	4. júla 2026
 F	sk_SK	full	2026-07-04	sobota 4. júla 2026
 F	skr	short	2026-05-01	2026-05-01
-F	skr	medium	2026-05-01	2026 M05 1
+F	skr	medium	2026-05-01	2026 مئی 1
 F	skr	long	2026-05-01	2026 مئی 1
 F	skr	full	2026-05-01	2026 مئی 1, جمعہ
 F	skr_PK	short	2026-07-04	2026-07-04
-F	skr_PK	medium	2026-07-04	2026 M07 4
+F	skr_PK	medium	2026-07-04	2026 جولائی 4
 F	skr_PK	long	2026-07-04	2026 جولائی 4
 F	skr_PK	full	2026-07-04	2026 جولائی 4, چھݨ چھݨ
 F	sl	short	2026-01-02	2. 1. 26
@@ -6404,11 +6404,11 @@ F	to_TO	medium	2026-07-04	4 Siu 2026
 F	to_TO	long	2026-07-04	4 Siulai 2026
 F	to_TO	full	2026-07-04	Tokonaki 4 Siulai 2026
 F	tok	short	2026-03-09	2026-03-09
-F	tok	medium	2026-03-09	2026 M03 9
+F	tok	medium	2026-03-09	2026 mun #3 9
 F	tok	long	2026-03-09	2026 mun #3 9
 F	tok	full	2026-03-09	2026 mun #3 9, suno esun #1
 F	tok_001	short	9999-12-31	9999-12-31
-F	tok_001	medium	9999-12-31	9999 M12 31
+F	tok_001	medium	9999-12-31	9999 mun #12 31
 F	tok_001	long	9999-12-31	9999 mun #12 31
 F	tok_001	full	9999-12-31	9999 mun #12 31, suno esun #5
 F	tpi	short	0001-01-01	01/01/01
@@ -6504,11 +6504,11 @@ F	trv_TW	medium	2026-09-07	2026 Mni 7
 F	trv_TW	long	2026-09-07	2026 Mngari idas 7
 F	trv_TW	full	2026-09-07	tgKingal jiyax iyax sngayan, 2026 Mngari idas 07
 F	trw	short	2024-02-29	29/2/24
-F	trw	medium	2024-02-29	29 M02، 2024
+F	trw	medium	2024-02-29	29 فروری، 2024
 F	trw	long	2024-02-29	29 فروری، 2024
 F	trw	full	2024-02-29	پَئ شیمے، 29 فروری، 2024
 F	trw_PK	short	0905-06-03	3/6/05
-F	trw_PK	medium	0905-06-03	3 M06، 905
+F	trw_PK	medium	0905-06-03	3 جون، 905
 F	trw_PK	long	0905-06-03	3 جون، 905
 F	trw_PK	full	0905-06-03	چارشیمے، 3 جون، 905
 F	ts	short	2026-03-09	2026-03-09
@@ -6552,11 +6552,11 @@ F	tzm_MA	medium	2026-02-14	14 Yeb 2026
 F	tzm_MA	long	2026-02-14	14 Yebrayer 2026
 F	tzm_MA	full	2026-02-14	Asiḍyas, 14 Yebrayer 2026
 F	ug	short	9999-12-31	9999-12-31
-F	ug	medium	9999-12-31	31-M12، 9999
+F	ug	medium	9999-12-31	31-دېكابىر، 9999
 F	ug	long	9999-12-31	31-دېكابىر، 9999
 F	ug	full	9999-12-31	9999 31-دېكابىر، جۈمە
 F	ug_CN	short	0001-01-01	1-01-01
-F	ug_CN	medium	0001-01-01	1-M01، 1
+F	ug_CN	medium	0001-01-01	1-يانۋار، 1
 F	ug_CN	long	0001-01-01	1-يانۋار، 1
 F	ug_CN	full	0001-01-01	1 1-يانۋار، دۈشەنبە
 F	uk	short	2026-01-02	02.01.26
@@ -6632,15 +6632,15 @@ F	uk_UA	medium	2026-05-01	1 трав. 2026 р.
 F	uk_UA	long	2026-05-01	1 травня 2026 р.
 F	uk_UA	full	2026-05-01	пʼятниця, 1 травня 2026 р.
 F	ur	short	2026-02-14	14/2/26
-F	ur	medium	2026-02-14	14 M02، 2026
+F	ur	medium	2026-02-14	14 فروری، 2026
 F	ur	long	2026-02-14	14 فروری، 2026
 F	ur	full	2026-02-14	ہفتہ، 14 فروری، 2026
 F	ur_IN	short	2026-02-14	14/2/26
-F	ur_IN	medium	2026-02-14	14 M02، 2026
+F	ur_IN	medium	2026-02-14	14 فروری، 2026
 F	ur_IN	long	2026-02-14	14 فروری، 2026
 F	ur_IN	full	2026-02-14	ہفتہ، 14 فروری، 2026
 F	ur_PK	short	2026-04-30	30/4/26
-F	ur_PK	medium	2026-04-30	30 M04، 2026
+F	ur_PK	medium	2026-04-30	30 اپریل، 2026
 F	ur_PK	long	2026-04-30	30 اپریل، 2026
 F	ur_PK	full	2026-04-30	جمعرات، 30 اپریل، 2026
 F	uz	short	0905-06-03	03/06/05
@@ -6780,11 +6780,11 @@ F	vi_VN	medium	2026-12-25	25 thg 12, 2026
 F	vi_VN	long	2026-12-25	25 tháng 12, 2026
 F	vi_VN	full	2026-12-25	Thứ Sáu, 25 tháng 12, 2026
 F	vmw	short	2026-07-04	2026-07-04
-F	vmw	medium	2026-07-04	2026 M07 4
+F	vmw	medium	2026-07-04	2026 julyu 4
 F	vmw	long	2026-07-04	2026 julyu 4
 F	vmw	full	2026-07-04	2026 julyu 4, esaabadu
 F	vmw_MZ	short	2026-03-09	2026-03-09
-F	vmw_MZ	medium	2026-03-09	2026 M03 9
+F	vmw_MZ	medium	2026-03-09	2026 marsu 9
 F	vmw_MZ	long	2026-03-09	2026 marsu 9
 F	vmw_MZ	full	2026-03-09	2026 marsu 9, nihiku noolempwa
 F	vo	short	2026-06-15	2026-06-15
@@ -6876,25 +6876,25 @@ F	yav_CM	medium	2026-07-04	4 o.7 2026
 F	yav_CM	long	2026-07-04	4 efute 2026
 F	yav_CM	full	2026-07-04	séselé 4 efute 2026
 F	yi	short	9999-12-31	31/12/99
-F	yi	medium	9999-12-31	31טן M12 9999
+F	yi	medium	9999-12-31	31טן דעצעמבער 9999
 F	yi	long	9999-12-31	31טן דעצעמבער 9999
 F	yi	full	9999-12-31	פֿרײַטיק, 31טן דעצעמבער 9999
 F	yi_UA	short	2026-02-14	14/02/26
-F	yi_UA	medium	2026-02-14	14טן M02 2026
+F	yi_UA	medium	2026-02-14	14טן פֿעברואַר 2026
 F	yi_UA	long	2026-02-14	14טן פֿעברואַר 2026
 F	yi_UA	full	2026-02-14	שבת, 14טן פֿעברואַר 2026
 F	yo	short	2026-09-07	7/9/2026
 F	yo	medium	2026-09-07	7 09 2026
-F	yo	long	2026-09-07	7 M09 2026
-F	yo	full	2026-09-07	Ọjọ́ Ajé, 7 M09 2026
+F	yo	long	2026-09-07	7 Oṣù Owewe 2026
+F	yo	full	2026-09-07	Ọjọ́ Ajé, 7 Oṣù Owewe 2026
 F	yo_BJ	short	2026-12-25	25/12/2026
 F	yo_BJ	medium	2026-12-25	25 12 2026
-F	yo_BJ	long	2026-12-25	25 M12 2026
-F	yo_BJ	full	2026-12-25	Ɔjɔ́ Ɛtì, 25 M12 2026
+F	yo_BJ	long	2026-12-25	25 Oshù Ɔ̀pɛ̀ 2026
+F	yo_BJ	full	2026-12-25	Ɔjɔ́ Ɛtì, 25 Oshù Ɔ̀pɛ̀ 2026
 F	yo_NG	short	2026-06-15	15/6/2026
 F	yo_NG	medium	2026-06-15	15 06 2026
-F	yo_NG	long	2026-06-15	15 M06 2026
-F	yo_NG	full	2026-06-15	Ọjọ́ Ajé, 15 M06 2026
+F	yo_NG	long	2026-06-15	15 Oṣù Òkúdu 2026
+F	yo_NG	full	2026-06-15	Ọjọ́ Ajé, 15 Oṣù Òkúdu 2026
 F	yrl	short	2026-06-15	15/06/2026
 F	yrl	medium	2026-06-15	15 py 2026
 F	yrl	long	2026-06-15	15 pú-yepé 2026
@@ -6936,11 +6936,11 @@ F	yue_Hant_HK	medium	2026-02-14	2026年2月14日
 F	yue_Hant_HK	long	2026-02-14	2026年2月14日
 F	yue_Hant_HK	full	2026-02-14	2026年2月14日 星期六
 F	za	short	2026-01-02	2026-01-02
-F	za	medium	2026-01-02	2026 M01 2
+F	za	medium	2026-01-02	2026 ndwenit 2
 F	za	long	2026-01-02	2026 ndwenit 2
 F	za	full	2026-01-02	2026 ndwenit 2, singhgizhaj
 F	za_CN	short	2026-01-02	2026-01-02
-F	za_CN	medium	2026-01-02	2026 M01 2
+F	za_CN	medium	2026-01-02	2026 ndwenit 2
 F	za_CN	long	2026-01-02	2026 ndwenit 2
 F	za_CN	full	2026-01-02	2026 ndwenit 2, singhgizhaj
 F	zgh	short	2026-12-25	25/12/2026
@@ -10118,9 +10118,9 @@ T	bgc	medium	13:45:30	1:45:30 PM
 T	bgc	short	23:59:59	11:59 PM
 T	bgc	medium	23:59:59	11:59:59 PM
 D	bgc	short	2026-12-17T13:45:30	2026-12-17 1:45 PM
-D	bgc	medium	2026-12-17T13:45:30	2026 M12 17 1:45:30 PM
+D	bgc	medium	2026-12-17T13:45:30	2026 दिसंबर 17 1:45:30 PM
 D	bgc	short	2024-02-29T00:05:09	2024-02-29 12:05 AM
-D	bgc	medium	2024-02-29T00:05:09	2024 M02 29 12:05:09 AM
+D	bgc	medium	2024-02-29T00:05:09	2024 फरवरी 29 12:05:09 AM
 T	blo	short	00:00:00	00:00
 T	blo	medium	00:00:00	00:00:00
 T	blo	short	00:05:09	00:05
@@ -10338,9 +10338,9 @@ T	cad	medium	13:45:30	1:45:30 PM
 T	cad	short	23:59:59	11:59 PM
 T	cad	medium	23:59:59	11:59:59 PM
 D	cad	short	2026-12-17T13:45:30	12/17/26 1:45 PM
-D	cad	medium	2026-12-17T13:45:30	M12 17, 2026 1:45:30 PM
+D	cad	medium	2026-12-17T13:45:30	Cháykáhdaytiˀtiˀ 17, 2026 1:45:30 PM
 D	cad	short	2024-02-29T00:05:09	2/29/24 12:05 AM
-D	cad	medium	2024-02-29T00:05:09	M02 29, 2024 12:05:09 AM
+D	cad	medium	2024-02-29T00:05:09	Tsahkápbiˀ 29, 2024 12:05:09 AM
 T	ceb	short	00:00:00	12:00 AM
 T	ceb	medium	00:00:00	12:00:00 AM
 T	ceb	short	00:05:09	12:05 AM
@@ -10398,9 +10398,9 @@ T	ckb	medium	13:45:30	1:45:30 د.ن
 T	ckb	short	23:59:59	11:59 د.ن
 T	ckb	medium	23:59:59	11:59:59 د.ن
 D	ckb	short	2026-12-17T13:45:30	2026-12-17 1:45 د.ن
-D	ckb	medium	2026-12-17T13:45:30	2026 M12 17 1:45:30 د.ن
+D	ckb	medium	2026-12-17T13:45:30	2026 کانونی یەکەم 17 1:45:30 د.ن
 D	ckb	short	2024-02-29T00:05:09	2024-02-29 12:05 ب.ن
-D	ckb	medium	2024-02-29T00:05:09	2024 M02 29 12:05:09 ب.ن
+D	ckb	medium	2024-02-29T00:05:09	2024 شوبات 29 12:05:09 ب.ن
 T	ckb_IR	short	00:00:00	00:00
 T	ckb_IR	medium	00:00:00	00:00:00
 T	ckb_IR	short	00:05:09	00:05
@@ -10418,9 +10418,9 @@ T	ckb_IR	medium	13:45:30	13:45:30
 T	ckb_IR	short	23:59:59	23:59
 T	ckb_IR	medium	23:59:59	23:59:59
 D	ckb_IR	short	2026-12-17T13:45:30	2026-12-17 13:45
-D	ckb_IR	medium	2026-12-17T13:45:30	2026 M12 17 13:45:30
+D	ckb_IR	medium	2026-12-17T13:45:30	2026 کانونی یەکەم 17 13:45:30
 D	ckb_IR	short	2024-02-29T00:05:09	2024-02-29 00:05
-D	ckb_IR	medium	2024-02-29T00:05:09	2024 M02 29 00:05:09
+D	ckb_IR	medium	2024-02-29T00:05:09	2024 شوبات 29 00:05:09
 T	co	short	00:00:00	00:00
 T	co	medium	00:00:00	00:00:00
 T	co	short	00:05:09	00:05
@@ -11198,9 +11198,9 @@ T	ff_Adlm	medium	13:45:30	13:45:30
 T	ff_Adlm	short	23:59:59	23:59
 T	ff_Adlm	medium	23:59:59	23:59:59
 D	ff_Adlm	short	2026-12-17T13:45:30	17-12-2026 13:45
-D	ff_Adlm	medium	2026-12-17T13:45:30	17 M12⹁ 2026 13:45:30
+D	ff_Adlm	medium	2026-12-17T13:45:30	17 𞤄𞤮𞤱𞤼𞤮⹁ 2026 13:45:30
 D	ff_Adlm	short	2024-02-29T00:05:09	29-2-2024 00:05
-D	ff_Adlm	medium	2024-02-29T00:05:09	29 M02⹁ 2024 00:05:09
+D	ff_Adlm	medium	2024-02-29T00:05:09	29 𞤕𞤮𞤤𞤼𞤮⹁ 2024 00:05:09
 T	ff_Adlm_GH	short	00:00:00	12:00 𞤀𞤎
 T	ff_Adlm_GH	medium	00:00:00	12:00:00 𞤀𞤎
 T	ff_Adlm_GH	short	00:05:09	12:05 𞤀𞤎
@@ -11218,9 +11218,9 @@ T	ff_Adlm_GH	medium	13:45:30	1:45:30 𞤇𞤎
 T	ff_Adlm_GH	short	23:59:59	11:59 𞤇𞤎
 T	ff_Adlm_GH	medium	23:59:59	11:59:59 𞤇𞤎
 D	ff_Adlm_GH	short	2026-12-17T13:45:30	17-12-2026 1:45 𞤇𞤎
-D	ff_Adlm_GH	medium	2026-12-17T13:45:30	17 M12⹁ 2026 1:45:30 𞤇𞤎
+D	ff_Adlm_GH	medium	2026-12-17T13:45:30	17 𞤄𞤮𞤱𞤼𞤮⹁ 2026 1:45:30 𞤇𞤎
 D	ff_Adlm_GH	short	2024-02-29T00:05:09	29-2-2024 12:05 𞤀𞤎
-D	ff_Adlm_GH	medium	2024-02-29T00:05:09	29 M02⹁ 2024 12:05:09 𞤀𞤎
+D	ff_Adlm_GH	medium	2024-02-29T00:05:09	29 𞤕𞤮𞤤𞤼𞤮⹁ 2024 12:05:09 𞤀𞤎
 T	ff_Latn_GH	short	00:00:00	12:00 subaka
 T	ff_Latn_GH	medium	00:00:00	12:00:00 subaka
 T	ff_Latn_GH	short	00:05:09	12:05 subaka
@@ -11458,9 +11458,9 @@ T	gez	medium	13:45:30	1:45:30 ምሴት
 T	gez	short	23:59:59	11:59 ምሴት
 T	gez	medium	23:59:59	11:59:59 ምሴት
 D	gez	short	2026-12-17T13:45:30	17/12/26 1:45 ምሴት
-D	gez	medium	2026-12-17T13:45:30	17-M12-2026 1:45:30 ምሴት
+D	gez	medium	2026-12-17T13:45:30	17-ኀሠሠ-2026 1:45:30 ምሴት
 D	gez	short	2024-02-29T00:05:09	29/02/24 12:05 ጽባሕ
-D	gez	medium	2024-02-29T00:05:09	29-M02-2024 12:05:09 ጽባሕ
+D	gez	medium	2024-02-29T00:05:09	29-ከተተ-2024 12:05:09 ጽባሕ
 T	gsw	short	00:00:00	00:00
 T	gsw	medium	00:00:00	00:00:00
 T	gsw	short	00:05:09	00:05
@@ -11738,9 +11738,9 @@ T	ii	medium	13:45:30	13:45:30
 T	ii	short	23:59:59	23:59
 T	ii	medium	23:59:59	23:59:59
 D	ii	short	2026-12-17T13:45:30	2026-12-17 13:45
-D	ii	medium	2026-12-17T13:45:30	2026 M12 17 13:45:30
+D	ii	medium	2026-12-17T13:45:30	2026 ꊰꑋꆪ 17 13:45:30
 D	ii	short	2024-02-29T00:05:09	2024-02-29 00:05
-D	ii	medium	2024-02-29T00:05:09	2024 M02 29 00:05:09
+D	ii	medium	2024-02-29T00:05:09	2024 ꑍꆪ 29 00:05:09
 T	is	short	00:00:00	00:00
 T	is	medium	00:00:00	00:00:00
 T	is	short	00:05:09	00:05
@@ -11798,9 +11798,9 @@ T	iu	medium	13:45:30	1:45:30 pm
 T	iu	short	23:59:59	11:59 pm
 T	iu	medium	23:59:59	11:59:59 pm
 D	iu	short	2026-12-17T13:45:30	12/17/2026 1:45 pm
-D	iu	medium	2026-12-17T13:45:30	M12 17, 2026 1:45:30 pm
+D	iu	medium	2026-12-17T13:45:30	ᑎᓯᐱᕆ 17, 2026 1:45:30 pm
 D	iu	short	2024-02-29T00:05:09	02/29/2024 12:05 am
-D	iu	medium	2024-02-29T00:05:09	M02 29, 2024 12:05:09 am
+D	iu	medium	2024-02-29T00:05:09	ᕕᕝᕗᐊᓕ 29, 2024 12:05:09 am
 T	ja	short	00:00:00	0:00
 T	ja	medium	00:00:00	0:00:00
 T	ja	short	00:05:09	0:05
@@ -11838,9 +11838,9 @@ T	jgo	medium	13:45:30	13:45:30
 T	jgo	short	23:59:59	23:59
 T	jgo	medium	23:59:59	23:59:59
 D	jgo	short	2026-12-17T13:45:30	2026-12-17 13:45
-D	jgo	medium	2026-12-17T13:45:30	2026 M12 17 13:45:30
+D	jgo	medium	2026-12-17T13:45:30	2026 Pɛsaŋ Ntsɔ̌ppá 17 13:45:30
 D	jgo	short	2024-02-29T00:05:09	2024-02-29 00:05
-D	jgo	medium	2024-02-29T00:05:09	2024 M02 29 00:05:09
+D	jgo	medium	2024-02-29T00:05:09	2024 Pɛsaŋ Pɛ́pá 29 00:05:09
 T	jmc	short	00:00:00	00:00
 T	jmc	medium	00:00:00	00:00:00
 T	jmc	short	00:05:09	00:05
@@ -12078,9 +12078,9 @@ T	km	medium	13:45:30	1:45:30 PM
 T	km	short	23:59:59	11:59 PM
 T	km	medium	23:59:59	11:59:59 PM
 D	km	short	2026-12-17T13:45:30	17/12/26, 1:45 PM
-D	km	medium	2026-12-17T13:45:30	17 M12 2026, 1:45:30 PM
+D	km	medium	2026-12-17T13:45:30	17 ធ្នូ 2026, 1:45:30 PM
 D	km	short	2024-02-29T00:05:09	29/2/24, 12:05 AM
-D	km	medium	2024-02-29T00:05:09	29 M02 2024, 12:05:09 AM
+D	km	medium	2024-02-29T00:05:09	29 កុម្ភៈ 2024, 12:05:09 AM
 T	ko	short	00:00:00	AM 12:00
 T	ko	medium	00:00:00	AM 12:00:00
 T	ko	short	00:05:09	AM 12:05
@@ -12278,9 +12278,9 @@ T	kxv_Telu	medium	13:45:30	1:45:30 పి ఎమ్
 T	kxv_Telu	short	23:59:59	11:59 పి ఎమ్
 T	kxv_Telu	medium	23:59:59	11:59:59 పి ఎమ్
 D	kxv_Telu	short	2026-12-17T13:45:30	17/12/26, 1:45 పి ఎమ్
-D	kxv_Telu	medium	2026-12-17T13:45:30	17 M12 2026, 1:45:30 పి ఎమ్
+D	kxv_Telu	medium	2026-12-17T13:45:30	17 పుసు 2026, 1:45:30 పి ఎమ్
 D	kxv_Telu	short	2024-02-29T00:05:09	29/2/24, 12:05 ఎ ఎమ్
-D	kxv_Telu	medium	2024-02-29T00:05:09	29 M02 2024, 12:05:09 ఎ ఎమ్
+D	kxv_Telu	medium	2024-02-29T00:05:09	29 గుండు 2024, 12:05:09 ఎ ఎమ్
 T	ky	short	00:00:00	00:00
 T	ky	medium	00:00:00	00:00:00
 T	ky	short	00:05:09	00:05
@@ -12778,9 +12778,9 @@ T	ne	medium	13:45:30	13:45:30
 T	ne	short	23:59:59	23:59
 T	ne	medium	23:59:59	23:59:59
 D	ne	short	2026-12-17T13:45:30	26/12/17, 13:45
-D	ne	medium	2026-12-17T13:45:30	2026 M12 17, 13:45:30
+D	ne	medium	2026-12-17T13:45:30	2026 डिसेम्बर 17, 13:45:30
 D	ne	short	2024-02-29T00:05:09	24/2/29, 00:05
-D	ne	medium	2024-02-29T00:05:09	2024 M02 29, 00:05:09
+D	ne	medium	2024-02-29T00:05:09	2024 फेब्रुअरी 29, 00:05:09
 T	ne_IN	short	00:00:00	12:00 पूर्वाह्न
 T	ne_IN	medium	00:00:00	12:00:00 पूर्वाह्न
 T	ne_IN	short	00:05:09	12:05 पूर्वाह्न
@@ -12798,9 +12798,9 @@ T	ne_IN	medium	13:45:30	1:45:30 अपराह्न
 T	ne_IN	short	23:59:59	11:59 अपराह्न
 T	ne_IN	medium	23:59:59	11:59:59 अपराह्न
 D	ne_IN	short	2026-12-17T13:45:30	26/12/17, 1:45 अपराह्न
-D	ne_IN	medium	2026-12-17T13:45:30	2026 M12 17, 1:45:30 अपराह्न
+D	ne_IN	medium	2026-12-17T13:45:30	2026 डिसेम्बर 17, 1:45:30 अपराह्न
 D	ne_IN	short	2024-02-29T00:05:09	24/2/29, 12:05 पूर्वाह्न
-D	ne_IN	medium	2024-02-29T00:05:09	2024 M02 29, 12:05:09 पूर्वाह्न
+D	ne_IN	medium	2024-02-29T00:05:09	2024 फेब्रुअरी 29, 12:05:09 पूर्वाह्न
 T	nl	short	00:00:00	00:00
 T	nl	medium	00:00:00	00:00:00
 T	nl	short	00:05:09	00:05
@@ -12878,9 +12878,9 @@ T	nnh	medium	13:45:30	13:45:30
 T	nnh	short	23:59:59	23:59
 T	nnh	medium	23:59:59	23:59:59
 D	nnh	short	2026-12-17T13:45:30	17/12/26 13:45
-D	nnh	medium	2026-12-17T13:45:30	17 M12, 2026 13:45:30
+D	nnh	medium	2026-12-17T13:45:30	17 saŋ lùm, 2026 13:45:30
 D	nnh	short	2024-02-29T00:05:09	29/02/24 00:05
-D	nnh	medium	2024-02-29T00:05:09	29 M02, 2024 00:05:09
+D	nnh	medium	2024-02-29T00:05:09	29 saŋ kàg ngwóŋ, 2024 00:05:09
 T	nqo	short	00:00:00	00:00
 T	nqo	medium	00:00:00	00:00:00
 T	nqo	short	00:05:09	00:05
@@ -13058,9 +13058,9 @@ T	ps	medium	13:45:30	13:45:30
 T	ps	short	23:59:59	23:59
 T	ps	medium	23:59:59	23:59:59
 D	ps	short	2026-12-17T13:45:30	2026/12/17 13:45
-D	ps	medium	2026-12-17T13:45:30	2026 M12 17 13:45:30
+D	ps	medium	2026-12-17T13:45:30	2026 دسمبر 17 13:45:30
 D	ps	short	2024-02-29T00:05:09	2024/2/29 0:05
-D	ps	medium	2024-02-29T00:05:09	2024 M02 29 0:05:09
+D	ps	medium	2024-02-29T00:05:09	2024 فبروري 29 0:05:09
 T	pt_BR	short	00:00:00	00:00
 T	pt_BR	medium	00:00:00	00:00:00
 T	pt_BR	short	00:05:09	00:05
@@ -13278,9 +13278,9 @@ T	sd	medium	13:45:30	1:45:30 شام، منجهند
 T	sd	short	23:59:59	11:59 شام، منجهند
 T	sd	medium	23:59:59	11:59:59 شام، منجهند
 D	sd	short	2026-12-17T13:45:30	2026-12-17 1:45 شام، منجهند
-D	sd	medium	2026-12-17T13:45:30	2026 M12 17 1:45:30 شام، منجهند
+D	sd	medium	2026-12-17T13:45:30	2026 ڊسمبر 17 1:45:30 شام، منجهند
 D	sd	short	2024-02-29T00:05:09	2024-02-29 12:05 صبح، منجهند
-D	sd	medium	2024-02-29T00:05:09	2024 M02 29 12:05:09 صبح، منجهند
+D	sd	medium	2024-02-29T00:05:09	2024 فيبروري 29 12:05:09 صبح، منجهند
 T	se	short	00:00:00	00:00
 T	se	medium	00:00:00	00:00:00
 T	se	short	00:05:09	00:05
@@ -13918,9 +13918,9 @@ T	ug	medium	13:45:30	13:45:30
 T	ug	short	23:59:59	23:59
 T	ug	medium	23:59:59	23:59:59
 D	ug	short	2026-12-17T13:45:30	2026-12-17، 13:45
-D	ug	medium	2026-12-17T13:45:30	17-M12، 2026، 13:45:30
+D	ug	medium	2026-12-17T13:45:30	17-دېكابىر، 2026، 13:45:30
 D	ug	short	2024-02-29T00:05:09	2024-02-29، 00:05
-D	ug	medium	2024-02-29T00:05:09	29-M02، 2024، 00:05:09
+D	ug	medium	2024-02-29T00:05:09	29-فېۋرال، 2024، 00:05:09
 T	uk	short	00:00:00	00:00
 T	uk	medium	00:00:00	00:00:00
 T	uk	short	00:05:09	00:05
@@ -14118,9 +14118,9 @@ T	yi	medium	13:45:30	13:45:30
 T	yi	short	23:59:59	23:59
 T	yi	medium	23:59:59	23:59:59
 D	yi	short	2026-12-17T13:45:30	17/12/26 13:45
-D	yi	medium	2026-12-17T13:45:30	17טן M12 2026, 13:45:30
+D	yi	medium	2026-12-17T13:45:30	17טן דעצעמבער 2026, 13:45:30
 D	yi	short	2024-02-29T00:05:09	29/02/24 00:05
-D	yi	medium	2024-02-29T00:05:09	29טן M02 2024, 00:05:09
+D	yi	medium	2024-02-29T00:05:09	29טן פֿעברואַר 2024, 00:05:09
 T	yo	short	00:00:00	0:0
 T	yo	medium	00:00:00	0:0:0
 T	yo	short	00:05:09	0:5

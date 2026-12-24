@@ -140,7 +140,7 @@ var sc = try ramcache.Sharded.init(gpa, .{
     .max_bytes = 32 << 20,  // AGGREGATE budget — divided by the shard count
     .max_entries = 4096,    // ditto
     .shards = 16,           // rounded up to a power of two, clamped (see below)
-    // .shard_seed = null,  // default: derived per instance, see "adversarial keys"
+    // .hash_key = null,    // default: keyedhash.Key.local(); where there is an Io, `.random(io)`
 });
 defer sc.deinit();
 
@@ -176,12 +176,12 @@ instead of corrupting memory under load.
   `max_entries` are floor-divided per shard, so a hot shard evicts while a cold
   one has room, and a single value must fit `max_bytes / N` — on an overwrite of
   an existing key as much as on a fresh insert.
-- **Attacker-chosen keys pick a *lock*, not just a hash bucket.** `Cache`'s
-  threat model (unkeyed Wyhash, collisions cost lookup time) does not carry over:
-  keys ground onto one shard cost `(N−1)/N` of the capacity *and* put every
-  writer on one lock. Two answers — the shard seed is derived per instance rather
-  than being a public constant, and a waiter yields after a bounded spin, so the
-  funnelled case degrades to queueing instead of pinning a core per writer.
+- **Attacker-chosen keys.** Both types hash with SipHash-1-3 under a secret key
+  (`Options.hash_key`; `keyedhash.Key.local()` by default, `.random(io)` where there is
+  an `Io`), so keys that share a map slot or a shard cannot be worked out from
+  the source. On `Sharded` such keys would also pick a *lock*, so a waiter
+  yields after a bounded spin: even with a known key the funnelled case degrades
+  to queueing instead of pinning a core per writer.
 - **Aggregate operations are not atomic across shards.** `stats()` is an
   approximate, per-shard-consistent snapshot; `clear()` guarantees only that each
   entry present when its shard was locked is gone; `drainDirty` visits each entry

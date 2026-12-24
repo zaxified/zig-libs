@@ -38,7 +38,9 @@ execFileSync("zig", ["build-exe", "-OReleaseSafe", "-fllvm", "--dep", "mcp",
   "-Mroot=modules/mcp/tools/skills_oracle/server.zig",
   "--dep", "jsontext", "--dep", "yaml", "-Mmcp=modules/mcp/src/root.zig",
   "-Mjsontext=modules/jsontext/src/root.zig",
+  "--dep", "keyedhash",
   "-Myaml=modules/yaml/src/root.zig",
+  "-Mkeyedhash=modules/keyedhash/src/root.zig",
   `-femit-bin=${bin}`], { stdio: "inherit" });
 
 let failed = 0;

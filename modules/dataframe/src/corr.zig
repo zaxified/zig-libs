@@ -12,6 +12,7 @@
 //! Original work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const keys = @import("keys.zig");
@@ -163,7 +164,7 @@ fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_perio
     const name_cells = try a.alloc(Value, k);
     for (name_cells, idx.items) |*c, ci| c.* = .{ .text = f.columns[ci].name };
     data[0] = try fm.columnFromCells(a, name_cells);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     try seen.put(a, "column", {});
     for (idx.items, 0..) |ci, j| {

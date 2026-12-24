@@ -34,7 +34,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "RFC 4180 + byte-offset-preserving streaming",
-    .deps = .{},
+    .deps = .{"keyedhash"},
 };
 
 const line = @import("line.zig");

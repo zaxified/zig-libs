@@ -23,7 +23,7 @@ Figures below were measured on 2026-09-17 against the tree as it stands.
 ```bash
 modules/xml/tools/gen_hostile.py            # -> .zig-cache/xml-corpus/hostile
 zig build-exe -O ReleaseFast --dep xml -Mmain=modules/xml/tools/probe.zig \
-    -Mxml=modules/xml/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/probe
+    --dep keyedhash -Mxml=modules/xml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/probe
 PROBE=<scratch>/probe modules/xml/tools/differ.sh
 ```
 
@@ -87,7 +87,7 @@ redistribution licence; see `../NOTICE`). Two instruments replace it:
 ```bash
 modules/xml/tools/xmlconf_fetch.sh
 zig build-exe -O ReleaseSafe --dep xml -Mmain=modules/xml/tools/xmlconf_run.zig \
-    -Mxml=modules/xml/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/xmlconf_run
+    --dep keyedhash -Mxml=modules/xml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/xmlconf_run
 <scratch>/xmlconf_run            # from the repo root; exit 1 on an unexpected verdict
 ```
 

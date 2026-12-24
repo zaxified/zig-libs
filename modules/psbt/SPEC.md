@@ -6,7 +6,7 @@
 
 **Scope:** core — Bitcoin Core `psbt.h`/`rpc_psbt` (BIP174/370/371) + rust-bitcoin `psbt` (surveyed 2026-09-30, S3 2026-11-13); gaps: no Signer, script-path finalize only for `<key> CHECKSIG` / `multi_a` leaves
 
-**Audit:** review 2026-09-10 · mutation 2026-12-23 (229/241, 12 eq) · src 5162f3bd33b451e4
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (239/251, 12 eq) · src 58ce36abc03c83f2
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built Psbt/Map records of the wrong shape give errors or absent values, never an unreachable or an out-of-range read)
 
@@ -210,8 +210,9 @@ Run with `scripts/modtest psbt` (`zig build test-psbt`).
   claiming far more bytes than remain (both a 1-byte and a CompactSize-wide-form declared length), an empty global
   map (no unsigned tx) — each a typed error, never a panic or an out-of-bounds read. `parseMap`'s `ArrayList` grows
   one successfully-decoded record at a time (the map format has no count field to allocate ahead of), and
-  duplicate-key detection uses a `StringHashMapUnmanaged` over borrowed raw key slices (O(n) per map), so a large
-  PSBT cannot become a duplicate-key-check DoS.
+  duplicate-key detection (and `combine`'s merge) sorts borrowed keys and compares neighbours, O(n log n) comparisons
+  whatever the keys are. Until 2026-12-23 it used a `StringHashMapUnmanaged` with `std`'s fixed seed, which a file of
+  colliding keys turned quadratic.
 - **Fuzz:** deterministic driver, `PSBT_FUZZ=<runs>[,<first seed>]` (`src/fuzz_test.zig`, harnesses in
   `src/root.zig`): `psbt-parse` (a generated PSBT, including well-shaped BIP371/preimage records from a second
   cursor, through parse, byte-exact serialize, every typed reader, the Creator round trip, finalize and extract)
@@ -239,6 +240,8 @@ Run with `scripts/modtest psbt` (`zig build test-psbt`).
   count):** 11 mutants, 11 killed, 0 open. New assertions: over-long version, sighash-type records read as absent;
   `extract` refuses fewer input maps than inputs, not only more.
 - **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `f0dc2d499ef4f356` → `5162f3bd33b451e4`.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 10 mutants, 10 killed, 0 equivalent, 0 open. Source `5162f3bd33b451e4` → `58ce36abc03c83f2`.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Threat model / out of scope
@@ -314,8 +317,8 @@ were not.
 - **Sparse (many small input maps):** 0.78-1.10 ns/byte, flat across 100-400,000 inputs
   (4,221 B -> 16,800,027 B of wire). Not quadratic in input count.
 - **Dense (one map, many records):** 10.8 ns/byte at 1,000 records/map, growing to
-  34.5 ns/byte at 2,000,000 records/map -- roughly n^1.15 over that 2000x range (per-record
-  `StringHashMapUnmanaged` insert cost, not a quadratic blowup).
+  34.5 ns/byte at 2,000,000 records/map -- roughly n^1.15 over that 2000x range. These figures
+  are of the hash-set duplicate check; the sorting one (2026-12-23) has not been timed.
 - **Allocation amplification (peak LIVE bytes, not cumulative):** worst observed 15.91x
   wire-to-peak (6,000,071 B wire -> 95,471,824 B peak, 57 allocations); sparse input maps
   sit at 1.73-1.87x. `parseMap` grows its record list one successfully-decoded record at a

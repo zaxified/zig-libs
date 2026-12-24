@@ -25,6 +25,7 @@
 //! where one is required, a count that does not match).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const Frame = fm.Frame;
@@ -73,7 +74,7 @@ fn makeDict(a: std.mem.Allocator, texts: []const []const u8) std.mem.Allocator.E
 
 /// `error.BadCategories` when a text appears twice.
 fn requireUnique(a: std.mem.Allocator, texts: []const []const u8) CatError!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (texts) |t| if ((try seen.getOrPut(a, t)).found_existing) return error.BadCategories;
 }
@@ -88,7 +89,7 @@ pub const Encoded = struct { data: ColumnData, lost: bool };
 pub fn encodeWith(a: std.mem.Allocator, col: ColumnData, len: usize, cats: []const []const u8, ordered: bool) CatError!Encoded {
     if (len > std.math.maxInt(u32) or cats.len > std.math.maxInt(u32)) return error.TooLarge;
     try requireUnique(a, cats);
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
+    var map: keyedhash.StringMap(u32) = .empty;
     defer map.deinit(a);
     for (cats, 0..) |t, i| try map.put(a, t, @intCast(i));
     const out = try a.alloc(u32, len);
@@ -210,8 +211,8 @@ fn remap(a: std.mem.Allocator, f: Frame, t: Target, texts: []const []const u8, m
     return withCat(a, f, t, .{ .codes = .{ .values = out, .valid = if (all_valid) null else bits }, .dict = try makeDict(a, texts), .ordered = ordered });
 }
 
-fn indexMap(a: std.mem.Allocator, texts: []const []const u8) std.mem.Allocator.Error!std.StringHashMapUnmanaged(u32) {
-    var m: std.StringHashMapUnmanaged(u32) = .empty;
+fn indexMap(a: std.mem.Allocator, texts: []const []const u8) std.mem.Allocator.Error!keyedhash.StringMap(u32) {
+    var m: keyedhash.StringMap(u32) = .empty;
     errdefer m.deinit(a);
     for (texts, 0..) |t, i| try m.put(a, t, @intCast(i));
     return m;

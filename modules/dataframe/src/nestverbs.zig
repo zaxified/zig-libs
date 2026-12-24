@@ -5,6 +5,7 @@
 //! Original work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const ds = @import("value.zig");
 const fm = @import("frame.zig");
 const sp = @import("spec.zig");
@@ -314,7 +315,7 @@ pub fn unnest(a: std.mem.Allocator, f: Frame, spec: UnnestSpec) NestError!Frame 
         }
         const fields = try fieldsOf(a, f.columnAt(ci), c, f.len);
         // The declared fields by name, looked up once each (`innerAt` scans on a miss).
-        var decl: std.StringHashMapUnmanaged(Column) = .empty;
+        var decl: keyedhash.StringMap(Column) = .empty;
         defer decl.deinit(a);
         for (c.inner) |ic| _ = try decl.getOrPutValue(a, ic.name, ic);
         for (fields.names, fields.data) |fname, fd| {
@@ -327,7 +328,7 @@ pub fn unnest(a: std.mem.Allocator, f: Frame, spec: UnnestSpec) NestError!Frame 
             try data.append(a, try fm.conformColumn(a, fd, out_col, f.len));
         }
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols.items) |c| if ((try seen.getOrPut(a, c.name)).found_existing) return error.DuplicateColumn;
     return .{ .columns = cols.items, .data = data.items, .len = f.len };
@@ -367,7 +368,7 @@ fn fieldsOf(a: std.mem.Allocator, d: ColumnData, c: Column, len: usize) NestErro
         },
         .boxed => {
             var names: std.ArrayList([]const u8) = .empty;
-            var index: std.StringHashMapUnmanaged(u32) = .empty;
+            var index: keyedhash.StringMap(u32) = .empty;
             defer index.deinit(a);
             var in_cells: usize = 0;
             for (c.inner) |ic| try addName(a, &names, &index, ic.name);
@@ -404,7 +405,7 @@ fn fieldsOf(a: std.mem.Allocator, d: ColumnData, c: Column, len: usize) NestErro
     }
 }
 
-fn addName(a: std.mem.Allocator, names: *std.ArrayList([]const u8), index: *std.StringHashMapUnmanaged(u32), n: []const u8) NestError!void {
+fn addName(a: std.mem.Allocator, names: *std.ArrayList([]const u8), index: *keyedhash.StringMap(u32), n: []const u8) NestError!void {
     const gop = try index.getOrPut(a, n);
     if (gop.found_existing) return;
     if (names.items.len >= max_unnest_fields) return error.TooLarge;

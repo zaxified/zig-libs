@@ -476,16 +476,35 @@ fn parseMap(allocator: Allocator, bytes: []const u8, offset: *usize) ParseError!
     var records: std.ArrayList(Record) = .empty;
     errdefer records.deinit(allocator);
 
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
+    // The raw keys, for the duplicate check. They are sorted and compared with
+    // their neighbours instead of going into a hash table: the file chooses
+    // them, and against `std`'s fixed hash it could make a table cost the
+    // square of the record count. A repeated key is reported ahead of any later
+    // defect of the same map, so the check also runs on the error path.
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer keys.deinit(allocator);
 
+    readRecords(allocator, bytes, offset, &records, &keys) catch |e| {
+        if (e != error.OutOfMemory and hasDuplicate(keys.items)) return error.DuplicateKey;
+        return e;
+    };
+    if (hasDuplicate(keys.items)) return error.DuplicateKey;
+
+    return .{ .records = try records.toOwnedSlice(allocator) };
+}
+
+fn readRecords(
+    allocator: Allocator,
+    bytes: []const u8,
+    offset: *usize,
+    records: *std.ArrayList(Record),
+    keys: *std.ArrayList([]const u8),
+) ParseError!void {
     while (true) {
         const keylen = try readCompactSizeAdvance(bytes, offset);
         if (keylen == 0) break; // 0x00 map separator
         const key = try readBytes(bytes, offset, keylen);
-
-        if (seen.contains(key)) return error.DuplicateKey;
-        try seen.put(allocator, key, {});
+        try keys.append(allocator, key);
 
         const vallen = try readCompactSizeAdvance(bytes, offset);
         const value = try readBytes(bytes, offset, vallen);
@@ -497,8 +516,29 @@ fn parseMap(allocator: Allocator, bytes: []const u8, offset: *usize) ParseError!
             .value = value,
         });
     }
+}
 
-    return .{ .records = try records.toOwnedSlice(allocator) };
+/// Key comparisons the duplicate checks made, counted in test builds only: a
+/// test bounds it to pin that no record set makes them quadratic.
+threadlocal var test_compares: usize = 0;
+
+fn countCompare() void {
+    if (@import("builtin").is_test) test_compares += 1;
+}
+
+fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
+    countCompare();
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Whether two of `keys` are equal; reorders them.
+fn hasDuplicate(keys: [][]const u8) bool {
+    std.mem.sort([]const u8, keys, {}, lessThanBytes);
+    var i: usize = 1;
+    while (i < keys.len) : (i += 1) {
+        if (std.mem.eql(u8, keys[i - 1], keys[i])) return true;
+    }
+    return false;
 }
 
 pub fn requireNoKeyData(r: Record) RecordError!void {
@@ -791,25 +831,6 @@ fn keysEqual(a: Record, b: Record) bool {
     return a.keytype == b.keytype and std.mem.eql(u8, a.keydata, b.keydata);
 }
 
-/// Hashes/compares a `Record` by its key only (`keytype`+`keydata`, matching
-/// `keysEqual`) — lets `mergeMaps` dedup with a real hash set instead of an
-/// O(n) `containsKey` scan per record of `b` (parseMap's `seen` does the same
-/// job with a `StringHashMapUnmanaged` because it already has the raw
-/// concatenated key bytes on hand; here the key is split across two fields,
-/// so a small `Context` is the natural equivalent instead of allocating a
-/// synthetic concatenated key just to reuse `StringHashMapUnmanaged`).
-const RecordKeyContext = struct {
-    pub fn hash(_: RecordKeyContext, r: Record) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&r.keytype));
-        h.update(r.keydata);
-        return h.final();
-    }
-    pub fn eql(_: RecordKeyContext, a: Record, b: Record) bool {
-        return keysEqual(a, b);
-    }
-};
-
 /// Byte-lexicographic order of the raw key (encoded keytype ++ keydata) —
 /// matches BIP174's own worked Combiner example ("A combiner which orders
 /// keys lexicographically"). CompactSize's width-by-value-range encoding
@@ -828,24 +849,30 @@ fn lessThanKey(_: void, a: Record, b: Record) bool {
     return std.mem.lessThan(u8, a.keydata, b.keydata);
 }
 
+const Sourced = struct { record: Record, from_b: bool };
+
+fn lessThanSourced(_: void, a: Sourced, b: Sourced) bool {
+    countCompare();
+    return lessThanKey({}, a.record, b.record);
+}
+
+/// Every record of `a`, and of `b` those whose key is new, in key order. By
+/// sorting, not by a hash set: the keys come from the two files.
 fn mergeMaps(allocator: Allocator, a: Map, b: Map) Allocator.Error!Map {
+    var all: std.ArrayList(Sourced) = .empty;
+    defer all.deinit(allocator);
+    try all.ensureTotalCapacity(allocator, a.records.len + b.records.len);
+    for (a.records) |r| all.appendAssumeCapacity(.{ .record = r, .from_b = false });
+    for (b.records) |r| all.appendAssumeCapacity(.{ .record = r, .from_b = true });
+    // Stable, so among equal keys `a`'s records stay first.
+    std.mem.sort(Sourced, all.items, {}, lessThanSourced);
+
     var list: std.ArrayList(Record) = .empty;
     errdefer list.deinit(allocator);
-
-    var seen: std.HashMapUnmanaged(Record, void, RecordKeyContext, std.hash_map.default_max_load_percentage) = .empty;
-    defer seen.deinit(allocator);
-
-    for (a.records) |r| {
-        try list.append(allocator, r);
-        try seen.put(allocator, r, {});
+    for (all.items, 0..) |s, i| {
+        if (s.from_b and i != 0 and keysEqual(all.items[i - 1].record, s.record)) continue;
+        try list.append(allocator, s.record);
     }
-    for (b.records) |r| {
-        if (!seen.contains(r)) {
-            try list.append(allocator, r);
-            try seen.put(allocator, r, {});
-        }
-    }
-    std.mem.sort(Record, list.items, {}, lessThanKey);
     return .{ .records = try list.toOwnedSlice(allocator) };
 }
 
@@ -1762,4 +1789,71 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "hash flooding: a map's duplicate check and the combiner take n log n comparisons" {
+    const gpa = std.testing.allocator;
+    const n = 4096;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    // One map of unknown records, keys in an order a sort cannot use.
+    for (0..n) |i| {
+        var rec: [5]u8 = .{ 3, 0xf0, 0, 0, 0 };
+        std.mem.writeInt(u16, rec[2..4], @intCast((i * 2053) % n), .big);
+        try map.appendSlice(gpa, &rec); // keylen 3, key, vallen 0
+    }
+    try map.append(gpa, 0);
+
+    test_compares = 0;
+    var offset: usize = 0;
+    var m = try parseMap(gpa, map.items, &offset);
+    defer m.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, n), m.records.len);
+    // log2(4096) = 12
+    try std.testing.expect(test_compares >= n - 1 and test_compares <= 2 * 12 * n);
+
+    test_compares = 0;
+    var merged = try mergeMaps(gpa, m, m);
+    defer merged.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, n), merged.records.len);
+    try std.testing.expect(test_compares >= n - 1 and test_compares <= 4 * 13 * n);
+}
+
+test "parse: a repeated key is reported ahead of a later defect of the same map" {
+    const gpa = std.testing.allocator;
+    // Two records with key 0xf0, then a record cut off inside its value.
+    const bytes = [_]u8{ 1, 0xf0, 0, 1, 0xf0, 0, 1, 0xf1, 9 };
+    var offset: usize = 0;
+    try std.testing.expectError(error.DuplicateKey, parseMap(gpa, &bytes, &offset));
+    offset = 0;
+    try std.testing.expectError(error.DuplicateKey, parseMap(gpa, bytes[0..6], &offset));
+}
+
+test "parseMap: running out of memory past a repeated key reports OutOfMemory" {
+    const gpa = std.testing.allocator;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    // Two records with one key, then enough others to make the lists grow.
+    for (0..200) |i| try map.appendSlice(gpa, &.{ 2, 0xf0, @intCast(i -| 1), 0 });
+    try map.append(gpa, 0);
+    var saw_induced = false;
+    for (0..64) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var offset: usize = 0;
+        const result = parseMap(failing.allocator(), map.items, &offset);
+        if (failing.has_induced_failure) {
+            saw_induced = true;
+            try std.testing.expectError(error.OutOfMemory, result);
+        } else try std.testing.expectError(error.DuplicateKey, result);
+    }
+    try std.testing.expect(saw_induced);
+}
+
+test "mergeMaps keeps every record of the first map" {
+    const a = std.testing.allocator;
+    var ra = [_]Record{ .{ .keytype = 5, .keydata = &.{}, .value = &.{1} }, .{ .keytype = 5, .keydata = &.{}, .value = &.{2} } };
+    var rb = [_]Record{.{ .keytype = 5, .keydata = &.{}, .value = &.{3} }};
+    var merged = try mergeMaps(a, .{ .records = &ra }, .{ .records = &rb });
+    defer merged.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), merged.records.len);
 }

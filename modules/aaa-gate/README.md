@@ -268,7 +268,7 @@ header values out of your request type remains yours.
   `on_audit` on every single denial. Responses are never
   throttled — every denied request still gets its 401. The store is
   bounded (`throttle_max_keys`, default 1024, LRU eviction; evicting a
-  key may drop its pending fold count — bounded memory wins). The map hash is seeded per instance (`Options.io`, or
+  key may drop its pending fold count — bounded memory wins). The map hash is keyed per instance (`Options.io`, or
   `Options.throttle_seed` to pin it) so crafted keys cannot collide on purpose. Clock
   injected via `Options.clock` (POSIX `clock_gettime(MONOTONIC)` /
   QueryPerformanceCounter by default) for deterministic tests. On

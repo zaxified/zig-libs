@@ -4,6 +4,10 @@
 //! the mutant of its finding ID (see the sweep report).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
+
+/// A fixed hash key: placement and admission the same in every run.
+const test_key: keyedhash.Key = .{ .bytes = "ramcache-testkey".* };
 const testing = std.testing;
 const root = @import("root.zig");
 const Cache = root.Cache;
@@ -16,7 +20,7 @@ test "Options.max_entries near the top of usize degrades instead of overflowing 
     // of them; the cache must fall back to plain LRU and keep working.
     const sizes = [_]usize{ std.math.maxInt(usize), 1 << 61, 1 << 60 };
     for (sizes) |max_entries| {
-        var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = max_entries });
+        var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = max_entries });
         defer c.deinit();
         for (0..40) |i| {
             var kb: [8]u8 = undefined;
@@ -34,7 +38,7 @@ test "Options.max_entries near the top of usize degrades instead of overflowing 
 }
 
 test "a pin count at its ceiling refuses the next borrow instead of wrapping (sweep RC-2)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
     defer c.deinit();
     c.put("k", "v", 0, 0, 0);
     const b = c.pin("k", 0, 0).?;
@@ -49,7 +53,7 @@ test "a pin count at its ceiling refuses the next borrow instead of wrapping (sw
 }
 
 test "a second release of a live entry's borrow is ignored (sweep RC-2)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 4 });
     defer c.deinit();
     c.put("k", "v", 0, 0, 0);
     const b = c.pin("k", 0, 0).?;
@@ -97,6 +101,7 @@ test "clear: an on_evict hook that reads the cache never sees a freed entry (swe
     const keys = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
     var probe = Probe{ .cache = undefined, .keys = &keys };
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 64,
         .on_evict = Probe.onEvict,
@@ -118,6 +123,7 @@ test "drainDirty and replace hooks may read and clean the cache (sweep RC-3)" {
     const keys = [_][]const u8{ "a", "b" };
     var probe = Probe{ .cache = undefined, .keys = &keys };
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 64,
         .on_evict = Probe.onEvict,
@@ -149,7 +155,7 @@ test "drainDirty and replace hooks may read and clean the cache (sweep RC-3)" {
 }
 
 test "a key longer than max_key_len is refused everywhere, a key at the limit is stored (sweep RC-4)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16, .max_key_len = 64 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .max_key_len = 64 });
     defer c.deinit();
     const ok: []const u8 = &@as([64]u8, @splat('k'));
     const long: []const u8 = &@as([65]u8, @splat('k'));
@@ -176,7 +182,7 @@ test "a key longer than max_key_len is refused everywhere, a key at the limit is
 }
 
 test "default max_key_len is 4096 (sweep RC-4)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
     defer c.deinit();
     c.put(&@as([4096]u8, @splat('a')), "v", 0, 0, 0);
     c.put(&@as([4097]u8, @splat('b')), "v", 0, 0, 0);
@@ -184,7 +190,7 @@ test "default max_key_len is 4096 (sweep RC-4)" {
 }
 
 fn removeMatchingVisits(n: usize) !u64 {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = n * 2 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = n * 2 });
     defer c.deinit();
     var kb: [24]u8 = undefined;
     for (0..n) |i| c.put(std.mem.print(&kb, "p{d}", .{i}) catch unreachable, "v", 0, 0, 0);
@@ -204,7 +210,7 @@ test "removeMatching is linear in the matches, not quadratic (sweep RC-6)" {
 }
 
 test "removeMatching still reaches borrowed entries and non-queued reservations (sweep RC-6)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 64 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 64 });
     defer c.deinit();
     c.put("p1", "a", 0, 0, 0);
     c.put("p2", "b", 0, 0, 0);
@@ -267,6 +273,7 @@ const ClimbProbe = struct {
 test "adaptive window: a hook's get on the sample boundary does not move the admission candidate (sweep REV-RC-1)" {
     var probe = ClimbProbe{ .cache = undefined };
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 400,
         .adaptive_window = true,
@@ -308,6 +315,7 @@ const StaleProbe = struct {
 test "a hook's get/pin on a stale entry misses without dropping it (sweep REV-RC-2)" {
     var probe = StaleProbe{ .cache = undefined };
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = StaleProbe.onEvict,
@@ -329,7 +337,7 @@ test "a hook's get/pin on a stale entry misses without dropping it (sweep REV-RC
 }
 
 test "reserve and pin are refused past max_pinned_bytes, accepted after a release (sweep REV-RC-3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 100, .max_entries = 16 }); // cap = max_bytes
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 100, .max_entries = 16 }); // cap = max_bytes
     defer c.deinit();
     const f1 = c.reserve("a", 60, 0, 0, 0).?;
     try testing.expectEqual(@as(usize, 60), c.pinned_bytes);
@@ -345,7 +353,7 @@ test "reserve and pin are refused past max_pinned_bytes, accepted after a releas
 }
 
 test "pin counts resident entries against max_pinned_bytes (sweep REV-RC-3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 70 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 70 });
     defer c.deinit();
     c.put("p1", &@as([40]u8, @splat('x')), 0, 0, 0);
     c.put("p2", &@as([40]u8, @splat('y')), 0, 0, 0);
@@ -358,14 +366,14 @@ test "pin counts resident entries against max_pinned_bytes (sweep REV-RC-3)" {
 }
 
 test "a custom max_pinned_bytes overrides max_bytes (sweep REV-RC-3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 100, .max_entries = 16, .max_pinned_bytes = 10 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 100, .max_entries = 16, .max_pinned_bytes = 10 });
     defer c.deinit();
     try testing.expect(c.reserve("a", 11, 0, 0, 0) == null);
     c.release(c.commit(c.reserve("a", 10, 0, 0, 0).?));
 }
 
 test "overwriting a pinned key over and over cannot park more than the cap (sweep REV-RC-3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 250 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 250 });
     defer c.deinit();
     var held: [8]?Cache.Borrow = @splat(null);
     var refused: usize = 0;
@@ -384,7 +392,7 @@ test "overwriting a pinned key over and over cannot park more than the cap (swee
 }
 
 test "discard of a doomed or single reservation keeps pinned_bytes exact (sweep REV-RC-3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1000, .max_entries = 16 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1000, .max_entries = 16 });
     defer c.deinit();
     const f = c.reserve("r", 30, 0, 0, 0).?;
     c.discard(f);
@@ -423,6 +431,7 @@ const ReorderProbe = struct {
 test "removeMatching with an on_evict hook that reorders the queues still removes every match (sweep audit GQ-B1)" {
     var probe = ReorderProbe{ .cache = undefined };
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 64,
         .on_evict = ReorderProbe.onEvict,
@@ -440,7 +449,7 @@ test "removeMatching with an on_evict hook that reorders the queues still remove
 test "discard of a reservation that gained a second pin parks it and the last release frees it (sweep audit GQ-B2)" {
     // The `pins != 1` branch is unreachable through the public API (an unfilled
     // entry is a miss for `pin`); forge the second pin to pin the bookkeeping.
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1000, .max_entries = 16 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1000, .max_entries = 16 });
     defer c.deinit();
     const f = c.reserve("r", 30, 0, 0, 0).?;
     f.node.pins = 2;
@@ -455,7 +464,7 @@ test "discard of a reservation that gained a second pin parks it and the last re
 }
 
 test "pin accepts a borrow that lands exactly on max_pinned_bytes (sweep audit GQ-B3)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 80 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1000, .max_entries = 16, .max_pinned_bytes = 80 });
     defer c.deinit();
     c.put("p1", &@as([40]u8, @splat('x')), 0, 0, 0);
     c.put("p2", &@as([40]u8, @splat('y')), 0, 0, 0);
@@ -467,7 +476,7 @@ test "pin accepts a borrow that lands exactly on max_pinned_bytes (sweep audit G
 }
 
 test "drainDirty: a callback's get on a stale entry misses without dropping it, and the flag is restored (sweep audit GQ-B4)" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
     defer c.deinit();
     c.put("ttl", "v", 0, 10, 0); // expired at t=100
     c.put("other", "v", 0, 0, 0);

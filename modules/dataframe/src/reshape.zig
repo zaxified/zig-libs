@@ -7,6 +7,7 @@
 //! work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const keys = @import("keys.zig");
@@ -525,7 +526,7 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
             try data.append(a, .{ .int = .{ .values = bits } });
         }
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols.items) |c| {
         const gop = try seen.getOrPut(a, c.name);
@@ -771,7 +772,7 @@ pub fn matchToSchema(a: std.mem.Allocator, f: Frame, schema: []const Column, spe
         cd.* = r.data[0];
     }
     if (spec.extra_columns == .raise) {
-        var in_schema: std.StringHashMapUnmanaged(void) = .empty;
+        var in_schema: keyedhash.StringMap(void) = .empty;
         defer in_schema.deinit(a);
         for (schema) |s| try in_schema.put(a, s.name, {});
         for (f.columns) |c| {
@@ -788,7 +789,7 @@ pub fn matchToSchema(a: std.mem.Allocator, f: Frame, schema: []const Column, spe
             d.* = .nulls;
         }
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols) |c| {
         const gop = try seen.getOrPut(a, c.name);
@@ -1028,7 +1029,7 @@ pub fn wideToLong(a: std.mem.Allocator, f: Frame, spec: WideToLongSpec) WideToLo
     var suffixes: std.ArrayList([]const u8) = .empty;
     // Suffix -> its index in `suffixes` (a hash, not a scan: many suffix columns made this
     // quadratic, review W10R-2).
-    var suffix_at: std.StringHashMapUnmanaged(usize) = .empty;
+    var suffix_at: keyedhash.StringMap(usize) = .empty;
     defer suffix_at.deinit(a);
     var is_value = try a.alloc(bool, f.columns.len);
     @memset(is_value, false);
@@ -1178,7 +1179,7 @@ pub fn wideToLong(a: std.mem.Allocator, f: Frame, spec: WideToLongSpec) WideToLo
 
 /// `error.DuplicateColumn` when two result columns share a name (a result must be addressable).
 fn rejectDuplicateNames(a: std.mem.Allocator, cols: []const Column) Error!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols) |c| if ((try seen.getOrPut(a, c.name)).found_existing) return error.DuplicateColumn;
 }

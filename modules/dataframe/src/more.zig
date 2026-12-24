@@ -6,6 +6,7 @@
 //! in `more_test.zig`, and their specs have that verb's fields and defaults.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const keys = @import("keys.zig");
@@ -184,7 +185,7 @@ pub fn concatByName(a: std.mem.Allocator, frames: []const Frame) ConcatError!Fra
 pub const ConcatError = Error || error{SchemaMismatch};
 
 fn concatImpl(a: std.mem.Allocator, frames: []const Frame, comptime typed: bool) ConcatError!Frame {
-    var names: std.StringArrayHashMapUnmanaged(Column) = .empty;
+    var names: keyedhash.StringArrayMap(Column) = .empty;
     var total: usize = 0;
     // One name lookup per frame, not a scan of its columns per output column (sweep S2-6).
     const maps = try a.alloc(fm.NameIndex, frames.len);
@@ -916,7 +917,7 @@ pub fn describeWith(a: std.mem.Allocator, f: Frame, spec: DescribeSpec) Describe
     // The row names: first appearance across the columns (a hash set keeps this linear).
     var rows: std.ArrayList([]const u8) = .empty;
     defer rows.deinit(a);
-    var row_of: std.StringHashMapUnmanaged(usize) = .empty;
+    var row_of: keyedhash.StringMap(usize) = .empty;
     defer row_of.deinit(a);
     for (per) |list| {
         for (list.items) |st| {
@@ -1550,7 +1551,7 @@ fn numericType(t: ColumnType) bool {
 fn checkLabels(a: std.mem.Allocator, labels: []const []const u8, bins: usize) BinError!void {
     if (labels.len == 0) return;
     if (labels.len != bins) return error.BadLabels;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (labels) |l| if ((try seen.getOrPut(a, l)).found_existing) return error.BadLabels;
 }
@@ -2255,7 +2256,7 @@ pub fn resample(a: std.mem.Allocator, f: Frame, spec: ResampleSpec) Error!Frame 
     const vcol = f.columnAt(vi);
     const is_ts = f.columns[di].type == .timestamp;
 
-    var buckets: std.StringArrayHashMapUnmanaged(ResAcc) = .empty;
+    var buckets: keyedhash.StringArrayMap(ResAcc) = .empty;
     for (0..f.len) |ri| {
         const date = cellDate(is_ts, dcol.get(ri)) orelse continue;
         const label = try bucketLabel(a, date, spec.freq);

@@ -3,8 +3,8 @@
 the anchor; GLib is LGPL, only run).
 
     hw run -- env INI_WRITER_DUMP=.zig-cache/ini-writer.tsv \
-        zig test -fllvm --test-filter 'writer oracle' --dep testkit \
-        -Mroot=modules/ini/src/root.zig -Mtestkit=modules/testkit/src/root.zig
+        zig test -fllvm --test-filter 'writer oracle' --dep testkit --dep keyedhash \
+        -Mroot=modules/ini/src/root.zig -Mtestkit=modules/testkit/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig
     python3 modules/ini/tools/writer_oracle.py .zig-cache/ini-writer.tsv
 
 Each line of the dump holds a dialect, a source text, `Document.write`'s output

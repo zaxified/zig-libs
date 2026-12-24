@@ -11,7 +11,7 @@
 // after one warm-up; the reader's allocator is `smp_allocator`.
 //
 //   zig build-exe -O ReleaseFast -lc -lexpat --dep xml -Mmain=modules/xml/tools/bench_reader.zig \
-//       -Mxml=modules/xml/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/bench_reader
+//       --dep keyedhash -Mxml=modules/xml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/bench_reader
 //   <scratch>/bench_reader
 
 const std = @import("std");

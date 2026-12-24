@@ -7,7 +7,7 @@
 // and compares their canonical forms. Not part of `zig build`.
 //
 //   zig build-exe -O ReleaseSafe --dep xml -Mmain=modules/xml/tools/writer_oracle.zig \
-//       -Mxml=modules/xml/src/root.zig -femit-bin=<scratch>/writer_oracle
+//       --dep keyedhash -Mxml=modules/xml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig -femit-bin=<scratch>/writer_oracle
 //   python3 modules/xml/tools/writer_oracle.py <scratch>/writer_oracle <scratch>/out
 const std = @import("std");
 const xml = @import("xml");

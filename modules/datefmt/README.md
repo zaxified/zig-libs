@@ -172,11 +172,11 @@ const d = try datefmt.parseLocale("5. prosinec 26", cs, .{});    // 2026-12-05
 const e = try datefmt.parseLocale("5. 12.", cs, .{ .default_year = 2027 });
 ```
 
-Every locale Babel 2.17 knows (1066): CLDR's short/medium/long/full patterns, month names (format and stand-alone),
-weekday and era names (`LocaleDates.monthName`, `dayName`, `eraName`). `formatPattern` takes a CLDR pattern of your own.
+Every locale Babel 2.17 knows (1066): CLDR's short/medium/long/full patterns, month and weekday names (format and stand-alone, wide
+and abbreviated), era names (`LocaleDates.monthName`, `dayName`, `eraName`). `formatPattern` takes a CLDR pattern of your own.
 `parseLocale` reads the locale's numeric order, month names in any case and grammatical case, ISO dates, two-digit
 years (`century_start`) and dates without a year (`default_year`). Checked against Babel's `format_date`/`parse_date`;
-every locale's every style reads back.
+every locale's every style reads back. The names are ICU's in all 82 languages compared.
 Punctuation before the date is refused (`– 31.1.2026`, `-31.1.2026`), after it ignored. `isPartialLocale` tells whether typed text can still become such a date (a
 date field's keystroke check: `5. pros` yes, `5. 13. 2026` no). Week data of the locale's region:
 

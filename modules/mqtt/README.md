@@ -73,6 +73,12 @@ transport-agnostic client and a broker, all fully offline-testable.
     in tests. `broker.TcpServer` is an optional `std.Io.net` accept loop
     (thread-per-connection); tests never listen or dial.
 
+    Clients choose topic filters and names, so the broker's tables are hashed
+    with `keyedhash`: `Broker.init` takes `Key.local()`, and `TcpServer.init`
+    replaces it with a random key from its `Io` while the broker holds no
+    subscription. An own accept loop gets no `.random(io)` key and stays on
+    `Key.local()`.
+
     `Connection.clientId()` / `usernameOpt()` / `keepAlive()` / `willOpt()` are
     what a bridge reads off a session it is mirroring; the password is not among
     them on purpose — a consumer that needs it already receives it in

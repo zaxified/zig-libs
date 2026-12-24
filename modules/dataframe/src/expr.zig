@@ -24,6 +24,7 @@
 //!   case functions then treat as bytes too; see SPEC, "Unicode text").
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const dtype = @import("dtype.zig");
 const ds = @import("value.zig");
 const fm = @import("frame.zig");
@@ -1143,7 +1144,7 @@ const Compiler = struct {
         const decl = c.f.columns[ci];
         // The declared fields by name, looked up once each (`innerAt` scans on a miss, so a
         // lookup per field was fields x declared: sweep A-7).
-        var declared: std.StringHashMapUnmanaged(Column) = .empty;
+        var declared: keyedhash.StringMap(Column) = .empty;
         defer declared.deinit(c.a);
         for (decl.inner) |ic| _ = try declared.getOrPutValue(c.a, ic.name, ic);
         const cols = try c.a.alloc(Column, sc.names.len);
@@ -1151,7 +1152,7 @@ const Compiler = struct {
             const d: ?Column = if (i < decl.inner.len and std.mem.eql(u8, decl.inner[i].name, nm)) decl.inner[i] else declared.get(nm);
             o.* = d orelse .{ .name = nm, .type = nv.storageType(if (i < sc.children.len) sc.children[i] else .nulls) };
         }
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: keyedhash.StringMap(void) = .empty;
         defer seen.deinit(c.a);
         const progs = try c.a.alloc(Program, fields.len);
         for (fields, progs) |*nf, *pr| {
@@ -1163,7 +1164,7 @@ const Compiler = struct {
         var names: std.ArrayList([]const u8) = .empty;
         var src: std.ArrayList(FieldSrc) = .empty;
         // Name to its position in `names`, the first one when a name repeats (`std.mem.eql` scan's answer).
-        var at_of: std.StringHashMapUnmanaged(usize) = .empty;
+        var at_of: keyedhash.StringMap(usize) = .empty;
         defer at_of.deinit(c.a);
         if (keep) for (sc.names, 0..) |nm, i| {
             _ = try at_of.getOrPutValue(c.a, nm, names.items.len);
@@ -1685,7 +1686,7 @@ const Compiler = struct {
                 if (fs.len == 0) return error.BadExpr;
                 if (fs.len > max_nodes) return error.ExprTooLarge;
                 const names = try c.a.alloc([]const u8, fs.len);
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                var seen: keyedhash.StringMap(void) = .empty;
                 defer seen.deinit(c.a);
                 for (fs, names) |*nf, *n| {
                     if ((try seen.getOrPut(c.a, nf.name)).found_existing) return error.BadExpr;
@@ -2101,7 +2102,7 @@ fn hasExtendedFlag(pat: []const u8) bool {
 
 /// `error.BadExpr` when a name appears twice.
 fn noDuplicateNames(a: std.mem.Allocator, names: []const []const u8) Error!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (names) |n| if ((try seen.getOrPut(a, n)).found_existing) return error.BadExpr;
 }
@@ -2670,7 +2671,7 @@ pub fn castMapCell(a: std.mem.Allocator, v: Value, value_ty: ?ColumnType, dedup:
     defer a.free(ks);
     const vs = try a.alloc(Value, n);
     defer a.free(vs);
-    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    var seen: keyedhash.StringMap(usize) = .empty;
     defer seen.deinit(a);
     var kb: std.ArrayList(u8) = .empty;
     defer kb.deinit(a);

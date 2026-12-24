@@ -8,7 +8,7 @@
 
 **Ahead:** feature — a read-only open beside a live writer in another process: kv's `Options.read_only` reads all 100 of 100 keys and, after `refresh`, the writer's later ones; rosedb, prologic/bitcask and nutsdb have no read-only open and refuse a second process (`directory is used by another process`, `database locked`, `the dir of db is locked`) (`tools/lead_probe`, probe P1) (measured 2026-10-25) · correctness — garbage appended to the active log (a write torn mid-record, 7 lengths × 20 seeds): kv opens with all 1000 keys and takes new writes in 140 of 140; rosedb v2.4.0 panics inside `Open` in 139 of 140 (`slice bounds out of range`, rosedblabs/wal segment.go:447), nutsdb refuses to open in 140 of 140 (`crc error`), prologic/bitcask without its close-time index file refuses in 140 of 140 (`unexpected EOF` / `key/value size is invalid`) (`tools/lead_probe`, probe P2) (measured 2026-10-25)
 
-**Audit:** review 2026-11-15 · mutation 2026-12-11 (774/825, 51 eq) · src c96fde558261dbbe
+**Audit:** review 2026-11-15 · mutation 2026-12-23 (777/828, 51 eq) · src edec3f6dd0f94c5c
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — key-value store (keyword review, 2026-10-07) · panic 2026-10-29 (hostile manifest/hint/data files: next_file_id and v1-active manifests Corrupt, hint expiry/size checked, replay allocates after the CRC, FsStorage handles total)
 
@@ -622,6 +622,16 @@ VOPR is the model-based fuzz. No constant-time claim (a key-value store).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 34 mutants, 32 killed, 2 equivalent, 0 open. Mutant 34 (the `syncData` EBADF fallback)
   is killed outside this module, by simio's kv pilot over a simulated file; two new tests.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `c96fde558261dbbe` → `edec3f6dd0f94c5c`.
+
+**Keys chosen to collide.** The keydir hashes with keyed SipHash
+(`keyedhash`): a random key from `Storage.io`, else one drawn from `Key.local`
+(its limits there). `std`'s maps hash with a fixed seed, and
+seeding the same hash does not help (some keys collide under every seed). The
+keydir's order therefore differs between runs; `merge` and `compact` sort by
+data file and offset, so what reaches the storage does not depend on it (the
+fault simulator relies on that).
 
 ## Performance
 

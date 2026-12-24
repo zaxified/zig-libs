@@ -31,6 +31,9 @@ pub const Options = struct {
 };
 
 pub const StreamsTransport = struct {
+    /// Calls of `peek` and `write` since `event`: a loop of the caller that does not end is a
+    /// failure here, not a hang.
+    calls: u32 = 0,
     streams: streams.Streams,
     /// What `event` says or said last.
     closed: ?Closed = null,
@@ -49,6 +52,7 @@ pub const StreamsTransport = struct {
     };
 
     pub fn event(t: *StreamsTransport) ?transport.Event {
+        t.calls = 0;
         if (t.told) return null;
         if (t.rejected and t.close_code == null) {
             t.rejected = false;
@@ -78,7 +82,13 @@ pub const StreamsTransport = struct {
         return t.streams.openStream(dir);
     }
 
+    fn called(t: *StreamsTransport) void {
+        t.calls += 1;
+        if (t.calls > 100_000) @panic("a loop over the transport does not end");
+    }
+
     pub fn peek(t: *StreamsTransport, id: StreamId) transport.ReadError!transport.Readable {
+        t.called();
         if (t.close_code != null) return error.UnknownStream;
         const r = try t.streams.peek(id);
         return .{ .bytes = r.bytes, .fin = r.fin };
@@ -89,6 +99,7 @@ pub const StreamsTransport = struct {
     }
 
     pub fn write(t: *StreamsTransport, id: StreamId, bytes: []const u8) transport.WriteError!usize {
+        t.called();
         if (t.closed != null) return error.UnknownStream;
         return t.streams.write(id, bytes);
     }

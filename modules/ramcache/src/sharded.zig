@@ -95,7 +95,7 @@
 //!
 //! One hash per key per operation (2026-10-25; was three to five): the shard
 //! is picked from bits 32 and up of the key's `Cache.Key` hash under this
-//! instance's seed, and the same hash goes on into the shard's map and
+//! instance's hash key, and the same hash goes on into the shard's map and
 //! sketch. The bits are disjoint by construction: the map indexes its slots
 //! with the low bits (a shard's map stays below 2^32 slots) and keeps the
 //! top 7 as fingerprints, and the sketch re-mixes the hash (`hashPair`)
@@ -106,11 +106,9 @@
 //!
 //! ## Adversarial key distribution — a liveness problem, not a hashing one
 //!
-//! `Cache`'s threat model says attacker-chosen keys are out of scope: unkeyed
-//! Wyhash degrades to collisions, which costs lookup time and nothing else.
-//! That reasoning does **not** carry over to this type, and it must not be
-//! read as if it did. Here the same input picks a *lock*. Keys ground to land
-//! on one shard cost:
+//! The one hash is SipHash-1-3 under a secret key (`Options.hash_key`), so keys
+//! that land on one shard or one map slot cannot be worked out from the source.
+//! Here such keys would also pick a *lock*:
 //!
 //!   * usable capacity — the other N−1 shards stay empty, so the cache holds
 //!     `cap / N`; and
@@ -118,16 +116,15 @@
 //!     than a single global mutex in that state (and, with a purely spinning
 //!     waiter, considerably worse — see `lockAcquire`).
 //!
-//! Two things answer it, and the second is the load-bearing one:
+//! Two things answer it:
 //!
-//!   1. The shard seed is **per instance**, not a public constant, so the
-//!      preimage of a shard cannot be ground out offline from the source. See
-//!      `deriveSeed` for the honest limits of that (it is ASLR plus a counter,
-//!      not a keyed MAC).
+//!   1. The key is secret. The default is `keyedhash.Key.local`
+//!      (its limits there); pass `.random(io)`
+//!      where an `Io` is at hand.
 //!   2. `lockAcquire` yields after a bounded spin, so the funnelled case
 //!      degrades to queueing rather than to N cores spinning at 100 % across
 //!      an eviction loop, an allocation or a caller callback. This holds even
-//!      if the seed is known — which, with no field privacy in the language,
+//!      if the key is known — which, with no field privacy in the language,
 //!      is the assumption to design against.
 //!
 //! ## Aggregate operations are not atomic across shards
@@ -220,6 +217,7 @@
 //! run before the first and after the last concurrent access.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -353,13 +351,12 @@ pub const Sharded = struct {
         /// The useful range is "a few times the number of writer threads";
         /// more shards buy less contention and cost admission quality.
         shards: usize = 16,
-        /// Seed for the shard hash. `null` (the default) derives a fresh,
-        /// per-instance seed — see `deriveSeed` for what that does and does
-        /// not buy. Set it explicitly only when shard placement has to be
-        /// reproducible across instances (a test, or a caller with a real
-        /// CSPRNG of its own); a hard-coded literal here is a public constant
-        /// again, with the funnelling property `deriveSeed` exists to remove.
-        shard_seed: ?u64 = null,
+        /// Secret of the key hash, per `Cache.Options.hash_key`; every shard
+        /// hashes under it. `null` (the default) takes one from `keyedhash.Key.local`
+        /// (). Set it to `.random(io)` where an
+        /// `Io` is at hand, or to a fixed value when shard placement has to be
+        /// reproducible (a test); a literal in public code is no secret.
+        hash_key: ?keyedhash.Key = null,
         /// Longest key a shard stores, per `Cache.Options.max_key_len`: a
         /// longer key is refused by `put` and misses on `get`. Key bytes are
         /// not counted in `max_bytes`, so this bounds the memory keys can take.
@@ -457,49 +454,13 @@ pub const Sharded = struct {
     /// power-of-two rounding.
     pub const max_shards: usize = 65536;
 
-    /// Base seed, distinct from a standalone `Cache`'s default
-    /// (`Options.hash_seed`, `0x2545F4914F6CDD1D`). This is only the *base* —
-    /// the live seed is this mixed with per-instance entropy by `deriveSeed`.
-    const shard_seed_base: u64 = 0x9AE16A3B2F90404F;
-
-    /// Process-wide instance counter, so two caches built back to back get
-    /// different seeds even if the allocator hands back the same address.
-    var seed_counter: std.atomic.Value(u64) = .init(0);
-
-    /// Derive this instance's shard-hash seed.
-    ///
-    /// **What this fixes.** With a public compile-time seed over an unkeyed
-    /// hash, the preimage of any shard is computable *offline*: read the
-    /// constant out of the source, grind keys, and every request you send lands
-    /// on shard 0. Usable capacity collapses to 1/N and every writer piles onto
-    /// one lock. Mixing in the shards allocation's address (ASLR) and an
-    /// instance counter means the attacker would have to solve that puzzle
-    /// against a seed it does not know, per process.
-    ///
-    /// **What this is not.** Not a keyed MAC and not a secret. `ramcache` is
-    /// `platform = .any` and takes no `Io`, so there is no portable syscall
-    /// entropy to draw on; ASLR plus a counter is what is available without
-    /// making the module Linux-only. And Zig has no field privacy — `sc.seed`
-    /// is right there for anything already inside the process. So this raises
-    /// the cost of the attack rather than closing it, which is exactly why it
-    /// is not the load-bearing half of the fix: `lockAcquire` is. Even with the
-    /// seed fully known, a funnelled key set now costs one shard's throughput
-    /// instead of pinning every core.
-    fn deriveSeed(anchor: usize) u64 {
-        var mix: [16]u8 = undefined;
-        std.mem.writeInt(u64, mix[0..8], @as(u64, anchor), .little);
-        std.mem.writeInt(u64, mix[8..16], seed_counter.fetchAdd(1, .monotonic), .little);
-        return shard_seed_base ^ std.hash.Wyhash.hash(shard_seed_base, &mix);
-    }
-
     alloc: Allocator,
     shards: []Shard,
     mask: u64,
-    /// This instance's key-hash seed — `Options.shard_seed` verbatim when
-    /// given, otherwise `deriveSeed`'s per-instance value. Every shard's
-    /// `Cache` hashes with it too (`Options.hash_seed`), so the one hash that
+    /// `Options.hash_key`, or the one `init` took from the address of the
+    /// shard array. Every shard's `Cache` hashes under it, so the one hash that
     /// picks the shard is the one the shard's map and sketch use.
-    seed: u64,
+    hash_key: keyedhash.Key,
     /// The per-shard caps actually handed to each `Cache` — exposed because
     /// they, not `Options`, are what eviction enforces.
     per_shard_max_bytes: usize,
@@ -527,7 +488,7 @@ pub const Sharded = struct {
         const per_entries = options.max_entries / n;
 
         const shards = try alloc.alloc(Shard, n);
-        const seed = options.shard_seed orelse deriveSeed(@intFromPtr(shards.ptr));
+        const hash_key = options.hash_key orelse keyedhash.Key.local();
         for (shards) |*s| {
             s.* = .{
                 .cache = Cache.init(alloc, .{
@@ -538,7 +499,7 @@ pub const Sharded = struct {
                     .on_evict_ctx = &s.hook,
                     .idle_ttl_ns = options.idle_ttl_ns,
                     .adaptive_window = options.adaptive_window,
-                    .hash_seed = seed,
+                    .hash_key = hash_key,
                     .max_key_len = options.max_key_len,
                 }),
             };
@@ -548,7 +509,7 @@ pub const Sharded = struct {
             .alloc = alloc,
             .shards = shards,
             .mask = n - 1,
-            .seed = seed,
+            .hash_key = hash_key,
             .per_shard_max_bytes = per_bytes,
             .per_shard_max_entries = per_entries,
         };
@@ -565,9 +526,9 @@ pub const Sharded = struct {
     }
 
     /// The shard `key` lives in. A pure function of the key bytes **and this
-    /// instance's seed** — which is what makes "no state is shared between
+    /// instance's hash key** — which is what makes "no state is shared between
     /// shards" true by construction, and what stops the shard a key lands in
-    /// from being computable from the source alone (see `deriveSeed`).
+    /// from being computable from the source alone.
     /// Public because a skewed key distribution is a real operational
     /// question, and `shardStats` is how you answer it.
     pub fn shardIndex(self: *const Sharded, key: []const u8) usize {
@@ -576,7 +537,7 @@ pub const Sharded = struct {
 
     /// `key` hashed once, as every shard's `Cache.keyFor` would hash it.
     fn keyFor(self: *const Sharded, key: []const u8) Cache.Key {
-        return .{ .bytes = key, .hash = std.hash.Wyhash.hash(self.seed, key) };
+        return .{ .bytes = key, .hash = self.hash_key.hash(key) };
     }
 
     /// The shard of a key hash: bits 32 and up (see the module doc for why
@@ -1095,30 +1056,14 @@ test "the DELIVERED defaults: 16 shards, and the caps divided by 16" {
     try testing.expectEqual(@as(usize, 65536), sc.per_shard_max_bytes); // 1 MiB / 16
 }
 
-test "the shard seed: pinned base, distinct from a Cache's default, freshly derived per instance" {
-    // (a) The delivered base, as a literal, distinct from a standalone
-    //     `Cache`'s default `hash_seed` (`0x2545F4914F6CDD1D`). Until
-    //     2026-10-25 the sketch hashed with that constant and the shard with
-    //     this one, so the distinction kept a shard's keys from sharing
-    //     doorkeeper bits; the one shared hash now gets the same spread from
-    //     disjoint bits (`shardOf`, `hashPair`), pinned in root.zig's
-    //     "one hash" test.
-    try testing.expectEqual(@as(u64, 0x9AE16A3B2F90404F), Sharded.shard_seed_base);
-    try testing.expect(Sharded.shard_seed_base != 0);
-    try testing.expect(Sharded.shard_seed_base != 0x2545F4914F6CDD1D);
-
-    // (b) ...and the seed a cache actually hashes with is NOT that constant.
-    //     Two instances built from identical options must disagree about where
-    //     a key lives, or the preimage of a shard is grindable offline from
-    //     the source and every attacker key lands on shard 0.
+test "the hash key: fresh per instance by default, verbatim when given" {
+    // Two instances built from identical options must disagree about where a
+    // key lives, or the preimage of a shard is searchable offline.
     var a = try testSharded(1 << 20, 4096, 8);
     defer a.deinit();
     var b = try testSharded(1 << 20, 4096, 8);
     defer b.deinit();
-    try testing.expect(a.seed != b.seed);
-    try testing.expect(a.seed != Sharded.shard_seed_base);
-    try testing.expect(a.seed != 0 and a.seed != 0x2545F4914F6CDD1D);
-    // It has to move keys, not merely differ as a number.
+    try testing.expect(!std.mem.eql(u8, &a.hash_key.bytes, &b.hash_key.bytes));
     var kbuf: [16]u8 = undefined;
     var differ: usize = 0;
     var i: usize = 0;
@@ -1126,15 +1071,14 @@ test "the shard seed: pinned base, distinct from a Cache's default, freshly deri
         const key = std.mem.print(&kbuf, "key{d}", .{i}) catch unreachable;
         if (a.shardIndex(key) != b.shardIndex(key)) differ += 1;
     }
-    try testing.expect(differ > 128); // two independent seeds over 8 shards: ~7/8
+    try testing.expect(differ > 128); // two independent keys over 8 shards: ~7/8
 
-    // (c) The escape hatch works and is exact: an explicit seed is used
-    //     verbatim, so placement is reproducible for callers that need it.
-    var x = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 8, .shard_seed = 0xDEADBEEF });
+    const given: keyedhash.Key = .{ .bytes = @splat(0xde) };
+    var x = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 8, .hash_key = given });
     defer x.deinit();
-    var y = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 8, .shard_seed = 0xDEADBEEF });
+    var y = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 8, .hash_key = given });
     defer y.deinit();
-    try testing.expectEqual(@as(u64, 0xDEADBEEF), x.seed);
+    try testing.expectEqualSlices(u8, &given.bytes, &x.hash_key.bytes);
     i = 0;
     while (i < 256) : (i += 1) {
         const key = std.mem.print(&kbuf, "key{d}", .{i}) catch unreachable;
@@ -1972,12 +1916,6 @@ test "stats() sums admissions, rejections, expired and evictions too -- with non
     inline for (@typeInfo(Stats).@"struct".field_names) |fname| {
         try testing.expectEqual(@field(sum, fname), @field(agg, fname));
     }
-}
-
-test "deriveSeed gives two different seeds for the same anchor address" {
-    // Doc on `seed_counter`: two caches built back to back get different
-    // seeds "even if the allocator hands back the same address".
-    try testing.expect(Sharded.deriveSeed(0x1000) != Sharded.deriveSeed(0x1000));
 }
 
 // ── getOrLoad (single-flight) and time-to-idle ───────────────────────────────

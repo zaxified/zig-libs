@@ -8,7 +8,7 @@
 // yaml-test-suite's `in.json`.
 //
 //   zig build-exe -O ReleaseSafe --dep yaml -Mmain=modules/yaml/tools/emit_oracle.zig \
-//       -Myaml=modules/yaml/src/root.zig -femit-bin=<scratch>/emit_oracle
+//       --dep keyedhash -Myaml=modules/yaml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig -femit-bin=<scratch>/emit_oracle
 //   python3 modules/yaml/tools/emit_oracle.py <scratch>/emit_oracle <suite-dir>
 const std = @import("std");
 const yaml = @import("yaml");

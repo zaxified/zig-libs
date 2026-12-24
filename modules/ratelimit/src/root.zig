@@ -58,6 +58,7 @@
 //! (`clientIp`, Express `trust proxy` shape). `.none` keys by the peer alone.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const testkit = @import("testkit");
 const builtin = @import("builtin");
@@ -80,7 +81,7 @@ pub const meta = .{
     // O(1) critical section); the bare `TokenBucket` is single_owner.
     .concurrency = .threadsafe,
     .model_after = "Go golang.org/x/time/rate (token bucket) + nginx limit_req (keyed store)",
-    .deps = .{ "router", "http", "netaddr", "clock" },
+    .deps = .{ "router", "http", "netaddr", "clock", "keyedhash" },
 };
 
 const Allocator = std.mem.Allocator;
@@ -509,6 +510,11 @@ pub const Options = struct {
     /// deliberately collide into one bucket — a coarser key, not a bypass.
     /// Must be ≥ 1.
     max_key_len: usize = 128,
+    /// The key of the store's SipHash (`keyedhash`): the client keys must not
+    /// be able to collide on purpose. A `Limiter` has no `Io`, so give it
+    /// `keyedhash.Key.random(io)` where you have one. Null =
+    /// `keyedhash.Key.local()` (read its limits there).
+    hash_key: ?keyedhash.Key = null,
     /// The `forwarded_ip` key (and the `header` source's fallback to it) of
     /// an IPv6 client is its first `v6_key_bits` bits: one end site
     /// usually holds a whole /64 and can rotate through it, so a per-address
@@ -572,6 +578,8 @@ pub const Limiter = struct {
     /// inside the entry's own allocation): a set of pointers, so a probe
     /// reads one dense 8-byte slot and then the entry it names.
     map: std.HashMapUnmanaged(*Entry, void, EntryContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The map's hash key: `Options.hash_key`, else drawn by `keyedhash.Key.local`.
+    hash_key: keyedhash.Key,
     /// The idle expiry in force: `ttl_ms`, raised to the refill time of the
     /// config in force; 0 = none. Recomputed with the config.
     idle_ns: u64 = 0,
@@ -587,18 +595,14 @@ pub const Limiter = struct {
         referenced: bool = false,
     };
 
-    /// `std.StringHashMap`'s key hash, inlined.
-    const KeyContext = struct {
-        pub fn hash(_: KeyContext, k: []const u8) u64 {
-            return @call(.always_inline, std.hash.Wyhash.hash, .{ 0, k });
-        }
-    };
-
-    /// The map's own context: an entry hashes as its key; two entries are
-    /// equal only when they are the same entry (keys are unique in the map).
+    /// The map's own context: an entry hashes as its key, under the limiter's
+    /// hash key (the keys are the clients' to choose); two entries are equal
+    /// only when they are the same entry (keys are unique in the map).
     const EntryContext = struct {
-        pub fn hash(_: EntryContext, e: *Entry) u64 {
-            return KeyContext.hash(.{}, e.key);
+        key: keyedhash.Key,
+
+        pub fn hash(c: EntryContext, e: *Entry) u64 {
+            return c.key.hash(e.key);
         }
         pub fn eql(_: EntryContext, a: *Entry, b: *Entry) bool {
             return a == b;
@@ -625,6 +629,7 @@ pub const Limiter = struct {
             return k.h;
         }
         pub inline fn eql(_: HashedKey, key: []const u8, e: *Entry) bool {
+            keyedhash.countCompare();
             return keyEql(key, e.key);
         }
     };
@@ -640,7 +645,12 @@ pub const Limiter = struct {
     /// build.
     pub fn init(gpa: Allocator, options: Options) Limiter {
         if (optionsError(options)) |msg| @panic(msg);
-        return .{ .gpa = gpa, .options = options, .idle_ns = idleNs(options) };
+        return .{
+            .gpa = gpa,
+            .options = options,
+            .idle_ns = idleNs(options),
+            .hash_key = options.hash_key orelse .local(),
+        };
     }
 
     pub fn deinit(l: *Limiter) void {
@@ -674,7 +684,7 @@ pub const Limiter = struct {
         // Only the state change runs under the lock: the key is hashed
         // before it and the report (divisions, rounding) computed after it.
         const key = l.storedKey(raw_key);
-        const h = KeyContext.hash(.{}, key);
+        const h = l.hash_key.hash(key);
         var cfg: TokenBucket.Config = undefined;
         var allowed: bool = undefined;
         var tokens: f64 = undefined;
@@ -778,7 +788,7 @@ pub const Limiter = struct {
     /// allocation. Caller holds the lock.
     fn bucketLocked(l: *Limiter, raw_key: []const u8, now_ns: u64) ?*TokenBucket {
         const key = l.storedKey(raw_key);
-        return l.bucketLockedHashed(key, KeyContext.hash(.{}, key), now_ns);
+        return l.bucketLockedHashed(key, l.hash_key.hash(key), now_ns);
     }
 
     /// Cap the stored/looked-up key length (F3 hardening — see
@@ -849,7 +859,7 @@ pub const Limiter = struct {
         const key_copy = bytes[@sizeOf(Entry)..];
         @memcpy(key_copy, key);
         e.* = .{ .key = key_copy, .bucket = bucket };
-        try l.map.put(l.gpa, e, {});
+        try l.map.putContext(l.gpa, e, {}, .{ .key = l.hash_key });
         l.lru.prepend(&e.node);
         return e;
     }
@@ -891,7 +901,7 @@ pub const Limiter = struct {
     }
 
     fn removeEntry(l: *Limiter, e: *Entry) void {
-        const removed = l.map.remove(e);
+        const removed = l.map.removeContext(e, .{ .key = l.hash_key });
         std.debug.assert(removed);
         l.lru.remove(&e.node);
         l.freeEntry(e);
@@ -2682,4 +2692,37 @@ test "Limiter: waitN asks its Io to sleep exactly the reservation delay (recordi
     try testing.expectEqual(@as(?i96, null), recorded_sleep_ns);
     try l.waitN(io, "k", 1, std.math.maxInt(u64)); // one token at 50/s
     try testing.expectEqual(@as(?i96, 20 * std.time.ns_per_ms), recorded_sleep_ns);
+}
+
+// 16 octets that `std.hash.Wyhash` sends to one value under every seed.
+fn collidingKey(buf: *[16]u8, i: usize) []const u8 {
+    buf.* = "____0000____abcd".*;
+    buf[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+    buf[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+    var v = i;
+    var at: usize = 8;
+    while (at > 4) : (v /= 10) {
+        at -= 1;
+        buf[at] = '0' + @as(u8, @intCast(v % 10));
+    }
+    return buf;
+}
+
+test "hash flooding: client keys that collide under any Wyhash seed stay cheap" {
+    for ([_]usize{ 2000, 4000 }) |n| {
+        var l: Limiter = .init(std.testing.allocator, .{ .rate_per_s = 1, .burst = 1, .max_keys = n, .key = .forwarded_ip });
+        defer l.deinit();
+        var buf: [16]u8 = undefined;
+        keyedhash.test_compares = 0;
+        for (0..n) |i| _ = l.allowAt(collidingKey(&buf, i), 0);
+        for (0..n) |i| try std.testing.expect(!l.allowAt(collidingKey(&buf, i), 0).allowed);
+        try std.testing.expect(keyedhash.test_compares < 4 * n);
+    }
+}
+
+test "Limiter hashes under Options.hash_key when one is given" {
+    const key: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    var l: Limiter = .init(std.testing.allocator, .{ .rate_per_s = 1, .burst = 1, .key = .forwarded_ip, .hash_key = key });
+    defer l.deinit();
+    try std.testing.expectEqualSlices(u8, &key.bytes, &l.hash_key.bytes);
 }

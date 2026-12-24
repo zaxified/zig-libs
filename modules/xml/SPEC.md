@@ -6,7 +6,7 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (652/689, 37 eq) · src 061d89f1875b458a
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (663/701, 38 eq) · src c9d4193fe04bd378
 
 **Hardening:** fuzz 2026-12-23 (XML_FUZZ, 200,000 runs per harness clean, `xml-reader` added: random chunk sizes against `parse`) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
 
@@ -162,7 +162,7 @@ these are canonicalization policy, not infoset data.
 | **Adversarial nesting / stack exhaustion** | Element depth capped at `Options.max_depth` (default 256); the parser uses an explicit heap stack (no native recursion on nesting). | `security depth: *` (reject + positive control) |
 | **Pathological attribute counts** | Two separate bounds, because a count cap alone is **not** a CPU bound. (a) `Options.max_attributes` (default 4096) ⇒ `TooManyAttributes`. (b) Per-element duplicate detection — duplicate attributes, duplicate namespace declarations, and prefix resolution — is O(k), not O(k²): above `dup_scan_threshold` entries each runs through a hash set instead of rescanning the list. (c) `Element.resolveNs` — the same resolution reached as a *public* call rather than through the parser — is bounded by the same index plus a scope chain that skips non-declaring ancestors, so a consumer resolving one prefix per attribute does not reintroduce the quadratic. | `security bounds: too many attributes`, `security bounds: per-element duplicate detection is linear in k`, `complexity: Element.resolveNs is O(1) in depth and in declaration count` |
 | **Breadth / tree size** | `Options.max_depth` bounds nesting and nothing about breadth: a flat document of tiny elements is the cheap shape, and a caller who bounds the SOURCE has not bounded the TREE. `Options.max_elements` (default 1,048,576) caps the number of elements, comments, processing instructions and CDATA sections together (text runs are then at most twice that plus one) ⇒ `TooManyElements`. The default is generous, not tight: a caller facing untrusted input should set it far lower. | `TEETH: max_elements bounds BREADTH, which max_depth does not`, `max_elements counts comments, processing instructions and CDATA sections too` |
-| **Colliding names (hash flooding)** — not guarded | Both parsers find prefixes, IDs and repeated names through std's fixed, unseeded hash. A document written to make its names collide turns each of those lookups into a walk over the names of one element or scope; `max_attributes`, `max_attribute_value` and the reader's `max_open_bytes` bound how long that walk gets, nothing makes it unlikely. A caller with untrusted input and a tight time budget lowers `max_attributes`. | (not shown by a test) |
+| **Colliding names (hash flooding)** | Prefixes, IDs, attribute names and entity names go into tables hashed with SipHash-1-3 (`keyedhash`) under a key drawn per parse (and per `Reader`), so a document cannot be written to make them collide. The key comes from `keyedhash.Key.local`: as strong as address space layout randomisation, nothing against an attacker who can read the process's addresses. Before 2026-12-23 the tables used std's fixed Wyhash seed, and seeding it would not have helped: Wyhash has collisions that hold under every seed. | `hash flooding: IDs, prefixes and entity names chosen to collide stay cheap` |
 | **Oversized names** | `Options.max_name_len` (default 1 MiB) ⇒ `NameTooLong`. | (bound enforced in `parseNameRaw`) |
 | **Signature-wrapping via duplicate IDs** | Duplicate ID values ⇒ `DuplicateId`. | `security: duplicate ID rejected` |
 | **Invalid input** | Whole input must be valid UTF-8; numeric char refs bounded to valid XML scalar values; malformed markup ⇒ typed errors, **never a panic**. | `security: invalid UTF-8`, `char ref out of range`, the not-wf suite |
@@ -276,7 +276,7 @@ the input, the open elements and, inside long character data, which kind it is.
 - **Linear time.** A start tag is parsed where it stands in the window; only when that fails (mostly: it is not all
   there yet) is its end looked for, once however the bytes arrive, and the tag alone parsed again. An end tag equal to
   the open name needs no parser; the window is moved at
-  most once per token and grows by doubling. Namespace lookup is a chained hash over the stack of bindings: the
+  most once per token and grows by doubling. Namespace lookup is a chained hash (keyed, see Hardening) over the stack of bindings: the
   newest binding is always the first removed, so removal restores one link and there are no tombstones to
   accumulate. No recursion.
 - **Speed** (2026-12-23, `tools/bench_reader.zig`, ReleaseFast, isolated cores of an i7-7920HQ, three runs of nine passes,
@@ -376,3 +376,7 @@ use `std.math.mul`/`add`; entity expansion is charged per byte (`chargeEntity`),
 UTF-16 and Latin-1 transcoding, DOCTYPE skipping and the tree walks are linear and iterative. No MED finding; two LOW
 notes were settled on 2026-12-23 (both fixed: `max_elements` counts comments, processing instructions and CDATA sections too,
 the writer checks the names of a hand-built tree). No source change, so no mutation run: the source hash is unchanged.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 12 mutants, 11 killed, 1 equivalent, 0 open. Equivalent: the bound of the linear namespace lookup (the hashed path gives the same answer). Source `061d89f1875b458a` → `4f630c7ba4476d9d`.
+
+**Source re-pin 2026-12-23 (no run, `4f630c7ba4476d9d` → `c9d4193fe04bd378`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.

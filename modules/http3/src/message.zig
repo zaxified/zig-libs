@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+
+//! What makes a field section a message of HTTP (RFC 9114 sections 4.1.2 to 4.4): names, values,
+//! pseudo-header fields, connection-specific fields and the declared content length. A section that
+//! fails here is "malformed", a stream error of type H3_MESSAGE_ERROR. What a server does with a
+//! request that passes (its target, its codings) is the server's business.
+
+const std = @import("std");
+const qpack = @import("qpack");
+const priority = @import("priority.zig");
+const Priority = priority.Priority;
+
+pub const Kind = enum { request, response, trailers };
+pub const Method = enum { other, head, connect, options };
+
+pub const Message = struct {
+    method: Method = .other,
+    /// Of a response.
+    status: u16 = 0,
+    content_length: ?u64 = null,
+    /// Of a `priority` field that parses.
+    priority: ?Priority = null,
+};
+
+pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
+    var m: Message = .{};
+    var method: ?[]const u8 = null;
+    var scheme: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var authority: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var status: ?[]const u8 = null;
+    var regular = false;
+    for (fields) |f| {
+        if (f.name.len == 0) return error.Malformed;
+        if (!validValue(f.value)) return error.Malformed;
+        if (f.name[0] == ':') {
+            // Pseudo-header fields come first, and trailers have none.
+            if (regular or kind == .trailers) return error.Malformed;
+            const slot: *?[]const u8 = if (kind == .response)
+                if (eql(f.name, ":status")) &status else return error.Malformed
+            else if (eql(f.name, ":method"))
+                &method
+            else if (eql(f.name, ":scheme"))
+                &scheme
+            else if (eql(f.name, ":path"))
+                &path
+            else if (eql(f.name, ":authority"))
+                &authority
+            else
+                return error.Malformed;
+            if (slot.* != null) return error.Malformed;
+            slot.* = f.value;
+            continue;
+        }
+        regular = true;
+        if (!validName(f.name) or connectionSpecific(f.name)) return error.Malformed;
+        if (eql(f.name, "te") and !(kind == .request and eql(f.value, "trailers"))) return error.Malformed;
+        if (kind == .trailers) {
+            // Fields that frame a message or name its target have no place behind it (RFC 9110
+            // section 6.5.1).
+            if (eql(f.name, "content-length") or eql(f.name, "host")) return error.Malformed;
+            continue;
+        }
+        if (eql(f.name, "content-length")) {
+            const n = decimal(f.value) orelse return error.Malformed;
+            if (m.content_length) |prev| if (prev != n) return error.Malformed;
+            m.content_length = n;
+        } else if (eql(f.name, "host")) {
+            if (host != null) return error.Malformed;
+            host = f.value;
+        } else if (eql(f.name, "priority")) {
+            if (priority.parse(f.value)) |p| m.priority = p;
+        }
+    }
+    switch (kind) {
+        .trailers => {},
+        .response => {
+            const s = status orelse return error.Malformed;
+            if (s.len != 3) return error.Malformed;
+            m.status = @intCast(decimal(s) orelse return error.Malformed);
+            // 101 has no meaning in HTTP/3 (section 4.5).
+            if (m.status < 100 or m.status == 101) return error.Malformed;
+        },
+        .request => {
+            const meth = method orelse return error.Malformed;
+            if (!token(meth)) return error.Malformed;
+            m.method = if (eql(meth, "HEAD")) .head else if (eql(meth, "CONNECT")) .connect else if (eql(meth, "OPTIONS")) .options else .other;
+            for ([_]?[]const u8{ authority, host }) |a| if (a) |v| {
+                if (!validAuthority(v)) return error.Malformed;
+            };
+            if (authority) |a| if (host) |h| if (!std.ascii.eqlIgnoreCase(a, h)) return error.Malformed;
+            if (m.method == .connect) {
+                if (scheme != null or path != null or authority == null) return error.Malformed;
+                return m;
+            }
+            const sc = scheme orelse return error.Malformed;
+            const p = path orelse return error.Malformed;
+            if (!token(sc)) return error.Malformed;
+            const web = std.ascii.eqlIgnoreCase(sc, "http") or std.ascii.eqlIgnoreCase(sc, "https");
+            if (web and authority == null and host == null) return error.Malformed;
+            if (p.len == 0) return error.Malformed;
+            for (p) |c| if (c <= 0x20 or c >= 0x7f) return error.Malformed;
+            if (web and p[0] != '/' and !(m.method == .options and eql(p, "*"))) return error.Malformed;
+        },
+    }
+    return m;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn tokenChar(c: u8) bool {
+    return switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+fn token(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!tokenChar(c)) return false;
+    return true;
+}
+
+fn validName(s: []const u8) bool {
+    for (s) |c| if (!tokenChar(c) or std.ascii.isUpper(c)) return false;
+    return true;
+}
+
+fn validValue(s: []const u8) bool {
+    for (s) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    if (s.len == 0) return true;
+    for ([_]u8{ s[0], s[s.len - 1] }) |c| if (c == ' ' or c == '\t') return false;
+    return true;
+}
+
+fn validAuthority(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c <= 0x20 or c >= 0x7f or c == '@' or c == '/' or c == '?' or c == '#') return false;
+    return true;
+}
+
+fn connectionSpecific(name: []const u8) bool {
+    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" }) |n| {
+        if (eql(name, n)) return true;
+    }
+    return false;
+}
+
+fn decimal(s: []const u8) ?u64 {
+    if (s.len == 0 or s.len > 19) return null;
+    var n: u64 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
+
+fn fld(name: []const u8, value: []const u8) qpack.Field {
+    return .{ .name = name, .value = value };
+}
+
+const get = [_]qpack.Field{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a.example"), fld(":path", "/") };
+
+test "messages that pass" {
+    const t = std.testing;
+    _ = try check(.request, &get);
+    const full = get ++ [_]qpack.Field{ fld("te", "trailers"), fld("content-length", "12"), fld("content-length", "12"), fld("host", "A.example"), fld("priority", "u=1"), fld("x", "a b\tc") };
+    const m = try check(.request, &full);
+    try t.expectEqual(@as(?u64, 12), m.content_length);
+    try t.expectEqual(@as(u3, 1), m.priority.?.urgency);
+    try t.expectEqual(Method.head, (try check(.request, &.{ fld(":method", "HEAD"), fld(":scheme", "https"), fld(":path", "/x?y"), fld("host", "a") })).method);
+    try t.expectEqual(Method.connect, (try check(.request, &.{ fld(":method", "CONNECT"), fld(":authority", "a:443") })).method);
+    _ = try check(.request, &.{ fld(":method", "OPTIONS"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", "*") });
+    _ = try check(.request, &.{ fld(":method", "GET"), fld(":scheme", "urn"), fld(":path", "x:y") });
+    try t.expectEqual(@as(u16, 204), (try check(.response, &.{fld(":status", "204")})).status);
+    _ = try check(.trailers, &.{ fld("x-sum", "1"), fld("x-empty", "") });
+    _ = try check(.trailers, &.{});
+}
+
+test "messages that are malformed" {
+    const t = std.testing;
+    const extra = [_]qpack.Field{
+        fld("connection", "close"),    fld("keep-alive", "timeout=5"), fld("proxy-connection", "keep-alive"),
+        fld("transfer-encoding", "x"), fld("upgrade", "websocket"),    fld("te", "gzip"),
+        fld(":method", "GET"),         fld(":status", "200"),          fld(":foo", "bar"),
+        fld("Upper", "x"),             fld("sp ace", "x"),             fld("", "x"),
+        fld("x", "a\r\nb"),            fld("x", "a\x00"),              fld("x", " a"),
+        fld("x", "a\t"),               fld("content-length", "+5"),    fld("content-length", ""),
+        fld("content-length", "1, 1"), fld("host", "b.example"),       fld("x", "a\x7f"),
+    };
+    for (extra) |e| {
+        const all = get ++ [_]qpack.Field{e};
+        try t.expectError(error.Malformed, check(.request, &all));
+    }
+    try t.expectError(error.Malformed, check(.request, &(get ++ [_]qpack.Field{ fld("content-length", "1"), fld("content-length", "2") })));
+    // A pseudo-header field behind a regular one.
+    try t.expectError(error.Malformed, check(.request, &.{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a"), fld("x", "y"), fld(":path", "/") }));
+    // Each mandatory one missing.
+    for (0..get.len) |skip| {
+        var rest: [get.len - 1]qpack.Field = undefined;
+        var n: usize = 0;
+        for (get, 0..) |e, i| if (i != skip) {
+            rest[n] = e;
+            n += 1;
+        };
+        try t.expectError(error.Malformed, check(.request, &rest));
+    }
+    for ([_][]const u8{ "", "x y", "no-slash", "*", "/\x80" }) |p| {
+        try t.expectError(error.Malformed, check(.request, &.{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", p) }));
+    }
+    for ([_][]const u8{ "", "u@a", "a/b", "a b" }) |a| {
+        try t.expectError(error.Malformed, check(.request, &.{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", a), fld(":path", "/") }));
+    }
+    try t.expectError(error.Malformed, check(.request, &.{ fld(":method", "CONNECT"), fld(":authority", "a"), fld(":path", "/") }));
+    for ([_][]const u8{ "20", "2000", "abc", "099", "101" }) |s| try t.expectError(error.Malformed, check(.response, &.{fld(":status", s)}));
+    try t.expectError(error.Malformed, check(.response, &.{}));
+    try t.expectError(error.Malformed, check(.response, &.{ fld(":status", "200"), fld(":path", "/") }));
+    try t.expectError(error.Malformed, check(.response, &.{ fld(":status", "200"), fld("te", "trailers") }));
+    for ([_]qpack.Field{ fld(":status", "200"), fld("content-length", "1"), fld("host", "a"), fld("connection", "x"), fld("te", "trailers") }) |e| {
+        try t.expectError(error.Malformed, check(.trailers, &.{e}));
+    }
+}
+
+test "requests and responses at the edges of what is allowed" {
+    const t = std.testing;
+    const base = [_]qpack.Field{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", "/!~") };
+    _ = try check(.request, &base);
+    try t.expectEqual(@as(u16, 100), (try check(.response, &.{fld(":status", "100")})).status);
+    // Nineteen digits, each of them up to 9.
+    const long = base ++ [_]qpack.Field{fld("content-length", "9999999999999999999")};
+    try t.expectEqual(@as(?u64, 9999999999999999999), (try check(.request, &long)).content_length);
+    const bad = [_][4]qpack.Field{
+        .{ fld(":method", ""), base[1], base[2], base[3] },
+        .{ fld(":method", "G T"), base[1], base[2], base[3] },
+        .{ base[0], fld(":scheme", "ht tp"), base[2], base[3] },
+        .{ base[0], base[1], base[2], fld(":path", "/a b") },
+        .{ base[0], base[1], base[2], fld(":path", "/a\x7f") },
+        .{ base[0], base[1], fld(":authority", "a\x7f"), base[3] },
+    };
+    for (bad) |fields| try t.expectError(error.Malformed, check(.request, &fields));
+    const two_hosts = base ++ [_]qpack.Field{ fld("host", "a"), fld("host", "a") };
+    try t.expectError(error.Malformed, check(.request, &two_hosts));
+}

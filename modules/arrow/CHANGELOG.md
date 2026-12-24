@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** an ordered dictionary whose strings collide in `std`'s fixed hash made a read cost the square of its length; it is now deduplicated by sorting, first appearance kept. Dictionary ids (the file's) and the writer's category lookup are hashed with keyed SipHash (`keyedhash`, new dependency). No API change.
 - **2026-12-22** — **BEHAVIOURAL, SECURITY:** A crafted or endless Arrow stream could make the reader use
   memory without bound. Affected: tags 2026-11-21 to 2026-12-19.
   `StreamReader` counts the deltas of one dictionary against `ReadOptions.max_body_bytes`

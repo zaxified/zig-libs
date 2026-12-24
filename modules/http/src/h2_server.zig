@@ -9229,3 +9229,31 @@ test "detach: flush puts the pushed octets on the wire inside the hook" {
     serve(gpa, .{ .handler = T.handler, .on_detached_idle = T.idle, .on_detached_idle_ctx = &out }, &in, &out.writer);
     try testing.expectEqual(@as(usize, 9 + "event".len), T.grown);
 }
+
+test "a request with an empty field name and value ends its stream, not the process" {
+    // The peer's `40 00 00` puts an entry of no octets into our HPACK table;
+    // wiping it at the end of the connection overflowed on its address.
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const get = [_]hpack.Field{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "t" },
+    };
+    const sid = try peer.conn.startStream(&peer.wire, &get, true);
+    const at = peer.wire.items.len;
+    const sid_bad = try peer.conn.startStream(&peer.wire, &get, true);
+    // By hand, behind the encoder's back: it spells an empty string differently.
+    const field = "\x40\x00\x00";
+    try peer.wire.appendSlice(gpa, field);
+    try testing.expectEqual(@as(u8, 0x01), peer.wire.items[at + 3]); // HEADERS, one frame
+    try testing.expectEqual(peer.wire.items.len - at, 9 + @as(usize, peer.wire.items[at + 2]) + field.len);
+    peer.wire.items[at + 2] += field.len;
+    var out_buf: [4096]u8 = undefined;
+    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
+    try testing.expectEqual(@as(u16, 200), peer.resp(sid).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid_bad).rst);
+}

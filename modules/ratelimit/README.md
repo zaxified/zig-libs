@@ -36,6 +36,7 @@ The algorithm never reads a wall clock: time comes from `Options.clock`
 ```zig
 const ratelimit = @import("ratelimit");
 const router = @import("router");
+const keyedhash = @import("keyedhash");
 
 var limiter = ratelimit.Limiter.init(gpa, .{
     .rate_per_s = 5, // sustained tokens/second per key
@@ -48,6 +49,9 @@ var limiter = ratelimit.Limiter.init(gpa, .{
     // MUST use `.custom` straight to the socket peer instead, or a client
     // can forge its way into a fresh bucket per request.
     .key = .forwarded_ip, // or .{ .header = "X-Api-Key" } / .custom
+    // Clients choose these keys. Where there is an Io, give the table a
+    // random hash key; without one it takes `keyedhash.Key.local()`.
+    .hash_key = .random(io),
 });
 defer limiter.deinit();
 
