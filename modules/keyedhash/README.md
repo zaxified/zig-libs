@@ -30,10 +30,12 @@ const n = map.getContext(name, .{ .key = key });
 | `StringHashMap`, `AutoHashMap`, `StringArrayHashMap`, `AutoArrayHashMap` | unmanaged map types |
 
 `Key.random` needs a `std.Io` and is what to use when there is one.
-`Key.local()` is for code without. On Linux it is derived from the kernel's
-per-process random octets (`AT_RANDOM`) and a counter; elsewhere from addresses
-and a counter, which is only as unpredictable as address space layout
-randomisation. Neither stops a party who can read the process's memory.
+`Key.local()` is for code without: two secret words per process and a counter
+added to the first, as Rust's `RandomState` does it. On Linux the words are
+derived from the kernel's per-process random octets (`AT_RANDOM`); elsewhere
+from addresses, which is only as unpredictable as address space layout
+randomisation. Neither stops a party who can read the process's memory, and a
+party who learns one key knows the others.
 
 Where a table is not needed at all, do without: a documented limit on the number
 of keys, or sorting and comparing neighbours, needs no key.

@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-23 (36/37, 1 eq) · src dfa3831e4283a610
+**Audit:** review none · mutation 2026-12-23 (42/43, 1 eq) · src d8a3d8aa7d8e43af
 
 **Hardening:** fuzz none · ct n/a — the key guards processing time only, and SipHash has no secret-dependent branch · panic 2026-12-23 (no `assert`, `unreachable` or `@panic` outside a `@compileError` for a key type with padding)
 
@@ -39,15 +39,21 @@ one 64-bit hash under every seed. A test holds 1000 of them against three seeds.
 there is an `Io`. `Key.local()` is for code without one; every call returns a
 different key (a process-wide counter goes into it) and makes no system call.
 
-- Linux: two SipHash outputs, under the 16 random octets the kernel gives every
-  process (`getauxval(AT_RANDOM)`), over the counter and a stack address. The
-  octets are neither returned nor stored (the C library's stack guard comes from
-  them too). Holds without ASLR; not against a party who reads process memory.
+- The construction of Rust's `RandomState`: two secret words k0, k1 per
+  process, and call n gets the key (k0 +% n, k1). Keys of one process differ in
+  the first word by a known amount, and one learnt key gives the others; that
+  is what Rust's std accepts for SipHash as a table hash.
+- Linux: the words are SipHash of the octets 0 and 1 under the 16 random octets
+  the kernel gives every process (`getauxval(AT_RANDOM)`). The octets are
+  neither returned nor stored (the C library's stack guard comes from them
+  too). Holds without ASLR; not against a party who reads process memory.
   In a program that links libc it is libc's `getauxval` that is asked: std's
   reads a vector only Zig's own entry point fills, and returns 0 under libc's.
-- Elsewhere, or when `getauxval` gives 0: the address of a stack variable, the
-  address of a static and the counter. No stronger than address space layout
-  randomisation, and worth nothing without it. A key is never stored or sent, so no format
+- Elsewhere, or when `getauxval` gives 0: the words are derived the same way
+  from the address of a stack variable and of a static. No stronger than
+  address space layout randomisation, and worth nothing without it.
+
+A key is never stored or sent, so no format
 depends on it. Iteration order of a `HashMap` depends on the key: a caller whose
 output depends on order sorts, or uses an `ArrayHashMap`.
 
@@ -66,12 +72,6 @@ keys giving two iteration orders; the array-map contexts; the two key sources.
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): `Key.local` is dear for a tiny object.** About 420 more
-  instructions (40 ns) than the address-only key it replaced: a `csvstream`
-  header of three names 130 → 176 ns, a 17-byte `xml.parse` and a three-line
-  `ini.parse` 6-8 % slower, a one-cell Arrow stream 8-10 %, the same `xml.Reader`
-  1.4 %. A cheaper construction: derive the secret once per process or thread and
-  mix only the counter into it per call.
 None open.
 
 **Mutation run 2026-12-23 (whole module, 21 schemata mutants, ReleaseSafe):** 21 killed. One per
@@ -85,3 +85,5 @@ the forwarding methods have no mutant.
 **Delta mutation 2026-12-23** (the whole module again, with the one-pass `Key.hash`), ReleaseSafe, schemata: 29 mutants, 28 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `5c78a49fff5607ce` → `519ab419b104cba0`.
 
 **Delta mutation 2026-12-23** (the whole module again, with `Key.local` in place of `fromAddress`), ReleaseSafe: 37 mutants, 36 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `519ab419b104cba0` → `dfa3831e4283a610`.
+
+**Delta mutation 2026-12-23** (the whole module again, with `Key.local` on two words per process), ReleaseSafe: 43 mutants, 42 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `dfa3831e4283a610` → `d8a3d8aa7d8e43af`.

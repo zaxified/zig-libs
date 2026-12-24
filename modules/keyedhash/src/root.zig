@@ -92,6 +92,12 @@ fn sipOneShot(key: *const [16]u8, msg: []const u8) u64 {
 /// Calls of `Key.local` so far.
 var local_calls: std.atomic.Value(usize) = .init(0);
 
+/// The two secret words `Key.local` hands out keys from, as sixteen octets in
+/// four 32-bit atomics (not every 32-bit target has 64-bit ones), and whether
+/// they are there.
+var local_words: [4]std.atomic.Value(u32) = @splat(.init(0));
+var local_ready: std.atomic.Value(bool) = .init(false);
+
 /// The secret a table is hashed under. One key per table, or per object that
 /// owns tables; it need not outlive them and is never written anywhere.
 pub const Key = struct {
@@ -105,28 +111,47 @@ pub const Key = struct {
         return k;
     }
 
-    /// A key for code without an `Io`. Every call returns a different one: a
-    /// process-wide counter goes into it. No system call.
+    /// A key for code without an `Io`. Every call returns a different one. No
+    /// system call, no `Io`, no lock.
     ///
-    /// Linux: derived with SipHash from the 16 random octets the kernel gives
-    /// every process (`AT_RANDOM`), the counter and a stack address. The octets
-    /// are neither returned nor stored. Holds against input prepared in advance
-    /// and without ASLR; not against a party who can read this process's memory
-    /// (which holds the octets and the keys). `AT_RANDOM` also seeds the C
-    /// library's stack guard, which is why it is only ever used as a hash key.
+    /// The construction of Rust's `RandomState`: two secret words k0 and k1,
+    /// derived once per process, and the key (k0 +% n, k1), where n counts the
+    /// calls. Rust's std documents that as enough for SipHash as a table hash:
+    /// it is there to keep colliding keys from being computed in advance, not
+    /// to authenticate anything. So two keys of one process differ in the first
+    /// word by a known amount, and a party who learns one key knows the others.
     ///
-    /// Elsewhere, and on a Linux that gives no `AT_RANDOM`: the address of a
-    /// stack variable and of a static, and the counter. Only as unpredictable
+    /// Linux: the words are SipHash outputs under the 16 random octets the
+    /// kernel gives every process (`AT_RANDOM`). The octets are neither
+    /// returned nor stored. Holds without ASLR; not against a party who can
+    /// read this process's memory (which holds the octets and the words).
+    /// `AT_RANDOM` also seeds the C library's stack guard, which is why it is
+    /// only ever used as a hash key.
+    ///
+    /// Elsewhere, and on a Linux that gives no `AT_RANDOM`: the words come from
+    /// the address of a stack variable and of a static. Only as unpredictable
     /// as address space layout randomisation makes it: enough against input
     /// prepared in advance, no protection against a party who can learn this
     /// process's addresses, and none at all without ASLR.
     ///
     /// Where an `Io` is at hand, `random` is the first choice.
     pub fn local() Key {
+        if (!local_ready.load(.acquire)) seed(kernelRandom());
+        var secret: [16]u8 = undefined;
+        for (&local_words, 0..) |*w, i| std.mem.writeInt(u32, secret[4 * i ..][0..4], w.load(.monotonic), .little);
+        return nth(&secret, local_calls.fetchAdd(1, .monotonic));
+    }
+
+    /// Derives the words and publishes them. Threads racing here each store a
+    /// derivation: the same one from the kernel's octets; from addresses, where
+    /// a thread's stack is its own, any mix of them is as unpredictable.
+    fn seed(octets: ?*const [16]u8) void {
         var here: u8 = 0;
         std.mem.doNotOptimizeAway(&here);
-        const call = local_calls.fetchAdd(1, .monotonic);
-        return derive(kernelRandom(), call, @intFromPtr(&here), @intFromPtr(&local_calls));
+        const fallback = addressOctets(@intFromPtr(&here), @intFromPtr(&local_calls));
+        const secret = derive(octets orelse &fallback);
+        for (&local_words, 0..) |*w, i| w.store(std.mem.readInt(u32, secret[4 * i ..][0..4], .little), .monotonic);
+        local_ready.store(true, .release);
     }
 
     /// The octets `AT_RANDOM` points at, null where there are none to be had.
@@ -141,23 +166,27 @@ pub const Key = struct {
         return if (at == 0) null else @ptrFromInt(at);
     }
 
-    /// `local` from its parts.
-    fn derive(secret: ?*const [16]u8, call: u64, stack: u64, static: u64) Key {
-        var k: Key = undefined;
-        if (secret) |octets| {
-            const under: Key = .{ .bytes = octets.* };
-            var msg: [17]u8 = undefined;
-            std.mem.writeInt(u64, msg[0..8], call, .little);
-            std.mem.writeInt(u64, msg[8..16], stack, .little);
-            msg[16] = 0;
-            std.mem.writeInt(u64, k.bytes[0..8], under.hash(&msg), .little);
-            msg[16] = 1;
-            std.mem.writeInt(u64, k.bytes[8..16], under.hash(&msg), .little);
-        } else {
-            std.mem.writeInt(u64, k.bytes[0..8], stack, .little);
-            // An odd multiplier: different calls give different words.
-            std.mem.writeInt(u64, k.bytes[8..16], static ^ (call *% 0x9E3779B97F4A7C15), .little);
-        }
+    /// What stands in for the kernel's octets where there are none.
+    fn addressOctets(stack: u64, static: u64) [16]u8 {
+        var out: [16]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], stack, .little);
+        std.mem.writeInt(u64, out[8..16], static, .little);
+        return out;
+    }
+
+    /// k0 and k1: SipHash under `octets` of one domain octet, 0 and 1.
+    fn derive(octets: *const [16]u8) [16]u8 {
+        const under: Key = .{ .bytes = octets.* };
+        var out: [16]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], under.hash(&.{0}), .little);
+        std.mem.writeInt(u64, out[8..16], under.hash(&.{1}), .little);
+        return out;
+    }
+
+    /// The key of call `call`: (k0 +% call, k1).
+    fn nth(secret: *const [16]u8, call: u64) Key {
+        var k: Key = .{ .bytes = secret.* };
+        std.mem.writeInt(u64, k.bytes[0..8], std.mem.readInt(u64, secret[0..8], .little) +% call, .little);
         return k;
     }
 
@@ -639,29 +668,72 @@ test "Key.random and Key.local differ from call to call" {
     try testing.expect(!std.mem.eql(u8, &c.bytes, &d.bytes));
 }
 
-test "Key.local: the counter alone changes the key, and the kernel's octets do not show" {
-    const octets: [16]u8 = "0123456789abcdef".*;
-    for ([_]?*const [16]u8{ &octets, null }) |secret| {
-        // The addresses taken out, then held still.
-        for ([_][2]u64{ .{ 0, 0 }, .{ 0x7ffd_0000_1000, 0x40_2000 } }) |at| {
-            const a = Key.derive(secret, 1, at[0], at[1]);
-            const b = Key.derive(secret, 2, at[0], at[1]);
-            try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
-        }
-        // With the counter held still, the address of the local shows in the key.
-        try testing.expect(!std.mem.eql(u8, &Key.derive(secret, 1, 8, 0).bytes, &Key.derive(secret, 1, 16, 0).bytes));
+test "Key.local: the words are SipHash of 0 and 1 under the octets, checked against CPython" {
+    // Octets and words from CPython 3 (`sys.hash_info.algorithm == "siphash13"`):
+    // the octets are its hash secret under PYTHONHASHSEED=42, the words are
+    // `hash(b"\x00")` and `hash(b"\x01")` under that seed.
+    const octets = [16]u8{ 0xaf, 0x90, 0xcd, 0x68, 0xd3, 0x4f, 0x50, 0xdc, 0xc1, 0xe9, 0x99, 0xfe, 0x9f, 0xbb, 0x20, 0xb9 };
+    const words = Key.derive(&octets);
+    try testing.expectEqual(@as(u64, 0xce880c366bcf3489), std.mem.readInt(u64, words[0..8], .little));
+    try testing.expectEqual(@as(u64, 0x89404b342d44cd29), std.mem.readInt(u64, words[8..16], .little));
+    try testing.expect(!std.mem.eql(u8, words[0..8], octets[0..8]));
+    try testing.expect(!std.mem.eql(u8, words[8..16], octets[8..16]));
+}
+
+test "Key.local: a call adds its number to the first word and nothing else" {
+    var secret: [16]u8 = @splat(0xff);
+    secret[8] = 7;
+    const a = Key.nth(&secret, 0);
+    try testing.expectEqualSlices(u8, &secret, &a.bytes);
+    const b = Key.nth(&secret, 3);
+    try testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, b.bytes[0..8], .little)); // wraps
+    try testing.expectEqualSlices(u8, secret[8..16], b.bytes[8..16]);
+}
+
+fn drawKeys(out: []Key) void {
+    for (out) |*k| k.* = .local();
+}
+
+test "Key.local: keys differ over calls and threads" {
+    var keys: [4][256]Key = undefined;
+    if (builtin.single_threaded) {
+        for (&keys) |*k| drawKeys(k);
+    } else {
+        var threads: [4]std.Thread = undefined;
+        for (&threads, &keys) |*t, *k| t.* = try std.Thread.spawn(.{}, drawKeys, .{k});
+        for (threads) |t| t.join();
     }
-    // Without the kernel's octets the static address shows too.
-    try testing.expect(!std.mem.eql(u8, &Key.derive(null, 1, 0, 8).bytes, &Key.derive(null, 1, 0, 16).bytes));
-    const k = Key.derive(&octets, 1, 0, 0);
-    try testing.expect(!std.mem.eql(u8, k.bytes[0..8], octets[0..8]));
-    try testing.expect(!std.mem.eql(u8, k.bytes[8..16], octets[8..16]));
-    try testing.expect(!std.mem.eql(u8, k.bytes[0..8], k.bytes[8..16]));
-    // Another process (other octets) gets other keys from the same parts.
-    const other: [16]u8 = "fedcba9876543210".*;
-    try testing.expect(!std.mem.eql(u8, &k.bytes, &Key.derive(&other, 1, 0, 0).bytes));
-    // On Linux the octets are found, with libc and without.
-    if (builtin.os.tag == .linux) try testing.expect(Key.kernelRandom() != null);
+    var seen: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer seen.deinit(testing.allocator);
+    for (keys) |row| for (row) |k| try seen.put(testing.allocator, k.bytes, {});
+    try testing.expectEqual(@as(u32, 4 * 256), seen.count());
+}
+
+test "Key.local: the words come from the kernel's octets, or from the addresses where there are none" {
+    // Leave the process with what `local` itself would have stored.
+    defer Key.seed(Key.kernelRandom());
+    const octets: [16]u8 = "0123456789abcdef".*;
+    Key.seed(&octets);
+    const want = Key.derive(&octets);
+    try testing.expectEqualSlices(u8, want[8..16], Key.local().bytes[8..16]);
+
+    Key.seed(null);
+    const fallback = Key.local();
+    const next = Key.local();
+    try testing.expect(!std.mem.eql(u8, &fallback.bytes, &next.bytes));
+    try testing.expectEqualSlices(u8, fallback.bytes[8..16], next.bytes[8..16]);
+    try testing.expect(!std.mem.eql(u8, fallback.bytes[8..16], want[8..16]));
+    // Either address shows in the words.
+    const none = Key.derive(&Key.addressOctets(0, 0));
+    try testing.expect(!std.mem.eql(u8, &none, &Key.derive(&Key.addressOctets(8, 0))));
+    try testing.expect(!std.mem.eql(u8, &none, &Key.derive(&Key.addressOctets(0, 8))));
+
+    // On Linux the octets are found, with libc and without, and are what `local` uses.
+    if (builtin.os.tag == .linux) {
+        const kernel = Key.kernelRandom().?;
+        local_ready.store(false, .release);
+        try testing.expectEqualSlices(u8, Key.derive(kernel)[8..16], Key.local().bytes[8..16]);
+    }
 }
 
 test "StringMap draws a key at the first insertion and keeps it when moved" {

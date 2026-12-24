@@ -207,7 +207,7 @@ the design commitments an auditor needs:
   *lock*. Keys ground onto one shard cost `(N−1)/N` of the
   usable capacity and queue every writer on one lock. Two answers, of which the second is the
   load-bearing one against a known key: (1) the hash is SipHash-1-3 under a secret key
-  (`Options.hash_key`, else one from the address of the shard array), so a shard's preimage cannot be
+  (`Options.hash_key`, else `keyedhash.Key.local()`), so a shard's preimage cannot be
   worked out from the source. The limits of the default key are those of `keyedhash.Key.local`; Zig has no field privacy. (2) `lockAcquire` spins
   `spin_budget = 64` times and then yields, so the funnelled case degrades to ordinary queueing
   instead of N cores spinning at 100 % across an eviction loop, an allocation under the lock, or a
@@ -394,7 +394,9 @@ against chosen keys is kept at that price.
 
 ## Backlog / deferred
 
-None open.
+- **get_miss 1.20× otter since the keyed hash (2026-12-23).** The way back under
+  1.1× is a cheaper keyed hash for short keys (for example a fixed-length
+  SipHash path for one and two words) or less work around it.
 
 ## Roadmap
 
