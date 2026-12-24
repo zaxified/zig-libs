@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.wouldReceive` says what `packetReceived` would
+  say without changing anything, and `largestReceived` gives the number to decode the next one against:
+  a connection can process the frames of a packet before it records the packet.
 - **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.probeTimeout`, the PTO with the peer's
   `max_ack_delay`. Documented: what `seed` must be, the range of the ACK delay parameters, up to how
   many packets in flight the bitmap of received numbers serves.
