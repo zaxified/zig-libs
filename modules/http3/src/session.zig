@@ -783,10 +783,19 @@ pub fn Session(comptime T: type) type {
         fn parse(s: *Self, q: *T, st: *Stream) ?Event {
             s.broke = null;
             const event = s.frames(q, st);
-            const c = s.broke orelse return event;
-            // Only after a close; the message is cut where it broke.
-            s.endReading(q, st, true);
-            if (st.told) st.fail_code = c;
+            if (s.broke == null and !s.dead()) return event;
+            // After a close of our own nothing is told; after the peer's, a broken message is cut.
+            if (event) |e| switch (e) {
+                inline .head, .trailers => |x| {
+                    var fields = x.fields;
+                    fields.deinit(s.gpa);
+                },
+                else => {},
+            };
+            if (s.broke) |c| {
+                s.endReading(q, st, true);
+                if (st.told) st.fail_code = c;
+            }
             return null;
         }
 
@@ -1198,6 +1207,13 @@ pub fn Session(comptime T: type) type {
             const o = &s.own[decoder_stream];
             const decoder = s.decoder orelse return;
             decoder.writeDecoderStream(&o.buf) catch return s.outOfMemory(q);
+            // Nobody is left to tell. Taken all the same, so that the decoder's own queue stays empty
+            // while the rest of what arrived is read.
+            if (s.closed != null) {
+                o.buf.clearRetainingCapacity();
+                o.at = 0;
+                return;
+            }
             // The peer reads them too slowly, or not at all.
             if (o.buf.items.len - o.at > s.limits.max_decoder_backlog) s.fatal(q, code.excessive_load);
         }
