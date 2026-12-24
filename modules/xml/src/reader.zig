@@ -239,7 +239,7 @@ pub const Reader = struct {
                 .a = undefined, // set for each tag: the arena moves with `self`
                 .opts = .{ .max_attributes = options.max_attributes, .max_name_len = options.max_name_len },
                 // The prefixes of the stream are the sender's choice.
-                .key = .fromAddress(@intFromPtr(input)),
+                .key = .local(),
                 .ids = .empty,
                 .borrow_values = true,
             },

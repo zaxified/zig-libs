@@ -236,10 +236,8 @@ pub const Options = struct {
     adaptive_window: bool = false,
     /// Secret of the one key hash (`Cache.keyFor`, SipHash-1-3) that the map,
     /// the frequency sketch and `Sharded`'s shard choice share. `null` (the
-    /// default) takes one from addresses (`keyedhash.Key.fromAddress`): good
-    /// against input prepared in advance, no protection against a party who can
-    /// read this process's addresses, and none without ASLR. Where an `Io` is
-    /// at hand, pass `.random(io)`. A fixed key makes placement and admission
+    /// default) takes `keyedhash.Key.local()` (read its limits there). Where an
+    /// `Io` is at hand, pass `.random(io)`. A fixed key makes placement and admission
     /// reproducible (tests), and whoever knows it can search for keys that
     /// share one map slot.
     hash_key: ?keyedhash.Key = null,
@@ -591,7 +589,7 @@ pub const Cache = struct {
     map_epoch: u32 = 0,
     bytes: usize = 0,
     options: Options,
-    /// `Options.hash_key`, or the one `init` took from addresses.
+    /// `Options.hash_key`, or the one `init` took from `Key.local`.
     hash_key: keyedhash.Key,
     stats: Stats = .{},
     tick: u64 = 0, // logical clock, bumped on every region-queue append
@@ -686,7 +684,7 @@ pub const Cache = struct {
         return .{
             .alloc = alloc,
             .options = options,
-            .hash_key = options.hash_key orelse .fromAddress(@intFromPtr(alloc.vtable)),
+            .hash_key = options.hash_key orelse .local(),
             .window_adapt = baseWindow(options.max_entries),
             .hc_step = -hill_step_percent * @as(f64, @floatFromInt(options.max_entries)),
         };
@@ -2210,10 +2208,10 @@ test "Cache and Sharded hash under Options.hash_key when one is given" {
     defer sc.deinit();
     try testing.expectEqual(key.hash("k"), sc.shards[1].cache.keyFor("k").hash);
 
-    // Without one the key comes from addresses, not from a constant.
+    // Without one every cache gets its own, not a constant.
     var d1 = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1 });
     defer d1.deinit();
-    var d2 = Cache.init(std.heap.page_allocator, .{ .max_bytes = 16, .max_entries = 1 });
+    var d2 = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1 });
     defer d2.deinit();
     try testing.expect(!std.mem.eql(u8, &d1.hash_key.bytes, &d2.hash_key.bytes));
 }

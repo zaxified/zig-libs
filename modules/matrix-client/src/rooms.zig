@@ -780,7 +780,7 @@ pub const Rooms = struct {
         try s.map.ensureUnusedCapacity(s.gpa, 1);
         const r = try s.gpa.create(Room);
         errdefer s.gpa.destroy(r);
-        r.* = .{ .gpa = s.gpa, .id = try s.gpa.dupe(u8, room_id), .membership = membership, .state = .initContext(s.gpa, .{ .key = .fromAddress(@intFromPtr(r)) }) };
+        r.* = .{ .gpa = s.gpa, .id = try s.gpa.dupe(u8, room_id), .membership = membership, .state = .initContext(s.gpa, .{ .key = .local() }) };
         s.map.putAssumeCapacityNoClobber(r.id, r);
         return r;
     }

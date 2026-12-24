@@ -292,7 +292,7 @@ node↔id tables, graph, tree) is freed before returning; the leak check runs un
 across runs (a permanent test pins this).
 
 **System ids chosen to collide.** Every map over ids from the LSDB is keyed
-(`keyedhash.AutoMap`, key drawn from addresses). Routes do not depend on the
+(`keyedhash.AutoMap`, key drawn by `keyedhash.Key.local`). Routes do not depend on the
 maps' order: node ids follow sorted system ids, `spf-ect` sorts adjacency and
 the candidates are totally ordered.
 

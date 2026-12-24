@@ -143,7 +143,7 @@ pub const Parser = struct {
 
     /// `src` is borrowed, not copied — it must outlive the parser.
     pub fn init(gpa: std.mem.Allocator, src: []const u8) Self {
-        return .{ .arena_state = std.heap.ArenaAllocator.init(gpa), .src = src, .hash_key = keyedhash.Key.fromAddress(@intFromPtr(src.ptr)) };
+        return .{ .arena_state = std.heap.ArenaAllocator.init(gpa), .src = src, .hash_key = keyedhash.Key.local() };
     }
 
     pub fn deinit(self: *Self) void {

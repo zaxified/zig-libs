@@ -118,7 +118,7 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 1 mutants, 1 killed, 0 equivalent, 0 open. Source `947f13f9bf910140` → `c72157400ca136b5`.
 
-**Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` keys its key map with SipHash under a key from addresses (`keyedhash`), so colliding keys cannot be prepared in advance; the earlier seeded Wyhash did not protect, some keys collide under every seed. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
+**Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` keys its key map with SipHash under a key from `keyedhash.Key.local` (`keyedhash`), so colliding keys cannot be prepared in advance; the earlier seeded Wyhash did not protect, some keys collide under every seed. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
 
 ## Backlog / deferred
 

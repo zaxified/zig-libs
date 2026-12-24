@@ -138,8 +138,8 @@ coordination here either: N instances behind a load balancer admit N× the confi
 
 **Keys chosen to collide.** The store is hashed with SipHash-1-3 under
 `Options.hash_key`; a `Limiter` has no `Io`, so a caller that has one passes
-`keyedhash.Key.random(io)`, otherwise the key comes from addresses
-(`Key.fromAddress`, its limits there). `std.hash.Wyhash`, seeded or not, does
+`keyedhash.Key.random(io)`, otherwise the key comes from `Key.local`
+(its limits there). `std.hash.Wyhash`, seeded or not, does
 not do: some keys collide under every seed.
 
 ## Verification

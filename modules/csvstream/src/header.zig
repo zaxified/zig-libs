@@ -28,10 +28,10 @@ pub const Header = struct {
     /// typical hash-map upsert semantics; callers with strict-uniqueness
     /// requirements should check `names.len == index.count()` themselves).
     ///
-    /// The index's key comes from addresses (`keyedhash.Key.fromAddress`, read
+    /// The index's key comes from `keyedhash.Key.local` (read
     /// its limits there); `initKeyed` takes one from an `Io`.
     pub fn init(alloc: std.mem.Allocator, fields: []const []const u8) !Header {
-        return initKeyed(alloc, fields, .fromAddress(@intFromPtr(fields.ptr)));
+        return initKeyed(alloc, fields, .local());
     }
 
     /// `init` with the index hashed under `key`.

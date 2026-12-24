@@ -387,8 +387,8 @@ and values); its LZ4 buffer frames were also decoded by the lz4 CLI and python-l
 
 **Keys a file chooses.** Ordered dictionaries are deduplicated by a stable sort
 of their entries (O(n log n) comparisons), dictionary ids and the writer's
-text-to-code lookup use `keyedhash` maps under a key drawn from addresses
-(`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed seed, and
+text-to-code lookup use `keyedhash` maps under a key drawn from `Key.local`
+(its limits there). `std`'s maps hash with a fixed seed, and
 colliding strings made them quadratic.
 
 ## Verification

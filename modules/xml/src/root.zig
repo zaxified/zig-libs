@@ -232,7 +232,7 @@ pub const Element = struct {
         var out: std.ArrayList(NsDecl) = .empty;
         errdefer out.deinit(alloc);
         // Keyed: the prefixes are the document's choice.
-        const ctx: keyedhash.StringContext = .{ .key = .fromAddress(@intFromPtr(self)) };
+        const ctx: keyedhash.StringContext = .{ .key = .local() };
         var seen: keyedhash.StringHashMap(void) = .empty;
         defer seen.deinit(alloc);
         var cur: ?*const Element = self;
@@ -582,7 +582,7 @@ fn parseCounted(gpa: std.mem.Allocator, input: []const u8, options: Options, sta
         .i = 0,
         .a = a,
         .opts = options,
-        .key = .fromAddress(@intFromPtr(source.ptr)),
+        .key = .local(),
         .ids = .empty,
         .stats = stats,
     };

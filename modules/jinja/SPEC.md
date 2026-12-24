@@ -414,7 +414,13 @@ the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same functi
 drawn per call (`keyedhash`), lists and maps included (a map's pair order does
 not count, as in `valueEql`; a shared slice is walked once). Integers beyond
 2^53 still share the hash of their `f64`, at most 1024 per value, because
-`valueEql` compares an int with a float through `f64`.
+`valueEql` compares an int with a float through `f64`. A NaN equals nothing, so
+`unique` keeps every NaN item without looking it up. The reference (Jinja2 3.1.6)
+tests membership by object identity first, so there one NaN object listed twice
+comes out once and two NaN objects come out twice; values here have no identity
+and our output (every NaN kept) is what it was before. A NaN inside a list or map
+is still looked up: such items hash alike and are never equal, so n of them cost
+n^2/2 comparisons (context data only: JSON has no NaN).
 
 ## Verification
 
@@ -782,8 +788,8 @@ makes these bound tests rather than "it errored eventually" tests.
   gap, and a cache would make `Environment` mutable or add a lock paid by every
   consumer. Revisit only if a real profile shows recompilation.
 
-**Cost of `unique` (2026-12-23).** Lists, tuples and maps are equal by structure and the hash does not look inside them,
-so `unique` over many such items is quadratic. Keys that are numbers or strings, the usual case, are linear.
+**Cost of `unique` (2026-12-23).** The hash is structural (lists, tuples and maps included), so `unique` is linear,
+except over lists or maps that contain a NaN (§ Colliding context data).
 
 ## Backlog / deferred
 

@@ -144,11 +144,10 @@ pub const Editor = struct {
     }
 
     pub fn initDiag(gpa: Allocator, text: []const u8, opts: Options, info: *root.ErrorInfo) (root.ParseError || Allocator.Error)!Editor {
-        const info_addr: usize = @intFromPtr(info);
         var self: Editor = .{
             .arena = .init(gpa),
             .opts = opts,
-            .hash_key = .fromAddress(@intFromPtr(text.ptr) ^ text.len ^ info_addr),
+            .hash_key = .local(),
         };
         errdefer self.arena.deinit();
         const a = self.arena.allocator();

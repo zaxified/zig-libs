@@ -1151,6 +1151,59 @@ test "hash flooding: names and categories from data do not go into std's fixed h
     for (cells, 0..) |v, ri| try std.testing.expectEqualStrings(v.text, cat.get(ri).text);
 }
 
+test "hash flooding: pivot keeps the column names it makes of cells in a keyed map" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 2000;
+    // Every other name shares the low 12 bits of the unseeded Wyhash, the rest are 16
+    // octets that collide in it under every seed. The last one repeats the row key's name.
+    const names = try a.alloc(Value, n);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n / 2) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &name) & 0xfff != 0) continue;
+        names[have] = .{ .text = try a.dupe(u8, &name) };
+        have += 1;
+    }
+    while (have < n - 1) : (have += 1) {
+        var k: [16]u8 = "____0000____abcd".*;
+        k[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+        k[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+        var v = have;
+        var at: usize = 8;
+        while (at > 4) : (v /= 26) {
+            at -= 1;
+            k[at] = 'a' + @as(u8, @intCast(v % 26));
+        }
+        names[have] = .{ .text = try a.dupe(u8, &k) };
+    }
+    names[n - 1] = .{ .text = "r" };
+    const ones = try a.alloc(Value, n);
+    @memset(ones, .{ .int = 1 });
+    const f: Frame = .{
+        .columns = &.{ .{ .name = "r", .type = .int }, .{ .name = "c", .type = .text }, .{ .name = "v", .type = .int } },
+        .data = &.{ try columnFromCells(a, ones), try columnFromCells(a, names), try columnFromCells(a, ones) },
+        .len = n,
+    };
+
+    keyedhash.test_compares = 0;
+    const out = try @import("verbs.zig").pivot(a, f, .{ .row_key = "r", .col_key = "c", .value_col = "v" });
+    try std.testing.expectEqual(@as(usize, n + 1), out.columns.len);
+    var renamed: usize = 0;
+    for (out.columns) |c| renamed += @intFromBool(std.mem.eql(u8, c.name, "r_2"));
+    try std.testing.expectEqual(@as(usize, 1), renamed);
+    // A keyed map counts its comparisons (std's does not): the one repeated name is
+    // found in it, and the colliding ones cost next to nothing there.
+    try std.testing.expect(keyedhash.test_compares >= 1 and keyedhash.test_compares < n);
+}
+
 test "encodeCategorical: a null cell is marked so and carries code 0" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

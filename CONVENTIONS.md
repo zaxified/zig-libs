@@ -231,7 +231,7 @@ over all of them. A **seeded** `std.hash.Wyhash` does not help: some keys collid
 seed. A table whose keys come from a peer or a file MUST be one of:
 
 - a `keyedhash` table (SipHash-1-3 under a secret key: `Key.random(io)` where there is an `Io`,
-  `Key.fromAddress` otherwise);
+  `Key.local` otherwise);
 - a sort with an `n log n` worst case (`std.mem.sort`, heap sort) instead of a table;
 - capped at a count small enough that the quadratic cost does not matter, the cap stated in the
   SPEC.

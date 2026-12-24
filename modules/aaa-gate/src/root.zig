@@ -579,9 +579,6 @@ pub const Gate = struct {
     /// SHA-256 digests of the valid API keys (never the keys themselves).
     api_keys: std.ArrayList([Sha256.digest_length]u8) = .empty,
     throttle: Throttle = .{},
-    /// Seed source for `drawSeed` when neither `io` nor `throttle_seed` is
-    /// given: distinct per call within one process.
-    var seed_counter: std.atomic.Value(u64) = .init(0);
 
     /// `init`'s errors: `OutOfMemory`, or `InvalidOptions` for an option that
     /// breaks its documented contract (see `init`).
@@ -656,21 +653,16 @@ pub const Gate = struct {
             .basics = basics,
             .tokens = tokens,
             .api_keys = api_keys,
-            .throttle = .{ .key = if (options.throttle_seed) |s| seedKey(s) else drawKey(options.io, options.clock) },
+            .throttle = .{ .key = if (options.throttle_seed) |s| seedKey(s) else drawKey(options.io) },
         };
     }
 
     /// The throttle map's hash key: keys are peer-influenced, so the hash must
     /// be one a peer cannot compute. With an `io` a random key, without one
-    /// from addresses, a counter and the clock (`keyedhash.Key.fromAddress`).
-    fn drawKey(io: ?std.Io, clk: Clock) keyedhash.Key {
+    /// `keyedhash.Key.local` (read its limits there).
+    fn drawKey(io: ?std.Io) keyedhash.Key {
         if (io) |i| return .random(i);
-        const mix = [3]u64{
-            @intFromPtr(&seed_counter),
-            seed_counter.fetchAdd(1, .monotonic),
-            clk.now(),
-        };
-        return .fromAddress(@truncate(std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.asBytes(&mix))));
+        return .local();
     }
 
     /// The key `Options.throttle_seed` pins: the same for the same seed.
@@ -2015,7 +2007,7 @@ test "throttle: the map hash is seeded per instance (fixed seed, io draw, and th
     for (seeds, 0..) |x, i| for (seeds[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
 }
 
-test "throttle: an io draw seeds without touching the clock; the io-less fallback reads it" {
+test "throttle: drawing the hash key does not touch the clock, with an io or without" {
     const Counting = struct {
         calls: usize = 0,
         fn nowFn(ctx: ?*anyopaque) u64 {
@@ -2032,7 +2024,7 @@ test "throttle: an io draw seeds without touching the clock; the io-less fallbac
     try testing.expectEqual(@as(usize, 0), cc.calls);
     var without = try Gate.init(testing.allocator, .{ .token = "t", .clock = clk });
     defer without.deinit();
-    try testing.expectEqual(@as(usize, 1), cc.calls);
+    try testing.expectEqual(@as(usize, 0), cc.calls);
 }
 
 test "throttle: behaves the same under any seed (coalesce, fold, LRU cap)" {

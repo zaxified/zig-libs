@@ -574,10 +574,9 @@ pub fn parseDiag(gpa: Allocator, text: []const u8, opts: Options, info: *ErrorIn
     var n_entries: usize = 0;
     for (out) |sc| n_entries += sc.entries.len;
     if (out.len >= none_section or n_entries >= none_section) return error.OutOfMemory;
-    // Per-document hash key from addresses (`keyedhash.Key.fromAddress`), so
+    // Per-document hash key (`keyedhash.Key.local`), so
     // the table layout cannot be computed from the file alone.
-    const info_addr: usize = @intFromPtr(info);
-    const hash_key: keyedhash.Key = .fromAddress(@intFromPtr(text.ptr) ^ text.len ^ info_addr);
+    const hash_key: keyedhash.Key = .local();
     const sec_ctx: SecCtx = .{ .sections = out, .fold = opts.case_insensitive_sections, .key = hash_key };
     const key_ctx: KeyCtx = .{ .fold = opts.case_insensitive_keys, .key = hash_key };
     const sec_next = try a.alloc(u32, out.len);

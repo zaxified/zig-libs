@@ -258,7 +258,7 @@ droppable cache and drives it only through its command line; nothing of libuci's
 
 **Names chosen to collide.** A config file or a delta chooses section names and
 option keys (up to `max_total_items`); every index over them is a `keyedhash`
-table (key drawn from addresses).
+table (key drawn by `keyedhash.Key.local`).
 
 ## Verification
 

@@ -12,7 +12,7 @@ seed (of 16 octets, 8 are fixed to a constant of the algorithm and make a
 multiply operand zero; the other 8 and the seed then drop out).
 
 ```zig
-const key: keyedhash.Key = .random(io);      // or .fromAddress(@intFromPtr(input.ptr))
+const key: keyedhash.Key = .random(io);      // or .local() where there is no Io
 var map: keyedhash.StringHashMap(u32) = .empty;
 defer map.deinit(gpa);
 try map.putContext(gpa, name, 1, .{ .key = key });
@@ -21,7 +21,7 @@ const n = map.getContext(name, .{ .key = key });
 
 | Declaration | For |
 |---|---|
-| `Key` (`random`, `fromAddress`, `hash`, `hasher`) | the 16-octet secret |
+| `Key` (`random`, `local`, `hash`, `hasher`) | the 16-octet secret |
 | `StringContext`, `StringArrayContext` | `[]const u8` keys |
 | `AutoContext(K)`, `AutoArrayContext(K)` | integers, arrays, structs without padding |
 | `StringMap` | a string map that draws and carries its own key, with `StringHashMapUnmanaged`'s method names |
@@ -30,9 +30,10 @@ const n = map.getContext(name, .{ .key = key });
 | `StringHashMap`, `AutoHashMap`, `StringArrayHashMap`, `AutoArrayHashMap` | unmanaged map types |
 
 `Key.random` needs a `std.Io` and is what to use when there is one.
-`Key.fromAddress` is for code without: it is only as unpredictable as address
-space layout randomisation, which stops input prepared in advance and not an
-attacker who can read the process's addresses.
+`Key.local()` is for code without. On Linux it is derived from the kernel's
+per-process random octets (`AT_RANDOM`) and a counter; elsewhere from addresses
+and a counter, which is only as unpredictable as address space layout
+randomisation. Neither stops a party who can read the process's memory.
 
 Where a table is not needed at all, do without: a documented limit on the number
 of keys, or sorting and comparing neighbours, needs no key.

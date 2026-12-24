@@ -1460,15 +1460,19 @@ fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
     // structural and keyed, because the items are context data: with `std`'s fixed hash they
     // can be chosen to collide, and every list and map used to hash alike.
     var memo: UniqueCtx.Memo = .empty;
-    const hasher: UniqueCtx = .{ .key = .fromAddress(@intFromPtr(items.ptr)), .arena = ctx.arena, .memo = &memo };
+    const hasher: UniqueCtx = .{ .key = .local(), .arena = ctx.arena, .memo = &memo };
     var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
     for (items) |it| {
         var key = if (attribute != null and attribute.? != .none) try attrOf(ctx, it, attribute.?) else it;
         if (!case_sensitive and key == .string) {
             key = Value.str(try lowerStr(ctx, key.string.bytes));
         }
-        const gop = try seen.getOrPutContext(ctx.arena, key, hasher);
-        if (gop.found_existing) continue;
+        // A NaN equals nothing, itself included: kept, and never put in the set, where every
+        // NaN would share one hash and none of them be found.
+        if (key != .float or !std.math.isNan(key.float)) {
+            const gop = try seen.getOrPutContext(ctx.arena, key, hasher);
+            if (gop.found_existing) continue;
+        }
         try out.append(ctx.arena, it);
     }
     return .{ .list = out.items };
@@ -2374,4 +2378,18 @@ test "hash flooding: unique keeps lists, maps and colliding strings apart cheapl
         m = .{ .map = .{ .pairs = pairs } };
     }
     _ = hasher.hash(m);
+}
+
+test "hash flooding: unique over NaN items compares nothing and keeps each of them" {
+    const a = std.testing.allocator;
+    const n = 2000;
+    const items = try a.alloc(Value, n);
+    defer a.free(items);
+    @memset(items, .{ .float = std.math.nan(f64) });
+    var pairs = [_]value.Pair{.{ .key = Value.str("x"), .value = .{ .list = items } }};
+    keyedhash.test_compares = 0;
+    const out = try @import("root.zig").renderAlloc(a, "{{ x|unique|list|length }}", .{ .map = .{ .pairs = &pairs } }, .{}, null);
+    defer a.free(out);
+    try std.testing.expectEqualStrings("2000", out);
+    try std.testing.expect(keyedhash.test_compares < n);
 }

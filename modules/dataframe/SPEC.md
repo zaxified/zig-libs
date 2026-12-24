@@ -1194,7 +1194,9 @@ README), `BENCH_ROUNDS`, `BENCH_PY`, `BENCH_ALT` and `BENCH_HUGE` are the other 
 block of 2 MiB or more (`src/frame.zig`).
 
 **Keys the data chooses.** Every map over column names, JSON keys and category
-values is a `keyedhash.StringMap` (SipHash-1-3, key from addresses). Group-by,
+values is a `keyedhash.StringMap` or `StringArrayMap` (SipHash-1-3, key from
+`keyedhash.Key.local`; `uniqueNames`, `concatByName` and `resample`'s buckets
+included). Group-by,
 join, unique and `encodeCategorical` use the table of `keys.zig` instead: seeded,
 but with a hash of the Wyhash family that has collisions under every seed, so
 there the defence is its work cap (`error.TooLarge`), not the seed.

@@ -16,6 +16,36 @@ ALLOW = ROOT / "scripts/checks/hash-maps-allow.tsv"
 PATTERN = re.compile(r"std\.String(Array)?HashMap")
 
 
+def count(text):
+    """Maps in the code of one file, its top-level test blocks left out."""
+    n, in_test = 0, False
+    for line in text.splitlines():
+        if in_test:
+            in_test = line != "}"  # zig fmt closes a top-level block in column 0
+        elif line.startswith("test ") or line.startswith("test{"):
+            in_test = not line.rstrip().endswith("}")  # `test {}` on one line
+        elif not line.lstrip().startswith("//"):
+            n += len(PATTERN.findall(line))
+    return n
+
+
+def self_test():
+    use = "var m: std.StringHashMapUnmanaged(u8) = .empty;"
+    cases = [
+        ("plain", use, 1),
+        ("comment", "// " + use, 0),
+        ("inside a test", 'test "a" {\n    ' + use + "\n}\n", 0),
+        ("code after a test", 'test "a" {\n    _ = 1;\n}\n\nfn f() void {\n    ' + use + "\n}\n", 1),
+        ("after a one-line test", "test {}\n" + use, 1),
+        ("nested braces in a test", 'test "b" {\n    {\n    }\n    ' + use + "\n}\n" + use, 1),
+    ]
+    bad = [(name, count(text), want) for name, text, want in cases if count(text) != want]
+    for name, got, want in bad:
+        print(f"self-test {name}: counted {got}, want {want}")
+    print(f"check-hash-maps self-test: {len(cases) - len(bad)}/{len(cases)}")
+    return 1 if bad else 0
+
+
 def found():
     out = {}
     for path in sorted(ROOT.glob("modules/*/src/**/*.zig")):
@@ -25,11 +55,7 @@ def found():
         text = path.read_text(encoding="utf-8")
         if "HashMap" not in text:
             continue
-        for line in text.splitlines():
-            if line.startswith("test "):
-                break  # tests follow the code they test
-            if not line.lstrip().startswith("//"):
-                n += len(PATTERN.findall(line))
+        n = count(text)
         if n:
             out[path.relative_to(ROOT).as_posix()] = n
     return out
@@ -46,6 +72,8 @@ def allowed():
 
 
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
     now, allow = found(), allowed()
     if "--write-baseline" in sys.argv:
         rows = [f"{p}\t{n}\t{allow.get(p, (0, 'no reason yet'))[1]}" for p, n in now.items()]

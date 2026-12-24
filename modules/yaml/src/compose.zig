@@ -687,7 +687,7 @@ const Composer = struct {
     }
 
     fn run(self: *Composer) Error![]const Value {
-        self.hash_key = keyedhash.Key.fromAddress(@intFromPtr(self.p.src.ptr));
+        self.hash_key = keyedhash.Key.local();
         var docs: std.ArrayList(Value) = .empty;
 
         const first = try self.next();

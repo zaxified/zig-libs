@@ -207,7 +207,7 @@ Known limits a caller relies on:
 
 **Colliding column names.** `Header.index` is a `std.HashMap` under SipHash-1-3
 (`keyedhash`), since the file chooses the names: `StreamReader.readHeader` draws
-the key from its `Io`, `Header.init` from addresses (`initKeyed` takes one).
+the key from its `Io`, `Header.init` from `Key.local` (`initKeyed` takes one).
 Under std's fixed Wyhash, names chosen to collide cost the square of their
 number.
 

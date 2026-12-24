@@ -118,8 +118,8 @@
 //!
 //! Two things answer it:
 //!
-//!   1. The key is secret. The default comes from addresses
-//!      (`keyedhash.Key.fromAddress`, its limits there); pass `.random(io)`
+//!   1. The key is secret. The default is `keyedhash.Key.local`
+//!      (its limits there); pass `.random(io)`
 //!      where an `Io` is at hand.
 //!   2. `lockAcquire` yields after a bounded spin, so the funnelled case
 //!      degrades to queueing rather than to N cores spinning at 100 % across
@@ -352,8 +352,8 @@ pub const Sharded = struct {
         /// more shards buy less contention and cost admission quality.
         shards: usize = 16,
         /// Secret of the key hash, per `Cache.Options.hash_key`; every shard
-        /// hashes under it. `null` (the default) takes one from addresses
-        /// (`keyedhash.Key.fromAddress`). Set it to `.random(io)` where an
+        /// hashes under it. `null` (the default) takes one from `keyedhash.Key.local`
+        /// (). Set it to `.random(io)` where an
         /// `Io` is at hand, or to a fixed value when shard placement has to be
         /// reproducible (a test); a literal in public code is no secret.
         hash_key: ?keyedhash.Key = null,
@@ -488,7 +488,7 @@ pub const Sharded = struct {
         const per_entries = options.max_entries / n;
 
         const shards = try alloc.alloc(Shard, n);
-        const hash_key = options.hash_key orelse keyedhash.Key.fromAddress(@intFromPtr(shards.ptr));
+        const hash_key = options.hash_key orelse keyedhash.Key.local();
         for (shards) |*s| {
             s.* = .{
                 .cache = Cache.init(alloc, .{

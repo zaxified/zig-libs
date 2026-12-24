@@ -512,9 +512,8 @@ pub const Options = struct {
     max_key_len: usize = 128,
     /// The key of the store's SipHash (`keyedhash`): the client keys must not
     /// be able to collide on purpose. A `Limiter` has no `Io`, so give it
-    /// `keyedhash.Key.random(io)` where you have one. Null = a key from
-    /// addresses (`Key.fromAddress`): good against input prepared in advance,
-    /// not against a peer that can learn this process's addresses.
+    /// `keyedhash.Key.random(io)` where you have one. Null =
+    /// `keyedhash.Key.local()` (read its limits there).
     hash_key: ?keyedhash.Key = null,
     /// The `forwarded_ip` key (and the `header` source's fallback to it) of
     /// an IPv6 client is its first `v6_key_bits` bits: one end site
@@ -579,7 +578,7 @@ pub const Limiter = struct {
     /// inside the entry's own allocation): a set of pointers, so a probe
     /// reads one dense 8-byte slot and then the entry it names.
     map: std.HashMapUnmanaged(*Entry, void, EntryContext, std.hash_map.default_max_load_percentage) = .empty,
-    /// The map's hash key: `Options.hash_key`, else drawn from addresses.
+    /// The map's hash key: `Options.hash_key`, else drawn by `keyedhash.Key.local`.
     hash_key: keyedhash.Key,
     /// The idle expiry in force: `ttl_ms`, raised to the refill time of the
     /// config in force; 0 = none. Recomputed with the config.
@@ -650,7 +649,7 @@ pub const Limiter = struct {
             .gpa = gpa,
             .options = options,
             .idle_ns = idleNs(options),
-            .hash_key = options.hash_key orelse .fromAddress(@intFromPtr(gpa.ptr)),
+            .hash_key = options.hash_key orelse .local(),
         };
     }
 

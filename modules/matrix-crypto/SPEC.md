@@ -318,4 +318,5 @@ Proposals that are not in the specification (v1.19); the SDK has them, most of t
 
 ## Backlog / deferred
 
+- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `Txn.newest` is keyed by room and session ids of an import; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None open.

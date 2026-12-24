@@ -35,9 +35,17 @@ one 64-bit hash under every seed. A test holds 1000 of them against three seeds.
 
 ## Keys
 
-`Key.random(io)` draws 16 octets from `io.random`. `Key.fromAddress(input)`
-takes a stack address and `input`; its strength is that of address space layout
-randomisation and nothing more. A key is never stored or sent, so no format
+`Key.random(io)` draws 16 octets from `io.random` and is the first choice where
+there is an `Io`. `Key.local()` is for code without one; every call returns a
+different key (a process-wide counter goes into it) and makes no system call.
+
+- Linux: two SipHash outputs, under the 16 random octets the kernel gives every
+  process (`getauxval(AT_RANDOM)`), over the counter and a stack address. The
+  octets are neither returned nor stored (the C library's stack guard comes from
+  them too). Holds without ASLR; not against a party who reads process memory.
+- Elsewhere, or when `getauxval` gives 0: the address of a stack variable, the
+  address of a static and the counter. No stronger than address space layout
+  randomisation, and worth nothing without it. A key is never stored or sent, so no format
 depends on it. Iteration order of a `HashMap` depends on the key: a caller whose
 output depends on order sorts, or uses an `ArrayHashMap`.
 

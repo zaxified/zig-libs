@@ -70,7 +70,7 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 
 **Keys the server or a member chooses.** Room state, members, display names and
 rooms are tables hashed with keyed SipHash (`keyedhash`) under a key drawn from
-addresses (`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed
+`Key.local` (its limits there). `std`'s maps hash with a fixed
 seed, and seeding the same hash does not help.
 
 ## Compared with matrix-sdk-base

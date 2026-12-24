@@ -89,6 +89,9 @@ fn sipOneShot(key: *const [16]u8, msg: []const u8) u64 {
     return v[0] ^ v[1] ^ v[2] ^ v[3];
 }
 
+/// Calls of `Key.local` so far.
+var local_calls: std.atomic.Value(usize) = .init(0);
+
 /// The secret a table is hashed under. One key per table, or per object that
 /// owns tables; it need not outlive them and is never written anywhere.
 pub const Key = struct {
@@ -102,19 +105,51 @@ pub const Key = struct {
         return k;
     }
 
-    /// A key for code without an `Io`, from the address of a stack variable and
-    /// `input` (pass an address of the data about to be indexed).
+    /// A key for code without an `Io`. Every call returns a different one: a
+    /// process-wide counter goes into it. No system call.
     ///
-    /// It is only as unpredictable as address space layout randomisation makes
-    /// it. That is enough against input prepared in advance. It is no
-    /// protection against an attacker who can learn this process's addresses,
-    /// and none at all without ASLR (freestanding, or switched off).
-    pub fn fromAddress(input: usize) Key {
+    /// Linux: derived with SipHash from the 16 random octets the kernel gives
+    /// every process (`AT_RANDOM`), the counter and a stack address. The octets
+    /// are neither returned nor stored. Holds against input prepared in advance
+    /// and without ASLR; not against a party who can read this process's memory
+    /// (which holds the octets and the keys). `AT_RANDOM` also seeds the C
+    /// library's stack guard, which is why it is only ever used as a hash key.
+    ///
+    /// Elsewhere, and on a Linux that gives no `AT_RANDOM`: the address of a
+    /// stack variable and of a static, and the counter. Only as unpredictable
+    /// as address space layout randomisation makes it: enough against input
+    /// prepared in advance, no protection against a party who can learn this
+    /// process's addresses, and none at all without ASLR.
+    ///
+    /// Where an `Io` is at hand, `random` is the first choice.
+    pub fn local() Key {
         var here: u8 = 0;
         std.mem.doNotOptimizeAway(&here);
+        const call = local_calls.fetchAdd(1, .monotonic);
+        const secret: ?*const [16]u8 = if (builtin.os.tag == .linux) secret: {
+            const at = std.os.linux.getauxval(std.elf.AT.RANDOM);
+            break :secret if (at == 0) null else @ptrFromInt(at);
+        } else null;
+        return derive(secret, call, @intFromPtr(&here), @intFromPtr(&local_calls));
+    }
+
+    /// `local` from its parts.
+    fn derive(secret: ?*const [16]u8, call: u64, stack: u64, static: u64) Key {
         var k: Key = undefined;
-        std.mem.writeInt(u64, k.bytes[0..8], @intFromPtr(&here), .little);
-        std.mem.writeInt(u64, k.bytes[8..16], input, .little);
+        if (secret) |octets| {
+            const under: Key = .{ .bytes = octets.* };
+            var msg: [17]u8 = undefined;
+            std.mem.writeInt(u64, msg[0..8], call, .little);
+            std.mem.writeInt(u64, msg[8..16], stack, .little);
+            msg[16] = 0;
+            std.mem.writeInt(u64, k.bytes[0..8], under.hash(&msg), .little);
+            msg[16] = 1;
+            std.mem.writeInt(u64, k.bytes[8..16], under.hash(&msg), .little);
+        } else {
+            std.mem.writeInt(u64, k.bytes[0..8], stack, .little);
+            // An odd multiplier: different calls give different words.
+            std.mem.writeInt(u64, k.bytes[8..16], static ^ (call *% 0x9E3779B97F4A7C15), .little);
+        }
         return k;
     }
 
@@ -218,7 +253,7 @@ pub fn StringHashMap(comptime V: type) type {
 
 /// An unmanaged string map that carries its own key, with the method names of
 /// `std.StringHashMapUnmanaged`, so that replacing one changes its declaration
-/// only. The key is drawn from addresses (`Key.fromAddress`) at the first
+/// only. The key is drawn by `Key.local` at the first
 /// insertion, or given with `initKey`; it moves with the map.
 pub fn StringMap(comptime V: type) type {
     return KeyedMap([]const u8, V, StringContext);
@@ -254,7 +289,7 @@ fn KeyedMap(comptime K: type, comptime V: type, comptime Context: type) type {
         /// `ctx` for an insertion: draws the key first.
         fn draw(self: *Self) Context {
             if (!self.keyed) {
-                self.key = .fromAddress(@intFromPtr(self));
+                self.key = .local();
                 self.keyed = true;
             }
             return self.ctx();
@@ -376,7 +411,7 @@ pub fn StringArrayMap(comptime V: type) type {
 
         fn draw(self: *Self) StringArrayContext {
             if (!self.keyed) {
-                self.key = .fromAddress(@intFromPtr(self));
+                self.key = .local();
                 self.keyed = true;
             }
             return self.ctx();
@@ -537,7 +572,7 @@ test "keys a seeded Wyhash cannot tell apart stay apart, and fill a table cheapl
         for (keys) |*k| try testing.expectEqual(std.hash.Wyhash.hash(seed, &keys[0]), std.hash.Wyhash.hash(seed, k));
     }
 
-    const ctx: StringContext = .{ .key = .fromAddress(@intFromPtr(keys.ptr)) };
+    const ctx: StringContext = .{ .key = .local() };
     var map: StringHashMap(u32) = .empty;
     defer map.deinit(gpa);
     var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -587,14 +622,37 @@ test "the array-map contexts find what they stored, in insertion order" {
     try testing.expectEqual(@as(?u8, null), ints.getContext(.{ 2, 1 }, .{ .key = key }));
 }
 
-test "Key.random and Key.fromAddress draw from their source" {
+test "Key.random and Key.local differ from call to call" {
     const a: Key = .random(testing.io);
     const b: Key = .random(testing.io);
     try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
-    const c: Key = .fromAddress(1);
-    const d: Key = .fromAddress(2);
-    try testing.expectEqualSlices(u8, c.bytes[0..8], d.bytes[0..8]);
-    try testing.expect(std.mem.readInt(u64, d.bytes[8..16], .little) == 2);
+    const c: Key = .local();
+    const d: Key = .local();
+    try testing.expect(!std.mem.eql(u8, &c.bytes, &d.bytes));
+}
+
+test "Key.local: the counter alone changes the key, and the kernel's octets do not show" {
+    const octets: [16]u8 = "0123456789abcdef".*;
+    for ([_]?*const [16]u8{ &octets, null }) |secret| {
+        // The addresses taken out, then held still.
+        for ([_][2]u64{ .{ 0, 0 }, .{ 0x7ffd_0000_1000, 0x40_2000 } }) |at| {
+            const a = Key.derive(secret, 1, at[0], at[1]);
+            const b = Key.derive(secret, 2, at[0], at[1]);
+            try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
+        }
+        // With the counter held still, the address of the local shows in the key.
+        try testing.expect(!std.mem.eql(u8, &Key.derive(secret, 1, 8, 0).bytes, &Key.derive(secret, 1, 16, 0).bytes));
+    }
+    // Without the kernel's octets the static address shows too.
+    try testing.expect(!std.mem.eql(u8, &Key.derive(null, 1, 0, 8).bytes, &Key.derive(null, 1, 0, 16).bytes));
+    const k = Key.derive(&octets, 1, 0, 0);
+    try testing.expect(!std.mem.eql(u8, k.bytes[0..8], octets[0..8]));
+    try testing.expect(!std.mem.eql(u8, k.bytes[8..16], octets[8..16]));
+    try testing.expect(!std.mem.eql(u8, k.bytes[0..8], k.bytes[8..16]));
+    // Another process (other octets) gets other keys from the same parts.
+    const other: [16]u8 = "fedcba9876543210".*;
+    try testing.expect(!std.mem.eql(u8, &k.bytes, &Key.derive(&other, 1, 0, 0).bytes));
+    if (builtin.os.tag == .linux) try testing.expect(std.os.linux.getauxval(std.elf.AT.RANDOM) != 0);
 }
 
 test "StringMap draws a key at the first insertion and keeps it when moved" {
@@ -655,13 +713,10 @@ test "StringArrayMap keeps insertion order under a key of its own" {
     try testing.expectEqualSlices(u8, &@as([16]u8, @splat(7)), &given.key.bytes);
 }
 
-test "keys: drawn ones differ, the address input and the stream agree with the one-shot" {
+test "keys: drawn ones differ, the stream agrees with the one-shot" {
     const a: Key = .random(testing.io);
     const b: Key = .random(testing.io);
     try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
-    const c: Key = .fromAddress(0x1234);
-    try testing.expectEqual(@as(u64, 0x1234), std.mem.readInt(u64, c.bytes[8..16], .little));
-    try testing.expect(std.mem.readInt(u64, c.bytes[0..8], .little) != 0);
     var h = a.hasher();
     h.update("abc");
     try testing.expectEqual(a.hash("abc"), h.finalInt());

@@ -104,8 +104,7 @@ Re-surveyed 2026-10-17 (first 2026-09-30) per `SURVEY-PLAYBOOK.md`; stars and ac
   empty credential or a `:` in the user. The checks look at lengths and the non-secret user name only.
 - **Keyed throttle hash.** The throttle map hashes with SipHash-1-3 under a per-instance key (`keyedhash`), so
   peer-chosen keys cannot be crafted to collide; `throttle_max_keys` stays the memory cap. The key is drawn with
-  `Options.io`; without an `io` it comes from addresses, a process counter and the clock (weaker against a peer
-  that can read addresses); `Options.throttle_seed` pins one for reproducible tests. The earlier seeded Wyhash
+  `Options.io`; without an `io` it is `keyedhash.Key.local` (its limits there); `Options.throttle_seed` pins one for reproducible tests. The earlier seeded Wyhash
   did not protect: some 16-octet keys collide under every seed.
 - **Cookie lookup** is `cookies.find` (`cookieValue` is an alias): the name compare is exact, a quoted `;` ends the
   pair, a pair without `=` is an empty value, which the key sources treat as absent.

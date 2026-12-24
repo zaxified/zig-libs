@@ -209,8 +209,8 @@ done*); extracting a public key from it, with DER-defensive parsing, is left to 
   ignored.
 
 **Prefixes chosen to collide.** The rendered-namespace index and the
-`PrefixList` set are `keyedhash` tables (key drawn from addresses,
-`Key.fromAddress`), since `std`'s maps hash with a fixed seed.
+`PrefixList` set are `keyedhash` tables (key from
+`keyedhash.Key.local`), since `std`'s maps hash with a fixed seed.
 
 ## Verification
 

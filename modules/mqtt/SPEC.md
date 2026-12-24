@@ -461,7 +461,7 @@ with or without an `authenticateFn`; without one, the username is only what clie
 **Names a client chooses.** The level names in both subscription tries, the
 Shared Subscription group names and the Subscription Identifiers gathered per
 publish go into tables hashed with SipHash-1-3 (`keyedhash`). `Broker.init` draws
-the key from addresses (`Key.fromAddress`, its limits there); `TcpServer.init`
+the key from `Key.local` (its limits there); `TcpServer.init`
 replaces it with one from its `Io` while the broker holds no subscription. Under
 std's fixed Wyhash a client could subscribe to colliding levels and make each
 SUBSCRIBE and PUBLISH walk them one by one under the broker lock. Iteration order

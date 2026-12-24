@@ -164,7 +164,7 @@ references followed; the second and third are this module's, safe defaults, sinc
 ten levels of doubling references would otherwise be a memory and time bomb.
 
 **Names chosen to collide.** The section and key indexes of `Document` and
-`Editor` are hashed with SipHash-1-3 under a key drawn from addresses
+`Editor` are hashed with SipHash-1-3 under a key drawn by `keyedhash.Key.local`
 (`keyedhash`). The earlier seeded Wyhash did not protect: some names collide
 under every seed.
 

@@ -391,7 +391,7 @@ few samples gains little (the block key dominates, and a 1-sample block costs mo
   documented behaviour of the two options together.
 
 **Names chosen to collide.** Series names and labels come from whoever sends
-samples; every string table is a `keyedhash` table (key drawn from addresses).
+samples; every string table is a `keyedhash` table (key drawn by `keyedhash.Key.local`).
 
 ## Verification
 

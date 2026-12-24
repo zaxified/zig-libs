@@ -342,7 +342,7 @@ const Writer = struct {
                 // Text storage under a categorical declaration: the distinct texts, lexically
                 // ordered (what `dataframe` makes of a cast to categorical).
                 var map: keyedhash.StringHashMap(u32) = .empty;
-                wd.lookup_key = .fromAddress(@intFromPtr(&map));
+                wd.lookup_key = .local();
                 const ctx: keyedhash.StringContext = .{ .key = wd.lookup_key };
                 var list: std.ArrayList([]const u8) = .empty;
                 for (0..rows) |r| switch (data.get(r)) {
@@ -3040,7 +3040,7 @@ fn decodedChildren(f: schema.Field) []const schema.Field {
 /// `error.Unsupported`. A Map reads as a list of its entries struct (the map tag is not
 /// kept), a run-end encoded column as its values' column.
 pub fn readStream(arena: Allocator, bytes: []const u8, opts: ReadOptions) Error!df.Frame {
-    var r: Reader = .{ .a = arena, .opts = opts, .replace = true, .key = .fromAddress(@intFromPtr(arena.ptr)) };
+    var r: Reader = .{ .a = arena, .opts = opts, .replace = true, .key = .local() };
     var pos: usize = 0;
     const first = ipc.readMessage(bytes, &pos) catch |e| return noEos(e); // no schema
     if (first.msg.header_type != .schema) return error.Malformed;
@@ -3111,7 +3111,7 @@ pub fn openFile(arena: Allocator, bytes: []const u8, opts: ReadOptions) Error!Fi
     const fstart = fend - @as(usize, @intCast(flen));
     const footer = try fb.root(bytes[fstart..fend]);
     try schema.checkVersion(try footer.scalar(schema.MetadataVersion, 0, .v1));
-    var r: Reader = .{ .a = arena, .opts = opts, .key = .fromAddress(@intFromPtr(arena.ptr)) };
+    var r: Reader = .{ .a = arena, .opts = opts, .key = .local() };
     const s = try schema.decodeSchema(arena, try footer.table(1) orelse return error.Malformed);
     r.big = s.big_endian;
     const top = try r.planAll(s);
@@ -3486,7 +3486,7 @@ pub const StreamReader = struct {
             .in = in,
             .state = std.heap.ArenaAllocator.init(gpa),
             .batch = std.heap.ArenaAllocator.init(gpa),
-            .r = .{ .a = undefined, .opts = opts, .replace = true, .key = .fromAddress(@intFromPtr(self)) },
+            .r = .{ .a = undefined, .opts = opts, .replace = true, .key = .local() },
             .top = undefined,
         };
         errdefer self.deinit();

@@ -414,7 +414,7 @@ than a wall clock.
 
 **Colliding keys.** The scalar set, the `%TAG` handle map, the anchor index and
 the structural hash that buckets collection keys are SipHash-1-3 (`keyedhash`)
-under a key drawn per composition from addresses (`Key.fromAddress`, its limits
+under a key drawn per composition from `Key.local` (its limits
 there). `std.hash.Wyhash`, seeded or not, has collisions that hold for every
 seed, and these tables used it unseeded: a document whose keys or anchor names
 collide cost the square of their number. Test: `hash flooding: …`.

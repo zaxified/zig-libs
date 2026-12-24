@@ -92,11 +92,11 @@ pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const 
     const out = try gpa.alloc(Link, keys.len);
     errdefer gpa.free(out);
     // The keys may be chosen by whoever enters the rows: keyed SipHash, the key
-    // from addresses (`keyedhash.Key.fromAddress`). A seeded `std` hash does
+    // from `keyedhash.Key.local`. A seeded `std` hash does
     // not do, some keys collide under every seed.
     var at: keyedhash.StringHashMap(u32) = .empty;
     defer at.deinit(gpa);
-    const context: keyedhash.StringContext = .{ .key = .fromAddress(@intFromPtr(out.ptr)) };
+    const context: keyedhash.StringContext = .{ .key = .local() };
     try at.ensureTotalCapacityContext(gpa, @intCast(keys.len), context);
     for (keys, 0..) |k, i| {
         const e = at.getOrPutAssumeCapacityContext(k, context);

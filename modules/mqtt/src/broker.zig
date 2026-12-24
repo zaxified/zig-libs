@@ -1958,7 +1958,7 @@ pub const Broker = struct {
     pub fn init(allocator: std.mem.Allocator, config: Config) Broker {
         var b: Broker = .{ .allocator = allocator, .config = config };
         // No `Io` here; `TcpServer.init` replaces this with a random key.
-        b.setHashKey(.fromAddress(@intFromPtr(allocator.ptr)));
+        b.setHashKey(.local());
         return b;
     }
 
@@ -5548,9 +5548,13 @@ pub const TcpServer = struct {
     pub const default_port = 1883;
 
     pub fn init(io: std.Io, broker: *Broker) TcpServer {
-        // A broker that holds no subscription yet gets a key nobody can
-        // derive from its addresses.
-        if (broker.index.nodes == 0 and broker.shared_by_full.count() == 0) broker.setHashKey(.random(io));
+        // A broker that holds no subscription yet gets a key from `io`. Under
+        // `mutex`: another listener of the same broker may be serving already.
+        {
+            broker.mutex.lock();
+            defer broker.mutex.unlock();
+            if (broker.index.nodes == 0 and broker.shared_by_full.count() == 0) broker.setHashKey(.random(io));
+        }
         return .{ .io = io, .broker = broker };
     }
 

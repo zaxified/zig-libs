@@ -18,6 +18,7 @@
 //! row at the 1/2 load kept here). A seed never reaches a result: ids are first-seen.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const sort = @import("sort");
 const dtype = @import("dtype.zig");
 const ds = @import("value.zig");
@@ -401,7 +402,8 @@ pub const Table = struct {
 /// Make every name unique in place, in order: the first keeps its name, a later one
 /// becomes `name_2`, `name_3`, ... (`columnIndex` could only ever find the first).
 pub fn uniqueNames(a: std.mem.Allocator, cols: []ds.Column) Error!void {
-    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    // Keyed: the names are data (a CSV header, and `pivot` makes them of cell values).
+    var seen: keyedhash.StringMap(u32) = .empty;
     defer seen.deinit(a);
     for (cols) |*c| {
         const gop = try seen.getOrPut(a, c.name);

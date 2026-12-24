@@ -208,8 +208,7 @@ the design commitments an auditor needs:
   usable capacity and queue every writer on one lock. Two answers, of which the second is the
   load-bearing one against a known key: (1) the hash is SipHash-1-3 under a secret key
   (`Options.hash_key`, else one from the address of the shard array), so a shard's preimage cannot be
-  worked out from the source. The default key is only as unpredictable as ASLR makes it (`ramcache`
-  is `platform = .any` and takes no `Io`), and Zig has no field privacy. (2) `lockAcquire` spins
+  worked out from the source. The limits of the default key are those of `keyedhash.Key.local`; Zig has no field privacy. (2) `lockAcquire` spins
   `spin_budget = 64` times and then yields, so the funnelled case degrades to ordinary queueing
   instead of N cores spinning at 100 % across an eviction loop, an allocation under the lock, or a
   caller callback — which is what would make `Sharded` strictly *worse* than one global mutex. This
@@ -238,11 +237,10 @@ thread/loop owns the instance; a caller sharing it either supplies its own lock 
 `meta.concurrency` tag names the primary type; `Sharded` is internally synchronized.
 
 **Keys chosen to collide.** `Cache` and `Sharded` hash with SipHash-1-3 (`keyedhash`) under a secret
-key: `Options.hash_key`, else `keyedhash.Key.fromAddress`. Until 2026-12-23 the hash was Wyhash under a
+key: `Options.hash_key`, else `keyedhash.Key.local`. Until 2026-12-23 the hash was Wyhash under a
 seed that defaulted to a public constant. That did not protect: keys sharing a map slot could be searched
 offline, and some keys collide under **every** Wyhash seed, so a seeded `Sharded` was open to them too.
-The default key holds against input prepared in advance; it is no protection against a party who can read
-the process's addresses, and none without ASLR. Where an `Io` is at hand pass `.random(io)`. The price is
+What the default key protects from is said on `keyedhash.Key.local` (Linux: the kernel's per-process random octets, ASLR not needed). Where an `Io` is at hand pass `.random(io)`. The price is
 in § Performance. Keys are not part of `max_bytes`;
 `Options.max_key_len` (4096) bounds the footprint at `max_entries * max_key_len + max_bytes` plus
 the per-entry node overhead, and `Options.max_pinned_bytes` (default `max_bytes`) bounds the value

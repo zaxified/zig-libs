@@ -185,7 +185,7 @@ pub fn concatByName(a: std.mem.Allocator, frames: []const Frame) ConcatError!Fra
 pub const ConcatError = Error || error{SchemaMismatch};
 
 fn concatImpl(a: std.mem.Allocator, frames: []const Frame, comptime typed: bool) ConcatError!Frame {
-    var names: std.StringArrayHashMapUnmanaged(Column) = .empty;
+    var names: keyedhash.StringArrayMap(Column) = .empty;
     var total: usize = 0;
     // One name lookup per frame, not a scan of its columns per output column (sweep S2-6).
     const maps = try a.alloc(fm.NameIndex, frames.len);
@@ -2256,7 +2256,7 @@ pub fn resample(a: std.mem.Allocator, f: Frame, spec: ResampleSpec) Error!Frame 
     const vcol = f.columnAt(vi);
     const is_ts = f.columns[di].type == .timestamp;
 
-    var buckets: std.StringArrayHashMapUnmanaged(ResAcc) = .empty;
+    var buckets: keyedhash.StringArrayMap(ResAcc) = .empty;
     for (0..f.len) |ri| {
         const date = cellDate(is_ts, dcol.get(ri)) orelse continue;
         const label = try bucketLabel(a, date, spec.freq);

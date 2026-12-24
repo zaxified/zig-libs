@@ -626,8 +626,8 @@ VOPR is the model-based fuzz. No constant-time claim (a key-value store).
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `c96fde558261dbbe` → `edec3f6dd0f94c5c`.
 
 **Keys chosen to collide.** The keydir hashes with keyed SipHash
-(`keyedhash`): a random key from `Storage.io`, else one drawn from addresses
-(`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed seed, and
+(`keyedhash`): a random key from `Storage.io`, else one drawn from `Key.local`
+(its limits there). `std`'s maps hash with a fixed seed, and
 seeding the same hash does not help (some keys collide under every seed). The
 keydir's order therefore differs between runs; `merge` and `compact` sort by
 data file and offset, so what reaches the storage does not depend on it (the
