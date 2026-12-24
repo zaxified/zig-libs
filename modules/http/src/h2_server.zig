@@ -708,9 +708,7 @@ pub fn serve(gpa: Allocator, opts: Options, in: *Reader, out: *Writer) void {
         .opts = checkedOptions(opts),
         .in = in,
         .out = out,
-        .threaded = opts.dispatcher != null,
-        .io = if (opts.dispatcher) |d| d.io else null,
-        .stall_ms = if (opts.dispatcher) |d| d.stall_timeout_ms else null,
+        .gate = .init(opts.dispatcher),
         .conn = .init(gpa, .server, connOptions(opts)),
     };
     defer s.deinit();
@@ -894,39 +892,10 @@ const Abort = enum {
     canceled,
 };
 
-const Session = struct {
-    gpa: Allocator,
-    opts: Options,
-    in: *Reader,
-    out: *Writer,
-    conn: h2.Connection,
-    /// Outgoing wire bytes staged by the h2 layer; flushed to `out`.
-    wire: std.ArrayList(u8) = .empty,
-    events: std.ArrayList(h2.Event) = .empty,
-    /// Connection-level credit returned by the handlers/discards but not yet
-    /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
-    conn_unsent: usize = 0,
-    /// Request streams in flight, in arrival order (served in that order).
-    ///
-    /// A job STAYS here while its handler runs — the streaming surfaces need
-    /// to keep folding DATA and trailer HEADERS into it, and `pump` runs
-    /// re-entrantly from inside the handler. Nothing may therefore hold a
-    /// `*Job` across a pump: the map rehashes when a new stream is admitted.
-    /// Look up by id, every time.
-    jobs: std.AutoArrayHashMapUnmanaged(u31, Job) = .empty,
-    req_index: u32 = 0,
-    peer_goaway: bool = false,
-    /// We sent GOAWAY because the server drains (`Options.control`,
-    /// `Options.draining`).
-    local_goaway: bool = false,
-    /// Streams a handler detached (`ResponseWriter.detach`): response open,
-    /// request state already freed, DATA pushed through `Detached` between
-    /// pumps. Single-task mode only; the dispatcher path never fills it.
-    detached: std.ArrayList(u31) = .empty,
-    /// Detached streams the peer has reset, waiting for the embedder to
-    /// collect them (`Detached.takeClosed`).
-    detached_closed: std.ArrayList(u31) = .empty,
-
+/// What the handlers of one connection and the task that owns it share: the
+/// lock, the way a handler waits for that task, and the count of handlers the
+/// task has to outlive.
+const Gate = struct {
     // ── concurrency (all four are inert without `Options.dispatcher`) ────
 
     /// **Invariants 1–5.** The one lock over everything reachable from a
@@ -996,30 +965,35 @@ const Session = struct {
     /// `Dispatcher.stall_timeout_ms`, hoisted (OS-thread path only).
     stall_ms: ?u32 = null,
 
+    fn init(dispatcher: ?Dispatcher) Gate {
+        const d = dispatcher orelse return .{};
+        return .{ .threaded = true, .io = d.io, .stall_ms = d.stall_timeout_ms };
+    }
+
     /// Take `mu` (no-op on the sequential path). Yield-spin: this lock is
     /// held across blocking writes, so a plain `spinLoopHint` spin could
     /// starve the holder on a busy core — same reasoning, same shape as
     /// `h2_upstream.lockBlocking`. With `Dispatcher.io` a contended lock
     /// parks instead (`io_mu`), which is what fibers of one thread need.
-    fn lock(s: *Session) void {
-        if (!s.threaded) return;
-        if (s.io) |io| return s.io_mu.lockUncancelable(io);
-        while (!s.mu.tryLock()) std.Thread.yield() catch std.atomic.spinLoopHint();
+    fn lock(g: *Gate) void {
+        if (!g.threaded) return;
+        if (g.io) |io| return g.io_mu.lockUncancelable(io);
+        while (!g.mu.tryLock()) std.Thread.yield() catch std.atomic.spinLoopHint();
     }
 
-    fn unlock(s: *Session) void {
-        if (!s.threaded) return;
-        if (s.io) |io| return s.io_mu.unlock(io);
-        s.mu.unlock();
+    fn unlock(g: *Gate) void {
+        if (!g.threaded) return;
+        if (g.io) |io| return g.io_mu.unlock(io);
+        g.mu.unlock();
     }
 
     /// Tell every parked waiter that the connection moved. **Caller holds
     /// the lock.** No-op on the sequential path (nobody can be waiting).
-    fn announce(s: *Session) void {
-        if (!s.threaded) return;
-        _ = s.progress.fetchAdd(1, .release);
-        if (s.io) |io| return s.moved.broadcast(io);
-        if (s.parked != 0) futexIo().futexWake(u32, &s.progress.raw, std.math.maxInt(u32));
+    fn announce(g: *Gate) void {
+        if (!g.threaded) return;
+        _ = g.progress.fetchAdd(1, .release);
+        if (g.io) |io| return g.moved.broadcast(io);
+        if (g.parked != 0) futexIo().futexWake(u32, &g.progress.raw, std.math.maxInt(u32));
     }
 
     /// The `Io` the OS-thread path parks through. Its futex calls are the
@@ -1039,14 +1013,19 @@ const Session = struct {
         deadline_ns: ?i96 = null,
     };
 
+    /// What `wait` waits past. **Caller holds the lock.**
+    fn ticket(g: *const Gate) u32 {
+        return g.progress.load(.monotonic);
+    }
+
     /// Wait for the connection task to make progress (a WINDOW_UPDATE, more
-    /// DATA). **Must not be called holding `mu`.** `seen` is `s.progress` as
-    /// the caller read it under the lock when it found it had to wait.
+    /// DATA). **Must not be called holding the lock**, nor on the
+    /// sequential path. `seen` is `ticket` as
+    /// the caller took it under the lock when it found it had to wait.
     ///
-    /// Sequential: there is no other task, so the caller pumps the
-    /// connection itself — unchanged behavior. Threaded: only the connection
-    /// task may touch `in`, so a worker yields and re-checks; `gone` is what
-    /// stops it waiting forever once nobody is reading any more. With
+    /// Only the connection task may touch `in`, so a worker waits and
+    /// re-checks; `gone` is what stops it waiting forever once nobody is
+    /// reading any more. With
     /// `Dispatcher.io` it parks until `progress` moves past `seen` — if it
     /// already has, it returns at once, so a WINDOW_UPDATE processed between
     /// the caller's unlock and this call is not slept through.
@@ -1063,20 +1042,19 @@ const Session = struct {
     /// 2026-10-28). The park is bounded by `stall` (`error.Stalled` once its
     /// deadline passed) and is a cancelation point of the calling thread
     /// when that thread belongs to a `std.Io.Threaded` (`error.Canceled`).
-    fn waitForPeer(s: *Session, seen: u32, stall: *Stall) error{ Closed, Canceled, Stalled }!void {
-        if (!s.threaded) return s.pump();
-        if (s.io) |io| {
-            s.io_mu.lockUncancelable(io);
-            defer s.io_mu.unlock(io);
-            while (s.progress.load(.monotonic) == seen and !s.gone.load(.acquire))
-                try s.moved.wait(io, &s.io_mu);
-            if (s.gone.load(.acquire)) return error.Closed;
+    fn wait(g: *Gate, seen: u32, stall: *Stall) error{ Closed, Canceled, Stalled }!void {
+        if (g.io) |io| {
+            g.io_mu.lockUncancelable(io);
+            defer g.io_mu.unlock(io);
+            while (g.progress.load(.monotonic) == seen and !g.gone.load(.acquire))
+                try g.moved.wait(io, &g.io_mu);
+            if (g.gone.load(.acquire)) return error.Closed;
             return;
         }
-        if (s.gone.load(.acquire)) return error.Closed;
+        if (g.gone.load(.acquire)) return error.Closed;
         const fio = futexIo();
         var timeout: std.Io.Timeout = .none;
-        if (s.stall_ms) |ms| {
+        if (g.stall_ms) |ms| {
             const now = std.Io.Timestamp.now(fio, .awake).nanoseconds;
             const deadline = stall.deadline_ns orelse blk: {
                 const d = now + @as(i96, ms) * std.time.ns_per_ms;
@@ -1089,20 +1067,94 @@ const Session = struct {
                 .clock = .awake,
             } };
         }
-        s.lock();
-        s.parked += 1;
-        s.unlock();
+        g.lock();
+        g.parked += 1;
+        g.unlock();
         defer {
-            s.lock();
-            s.parked -= 1;
-            s.unlock();
+            g.lock();
+            g.parked -= 1;
+            g.unlock();
         }
         // Returns at once when `progress` already moved past `seen`; a
         // spurious or timed-out wake just sends the caller round its loop,
         // which re-checks its condition and comes back here (where the
         // deadline is checked first).
-        try fio.futexWaitTimeout(u32, &s.progress.raw, seen, timeout);
-        if (s.gone.load(.acquire)) return error.Closed;
+        try fio.futexWaitTimeout(u32, &g.progress.raw, seen, timeout);
+        if (g.gone.load(.acquire)) return error.Closed;
+    }
+
+    /// Wait until no handler runs. **Caller holds the lock**; it is released
+    /// while waiting. Parks like `wait` (a retiring handler announces),
+    /// uncancelable: the session must not be freed under a handler still
+    /// running on it.
+    fn waitIdle(g: *Gate) void {
+        if (g.io) |io| {
+            while (g.inflight != 0) g.moved.waitUncancelable(io, &g.io_mu);
+            return;
+        }
+        g.parked += 1;
+        while (g.inflight != 0) {
+            const seen = g.ticket();
+            g.unlock();
+            futexIo().futexWaitUncancelable(u32, &g.progress.raw, seen);
+            g.lock();
+        }
+        g.parked -= 1;
+    }
+};
+
+const Session = struct {
+    gpa: Allocator,
+    opts: Options,
+    in: *Reader,
+    out: *Writer,
+    conn: h2.Connection,
+    /// Outgoing wire bytes staged by the h2 layer; flushed to `out`.
+    wire: std.ArrayList(u8) = .empty,
+    events: std.ArrayList(h2.Event) = .empty,
+    /// Connection-level credit returned by the handlers/discards but not yet
+    /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
+    conn_unsent: usize = 0,
+    /// Request streams in flight, in arrival order (served in that order).
+    ///
+    /// A job STAYS here while its handler runs — the streaming surfaces need
+    /// to keep folding DATA and trailer HEADERS into it, and `pump` runs
+    /// re-entrantly from inside the handler. Nothing may therefore hold a
+    /// `*Job` across a pump: the map rehashes when a new stream is admitted.
+    /// Look up by id, every time.
+    jobs: std.AutoArrayHashMapUnmanaged(u31, Job) = .empty,
+    req_index: u32 = 0,
+    peer_goaway: bool = false,
+    /// We sent GOAWAY because the server drains (`Options.control`,
+    /// `Options.draining`).
+    local_goaway: bool = false,
+    /// Streams a handler detached (`ResponseWriter.detach`): response open,
+    /// request state already freed, DATA pushed through `Detached` between
+    /// pumps. Single-task mode only; the dispatcher path never fills it.
+    detached: std.ArrayList(u31) = .empty,
+    /// Detached streams the peer has reset, waiting for the embedder to
+    /// collect them (`Detached.takeClosed`).
+    detached_closed: std.ArrayList(u31) = .empty,
+    gate: Gate,
+
+    /// A handler has nothing to do until its peer moves: wait for that
+    /// (`Gate.wait`), or, with no other task to do it, read the connection.
+    /// **Must not be called holding the lock.**
+    fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
+        if (!s.gate.threaded) return s.pump();
+        return s.gate.wait(seen, stall);
+    }
+
+    /// The connection task leaves: no handler may still hold a `*Job`, the
+    /// `wire` or the socket writer when `deinit` frees them. `gone` first, so
+    /// that one parked in `Gate.wait` stops waiting for a task that has left.
+    fn drain(s: *Session) void {
+        s.gate.gone.store(true, .release);
+        s.gate.lock();
+        defer s.gate.unlock();
+        s.killWatched();
+        s.gate.announce(); // wakes workers parked in `Gate.wait`
+        s.gate.waitIdle();
     }
 
     fn deinit(s: *Session) void {
@@ -1141,49 +1193,20 @@ const Session = struct {
         // by then nothing can still be staging, and a response staged by the
         // last round must not die with the session.
         defer {
-            s.lock();
+            s.gate.lock();
             s.flushWire() catch {};
-            s.unlock();
+            s.gate.unlock();
         }
-        // Threaded: no worker may still be holding a `*Job`, the `wire` or
-        // the socket writer when `deinit` frees them. `gone` first, so a
-        // worker parked in `waitForPeer` stops waiting for a connection task
-        // that has left.
-        defer if (s.threaded) {
-            s.gone.store(true, .release);
-            if (s.io) |io| {
-                s.io_mu.lockUncancelable(io);
-                defer s.io_mu.unlock(io);
-                s.killWatched();
-                s.announce(); // wakes workers parked in `waitForPeer`
-                while (s.inflight != 0) s.moved.waitUncancelable(io, &s.io_mu);
-            } else {
-                // Parks like `waitForPeer` (a retiring handler announces),
-                // uncancelable: the Session must not be freed under a
-                // handler still running on it.
-                s.lock();
-                s.killWatched();
-                s.announce(); // wakes workers parked in `waitForPeer`
-                s.parked += 1;
-                while (s.inflight != 0) {
-                    const seen = s.progress.load(.monotonic);
-                    s.unlock();
-                    futexIo().futexWaitUncancelable(u32, &s.progress.raw, seen);
-                    s.lock();
-                }
-                s.parked -= 1;
-                s.unlock();
-            }
-        };
+        defer if (s.gate.threaded) s.drain();
         // §3.4 server preface: our SETTINGS, before anything else.
         s.conn.sendPreface(&s.wire) catch return;
         s.flushWire() catch return;
         while (true) {
-            if (s.threaded) {
-                s.lock();
+            if (s.gate.threaded) {
+                s.gate.lock();
                 s.dispatchReady();
-                const done = s.closing and s.inflight == 0;
-                s.unlock();
+                const done = s.gate.closing and s.gate.inflight == 0;
+                s.gate.unlock();
                 if (done) return;
             } else while (s.takeReady()) |id| {
                 s.fireConnState(.active);
@@ -1193,13 +1216,13 @@ const Session = struct {
                 s.fireConnState(.idle);
                 if (disp == .close) return;
             }
-            s.lock();
+            s.gate.lock();
             // Total-streams cap: enough streams for one connection — what
             // was ready has been served; close gracefully (NO_ERROR) so a
             // legitimate client just reconnects.
             const over_total =
                 s.conn.remote_streams_total >= s.opts.limits.max_streams_per_connection and
-                s.inflight == 0;
+                s.gate.inflight == 0;
             if (over_total) {
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
@@ -1226,12 +1249,12 @@ const Session = struct {
                 s.flushWire() catch {};
             }
             s.publishIdle();
-            s.unlock();
+            s.gate.unlock();
             if (over_total or drained) return;
             // The embedder's turn, before the loop blocks on the peer: with
             // detached streams live (or their resets unreported) the next
             // bytes may have to ORIGINATE here rather than answer anything.
-            if (!s.threaded and
+            if (!s.gate.threaded and
                 s.detached.items.len + s.detached_closed.items.len != 0)
             {
                 if (s.opts.on_detached_idle) |hook| {
@@ -1251,14 +1274,14 @@ const Session = struct {
             // Nothing open: the connection is idle while it waits, and a
             // server that drains may close it (it sees `draining` first and
             // says GOAWAY, or claims the socket and the read ends).
-            const idle = s.opts.control != null and s.jobs.count() == 0 and s.inflight == 0 and
+            const idle = s.opts.control != null and s.jobs.count() == 0 and s.gate.inflight == 0 and
                 s.detached.items.len == 0;
             if (idle and !s.opts.control.?.enterIdle()) {
                 if (!s.local_goaway) {
-                    s.lock();
+                    s.gate.lock();
                     s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                     s.flushWire() catch {};
-                    s.unlock();
+                    s.gate.unlock();
                 }
                 return;
             }
@@ -1268,8 +1291,8 @@ const Session = struct {
                 // acted on `Options.idle`. The read side is gone, the write
                 // side may still carry the GOAWAY.
                 if (s.isDraining()) {
-                    s.lock();
-                    defer s.unlock();
+                    s.gate.lock();
+                    defer s.gate.unlock();
                     // A connection error has said its GOAWAY, with the code
                     // the peer has to see last.
                     if (s.conn.violation == null) {
@@ -1311,7 +1334,7 @@ const Session = struct {
         // parallelism on one connection from the 100 we advertise in our own
         // SETTINGS to 8, i.e. it would answer a DoS question by breaking
         // ordinary multiplexed traffic. So: bounded wait here, refusal there.
-        while (!s.closing and s.inflight < d.max_concurrent_handlers) {
+        while (!s.gate.closing and s.gate.inflight < d.max_concurrent_handlers) {
             // Ruling #1: only a stream whose HEADERS block is complete and
             // admitted is here at all — nothing half-decoded reaches a thread.
             const id = s.takeReadyUndispatched() orelse return;
@@ -1326,10 +1349,10 @@ const Session = struct {
             };
             h.* = .{ .s = s, .id = id, .req_index = s.req_index };
             s.req_index += 1;
-            s.inflight += 1;
+            s.gate.inflight += 1;
             if (d.spawn(d.ctx, .{ .func = Handoff.entry, .ctx = h })) continue;
             // Ruling #4: the pool is full ⇒ refuse, never queue.
-            s.inflight -= 1;
+            s.gate.inflight -= 1;
             s.gpa.destroy(h);
             // Never handed to a thread, so nothing holds it (see `removeJob`'s
             // assertion). `job` may have moved: `spawn` can run other tasks.
@@ -1376,22 +1399,22 @@ const Session = struct {
             // can only observe that after the `unlock` below.
             s.gpa.destroy(h);
             s.fireConnState(.idle);
-            s.lock();
+            s.gate.lock();
             s.finishJob(id, disp);
             if (disp == .close) {
-                s.closing = true;
+                s.gate.closing = true;
                 // Before `inflight` drops: until then the connection task
                 // cannot leave, and what it owns is alive.
                 s.wakeOwner();
             }
-            s.inflight -= 1;
-            s.announce(); // the drain in `run` waits for `inflight == 0`
+            s.gate.inflight -= 1;
+            s.gate.announce(); // the drain in `run` waits for `inflight == 0`
             // A slot just freed: pull the next ready stream in now rather
             // than at the next wire event (see `dispatchReady`).
             s.dispatchReady();
             // The connection task may be waiting for the peer already.
             s.publishIdle();
-            s.unlock();
+            s.gate.unlock();
         }
     };
 
@@ -1422,7 +1445,7 @@ const Session = struct {
     /// So a worker flushes immediately and only the single-task path
     /// accumulates.
     fn stageWire(s: *Session) Writer.Error!void {
-        if (s.threaded) return s.flushWire();
+        if (s.gate.threaded) return s.flushWire();
         if (s.wire.items.len >= wire_flush_threshold) return s.spillWire();
     }
 
@@ -1500,16 +1523,16 @@ const Session = struct {
         // This is the half that makes staging safe: the peer never waits on
         // bytes that are sitting in `wire` while we wait on the peer.
         {
-            s.lock();
-            defer s.unlock();
+            s.gate.lock();
+            defer s.gate.unlock();
             s.flushWire() catch return error.Closed;
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
-        s.lock();
-        defer s.unlock();
+        s.gate.lock();
+        defer s.gate.unlock();
         // Runs before the unlock: whatever this batch carried (credit, DATA,
         // a reset) is visible to a woken worker the moment it holds the lock.
-        defer s.announce();
+        defer s.gate.announce();
         const bytes = s.in.buffered();
         var chunk: []const u8 = bytes;
         s.in.toss(bytes.len);
@@ -1851,9 +1874,9 @@ const Session = struct {
         // `id` is the one `serveJob` put in this session's `StreamLiveness`,
         // an HTTP/2 stream id; a wider one names no stream.
         const sid = std.math.cast(u31, id) orelse return false;
-        s.lock();
-        defer s.unlock();
-        if (s.gone.load(.acquire)) return false;
+        s.gate.lock();
+        defer s.gate.unlock();
+        if (s.gate.gone.load(.acquire)) return false;
         const job = s.jobs.getPtr(sid) orelse return false;
         if (job.rst) return false;
         job.watcher = w;
@@ -1863,8 +1886,8 @@ const Session = struct {
     fn detachWatcher(ctx: *anyopaque, id: u62) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
         const sid = std.math.cast(u31, id) orelse return;
-        s.lock();
-        defer s.unlock();
+        s.gate.lock();
+        defer s.gate.unlock();
         if (s.jobs.getPtr(sid)) |job| job.watcher = null;
     }
 
@@ -2005,7 +2028,7 @@ const Session = struct {
     }
 
     fn serveJob(s: *Session, id: u31, req_index: u32) Disposition {
-        s.lock();
+        s.gate.lock();
         s.countRequest();
         const job = s.jobs.getPtr(id).?;
         job.dispatched = true;
@@ -2021,14 +2044,14 @@ const Session = struct {
         // appends to a dispatched buffered job (`onData` guards on it), so
         // this slice is stable for the handler's lifetime.
         const buffered_body: []const u8 = if (streaming) "" else job.body.items;
-        s.unlock();
+        s.gate.unlock();
 
         if (over_cap) {
             // h1 parity: over-limit body → 413 (the rest of the body is
             // unbounded — never drain it).
             _ = s.respondError(id, 413);
-            s.lock();
-            defer s.unlock();
+            s.gate.lock();
+            defer s.gate.unlock();
             return s.overCap(id);
         }
 
@@ -2332,9 +2355,9 @@ const Session = struct {
         // field in when the body ends. ONE trailer surface either way.
         var trailer_block: ?[]const u8 = null;
         if (!streaming) {
-            s.lock();
+            s.gate.lock();
             const hl_opt = s.jobs.getPtr(id).?.trailers;
-            s.unlock();
+            s.gate.unlock();
             if (hl_opt) |hl| {
                 // The field bytes are heap slices owned by the job, which
                 // outlives this call; only the `*Job` needed the lock.
@@ -2367,11 +2390,11 @@ const Session = struct {
             .ctx = s,
             .id = id,
             .server = s.server(),
-            .can_block = s.io == null,
+            .can_block = s.gate.io == null,
             .attachFn = attachWatcher,
             .detachFn = detachWatcher,
         };
-        if (s.opts.dispatcher != null and s.threaded) req.h2_live = &live;
+        if (s.opts.dispatcher != null and s.gate.threaded) req.h2_live = &live;
         // Inbound gzip decoding, as `Server.serveOne` wires it: the handler's
         // `req.reader()` reads the plaintext through the flate decoder under
         // the decompressed-byte cap, while `body` stays the raw source. The
@@ -2489,16 +2512,16 @@ const Session = struct {
             // h1 closes the connection here; h2 can do better and kill just
             // this stream (§5.4.2) — the client sees a failed stream instead
             // of a truncated body silently passed off as complete.
-            s.lock();
-            defer s.unlock();
+            s.gate.lock();
+            defer s.gate.unlock();
             return s.abort(id, .internal);
         }
         if (framer.finish() == .close) return .close;
         if (rw.connectionMustClose()) {
             // The handler asked for `Connection: close` — h2 has no such
             // header, the equivalent is a graceful GOAWAY (§6.8).
-            s.lock();
-            defer s.unlock();
+            s.gate.lock();
+            defer s.gate.unlock();
             s.goAway();
             return .close;
         }
@@ -2518,14 +2541,14 @@ const Session = struct {
     /// guess which of the two is the answer, and the conformance suites
     /// read the first frame.
     fn protocolError(s: *Session, id: u31) Disposition {
-        s.lock();
-        defer s.unlock();
+        s.gate.lock();
+        defer s.gate.unlock();
         return s.abort(id, .malformed);
     }
 
     fn respondError(s: *Session, id: u31, status: u16) Disposition {
-        s.lock();
-        defer s.unlock();
+        s.gate.lock();
+        defer s.gate.unlock();
         const reason = Server.reasonPhrase(status);
         var status_buf: [8]u8 = undefined;
         var len_buf: [8]u8 = undefined;
@@ -2703,7 +2726,7 @@ const Session = struct {
     /// Only the single-task engine: with a dispatcher the connection task
     /// cannot push for a worker's stream.
     fn canDetach(s: *const Session) bool {
-        return !s.threaded;
+        return !s.gate.threaded;
     }
 
     /// The response of `id` stays open for `Detached`.
@@ -3056,8 +3079,8 @@ const Framer = struct {
     /// window is a memcpy wide. Treat that as a known blind spot, not as
     /// evidence the split is safe.
     fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
-        f.s.lock();
-        defer f.s.unlock();
+        f.s.gate.lock();
+        defer f.s.gate.unlock();
         switch (f.s.sendFields(f.id, f.fields.items, end_stream)) {
             .ok => f.headers_sent = true,
             .gone => return f.die(.keep),
@@ -3082,13 +3105,13 @@ const Framer = struct {
     fn emit(f: *Framer, body: []const u8, end_stream: bool) Writer.Error!void {
         const s = f.s;
         var off: usize = 0;
-        var stall: Session.Stall = .{};
+        var stall: Gate.Stall = .{};
         while (off < body.len) {
             var seen: u32 = undefined;
             const taken: Taken = blk: {
-                s.lock();
-                defer s.unlock();
-                seen = s.progress.load(.monotonic);
+                s.gate.lock();
+                defer s.gate.unlock();
+                seen = s.gate.ticket();
                 break :blk s.sendData(f.id, body[off..], end_stream);
             };
             switch (taken) {
@@ -3104,8 +3127,8 @@ const Framer = struct {
                     // response is on the wire: end just this stream
                     // (§5.4.2), the connection stays.
                     error.Canceled, error.Stalled => {
-                        s.lock();
-                        defer s.unlock();
+                        s.gate.lock();
+                        defer s.gate.unlock();
                         return f.die(s.abort(f.id, .canceled));
                     },
                 },
@@ -3116,8 +3139,8 @@ const Framer = struct {
         if (end_stream and body.len == 0) {
             // Post-flush: the last real DATA frame is long gone, so
             // END_STREAM needs a frame of its own.
-            s.lock();
-            defer s.unlock();
+            s.gate.lock();
+            defer s.gate.unlock();
             switch (s.sendEnd(f.id)) {
                 .ok => {},
                 .gone => return f.die(.keep),
@@ -3145,8 +3168,8 @@ const Framer = struct {
         // the stream instead of shipping a short body as a complete one.
         if (f.chunked and f.cstate != .done) {
             if (f.headers_sent) {
-                f.s.lock();
-                defer f.s.unlock();
+                f.s.gate.lock();
+                defer f.s.gate.unlock();
                 return f.s.abort(f.id, .internal);
             }
             return f.s.respondError(f.id, 500);
@@ -3164,8 +3187,8 @@ const Framer = struct {
         if (has_trailers) {
             // **Invariant 1** again: the trailer block is a second edit to
             // the same dynamic table.
-            f.s.lock();
-            defer f.s.unlock();
+            f.s.gate.lock();
+            defer f.s.gate.unlock();
             switch (f.s.sendFields(f.id, f.trailers.items, true)) {
                 .ok => {},
                 .gone => return .keep,
@@ -3243,7 +3266,7 @@ const StreamBody = struct {
         const b: *StreamBody = @alignCast(@fieldParentPtr("reader", r));
         // Every call returns as soon as it copied something, so one call is
         // one wait: its clock starts at the first `waitForPeer`.
-        var stall: Session.Stall = .{};
+        var stall: Gate.Stall = .{};
         while (true) {
             var n: usize = 0;
             var seen: u32 = undefined;
@@ -3252,9 +3275,9 @@ const StreamBody = struct {
             // reallocate) `job.body` from the connection task at any moment,
             // and the map rehashes when a new stream is admitted.
             const step: Step = blk: {
-                b.s.lock();
-                defer b.s.unlock();
-                seen = b.s.progress.load(.monotonic);
+                b.s.gate.lock();
+                defer b.s.gate.unlock();
+                seen = b.s.gate.ticket();
                 const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
                 if (job.rst) break :blk .fail;
                 const src = limit.sliceConst(job.unread());
@@ -3301,8 +3324,8 @@ const StreamBody = struct {
                     // the connection through `Framer` (see `scratch`), which
                     // takes `mu` for itself.
                     try w.writeAll(b.scratch[0..n]);
-                    b.s.lock();
-                    defer b.s.unlock();
+                    b.s.gate.lock();
+                    defer b.s.gate.unlock();
                     const jp = b.s.jobs.getPtr(b.id) orelse return error.ReadFailed;
                     // Reclaims the consumed prefix so a long upload does not
                     // accumulate behind the cursor (`Job.consume`).
