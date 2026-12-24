@@ -33,9 +33,21 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-/// Per-message entry points on the data path (key schedule + one seal/open):
-/// a first guess, the coordinator measures the real depth in ReleaseFast.
-pub const msg_burn = if (soft) 24 * 1024 else 4 * 1024;
+/// Per-message entry points on the data path (key schedule + one seal/open).
+/// Measured (Zig 0.17.1, 2026-12-24, AES in hardware): the deepest octet below
+/// the burn's top that a body leaves without any burn, on 1024 octets:
+///
+/// | | x86_64 Small | arm64 Small | arm64 Fast |
+/// |---|--:|--:|--:|
+/// | AES-128-GCM seal, open | 856 | 3264 | 1528 |
+/// | AES-192-GCM seal, open | 936 | 1528 | 1816 |
+/// | AES-256-GCM seal, open | 952 | 4240 | 1608 |
+/// | AES-256-GCM key expansion | 1328 | 1344 | 768 |
+///
+/// (arm64 is Cortex-A72.)
+/// Arm64 built for size clears 6 KiB, 1.45 times the deepest: at 4 KiB
+/// `Aes256Gcm.encryptInto` left 432 octets of residue. The others keep 4 KiB.
+pub const msg_burn = if (soft) 24 * 1024 else if (arm_small) 6 * 1024 else 4 * 1024;
 
 /// std's software AES backend (the same test as `aesct.soft_backend`): the
 /// contexts carry the bitsliced packed keys (15 x 256 B for AES-256) and the
@@ -44,3 +56,4 @@ pub const msg_burn = if (soft) 24 * 1024 else 4 * 1024;
 /// `-Dcpu=x86_64`, 2026-12-08; the probe was red at 4 KiB). 24 KiB, as
 /// `aescbc`/`aeskw`/`aesccm` on that backend; AES hardware keeps 4 KiB.
 const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
+const arm_small = @import("builtin").cpu.arch == .aarch64 and @import("builtin").mode == .small;
