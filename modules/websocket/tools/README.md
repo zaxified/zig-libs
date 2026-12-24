@@ -53,7 +53,8 @@ scripts/lib/capped zig build-exe --cache-dir <scratch>/zc \
   --dep entropy -Mp521=modules/p521/src/root.zig \
   --dep entropy -Mp384=modules/p384/src/root.zig \
   -Mp256=modules/p256/src/root.zig \
-  --dep rsa --dep slhdsa --dep p521 --dep p256 --dep netaddr -Mx509=modules/x509/src/root.zig \
+  --dep rsa --dep slhdsa --dep p521 --dep p256 --dep netaddr --dep keyedhash -Mx509=modules/x509/src/root.zig \
+  -Mkeyedhash=modules/keyedhash/src/root.zig \
   -Mnetaddr=modules/netaddr/src/root.zig \
   -Mslhdsa=modules/slhdsa/src/root.zig \
   --dep unitext --dep localeid -Mdatefmt=modules/datefmt/src/root.zig \
