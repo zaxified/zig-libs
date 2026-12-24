@@ -1220,6 +1220,9 @@ pub fn Session(comptime T: type) type {
                 };
                 o.at += n;
                 if (o.at < o.buf.items.len) {
+                    // What went is dropped: the queue's bound is then a bound of the memory too.
+                    o.buf.replaceRangeAssumeCapacity(0, o.at, "");
+                    o.at = 0;
                     o.waiting = true;
                 } else {
                     o.buf.clearAndFree(s.gpa);
