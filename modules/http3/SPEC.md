@@ -29,14 +29,14 @@ Surveyed 2026-12-23 for the seam between HTTP/3 and QUIC only. Stars and activit
 | [hyperium/h3](https://github.com/hyperium/h3) | Rust | MIT | not recorded | — | HTTP/3 generic over traits for the QUIC connection and its streams, asynchronous. |
 | [quic-go](https://github.com/quic-go/quic-go), [quiche](https://github.com/cloudflare/quiche) | Go, Rust | MIT, BSD-2 | not recorded | — | HTTP/3 tied to the QUIC implementation of the same project. |
 
-**Where we are ahead:** nothing claimed. **Where we are behind:** no server or client over `http`'s handlers, no adapter for a real connection, no push, no extended CONNECT or datagrams; a body is copied out once (→ Backlog).
+**Where we are ahead:** nothing claimed. **Where we are behind:** no listener, no client over `http`'s API, no adapter for a real connection, no push, no extended CONNECT or datagrams; a body is copied out once (→ Backlog).
 
 ## What this module is, and what it is not
 
 HTTP/3 (RFC 9114) over any transport that meets `transport.assertTransport`: the contract (types, a compile-time check
-with messages that name what is wrong, `fitCode`) and `Session(T)`, the protocol over it for either side. Not here:
-a server or client that calls handlers, checks of a request beyond RFC 9114 section 4, sockets, an adapter for a
-real connection.
+with messages that name what is wrong, `fitCode`), `Session(T)`, the protocol over it for either side, and
+`ServerConnection(T)`, which serves `http`'s handlers over a session. Not here: sockets, a listener, a client above
+the session, an adapter for a real connection.
 
 **Why a contract.** The transport under a server has to be replaceable: by QUIC in the kernel, when it has it, with
 our own engine as the one that is always there. A seam that is only described is one the session above it grows
@@ -158,6 +158,100 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 11. That an answer has an end by a clock of the session: a peer that never takes it keeps the stream for as long as
     the connection lives (`nextDeadline` null). Bound it above, and `abort`.
 
+## The server
+
+`ServerConnection(T)` is the server side of one connection for the handlers of `http` (`*Request`, `*ResponseWriter`).
+It joins `Session(T)` with `http.mux`, the part of the HTTP/2 server that knows requests and handlers but no protocol,
+so a handler gets the same request and its answer the same treatment over HTTP/1.1, 2 and 3. **Dependency:** this file
+imports `http`; `session`, `message` and `transport` do not, and `http` never imports `http3`.
+
+**One turn.** `drive(q, now)` repeats, up to 8 times or 256 KiB: take the transport's events and the session's; start
+handlers and take what the running ones left; send; read bodies; tell waiting handlers what moved; look at the clocks.
+`.again` asks for another turn (others first), `.wait` for input, `nextDeadline` or a wake, `.done` for `deinit`.
+
+**Who touches what.** The owner alone touches the transport and the session. A handler, on its own task, touches its
+request (`http.mux`'s `Job`) and the record of its stream (`Out`): response octets are copied into `Out.staged`, which
+the owner swaps with `Out.sending` and sends without a lock.
+
+| Lock | Taken by | Never held while |
+|---|---|---|
+| the application's own | the application, around `Detached.push`, `close`, `flush`, and in `on_detached` | — |
+| the gate (`http.mux.Gate`) | handlers in every call, the owner for the exchange, the state of a job, the end of a turn | the transport or the session is called, `on_detached` or `on_error` runs |
+
+Order: the application's lock, then the gate, then nothing. One thing runs under the gate that may be a system call:
+`Options.wake`. It is called at most once between two turns, whatever the handlers do (`want` is set, and `attended`
+says that the owner is at work or was woken); its cost is one write to an event descriptor, for a driver to measure.
+
+**No wake is lost.** A handler sets `want` under the gate; the owner clears it under the gate before it looks at the
+records, and clears `attended` under the gate at the end of a turn only if `want` is not set. So a mark is seen by the
+look that follows it, or finds `attended` false and wakes. A driver asks `wanted()` last before it sleeps, and its wake
+has to survive coming first (an event descriptor does).
+
+### Life of a request
+
+| State | Comes from | Leaves by |
+|---|---|---|
+| waiting | `.head`: a record and a job; without memory, above the bound, or with an id still in use: H3_REQUEST_REJECTED | a free handler (`max_concurrent_handlers`), with a collected body once it is whole; the dispatcher refuses: H3_REQUEST_REJECTED |
+| running | `spawn` | the handler returns: the end is staged, or `detach` |
+| detached | `ResponseWriter.detach`; `on_detached(.open)` | `Detached.close`, the peer, a clock, the connection: `on_detached(.gone)` once |
+| sending | the end is staged | the transport has the end |
+| delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout` |
+| gone | both directions over **and** the handler returned **and** `.gone` told | the record is freed |
+
+What cuts it short: the client's reset (an answer already complete still goes, as over HTTP/2) or `stopBody`; a handler
+that fails before its head (500) or behind it (H3_INTERNAL_ERROR); a head that is no message (H3_INTERNAL_ERROR, told to
+`on_error`); a clock (H3_REQUEST_CANCELLED). The handler's next write or read then fails. A request rejected with
+H3_REQUEST_REJECTED has started no handler, so it may be sent again.
+
+### Bounds of the server
+
+| What a peer or a handler does | Bound (default) | At the bound |
+|---|---|---|
+| a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431 |
+| a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
+| a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
+| … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
+| … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
+| a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
+| a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
+| a client that never acknowledges a whole answer | `delivery_timeout` 300 s from the end | reset |
+| cancels while handlers run (CVE-2023-44487) | records ≤ `limits.max_streams_bidi` + `max_concurrent_handlers`; `limits.resets` | rejected; connection closed |
+| requests of one connection | `max_requests` 10 000, as over HTTP/2 | drained |
+| one connection beside others | a turn: 8 rounds, 256 KiB | `.again` |
+
+The row of waiting requests is there against a deadlock. Handlers are few and may wait for their bodies; the octets
+of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more
+comes for those that run, and no handler gets free. The contract does not show that window, so the server goes by what
+it sees; a quiet upload or tunnel beside a request that waits looks the same, and then that request is rejected
+although it was in nobody's way. What a running handler leaves unread below `max_unread` may shut the window too:
+nothing ends that but the handler.
+
+No clock runs on a handler, on a detached response nobody pushes to, or on a tunnel nobody uses: the application's
+deadlines are its own. A client that takes one octet every 59 s keeps its response, as over HTTP/2.
+
+**Draining.** `drain()`, `Options.draining`, a handler's `connection: close` or `max_requests`: a GOAWAY that rejects
+nothing; after `goaway_grace` (1 s) the final one; when every response is over, `goaway_grace` again and the close.
+The contract shows no round trip time, hence the constant.
+
+**The peer's address** is asked for once, when the connection is first driven, and every request shows the same one. A
+handler may take it for where the connection was begun: with early data, or before the path was validated, the address
+can be forged, so nothing is to be granted because of it alone; and after a migration the client is elsewhere.
+
+**Leaving a response open** (`ResponseWriter.detach`) needs a request that is complete and a response that has begun,
+as over HTTP/2; otherwise the response ends. Over HTTP/3 the end of a GET may come later than its head, so a handler
+that `stream_request` starts early reads to the end before it detaches.
+
+### What a driver has to do
+
+1. `init` in place, one owner, `drive` first when the connection exists (requests may come with the handshake).
+2. After every batch of input and at `nextDeadline`: `drive`. On `.again` serve other connections, then come back.
+3. Before sleeping: `wanted()`. `Options.wake` runs on any task under the gate: write to an event descriptor, no more.
+4. Flush the transport after each `drive`: what was written waits there for a packet.
+5. On `.done`, or when the transport is gone (`abandon`): `deinit`. It waits for handlers that still run; `.done` says
+   none does.
+6. With `Dispatcher.io` null the handlers are threads, and block; set it where they are fibers of the owner's thread.
+7. The early data of a request is `Request.early_data`; whether to serve it (425) is the application's.
+
 ## What a session must not assume
 
 1. **That unread octets hold up only their stream.** Without `per_stream_backpressure` one full stream stops every
@@ -199,7 +293,8 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 18. **That the peer sees a stream when it is opened.** It sees the first octet, the FIN, a reset or a `stopSending`.
 19. **That an early request stays early.** Ask `earlyData` when the head is taken; it turns false for good when the
     handshake completes. After `early_data_rejected` all streams are gone, the control stream too, and ids count from 0.
-20. **That `event` returned null for good.** Call it again after every other call, before waiting.
+20. **That `event` returned null for good.** Call it again after every other call, before waiting. `Session.next` is such
+    a call, also when it returns null: it may have taken the header of a frame that kept the transport from receiving.
 
 ## Verification
 
@@ -323,7 +418,9 @@ over real sockets has to answer these.
 
 ## Backlog / deferred
 
-- **The bridge to `http`'s handlers, and a client**, over `Session`.
+- **A client** with `http`'s request API, over `Session`.
+- **The driver of a server**: a listener, its sleep and wake, many connections in one task ("What a driver has to do").
+- **Detached responses: a push that waits.** `Detached.push` says `WouldBlock`; there is no event for "room again".
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it
   holds.
 - Server push, extended CONNECT (RFC 9220), HTTP datagrams (RFC 9297): not asked for.

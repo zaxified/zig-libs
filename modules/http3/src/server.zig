@@ -1,0 +1,1431 @@
+// SPDX-License-Identifier: MIT
+
+//! The server side of one HTTP/3 connection: the handlers of HTTP/1.1 and HTTP/2
+//! (`http.Server.Handler`) over any transport that meets `transport.assertTransport`. It joins
+//! `Session(T)`, the protocol, with `http.mux`, the requests and their handlers. No sockets, no
+//! timers: whoever owns the connection calls `drive`.
+//!
+//! **The owner's turn.** One task owns the connection and its transport.
+//!
+//! ```
+//! while (true) switch (c.drive(q, now())) {
+//!     .again => {},                          // more to do: others first, if there are any
+//!     .wait => if (!c.wanted()) sleep();     // until input, `nextDeadline`, or `Options.wake`
+//!     .done => break,
+//! }
+//! c.deinit();
+//! ```
+//!
+//! `drive` never waits and never runs a handler: `Options.dispatcher` does that, on other tasks.
+//!
+//! **Who touches what.** The transport and the session belong to the owner alone. A handler works on
+//! what the gate of `http.mux` guards: its request, and the record of its stream (`Out`), where its
+//! response is staged. The owner takes staged octets out under the gate and sends them without it.
+//! The gate is the only lock here, and nothing that locks may be called with it held. Only the owner
+//! adds and frees records, so it may keep a pointer to one, and read the list of them, without it.
+//!
+//! **Waking the owner.** A handler that leaves something sets `want` under the gate, and calls
+//! `Options.wake` if the owner is not at work. The owner looks under the gate too, and is at work
+//! until a look found nothing: a mark is seen by a look or wakes.
+
+const std = @import("std");
+const http = @import("http");
+const qpack = @import("qpack");
+const transport = @import("transport.zig");
+const session = @import("session.zig");
+const code = @import("error_code.zig");
+const wipe = @import("wipe.zig");
+
+const mux = http.mux;
+const hpack = http.hpack;
+const Allocator = std.mem.Allocator;
+const Priority = transport.Priority;
+const second = std.time.ns_per_s;
+
+/// What `drive` leaves its caller to do.
+pub const Turn = enum {
+    /// Nothing, until input, the deadline or a wake.
+    wait,
+    /// To call it again soon: this turn did its share.
+    again,
+    /// To call `deinit`, which will not block.
+    done,
+};
+
+/// A response that stays open (`ResponseWriter.detach`), by the id of its stream.
+pub const DetachedEvent = union(enum) {
+    /// `Detached.push` may be called for it, from any task.
+    open: u62,
+    /// It is over: ended by `Detached.close`, by the peer, by a clock, or with the connection. Comes
+    /// once for each `open`. A push may have found out before (`error.StreamGone`).
+    gone: u62,
+};
+
+/// The first fields are those of every protocol; what they do is written at `http.h2_server.Options`.
+pub const Options = struct {
+    handler: http.Server.Handler,
+    context: ?*anyopaque = null,
+    server_name: ?[]const u8 = null,
+    alt_svc: ?[]const u8 = null,
+    error_headers: []const http.Header = &.{},
+    now: ?http.Server.StreamOptions.Now = null,
+    /// Null: the address the transport names when the connection is first driven. Requests show the
+    /// same address as long as the connection lives, also when the peer moved.
+    peer: ?std.Io.net.IpAddress = null,
+    is_tls: bool = true,
+    max_body_bytes: ?u64 = 1 << 20,
+    response_buffer_size: usize = 4 * 1024,
+    compression: ?http.gzip.Compression = null,
+    gzip_scratch: ?*http.gzip.Scratch = null,
+    encoder_provider: ?http.Server.EncoderProvider = null,
+    max_decompressed_request_bytes: u64 = 0,
+    verify_inbound_trailer: bool = false,
+    on_conn_state: ?http.Server.ConnStateFn = null,
+    on_conn_state_ctx: ?*anyopaque = null,
+    on_error: ?http.Server.ErrorFn = null,
+    on_error_ctx: ?*anyopaque = null,
+    stream_request: ?mux.StreamRequestFn = null,
+    allow_connect: bool = false,
+    /// Runs the handlers. Not optional here.
+    dispatcher: ?mux.Dispatcher = null,
+
+    /// The session's. `stuck_reader` is not used (see `unread_timeout`); `body_timeout` holds for a
+    /// body the server collects, a handler that reads one waits by the dispatcher's rules.
+    limits: session.Limits = .{ .max_field_section_size = 16 * 1024 },
+    /// Response octets a handler may leave for the owner, for one stream and for all of them. Every
+    /// stream may have `min_share` whatever the others have.
+    max_staged_stream: u32 = 64 * 1024,
+    max_staged: u32 = 1024 * 1024,
+    /// Body octets a handler that reads its body has not taken yet, for one stream and for all, with
+    /// the same share. Behind them the peer is held back.
+    max_unread_stream: u32 = 64 * 1024,
+    max_unread: u32 = 1024 * 1024,
+    /// How long a running handler may take none of them while they hold up other streams: `max_unread`
+    /// is full, or the transport has no `per_stream_backpressure`. Also how long a request may wait for
+    /// a handler with octets behind it, over such a transport or while a running handler waits for
+    /// octets and the connection brings none: those behind may fill the window all streams share. It is
+    /// rejected then, and may be sent again. Without any of this there is no limit. 0: none ever. In
+    /// nanoseconds, as all times here.
+    unread_timeout: u64 = 60 * second,
+    /// How long the transport may take nothing of the octets that wait for it. 0: for ever.
+    write_timeout: u64 = 60 * second,
+    /// How long the peer may take to have a whole response, once the transport has all of it.
+    /// 0: for ever.
+    delivery_timeout: u64 = 300 * second,
+    /// Requests of the connection, after which it drains.
+    max_requests: u32 = 10_000,
+    /// Between the two GOAWAYs of a drain, and between its end and the close: the contract of the
+    /// transport shows no round trip time.
+    goaway_grace: u64 = 1 * second,
+    /// Drains the connection once it reads true. It is read in `drive`.
+    draining: ?*const std.atomic.Value(bool) = null,
+    /// Called when a handler has something for an owner that is not at work. On any task, with the
+    /// gate held: it has to be quick, call nothing of the connection, and leave something that ends
+    /// a sleep that has not begun yet (an eventfd, a futex word).
+    wake: ?*const fn (?*anyopaque) void = null,
+    wake_ctx: ?*anyopaque = null,
+    /// Without it a response cannot stay open: nobody could push to it. Called by the owner, inside
+    /// `drive` or `deinit`, with no lock held.
+    on_detached: ?*const fn (?*anyopaque, mux.Detached, DetachedEvent) void = null,
+    on_detached_ctx: ?*anyopaque = null,
+};
+
+pub const InitError = error{
+    /// `Options.dispatcher` is null, or lets no handler run.
+    DispatcherRequired,
+};
+
+/// What every stream may stage or hold unread, however much the others do.
+pub const min_share = 4 * 1024;
+/// Octets handed to the transport, or taken from it, before `drive` lets go.
+pub const turn_octets = 256 * 1024;
+/// A piece of an incremental response before the next one has its turn (RFC 9218 section 10).
+const piece = 16 * 1024;
+/// The first block of a response: a head and a short body.
+const first_block = 2 * 1024;
+/// Fields of a response head: 32 of a handler and the server's own, or those of its own answers.
+const max_head_fields = 48;
+
+pub fn ServerConnection(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const Core = mux.Mux(Self);
+        const Session = session.Session(T);
+
+        // What `http.mux` asks for.
+        pub const StreamId = u62;
+        pub const protocol: http.Server.Request.Protocol = .h3;
+        pub const inline_handlers = false;
+
+        /// One request stream, from its head until nothing of it is left.
+        const Out = struct {
+            id: u62,
+
+            // ── guarded by the gate ─────────────────────────────────────────
+            /// The head in the form of `pack`, `head_len` octets of it, then body octets.
+            staged: std.ArrayList(u8) = .empty,
+            head_len: usize = 0,
+            has_head: bool = false,
+            /// The trailers, in the same form.
+            tail: std.ArrayList(u8) = .empty,
+            /// The response is complete.
+            fin: bool = false,
+            /// The stream is to be given up with this code.
+            why: ?u62 = null,
+            /// The request is to be stopped.
+            stop: bool = false,
+            /// Takes nothing more: given up, or gone.
+            ended: bool = false,
+            dirty: bool = false,
+            /// A handler waits for room.
+            room_wanted: bool = false,
+            /// Octets staged and not yet taken by the transport.
+            held: usize = 0,
+            /// Counts the times a handler took body octets.
+            reads: u32 = 0,
+            detached: bool = false,
+
+            // ── the owner's ─────────────────────────────────────────────────
+            /// What was staged and goes out now; `sent` octets of it have.
+            sending: std.ArrayList(u8) = .empty,
+            sent: usize = 0,
+            send_head: usize = 0,
+            send_tail: std.ArrayList(u8) = .empty,
+            send_fin: bool = false,
+            /// The end was given to the session.
+            fin_given: bool = false,
+            /// The transport takes nothing until `.writable`.
+            blocked: bool = false,
+            /// Octets taken by the transport and not yet off `held`.
+            taken: usize = 0,
+            turn: u64 = 0,
+            /// `why` and `stop`, as last seen.
+            abort_with: ?u62 = null,
+            stop_reading: bool = false,
+            /// The request has octets for `readBody`.
+            more_body: bool = false,
+            /// They stay there: the handler has enough.
+            held_back: bool = false,
+            /// Nothing more of the request comes.
+            read_over: bool = false,
+            last_in: u64,
+            stuck_since: ?u64 = null,
+            finished_at: u64 = 0,
+            unread_since: ?u64 = null,
+            reads_seen: u32 = 0,
+            /// No handler had begun when `unread_since` was set.
+            unstarted: bool = false,
+            /// Nothing more of the response goes: all of it is there, or it was given up.
+            over: bool = false,
+            /// `DetachedEvent.open` was told, `gone` was.
+            told_open: bool = false,
+            told_gone: bool = false,
+
+            fn deinit(o: *Out, gpa: Allocator) void {
+                for ([_]*std.ArrayList(u8){ &o.staged, &o.tail, &o.sending, &o.send_tail }) |b| wipe.release(gpa, b);
+            }
+
+            fn waits(o: *const Out) bool {
+                return o.sent < o.sending.items.len;
+            }
+
+            /// Something is left to give to the session.
+            fn pending(o: *const Out) bool {
+                return !o.over and !o.fin_given and (o.waits() or o.send_tail.items.len != 0 or o.send_fin);
+            }
+        };
+
+        const Phase = enum { serving, announced, final, lingering, closing };
+
+        // What `http.mux` asks for.
+        gpa: Allocator,
+        gate: mux.Gate,
+        jobs: mux.Jobs(StreamId) = .empty,
+        req_index: u32 = 0,
+        opts: Options,
+
+        // ── guarded by the gate ─────────────────────────────────────────────
+        /// By id. The owner, who alone changes it, reads it without the gate.
+        outs: std.ArrayList(*Out) = .empty,
+        /// The sum of `Out.held`, and of `Job.owed`.
+        staged_total: usize = 0,
+        unread_total: usize = 0,
+        /// A stream is held back until handlers have read more.
+        reads_wait: bool = false,
+        /// A job was removed.
+        retired: bool = false,
+        drain_asked: bool = false,
+        /// The owner is in `drive`, or was woken for it.
+        attended: bool = false,
+        /// The owner waits for handlers to end.
+        attentive: bool = false,
+
+        want: std.atomic.Value(bool) = .init(false),
+        is_idle: std.atomic.Value(bool) = .init(true),
+        served: std.atomic.Value(u64) = .init(0),
+
+        // ── the owner's ─────────────────────────────────────────────────────
+        session: Session,
+        now: u64 = 0,
+        /// When a body octet last came in, on any stream.
+        fed_at: u64 = 0,
+        turns: u64 = 0,
+        admitted: u32 = 0,
+        phase: Phase = .serving,
+        phase_since: u64 = 0,
+        begun: bool = false,
+        /// The transport said `closed`.
+        transport_closed: bool = false,
+        /// Nothing of the connection is left but handlers that have not returned.
+        left: bool = false,
+        /// Handlers have to be told that something moved.
+        moved: bool = false,
+        dispatch_due: bool = false,
+        /// Records to look at although no handler marked them.
+        look: bool = false,
+        deadline: ?u64 = null,
+        body_timeout: u64,
+
+        /// In place: handlers keep pointers to it, so it must not move. `gpa` is used by handlers on
+        /// their tasks. Nothing is allocated yet.
+        pub fn init(c: *Self, gpa: Allocator, options: Options) InitError!void {
+            const d = options.dispatcher orelse return error.DispatcherRequired;
+            if (d.max_concurrent_handlers == 0) return error.DispatcherRequired;
+            var limits = options.limits;
+            // Both clocks are kept here, where it is known what the handler does.
+            limits.stuck_reader = 0;
+            limits.body_timeout = 0;
+            c.* = .{
+                .gpa = gpa,
+                .gate = .init(options.dispatcher),
+                .opts = options,
+                .session = .init(gpa, .server, limits),
+                .body_timeout = options.limits.body_timeout,
+            };
+        }
+
+        /// Returns when no handler runs any more; after `Turn.done` that is at once.
+        pub fn deinit(c: *Self) void {
+            c.leave();
+            Core.drain(c);
+            std.debug.assert(c.jobs.count() == 0);
+            for (c.outs.items) |o| {
+                o.deinit(c.gpa);
+                c.gpa.destroy(o);
+            }
+            c.outs.deinit(c.gpa);
+            c.jobs.deinit(c.gpa);
+            c.session.deinit();
+            if (c.begun) Core.fireConnState(c, .closed);
+            c.* = undefined;
+        }
+
+        // ── for any task ────────────────────────────────────────────────────
+
+        /// Something waits for `drive`. The owner asks it last before it sleeps.
+        pub fn wanted(c: *const Self) bool {
+            return c.want.load(.acquire);
+        }
+
+        /// No request is open, and no detached response.
+        pub fn idle(c: *const Self) bool {
+            return c.is_idle.load(.acquire);
+        }
+
+        /// Requests given to a handler.
+        pub fn requests(c: *const Self) u64 {
+            return c.served.load(.monotonic);
+        }
+
+        // ── for the owner ───────────────────────────────────────────────────
+
+        /// When `drive` has to be called although nothing happened: as the last call left it.
+        pub fn nextDeadline(c: *const Self) ?u64 {
+            return c.deadline;
+        }
+
+        /// Ends the connection once what is open is done: GOAWAY, a while later the final one, the
+        /// answers, the close. `drive` carries it out.
+        pub fn drain(c: *Self) void {
+            c.gate.lock();
+            defer c.gate.unlock();
+            c.drain_asked = true;
+            c.mark();
+        }
+
+        /// Ends it now, answers or not; handlers that run fail at their next step. Then `drive`.
+        pub fn close(c: *Self, q: *T, error_code: u62) void {
+            if (c.left) return;
+            c.session.close(q, error_code);
+            c.look = true;
+        }
+
+        /// The transport is gone without a word. It is not touched again.
+        pub fn abandon(c: *Self) void {
+            c.leave();
+        }
+
+        /// Takes what the transport has, moves requests to handlers and answers to the transport.
+        /// `now` is nanoseconds of any monotonic clock.
+        pub fn drive(c: *Self, q: *T, now: u64) Turn {
+            c.now = now;
+            if (!c.begun) {
+                c.begun = true;
+                if (c.opts.peer == null) c.opts.peer = q.peer();
+                Core.fireConnState(c, .new);
+            }
+            c.gate.lock();
+            c.attended = true;
+            c.gate.unlock();
+            var budget: usize = turn_octets;
+            var rounds: u32 = 0;
+            while (!c.left) {
+                var progress = c.takeEvents(q);
+                if (c.left) break;
+                progress = c.exchange() or progress;
+                progress = c.send(q, &budget) or progress;
+                progress = c.receive(q, &budget) or progress;
+                c.settle();
+                c.tellDetached();
+                // Also once in a turn that finds no end.
+                if (!progress or rounds == 0) progress = c.clocks(q) or progress;
+                if (!progress) break;
+                rounds += 1;
+                if (rounds == 8 or budget == 0) {
+                    c.look = true;
+                    break;
+                }
+            }
+            return c.rest();
+        }
+
+        /// The end of a turn: frees what is over and says what comes next.
+        fn rest(c: *Self) Turn {
+            c.gate.lock();
+            defer c.gate.unlock();
+            const retiring = c.sweep();
+            c.is_idle.store(c.outs.items.len == 0 and c.gate.inflight == 0, .release);
+            c.attentive = c.left or retiring or c.phase != .serving;
+            const more = !c.left and (c.look or c.want.load(.monotonic));
+            // Woken already, in a sense: the caller comes back by itself.
+            c.attended = more;
+            if (more) {
+                c.deadline = c.now;
+                return .again;
+            }
+            c.deadline = c.nextClock();
+            if (!c.left) return .wait;
+            c.want.store(false, .release);
+            return if (c.gate.inflight == 0) .done else .wait;
+        }
+
+        /// Frees the records of streams that are over. True: some wait for their handler. With the
+        /// gate held.
+        fn sweep(c: *Self) bool {
+            var retiring = false;
+            var i: usize = 0;
+            while (i < c.outs.items.len) {
+                const o = c.outs.items[i];
+                const done = o.over and o.read_over;
+                if (!done or c.jobs.contains(o.id) or (o.detached and !o.told_gone)) {
+                    retiring = retiring or done;
+                    i += 1;
+                    continue;
+                }
+                _ = c.outs.orderedRemove(i);
+                c.unhold(o, o.held);
+                o.deinit(c.gpa);
+                c.gpa.destroy(o);
+            }
+            // A few pointers stay, a crowd does not.
+            if (c.outs.items.len == 0 and c.outs.capacity > 16) c.outs.clearAndFree(c.gpa);
+            return retiring;
+        }
+
+        // ── events ──────────────────────────────────────────────────────────
+
+        fn takeEvents(c: *Self, q: *T) bool {
+            var any = false;
+            var first = true;
+            while (true) : (first = false) {
+                var more = false;
+                while (q.event()) |e| {
+                    more = true;
+                    if (e == .closed) c.transport_closed = true;
+                    c.session.handle(q, e, c.now);
+                }
+                any = any or more;
+                // The transport has the last word: `next` may take octets, the header of a frame, and
+                // report nothing, and they were what kept a transport from receiving.
+                if (!more and !first) return any;
+                while (c.session.next(q, c.now)) |e| {
+                    any = true;
+                    c.onEvent(q, e);
+                }
+                if (c.left) return any;
+            }
+        }
+
+        fn onEvent(c: *Self, q: *T, event: Session.Event) void {
+            switch (event) {
+                .head => |h| c.onHead(q, h.id, h.fields, h.early),
+                .head_too_large => |id| c.onLargeHead(q, @backingInt(id)),
+                .body => |id| if (c.find(@backingInt(id))) |o| {
+                    o.more_body = true;
+                    o.last_in = c.now;
+                },
+                .trailers => |x| {
+                    var list = toHpack(x.fields);
+                    c.gate.lock();
+                    defer c.gate.unlock();
+                    if (c.jobs.getPtr(@backingInt(x.id))) |job| {
+                        Core.takeTrailers(c, job, &list);
+                    } else list.deinit(c.gpa);
+                    if (c.find(@backingInt(x.id))) |o| o.last_in = c.now;
+                },
+                .end => |id| if (c.find(@backingInt(id))) |o| {
+                    o.read_over = true;
+                    c.gate.lock();
+                    defer c.gate.unlock();
+                    if (c.jobs.getPtr(o.id)) |job| job.complete = true;
+                    c.dispatch_due = true;
+                    c.moved = true;
+                },
+                .writable => |id| if (c.find(@backingInt(id))) |o| {
+                    o.blocked = false;
+                },
+                .delivered => |id| if (c.find(@backingInt(id))) |o| {
+                    o.over = true;
+                },
+                .reset => |x| if (c.find(@backingInt(x.id))) |o| {
+                    o.read_over = true;
+                    // A response that is finished still goes.
+                    if (!o.fin_given or !c.session.sending(x.id)) c.lose(o) else c.loseJob(o);
+                },
+                .stopped, .failed => |x| if (c.find(@backingInt(x.id))) |o| {
+                    // Who stops the response may still be sending, but nobody will read it.
+                    if (!o.read_over) c.session.abort(q, x.id, code.request_cancelled);
+                    c.lose(o);
+                },
+                // What arrived is not all of it, and a handler must not take it for that.
+                .read_abandoned => |x| if (c.find(@backingInt(x.id))) |o| c.giveUp(q, o, code.request_cancelled),
+                .settings, .goaway, .can_request => {},
+                // Every stream is gone, and their ids come again.
+                .early_data_rejected => for (c.outs.items) |o| c.lose(o),
+                .closed => c.leave(),
+            }
+        }
+
+        fn onHead(c: *Self, q: *T, sid: transport.StreamId, fields: qpack.HeaderList, early: bool) void {
+            const id = @backingInt(sid);
+            var list = toHpack(fields);
+            if (!c.session.sending(sid)) {
+                // Stopped before its head was read, and the session tells that nobody any more: the
+                // answer has nowhere to go.
+                list.deinit(c.gpa);
+                return c.session.abort(q, sid, code.request_cancelled);
+            }
+            const taken = blk: {
+                // Nobody could get the answer.
+                if (c.transport_closed) break :blk false;
+                const o = c.add(id) orelse break :blk false;
+                c.gate.lock();
+                defer c.gate.unlock();
+                if (c.gate.closing) break :blk false;
+                Core.admit(c, id, list, .{ .complete = false, .early_data = early }) catch break :blk false;
+                o.last_in = c.now;
+                break :blk true;
+            };
+            if (!taken) {
+                list.deinit(c.gpa);
+                c.session.abort(q, sid, code.request_rejected);
+                if (c.find(id)) |o| if (!c.known(id)) c.lose(o);
+                return;
+            }
+            c.dispatch_due = true;
+            c.admitted += 1;
+            if (c.admitted >= c.opts.max_requests) c.beginDrain(q);
+        }
+
+        /// Whether `id` had a request before the one that was turned away.
+        fn known(c: *Self, id: u62) bool {
+            c.gate.lock();
+            defer c.gate.unlock();
+            return c.jobs.contains(id);
+        }
+
+        fn onLargeHead(c: *Self, q: *T, id: u62) void {
+            const sid: transport.StreamId = @fromBackingInt(id);
+            const o = c.add(id) orelse return c.session.abort(q, sid, code.request_rejected);
+            o.read_over = true;
+            if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, 431, c.opts.peer);
+            c.gate.lock();
+            defer c.gate.unlock();
+            c.answer(id, 431);
+        }
+
+        /// A record for a new stream, or null: too many, no memory, or the id is in use (a transport
+        /// that counts from 0 again after refused early data, while a handler still runs).
+        fn add(c: *Self, id: u62) ?*Out {
+            if (c.outs.items.len >= @as(usize, c.opts.limits.max_streams_bidi) + c.opts.dispatcher.?.max_concurrent_handlers) return null;
+            const at = c.place(id);
+            if (at < c.outs.items.len and c.outs.items[at].id == id) return null;
+            const o = c.gpa.create(Out) catch return null;
+            o.* = .{ .id = id, .last_in = c.now };
+            c.gate.lock();
+            defer c.gate.unlock();
+            c.outs.insert(c.gpa, at, o) catch {
+                c.gpa.destroy(o);
+                return null;
+            };
+            return o;
+        }
+
+        fn place(c: *const Self, id: u62) usize {
+            return std.sort.lowerBound(*Out, c.outs.items, id, struct {
+                fn order(want: u62, o: *Out) std.math.Order {
+                    return std.math.order(want, o.id);
+                }
+            }.order);
+        }
+
+        /// For the owner, or with the gate held. Public for the tests.
+        pub fn find(c: *const Self, id: u62) ?*Out {
+            const at = c.place(id);
+            if (at == c.outs.items.len or c.outs.items[at].id != id) return null;
+            return c.outs.items[at];
+        }
+
+        // ── the end of a stream, seen by the owner ──────────────────────────
+
+        /// The session was told, or told us.
+        fn lose(c: *Self, o: *Out) void {
+            o.over = true;
+            o.read_over = true;
+            o.more_body = false;
+            o.taken = 0;
+            o.stuck_since = null;
+            o.unread_since = null;
+            wipe.release(c.gpa, &o.sending);
+            wipe.release(c.gpa, &o.send_tail);
+            o.sent = 0;
+            o.send_head = 0;
+            c.gate.lock();
+            defer c.gate.unlock();
+            c.end(o);
+            c.unhold(o, o.held);
+            Core.dropJob(c, o.id);
+            c.moved = true;
+        }
+
+        fn loseJob(c: *Self, o: *Out) void {
+            c.gate.lock();
+            defer c.gate.unlock();
+            Core.dropJob(c, o.id);
+            c.moved = true;
+        }
+
+        fn giveUp(c: *Self, q: *T, o: *Out, why: u62) void {
+            c.session.abort(q, @fromBackingInt(o.id), why);
+            c.lose(o);
+        }
+
+        /// The stream takes nothing more from a handler. With the gate held.
+        fn end(c: *Self, o: *Out) void {
+            o.ended = true;
+            o.dirty = false;
+            const staged = o.staged.items.len + o.tail.items.len;
+            wipe.release(c.gpa, &o.staged);
+            wipe.release(c.gpa, &o.tail);
+            o.head_len = 0;
+            c.unhold(o, staged);
+        }
+
+        /// With the gate held.
+        fn unhold(c: *Self, o: *Out, n: usize) void {
+            o.held -= n;
+            c.staged_total -= n;
+        }
+
+        // ── between the handlers and the owner ──────────────────────────────
+
+        /// Starts handlers, and takes what the running ones left.
+        fn exchange(c: *Self) bool {
+            if (!c.dispatch_due and !c.look and !c.want.load(.acquire)) return false;
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (c.dispatch_due) Core.dispatchReady(c);
+            c.dispatch_due = false;
+            c.look = false;
+            c.want.store(false, .release);
+            // A request that could not be served, for want of memory, leaves without a word.
+            if (c.retired) for (c.outs.items) |o| {
+                if (o.fin or o.ended or o.detached or o.over or c.jobs.contains(o.id)) continue;
+                c.fail(o, code.internal_error);
+            };
+            c.retired = false;
+            var any = false;
+            for (c.outs.items) |o| {
+                if (!o.dirty) continue;
+                o.abort_with = o.why;
+                o.stop_reading = o.stop_reading or o.stop;
+                o.stop = false;
+                // What goes out now goes first.
+                if (o.waits() or o.send_tail.items.len != 0) continue;
+                any = true;
+                o.dirty = false;
+                std.mem.swap(std.ArrayList(u8), &o.staged, &o.sending);
+                std.mem.swap(std.ArrayList(u8), &o.tail, &o.send_tail);
+                o.sent = 0;
+                o.send_head = o.head_len;
+                o.head_len = 0;
+                o.send_fin = o.fin;
+            }
+            return any;
+        }
+
+        /// What was sent is off the books; handlers that wait hear of it.
+        fn settle(c: *Self) void {
+            c.gate.lock();
+            defer c.gate.unlock();
+            var freed = false;
+            for (c.outs.items) |o| {
+                if (o.taken != 0) {
+                    c.unhold(o, o.taken);
+                    o.taken = 0;
+                    freed = true;
+                }
+                // Blocks are kept for a handler that goes on, not for a stream that is done or quiet.
+                if (o.staged.items.len == 0 and !o.waits() and (o.fin or o.detached)) {
+                    wipe.release(c.gpa, &o.staged);
+                    wipe.release(c.gpa, &o.sending);
+                    o.sent = 0;
+                }
+            }
+            if (freed) for (c.outs.items) |o| {
+                if (o.room_wanted and c.room(o) >= @min(min_share, @max(1, c.opts.max_staged_stream))) {
+                    o.room_wanted = false;
+                    c.moved = true;
+                }
+            };
+            if (c.moved) c.gate.announce();
+            c.moved = false;
+        }
+
+        /// Body octets `o` may still stage. With the gate held.
+        fn room(c: *const Self, o: *const Out) usize {
+            const cap: usize = @max(1, c.opts.max_staged_stream);
+            const all = @as(usize, c.opts.max_staged) -| c.staged_total;
+            return @min(cap -| o.held, @max(all, @min(cap, min_share) -| o.held));
+        }
+
+        /// The owner has something to do. With the gate held.
+        fn mark(c: *Self) void {
+            c.want.store(true, .release);
+            if (c.attended) return;
+            c.attended = true;
+            if (c.opts.wake) |wake| wake(c.opts.wake_ctx);
+        }
+
+        // ── sending ─────────────────────────────────────────────────────────
+
+        fn send(c: *Self, q: *T, budget: *usize) bool {
+            var any = false;
+            for (c.outs.items) |o| {
+                if (o.abort_with) |why| if (!o.over) {
+                    c.giveUp(q, o, why);
+                    any = true;
+                };
+                if (!o.stop_reading) continue;
+                o.stop_reading = false;
+                if (o.read_over) continue;
+                c.session.stopBody(q, @fromBackingInt(o.id), code.no_error);
+                o.read_over = true;
+                o.more_body = false;
+                any = true;
+            }
+            while (budget.* != 0) {
+                const o = c.pick() orelse break;
+                any = true;
+                c.turns += 1;
+                o.turn = c.turns;
+                c.sendOne(q, o, budget);
+            }
+            return any;
+        }
+
+        /// Who writes next: by urgency, then whole responses in the order they were asked for, then
+        /// the incremental ones in turn (RFC 9218 section 10).
+        fn pick(c: *const Self) ?*Out {
+            var best: ?*Out = null;
+            var key: [3]u64 = undefined;
+            for (c.outs.items) |o| {
+                if (o.blocked or !o.pending()) continue;
+                const p = c.session.priorityOf(@fromBackingInt(o.id)) orelse Priority{};
+                const k = [3]u64{ p.urgency, @intFromBool(p.incremental), if (p.incremental) o.turn else o.id };
+                if (best == null or std.mem.order(u64, &k, &key) == .lt) {
+                    best = o;
+                    key = k;
+                }
+            }
+            return best;
+        }
+
+        fn sendOne(c: *Self, q: *T, o: *Out, budget: *usize) void {
+            const sid: transport.StreamId = @fromBackingInt(o.id);
+            if (o.send_head != 0) {
+                const alone = o.sending.items.len == o.send_head;
+                const last = alone and o.send_fin and o.send_tail.items.len == 0;
+                var fields: [max_head_fields]qpack.Field = undefined;
+                const list = unpack(o.sending.items[0..o.send_head], &fields);
+                c.session.sendHead(q, sid, list, last, c.now) catch |err| return c.refused(q, o, err);
+                o.sent = o.send_head;
+                o.taken += o.send_head;
+                o.send_head = 0;
+                budget.* -|= o.sent;
+                if (last) return c.finished(o);
+            }
+            const rest_of = o.sending.items[o.sent..];
+            const incremental = if (c.session.priorityOf(sid)) |p| p.incremental else false;
+            const offer = @min(rest_of.len, @max(1, budget.*), if (incremental) piece else rest_of.len);
+            const last = offer == rest_of.len and o.send_fin and o.send_tail.items.len == 0;
+            if (offer != 0 or last) {
+                const n = c.session.sendData(q, sid, rest_of[0..offer], last, c.now) catch |err| return c.refused(q, o, err);
+                o.sent += n;
+                o.taken += n;
+                budget.* -|= n;
+                if (n != 0) o.stuck_since = null;
+                if (n < offer) {
+                    o.blocked = true;
+                    if (o.stuck_since == null) o.stuck_since = c.now;
+                    return;
+                }
+                if (last) return c.finished(o);
+            }
+            if (o.waits()) return;
+            // All of it went: the block is clean for the next handover.
+            wipe.zero(o.sending.items);
+            o.sending.clearRetainingCapacity();
+            o.sent = 0;
+            // More may have been staged behind it.
+            c.look = true;
+            if (o.send_tail.items.len == 0) return;
+            var fields: [max_head_fields]qpack.Field = undefined;
+            const list = unpack(o.send_tail.items, &fields);
+            c.session.sendTrailers(q, sid, list, c.now) catch |err| return c.refused(q, o, err);
+            o.taken += o.send_tail.items.len;
+            wipe.release(c.gpa, &o.send_tail);
+            c.finished(o);
+        }
+
+        fn finished(c: *Self, o: *Out) void {
+            o.fin_given = true;
+            o.finished_at = c.now;
+            o.stuck_since = null;
+            wipe.zero(o.sending.items);
+            o.sending.clearRetainingCapacity();
+            o.sent = 0;
+        }
+
+        /// The session does not take a part of a response.
+        fn refused(c: *Self, q: *T, o: *Out, err: session.SendError) void {
+            switch (err) {
+                // The peer or the connection ended it. What is left of the request has no reader either.
+                error.Closed, error.UnknownStream, error.Stopped, error.Finished => return c.giveUp(q, o, code.request_cancelled),
+                // The handler's: no message of HTTP/3, or one the peer said it does not take.
+                error.InvalidMessage, error.FieldSectionTooLarge => {
+                    if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .server_failed, err, 0, c.opts.peer);
+                },
+                error.OutOfMemory, error.FrameOwed => {},
+            }
+            c.giveUp(q, o, code.internal_error);
+        }
+
+        // ── receiving ───────────────────────────────────────────────────────
+
+        fn receive(c: *Self, q: *T, budget: *usize) bool {
+            var any = false;
+            var scratch: [piece]u8 = undefined;
+            var used: usize = 0;
+            defer wipe.zero(scratch[0..used]);
+            for (c.outs.items) |o| {
+                while (o.more_body and !o.read_over and budget.* != 0) {
+                    const want_octets = c.appetite(o);
+                    o.held_back = want_octets == 0;
+                    if (o.held_back) break;
+                    const n = c.session.readBody(q, @fromBackingInt(o.id), scratch[0..@min(want_octets, scratch.len)], c.now) catch 0;
+                    // Also with 0: what follows the octets is told by `next`.
+                    any = true;
+                    if (n == 0) {
+                        o.more_body = false;
+                        break;
+                    }
+                    used = @max(used, n);
+                    budget.* -|= n;
+                    o.last_in = c.now;
+                    c.fed_at = c.now;
+                    c.gate.lock();
+                    defer c.gate.unlock();
+                    const job = c.jobs.getPtr(o.id) orelse continue;
+                    if (job.rst) continue;
+                    if (job.streaming) {
+                        job.owed += n;
+                        c.unread_total += n;
+                    }
+                    Core.takeBody(c, job, scratch[0..n]);
+                    if (job.over_cap) c.dispatch_due = true;
+                    c.moved = true;
+                }
+            }
+            return any;
+        }
+
+        /// How many body octets of `o` have a place.
+        fn appetite(c: *Self, o: *const Out) usize {
+            c.gate.lock();
+            defer c.gate.unlock();
+            const none = std.math.maxInt(usize);
+            const job = c.jobs.getPtr(o.id) orelse return none;
+            // Collected bodies are held to `max_body_bytes`, and what nobody takes any more is dropped.
+            if (!job.streaming or job.rst) return none;
+            const cap: usize = @max(1, c.opts.max_unread_stream);
+            const all = @as(usize, c.opts.max_unread) -| c.unread_total;
+            const n = @min(cap -| job.owed, @max(all, @min(cap, min_share) -| job.owed));
+            if (n == 0) c.reads_wait = true;
+            return n;
+        }
+
+        // ── time ────────────────────────────────────────────────────────────
+
+        const Clock = struct { at: u64, why: u62 = code.request_cancelled };
+
+        fn clockOf(c: *const Self, o: *const Out) ?Clock {
+            if (o.over) return null;
+            var at: ?u64 = null;
+            var why: u62 = code.request_cancelled;
+            const l = &c.opts;
+            if (o.stuck_since) |t| if (l.write_timeout != 0) {
+                at = t +| l.write_timeout;
+            };
+            if (o.fin_given and l.delivery_timeout != 0) at = o.finished_at +| l.delivery_timeout;
+            if (o.unread_since) |t| {
+                at = @min(at orelse std.math.maxInt(u64), t +| l.unread_timeout);
+                if (o.unstarted) why = code.request_rejected;
+            }
+            return if (at) |t| .{ .at = t, .why = why } else null;
+        }
+
+        /// A body the server collects and that brings nothing.
+        fn bodyClock(c: *Self, o: *const Out) ?Clock {
+            if (c.body_timeout == 0 or o.read_over or o.over) return null;
+            const job = c.jobs.getPtr(o.id) orelse return null;
+            if (job.streaming or job.over_cap) return null;
+            return .{ .at = o.last_in +| c.body_timeout };
+        }
+
+        /// A running handler has no octets of its request left to read, and the transport has none. With the gate
+        /// held.
+        fn hungry(c: *Self) bool {
+            for (c.outs.items) |o| {
+                if (o.over or o.read_over or o.more_body) continue;
+                const job = c.jobs.getPtr(o.id) orelse continue;
+                if (job.dispatched and job.streaming and !job.rst and job.owed == 0) return true;
+            }
+            return false;
+        }
+
+        /// Starts and stops the clock of octets that hold up others.
+        ///
+        /// With a handler: the connection's share is full, or one stream holds up all in this transport.
+        /// Without one the server itself keeps the octets waiting, and the handler they wait for may
+        /// wait for octets behind them. Over a transport that keeps the streams apart the window they
+        /// share does the same, and the contract does not show it: what shows is that a handler is
+        /// hungry and nothing at all comes in. With the gate held.
+        fn watchUnread(c: *Self, o: *Out, starving: bool) void {
+            var steps = o.reads;
+            var fed: u64 = 0;
+            const hurts = blk: {
+                if (c.opts.unread_timeout == 0 or !o.held_back or o.over) break :blk false;
+                const job = c.jobs.getPtr(o.id) orelse break :blk false;
+                if (job.owed == 0) break :blk false;
+                // A handler that begins has its time from there.
+                steps +%= @intFromBool(job.dispatched);
+                o.unstarted = !job.dispatched;
+                if (!T.caps.per_stream_backpressure) break :blk true;
+                if (job.dispatched) break :blk c.unread_total >= c.opts.max_unread;
+                fed = c.fed_at;
+                break :blk starving;
+            };
+            if (!hurts) {
+                o.unread_since = null;
+            } else if (o.unread_since == null or steps != o.reads_seen) {
+                o.unread_since = c.now;
+                o.reads_seen = steps;
+            } else {
+                o.unread_since = @max(o.unread_since.?, fed);
+            }
+        }
+
+        /// What time brings about. True: something was done.
+        fn clocks(c: *Self, q: *T) bool {
+            var any = false;
+            c.gate.lock();
+            const starving = T.caps.per_stream_backpressure and c.reads_wait and c.hungry();
+            c.gate.unlock();
+            var i: usize = 0;
+            while (i < c.outs.items.len) : (i += 1) {
+                const o = c.outs.items[i];
+                c.gate.lock();
+                c.watchUnread(o, starving);
+                const body = c.bodyClock(o);
+                c.gate.unlock();
+                for ([_]?Clock{ c.clockOf(o), body }) |k| if (k) |clock| {
+                    if (c.now < clock.at or o.over) continue;
+                    c.giveUp(q, o, clock.why);
+                    any = true;
+                };
+            }
+            return c.drainStep(q) or any;
+        }
+
+        /// With the gate held.
+        fn nextClock(c: *Self) ?u64 {
+            if (c.left) return null;
+            var best: ?u64 = c.session.nextDeadline(c.now);
+            for (c.outs.items) |o| for ([_]?Clock{ c.clockOf(o), c.bodyClock(o) }) |k| if (k) |clock| {
+                best = @min(best orelse clock.at, clock.at);
+            };
+            switch (c.phase) {
+                .announced, .lingering => {
+                    const at = c.phase_since +| c.opts.goaway_grace;
+                    best = @min(best orelse at, at);
+                },
+                else => {},
+            }
+            return if (best) |b| @max(b, c.now) else null;
+        }
+
+        // ── draining ────────────────────────────────────────────────────────
+
+        fn enter(c: *Self, phase: Phase) void {
+            c.phase = phase;
+            c.phase_since = c.now;
+        }
+
+        fn beginDrain(c: *Self, q: *T) void {
+            if (c.phase != .serving) return;
+            c.session.shutdown(q, .announce);
+            c.enter(.announced);
+        }
+
+        fn drainStep(c: *Self, q: *T) bool {
+            switch (c.phase) {
+                .serving => {
+                    c.gate.lock();
+                    const asked_for = c.drain_asked or c.gate.closing;
+                    c.gate.unlock();
+                    if (!asked_for) if (!(c.opts.draining orelse return false).load(.monotonic)) return false;
+                    c.beginDrain(q);
+                },
+                .announced => {
+                    if (c.now < c.phase_since +| c.opts.goaway_grace) return false;
+                    c.session.shutdown(q, .final);
+                    c.enter(.final);
+                },
+                .final => {
+                    c.gate.lock();
+                    _ = c.sweep();
+                    c.gate.unlock();
+                    if (c.outs.items.len != 0 or c.session.live() != 0) return false;
+                    c.enter(.lingering);
+                },
+                .lingering => {
+                    if (c.now < c.phase_since +| c.opts.goaway_grace) return false;
+                    c.session.close(q, code.no_error);
+                    c.enter(.closing);
+                },
+                .closing => return false,
+            }
+            return true;
+        }
+
+        // ── the end ─────────────────────────────────────────────────────────
+
+        /// Nobody drives the connection any more: every wait of a handler ends, every step fails.
+        fn leave(c: *Self) void {
+            if (c.left) return;
+            c.left = true;
+            c.gate.gone.store(true, .release);
+            for (c.outs.items) |o| c.lose(o);
+            c.gate.lock();
+            c.gate.announce();
+            c.gate.unlock();
+            c.tellDetached();
+        }
+
+        // ── detached responses ──────────────────────────────────────────────
+
+        fn tellDetached(c: *Self) void {
+            const hook = c.opts.on_detached orelse return;
+            for (c.outs.items) |o| {
+                if (o.told_gone) continue;
+                c.gate.lock();
+                const open = o.detached;
+                const alive = !o.ended and !o.fin;
+                c.gate.unlock();
+                if (!open) continue;
+                if (!o.told_open) {
+                    o.told_open = true;
+                    hook(c.opts.on_detached_ctx, c.handle(), .{ .open = o.id });
+                }
+                if (!alive) {
+                    o.told_gone = true;
+                    hook(c.opts.on_detached_ctx, c.handle(), .{ .gone = o.id });
+                }
+            }
+        }
+
+        fn handle(c: *Self) mux.Detached {
+            return .{ .ptr = c, .vtable = &detached_table };
+        }
+
+        const detached_table: mux.Detached.VTable = .{
+            .count = detachedCount,
+            .takeClosed = detachedClosed,
+            .writable = detachedRoom,
+            .push = detachedPush,
+            .close = detachedClose,
+            .flush = detachedFlush,
+        };
+
+        fn of(ptr: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ptr));
+        }
+
+        /// With the gate held.
+        fn openDetached(c: *Self, id: u62) ?*Out {
+            const o = c.find(id) orelse return null;
+            return if (o.detached and !o.ended and !o.fin) o else null;
+        }
+
+        fn detachedCount(ptr: *anyopaque) usize {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            var n: usize = 0;
+            for (c.outs.items) |o| n += @intFromBool(o.detached and !o.ended and !o.fin);
+            return n;
+        }
+
+        /// `DetachedEvent.gone` says it.
+        fn detachedClosed(_: *anyopaque) ?u62 {
+            return null;
+        }
+
+        fn detachedRoom(ptr: *anyopaque, id: u62) usize {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            return c.room(c.openDetached(id) orelse return 0);
+        }
+
+        fn detachedPush(ptr: *anyopaque, id: u62, bytes: []const u8) mux.Detached.PushError!void {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            const o = c.openDetached(id) orelse return error.StreamGone;
+            if (bytes.len > c.opts.max_staged_stream) return error.Overloaded;
+            if (bytes.len > c.room(o)) return error.WouldBlock;
+            c.stage(o, bytes) catch return error.Overloaded;
+        }
+
+        fn detachedClose(ptr: *anyopaque, id: u62) void {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            const o = c.openDetached(id) orelse return;
+            o.fin = true;
+            o.dirty = true;
+            c.mark();
+        }
+
+        fn detachedFlush(ptr: *anyopaque) error{Closed}!void {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (c.gate.gone.load(.acquire)) return error.Closed;
+            for (c.outs.items) |o| if (o.dirty) return c.mark();
+        }
+
+        // ── what `http.mux` calls, on the tasks of handlers, with the gate held ─────
+
+        /// Behind what is staged already. Marks the record, not the owner.
+        fn stage(c: *Self, o: *Out, bytes: []const u8) error{OutOfMemory}!void {
+            try wipe.ensureUnused(c.gpa, &o.staged, bytes.len, first_block);
+            o.staged.appendSliceAssumeCapacity(bytes);
+            o.held += bytes.len;
+            c.staged_total += bytes.len;
+            o.dirty = true;
+        }
+
+        fn stageFields(c: *Self, o: *Out, list: *std.ArrayList(u8), fields: []const hpack.Field, least: usize) error{OutOfMemory}!void {
+            var size: usize = 0;
+            var count: usize = 0;
+            for (fields) |f| {
+                if (unwelcome(f)) continue;
+                size += 8 + f.name.len + trimmed(f).len;
+                count += 1;
+            }
+            if (count > max_head_fields) return error.OutOfMemory;
+            try wipe.ensureUnused(c.gpa, list, size, least);
+            for (fields) |f| if (!unwelcome(f)) pack(list, f.name, trimmed(f), f.sensitive);
+            o.held += size;
+            c.staged_total += size;
+            o.dirty = true;
+        }
+
+        pub fn sendFields(c: *Self, id: StreamId, fields: []const hpack.Field, last: bool) mux.Sent {
+            if (c.gate.gone.load(.acquire)) return .closed;
+            const o = c.find(id) orelse return .gone;
+            if (o.ended or o.fin) return .gone;
+            const head = !o.has_head;
+            c.stageFields(o, if (head) &o.staged else &o.tail, fields, if (head) first_block else 0) catch {
+                c.fail(o, code.internal_error);
+                return .gone;
+            };
+            if (head) {
+                o.has_head = true;
+                o.head_len = o.staged.items.len;
+            }
+            o.fin = last;
+            c.mark();
+            return .ok;
+        }
+
+        pub fn sendData(c: *Self, id: StreamId, bytes: []const u8, last: bool) mux.Taken {
+            if (c.gate.gone.load(.acquire)) return .closed;
+            const o = c.find(id) orelse return .gone;
+            if (o.ended or o.fin) return .gone;
+            const n = @min(bytes.len, c.room(o));
+            if (n == 0) {
+                o.room_wanted = true;
+                return .none;
+            }
+            c.stage(o, bytes[0..n]) catch {
+                c.fail(o, code.internal_error);
+                return .gone;
+            };
+            if (last and n == bytes.len) o.fin = true;
+            c.mark();
+            return .{ .some = n };
+        }
+
+        pub fn sendEnd(c: *Self, id: StreamId) mux.Sent {
+            if (c.gate.gone.load(.acquire)) return .closed;
+            const o = c.find(id) orelse return .gone;
+            if (o.ended or o.fin) return .gone;
+            o.fin = true;
+            o.dirty = true;
+            c.mark();
+            return .ok;
+        }
+
+        pub fn sendAnswer(c: *Self, id: StreamId, fields: []const hpack.Field, text: []const u8) mux.Disposition {
+            const o = c.find(id) orelse return .keep;
+            if (o.has_head) return c.abort(id, .internal);
+            if (c.sendFields(id, fields, text.len == 0) != .ok or text.len == 0) return .keep;
+            c.stage(o, text) catch {
+                c.fail(o, code.internal_error);
+                return .keep;
+            };
+            o.fin = true;
+            return .keep;
+        }
+
+        /// An answer of the server's own to a request that never became a job.
+        fn answer(c: *Self, id: StreamId, status: u16) void {
+            var number: [8]u8 = undefined;
+            var length: [8]u8 = undefined;
+            var line: [64]u8 = undefined;
+            const text = std.mem.print(&line, "{s}\n", .{http.Server.reasonPhrase(status)}) catch return;
+            _ = c.sendAnswer(id, &.{
+                .{ .name = ":status", .value = std.mem.print(&number, "{d}", .{status}) catch return },
+                .{ .name = "content-type", .value = "text/plain" },
+                .{ .name = "content-length", .value = std.mem.print(&length, "{d}", .{text.len}) catch return },
+            }, text);
+        }
+
+        /// The owner is to give the stream up.
+        fn fail(c: *Self, o: *Out, why: u62) void {
+            if (o.ended) return;
+            c.end(o);
+            o.why = why;
+            o.dirty = true;
+            c.mark();
+        }
+
+        pub fn abort(c: *Self, id: StreamId, why: mux.Abort) mux.Disposition {
+            const o = c.find(id) orelse return .keep;
+            // A whole response has nothing to give up; the request may still arrive.
+            if (o.fin) {
+                c.stopReading(id);
+                return .keep;
+            }
+            c.fail(o, switch (why) {
+                .malformed => code.message_error,
+                .internal => code.internal_error,
+                .canceled => code.request_cancelled,
+            });
+            return .keep;
+        }
+
+        pub fn stopReading(c: *Self, id: StreamId) void {
+            const o = c.find(id) orelse return;
+            if (o.ended) return;
+            o.stop = true;
+            o.dirty = true;
+            c.mark();
+        }
+
+        pub fn overCap(c: *Self, id: StreamId) mux.Disposition {
+            c.stopReading(id);
+            return .keep;
+        }
+
+        pub fn credit(c: *Self, id: StreamId, n: usize) void {
+            const job = c.jobs.getPtr(id) orelse return;
+            const off = @min(n, job.owed);
+            job.owed -= off;
+            c.unread_total -= off;
+            if (c.find(id)) |o| o.reads +%= 1;
+            if (c.reads_wait and job.owed <= c.opts.max_unread_stream / 2) c.readOn();
+        }
+
+        pub fn released(c: *Self, n: usize) void {
+            c.retired = true;
+            c.unread_total -= n;
+            if (c.reads_wait and n != 0) c.readOn();
+        }
+
+        fn readOn(c: *Self) void {
+            c.reads_wait = false;
+            c.mark();
+        }
+
+        pub fn refuse(c: *Self, id: StreamId) void {
+            if (c.find(id)) |o| c.fail(o, code.request_rejected);
+            Core.removeJob(c, id);
+        }
+
+        pub fn goAway(c: *Self) void {
+            c.drain_asked = true;
+        }
+
+        pub fn wakeOwner(c: *Self) void {
+            c.mark();
+        }
+
+        pub fn countRequest(c: *Self) void {
+            _ = c.served.fetchAdd(1, .monotonic);
+        }
+
+        pub fn publishIdle(c: *Self) void {
+            if (c.attentive) c.mark();
+        }
+
+        pub fn server(_: *Self) ?*http.Server {
+            return null;
+        }
+
+        pub fn canDetach(c: *const Self) bool {
+            return c.opts.on_detached != null;
+        }
+
+        pub fn detach(c: *Self, id: StreamId) bool {
+            const o = c.find(id) orelse return false;
+            if (o.ended or o.fin) return false;
+            o.detached = true;
+            c.mark();
+            return true;
+        }
+    };
+}
+
+// ── fields ──────────────────────────────────────────────────────────────────
+
+const sensitive_bit = 1 << 31;
+
+/// A field at the end of `list`, which has room for it: two lengths, the name, the value.
+fn pack(list: *std.ArrayList(u8), name: []const u8, value: []const u8, sensitive: bool) void {
+    const flag: u32 = if (sensitive) sensitive_bit else 0;
+    std.mem.writeInt(u32, list.addManyAsArrayAssumeCapacity(4), @as(u32, @intCast(name.len)) | flag, .little);
+    std.mem.writeInt(u32, list.addManyAsArrayAssumeCapacity(4), @intCast(value.len), .little);
+    list.appendSliceAssumeCapacity(name);
+    list.appendSliceAssumeCapacity(value);
+}
+
+/// The fields `pack` wrote into `bytes`, which they point into.
+fn unpack(bytes: []const u8, out: *[max_head_fields]qpack.Field) []const qpack.Field {
+    var at: usize = 0;
+    var n: usize = 0;
+    while (at < bytes.len) : (n += 1) {
+        const first = std.mem.readInt(u32, bytes[at..][0..4], .little);
+        const name_len = first & ~@as(u32, sensitive_bit);
+        const value_len = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+        const name = bytes[at + 8 ..][0..name_len];
+        const value = bytes[at + 8 + name_len ..][0..value_len];
+        out[n] = .{ .name = name, .value = value, .sensitive = first & sensitive_bit != 0 };
+        at += 8 + name.len + value.len;
+    }
+    return out[0..n];
+}
+
+/// Belongs to requests (RFC 9114 section 4.2).
+fn unwelcome(f: hpack.Field) bool {
+    return std.mem.eql(u8, f.name, "te");
+}
+
+/// White space at the ends is not a part of a value (RFC 9110 section 5.5), and none may go out.
+fn trimmed(f: hpack.Field) []const u8 {
+    return std.mem.trim(u8, f.value, " \t");
+}
+
+/// The two header codecs decode into the same thing under two names.
+fn toHpack(list: qpack.HeaderList) hpack.HeaderList {
+    comptime {
+        sameLayout(qpack.Field, hpack.Field);
+        sameLayout(qpack.HeaderList, hpack.HeaderList);
+    }
+    // Without storage every string is empty, and `hpack` would free them one by one.
+    std.debug.assert(list.storage.len != 0 or list.fields.len == 0);
+    return .{ .fields = @ptrCast(list.fields), .storage = list.storage };
+}
+
+fn sameLayout(comptime A: type, comptime B: type) void {
+    const a = @typeInfo(A).@"struct".field_names;
+    const b = @typeInfo(B).@"struct".field_names;
+    var same = a.len == b.len and @sizeOf(A) == @sizeOf(B) and @alignOf(A) == @alignOf(B);
+    for (a) |n| same = same and @hasField(B, n) and @offsetOf(A, n) == @offsetOf(B, n) and @sizeOf(@FieldType(A, n)) == @sizeOf(@FieldType(B, n));
+    if (!same) @compileError(@typeName(A) ++ " and " ++ @typeName(B) ++ " differ in memory");
+}
+
+test "fields survive the staging form" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const given = [_]hpack.Field{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "set-cookie", .value = "a=b", .sensitive = true },
+        .{ .name = "empty", .value = "" },
+    };
+    try list.ensureUnusedCapacity(gpa, 100);
+    for (given) |f| pack(&list, f.name, f.value, f.sensitive);
+    var out: [max_head_fields]qpack.Field = undefined;
+    const got = unpack(list.items, &out);
+    try std.testing.expectEqual(given.len, got.len);
+    for (given, got) |a, b| {
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqualStrings(a.value, b.value);
+        try std.testing.expectEqual(a.sensitive, b.sensitive);
+    }
+}

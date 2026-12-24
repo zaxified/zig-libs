@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDED:** `ServerConnection(T)`, the server side of one connection:
+  handlers `fn (*Request, *ResponseWriter)` of `http` run over HTTP/3 as they do over
+  HTTP/1.1 and 2, on threads or fibers, with streamed bodies, trailers, responses that stay
+  open, back pressure and draining. Over any transport of the contract; it brings no socket,
+  timer or listener. The module now depends on `http`; `session.zig`, `message.zig` and `transport.zig` do not import it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the owner's loop is described as it has to
   be: `event` has the last word, also after a `next` that gave null. A loop that stopped
   when both had nothing could leave octets in a transport that receives for all streams at

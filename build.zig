@@ -412,7 +412,7 @@ pub const module_list = [_]Module{
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
     .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{"quic-crypto"}, .test_deps = &.{ "testkit", "netsim" } },
-    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack" }, .test_deps = &.{"testkit"} }, // RFC 9114; sans-I/O, no dependency on `http`
+    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http" }, .test_deps = &.{"testkit"} }, // RFC 9114; sans-I/O; `http` for `server.zig` alone (its handlers), never the other way round
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
     .{ .name = "bip340", .libs = &.{"crypto"}, .deps = &.{"k256"}, .test_deps = &.{"testkit"} },

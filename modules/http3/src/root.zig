@@ -9,6 +9,9 @@ pub const transport = @import("transport.zig");
 pub const session = @import("session.zig");
 pub const Session = session.Session;
 pub const Limits = session.Limits;
+/// The server side of a connection: `ServerConnection(T)`, the handlers of `http` over HTTP/3.
+pub const server = @import("server.zig");
+pub const ServerConnection = server.ServerConnection;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
@@ -19,7 +22,7 @@ pub const meta = .{
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{ "quic", "qpack" },
+    .deps = .{ "quic", "qpack", "http" },
 };
 
 test {
@@ -27,6 +30,13 @@ test {
     _ = @import("transport_test.zig");
     _ = session;
     _ = error_code;
+    _ = server;
+    _ = @import("server_test.zig");
+    _ = @import("server_state_test.zig");
+    _ = @import("server_bounds_test.zig");
+    _ = @import("server_fuzz_test.zig");
+    _ = @import("server_stress_test.zig");
+    _ = @import("server_bench_test.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");
