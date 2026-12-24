@@ -242,7 +242,7 @@ pub const Adversary = struct {
         const seen = a.script.observed;
         seen.datagrams += 1;
         seen.octets += dgram.bytes.len;
-        const p = packet.parse(dgram.bytes, .{ .short_dcid_len = a.session.keys.cid_len }) catch return;
+        const p = packet.parse(dgram.bytes, .{ .short_dcid_len = a.session.keys.cid_len, .grease_bit = true }) catch return;
         const short = switch (p) {
             .short => |s| s,
             else => return,

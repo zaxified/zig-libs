@@ -876,7 +876,7 @@ test "packets with nothing but an ACK take no memory while one old packet stays 
         try s.r.packetSent(s.gpa, s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
     }
     try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
-    try testing.expectEqual(@as(usize, 32), s.r.spaces[2].sent.ring.len);
+    try testing.expectEqual(@as(usize, 8), s.r.spaces[2].sent.ring.len);
 }
 
 test "skipped numbers: two never lie side by side, and the row never ends" {
@@ -1424,4 +1424,42 @@ test "a refusal of the pacer: half the window in slow start, one burst short of 
     p.in_flight += 1;
     p.pacerHeldBack(4);
     try testing.expectEqual(@as(?u64, 4), p.held_back);
+}
+
+test "wouldReceive says what packetReceived then says, and changes nothing" {
+    var prng = std.Random.DefaultPrng.init(0x7761);
+    const random = prng.random();
+    var seen: [4]u32 = @splat(0);
+    for (0..40) |_| {
+        var s: Subject = .plain(testing.allocator);
+        defer s.deinit();
+        const r = &s.r;
+        var base: [3]u62 = @splat(0);
+        for (0..600) |_| {
+            const space = random.enumValue(recovery.Space);
+            const b = &base[@backingInt(space)];
+            // Near the highest one, far below it, and now and then a jump past the whole bitmap.
+            const pn: u62 = switch (random.uintLessThan(u8, 16)) {
+                0 => b.* + random.uintLessThan(u62, 20_000),
+                1, 2 => b.* -| random.uintLessThan(u62, 20_000),
+                else => (b.* + 4) -| random.uintLessThan(u62, 12),
+            };
+            if (random.uintLessThan(u16, 500) == 0) {
+                try r.discardSpace(testing.allocator, 0, space, &s.l);
+            }
+            const before = std.hash.Wyhash.hash(0, std.mem.asBytes(&r.received)) ^
+                std.hash.Wyhash.hash(1, std.mem.asBytes(&r.received_early));
+            const said = r.wouldReceive(space, pn);
+            const after = std.hash.Wyhash.hash(0, std.mem.asBytes(&r.received)) ^
+                std.hash.Wyhash.hash(1, std.mem.asBytes(&r.received_early));
+            try testing.expectEqual(before, after);
+            const is = r.packetReceived(0, space, pn, random.boolean(), .not_ect);
+            try testing.expectEqual(is, said);
+            seen[@backingInt(is)] += 1;
+            if (is == .new) b.* = @max(b.*, pn);
+            if (is != .discarded and b.* != 0) try testing.expectEqual(@as(?u62, b.*), r.largestReceived(space));
+        }
+    }
+    // Every answer came up.
+    for (seen) |n| try testing.expect(n > 20);
 }

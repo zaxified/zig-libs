@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** the key index of `WorkQueue` and `RateLimitingQueue` was hashed by std's unseeded Wyhash. A peer whose name or public key is the object key could choose keys that share one probe chain; the index is SipHash-1-3 under a key drawn per queue.
 - **2026-12-23** — **Fix:** the reconciler's failure count saturates; it overflowed after 2^32 failures of one key with `max_failures = 0`. Documented at `slotKey` and `Options.backoff`: the index and factor contracts.
 - **2026-12-22** — **Fix (BEHAVIOURAL):** capacity 0 is accepted by the three queue and
   reconciler `init`s (every insert then reports a full queue) instead of asserting;

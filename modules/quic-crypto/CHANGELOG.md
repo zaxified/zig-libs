@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Performance:** `Protection.Keyed.seal` / `open` (and so `PacketKey.seal` / `open`) clear less stack behind each
+  packet: 2 KiB on x86_64 and 3 KiB on arm64 instead of 4 KiB, with AES in hardware. The old number was a margin nobody had
+  measured. The deepest octets these frames leave are 1247 and 1788 (`burn.zig` has the table by target and build mode), so the
+  clearing still covers them with 1.6 times that, and a new test fails when a packet comes above 1/1.4 of the burn. Unchanged: the one-shot functions, software AES, builds
+  for AVX-512, other architectures, `Keyed` over another AEAD. **Fix:** an arm64 build for size clears 8 KiB: its frames reach 4484
+  octets, more than the 4 KiB before.
 - **2026-12-23** — **ADDITIVE:** the cipher suite as a run-time value and a keyed header-protection key.
   `Suite` (`fromTls`, `secretLength`, `tag_length`, and the AEAD limits of RFC 9001 §6.6 as `confidentialityLimit` /
   `integrityLimit`; the caller counts), `PacketKey` (`seal`, `open`, `initNext`, `wipe`: a union over

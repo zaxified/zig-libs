@@ -30,6 +30,8 @@ pub const Priority = struct { urgency: u3 = 3, incremental: bool = false };
 /// Frames of one packet, at most. It bounds what one `Record` keeps alive: the state for packets in
 /// flight is at most this many 32-octet entries for each packet the caller has not reported yet.
 pub const max_frames_per_packet = 64;
+/// Frames that a table keeps room for when nothing is in flight.
+const idle_descs = 8;
 
 /// A stream count above this cannot be written (§19.11).
 const max_stream_count = 1 << 60;
@@ -50,6 +52,10 @@ pub const Config = struct {
     /// Copied octets one stream holds at most, and all streams together.
     send_stream_cap: u32 = 256 << 10,
     send_conn_cap: u64 = 4 << 20,
+    /// What each stream may hold even when the others have filled `send_conn_cap`, so that streams the
+    /// peer does not read cannot stop the rest: all together hold at most `send_conn_cap` and this for
+    /// each open stream.
+    send_stream_share: u32 = 16 << 10,
 };
 
 /// What closes the connection: a transport error and the type of the frame that caused it.
@@ -705,7 +711,8 @@ pub const Streams = struct {
     }
 
     fn room(s: *const Streams, st: *const Stream) u64 {
-        return @min(s.config.send_stream_cap -| st.send.held, s.config.send_conn_cap -| s.held);
+        const shared = s.config.send_conn_cap -| s.held;
+        return @min(s.config.send_stream_cap -| st.send.held, @max(shared, s.config.send_stream_share -| st.send.held));
     }
 
     /// Copies what fits under the send caps and returns how much, possibly 0; after a short write
@@ -1211,8 +1218,9 @@ pub const Streams = struct {
     }
 
     fn wake(s: *Streams, st: *Stream) void {
-        // A waiter has its turn in `wakeConnWriters`.
-        if (!st.flags.want_write or st.flags.in_wait) return;
+        if (!st.flags.want_write) return;
+        // A waiter has its turn in `wakeConnWriters`, except for its own share.
+        if (st.flags.in_wait and s.held < s.config.send_conn_cap) return;
         if (s.room(st) == 0) {
             if (s.held >= s.config.send_conn_cap) s.wait(st);
             return;
@@ -1328,7 +1336,7 @@ pub const Streams = struct {
             i = d.next;
         }
         // The table shrinks again when nothing is in flight.
-        if (s.desc_live == 0 and s.descs.capacity > max_frames_per_packet) {
+        if (s.desc_live == 0 and s.descs.capacity > idle_descs) {
             s.descs.clearAndFree(s.pool.gpa);
             s.desc_free = none;
         }

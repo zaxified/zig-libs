@@ -721,11 +721,25 @@ else not_needed regex; fi
 # its fetch.sh (the generator reads the same files).
 if needs collate; then
 cldr=modules/collate/tools/cldr_gen/data/46
-[[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" ]] \
-    || bash modules/collate/tools/cldr_gen/fetch.sh 46 >/tmp/collate-fetch.log 2>&1
-[[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" && -s "$cldr/allkeys_CLDR.txt" ]] \
-    && echo "CLDR 46 (collate): OK" || { echo "CLDR 46 (collate): fetch failed"; tail -20 /tmp/collate-fetch.log; }
+# Both CollationTest files by name: full CI 51616169196 lost the second one to a failed
+# download, called this OK, and the program failed 40 minutes later.
+collate_data() { [[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" && -s "$cldr/CollationTest_CLDR_SHIFTED_SHORT.txt" ]]; }
+collate_data || bash modules/collate/tools/cldr_gen/fetch.sh 46 >/tmp/collate-fetch.log 2>&1
+collate_data && echo "CLDR 46 (collate): OK" || { echo "CLDR 46 (collate): fetch failed"; tail -20 /tmp/collate-fetch.log; }
 else not_needed collate; fi
+# qpack: the QPACK interop corpus and ls-qpack's decoder, both at a fixed commit.
+# scripts/test.sh passes them to the program (interop_take_one).
+if needs qpack; then
+modules/qpack/tools/peers.sh >/tmp/qpack-peers.log 2>&1 \
+    && tail -1 /tmp/qpack-peers.log || { echo "qpack peers: failed"; tail -20 /tmp/qpack-peers.log; }
+else not_needed qpack; fi
+# quic: a quic-go endpoint (tools/quicgo-peer, versions and hashes in its go.sum), at the
+# path tools/interop.zig starts it from.
+if needs quic; then
+mkdir -p .zig-cache/interop-quic
+(cd modules/quic/tools/quicgo-peer && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-quic/quicgo-peer" .) >/tmp/quicgo-peer.log 2>&1 \
+    && echo "quic-go peer: OK" || { echo "quic-go peer: build failed"; tail -20 /tmp/quicgo-peer.log; }
+else not_needed quic; fi
 # fontsubset: tools/oracle.py is run by the SYSTEM python3 and imports fontTools
 # (woff2 needs brotli too).
 if needs fontsubset; then

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** user names (`assignRole`) and attribute names (`Attributes`) were hashed by std's unseeded Wyhash. A client that registers users, or whose token claims are copied into a request's attributes, could choose names that share one probe chain; both use `keyedhash` now. The four `Attributes` fields changed their type to `keyedhash.StringMap(Value)` (same method names). Role names stay with std's hash: they are the administrator's (documented at `addRole`).
 - **2026-12-23** — BEHAVIOURAL: after `addStaticSoD(a, a)` the first assignment of `a`, and an edge making `a` a junior, are `ConflictingRole`; before, one assignment was accepted.
 - **2026-12-23** — Fix: `removeRole`, `removePermission`, `removeStaticSoD` and `unassignRole` no longer read freed memory when an argument is a slice borrowed from the engine.
 - **2026-12-23** — **BEHAVIOURAL:** static SoD constrains the hierarchy too, as Casbin's `sod` constraint does: `addHierarchy` returns `error.ConflictingRole` when the senior role already has a direct junior exclusive with the new one, and a policy text's `sod` records now apply before its `g2` records, so a file with such a pair of edges is refused. Roles a user only inherits still do not count (documented; INCITS 359 hierarchical SSD is stricter).

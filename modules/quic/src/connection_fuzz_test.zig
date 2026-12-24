@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: MIT
+
+//! Fuzz harness for `connection` (`QUIC_FUZZ=<runs>[,<first seed>]`, see `fuzz_test.zig`):
+//! - `quic-connection`: two ends with real TLS over a network that loses, repeats, reorders, cuts and
+//!   damages, a clock that jumps, two applications, and in part of the runs a peer that puts frames of
+//!   any kind behind its real keys, or an allocator that gives out. After each step the sums of
+//!   recovery agree, a server keeps to three times what it got, memory stays in its bound and something
+//!   is always waited for. While both ends are honest neither finds a fault in the other, every octet
+//!   arrives as it was written, and after the last fault everything written arrives. At the end both
+//!   are over, with one `closed` each.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const fuzz_driver = testkit.fuzz.driver;
+const quic = @import("root.zig");
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
+const real = @import("sim/real.zig");
+const duo = @import("sim/duo.zig");
+const Counting = @import("sim/rig.zig").Counting;
+const connection = @import("connection.zig");
+const frame = @import("frame.zig");
+const keys = @import("keys.zig");
+const Connection = connection.Connection;
+const StreamId = quic.StreamId;
+const ms = duo.ms;
+
+const Label = enum {
+    connected,
+    resumed,
+    early_accepted,
+    early_rejected,
+    hello_retry,
+    client_auth,
+    key_update,
+    lost,
+    repeated,
+    reordered,
+    damaged,
+    noise,
+    forged,
+    all_arrived,
+    lent,
+    closed_here,
+    idle_timeout,
+    handshake_timeout,
+    no_memory,
+    flow_control_error,
+    stream_limit_error,
+    stream_state_error,
+    final_size_error,
+    frame_encoding_error,
+    connection_id_limit_error,
+    protocol_violation,
+    crypto_buffer_exceeded,
+    key_update_error,
+    tls_alert,
+};
+var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+fn mark(l: Label) void {
+    counts[@backingInt(l)] += 1;
+    switch (l) {
+        inline else => |x| fuzz_driver.hit(@tagName(x)),
+    }
+}
+
+/// `QUIC_FUZZ_TRACE=1` with `QUIC_FUZZ_SHRINK=<seed>`: what the smallest input does.
+fn trace(comptime fmt: []const u8, args: anytype) void {
+    if (testkit.getEnv("QUIC_FUZZ_TRACE") != null) std.debug.print("    " ++ fmt ++ "\n", args);
+}
+
+/// More than any end may hold with the windows used here.
+const max_live = 1 << 20;
+
+fn octet(id: StreamId, at: u64) u8 {
+    return @truncate(at *% 31 +% at / 256 +% @as(u64, @backingInt(id)) *% 7);
+}
+
+/// What one end wrote to and read from a stream.
+const Track = struct {
+    id: StreamId,
+    written: u64 = 0,
+    read: u64 = 0,
+    /// What this end writes was reset, or the other does not want it: it does not have to arrive.
+    cut_out: bool = false,
+    /// The same for what it reads. The two directions end apart: an end that has nothing to say any more
+    /// still reads, or it holds the credit of the connection.
+    cut_in: bool = false,
+    fin: bool = false,
+};
+
+const End = struct {
+    tracks: [48]Track = undefined,
+    n: usize = 0,
+    closed: bool = false,
+
+    fn track(e: *End, id: StreamId) ?*Track {
+        for (e.tracks[0..e.n]) |*t| if (t.id == id) return t;
+        if (e.n == e.tracks.len) return null;
+        e.tracks[e.n] = .{ .id = id };
+        e.n += 1;
+        return &e.tracks[e.n - 1];
+    }
+};
+
+const Run = struct {
+    d: *duo.Duo,
+    ends: [2]End = .{ .{}, .{} },
+    failing: [2]std.testing.FailingAllocator,
+    count: [2]Counting,
+    /// Frames of any kind are sent; the allocator may fail.
+    hostile: bool,
+    starving: bool,
+    lent: usize = 0,
+    /// UDP payload that arrived at the server, and that left it.
+    in: u64 = 0,
+    out: u64 = 0,
+
+    fn end(r: *Run, side: u1) *Connection {
+        return r.d.ends[side].c;
+    }
+
+    // ── the network ─────────────────────────────────────────────────────
+
+    fn send(r: *Run, src: anytype, from: u1) !void {
+        const d = r.d;
+        const c = r.end(from);
+        var rounds: usize = 0;
+        while (c.transmit(d.now, d.out[0 .. 1200 * (1 + src.index(12))], @intCast(1 + src.index(12)))) |t| {
+            if (t.len == 0 or t.segment_size > c.config.max_datagram or t.len > d.out.len) return error.BadTransmit;
+            var at: usize = 0;
+            while (at < t.len) : (at += t.segment_size) {
+                const bytes = try d.gpa.dupe(u8, d.out[at..@min(t.len, at + t.segment_size)]);
+                errdefer d.gpa.free(bytes);
+                trace("{d} ms: {d} sends {d} octets, first {x}", .{ d.now / ms, from, bytes.len, bytes[0] });
+                try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn });
+            }
+            if (from == 1) {
+                r.out += t.len;
+                if (!c.path.validated and r.out > 3 * r.in) {
+                    std.debug.print("{d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ r.in, r.out, c.path.received, c.path.sent, c.state });
+                    return error.Amplification;
+                }
+            }
+            rounds += 1;
+            if (rounds > 2000) return error.TransmitDoesNotEnd;
+        }
+    }
+
+    fn arrive(r: *Run, to: u1, bytes: []u8) !void {
+        if (to == 1) r.in += bytes.len;
+        trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
+        r.d.hit(to, bytes);
+        try r.cids(to);
+    }
+
+    fn cids(r: *Run, side: u1) !void {
+        // `Subject.receive` answered already.
+        if (r.end(side).cidRequest()) |_| if (r.end(side).local_cid.len != 0) return error.CidRequestLeft;
+    }
+
+    /// One datagram on its way: arrives, twice, damaged, or not at all.
+    fn deliver(r: *Run, src: anytype, to: u1, clean: bool) !void {
+        const d = r.d;
+        const q = &d.queue[to];
+        if (q.items.len == 0) return;
+        const i = if (clean or src.index(4) != 0) 0 else src.index(q.items.len);
+        if (i != 0) mark(.reordered);
+        const x = q.orderedRemove(i);
+        defer d.gpa.free(x.bytes);
+        if (!clean) switch (src.index(16)) {
+            0, 1 => return mark(.lost),
+            2 => {
+                mark(.repeated);
+                const copy = try d.gpa.dupe(u8, x.bytes);
+                defer d.gpa.free(copy);
+                try r.arrive(to, copy);
+            },
+            3 => {
+                mark(.damaged);
+                if (src.index(2) == 0) return r.arrive(to, x.bytes[0..src.index(x.bytes.len + 1)]);
+                x.bytes[src.index(if (src.index(2) == 0) 40 else x.bytes.len) % x.bytes.len] ^= src.valueRangeAtMost(u8, 1, 255);
+            },
+            else => {},
+        };
+        try r.arrive(to, x.bytes);
+    }
+
+    fn noise(r: *Run, src: anytype, to: u1) !void {
+        mark(.noise);
+        var buf: [1300]u8 = undefined;
+        const n = if (src.index(2) == 0) src.index(64) else src.index(buf.len);
+        src.bytes(buf[0..n]);
+        const c = r.end(to);
+        // Addressed to it, most of the time.
+        if (src.index(4) != 0 and n > 20) {
+            const cid = c.local_cid.slice();
+            if (buf[0] & 0x80 == 0) @memcpy(buf[1..][0..cid.len], cid) else {
+                std.mem.writeInt(u32, buf[1..5], if (src.index(4) == 0) 0 else c.version.wire(), .big);
+                buf[5] = @intCast(cid.len);
+                @memcpy(buf[6..][0..cid.len], cid);
+            }
+        }
+        if (n != 0) try r.arrive(to, buf[0..n]);
+    }
+
+    // ── time ────────────────────────────────────────────────────────────
+
+    fn pass(r: *Run, src: anytype) !void {
+        const d = r.d;
+        switch (src.index(8)) {
+            0 => d.now += src.valueRangeAtMost(u64, 0, if (src.index(20) == 0) 12_000 else 400) * ms,
+            1, 2 => d.now += src.valueRangeAtMost(u64, 0, 30 * ms),
+            else => {
+                var next: u64 = d.now + 100 * ms;
+                for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                    next = @min(next, @max(t, d.now));
+                };
+                d.now = next;
+            },
+        }
+        try r.fire();
+    }
+
+    fn fire(r: *Run) !void {
+        for (&r.d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= r.d.now) {
+            e.c.handleTimeout(r.d.now);
+            // A fault found meanwhile asks for a `transmit`.
+            if (e.c.nextTimeout()) |again| if (again <= r.d.now and !e.c.isOver()) return error.TimerNotInFuture;
+        };
+    }
+
+    // ── the applications ────────────────────────────────────────────────
+
+    fn released(ctx: ?*anyopaque, _: []const u8) void {
+        const r: *Run = @ptrCast(@alignCast(ctx.?));
+        r.lent -= 1;
+    }
+
+    const lendable: [700]u8 = blk: {
+        @setEvalBranchQuota(10_000);
+        var x: [700]u8 = undefined;
+        for (&x, 0..) |*b, i| b.* = i * 3 % 251;
+        break :blk x;
+    };
+
+    fn events(r: *Run, side: u1) !void {
+        const c = r.end(side);
+        const e = &r.ends[side];
+        while (c.notice()) |n| switch (n) {
+            .connected => |x| {
+                mark(.connected);
+                if (!std.mem.eql(u8, x.alpn, "sim")) return error.WrongProtocol;
+                if (x.early) mark(.early_accepted);
+            },
+            else => {},
+        };
+        while (c.event()) |x| {
+            trace("{d}: {t}", .{ side, x });
+            if (e.closed) return error.EventAfterClosed;
+            switch (x) {
+                .early_data_rejected => {
+                    mark(.early_rejected);
+                    e.n = 0;
+                },
+                .stream_reset => |y| if (e.track(y.id)) |t| {
+                    t.cut_in = true;
+                },
+                .stop_sending => |y| if (e.track(y.id)) |t| {
+                    t.cut_out = true;
+                },
+                .closed => |y| {
+                    e.closed = true;
+                    try r.ending(side, y);
+                },
+                else => {},
+            }
+        }
+        if (e.closed) return;
+        for ([_]quic.Dir{ .bidi, .uni }) |dir| while (c.acceptStream(dir) catch null) |id| {
+            _ = e.track(id);
+        };
+    }
+
+    fn ending(r: *Run, side: u1, why: connection.Closed) !void {
+        switch (why) {
+            .idle_timeout => mark(.idle_timeout),
+            .handshake_timeout => mark(.handshake_timeout),
+            .local => |x| {
+                if (x.space == .application) return mark(.closed_here);
+                if (!r.hostile and !r.starving) {
+                    std.debug.print("side {d} closed with {x} because of frame {?x}\n", .{ side, x.code, x.frame_type });
+                    return error.FaultBetweenHonestEnds;
+                }
+                switch (@as(quic.TransportError, @fromBackingInt(x.code))) {
+                    .internal_error => {
+                        if (!r.starving) return error.InternalError;
+                        mark(.no_memory);
+                    },
+                    inline .flow_control_error,
+                    .stream_limit_error,
+                    .stream_state_error,
+                    .final_size_error,
+                    .frame_encoding_error,
+                    .connection_id_limit_error,
+                    .protocol_violation,
+                    .crypto_buffer_exceeded,
+                    .key_update_error,
+                    => |code| mark(@field(Label, @tagName(code))),
+                    else => if (x.code >> 8 == 1) mark(.tls_alert),
+                }
+            },
+            .peer, .stateless_reset => {},
+            .version_mismatch => return error.VersionMismatch,
+        }
+    }
+
+    fn read(r: *Run, side: u1, t: *Track, most: usize) !void {
+        const c = r.end(side);
+        var left = most;
+        while (left != 0) {
+            const x = c.peek(t.id) catch return;
+            const n = @min(x.bytes.len, left);
+            if (!r.hostile) for (x.bytes[0..n], 0..) |b, i| {
+                if (b != octet(t.id, t.read + i)) return error.WrongOctet;
+            };
+            if (n == 0 and !x.fin) return;
+            c.consume(t.id, n);
+            t.read += n;
+            left -= n;
+            if (x.fin and n == x.bytes.len) return;
+        }
+    }
+
+    fn act(r: *Run, src: anytype, side: u1) !void {
+        const c = r.end(side);
+        const e = &r.ends[side];
+        if (e.closed) return;
+        if (e.n == 0 or src.index(6) == 0) {
+            const id = c.openStream(if (src.index(3) == 0) .uni else .bidi) catch return;
+            trace("{d} opens {d}", .{ side, @backingInt(id) });
+            _ = e.track(id);
+            return;
+        }
+        const t = &e.tracks[src.index(e.n)];
+        switch (src.index(20)) {
+            0...6 => {
+                var buf: [3000]u8 = undefined;
+                const n = 1 + src.index(buf.len);
+                for (buf[0..n], 0..) |*b, i| b.* = octet(t.id, t.written + i);
+                const took = c.write(t.id, buf[0..n]) catch return;
+                if (took > n) return error.TookTooMuch;
+                trace("{d} writes {d} of {d} on {d}", .{ side, took, n, @backingInt(t.id) });
+                t.written += took;
+            },
+            7...13 => try r.read(side, t, 1 + src.index(5000)),
+            14, 15 => if (c.finish(t.id)) {
+                t.fin = true;
+            } else |_| {},
+            16 => {
+                c.reset(t.id, src.value(u32));
+                t.cut_out = true;
+                trace("{d} resets {d}", .{ side, @backingInt(t.id) });
+            },
+            17 => {
+                c.stopSending(t.id, src.value(u32));
+                t.cut_in = true;
+                trace("{d} stops {d}", .{ side, @backingInt(t.id) });
+            },
+            18 => c.setPriority(t.id, .{ .urgency = src.value(u3), .incremental = src.value(bool) }),
+            else => if (r.hostile) {
+                // The octets are not those of the pattern.
+                if (c.writeBorrowed(t.id, &lendable, .{ .ctx = r, .func = released })) |_| {
+                    r.lent += 1;
+                    mark(.lent);
+                } else |_| {}
+            },
+        }
+    }
+
+    // ── the hostile peer ────────────────────────────────────────────────
+
+    fn small(src: anytype) u62 {
+        return switch (src.index(5)) {
+            0 => src.value(u62) >> src.valueRangeAtMost(u6, 0, 61),
+            1 => src.valueRangeAtMost(u62, 0, 70_000),
+            else => src.valueRangeAtMost(u62, 0, 12),
+        };
+    }
+
+    fn anyFrame(src: anytype, victim: *Connection, scratch: *[64]u8) frame.Frame {
+        const id: StreamId = @fromBackingInt(small(src));
+        const data = scratch[0..src.index(scratch.len)];
+        src.bytes(data);
+        return switch (src.index(22)) {
+            0 => .ping,
+            1, 2 => blk: {
+                const next = victim.recovery.spaces[2].next;
+                const largest: u62 = @truncate((next +| src.index(3)) -| (1 + src.index(4)));
+                break :blk .{ .ack = .{ .largest = largest, .delay = small(src), .first_range = @truncate(@min(largest, small(src))) } };
+            },
+            3 => .{ .crypto = .{ .offset = @truncate(@as(u64, small(src))), .data = data } },
+            4 => .{ .new_token = scratch[0 .. 1 + src.index(60)] },
+            5, 6, 7 => .{ .stream = .{ .id = id, .offset = @min(small(src), std.math.maxInt(u62) - 64), .data = data, .fin = src.index(5) == 0 } },
+            8 => .{ .reset_stream = .{ .id = id, .code = small(src), .final_size = small(src) } },
+            9 => .{ .stop_sending = .{ .id = id, .code = small(src) } },
+            10 => .{ .max_data = small(src) },
+            11 => .{ .max_stream_data = .{ .id = id, .max = small(src) } },
+            12 => .{ .max_streams = .{ .dir = if (src.value(bool)) .bidi else .uni, .max = @truncate(small(src) >> 2) } },
+            13 => .{ .data_blocked = small(src) },
+            14 => .{ .stream_data_blocked = .{ .id = id, .limit = small(src) } },
+            15 => .{ .streams_blocked = .{ .dir = if (src.value(bool)) .bidi else .uni, .limit = @truncate(small(src) >> 2) } },
+            16 => blk: {
+                const seq = src.valueRangeAtMost(u62, 0, 12);
+                for (scratch[0..8]) |*b| b.* = @truncate(seq);
+                break :blk .{ .new_connection_id = .{ .sequence = seq, .retire_prior_to = if (src.index(2) == 0) 0 else src.valueRangeAtMost(u62, 0, seq), .cid = scratch[0..8], .reset_token = @splat(@truncate(seq)) } };
+            },
+            17 => .{ .retire_connection_id = src.valueRangeAtMost(u62, 0, 8) },
+            18 => .{ .path_challenge = scratch[0..8].* },
+            19 => .{ .path_response = scratch[0..8].* },
+            20 => .handshake_done,
+            else => if (src.index(4) != 0) .ping else if (src.value(bool))
+                .{ .connection_close = .{ .code = @fromBackingInt(small(src)), .reason = data } }
+            else
+                .{ .application_close = .{ .code = small(src), .reason = data } },
+        };
+    }
+
+    fn attack(r: *Run, src: anytype, from: u1) !void {
+        const c = r.end(from);
+        const victim = r.end(from ^ 1);
+        const level: keys.Level = if (c.keys.has(.write, .application) and src.index(8) != 0) .application else @fromBackingInt(src.value(u2));
+        if (!c.keys.has(.write, level)) return;
+        var frames: [6]frame.Frame = undefined;
+        var scratch: [6][64]u8 = undefined;
+        var n = src.index(frames.len + 1);
+        for (frames[0..n], scratch[0..n]) |*f, *s| f.* = anyFrame(src, victim, s);
+        // A stream that ends before what was already sent on it, and nothing else in the packet.
+        const own = &r.ends[from];
+        if (own.n != 0 and src.index(4) == 0) {
+            n = 1;
+            frames[0] = .ping;
+            const t = &own.tracks[src.index(own.n)];
+            if (t.written != 0) frames[0] = .{ .reset_stream = .{ .id = t.id, .code = 0, .final_size = @intCast(src.valueRangeAtMost(u64, 0, t.written - 1)) } };
+        }
+        var raw: [40]u8 = undefined;
+        const extra = if (src.index(6) == 0) src.index(raw.len) else 0;
+        src.bytes(raw[0..extra]);
+        const next = c.recovery.spaces[@backingInt(level.space())].next;
+        const overtaken = level == .application and src.index(10) == 0;
+        const pn: ?u62 = if (overtaken) @truncate(next + 2 + src.index(40)) else switch (src.index(8)) {
+            0 => @truncate(src.valueRangeAtMost(u64, 0, next)),
+            1 => @truncate(next + src.index(40)),
+            else => null,
+        };
+        const bytes = r.d.forge(from, frames[0..n], .{ .level = level, .raw = raw[0..extra], .pn = pn, .reserved = src.index(40) == 0, .pad_to = if (level == .initial) 1200 else 0 }) catch return;
+        mark(.forged);
+        if (!overtaken) return r.arrive(from ^ 1, bytes);
+        // A key update nobody allowed, and this packet after the first of the new key.
+        const late = try r.d.gpa.dupe(u8, bytes);
+        defer r.d.gpa.free(late);
+        c.keys.updateWrite();
+        try r.arrive(from ^ 1, r.d.forge(from, &.{.ping}, .{ .pad_to = 60 }) catch return);
+        try r.arrive(from ^ 1, late);
+    }
+
+    // ── after every step ────────────────────────────────────────────────
+
+    fn check(r: *Run) !void {
+        for (&r.d.ends, 0..) |*e, side| {
+            const c = e.c;
+            const sums = c.inspect();
+            if (sums.bytes_in_flight != sums.sent_sum) return error.InFlightDisagrees;
+            if (c.kept_count > connection.max_kept) return error.TooManyKept;
+            if (c.nextTimeout() == null and !c.finished()) return error.NothingWaitedFor;
+            if (r.count[side].live > max_live) return error.TooMuchMemory;
+            if (c.own_live > c.own_rows.items.len) return error.RowsDisagree;
+        }
+    }
+};
+
+/// Both directions of every stream that nobody cut: what one wrote the other read.
+fn arrived(r: *Run) !void {
+    for (0..2) |side| for (r.ends[side].tracks[0..r.ends[side].n]) |*t| {
+        if (t.cut_out or t.written == 0) continue;
+        const other = r.ends[side ^ 1].track(t.id) orelse continue;
+        if (other.cut_in) continue;
+        if (other.read != t.written) {
+            std.debug.print("stream {d}: {d} written, {d} read\n", .{ @backingInt(t.id), t.written, other.read });
+            for (&r.d.ends) |*e| {
+                const s = &e.c.streams;
+                std.debug.print("unread {d} of a window of {d}, early {t}, credit {d} of {d}, ready {b}, resend {b}, live {d}, wants {}", .{ s.recv_high - s.consumed, s.window.size, e.c.early, s.send_sent, s.send_max, s.ready, s.resend, s.desc_live, s.wantsWrite() });
+                for (&s.kinds) |*k| for (k.list.items) |st| std.debug.print("; {d}: sent {d}, end {d}, max {d}, got {d}", .{ st.id, st.send.sent, st.send.end, st.send_max, st.recv.high() });
+                std.debug.print("\n", .{});
+            }
+            return error.NotDelivered;
+        }
+    };
+    mark(.all_arrived);
+}
+
+pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const w: *real.World = try .create(gpa);
+    defer w.destroy();
+    const d = try gpa.create(duo.Duo);
+    defer gpa.destroy(d);
+    // The whole range first: a ranged draw gives its minimum for nearly every input of `--fuzz`.
+    const window: u32 = @as(u32, 1024) << @intCast(src.value(u64) % 6);
+    var client: real.Setup = .{
+        .world = w,
+        .version = if (src.index(4) == 0) .v2 else .v1,
+        .client_auth = src.index(8) == 0,
+        .client_cid_len = if (src.index(4) == 0) 0 else 8,
+        .new_token = src.index(4) == 0,
+        .config = .{
+            .streams = .{
+                .max_data = 2 * window,
+                .max_data_window = 4 * window,
+                .stream_data_bidi_local = window,
+                .stream_data_bidi_remote = window,
+                .stream_data_uni = window,
+                .max_stream_window = 2 * window,
+                .max_streams_bidi = src.valueRangeAtMost(u32, 0, 6),
+                .max_streams_uni = src.valueRangeAtMost(u32, 0, 3),
+                .send_stream_cap = window,
+                .send_conn_cap = 2 * window,
+                .send_stream_share = window / 8,
+            },
+            .idle_timeout_ms = 20_000,
+            .handshake_timeout_ms = 10_000,
+            .key_update_after = if (src.index(4) == 0) 1 + src.index(20) else 1 << 20,
+            .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
+            .algorithm = if (src.value(bool)) .cubic else .new_reno,
+        },
+    };
+    if (client.client_auth) mark(.client_auth);
+    var server = client;
+    server.retry_hello = src.index(8) == 0;
+    if (server.retry_hello) mark(.hello_retry);
+    const seed = src.value(u32);
+    if (src.index(3) == 0 and !server.retry_hello) {
+        client.sessions = true;
+        client.early = true;
+        server.tickets = true;
+        server.early = true;
+        try d.init(gpa, .{ .seed = seed +% 77, .client = client, .server = server });
+        defer d.deinit();
+        try d.connect();
+        w.now_ms += 1000;
+        mark(.resumed);
+    }
+    if (client.early and src.index(3) == 0) server.early = false;
+
+    const kind = src.index(8);
+    // The chunks of one end lie directly behind one another, those of the other never.
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    const under: [2]std.mem.Allocator = if (seed % 2 == 0) .{ near.allocator(), gpa } else .{ gpa, near.allocator() };
+    var r: Run = .{
+        .d = d,
+        .failing = .{ .init(under[0], .{}), .init(under[1], .{}) },
+        .count = undefined,
+        .hostile = kind < 4,
+        .starving = kind == 4,
+    };
+    for (&r.count, &r.failing) |*c, *f| c.* = .{ .child = f.allocator() };
+    defer for (&r.count) |*c| c.deinit();
+    try d.init(gpa, .{ .seed = seed, .client = client, .server = server, .allocators = .{ r.count[0].allocator(), r.count[1].allocator() } });
+    var live = true;
+    defer if (live) d.deinit();
+
+    // Most runs begin where the handshake ends.
+    if (src.index(4) != 0) try d.wait(100 * ms);
+    r.in = d.server().path.received;
+    r.out = d.server().path.sent;
+    // What came of 0-RTT is heard before anything is asked of the streams.
+    for ([_]u1{ 0, 1 }) |x| try r.events(x);
+    // Few connections survive the first forged packet: some first come to have streams.
+    const peace: usize = if (src.index(2) == 0) 0 else src.index(100);
+    for (0..20 + src.index(200)) |step| {
+        const side: u1 = @intCast(src.index(2));
+        const c = r.end(side);
+        if (r.starving and src.index(24) == 0) {
+            const f = &r.failing[side];
+            f.fail_index = f.alloc_index + src.index(3);
+        }
+        switch (src.index(24)) {
+            0...4 => {
+                try r.send(src, side);
+            },
+            5...10 => for (0..1 + src.index(6)) |_| try r.deliver(src, side, false),
+            11, 12, 13 => try r.pass(src),
+            14...18 => try r.act(src, side),
+            19 => try r.noise(src, side),
+            20 => c.updateKeys(),
+            21 => if (side == 1) c.sendNewToken("another token") catch {},
+            22 => if (src.index(12) == 0) c.close(src.value(u32), "enough"),
+            else => {},
+        }
+        if (r.hostile and step >= peace and src.index(3) == 0) try r.attack(src, side);
+        for (&r.failing) |*f| f.fail_index = std.math.maxInt(usize);
+        for ([_]u1{ 0, 1 }) |x| try r.events(x);
+        try r.check();
+    }
+    if (d.client().stats.key_updates != 0) mark(.key_update);
+
+    // Nothing more goes wrong: what was written arrives.
+    if (!r.hostile and !r.starving) {
+        // However long that takes with the round trips there were: until neither end waits for an ACK.
+        var quiet: usize = 0;
+        for (0..2000) |_| {
+            if (quiet == 3 or r.end(0).isOver() or r.end(1).isOver()) break;
+            try d.wait(200 * ms);
+            quiet += 1;
+            for ([_]u1{ 0, 1 }) |x| {
+                try r.events(x);
+                if (r.ends[x].closed) break;
+                for (r.ends[x].tracks[0..r.ends[x].n]) |*t| if (!t.cut_in) {
+                    const before = t.read;
+                    try r.read(x, t, std.math.maxInt(usize));
+                    if (t.read != before) quiet = 0;
+                };
+                if (r.end(x).recovery.nextTimeout() != null) quiet = 0;
+            }
+        } else return error.NeverQuiet;
+        if (!r.ends[0].closed and !r.ends[1].closed and !d.client().isOver() and !d.server().isOver() and
+            d.client().state == .confirmed and d.server().state == .confirmed) try arrived(&r);
+    }
+    // Then nobody says anything, and it ends: by the idle timer, which is never under three probe timeouts
+    // of whatever round trips there were.
+    // Twice: what still arrives in the first wait may be the sample that makes the probe timeout long.
+    for (0..2) |_| try d.wait(60_000 * ms + 8 * @max(d.client().recovery.probeTimeout(), d.server().recovery.probeTimeout()));
+    for ([_]u1{ 0, 1 }) |x| {
+        try r.events(x);
+        if (!r.end(x).finished() or !r.ends[x].closed) return error.NeverOver;
+        if (r.end(x).transmit(d.now, &d.out, 1) != null) return error.SpeaksAfterTheEnd;
+    }
+    live = false;
+    d.deinit();
+    if (r.lent != 0) return error.NotGivenBack;
+}
+
+fn smithConnection(_: void, smith: *std.testing.Smith) !void {
+    try fuzzConnection(std.testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: two connections and everything that can happen to them" {
+    try testing.fuzz({}, smithConnection, .{});
+}
+
+test "fuzz driver: QUIC_FUZZ (connection)" {
+    try fuzz_driver.run(fuzzConnection, .{ .prefix = "QUIC_FUZZ", .name = "quic-connection" });
+}
+
+test "fuzz harness: connection, 400 seeds, reaches every outcome" {
+    counts = @splat(0);
+    for (0..400) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzConnection(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("quic-connection seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (counts, 0..) |n, i| if (n == 0) {
+        std.debug.print("reach: quic-connection label {t} never hit\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}

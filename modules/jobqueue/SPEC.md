@@ -6,7 +6,7 @@
 
 **Scope:** core — Sidekiq (Ruby; lease/retry/dead-queue model) with Asynq as the closest embeddable peer (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (261/274, 13 eq) · src b7f21781a8bb2772
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (261/274, 13 eq) · src 4c7a27105bbbe5a3
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07) · panic 2026-12-22 (corrupt store state refused or bounded; `max_attempts` and `backoff_factor` clamped, not asserted)
 
@@ -248,11 +248,12 @@ ends of `i64`.
 
 **Delta mutation 2026-12-23** (backlog fixes): 3 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 0 open. Source `20ddc71f4bbe697a` → `b7f21781a8bb2772`.
 
+**Source re-pin 2026-12-23 (no run, `b7f21781a8bb2772` → `4c7a27105bbbe5a3`):** its string tables changed their type to `keyedhash` maps, the dependency list names it and a test was added; a type declaration has no mutant.
+
 **The two limits of a record (2026-12-23).** The payload length is a `u32` on disk, so `enqueue` refuses a longer payload (`PayloadTooLarge`) whatever `max_payload` says. An enqueue writes the record before the counter, so at most one record, the one AT the counter, can be an unfinished enqueue; a record past the counter means the counter is damaged, and `open` returns `CorruptRecord` instead of skipping the job and overwriting it later.
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `parts` and `unique` are keyed by partition names and unique keys, which a producer may take from a client; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 Nothing open.
 
 ## Roadmap

@@ -3,6 +3,7 @@
 //! `Options`, counters, and the comptime key contract.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const resilience = @import("resilience");
 
 /// A monotonic instant in nanoseconds. The module never reads a clock — every
@@ -169,6 +170,30 @@ pub fn assertPlainKey(comptime Key: type) void {
             "reconcilable: key type '" ++ @typeName(Key) ++ "' is not a plain value type.",
         ),
     }
+}
+
+/// Hash context of the queues' key index: SipHash-1-3 under a key drawn per
+/// queue, so keys taken from a peer (a name, a public key) cannot be chosen to
+/// share one probe chain.
+pub fn KeyContext(comptime Key: type) type {
+    return struct {
+        key: keyedhash.Key,
+
+        pub fn hash(self: @This(), k: Key) u64 {
+            var h = self.key.hasher();
+            std.hash.autoHash(&h, k);
+            return h.finalInt();
+        }
+
+        pub fn eql(_: @This(), a: Key, b: Key) bool {
+            keyedhash.countCompare();
+            return std.meta.eql(a, b);
+        }
+    };
+}
+
+pub fn KeyIndex(comptime Key: type) type {
+    return std.HashMapUnmanaged(Key, u32, KeyContext(Key), std.hash_map.default_max_load_percentage);
 }
 
 test "assertPlainKey accepts the shapes the consumers actually use" {

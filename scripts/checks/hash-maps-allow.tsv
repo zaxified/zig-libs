@@ -32,10 +32,9 @@ modules/isis-sim/src/spec.zig	1	node pairs of the operator's simulation spec
 modules/jinja/src/filters.zig	1	addresses of collections already hashed (program memory)
 modules/jinja/src/render.zig	2	names written in the templates and set by the application
 modules/jinja/src/root.zig	3	filter, test and function names the application registers
-modules/jobqueue/src/root.zig	2	open: partition names and unique keys are the producer's, and may carry a client's value
 modules/keyedhash/src/root.zig	6	this module's own keyed tables and the model of a fuzz target
 modules/kv/src/sim.zig	6	test support outside a test block: the crash simulator's file names
-modules/kvtree/src/root.zig	3	open: the change index is keyed by stored keys, which the caller's data chooses; the other two are a test's model
+modules/kvtree/src/root.zig	2	a test's model (MBucket), no outside input
 modules/l2forward/src/root.zig	1	source MACs of frames, chosen by any host, bounded: max_macs_per_isid (8192; 10000 colliding keys cost about 17 us a lookup)
 modules/loopix/src/adversary.zig	2	node and message ids of the simulation under analysis
 modules/matrix-crypto/src/harness.zig	5	test support: the model of a homeserver
@@ -58,13 +57,9 @@ modules/raft/src/checks.zig	3	terms and log indexes of the simulation the checke
 modules/raft/src/server.zig	4	log indexes (integers) of the simulated server
 modules/ramcache/src/sharded.zig	1	inflight: one entry per load in progress, so at most one per calling thread
 modules/rbac/src/policy.zig	1	domain names the application or its policy file creates
-modules/rbac/src/root.zig	10	open: user names in `assignments` may come from registration; role and attribute names are the administrator's and the program's
-modules/readthrough/src/root.zig	3	open: the keys of one getAll batch are the caller's; in_flight holds one per load in progress, the third is a test's source
-modules/reconcilable/src/queue.zig	2	open: the application's object key, which may be a peer's name or public key
-modules/reconcilable/src/workqueue.zig	2	open: the application's object key, which may be a peer's name or public key
+modules/rbac/src/root.zig	4	role names, which the administrator or the program defines (documented at addRole); 10 000 colliding ones would cost ~0.3 s to insert and look up once
+modules/readthrough/src/root.zig	1	the table of a test's loader, filled by the test
 modules/router/src/root.zig	1	path segments of the routes the program registers; a request only looks up
-modules/secretstore/src/root.zig	1	open: service and account names of the in-memory backend may be user names
-modules/seglog/src/root.zig	2	open: compaction keys come from the records' contents
 modules/sessions/src/root.zig	1	test support outside a test block: the model of a fuzz target
 modules/simio/src/fs.zig	3	test support outside a test block: the simulated file system's names
 modules/simio/src/net.zig	1	socket paths of the program under simulation
@@ -74,7 +69,7 @@ modules/threshold_ecdsa/src/presig_store.zig	1	SHA-256 ids of presignatures, one
 modules/tlsresume/src/replay.zig	1	tickets the server issued and verified before marking them, at most `capacity`
 modules/trie/src/root.zig	1	test support outside a test block: the oracle of the differential test
 modules/validate/src/root.zig	1	members of one object, bounded: Limits.max_object_members (1000)
-modules/writebehind/src/root.zig	11	open: cache keys are the caller's (memory tier, latest, orphans, tombstones, retry_at); in_flight is bounded by the workers, one map is a test's sink
+modules/writebehind/src/root.zig	1	a test's sink (FailingSink), filled by the test
 modules/writebehind/src/sqlsink.zig	6	test support outside a test block: the fake database
 modules/xlsx/src/styles.zig	3	styles and number format codes the writing program adds
 modules/yaml/src/compose.zig	2	pairs of addresses of collections already compared (program memory)

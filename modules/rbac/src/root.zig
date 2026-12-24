@@ -28,6 +28,7 @@
 //! context, a string policy DSL).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const policy_text = @import("policy.zig");
 
@@ -44,7 +45,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant, // no shared global state; caller owns each Engine/Policy/Attributes instance
     .model_after = "NIST RBAC core + hierarchical RBAC (INCITS 359-2012); XACML 3.0 combining algorithms for the ABAC half",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"},
 };
 
 // ── shared decision shape ───────────────────────────────────────────────────
@@ -178,7 +179,7 @@ pub const rbac = struct {
         roles: std.StringHashMapUnmanaged(RoleData) = .empty,
         /// user -> set of directly assigned role names. A user with no
         /// remaining roles has NO entry (removed with its last role).
-        assignments: std.StringHashMapUnmanaged(RoleSet) = .empty,
+        assignments: keyedhash.StringMap(RoleSet) = .empty,
         sod: std.ArrayListUnmanaged(SoDPair) = .empty,
 
         pub fn init(allocator: Allocator) Engine {
@@ -227,6 +228,9 @@ pub const rbac = struct {
         }
 
         /// Idempotent: re-adding a known role name is a no-op.
+        /// Role names are the administrator's or the program's, not a client's:
+        /// the role tables use std's hash with its fixed seed, so chosen names
+        /// could make them quadratic.
         pub fn addRole(self: *Engine, name: []const u8) Error!void {
             if (self.roles.contains(name)) return;
             const owned = try self.dupe(name);
@@ -480,7 +484,7 @@ pub const rbac = struct {
                 if (e.value_ptr.count() == 0) {
                     const user = e.key_ptr.*;
                     freeRoleSet(gpa, e.value_ptr);
-                    self.assignments.removeByPtr(e.key_ptr);
+                    self.assignments.map.removeByPtr(e.key_ptr);
                     gpa.free(user);
                 }
             }
@@ -715,12 +719,13 @@ pub const abac = struct {
     /// `{subject, resource, action, environment}`, each a flat name→`Value`
     /// map. Borrows whatever `[]const u8`/`[]const Value` data the caller
     /// puts in — that data must outlive the `evaluate`/`evalCondition` call,
-    /// same borrow contract as `Condition`.
+    /// same borrow contract as `Condition`. Names may come from a client (a
+    /// token's claims): the maps hash them under a key.
     pub const Attributes = struct {
-        subject: std.StringHashMapUnmanaged(Value) = .empty,
-        resource: std.StringHashMapUnmanaged(Value) = .empty,
-        action: std.StringHashMapUnmanaged(Value) = .empty,
-        environment: std.StringHashMapUnmanaged(Value) = .empty,
+        subject: keyedhash.StringMap(Value) = .empty,
+        resource: keyedhash.StringMap(Value) = .empty,
+        action: keyedhash.StringMap(Value) = .empty,
+        environment: keyedhash.StringMap(Value) = .empty,
 
         pub fn deinit(self: *Attributes, allocator: Allocator) void {
             self.subject.deinit(allocator);
@@ -731,7 +736,7 @@ pub const abac = struct {
         }
 
         pub fn put(self: *Attributes, allocator: Allocator, category: Category, name: []const u8, value: Value) Allocator.Error!void {
-            const map: *std.StringHashMapUnmanaged(Value) = switch (category) {
+            const map: *keyedhash.StringMap(Value) = switch (category) {
                 .subject => &self.subject,
                 .resource => &self.resource,
                 .action => &self.action,
@@ -2290,4 +2295,45 @@ test "rbac: a static SoD pair of one role with itself refuses the first assignme
     try e.addHierarchy("a", "b");
     try e.assignRole("u", "b");
     try testing.expectError(error.ConflictingRole, e.assignRole("u", "a"));
+}
+
+test "hash flooding: user names that collide do not make assignment quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var e = rbac.Engine.init(gpa);
+    defer e.deinit();
+    try e.addRole("r");
+    keyedhash.test_compares = 0;
+    for (keys) |*k| try e.assignRole(k, "r");
+    try std.testing.expectEqual(@as(usize, n), e.assignments.count());
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
+}
+
+test "hash flooding: attribute names that collide do not make a request quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var attrs: abac.Attributes = .{};
+    defer attrs.deinit(gpa);
+    keyedhash.test_compares = 0;
+    for (keys) |*k| try attrs.put(gpa, .subject, k, .{ .int = 1 });
+    for (keys) |*k| try std.testing.expect(attrs.get(.{ .category = .subject, .name = k }) != null);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

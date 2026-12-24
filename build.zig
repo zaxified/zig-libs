@@ -229,8 +229,8 @@ pub const module_list = [_]Module{
     .{ .name = "crc64", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "proxyproto", .libs = &.{"net"}, .deps = &.{ "netaddr", "crc32c" }, .test_deps = &.{"testkit"} },
     .{ .name = "kv", .libs = &.{"storage"}, .deps = &.{ "clock", "keyedhash" } },
-    .{ .name = "kvtree", .libs = &.{ "storage", "net" }, .deps = &.{ "kv", "crc32" }, .test_deps = &.{"testkit"}, .bench_deps = &.{"pagecache"} },
-    .{ .name = "seglog", .libs = &.{"storage"}, .deps = &.{ "kv", "crc32c", "zstd" } }, // kv: the Storage seam + SimStorage crash sweep; crc32c: record checksums; zstd: seekable compression of closed segments
+    .{ .name = "kvtree", .libs = &.{ "storage", "net" }, .deps = &.{ "kv", "crc32", "keyedhash" }, .test_deps = &.{"testkit"}, .bench_deps = &.{"pagecache"} },
+    .{ .name = "seglog", .libs = &.{"storage"}, .deps = &.{ "kv", "crc32c", "zstd", "keyedhash" } }, // kv: the Storage seam + SimStorage crash sweep; crc32c: record checksums; zstd: seekable compression of closed segments
     .{ .name = "blobmsg", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "tar", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "latency-stats", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
@@ -265,7 +265,7 @@ pub const module_list = [_]Module{
     .{ .name = "lockfree", .libs = &.{"net"} },
     .{ .name = "workerpool", .libs = &.{"net"}, .deps = &.{"lockfree"}, .test_deps = &.{"testkit"} },
     .{ .name = "shardstore", .libs = &.{"net"}, .deps = &.{"kvtree"} },
-    .{ .name = "writebehind", .libs = &.{"net"}, .deps = &.{ "ramcache", "workerpool", "jobqueue", "kvtree" } },
+    .{ .name = "writebehind", .libs = &.{"net"}, .deps = &.{ "ramcache", "workerpool", "jobqueue", "kvtree", "keyedhash" } },
     .{ .name = "pagecache", .libs = &.{"net"}, .deps = &.{ "kvtree", "ramcache" } },
     .{ .name = "tsdb", .libs = &.{"storage"}, .deps = &.{ "kvtree", "regex", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "entropy", .libs = &.{ "crypto", "web" } },
@@ -282,7 +282,7 @@ pub const module_list = [_]Module{
     .{ .name = "fuzzysearch", .libs = &.{"storage"}, .deps = &.{"trie"}, .test_deps = &.{"testkit"} },
     .{ .name = "regex", .libs = &.{ "format", "web" }, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // unitext: the generated UCD tables (ucd_ranges, ucd_orbits), one set for both modules
     .{ .name = "geoindex", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
-    .{ .name = "readthrough", .libs = &.{"net"}, .deps = &.{"ramcache"} },
+    .{ .name = "readthrough", .libs = &.{"net"}, .deps = &.{ "ramcache", "keyedhash" } },
     .{ .name = "timelock_envelope", .libs = &.{"crypto"}, .deps = &.{ "tlock", "hqc", "chachapoly", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "drand", .libs = &.{"crypto"}, .deps = &.{ "bls12_381", "tlock" }, .test_deps = &.{"testkit"} },
     .{ .name = "tcplan", .libs = &.{"net"}, .deps = &.{"tc"} },
@@ -301,7 +301,7 @@ pub const module_list = [_]Module{
     .{ .name = "pgnotify", .libs = &.{"net"}, .deps = &.{"pg"} }, // PostgreSQL LISTEN that stays up over pg: reconnect, LISTEN again, a handler per event; pg: the connection
     .{ .name = "numseries", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // document number series: patterns, reset periods, gapless or sequence counters in PostgreSQL; pg: the connection
     .{ .name = "pgmigrate", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // schema versions carried and applied by the program: history table, advisory lock, a transaction per file; pg: the connection the files run on
-    .{ .name = "secretstore", .libs = &.{"os"}, .test_deps = &.{"testkit"} }, // passwords in the operating system's store: Secret Service over its own small D-Bus client, Windows Credential Manager; no dependency
+    .{ .name = "secretstore", .libs = &.{"os"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} }, // passwords in the operating system's store: Secret Service over its own small D-Bus client, Windows Credential Manager; no dependency
     .{ .name = "selfupdate", .libs = &.{"os"}, .deps = &.{ "http", "minisign", "zstd" }, .test_deps = &.{"testkit"} }, // a program that updates itself from a folder or HTTPS: signed manifest, checked download, swap by renaming, the way back; http: the source behind a URL; minisign: the signature of the manifest; zstd: a compressed file is decoded while it is written
     .{ .name = "collate", .libs = &.{"format"}, .deps = &.{ "unitext", "localeid" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // language-sensitive order: UCA + CLDR root and tailorings (cs first); unitext: decompositions and combining classes; pg (interop only): ICU 76 in PostgreSQL as the oracle
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
@@ -323,7 +323,7 @@ pub const module_list = [_]Module{
     .{ .name = "l2disco", .libs = &.{"net"}, .deps = &.{ "netaddr", "icmp" }, .test_deps = &.{"testkit"} },
     .{ .name = "upstream", .libs = &.{"web"}, .deps = &.{ "resilience", "probe" } },
     .{ .name = "jwt", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"}, .loopback = true },
-    .{ .name = "rbac", .libs = &.{"web"} },
+    .{ .name = "rbac", .libs = &.{"web"}, .deps = &.{"keyedhash"} },
     .{ .name = "xml", .libs = &.{ "web", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "saml", .libs = &.{"web"}, .deps = &.{ "xmldsig", "xml", "xmlenc", "rsa", "p256", "x509", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
@@ -387,8 +387,8 @@ pub const module_list = [_]Module{
     .{ .name = "pgexpr", .libs = &.{"net"}, .deps = &.{ "decimal", "datefmt", "unitext", "tz", "regex" }, .test_deps = &.{"testkit"} }, // a subset of PostgreSQL scalar expressions computed on the client; decimal: numeric; datefmt: the calendar; unitext: lower, upper, ILIKE; tz: the session time zone
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
-    .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },
-    .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{"resilience"} },
+    .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock", "keyedhash" } },
+    .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{ "resilience", "keyedhash" } },
     .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "encoding", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -412,7 +412,7 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
-    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{"quic-crypto"}, .test_deps = &.{ "testkit", "netsim" } },
+    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); tlsresume (tests): the keys of session tickets
     .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http" }, .test_deps = &.{"testkit"} }, // RFC 9114; sans-I/O; `http` for `server.zig` alone (its handlers), never the other way round
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
@@ -1648,6 +1648,9 @@ pub fn build(b: *std.Build) void {
             \\        else => return,
             \\    }}
             \\    inline for (comptime std.meta.declarations(T)) |d| {{
+            \\        // A `pub var` has no value at compile time (keyedhash's thread-local test
+            \\        // counter, full CI 2026-12-24). Asking for its type analyses it.
+            \\        if (!@typeInfo(@TypeOf(&@field(T, d))).pointer.attrs.@"const") continue;
             \\        const f = @field(T, d);
             \\        _ = &f;
             \\        if (depth > 0 and @TypeOf(f) == type and !isStd(f)) refAll(f, depth - 1);

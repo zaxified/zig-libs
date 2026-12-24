@@ -82,6 +82,7 @@
 //! renamed into place or removed. One log per directory.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const kv = @import("kv");
 const crc32c_mod = @import("crc32c");
 const zstd = @import("zstd");
@@ -95,7 +96,7 @@ pub const meta = .{
     .role = .both, // embedded read+write
     .concurrency = .single_owner,
     .model_after = "LevelDB log format / Prometheus TSDB WAL (repair the last segment only); Kafka segments (retention by whole segment, offsets as LSNs); VOPR = kv's SimStorage",
-    .deps = .{ "kv", "crc32c", "zstd" },
+    .deps = .{ "kv", "crc32c", "zstd", "keyedhash" },
 };
 
 pub const Storage = kv.Storage;
@@ -2962,7 +2963,7 @@ pub const Log = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var latest: std.StringHashMapUnmanaged(u64) = .empty;
+        var latest: keyedhash.StringMap(u64) = .empty;
         const first = std.mem.min(u64, ids);
         {
             var it = self.iterator(.{ .segment = first, .offset = segment_header_len });
@@ -2975,7 +2976,7 @@ pub const Log = struct {
             }
         }
         const Newest = struct {
-            latest: *const std.StringHashMapUnmanaged(u64),
+            latest: *const keyedhash.StringMap(u64),
             ctx: @TypeOf(ctx),
             fn keep(n: @This(), r: Record) bool {
                 const key = keyOf(n.ctx, r.payload) orelse return true;
@@ -10284,4 +10285,34 @@ test "truncateBefore through Concurrent, and on a log without a closed segment" 
     try testing.expectEqualStrings("b", (try it.next()).?.payload);
     try testing.expectEqualStrings("c", (try it.next()).?.payload);
     try testing.expectEqual(@as(?Record, null), try it.next());
+}
+
+test "hash flooding: record keys that collide do not make compaction quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    var log = try openSim(&sim);
+    defer log.close();
+    try log.rotate(1);
+    for (keys) |*k| {
+        var rec: [14]u8 = undefined;
+        @memcpy(rec[0..12], k);
+        @memcpy(rec[12..], "=1");
+        _ = try log.append(&rec);
+    }
+    try log.rotate(2);
+    keyedhash.test_compares = 0;
+    const st = try log.compactByKey(&.{1}, {}, keyOfEq);
+    try std.testing.expectEqual(@as(u64, n), st.kept);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

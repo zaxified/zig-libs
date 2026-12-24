@@ -348,12 +348,32 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         // ── Receiving ───────────────────────────────────────────────────────
 
-        /// A packet was authenticated. Process its frames only if this says `.new`.
+        /// A packet was authenticated. Process its frames only if this, or `wouldReceive` before
+        /// them, says `.new`.
         pub fn packetReceived(r: *Self, now: Instant, space: Space, pn: u62, ack_eliciting: bool, ecn: Ecn) ack_tracker.Reception {
             if (r.at(space).discarded) return .discarded;
             return switch (space) {
                 .application => r.received.received(now, pn, ack_eliciting, ecn),
                 else => r.received_early[@backingInt(space)].received(now, pn, ack_eliciting, ecn),
+            };
+        }
+
+        /// What `packetReceived` would say of this number now; changes nothing. For a caller that
+        /// processes the frames of a packet before it records the packet, so that nothing is
+        /// acknowledged that was not processed (RFC 9000 §13.1).
+        pub fn wouldReceive(r: *const Self, space: Space, pn: u62) ack_tracker.Reception {
+            if (r.spaces[@backingInt(space)].discarded) return .discarded;
+            return switch (space) {
+                .application => r.received.check(pn),
+                else => r.received_early[@backingInt(space)].check(pn),
+            };
+        }
+
+        /// The highest number `packetReceived` took in this space, for `packet_number.decodeBytes`.
+        pub fn largestReceived(r: *const Self, space: Space) ?u62 {
+            return switch (space) {
+                .application => r.received.largest,
+                else => r.received_early[@backingInt(space)].largest,
             };
         }
 

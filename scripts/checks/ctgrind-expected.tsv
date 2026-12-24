@@ -1666,9 +1666,9 @@ dtls	ReleaseFast	app12	1	3	a616ad20ae57d0a8	a30c6f8f370c5fa7
 # records decrypted under PSK-derived keys (inbound next/dispatch, alert
 # classify, installRx). None branches on STEK or resumption-secret octets.
 # 2026-11-01 (re-pin; --stacks diff against 1eb591f0): hs 28 -> 22, no increase. -4: std ecdsa finalizePrehashed / mem contexts of certverify.signEcdsaP256 (p256 `fromStd` now declassifies r/s, the published signature). -3 +1: std edwards25519/ed25519 contexts replaced by one in certverify.zig signEd25519 (Ed25519 signs on ct25519 since e62faa4f; verdicts at the key-consistency eql and the identity check of R). kex.generateNist -> generateNistAt is a rename (same 4 contexts). app: aesgcm frames re-inlined, still 8.
-tlsserver	ReleaseFast	hs	1	20	c9ab31112931e6af	18b712e147be54c3
+tlsserver	ReleaseFast	hs	1	20	dc6542463383e213	18b712e147be54c3
 # 2026-11-03 (re-pin from full CI 41622100028, counts only, not read by --stacks): tlsserver app 8 -> 7, down by one after chachapoly's short AEAD engine (no tlsserver source changed). Owner rule: no local ctgrind re-run.
-tlsserver	ReleaseFast	app	1	7	c9ab31112931e6af	ded7de421ed83ff8
+tlsserver	ReleaseFast	app	1	7	dc6542463383e213	ded7de421ed83ff8
 # 2026-10-22 — ticket 74 -> 75 (RFC 7250): the decrypted ticket's format octet now also names a
 # raw-key leaf (format 4: TicketFields.parse) and its type is compared with this hello's
 # (Resumable.accepts) — ticket metadata, class (a). Outputs re-pinned: the harness replays the
@@ -1677,7 +1677,7 @@ tlsserver	ReleaseFast	app	1	7	c9ab31112931e6af	ded7de421ed83ff8
 # field (TicketFields.parse) and the ticket's transport compared with this connection's
 # (Resumable.accepts) — ticket metadata, class (a). Outputs re-pinned (recordings recaptured).
 # 2026-11-01 — ticket 77 -> 78: +1 tlsresume psk.zig `checkContext` (`context.len > 255` guard of HKDF-Expand-Label, 277f16a0 no-panic sweep) on the decrypted ticket's ticket_nonce length -- class (a), ticket metadata (the nonce length into HKDF-Expand-Label is already listed above).
-tlsserver	ReleaseFast	ticket	1	78	c9ab31112931e6af	915935a402728fb8
+tlsserver	ReleaseFast	ticket	1	78	dc6542463383e213	915935a402728fb8
 # 2026-10-22 — ech 384: the recorded Go ECH sessions (go-ech, go-ech-hrr) up to the first
 # flight with the ECH private key tainted. Read by stack (--stacks): 1 context below hpke is
 # std's X25519 identity verdict (curve25519.zig `ladder`, `x2.isZero()` on the decap result — the
@@ -1694,7 +1694,7 @@ tlsserver	ReleaseFast	ticket	1	78	c9ab31112931e6af	915935a402728fb8
 # 2026-11-15 — ech 384 -> 381 after `Protection.wipe` moved to a vector zeroize and the record_burn /
 # server_suite_order knobs landed (2810fced1); -3, matched by count, NOT read by --stacks (re-pinned from
 # full CI 43679781095's ctgrind lane, owner rule: ctgrind re-pins come from full CI). No increase on any row.
-tlsserver	ReleaseFast	ech	1	456	c9ab31112931e6af	c257fcbb1b68d8df
+tlsserver	ReleaseFast	ech	1	456	dc6542463383e213	c257fcbb1b68d8df
 # 2026-12-13: load, CertKeyPair.fromPem of PEM keys (see ssh ecload): per curve keycodec's three scans that are
 # false on every base64 character (row keycodec pem), its scalar range verdict, the key-to-leaf compare of public
 # keys and its result; P-256's identity verdict. The same on x86_64.
@@ -1708,13 +1708,20 @@ tlsserver	ReleaseFast	load	1	13	4ecbab031bd856fa	357920a5a2e4d550
 # AEAD tag-verify outcome in open. The harness marks the unmasked header
 # defined before open; without that the AEAD's length handling on it adds ~50
 # artefacts.
-quic-crypto	ReleaseFast	aes	1	4	095ac958a8e10336	4d96b4e7d3af1ed7
-quic-crypto	ReleaseFast	chacha	1	4	095ac958a8e10336	d1cf9a5cadb2a284
+quic-crypto	ReleaseFast	aes	1	4	5a275c0cb3211b4e	4d96b4e7d3af1ed7
+quic-crypto	ReleaseFast	chacha	1	4	5a275c0cb3211b4e	d1cf9a5cadb2a284
 # suite (2026-12-23): the run-time `Suite` API (`Keys.initInto`, `PacketKey.seal` / `open` / `initNext`,
 # `HeaderKey.mask`) for all three suites, each with a genuine and a forged packet. In-file 14, none a branch on a
 # key: 3 per suite in headerprot.remove (the unmasked packet-number length, as in the rows above) = 9, and the AEAD
 # verdict in open: AES-128-GCM 2, AES-256-GCM 2, ChaCha20-Poly1305 1.
-quic-crypto	ReleaseFast	suite	1	14	ee6a7e70da23a554	04006e4878eac596
+quic-crypto	ReleaseFast	suite	1	14	ca56641558af0cd6	04006e4878eac596
+# quic (2026-12-23) — keys: `KeyRing` with both 1-RTT traffic secrets tainted, for all three suites: install, seal,
+# open of a genuine packet, a forged one and one across a key update. In-file 11, none a branch on a key: 2 per suite in
+# headerprot.remove (the packet-number length it has just unmasked, as in the rows above) = 6, and the AEAD verdict in
+# open: AES-128-GCM 2, AES-256-GCM 2, ChaCha20-Poly1305 1. path: two whole connections, the 1-RTT keys installed again
+# from tainted secrets after the handshake, through receive, transmit, timers and events: 3 of the same two classes.
+quic	ReleaseFast	keys	1	11	0732209df36cfddb	43cf36f9aca3ad79
+quic	ReleaseFast	path	1	3	db14d957067c1d3c	bed07cb7428c8df7
 # megolm (2026-10-10) — msg: ratchet + Ed25519 signing key tainted through
 # encrypt/decrypt (the harness marks the wire message, the decrypted length
 # and its own allocator index defined: all public); skey: SessionKey and
@@ -2509,8 +2516,13 @@ dtls	ReleaseFast	hs12	1	48	a616ad20ae57d0a8	d87712f4d6e60179	cpu=x86_64
 # quic-crypto aes portable trap 45 -> 37 (2026-11-26): Protection now keeps one expanded AEAD context per
 # direction instead of expanding the key per packet, so std's soft AES runs its key schedule fewer times and
 # its undefined-lane padding reports fewer untainted contexts. Tainted in-file (84) and control (3) unchanged.
-quic-crypto	ReleaseFast	aes	1	4	095ac958a8e10336	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
-quic-crypto	ReleaseFast	suite	1	14	ee6a7e70da23a554	04006e4878eac596	cpu=x86_64 control=6 trap=104
+quic-crypto	ReleaseFast	aes	1	4	5a275c0cb3211b4e	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
+quic-crypto	ReleaseFast	suite	1	14	ca56641558af0cd6	04006e4878eac596	cpu=x86_64 control=6 trap=104
+# quic (2026-12-23), portable: A2 in both. path: +1 against native, the AEAD verdict of ChaCha20-Poly1305, which this
+# CPU offers first, at two sites. Its trap run is at memcheck's limit of 1000 contexts: the Initial packets are always
+# AES, so A2's undefined lanes reach every octet of the handshake when the build has no client requests.
+quic	ReleaseFast	keys	1	11	0732209df36cfddb	43cf36f9aca3ad79	cpu=x86_64 control=10 trap=209
+quic	ReleaseFast	path	1	4	db14d957067c1d3c	f404773f64428cc2	cpu=x86_64 control=2 trap=1000
 aeskw	ReleaseFast	wrap	1	12	6eab2a73734c137f	23036d19c2656c6a	cpu=x86_64 control=28 trap=28
 aeadframe	ReleaseFast	aes	1	5	7786e14d6ac90707	9e2cdfce46f95d92	cpu=x86_64 control=0 trap=0
 ctap2	ReleaseFast	pin	1	100	1ee2871e4fbe242d	01e08eb2902d2802	cpu=x86_64 control=6 trap=6
@@ -2666,8 +2678,8 @@ tlsclient	ReleaseFast	cv	1	23	8476a637a540f147	a92e71f50313cf2b	cpu=x86_64
 # Same class as the rows ct25519 x25519 and opaque *_x25519. No AES table lookup is among the five. The
 # printed result differs because without AES instructions the ClientHello lists ChaCha20-Poly1305 first.
 tlsclient	ReleaseFast	quic	1	5	5c0e133bd9de91a5	3e455e7766f2856c	cpu=x86_64
-tlsserver	ReleaseFast	hs	1	22	c9ab31112931e6af	18b712e147be54c3	cpu=x86_64
-tlsserver	ReleaseFast	ech	1	442	c9ab31112931e6af	c257fcbb1b68d8df	cpu=x86_64
+tlsserver	ReleaseFast	hs	1	22	dc6542463383e213	18b712e147be54c3	cpu=x86_64
+tlsserver	ReleaseFast	ech	1	442	dc6542463383e213	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	0185e28fb8e0c272	40f18e84501394fa	cpu=x86_64
 wireguard	ReleaseFast	tunnel	1	14	0185e28fb8e0c272	8f458611fc103bea	cpu=x86_64
 tls13	ReleaseFast	x25519_shared	1	1	744d59b89491d5d8	d94c3e5680258153	cpu=x86_64
@@ -2955,7 +2967,9 @@ matrix-crypto	ReleaseFast	sealed	1	1	8b5848ada4ff8293	932d648a99ef499f
 # room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
 # the rows of megolm and olm; valgrind stops counting at 1000.
 matrix-crypto	ReleaseFast	share	1	14	8b5848ada4ff8293	7bdbbe16b2f366d9	cpu=x86_64 trap=43
-matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4	cpu=x86_64 trap=1000
+# 2026-12-24 -- receive trap 1000 -> 999 (no -fvalgrind; claim and control rows unchanged), the same in full CI 51616169196 and here,
+#   below the cap now. The tables a peer fills moved to keyedhash that day; that they are the one context less is inferred, not shown.
+matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4	cpu=x86_64 trap=999
 matrix-crypto	ReleaseFast	room	1	28	8b5848ada4ff8293	124a775c5b19c24d	cpu=x86_64 control=20 trap=1000
 matrix-crypto	ReleaseFast	signing	1	66	8b5848ada4ff8293	19aab06911148179	cpu=x86_64
 matrix-crypto	ReleaseFast	sas	1	2	8b5848ada4ff8293	1f25bbe477f35e55	cpu=x86_64

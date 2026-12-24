@@ -6,7 +6,7 @@
 
 **Scope:** core — Casbin v3.11.0 (RBAC + ABAC) (surveyed 2026-09-30); raised from mvp 2026-09-30 with revoke/remove
 
-**Audit:** review 2026-08-06 · mutation 2026-12-23 (206/209, 3 eq) · src 297bab4491cfd17b
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (206/209, 3 eq) · src f4d9355c2bac99f3
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — role permissions, no keys (keyword review, 2026-10-07) · panic 2026-12-22 (hierarchy walk made iterative and once per role; `in` over an incomparable list is an error)
 
@@ -317,11 +317,12 @@ lines, ReleaseSafe, full module suite: 14 killed, 0 open.
 
 **Delta mutation 2026-12-23** (backlog fixes): 2 mutants over the changed logic, ReleaseSafe, full module suite: 2 killed, 0 open. Source `f6077c4608e2b294` → `297bab4491cfd17b`.
 
+**Source re-pin 2026-12-23 (no run, `297bab4491cfd17b` → `f4d9355c2bac99f3`):** `assignments` and the four `Attributes` maps changed their type to `keyedhash.StringMap` (one `removeByPtr` now through `.map`), doc comments, the dependency list and two tests; no mutant applies.
+
 **A static SoD pair of one role (2026-12-23).** `addStaticSoD(a, a)` refuses every new assignment of `a` and every new edge with `a` as the junior, the first included: the reading of Casbin's source puts a role that is in both halves into violation at once.
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `assignments` is keyed by user names; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 Nothing open.
 
 ## Anchoring

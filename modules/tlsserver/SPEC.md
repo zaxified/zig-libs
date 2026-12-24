@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-23 (1793/1909, 116 eq) · src 57ce3e61afa08e30
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (1803/1919, 116 eq) · src 12bdb95ca8d68359
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -491,6 +491,12 @@ ClientHello returns, recognised by `quicSecret(.write, .handshake)` (after a Hel
 ClientHello's). Parameters that fit their own extension but not the EncryptedExtensions' 2^16-1 octets, or not the output buffer,
 fail the handshake (`InternalError`, `OutputFull`; both `internal_error`). `minOutputLen` counts the configured ones.
 
+*The joiner of a QUIC server.* A buffer of `Joiner.bufferLen(max)` holds the longest message and one more TLS record, 2^14 octets that
+QUIC never needs: its CRYPTO data is a byte stream and `quicFeed` may take it apart. `Server.setQuicFragmentRoom(room)` makes it do so
+in pieces of `room` octets, and `Joiner.bufferLenFor(max, room)` is then enough: 9220 octets for messages up to 8 KiB and pieces of
+1 KiB. The cap on a message follows from the buffer and the room, so set both or neither. How a client cuts its messages does
+not matter. A server that asks for no certificate reads a ClientHello and a Finished, nothing longer.
+
 *Releasing a QUIC server.* Over TCP a `Server` lives as long as its connection. Over QUIC it has nothing to do after the
 client's Finished: packets are the QUIC stack's, a TLS KeyUpdate is forbidden (RFC 9001 §6), and every handshake message a
 client could still send is `unexpected_message`. So it, its joiner, its output and its peer buffers can be released once
@@ -569,7 +575,7 @@ RFC 8446 §5, record layer over a byte stream:
   event — a whole handshake message, application data, `peer_closed` or `need_more` — and how
   many octets it is done with. Protected records are opened in place, so application data is a
   slice of the caller's buffer; handshake fragments are copied into a `Joiner` (caller's buffer,
-  `Joiner.bufferLen(max_message)`, default cap 64 KiB as in rustls) which joins a message
+  `Joiner.bufferLen(max_message)`, default cap 64 KiB as in rustls; smaller for QUIC, see *The joiner of a QUIC server*) which joins a message
   across records and splits several out of one. Rules (RFC 8446 §5; where it names no alert,
   rustls 0.23's choice):
 
@@ -1031,6 +1037,10 @@ Test classes, by area:
   mutants (each refusal dropped and its bound moved, the parameters not stored, not sent, not settled by `quicFeed`, a second call
   ignored); 11 killed, 1 equivalent, 0 open. Equivalent: the term without the 4 octets of the extension's header, because the
   estimate counts at least 22 octets of record framing per message, which QUIC output does not have.
+- **Delta mutation 2026-12-23, second** (`setQuicFragmentRoom`, `Joiner.bufferLenFor`, `maxMessage`, the cut in `quicFeed`; `inbound.zig`
+  and `server.zig`): 10 mutants (the buffer length off by one both ways, the default room changed, the cap taken from a whole record's
+  room, input not cut or cut by the record size, each end of the clamp, the call without effect, the transport check dropped); 10
+  killed, 0 open. The ctgrind source pins moved with the files; the counts are those of before on both CPUs.
 
 ## What is deliberately not done
 

@@ -2,8 +2,8 @@
 
 //! One script per attack on the transport: what the adversary does, and what the server has to
 //! answer. `row` is the number of the attack in the list of attacks and bounds the transport is
-//! designed against. A script marked `.connection` needs a bound only the real connection has; it
-//! runs against it once there is one.
+//! designed against. All run against the connection; one marked `.connection` needs a bound that the
+//! toy does not have.
 
 const std = @import("std");
 const frame = @import("../frame.zig");
@@ -41,8 +41,9 @@ pub const Script = struct {
 const protocol_violation = 0x0a;
 const stream_limit = 0x04;
 const flow_control = 0x03;
-const crypto_buffer_exceeded = 0x0d;
 const cid_limit = 0x09;
+/// TLS alert unexpected_message.
+const unexpected_message = 0x10a;
 
 /// Lets the server answer before the script ends.
 const settle: Action = .{ .wait_us = 500_000 };
@@ -77,7 +78,8 @@ fn fragments(i: u32, out: *[64]Frame, _: *[256]u8) []const Frame {
 
 fn newCids(i: u32, out: *[64]Frame, scratch: *[256]u8) []const Frame {
     for (out[0..16], 0..) |*f, k| {
-        const seq: u62 = @intCast(i * 16 + k + 1);
+        // Past those an honest peer has given out before.
+        const seq: u62 = @intCast(i * 16 + k + 100);
         std.mem.writeInt(u64, scratch[k * 8 ..][0..8], seq, .big);
         f.* = .{ .new_connection_id = .{ .sequence = seq, .retire_prior_to = 0, .cid = scratch[k * 8 ..][0..8], .reset_token = @splat(@truncate(k)) } };
     }
@@ -105,7 +107,7 @@ pub const all = [_]Script{
     .{ .row = 7, .name = "stream opened past the limit by MAX_STREAM_DATA", .needs = .connection, .actions = &.{ .{ .send = .{ .frames = &.{.{ .max_stream_data = .{ .id = bidi(200), .max = 1000 } }} } }, settle }, .expect = .{ .close = stream_limit } },
     .{ .row = 8, .name = "out-of-order fragments of one octet", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 200, .make = fragments } }, settle }, .expect = .{ .closes = true } },
     .{ .row = 9, .name = "data declared far ahead and not sent", .needs = .toy, .actions = &.{ .{ .send = .{ .frames = &.{.{ .stream = .{ .id = bidi(0), .offset = 1 << 25, .data = "x" } }} } }, settle }, .expect = .{ .close = flow_control } },
-    .{ .row = 10, .name = "CRYPTO far past the read offset", .needs = .connection, .actions = &.{ .{ .send = .{ .frames = &.{.{ .crypto = .{ .offset = 100_000, .data = "x" } }} } }, settle }, .expect = .{ .close = crypto_buffer_exceeded } },
+    .{ .row = 10, .name = "CRYPTO far past the read offset, when none is due", .needs = .connection, .actions = &.{ .{ .send = .{ .frames = &.{.{ .crypto = .{ .offset = 100_000, .data = "x" } }} } }, settle }, .expect = .{ .close = unexpected_message } },
     .{ .row = 11, .name = "CRYPTO flood after the handshake", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 2000, .make = cryptoBytes } }, settle }, .expect = .{ .closes = true } },
     .{ .row = 12, .name = "NEW_CONNECTION_ID past the limit", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 4, .make = newCids } }, settle }, .expect = .{ .close = cid_limit } },
     .{ .row = 13, .name = "RETIRE_CONNECTION_ID on demand", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 200, .make = retireCids } }, settle }, .expect = .{ .closes = true } },
