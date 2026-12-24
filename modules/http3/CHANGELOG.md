@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the session is tested against
+  frames written by another implementation, quic-go.
 - **2026-12-23** — **ADDITIVE:** `Limits.max_decoder_backlog`, the QPACK
   acknowledgments a peer may leave untaken. An idle session takes under 1 KiB: the
   QPACK decoder is made only with a dynamic table or instructions from the peer.
