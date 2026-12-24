@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the types of `h2_server` that are not about HTTP/2 (`Dispatcher`, `Task`, `Detached`, `IdleVerdict`, `StreamRequestFn`, `RequestPreview` and private ones) moved to `src/mux.zig`; `h2_server` keeps every public name as an alias of the same type.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, functions that are not about HTTP/2 are called as such, ahead of their move to a file of their own; an unused constant is gone.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `h2_server.Detached` reaches the connection through a function table (its fields were and are not for callers). Its methods, their errors and the octets they send did not change.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, the rules a decoded request head is held to are one function (`checkHead`), apart from serving the request. The same heads are refused, in the same way.
