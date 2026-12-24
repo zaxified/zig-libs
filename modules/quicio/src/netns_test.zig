@@ -64,9 +64,9 @@ fn inNamespace(queue: ?tc.QdiscSpec, body: *const fn () anyerror!void) !void {
 }
 
 fn fullSocket() anyerror!void {
-    for ([_]bool{ true, false }) |gso| {
+    for ([_]bool{ true, false }) |batches| {
         var p: Pair = .{};
-        try p.init(app.any4, .{ .send_buffer = 1, .gso = gso });
+        try p.init(.{ .send_buffer = 1, .batches = batches });
         defer p.deinit();
         try p.start();
         var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 300_000 }, .{ .remote = p.server.address(), .octets = 300_000 } };
@@ -85,7 +85,7 @@ test "a send buffer that is full most of the time: the rest is kept, connections
 
 fn badNetwork() anyerror!void {
     var p: Pair = .{};
-    try p.init(app.any4, .{});
+    try p.init(.{});
     defer p.deinit();
     try p.start();
     var jobs = [_]Job{ .{ .remote = p.server.address(), .octets = 500_000 }, .{ .remote = p.server.address(), .octets = 100_000 } };
@@ -98,14 +98,14 @@ test "loss and reordering: all arrives" {
 
 fn small() anyerror!void {
     var p: Pair = .{};
-    try p.init(app.any4, .{});
+    try p.init(.{});
     defer p.deinit();
     try p.start();
     // Larger than what the interface carries: nothing arrives, neither whole nor in fragments.
     const large: quic.connection.Config = .{ .max_datagram = 4000, .handshake_timeout_ms = 300 };
     var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1, .config = &large }};
     try testing.expect(p.client.post(0, &jobs[0].task));
-    try app.until(&.{ &p.server, &p.client }, @as([]Job, &jobs), app.allOver);
+    try p.wait(@as([]Job, &jobs), app.allOver);
     try testing.expectEqual(.handshake_timeout, jobs[0].closed.?);
     const s = p.client.stats(0);
     try testing.expect(s.oversize != 0 and s.oversize == s.lost);

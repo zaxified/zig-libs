@@ -21,7 +21,7 @@ fn serverAt(p: *const Pair, like: quic.Address) quic.Address {
 test "echo: over IPv4 and IPv6, with and without batches" {
     for ([_]quic.Address{ app.any4, app.any6 }) |address| for ([_]bool{ true, false }) |batches| {
         var p: Pair = .{};
-        try p.init(address, .{ .gso = batches, .gro = batches });
+        try p.init(.{ .address = address, .batches = batches });
         defer p.deinit();
         try p.start();
         var jobs = [_]Job{
@@ -33,13 +33,13 @@ test "echo: over IPv4 and IPv6, with and without batches" {
         for (&jobs) |*j| try testing.expectEqual(.local, j.closed.?);
         const s = p.server.stats(0);
         try testing.expectEqual(@as(u64, 0), s.lost + s.truncated + s.handed_out + s.receive_errors);
-        try testing.expectEqual(@as(u32, 3), p.server_app[0].opened.load(.monotonic));
+        try testing.expectEqual(@as(u32, 3), p.opened(0));
     };
 }
 
 test "echo: a socket on every address answers from the one that was asked" {
     var p: Pair = .{};
-    try p.init(.{ .ip4 = .unspecified(0) }, .{ .client = app.any4 });
+    try p.init(.{ .address = .{ .ip4 = .unspecified(0) }, .client_address = app.any4 });
     defer p.deinit();
     try p.start();
     var jobs = [_]Job{.{ .remote = serverAt(&p, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 7 }, .port = 0 } }), .octets = 100_000 }};
@@ -48,50 +48,50 @@ test "echo: a socket on every address answers from the one that was asked" {
 
 test "wake: a connection that rests is reached from another thread" {
     var p: Pair = .{};
-    try p.init(app.any4, .{});
+    try p.init(.{});
     defer p.deinit();
     try p.start();
     var j: Job = .{ .remote = p.server.address(), .octets = 10, .stay = true };
     try testing.expect(p.client.post(0, &j.task));
-    try app.until(&.{ &p.server, &p.client }, &j, struct {
+    try p.wait(&j, struct {
         fn f(x: *Job) bool {
             return x.state.load(.acquire) == .settled;
         }
     }.f);
     j.leave.store(true, .release);
     j.link.wake();
-    try app.until(&.{ &p.server, &p.client }, @as([]Job, (&j)[0..1]), app.allOver);
+    try p.wait(@as([]Job, (&j)[0..1]), app.allOver);
     try testing.expectEqual(Job.State.over, j.state.load(.acquire));
 }
 
 test "clients that are refused, sent back once, or whose Conn cannot be filled in" {
     var p: Pair = .{};
-    try p.init(app.any4, .{});
+    try p.init(.{});
     defer p.deinit();
-    p.server_app[0].decision = .refuse;
+    p.apps[0].decision = .refuse;
     try p.start();
     var refused = [_]Job{.{ .remote = p.server.address(), .octets = 1 }};
     try testing.expect(p.client.post(0, &refused[0].task));
-    try app.until(&.{ &p.server, &p.client }, @as([]Job, &refused), app.allOver);
+    try p.wait(@as([]Job, &refused), app.allOver);
     try testing.expectEqual(.peer, refused[0].closed.?);
     try testing.expectEqual(@as(u62, 2), refused[0].code);
-    try testing.expectEqual(@as(u32, 0), p.server_app[0].opened.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), p.apps[0].opened.load(.monotonic));
 }
 
 test "open fails: the client hears of it, nothing else is called, and the next one is served" {
     var p: Pair = .{};
-    try p.init(app.any4, .{});
+    try p.init(.{});
     defer p.deinit();
-    p.server_app[0].fail_open = true;
+    p.apps[0].fail_open = true;
     try p.start();
     var j = [_]Job{.{ .remote = p.server.address(), .octets = 1 }};
     try testing.expect(p.client.post(0, &j[0].task));
-    try app.until(&.{ &p.server, &p.client }, @as([]Job, &j), app.allOver);
+    try p.wait(@as([]Job, &j), app.allOver);
     try testing.expectEqual(.peer, j[0].closed.?);
     // INTERNAL_ERROR.
     try testing.expectEqual(@as(u62, 1), j[0].code);
     try testing.expectEqual(@as(u64, 1), p.server.stats(0).open_failed);
-    try testing.expectEqual(@as(u32, 0), p.server_app[0].gone_count.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), p.apps[0].gone_count.load(.monotonic));
 }
 
 test "init: an allocation that fails gives everything back" {

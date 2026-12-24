@@ -17,7 +17,7 @@ pub const io = std.testing.io;
 pub const Group = root.Group(Peer);
 
 /// Its length has no factor in common with sizes of packets and buffers: octets out of place show.
-const pattern: [65521]u8 = blk: {
+pub const pattern: [65521]u8 = blk: {
     @setEvalBranchQuota(1_000_000);
     var p: [65521]u8 = undefined;
     var x: u32 = 1;
@@ -42,6 +42,9 @@ pub const Job = struct {
     state: std.atomic.Value(State) = .init(.waiting),
     /// Good from `.settled` on, until `.over`.
     link: root.Link = undefined,
+    /// `drive` copies the one to the other while the connection stays.
+    want: std.atomic.Value(u32) = .init(0),
+    seen: std.atomic.Value(u32) = .init(0),
     back: u64 = 0,
     closed: ?std.meta.Tag(quic.connection.Closed) = null,
     code: u62 = 0,
@@ -59,8 +62,12 @@ pub const Peer = struct {
     tls: tlsserver.Config = undefined,
     decision: enum { accept, refuse, retry, ignore } = .accept,
     fail_open: bool = false,
-    /// Each turn takes so long.
-    slow_ns: u64 = 0,
+    /// False: `drive` does not return, as an App must not do.
+    gate: std.atomic.Value(bool) = .init(true),
+    /// Has something to do for ever.
+    greedy: bool = false,
+    /// Never finishes with a connection.
+    clings: bool = false,
     /// Every connection opened, and every `gone`.
     opened: std.atomic.Value(u32) = .init(0),
     gone_count: std.atomic.Value(u32) = .init(0),
@@ -98,7 +105,7 @@ pub const Peer = struct {
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, _: quic.Instant) root.Turn {
-        if (p.slow_ns != 0) io.sleep(.fromNanoseconds(@intCast(p.slow_ns)), .awake) catch {};
+        while (!p.gate.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
         while (c.event()) |x| switch (x) {
             .stream_opened => |dir| while (c.acceptStream(dir) catch null) |id| {
                 s.id = id;
@@ -111,12 +118,12 @@ pub const Peer = struct {
                         else => 0,
                     };
                 }
-                return .done;
+                return if (p.clings) .wait else .done;
             },
             else => {},
         };
         if (s.job) |j| ask(s, j, c) else echo(s, c);
-        return .wait;
+        return if (p.greedy) .again else .wait;
     }
 
     pub fn gone(p: *Peer, s: *Conn) void {
@@ -170,6 +177,7 @@ pub const Peer = struct {
             }
             if (n == 0) break;
         }
+        j.seen.store(j.want.load(.acquire), .release);
         if (j.state.load(.monotonic) == .settled and (!j.stay or j.leave.load(.acquire))) c.close(0, "done");
     }
 };
@@ -227,20 +235,55 @@ pub fn allOver(jobs: []Job) bool {
     return true;
 }
 
-/// A server and a client with a worker each.
+/// A group of servers and a group of clients, a worker each if nothing else is said. Clients have ports
+/// of their own, so that their connections come to different workers.
 pub const Pair = struct {
-    server_app: [1]Peer = undefined,
-    client_app: [1]Peer = undefined,
+    apps: [most * 2]Peer = undefined,
     server: Group = undefined,
     client: Group = undefined,
+    clients: usize = 1,
+
+    pub const most = 16;
+
+    pub const Shape = struct {
+        address: quic.Address = any4,
+        client_address: ?quic.Address = null,
+        servers: usize = 1,
+        clients: usize = 1,
+        connections: u32 = 64,
+        send_buffer: ?u31 = null,
+        batches: bool = true,
+        steering: @FieldType(root.Options, "steering") = .auto,
+        handed: u16 = 256,
+        close_ns: u64 = std.time.ns_per_s,
+    };
 
     /// In place. `deinit` after it.
-    pub fn init(p: *Pair, address: quic.Address, o: struct { client: ?quic.Address = null, send_buffer: ?u31 = null, gso: bool = true, gro: bool = true }) !void {
-        try p.server_app[0].init();
-        try p.client_app[0].init();
-        try make(&p.server, testing.allocator, &p.server_app, .{ .address = address, .endpoint = endpoint(true), .send_buffer = o.send_buffer, .gso = o.gso, .gro = o.gro });
+    pub fn init(p: *Pair, o: Shape) !void {
+        for (&p.apps) |*a| try a.init();
+        p.clients = o.clients;
+        var options: root.Options = .{
+            .address = o.address,
+            .endpoint = endpoint(true),
+            .send_buffer = o.send_buffer,
+            .gso = o.batches,
+            .gro = o.batches,
+            .steering = o.steering,
+            .handed = o.handed,
+            .receive_slots = 4,
+            .close_ns = o.close_ns,
+            .close_code = 7,
+        };
+        options.endpoint.max_connections = o.connections;
+        try make(&p.server, testing.allocator, p.apps[0..o.servers], options);
         errdefer p.server.deinit();
-        try make(&p.client, testing.allocator, &p.client_app, .{ .address = o.client orelse address, .endpoint = endpoint(false), .send_buffer = o.send_buffer, .gso = o.gso, .gro = o.gro });
+        options.address = o.client_address orelse o.address;
+        options.endpoint = endpoint(false);
+        options.endpoint.max_connections = o.connections;
+        options.shared_port = o.clients == 1;
+        options.receive_slots = 1;
+        options.close_code = 8;
+        try make(&p.client, testing.allocator, p.apps[most..][0..o.clients], options);
     }
 
     pub fn deinit(p: *Pair) void {
@@ -253,15 +296,42 @@ pub const Pair = struct {
         try p.client.start();
     }
 
+    /// The jobs go to the clients in turn.
+    pub fn begin(p: *Pair, jobs: []Job) !void {
+        for (jobs, 0..) |*j, i| try testing.expect(p.client.post(i % p.clients, &j.task));
+    }
+
+    pub fn wait(p: *Pair, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+        return until(&.{ &p.server, &p.client }, ctx, done);
+    }
+
+    /// To the end, and all that was sent came back.
     pub fn run(p: *Pair, jobs: []Job) !void {
-        for (jobs) |*j| {
-            // A job may wait for its turn: there it would be in the list twice.
-            try testing.expect(p.client.post(0, &j.task));
-        }
-        try until(&.{ &p.server, &p.client }, jobs, allOver);
+        try p.begin(jobs);
+        try p.wait(jobs, allOver);
         for (jobs) |*j| {
             try testing.expectEqual(Job.State.over, j.state.load(.acquire));
             try testing.expectEqual(j.octets, j.back);
         }
     }
+
+    /// Of all workers of the servers.
+    pub fn sum(p: *const Pair, comptime name: []const u8) u64 {
+        var n: u64 = 0;
+        for (0..p.server.workers.len) |i| n += @field(p.server.stats(i), name);
+        return n;
+    }
+
+    pub fn opened(p: *const Pair, worker: usize) u32 {
+        return p.apps[worker].opened.load(.acquire);
+    }
+
+    pub fn goneAt(p: *const Pair, worker: usize) u32 {
+        return p.apps[worker].gone_count.load(.acquire);
+    }
 };
+
+/// A size from the environment, for runs longer than a test's.
+pub fn size(comptime name: []const u8, default: u64) !u64 {
+    return std.fmt.parseInt(u64, testkit.getEnv(name) orelse return default, 10);
+}

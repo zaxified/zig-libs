@@ -328,7 +328,8 @@ pub fn Worker(comptime App: type) type {
             };
             w.e.deinit();
             secureZero(u8, w.in);
-            w.phase = .left;
+            // `phase` is this thread's; that it is over, others may ask.
+            @atomicStore(@TypeOf(w.phase), &w.phase, .left, .release);
         }
 
         fn arrive(w: *Self) void {

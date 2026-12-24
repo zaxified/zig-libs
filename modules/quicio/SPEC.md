@@ -31,4 +31,4 @@ clock, for randomness and to close sockets.
 
 ## Backlog / deferred
 
-- Several workers, hand-over and stop under load are to be tested; interop tool, bench, survey.
+- Deadlines of an App, once the endpoint takes them; interop tool, bench, survey.

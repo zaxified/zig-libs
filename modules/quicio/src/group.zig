@@ -3,6 +3,7 @@
 //! Workers that share a port: their start, their stop, and what they have in common.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const quic = @import("quic");
@@ -73,6 +74,8 @@ pub fn Group(comptime App: type) type {
         threads: []?std.Thread,
         started: bool = false,
         keys: Keys,
+        /// Test seam: which thread cannot be made, from 1.
+        fail_thread: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
         const Self = @This();
         pub const Worker = worker_mod.Worker(App);
@@ -170,11 +173,16 @@ pub fn Group(comptime App: type) type {
         pub fn start(g: *Self) StartError!void {
             if (g.started) return error.AlreadyStarted;
             g.started = true;
-            for (g.threads, g.workers) |*t, *w| t.* = std.Thread.spawn(.{}, thread, .{w}) catch |err| {
+            for (g.threads, g.workers, 1..) |*t, *w, i| t.* = g.spawn(w, i) catch |err| {
                 g.stop(.{});
                 g.join();
                 return err;
             };
+        }
+
+        fn spawn(g: *Self, w: *Worker, i: usize) std.Thread.SpawnError!std.Thread {
+            if (builtin.is_test and g.fail_thread == i) return error.SystemResources;
+            return std.Thread.spawn(.{}, thread, .{w});
         }
 
         fn thread(w: *Worker) void {

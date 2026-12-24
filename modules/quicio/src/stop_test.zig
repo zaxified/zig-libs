@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: MIT
+
+//! The start and the end of a group: what fails gives everything back, and whoever has a connection, a
+//! task or a thread hears of the end.
+
+const std = @import("std");
+const testing = std.testing;
+const linux = std.os.linux;
+const quic = @import("quic");
+const root = @import("root.zig");
+const app = @import("test_app.zig");
+const Group = app.Group;
+const Peer = app.Peer;
+const Pair = app.Pair;
+const Job = app.Job;
+const second = std.time.ns_per_s;
+
+/// Whether every worker of `g` has left. Only then may its thread be joined without a watchdog.
+fn left(g: *Group) bool {
+    for (g.workers) |*w| if (@atomicLoad(@TypeOf(w.phase), &w.phase, .acquire) != .left) return false;
+    return true;
+}
+
+fn settled(jobs: []Job) bool {
+    for (jobs) |*j| if (j.state.load(.acquire) != .settled) return false;
+    return true;
+}
+
+test "start: a step that fails gives everything back" {
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    defer Group.Worker.fail_step = 0;
+    var steps: u32 = 1;
+    while (true) : (steps += 1) {
+        Group.Worker.fail_step = steps;
+        var g: Group = undefined;
+        app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) }) catch |err| {
+            try testing.expectEqual(error.SystemResources, err);
+            continue;
+        };
+        g.deinit();
+        break;
+    }
+    // Two for each worker, and none was left over.
+    try testing.expectEqual(@as(u32, 5), steps);
+}
+
+test "start: a thread that cannot be made stops the others" {
+    for (1..4) |k| {
+        var apps: [3]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+        defer g.deinit();
+        g.fail_thread = k;
+        try testing.expectError(error.SystemResources, g.start());
+        try testing.expect(g.draining());
+        try testing.expectError(error.AlreadyStarted, g.start());
+        for (g.threads) |t| try testing.expect(t == null);
+    }
+}
+
+test "init: an allocation that fails for one of two workers gives everything back" {
+    const f = struct {
+        fn f(gpa: std.mem.Allocator, apps: []Peer) !void {
+            var g: Group = undefined;
+            try app.make(&g, gpa, apps, .{ .address = app.any4, .endpoint = app.endpoint(true), .receive_slots = 1, .handed = 1 });
+            g.deinit();
+        }
+    }.f;
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    try testing.checkAllAllocationFailures(testing.allocator, f, .{&apps});
+}
+
+test "stop under load: every peer hears the code, every Conn is gone, and all have left" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 4, .clients = 8 });
+    defer p.deinit();
+    try p.start();
+    var jobs: [40]Job = undefined;
+    // More than there is time for.
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 1 << 40 };
+    try p.begin(&jobs);
+    try p.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            var n: u32 = 0;
+            for (0..4) |i| n += x.opened(i);
+            return n == 40;
+        }
+    }.f);
+    p.server.stop(.{});
+    // Again, and later: the first one holds.
+    p.server.stop(.{ .grace_ns = 1000 * second });
+    try p.wait(&p.server, left);
+    try p.server.wait();
+    try p.server.wait();
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    for (0..4) |i| try testing.expectEqual(p.opened(i), p.goneAt(i));
+    for (&jobs) |*j| {
+        try testing.expectEqual(.peer, j.closed.?);
+        // The code of the App, or in the handshake what stands for it (APPLICATION_ERROR).
+        try testing.expect(j.code == 7 or j.code == 0xc);
+    }
+}
+
+test "stop with a grace: what goes on may end, nobody new comes, and the end is when the last has gone" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2, .clients = 4 });
+    defer p.deinit();
+    try p.start();
+    var jobs: [8]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 1000, .stay = true };
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), settled);
+    try testing.expect(!p.server.draining());
+    p.server.stop(.{ .grace_ns = 3600 * second });
+    try testing.expect(p.server.draining());
+    var late = [_]Job{.{ .remote = p.server.address(), .octets = 1 }};
+    try p.begin(&late);
+    try p.wait(@as([]Job, &late), app.allOver);
+    try testing.expectEqual(.peer, late[0].closed.?);
+    try testing.expectEqual(@as(u62, 2), late[0].code);
+    try testing.expect(!left(&p.server));
+    for (&jobs) |*j| {
+        try testing.expectEqual(Job.State.settled, j.state.load(.acquire));
+        j.leave.store(true, .release);
+        j.link.wake();
+    }
+    try p.wait(&p.server, left);
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    // They ended it themselves.
+    for (&jobs) |*j| try testing.expectEqual(.local, j.closed.?);
+}
+
+test "stop: an App that never finishes with a connection is left, and its Conn is gone" {
+    var p: Pair = .{};
+    try p.init(.{ .close_ns = 50 * std.time.ns_per_ms });
+    defer p.deinit();
+    p.apps[0].clings = true;
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
+    try p.run(&jobs);
+    try testing.expectEqual(@as(u32, 0), p.goneAt(0));
+    p.server.stop(.{ .grace_ns = 50 * std.time.ns_per_ms });
+    try p.wait(&p.server, left);
+    try testing.expectEqual(@as(u32, 1), p.goneAt(0));
+}
+
+test "stop before the start: the threads end by themselves" {
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    defer g.deinit();
+    g.stop(.{});
+    try g.start();
+    try app.until(&.{&g}, &g, left);
+    try g.wait();
+}
+
+test "run: threads of the caller" {
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    defer g.deinit();
+    var threads: [2]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, struct {
+        fn f(x: *Group, k: usize) void {
+            x.run(k) catch unreachable;
+        }
+    }.f, .{ &g, i });
+    var jobs: [4]Job = undefined;
+    for (&jobs, 0..) |*j, i| {
+        j.* = .{ .remote = g.address(), .octets = 1000 };
+        try testing.expect(g.post(i % 2, &j.task));
+    }
+    const over = app.until(&.{&g}, @as([]Job, &jobs), app.allOver);
+    g.stop(.{});
+    for (threads) |t| t.join();
+    try over;
+    for (&jobs) |*j| try testing.expectEqual(j.octets, j.back);
+}
+
+test "deinit with connections open: both ends hear of it" {
+    var p: Pair = .{};
+    try p.init(.{});
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10, .stay = true }};
+    {
+        defer p.client.deinit();
+        {
+            defer p.server.deinit();
+            try p.start();
+            try p.begin(&jobs);
+            try p.wait(@as([]Job, &jobs), settled);
+        }
+        try app.until(&.{&p.client}, @as([]Job, &jobs), app.allOver);
+    }
+    try testing.expectEqual(.peer, jobs[0].closed.?);
+    try testing.expectEqual(@as(u62, 7), jobs[0].code);
+    try testing.expectEqual(@as(u32, 1), p.goneAt(0));
+    try testing.expectEqual(@as(u32, 1), p.goneAt(Pair.most));
+}
+
+const Errand = struct {
+    task: Group.Task = .{ .func = f },
+    runs: u32 = 0,
+
+    fn f(t: *Group.Task, _: *Group.Worker) void {
+        const e: *Errand = @fieldParentPtr("task", t);
+        e.runs += 1;
+    }
+};
+
+const Postman = struct {
+    g: *Group,
+    errands: [5000]Errand = @splat(.{}),
+    taken: u32 = 0,
+    first_refused: ?usize = null,
+
+    fn run(p: *Postman) void {
+        for (&p.errands, 0..) |*e, i| {
+            if (p.g.post(i % p.g.workers.len, &e.task)) p.taken += 1 else if (p.first_refused == null) {
+                p.first_refused = i;
+            }
+        }
+    }
+};
+
+test "post while the group stops: each task is run once, or was not taken" {
+    for (0..5) |_| {
+        var apps: [2]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+        var men: [2]*Postman = undefined;
+        for (&men) |*m| {
+            m.* = try testing.allocator.create(Postman);
+            m.*.* = .{ .g = &g };
+        }
+        defer for (men) |m| testing.allocator.destroy(m);
+        {
+            defer g.deinit();
+            try g.start();
+            var threads: [2]std.Thread = undefined;
+            for (&threads, men) |*t, m| t.* = try std.Thread.spawn(.{}, Postman.run, .{m});
+            g.stop(.{});
+            for (threads) |t| t.join();
+            try app.until(&.{&g}, &g, left);
+            var e: Errand = .{};
+            try testing.expect(!g.post(0, &e.task));
+        }
+        for (men) |m| {
+            var ran: u32 = 0;
+            for (&m.errands) |*e| {
+                try testing.expect(e.runs <= 1);
+                ran += e.runs;
+            }
+            try testing.expectEqual(m.taken, ran);
+        }
+    }
+}
+
+test "post to a group that never starts: deinit runs it, and it cannot connect" {
+    var apps: [1]Peer = undefined;
+    try apps[0].init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    var e: Errand = .{};
+    var j: Job = .{ .remote = app.any4, .octets = 1 };
+    try testing.expect(g.post(0, &e.task));
+    try testing.expect(g.post(0, &j.task));
+    g.deinit();
+    try testing.expectEqual(@as(u32, 1), e.runs);
+    try testing.expectEqual(Job.State.refused, j.state.load(.acquire));
+}
+
+test "a worker whose socket is broken ends the group, and wait says why" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2, .clients = 8 });
+    defer p.deinit();
+    try p.start();
+    var jobs: [16]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), settled);
+    // The descriptor is no socket any more.
+    const other: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
+    defer _ = linux.close(other);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(other, p.server.workers[1].socket.net.handle)));
+    p.server.workers[1].signal.ring();
+    try p.wait(&p.server, left);
+    try testing.expectError(error.SocketFailed, p.server.wait());
+    for (0..2) |i| try testing.expectEqual(p.opened(i), p.goneAt(i));
+    // Those of the other worker hear it from it.
+    var told: u32 = 0;
+    for (0..20_000) |_| {
+        told = 0;
+        for (&jobs) |*j| told += @intFromBool(j.state.load(.acquire) == .over);
+        if (told >= p.opened(0)) break;
+        try app.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(p.opened(0), told);
+}
+
+/// Every block given back is searched for what a client has sent.
+const Spy = struct {
+    child: std.mem.Allocator,
+    seen: std.atomic.Value(u32) = .init(0),
+
+    fn allocator(s: *Spy) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Spy = @ptrCast(@alignCast(ctx));
+        return s.child.rawAlloc(n, a, ra);
+    }
+
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *Spy = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, m, app.pattern[600..632]) != null) _ = s.seen.fetchAdd(1, .monotonic);
+        s.child.rawFree(m, a, ra);
+    }
+};
+
+test "the end: nothing of what users sent is left in memory that is given back" {
+    var spy: Spy = .{ .child = testing.allocator };
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var g: Group = undefined;
+    try app.make(&g, spy.allocator(), &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    // Each packet passes through the slots of one worker and the slabs of the other.
+    try g.workers[0].socket.attachCidSteering(.{ .xor = g.workers[0].cfg.cid_mask ^ 1 });
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    {
+        defer g.deinit();
+        try g.start();
+        try p.client.start();
+        var jobs = [_]Job{.{ .remote = g.address(), .octets = 1000 }};
+        try p.begin(&jobs);
+        try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
+        try testing.expectEqual(@as(u64, 1000), jobs[0].back);
+        try testing.expect(g.stats(0).handed_in + g.stats(1).handed_in != 0);
+    }
+    try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));
+}
