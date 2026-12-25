@@ -100,7 +100,7 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   `_meta` version, `Mcp-Method` = `method`, `Mcp-Name` = `params.name`/`params.uri` on `tools/call`,
   `prompts/get`, `resources/read` (Base64 sentinel `=?base64?…?=` decoded first), and `Mcp-Param-{Name}`
   for every `x-mcp-header` the tool's `inputSchema` declares on a `properties`-only chain: a body value
-  needs its header, a header needs its body value, strings compare exactly, integers numerically,
+  needs its header, a header needs its body value, strings compare exactly, integers numerically and exactly (outside ±(2^53 - 1) is a mismatch),
   booleans as `true`/`false`. Missing, **duplicated** (not named by the spec: `http` answers the first
   value, an intermediary may route on the last), non-VCHAR or disagreeing → **400** with a
   `HeaderMismatch` (-32020) error carrying the body's id, before `mcp` runs. The converse too: a
@@ -146,7 +146,7 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
 ## Threat model / limits
 
 - **DNS-rebinding guard: Origin and Host.** With `Transport.allowed_origins` non-empty, every
-  request to the endpoint path (any method) whose `Origin` header is present but not listed is
+  request to the endpoint path (any method) whose `Origin` header is present but not listed (compared ignoring ASCII case), or repeated, is
   answered **403** before anything else; a request with no `Origin` (a non-browser client) is
   allowed, since the attack this blocks is browser-driven. The `Host` half: `host_guard`
   (`http.HostGuard`) when set; otherwise `localhost_protection` (default on, the Go SDK's default):
@@ -377,6 +377,10 @@ tools that reach the transport or wait for a cancellation).
 **Mutation delta after review (2026-12-23):** 1 mutant over the 413 answer (schemata, ReleaseSafe): 1 killed, 0 open, 0 equivalent.
 
 ## Backlog / deferred
+
+- **SSE keep-alive comments on an idle POST response stream.** A long tool call with no progress sends
+  nothing, so an intermediary may cut the connection; heartbeats exist only on the GET stream and held
+  listens. go-sdk v1.9.0 has an interval for it. Needs a timer on the request thread. Size M.
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.

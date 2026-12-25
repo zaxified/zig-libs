@@ -180,7 +180,8 @@ that consumed any padding is refused. A 500-seed reach test of the `inflate` har
 pins it.
 
 **`Conn`.** `conn.zig`: `readMessage` loops `Connection.receive` over the reader's
-buffer (filling it on `.need_more`), answers a ping with its pong, answers the peer's close by
+buffer (filling it on `.need_more`), answers a ping with its pong (also after our own close, until the
+peer's close arrives, RFC 6455 §5.5.2; a failed write is ignored then), answers the peer's close by
 echoing its code and returns `error.Closed`, and answers any protocol error with
 `frame.closeCode`'s code before returning it. The returned payload borrows the reader's buffer
 (or `message_buf`) until the next call.

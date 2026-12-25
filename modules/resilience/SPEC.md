@@ -45,7 +45,10 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   the last `n` calls or `n` time buckets (resilience4j's default) — `n` slots of 32 bytes inside
   the struct. Both have modes (`forceOpen` latch, `disable`, `reset`), half-open k of n, an
   `ignore` outcome, slow calls, a listener called outside the lock, `counts()`, and a
-  type-erased `handle()` for `Policy.breaker`. `Bulkhead` (semaphore-style, ≤ `max_concurrent`
+  type-erased `handle()` for `Policy.breaker`. A verdict belongs to the state generation
+  that admitted the call (`admit()`/`recordTicket()`, used by `run`): a slow call from before a
+  trip can neither close nor re-open a half-open breaker nor free its probe slot; the
+  ticketless `record` cannot make that distinction. `Bulkhead` (semaphore-style, ≤ `max_concurrent`
   in flight, `error.BulkheadFull` or a bounded poll-wait), `Retry` (pure `nextDelay` math —
   exponential, linear or a caller function + cap + jitter, no I/O; `nextDelayFrom` takes the random bits directly),
   `Deadline` (cooperative `expired()`/`remainingMs()`). `run(op, policy)` composes

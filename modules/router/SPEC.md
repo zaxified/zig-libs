@@ -187,7 +187,9 @@ The bench is `zig build bench-router` (`tools/bench.zig` against go-chi/chi in `
 
 ## Backlog / deferred
 
-None open.
+- **The QUERY method (RFC 10008) by name.** `http.Method` has no `query`, so a QUERY request is `.other` and
+  `add(.other, …)` takes every extension method; Go 1.28 routes it by name. Needs `Method.query` in `http` first,
+  then registration, the `Allow` list and matching here (and `openapi` can revisit its OpenAPI 3.2 refusal). Size M.
 
 
 ## Anchoring

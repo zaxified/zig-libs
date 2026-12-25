@@ -114,7 +114,8 @@ sorted; `error.InvalidBuckets` instead of silent strip/panic.
   (see Verification).
 - **OpenMetrics** (`Registry.writeOpenMetrics`, `Registry.write(w, Format)`, `Registry.respondFormat`, `Format.negotiate`,
   `Endpoint.open_metrics`, `content_type_openmetrics`): output is byte-identical to prometheus/common `expfmt` for the same
-  registry. A counter's family is announced without `_total` while its sample keeps it, a counter without the suffix is
+  registry, with one deviation: a histogram whose first bound is negative has no `_sum` and no `_count`, as
+  OpenMetrics 1.0 requires (expfmt writes both). A counter's family is announced without `_total` while its sample keeps it, a counter without the suffix is
   `unknown`, HELP escapes `"` too, floats are OpenMetrics floats, the output ends in `# EOF`. No `_created` samples
   (client_golang's default); `Registry.created_clock` (opt-in, set before registering: `clock.WallClock.system` for the real time)
   turns on client_golang's `EnableOpenMetricsTextCreatedSamples` behaviour: every counter, histogram and summary series
@@ -269,13 +270,18 @@ network policy) rather than gating the whole router with `.all`.
 
 ## Backlog / deferred
 
+- **Idle-series TTL on vectors.** client_golang has an opt-in expiry swept at scrape (commits of 2026-10-23, not in a
+  release yet); here only explicit delete and reset. Label sets fed from traffic otherwise live until the cap. Size M.
+- **cgroup v2 CPU throttling in `ProcessCollector`** (VictoriaMetrics/metrics v1.45.0, `nr_throttled` and
+  `throttled_usec` from `cpu.stat`). The collector writes client_golang's `process_*` set exactly and reads only
+  `/proc`, so this needs an opt-in and a reader of the process's cgroup directory. Size S.
+- **OpenMetrics 2.0 exposition.** client_golang and client_python have it as experimental; wait for the final
+  specification. Size M.
 - **A keyed family index: measured 2026-12-23, left out.** `Family.index` with a context that holds a per-family
   `keyedhash.Key` and hashes each label value with SipHash-1-3, folded in order. `Vec.with` with two labels went from
   about 30 to about 45 ns: bench row `counter_vec` 122.1 -> 182.4 µs for 4096 calls (+49 %, 4 rounds of each build in
   turns, shielded cores, spread about 1 %), 0.95 -> 1.42x of VictoriaMetrics/metrics, which is over what the speed
   grade allows. Worth another look with a keyed hash that costs a few ns, or if the series cap has to be raised far.
-
-None open.
 
 ## Fuzzing
 
