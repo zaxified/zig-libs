@@ -454,6 +454,9 @@ template catches errors. **Read back** through `Diagnostic.steps` (per render, s
 immutable), as minijinja's `State::fuel_levels`. **Not measured:** the time inside a host function, filter or test
 beyond its arguments and result, and compiling the entry template. Off, the cost is a subtraction from a budget
 that cannot run out at each step and a flag test where a value would be weighed.
+Measured (`src/bench.zig`, ReleaseFast, x86_64 i7-7920HQ, on cores kept free of the desktop, 2026-12-25; 500 renders
+per row): a budget never reached against none, on the composed page at 0 / 1 / 10 / 100 / 1000 rows, 11.0 / 15.5 /
+21.6 / 102 / 1010 us against 10.9 / 14.9 / 22.7 / 99.8 / 1023 us (-5 % to +4 %, both signs: under the run's noise).
 
 ## Verification
 

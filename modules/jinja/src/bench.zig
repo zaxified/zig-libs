@@ -147,6 +147,11 @@ test "bench (opt-in via JINJA_BENCH): what a caller-owned template cache would b
 
     var page = try env.compile(bench_templates[2].source, null);
     defer page.deinit();
+    // The same page under a step budget it never reaches: what counting costs.
+    var bounded_env = try root.Environment.initWithLoader(gpa, .{ .max_steps = 1 << 40 }, map.loader());
+    defer bounded_env.deinit();
+    var bounded = try bounded_env.compile(bench_templates[2].source, null);
+    defer bounded.deinit();
     var inlined = try env.compile(inlined_page, null);
     defer inlined.deinit();
     var trivial = try env.compile("{{ site }}", null);
@@ -181,6 +186,13 @@ test "bench (opt-in via JINJA_BENCH): what a caller-owned template cache would b
             gpa.free(out);
         }
         const composed_ns = (nowNs() - t0) / iters;
+
+        const b0 = nowNs();
+        for (0..iters) |_| {
+            const out = try bounded.render(gpa, ctx, null);
+            gpa.free(out);
+        }
+        std.debug.print("  step budget on, {d} rows: {d} ns (off: {d} ns)\n", .{ n, (nowNs() - b0) / iters, composed_ns });
 
         const t1 = nowNs();
         for (0..iters) |_| {
