@@ -80,7 +80,7 @@ fn server(init: std.process.Init, what: Test) !u8 {
     defer d.close(io);
     var it = d.iterate();
     while (try it.next(io)) |e| if (e.kind == .file) {
-        try files.append(arena, .{ .name = try arena.dupe(u8, e.name), .bytes = try d.readFileAlloc(io, e.name, arena, .limited(1 << 28)) });
+        try files.append(arena, .{ .name = try arena.dupe(u8, e.name), .bytes = try d.readFileAlloc(io, e.name, arena, .limited(1 << 31)) });
     };
     const certs = init.environ_map.get("CERTS") orelse "/certs";
     var certificate: Certificate = undefined;
