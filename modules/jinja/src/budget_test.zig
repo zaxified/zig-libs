@@ -155,3 +155,34 @@ test "a structure that shares itself ends with the budget" {
         100_000,
     );
 }
+
+test "strip takes characters away in one pass, however many it is given" {
+    // Text and characters of 3 200 000 octets each: 10^13 comparisons if every
+    // octet is looked for in the other text.
+    const source =
+        \\{% set a = 'a' * 3200000 %}{% set c = 'b' * 3200000 ~ 'aé' %}
+        \\{{ a|trim(c)|length }},{{ a.strip(c)|length }},{{ a.lstrip(c)|length }},{{ a.rstrip(c)|length }}
+    ;
+    const out = try run(source, 2_000_000, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("\n0,0,0,0", out);
+}
+
+test "filters that match items against each other pay for matching mappings" {
+    // A mapping of 640 keys: 640 * 640 / 64 = 6400 steps each time it is matched.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const pairs = try a.alloc(root.Pair, 640);
+    for (pairs, 0..) |*p, i| p.* = .{ .key = .{ .integer = @intCast(i) }, .value = .{ .integer = 0 } };
+    const m: Value = .{ .map = .{ .pairs = pairs } };
+    const ctx = [_]root.Pair{.{ .key = Value.str("m"), .value = m }};
+    for ([_][]const u8{ "{{ [m, m]|unique|list|length }}", "{{ [m, m]|length }}" }, [_]bool{ true, false }) |source, dear| {
+        var env = try root.Environment.init(testing.allocator, .{ .max_steps = 1_000_000 });
+        defer env.deinit();
+        var diag: Diagnostic = .{};
+        const out = try env.renderAlloc(testing.allocator, source, .{ .map = .{ .pairs = &ctx } }, &diag);
+        defer testing.allocator.free(out);
+        try testing.expectEqual(dear, diag.steps >= 2 * 6400);
+    }
+}
