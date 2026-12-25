@@ -277,6 +277,19 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   without a dispatcher the handler runs on the task that would flush. HTTP/3 stages it with the rest of the
   stream, counts it as staged, and leaves out one that is larger than the client's field section limit. Four per
   response: clients bound them too, and none is lost by hinting more fields in one.
+  On the client side `Client.RequestOptions.interim` is told of each before the final head (Go: `httptrace.Got1xxResponse`),
+  over HTTP/2 from `h2_client.Session.nextInterim`. Eight per response over both versions; more, or a malformed one over
+  HTTP/2, is a malformed response.
+- *`ProxyHandler` and what a backend may say beside a plain answer (2026-12-25):* interim responses go on, without their
+  hop-by-hop fields, `Content-Length` and `Alt-Svc`. Every 100 stays behind (RFC 9110 §15.2 excepts the one a proxy asked
+  for; this one reads the request body itself and has invited it), and so does what `sendInterim` refuses, the fifth above
+  all. They wait for the end of the request's body, because the answer is read after it is sent. `OPTIONS *` goes on as `*` over every version
+  (`Client.RequestOptions.whole_server`), and `OPTIONS http://host` means the same (RFC 9112 §3.2.4).
+  A WebSocket goes between any two versions. To an `.h2c`/`.h2` backend it is an extended CONNECT (RFC 8441) on the
+  shared connection: the client's `Sec-WebSocket-Key` stays here and is answered here, for a 2xx; one that is missing or
+  malformed is a 400, a backend that does not offer the extended CONNECT a 502, a refusal goes on as the answer it is. No
+  limit of the backend's client counts for the tunnel. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
+  §8.6) and goes on as a plain request.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
   before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel, or `Options.h2_websocket` a WebSocket (*Design notes by feature*). h1 CONNECT is authority-form
@@ -1052,17 +1065,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
   that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
-- **`ProxyHandler`: a WebSocket to an HTTP/2 backend** (2026-12-25). A client's `Upgrade: websocket` or extended CONNECT
-  in front of an `.h2c`/`.h2` backend does not become an extended CONNECT there: the first goes on as a plain request,
-  the second is answered 501. Design: `h2_upstream.RequestParts` gets `protocol: ?[]const u8`, passed to
-  `h2_client.StreamOptions.protocol`; the pool waits for the first SETTINGS of a new connection as `Client` does
-  (`Session.offersConnect`) and answers 502 when it is not offered; `forwardH2` splices the stream's two directions with
-  the front's `Server.Upgraded` in place of `streamBody`; for an HTTP/1.1 client it computes `Sec-WebSocket-Accept` from
-  the key it does not forward, and answers 101 for the backend's 200. The pool's one reader per connection (`h2_upstream`)
-  has to serve a stream that both sides keep open for hours: its request deadline must not count there. Size: M.
-- **`OPTIONS *` through `ProxyHandler` to an HTTP/1.1 backend is a 502** (2026-12-25, reproduced): the client has no
-  way to send `*` as the target, only a URL. Over h2 it goes on. `OPTIONS http://host` goes on as `/` there, where
-  RFC 9112 §3.2.4 wants `*`. Needs an option of the client's request, kept off the redirects. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
@@ -1076,9 +1078,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
-- **`ProxyHandler` drops the interim responses of a backend** (2026-12-25): RFC 9110 section 15.2 wants a proxy to forward
-  them (a 100 it asked for itself excepted), and Go's `ReverseProxy` does. `Client` and `h2_client` read past them, so a
-  hook on both is needed; `ResponseWriter.sendInterim` is there for the other side. Size: S.
 - **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
   the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
   the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the

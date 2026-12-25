@@ -628,7 +628,35 @@ pub const RequestOptions = struct {
     /// `.get` (`error.InvalidHeader`) and without a body
     /// (`error.BodyNotAllowed`), and not with `requestStreaming`.
     upgrade: ?Upgrade = null,
+    /// Told of every interim response (RFC 9110 §15.2) before the final one:
+    /// 103 Early Hints, 102, a 100. Without it they are read past. Of a
+    /// redirect hop's too.
+    interim: ?Interim = null,
+    /// Ask the server as a whole: the target is `*` (RFC 9110 §9.3.7), and the
+    /// URL says only which server, so it has no path but `/` and no query
+    /// (`error.BadUrl`). Only with `.options` (`error.InvalidHeader`). A
+    /// redirect is returned, not followed: it has no resource to lead from.
+    whole_server: bool = false,
 };
+
+/// Who is told of interim responses (`RequestOptions.interim`).
+pub const Interim = struct {
+    ctx: ?*anyopaque = null,
+    /// `head`, valid for the call only, has the status and the fields. Called
+    /// inside the exchange, on another task when `total_timeout_ms` is set, and
+    /// at most 8 times for a response: a server that sends more is refused
+    /// (`error.MalformedResponse`).
+    received: *const fn (ctx: ?*anyopaque, head: *const h1.ResponseHead) void,
+};
+
+/// `RequestOptions.whole_server`: `url` with the target it stands for.
+fn wholeServer(method: http.Method, url: http.Url) Error!http.Url {
+    if (method != .options) return error.InvalidHeader;
+    if (!std.mem.eql(u8, url.path, "/") or url.query.len != 0) return error.BadUrl;
+    var out = url;
+    out.path = "*";
+    return out;
+}
 
 /// `RequestOptions.upgrade`: one request for a protocol change, in the form the
 /// connection's HTTP version has for it.
@@ -892,6 +920,8 @@ pub const RoundTripRequest = struct {
     /// caller wants a tunnel. A round tripper that cannot give one sends the
     /// request as it is or fails it; it does not ignore a server that accepted.
     upgrade: ?Upgrade = null,
+    /// `RequestOptions.interim`. A round tripper that ignores it drops them.
+    interim: ?Interim = null,
 };
 
 /// What `Client.synthetic` builds a `Response` from.
@@ -1121,6 +1151,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     // Points into `url_text`, as in `requestInner`.
     const original_url = url;
     var current_method = method;
@@ -1140,6 +1171,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .redirect_filter = options.redirect_filter,
             .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
             .upgrade = options.upgrade,
+            .interim = options.interim,
         });
         errdefer res.deinit();
         if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
@@ -1155,7 +1187,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             }
         }
         const status = res.status;
-        if (!options.follow_redirects) return res;
+        if (!options.follow_redirects or options.whole_server) return res;
         const next_method = redirectMethod(res.status, current_method, options.method_token) orelse return res;
         if (payload == .stream and redirectKeepsBody(status, next_method)) return res;
         const location = res.head.header("location") orelse {
@@ -1360,6 +1392,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     // Slices in `original_url` point into `url_text` (caller-owned, valid for
     // the whole call), so keeping this copy around stays valid even after
     // `url` itself gets reassigned to a redirect target below.
@@ -1398,6 +1431,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         // idiom as `requestInnerPlain`'s `owned` flag; see its doc comment.
         var owned = true;
         errdefer if (owned) conn.destroy();
+        conn.interim = options.interim;
 
         const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
             // Retry exactly once, and only when BOTH hold: (1) `conn` came
@@ -1431,11 +1465,12 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             else
                 try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
             owned = true;
+            conn.interim = options.interim;
             break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
         };
 
         redirect: {
-            if (!options.follow_redirects) break :redirect;
+            if (!options.follow_redirects or options.whole_server) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
@@ -1532,6 +1567,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const original_url = url;
     var current_method = method;
     var url_owned: ?[]u8 = null;
@@ -1558,6 +1594,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         // of assumed from scope alone.
         var owned = true;
         errdefer if (owned) conn.destroy();
+        conn.interim = options.interim;
 
         const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
             if (!reused or !isStaleConnError(err) or payload.started()) return err;
@@ -1566,11 +1603,12 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             owned = false;
             conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
             owned = true;
+            conn.interim = options.interim;
             break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
         };
 
         redirect: {
-            if (!options.follow_redirects) break :redirect;
+            if (!options.follow_redirects or options.whole_server) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
@@ -2248,12 +2286,13 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     try c.checkOptions();
     if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
     if (options.upgrade != null) return error.InvalidHeader;
-    const url = try http.Url.parse(url_text);
+    var url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -2269,6 +2308,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     // identical shape, and its own regression test below reproduces it too).
     var owned = true;
     errdefer if (owned) conn.destroy();
+    conn.interim = options.interim;
 
     c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |err| {
         // Recover the real cause the same way `sendAndReadHead` does, and
@@ -2292,6 +2332,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         owned = false;
         conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
         owned = true;
+        conn.interim = options.interim;
         c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |e|
             return if (e == error.WriteFailed) conn.writeFailure() else e;
     };
@@ -2332,13 +2373,14 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
     try c.checkOptions();
     if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
     if (options.upgrade != null) return error.InvalidHeader;
-    const url = try http.Url.parse(url_text);
+    var url = try http.Url.parse(url_text);
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -2349,6 +2391,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
     // `errdefer conn.destroy()` would double-free if the redial below fails.
     var owned = true;
     errdefer if (owned) conn.destroy();
+    conn.interim = options.interim;
 
     writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch {
         // See `requestStreaming`'s identical catch for why this must consult
@@ -2360,6 +2403,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         owned = false;
         conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
         owned = true;
+        conn.interim = options.interim;
         writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
     };
     return .{
@@ -2807,6 +2851,8 @@ const Conn = struct {
     /// and TLS this one speaks through), and the stream's state.
     parent: ?*Conn = null,
     h2_stream: ?*H2Stream = null,
+    /// `RequestOptions.interim` of the exchange; set by each one.
+    interim: ?Interim = null,
     /// The exchange is an accepted extended CONNECT (`Upgrade`): its body and
     /// its upload are the two directions of a tunnel.
     tunnel: bool = false,
@@ -3321,6 +3367,7 @@ const h2glue = struct {
                 .authority = head.authority,
                 .headers = head.fields,
                 .body = body,
+                .interim = conn.interim != null,
             }) catch |err| return fail(st, err);
         }
         return awaitHead(st);
@@ -3352,6 +3399,7 @@ const h2glue = struct {
                 .authority = head.authority,
                 .headers = head.fields,
                 .protocol = protocol,
+                .interim = conn.interim != null,
             }) catch |err| return fail(st, err);
         }
         const answer = try awaitHead(st);
@@ -3413,6 +3461,7 @@ const h2glue = struct {
             .scheme = @tagName(url.scheme),
             .authority = head.authority,
             .headers = head.fields,
+            .interim = conn.interim != null,
         }) catch |err| return fail(st, err);
     }
 
@@ -3512,6 +3561,20 @@ const h2glue = struct {
 
     fn awaitHead(st: *H2Stream) Error!h1.ResponseHead {
         const h = st.shared;
+        if (st.conn.interim) |hook| while (true) {
+            h.sync.lock();
+            const next = h.session.nextInterim(st.sid.?);
+            unlock(h);
+            var list = (next catch |err| return fail(st, err)) orelse break;
+            defer list.deinit(h.session.gpa);
+            const status = std.fmt.parseInt(u16, list.fields[0].value, 10) catch 0;
+            const head = headFromFields(status, list.fields, st.conn.head_buf) catch |err| {
+                st.failure = err;
+                return err;
+            };
+            // Without the lock: the caller may take its time.
+            hook.received(hook.ctx, &head);
+        };
         h.sync.lock();
         defer unlock(h);
         const head = h.session.awaitHead(st.sid.?) catch |err| return fail(st, err);
@@ -4838,7 +4901,9 @@ fn writeHead(
         try w.writeAll("http://");
         try url.writeHostHeaderValue(w);
     }
-    try w.writeAll(url.path);
+    const whole_server = std.mem.eql(u8, url.path, "*"); // `RequestOptions.whole_server`
+    // To a proxy it is the URL without a path (RFC 9112 §3.2.4).
+    if (!whole_server or proxy == null) try w.writeAll(url.path);
     if (url.query.len != 0) try w.print("?{s}", .{url.query});
     try w.writeAll(" HTTP/1.1\r\nHost: ");
     if (custom_host) |hv| {
@@ -4893,7 +4958,7 @@ fn writeHead(
 }
 
 /// Most interim (1xx, not 101) response heads accepted before the final one.
-const max_interim_heads = 8;
+const max_interim_heads = h2_client.max_interim_heads;
 
 /// Read + parse the response head, skipping interim 1xx responses
 /// (100-continue etc.; 101 is returned as-is). More than `max_interim_heads`
@@ -4923,6 +4988,7 @@ fn readResponseHead(conn: *Conn) Error!h1.ResponseHead {
         if (head.status >= 100 and head.status < 200 and head.status != 101) {
             interim += 1;
             if (interim > max_interim_heads) return error.MalformedResponse;
+            if (conn.interim) |hook| hook.received(hook.ctx, &head);
             continue;
         }
         return head;
@@ -5303,6 +5369,7 @@ test "readResponseHead: a bounded run of interim 1xx heads is skipped, an endles
     conn.sr = undefined;
 
     var wire: [1024]u8 = undefined;
+    conn.interim = null;
     conn.sr.interface = .fixed(try fakeInterimResponse(&wire, max_interim_heads));
     const head = try readResponseHead(&conn);
     try testing.expectEqual(@as(u16, 200), head.status);
@@ -12714,7 +12781,7 @@ fn upgradeHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!voi
     }
 }
 
-test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and through a proxy from HTTP/2 to an HTTP/1.1 backend" {
+test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and through a proxy between any two of them" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -12748,18 +12815,47 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
     defer front.deinit();
     front.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
 
-    const servers = [_]*Server{ &origins[0], &origins[1], &front };
+    // The backend of this one speaks HTTP/2. Its limits are those of a request:
+    // a tunnel sits idle past them.
+    var back2 = Client.init(io, gpa, .{ .body_read_timeout_ms = 50, .total_timeout_ms = 200 });
+    defer back2.deinit();
+    var pool = http.h2_upstream.Pool.init(gpa, .{ .client = &back2 });
+    defer pool.deinit();
+    var ph2 = http.proxy.ProxyHandler.init(.{
+        .client = &back2,
+        .h2_upstream = &pool,
+        .backend = .{ .host = "127.0.0.1", .port = origins[1].boundAddress().getPort(), .protocol = .h2c },
+    });
+    var front2 = Server.init(io, gpa, .{
+        .handler = http.proxy.ProxyHandler.handler,
+        .context = &ph2,
+        .enable_h2c = true,
+        .h2_websocket = true,
+        .h2_dispatcher = td.iface(),
+    });
+    defer front2.deinit();
+    front2.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+
+    const servers = [_]*Server{ &origins[0], &origins[1], &front, &front2 };
     var threads: [servers.len]std.Thread = undefined;
     for (servers, &threads) |s, *t| t.* = try std.Thread.spawn(.{}, h2ServeWrap, .{s});
     defer for (&threads) |t| t.join();
     defer for (servers) |s| s.shutdown();
 
-    for (servers, 0..) |server, i| {
-        const proxied = i == 2;
+    const Route = struct { server: *Server, h2: bool, h1_backend: bool = false, idle_ms: u32 = 0 };
+    for ([_]Route{
+        .{ .server = &origins[0], .h2 = false },
+        .{ .server = &origins[1], .h2 = true },
+        .{ .server = &front, .h2 = true, .h1_backend = true },
+        .{ .server = &front2, .h2 = true, .idle_ms = 300 },
+        .{ .server = &front2, .h2 = false, .idle_ms = 300 },
+    }) |route| {
+        errdefer std.debug.print("route {any}\n", .{route});
+        const server = route.server;
         var client = Client.init(io, gpa, .{ .http2 = .alpn() });
         defer client.deinit();
         var url_buf: [64]u8 = undefined;
-        if (i > 0) try primeH2c(&client, try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.boundAddress().getPort()}));
+        if (route.h2) try primeH2c(&client, try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.boundAddress().getPort()}));
         for ([_][]const u8{ "/ws", "/bye", "/wrong", "/no" }) |path| {
             const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}{s}", .{ server.boundAddress().getPort(), path });
             var res = try client.request(.get, url, .{
@@ -12767,16 +12863,18 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
                 .upgrade = .{ .protocol = "websocket", .h1_headers = &.{.{ .name = "Sec-WebSocket-Key", .value = "dGhlIHNhbXBsZSBub25jZQ==" }} },
             });
             defer res.deinit();
-            const refused: ?u16 = if (std.mem.eql(u8, path, "/no")) 403 else if (proxied and std.mem.eql(u8, path, "/wrong")) 502 else null;
+            const refused: ?u16 = if (std.mem.eql(u8, path, "/no")) 403 else if (route.h1_backend and std.mem.eql(u8, path, "/wrong")) 502 else null;
             if (refused) |status| {
                 try testing.expectEqual(status, res.status);
                 try testing.expect(res.upgraded() == null);
                 continue;
             }
-            try testing.expectEqual(@as(u16, if (i == 0) 101 else 200), res.status);
+            try testing.expectEqual(@as(u16, if (route.h2) 200 else 101), res.status);
             try testing.expectEqualStrings("1", res.header("x-up").?);
             // Over HTTP/2 nobody was given a key.
-            try testing.expectEqual(i == 0, res.header("sec-websocket-accept") != null);
+            try testing.expectEqual(!route.h2, res.header("sec-websocket-accept") != null);
+            // From a backend over HTTP/2 the proxy answered the key itself.
+            if (!route.h2 and server == &front2) try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", res.header("sec-websocket-accept").?);
             const up = res.upgraded().?;
             up.setReadTimeout(10_000);
             if (std.mem.eql(u8, path, "/bye")) {
@@ -12785,6 +12883,7 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
                 continue;
             }
             for ([_][]const u8{ "hello", "again" }) |word| {
+                if (route.idle_ms != 0 and std.mem.eql(u8, path, "/ws")) try io.sleep(.fromMilliseconds(route.idle_ms), .awake);
                 try up.writer().writeAll(word);
                 try up.flush();
                 try testing.expectEqualStrings(word, try up.reader().takeArray(5));
@@ -12792,7 +12891,110 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
             try testing.expect(up.finish(10_000));
         }
         // Every tunnel over HTTP/2 was a stream of the one connection.
-        if (i > 0) try testing.expectEqual(@as(usize, 1), client.dialCount());
+        if (route.h2) try testing.expectEqual(@as(usize, 1), client.dialCount());
+    }
+    // And those of the proxy were streams of one connection to the backend.
+    try testing.expectEqual(@as(usize, 1), pool.dials.load(.monotonic));
+}
+
+/// Answers with `n` interim responses, 103 with the number, then 200.
+fn interimHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    const n = try std.fmt.parseInt(u8, req.path[1..], 10);
+    for (0..n) |i| {
+        var buf: [4]u8 = undefined;
+        try rw.sendInterim(103, &.{.{ .name = "x-n", .value = try std.mem.print(&buf, "{d}", .{i}) }});
+    }
+    try rw.writeAll("done");
+}
+
+const InterimLog = struct {
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn received(ctx: ?*anyopaque, head: *const h1.ResponseHead) void {
+        const l: *InterimLog = @ptrCast(@alignCast(ctx.?));
+        l.len += (std.mem.print(l.text[l.len..], "{d}={s};", .{ head.status, head.header("x-n") orelse "?" }) catch return).len;
+    }
+};
+
+test "interim: the hook has every interim response in order before the head, over HTTP/1.1 and HTTP/2, buffered and streamed" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = interimHandler, .enable_h2c = true });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    for ([_]bool{ false, true }) |h2_conn| for ([_]u32{ 0, 5000 }) |total| {
+        var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = total });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/3", .{server.boundAddress().getPort()});
+        if (h2_conn) try primeH2c(&client, url);
+        {
+            var log: InterimLog = .{};
+            var res = try client.request(.get, url, .{ .interim = .{ .ctx = &log, .received = InterimLog.received } });
+            defer res.deinit();
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expectEqualStrings("103=0;103=1;103=2;", log.text[0..log.len]);
+            _ = try res.reader().discardRemaining();
+        }
+        {
+            var log: InterimLog = .{};
+            var up = try client.requestStreaming(.post, url, .{ .interim = .{ .ctx = &log, .received = InterimLog.received } }, 1);
+            up.writer().writeAll("x") catch |err| {
+                up.abort();
+                return err;
+            };
+            var res = try up.finish();
+            defer res.deinit();
+            try testing.expectEqualStrings("103=0;103=1;103=2;", log.text[0..log.len]);
+            _ = try res.reader().discardRemaining();
+        }
+        // Nobody asked: read past, on the same connection.
+        var res = try client.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqual(@as(usize, 1), client.dialCount());
+    };
+}
+
+fn targetHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("Location", "/elsewhere");
+    rw.setStatus(307);
+    try rw.writeAll(req.target);
+}
+
+test "whole_server: OPTIONS * over HTTP/1.1 and HTTP/2, a redirect is returned; any other method or a path is refused" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = targetHandler, .enable_h2c = true });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    for ([_]bool{ false, true }) |h2_conn| {
+        var client = Client.init(io, gpa, .{ .http2 = .alpn() });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{server.boundAddress().getPort()});
+        if (h2_conn) try primeH2c(&client, url);
+        var res = try client.request(.options, url, .{ .whole_server = true });
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 307), res.status);
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("*", body);
+        try testing.expectError(error.InvalidHeader, client.request(.get, url, .{ .whole_server = true }));
+        try testing.expectError(error.BadUrl, client.request(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }));
+        try testing.expectError(error.BadUrl, client.request(.options, "http://127.0.0.1:1/?q", .{ .whole_server = true }));
+        try testing.expectEqual(@as(usize, 1), client.dialCount());
     }
 }
 

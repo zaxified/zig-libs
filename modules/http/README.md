@@ -598,7 +598,7 @@ HEADERS frame is materialized into it once the body ends.
   response, none after the final head (`error.HeadersSent`), no 101 (that is
   `upgrade`) and no `Content-Length`, `Transfer-Encoding` or connection field.
   It writes to the client, so it may block as `flush` does. `ProxyHandler`
-  does not pass on the interim responses of a backend.
+  passes the interim responses of a backend on, but a 100.
 - **More of Go's `net/http`, held to Go by the oracle:** `http.serveContent(req,
   rw, bytes, .{ .etag, .last_modified, .content_type })` (Go `ServeContent` for
   an in-memory representation: preconditions → 412/304, `If-Range`, one range →
@@ -670,8 +670,10 @@ streams request and response bodies without full buffering, and maps a
 dead backend → **502**, a timeout → **504**, no selectable backend → **503**,
 a target with a `.` or `..` segment written with `%2e` → **400**. An `Upgrade`
 the backend accepts passes through, and so does a WebSocket that came over
-HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): the
-backend sees the HTTP/1.1 upgrade. Not to an `.h2c`/`.h2` backend.
+HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): an
+HTTP/1.1 backend sees the upgrade, an `.h2c`/`.h2` one an extended CONNECT, if it
+offers it (else **502**). The interim responses of a backend (103 Early Hints) go
+on, and `OPTIONS *` reaches it as `*`.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
@@ -982,7 +984,9 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   `RequestOptions.upgrade` asks for a WebSocket over whichever version the
   server takes it on, and `Response.upgraded()` is the tunnel over each
   (`websocket.connect` does both and checks the handshake).
-- 1xx interim responses are skipped (101 returned as-is); HEAD/204/304
+- 1xx interim responses are read past (101 returned as-is), or handed to
+  `RequestOptions.interim` one by one before the final head; more than 8 are
+  `error.MalformedResponse`. `RequestOptions.whole_server` sends `OPTIONS *`. HEAD/204/304
   responses get an empty body reader; an HTTP/1.1 chunked trailer section
   is captured behind the head: `Response.trailer(name)` answers on h1 as on
   h2, and `trailersTruncated()` says when lines past `max_head_bytes` were
