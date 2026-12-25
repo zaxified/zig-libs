@@ -57,7 +57,7 @@ try cookies.set(res, .{ .name = "sid", .value = sealed, .secure = true, .http_on
 var plain: [512]u8 = undefined;
 const v = cookies.private.open(&.{ key, old_key }, "sid", cookies.get(req, "sid") orelse "", &plain);
 
-// Authenticated only; `.bound` (default) ties it to the name, `.cookie_rs` is SignedJar's format:
+// Authenticated only; `.bound` (default) ties it to the name, `.cookie_rs` is the SignedJar format of cookie-rs 0.18 (not 0.19's):
 const s = try cookies.signed.sign(&key, "theme", "dark", &buf, .{});
 const t = cookies.signed.verify(&.{key}, "theme", s, .{}) orelse "light";
 ```
