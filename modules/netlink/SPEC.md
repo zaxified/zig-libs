@@ -416,7 +416,7 @@ Measured with `@sizeOf`:
 
 | type | size | worst case at `max_dump_records` (4 Mi) |
 |---|--:|--:|
-| `Link` | 272 | 1.14 GB |
+| `Link` | 440 | 1.85 GB |
 | `Route` | 188 | 0.79 GB |
 | `Address` | 56 | 235 MB |
 | `Nexthop` | 104 | 436 MB |
@@ -550,7 +550,6 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 
 ## Backlog / deferred
 
-- **Link alternative names.** For anyone on a system that uses `altname` (long predictable interface names). netlink-packet-route and rtnetlink 1.0.0-rc (2026-12-18) support `IFLA_PROP_LIST` / `IFLA_ALT_IFNAME` with `RTM_NEWLINKPROP` / `RTM_DELLINKPROP`; we decode neither. Decode the names into `Link`, add altname add and delete (`RTM_NEWLINKPROP` with `NLM_F_APPEND`) and let `Socket.linkByName` find a link by one. Size: S. (audit 2026-12-25)
 - **Newer link attributes and bond options, on demand.** netlink-packet-route 0.34.0 / 1.0.0-rc1 (2026-11-15) adds bond `lacp_strict`, netkit peer pairing and the link's headroom, tailroom and pacing offload. Our `Bond` stops at `lacp_rate`, and headroom and tailroom are set for netkit only, not read from `Link`. Check the kernel version of each UAPI constant before adding it. Size: S. (audit 2026-12-25)
 
 ## Tunnel extras (2026-12-14)
