@@ -130,8 +130,8 @@ with its RFC 8017 section reference.
 
 ## Not provided
 
-RSAES-PKCS1-v1_5 encryption and decryption, multi-prime keys, scrypt/PBES1/legacy `DEK-Info` PEM encryption and moduli above
-8192 bits, exponent blinding; see `SPEC.md` *What is deliberately not done* for the reasons.
+RSAES-PKCS1-v1_5 encryption and decryption, multi-prime keys, scrypt/PBES1/legacy `DEK-Info` PEM encryption, exponent blinding and
+moduli above 8192 bits; see `SPEC.md` *What is deliberately not done* for the reasons.
 
 ## Verification
 
