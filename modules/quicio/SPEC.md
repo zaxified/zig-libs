@@ -228,7 +228,8 @@ dropped.
   reordering by `netem`. These skip by name where namespaces are not permitted.
 - **Foreign implementations** (`zig build interop-quicio`): 48 cases against quic-go v0.60.0 and ngtcp2 (wolfSSL, its
   interop image by digest), our side as server and as client: handshake, transfer over IPv4 and IPv6, 10 MB, Retry,
-  resumption, 0-RTT, key update by either side, 30 connections, QUIC v2, ChaCha20-Poly1305, and a relay that loses, doubles,
+  resumption, 0-RTT, a key update that we begin (before the hundredth packet, where quic-go would) and one that the peer
+  begins, 30 connections, QUIC v2, ChaCha20-Poly1305, and a relay that loses, doubles,
   swaps and damages datagrams. Not covered: ChaCha20 with a quic-go server (Go gives its user no choice), the change of
   version inside a handshake (RFC 9368, not in `quic`), migration and rebinding (not in `quic` yet).
 - **The QUIC interop runner**: `tools/runner/` builds an endpoint for it, whose program ran as both ends in one

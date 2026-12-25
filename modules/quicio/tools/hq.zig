@@ -17,6 +17,12 @@ const Connection = quic.Connection;
 pub const alpn = "hq-interop";
 pub const File = struct { name: []const u8, bytes: []const u8 };
 
+/// Whether a key update has happened that can only be ours: quic-go begins one by itself, but after 100
+/// packets, ngtcp2 none unless it is asked. So who is to show an update sends little until it is there.
+fn ownUpdate(c: *const Connection) bool {
+    return c.stats.key_updates != 0 and c.stats.packets_sent < 100 and c.stats.packets_received < 100;
+}
+
 /// What the connections of a server were like, all workers together.
 pub const Tally = struct {
     connections: Count = .init(0),
@@ -26,7 +32,10 @@ pub const Tally = struct {
     early: Count = .init(0),
     retried: Count = .init(0),
     second_version: Count = .init(0),
+    /// Key updates, whoever began them.
     updates: Count = .init(0),
+    /// Connections whose first one was ours.
+    own_updates: Count = .init(0),
 
     const Count = std.atomic.Value(u64);
 };
@@ -70,7 +79,7 @@ pub const Server = struct {
     gpa: Allocator,
     files: []const File,
     tally: *Tally,
-    /// Change our key once in every connection.
+    /// Change our key once in every connection, before much is sent.
     update: bool,
     retry: bool,
     csprng: std.Random.DefaultCsprng,
@@ -145,7 +154,9 @@ pub const Server = struct {
 
     pub const Conn = struct {
         exchanges: std.AutoHashMapUnmanaged(quic.StreamId, *Exchange) = .empty,
-        updated: bool = false,
+        /// The stream that waits for our key update, and how often a little of it was sent meanwhile.
+        held: ?quic.StreamId = null,
+        slices: usize = 0,
     };
 
     pub fn incoming(a: *Server, in: *const quic.endpoint.Incoming) quicio.Decision {
@@ -193,6 +204,7 @@ pub const Server = struct {
             },
             else => {},
         };
+        if (s.held) |id| if (s.exchanges.get(id)) |x| a.serve(s, c, id, x);
         return .{ .wait = null };
     }
 
@@ -231,14 +243,23 @@ pub const Server = struct {
             c.consume(id, r.bytes.len);
         } else |_| {}
         const body = x.body.?;
+        if (a.update and s.slices < 60) {
+            if (c.stats.key_updates == 0) {
+                // Each turn a packet: there has to be one that is acknowledged, and one that carries the new key.
+                s.held = id;
+                s.slices += 1;
+                c.updateKeys();
+                x.at += c.write(id, body[x.at..@min(body.len, x.at + 1000)]) catch return;
+                return;
+            }
+            s.held = null;
+            s.slices = 60;
+            if (ownUpdate(c)) _ = a.tally.own_updates.fetchAdd(1, .monotonic);
+        }
         while (x.at < body.len) {
             const n = c.write(id, body[x.at..]) catch return;
             if (n == 0) break;
             x.at += n;
-        }
-        if (a.update and !s.updated and x.at > body.len / 2) {
-            s.updated = true;
-            c.updateKeys();
         }
         if (x.at < body.len or x.finished) return;
         x.finished = true;
@@ -264,8 +285,8 @@ pub const Fetch = struct {
     names: []const []const u8,
     /// As many as `names`.
     got: []std.ArrayList(u8),
-    /// Change our key when half of the first file is here; 0: never.
-    update_at: usize = 0,
+    /// Change our key; until that has happened, one file after the other.
+    update: bool = false,
 
     state: std.atomic.Value(enum(u8) { waiting, fetched, over, failed }) = .init(.waiting),
     /// From `.fetched` on: `leave` and `link.wake` end it.
@@ -276,6 +297,7 @@ pub const Fetch = struct {
     retried: bool = false,
     negotiated: quic.Version = .v1,
     updates: u64 = 0,
+    own_update: bool = false,
     lost: u64 = 0,
     closed: ?quic.connection.Closed = null,
     /// From NEW_TOKEN.
@@ -346,7 +368,12 @@ pub const ClientApp = struct {
             else => {},
         };
         if (c.isOver()) return .again;
-        if (c.state != .handshaking or c.earlyData()) while (s.opened < f.names.len) {
+        if (f.update and !s.updated) {
+            s.updated = c.stats.key_updates != 0;
+            f.own_update = ownUpdate(c);
+            if (!s.updated) c.updateKeys();
+        }
+        if (c.state != .handshaking or c.earlyData()) while (s.opened < f.names.len and (!f.update or s.updated or s.opened == s.ended)) {
             const id = c.openStream(.bidi) catch break;
             s.ids[s.opened] = id;
             var line: [1024]u8 = undefined;
@@ -374,10 +401,6 @@ pub const ClientApp = struct {
             const r = c.peek(id) catch return;
             try s.f.got[i].appendSlice(a.gpa, r.bytes);
             c.consume(id, r.bytes.len);
-            if (s.f.update_at != 0 and !s.updated and s.f.got[i].items.len >= s.f.update_at) {
-                s.updated = true;
-                c.updateKeys();
-            }
             if (r.fin) {
                 s.ended += 1;
                 return;

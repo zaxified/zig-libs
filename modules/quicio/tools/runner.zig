@@ -166,7 +166,7 @@ fn client(init: std.process.Init, what: Test) !u8 {
         const got = try arena.alloc(std.ArrayList(u8), n);
         @memset(got, .empty);
         defer for (got) |*x| x.deinit(init.gpa);
-        var f: hq.Fetch = .{ .remote = remote, .tls = &tls, .config = &config, .names = left[0..n], .got = got, .update_at = if (what == .keyupdate) 1 else 0 };
+        var f: hq.Fetch = .{ .remote = remote, .tls = &tls, .config = &config, .names = left[0..n], .got = got, .update = what == .keyupdate };
         if (!g.post(0, &f.task)) return error.Unexpected;
         while (f.state.load(.acquire) == .waiting) try io.sleep(.fromMilliseconds(1), .awake);
         if (f.state.load(.acquire) != .fetched) {

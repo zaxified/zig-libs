@@ -41,7 +41,7 @@ const Case = struct {
     resume_: bool = false,
     early: bool = false,
     connections: usize = 1,
-    /// Who changes keys. quic-go does it by itself after 100 packets, whatever is asked for.
+    /// Who changes keys first. quic-go does it by itself after 100 packets, if we have not.
     update: enum { nobody, ours, theirs } = .nobody,
     chacha20: bool = false,
     v2: bool = false,
@@ -55,6 +55,7 @@ const many = blk: {
     break :blk x;
 };
 const two = [_][]const u8{ "5000-1", "5000-2" };
+const small_first = [_][]const u8{ "1000-1", "1000-2", "1000-3", "1000-4", "1000-5", "1000-6", "1000-7", "1000-8", "3000000" };
 
 const cases = blk: {
     var all: []const Case = &.{};
@@ -67,7 +68,7 @@ const cases = blk: {
             .{ .peer = peer, .ours = ours, .what = "retry", .retry = true },
             .{ .peer = peer, .ours = ours, .what = "resumption", .files = &two, .resume_ = true, .connections = 2 },
             .{ .peer = peer, .ours = ours, .what = "zerortt", .files = &two, .resume_ = true, .early = true, .connections = 2 },
-            .{ .peer = peer, .ours = ours, .what = "keyupdate", .files = &.{"3000000"}, .update = .ours },
+            .{ .peer = peer, .ours = ours, .what = "keyupdate", .files = if (ours == .server) &.{"3000000"} else &small_first, .update = .ours },
             .{ .peer = peer, .ours = ours, .what = "multiconnect", .files = &many, .connections = 30 },
             .{ .peer = peer, .ours = ours, .what = "v2", .v2 = true },
             .{ .peer = peer, .ours = ours, .what = "loss", .files = &.{ "300000-1", "300000-2" }, .lossy = true },
@@ -204,7 +205,8 @@ const Lab = struct {
             tally.early.load(load) != (if (c.early) again else 0) or
             tally.retried.load(load) != (if (c.retry) n else 0) or
             tally.second_version.load(load) != (if (c.v2) n else 0) or
-            (c.update != .nobody and tally.updates.load(load) == 0))
+            (c.update != .nobody and tally.updates.load(load) == 0) or
+            tally.own_updates.load(load) != (if (c.update == .ours) n else 0))
         {
             std.debug.print("     {any}\n", .{tally});
             return error.WrongFacts;
@@ -307,7 +309,7 @@ const Lab = struct {
                 .version = if (c.v2) .v2 else .v1,
                 .names = names,
                 .got = got,
-                .update_at = if (c.update == .ours) 1_000_000 else 0,
+                .update = c.update == .ours,
             };
             if (!g.post(0, &f.task)) return error.Unexpected;
             // Until then `f` belongs to the worker.
@@ -328,10 +330,10 @@ const Lab = struct {
             const again = i != 0;
             for (got, names) |*x, name| if (!std.mem.eql(u8, x.items, try content(l.arena, name))) return error.FileDiffers;
             if (info.did_resume != (c.resume_ and again) or f.early != (c.early and again) or f.early_refused or f.retried != c.retry or
-                f.negotiated != (if (c.v2) quic.Version.v2 else .v1) or (c.update == .ours and f.updates == 0) or
+                f.negotiated != (if (c.v2) quic.Version.v2 else .v1) or f.own_update != (c.update == .ours) or
                 (c.chacha20 and info.cipher_suite != .CHACHA20_POLY1305_SHA256))
             {
-                std.debug.print("     resumed {} early {} refused {} retried {} version {t} updates {d} suite {t}\n", .{ info.did_resume, f.early, f.early_refused, f.retried, f.negotiated, f.updates, info.cipher_suite });
+                std.debug.print("     resumed {} early {} refused {} retried {} version {t} updates {d} own {} suite {t}\n", .{ info.did_resume, f.early, f.early_refused, f.retried, f.negotiated, f.updates, f.own_update, info.cipher_suite });
                 return error.WrongFacts;
             }
         }
