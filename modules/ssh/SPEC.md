@@ -376,7 +376,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   type here). **Stack:** signing zeroes 256 KiB and loading 320 KiB of stack (a local array each; std's
   ML-DSA frames reach about as deep), so a thread, fiber or `std.Io` task that serves or loads a hybrid
   host key (every KEX reply, every client `publickey` signature, `HostKey.fromOpenSSH`) needs at least
-  512 KiB of free stack; the other key types stay under 130 KiB.
+  512 KiB of free stack. An RSA key needs more to load (the `rsa` module's clearing): `HostKey.fromOpenSSH`
+  reaches 627 KiB, signing 164 KiB (x86_64 ReleaseFast, 2026-12-25, unencrypted key). Ed25519 and ECDSA keys load in
+  about 128 KiB and sign in under 30 KiB.
 - **OpenSSH certificates (`certs.zig`).** `PROTOCOL.certkeys` v01 for every key type above (the
   `ssh-mldsa44-ed25519` certificate type is `ssh-mldsa44-ed25519-cert`, without the `-v01@openssh.com`
   suffix of the older types: that is what OpenSSH 10.6p2's `ssh -Q key` lists and `ssh-keygen -s` writes,
