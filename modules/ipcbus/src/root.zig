@@ -54,12 +54,18 @@ pub const TransportError = error{
     PeerCredFailed,
     /// The peer closed the connection before the expected bytes arrived.
     EndOfStream,
+    /// The calling task was canceled while the call waited. Only with an `io` (`Server.io`, `Options.io`).
+    Canceled,
 };
 
 /// Scratch buffer size for the per-connection framing reader/writer. Any frame
 /// larger than this streams straight through (the `std.Io` reader/writer spill
 /// past their buffer), so this only bounds syscall batching, not message size.
 const io_buf_size = 4096;
+
+/// How long a wait that `std.Io` has no operation for (room in a socket, the poll set of a `Mux`) sleeps before it
+/// looks for a cancel again. Reads and accepts do not wait like this: they are `std.Io` operations, woken at once.
+const cancel_slice_ms = 20;
 
 fn closeFd(fd: Fd) void {
     _ = linux.close(fd);
@@ -99,6 +105,17 @@ pub fn connectUnix(path: [:0]const u8) TransportError!Fd {
     if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS)
         return error.ConnectFailed;
     return fd;
+}
+
+/// `connectUnix` as an `std.Io` call: a connect that waits for room in the backlog can be canceled.
+fn connectUnixIo(io: std.Io, path: [:0]const u8) TransportError!Fd {
+    if (!usablePath(path)) return error.ConnectFailed;
+    const address: std.Io.net.UnixAddress = .{ .path = path };
+    return io.vtable.netConnectUnix(io.userdata, &address) catch |e| switch (e) {
+        error.Canceled => error.Canceled,
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => error.SocketFailed,
+        else => error.ConnectFailed,
+    };
 }
 
 /// Bind + listen a unix socket at `path`. `CLOEXEC` is critical: an owner that
@@ -148,6 +165,9 @@ fn removeStaleSocket(path: [:0]const u8) TransportError!void {
 
 /// Per-call options for `Client.requestWithOptions` / `Server.handleOneWithOptions`.
 pub const Options = struct {
+    /// With an `Io`, the waits of the call are cancelation points of the calling task: the call returns
+    /// `error.Canceled`. Null (the default): raw blocking system calls, which a cancel does not interrupt.
+    io: ?std.Io = null,
     /// Total budget in milliseconds for the whole call after the connection
     /// exists (client: write request + read reply; server: read request,
     /// dispatch is NOT counted but the reply write is, from the same start).
@@ -183,38 +203,76 @@ const Deadline = struct {
 
 /// Wait until `fd` is ready for `events` (a hang-up/error also counts as
 /// ready: the following read/write reports it). `error.Timeout` on expiry.
-fn waitReady(fd: Fd, events: i16, deadline: Deadline) TransportError!void {
+/// With `io`, a cancel of the calling task ends the wait within `cancel_slice_ms`.
+fn waitReady(io: ?std.Io, fd: Fd, events: i16, deadline: Deadline) TransportError!void {
     while (true) {
+        var wait_ms = deadline.pollMs();
+        if (io) |i| {
+            try i.checkCancel();
+            if (wait_ms < 0 or wait_ms > cancel_slice_ms) wait_ms = cancel_slice_ms;
+        }
         var pfd = [1]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-        const rc = linux.poll(&pfd, 1, deadline.pollMs());
+        const rc = linux.poll(&pfd, 1, wait_ms);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             else => return error.ReadFailed,
         }
         if (rc == 0) {
-            if (deadline.end_ns == null) continue; // cannot happen with -1
-            return error.Timeout;
+            const end = deadline.end_ns orelse continue;
+            if (Deadline.nowNs() >= end) return error.Timeout;
+            continue;
         }
         return;
     }
 }
 
-/// Write every byte of `bytes` to `fd`, retrying short writes and `EINTR`.
-pub fn writeAllFd(fd: Fd, bytes: []const u8) TransportError!void {
-    return writeAllFdDeadline(fd, bytes, .{});
+/// `read(2)` as an `std.Io` operation: a cancel of the calling task wakes it at once.
+fn readIo(io: std.Io, fd: Fd, dest: []u8, deadline: Deadline) TransportError!usize {
+    var data = [1][]u8{dest};
+    const op: std.Io.Operation = .{ .file_read_streaming = .{
+        .file = .{ .handle = fd, .flags = .{ .nonblocking = false } },
+        .data = &data,
+    } };
+    const timeout: std.Io.Timeout = if (deadline.end_ns) |end|
+        .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(end -| Deadline.nowNs()) } }
+    else
+        .none;
+    const result = io.operateTimeout(op, timeout) catch |e| return switch (e) {
+        error.Canceled => error.Canceled,
+        error.Timeout => error.Timeout,
+        else => error.ReadFailed,
+    };
+    return result.file_read_streaming catch |e| switch (e) {
+        error.EndOfStream => error.EndOfStream,
+        else => error.ReadFailed,
+    };
 }
 
-fn writeAllFdDeadline(fd: Fd, bytes: []const u8, deadline: Deadline) TransportError!void {
+/// Write every byte of `bytes` to `fd`, retrying short writes and `EINTR`.
+pub fn writeAllFd(fd: Fd, bytes: []const u8) TransportError!void {
+    return writeAllFdDeadline(null, fd, bytes, .{});
+}
+
+fn writeAllFdDeadline(io: ?std.Io, fd: Fd, bytes: []const u8, deadline: Deadline) TransportError!void {
     var off: usize = 0;
     while (off < bytes.len) {
-        if (deadline.end_ns != null) {
-            // Never block in write(2): wait for room, then send without blocking.
-            waitReady(fd, linux.POLL.OUT, deadline) catch |e| return if (e == error.Timeout) e else error.WriteFailed;
+        if (deadline.end_ns != null or io != null) {
+            // Never block in write(2): wait for room, then send without blocking. With an `io` the send comes first
+            // and the wait only when the socket is full, so a write that fits costs one system call.
+            if (io == null) waitReady(null, fd, linux.POLL.OUT, deadline) catch |e|
+                return if (e == error.Timeout) e else error.WriteFailed;
             const rc = linux.sendto(fd, bytes.ptr + off, bytes.len - off, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
-                .INTR, .AGAIN => continue,
+                .INTR => continue,
+                .AGAIN => {
+                    if (io != null) waitReady(io, fd, linux.POLL.OUT, deadline) catch |e| return switch (e) {
+                        error.Timeout, error.Canceled => e,
+                        else => error.WriteFailed,
+                    };
+                    continue;
+                },
                 else => return error.WriteFailed,
             }
             if (rc == 0) return error.WriteFailed;
@@ -283,6 +341,10 @@ pub const FdReader = struct {
     /// and `timed_out` is set (std.Io.Reader cannot carry a custom error).
     deadline: Deadline = .{},
     timed_out: bool = false,
+    /// With an `Io`, a cancel of the calling task ends a read: `error.ReadFailed` and `canceled` set. The cancel
+    /// is consumed, so the owner returns `error.Canceled` (or calls `io.recancel()`).
+    io: ?std.Io = null,
+    canceled: bool = false,
 
     pub fn init(fd: Fd, buffer: []u8) FdReader {
         return .{
@@ -299,9 +361,21 @@ pub const FdReader = struct {
     fn stream(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *FdReader = @alignCast(@fieldParentPtr("interface", io_r));
         const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        if (self.io) |io| {
+            const n = readIo(io, self.fd, dest, self.deadline) catch |e| switch (e) {
+                error.EndOfStream => return error.EndOfStream,
+                else => {
+                    if (e == error.Timeout) self.timed_out = true;
+                    if (e == error.Canceled) self.canceled = true;
+                    return error.ReadFailed;
+                },
+            };
+            io_w.advance(n);
+            return n;
+        }
         while (true) {
             if (self.deadline.end_ns != null) {
-                waitReady(self.fd, linux.POLL.IN, self.deadline) catch |e| {
+                waitReady(null, self.fd, linux.POLL.IN, self.deadline) catch |e| {
                     if (e == error.Timeout) self.timed_out = true;
                     return error.ReadFailed;
                 };
@@ -328,6 +402,9 @@ pub const FdWriter = struct {
     /// Optional deadline; see `FdReader.deadline`.
     deadline: Deadline = .{},
     timed_out: bool = false,
+    /// See `FdReader.io`; a write that needs a socket, like one with a deadline.
+    io: ?std.Io = null,
+    canceled: bool = false,
 
     pub fn init(fd: Fd, buffer: []u8) FdWriter {
         return .{
@@ -340,8 +417,9 @@ pub const FdWriter = struct {
     }
 
     fn put(self: *FdWriter, bytes: []const u8) std.Io.Writer.Error!void {
-        writeAllFdDeadline(self.fd, bytes, self.deadline) catch |e| {
+        writeAllFdDeadline(self.io, self.fd, bytes, self.deadline) catch |e| {
             if (e == error.Timeout) self.timed_out = true;
+            if (e == error.Canceled) self.canceled = true;
             return error.WriteFailed;
         };
     }
@@ -412,6 +490,9 @@ pub const Server = struct {
     own_uid: u32 = 0,
     /// The socket file `listen` created; `deinit` removes no other.
     bound: ?FileId = null,
+    /// With an `Io`, `acceptOne` and `Mux.step` are cancelation points of the calling task and return
+    /// `error.Canceled`. Set it after `listen`. Null (the default): a cancel does not interrupt them.
+    io: ?std.Io = null,
     /// Number of connections `acceptOne` has refused (and closed) so far.
     refused: u64 = 0,
 
@@ -445,6 +526,13 @@ pub const Server = struct {
 
     /// Accept one connection with no credential check (internal building block).
     fn acceptRaw(self: *Server) TransportError!Fd {
+        if (self.io) |io| {
+            const socket = io.vtable.netAccept(io.userdata, self.listen_fd, {}) catch |e| return switch (e) {
+                error.Canceled => error.Canceled,
+                else => error.AcceptFailed,
+            };
+            return socket.handle;
+        }
         while (true) {
             const rc = linux.accept4(self.listen_fd, null, null, linux.SOCK.CLOEXEC);
             switch (linux.errno(rc)) {
@@ -536,8 +624,9 @@ pub const Server = struct {
         var rbuf: [io_buf_size]u8 = undefined;
         var fr = FdReader.init(conn_fd, &rbuf);
         fr.deadline = deadline;
+        fr.io = opts.io;
         const req = framing.readFrameAlloc(&fr.interface, gpa, limits) catch |e|
-            return if (fr.timed_out) error.Timeout else e;
+            return if (fr.canceled) error.Canceled else if (fr.timed_out) error.Timeout else e;
         defer gpa.free(req);
 
         const reply = try dispatch(ctx, req, gpa);
@@ -545,10 +634,11 @@ pub const Server = struct {
         var wbuf: [io_buf_size]u8 = undefined;
         var fw = FdWriter.init(conn_fd, &wbuf);
         fw.deadline = deadline;
+        fw.io = opts.io;
         framing.writeFrame(&fw.interface, reply, limits) catch |e|
-            return if (fw.timed_out) error.Timeout else e;
+            return if (fw.canceled) error.Canceled else if (fw.timed_out) error.Timeout else e;
         fw.interface.flush() catch |e|
-            return if (fw.timed_out) error.Timeout else e;
+            return if (fw.canceled) error.Canceled else if (fw.timed_out) error.Timeout else e;
     }
 };
 
@@ -603,7 +693,7 @@ pub const Mux = struct {
 
     const accept_retry_ms = 100;
 
-    pub const StepError = error{ OutOfMemory, PollFailed };
+    pub const StepError = error{ OutOfMemory, PollFailed, Canceled };
 
     pub fn init(gpa: std.mem.Allocator, server: *Server, opts: MuxOptions) std.mem.Allocator.Error!Mux {
         const n: usize = @max(opts.max_conns, 1);
@@ -638,7 +728,9 @@ pub const Mux = struct {
     /// `dispatch(ctx, req, scratch) ![]const u8` is `Server.handleOne`'s callback; `scratch` is
     /// `arena.allocator()` and the arena is reset after each request once the reply is copied. An
     /// error from `dispatch` closes that one connection (no reply, counted in `failed`); it does
-    /// not stop the loop.
+    /// not stop the loop. The one exception is `error.Canceled` from `dispatch`: the connection is dropped
+    /// (counted in `failed`) and `step` returns it, because a swallowed cancel never comes again. With
+    /// `Server.io` set, the wait itself is a cancelation point as well.
     pub fn step(
         self: *Mux,
         ctx: anytype,
@@ -659,7 +751,7 @@ pub const Mux = struct {
                 if (wait_ms < 0 or left < wait_ms) wait_ms = left;
             }
         }
-        const rc = linux.poll(self.pfds.ptr, @intCast(self.pfds.len), wait_ms);
+        const rc = try self.pollSet(wait_ms);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => return 0,
@@ -689,6 +781,21 @@ pub const Mux = struct {
             };
         }
         return dispatched;
+    }
+
+    /// `poll(2)` over the set for at most `wait_ms` (-1 = no bound). With `Server.io` the wait is cut into
+    /// `cancel_slice_ms` pieces with a cancelation point before each.
+    fn pollSet(self: *Mux, wait_ms: i32) StepError!usize {
+        const io = self.server.io orelse return linux.poll(self.pfds.ptr, @intCast(self.pfds.len), wait_ms);
+        const end: Deadline = .after(if (wait_ms < 0) null else @intCast(wait_ms));
+        while (true) {
+            try io.checkCancel();
+            var slice = end.pollMs();
+            if (slice < 0 or slice > cancel_slice_ms) slice = cancel_slice_ms;
+            const rc = linux.poll(self.pfds.ptr, @intCast(self.pfds.len), slice);
+            if (linux.errno(rc) != .SUCCESS or rc != 0) return rc;
+            if (end.end_ns) |t| if (Deadline.nowNs() >= t) return rc;
+        }
     }
 
     fn acceptOneNonBlocking(self: *Mux) StepError!void {
@@ -759,7 +866,8 @@ pub const Mux = struct {
                 return false;
             } orelse continue;
             defer _ = arena.reset(.retain_capacity);
-            const reply = dispatch(ctx, frame, arena.allocator()) catch {
+            const reply = dispatch(ctx, frame, arena.allocator()) catch |e| {
+                if (e == error.Canceled) return error.Canceled; // the errdefer counts and drops it
                 self.failed +|= 1;
                 self.drop(c);
                 return true;
@@ -835,23 +943,25 @@ pub const Client = struct {
         limits: framing.Limits,
         opts: Options,
     ) ![]u8 {
-        const fd = try connectUnix(path);
+        const fd = if (opts.io) |io| try connectUnixIo(io, path) else try connectUnix(path);
         defer closeFd(fd);
         const deadline = Deadline.after(opts.timeout_ms);
 
         var wbuf: [io_buf_size]u8 = undefined;
         var fw = FdWriter.init(fd, &wbuf);
         fw.deadline = deadline;
+        fw.io = opts.io;
         framing.writeFrame(&fw.interface, req, limits) catch |e|
-            return if (fw.timed_out) error.Timeout else e;
+            return if (fw.canceled) error.Canceled else if (fw.timed_out) error.Timeout else e;
         fw.interface.flush() catch |e|
-            return if (fw.timed_out) error.Timeout else e;
+            return if (fw.canceled) error.Canceled else if (fw.timed_out) error.Timeout else e;
 
         var rbuf: [io_buf_size]u8 = undefined;
         var fr = FdReader.init(fd, &rbuf);
         fr.deadline = deadline;
+        fr.io = opts.io;
         return framing.readFrame(&fr.interface, reply_buf, limits) catch |e|
-            return if (fr.timed_out) error.Timeout else e;
+            return if (fr.canceled) error.Canceled else if (fr.timed_out) error.Timeout else e;
     }
 };
 
@@ -1528,7 +1638,7 @@ test "mutation 2026-11-25: writeAllFd continues from the right offset across sho
         try testing.expect(linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) == .SUCCESS);
         var ctx = DrainCtx{ .fd = fds[1], .n = n };
         const th = try std.Thread.spawn(.{}, drainVerify, .{&ctx});
-        if (with_deadline) try writeAllFdDeadline(fds[0], data, Deadline.after(20_000)) else try writeAllFd(fds[0], data);
+        if (with_deadline) try writeAllFdDeadline(null, fds[0], data, Deadline.after(20_000)) else try writeAllFd(fds[0], data);
         th.join();
         closeFd(fds[0]);
         closeFd(fds[1]);
@@ -2176,4 +2286,137 @@ test "Mux step: out of memory drops the connection it was reading; a failed acce
     _ = try mux.step({}, hugeReplyDispatch, &arena, -1); // would block for ever without the cap
     try testing.expectEqual(@as(Fd, -1), mux.pfds[0].fd);
     try testing.expect(!mux.accept_starved);
+}
+
+// ── cancel ───────────────────────────────────────────────────────────────────
+// Each body blocks on a peer that never acts; only the cancel can end it (a
+// wait that ignores it hangs the test until the runner's watchdog).
+
+/// Run `body(args)` in a task, cancel it once it has had time to block, and give its result.
+fn cancelBlocked(comptime body: anytype, args: anytype) !@typeInfo(@TypeOf(body)).@"fn".return_type.? {
+    const io = testing.io;
+    var task = try io.concurrent(body, args);
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    return task.cancel(io);
+}
+
+fn testSocketPair() ![2]Fd {
+    var fds: [2]Fd = undefined;
+    try testing.expect(linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) == .SUCCESS);
+    return fds;
+}
+
+test "cancel: acceptOne with an io ends with error.Canceled" {
+    var path_buf: [96]u8 = undefined;
+    var srv = try Server.listen(testSocketPath(&path_buf));
+    defer srv.deinit();
+    srv.io = testing.io;
+    const Body = struct {
+        fn run(server: *Server) TransportError!Fd {
+            return server.acceptOne();
+        }
+    };
+    try testing.expectError(error.Canceled, try cancelBlocked(Body.run, .{&srv}));
+    // The server is still usable: a client that comes now is accepted.
+    const client = try connectUnix(srv.path);
+    defer closeFd(client);
+    const conn = try srv.acceptOne();
+    defer closeFd(conn);
+    try testing.expect(try isCloexec(conn));
+}
+
+test "cancel: handleOne waiting for a silent peer, with and without a deadline" {
+    for ([_]?u32{ null, 60_000 }) |timeout_ms| {
+        const fds = try testSocketPair();
+        defer closeFd(fds[1]);
+        const Body = struct {
+            fn run(fd: Fd, ms: ?u32) !void {
+                return Server.handleOneWithOptions(fd, {}, echoDispatch, testing.allocator, .{}, .{ .io = testing.io, .timeout_ms = ms });
+            }
+        };
+        try testing.expectError(error.Canceled, try cancelBlocked(Body.run, .{ fds[0], timeout_ms }));
+    }
+}
+
+test "cancel: a client request no server answers" {
+    var path_buf: [96]u8 = undefined;
+    var srv = try Server.listen(testSocketPath(&path_buf));
+    defer srv.deinit(); // nobody accepts: the connect succeeds from the backlog, the reply never comes
+    const Body = struct {
+        fn run(path: [:0]const u8) !void {
+            var reply: [16]u8 = undefined;
+            _ = try Client.requestWithOptions(path, "ping", &reply, .{}, .{ .io = testing.io });
+        }
+    };
+    try testing.expectError(error.Canceled, try cancelBlocked(Body.run, .{srv.path}));
+}
+
+test "cancel: a write a peer does not drain" {
+    const fds = try testSocketPair();
+    defer closeFd(fds[0]);
+    defer closeFd(fds[1]);
+    const data = try testing.allocator.alloc(u8, 4 << 20);
+    defer testing.allocator.free(data);
+    @memset(data, 'w');
+    const Body = struct {
+        fn run(fd: Fd, bytes: []const u8) !void {
+            var buf: [64]u8 = undefined;
+            var fw = FdWriter.init(fd, &buf);
+            fw.io = testing.io;
+            try testing.expectError(error.WriteFailed, fw.interface.writeAll(bytes));
+            try testing.expect(fw.canceled);
+            try testing.expect(!fw.timed_out);
+        }
+    };
+    try (try cancelBlocked(Body.run, .{ fds[0], data }));
+}
+
+test "cancel: Mux.step waiting with no bound, and a dispatch that was canceled" {
+    var path_buf: [96]u8 = undefined;
+    var srv = try Server.listen(testSocketPath(&path_buf));
+    defer srv.deinit();
+    srv.io = testing.io;
+    var mux = try Mux.init(testing.allocator, &srv, .{});
+    defer mux.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Body = struct {
+        fn run(m: *Mux, a: *std.heap.ArenaAllocator) Mux.StepError!usize {
+            return m.step({}, echoDispatch, a, -1);
+        }
+        fn canceled(_: void, _: []const u8, _: std.mem.Allocator) anyerror![]const u8 {
+            return error.Canceled;
+        }
+    };
+    try testing.expectError(error.Canceled, try cancelBlocked(Body.run, .{ &mux, &arena }));
+    // A bounded wait still returns by itself.
+    try testing.expectEqual(@as(usize, 0), try mux.step({}, echoDispatch, &arena, 30));
+
+    const client = try connectUnix(srv.path);
+    defer closeFd(client);
+    var wbuf: [64]u8 = undefined;
+    var fw = FdWriter.init(client, &wbuf);
+    try framing.writeFrame(&fw.interface, "x", .{});
+    try fw.interface.flush();
+    _ = try mux.step({}, Body.canceled, &arena, 1000); // accepts
+    try testing.expectError(error.Canceled, mux.step({}, Body.canceled, &arena, 1000));
+    try testing.expectEqual(@as(u64, 1), mux.failed);
+    try testing.expectEqual(@as(usize, 0), mux.open);
+}
+
+test "cancel: with an io a round trip, a timeout and a refused connect behave as without" {
+    var path_buf: [96]u8 = undefined;
+    var srv = try Server.listen(testSocketPath(&path_buf));
+    defer srv.deinit();
+    const path = srv.path;
+    const opts: Options = .{ .io = testing.io, .timeout_ms = 5000 };
+    var reply: [16]u8 = undefined;
+    // Nobody accepts yet: the deadline ends the wait as it does without an io.
+    try testing.expectError(error.Timeout, Client.requestWithOptions(path, "ping", &reply, .{}, .{ .io = testing.io, .timeout_ms = 20 }));
+    srv.io = testing.io;
+    const thread = try std.Thread.spawn(.{}, echoServerLoop, .{ &srv, 3 }); // the abandoned one above, then two
+    defer thread.join();
+    try testing.expectEqualStrings("ping", try Client.requestWithOptions(path, "ping", &reply, .{}, opts));
+    try testing.expectEqualStrings("pong", try Client.requestWithOptions(path, "pong", &reply, .{}, .{ .io = testing.io }));
+    try testing.expectError(error.ConnectFailed, Client.requestWithOptions("/nonexistent/ipcbus.sock", "p", &reply, .{}, opts));
 }

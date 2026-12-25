@@ -59,6 +59,12 @@ const r2 = try ipcbus.Client.requestWithOptions(path, req_bytes, &reply_buf, .{}
 const pc = try ipcbus.peerCred(conn);                // .pid, .uid, .gid (SO_PEERCRED)
 try ipcbus.Server.handleOneWithOptions(conn, ctx, dispatch, arena.allocator(), .{}, .{ .timeout_ms = 2000 });
 
+// ── cancel ──
+// With an io the waits are cancelation points of the calling task: the call returns error.Canceled.
+srv.io = io;                                        // acceptOne, Mux.step
+const r3 = try ipcbus.Client.requestWithOptions(path, req_bytes, &reply_buf, .{}, .{ .io = io });
+try ipcbus.Server.handleOneWithOptions(conn, ctx, dispatch, arena.allocator(), .{}, .{ .io = io });
+
 // ── in-memory scratch bus (owner thread only) ──
 var bus = ipcbus.Bus(64).init(gpa);   // cap = 64 keys, evicts when full
 defer bus.deinit();
@@ -76,6 +82,9 @@ price that any peer able to connect gets to impose.
 The raw transport helpers (`unixAddr`, `connectUnix`, `listenUnix`,
 `writeAllFd`, `readExact`) and the `FdReader`/`FdWriter` `std.Io` adapters over
 a socket fd are also exported for callers that need to build their own loop.
+
+Without an `io` (the default) every wait is a raw blocking system call that a cancel does not interrupt: it ends at
+its deadline or with the peer. See SPEC *Design & invariants* for which waits are woken at once.
 
 ## Bus semantics
 
