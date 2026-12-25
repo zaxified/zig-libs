@@ -595,7 +595,7 @@ pub fn costSearch(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     while (g < case.below) : (g += case.stride) _ = try set.add(gpa, @intCast(g));
 
     // memory the run holds is the allocator's own cost: not the debug one's
-    const fast = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    const fast = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator; // global-alloc-ok: test file, called by its tests only
     variation.test_work = 0;
     const t0 = cpuNs();
     const out = fs.subset(fast, &font, &set, case.opts);
