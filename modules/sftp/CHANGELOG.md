@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
+  `rename`, `posix-rename` and `hardlink` of a link whose text would lead out
+  of the served directory at its new place. A client could make such a link
+  from a good one. Links inside a moved directory are not checked (README).
+- **2026-12-25** — `DirectoryFs.Options.allow_symlinks`, default on; off, the
+  client makes no link.
 - **2026-12-25** — Fix: `DirectoryFs` with `change_owner` no longer ends the
   process when a SETSTAT or LSETSTAT carries an owner (`Dir.setFileOwner` of
   std 0.17.1 panics; the module calls `fchownat` itself). Outside Linux it

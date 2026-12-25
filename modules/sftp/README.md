@@ -81,8 +81,16 @@ the server refuses as unsupported, and does not announce. The example has one
 of six functions.
 
 **`DirectoryFs`** shows the client the directory as `/`. A link that stays
-inside works; one that is absolute or climbs out is `PermissionDenied`, and the
-client cannot make one. Only regular files are opened. Setuid, setgid and
+inside works; one that is absolute or climbs out is `PermissionDenied`.
+`symlink`, `rename`, `posix-rename` and `hardlink` make no link that leads out
+and move none to where it would. **A directory that is moved is not looked
+into**: links inside it that were good can lead out afterwards. This server
+still refuses them, but another program on the host that follows links does
+not. Where there is such a program (a web server, a backup that follows links),
+set `.allow_symlinks = false`: the client then makes no link, neither with
+`symlink` nor as a hard link to one. Links that are there already stay and can
+still be moved with their directory, so it helps only where the tree starts
+without them. Only regular files are opened. Setuid, setgid and
 sticky bits and changes of the owner are off unless you allow them. On Windows
 and WASI `init` returns `UnsupportedPlatform`. It does not replace a user of
 its own for the process, and it does not limit how much a client may store:

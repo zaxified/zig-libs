@@ -327,10 +327,10 @@ test "nothing outside the directory is reached" {
     var source: Reader = .fixed("new");
     _ = try c.uploadFile("dangling", &source, .{}, .{});
     try b.expectFile("a/new", "new");
-    // A link that leads out can still be looked at, renamed and removed.
+    // A link that leads out can still be looked at and removed, not moved.
     try testing.expectEqual(wire.Attributes.Kind.symlink, (try c.lstat("out")).kind());
-    try c.rename("out", "moved");
-    try c.remove("moved");
+    try testing.expectError(error.PermissionDenied, c.rename("out", "moved"));
+    try c.remove("out");
     // The root itself.
     for ([_][]const u8{ "/", "", "..", "a/.." }) |path| {
         try testing.expectError(error.PermissionDenied, c.rmdir(path));
@@ -399,6 +399,58 @@ test "owners: setstat and lsetstat change them, of a link or of what it leads to
     try testing.expectError(error.NoSuchFile, c.setstat("none", .{ .owner = .{ .uid = uid, .gid = gid } }));
     // Giving a file away is for root.
     if (uid != 0) try testing.expectError(error.PermissionDenied, c.setstat("f", .{ .owner = .{ .uid = 0, .gid = gid } }));
+}
+
+test "a link does not move to where it would lead out" {
+    if (no_directory_fs) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.init(.{}, .{});
+    defer b.deinit();
+    const c = &b.client;
+    const root = b.fs.root;
+    try root.createDirPath(io, "a/b");
+    try root.createDirPath(io, "c/d");
+    try root.writeFile(io, .{ .sub_path = "f", .data = "in" });
+    // Good where it is made: two directories up is the served one.
+    try c.symlink("../../secret", "a/b/l");
+    for ([_][]const u8{ "a/l", "l" }) |new| {
+        try testing.expectError(error.PermissionDenied, c.rename("a/b/l", new));
+        try testing.expectError(error.PermissionDenied, c.posixRename("a/b/l", new));
+        try testing.expectError(error.PermissionDenied, c.hardlink("a/b/l", new));
+        try testing.expectError(error.FileNotFound, root.statFile(io, new, .{ .follow_symlinks = false }));
+    }
+    // At the same depth or deeper it may.
+    try c.hardlink("a/b/l", "c/d/hard");
+    try c.rename("a/b/l", "c/d/moved");
+    try c.posixRename("c/d/moved", "a/b/l");
+    // What is no link moves as before.
+    try c.rename("f", "a/b/f");
+    try c.posixRename("a/b/f", "f");
+    // Nor does an absolute link that was there before.
+    try root.symLink(io, "/nowhere", "a/abs", .{});
+    try testing.expectError(error.PermissionDenied, c.rename("a/abs", "a/abs2"));
+    try testing.expectError(error.PermissionDenied, c.hardlink("a/abs", "a/abs2"));
+}
+
+test "symlinks switched off: none is made, neither by a hard link" {
+    if (no_directory_fs) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.init(.{ .allow_symlinks = false }, .{});
+    defer b.deinit();
+    const c = &b.client;
+    const root = b.fs.root;
+    try root.writeFile(io, .{ .sub_path = "f", .data = "in" });
+    try root.symLink(io, "f", "l", .{});
+    try testing.expectError(error.PermissionDenied, c.symlink("f", "new"));
+    try testing.expectError(error.PermissionDenied, c.hardlink("l", "new"));
+    try testing.expectError(error.FileNotFound, root.statFile(io, "new", .{ .follow_symlinks = false }));
+    // A file is linked, and a link that was there is used, moved and removed.
+    try c.hardlink("f", "hard");
+    const got = try b.download("l");
+    defer gpa.free(got);
+    try testing.expectEqualStrings("in", got);
+    try c.rename("l", "l2");
+    try c.remove("l2");
 }
 
 /// `std.testing.io` with a hand in it: right before a chosen call of a chosen

@@ -143,7 +143,13 @@ served directory, since a directory's own `..` may have moved.
   `PermissionDenied`, even when it would come back in. `..` in the client's own
   path stops at `/`.
 - `symlink` makes only links whose text cannot lead out from where they are
-  made. Moved elsewhere, such a link may lead out; the walk refuses it then.
+  made, and `rename`, `posix-rename` and `hardlink` of a link apply the same
+  rule at the new place (`PermissionDenied`, for a link that was there before
+  too). **The links inside a directory that is moved are not checked**: that
+  would take a scan of the whole subtree, and could not be held against a
+  second session. Such a link may lead out; the walk refuses it then, other
+  programs on the host follow it. `allow_symlinks = false` keeps the client
+  from making links.
 - `rename` must not replace a file (draft 6.5). It is done as link and unlink
   where there is no call for it, `posix-rename` replaces.
 - What is left open: a hard link or a mount inside the directory is inside; a
