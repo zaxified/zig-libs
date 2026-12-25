@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Tests (no code change): interop with netopeer2 2.1.49 over TLS, SSH and Call Home
+  (`src/peer_test.zig`, `tools/netopeer2_interop.py`).
 - **2026-12-25** — Documentation (no code change): over TLS a wait is bounded by `deadline.run` or a socket shutdown,
   not by the read-timeout recipe; a `HostKeyPin` serves one connection; `connectTls` requires the client certificate
   option, it cannot make the server ask for it.
