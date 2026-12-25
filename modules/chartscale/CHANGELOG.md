@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Linear.invert` (a position back to a value, to the places of the ticks or those asked
+  for, clamped or not).
+- **2026-12-25** — ADDITIVE: `Band.initRound`, bands on whole pixels (d3 `rangeRound`).
+- **2026-12-25** — ADDITIVE: time axes finer than a day: `clockStep`, `clockTicks`, `seconds` (1 s to 12 h).
+- **2026-12-25** — ADDITIVE: logarithmic axes, base 10: `logTicks` (exact decimals) and `Log.pos`.
 - **2026-12-23** — Fix: the module did not compile for arm64 (nor riscv64): LLVM cannot convert a 256-bit integer to a
   float there. `Linear.pos` takes the distance of two values in 128 bits; same answers.
 - **2026-12-23** — Performance: `ticks`, `nice`, `Step.at` and `Linear.pos` work in machine words where the ends are
