@@ -384,13 +384,16 @@ pub fn limitAddressSpace(bytes: linux.rlim_t) RlimitError!void {
 
 /// `struct landlock_ruleset_attr` — the set of access rights this ruleset will
 /// *handle* (i.e. deny unless a rule re-allows). ABI 4 appended
-/// `handled_access_net`, ABI 6 `scoped`. The size handed to the kernel is the
+/// `handled_access_net`, ABI 6 `scoped`, ABI 10 the three `quiet_*` masks. The size handed to the kernel is the
 /// prefix the running ABI knows (`attrSizeForAbi`), so an older kernel never
 /// sees a field it would have to reject.
 const RulesetAttr = extern struct {
     handled_access_fs: u64,
     handled_access_net: u64 = 0,
     scoped: u64 = 0,
+    quiet_access_fs: u64 = 0,
+    quiet_access_net: u64 = 0,
+    quiet_scoped: u64 = 0,
 };
 
 /// `struct landlock_net_port_attr` — NOT packed in the UAPI (two u64s, 16 bytes).
@@ -411,11 +414,13 @@ const PathBeneathAttr = extern struct {
 const landlock_rule_path_beneath: u32 = 1;
 const landlock_rule_net_port: u32 = 2;
 const landlock_create_ruleset_version: u32 = 1 << 0;
+const landlock_add_rule_quiet: u32 = 1 << 0; // ABI 10+
 
 /// Bytes of `RulesetAttr` a given ABI understands: `handled_access_fs` from
-/// ABI 1, `+ handled_access_net` from 4, `+ scoped` from 6.
+/// ABI 1, `+ handled_access_net` from 4, `+ scoped` from 6, `+ quiet_*` from 10.
 fn attrSizeForAbi(abi: i32) usize {
-    if (abi >= 6) return @sizeOf(RulesetAttr);
+    if (abi >= 10) return @sizeOf(RulesetAttr);
+    if (abi >= 6) return @offsetOf(RulesetAttr, "quiet_access_fs");
     if (abi >= 4) return @offsetOf(RulesetAttr, "scoped");
     return @offsetOf(RulesetAttr, "handled_access_net");
 }
@@ -504,15 +509,30 @@ pub const Ruleset = struct {
     handled_net: u64 = 0,
     /// Scopes in force after clamping (0 below ABI 6).
     scoped: u64 = 0,
+    /// Quiet masks in force after clamping (all 0 below ABI 10).
+    quiet: Quiet = .{},
 
-    /// Network access-right bits (UAPI `LANDLOCK_ACCESS_NET_*`, ABI 4+). TCP
-    /// only; `port` in a rule is the local port for `bind_tcp` and the remote
-    /// port for `connect_tcp`.
+    /// Network access-right bits (UAPI `LANDLOCK_ACCESS_NET_*`: TCP from ABI
+    /// 4, UDP from ABI 10). `port` in a rule is the local port for the `bind_*`
+    /// rights and the remote port for the others.
     pub const access_net = struct {
         pub const bind_tcp: u64 = 1 << 0;
         pub const connect_tcp: u64 = 1 << 1;
-        /// Every network right this module knows.
-        pub const all: u64 = bind_tcp | connect_tcp;
+        /// ABI 10+.
+        pub const bind_udp: u64 = 1 << 2;
+        /// ABI 10+. `connect` a UDP socket to the port, or send a datagram to
+        /// it (whatever destination the socket already has).
+        pub const connect_send_udp: u64 = 1 << 3;
+        /// Both TCP rights.
+        pub const tcp: u64 = bind_tcp | connect_tcp;
+        /// Both UDP rights. ⚠ A first `connect` or send also binds an
+        /// ephemeral source port, which needs `bind_udp` on port 0 (or a
+        /// socket bound before the restriction).
+        pub const udp: u64 = bind_udp | connect_send_udp;
+        /// Every network right this module knows. ⚠ From ABI 10 that includes
+        /// UDP: a process confined with it loses UDP, so DNS as well, unless it
+        /// allows the ports. Handle `tcp` to leave UDP open.
+        pub const all: u64 = tcp | udp;
     };
 
     /// Scope bits (UAPI `LANDLOCK_SCOPE_*`, ABI 6+). A scope needs no rule:
@@ -527,6 +547,16 @@ pub const Ruleset = struct {
         pub const all: u64 = abstract_unix_socket | signal;
     };
 
+    /// Denials of these rights and scopes are not audit-logged: for `fs` and
+    /// `net` only on objects marked with `quietPath` / `quietPort`, for
+    /// `scoped` everywhere. Logging only: nothing is allowed or denied by it,
+    /// and below ABI 10 it is dropped. Each mask is clamped to what is handled.
+    pub const Quiet = struct {
+        fs: u64 = 0,
+        net: u64 = 0,
+        scoped: u64 = 0,
+    };
+
     /// What a ruleset handles, per kind. The filesystem default is
     /// `access.all`, as in `init()`; network rights and scopes default to
     /// NONE and are opt-in, because a server confined to its files usually
@@ -538,9 +568,11 @@ pub const Ruleset = struct {
         fs: u64 = access.all,
         net: u64 = 0,
         scoped: u64 = 0,
+        /// ABI 10+: what a denial may stay out of the audit log for. See `Quiet`.
+        quiet: Quiet = .{},
 
-        /// Every right and scope this module knows: files, TCP bind/connect,
-        /// abstract UNIX sockets, signals (not those of ABI 9+, see `access.all`).
+        /// Every right and scope this module knows: files, TCP and UDP ports,
+        /// abstract UNIX sockets, signals. Each is clamped to the running ABI.
         pub const everything: Handled = .{ .fs = access.all, .net = access_net.all, .scoped = scope.all };
     };
 
@@ -578,8 +610,7 @@ pub const Ruleset = struct {
         /// restricts rights that are handled; a right left out of the
         /// handled mask stays unrestricted everywhere, which is why the
         /// `read_only`/`read_write` unions are for `allowPath`, never for
-        /// the ruleset itself. Rights added after ABI 9 are not in it and stay
-        /// unrestricted on a kernel that has them (SPEC.md, Backlog).
+        /// the ruleset itself. ABI 10 and 11 add no filesystem right.
         pub const all: u64 = (1 << 17) - 1;
         /// The rights a rule on a FILE (not a directory) may carry
         /// (UAPI `ACCESS_FILE`); the rest only make sense beneath a directory.
@@ -601,9 +632,10 @@ pub const Ruleset = struct {
         return m;
     }
 
-    /// Bits of `access_net` a given ABI understands (ABI 4+).
+    /// Bits of `access_net` a given ABI understands (TCP 4+, UDP 10+).
     fn netMaskForAbi(abi: i32) u64 {
-        return if (abi >= 4) access_net.all else 0;
+        if (abi >= 10) return access_net.all;
+        return if (abi >= 4) access_net.tcp else 0;
     }
 
     /// Bits of `scope` a given ABI understands (ABI 6+).
@@ -649,12 +681,22 @@ pub const Ruleset = struct {
     /// `initWith(.everything)` is the strictest shape; then grant with
     /// `allowPath` and `allowPort`. `initExact` refuses the degradation.
     pub fn initWith(h: Handled) LandlockError!Ruleset {
-        const abi = try landlockAbiVersion();
-        const attr = RulesetAttr{
+        return initWithAbi(h, try landlockAbiVersion());
+    }
+
+    /// `initWith` as on a kernel of Landlock ABI `abi` (at most the running
+    /// one). Apart from `initWith`, for tests that pretend an older kernel.
+    fn initWithAbi(h: Handled, abi: i32) LandlockError!Ruleset {
+        var attr = RulesetAttr{
             .handled_access_fs = h.fs & accessMaskForAbi(abi),
             .handled_access_net = h.net & netMaskForAbi(abi),
             .scoped = h.scoped & scopeMaskForAbi(abi),
         };
+        if (abi >= 10) {
+            attr.quiet_access_fs = h.quiet.fs & attr.handled_access_fs;
+            attr.quiet_access_net = h.quiet.net & attr.handled_access_net;
+            attr.quiet_scoped = h.quiet.scoped & attr.scoped;
+        }
         // Everything asked for is newer than this kernel: the kernel would
         // answer ENOMSG (an empty ruleset), which reads as a generic failure.
         if (h.fs | h.net | h.scoped != 0 and
@@ -672,6 +714,7 @@ pub const Ruleset = struct {
             .handled = attr.handled_access_fs,
             .handled_net = attr.handled_access_net,
             .scoped = attr.scoped,
+            .quiet = .{ .fs = attr.quiet_access_fs, .net = attr.quiet_access_net, .scoped = attr.quiet_scoped },
         };
     }
 
@@ -698,6 +741,18 @@ pub const Ruleset = struct {
     /// When nothing is left the call is a no-op, as `allowPort`'s: the path
     /// stays denied for every handled right.
     pub fn allowPath(self: *Ruleset, path: [*:0]const u8, allowed_access: u64) LandlockError!void {
+        return self.addPathRule(path, allowed_access, 0);
+    }
+
+    /// Mark everything beneath `path` as quiet: a denial there of a right in
+    /// `Handled.quiet.fs` is not audit-logged. Grants nothing. A no-op when
+    /// `quiet.fs` is empty, as it is below ABI 10 (the kernel refuses such a
+    /// rule). Same path rules as `allowPath` (a symlink is refused).
+    pub fn quietPath(self: *Ruleset, path: [*:0]const u8) LandlockError!void {
+        return self.addPathRule(path, 0, landlock_add_rule_quiet);
+    }
+
+    fn addPathRule(self: *Ruleset, path: [*:0]const u8, allowed_access: u64, flags: u32) LandlockError!void {
         // O_PATH|O_CLOEXEC: we only need a handle to name the tree, not to
         // read it. O_NOFOLLOW: the rule must attach to what the configuration
         // names, not to a symlink's current target (see `PathIsSymlink`).
@@ -715,20 +770,21 @@ pub const Ruleset = struct {
 
         const scope_mask: u64 = if (linux.S.ISDIR(st.mode)) std.math.maxInt(u64) else access.file;
         const allowed = allowed_access & self.handled & scope_mask;
-        if (allowed == 0) return;
+        if (flags == 0 and allowed == 0) return;
+        if (flags != 0 and self.quiet.fs == 0) return;
         const attr = PathBeneathAttr{
             .allowed_access = allowed,
             .parent_fd = parent_fd,
         };
-        const rc = sys_landlock_add_rule(self.fd, landlock_rule_path_beneath, &attr, 0);
+        const rc = sys_landlock_add_rule(self.fd, landlock_rule_path_beneath, &attr, flags);
         if (linux.errno(rc) != .SUCCESS) return error.RulesetFailed;
     }
 
-    /// Allow `allowed_access` (`access_net` bits) on TCP `port`: the local
-    /// port for `bind_tcp`, the remote port for `connect_tcp`. Port 0 with
-    /// `bind_tcp` allows binding to a kernel-chosen ephemeral port. The
-    /// access is clamped to `handled_net`; when nothing is left — a kernel
-    /// below ABI 4, or a ruleset that does not handle these rights — there is
+    /// Allow `allowed_access` (`access_net` bits) on TCP or UDP `port` (the
+    /// bits say which): the local port for the `bind_*` rights, the remote
+    /// port for the others. Port 0 with a `bind_*` right allows binding to a
+    /// kernel-chosen ephemeral port. The access is clamped to `handled_net`;
+    /// when nothing is left — a kernel below ABI 4 (UDP: 10), or a ruleset that does not handle these rights — there is
     /// nothing to re-allow and the call is a no-op, because no port is
     /// restricted in the first place (`handled_net` says so).
     pub fn allowPort(self: *Ruleset, port: u16, allowed_access: u64) LandlockError!void {
@@ -736,6 +792,16 @@ pub const Ruleset = struct {
         if (allowed == 0) return;
         const attr = NetPortAttr{ .allowed_access = allowed, .port = port };
         const rc = sys_landlock_add_rule(self.fd, landlock_rule_net_port, &attr, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.RulesetFailed;
+    }
+
+    /// Mark `port` as quiet: a denial on it of a right in `Handled.quiet.net`
+    /// is not audit-logged. Grants nothing. A no-op when `quiet.net` is empty,
+    /// as it is below ABI 10.
+    pub fn quietPort(self: *Ruleset, port: u16) LandlockError!void {
+        if (self.quiet.net == 0) return;
+        const attr = NetPortAttr{ .allowed_access = 0, .port = port };
+        const rc = sys_landlock_add_rule(self.fd, landlock_rule_net_port, &attr, landlock_add_rule_quiet);
         if (linux.errno(rc) != .SUCCESS) return error.RulesetFailed;
     }
 
@@ -756,7 +822,13 @@ pub const Ruleset = struct {
         /// kernel sets it on the sibling threads too. NOT dropped on an older
         /// kernel: `error.ThreadSyncNotSupported`.
         tsync: bool = false,
-        _: u28 = 0,
+        /// Set no-new-privs on the calling thread (with `tsync`, on all) as
+        /// part of the restriction, only if it succeeds; no `noNewPrivs()`
+        /// call before is needed. The kernel does this from ABI 11. Below, it
+        /// is never dropped: a thread that already has no-new-privs goes on,
+        /// otherwise `error.NoNewPrivsRequired` and nothing is restricted.
+        no_new_privs: bool = false,
+        _: u27 = 0,
     };
 
     /// The flags word `restrictSelfWith` hands the kernel for `abi`: logging
@@ -787,7 +859,13 @@ pub const Ruleset = struct {
     /// `restrictSelf` with flags; see `RestrictFlags` for what each one does
     /// and how it degrades.
     pub fn restrictSelfWith(self: *Ruleset, flags: RestrictFlags) LandlockError!void {
-        const word = try restrictFlagsForAbi(self.abi, flags);
+        var f = flags;
+        if (f.no_new_privs and self.abi < 11) {
+            const has = linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0);
+            if (linux.errno(has) != .SUCCESS or has != 1) return error.NoNewPrivsRequired;
+            f.no_new_privs = false;
+        }
+        const word = try restrictFlagsForAbi(self.abi, f);
         const rc = sys_landlock_restrict_self(self.fd, word);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
@@ -1986,7 +2064,7 @@ fn runInChild(child: *const fn () void) !ChildResult {
 test "struct sizes match the kernel ABI" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(SockFilter)); // sock_filter
     try testing.expectEqual(@as(usize, 12), @sizeOf(PathBeneathAttr)); // packed: u64+s32
-    try testing.expectEqual(@as(usize, 24), @sizeOf(RulesetAttr)); // fs, net (ABI 4), scoped (ABI 6)
+    try testing.expectEqual(@as(usize, 48), @sizeOf(RulesetAttr)); // fs, net (4), scoped (6), 3 quiet (10)
     try testing.expectEqual(@as(usize, 16), @sizeOf(NetPortAttr)); // NOT packed: u64+u64
     try testing.expectEqual(@as(usize, 8), @offsetOf(NetPortAttr, "port"));
     // seccomp_data: nr at 0, arch at 4.
@@ -2587,12 +2665,15 @@ test "landlock: ruleset attr size, net and scope masks follow the ABI that intro
     try testing.expectEqual(@as(usize, 16), attrSizeForAbi(5));
     try testing.expectEqual(@as(usize, 24), attrSizeForAbi(6));
     try testing.expectEqual(@as(usize, 24), attrSizeForAbi(8));
+    try testing.expectEqual(@as(usize, 24), attrSizeForAbi(9));
+    try testing.expectEqual(@as(usize, 48), attrSizeForAbi(10));
+    try testing.expectEqual(@as(usize, 48), attrSizeForAbi(11));
     try testing.expectEqual(@as(u64, 0), Ruleset.netMaskForAbi(3));
-    try testing.expectEqual(Ruleset.access_net.all, Ruleset.netMaskForAbi(4));
+    try testing.expectEqual(Ruleset.access_net.tcp, Ruleset.netMaskForAbi(4));
     try testing.expectEqual(@as(u64, 0), Ruleset.scopeMaskForAbi(5));
     try testing.expectEqual(Ruleset.scope.all, Ruleset.scopeMaskForAbi(6));
     // UAPI values.
-    try testing.expectEqual(@as(u64, 3), Ruleset.access_net.all);
+    try testing.expectEqual(@as(u64, 15), Ruleset.access_net.all);
     try testing.expectEqual(@as(u64, 3), Ruleset.scope.all);
     // Opt-in: the default `Handled` restricts files only.
     const d: Ruleset.Handled = .{};
@@ -3621,9 +3702,9 @@ fn listenLoopback(port_out: *u16) ?i32 {
 /// Exit codes: 1x = bind, 2x = connect; the child checks the allowed case
 /// before the denied one so a ruleset that denies everything fails as well.
 fn childLandlockNet() void {
-    var rs = Ruleset.initWith(.{ .fs = 0, .net = Ruleset.access_net.all }) catch linux.exit(80);
+    var rs = Ruleset.initWith(.{ .fs = 0, .net = Ruleset.access_net.tcp }) catch linux.exit(80);
     defer rs.deinit();
-    if (rs.handled_net != Ruleset.access_net.all) linux.exit(84);
+    if (rs.handled_net != Ruleset.access_net.tcp) linux.exit(84);
     rs.allowPort(0, Ruleset.access_net.bind_tcp) catch linux.exit(81);
     rs.allowPort(g_ll_port_allowed, Ruleset.access_net.connect_tcp) catch linux.exit(81);
     noNewPrivs() catch linux.exit(82);
@@ -3756,6 +3837,256 @@ test "landlock scope (ABI 6): abstract UNIX socket — no connect to a listener 
     if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.SkipZigTest;
     try testing.expectEqual(@as(u32, 0), (try runInChild(childScopeAbstractOff)).status);
     try testing.expectEqual(@as(u32, 0), (try runInChild(childScopeAbstractOn)).status);
+}
+
+// ── ABI 9 to 11 at run time (bit values: linux/landlock.h of Linux 7.3) ──
+
+var g_ll_udp_allowed: u16 = 0;
+var g_ll_udp_taken: u16 = 0;
+
+fn udpSocket() ?i32 {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @intCast(@as(isize, @bitCast(rc)));
+}
+
+fn boundUdp(port_out: *u16) ?i32 {
+    const fd = udpSocket() orelse return null;
+    var sa: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (bindLoopback(fd, 0) != .SUCCESS or
+        linux.errno(linux.getsockname(fd, @ptrCast(&sa), &len)) != .SUCCESS)
+    {
+        _ = linux.close(fd);
+        return null;
+    }
+    port_out.* = std.mem.bigToNative(u16, sa.port);
+    return fd;
+}
+
+fn sendtoLoopback(fd: i32, port: u16) E {
+    const sa = loopback(port);
+    return linux.errno(linux.sendto(fd, "x", 1, 0, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)));
+}
+
+/// Exit codes: 1x bind, 2x connect, 3x send.
+fn childUdp(confine_abi: i32, want: E) void {
+    var rs = Ruleset.initWithAbi(.{ .fs = 0, .net = Ruleset.access_net.all }, confine_abi) catch linux.exit(80);
+    const udp: u64 = if (want == .ACCES) 4 | 8 else 0;
+    if (rs.handled_net & (4 | 8) != udp) linux.exit(84);
+    rs.allowPort(0, Ruleset.access_net.bind_udp) catch linux.exit(81);
+    rs.allowPort(g_ll_udp_allowed, Ruleset.access_net.connect_send_udp) catch linux.exit(81);
+    noNewPrivs() catch linux.exit(82);
+    rs.restrictSelf() catch linux.exit(83);
+
+    const b1 = udpSocket() orelse linux.exit(90);
+    if (bindLoopback(b1, 0) != .SUCCESS) linux.exit(10);
+    const b2 = udpSocket() orelse linux.exit(90);
+    if (bindLoopback(b2, g_ll_udp_taken) != if (want == .ACCES) E.ACCES else E.ADDRINUSE) linux.exit(11);
+    const c1 = udpSocket() orelse linux.exit(90);
+    if (connectLoopback(c1, g_ll_udp_allowed) != .SUCCESS) linux.exit(20);
+    const c2 = udpSocket() orelse linux.exit(90);
+    if (connectLoopback(c2, g_ll_udp_taken) != want) linux.exit(21);
+    const s1 = udpSocket() orelse linux.exit(90);
+    if (sendtoLoopback(s1, g_ll_udp_allowed) != .SUCCESS) linux.exit(30);
+    if (sendtoLoopback(s1, g_ll_udp_taken) != want) linux.exit(31);
+    linux.exit(0);
+}
+
+fn childUdpEnforced() void {
+    childUdp(10, .ACCES);
+}
+
+fn childUdpPretendAbi9() void {
+    childUdp(9, .SUCCESS);
+}
+
+test "landlock net (ABI 10): UDP bind, connect and sendto only on granted ports; on ABI 9 not restricted and handled_net says so" {
+    if ((try requireLandlock()) < 10) return error.SkipZigTest;
+    const a = boundUdp(&g_ll_udp_allowed) orelse return error.SkipZigTest;
+    defer _ = linux.close(a);
+    const t = boundUdp(&g_ll_udp_taken) orelse return error.SkipZigTest;
+    defer _ = linux.close(t);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childUdpEnforced)).status);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childUdpPretendAbi9)).status);
+}
+
+test "landlock net: all and everything include UDP from ABI 10, tcp and udp name one kind" {
+    try testing.expectEqual(@as(u64, 4), Ruleset.access_net.bind_udp);
+    try testing.expectEqual(@as(u64, 8), Ruleset.access_net.connect_send_udp);
+    try testing.expectEqual(@as(u64, 3), Ruleset.access_net.tcp);
+    try testing.expectEqual(@as(u64, 12), Ruleset.access_net.udp);
+    try testing.expectEqual(@as(u64, 15), Ruleset.access_net.all);
+    try testing.expectEqual(@as(u64, 15), Ruleset.Handled.everything.net);
+    try testing.expectEqual(@as(u64, 3), Ruleset.netMaskForAbi(9));
+    try testing.expectEqual(@as(u64, 15), Ruleset.netMaskForAbi(10));
+}
+
+/// The DNS case: with both UDP rights handled, the port alone is not enough.
+fn childUdpNoBindGrant() void {
+    var rs = Ruleset.initWith(.{ .fs = 0, .net = Ruleset.access_net.udp }) catch linux.exit(80);
+    rs.allowPort(g_ll_udp_allowed, Ruleset.access_net.connect_send_udp) catch linux.exit(81);
+    noNewPrivs() catch linux.exit(82);
+    rs.restrictSelf() catch linux.exit(83);
+    const c = udpSocket() orelse linux.exit(90);
+    if (connectLoopback(c, g_ll_udp_allowed) != .ACCES) linux.exit(20);
+    const d = udpSocket() orelse linux.exit(90);
+    if (sendtoLoopback(d, g_ll_udp_allowed) != .ACCES) linux.exit(30);
+    linux.exit(0);
+}
+
+test "landlock net (ABI 10): a resolver needs bind_udp on port 0 besides connect_send_udp on the port" {
+    if ((try requireLandlock()) < 10) return error.SkipZigTest;
+    const a = boundUdp(&g_ll_udp_allowed) orelse return error.SkipZigTest;
+    defer _ = linux.close(a);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childUdpNoBindGrant)).status);
+}
+
+var g_ll_unix: linux.sockaddr.un = undefined;
+var g_ll_unix_dir: [:0]const u8 = "";
+
+fn childResolveUnix(abi: i32, grant: bool, want: E) void {
+    var rs = Ruleset.initWithAbi(.{ .fs = Ruleset.access.resolve_unix | Ruleset.access.make_reg }, abi) catch linux.exit(80);
+    if (grant) rs.allowPath(g_ll_unix_dir.ptr, Ruleset.access.resolve_unix) catch linux.exit(81);
+    noNewPrivs() catch linux.exit(82);
+    rs.restrictSelf() catch linux.exit(83);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) linux.exit(90);
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    if (linux.errno(linux.connect(fd, @ptrCast(&g_ll_unix), @sizeOf(linux.sockaddr.un))) != want) linux.exit(42);
+    linux.exit(0);
+}
+
+fn childResolveDenied() void {
+    childResolveUnix(9, false, .ACCES);
+}
+
+fn childResolveGranted() void {
+    childResolveUnix(9, true, .SUCCESS);
+}
+
+fn childResolvePretendAbi8() void {
+    childResolveUnix(8, false, .SUCCESS);
+}
+
+test "landlock (ABI 9): connect to a path-named UNIX socket needs resolve_unix on its directory" {
+    if ((try requireLandlock()) < 9) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &pb);
+    var dir_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    g_ll_unix_dir = try std.mem.printSentinel(&dir_buf, "{s}", .{pb[0..n]}, 0);
+    // sun_path holds 108 bytes: name the socket relative to the cwd, which
+    // `tmpDir` creates its directory under.
+    g_ll_unix = .{ .path = @splat(0) };
+    _ = try std.mem.print(g_ll_unix.path[0 .. g_ll_unix.path.len - 1], ".zig-cache/tmp/{s}/s", .{&tmp.sub_path});
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+    try testing.expectEqual(E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&g_ll_unix), @sizeOf(linux.sockaddr.un))));
+    try testing.expectEqual(E.SUCCESS, linux.errno(linux.listen(fd, 4)));
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childResolveDenied)).status);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childResolveGranted)).status);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childResolvePretendAbi8)).status);
+}
+
+/// Audit records need privilege to read, so what is checked is what a caller
+/// can see: the kernel takes the masks and the rules, and they grant nothing.
+fn childQuiet(abi: i32) void {
+    var rs = Ruleset.initWithAbi(.{
+        .net = Ruleset.access_net.bind_tcp,
+        .scoped = Ruleset.scope.signal,
+        .quiet = .{ .fs = Ruleset.access.read_file, .net = Ruleset.access_net.bind_tcp, .scoped = Ruleset.scope.signal },
+    }, abi) catch linux.exit(80);
+    rs.quietPath("/etc") catch linux.exit(81);
+    rs.quietPort(g_ll_port_taken) catch linux.exit(81);
+    noNewPrivs() catch linux.exit(82);
+    rs.restrictSelf() catch linux.exit(83);
+    const rc = linux.open("/etc/passwd", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .ACCES) linux.exit(40);
+    const b = tcpSocket() orelse linux.exit(90);
+    if (bindLoopback(b, g_ll_port_taken) != .ACCES) linux.exit(41);
+    linux.exit(0);
+}
+
+fn childQuietAbi10() void {
+    childQuiet(10);
+}
+
+fn childQuietPretendAbi9() void {
+    childQuiet(9);
+}
+
+test "landlock (ABI 10): quiet masks and quiet rules are accepted and grant nothing; on ABI 9 they are dropped" {
+    if ((try requireLandlock()) < 10) return error.SkipZigTest;
+    const t = listenLoopback(&g_ll_port_taken) orelse return error.SkipZigTest;
+    defer _ = linux.close(t);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childQuietAbi10)).status);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childQuietPretendAbi9)).status);
+}
+
+test "landlock (ABI 10): quiet masks are cut to what is handled; quiet rules on an unhandled kind do nothing" {
+    if ((try requireLandlock()) < 10) return error.SkipZigTest;
+    // The kernel refuses a quiet bit that is not handled, so this only works
+    // when each mask is clamped.
+    const everything_quiet: Ruleset.Quiet = .{ .fs = Ruleset.access.all, .net = Ruleset.access_net.all, .scoped = Ruleset.scope.all };
+    var narrow = try Ruleset.initWith(.{ .fs = Ruleset.access.read_file, .net = Ruleset.access_net.bind_tcp, .scoped = Ruleset.scope.signal, .quiet = everything_quiet });
+    narrow.deinit();
+
+    var files = try Ruleset.init(); // no network right
+    try files.quietPort(80);
+    files.deinit();
+    var net = try Ruleset.initWith(.{ .fs = 0, .net = Ruleset.access_net.bind_tcp }); // no filesystem right
+    try net.quietPath("/etc");
+    try net.quietPort(80); // handled, but nothing is to be quiet
+    net.deinit();
+    var loud = try Ruleset.initWith(.{ .net = Ruleset.access_net.bind_tcp }); // no quiet mask at all
+    try loud.quietPath("/etc");
+    try loud.quietPort(80);
+    loud.deinit();
+    // A rule the kernel does not take is reported.
+    var closed = try Ruleset.initWith(.{ .net = Ruleset.access_net.bind_tcp, .quiet = everything_quiet });
+    closed.deinit();
+    try testing.expectError(error.RulesetFailed, closed.quietPort(80));
+}
+
+fn hasNoNewPrivs() usize {
+    return linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0);
+}
+
+fn childRestrictNnp() void {
+    if (hasNoNewPrivs() != 0) linux.exit(2);
+    var rs = Ruleset.init() catch linux.exit(80);
+    rs.restrictSelfWith(.{ .no_new_privs = true }) catch linux.exit(83);
+    if (hasNoNewPrivs() != 1) linux.exit(3);
+    const rc = linux.open("/etc/passwd", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .ACCES) linux.exit(4);
+    linux.exit(0);
+}
+
+fn childRestrictNnpPretendAbi10() void {
+    if (hasNoNewPrivs() != 0) linux.exit(2);
+    var rs = Ruleset.init() catch linux.exit(80);
+    rs.abi = 10;
+    if (rs.restrictSelfWith(.{ .no_new_privs = true })) |_| linux.exit(5) else |e| if (e != error.NoNewPrivsRequired) linux.exit(6);
+    // Nothing was restricted and nothing was set.
+    if (hasNoNewPrivs() != 0) linux.exit(7);
+    if (linux.errno(linux.open("/etc/passwd", .{ .CLOEXEC = true }, 0)) != .SUCCESS) linux.exit(8);
+    // A thread that has it already goes on.
+    noNewPrivs() catch linux.exit(82);
+    rs.restrictSelfWith(.{ .no_new_privs = true }) catch linux.exit(83);
+    if (linux.errno(linux.open("/etc/passwd", .{ .CLOEXEC = true }, 0)) != .ACCES) linux.exit(9);
+    linux.exit(0);
+}
+
+test "landlock (ABI 11): the no_new_privs flag sets it with the restriction; on ABI 10 it is never dropped" {
+    if ((try requireLandlock()) < 11) return error.SkipZigTest;
+    // A test runner that already has no-new-privs cannot show either.
+    if (hasNoNewPrivs() != 0) return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childRestrictNnp)).status);
+    try testing.expectEqual(@as(u32, 0), (try runInChild(childRestrictNnpPretendAbi10)).status);
 }
 
 // ── real: rlimit (fork children) ─────────────────────────────────────────────
@@ -4325,7 +4656,7 @@ test "Ruleset.accessMaskForAbi: each right appears at its ABI and not before" {
     try testing.expectEqual(@as(u64, (1 << 16) - 1), Ruleset.accessMaskForAbi(8));
     try testing.expectEqual(A.all, Ruleset.accessMaskForAbi(9));
     try testing.expectEqual(@as(u64, 0), Ruleset.netMaskForAbi(3));
-    try testing.expectEqual(Ruleset.access_net.all, Ruleset.netMaskForAbi(4));
+    try testing.expectEqual(Ruleset.access_net.tcp, Ruleset.netMaskForAbi(4));
     try testing.expectEqual(@as(u64, 0), Ruleset.scopeMaskForAbi(5));
     try testing.expectEqual(Ruleset.scope.all, Ruleset.scopeMaskForAbi(6));
 }
@@ -4851,7 +5182,7 @@ fn childLandlockAbi9() void {
     const got = Ruleset.init();
     t.join();
     if (got) |_| linux.exit(1) else |e| if (e != error.RulesetFailed) linux.exit(2);
-    if (g_abi9_size.load(.acquire) != @sizeOf(RulesetAttr)) linux.exit(3);
+    if (g_abi9_size.load(.acquire) != 24) linux.exit(3); // ABI 6 to 9: no quiet_* masks
     if (g_abi9_fs.load(.acquire) != Ruleset.access.all) linux.exit(4);
     linux.exit(0);
 }
@@ -4871,7 +5202,7 @@ test "Ruleset.initWith(.everything) handles every network right and scope the AB
     var rs = try Ruleset.initWith(.everything);
     defer rs.deinit();
     // LANDLOCK_ACCESS_NET_BIND_TCP | CONNECT_TCP (ABI 4+) = 3; LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | SIGNAL (ABI 6+) = 3.
-    try testing.expectEqual(@as(u64, if (abi >= 4) 3 else 0), rs.handled_net);
+    try testing.expectEqual(@as(u64, if (abi >= 10) 15 else if (abi >= 4) 3 else 0), rs.handled_net);
     try testing.expectEqual(@as(u64, if (abi >= 6) 3 else 0), rs.scoped);
 }
 

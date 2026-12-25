@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — libseccomp 2.6.1 (and 2.6.0) builds wrong programs from several conditional rules on one syscall: with `a2 >= 0xffffffff` and then `a2 >= 1064063461 && a3 < 0xffffffff` (one action, `seccomp_rule_add_exact`), the second rule is missing from `seccomp_export_pfc`, and the kernel running the exported program lets `getppid(10, 0xffffffff, 1064063461, 0xfffffffe, …)` through; `tools/interop.zig` finds 166–284 such inputs per seed (`lib_defect`: no precedence question -- at most one rule matches, or all that match share an action -- and libseccomp still answers otherwise, both dropped rules and actions no rule names), this module 0 against the direct evaluation of the rules (test "seccomp.buildRules on the kernel: two conditional rules of one syscall on the same argument both hold (libseccomp 2.6.0 drops the second)") (measured 2026-10-27) · correctness — a `.u32` condition compares the low word, what the kernel acts on for an `int` parameter; libseccomp's `SCMP_A*_32` casts the datum to 32 bits and still compares 64, so a raw syscall with junk above bit 31 passes its rule (`tools/interop.zig` `u32_width`, ~20,000 inputs per seed; test "seccomp.buildRules on the kernel: argument conditions decide, a junk high word does not bypass a .u32 rule, ge is exact at the boundary") (measured 2026-10-27) · feature — rule sets of up to 24 conditional rules build in microseconds; libseccomp 2.6.1 spends over 5 s on 4–13 of 1,200 such sets per seed (`tools/interop.zig` `lib_timeout`, optimize level 1) (measured 2026-10-27)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-15 (397/431, 34 eq) · src fb5fc8c897d7aa0a
+**Audit:** review 2026-11-07 · mutation 2026-12-25 (417/455, 38 eq) · src dec37308b032793b
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — syscall filtering (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: Threads: past an 8 KiB /proc/self/status no longer skips the thread guard, idempotent Ruleset.deinit, maxInt ids refused before any change)
 
@@ -179,7 +179,12 @@ citation lives here:
   the caller who grants its ports with `allowPort`. `allowPort` is a no-op when the ruleset does
   not handle the right (below ABI 4): nothing is restricted there, so there is nothing to
   re-allow, and `handled_net`/`scoped` read 0 for the caller to log. The ruleset attr is handed to
-  the kernel at the size its ABI knows (8/16/24 bytes), never with a field it would refuse.
+  the kernel at the size its ABI knows (8/16/24/48 bytes), never with a field it would refuse.
+- **UDP is in `access_net.all`, so in `Handled.everything` (2026-12-25).** As `RESOLVE_UNIX` in `access.all`: a
+  set called everything must not leave open what the kernel can close. The price is that a process under
+  `.everything` loses DNS on ABI 10+ until it grants `connect_send_udp` on port 53 and `bind_udp` on port 0
+  (measured: without the bind grant `connect` and `sendto` give EACCES when both UDP rights are handled).
+  `access_net.tcp` and `access_net.udp` name one kind.
 - **`restrictSelfWith` flags degrade by what they protect.** The ABI 7 audit-logging flags are
   dropped below ABI 7 (they change logging only). `tsync` (ABI 8, `restrictSelfAllThreads`) is
   NOT dropped: below ABI 8 it is `error.ThreadSyncNotSupported`, because a fallback to the calling
@@ -266,7 +271,7 @@ variant; `buildRules` is the form that narrows them by argument. A seccomp condi
 VALUES only — it cannot follow a pointer (a path, a `sockaddr`), so "connect only to port 443" is
 Landlock's job (`allowPort`), not seccomp's. Landlock covers the filesystem, TCP ports and two IPC
 scopes (and, inherently, ptrace of processes outside the domain); it does not restrict
-already-open fds or UDP (ABI 10) — pair it with seccomp + a namespace for those. Out of scope: BSD sandboxing (→ *What is deliberately not done*).
+already-open fds, and UDP only from ABI 10 — pair it with seccomp + a namespace for those. Out of scope: BSD sandboxing (→ *What is deliberately not done*).
 
 **Residual risks a consumer relies on.**
 
@@ -280,7 +285,9 @@ already-open fds or UDP (ABI 10) — pair it with seccomp + a namespace for thos
   but `available()` says false). An action the kernel does not know is not refused at install: it acts as
   `KILL_PROCESS`.
 - Landlock ABI 9 `RESOLVE_UNIX` is in `access.all`, so a sandboxed process cannot reach a path-named UNIX socket
-  on a kernel that has the right; enforcement has never run against a real ABI 9 kernel (→ Open).
+  on a kernel that has the right. ABI 10 UDP rights are in `access_net.all`.
+- Quiet rules (ABI 10): the kernel is seen to accept them and they grant nothing; that a denial is left out of the
+  audit log is not verified (reading it needs privilege).
 - `Ruleset` copies by value share the fd: do not copy a live one and `deinit` both.
 
 ## Verification
@@ -312,7 +319,9 @@ syscalls, not the code under test. `runInChild` checks `waitpid`'s return too.
   against two loopback listeners (port 0 bind and the granted connect succeed; the busy, ungranted port gives
   EACCES where the unconfined control gets EADDRINUSE, so the denial is Landlock's); the signal and abstract-UNIX
   scopes; an emulated ABI 9 kernel (a seccomp pre-filter makes the version query answer 9) proving `init()` hands
-  over `RESOLVE_UNIX`. Skips below each feature's ABI.
+  over `RESOLVE_UNIX`. On the 7.3 host (ABI 11): a connect to a path-named UNIX socket refused and granted
+  (`RESOLVE_UNIX`); UDP bind, connect and sendto against granted and ungranted ports; quiet rules; the
+  `no_new_privs` flag. Each also with the ABI pretended one lower. Skips below each feature's ABI.
 - **rlimit and process state:** `RLIMIT_NOFILE` bites at the cap with EMFILE and cannot be raised back;
   `RLIMIT_CORE`, `RLIMIT_NPROC`, `RLIMIT_AS` read back; `PR_GET_DUMPABLE` reads 0 after `setNotDumpable`.
 - **`buildRules` on the kernel:** `socket(AF_UNIX)` refused also with a junk high word, `close(fd ≥ 1000)` exact at
@@ -346,7 +355,7 @@ syscalls, not the code under test. `runInChild` checks `waitpid`'s return too.
 - **Fuzz:** none; the card's Hardening line records that no fuzz obligation applies. The seeded random-rule model
   test above plays that role for the codegen.
 - **Constant time:** n/a — syscall filtering, no secret.
-- **Audit:** the card's `**Audit:**` line is the score of the 2026-12-15 whole-module mutation run (431 mutants of
+- **Audit:** the card's `**Audit:**` line is cumulative over the delta runs (below) and the score of the 2026-12-15 whole-module mutation run (431 mutants of
   `root.zig` and `notify.zig`, 397 killed, 34 equivalent or unobservable, none open); see "Mutation record, whole run
   (2026-12-15)".
 - **Bench:** `zig build bench-sandbox` (`tools/bench.zig`), see Performance.
@@ -369,12 +378,11 @@ the downloaded module and crate compared with the copies read; their provenance 
 - **Automatic tree dispatch.** `.tree` is opt-in because the linear program is smaller and easier to audit below
   ~50 numbers.
 - **Upstream report of the libseccomp rule-merge defect** — libseccomp 2.6.0 and 2.6.1 drop a conditional rule / take an action no rule names when several conditional rules of one syscall compare the same argument (the `Ahead` line; reproducer: the two `getppid` rules of the kernel test, `seccomp_export_pfc` shows the second missing). It is not reported upstream (the report is the owner's); when it is, re-check the `Ahead` claim against the fixed release.
+- **Delta mutation 2026-12-25** (Landlock ABI 10 and 11, every changed production line that runs): 24 mutants, 20 killed, 4 unobservable, 0 open: a quiet rule silently not added (only the audit log differs), a failing `PR_GET_NO_NEW_PRIVS`, the `has != 1` test (without CAP_SYS_ADMIN the kernel then refuses with the same error) and the flag bit left set (matters only below ABI 11).
 
 ## Open
 
-- Landlock ABI 9 `RESOLVE_UNIX` is handled (`access.all`, bit 16, ABI 9 taken from go-landlock v0.10.1), but only the
-  mask and an emulated version answer are tested: the development kernel is ABI 8, so enforcement has never run
-  against a real ABI 9 kernel.
+- Quiet masks: audit-log suppression itself is unmeasured (needs privilege).
 
 ## Backlog / deferred
 
@@ -382,11 +390,6 @@ the downloaded module and crate compared with the copies read; their provenance 
   number table (`__X32_SYSCALL_BIT`, `std.os.linux.syscalls.X32`) behind the same `AUDIT_ARCH_X86_64`, plus a kernel
   with `CONFIG_X86_X32` to test it (none on the development host). Other secondary ABIs (AArch32
   on aarch64, …) are `error.UnsupportedArch`, untestable on this host.
-- **Landlock ABI 10 and 11 (unblocked).** UDP rights and `LANDLOCK_ADD_RULE_QUIET` (10), `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` (11).
-  Parked until a kernel had them; the development host now reports ABI 11 (Linux 7.3, 2026-12-25), though its installed
-  `linux/landlock.h` is still the 7.0 one, so take the constants from the 7.3 UAPI and man pages. rust-landlock v0.4.8 and
-  go-landlock v0.11.0 (2026-11-20) ship these, and UDP stays unrestricted by this module until they are added. Test
-  enforcement on the 7.3 host, which also covers the untested ABI 9 `RESOLVE_UNIX`. Size: M. (audit 2026-12-25)
 
 ## Seccomp user notification (2026-12-13)
 
