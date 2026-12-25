@@ -47,8 +47,106 @@ pub fn Unstable(comptime T: type, comptime Ctx: type, comptime lessThanFn: fn (C
                 if (run.descending) std.mem.reverse(T, v[0..len]);
                 return;
             }
+            // A sorted head of at least half: sort the tail alone and merge it
+            // in (append-mostly data). Every level halves what is left to sort.
+            if (@sizeOf(T) <= max_merge_elem_size and run.len >= len - len / 2) {
+                if (run.descending) std.mem.reverse(T, v[0..run.len]);
+                sort(v[run.len..len], ctx);
+                mergeInPlace(v, run.len, len, ctx);
+                return;
+            }
             const limit: u32 = 2 * @as(u32, std.math.log2_int(usize, len | 1));
             quicksort(v, len, null, limit, ctx);
+        }
+
+        /// Stack buffer of `mergeInPlace`, and the largest element it is used for.
+        const merge_buf_bytes = 4096;
+        const max_merge_elem_size = 256;
+
+        /// Merges the sorted `v[0..mid]` and `v[mid..len]` without allocating:
+        /// through a stack buffer when one side fits it, else the longer side
+        /// is halved, the other split at the same value, the two middle parts
+        /// swapped by rotation and both halves merged the same way. Any `lt`
+        /// leaves a permutation and every call takes less than the one above.
+        pub noinline fn mergeInPlace(v: [*]T, mid: usize, len: usize, ctx: Ctx) void {
+            // One buffer for the whole recursion: its frames stay small.
+            var buf: [merge_buf_bytes / @sizeOf(T)]T = undefined;
+            mergeStep(v, mid, len, &buf, ctx);
+        }
+
+        fn mergeStep(v: [*]T, mid: usize, len: usize, buf: *[merge_buf_bytes / @sizeOf(T)]T, ctx: Ctx) void {
+            const cap = buf.len;
+            if (mid == 0 or mid == len or !lt(ctx, &v[mid], &v[mid - 1])) return;
+            const right_len = len - mid;
+            if (right_len <= cap) {
+                @memcpy(buf[0..right_len], v[mid..len]);
+                var i = mid;
+                var j = right_len;
+                var k = len;
+                while (j > 0) {
+                    k -= 1;
+                    if (i > 0 and lt(ctx, &buf[j - 1], &v[i - 1])) {
+                        i -= 1;
+                        v[k] = v[i];
+                    } else {
+                        j -= 1;
+                        v[k] = buf[j];
+                    }
+                }
+                return;
+            }
+            if (mid <= cap) {
+                @memcpy(buf[0..mid], v[0..mid]);
+                var i: usize = 0;
+                var j = mid;
+                var k: usize = 0;
+                while (i < mid) : (k += 1) {
+                    if (j < len and lt(ctx, &v[j], &buf[i])) {
+                        v[k] = v[j];
+                        j += 1;
+                    } else {
+                        v[k] = buf[i];
+                        i += 1;
+                    }
+                }
+                return;
+            }
+            // Both sides longer than the buffer (so longer than one element).
+            var m1: usize = undefined;
+            var m2: usize = undefined;
+            if (mid >= right_len) {
+                m1 = mid / 2;
+                m2 = mid + lowerBound(v + mid, right_len, &v[m1], ctx);
+            } else {
+                m2 = mid + right_len / 2;
+                m1 = upperBound(v, mid, &v[m2], ctx);
+            }
+            std.mem.rotate(T, v[m1..m2], mid - m1);
+            const new_mid = m1 + (m2 - mid);
+            mergeStep(v, m1, new_mid, buf, ctx);
+            mergeStep(v + new_mid, mid - m1, len - new_mid, buf, ctx);
+        }
+
+        /// The first index whose element is not before `key`.
+        fn lowerBound(v: [*]const T, len: usize, key: *const T, ctx: Ctx) usize {
+            var lo: usize = 0;
+            var hi = len;
+            while (lo < hi) {
+                const m = lo + (hi - lo) / 2;
+                if (lt(ctx, &v[m], key)) lo = m + 1 else hi = m;
+            }
+            return lo;
+        }
+
+        /// The first index whose element is after `key`.
+        fn upperBound(v: [*]const T, len: usize, key: *const T, ctx: Ctx) usize {
+            var lo: usize = 0;
+            var hi = len;
+            while (lo < hi) {
+                const m = lo + (hi - lo) / 2;
+                if (lt(ctx, key, &v[m])) hi = m else lo = m + 1;
+            }
+            return lo;
         }
 
         /// `limit` = imbalanced partitions left before heapsort takes over.
