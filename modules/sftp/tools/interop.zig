@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: MIT
+
+//! Interop with OpenSSH's `sftp-server`.
+//!
+//! THIS IS A PROGRAM, NOT A TEST. Run from the repository root:
+//!
+//!   zig build interop-sftp                    all parts
+//!   zig build interop-sftp -- --server PATH   part 1 against another server
+//!                                             that talks on stdin and stdout
+//!   zig build interop-sftp -- --capture PATH  writes the exchange that
+//!                                             `src/replay_test.zig` replays
+//!
+//! Part 1 talks to `/usr/lib/openssh/sftp-server` through pipes, no SSH: every
+//! call of the client, looked at from the other side in the file system, and
+//! 64 MiB there and back, compared by hash.
+//!
+//! Part 2 puts the module `ssh` in between: a real `sshd` on loopback as the
+//! user who runs this, its `sftp` subsystem, and `ChannelStream`. The point is
+//! the channel's window: an upload with more octets under way than the window
+//! holds, alone and with a download on the same channel at the same time.
+//! Without `/usr/sbin/sshd` this part says SKIP.
+//!
+//! Everything happens in a directory of its own under `.zig-cache/`, which is
+//! deleted at the end. The peers die with this program (`setpriv --pdeathsig`).
+//!
+//! The capture runs the server under `unshare -r`, so that no user's name gets
+//! into the listing.
+
+const std = @import("std");
+const sftp = @import("sftp");
+const ssh = @import("ssh");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const default_server = "/usr/lib/openssh/sftp-server";
+const big = 64 * 1024 * 1024;
+
+fn expect(ok: bool, comptime what: []const u8) !void {
+    if (ok) return;
+    std.debug.print("FAILED: {s}\n", .{what});
+    return error.InteropFailed;
+}
+
+fn expectError(want: anyerror, got: anytype, comptime what: []const u8) !void {
+    if (got) |_| {
+        std.debug.print("FAILED: {s}: no error\n", .{what});
+    } else |err| {
+        if (err == want) return;
+        std.debug.print("FAILED: {s}: {t}, not {t}\n", .{ what, err, want });
+    }
+    return error.InteropFailed;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    var server: ?[]const u8 = null;
+    var capture: ?[]const u8 = null;
+    var args = try init.minimal.args.iterateAllocator(gpa);
+    defer args.deinit();
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--server")) {
+            server = args.next() orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--capture")) {
+            capture = args.next() orelse return error.Usage;
+        } else return error.Usage;
+    }
+
+    var random: [6]u8 = undefined;
+    try io.randomSecure(&random);
+    const scratch = try gpa.print(".zig-cache/sftp-interop-{x}", .{&random});
+    defer gpa.free(scratch);
+    const cwd = Io.Dir.cwd();
+    var dir = try cwd.createDirPathOpen(io, scratch, .{});
+    defer cwd.deleteTree(io, scratch) catch {};
+    defer dir.close(io);
+
+    if (capture) |path| return captureExchange(gpa, io, dir, path);
+    try overPipes(gpa, io, dir, scratch, server orelse default_server);
+    if (server != null) return;
+    const user = init.environ_map.get("USER") orelse init.environ_map.get("LOGNAME") orelse {
+        std.debug.print("SKIP over ssh: neither USER nor LOGNAME is set\n", .{});
+        return;
+    };
+    try overSsh(gpa, io, dir, user);
+}
+
+// ── part 1: pipes ───────────────────────────────────────────────────────────
+
+const Piped = struct {
+    child: std.process.Child,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [64 * 1024]u8 = undefined,
+    r: Io.File.Reader = undefined,
+    w: Io.File.Writer = undefined,
+
+    fn start(gpa: Allocator, io: Io, argv: []const []const u8, cwd: Io.Dir) !*Piped {
+        const p = try gpa.create(Piped);
+        errdefer gpa.destroy(p);
+        p.* = .{ .child = try std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .dir = cwd },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+        }) };
+        p.r = p.child.stdout.?.readerStreaming(io, &p.rbuf);
+        p.w = p.child.stdin.?.writerStreaming(io, &p.wbuf);
+        return p;
+    }
+
+    /// The server ends when its input does.
+    fn stop(p: *Piped, gpa: Allocator, io: Io) !void {
+        defer gpa.destroy(p);
+        p.child.stdin.?.close(io);
+        p.child.stdin = null;
+        const term = try p.child.wait(io);
+        try expect(term == .exited and term.exited == 0, "the server ends with 0");
+    }
+};
+
+/// Octets nobody can compress or shift unnoticed, made as they are read.
+const Noise = struct {
+    prng: std.Random.DefaultPrng = .init(20261225),
+    left: usize,
+    hash: Sha256 = .init(.{}),
+    reader: Io.Reader,
+
+    fn init(len: usize, buffer: []u8) Noise {
+        return .{ .left = len, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const n: *Noise = @alignCast(@fieldParentPtr("reader", r));
+        if (n.left == 0) return error.EndOfStream;
+        var buf: [4096]u8 = undefined;
+        const part = buf[0..limit.minInt(@min(buf.len, n.left))];
+        n.prng.random().bytes(part);
+        try w.writeAll(part);
+        n.hash.update(part);
+        n.left -= part.len;
+        return part.len;
+    }
+};
+
+const Hashing = struct {
+    hash: Sha256 = .init(.{}),
+    len: u64 = 0,
+    writer: Io.Writer,
+
+    fn init(buffer: []u8) Hashing {
+        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const h: *Hashing = @alignCast(@fieldParentPtr("writer", w));
+        h.take(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |part| {
+            h.take(part);
+            n += part.len;
+        }
+        for (0..splat) |_| {
+            h.take(data[data.len - 1]);
+            n += data[data.len - 1].len;
+        }
+        return n;
+    }
+
+    fn take(h: *Hashing, octets: []const u8) void {
+        h.hash.update(octets);
+        h.len += octets.len;
+    }
+};
+
+fn hashFile(io: Io, dir: Io.Dir, name: []const u8) ![32]u8 {
+    var f = try dir.openFile(io, name, .{});
+    defer f.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var r = f.reader(io, &buf);
+    var out_buf: [64 * 1024]u8 = undefined;
+    var h: Hashing = .init(&out_buf);
+    _ = try r.interface.streamRemaining(&h.writer);
+    try h.writer.flush();
+    return h.hash.finalResult();
+}
+
+/// `len` octets up into `name`, a look at them from the other side, and down.
+fn thereAndBack(io: Io, c: *sftp.Client, dir: Io.Dir, name: []const u8, len: usize, options: sftp.TransferOptions) !void {
+    var source_buf: [4096]u8 = undefined;
+    var source: Noise = .init(len, &source_buf);
+    try expect(try c.uploadFile(name, &source.reader, .{ .permissions = 0o600 }, options) == len, "all octets are uploaded");
+    const want = source.hash.finalResult();
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, name)), "the uploaded file has the hash of the source");
+    var sink_buf: [4096]u8 = undefined;
+    var sink: Hashing = .init(&sink_buf);
+    try expect(try c.downloadFile(name, &sink.writer, options) == len, "all octets are downloaded");
+    try sink.writer.flush();
+    try expect(sink.len == len, "the sink has them all");
+    try expect(std.mem.eql(u8, &want, &sink.hash.finalResult()), "the downloaded file has the hash of the source");
+}
+
+fn overPipes(gpa: Allocator, io: Io, dir: Io.Dir, scratch: []const u8, server: []const u8) !void {
+    const p = try Piped.start(gpa, io, &.{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", server }, dir);
+    var c: sftp.Client = try .init(gpa, &p.r.interface, &p.w.interface, .{});
+    defer c.deinit();
+    std.debug.print("{s}: extensions", .{server});
+    var it = c.session.extensions.iterator();
+    while (it.next()) |pair| std.debug.print(" {s}={f}", .{ pair.name, std.ascii.hexEscape(pair.data, .lower) });
+    std.debug.print("\nlimits {any}; chunks {d} down, {d} up\n", .{ c.session.limits, c.session.readChunk(), c.session.writeChunk() });
+
+    try everyCall(gpa, io, &c, dir, scratch);
+    std.debug.print("ok   every call\n", .{});
+    for ([_]usize{ 0, 1, 32768, 32769, 261120, 261121, 1_000_003 }) |len| try thereAndBack(io, &c, dir, "sizes", len, .{});
+    std.debug.print("ok   sizes about the chunk\n", .{});
+    try thereAndBack(io, &c, dir, "big", big, .{});
+    std.debug.print("ok   64 MiB there and back\n", .{});
+    try thereAndBack(io, &c, dir, "big", 8 * 1024 * 1024, .{ .chunk = 10_000, .requests = 64 });
+    std.debug.print("ok   8 MiB in 10 000 octet chunks\n", .{});
+    try resume_(io, &c, dir);
+    std.debug.print("ok   stop and resume\n", .{});
+    try p.stop(gpa, io);
+}
+
+fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []const u8) !void {
+    // Where we are.
+    const here = try c.realpath(gpa, ".");
+    defer gpa.free(here);
+    try expect(std.mem.endsWith(u8, here, scratch[".zig-cache".len..]), "realpath of . is the scratch directory");
+
+    // Open, write, attributes.
+    const f = try c.open("one", .{ .read = true, .write = true, .create = true, .exclusive = true }, .{ .permissions = 0o640 });
+    try c.writeAt(f, "hello, world", 0);
+    try c.writeAt(f, "WORLD", 7);
+    try expect((try c.fstat(f)).size == 12, "fstat knows the size");
+    var buf: [64]u8 = undefined;
+    try expect(try c.readAt(f, &buf, 7) == 5 and std.mem.eql(u8, buf[0..5], "WORLD"), "readAt reads to the end");
+    try expect(try c.readAt(f, &buf, 100) == 0, "readAt behind the end");
+    try c.fsetstat(f, .{ .size = 5, .permissions = 0o600 });
+    if (c.supports(.fsync)) try c.fsync(f);
+    if (c.supports(.fstatvfs)) try expect((try c.fstatvfs(f)).name_max == (try c.statvfs(".")).name_max, "fstatvfs and statvfs agree");
+    try c.close(f);
+    const text = try dir.readFileAlloc(io, "one", gpa, .limited(100));
+    defer gpa.free(text);
+    try expect(std.mem.eql(u8, text, "hello"), "the file holds what was written, cut to 5");
+    try expectError(error.RemoteFailure, c.open("one", .{ .write = true, .create = true, .exclusive = true }, .{}), "exclusive finds the file");
+    try expectError(error.NoSuchFile, c.open("none", .{ .read = true }, .{}), "a missing file has its own error");
+    try expect(c.last_refusal.code == .no_such_file, "last_refusal has the code");
+    // Which code is for a handle that is none, the draft does not say.
+    if (c.close(f)) |_| return error.InteropFailed else |_| {}
+    std.debug.print("a closed handle: {f}\n", .{&c.last_refusal});
+
+    try c.setstat("one", .{ .times = .{ .access = 1_000_000_000, .modify = 1_100_000_000 } });
+    const a = try c.stat("one");
+    try expect(a.times.?.modify == 1_100_000_000 and a.times.?.access == 1_000_000_000, "setstat sets the times");
+    try expect(a.kind() == .file and a.permissions.? & 0o777 == 0o600, "stat knows type and mode");
+
+    // Links. The target comes first on the wire; the file system tells.
+    try c.symlink("one", "link");
+    var link_buf: [64]u8 = undefined;
+    try expect(std.mem.eql(u8, link_buf[0..try dir.readLink(io, "link", &link_buf)], "one"), "link leads to one, not one to link");
+    const target = try c.readlink(gpa, "link");
+    defer gpa.free(target);
+    try expect(std.mem.eql(u8, target, "one"), "readlink");
+    try expect((try c.lstat("link")).kind() == .symlink and (try c.stat("link")).kind() == .file, "lstat and stat of a link");
+    if (c.supports(.lsetstat)) {
+        try c.lsetstat("link", .{ .times = .{ .access = 5, .modify = 6 } });
+        try expect((try c.lstat("link")).times.?.modify == 6, "lsetstat sets the link's time");
+        try expect((try c.stat("link")).times.?.modify == 1_100_000_000, "and not the file's");
+    }
+    if (c.supports(.hardlink)) {
+        try c.hardlink("one", "hard");
+        try dir.access(io, "hard", .{});
+    }
+
+    // Names.
+    try c.rename("one", "two");
+    try dir.writeFile(io, .{ .sub_path = "three", .data = "3" });
+    if (c.supports(.posix_rename)) {
+        try c.posixRename("two", "three");
+        try expect((try c.stat("three")).size == 5, "posixRename replaces");
+        try expectError(error.NoSuchFile, c.stat("two"), "and the old name is gone");
+    }
+    try c.makePath("x/y/z");
+    try c.makePath("x/y/z");
+    try expectError(error.NotDir, c.makePath("three/y"), "makePath over a file");
+    try expectError(error.RemoteFailure, c.rmdir("x"), "a directory with something in it");
+    try c.rmdir("x/y/z");
+    try expectError(error.NoSuchFile, c.stat("x/y/z"), "rmdir");
+    try c.remove("three");
+
+    // A listing over several packets (OpenSSH sends 100 names in each).
+    try c.mkdir("many", .{});
+    var many = try dir.openDir(io, "many", .{});
+    defer many.close(io);
+    for (0..250) |i| {
+        var name_buf: [32]u8 = undefined;
+        try many.writeFile(io, .{ .sub_path = try std.mem.print(&name_buf, "file {d}", .{i}), .data = "x" });
+    }
+    var seen: std.StaticBitSet(250) = .empty;
+    var listing = try c.openDir("many");
+    while (try c.readDir(&listing)) |entry| {
+        try expect(entry.isPlain() and entry.attributes.kind() == .file and entry.attributes.size == 1, "an entry with its attributes");
+        const n = try std.fmt.parseInt(usize, entry.name[5..], 10);
+        try expect(!seen.isSet(n), "each name once");
+        seen.set(n);
+    }
+    try c.closeDir(&listing);
+    try expect(seen.count() == 250, "all 250 names");
+
+    // The rest of OpenSSH's extensions.
+    if (c.supports(.statvfs)) {
+        const v = try c.statvfs(".");
+        try expect(v.fragment_size != 0 and v.blocks >= v.blocks_available, "statvfs makes sense");
+    }
+    if (c.supports(.expand_path)) {
+        // For OpenSSH `~` is where the server was started.
+        const start = try c.expandPath(gpa, "~");
+        defer gpa.free(start);
+        try expect(std.mem.eql(u8, start, here), "expandPath of ~");
+    }
+    if (c.supports(.home_directory)) {
+        const home = try c.homeDirectory(gpa, "");
+        defer gpa.free(home);
+        try expect(home.len > 0 and home[0] == '/', "homeDirectory");
+    }
+    if (c.supports(.copy_data)) {
+        try dir.writeFile(io, .{ .sub_path = "from", .data = "0123456789" });
+        const from = try c.open("from", .{ .read = true }, .{});
+        const to = try c.open("to", .{ .write = true, .create = true }, .{});
+        try c.copyData(from, to, .{});
+        try c.copyData(from, to, .{ .from_offset = 2, .to_offset = 10, .length = 3 });
+        try expectError(error.RemoteFailure, c.copyData(from, from, .{}), "copyData onto itself");
+        try c.close(from);
+        try c.close(to);
+        const copy = try dir.readFileAlloc(io, "to", gpa, .limited(100));
+        defer gpa.free(copy);
+        try expect(std.mem.eql(u8, copy, "0123456789234"), "copyData");
+    }
+    try expectError(error.UnsupportedOperation, c.extended(gpa, "nobody@example.org", ""), "an extension nobody has");
+}
+
+const Stop = struct {
+    progress: sftp.Progress = .{ .callback = watch },
+    at: u64,
+
+    fn watch(p: *sftp.Progress) sftp.Progress.Control {
+        const s: *Stop = @fieldParentPtr("progress", p);
+        return if (p.confirmed >= s.at) .stop else .go_on;
+    }
+};
+
+fn resume_(io: Io, c: *sftp.Client, dir: Io.Dir) !void {
+    const len = 5_000_000;
+    var buf: [4096]u8 = undefined;
+    var source: Noise = .init(len, &buf);
+    var stop: Stop = .{ .at = 1_000_000 };
+    try expectError(error.Stopped, c.uploadFile("part", &source.reader, .{}, .{ .progress = &stop.progress }), "the upload stops");
+    const at = stop.progress.confirmed;
+    // The same octets again, from where the server had them all.
+    source = .init(len, &buf);
+    try source.reader.discardAll64(at);
+    const rest = try c.uploadFile("part", &source.reader, .{}, .{ .offset = at });
+    try expect(at + rest == len, "the rest is uploaded");
+    const want = source.hash.finalResult();
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "part")), "the resumed file is whole");
+
+    var sink: Hashing = .init(&.{});
+    stop = .{ .at = 1_000_000 };
+    try expectError(error.Stopped, c.downloadFile("part", &sink.writer, .{ .progress = &stop.progress }), "the download stops");
+    try expect(sink.len == stop.progress.confirmed, "the sink has what is confirmed");
+    _ = try c.downloadFile("part", &sink.writer, .{ .offset = sink.len });
+    try expect(sink.len == len, "the rest is downloaded");
+    try expect(std.mem.eql(u8, &want, &sink.hash.finalResult()), "the two parts are the file");
+}
+
+// ── part 2: over ssh ────────────────────────────────────────────────────────
+
+const accept_any: ssh.transport.HostKeyPolicy = .{ .verifier = .{ .verifyFn = struct {
+    fn f(_: *anyopaque, _: ssh.transport.HostKeyInfo) ssh.transport.HostKeyVerdict {
+        return .accept;
+    }
+}.f }, .host = "127.0.0.1" };
+
+fn keygen(io: Io, path: []const u8) !void {
+    var child = try std.process.spawn(io, .{ .argv = &.{ "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "interop", "-f", path } });
+    const term = try child.wait(io);
+    try expect(term == .exited and term.exited == 0, "ssh-keygen");
+}
+
+fn overSsh(gpa: Allocator, io: Io, dir: Io.Dir, user: []const u8) !void {
+    dir.access(io, "/usr/sbin/sshd", .{}) catch {
+        std.debug.print("SKIP over ssh: no /usr/sbin/sshd\n", .{});
+        return;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+    const host_key = try arena.print("{s}/hk", .{root});
+    const client_key = try arena.print("{s}/ck", .{root});
+    try keygen(io, host_key);
+    try keygen(io, client_key);
+
+    // A port that was free a moment ago.
+    const port = port: {
+        const any: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+        var listener = try any.listen(io, .{});
+        defer listener.deinit(io);
+        break :port listener.socket.address.getPort();
+    };
+    var child = try std.process.spawn(io, .{ .argv = &.{
+        "/usr/bin/setpriv", "--pdeathsig",                                                           "KILL", "--",
+        "/usr/sbin/sshd",   "-D",                                                                    "-E",   try arena.print("{s}/sshd.log", .{root}),
+        "-f",               "/dev/null",                                                             "-h",   host_key,
+        "-o",               try arena.print("Port={d}", .{port}),                                    "-o",   "ListenAddress=127.0.0.1",
+        "-o",               "UsePAM=no",                                                             "-o",   "StrictModes=no",
+        "-o",               "PidFile=none",                                                          "-o",   "PasswordAuthentication=no",
+        "-o",               try arena.print("AuthorizedKeysFile={s}.pub", .{client_key}),            "-o",   "KbdInteractiveAuthentication=no",
+        "-o",               try arena.print("Subsystem=sftp {s} -d {s}", .{ default_server, root }),
+    }, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+
+    const address: Io.net.IpAddress = try .parse("127.0.0.1", port);
+    const stream = for (0..100) |_| {
+        break address.connect(io, .{ .mode = .stream }) catch {
+            try io.sleep(.fromMilliseconds(50), .awake);
+            continue;
+        };
+    } else {
+        std.debug.print("SKIP over ssh: sshd did not come up\n", .{});
+        return;
+    };
+    defer stream.close(io);
+
+    var rbuf: [64 * 1024]u8 = undefined;
+    var wbuf: [64 * 1024]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var w = stream.writer(io, &wbuf);
+    var t: ssh.transport.Transport = .init(&r.interface, &w.interface);
+    defer t.deinit();
+    try t.clientHandshake(gpa, accept_any);
+    const key_text = try dir.readFileAlloc(io, "ck", arena, .limited(16384));
+    var key: ssh.userauth.AuthKey = undefined;
+    try ssh.userauth.AuthKey.fromOpenSSH(&key, key_text, null);
+    try ssh.authenticate(&t, gpa, user, &key);
+
+    var session: ssh.connection.Session = try .open(&t, gpa, .{});
+    defer session.deinit();
+    try session.subsystem("sftp");
+
+    var cr: [32 * 1024]u8 = undefined;
+    var cw: [32 * 1024]u8 = undefined;
+    var cs: sftp.ChannelStream(ssh.connection.Session) = .init(&session, &cr, &cw);
+    var c: sftp.Client = sftp.Client.init(gpa, &cs.reader, &cs.writer, .{}) catch |err| {
+        std.debug.print("channel: {?t}\n", .{cs.err});
+        return err;
+    };
+    defer c.deinit();
+
+    // More under way than the window holds: the last octets of the pipeline
+    // can leave only when the server has taken in the first and said so, and
+    // it answers each of them on the way.
+    const window = session.ch.remote_window;
+    std.debug.print("over ssh: the server's window is {d}, ours {d}\n", .{ window, session.ch.local_window });
+    const under_way = 8 * 1024 * 1024;
+    try expect(under_way > 2 * window, "the pipeline is larger than the window");
+    var watched: Watched = .{ .stream = &cs };
+    c.writer = watched.attach(&cs.writer);
+    try thereAndBack(io, &c, dir, "ssh", 16 * 1024 * 1024, .{ .window = under_way });
+    c.writer = &cs.writer;
+    std.debug.print("ok   16 MiB there and back, {d} MiB under way; answers put aside during a write: at most {d} octets\n", .{ under_way >> 20, watched.aside });
+    try expect(watched.aside > 0, "answers came in while a write waited for the window");
+
+    try bothWays(gpa, io, &c, dir, under_way);
+    std.debug.print("ok   up and down at once on one channel\n", .{});
+}
+
+/// Passes writes on and looks at what the channel put aside meanwhile.
+const Watched = struct {
+    stream: *sftp.ChannelStream(ssh.connection.Session),
+    inner: *Io.Writer = undefined,
+    aside: usize = 0,
+    writer: Io.Writer = undefined,
+
+    fn attach(self: *Watched, inner: *Io.Writer) *Io.Writer {
+        self.inner = inner;
+        self.writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = &.{} };
+        return &self.writer;
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *Watched = @alignCast(@fieldParentPtr("writer", w));
+        const n = try self.inner.writeSplat(data, splat);
+        self.look();
+        return n;
+    }
+
+    fn flush(w: *Io.Writer) Io.Writer.Error!void {
+        const self: *Watched = @alignCast(@fieldParentPtr("writer", w));
+        try self.inner.flush();
+        self.look();
+    }
+
+    fn look(self: *Watched) void {
+        self.aside = @max(self.aside, self.stream.channel.stdout.items.len - self.stream.taken);
+    }
+};
+
+/// An upload and a download through one `Session`: while the upload waits for
+/// the window, file data of the download comes in, not only short answers.
+fn bothWays(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, under_way: u32) !void {
+    const len = 16 * 1024 * 1024;
+    const want = try hashFile(io, dir, "ssh");
+    const from = try c.open("ssh", .{ .read = true }, .{});
+    const to = try c.open("ssh2", .{ .write = true, .create = true }, .{});
+    var down: sftp.Download = try .init(gpa, &c.session, from.handle, .{ .context = 1, .requests = 20 });
+    defer down.deinit();
+    var up: sftp.Upload = try .init(gpa, &c.session, to.handle, .{ .context = 2, .window = under_way, .requests = 40 });
+    defer up.deinit();
+    var sink: Hashing = .init(&.{});
+    var source_buf: [4096]u8 = undefined;
+    var source: Noise = .init(len, &source_buf);
+    while (!down.finished() or !up.finished()) {
+        try down.pump(&c.session, c.writer);
+        try up.pump(&c.session, c.writer, &source.reader);
+        try c.writer.flush();
+        if (down.finished() and up.finished()) break;
+        try c.reader.fill(1);
+        var octets: []const u8 = c.reader.buffered();
+        while (try c.session.feed(&octets)) |event| switch (event) {
+            .answer => |answer| if (answer.context == 2) {
+                try up.accept(answer);
+            } else if (!down.finished()) {
+                // Afterwards only answers from behind the end of the file come.
+                try down.accept(answer, &sink.writer);
+            },
+            else => return error.InteropFailed,
+        };
+        c.reader.tossBuffered();
+    }
+    try expect(down.outcome == .end_of_file and up.outcome == .complete, "both transfers end well");
+    try expect(std.mem.eql(u8, &want, &sink.hash.finalResult()), "the download is whole");
+    try expect(std.mem.eql(u8, &source.hash.finalResult(), &try hashFile(io, dir, "ssh2")), "the upload is whole");
+    down.abandon(&c.session);
+    try c.close(from);
+    try c.close(to);
+}
+
+// ── the capture ─────────────────────────────────────────────────────────────
+
+/// One request after the other, each packet a line: `>` ours, `<` theirs.
+fn captureExchange(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
+    const p = try Piped.start(gpa, io, &.{ "/usr/bin/unshare", "-r", "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", default_server }, dir);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try out.writer.writeAll("# OpenSSH's sftp-server, by `zig build interop-sftp -- --capture`: one packet a line, > to it, < from it\n");
+
+    var s: sftp.Session = try .init(gpa, .{});
+    defer s.deinit();
+    var packet: Io.Writer.Allocating = .init(gpa);
+    defer packet.deinit();
+    try s.start(&packet.writer);
+    _ = try exchange(&out.writer, p, &s, &packet);
+
+    var handle: sftp.Handle = .{};
+    var pairs: [64]u8 = undefined;
+    var count: usize = 0;
+    while (captured(count, handle.slice(), &pairs)) |request| : (count += 1) {
+        _ = try s.request(&packet.writer, request, 0);
+        if (try exchange(&out.writer, p, &s, &packet)) |h| handle = h;
+    }
+    try p.stop(gpa, io);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+    std.debug.print("{s}: {d} requests\n", .{ path, count });
+}
+
+/// The requests of the capture; `h` is the handle of the last `open`.
+fn captured(i: usize, h: []const u8, pairs: *[64]u8) ?sftp.Request {
+    return switch (i) {
+        0 => .limits,
+        1 => .{ .open = .{ .path = "file", .flags = .{ .read = true, .write = true, .create = true }, .attributes = .{ .permissions = 0o640 } } },
+        2 => .{ .write = .{ .handle = h, .offset = 0, .data = "hello, world" } },
+        3 => .{ .fsetstat = .{ .handle = h, .attributes = .{ .times = .{ .access = 1_000_000_000, .modify = 1_100_000_000 } } } },
+        4 => .{ .read = .{ .handle = h, .offset = 7, .len = 100 } },
+        5 => .{ .read = .{ .handle = h, .offset = 12, .len = 100 } },
+        6 => .{ .fsync = h },
+        7 => .{ .fstat = h },
+        8 => .{ .close = h },
+        9 => .{ .stat = "missing" },
+        10 => .{ .symlink = .{ .target = "file", .link = "link" } },
+        11 => .{ .readlink = "link" },
+        12 => .{ .posix_rename = .{ .old = "file", .new = "name" } },
+        13 => .{ .remove = "link" },
+        14 => .{ .opendir = "." },
+        15, 16 => .{ .readdir = h },
+        17 => .{ .close = h },
+        18 => .{ .realpath = "/usr/../usr/./bin/.." },
+        19 => .{ .statvfs = "/proc" },
+        // A server ignores an attribute it does not know.
+        20 => .{ .mkdir = .{ .path = "sub", .attributes = .{ .permissions = 0o700, .extended = sftp.wire.Pairs.encode(pairs, &.{.{ .name = "note@example.org", .data = "x" }}) catch unreachable } } },
+        21 => .{ .rmdir = "sub" },
+        22 => .{ .extended = .{ .name = "nobody@example.org", .payload = "" } },
+        else => null,
+    };
+}
+
+fn exchange(out: *Io.Writer, p: *Piped, s: *sftp.Session, packet: *Io.Writer.Allocating) !?sftp.Handle {
+    try out.print("> {x}\n", .{packet.written()});
+    try p.w.interface.writeAll(packet.written());
+    try p.w.interface.flush();
+    packet.clearRetainingCapacity();
+    const r = &p.r.interface;
+    const len = 4 + std.mem.readInt(u32, (try r.peekArray(4)), .big);
+    const answer = try r.take(len);
+    try out.print("< {x}\n", .{answer});
+    var octets: []const u8 = answer;
+    const event = (try s.feed(&octets)) orelse return error.InteropFailed;
+    if (event == .answer and event.answer.response == .handle) return try sftp.Handle.from(event.answer.response.handle);
+    return null;
+}

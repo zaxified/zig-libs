@@ -351,7 +351,8 @@ deferred.
 
 ## Not provided
 
-SFTP, compression, X11 forwarding, agent forwarding and TCP/IP forwarding on the server side (the
+SFTP (that is [`sftp`](../sftp/README.md), over `Session.subsystem`), compression, X11 forwarding, agent
+forwarding and TCP/IP forwarding on the server side (the
 server never opens or listens on sockets; the client forwards an agent, `agent.relay`), an ssh-agent
 server of our own, serving a password change (the client answers one), legacy
 algorithms (`ssh-rsa`/SHA-1, CBC, HMAC-SHA1), and a server that streams a handler's stdin/stdout (a served
