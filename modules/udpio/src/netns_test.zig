@@ -108,6 +108,29 @@ fn fragmented() anyerror!void {
     }
 }
 
+/// A local refusal is queued with the MTU that made it.
+fn queuedMtu() anyerror!void {
+    var s = try Socket.bind(io, .{ .ip4 = .loopback(0) }, .{ .recv_errors = true });
+    var data: [4000]u8 = @splat(1);
+    try testing.expectError(error.MessageOversize, s.send(io, .{ .to = &to4, .data = &data }));
+    var out: [4]root.QueuedError = undefined;
+    const got = try s.takeErrors(&out);
+    try testing.expect(got.len >= 1);
+    for (got) |q| {
+        try testing.expectEqual(linux.E.MSGSIZE, q.errno);
+        try testing.expectEqual(root.ErrorOrigin.local, q.origin);
+        try testing.expectEqual(@as(?u32, 1500), q.mtu);
+        // The kernel knows the port of a local refusal only on a connected
+        // socket; the address it always does.
+        try testing.expectEqualSlices(u8, &to4.ip4.bytes, &q.destination.?.ip4.bytes);
+        try testing.expectEqual(@as(u16, 0), q.destination.?.ip4.port);
+    }
+}
+
+test "MTU: an oversize refusal is in the error queue with the MTU" {
+    try inNamespace(queuedMtu);
+}
+
 test "MTU: the probe mode refuses what is above it, IPv4, IPv6 and v4-mapped" {
     try inNamespace(refused);
 }

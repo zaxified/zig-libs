@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Options.timestamps` and `Meta.timestamp`
+  (`SO_TIMESTAMPNS`); `Options.recv_errors` and `Socket.takeErrors`
+  (`IP_RECVERR`/`IPV6_RECVERR`, the error queue), `QueuedError`, `ErrorOrigin`,
+  `TakeErrorsError`, `decodeError`. Both options are off by default. With
+  `recv_errors` an earlier datagram's ICMP error does not fail a send or
+  receive, and `receive` may return an empty slice. `receive_control_len` is 256
+  (was 192).
 - **2026-12-25** — ADDITIVE: `Socket.tryReceive` and `TryReceiveError`: a receive
   that never waits, for a caller that sleeps on more than this socket.
 - **2026-12-23** — Changes to the module before its first release (ADDITIVE):

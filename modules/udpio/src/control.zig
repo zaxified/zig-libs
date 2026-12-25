@@ -18,7 +18,7 @@ pub const Ecn = enum(u2) { not_ect = 0, ect1 = 1, ect0 = 2, ce = 3 };
 
 /// Room a receive side should give the kernel: every control message a socket
 /// bound by this module can produce, with a margin.
-pub const receive_control_len = 192;
+pub const receive_control_len = 256;
 /// Room `encodeControl` needs at most.
 pub const send_control_len = 96;
 
@@ -58,6 +58,9 @@ pub const Meta = struct {
     /// Datagrams the kernel has dropped on this socket since it was opened
     /// (`SO_RXQ_OVFL`); absent until the first drop.
     drops: ?u32 = null,
+    /// When the kernel received the datagram (`CLOCK_REALTIME`,
+    /// `SO_TIMESTAMPNS`; `Options.timestamps`). With GRO the time of the run.
+    timestamp: ?std.Io.Timestamp = null,
     /// A header claimed more octets than the buffer holds, or less than a
     /// header. Everything before it was still read.
     malformed: bool = false,
@@ -240,6 +243,12 @@ pub fn decodeControl(control: []const u8) Meta {
             },
             linux.SOL.SOCKET => if (kind == linux.SO.RXQ_OVFL and data.len >= 4) {
                 meta.drops = std.mem.readInt(u32, data[0..4], .native);
+            } else if (kind == linux.SO.TIMESTAMPNS_OLD and data.len >= 16) {
+                // `struct timespec` of two 64-bit words.
+                const sec = std.mem.readInt(i64, data[0..8], .native);
+                const nsec = std.mem.readInt(i64, data[8..16], .native);
+                if (nsec >= 0 and nsec < std.time.ns_per_s)
+                    meta.timestamp = .{ .nanoseconds = @as(i96, sec) * std.time.ns_per_s + nsec };
             },
             else => {},
         }
@@ -248,6 +257,85 @@ pub fn decodeControl(control: []const u8) Meta {
         at += step;
     }
     return meta;
+}
+
+/// Who reported a queued error (`SO_EE_ORIGIN_*`).
+pub const ErrorOrigin = enum {
+    /// The local stack, e.g. a datagram above the interface MTU.
+    local,
+    icmp,
+    icmp6,
+    other,
+};
+
+/// One entry of the socket's error queue (`IP_RECVERR`), as `Socket.takeErrors`
+/// gives it.
+pub const QueuedError = struct {
+    /// What a send or receive would have said (`ee_errno`); `.IO` for a number
+    /// no `linux.E` can hold.
+    errno: linux.E,
+    origin: ErrorOrigin,
+    /// ICMP or ICMPv6 type and code; 0 for a local error.
+    icmp_type: u8,
+    icmp_code: u8,
+    /// `errno == .MSGSIZE` only: the MTU the report named.
+    mtu: ?u32,
+    /// The node that sent the ICMP message (port 0).
+    offender: ?IpAddress,
+    /// Where the refused datagram was going. Filled by `takeErrors` from the
+    /// message name, not by `decodeError`. A local error of an unconnected
+    /// socket has port 0.
+    destination: ?IpAddress = null,
+};
+
+/// The extended error in the control octets of an `MSG_ERRQUEUE` receive; null
+/// when there is none. Total, as `decodeControl`.
+pub fn decodeError(control: []const u8) ?QueuedError {
+    var at: usize = 0;
+    while (control.len - at >= header_len) {
+        const len = std.mem.readInt(usize, control[at..][0..@sizeOf(usize)], .native);
+        if (len < header_len or len > control.len - at) return null;
+        const level = std.mem.readInt(i32, control[at + @offsetOf(linux.cmsghdr, "level") ..][0..4], .native);
+        const kind = std.mem.readInt(i32, control[at + @offsetOf(linux.cmsghdr, "type") ..][0..4], .native);
+        const data = control[at + header_len .. at + len];
+        const ours = (level == linux.SOL.IP and kind == linux.IP.RECVERR) or
+            (level == linux.SOL.IPV6 and kind == linux.IPV6.RECVERR);
+        // `struct sock_extended_err`, 16 octets, then the offender's `sockaddr`.
+        if (ours and data.len >= 16) {
+            const errno = std.enums.fromInt(linux.E, std.mem.readInt(u32, data[0..4], .native)) orelse .IO;
+            return .{
+                .errno = errno,
+                .origin = switch (data[4]) {
+                    1 => .local,
+                    2 => .icmp,
+                    3 => .icmp6,
+                    else => .other,
+                },
+                .icmp_type = data[5],
+                .icmp_code = data[6],
+                .mtu = if (errno == .MSGSIZE) std.mem.readInt(u32, data[8..12], .native) else null,
+                .offender = offenderOf(data[16..]),
+            };
+        }
+        const step = std.mem.alignForward(usize, len, alignment);
+        if (step >= control.len - at) break;
+        at += step;
+    }
+    return null;
+}
+
+fn offenderOf(sa: []const u8) ?IpAddress {
+    if (sa.len < 2) return null;
+    const family = std.mem.readInt(u16, sa[0..2], .native);
+    if (family == linux.AF.INET and sa.len >= 8)
+        return .{ .ip4 = .{ .bytes = sa[4..8].*, .port = 0 } };
+    if (family == linux.AF.INET6 and sa.len >= 28)
+        return .{ .ip6 = .{
+            .bytes = sa[8..24].*,
+            .port = 0,
+            .interface = .{ .index = std.mem.readInt(u32, sa[24..28], .native) },
+        } };
+    return null;
 }
 
 test {

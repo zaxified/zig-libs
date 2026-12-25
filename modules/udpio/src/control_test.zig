@@ -205,3 +205,71 @@ test "v4Of" {
     almost[9] = 1;
     try testing.expectEqual(@as(?[4]u8, null), control.v4Of(.{ .ip6 = .{ .bytes = almost, .port = 0 } }));
 }
+
+/// `struct sock_extended_err` and the offender's `sockaddr_in` behind it.
+fn extended(errno: u32, origin: u8, info: u32) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0..4].* = int(errno);
+    b[4] = origin;
+    b[5] = 3;
+    b[6] = 4;
+    b[8..12].* = int(info);
+    std.mem.writeInt(u16, b[16..18], linux.AF.INET, .native);
+    b[20..24].* = .{ 10, 0, 0, 1 };
+    return b;
+}
+
+test "decode error: every field, and every short form of it" {
+    var b: [128]u8 = undefined;
+    const data = extended(@backingInt(linux.E.MSGSIZE), 2, 1400);
+    const n = put(&b, 0, linux.SOL.IP, linux.IP.RECVERR, &data);
+    const got = control.decodeError(b[0..n]).?;
+    try testing.expectEqual(linux.E.MSGSIZE, got.errno);
+    try testing.expectEqual(control.ErrorOrigin.icmp, got.origin);
+    try testing.expectEqual(@as(u8, 3), got.icmp_type);
+    try testing.expectEqual(@as(u8, 4), got.icmp_code);
+    try testing.expectEqual(@as(?u32, 1400), got.mtu);
+    try testing.expectEqualDeep(IpAddress{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = 0 } }, got.offender.?);
+    try testing.expectEqual(null, got.destination);
+
+    // Short data: under 16 octets nothing; under a whole `sockaddr_in` no offender.
+    for (0..32) |len| {
+        const short = put(&b, 0, linux.SOL.IP, linux.IP.RECVERR, data[0..len]);
+        const e = control.decodeError(b[0..short]);
+        if (len < 16) {
+            try testing.expectEqual(null, e);
+        } else try testing.expectEqual(len >= 24, e.?.offender != null);
+    }
+    // A header that claims more than is there.
+    std.mem.writeInt(usize, b[0..@sizeOf(usize)], 4096, .native);
+    try testing.expectEqual(null, control.decodeError(b[0..n]));
+    // Another message first; a pair of level and type that is not this one.
+    var at = put(&b, 0, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, &int(1));
+    at = put(&b, at, linux.SOL.IPV6, linux.IP.RECVERR, &data);
+    try testing.expectEqual(null, control.decodeError(b[0..at]));
+    at = put(&b, 0, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, &int(1));
+    at = put(&b, at, linux.SOL.IPV6, linux.IPV6.RECVERR, &data);
+    try testing.expectEqual(linux.E.MSGSIZE, control.decodeError(b[0..at]).?.errno);
+    // An errno the standard library does not name.
+    at = put(&b, 0, linux.SOL.IP, linux.IP.RECVERR, &extended(70000, 9, 7));
+    const odd = control.decodeError(b[0..at]).?;
+    try testing.expectEqual(linux.E.IO, odd.errno);
+    try testing.expectEqual(control.ErrorOrigin.other, odd.origin);
+    try testing.expectEqual(null, odd.mtu);
+}
+
+test "decode: a timestamp needs both words and a sane fraction" {
+    var b: [64]u8 = undefined;
+    var ts: [16]u8 = undefined;
+    std.mem.writeInt(i64, ts[0..8], 1_700_000_000, .native);
+    std.mem.writeInt(i64, ts[8..16], 5, .native);
+    var n = put(&b, 0, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, &ts);
+    try testing.expectEqual(@as(i96, 1_700_000_000_000_000_005), control.decodeControl(b[0..n]).timestamp.?.nanoseconds);
+    n = put(&b, 0, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, ts[0..15]);
+    try testing.expectEqual(null, control.decodeControl(b[0..n]).timestamp);
+    for ([_]i64{ -1, std.time.ns_per_s }) |nsec| {
+        std.mem.writeInt(i64, ts[8..16], nsec, .native);
+        n = put(&b, 0, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, &ts);
+        try testing.expectEqual(null, control.decodeControl(b[0..n]).timestamp);
+    }
+}

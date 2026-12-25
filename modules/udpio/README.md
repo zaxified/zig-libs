@@ -13,6 +13,9 @@ A UDP socket with what a datagram protocol (QUIC, DTLS, DNS, syslog) needs and
 - batched receive (`recvmmsg`) and send (`sendmmsg`);
 - "don't fragment, don't believe ICMP" (`IP_PMTUDISC_PROBE`), buffer sizes, the
   kernel's drop counter;
+- the kernel's receive time per datagram (`timestamps`) and the socket's error
+  queue (`recv_errors`, `takeErrors`): ICMP and local errors with their
+  destination, ICMP type and code and, for "too big", the MTU;
 - steering of a reuseport group by one octet of the payload, with a classic BPF
   program that needs no privilege;
 - `encodeControl` / `decodeControl`, the control messages as pure functions, for
@@ -61,6 +64,12 @@ workers (`zig build run-example-udpio`).
   non-blocking, with `SO_RCVTIMEO` or connected, which it polls itself (the
   thread blocks). `wrap` looks once: do not set these on `net.handle` later.
   **`tryReceive` never waits**: it returns what has arrived, possibly nothing.
+- **`recv_errors`** (off by default, `IP_RECVERR`): without it an unconnected
+  socket hears of no ICMP error. With it `send` does not report an earlier
+  datagram's error as its own, `receive` returns an empty slice when errors are
+  queued, and `takeErrors` takes them; an untaken error makes `receive` return at
+  once every time. ICMP can be forged by anybody who guesses the flow: treat a
+  queued error as a hint.
 - **Send errors are per datagram.** Port 0, a broadcast or multicast address as
   the source (`meta.local` is the address the request was sent to, so it may be
   one), an interface that is gone: drop the reply and go on.

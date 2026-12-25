@@ -34,6 +34,7 @@ pub const TrySendError = socket.TrySendError;
 pub const ReceiveError = socket.ReceiveError;
 pub const TryReceiveError = socket.TryReceiveError;
 pub const SteerError = socket.SteerError;
+pub const TakeErrorsError = socket.TakeErrorsError;
 pub const batch_max = socket.batch_max;
 pub const segments_max = socket.segments_max;
 pub const payload_max = socket.payload_max;
@@ -49,6 +50,9 @@ pub const receive_control_len = control.receive_control_len;
 pub const send_control_len = control.send_control_len;
 pub const encodeControl = control.encodeControl;
 pub const decodeControl = control.decodeControl;
+pub const decodeError = control.decodeError;
+pub const QueuedError = control.QueuedError;
+pub const ErrorOrigin = control.ErrorOrigin;
 
 pub const Steering = steer.Steering;
 pub const Instruction = steer.Instruction;
