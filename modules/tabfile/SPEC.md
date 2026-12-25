@@ -153,5 +153,9 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 
 ## Backlog / deferred
 
-None open. A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
+- **A canceled `copy` ends in `ReadFailed` or `WriteFailed`** and the request is lost to the caller. Such work is long and should stay cancelable, so
+  the fix is a name for it in the public error set (**BREAKING** for an exhaustive `switch`) or `io.recancel()` before the
+  mapped error. Found by reading 2026-12-25. Size: S.
+
+A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
 typed `'=1+2` as the same bytes (README, *Not provided*).

@@ -336,7 +336,9 @@ Deflate and never writes):
 
 ## Backlog / deferred
 
-None open.
+- **A cancel while an archive is read ends in `ZipBadCentralDirectory` or `ReadFailed`** (extraction passes it on). Such work is long and should stay cancelable, so
+  the fix is a name for it in the public error set (**BREAKING** for an exhaustive `switch`) or `io.recancel()` before the
+  mapped error. Found by reading 2026-12-25. Size: S.
 
 ## Anchoring
 

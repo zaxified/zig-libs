@@ -370,7 +370,9 @@ Nothing is allocated and nothing is copied when the input is clean.
 
 ## Backlog / deferred
 
-None open.
+- **`Sink` over a caller's writer drops a cancel** that this writer consumed: the `Writer` interface says only
+  `WriteFailed`. `RotatingFile` is not affected (it blocks cancelation for a line). Needs a hook for the reason, or a
+  sentence in the README. Found by reading 2026-12-25. Size: S.
 
 ## Anchoring
 
