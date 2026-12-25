@@ -31,6 +31,8 @@ pub const Pipe = struct {
     failed: bool = false,
     after_failure: usize = 0,
     closed: bool = false,
+    /// The read that failed last did so for its task's cancelation. It took nothing.
+    read_canceled: bool = false,
     /// A writer waits for room.
     full: std.atomic.Value(bool) = .init(false),
     /// Whose octets a writer may have in its hands, uncopied.
@@ -112,7 +114,10 @@ pub const Pipe = struct {
                 }
                 if (p.closed) return error.EndOfStream;
             }
-            p.io.sleep(.fromMilliseconds(1), .awake) catch return error.ReadFailed;
+            p.io.sleep(.fromMilliseconds(1), .awake) catch {
+                p.read_canceled = true;
+                return error.ReadFailed;
+            };
         }
         return error.ReadFailed;
     }

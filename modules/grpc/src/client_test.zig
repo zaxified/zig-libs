@@ -1452,6 +1452,22 @@ test "client: a message to a slow server ends at the call's deadline, not when a
     try s.stop();
 }
 
+test "client: a call refused while its message waits for the window is made again" {
+    // The connection that refuses stays open, and gives no more credit.
+    var f: Fake = .{ .script = &.{ .refuse, .ok }, .settings = .{ .initial_window_size = 10 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        try s.echo("a message longer than the window", .{ .timeout = .fromMillis(5000) });
+        try testing.expectEqual(2, f.requests());
+        try testing.expectEqual(null, f.seen.items[1].previous); // no attempt of the retry policy
+    }
+    try s.stop();
+}
+
 test "client: a send canceled in its message ends the call, in time and for good" {
     // A part of the message is out. What followed would be read as its rest.
     var f: Fake = .{ .script = &.{.hold}, .settings = .{ .initial_window_size = 10 }, .stingy = true };

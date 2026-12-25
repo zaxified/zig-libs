@@ -127,7 +127,8 @@ pub const RequestParts = struct {
 /// and, when ALPN negotiated "h2", `Client.connectH2Over` the plaintext
 /// stream. The pool owns the returned session and closes it via `.close()`.
 /// Set its `end_transport`, or a call may wait on a connection whose write
-/// failed, and `write_canceled`, or one that was canceled may be made again.
+/// failed; `write_canceled` and `read_canceled`, or one that was canceled may be
+/// made again, and takes the connection from all others.
 pub const Dialer = struct {
     ctx: ?*anyopaque = null,
     dialFn: *const fn (ctx: ?*anyopaque, backend: Backend) Client.Error!*Client.H2Session,
@@ -263,15 +264,18 @@ pub const Pool = struct {
     /// When the connection turns out to be dead, a request of which nothing was
     /// sent, or which may be repeated (`Method.isRepeatable`), goes out once
     /// more on a new one; any other fails with `error.RequestLost`, since the
-    /// backend may have acted on it. Not after this task's own cancelation, which
-    /// is `error.Canceled`.
+    /// backend may have acted on it. One that the backend refuses (GOAWAY, or a
+    /// reset with REFUSED_STREAM, which leaves the connection as it is) goes out
+    /// once more, too. Not after this task's own cancelation, which is
+    /// `error.Canceled`.
     pub fn begin(p: *Pool, backend: Backend, parts: RequestParts) Error!Call {
-        return p.start(backend, parts, send);
+        var again = true;
+        return p.start(backend, parts, &again, send);
     }
 
-    fn start(p: *Pool, backend: Backend, parts: RequestParts, comptime how: fn (*Pool, *Shared, RequestParts, *bool) Error!u31) Error!Call {
-        var second = false;
-        while (true) : (second = true) {
+    /// `again`: whether a second attempt is left.
+    fn start(p: *Pool, backend: Backend, parts: RequestParts, again: *bool, comptime how: fn (*Pool, *Shared, RequestParts, *bool) Error!u31) Error!Call {
+        while (true) : (again.* = false) {
             const shared = try p.acquireShared(backend);
             const entry = p.entryFor(backend).?;
             var written = true;
@@ -281,18 +285,26 @@ pub const Pool = struct {
                 .sid = sid,
                 .max_body = parts.max_response_body_bytes,
             } else |err| err;
-            // The next request dials.
-            if (isDeadSession(err)) p.retire(entry, shared);
+            // The next request dials, whatever this one failed with.
+            if (isDeadSession(err) or isBroken(shared)) p.retire(entry, shared);
             defer p.releaseShared(shared);
-            if (!isDeadSession(err)) return err;
+            const refused = err == error.StreamReset and !written;
+            if (!isDeadSession(err) and !refused) return err;
             // That was this task's own cancelation: it goes no further.
             if (err == error.WriteFailed and shared.hs.writeCanceled()) return error.Canceled;
             if (written and !parts.method.isRepeatable(parts.headers)) return switch (err) {
                 error.ConnectionClosed, error.WriteFailed => error.RequestLost,
                 else => err,
             };
-            if (second) return err;
+            if (!again.*) return err;
         }
+    }
+
+    /// Whether the session failed for good, for lack of memory, say.
+    fn isBroken(shared: *Shared) bool {
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        return shared.hs.session.broken != null;
     }
 
     /// Collect the response for a `Call` (blocks, pumping the shared
@@ -300,11 +312,21 @@ pub const Pool = struct {
     /// the `Call`; the returned `Response` is owned (free with
     /// `Response.deinit(pool.gpa)`).
     pub fn complete(p: *Pool, call: Call) Error!h2_client.Response {
+        var refused = false;
+        return p.completeOr(call, &refused);
+    }
+
+    /// `refused`: set when it fails since the backend did not look at it.
+    fn completeOr(p: *Pool, call: Call, refused: *bool) Error!h2_client.Response {
         const shared = call.shared;
         shared.sync.lock();
         const res = shared.hs.session.awaitResponseCapped(call.sid, call.max_body orelse shared.hs.session.max_response_body_bytes);
-        // Canceled, or without memory: the backend hears that nobody waits.
-        if (res) |_| {} else |_| shared.hs.session.cancel(call.sid, .cancel);
+        if (res) |_| {} else |err| {
+            refused.* = err == error.StreamRefused or
+                err == error.StreamReset and shared.hs.session.last_reset_code == .refused_stream;
+            // Canceled, or without memory: the backend hears that nobody waits.
+            shared.hs.session.cancel(call.sid, .cancel);
+        }
         // A connection-scoped death (or a latched GOAWAY) retires the session
         // so the next request re-dials; a lone stream reset does not.
         const broken = shared.hs.session.broken != null or shared.hs.session.goaway != null;
@@ -321,10 +343,19 @@ pub const Pool = struct {
         }
     }
 
-    /// Fused `begin` + `complete` for the one-request-at-a-time relay.
+    /// Fused `begin` + `complete` for the one-request-at-a-time relay. Two
+    /// attempts at most, as in `begin`; a refusal that comes while the response
+    /// is waited for makes the second one here, which `complete` cannot.
     pub fn roundtrip(p: *Pool, backend: Backend, parts: RequestParts) Error!h2_client.Response {
-        const call = try p.begin(backend, parts);
-        return p.complete(call);
+        var again = true;
+        while (true) : (again = false) {
+            const call = try p.start(backend, parts, &again, send);
+            var refused = false;
+            return p.completeOr(call, &refused) catch |err| {
+                if (refused and again) continue;
+                return err;
+            };
+        }
     }
 
     // ── the streaming lifecycle ──────────────────────────────────────────────
@@ -339,7 +370,8 @@ pub const Pool = struct {
     /// Open a stream for `parts` (its `body` ignored) whose request body
     /// follows in `sendBody`; made again by the same rule as in `begin`.
     pub fn beginStream(p: *Pool, backend: Backend, parts: RequestParts) Error!Call {
-        return p.start(backend, parts, open);
+        var again = true;
+        return p.start(backend, parts, &again, open);
     }
 
     /// Send `bytes` of the request body (blocking under §5.2 flow control);
@@ -610,11 +642,18 @@ pub const Pool = struct {
         const shared = p.gpa.create(Shared) catch return error.OutOfMemory;
         shared.* = .{ .hs = hs, .sync = .init(p.io()), .refs = 2 }; // entry ref + this caller's ref
         shared.sync.write_failed = .{ .ctx = hs, .func = Client.H2Session.writeFailed };
+        shared.sync.read_canceled = .{ .ctx = hs, .func = Client.H2Session.readCanceled };
+        shared.sync.write_canceled = .{ .ctx = hs, .func = writeCanceled };
         hs.session.share(&shared.sync);
         lockSpin(&p.mutex);
         entry.current = shared;
         p.mutex.unlock();
         return shared;
+    }
+
+    fn writeCanceled(ctx: *anyopaque) bool {
+        const hs: *Client.H2Session = @ptrCast(@alignCast(ctx));
+        return hs.writeCanceled();
     }
 
     /// Dial a fresh h2 connection to `backend` (custom dialer, or built-in

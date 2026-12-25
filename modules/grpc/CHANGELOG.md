@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (`grpc.Client`, in `http`):** a call that the server refuses with a GOAWAY while its message waits for the flow-control window is made again on another connection then; it waited until that one was closed or its deadline passed.
 - **2026-12-25** — **BUG FIX (`HandlerPool`):** when all handlers of the pool are busy, a call that waits on its connection gets the place of the one that ends. The pool counted that one still and refused the call (`REFUSED_STREAM`, UNAVAILABLE at the client after its retries). Since the pool exists; seen with a grpc-go client and as many handlers for the pool as for a connection.
 - **2026-12-25** — **BEHAVIOURAL (fix, server):** `Call.sendInitialMetadata` sends the response head at once, as documented; it waited for the first message or the end of the call. Doc of `Interceptor.after`: what `messages_sent` says of a single reply.
 - **2026-12-25** — **BEHAVIOURAL (server):** the reply of a method made with `Methods.unary` or `Methods.clientStreaming` leaves in one write with the status that follows it; it was flushed on its own before. Replies of a stream, and those a handler sends with `Call.send`, still leave one by one, now also over a server without an `h2_dispatcher`, where they waited until the handler returned or read (fixed in `http`).
