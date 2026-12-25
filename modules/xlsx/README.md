@@ -85,6 +85,8 @@ An import and an export together: [example/main.zig](example/main.zig).
   style the file does not have is not marked: the cell is read without one, so a day under it is a plain number.
 - **Formulas** are not computed: `value` is what the program that saved the file saw. A shared formula is a number and
   the text in its first cell. A cell with a formula and no value is `.empty`: the file was never recalculated.
+- **A sheet whose XML may pass 4 GiB** needs `SheetOptions.zip64` when it is added; else `Sheet.finish` answers
+  `ZipWriteTooLarge` after the whole sheet was written.
 - **Rows and cells without a place** follow the one before. Cells come by column, rows as the file has them.
 - **Hidden** sheets, rows and columns are read like others, and say so: `SheetInfo.visibility`, `Row.hidden`,
   `SheetReader.columnHidden`.

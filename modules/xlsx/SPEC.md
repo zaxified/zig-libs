@@ -124,6 +124,15 @@ double but for this.
 openpyxl 3.1.5 agrees on the 19 348 values it can read, but for: ends of texts it does not trim, `_x000D_` it does not
 undo in shared strings, dates with a time under a format that shows only a date (it gives both), Strict workbooks (it sees no sheets).
 
+### zip64 for a large sheet
+
+`SheetOptions.zip64` asks `zipstream` for the zip64 records before the sheet starts: the local header asks for version
+45 and carries the zip64 extra with zero sizes, the data descriptor has 64-bit sizes (APPNOTE 4.3.9.2), the central
+directory the values. Go 1.26's writer decides at the end and writes no local extra. Checked 2026-12-25 through the same
+`zipstream` path with a stored entry of 4.1 GiB and a second entry behind it: `unzip -t` and Python's `zipfile.testzip`
+find no error. A sheet of that size was not written (the Debug build does not finish one in 5 minutes), and nothing was
+checked in Excel.
+
 ### Limits of the reader
 
 All in `ReadOptions`; `Diagnostics.limit` says which was exceeded. A row or column past Excel's last is over a limit,
@@ -231,7 +240,5 @@ error values other than the format's own).
 - **Check in Excel**: that the package (no `dimension`, no theme, data descriptors) opens without repair, and how it
   shows built-in date formats in other locales; how it reads `_xHHHH_` in a sheet name or formula; how many custom number
   formats it takes (its documentation says 200 to 250, the module does not count them).
-- **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it; now it is
-  `error.ZipWriteTooLarge` from `Sheet.finish`, after the whole sheet was written.
 - **Error values**: `Value.err` takes any `#…` text; whether Excel opens a file with one it does not know is not
   checked.
