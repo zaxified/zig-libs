@@ -12821,7 +12821,7 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
     defer back2.deinit();
     var pool = http.h2_upstream.Pool.init(gpa, .{ .client = &back2 });
     defer pool.deinit();
-    var ph2 = http.proxy.ProxyHandler.init(.{
+    var ph2 = try http.proxy.ProxyHandler.init(.{
         .client = &back2,
         .h2_upstream = &pool,
         .backend = .{ .host = "127.0.0.1", .port = origins[1].boundAddress().getPort(), .protocol = .h2c },

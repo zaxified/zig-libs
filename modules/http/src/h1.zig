@@ -673,6 +673,26 @@ pub const RequestHead = struct {
     connection_keep_alive: bool = false,
     /// `Expect: 100-continue` was sent.
     expect_continue: bool = false,
+    /// HTTP/2 and HTTP/3, which have no `Transfer-Encoding` to say it: a body
+    /// follows, or may follow, and no length was declared. Set by the server.
+    undeclared_body: bool = false,
+
+    pub const BodyLength = union(enum) {
+        /// No body, or an empty one.
+        none,
+        known: u64,
+        /// It ends where it ends: chunked, or a stream without a declared length.
+        unknown,
+    };
+
+    /// What the head says of the body, over any version of HTTP. To be asked in
+    /// place of `chunked` and `content_length`, which cannot tell a body of
+    /// unknown length from none over HTTP/2 and HTTP/3.
+    pub fn bodyLength(h: *const RequestHead) BodyLength {
+        if (h.chunked or h.undeclared_body) return .unknown;
+        const n = h.content_length orelse return .none;
+        return if (n == 0) .none else .{ .known = n };
+    }
 
     /// Parse a raw head block as produced by `readHead`. Strict about line
     /// endings: every line MUST be CRLF-terminated — a bare LF is rejected as
