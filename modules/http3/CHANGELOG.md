@@ -5,9 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED (`Client`): discovery by DNS** (HTTPS records, RFC 9460). With `Discovery.https_records`, a function
+  that asks the DNS, the first request to an origin can go over HTTP/3; an answer that does not come costs it at most 50 ms and
+  a second lookup of the addresses. Off by default, and then nothing changes. New: `client.Options.HttpsRecords`,
+  `client.HttpsAnswer`. `dns` is a dependency of the tests alone.
 - **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn** (RFC 8305). The addresses of a name are sorted by RFC 6724 and
   tried with the families taking turns, where they were tried as the lookup gave them, all of one family first; the attempts
-  that lost are closed as soon as one address is up, where they went on until their time was over. New dependency: `netaddr`.
+  that lost are closed as soon as one address is up, where they went on until their time was over; and the addresses not tried yet are tried
+  also when the request has gone over TCP meanwhile. A server that has an IPv6 address and does not answer there is reached 250 ms later than
+  before, which tried IPv4 first, and without early data. New dependency: `netaddr`.
 - **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request that was canceled, or whose time was over, before
   the thread of the connections had seen it kept every later request to the same origin from getting a connection, until the
   client's end. Also: an alternative that answered 421 is left alone for `broken_ms`, where the origin's next answer over

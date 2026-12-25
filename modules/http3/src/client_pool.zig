@@ -277,6 +277,8 @@ pub fn Pool(comptime E: type) type {
             for (p.places.items) |pl| if (pl.origin == o and !pl.up) pl.link.wake();
         }
 
+        /// The next address. All of them have their turn, also when who asked has left meanwhile: he is over TCP by now,
+        /// and only a connection that comes up says that HTTP/3 may be used again.
         fn dial(p: *Self, o: *Origin) void {
             o.next_dial = null;
             while (true) {
@@ -285,7 +287,10 @@ pub fn Pool(comptime E: type) type {
                     if (o.dialing == 0) p.giveUp(o, o.last_error);
                     return;
                 }
-                if (p.places.items.len >= p.settings.connections) return p.stall(o);
+                if (p.places.items.len >= p.settings.connections) {
+                    // For nobody, nothing is taken from others.
+                    return if (p.needed(o)) p.stall(o) else p.giveUp(o, o.last_error);
+                }
                 const at = o.at;
                 p.connect(o, &o.addresses[at]) catch |err| switch (err) {
                     error.Unreachable => {
@@ -464,7 +469,7 @@ pub fn Pool(comptime E: type) type {
             const was_up = pl.up;
             p.gpa.destroy(pl);
             // The next address at once, whoever else is still being tried.
-            if (!was_up and o.current == null and o.waiting.items.len != 0) p.dial(o) else p.pump(o);
+            if (!was_up and o.current == null) p.dial(o) else p.pump(o);
             p.tidy(o);
             if (p.stalled) p.unstall();
         }
@@ -500,7 +505,7 @@ pub fn Pool(comptime E: type) type {
             const o = pl.origin;
             if (!pl.up) if (o.next_dial) |at| if (now >= at) {
                 o.next_dial = null;
-                if (o.current == null and p.needed(o)) p.dial(o);
+                if (o.current == null) p.dial(o);
             };
             for (0..max_rounds) |_| {
                 var any = p.listen(pl, now);

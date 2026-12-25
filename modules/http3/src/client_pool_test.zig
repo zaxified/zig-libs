@@ -224,3 +224,52 @@ test "two addresses that are up at once: one of them serves, the other one ends"
     try testing.expectEqual(null, x.failure);
     try testing.expectEqual(1, p.counts.open.load(.monotonic));
 }
+
+test "who asked has left: the other addresses are tried all the same, but not in the way of others" {
+    for ([_]u32{ 8, 2 }) |room| {
+        var e: Engine = .{ .early = .none };
+        var p: Pool = .init(gpa, testing.io, &e, .{ .connections = room, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+        defer e.end(&p);
+        const x = try ask(&p, false);
+        p.look();
+        try located(&p, x, &.{ 1, 2, 3 });
+        x.drop();
+        p.look();
+        try testing.expectEqual(0, p.origins.items[0].waiting.items.len);
+        // Silence at the first, and a refusal at the second.
+        e.time += 250 * std.time.ns_per_ms;
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(2, e.n);
+        if (room == 2) {
+            // There is no room for the third, so the clock behind these two brings nothing.
+            e.time += 250 * std.time.ns_per_ms;
+            _ = p.drive(e.places[1], e.time);
+            try testing.expectEqual(2, e.n);
+            try testing.expect(!e.places[0].retired and !e.places[1].retired);
+            e.up(&p, 1);
+            try testing.expectEqual(1, e.signs);
+            continue;
+        }
+        e.places[1].cause = .unknown;
+        e.gone(&p, 1);
+        try testing.expectEqual(3, e.n);
+        e.up(&p, 2);
+        try testing.expectEqual(1, e.signs);
+        try testing.expect(p.origins.items[0].current == e.places[2]);
+    }
+    // None is up in the end: nothing of it stays.
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    p.look();
+    try located(&p, x, &.{ 1, 2 });
+    x.drop();
+    p.look();
+    for (0..2) |i| {
+        e.places[i].cause = .unknown;
+        e.gone(&p, i);
+    }
+    try testing.expectEqual(2, e.n);
+    try testing.expectEqual(0, p.origins.items.len);
+}

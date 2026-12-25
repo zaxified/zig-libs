@@ -7,7 +7,7 @@ compile-time contract, so that the transport can be replaced (our own `quic`, or
 HTTP part noticing.
 
 - `Client`: a round tripper for `http.Client`. One connection for each origin, bodies streamed both ways, session
-  tickets, 0-RTT when asked for, discovery by `Alt-Svc`, TCP as the way back.
+  tickets, 0-RTT when asked for, discovery by `Alt-Svc` and, when given a resolver, by DNS, TCP as the way back.
 - `Server`: a UDP port, the threads of the connections, a pool of threads for the handlers, 0-RTT, a graceful stop.
   `altSvc` tells clients of the other two protocols where it is.
 - `ServerConnection(T)`: the server side of one connection for the handlers of `http`
@@ -80,6 +80,44 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   methods without a body go early, to servers visited before.
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
+
+### Asking the DNS
+
+By default the first request to an origin goes over TCP, and its answer says whether there is HTTP/3. The DNS may know it before
+(HTTPS records, RFC 9460). The client asks when it is given a function for it; with the module `dns`:
+
+```zig
+const Records = struct {
+    gpa: std.mem.Allocator,
+    options: dns.Resolver.Options = .{},
+
+    fn ask(ctx: ?*anyopaque, io: std.Io, name: []const u8, answer: *http3.client.HttpsAnswer) error{ Canceled, Failed }!void {
+        const r: *Records = @ptrCast(@alignCast(ctx.?));
+        var resolver: dns.Resolver = .init(io, r.gpa, r.options);
+        defer resolver.deinit();
+        var reply = resolver.query(name, .https) catch |err| return if (err == error.Canceled) error.Canceled else error.Failed;
+        defer reply.deinit();
+        if (dns.Resolver.serverFailed(reply.rcode())) return error.Failed;
+        for (reply.answers) |x| if (x.class == .in and x.ty == .https) answer.add(x.name, x.ttl, x.data.unknown);
+    }
+};
+
+var records: Records = .{ .gpa = gpa };
+try h3.init(gpa, io, .{
+    .mode = .{ .discover = &tcp },
+    .discovery = .{ .https_records = .{ .ctx = &records, .ask = Records.ask } },
+});
+```
+
+- **What it costs.** The first request to an origin waits for the record while its addresses are looked up, and then for a
+  fifth of that time more, at least 5 ms and at most 50 (`wait_ms`). So an answer that never comes, or says that there is no HTTP/3, costs that request at most 50 ms
+  and a second lookup of the addresses, which TCP makes for itself; and never more than `fallback_ms` in all. With `wait_ms = 0` it waits for the addresses
+  alone. Later requests do not wait: what the DNS said is remembered, "nothing" too, and asked for anew on the side.
+- **An answer is not trusted.** The server it names has to show the certificate of the origin, and `redirect_filter` of the
+  request is asked about it. What a forged one can do: SPEC.md, "Discovery by DNS".
+- The function runs on a task of its own, for several origins at once, and **has to end when it is canceled**: `deinit` waits
+  for it.
+- For a client in front with `inline_blocking`, which starts no tasks, the DNS is not asked.
 
 Every bound and clock is a field of `client.Options`; [`SPEC.md`](SPEC.md) ("The client") has the threads and what one
 server can cost.
@@ -238,7 +276,7 @@ a session. The rules a transport follows are at the head of [`src/transport.zig`
 
 ## Not provided
 
-Server push, HTTP datagrams (and what needs them: WebTransport, CONNECT-UDP), discovery by DNS (HTTPS records), several addresses for one `Server` (use
+Server push, HTTP datagrams (and what needs them: WebTransport, CONNECT-UDP), several addresses for one `Server` (use
 several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 ## Verification

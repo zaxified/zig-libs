@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-//! `Alt-Svc` (RFC 7838) for a client: what the field says about HTTP/3, and a bounded memory of which
-//! origins said it, how long it holds, and where it did not work.
+//! `Alt-Svc` (RFC 7838) for a client: what the field says about HTTP/3, and a bounded memory of where each origin
+//! serves it, how long that holds, and where it did not work. The DNS may say it too (`https_records.zig`), and has a place in the same
+//! memory: one for each origin, whoever filled it.
 //!
 //! An alternative says only where to connect. Who answers there has to prove to be the ORIGIN
 //! (section 2.1); that is for whoever connects.
 
 const std = @import("std");
+const https_records = @import("https_records.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -179,12 +181,19 @@ pub const Why = enum {
     misdirected,
 };
 
-/// What origins said. Times are of a monotonic clock, in nanoseconds. Any thread.
+/// The clock of `Cache`.
+pub fn nanoseconds(io: Io) u64 {
+    return @intCast(@max(0, Io.Clock.awake.now(io).nanoseconds));
+}
+
+/// What origins said, and the DNS about them. Times are of a monotonic clock, in nanoseconds. Any thread.
 pub const Cache = struct {
     gpa: Allocator,
     io: Io,
     /// How long an alternative that did not work is left alone.
     broken_ns: u64,
+    /// The DNS is asked where nothing better is known. Before the first use.
+    asks_dns: bool = false,
     lock: Io.Mutex = .init,
     entries: []Entry,
     used: usize = 0,
@@ -192,9 +201,13 @@ pub const Cache = struct {
     const Entry = struct {
         /// "host:port", lower case.
         origin: Text,
+        by: By = .alt_svc,
+        /// Empty: the DNS has nothing about HTTP/3 there, or the origin took back all it said. That is no alternative.
         host: Text,
         port: u16,
         expires: u64,
+        /// The DNS is to be asked again. Until there is an answer what is known goes on being used, up to `expires`.
+        ask_at: u64 = std.math.maxInt(u64),
         /// It did not work, and is not tried before.
         broken_until: u64 = 0,
         /// Of `broken_until`.
@@ -220,12 +233,39 @@ pub const Cache = struct {
     pub const Found = struct {
         text: Text,
         port: u16,
+        by: By,
 
         /// Lower case; the origin's own if the alternative named none.
         pub fn host(f: *const Found) []const u8 {
             return f.text.slice();
         }
     };
+
+    /// Who made an offer.
+    pub const By = enum {
+        /// The origin itself, over TLS.
+        alt_svc,
+        /// Anybody who can forge an answer of the DNS.
+        dns,
+    };
+
+    pub const Look = struct {
+        what: union(enum) {
+            /// Nothing at all.
+            unknown,
+            /// No HTTP/3, for now.
+            no,
+            yes: Found,
+        },
+        /// It is time to ask the DNS. Said once; the next time a minute later, if no answer comes.
+        ask: bool = false,
+    };
+
+    /// Between two questions to the DNS about one origin, at least and at most.
+    const min_ask_s = 60;
+    const max_ask_s = 24 * 60 * 60;
+    /// How long what the DNS said is used behind its time, while it is asked again (as RFC 8767 has it for a resolver).
+    const stale_s = 24 * 60 * 60;
 
     pub fn init(gpa: Allocator, io: Io, most: u32, broken_ns: u64) error{OutOfMemory}!Cache {
         return .{ .gpa = gpa, .io = io, .broken_ns = broken_ns, .entries = try gpa.alloc(Entry, most) };
@@ -268,14 +308,28 @@ pub const Cache = struct {
         c.lock.lockUncancelable(c.io);
         defer c.lock.unlock(c.io);
         const known = c.find(key);
+        // What the DNS said is not taken back by who only says nothing about HTTP/3.
+        const mine = if (known) |e| if (e.by == .alt_svc) e else null else null;
         const a = switch (said) {
             .h3 => |a| a,
             // A new field takes the place of all that was said before (section 3.1).
-            .clear, .other => return if (known) |e| c.drop(e),
+            .other => return if (mine) |e| c.drop(e),
+            .clear => {
+                // The origin has the last word, over TLS: the DNS is not asked for a while either.
+                if (c.asks_dns) {
+                    const e = known orelse c.room(now) orelse return;
+                    const over = now +| c.broken_ns;
+                    e.* = .{ .origin = buf, .by = .dns, .host = .{}, .port = 0, .expires = over, .broken_until = over, .why = .misdirected, .touched = now };
+                } else if (known) |e| c.drop(e);
+                return;
+            },
             .invalid => unreachable,
         };
-        if (a.max_age <= age_s) return if (known) |e| c.drop(e);
+        if (a.max_age <= age_s) return if (mine) |e| c.drop(e);
         const where = if (a.host.len == 0) host else a.host;
+        // "HTTP/3 at my own place", and the DNS says where that place is (RFC 9460 section 9.3). Both hold.
+        if (known) |e| if (e.by == .dns and e.host.len != 0 and now < e.expires and now >= e.broken_until and
+            a.port == port and std.ascii.eqlIgnoreCase(where, host)) return;
         const expires = now +| (a.max_age - age_s) *| std.time.ns_per_s;
         if (known) |e| {
             // The same one said again is no reason to try it again.
@@ -302,19 +356,69 @@ pub const Cache = struct {
     }
 
     /// Where the origin serves HTTP/3, if that is known, still holds, and worked the last time.
-    pub fn get(c: *Cache, host: []const u8, port: u16, now: u64) ?Found {
+    pub fn look(c: *Cache, host: []const u8, port: u16, now: u64) Look {
         var buf: Text = .{};
-        const key = keyOf(&buf, host, port) orelse return null;
+        const key = keyOf(&buf, host, port) orelse return .{ .what = .no };
+        const nothing: Look = .{ .what = .unknown, .ask = true };
         c.lock.lockUncancelable(c.io);
         defer c.lock.unlock(c.io);
-        const e = c.find(key) orelse return null;
+        const e = c.find(key) orelse return nothing;
         if (e.expires <= now) {
             c.drop(e);
-            return null;
+            return nothing;
         }
-        if (now < e.broken_until) return null;
-        e.touched = now;
-        return .{ .text = e.host, .port = e.port };
+        const due = e.by == .dns and now >= e.ask_at;
+        if (due) e.ask_at = now +| min_ask_s * std.time.ns_per_s;
+        // "Nothing there" is in use as well: without it the next request would wait for the DNS.
+        if (e.host.len == 0 or now >= e.broken_until) e.touched = now;
+        if (now < e.broken_until or e.host.len == 0) return .{ .what = .no, .ask = due };
+        return .{ .what = .{ .yes = .{ .text = e.host, .port = e.port, .by = e.by } }, .ask = due };
+    }
+
+    /// `look`, for who only wants to know where.
+    pub fn get(c: *Cache, host: []const u8, port: u16, now: u64) ?Found {
+        return switch (c.look(host, port, now).what) {
+            .yes => |f| f,
+            .no, .unknown => null,
+        };
+    }
+
+    /// What the DNS answered about `host`:`port`; null: it did not.
+    pub fn noteDns(c: *Cache, host: []const u8, port: u16, answer: ?https_records.Outcome, now: u64) void {
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        var known = c.find(key);
+        if (known) |e| if (e.expires <= now) {
+            c.drop(e);
+            known = null;
+        };
+        if (known) |e| {
+            // Meanwhile the origin has spoken for itself.
+            if (e.by == .alt_svc or (now < e.broken_until and e.why == .misdirected)) return;
+            // What is known goes on until its end, and `look` has said when to ask again.
+            if (answer == null) return;
+        }
+        const ttl_s = if (answer) |a| std.math.clamp(a.ttl_s, min_ask_s, max_ask_s) else min_ask_s;
+        const ask_at = now +| @as(u64, ttl_s) * std.time.ns_per_s;
+        const place = if (answer) |a| a.place else null;
+        const e = known orelse c.room(now) orelse return;
+        var new: Entry = .{
+            .origin = buf,
+            .by = .dns,
+            .host = if (place) |*p| .of(p.host.slice()) else .{},
+            .port = if (place) |p| p.port else 0,
+            .expires = ask_at +| stale_s * std.time.ns_per_s,
+            .ask_at = ask_at,
+            .touched = now,
+        };
+        // The same one said again is no reason to try it again.
+        if (known != null and new.port == e.port and std.mem.eql(u8, new.host.slice(), e.host.slice())) {
+            new.broken_until = e.broken_until;
+            new.why = e.why;
+        }
+        e.* = new;
     }
 
     /// The alternative at `alt_host`:`alt_port` did not work: it is left alone for a while.
@@ -533,4 +637,131 @@ test "cache: bounded; who was not used for longest makes room, and first who is 
     defer none.deinit();
     none.learn("a", 443, "h3=\":443\"", 0, 0);
     try testing.expectEqual(null, none.get("a", 443, 0));
+}
+
+fn offered(host: []const u8, port: u16, ttl_s: u32) https_records.Outcome {
+    return .{ .place = .{ .host = https_records.Name.of(host).?, .port = port }, .ttl_s = ttl_s };
+}
+
+test "cache: what the DNS says is used up to a day behind its time, and asked for again when that is over" {
+    const s = std.time.ns_per_s;
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.asks_dns = true;
+    const nothing = c.look("a", 443, 0);
+    try testing.expect(nothing.what == .unknown and nothing.ask);
+    c.noteDns("A", 443, offered("b", 444, 100), 0);
+    const fresh = c.look("a", 443, 100 * s - 1);
+    try testing.expectEqualStrings("b", fresh.what.yes.host());
+    try testing.expectEqual(444, fresh.what.yes.port);
+    try testing.expect(fresh.what.yes.by == .dns and !fresh.ask);
+    // One is told to ask, and nobody else for a minute.
+    for ([_]bool{ true, false }) |ask| {
+        const stale = c.look("a", 443, 100 * s);
+        try testing.expect(stale.what == .yes);
+        try testing.expectEqual(ask, stale.ask);
+    }
+    // No answer: it goes on as it is, and is asked for again.
+    c.noteDns("a", 443, null, 101 * s);
+    try testing.expect(!c.look("a", 443, 160 * s - 1).ask);
+    try testing.expect(c.look("a", 443, 160 * s).ask);
+    try testing.expect(c.look("a", 443, (24 * 3600 + 100) * s - 1).what == .yes);
+    try testing.expect(c.look("a", 443, (24 * 3600 + 100) * s).what == .unknown);
+
+    // "Nothing", and no answer at all, are remembered, too: the latter for a minute.
+    c.noteDns("n", 443, .{ .ttl_s = 200 }, 0);
+    try testing.expect(c.look("n", 443, 200 * s - 1).what == .no);
+    try testing.expect(!c.look("n", 443, 200 * s - 1).ask);
+    try testing.expect(c.look("n", 443, 200 * s).ask);
+    c.noteDns("f", 443, null, 0);
+    try testing.expect(!c.look("f", 443, 60 * s - 1).ask);
+    const failed = c.look("f", 443, 60 * s);
+    try testing.expect(failed.what == .no and failed.ask);
+    c.noteDns("f", 443, offered("f", 443, 100), 60 * s);
+    try testing.expect(c.look("f", 443, 60 * s).what == .yes);
+
+    // Times are not taken at their word: not under a minute, not over a day.
+    c.noteDns("t", 443, offered("t", 443, 0), 0);
+    try testing.expect(!c.look("t", 443, 60 * s - 1).ask);
+    c.noteDns("t", 443, offered("t", 443, std.math.maxInt(u32)), 0);
+    try testing.expect(c.look("t", 443, 24 * 3600 * s).ask);
+    try testing.expect(c.look("t", 443, std.math.maxInt(u64)).what == .unknown);
+}
+
+test "cache: the word of the origin and that of the DNS" {
+    const s = std.time.ns_per_s;
+    // After an offer of the DNS, what the origin says over TLS: who has the entry then, and where it leads.
+    const Case = struct { text: []const u8, age_s: u64 = 0, by: ?Cache.By, port: u16 = 0 };
+    for ([_]Case{
+        // It says nothing about HTTP/3, or takes back what it said itself: not what the DNS said.
+        .{ .text = "h2=\":443\"", .by = .dns, .port = 444 },
+        .{ .text = "h3=\":5\"; ma=0", .by = .dns, .port = 444 },
+        .{ .text = "h3=\":5\"; ma=10", .age_s = 10, .by = .dns, .port = 444 },
+        // At its own place, and where that is the DNS says (RFC 9460 section 9.3).
+        .{ .text = "h3=\":443\"", .by = .dns, .port = 444 },
+        .{ .text = "h3=\"A:443\"", .by = .dns, .port = 444 },
+        // Elsewhere.
+        .{ .text = "h3=\":5\"", .by = .alt_svc, .port = 5 },
+        .{ .text = "h3=\"c:443\"", .by = .alt_svc, .port = 443 },
+        .{ .text = "clear", .by = null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.text});
+        var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+        defer c.deinit();
+        c.asks_dns = true;
+        c.noteDns("a", 443, offered("b", 444, 1000), 0);
+        c.learn("a", 443, case.text, case.age_s, s);
+        const got = c.look("a", 443, s);
+        try testing.expect(!got.ask);
+        try testing.expectEqual(case.by, if (got.what == .yes) got.what.yes.by else null);
+        if (case.by != null) try testing.expectEqual(case.port, got.what.yes.port);
+        if (case.by == .alt_svc) {
+            // An answer that was under way is late.
+            c.noteDns("a", 443, offered("b", 444, 1000), 2 * s);
+            try testing.expectEqual(.alt_svc, c.get("a", 443, 2 * s).?.by);
+        }
+    }
+
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.asks_dns = true;
+    // `clear` holds as long as a 421, whatever was known, and against an answer that comes behind it.
+    c.learn("a", 443, "clear", 0, 0);
+    c.noteDns("a", 443, offered("b", 444, 1000), s);
+    try testing.expect(c.look("a", 443, 300 * s - 1).what == .no);
+    try testing.expect(c.look("a", 443, 300 * s).what == .unknown);
+    // The origin itself may take it back before.
+    c.learn("a", 443, "clear", 0, 300 * s);
+    c.learn("a", 443, "h3=\":443\"", 0, 301 * s);
+    try testing.expectEqual(.alt_svc, c.get("a", 443, 301 * s).?.by);
+
+    // The DNS knew of nothing, or its offer did not work: the origin's own word counts.
+    c.noteDns("n", 443, .{}, 0);
+    c.learn("n", 443, "h3=\":443\"", 0, 0);
+    try testing.expectEqual(.alt_svc, c.get("n", 443, 0).?.by);
+    c.noteDns("m", 443, offered("b", 444, 1000), 0);
+    c.broke("m", 443, "b", 444, .failed, 0);
+    c.learn("m", 443, "h3=\":443\"", 0, 0);
+    try testing.expectEqual(443, c.get("m", 443, 0).?.port);
+}
+
+test "cache: marks at an offer of the DNS" {
+    const s = std.time.ns_per_s;
+    for (std.enums.values(Why)) |why| {
+        errdefer std.debug.print("{t}\n", .{why});
+        var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+        defer c.deinit();
+        c.asks_dns = true;
+        c.noteDns("a", 443, offered("b", 444, 100), 0);
+        c.broke("a", 443, "b", 444, why, 0);
+        const left = c.look("a", 443, s);
+        try testing.expect(left.what == .no and !left.ask);
+        // The DNS says the same again: no reason to try before. Another place is, but not after a 421.
+        c.noteDns("a", 443, offered("b", 444, 1000), 100 * s);
+        try testing.expect(c.look("a", 443, 300 * s - 1).what == .no);
+        c.noteDns("a", 443, offered("b", 445, 1000), 101 * s);
+        try testing.expectEqual(why != .misdirected, c.look("a", 443, 102 * s).what == .yes);
+        // After a 421 it is asked for anew.
+        if (why == .misdirected) try testing.expect(c.look("a", 443, 300 * s).what == .unknown);
+    }
 }

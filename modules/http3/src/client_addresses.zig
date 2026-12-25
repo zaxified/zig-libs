@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const netaddr = @import("netaddr");
 const exchange = @import("client_exchange.zig");
 
+const Io = std.Io;
 const Address = exchange.Address;
 
 /// Of one family that are looked at at all: a hosts file may have many lines for a name.
@@ -80,6 +81,25 @@ pub const Found = struct {
         return if (comptime builtin.os.tag == .linux) netaddr.systemSource(ip) else ip;
     }
 };
+
+/// Asks the system for the addresses of `name`, on this thread.
+pub fn lookup(io: Io, name: Io.net.HostName, port: u16, out: *[exchange.max_addresses]Address) exchange.Error!u8 {
+    // The lookup must not block on it; a hosts file may have many lines for a name.
+    var buf: [256]Io.net.HostName.LookupResult = undefined;
+    var results: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+    name.lookup(io, &results, .{ .port = port }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.UnknownHostName, error.NoAddressReturned => error.UnknownHostName,
+        else => error.ConnectFailed,
+    };
+    var found: Found = .{};
+    while (results.getOneUncancelable(io)) |r| switch (r) {
+        .address => |a| found.add(a),
+        .canonical_name => {},
+    } else |_| {}
+    const n = found.arrange(out);
+    return if (n == 0) error.UnknownHostName else n;
+}
 
 const testing = std.testing;
 

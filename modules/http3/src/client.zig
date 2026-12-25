@@ -18,6 +18,9 @@ const session = @import("session.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
 const addresses = @import("client_addresses.zig");
+const https_records = @import("https_records.zig");
+const Desk = @import("client_ask.zig").Desk;
+const Question = @import("client_ask.zig").Question;
 const UserEngine = @import("client_engine.zig").Engine;
 
 const Io = std.Io;
@@ -49,7 +52,7 @@ pub const Options = struct {
         /// `UnsupportedHttpVersion` to a request with one. `http://`, and a URL that `http.Client.Options.proxy` sends through a proxy,
         /// are errors (`UnsupportedScheme`, `BadProxy`): there is no way for them.
         http3_only,
-        /// HTTP/3 where an origin has offered it (`Alt-Svc`), and this client, over TCP, for everything else:
+        /// HTTP/3 where an origin has offered it (`Alt-Svc`, or its record in the DNS: `Discovery.https_records`), and this client, over TCP, for everything else:
         /// the first request to an origin, `http://`, what goes through a proxy, a request that asks for an upgrade in
         /// the fields of HTTP/1.1, and when HTTP/3 does not come about, or its server takes no `http.Client.Upgrade`. Borrowed until `deinit`, and used from every thread that asks.
         ///
@@ -113,7 +116,13 @@ pub const Options = struct {
         broken_ms: u32 = 300_000,
         /// Origins whose offers are remembered.
         max_origins: u32 = 256,
+        /// Asks the DNS where an origin serves HTTP/3 (RFC 9460), so that the first request can go there. Null: only what
+        /// the origins themselves say, over TCP first. Only with `discover`, and for `http.Client`s without
+        /// `inline_blocking`. What it costs an origin without HTTP/3: README, "Asking the DNS".
+        https_records: ?HttpsRecords = null,
     };
+
+    pub const HttpsRecords = https_records.HttpsRecords;
 
     pub const Engine = union(enum) {
         /// The transport runs in this process, over UDP sockets.
@@ -124,6 +133,9 @@ pub const Options = struct {
         },
     };
 };
+
+/// What `HttpsRecords.ask` fills in.
+pub const HttpsAnswer = https_records.Answer;
 
 pub const InitError = error{
     /// What contradicts itself, or is out of range.
@@ -176,6 +188,8 @@ pub const Client = struct {
     tickets_lock: Io.Mutex = .init,
     sessions: tlsclient.Client.SessionCache,
     known: alt_svc.Cache,
+    /// Asks the DNS, if it is to be asked.
+    desk: ?Desk = null,
     /// Calls that are in here.
     inside: std.atomic.Value(u32) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
@@ -202,6 +216,10 @@ pub const Client = struct {
             .engine = .{ .user = undefined },
         };
         errdefer c.known.deinit();
+        if (options.discovery.https_records) |records| {
+            c.known.asks_dns = true;
+            c.desk = .{ .gpa = gpa, .io = io, .records = records, .known = &c.known };
+        }
         c.sessions = .init(tickets, .{ .io = io, .mutex = &c.tickets_lock });
         var limits = options.limits;
         limits.stuck_reader = 0;
@@ -233,6 +251,8 @@ pub const Client = struct {
             const tcp = &o.mode.discover.options;
             if (tcp.round_tripper != null or tcp.cookie_jar != null) return error.InvalidOptions;
         }
+        // What the DNS says has to be kept somewhere, and is of use only where TCP comes first.
+        if (o.discovery.https_records != null and (o.mode != .discover or o.discovery.max_origins == 0)) return error.InvalidOptions;
     }
 
     fn rootsOf(c: *Client, b: *http.Client.CaBundle) @FieldType(tlsclient.quic.Options, "ca") {
@@ -240,9 +260,11 @@ pub const Client = struct {
     }
 
     /// Requests under way fail, except for those over TCP, which are waited for. No new one may come. A `Response` over
-    /// HTTP/3 that is still open gives what it has, then `error.ConnectionClosed`; it may be closed later.
+    /// HTTP/3 that is still open gives what it has, then `error.ConnectionClosed`; it may be closed later. Cancels
+    /// `HttpsRecords.ask` where one is under way, and waits for it.
     pub fn deinit(c: *Client) void {
         c.closing.store(true, .seq_cst);
+        if (c.desk) |*d| d.close();
         c.engine.user.finish();
         while (true) {
             const n = c.inside.load(.acquire);
@@ -277,7 +299,7 @@ pub const Client = struct {
     }
 
     fn now(c: *const Client) u64 {
-        return @intCast(@max(0, Io.Clock.awake.now(c.io).nanoseconds));
+        return alt_svc.nanoseconds(c.io);
     }
 
     fn onSign(ctx: *anyopaque, r: *const exchange.Route, what: exchange.Sign) void {
@@ -326,7 +348,8 @@ pub const Client = struct {
         // The outer client's proxy would be passed by without a word.
         if (proxied and !tcp_proxied) return error.BadProxy;
         if (req.url.scheme != .https or tcp_proxied or upgrade) return c.overTcp(tcp, &req);
-        const alt = c.known.get(req.url.host, req.url.port, c.now()) orelse return c.overTcp(tcp, &req);
+        defer if (trip.asked) |q| q.unref();
+        const alt = try trip.find() orelse return c.overTcp(tcp, &req);
         const moved = alt.port != req.url.port or !std.ascii.eqlIgnoreCase(alt.host(), req.url.host);
         if (moved) if (req.redirect_filter) |f| {
             var to = req.url;
@@ -335,7 +358,8 @@ pub const Client = struct {
             // Before anything is known of it, its addresses included.
             if (!f.allow(f.ctx, req.url, to)) return c.overTcp(tcp, &req);
         };
-        switch (try trip.run(alt.host(), alt.port, moved)) {
+        // `alt-used` is a word about `Alt-Svc` (RFC 7838 section 5).
+        switch (try trip.run(alt.host(), alt.port, moved and alt.by == .alt_svc)) {
             .answer => |r| return r,
             .elsewhere => {
                 _ = c.fallbacks.fetchAdd(1, .monotonic);
@@ -392,6 +416,8 @@ const Trip = struct {
     req: Request,
     /// `http.Client` holds to it too, where its `Io` lets it.
     total: ?Io.Timestamp,
+    /// The question this request waited at. The addresses it found are good for its first connection.
+    asked: ?*Question = null,
 
     const Outcome = union(enum) {
         answer: Response,
@@ -408,7 +434,38 @@ const Trip = struct {
         unprocessed: Error,
     };
 
-    fn run(t: *Trip, host: []const u8, port: u16, moved: bool) Error!Outcome {
+    /// Where the origin serves HTTP/3, as far as anybody knows. If nobody does, the DNS is asked, and for a moment waited
+    /// for: until the addresses of the origin are looked up, and a little longer (`HttpsRecords.wait_ms`), but never
+    /// longer than a request waits for a connection.
+    fn find(t: *Trip) Error!?alt_svc.Cache.Found {
+        const c = t.c;
+        const u = &t.req.url;
+        const look = c.known.look(u.host, u.port, c.now());
+        if (look.ask) if (c.desk) |*d| if (!t.hc.options.inline_blocking) {
+            const q = d.ask(u.host, u.port, look.what == .unknown) orelse return offer(c.known.look(u.host, u.port, c.now()));
+            if (look.what != .unknown) {
+                // For the requests after this one.
+                q.unref();
+                return offer(look);
+            }
+            t.asked = q;
+            const until = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
+            try q.wait(c.io, d.records.wait_ms, exchange.earlier(t.total, until));
+            if (exchange.passed(c.io, t.total)) return error.Timeout;
+            if (c.closing.load(.seq_cst)) return error.ConnectionClosed;
+            return offer(c.known.look(u.host, u.port, c.now()));
+        };
+        return offer(look);
+    }
+
+    fn offer(look: alt_svc.Cache.Look) ?alt_svc.Cache.Found {
+        return switch (look.what) {
+            .yes => |f| f,
+            .no, .unknown => null,
+        };
+    }
+
+    fn run(t: *Trip, host: []const u8, port: u16, alt_used: bool) Error!Outcome {
         const c = t.c;
         switch (c.options.tls.trust) {
             .system => try c.roots.load(c.gpa, c.io),
@@ -419,7 +476,7 @@ const Trip = struct {
         var again = true;
         while (true) {
             const asked_gzip = t.asksGzip();
-            const x = try t.make(host, port, moved, early, asked_gzip);
+            const x = try t.make(host, port, alt_used, early, asked_gzip);
             var mine = true;
             defer if (mine) x.drop();
             switch (try t.follow(x)) {
@@ -475,7 +532,7 @@ const Trip = struct {
     }
 
     /// The exchange with everything the owner needs. One reference is the owner's from `submit` on.
-    fn make(t: *Trip, host: []const u8, port: u16, moved: bool, early: bool, asked_gzip: bool) Error!*Exchange {
+    fn make(t: *Trip, host: []const u8, port: u16, alt_used: bool, early: bool, asked_gzip: bool) Error!*Exchange {
         const c = t.c;
         const req = &t.req;
         const u = &req.url;
@@ -538,7 +595,7 @@ const Trip = struct {
             list.appendAssumeCapacity(.{ .name = "accept-encoding", .value = if (asked_gzip) "gzip" else "identity" });
         if (length) |n| list.appendAssumeCapacity(.{ .name = "content-length", .value = text.print("{d}", .{n}) });
         // RFC 7838 section 5.
-        if (moved) list.appendAssumeCapacity(.{ .name = "alt-used", .value = authority(&text, host, port, false) });
+        if (alt_used) list.appendAssumeCapacity(.{ .name = "alt-used", .value = authority(&text, host, port, false) });
         for (req.headers) |h| {
             if (managed(h)) continue;
             list.appendAssumeCapacity(.{ .name = text.lower(h.name), .value = text.copy(trim(h.value)) });
@@ -720,31 +777,22 @@ const Trip = struct {
         } else |_| {}
         const name = Io.net.HostName.init(host) catch return error.UnknownHostName;
         const io = t.c.io;
+        if (t.asked) |q| {
+            // Once: the next connection is made later.
+            t.asked = null;
+            defer q.unref();
+            if (std.ascii.eqlIgnoreCase(q.host(), host)) {
+                const n = try q.found(io, port, out, until);
+                if (n != 0) return n;
+            }
+        }
         // On this thread: it may be confined, and others are not.
-        if (t.hc.options.inline_blocking) return ask(io, name, port, out);
+        if (t.hc.options.inline_blocking) return addresses.lookup(io, name, port, out);
         const at: ?Io.Clock.Timestamp = if (until) |u| .{ .raw = u, .clock = .awake } else null;
-        return deadline.run(io, at, ask, .{ io, name, port, out }) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => ask(io, name, port, out),
+        return deadline.run(io, at, addresses.lookup, .{ io, name, port, out }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => addresses.lookup(io, name, port, out),
             else => |e| e,
         };
-    }
-
-    fn ask(io: Io, name: Io.net.HostName, port: u16, out: *[exchange.max_addresses]exchange.Address) Error!u8 {
-        // `lookup` must not block on it; a hosts file may have many lines for a name.
-        var buf: [256]Io.net.HostName.LookupResult = undefined;
-        var results: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
-        name.lookup(io, &results, .{ .port = port }) catch |err| return switch (err) {
-            error.Canceled => error.Canceled,
-            error.UnknownHostName, error.NoAddressReturned => error.UnknownHostName,
-            else => error.ConnectFailed,
-        };
-        var found: addresses.Found = .{};
-        while (results.getOneUncancelable(io)) |r| switch (r) {
-            .address => |a| found.add(a),
-            .canonical_name => {},
-        } else |_| {}
-        const n = found.arrange(out);
-        return if (n == 0) error.UnknownHostName else n;
     }
 
     /// Sends the body. When the server wants no more of it, or has answered, that is no error.

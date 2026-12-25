@@ -20,7 +20,7 @@ const gpa = testing.allocator;
 const Io = std.Io;
 
 /// The origin, over TCP, with whatever `alt-svc` a test wants; and the client.
-const Origin = struct {
+pub const Origin = struct {
     handler: http.Server.Handler = answer,
     alt_buf: [128]u8 = undefined,
     alt: []const u8 = "",
@@ -35,7 +35,7 @@ const Origin = struct {
     url_buf: [128]u8 = undefined,
 
     /// Which protocol it was, and `alt-used` if it is there.
-    fn answer(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    pub fn answer(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
         if (req.context) |ctx| {
             const o: *Origin = @ptrCast(@alignCast(ctx));
             if (o.alt_first.len != 0) try rw.addHeader("alt-svc", o.alt_first);
@@ -47,7 +47,7 @@ const Origin = struct {
     }
 
     /// In place.
-    fn init(o: *Origin, options: client.Options, tcp: http.Client.Options, outer: http.Client.Options) !void {
+    pub fn init(o: *Origin, options: client.Options, tcp: http.Client.Options, outer: http.Client.Options) !void {
         o.* = .{ .tls = h.server_tls };
         o.tls.alpn_protocols = &.{ "h2", "http/1.1" };
         o.server = .init(io, gpa, .{ .handler = answer, .context = o, .addr = "127.0.0.1", .port = 0, .tls = .{ .config = &o.tls } });
@@ -63,23 +63,23 @@ const Origin = struct {
         errdefer o.tcp.deinit();
         var c = options;
         c.mode = .{ .discover = &o.tcp };
-        try o.h3.init(gpa, options_io, c);
+        try o.h3.init(gpa, options_io orelse ch.v4(), c);
         o.http = .init(io, gpa, ch.Rig.with(outer, &o.h3));
     }
 
     /// Of the client under test.
-    var options_io: Io = testing.io;
+    pub var options_io: ?Io = null;
 
     fn run(s: *http.Server) void {
         s.serve() catch |err| std.debug.print("tcp: {t}\n", .{err});
     }
 
-    fn stopServer(o: *Origin) void {
+    pub fn stopServer(o: *Origin) void {
         o.server.shutdown();
         o.thread.join();
     }
 
-    fn deinit(o: *Origin) void {
+    pub fn deinit(o: *Origin) void {
         o.http.deinit();
         o.h3.deinit();
         o.tcp.deinit();
@@ -87,19 +87,19 @@ const Origin = struct {
         o.server.deinit();
     }
 
-    fn says(o: *Origin, comptime format: []const u8, args: anytype) void {
+    pub fn says(o: *Origin, comptime format: []const u8, args: anytype) void {
         o.alt = std.mem.print(&o.alt_buf, format, args) catch unreachable;
     }
 
-    fn url(o: *Origin, host: []const u8) []const u8 {
+    pub fn url(o: *Origin, host: []const u8) []const u8 {
         return std.mem.print(&o.url_buf, "https://{s}:{d}/", .{ host, o.server.boundAddress().getPort() }) catch unreachable;
     }
 
-    fn expect(o: *Origin, want: []const u8) !void {
+    pub fn expect(o: *Origin, want: []const u8) !void {
         return o.expectWith(.get, "localhost", .{}, want);
     }
 
-    fn expectWith(o: *Origin, method: http.Method, host: []const u8, options: http.Client.RequestOptions, want: []const u8) !void {
+    pub fn expectWith(o: *Origin, method: http.Method, host: []const u8, options: http.Client.RequestOptions, want: []const u8) !void {
         var res = try o.http.request(method, o.url(host), options);
         defer res.deinit();
         const got = try res.readAllAlloc(gpa, 1000);
@@ -109,13 +109,13 @@ const Origin = struct {
 };
 
 /// Of tests that must not go over TCP because this machine is slow.
-const patient: client.Options = blk: {
+pub const patient: client.Options = blk: {
     var o = ch.plain;
     o.discovery.fallback_ms = 20_000;
     break :blk o;
 };
 
-fn overH3(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+pub fn overH3(p: *Script.Peer, id: transport.StreamId, _: u32) void {
     p.say(id, "200", "over h3");
 }
 
@@ -351,22 +351,29 @@ test "an alternative that cannot show to be the origin gets no request" {
     try testing.expectEqual(0, o.h3.stats().connections_opened);
 }
 
-/// `testing.io`, with a count of the names that are looked up.
-const Watched = struct {
+/// `ch.v4`, with a count of the names that are looked up.
+pub const Watched = struct {
     vtable: Io.VTable,
-    var asked: std.atomic.Value(u32) = .init(0);
+    pub var asked: std.atomic.Value(u32) = .init(0);
+    /// Lookups wait while it is false.
+    pub var open: std.atomic.Value(bool) = .init(true);
     var real: *const Io.VTable = undefined;
 
-    fn init(w: *Watched) Io {
-        real = io.vtable;
-        w.vtable = io.vtable.*;
+    pub fn init(w: *Watched) Io {
+        real = ch.v4().vtable;
+        w.vtable = real.*;
         w.vtable.netLookup = lookup;
         asked.store(0, .release);
+        open.store(true, .release);
         return .{ .userdata = io.userdata, .vtable = &w.vtable };
     }
 
     fn lookup(ctx: ?*anyopaque, name: Io.net.HostName, results: *Io.Queue(Io.net.HostName.LookupResult), o: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
         _ = asked.fetchAdd(1, .acq_rel);
+        while (!open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch |err| {
+            results.close(io);
+            return err;
+        };
         return real.netLookup(ctx, name, results, o);
     }
 };
@@ -391,7 +398,7 @@ test "the filter of destinations has a word about the alternative, before its na
     };
     var watched: Watched = undefined;
     Origin.options_io = watched.init();
-    defer Origin.options_io = io;
+    defer Origin.options_io = null;
     var o: Origin = undefined;
     try o.init(patient, .{}, .{});
     defer o.deinit();
