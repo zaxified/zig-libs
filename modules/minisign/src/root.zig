@@ -870,7 +870,11 @@ fn openSecretKeyBody(
     // replaces `fromSecretKey` (one scalar multiplication, not two).
     var ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(sk_bytes[0..32].*);
     defer std.crypto.secureZero(u8, &ed25519.secret_key.bytes);
-    if (!std.crypto.timing_safe.eql([32]u8, ed25519.public_key.bytes, sk_bytes[32..64].*)) return error.NonCanonical;
+    // (One reduced difference, one verdict branch: for x86-64 without AVX, LLVM turned
+    // `timing_safe.eql` here into a branch per byte.)
+    const derived: @Vector(32, u8) = ed25519.public_key.bytes;
+    const stored: @Vector(32, u8) = sk_bytes[32..64].*;
+    if (@reduce(.Or, derived ^ stored) != 0) return error.NonCanonical;
     out.* = .{ .key_number = key_number, .ed25519 = ed25519 };
 }
 

@@ -2225,8 +2225,10 @@ jwt	ReleaseFast	rsa	1	3	afb3dd4124627511	f2bee89c3c58cdaf
 #    every build mode (std's own `fromSecretKey` check runs only with runtime
 #    safety, which is why ReleaseFast saw 1 before): std `generateDeterministic`
 #    → pcMul16 `rejectIdentity` and → `PublicKey.fromBytes`, and the
-#    `timing_safe.eql` verdict "derived public half == stored public half"
-#    (NonCanonical or not). `fromSecretKey` is no longer called.
+#    verdict "derived public half == stored public half" (NonCanonical or
+#    not; a reduced vector difference since 2026-12-25, because `timing_safe.eql`
+#    became a branch per byte with -Dcpu=x86_64, 22 contexts, on public
+#    bytes). `fromSecretKey` is no longer called.
 minisign	ReleaseFast	sign	1	2	354b4fb14436cb8d	812c5ebd56623021
 minisign	ReleaseFast	seal	1	2	354b4fb14436cb8d	d241260799cd24a3
 minisign	ReleaseFast	open	1	6	354b4fb14436cb8d	1876f3ea9f53cddd
