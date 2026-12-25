@@ -169,7 +169,7 @@ pub const Source = struct {
         s.layout.delimiter = if (d == 0) null else d;
         s.layout.delimiter_sure = chosen.sure;
 
-        const list = try detect.records(scratch, sample, cut, d, o.quote, o.max_quoted_lines);
+        var list = try detect.records(scratch, sample, cut, d, o.quote, o.max_quoted_lines);
         const u = detect.usual(list, if (d == 0) 1 else 2);
         const columns: u32 = if (u.count == 0) @intFromBool(list.len != 0) else u.count;
         // Where a header is looked for.
@@ -180,7 +180,17 @@ pub const Source = struct {
             .row => |at| {
                 header = for (list, 0..) |r, i| {
                     if (r.at + lines_before == at) break i;
-                } else return error.NoSuchRow;
+                } else null;
+                if (header == null) {
+                    const reached = if (list.len == 0) lines_before else list[list.len - 1].at + lines_before;
+                    if (at <= reached or at > o.max_header_row) return error.NoSuchRow;
+                    const bytes = try s.readOnTo(scratch, at) orelse return error.NoSuchRow;
+                    const more = try scratch.alloc(detect.Record, list.len + 1);
+                    @memcpy(more[0..list.len], list);
+                    more[list.len] = .{ .at = at - lines_before, .count = 0, .bytes = bytes };
+                    list = more;
+                    header = list.len - 1;
+                }
                 s.layout.header_sure = .given;
             },
             .auto => {
@@ -278,10 +288,43 @@ pub const Source = struct {
         };
     }
 
+    /// The record that starts on line `at`, which is beyond the sample; null
+    /// when the file has none there.
+    fn readOnTo(s: *Source, arena: Allocator, at: u32) Error!?[]const u8 {
+        var reader = try s.textReader();
+        defer reader.deinit();
+        const d = s.layout.delimiter orelse 0;
+        while (try s.record(&reader)) |rec| {
+            if (rec.line_number < at) continue;
+            if (rec.line_number > at or detect.isBlank(rec.bytes, d)) return null;
+            if (rec.bytes.len > s.options.max_record_bytes) {
+                s.diagnostics.row = at;
+                return s.over(.record_size);
+            }
+            return try arena.dupe(u8, rec.bytes);
+        }
+        return null;
+    }
+
+    fn record(s: *Source, reader: *csvstream.StreamReader) Error!?csvstream.LineSlice {
+        return reader.next() catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.RecordTooLong => {
+                s.diagnostics.row = std.math.cast(u32, reader.lines.line);
+                return s.over(.record_size);
+            },
+            else => error.ReadFailed,
+        };
+    }
+
     fn restartText(s: *Source) Error!void {
         if (s.csv) |*r| r.deinit();
         s.csv = null;
-        s.csv = csvstream.StreamReader.init(s.io, s.gpa, s.file, .{
+        s.csv = try s.textReader();
+    }
+
+    fn textReader(s: *Source) Error!csvstream.StreamReader {
+        return csvstream.StreamReader.init(s.io, s.gpa, s.file, .{
             .delimiter = s.layout.delimiter orelse 0,
             .quote = s.options.quote,
             .chunk_size = s.options.max_record_bytes,
@@ -301,15 +344,7 @@ pub const Source = struct {
         const reader = &s.csv.?;
         const d = s.layout.delimiter orelse 0;
         while (true) {
-            const maybe = reader.next() catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.RecordTooLong => {
-                    s.diagnostics.row = std.math.cast(u32, reader.lines.line);
-                    return s.over(.record_size);
-                },
-                else => error.ReadFailed,
-            };
-            const rec = maybe orelse return null;
+            const rec = try s.record(reader) orelse return null;
             const at: u32 = @intCast(@min(rec.line_number, std.math.maxInt(u32)));
             if (s.layout.sep_line and at == 1) continue;
             if (detect.isBlank(rec.bytes, d)) {

@@ -338,6 +338,60 @@ test "workbook: table at C5, titles, hidden row, errors, formats, totals" {
     try expectRows(s, want);
 }
 
+test "text: a header row beyond the sample is read on to, as far as the caller says" {
+    // 250 records above the header: more than the sample takes.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendNTimes(gpa, 'x', 250 * 2);
+    for (0..250) |i| text.items[i * 2 + 1] = '\n';
+    try text.appendSlice(gpa, "Code;Qty\nbolt;2\nnut;3\n\nx\n");
+    var f: Files = try .init();
+    defer f.deinit();
+    const base: tabfile.Options = .{ .header = .{ .row = 251 }, .delimiter = ';' };
+    try testing.expectError(error.NoSuchRow, f.open(text.items, base));
+    var options = base;
+    options.max_header_row = 250;
+    try testing.expectError(error.NoSuchRow, f.open(text.items, options));
+    options.max_header_row = 251;
+    const s = try f.open(text.items, options);
+    defer s.deinit();
+    try testing.expectEqual(@as(?u32, 251), s.layout.header_row);
+    try testing.expectEqual(tabfile.Confidence.given, s.layout.header_sure);
+    try testing.expectEqual(@as(u32, 2), s.layout.columns);
+    try testing.expectEqualStrings("Qty", s.layout.names[1]);
+    var above: usize = 0;
+    var row = (try s.next()).?;
+    while (row.place == .above) : (row = (try s.next()).?) above += 1;
+    try testing.expectEqual(@as(usize, 250), above);
+    try testing.expectEqual(tabfile.Row.Place.header, row.place);
+    try expectRows(s, "252:bolt|2\n253:nut|3\n255:x|\n");
+    // A blank line, and one the file does not have, are no header.
+    options.max_header_row = 1000;
+    for ([_]u32{ 254, 300 }) |at| {
+        options.header = .{ .row = at };
+        try testing.expectError(error.NoSuchRow, f.open(text.items, options));
+    }
+}
+
+test "text: a header read on to past the first 64 KiB, after `sep=`" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "sep=|\n");
+    for (0..40) |_| {
+        try text.appendNTimes(gpa, 'x', 2000);
+        try text.append(gpa, '\n');
+    }
+    try text.appendSlice(gpa, "a|b\n1|2\n");
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open(text.items, .{ .header = .{ .row = 42 }, .max_header_row = 42 });
+    defer s.deinit();
+    try testing.expectEqualStrings("b", s.layout.names[1]);
+    try testing.expectEqual(@as(?u32, 42), s.layout.table_row);
+    // A record on the way that is over the limit says so.
+    try testing.expectError(error.LimitExceeded, f.open(text.items, .{ .header = .{ .row = 42 }, .max_header_row = 42, .max_record_bytes = 1000 }));
+}
+
 test "workbook: hidden columns are read and said to be hidden" {
     const bytes = try workbookCols("", "<cols><col min=\"4\" max=\"4\" hidden=\"1\"/></cols>", "<row r=\"1\">" ++
         str("C1", "Code") ++ str("D1", "Cost") ++ str("E1", "Price") ++ "</row>" ++

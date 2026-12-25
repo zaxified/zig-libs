@@ -106,7 +106,9 @@ written the code; no further panic found. Every allocation of `open`, `next` and
 | workbook | `xlsx.ReadOptions.upload` |
 
 Refused: what is neither a text nor a workbook, `.xls`, `.xlsb`, password-protected workbooks. A header row given by
-number must be among the sampled ones for a text file (`error.NoSuchRow`). No std hash map is built over text of the
+number beyond the sample of a text file is read on to only up to `max_header_row` (0 by default:
+`error.NoSuchRow`); the read is one pass of the file up to that line, each record under `max_record_bytes`. A blank
+line or one inside a quoted field is no header. No std hash map is built over text of the
 file: names are searched linearly, at most `max_columns` of them.
 
 ## Anchoring
@@ -145,7 +147,7 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 
 - **A stray quote that leaves a record as wide as the table or wider** joins its lines without a mark; only a short
   record is told apart from a real quoted line break.
-- **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
 
-- **A header row beyond the sample** of a text file: read on to it.
 - **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.
+
+- **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
