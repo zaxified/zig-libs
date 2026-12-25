@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: builds for AVX-512 (`x86_64_v4`, `znver4`) reached 2256 octets under the 2 KiB clearing of
+  the short path and 4176 under the 4 KiB of the wide one; they clear 3.5 and 6 KiB now. The numbers come from the
+  frames in the disassembly, not from a measurement. Other builds are unchanged.
 - **2026-12-24** — Fix: arm64 ReleaseSmall left key-stream octets below the 2 KiB clearing of the short path (2368 octets reached); that build now clears 3.5 KiB. Other builds are unchanged.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** the x/crypto engine's dead-stack burn is 1 KiB instead of 1536 B (the stack probe measures the engine at 943-975 B below the burn's start); about 1 % off a 1420-byte seal/open. Every dependent module's stack probe re-run clean (ReleaseFast).
 

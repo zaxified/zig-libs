@@ -1026,15 +1026,22 @@ pub const xcrypto_burn = 1024;
 /// the dirtied depth is just the burn's own end and shows no margin.
 pub var skip_aead_burn: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 /// The short path: 2368 octets on arm64 built for size (ReleaseSmall,
-/// 2026-12-24), so that build clears more.
-const short_path_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 7 * 512 else 2 * 1024;
+/// 2026-12-24), so that build clears more. So does one with AVX-512, where
+/// std's ChaCha keeps its state in spilled 64-octet registers: the frames under
+/// `xor` reach 2256 octets (ReleaseFast `-Dcpu=znver4`, 2026-12-25, computed
+/// from the frames in the disassembly, not measured).
+const short_path_burn = if (has_avx512f or (builtin.cpu.arch == .aarch64 and builtin.mode == .small)) 7 * 512 else 2 * 1024;
 /// The wide engine reaches 3.0 KiB at 1-4 KiB of input and 3.4 KiB at a full
 /// 16 KiB TLS record, 223 B of that above the burn's start (AVX2, ReleaseFast,
 /// 2026-11-04: `xorBody`'s three sibling frames; before them 3.9 and 4.5 KiB under
 /// a 5 KiB burn). `tlsserver`'s record probe found the deep row on 2026-11-03,
 /// `stackprobe2_test.zig` has it, and goes red when the margin (848 B) runs out.
 /// The size is paid per call: 200 cycles of a 1424 B open at 5 KiB.
-const wide_path_burn = 4 * 1024;
+///
+/// With AVX-512 the frames reach 4032 octets, 4176 under XChaCha20-Poly1305
+/// (ReleaseFast `-Dcpu=znver4`, 2026-12-25, computed from the frames in the
+/// disassembly, not measured): 6 KiB there, 1.45 times.
+const wide_path_burn = if (has_avx512f) 6 * 1024 else 4 * 1024;
 
 // ── ChaCha20-Poly1305 AEAD (RFC 8439 §2.8) ───────────────────────────────────
 
