@@ -427,18 +427,24 @@ const Wire = struct {
         }
     }
 
-    /// `receive` alone, of full packets from the address in use: ns a packet, the median of batches of 16.
+    fn fill() void {
+        for (0..16) |_| if ((ends[0].write(bulk, &stream_data) catch @panic("write")) == 0) return;
+    }
+
+    /// `receive` alone, of full packets from the address in use: ns a packet, the median of batches of 4 to 16.
     fn receiveAlone(io: std.Io) !u64 {
         const batches = 4000;
         var times: [batches]u64 = undefined;
         var buf: [16 * 1200]u8 = undefined;
         for (&times) |*x| {
-            _ = ends[0].write(bulk, stream_data[0..]) catch @panic("write");
-            while (true) {
+            fill();
+            var tries: u32 = 0;
+            while (true) : (tries += 1) {
+                if (tries == 1000) return error.NeverABatch;
                 const t = ends[0].transmit(now, &buf, 16) orelse {
                     turn();
                     _ = take(1, bulk);
-                    _ = ends[0].write(bulk, stream_data[0..]) catch @panic("write");
+                    fill();
                     continue;
                 };
                 const n = t.len / t.segment_size;
@@ -446,7 +452,7 @@ const Wire = struct {
                 for (0..n) |i| ends[1].receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = buf[i * t.segment_size ..][0..t.segment_size] });
                 const ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
                 if (n * t.segment_size != t.len) ends[1].receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = buf[n * t.segment_size .. t.len] });
-                if (n < 8 or t.segment_size != 1200) continue;
+                if (n < 4 or t.segment_size != 1200) continue;
                 x.* = ns / n;
                 break;
             }
