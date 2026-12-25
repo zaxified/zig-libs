@@ -81,6 +81,28 @@ test "each due time enqueues one job, and the wait ends at the next" {
     try testing.expectEqual(@as(u64, 1), e.stats().cron_enqueued);
 }
 
+test "seconds: opt-in six fields, one job for each due second" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var e: Engine = try .init(testing.allocator, &q, .{ .handlers = &.{support.h("t")}, .compaction = null, .max_wait_ns = std.math.maxInt(u64), .cron = &.{
+        .{ .name = "fast", .expr = "*/5 * * * * *", .seconds = true, .job_type = "t" },
+    } });
+    defer e.deinit();
+    e.setPaused(true);
+    const step: i64 = 5 * std.time.ns_per_s;
+    try testing.expectEqual(@as(u64, @intCast(step)), try expectWait(&e));
+    w.advance(@intCast(step));
+    _ = try expectFired(&e, midnight + step, .enqueued);
+    w.advance(@intCast(step));
+    _ = try expectFired(&e, midnight + 2 * step, .enqueued);
+    try testing.expectEqual(@as(u64, 2), e.stats().cron_enqueued);
+    try testing.expectError(error.InvalidCron, e.addCron(.{ .name = "a", .expr = "* * * * *", .seconds = true, .job_type = "t" }));
+    try testing.expectError(error.InvalidCron, e.addCron(.{ .name = "b", .expr = "* * * * * *", .job_type = "t" }));
+}
+
 test "missed runs after a pause of the process: one, none, all, and none within its minute" {
     const Case = struct { missed: root.Missed, late_ns: i64, jobs: []const i64, dropped: ?i64 };
     // Every hour on the hour; stopped at 00:10, started again at 05:00 + late.
