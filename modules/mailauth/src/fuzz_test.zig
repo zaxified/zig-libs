@@ -90,7 +90,7 @@ const Zone = struct {
             }
             return if (h % 2 == 0) .no_such_name else .no_data;
         }
-        const n = (h >> 8) % 13;
+        const n: usize = @intCast((h >> 8) % 13);
         if (n == 0) return if (h % 2 == 0) .no_such_name else .no_data;
         for (0..n) |i| {
             const byte: u8 = @truncate((h >> 16) +% i);
