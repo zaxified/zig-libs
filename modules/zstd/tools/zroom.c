@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* zroom -- libzstd 1.5.7 at every destination capacity, the reference for
+/* zroom -- libzstd 1.6.0 at every destination capacity, the reference for
  * src/room_sweep_test.zig: the bound checks of the block, buffer-less and
  * sequence-level APIs, whose least room one-shot frames never reach.
  *

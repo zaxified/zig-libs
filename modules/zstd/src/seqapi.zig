@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! The sequence-level API (port of lib/compress/zstd_compress.c, v1.5.7):
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! The sequence-level API (port of lib/compress/zstd_compress.c, v1.6.0):
 //! compressing a caller's sequences (`ZSTD_compressSequences`,
 //! `ZSTD_compressSequencesAndLiterals`), collecting the sequences a
 //! compression finds (`ZSTD_generateSequences`), and taking a block's
@@ -29,7 +29,7 @@ pub const Sequence = extern struct {
     lit_length: u32,
     match_length: u32,
     /// Which repeat offset `offset` is (1..3), 0 for none: set by
-    /// `generateSequences`, ignored when compressing (as in libzstd 1.5.7).
+    /// `generateSequences`, ignored when compressing (as in libzstd 1.6.0).
     rep: u32 = 0,
 
     pub fn isDelimiter(s: Sequence) bool {
@@ -143,7 +143,8 @@ pub const Position = struct {
     /// Index in the sequences.
     idx: u32 = 0,
     /// Bytes of `seqs[idx]` already consumed (no-delimiter mode).
-    pos_in_sequence: u32 = 0,
+    /// (u64: the lengths of one sequence may sum past 2^32.)
+    pos_in_sequence: u64 = 0,
     /// Bytes of input consumed so far, for validation.
     pos_in_src: usize = 0,
 };
@@ -305,8 +306,8 @@ pub fn transferWithBlockDelim(ss: *SeqStore, reps: Reps, p: *const Params, pos: 
 /// of `block` the stored sequences cover.
 pub fn transferNoDelim(ss: *SeqStore, reps: Reps, p: *const Params, pos: *Position, in: []const Sequence, block: []const u8) Error!usize {
     var idx: usize = pos.idx;
-    var start_pos: u32 = pos.pos_in_sequence;
-    var end_pos: u32 = pos.pos_in_sequence +% @as(u32, @intCast(block.len));
+    var start_pos: u64 = pos.pos_in_sequence;
+    var end_pos: u64 = pos.pos_in_sequence + block.len;
     var ip: usize = 0;
     var iend: usize = block.len; // May be adjusted if we decide to process fewer than blockSize bytes
     var rep = reps.prev.*;
@@ -319,30 +320,30 @@ pub fn transferNoDelim(ss: *SeqStore, reps: Reps, p: *const Params, pos: *Positi
         var lit_length = curr.lit_length;
         var match_length = curr.match_length;
         const raw_offset = curr.offset;
-        const curr_len = curr.lit_length +% curr.match_length;
+        const curr_len = @as(u64, curr.lit_length) + curr.match_length;
 
         // Modify the sequence depending on where endPosInSequence lies
         if (end_pos >= curr_len) {
             if (start_pos >= lit_length) {
-                start_pos -%= lit_length;
+                start_pos -= lit_length;
                 lit_length = 0;
-                match_length -%= start_pos;
+                match_length -= @intCast(start_pos);
             } else {
-                lit_length -%= start_pos;
+                lit_length -= @intCast(start_pos);
             }
             // Move to the next sequence
-            end_pos -%= curr_len;
+            end_pos -= curr_len;
             start_pos = 0;
         } else {
             // This is the final (partial) sequence we're adding from inSeqs,
             // and endPosInSequence does not reach the end of the match. So,
             // we have to split the sequence
             if (end_pos > lit_length) {
-                lit_length = if (start_pos >= lit_length) 0 else lit_length - start_pos;
-                var first_half = end_pos -% start_pos -% lit_length;
+                lit_length = if (start_pos >= lit_length) 0 else lit_length - @as(u32, @intCast(start_pos));
+                var first_half = @as(u32, @truncate(end_pos -% start_pos)) -% lit_length;
                 if (match_length > block.len and first_half >= min_match) {
                     // Only ever split the match if it is larger than the block size
-                    const second_half = curr.match_length +% curr.lit_length -% end_pos;
+                    const second_half: u32 = @truncate(curr_len - end_pos);
                     if (second_half < min_match) {
                         // Move the endPosInSequence backward so that it
                         // creates match of minMatch length
@@ -359,7 +360,7 @@ pub fn transferNoDelim(ss: *SeqStore, reps: Reps, p: *const Params, pos: *Positi
                     // Move the position in sequence backwards so that we
                     // don't split match, and break to store the last
                     // literals.
-                    bytes_adjustment = end_pos -% curr.lit_length;
+                    bytes_adjustment = @intCast(end_pos - curr.lit_length);
                     end_pos = curr.lit_length;
                     break;
                 }
@@ -376,8 +377,6 @@ pub fn transferNoDelim(ss: *SeqStore, reps: Reps, p: *const Params, pos: *Positi
         if (off_base == 0) return error.ExternalSequencesInvalid;
         updateRep(&rep, off_base, ll0);
 
-        // (libzstd reads past the block on lengths wrapped by the cuts
-        // above; not reachable from lengths that sum within 2^32)
         // (checked before the validation's running position, which would
         // overflow a 32-bit usize first; either refusal is the same error)
         if (@as(u64, lit_length) + match_length > block.len - ip) return error.ExternalSequencesInvalid;

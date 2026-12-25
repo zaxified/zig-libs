@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** postcode table and vectors regenerated from go-playground/validator v10.30.6: KR (`NNNNN`) and seven-digit IL codes are accepted, TW six-digit and NG 11-character codes too; CR, GB and LI no longer accept leading or trailing junk; CR is `NNNNN`; AL, GI and IE added.
+- **2026-12-25** — **BEHAVIOURAL:** `bcp47_strict_language_tag` refuses a repeated variant or extension singleton (RFC 5646 2.2.9) and more than 64 variants.
+- **2026-12-25** — **ADDITIVE:** format `hostname_label` (one DNS label, go-playground's).
 - **2026-12-12** — **NEW:** `validate.postcode` (`matches`, `matcher`, `source`, `countries`): go-playground's `postcode_iso3166_alpha2` for 161 countries, patterns verbatim, run by a compile-time-built Pike VM with Go's unanchored `MatchString` semantics; and `CrossOp.match_field` with `Cross.match` (`postcode_iso3166_alpha2_field` and any sibling-keyed check; code `field_match`). New `Cross.match` field (default null) and `CrossOp` member: an exhaustive `switch` over `CrossOp` stops compiling. Anchored on 7,780 go-playground verdicts; the table is linked in only by a program that uses it.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `btc-addr` (Base58Check) and `btc-bech32` format checks call `bech32.base58.checkDecode` / `bech32.decodeSegwit` instead of their own base58 and bech32 decoders (duplicate-code pass); same accepted set (mainnet `bc`, version 0/5 P2PKH/P2SH, 25-byte payload). New dependency: `bech32`.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run (87/87); 6 tests in `src/root.zig`. Test only.

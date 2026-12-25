@@ -396,6 +396,45 @@ test "spki: refusals" {
     try t.expectError(error.MalformedKey, kc.parseSpki(trailing[0 .. bytes.len + 1]));
 }
 
+test "spki: an id-RSAES-OAEP key reads as RSA, its parameters not interpreted" {
+    // RFC 4055 §4: SubjectPublicKeyInfo with id-RSAES-OAEP around an
+    // RSAPublicKey. The parameters are the TCG form openssl PR 30961 tests:
+    // pSourceAlgorithm = pSpecified "TCPA".
+    var buf: [kc.max_public_der_len]u8 = undefined;
+    const rsa = for (vectors.cases) |c| {
+        if (std.mem.eql(u8, c.algorithm, "rsa")) break c;
+    } else unreachable;
+    const source = try kc.parsePublicKeyPem(rsa.spki_pem, &buf);
+    const oaep_oid = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x07";
+    const tcpa = "\x30\x15\xa2\x13\x30\x11\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x09\x04\x04TCPA";
+
+    var out: [kc.max_public_der_len]u8 = undefined;
+    for ([_][]const u8{ "", "\x30\x00", tcpa }) |params| {
+        const pk = try kc.parseSpki(oaepSpki(&out, oaep_oid, params, source.key));
+        try t.expectEqual(kc.Algorithm.rsa, pk.algorithm);
+        try t.expectEqualSlices(u8, source.key, pk.key);
+        try t.expectEqual(0, pk.parameters.len);
+    }
+    // Not a SEQUENCE, and two elements.
+    for ([_][]const u8{ "\x05\x00", "\x30\x00\x30\x00" }) |params| {
+        try t.expectError(error.MalformedKey, kc.parseSpki(oaepSpki(&out, oaep_oid, params, source.key)));
+    }
+}
+
+/// SEQUENCE { SEQUENCE { oid, params }, BIT STRING key }, lengths in the
+/// two-octet form (an RSA-2048 or larger key needs it).
+fn oaepSpki(out: []u8, oid_tlv: []const u8, params: []const u8, key: []const u8) []const u8 {
+    var w: std.Io.Writer = .fixed(out);
+    const alg_len = oid_tlv.len + params.len;
+    const total = 2 + alg_len + 4 + 1 + key.len;
+    w.writeAll(&.{ 0x30, 0x82, @intCast(total >> 8), @truncate(total), 0x30, @intCast(alg_len) }) catch unreachable;
+    w.writeAll(oid_tlv) catch unreachable;
+    w.writeAll(params) catch unreachable;
+    w.writeAll(&.{ 0x03, 0x82, @intCast((key.len + 1) >> 8), @truncate(key.len + 1), 0x00 }) catch unreachable;
+    w.writeAll(key) catch unreachable;
+    return w.buffered();
+}
+
 test "no prefix of any vector parses, and no mutation panics" {
     var buf: [kc.max_private_der_len]u8 = undefined;
     var m: [kc.max_private_der_len]u8 = undefined;

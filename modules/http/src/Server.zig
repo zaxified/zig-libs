@@ -3093,7 +3093,9 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .date = date,
         .server_name = opts.server_name,
         .alt_svc = usableAltSvc(opts.alt_svc),
-        .close_connection = !keep_alive,
+        // A CONNECT ends the connection unless `tunnel` or `upgrade` takes
+        // it over: what follows is tunnel bytes, never a next request.
+        .close_connection = !keep_alive or method == .connect,
         .serving = &opts,
         .compression = if (compression_on) opts.compression else null,
         .gzip_scratch = if (compression_on) bufs.gzip else null,
@@ -3101,7 +3103,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .encoder_provider = if (compression_on and opts.encoder_provider != null) &opts.encoder_provider.? else null,
         .accept_encoding = head.header("accept-encoding"),
         .upgradable = !has_body and !head.http1_0,
-        .tunnelable = !has_body and method == .connect,
+        .tunnelable = method == .connect,
         .upgrade_in = if (!has_body and (!head.http1_0 or method == .connect)) in else null,
         .continue_pending = continue_pending,
     });
@@ -4142,7 +4144,8 @@ pub const ResponseWriter = struct {
     /// See `upgrade`: only the h1 serving loop sets it, and only for a
     /// request that carries no body.
     upgradable: bool = false,
-    /// See `tunnel`: a CONNECT without a body, on the h1 serving loop.
+    /// A CONNECT: a 2xx goes out without framing fields. `tunnel` is
+    /// possible on h1 when the request carried no body.
     tunnelable: bool = false,
     /// `upgrade` or `tunnel` handed the connection over.
     handed_over: bool = false,
@@ -4748,7 +4751,7 @@ pub const ResponseWriter = struct {
     /// Handlers that must serve HTTP/1.0 clients too should branch on this
     /// instead of eating `error.TrailersUnsupported`.
     pub fn trailersSupported(rw: *const ResponseWriter) bool {
-        return !rw.http1_0 and !rw.noBody() and rw.declared_len == null;
+        return !rw.http1_0 and !rw.noBody() and !rw.connectSuccess() and rw.declared_len == null;
     }
 
     /// Advertise the trailer fields this response will end with (the
@@ -5118,13 +5121,18 @@ pub const ResponseWriter = struct {
                 defer rw.interface.end = 0;
                 if (rw.noBody()) {
                     // HEAD mirrors GET framing when the length is known.
-                    const framing: Framing = if (rw.declared_len) |n|
+                    const framing: Framing = if (rw.connectSuccess())
+                        .none
+                    else if (rw.declared_len) |n|
                         .{ .content_length = n }
                     else if (rw.head_request and body_bytes.len != 0)
                         .{ .content_length = body_bytes.len }
                     else
                         .none;
                     try rw.writeHead(framing);
+                } else if (rw.connectSuccess()) {
+                    try rw.writeHead(.none);
+                    try rw.out.writeAll(body_bytes);
                 } else if (rw.declared_trailers_len != 0) {
                     // Declared trailers commit the response to chunked
                     // framing even though the whole body fit the buffer and
@@ -5243,6 +5251,13 @@ pub const ResponseWriter = struct {
         return cw.finishWithTrailers(fields[0..rw.trailers_len]);
     }
 
+    /// A 2xx to CONNECT carries no Content-Length and no
+    /// Transfer-Encoding (RFC 9110 §9.3.6): body octets a handler writes
+    /// without `tunnel` go out as they are, and the connection closes.
+    fn connectSuccess(rw: *const ResponseWriter) bool {
+        return rw.tunnelable and rw.status >= 200 and rw.status < 300;
+    }
+
     fn noBody(rw: *const ResponseWriter) bool {
         return rw.head_request or rw.status == 204 or rw.status == 304 or
             (rw.status >= 100 and rw.status < 200);
@@ -5264,7 +5279,7 @@ pub const ResponseWriter = struct {
         const cfg = rw.compression orelse return false;
         if (!rw.accept_gzip and rw.encoder == null and !rw.provider_preferred) return false;
         if (rw.http1_0) return false;
-        if (rw.noBody()) return false;
+        if (rw.noBody() or rw.connectSuccess()) return false;
         // A1 http/staticfiles F6: 206 describes a byte range of the
         // IDENTITY representation (`Content-Range: bytes a-b/total`, where
         // `total` is the plain length); re-encoding that range's bytes as
@@ -5613,9 +5628,17 @@ pub const ResponseWriter = struct {
     fn beginStreaming(rw: *ResponseWriter) Writer.Error!void {
         std.debug.assert(!rw.sent_head);
         if (rw.noBody()) {
-            const framing: Framing = if (rw.declared_len) |n| .{ .content_length = n } else .none;
+            const framing: Framing = if (rw.connectSuccess())
+                .none
+            else if (rw.declared_len) |n|
+                .{ .content_length = n }
+            else
+                .none;
             try rw.writeHead(framing);
             rw.body = .discard;
+        } else if (rw.connectSuccess()) {
+            try rw.writeHead(.none);
+            rw.body = .until_close;
         } else if (rw.shouldCompress(rw.declared_len)) {
             // Streaming body: the size is the declared length when there
             // is one, else unknown (already outgrew the buffer).
@@ -12382,6 +12405,72 @@ test "tunnel: refused off CONNECT, with a body, or a non-2xx status; the writer 
     var rw: ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{});
     try testing.expectError(error.Unsupported, rw.tunnel(200));
     try testing.expectEqual(@as(usize, 0), out.buffered().len);
+}
+
+const ConnectProbe = struct {
+    requests: u32 = 0,
+    status: u16 = 200,
+    /// Bytes to write; more than the response buffer streams the body.
+    body: []const u8 = "ok",
+    declare: ?[]const u8 = null,
+};
+
+fn connectProbeHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    const probe: *ConnectProbe = @ptrCast(@alignCast(req.context.?));
+    probe.requests += 1;
+    rw.setStatus(probe.status);
+    if (probe.declare) |d| try rw.setHeader("Content-Length", d);
+    try rw.writeAll(probe.body);
+}
+
+test "CONNECT not taken over: the connection closes and the bytes behind it are no request" {
+    const long = "x" ++ @as([100]u8, @splat('y'));
+    const cases = [_]struct { probe: ConnectProbe, head: []const u8 = "CONNECT x:443 HTTP/1.1\r\n\r\n", framed: bool = false }{
+        .{ .probe = .{} },
+        .{ .probe = .{ .body = long } },
+        .{ .probe = .{ .declare = "2" } },
+        .{ .probe = .{ .status = 204, .body = "", .declare = "0" } },
+        .{ .probe = .{ .status = 299 } },
+        // Origin-form and a framed request body change nothing.
+        .{ .probe = .{}, .head = "CONNECT /m HTTP/1.1\r\nHost: t\r\n\r\n" },
+        .{ .probe = .{}, .head = "CONNECT x:443 HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi" },
+        // A refusal is framed as usual, and closes too: the client may have
+        // sent tunnel bytes without waiting for the answer.
+        .{ .probe = .{ .status = 405 }, .framed = true },
+    };
+    for (cases) |c| {
+        var probe = c.probe;
+        var wire_buf: [256]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "{s}GET /smuggled HTTP/1.1\r\nHost: t\r\n\r\n", .{c.head});
+        var in: Reader = .fixed(wire);
+        var out_buf: [1024]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var head_buf: [512]u8 = undefined;
+        var request_body_buf: [64]u8 = undefined;
+        var response_body_buf: [16]u8 = undefined;
+        var chunk_buf: [32]u8 = undefined;
+        serveStream(.{ .handler = connectProbeHandler, .context = &probe }, &in, &out, .{
+            .head = &head_buf,
+            .request_body = &request_body_buf,
+            .response_body = &response_body_buf,
+            .chunk = &chunk_buf,
+        });
+        const got = out.buffered();
+        errdefer std.debug.print("status {d} got {s}\n", .{ c.probe.status, got });
+        try testing.expectEqual(@as(u32, 1), probe.requests);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "HTTP/1.1 "));
+        try testing.expect(std.mem.find(u8, got, "\r\nConnection: close\r\n") != null);
+        if (c.framed) {
+            try testing.expect(std.mem.find(u8, got, "\r\nContent-Length: 2\r\n") != null);
+        } else {
+            try testing.expect(std.ascii.findIgnoreCase(got, "content-length") == null);
+            try testing.expect(std.ascii.findIgnoreCase(got, "transfer-encoding") == null);
+            // The body octets, if any, follow the head unframed.
+            const end = std.mem.find(u8, got, "\r\n\r\n").?;
+            const want = if (c.probe.status == 204) "" else c.probe.body;
+            try testing.expectEqualStrings(want, got[end + 4 ..]);
+        }
+    }
 }
 
 // ── fuzz: the h1 request dispatch (methods, target forms, tunnels) ─────────

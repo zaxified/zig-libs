@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: in ReleaseSmall `jws.verifyEab` left frames below its 8 KiB clearing (the stack probe was red); a build for size clears 20 KiB after the MAC comparison. Other builds are unchanged.
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** a directory with an object of more than 1000 members, or a sum of members² over `jsontext`'s budget, is `error.MalformedResponse` before it is parsed (`meta` is read as a `std.json.Value`, whose hash seed is fixed). The other answers are typed and build no map. New dependency `jsontext`.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `x509.mlDsaPrivateKeyFromPem` clears 20 KiB of dead stack (was 16 KiB), more than its own 16 KiB DER buffer, so the stack probe can tell the two apart. No secret was left behind before: the bytes the probe reported are saved registers between the two.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the ML-DSA burn sizes are measured in this module (`src/stackprobe4_test.zig`, ReleaseFast, 3 MiB window: `publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem`, `Manager.checkPair` over ML-DSA-44/65/87; no seed needle, no residue below the burns), and the ML-DSA-44 CSR is pinned byte-exact in `src/testdata/mldsa44_csr.zig` after `openssl req -verify` (3.5.5) accepted it. Tests and a comment only.

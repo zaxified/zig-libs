@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (strict dialect):** the JSONPath compliance suite moved from 715 to 753 cases, and with it: `^` and `$` in a `match` /
+  `search` pattern are ordinary characters (RFC 9485 has no anchors), and blanks inside the brackets of a singular query that is compared
+  (`$[ 'a' ] == 1` in a filter) are refused, as RFC 9535's grammar has it.
 - **2026-12-23** — **BEHAVIOURAL:** the work budget that comes with `max_object_members` grows with the document and the cap (`jsontext.probeWorkBudget`): large honest feeds of many records pass, and raising the cap lets one object of that size through. `deduplicateLocated` no longer hashes paths with a fixed seed.
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** `shape` / `parseDocument` refuse a feed with an object of more than `max_object_members` (new in `ShapeSpec` and `DocumentOptions`, default 1000, 0 = none) members, or whose sum of members² exceeds `jsontext.default_max_probe_work`, as `error.NodeLimit`, before parsing it. Keys chosen to collide made the parse cost the square of their number (220 KB: 1.2 s).
 - **2026-12-13** — Tests only: delta mutation of the custom-function parser and evaluator and the Normalized Path order (93/101, 8 equivalent); new tests for escapes, name limits, the registry limit and the work charged to function arguments and results.

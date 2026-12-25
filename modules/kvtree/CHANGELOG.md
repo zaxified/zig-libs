@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** a crash while a new store was being created could leave a file that `open` refused for ever; such a file (nothing but zeros and creation's own bytes) is now created anew. Creation syncs once more. An all-zero file of up to three pages is therefore taken for a new store. With `SimStorage`, creating a store now needs `allow_overwrite`, as committing already did.
 - **2026-12-23** — **SECURITY:** the change index of a write transaction was hashed by std's unseeded Wyhash. A client that chooses stored keys could write many colliding ones in one transaction and make each lookup linear; the index now uses `keyedhash`.
 - **2026-11-21** — **NO CONSUMER-VISIBLE CHANGE:** `Txn.get` / `getRef`, `Bucket.get` and the bucket lookups find a key's latest buffered change through a lazily built hash index once a tree holds more than 16 buffered changes (was a scan of all of them: n puts then n gets in one transaction was O(n²)). Same answers; the index is scratch and an allocation failure falls back to the scan.
 

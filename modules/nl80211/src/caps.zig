@@ -220,9 +220,42 @@ pub const HeCaps = struct {
     /// 12 (80+80 MHz); `mcs_len` says which.
     mcs_set: [12]u8 = @splat(0),
     mcs_len: u8 = 0,
+    /// `HE_6GHZ_CAPA`: the HE 6 GHz Band Capabilities field (IEEE
+    /// 802.11ax-2021 §9.4.2.263); null outside the 6 GHz band.
+    he_6ghz_capa: ?u16 = null,
+    /// The EHT (802.11be) capabilities of the same interface types; null when
+    /// the radio reports none.
+    eht: ?EhtCaps = null,
 
     pub fn supportsIftype(h: *const HeCaps, n: u5) bool {
         return h.iftypes & (@as(u32, 1) << n) != 0;
+    }
+};
+
+/// The `EHT_CAP_*` byte fields of one interface-type group: the fields of the
+/// EHT Capabilities element (IEEE 802.11be §9.4.2.313), unchanged.
+pub const EhtCaps = struct {
+    mac: [2]u8 = @splat(0),
+    phy: [9]u8 = @splat(0),
+    /// Supported EHT-MCS and NSS set; `mcs_len` bytes are valid (the length
+    /// depends on the channel widths and the kernel's version).
+    mcs_set: [max_mcs]u8 = @splat(0),
+    mcs_len: u8 = 0,
+    /// EHT PPE thresholds; `ppe_len` bytes are valid (0 = none reported).
+    ppe: [max_ppe]u8 = @splat(0),
+    ppe_len: u8 = 0,
+
+    pub const max_mcs = 16;
+    /// The longest field the element's format allows (16 spatial streams,
+    /// five RU sizes).
+    pub const max_ppe = 62;
+
+    pub fn mcsSet(e: *const EhtCaps) []const u8 {
+        return e.mcs_set[0..e.mcs_len];
+    }
+
+    pub fn ppeThresholds(e: *const EhtCaps) []const u8 {
+        return e.ppe[0..e.ppe_len];
     }
 };
 

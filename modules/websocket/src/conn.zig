@@ -234,10 +234,13 @@ pub const Conn = struct {
                     var body: [125]u8 = undefined;
                     @memcpy(body[0..p.len], p);
                     c.reader.toss(r.consumed);
-                    if (answer and !c.conn.close_sent) {
-                        try c.writeControl(.pong, body[0..p.len]);
-                        try c.writer.flush();
-                    }
+                    // Due even after our close (§5.5.2): only the peer's close
+                    // ends it, and that ends this loop.
+                    if (answer) c.pong(body[0..p.len]) catch |err| {
+                        // Our close is out, so the write side may be shut
+                        // already; the peer's close must still be read.
+                        if (!c.conn.close_sent) return err;
+                    };
                 },
                 .close => |info| {
                     if (c.opts.hooks.on_close) |f| f(c.opts.hooks.ctx, info);
@@ -334,6 +337,11 @@ pub const Conn = struct {
     pub fn ping(c: *Conn, payload: []const u8) WriteError!void {
         try c.writeControl(.ping, payload);
         return c.writer.flush();
+    }
+
+    fn pong(c: *Conn, payload: []const u8) WriteError!void {
+        try c.writeControl(.pong, payload);
+        try c.writer.flush();
     }
 
     /// Start the closing handshake (§7.1.2): send a close frame. Then keep
@@ -511,7 +519,7 @@ const Reentrant = struct {
     }
 };
 
-test "Conn: hooks edge cases -- 125-byte ping, a hook that sends, no pong after our close, oversize control frame" {
+test "Conn: hooks edge cases -- 125-byte ping, a hook that sends, a pong after our close, oversize control frame" {
     const gpa = testing.allocator;
     const key: [4]u8 = .{ 9, 8, 7, 6 };
     var big: [125]u8 = undefined;
@@ -539,8 +547,8 @@ test "Conn: hooks edge cases -- 125-byte ping, a hook that sends, no pong after 
         try testing.expectEqualSlices(u8, &big, w[13..]);
     }
 
-    // After our own close frame went out a ping is still shown to the hook
-    // but not answered; the peer's close is not echoed twice either.
+    // After our own close frame went out a ping is still answered (§5.5.2);
+    // the peer's close is not echoed twice.
     {
         var in: std.Io.Writer.Allocating = .init(gpa);
         defer in.deinit();
@@ -557,7 +565,22 @@ test "Conn: hooks edge cases -- 125-byte ping, a hook that sends, no pong after 
         try testing.expectEqual(@as(usize, 1), log.pings);
         // A close without a body: no code.
         try testing.expectEqual(@as(?u16, null), log.close_code);
-        try testing.expectEqualSlices(u8, "\x88\x02\x03\xe8", out.written());
+        try testing.expectEqualSlices(u8, "\x88\x02\x03\xe8" ++ "\x8a\x04late", out.written());
+    }
+
+    // A write side that is gone after our close does not hide the peer's close.
+    {
+        var in: std.Io.Writer.Allocating = .init(gpa);
+        defer in.deinit();
+        try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "late", .mask_key = key });
+        try frame.writeFrame(&in.writer, .{ .opcode = .close, .payload = "", .mask_key = key });
+        var r_in = pipe(&in);
+        var room: [4]u8 = undefined; // our close frame and nothing more
+        var out: std.Io.Writer = .fixed(&room);
+        var msg: [64]u8 = undefined;
+        var server: Conn = try .init(.server, &r_in, &out, &msg, .{});
+        try server.close(1000, "");
+        try testing.expectError(error.Closed, server.readMessage());
     }
 
     // A control frame over 125 bytes is a protocol error: no hook runs, the

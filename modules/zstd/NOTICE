@@ -2,7 +2,8 @@ zstd — third-party attribution
 
 This file carries a CONDITION. The encoder and the decoder in `src/` are a translation of C
 source from libzstd (github.com/facebook/zstd, tag v1.5.7, commit
-f8745da6ff1ad1e7bab384bd1f9d742439278e99) into Zig. The BSD licence that source
+f8745da6ff1ad1e7bab384bd1f9d742439278e99, brought to v1.6.0, commit
+916e8e70b33317d469a41ee837e47317807815c8) into Zig. The BSD licence that source
 is offered under requires its copyright notice, conditions and disclaimer to
 travel with redistributions of the source and to be reproduced with binary
 redistributions. They are reproduced in full below. The obligation lives here,

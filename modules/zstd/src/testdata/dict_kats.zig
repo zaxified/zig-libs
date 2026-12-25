@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Generated for Z2c by tools/gen-dict-testdata.sh from libzstd
-// 1.5.7 (f8745da6ff1ad1e7bab384bd1f9d742439278e99): a raw-content dictionary,
+// 1.5.7 (f8745da6ff1ad1e7bab384bd1f9d742439278e99); 1.6.0 (916e8e70b33317d469a41ee837e47317807815c8)
+// writes the same part, which ends at the note "Added for Z2c's"; the rest was added by hand and the
+// script would drop it. A raw-content dictionary,
 // a zstd-format one trained by ZDICT_trainFromBuffer (two, with different
 // dictionary IDs, for the mismatch and multi-dictionary cases), and frames
 // ZSTD_compress_usingDict emits with each. full_dict_corrupt is full_dict

@@ -9,8 +9,8 @@
 //! ReleaseFast); `zig build check-interop` compiles it. Needs `cc` (the system C
 //! compiler, linked against the system glibc), `go` 1.26 (standard library only;
 //! `tools/go_bench`) and the PINNED tzdata tree
-//! `.zig-cache/tz-gen/2026a/zoneinfo` (built by
-//! `scripts/gen/tz-gen/fetch-and-build.sh`, SHA-256-pinned release 2026a, `zic -b
+//! `.zig-cache/tz-gen/2026f/zoneinfo` (built by
+//! `scripts/gen/tz-gen/fetch-and-build.sh`, SHA-256-pinned release 2026f, `zic -b
 //! fat`). The host's /usr/share/zoneinfo is a different release and is never
 //! read: glibc is pointed at the pinned tree with TZDIR, Go is handed the zone
 //! files through `time.LoadLocationFromTZData`. Run from the repository root.
@@ -49,8 +49,8 @@ const tz = @import("tz");
 
 const bench_name = "bench-tz";
 const work_dir = ".zig-cache/bench-tz";
-const tzdir_rel = ".zig-cache/tz-gen/2026a/zoneinfo";
-const release = "2026a";
+const tzdir_rel = ".zig-cache/tz-gen/2026f/zoneinfo";
+const release = "2026f";
 const c_src = "modules/tz/tools/glibc_bench/driver.c";
 const go_dir = "modules/tz/tools/go_bench";
 const per_zone = 250_000;
@@ -308,7 +308,7 @@ pub fn main(init: std.process.Init) !u8 {
     const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ cexe, gexe }, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, &ws, w);
     try w.print("reference: {s}\nalt: {s}\nworst ours/glibc = {d:.3} (best {d:.3}); worst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), std.mem.trimEnd(u8, s.alt_banner, "\n"), s.worst_ref, s.best_ref, s.worst_fast orelse 0 });
     if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× glibc localtime_r/mktime (tzdata 2026a pinned tree) · fastest {d:.2}× vs Go time (measured 2026-10-20)\n", .{ s.best_ref, s.worst_ref, s.worst_fast orelse 0 });
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× glibc localtime_r/mktime (tzdata 2026f pinned tree) · fastest {d:.2}× vs Go time (measured 2026-10-20)\n", .{ s.best_ref, s.worst_ref, s.worst_fast orelse 0 });
     try w.flush();
     return 0;
 }

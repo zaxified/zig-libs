@@ -10,6 +10,8 @@
 //! `stackprobe_test.zig` goes red when a body outgrows its burn. Copied from
 //! `hpke/src/burn.zig` (`stack` and `run` identical in every module).
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -41,8 +43,11 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 pub const kdf_burn = 8 * 1024;
 
 /// `StekRing.seal` / `open`: one AES-256-GCM pass over a session ticket
-/// (per ticket, so tight). Margin, not a measured depth.
-pub const ticket_burn = 4 * 1024;
+/// (per ticket, so tight). Margin, not a measured depth, except on arm64 built
+/// for size (Zig 0.17.1, 2026-12-24, Cortex-A72 ReleaseSmall): `seal` and
+/// `open` reach 4.3 KiB below the burn's top and left key octets under 4 KiB,
+/// so 6 KiB there.
+pub const ticket_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 6 * 1024 else 4 * 1024;
 
 /// `select.selectPsk`: unseal, parse, PSK + early secret + binder key, binder
 /// compare. The nested entry points burn their own frames; this covers the

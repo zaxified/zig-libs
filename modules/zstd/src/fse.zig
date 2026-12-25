@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Finite State Entropy encoder: normalisation, table header, CTable, coding.
 //!
 //! Port of libzstd lib/compress/fse_compress.c and the encoder half of
-//! lib/common/fse.h (v1.5.7). Every rounding decision is kept verbatim: the
+//! lib/common/fse.h (v1.6.0). Every rounding decision is kept verbatim: the
 //! frame this module emits is compared byte-for-byte against the reference, so
 //! "equivalent" normalisation is not good enough.
 //!

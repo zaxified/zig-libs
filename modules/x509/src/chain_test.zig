@@ -1549,3 +1549,159 @@ test "mutation 2026-11-25: diagnostics with several issuer candidates keep the f
         try testing.expect(diag.cause != null);
     }
 }
+
+// ── strict DER and distrust (competitor audit 2026-12-25) ──────────────────
+
+const oid_ecdsa_sha256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
+const der_null = [_]u8{ 0x05, 0x00 };
+const der_int_zero = [_]u8{ 0x02, 0x01, 0x00 };
+
+test "signature AlgorithmIdentifier: ECDSA parameters absent or NULL, nothing else and nothing after" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const oid = try g.tlv(0x06, &.{&oid_ecdsa_sha256});
+    const cases = [_]struct { alg: []const u8, err: ?anyerror }{
+        .{ .alg = try g.seq(&.{oid}), .err = null },
+        .{ .alg = try g.seq(&.{ oid, &der_null }), .err = null },
+        .{ .alg = try g.seq(&.{ oid, &der_int_zero }), .err = error.CertificateSignatureAlgorithmUnsupported },
+        .{ .alg = try g.seq(&.{ oid, &der_null, &der_null }), .err = error.CertificateFieldHasInvalidLength },
+    };
+    for (cases) |case| {
+        const c = try testChain(&g, .{ .leaf_sig_alg = case.alg });
+        const got = chain_mod.verifyChain(testing.allocator, c.chainCerts(), &c.roots, .{ .now_sec = certgen.t_now });
+        if (case.err) |e| try testing.expectError(e, got) else _ = try got;
+    }
+}
+
+test "SubjectPublicKeyInfo AlgorithmIdentifier: nothing after the parameters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const k = certgen.key(0x71);
+    const point = k.public_key.toUncompressedSec1();
+    const spki = try g.seq(&.{
+        try g.seq(&.{
+            try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }}),
+            try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 }}),
+            &der_null,
+        }),
+        try g.tlv(0x03, &.{ &.{0x00}, &point }),
+    });
+    const cn = try g.name("x");
+    const cert = try g.cert(.{ .subject = cn, .issuer = cn, .key = &k, .signer = &k, .exts = &.{}, .spki = spki });
+    try testing.expectError(error.CertificateFieldHasInvalidLength, chain_mod.certValidity(cert));
+}
+
+test "PKCS#1 v1.5 RSA signature parameters: absent or NULL only (CRL path)" {
+    // `verifySignedBy` judges the parameters before the key, so any issuer will do.
+    const oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b }; // sha256WithRSAEncryption
+    var data: chain_mod.SignedData = .{
+        .buffer = &fx.root_rsa,
+        .message_slice = .{ .start = 0, .end = 0 },
+        .signature_slice = .{ .start = 0, .end = 0 },
+        .sig_alg_oid = &oid,
+        .sig_alg_params = &der_int_zero,
+        .issuer_slice = .{ .start = 0, .end = 0 },
+    };
+    try testing.expectError(error.CertificateSignatureAlgorithmUnsupported, chain_mod.verifySignedBy(data, &fx.root_rsa));
+    // NULL and absent get as far as the issuer name, which is empty here.
+    for ([_]?[]const u8{ &der_null, null }) |params| {
+        data.sig_alg_params = params;
+        try testing.expectError(error.CertificateIssuerMismatch, chain_mod.verifySignedBy(data, &fx.root_rsa));
+    }
+}
+
+test "keyUsage, basicConstraints, subjectAltName, extKeyUsage: bytes after the value are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const eku_server = try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }})});
+    const values = [_]struct { oid: u8, value: []const u8 }{
+        .{ .oid = 0x0f, .value = try g.tlv(0x03, &.{&.{ 0x07, 0x80 }}) },
+        .{ .oid = 0x13, .value = try g.seq(&.{}) },
+        .{ .oid = 0x11, .value = try g.seq(&.{try g.tlv(0x82, &.{"example.com"})}) },
+        .{ .oid = 0x25, .value = eku_server },
+    };
+    const root_key = certgen.key(0x61);
+    const leaf_key = certgen.key(0x72);
+    const root_name = try g.name("Test Root");
+    const root = try g.cert(.{ .subject = root_name, .issuer = root_name, .key = &root_key, .signer = &root_key, .exts = &.{ try g.extCa(null), try g.extKuCa() } });
+    for (values) |v| {
+        for ([_]bool{ false, true }) |trailing| {
+            const value = if (trailing) try std.mem.concat(g.a, u8, &.{ v.value, &der_null }) else v.value;
+            const ext = try g.extension(&.{ 0x55, 0x1d, v.oid }, false, value);
+            const leaf = try g.cert(.{ .subject = try g.name("leaf"), .issuer = root_name, .key = &leaf_key, .signer = &root_key, .exts = &.{ext} });
+            const got = chain_mod.verifyChain(testing.allocator, &.{leaf}, &.{root}, .{ .now_sec = certgen.t_now });
+            if (trailing) try testing.expectError(error.CertificateFieldHasInvalidLength, got) else _ = try got;
+        }
+    }
+    // The public parsers refuse the same.
+    try testing.expectError(error.CertificateFieldHasInvalidLength, extensions.parseBasicConstraints(&(.{ 0x30, 0x00 } ++ der_null)));
+    try testing.expectError(error.CertificateFieldHasInvalidLength, extensions.parseKeyUsage(&(.{ 0x03, 0x02, 0x07, 0x80 } ++ der_null)));
+    try testing.expectError(error.CertificateFieldHasInvalidLength, extensions.parseExtKeyUsage(&(.{ 0x30, 0x00 } ++ der_null)));
+}
+
+test "nameConstraints: empty, empty subtree list, unknown or repeated member, trailing bytes are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const sub = try g.seq(&.{try g.tlv(0x82, &.{"example.org"})});
+    const permitted = try g.tlv(0xa0, &.{sub});
+    const excluded = try g.tlv(0xa1, &.{sub});
+    const L = error.CertificateFieldHasInvalidLength;
+    const T = error.CertificateFieldHasWrongDataType;
+    const bad = [_]struct { value: []const u8, err: anyerror }{
+        .{ .value = try g.seq(&.{}), .err = L },
+        .{ .value = try g.seq(&.{try g.tlv(0xa0, &.{})}), .err = L },
+        .{ .value = try g.seq(&.{ permitted, try g.tlv(0xa1, &.{}) }), .err = L },
+        .{ .value = try g.seq(&.{ permitted, try g.tlv(0xa2, &.{sub}) }), .err = T },
+        .{ .value = try g.seq(&.{ excluded, permitted }), .err = T },
+        .{ .value = try g.seq(&.{ excluded, excluded }), .err = T },
+        .{ .value = try std.mem.concat(g.a, u8, &.{ try g.seq(&.{excluded}), &der_null }), .err = L },
+    };
+    for (bad) |case| {
+        try testing.expectError(case.err, extensions.parseNameConstraints(case.value));
+        const nc = try g.extension(&.{ 0x55, 0x1d, 0x1e }, true, case.value);
+        const c = try testChain(&g, .{ .root_exts = &.{ try g.extCa(null), try g.extKuCa(), nc } });
+        // The anchor is the only candidate, so its own error comes back.
+        try testing.expectError(case.err, chain_mod.verifyChain(testing.allocator, c.chainCerts(), &c.roots, .{ .now_sec = certgen.t_now }));
+    }
+    _ = try extensions.parseNameConstraints(try g.seq(&.{ permitted, excluded }));
+}
+
+test "distrusted_spki: a distrusted key is not used, and another path is still found" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var g: certgen.Gen = .{ .a = arena.allocator() };
+    const root_a = certgen.key(0x81);
+    const root_b = certgen.key(0x82);
+    const inter_key = certgen.key(0x83);
+    const leaf_key = certgen.key(0x84);
+    const na = try g.name("Root A");
+    const nb = try g.name("Root B");
+    const ni = try g.name("Inter");
+    const ca: []const []const u8 = &.{ try g.extCa(null), try g.extKuCa() };
+    const ra = try g.cert(.{ .subject = na, .issuer = na, .key = &root_a, .signer = &root_a, .exts = ca });
+    const rb = try g.cert(.{ .subject = nb, .issuer = nb, .key = &root_b, .signer = &root_b, .exts = ca });
+    // One intermediate key, certified by both roots.
+    const by_a = try g.cert(.{ .subject = ni, .issuer = na, .key = &inter_key, .signer = &root_a, .exts = ca });
+    const by_b = try g.cert(.{ .subject = ni, .issuer = nb, .key = &inter_key, .signer = &root_b, .exts = ca });
+    const leaf = try g.cert(.{ .subject = try g.name("leaf"), .issuer = ni, .key = &leaf_key, .signer = &inter_key, .exts = &.{} });
+    const presented = [_][]const u8{ leaf, by_a, by_b };
+    const anchors = [_][]const u8{ ra, rb };
+
+    var digest: [3][32]u8 = undefined;
+    for ([_]*const certgen.Ecdsa.KeyPair{ &root_a, &root_b, &inter_key }, &digest) |k, *d|
+        std.crypto.hash.sha2.Sha256.hash(try g.spkiOf(k), d, .{});
+
+    const opts: chain_mod.Options = .{ .now_sec = certgen.t_now };
+    try testing.expectEqual(@as(usize, 0), (try chain_mod.verifyChain(testing.allocator, &presented, &anchors, opts)).trust_anchor_index);
+    var o = opts;
+    o.distrusted_spki = digest[0..1];
+    try testing.expectEqual(@as(usize, 1), (try chain_mod.verifyChain(testing.allocator, &presented, &anchors, o)).trust_anchor_index);
+    o.distrusted_spki = digest[0..2];
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &presented, &anchors, o));
+    o.distrusted_spki = digest[2..3];
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &presented, &anchors, o));
+}

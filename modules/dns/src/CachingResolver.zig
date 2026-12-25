@@ -21,7 +21,8 @@
 //!    search list). `reverse` keys by the address, `lookupSrv` by all three
 //!    arguments.
 //!  - Only answers that came from DNS are cached (`canonical != null`). IP
-//!    literals, /etc/hosts entries and `.onion`/`.invalid` names pass through
+//!    literals, /etc/hosts entries, `.onion`/`.invalid` names and (`lookupIp`)
+//!    `localhost` names pass through
 //!    uncached (`source = .network`): the hosts file can change. Literals and
 //!    `.onion`/`.invalid` names are answered before any accounting (no budget
 //!    token, no pool slot, no `network_lookups`); an /etc/hosts hit is found
@@ -460,7 +461,7 @@ pub fn lookupIp(c: *CachingResolver, name: []const u8) Error!Answer(netaddr.Ip) 
     var buf: [key_buf_len]u8 = undefined;
     var ctx: IpCtx = .{ .name = name };
     defer ctx.deinit();
-    return c.run(netaddr.Ip, nameKey(&buf, .ip, name), netaddr.parseIp(name) != null or config.isDnsAvoided(name), &ctx, callIp);
+    return c.run(netaddr.Ip, nameKey(&buf, .ip, name), netaddr.parseIp(name) != null or config.isDnsAvoided(name) or config.isLocalhost(name), &ctx, callIp);
 }
 
 pub fn reverse(c: *CachingResolver, ip: netaddr.Ip) Error!Answer([]const u8) {

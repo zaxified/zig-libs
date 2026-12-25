@@ -129,6 +129,9 @@ pub const Config = struct {
     tos: ?u8 = null,
     /// Set the Don't Fragment flag (fping -M).
     dont_fragment: bool = false,
+    /// Turn path MTU discovery off so routers may fragment large probes
+    /// (fping --frag). Excludes `dont_fragment` (`error.ConflictingOptions`).
+    allow_fragmentation: bool = false,
     /// Routing mark (fping -k/--fwmark); requires CAP_NET_ADMIN.
     fwmark: ?u32 = null,
     /// Bind sockets to an interface (fping -I); requires CAP_NET_RAW.
@@ -144,8 +147,9 @@ pub const Config = struct {
     /// `std.Io.net` (`IoSocket`), clocks and waits from the `Io`. What a
     /// deterministic `Io` (a simulator) or an evented one needs. That path
     /// has no RAW sockets, kernel receive timestamps, TTL/TOS, error queue
-    /// or interface binding: `ttl`, `tos`, `dont_fragment`, `fwmark`,
-    /// `iface`, `oiface` and `socket_mode = .raw` are refused with
+    /// or interface binding: `ttl`, `tos`, `dont_fragment`,
+    /// `allow_fragmentation`, `fwmark`, `iface`, `oiface` and
+    /// `socket_mode = .raw` are refused with
     /// `error.NeedsRawSockets`; `recv_buf_size` is ignored.
     io: ?std.Io = null,
 };
@@ -159,6 +163,9 @@ pub const ReplyInfo = struct {
     ttl: ?u8 = null,
     /// Received TOS (v4) / traffic class (v6).
     tos: ?u8 = null,
+    /// The address the reply was sent to (`Socket.RecvInfo.dst`). Null on the
+    /// `std.Io` transport, which delivers no control messages.
+    dst: ?netaddr.Ip = null,
     /// ICMP Timestamp payload (icmp_timestamp mode only).
     ts: ?echo.TsData = null,
 };
@@ -666,6 +673,7 @@ pub const Pinger = struct {
             .ttl = self.cfg.ttl,
             .tos = self.cfg.tos,
             .dont_fragment = self.cfg.dont_fragment,
+            .allow_fragmentation = self.cfg.allow_fragmentation,
             .fwmark = self.cfg.fwmark,
             .iface = self.cfg.iface,
             .oiface_index = oiface_index,
@@ -689,7 +697,7 @@ pub const Pinger = struct {
 
     fn ensureIoSockets(self: *Pinger, io: std.Io) RunError!void {
         const c = &self.cfg;
-        if (c.ttl != null or c.tos != null or c.dont_fragment or c.fwmark != null or
+        if (c.ttl != null or c.tos != null or c.dont_fragment or c.allow_fragmentation or c.fwmark != null or
             c.iface != null or c.oiface != null or c.socket_mode == .raw) return error.NeedsRawSockets;
         for (self.targets.items) |*t| switch (t.addr) {
             .v4 => if (self.sock4 == null) {
@@ -1255,6 +1263,7 @@ pub const Pinger = struct {
                     .size = @intCast(@min(icmp_len, std.math.maxInt(u16))),
                     .ttl = info.ttl,
                     .tos = info.tos,
+                    .dst = info.dst,
                     .ts = r.ts,
                 };
 
@@ -2288,6 +2297,7 @@ const Capture = struct {
     last_id: TargetId = 0,
     last_probe: u16 = 0,
     last_rtt_ns: u64 = 0,
+    last_dst: ?netaddr.Ip = null,
 
     fn cb(ctx: ?*anyopaque, id: TargetId, probe: u16, outcome: Outcome) void {
         const self: *Capture = @ptrCast(@alignCast(ctx.?));
@@ -2297,6 +2307,7 @@ const Capture = struct {
                 self.last_id = id;
                 self.last_probe = probe;
                 self.last_rtt_ns = r.rtt_ns;
+                self.last_dst = r.dst;
             },
             else => self.others += 1,
         }
@@ -2337,6 +2348,31 @@ fn pingLoopbackVia(target: []const u8, io: ?std.Io) !void {
     // Plausible loopback RTT: below a second (and equal to the recorded stat).
     try std.testing.expect(cap.last_rtt_ns < std.time.ns_per_s);
     try std.testing.expectEqual(cap.last_rtt_ns, p.stats(id).last_ns);
+    // The reply came back to the address the probe went out from, which on
+    // loopback without a source bind is the target itself; `std.Io` sockets
+    // deliver no control messages.
+    if (io == null) {
+        try std.testing.expect(cap.last_dst.?.eql(netaddr.parseIp(target).?));
+    } else try std.testing.expectEqual(@as(?netaddr.Ip, null), cap.last_dst);
+}
+
+test "integration: the reply's destination is the bound source, not the target" {
+    var p = try Pinger.init(std.testing.allocator, .{
+        .retries = 0,
+        .timeout_ns = 2 * std.time.ns_per_s,
+        .interval_ns = 0,
+        .source4 = try Addr.parse("127.0.0.2"),
+    });
+    defer p.deinit();
+    const id = try p.addTarget("127.0.0.1");
+    var cap: Capture = .{};
+    p.setResultCallback(&cap, Capture.cb);
+    p.run() catch |e| switch (e) {
+        error.PermissionDenied, error.AddressFamilyUnsupported, error.SourceAddressBind => return error.SkipZigTest,
+        else => return e,
+    };
+    try std.testing.expect(p.stats(id).alive());
+    try std.testing.expect(cap.last_dst.?.eql(netaddr.parseIp("127.0.0.2").?));
 }
 
 test "integration: ping 127.0.0.1 replies with a plausible RTT" {

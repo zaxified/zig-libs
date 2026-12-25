@@ -15,6 +15,7 @@
 //! `dtls/src/prf12.zig` 2026-12-04 (its earlier history is that file's).
 
 const std = @import("std");
+const burn = @import("burn.zig");
 
 /// The hash of a TLS 1.2 PRF or a TLS 1.3 / DTLS 1.3 cipher suite. `dtls`'s
 /// `suitehash.HashAlg` is this type.
@@ -74,6 +75,11 @@ fn pHashT(comptime alg: HashAlg, secret: []const u8, seed: []const []const u8, o
 /// concatenate secrets into a scratch buffer. Fills all of `out`.
 // secret-api-ok: writes into the caller's `out`; the engine calls it inside its entry points' burns, and P_hash's own A(i)/block temporaries are wiped on return.
 pub fn prf(alg: HashAlg, secret: []const u8, label: []const u8, seed: []const []const u8, out: []u8) void {
+    if (burn.prf_burn == 0) return prfBody(alg, secret, label, seed, out);
+    burn.run(burn.prf_burn, void, prfBody, .{ alg, secret, label, seed, out });
+}
+
+fn prfBody(alg: HashAlg, secret: []const u8, label: []const u8, seed: []const []const u8, out: []u8) void {
     var parts: [6][]const u8 = undefined;
     std.debug.assert(seed.len < parts.len); // internal callers only, at most 4 seed parts
     parts[0] = label;

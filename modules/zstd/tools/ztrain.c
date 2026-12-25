@@ -120,7 +120,7 @@ int main(int argc, char** argv)
             if (!COVER_checkParameters(p, capacity)) return report(ERROR(parameter_outOfBound));
             if (nbSamples == 0) return report(ERROR(srcSize_wrong));
             if (capacity < ZDICT_DICTSIZE_MIN) return report(ERROR(dstSize_tooSmall));
-            r = COVER_ctx_init(&ctx, samples, sizes, nbSamples, p.d, p.splitPoint);
+            r = COVER_ctx_init(&ctx, samples, sizes, nbSamples, p.d, p.splitPoint, 0);
             if (ZSTD_isError(r)) return report(r);
             if (!COVER_map_init(&activeDmers, p.k - p.d + 1)) return report(ERROR(memory_allocation));
             tail = COVER_buildDictionary(&ctx, ctx.freqs, &activeDmers, dict, capacity, p);
@@ -140,7 +140,7 @@ int main(int argc, char** argv)
             if (nbSamples == 0) return report(ERROR(srcSize_wrong));
             if (capacity < ZDICT_DICTSIZE_MIN) return report(ERROR(dstSize_tooSmall));
             accelParams = FASTCOVER_defaultAccelParameters[accel];
-            r = FASTCOVER_ctx_init(&ctx, samples, sizes, nbSamples, p.d, p.splitPoint, f, accelParams);
+            r = FASTCOVER_ctx_init(&ctx, samples, sizes, nbSamples, p.d, p.splitPoint, f, accelParams, 0);
             if (ZSTD_isError(r)) return report(r);
             segmentFreqs = (U16*)calloc(((U64)1 << f), sizeof(U16));
             if (!segmentFreqs) return report(ERROR(memory_allocation));

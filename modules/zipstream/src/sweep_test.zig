@@ -430,3 +430,103 @@ test "Archive.Options.lzma_max_dict refuses an LZMA or XZ entry whose dictionary
         }
     }
 }
+
+test "extractAll with overwrite replaces a symlink in the destination, never writes through it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try oneEntryArchive(&aw, "f", "new content", .{});
+    var ms: zs.MemorySource = .{ .bytes = aw.written() };
+    var archive: zs.Archive = undefined;
+    try archive.initSource(gpa, ms.source(), .{});
+    defer archive.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside", .data = "untouched" });
+    var dest = try tmp.dir.createDirPathOpen(testing.io, "dest", .{});
+    defer dest.close(testing.io);
+    try dest.symLink(testing.io, "../outside", "f", .{});
+
+    try testing.expectError(error.PathAlreadyExists, zs.extractAll(&archive, testing.io, dest, .{}));
+    try zs.extractAll(&archive, testing.io, dest, .{ .overwrite = true });
+
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("untouched", try tmp.dir.readFile(testing.io, "outside", &buf));
+    const st = try dest.statFile(testing.io, "f", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.file, st.kind);
+    try testing.expectEqualStrings("new content", try dest.readFile(testing.io, "f", &buf));
+}
+
+test "extractAll with overwrite replaces an existing name with a symlink entry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var w = newWriter(&aw);
+    defer w.deinit();
+    try w.addSymlink("ln", "f", .{});
+    try w.finish();
+    var ms: zs.MemorySource = .{ .bytes = aw.written() };
+    var archive: zs.Archive = undefined;
+    try archive.initSource(gpa, ms.source(), .{});
+    defer archive.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ln", .data = "old" });
+
+    try testing.expectError(error.PathAlreadyExists, zs.extractAll(&archive, testing.io, tmp.dir, .{ .symlinks = .create }));
+    try zs.extractAll(&archive, testing.io, tmp.dir, .{ .symlinks = .create, .overwrite = true });
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("f", buf[0..try tmp.dir.readLink(testing.io, "ln", &buf)]);
+}
+
+test "finish refuses an archive comment that holds the end record signature" {
+    const gpa = testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var w = newWriter(&aw);
+    defer w.deinit();
+    try w.addEntry("f", "data", .{});
+    const written = aw.written().len;
+    w.comment = "see PK\x05\x06 here";
+    try testing.expectError(zs.Error.ZipCommentHasEndRecord, w.finish());
+    try testing.expectEqual(written, aw.written().len);
+    w.comment = "see PK\x05 here";
+    try w.finish();
+    var ms: zs.MemorySource = .{ .bytes = aw.written() };
+    var archive: zs.Archive = undefined;
+    try archive.initSource(gpa, ms.source(), .{});
+    defer archive.deinit();
+    try testing.expectEqualStrings("see PK\x05 here", archive.comment);
+}
+
+test "an appended archive's comment with the end record signature is refused at finish" {
+    const gpa = testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var w = newWriter(&aw);
+    defer w.deinit();
+    try w.addEntry("f", "data", .{});
+    w.comment = "0123";
+    try w.finish();
+    // Another writer's archive: the signature alone, with no record behind it.
+    const bytes = try gpa.dupe(u8, aw.written());
+    defer gpa.free(bytes);
+    @memcpy(bytes[bytes.len - 4 ..], &std.zip.end_record_sig);
+    var ms: zs.MemorySource = .{ .bytes = bytes };
+    var archive: zs.Archive = undefined;
+    try archive.initSource(gpa, ms.source(), .{});
+    defer archive.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var app = try zs.ArchiveWriter.initAppend(gpa, &out.writer, &archive);
+    defer app.deinit();
+    try testing.expectError(zs.Error.ZipCommentHasEndRecord, app.finish());
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    app.comment = "";
+    try app.finish();
+}

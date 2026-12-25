@@ -98,10 +98,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         var fbuf: [transport.dh_max_prime_len]u8 = undefined;
         const f = try transport.dhPowModPrime(prime, &[_]u8{2}, y[0..prime.len], &fbuf);
 
-        var x: [transport.dh_max_prime_len]u8 = undefined;
-        const xb = x[0..prime.len];
+        var x: [transport.dh_exponent_len]u8 = undefined;
+        const xb: []u8 = &x;
         random.bytes(xb);
-        xb[0] &= 0x7f;
         xb[xb.len - 1] |= 1;
         if (t == .yes) std.valgrind.memcheck.makeMemUndefined(xb);
 
@@ -152,8 +151,8 @@ fn gex(name: []const u8, random: std.Random, t: Taint) !void {
     random.bytes(y[0 .. prime.len - 1]);
     var fbuf: [transport.gex_max_prime_len]u8 = undefined;
     const f = try transport.gexPow(&m, &[_]u8{2}, y[0 .. prime.len - 1], &fbuf);
-    var x: [transport.dh_max_prime_len]u8 = undefined;
-    const xb = x[0 .. prime.len - 1];
+    var x: [transport.dh_exponent_len]u8 = undefined;
+    const xb: []u8 = &x;
     random.bytes(xb);
     xb[xb.len - 1] |= 1;
     if (t == .yes) std.valgrind.memcheck.makeMemUndefined(xb);

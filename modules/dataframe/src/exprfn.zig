@@ -154,7 +154,14 @@ pub fn round(v: Value, decimals: i32, mode: RoundMode) Value {
 pub fn roundSigFigs(v: Value, digits: u32) Value {
     const x = v.asFloat() orelse return .null;
     if (x == 0 or !std.math.isFinite(x)) return v;
-    const mag: i64 = @intFromFloat(@floor(std.math.log10(@abs(x))));
+    // An integer's (or decimal's) magnitude is its digit count: through `f64` it is one
+    // too high just below a power of ten past 2^53.
+    const mag: i64 = switch (v) {
+        .int => |i| std.math.log10_int(@abs(i)),
+        .uint => |u| std.math.log10_int(u),
+        .decimal => |raw| @as(i64, std.math.log10_int(@abs(raw))) - 12, // `round`'s scale
+        else => @intFromFloat(@floor(std.math.log10(@abs(x)))),
+    };
     const d64 = @as(i64, digits) - 1 - mag;
     const d: i32 = @intCast(std.math.clamp(d64, -400, 400));
     return round(v, d, .half_away);

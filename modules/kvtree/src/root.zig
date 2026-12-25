@@ -209,8 +209,9 @@ pub const Db = struct {
     read_only: bool = false,
 
     /// Open (or create) the store. A fresh/empty file is initialized
-    /// mechanically (two meta pages + an empty-leaf root); an existing file is
-    /// recovered via `core.recover` (the Fable crash-recovery core).
+    /// mechanically (two meta pages + an empty-leaf root), as is one left by a
+    /// creation that never finished (see `unfinishedCreation`); an existing
+    /// file is recovered via `core.recover` (the Fable crash-recovery core).
     ///
     /// Unless `options.lock == .none`, an exclusive advisory lock on a
     /// `<path>.lock` sidecar is taken FIRST, before the data file is even
@@ -260,25 +261,24 @@ pub const Db = struct {
             return error.NotAKvtreeFile;
         } else if (size == 0) {
             // Genuinely new: nothing exists at `path` yet, so there is
-            // nothing a mechanical init could destroy. (`writeAll` at an
-            // offset synchronously extends a file's reported size — even
-            // un-synced — so a crash mid-`initFresh` cannot itself leave a
-            // *nonzero* short file behind; that shape is only ever a
-            // pre-existing file this library did not write.)
+            // nothing a mechanical init could destroy.
             meta_rec = try initFresh(&pager);
         } else if (size < 2 * page_size) {
             // Too short to ever be a committed kvtree store (the smallest
-            // one is 3 pages: both metas plus the root leaf) and not the
-            // size==0 case above — this is someone else's file. Destroying
+            // one is 3 pages: both metas plus the root leaf). Unless a crash
+            // cut its creation, this is someone else's file. Destroying
             // it by silently reformatting (the previous behavior:
             // `OpenError.NotAKvtreeFile` existed but nothing ever returned
             // it) is exactly the failure mode that error was declared for.
-            return error.NotAKvtreeFile;
+            if (options.read_only or !try unfinishedCreation(&pager, size)) return error.NotAKvtreeFile;
+            meta_rec = try initFresh(&pager);
         } else {
             pager.high_water = size / page_size;
             pager.file_pages = pager.high_water;
             meta_rec = core.recover(gpa, &pager) catch |e| switch (e) {
-                error.Unrecoverable => {
+                error.Unrecoverable => recreated: {
+                    if (!options.read_only and try unfinishedCreation(&pager, size))
+                        break :recreated try initFresh(&pager);
                     // Neither meta slot decoding at all (wrong magic/version/
                     // CRC from the start) means the bytes never had this
                     // format's shape, as opposed to having it and then
@@ -340,21 +340,49 @@ pub const Db = struct {
         return false;
     }
 
+    /// True iff the file can only be what a crash left of `initFresh`: at most
+    /// its three pages, every byte either zero (never arrived) or the byte
+    /// `initFresh` writes there. Such a file holds no entry, so a new store
+    /// loses nothing: a committed entry is a non-zero count and cells in page 2,
+    /// or pages past it. The metas are written after page 2 is durable, so a
+    /// file shorter than three pages with a byte of a meta was cut, not left.
+    fn unfinishedCreation(pager: *Pager, size: u64) OpenError!bool {
+        if (size > 3 * page_size) return false;
+        var image: [page_size]u8 = undefined;
+        var buf: [page_size]u8 = undefined;
+        var off: u64 = 0;
+        while (off < size) : (off += page_size) {
+            const pid: format.PageId = @intCast(off / page_size);
+            if (pid == format.first_data_page) format.encodeEmptyLeaf(&image) else fresh_meta.encode(&image);
+            const n: usize = @intCast(@min(page_size, size - off));
+            try pager.store.preadFull(pager.handle, buf[0..n], off);
+            for (buf[0..n], image[0..n]) |got, want| {
+                if (got == 0) continue;
+                if (got != want or (pid != format.first_data_page and size < 3 * page_size)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The meta both slots of a new store hold.
+    const fresh_meta: format.Meta = .{
+        .txn_id = 0,
+        .root = format.first_data_page,
+        .free_root = 0,
+        .free_count = 0,
+        .high_water = format.first_data_page + 1,
+    };
+
     /// Mechanical fresh-store init: an empty-leaf root at page 2, both meta
     /// slots pointing at it (txn_id 0), all durable. Not the Fable core — no
-    /// prior committed state exists to be atomic against.
+    /// prior committed state exists to be atomic against. The root is synced
+    /// before the metas are written (`unfinishedCreation` relies on it).
     fn initFresh(pager: *Pager) OpenError!format.Meta {
         var page: [page_size]u8 = undefined;
-        const root_id = format.first_data_page; // page 2
         format.encodeEmptyLeaf(&page);
-        try pager.writePage(root_id, &page);
-        const m = format.Meta{
-            .txn_id = 0,
-            .root = root_id,
-            .free_root = 0,
-            .free_count = 0,
-            .high_water = root_id + 1,
-        };
+        try pager.writePage(format.first_data_page, &page);
+        try pager.sync();
+        const m = fresh_meta;
         m.encode(&page);
         try pager.writePage(format.meta_page_a, &page);
         try pager.writePage(format.meta_page_b, &page);
@@ -1563,6 +1591,7 @@ const testing = std.testing;
 test "smoke: fresh store opens, is empty, and closes cleanly (mechanical init)" {
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
+    sim.allow_overwrite = true; // creation syncs the root, then writes the metas
     var db = try Db.open(testing.allocator, sim.storage(), "t.kvt", .{});
     defer db.close();
     try testing.expectEqual(@as(u64, 0), db.meta_rec.txn_id);
@@ -1583,6 +1612,7 @@ test "open takes an exclusive lock by default: a second concurrent opener over t
     // same finding independently. Fixed once, here.
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
+    sim.allow_overwrite = true; // creation syncs the root, then writes the metas
 
     var db1 = try Db.open(testing.allocator, sim.storage(), "t.kvt", .{});
 
@@ -1661,6 +1691,7 @@ test "read path over a hand-built two-level tree: get + ordered scan + seek" {
     // a genuine multi-level tree). Layout: root branch(sep="m") → leafL, leafR.
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
+    sim.allow_overwrite = true; // creation syncs the root, then writes the metas
     var db = try Db.open(testing.allocator, sim.storage(), "t.kvt", .{});
     defer db.close();
 
@@ -1728,6 +1759,7 @@ test "read path over a hand-built two-level tree: get + ordered scan + seek" {
 test "transaction buffers reads (put/del shadow the base tree) without committing" {
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
+    sim.allow_overwrite = true; // creation syncs the root, then writes the metas
     var db = try Db.open(testing.allocator, sim.storage(), "t.kvt", .{});
     defer db.close();
 
@@ -2011,6 +2043,147 @@ test "open on a structurally valid but semantically unrecoverable file returns C
     );
 }
 
+// ── a creation that never finished opens as a fresh store ────────────────────
+
+/// The three pages `initFresh` writes: meta A, meta B, the empty root leaf.
+fn creationImage() ![3 * page_size]u8 {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var db = try Db.open(testing.allocator, sim.storage(), "i.kvt", .{});
+    db.close();
+    var out: [3 * page_size]u8 = undefined;
+    @memcpy(&out, sim.fileContent("i.kvt").?);
+    return out;
+}
+
+fn expectOpensFresh(bytes: []const u8) !void {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    try sim.installFile("c.kvt", bytes);
+    var db = try Db.open(testing.allocator, sim.storage(), "c.kvt", .{});
+    defer db.close();
+    try testing.expectEqual(@as(u64, 0), db.meta_rec.txn_id);
+    try testing.expect(try db.get(testing.allocator, "k") == null);
+    try db.put("k", "v");
+    const got = (try db.get(testing.allocator, "k")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("v", got);
+}
+
+fn expectRefused(bytes: []const u8) !void {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    try sim.installFile("d.kvt", bytes);
+    if (Db.open(testing.allocator, sim.storage(), "d.kvt", .{})) |opened| {
+        var db = opened;
+        db.close();
+        return error.TestUnexpectedResult;
+    } else |e| try testing.expect(e == error.NotAKvtreeFile or e == error.Corrupt);
+    try testing.expectEqualSlices(u8, bytes, sim.fileContent("d.kvt").?);
+}
+
+test "every cut and torn write of a store's creation opens as a fresh store" {
+    const image = try creationImage();
+    var file: [3 * page_size]u8 = undefined;
+    const cuts = [_]usize{ 0, 1, 4, 8, 40, page_size / 2, page_size - 1, page_size };
+    // The root leaf goes first: the file ends inside page 2, the metas are not written.
+    for (cuts) |k| {
+        @memset(&file, 0);
+        @memcpy(file[2 * page_size ..][0..k], image[2 * page_size ..][0..k]);
+        try expectOpensFresh(file[0 .. 2 * page_size + k]);
+    }
+    // Then meta A, then meta B, each torn anywhere.
+    for (cuts) |a| for (cuts) |b| {
+        @memset(&file, 0);
+        @memcpy(file[2 * page_size ..], image[2 * page_size ..]);
+        @memcpy(file[0..a], image[0..a]);
+        @memcpy(file[page_size..][0..b], image[page_size..][0..b]);
+        try expectOpensFresh(&file);
+    };
+    // A file system may keep a length whose data never arrived.
+    @memset(&file, 0);
+    for ([_]usize{ 1, page_size, 2 * page_size, 2 * page_size + 1, 3 * page_size }) |n| try expectOpensFresh(file[0..n]);
+    // Metas on media, the root page not.
+    @memcpy(file[0 .. 2 * page_size], image[0 .. 2 * page_size]);
+    try expectOpensFresh(&file);
+}
+
+test "crash at every side effect of a store's creation: the next open succeeds" {
+    const modes = [_]kv.CrashMode{ .lose_unsynced, .torn_tail, .reorder_unsynced, .keep_unsynced };
+    for (modes) |mode| {
+        const seeds: usize = if (mode == .reorder_unsynced) 16 else 1;
+        for (0..seeds) |seed| {
+            var crash_at: usize = 0;
+            var created = false;
+            while (!created) : (crash_at += 1) {
+                try testing.expect(crash_at < 40);
+                var sim = kv.SimStorage.init(testing.allocator);
+                defer sim.deinit();
+                sim.allow_overwrite = true;
+                sim.crash_mode = mode;
+                sim.reorder_seed = 0x51 +% (@as(u64, seed) *% 64 + @as(u64, crash_at)) *% 0x9e3779b97f4a7c15;
+                sim.ops_until_crash = crash_at;
+                if (Db.open(testing.allocator, sim.storage(), "s.kvt", .{})) |opened| {
+                    var db = opened;
+                    db.close();
+                    created = true;
+                } else |_| {}
+                sim.reboot();
+                var db = try Db.open(testing.allocator, sim.storage(), "s.kvt", .{});
+                defer db.close();
+                try testing.expect(try db.get(testing.allocator, "k") == null);
+                try db.put("k", "v");
+            }
+        }
+    }
+}
+
+test "a store that held data is never taken for an unfinished creation" {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var db = try Db.open(testing.allocator, sim.storage(), "h.kvt", .{});
+    try db.put("key", "value");
+    const root_off = @as(usize, @intCast(db.meta_rec.root)) * page_size;
+    db.close();
+    const full = try testing.allocator.dupe(u8, sim.fileContent("h.kvt").?);
+    defer testing.allocator.free(full);
+    try testing.expect(full.len > 3 * page_size);
+
+    // Both metas destroyed: zeroed, then garbage.
+    const bytes = try testing.allocator.dupe(u8, full);
+    defer testing.allocator.free(bytes);
+    @memset(bytes[0 .. 2 * page_size], 0);
+    try expectRefused(bytes);
+    @memset(bytes[0 .. 2 * page_size], 0xa5);
+    try expectRefused(bytes);
+
+    // The same store cut to three pages, the leaf with the entry as page 2.
+    var short: [3 * page_size]u8 = @splat(0);
+    @memcpy(short[2 * page_size ..], full[root_off..][0..page_size]);
+    try expectRefused(&short);
+
+    // Cut below three pages with a meta still there: not what creation leaves.
+    const image = try creationImage();
+    try expectRefused(image[0..page_size]);
+    try expectRefused(image[0 .. 2 * page_size]);
+
+    // A foreign file of creation's size.
+    short = @splat('x');
+    try expectRefused(&short);
+}
+
+test "read-only open of an unfinished creation writes nothing" {
+    var sim = kv.SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const zeros: [3 * page_size]u8 = @splat(0);
+    try sim.installFile("r.kvt", &zeros);
+    try testing.expectError(error.NotAKvtreeFile, Db.open(testing.allocator, sim.storage(), "r.kvt", .{ .read_only = true }));
+    try testing.expectEqualSlices(u8, &zeros, sim.fileContent("r.kvt").?);
+}
+
 // ── begin(): single-writer enforcement + CommitFailed poisoning ──────────────
 
 test "begin() while a Txn from this Db is still open returns TxnInProgress, not a second writer" {
@@ -2126,7 +2299,7 @@ test "a Db poisoned by CommitFailed refuses begin/put/del until closed and reope
     var db = try Db.open(testing.allocator, wrap.storage(), "poison.kvt", .{ .lock = .none });
     errdefer db.close();
 
-    try db.put("a", "1"); // sync_calls: 1 (initFresh) + 2 (this commit's fsync#1/#2) = 3
+    try db.put("a", "1"); // sync_calls: 2 (initFresh) + 2 (this commit's fsync#1/#2) = 4
     const good = try db.get(testing.allocator, "a");
     defer if (good) |g| testing.allocator.free(g);
     try testing.expectEqualStrings("1", good.?);
@@ -3449,6 +3622,7 @@ test "a cursor walks both ways: a random walk of next, prev and all four seeks a
 test "an empty store's cursor yields nothing from either end or any seek" {
     var sim = kv.SimStorage.init(testing.allocator);
     defer sim.deinit();
+    sim.allow_overwrite = true; // creation syncs the root, then writes the metas
     var db = try Db.open(testing.allocator, sim.storage(), "e.kvt", .{});
     defer db.close();
     var cur = try db.cursor();

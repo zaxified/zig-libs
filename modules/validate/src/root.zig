@@ -250,7 +250,7 @@ pub const Matcher = struct {
 /// - `uuid3_rfc4122` — any case, version nibble 3 (go checks no variant for v3).
 /// - `uuid4_rfc4122` — any case, version 4, variant `8 9 a b`.
 /// - `uuid5_rfc4122` — any case, version 5, variant `8 9 a b`.
-/// - `ulid` — 26 Crockford base32 characters, either case, no overflow check (`uLIDRegexString`).
+/// - `ulid` — 26 Crockford base32 characters, either case, the first at most `7` (a ULID has 128 bits).
 /// - `base32` — RFC 4648 upper-case with padding to whole 8-character groups (`base32RegexString`).
 /// - `multibyte` — contains a byte outside ASCII; the empty string passes (`hasMultiByteCharacter`, 616).
 /// - `datauri` — `data:` prefix, a comma, then padded base64 (`isDataURI`, 601).
@@ -287,7 +287,7 @@ pub const Matcher = struct {
 /// - `iso4217` — three upper-case letters from go's table.
 /// - `iso4217_numeric` — exactly three digits.
 /// - `bcp47_language_tag` — SYNTAX ONLY: RFC 5646 section 2.1 well-formed, no registry lookup.
-/// - `bcp47_strict_language_tag` — well-formed and a 2-3 letter primary language.
+/// - `bcp47_strict_language_tag` — well-formed, a 2-3 letter primary language, no repeated variant or extension singleton (RFC 5646 section 2.2.9).
 /// - `bic_iso_9362_2014` — 8 or 11 characters, either case.
 /// - `bic` — 8 or 11 characters, upper case (ISO 9362:2022).
 /// - `credit_card` — 12-19 digits in space-separated groups of 3 or more, Luhn.
@@ -296,6 +296,7 @@ pub const Matcher = struct {
 /// - `ssn` — `ddd-dd-dddd` with `-` or space (`isSSN`, 544).
 /// - `ein` — `dd-ddddddd` (`isEIN`, 3528).
 /// - `cron` — `@macro`, `@every` + durations, or 5-7 fields (`cronRegexString`).
+/// - `hostname_label` — one DNS label: 1-63 letters, digits and hyphens, no hyphen at either end (`isHostnameLabel`).
 pub const Format = enum {
     email,
     uri,
@@ -403,6 +404,8 @@ pub const Format = enum {
     /// go-playground `iso3166_2`: an ISO 3166-2 subdivision code (`US-CA`,
     /// `CZ-10`), from go's table (5,001 entries), exact case.
     iso3166_2,
+    /// go-playground `hostname_label`: a single label of a host name.
+    hostname_label,
 };
 
 /// Caller-supplied predicate, run after all built-in checks pass the type
@@ -2305,6 +2308,7 @@ pub fn validateFormat(format: Format, s: []const u8) bool {
         .ssn => fmtx.isSsn(s),
         .ein => fmtx.isEin(s),
         .cron => fmtx.isCron(s),
+        .hostname_label => fmtx.isHostnameLabel(s),
         .html => fmtx.isHtml(s),
     };
 }
@@ -2411,6 +2415,7 @@ fn formatMessage(format: Format) []const u8 {
         .ssn => "Input should be a valid US social security number",
         .ein => "Input should be a valid US employer identification number",
         .cron => "Input should be a valid cron expression",
+        .hostname_label => "Input should be a valid host name label",
         .html => "Input should contain an HTML tag",
     };
 }
@@ -6402,6 +6407,7 @@ fn formatName(f: Format) []const u8 {
         .ssn => "ssn",
         .ein => "ein",
         .cron => "cron",
+        .hostname_label => "hostname_label",
         .html => "html",
     };
 }
@@ -9752,6 +9758,7 @@ const format_seeds = [_][]const u8{
     fuzzseed.seed("\x61\x00" ++ "23:59:59"), // local_time
     fuzzseed.seed("\x62\x00" ++ "2026-09-07T12:00:00"), // local_date_time
     fuzzseed.seed("\x63\x00" ++ "US-CA"), // iso3166_2
+    fuzzseed.seed("\x64\x00" ++ "host-1"), // hostname_label
     fuzzseed.seed(""), // the empty seed: `.email` and the empty string, which is what this target ran
 };
 
@@ -9987,7 +9994,7 @@ test "corpus: every Format is exercised, and the strings each accepts are pinned
     // selects. All of them, and the accepted count beside it so a corpus of
     // refusals only would be visible.
     const formats = std.enums.values(Format);
-    var seen = @as([100]bool, @splat(false));
+    var seen = @as([101]bool, @splat(false));
     var nonempty: usize = 0;
     var accepted: usize = 0;
     for (format_seeds) |sd| {
@@ -10000,14 +10007,14 @@ test "corpus: every Format is exercised, and the strings each accepts are pinned
         if (case[1].len != 0) nonempty += 1;
         if (validateFormat(case[0], case[1])) accepted += 1;
     }
-    try testing.expectEqual(@as(usize, 100), formats.len);
+    try testing.expectEqual(@as(usize, 101), formats.len);
     for (seen) |v| try testing.expect(v);
     // Measured (21 / 12; before: 1 format, 0 non-empty strings, 0
     // accepted).: +24 seeds for the go-playground formats, 21 of
     // them valid by hand-check (uuid4-as-v1, https_url-on-http and the
     // one-character base64_raw_url are the refusals).
-    try testing.expectEqual(@as(usize, 111), nonempty);
-    try testing.expectEqual(@as(usize, 99), accepted);
+    try testing.expectEqual(@as(usize, 112), nonempty);
+    try testing.expectEqual(@as(usize, 100), accepted);
 }
 
 // ── external anchor: json-schema-org/JSON-Schema-Test-Suite (format) ───────
@@ -13414,6 +13421,7 @@ const format_name_table = [_]struct { Format, []const u8 }{
     .{ .ssn, "ssn" },
     .{ .ein, "ein" },
     .{ .cron, "cron" },
+    .{ .hostname_label, "hostname_label" },
     .{ .html, "html" },
     .{ .local_time, "local-time" },
     .{ .local_date_time, "local-date-time" },

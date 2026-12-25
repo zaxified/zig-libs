@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Frame and block driver (port of the one-shot path of libzstd
-//! lib/compress/zstd_compress.c, v1.5.7): `ZSTD_compress2` with the whole input
+//! lib/compress/zstd_compress.c, v1.6.0): `ZSTD_compress2` with the whole input
 //! in one call, which libzstd routes through `ZSTD_compressEnd_public` ->
 //! `ZSTD_compress_frameChunk` -> `ZSTD_compressBlock_internal`.
 

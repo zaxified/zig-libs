@@ -28,7 +28,8 @@ pub const df_default_skip = [_][]const u8{ "squashfs", "devtmpfs" };
 
 pub const Options = struct {
     /// `df -a`: also list kernel-virtual filesystems (`classify.isPseudo`) and
-    /// mounts with no blocks at all. Default off, as `df`.
+    /// mounts with no blocks at all. Default off, as `df`. `autofs` mount
+    /// points stay out even so: see `collectWith`.
     include_pseudo: bool = false,
     /// `df -l`: drop network filesystems (`classify.isRemote`) BEFORE their
     /// `statfs` is made, so a dead NFS server is never asked. Default off.
@@ -104,6 +105,12 @@ pub const Owned = struct {
 /// that case cannot be seen and the covered mount is listed with the covering
 /// filesystem's numbers: `readTable` always supplies the tree. Then the type
 /// filters, then the `max_mounts` cap, in table order.
+///
+/// An `autofs` entry that is the top mount of its point is never queried and
+/// never listed, whatever the options: `statfs` on it mounts the filesystem
+/// behind it (measured, Linux 6.12, a `systemd.automount` unit), so listing a
+/// table would change it. Once something is mounted there, that entry is the
+/// row.
 pub fn collectWith(gpa: std.mem.Allocator, entries: []const mounts.MountEntry, opts: Options, comptime queryFn: anytype) std.mem.Allocator.Error!Table {
     // One row per distinct mount point: the LAST entry (the mount on top), at ITS
     // position in the table (so "a later entry" means a later mount).
@@ -130,6 +137,7 @@ pub fn collectWith(gpa: std.mem.Allocator, entries: []const mounts.MountEntry, o
     defer if (index) |ix| ix.deinit(gpa);
     for (kept.items) |i| {
         const e = entries[i];
+        if (std.mem.eql(u8, e.fs_type, "autofs")) continue;
         if (!opts.include_pseudo and classify.isPseudo(e.fs_type)) continue;
         if (opts.local_only and classify.isRemote(e.fs_type, e.device)) continue;
         if (skipped(opts.skip_fs_types, e.fs_type)) continue;
@@ -261,6 +269,25 @@ var query_count: usize = 0;
 fn countingQuery(path: []const u8) statfs.StatfsError!statfs.Usage {
     query_count += 1;
     return fakeQuery(path);
+}
+
+test "collectWith: an automount point is never asked, the all view included" {
+    // `statfs` on an autofs mount point mounts the filesystem behind it.
+    const g = testing.allocator;
+    const es = [_]mounts.MountEntry{
+        ent("systemd-1", "/mnt/idle", "autofs"),
+        ent("systemd-1", "/mnt/used", "autofs"),
+        ent("/dev/a", "/mnt/used", "ext4"), // already mounted over it
+        ent("/dev/b", "/b", "ext4"),
+    };
+    query_count = 0;
+    const t = try collectWith(g, &es, .{ .include_pseudo = true }, countingQuery);
+    defer t.deinit(g);
+    try testing.expectEqual(@as(usize, 2), query_count);
+    try testing.expectEqual(@as(usize, 2), t.rows.len);
+    try testing.expectEqualStrings("/mnt/used", t.rows[0].mount_point);
+    try testing.expectEqualStrings("ext4", t.rows[0].fs_type);
+    try testing.expectEqualStrings("/b", t.rows[1].mount_point);
 }
 
 test "collectWith: local_only never asks a network mount; max_mounts bounds the walk and says so" {

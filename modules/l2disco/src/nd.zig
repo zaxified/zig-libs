@@ -49,6 +49,8 @@ pub const OptionType = struct {
     pub const mtu: u8 = 5;
     /// RFC 8106 Recursive DNS Server.
     pub const rdnss: u8 = 25;
+    /// RFC 8910 Captive-Portal.
+    pub const captive_portal: u8 = 37;
 };
 
 pub const RouterAdvertisement = struct {
@@ -59,6 +61,10 @@ pub const RouterAdvertisement = struct {
     other: bool,
     /// Default router preference (RFC 4191): 0 medium, 1 high, 3 low.
     preference: u2,
+    /// S: the sender is a SNAC (stub network auto-configuring) router
+    /// (RFC 10075, bit 6 of the IANA RA flags registry: 0x02 of the flags
+    /// octet). Its prefixes describe a stub network, not the transit one.
+    snac_router: bool = false,
     router_lifetime_s: u16,
     reachable_ms: u32,
     retrans_ms: u32,
@@ -105,6 +111,7 @@ pub const Message = struct {
                 .managed = icmp[5] & 0x80 != 0,
                 .other = icmp[5] & 0x40 != 0,
                 .preference = @intCast((icmp[5] >> 3) & 0x3),
+                .snac_router = icmp[5] & 0x02 != 0,
                 .router_lifetime_s = std.mem.readInt(u16, icmp[6..8], .big),
                 .reachable_ms = std.mem.readInt(u32, icmp[8..12], .big),
                 .retrans_ms = std.mem.readInt(u32, icmp[12..16], .big),
@@ -139,6 +146,18 @@ pub const Message = struct {
         var it = m.options();
         while (it.next() catch null) |o| {
             if (o.type == which and o.data.len >= 6) return .{ .octets = o.data[0..6].* };
+        }
+        return null;
+    }
+
+    /// The captive portal API URI of the first Captive-Portal option (RFC 8910
+    /// §2.3), without its NUL padding; null when there is none or it is empty.
+    pub fn captivePortal(m: *const Message) ?[]const u8 {
+        var it = m.options();
+        while (it.next() catch null) |o| {
+            if (o.type != OptionType.captive_portal) continue;
+            const uri = o.data[0 .. std.mem.findScalar(u8, o.data, 0) orelse o.data.len];
+            return if (uri.len == 0) null else uri;
         }
         return null;
     }
@@ -306,6 +325,17 @@ const na_msg = hex("880098d0e000000020010db8000000000000000000000005020102000000
 const ra_msg = hex("8600678040c0070800007530000003e8010102000000000105010000000005dc030440c000015180000038400000000020010db8000100000000000000000000190300000000025820010db8000000000000000000000053");
 const rs_msg = hex("85004684000000000101001122334455");
 
+test "RA SNAC Router flag: 0x02 of the flags octet and nothing else" {
+    // IANA counts the flags octet from the top: M O H Prf Prf P S. OpenThread
+    // (BSD) names the same bit `kSnacRouterFlag = 1 << 1`.
+    var msg = ra_msg;
+    for (0..256) |flags| {
+        msg[5] = @intCast(flags);
+        const r = (try Message.parse(&msg)).body.router_advertisement;
+        try testing.expectEqual(flags & 0x02 != 0, r.snac_router);
+    }
+}
+
 test "NS/NA/RA/RS decode to what tcpdump printed, and their checksums verify" {
     // fe80::211:2233:4455:6677 > ff02::1:ff00:5: "[icmp6 sum ok] neighbor
     // solicitation, who has 2001:db8::5", "source link-address option (1):
@@ -427,4 +457,17 @@ test "checksum: odd-length input pads the last byte, as RFC 1071 sums" {
     // Pseudo-header for ::→:: with length 1 and next header 58, plus the
     // single byte 0x01 padded to 0x0100: 1 + 58 + 0x0100 = 0x013b → ~ = 0xfec4.
     try testing.expectEqual(@as(u16, 0xfec4), checksum(zero16, zero16, &.{0x01}));
+}
+
+test "RA captive portal option (type 37, RFC 8910 §2.3): NUL padding is not part of the URI" {
+    // RA header (16 bytes), then the option: 2 + 9 bytes of URI padded to 16.
+    const ra = [_]u8{ 134, 0, 0, 0, 64, 0, 0x07, 0x08 } ++ @as([8]u8, @splat(0)) ++
+        [_]u8{ 37, 2 } ++ "https://p".* ++ @as([5]u8, @splat(0));
+    const m = try Message.parse(&ra);
+    try testing.expectEqualStrings("https://p", m.captivePortal().?);
+    // Filling the option exactly: no NUL at all.
+    const full = ra[0..16].* ++ [_]u8{ 37, 1 } ++ "urn:ab".*;
+    try testing.expectEqualStrings("urn:ab", (try Message.parse(&full)).captivePortal().?);
+    const empty = ra[0..16].* ++ [_]u8{ 37, 1 } ++ @as([6]u8, @splat(0));
+    try testing.expectEqual(@as(?[]const u8, null), (try Message.parse(&empty)).captivePortal());
 }

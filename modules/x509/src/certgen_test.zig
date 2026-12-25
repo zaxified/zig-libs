@@ -93,6 +93,18 @@ pub const Gen = struct {
         return g.extension(&.{ 0x55, 0x1d, 0x1e }, true, try g.seq(&.{try g.tlv(0xa1, &.{subtree})}));
     }
 
+    /// The DER SubjectPublicKeyInfo `cert` writes for `k`.
+    pub fn spkiOf(g: *Gen, k: *const Ecdsa.KeyPair) ![]const u8 {
+        const point = k.public_key.toUncompressedSec1();
+        return g.seq(&.{
+            try g.seq(&.{
+                try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }}),
+                try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 }}),
+            }),
+            try g.tlv(0x03, &.{ &.{0x00}, &point }),
+        });
+    }
+
     pub const Spec = struct {
         subject: []const u8,
         issuer: []const u8,
@@ -111,14 +123,7 @@ pub const Gen = struct {
     pub fn cert(g: *Gen, s: Spec) ![]const u8 {
         g.serial += 1;
         const alg = s.sig_alg orelse try g.seq(&.{try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 }})});
-        const point = s.key.public_key.toUncompressedSec1();
-        const spki = if (s.spki) |given| given else try g.seq(&.{
-            try g.seq(&.{
-                try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }}),
-                try g.tlv(0x06, &.{&.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 }}),
-            }),
-            try g.tlv(0x03, &.{ &.{0x00}, &point }),
-        });
+        const spki = s.spki orelse try g.spkiOf(s.key);
         var parts: std.ArrayList([]const u8) = .empty;
         try parts.appendSlice(g.a, &.{
             try g.tlv(0xa0, &.{try g.int(2)}),

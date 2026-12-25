@@ -1814,6 +1814,8 @@ pub fn Mux(comptime Session: type) type {
             // value was built in a second 6 KB temporary in this frame and copied.
             Server.ResponseWriter.initAt(rw, &framer.interface, body_buf, &chunk_buf, .{
                 .head_request = rh.method == .head,
+                // No `content-length` on a 2xx to CONNECT (RFC 9110 §9.3.6).
+                .tunnelable = rh.method == .connect,
                 .date = date,
                 .server_name = s.opts.server_name,
                 .alt_svc = s.opts.alt_svc,

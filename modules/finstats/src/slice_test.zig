@@ -588,3 +588,15 @@ test "xirrPrecise: tiny cash flows still converge on the rate, not on the first 
     const r = try sl.xirrPrecise(a, &dates, &.{ 2e-6, 0 }, &.{ 0, 2.2e-6 }, .none, .{});
     try testing.expectApproxEqAbs(std.math.pow(f64, 1.1, 365.25 / 365.0) - 1.0, r, 1e-7);
 }
+
+test "varHistoric / cvarHistoric skip missing returns as empyrical does" {
+    const a = testing.allocator;
+    const nan = std.math.nan(f64);
+    // empyrical value_at_risk (b057c73e6) on the same series: -percentile(observed, 5) = 0.0455
+    const xs = [_]f64{ nan, -0.05, 0.01, nan, -0.02, 0.03 };
+    try testing.expectApproxEqAbs(0.0455, try sl.varHistoric(a, &xs, 0.95), 1e-15);
+    try testing.expectApproxEqAbs(0.05, try sl.cvarHistoric(a, &xs, 0.95), 1e-15);
+    // an infinity is not a missing value, and nothing observed is no estimate
+    try testing.expect(std.math.isNan(try sl.varHistoric(a, &.{ std.math.inf(f64), 0.1 }, 0.95)));
+    try testing.expect(std.math.isNan(try sl.varHistoric(a, &.{ nan, nan }, 0.95)));
+}

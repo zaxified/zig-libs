@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Options.max_window_bits` (default 62, no limit) refuses a stream that declares a larger window with the new `error.WindowTooLarge`, before anything is allocated. An exhaustive `switch` over `BrotliError` needs the new value.
 - **2026-12-22** — **ADDITIVE:** `wasm32` is a declared target (`meta.targets`). The cache-line alignment of the three hot match finders (`align(64)`) is now 1 on wasm, which refuses a function alignment; a module that depends on `brotli` (`fontsubset`, for WOFF2) failed to compile for wasm32 because of it.
 - **2026-12-22** — **Fix, SECURITY:** Running out of memory during compression at `.q11` freed one buffer
   twice. Affected: tags 2026-10-18 to 2026-12-19.

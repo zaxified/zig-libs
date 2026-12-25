@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** `valueAtPercentile(0)` (also NaN or a negative percentile) returns the lowest value of the minimum's bucket, as HdrHistogram_c does, not its highest.
 - **2026-11-15** — **NEW:** `medianWith(samples: []u64, pick: enum { lower, upper }) ?u64`: `median` with the even-count middle chosen explicitly (`.upper` = element `n / 2` of the sorted order); `median` is unchanged and equals `.lower`.
 - **2026-11-15** — **NEW:** `median(samples: []u64) ?u64`: exact median by in-place introselect (not a full sort), null when empty, lower middle for an even count (consumer request 2026-11-15). Allocation-free.
 - **2026-11-02** — **Fixes (independent review):** `recordCorrectedCount` took the run's first value as the minimum, wrong when `lowest` is not a power of two (the lowest slot reaches below it) or the total ran out mid-run; now the last value actually recorded, clamped. A saturated `add` raised `max()` (and lowered `min()`) for slots it dropped; now only taken slots count. `valueAtPercentile(100)` is the last sample for totals past 2^53 (the f64 rank lost it). `wire.decode` refuses a compressed stream whose declared payload exceeds deflate's 1032:1 bound before allocating it; encode of a compressed stream over i32 is `OutputTooLarge`. Docs: `min`/`max` after `decode` are slot bounds. Tests: parity widened, fuzz harnesses for `recordCorrectedCount` and `add`, and 32-bit portability fixed in a test (`1 << 40` as usize).

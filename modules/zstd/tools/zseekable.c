@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* zseekable -- differential oracle for modules/zstd `seekable.zig`: libzstd
- * 1.5.7's contrib/seekable_format driven the way `seekable_test.zig` drives
+ * 1.6.0's contrib/seekable_format driven the way `seekable_test.zig` drives
  * `SeekableStream` and `Seekable`.
  *
  *   zseekable c <level> <checksum 0|1> <maxFrameSize> <in> <out> <schedule>

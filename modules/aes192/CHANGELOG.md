@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: in ReleaseSmall on AES hardware the key expansion left round-key octets below its 512 B clearing (up to 956 B on arm64); a build for size now clears 1.5 KiB. Other builds are unchanged.
 - **2026-12-08** — Software key expansion now constant time: `subWord` and the decryption schedule's
   InvMixColumns take `aesct.subWord` / `aesct.invMixColumn` when the target has no AES hardware (they went through
   std's soft round primitives, i.e. secret-indexed `sbox_lookup`/`table_lookup`; ctgrind `CTGRIND_CPU=x86_64`

@@ -103,7 +103,8 @@ is in the test suite (`tools/capture-df-golden.sh`), and `tools/df-diff.sh`
 compares the module with `df` live on every mount of the machine it runs on
 (verdict per mount: SAME, DRIFT on a live filesystem, DIFF, SKIP).
 
-**The `df` listing as data.** `df`, `df -a`, `df -l`, `df FILE`:
+**The `df` listing as data.** `df`, `df -a`, `df -l`, `df FILE`. No listing
+asks an untriggered `autofs` mount point, because that `statfs` would mount it:
 
 ```zig
 // Every mount with its statfs: pseudo filesystems hidden, one row per mount

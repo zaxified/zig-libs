@@ -202,11 +202,10 @@ test "a destination too small is refused" {
     try std.testing.expectError(error.DstSizeTooSmall, zstd.decompress(gpa, out[0..10], &raw_frame ++ raw_frame ++ raw_frame));
 }
 
-test "a raw block larger than the block maximum: one-shot takes it, the piecewise decoder does not" {
+test "a raw block larger than the block maximum is refused, one-shot and streamed" {
     // window 1 KB => Block_Maximum_Size 1 KB; one raw block of 1025 bytes,
-    // no content size. libzstd's one-shot decoder does not bound raw
-    // blocks; its streaming decoder (without the single-pass shortcut)
-    // refuses them, as RFC 8878 asks.
+    // no content size. RFC 8878 forbids it; libzstd's one-shot decoder
+    // took it until 1.6.0.
     var f: [4 + 2 + 3 + 1025]u8 = undefined;
     @memcpy(f[0..4], &magic);
     f[4] = 0x00;
@@ -217,7 +216,7 @@ test "a raw block larger than the block maximum: one-shot takes it, the piecewis
     f[8] = @truncate(h >> 16);
     @memset(f[9..], 'q');
     var out: [2048]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1025), try zstd.decompress(gpa, &out, &f));
+    try std.testing.expectError(error.CorruptionDetected, zstd.decompress(gpa, &out, &f));
 
     var s = try zstd.DecompressStream.init(gpa, .{});
     defer s.deinit();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Streaming byte-exactness against libzstd 1.5.7.
+//! Streaming byte-exactness against libzstd 1.6.0.
 //!
 //! Every `corpus.stream_cases` entry is compressed through `Stream` by the
 //! same call schedule `tools/zstream.c` gave `ZSTD_compressStream2`; the
@@ -163,7 +163,7 @@ test "every streaming case has a golden row, and nothing else does" {
     try std.testing.expectEqual(n, goldens.rows.len);
 }
 
-test "streaming output is byte-identical to libzstd 1.5.7's ZSTD_compressStream2" {
+test "streaming output is byte-identical to libzstd 1.6.0's ZSTD_compressStream2" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var mismatches: usize = 0;

@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Post-block splitter (port of libzstd lib/compress/zstd_compress.c,
-//! v1.5.7: `ZSTD_deriveBlockSplits` and the size estimates behind it).
+//! v1.6.0: `ZSTD_deriveBlockSplits` and the size estimates behind it).
 //!
 //! libzstd enables it for `btopt` and up with a window of at least 128 KB.
 //! After a block's sequences are found, it halves the sequence range while
@@ -18,12 +18,9 @@ const SeqStore = sequences.SeqStore;
 
 /// `ZSTD_MAX_NB_BLOCK_SPLITS`.
 pub const max_nb_block_splits = 196;
-/// libzstd checks the split count only on entry to each halving, so nested
-/// halvings still in flight can push it past 196 and write past its
-/// `partitions[196]` (the terminator lands there too, and is read back).
-/// The recursion is at most ~8 deep (43690 sequences / 300), so this slack
-/// holds every index libzstd can write.
-pub const partitions_len = max_nb_block_splits + 64;
+/// The splits, then the end of the block. (libzstd 1.5.7 could write past
+/// its array here; 1.6.0 stops at the limit after each left half.)
+pub const partitions_len = max_nb_block_splits + 1;
 /// `MIN_SEQUENCES_BLOCK_SPLITTING`.
 const min_sequences_block_splitting = 300;
 /// `COMPRESS_LITERALS_SIZE_MIN`.
@@ -62,9 +59,7 @@ pub fn countMatchBytes(ss: *const SeqStore) usize {
 
 /// `ZSTD_deriveSeqStoreChunk`: a view of sequences `start..end` of `orig`,
 /// sharing its memory. The code slices run on past `end` as libzstd's
-/// pointers do: a long length at exactly `end` is kept (`> endIdx`, not
-/// `>=`) and its code lands on the next chunk's first slot, which that
-/// chunk recomputes before reading.
+/// pointers do.
 pub fn deriveChunk(orig: *const SeqStore, start: usize, end: usize) SeqStore {
     var r = orig.*;
     var lit_start: usize = 0;
@@ -73,7 +68,7 @@ pub fn deriveChunk(orig: *const SeqStore, start: usize, end: usize) SeqStore {
         lit_start = countLiteralsBytes(&r);
     }
     if (orig.long_length_type != .none) {
-        if (orig.long_length_pos < start or orig.long_length_pos > end) {
+        if (orig.long_length_pos < start or orig.long_length_pos >= end) {
             r.long_length_type = .none;
         } else {
             r.long_length_pos -= @intCast(start);
@@ -306,6 +301,7 @@ fn deriveHelper(splits: *Splits, start: usize, end: usize, orig: *const SeqStore
     const est_second = estimateSubBlockSize(&second, prev, next, cfg) orelse return;
     if (est_first + est_second < est_full) {
         deriveHelper(splits, start, mid, orig, prev, next, cfg);
+        if (splits.idx >= max_nb_block_splits) return;
         splits.locations[splits.idx] = @intCast(mid);
         splits.idx += 1;
         deriveHelper(splits, mid, end, orig, prev, next, cfg);

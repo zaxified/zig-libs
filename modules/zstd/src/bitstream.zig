@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Forward bit writer shared by the FSE, Huffman and sequence encoders.
 //!
-//! Port of libzstd's `BIT_CStream_t` (lib/common/bitstream.h, v1.5.7). Bits are
+//! Port of libzstd's `BIT_CStream_t` (lib/common/bitstream.h, v1.6.0). Bits are
 //! appended least-significant first into a 64-bit accumulator and flushed a
 //! whole byte at a time. The container is always 64 bits wide, whatever the
 //! target: libzstd uses `size_t`, and a narrower container changes only *when*

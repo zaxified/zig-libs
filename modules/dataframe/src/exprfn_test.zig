@@ -277,3 +277,57 @@ test "pad, slice, strip_chars, translate, to_integer, contains_any, replace_many
     try testing.expectError(error.BadExpr, run(a, txt("x"), .null, .{ .replace_many = .{ .x = &X, .patterns = &.{""}, .with = &.{"-"} } }));
     try testing.expectError(error.BadExpr, run(a, txt("x"), .null, .{ .replace_many = .{ .x = &X, .patterns = &.{ "a", "b", "c" }, .with = &.{ "1", "2" } } }));
 }
+
+// Expected values of the two tests below: polars 2.2.0 (probe run).
+
+test "round_sig_figs takes an integer's magnitude from its digits (polars 2.2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sig = struct {
+        fn f(al: std.mem.Allocator, x: i64, d: u32) !Value {
+            const g = try st.mk(al, &.{.{ .name = "x", .type = .int }}, &.{&.{.{ .int = x }}});
+            const out = try df.mutate(al, g, &.{.{ .out = "out", .expr = .{ .round_sig_figs = .{ .x = &X, .digits = d } } }});
+            return out.series("out").?.get(0);
+        }
+    }.f;
+    try expectV(.{ .int = 9999999999999999 }, try sig(a, 9999999999999999, 16));
+    try expectV(.{ .int = -9999999999999999 }, try sig(a, -9999999999999999, 16));
+    try expectV(.{ .int = 10000000000000000 }, try sig(a, 9999999999999999, 1));
+    try expectV(.{ .int = 99999999999999999 }, try sig(a, 99999999999999999, 17));
+    try expectV(.{ .int = 1234567890123457000 }, try sig(a, 1234567890123456789, 16));
+    try expectV(.{ .int = 9200000000000000000 }, try sig(a, 9223372036854775807, 2));
+    try expectV(.null, try sig(a, 9223372036854775807, 16));
+}
+
+test "entropy corner cases (polars 2.2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inf = std.math.inf(f64);
+    const ent = struct {
+        fn f(al: std.mem.Allocator, cells: []const Value, normalize: bool) !f64 {
+            const rows = try al.alloc([]const Value, cells.len);
+            for (rows, cells) |*r, c| r.* = try al.dupe(Value, &.{c});
+            const g = try st.mk(al, &.{.{ .name = "x", .type = .float }}, rows);
+            return df.entropy(g.series("x").?, std.math.e, normalize).?;
+        }
+    }.f;
+    const n: Value = .null;
+    const one: Value = .{ .float = 1 };
+    const neg: Value = .{ .float = -1 };
+    const zero: Value = .{ .float = 0 };
+    const up: Value = .{ .float = inf };
+    // nothing to sum, or a zero sum: NaN when normalizing, 0 when not
+    for ([_][]const Value{ &.{}, &.{ n, n }, &.{ zero, zero } }) |cells| {
+        try testing.expect(std.math.isNan(try ent(a, cells, true)));
+        try testing.expectEqual(@as(f64, 0), try ent(a, cells, false));
+    }
+    // any negative weight
+    for ([_][]const Value{ &.{ neg, neg }, &.{neg}, &.{ one, neg } }) |cells| {
+        try testing.expect(std.math.isNan(try ent(a, cells, true)));
+        try testing.expect(std.math.isNan(try ent(a, cells, false)));
+    }
+    try testing.expect(std.math.isNan(try ent(a, &.{ one, up }, true)));
+    try testing.expectEqual(-inf, try ent(a, &.{ one, up }, false));
+}

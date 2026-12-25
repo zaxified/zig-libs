@@ -1265,20 +1265,17 @@ fn dhGroupKexServerBody(
     // or `e == p-1` would force a known K on these safe-prime groups).
     if (group.rejectsDegeneratePeerValue(e)) return error.KexFailed;
 
-    // Secret exponent y (full prime-length random; constant-time modexp).
-    var y: [transport.dh_max_prime_len]u8 = undefined;
-    const yb = y[0..group.prime.len];
+    // Secret exponent y (constant-time modexp).
+    var y: [transport.dh_exponent_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &y);
-    entropy.fill(yb);
-    yb[0] &= 0x7f;
-    yb[yb.len - 1] |= 1;
+    transport.dhSecretExponent(entropy, &y);
 
     // f = g^y mod p, K = e^y mod p.
     var fbuf: [transport.dh_max_prime_len]u8 = undefined;
-    const f = try transport.dhPowModPrime(group.prime, &g, yb, &fbuf);
+    const f = try transport.dhPowModPrime(group.prime, &g, &y, &fbuf);
     var kbuf: [transport.dh_max_prime_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &kbuf);
-    const k_mag = try transport.dhPowModPrime(group.prime, e, yb, &kbuf);
+    const k_mag = try transport.dhPowModPrime(group.prime, e, &y, &kbuf);
 
     const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
@@ -1406,17 +1403,14 @@ fn dhGexKexServerBody(
     if (group.rejectsDegeneratePeerValue(e)) return error.KexFailed;
 
     // Secret y, f = g^y, K = e^y (the fixed groups' constant-time modexp).
-    var y: [transport.dh_max_prime_len]u8 = undefined;
-    const yb = y[0..group.prime.len];
+    var y: [transport.dh_exponent_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &y);
-    entropy.fill(yb);
-    yb[0] &= 0x7f;
-    yb[yb.len - 1] |= 1;
+    transport.dhSecretExponent(entropy, &y);
     var fbuf: [transport.dh_max_prime_len]u8 = undefined;
-    const f = try transport.dhPowModPrime(group.prime, &g, yb, &fbuf);
+    const f = try transport.dhPowModPrime(group.prime, &g, &y, &fbuf);
     var kbuf: [transport.dh_max_prime_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &kbuf);
-    const k_mag = try transport.dhPowModPrime(group.prime, e, yb, &kbuf);
+    const k_mag = try transport.dhPowModPrime(group.prime, e, &y, &kbuf);
 
     const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
@@ -4021,17 +4015,17 @@ test "DH servers: the secret y has its top bit clear and its low bit set (group1
             try serverDhScript(gex, .{ .io = fillEntropyIo(&vt, 0) }, script, &sink);
             try t.expectEqualSlices(u8, &[_]u8{2}, try replyF(sink.buffered()));
         }
-        // All-ones entropy: y = 0x7fff…ff, one bit short of p's length.
+        // All-ones entropy: y = 2^512 - 1, whatever the prime.
         {
             var vt: std.Io.VTable = undefined;
             var out: [8192]u8 = undefined;
             var sink: std.Io.Writer = .fixed(&out);
             try serverDhScript(gex, .{ .io = fillEntropyIo(&vt, 0xff) }, script, &sink);
-            var y: [256]u8 = @splat(0xff);
-            y[0] = 0x7f;
+            const y: [64]u8 = @splat(0xff);
             var want_buf: [256]u8 = undefined;
             const want = try transport.dhPowModPrime(p, &[_]u8{2}, &y, &want_buf);
-            try t.expectEqualSlices(u8, want, try replyF(sink.buffered()));
+            // (as an mpint: a sign octet before a set top bit)
+            try t.expectEqualSlices(u8, want, std.mem.trimStart(u8, try replyF(sink.buffered()), &.{0}));
         }
     }
 }
@@ -4480,9 +4474,9 @@ test "checkHostCertificate: the key must be one of host_keys (by address), the c
     const hb = try host_keys[0].publicBlob(gpa);
     defer gpa.free(hb);
     const pk = try @import("keys.zig").PublicKey.parse(hb);
-    const host_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    const host_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(host_cert);
-    const user_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const user_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(user_cert);
     try checkHostCertificate(gpa, &host_keys, .{ .key = &host_keys[0], .certificate = host_cert });
     // The same key VALUE, but not an element of host_keys.

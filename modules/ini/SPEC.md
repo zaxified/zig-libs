@@ -255,4 +255,6 @@ outliving its last entry).
 
 ## Backlog / deferred
 
-None.
+- **Re-run `bench-ini -Djcc-safe` against go-ini v1.68.0** and check that no row passes 1.1×: it loads faster (#378
+  and #450: constant-time key and section lookups; 2.0.0-beta.7 has a single-pass lexer; release notes read
+  2026-12-25), the card's 0.07 to 0.83× is against v1.67.3. Size S.

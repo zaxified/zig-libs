@@ -412,7 +412,8 @@ pub const Options = struct {
     // Live path only (`trace`); `traceWith` ignores them — the injected
     // transport decides where packets go.
     /// Bind to this interface (SO_BINDTODEVICE) — pick the egress on a
-    /// multi-homed host.
+    /// multi-homed host. It is also the zone of an IPv6 link-local destination
+    /// (`fe80::1%eth0`): the device binding stands in for the scope id.
     iface: ?[]const u8 = null,
     /// Source address to send from.
     source: ?netaddr.Ip = null,
@@ -3701,6 +3702,29 @@ test "errQueuePacket: flow_stable takes the id from the payload, and a short quo
 
     info.packet = payload[0..3];
     try testing.expect(errQueuePacket(.v4, info, &out, .{ .sport = 4321, .flow_stable = true }) == null);
+}
+
+// Live, `unshare -rn`: a link-local address on `lo`, traced by each method.
+// Without `iface` the kernel refuses the TCP connect (EINVAL).
+test "live: an IPv6 link-local destination is reached with iface" {
+    if (builtin.os.tag != .linux) return testkit.skip("live link-local trace: needs Linux", .{});
+    const r = std.process.run(testing.allocator, testing.io, .{ .argv = &.{
+        "/bin/sh", "-c",
+        \\[ -z "$(ip -o link show up | grep -v ': lo:')" ] || exit 3
+        \\ip link set lo up && ip -6 addr add fe80::1/64 dev lo nodad
+        ,
+    } }) catch |err| return testkit.skip("live link-local trace: no shell ({s})", .{@errorName(err)});
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0)
+        return testkit.skip("live link-local trace: run as `unshare -rn` (needs `ip` and a netns with nothing up but lo)", .{});
+    const dest = netaddr.parseIp("fe80::1").?;
+    for ([_]Method{ .icmp, .udp, .tcp }) |method| {
+        var tr = try trace(testing.allocator, dest, .{ .method = method, .iface = "lo", .max_hops = 2, .probes_per_hop = 1 });
+        defer tr.deinit(testing.allocator);
+        try testing.expect(tr.reached);
+        try testing.expectEqual(@as(usize, 1), tr.hops.len);
+    }
 }
 
 test "payload_fill fills the payload of both methods" {

@@ -824,6 +824,17 @@ test "audit: prepare opens each family's socket once and hands the options on" {
     try std.testing.expectEqual(s6.fd, p.sock6.?.os.fd);
 }
 
+test "audit: Config.allow_fragmentation reaches the socket" {
+    var p = try newPinger(.{ .socket_mode = .dgram, .allow_fragmentation = true });
+    defer p.deinit();
+    _ = try p.addTarget("127.0.0.1");
+    p.prepare() catch |err| switch (err) {
+        error.PermissionDenied, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(u32, linux.IP.PMTUDISC_DONT), try getOpt(p.sock4.?.os.fd, linux.SOL.IP, linux.IP.MTU_DISCOVER));
+}
+
 test "audit: socket_mode, interface name, mark and forwarded options each reach Socket.open" {
     // socket_mode: raw is a raw socket or a refusal, never a quiet ping socket;
     // each family on its own, so one family's refusal cannot hide the other.
@@ -862,6 +873,7 @@ test "audit: Config.io refuses every option only raw sockets implement, and open
         .{ .io = io, .ttl = 1 },
         .{ .io = io, .tos = 1 },
         .{ .io = io, .dont_fragment = true },
+        .{ .io = io, .allow_fragmentation = true },
         .{ .io = io, .fwmark = 1 },
         .{ .io = io, .iface = "lo" },
         .{ .io = io, .oiface = "lo" },

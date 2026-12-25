@@ -87,12 +87,16 @@ pub const Crc32 = struct {
     /// The CRC-32 of everything so far (conditioned, unlike std's register).
     crc: u32 = 0,
 
+    /// Bytes passed to `update`: the `len_b` that `combine` needs.
+    len: u64 = 0,
+
     pub fn init() Crc32 {
         return .{};
     }
 
     pub fn update(self: *Crc32, bytes: []const u8) void {
         self.crc = extend(self.crc, bytes);
+        self.len +%= bytes.len;
     }
 
     pub fn final(self: Crc32) u32 {
@@ -661,6 +665,19 @@ test "run-time detection agrees with the kernel's CPU flags" {
         return;
     }
     return error.SkipZigTest;
+}
+
+test "the streaming form counts its bytes, so two states can be combined" {
+    var a: Crc32 = .init();
+    try testing.expectEqual(@as(u64, 0), a.len);
+    a.update("12345");
+    a.update("");
+    var b: Crc32 = .init();
+    b.update("6789");
+    try testing.expectEqual(@as(u64, 5), a.len);
+    try testing.expectEqual(@as(u64, 4), b.len);
+    // The catalogue check value of CRC-32 for "123456789".
+    try testing.expectEqual(@as(u32, 0xcbf43926), combine(a.final(), b.final(), b.len));
 }
 
 test "extend and the streaming form build the checksum of a whole from its pieces" {

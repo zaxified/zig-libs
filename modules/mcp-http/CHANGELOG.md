@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, BEHAVIOURAL:** an integer `Mcp-Param-*` header is compared exactly (above 2^53 a disagreeing header passed); a body integer outside ±(2^53 - 1) and non-decimal header spellings (exponent, hex) are `HeaderMismatch`.
+- **2026-12-25** — **BEHAVIOURAL:** the `Origin` allowlist ignores ASCII case, and a request with two `Origin` headers gets 403.
 - **2026-12-23** — **BEHAVIOURAL:** a request with an object over the server's member bound is answered 413 with an `invalid_request` error (was `HeaderMismatch` for a 2026-07-28 request, a parse error otherwise).
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** `modern.classify` no longer parses a body that `mcp` refuses for its object members (`Server.max_object_members`); an unauthenticated POST could cost minutes of one core through keys chosen to collide.
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the `Sessions.create` reserve-before-evict change (14/16, 1 equivalent, 1 unobservable); 3 tests (a full table refuses before any allocation, a zero-capacity table refuses, idle time saturates).

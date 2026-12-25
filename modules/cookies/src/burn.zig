@@ -7,6 +7,8 @@
 //! goes red when a body outgrows its burn. `stack` and `run` are identical in
 //! every module (copied from `webhooksig/src/burn.zig`).
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -35,5 +37,8 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// HMAC-SHA256 sign/verify and the HKDF key derivation.
 pub const mac_burn = 4 * 1024;
 
-/// AES-256-GCM seal/open (aesgcm burns its own frames below this one).
-pub const msg_burn = 4 * 1024;
+/// AES-256-GCM seal/open (aesgcm burns its own frames below this one). arm64
+/// built for size reaches 4.4 KiB below the burn's top (Zig 0.17.1, 2026-12-24,
+/// Cortex-A72 ReleaseSmall: `seal`, `open` and their timed forms) and left key
+/// octets under 4 KiB, so 7 KiB there.
+pub const msg_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 7 * 1024 else 4 * 1024;

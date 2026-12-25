@@ -227,6 +227,23 @@ const Rec = struct {
         for (want, 0..) |t, i| try testing.expectEqual(t, r.items[i].tag);
     }
 
+    /// `tags` for an idle interval of zero: after an `.idle` (and the `.handler_error` it caused) more
+    /// of them may come. Each turn waits a millisecond for input, and on a loaded machine that can be
+    /// over before the bytes are read: one more turn, one more tick.
+    fn tagsIdleAgain(r: *const Rec, want: []const Tag) !void {
+        var i: usize = 0;
+        for (want, 0..) |t, w| {
+            try testing.expect(i < r.n);
+            try testing.expectEqual(t, r.items[i].tag);
+            i += 1;
+            const idle = t == .idle or (t == .handler_error and w > 0 and want[w - 1] == .idle);
+            if (idle and w + 1 < want.len and want[w + 1] != .handler_error) {
+                while (i < r.n and r.items[i].tag == .idle) i += 1;
+            }
+        }
+        try testing.expectEqual(r.n, i);
+    }
+
     /// Nanoseconds from event `a` to event `b`.
     fn gap(r: *const Rec, a: usize, b: usize) i96 {
         return r.items[a].at.durationTo(r.items[b].at).nanoseconds;
@@ -386,8 +403,8 @@ test "idle events come with the connection while up, every interval; none withou
     var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
     rec.l = &l;
     l.run();
-    try rec.tags(&.{ .connected, .idle, .notification, .idle, .disconnected });
-    try testing.expect(rec.items[1].up and rec.items[3].up);
+    try rec.tagsIdleAgain(&.{ .connected, .idle, .notification, .idle, .disconnected });
+    for (rec.items[0..rec.n]) |it| try testing.expect(it.up or it.tag != .idle);
 
     var p2: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
     defer p2.deinit();
@@ -774,10 +791,10 @@ test "on_handler_error = .continue: .connected and .idle failures are reported w
         rec.l = &l;
         l.run();
         if (t == .connected) {
-            try rec.tags(&.{ .connected, .handler_error, .idle, .notification, .idle, .disconnected });
+            try rec.tagsIdleAgain(&.{ .connected, .handler_error, .idle, .notification, .idle, .disconnected });
             try testing.expectEqualStrings("connected", rec.text(1));
         } else {
-            try rec.tags(&.{ .connected, .idle, .handler_error, .notification, .idle, .disconnected });
+            try rec.tagsIdleAgain(&.{ .connected, .idle, .handler_error, .notification, .idle, .disconnected });
             try testing.expectEqualStrings("idle", rec.text(2));
         }
         try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));

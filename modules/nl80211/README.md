@@ -81,6 +81,8 @@ try wifi.triggerScan(.{                     // needs CAP_NET_ADMIN
     .max_num_ssids = radios[0].max_num_scan_ssids, // reject locally, not with EINVAL
 });
 while (!(try events.waitForEvent()).endsScan()) {}  // the ONE blocking call
+// Other kinds: connect (timeout_reason), regulatory_change (group
+// `regulatory`), radar (group `mlme`: radar_event, freq_mhz), …
 
 const bsses = try wifi.scanResults(wlan);
 defer nl80211.scan.freeAll(gpa, bsses);

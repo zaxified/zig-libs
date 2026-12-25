@@ -67,12 +67,16 @@ pub fn combine(crc_a: u32, crc_b: u32, len_b: u64) u32 {
 pub const Crc32c = struct {
     crc: u32 = 0,
 
+    /// Bytes passed to `update`: the `len_b` that `combine` needs.
+    len: u64 = 0,
+
     pub fn init() Crc32c {
         return .{};
     }
 
     pub fn update(self: *Crc32c, bytes: []const u8) void {
         self.crc = extend(self.crc, bytes);
+        self.len +%= bytes.len;
     }
 
     pub fn final(self: Crc32c) u32 {
@@ -666,6 +670,19 @@ test "backend picks the hardware when the CPU has it" {
     }
     try testing.expect(!available(if (builtin.cpu.arch == .x86_64) .armv8 else .sse42));
     try testing.expectEqual(@as(?u32, null), hashWith(if (builtin.cpu.arch == .x86_64) .armv8 else .sse42, "x"));
+}
+
+test "the streaming form counts its bytes, so two states can be combined" {
+    var a: Crc32c = .init();
+    try testing.expectEqual(@as(u64, 0), a.len);
+    a.update("12345");
+    a.update("");
+    var b: Crc32c = .init();
+    b.update("6789");
+    try testing.expectEqual(@as(u64, 5), a.len);
+    try testing.expectEqual(@as(u64, 4), b.len);
+    // The catalogue check value of CRC-32C for "123456789".
+    try testing.expectEqual(@as(u32, 0xe3069283), combine(a.final(), b.final(), b.len));
 }
 
 test "extend and the streaming form build the checksum of a whole from its pieces" {

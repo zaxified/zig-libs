@@ -93,6 +93,18 @@ test "bindScram: a success with a wrong or missing server signature is ServerNot
     }
 }
 
+test "bindScram: a success in answer to the client-first is ServerNotAuthenticated" {
+    // with a server-first, a server-final or nothing beside it
+    for ([_]?[]const u8{ null, server_first, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=" }) |creds| {
+        var b1: [128]u8 = undefined;
+        var rd = std.Io.Reader.fixed(bindResponse(&b1, 1, 0, creds));
+        var out: [512]u8 = undefined;
+        var wr = std.Io.Writer.fixed(&out);
+        var c = ldap.Client.init(&rd, &wr);
+        try testing.expectError(error.ServerNotAuthenticated, c.bindScram(testing.allocator, opts));
+    }
+}
+
 test "bindScram: a refusal at either step is the value; a missing challenge is a protocol violation" {
     {
         var b1: [128]u8 = undefined;

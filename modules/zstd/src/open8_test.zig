@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Tests for the open mutants of batch 8 (stream, cdict, fill, fse, huf, sequences,
-//! presplit and the writers). Each test names the libzstd 1.5.7 behaviour it pins.
+//! presplit and the writers). Each test names the libzstd 1.6.0 behaviour it pins.
 
 const std = @import("std");
 const zstd = @import("root.zig");

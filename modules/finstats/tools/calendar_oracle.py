@@ -4,10 +4,13 @@
 implementations for `src/calendar.zig`, replayed by `src/calendar_test.zig`.
 
     V=~/.local/share/zig-libs/oracle-venvs/finstats
-    $V/bin/pip install numpy pandas scipy empyrical-reloaded ffn quantstats
+    $V/bin/pip install numpy pandas scipy ffn quantstats
+    # GPD needs the fit on excesses over the threshold (commit b057c73e6, after 0.5.12)
+    $V/bin/pip install "empyrical-reloaded @ https://github.com/stefan-jansen/empyrical-reloaded/archive/b057c73e61a2f782786dd49fedfbe84c68a7a80d.tar.gz"
     $V/bin/python modules/finstats/tools/calendar_oracle.py | zig fmt --stdin > modules/finstats/src/testdata/calendar_vectors.zig
 
-Every library is run as a black box (none of its source is read). Three seeded
+The libraries are run as black boxes; only the GPD selection rule of
+`calendar.zig` follows empyrical-reloaded's source (Apache-2.0). Three seeded
 calendar-day series (2019-11-01 to 2021-03-31: a leap February, two year
 ends) with a benchmark, whose zero entries test the tie rules.
 
@@ -55,7 +58,7 @@ import empyrical as ep
 import ffn
 import quantstats as qs
 from scipy import optimize
-from scipy.stats import mstats
+from scipy.stats import genpareto, mstats
 
 PPY = 365.0
 RF = 0.03
@@ -206,23 +209,27 @@ def main():
 
     # -- GPD ---------------------------------------------------------------------
     o.append("")
-    o.append("pub const Gpd = struct { xs: []const f64, p: f64, threshold: f64, scale: f64, shape: f64, var_: f64, es: f64, n_losses: usize, n_exceed: usize };")
+    o.append("pub const Gpd = struct { xs: []const f64, p: f64, threshold: f64, scale: f64, shape: f64, var_: f64, es: f64, n_total: usize, n_exceed: usize };")
     o.append("pub const gpds = [_]Gpd{")
-    for name, seed in (("normal", 11), ("t3", 12), ("t3", 13), ("t5", 14)):
+    for name, seed in (("normal", 11), ("t3", 12), ("t3", 13), ("t5", 14), ("gpd", 15)):
         g = np.random.default_rng(seed)
         n = 400
         if name == "normal":
             x = g.normal(0.0006, 0.01, n)
         elif name == "t3":
             x = 0.01 * g.standard_t(3, n) / 1.7 + 0.0004
-        else:
+        elif name == "t5":
             x = 0.01 * g.standard_t(5, n) / 1.3 + 0.0004
+        else:
+            # a heavy tail beyond the first threshold, so the fit is interior (shape > 0)
+            tail = 0.2 + genpareto.rvs(0.3, scale=0.03, size=60, random_state=g)
+            x = np.r_[-tail, -g.uniform(0.001, 0.05, size=140), np.full(n - 200, 0.01)]
         for p in (0.01, 0.05):
             res = ep.stats.gpd_risk_estimates_aligned(x, p)
             u = res[0]
             losses = -x[x < 0]
             o.append(f"    .{{ .xs = {floats(x)}, .p = {f(p)}, .threshold = {f(res[0])}, .scale = {f(res[1])}, .shape = {f(res[2])},"
-                     f" .var_ = {f(res[3])}, .es = {f(res[4])}, .n_losses = {len(losses)}, .n_exceed = {int((losses >= u).sum())} }},")
+                     f" .var_ = {f(res[3])}, .es = {f(res[4])}, .n_total = {len(x)}, .n_exceed = {int((losses > u).sum())} }},")
     o.append("};")
     sys.stdout.write("\n".join(o) + "\n")
 

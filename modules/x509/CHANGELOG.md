@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** refused now, as Go refuses them: bytes after the parameters of an
+  AlgorithmIdentifier or after a keyUsage, basicConstraints, subjectAltName or extKeyUsage value; signature
+  parameters other than NULL or absent for PKCS#1 v1.5 RSA and ECDSA; a nameConstraints value with no
+  subtree, an empty list, an unknown, repeated or out-of-order member.
+- **2026-12-25** — **ADDITIVE:** `Options.distrusted_spki`, SHA-256 digests of SubjectPublicKeyInfo values that
+  path building never uses as intermediate or trust anchor.
 - **2026-12-23** — **SECURITY:** the policy graph and the duplicate check of `policy.check` hash
   policy OIDs under a secret key (`keyedhash`). Before, a certificate listing OIDs chosen to
   collide under the fixed hash of `std` cost time in the square of their number. In

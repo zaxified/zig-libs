@@ -113,6 +113,7 @@ pub const meta = .{
 // tests into the test binary on its own — every submodule must be named
 // here too (the dark-tests rule; see CONVENTIONS.md).
 test {
+    _ = @import("stackprobe_test.zig");
     _ = fp;
     _ = fp2;
     _ = fp6;

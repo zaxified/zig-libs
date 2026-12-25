@@ -293,12 +293,25 @@ pub const Socket = struct {
     /// success is positive. With `.ack = false` — `nft`'s framing — success is
     /// the *absence* of an error, so a receive timeout must be set
     /// (`setRecvTimeout`) and a timeout is reported as success.
+    ///
+    /// The batch is one datagram and the kernel queues every ACK before the
+    /// send returns, so `commit` first grows the socket's buffers to the size
+    /// of the batch. With `CAP_NET_ADMIN` in the initial user namespace that
+    /// has no ceiling; otherwise (a user namespace, a container) the host's
+    /// `net.core.wmem_max` and `rmem_max` cap it, and a batch beyond them is
+    /// `error.SendFailed` (nothing applied) or `error.Overrun`.
+    ///
+    /// ⚠ `error.Overrun` does NOT mean rollback: replies were lost, and the
+    /// batch may have been applied. Dump the ruleset to find out.
     pub fn commit(self: *Socket, batch: *wire.Batch) CommitError!void {
         const bytes = try batch.finish();
         // Keep the socket's counter past everything the batch consumed.
         self.nl.seq = batch.next_seq -% 1;
         self.failure = null;
         self.nl.ext_ack_len = 0;
+        growBuffer(self.nl.fd, linux.SO.SNDBUF, linux.SO.SNDBUFFORCE, bytes.len +| send_slack);
+        if (batch.opts.ack)
+            growBuffer(self.nl.fd, linux.SO.RCVBUF, linux.SO.RCVBUFFORCE, batch.commandCount() *| ack_budget);
         try self.send(bytes);
         return self.awaitBatch(batch);
     }
@@ -732,6 +745,31 @@ pub const Socket = struct {
     }
 };
 
+// ── socket buffers ──────────────────────────────────────────────────────────
+
+/// Room a datagram needs in the send buffer beyond its own length.
+const send_slack: usize = 4096;
+/// Receive buffer asked for per expected ACK. The kernel doubles it and counts
+/// each queued reply with its whole allocation, not its 36 bytes.
+const ack_budget: usize = 1024;
+
+/// Make the `opt` buffer of `fd` (`SO_SNDBUF`/`SO_RCVBUF`) at least `want`
+/// bytes, never smaller than it is. `force` (`CAP_NET_ADMIN` in the initial
+/// user namespace) passes the `net.core.*mem_max` ceiling; without it the
+/// ordinary option is used and capped. Failures are not reported: the send or
+/// receive that does not fit reports itself.
+fn growBuffer(fd: i32, opt: u32, force: u32, want: usize) void {
+    // The kernel stores twice the value and reports the stored one.
+    const ask: u32 = @intCast(@min(want, std.math.maxInt(i32) / 2));
+    var cur: u32 = 0;
+    var len: linux.socklen_t = @sizeOf(u32);
+    const got = linux.getsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&cur), &len);
+    if (linux.errno(got) == .SUCCESS and cur >= @as(u64, ask) * 2) return;
+    const forced = linux.setsockopt(fd, linux.SOL.SOCKET, force, @ptrCast(&ask), @sizeOf(u32));
+    if (linux.errno(forced) != .SUCCESS)
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&ask), @sizeOf(u32));
+}
+
 // ── reply engines (free functions over a `transport`) ───────────────────────
 
 /// The sequence number a failure reply is about: its own `seq`, or — for the
@@ -987,6 +1025,84 @@ fn dropTable(sock: *Socket, family: Family, name: []const u8) void {
 
 fn dropTestTable(sock: *Socket) void {
     dropTable(sock, .inet, test_table);
+}
+
+/// One table, one chain and `rules` rules in one acknowledged batch; every
+/// rule must be there afterwards.
+fn largeBatchTest(table: []const u8, rules: usize) !void {
+    var sock = try liveSocket("large batch");
+    defer sock.close();
+    dropTable(&sock, .inet, table);
+    var probe_sock = try liveSocket("large batch");
+    defer probe_sock.close();
+    // In a user namespace the host's `net.core.*mem_max` is the ceiling.
+    for ([_][2]u32{
+        .{ linux.SO.SNDBUF, linux.SO.SNDBUFFORCE },
+        .{ linux.SO.RCVBUF, linux.SO.RCVBUFFORCE },
+    }) |o| {
+        const want = 2 * 1024 * 1024;
+        growBuffer(probe_sock.nl.fd, o[0], o[1], want);
+        if (bufferSize(probe_sock.nl.fd, o[0]) < 2 * want)
+            return testkit.skip("LIVE nftables large batch test: the host caps socket buffers (net.core.wmem_max/rmem_max)", .{});
+    }
+
+    var prog = expr.Program.init(testing.allocator, .inet);
+    defer prog.deinit();
+    _ = prog.tcpDport(22).accept();
+    const exprs = try prog.finish();
+
+    var b = try sock.beginBatch(.{});
+    defer b.deinit();
+    try b.addTable(.{ .family = .inet, .name = table });
+    try b.addChain(.{ .family = .inet, .table = table, .name = "c" });
+    for (0..rules) |_| try b.addRule(.{ .family = .inet, .table = table, .chain = "c", .exprs = exprs });
+
+    sock.commit(&b) catch |err| switch (err) {
+        error.KernelRejected, error.AccessDenied, error.NotSupported => {
+            skipUnprivileged(&sock, "large batch", err);
+            return error.SkipZigTest;
+        },
+        else => return err,
+    };
+    defer dropTable(&sock, .inet, table);
+
+    var list = try sock.listRules(.inet, table, "c");
+    defer list.deinit();
+    try testing.expectEqual(rules, list.items.len);
+}
+
+fn bufferSize(fd: i32, opt: u32) u32 {
+    var cur: u32 = 0;
+    var len: linux.socklen_t = @sizeOf(u32);
+    _ = linux.getsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&cur), &len);
+    return cur;
+}
+
+test "growBuffer: grows to what is asked for and never shrinks" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var sock = try liveSocket("buffers");
+    defer sock.close();
+    const fd = sock.nl.fd;
+    // Small enough to be under any host's ceiling.
+    const before = bufferSize(fd, linux.SO.RCVBUF);
+    const asked = before / 2 + 4096;
+    growBuffer(fd, linux.SO.RCVBUF, linux.SO.RCVBUFFORCE, asked);
+    const grown = bufferSize(fd, linux.SO.RCVBUF);
+    if (grown == before) return testkit.skip("LIVE nftables buffers test: rmem_max is not above the default", .{});
+    try testing.expect(grown > before);
+    growBuffer(fd, linux.SO.RCVBUF, linux.SO.RCVBUFFORCE, 4096);
+    try testing.expectEqual(grown, bufferSize(fd, linux.SO.RCVBUF));
+}
+
+// The kernel queues one ACK per command before `sendmsg` returns, so the
+// socket's receive buffer has to hold all of them (google/nftables #370).
+test "live: an acknowledged batch whose ACKs overflow the default receive buffer" {
+    try largeBatchTest("zig_nftables_acks", 500);
+}
+
+// The batch is one datagram, so the send buffer has to hold all of it.
+test "live: a batch larger than the default send buffer" {
+    try largeBatchTest("zig_nftables_big", 4000);
 }
 
 test "live: native batch round-trip — create, list, delete" {
