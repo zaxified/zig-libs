@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix, client): `resolveLocation` follows RFC 3986 §5.2.2 whole**, with the table of §5.4 as its test.
+  Since `v0.1.0`: `?page=2` went to the directory and lost the last segment (`/a/b` → `/a/?page=2`, now `/a/b?page=2`), so did `#frag`; dot
+  segments of an absolute path or URL stayed in (`/public/../admin`), where Go and the browsers take them out before they ask a
+  `redirect_filter` or send; `ftp://…` and `http:x` were read as relative paths of the same host (now `Client` answers
+  `error.BadRedirect`). An empty `Location` is the URL itself, as in browsers, and no longer `error.BadRedirect`: a GET that gets nothing
+  else ends in `error.TooManyRedirects`. `out` has to hold the URL as it is before the dot segments go.
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, HTTP/2 server): `Limits.max_header_block` follows `max_header_bytes`** (four times
   as much, at least 64 KiB; the field is an optional now, null by default). It was 1 MiB whatever the head could be, so a client could make
   every connection hold 512 KiB of a header block that is never finished, before a check of anything. A block over the limit ends the

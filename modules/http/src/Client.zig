@@ -1234,7 +1234,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         };
         if (redirects >= c.options.max_redirects) return error.TooManyRedirects;
         redirects += 1;
-        const cap = "https://".len + url.host.len + ":65535[]".len + url.path.len + location.len + http.max_merged_path;
+        const cap = "https://".len + url.host.len + ":65535[]".len + url.path.len + url.query.len + location.len + http.max_merged_path;
         const buf = try c.mem().alloc(u8, cap);
         errdefer c.mem().free(buf);
         const resolved = try http.resolveLocation(url, location, buf);
@@ -1523,14 +1523,14 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             redirects += 1;
 
             const cap = "https://".len + url.host.len + ":65535[]".len +
-                url.path.len + location.len + http.max_merged_path;
+                url.path.len + url.query.len + location.len + http.max_merged_path;
             const buf = try c.mem().alloc(u8, cap);
             errdefer c.mem().free(buf);
             const resolved = try http.resolveLocation(url, location, buf);
             // Parsed BEFORE `conn.destroy()` below (same "check-before-destroy"
             // ordering as `requestInnerPlain`'s redirect branch — see its
             // `owned` doc comment): `resolveLocation` copies an absolute
-            // `http(s)://` Location header through verbatim, so a peer can
+            // `http(s)://` Location header through unchecked, so a peer can
             // send one that fails `Url.parse` — that used to be checked
             // AFTER `conn.destroy()`, another `errdefer if (owned) …`-class
             // double-free, just gated on a malformed redirect target instead
@@ -1701,7 +1701,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             redirects += 1;
 
             const cap = "https://".len + url.host.len + ":65535[]".len +
-                url.path.len + location.len + http.max_merged_path;
+                url.path.len + url.query.len + location.len + http.max_merged_path;
             const buf = try c.mem().alloc(u8, cap);
             errdefer c.mem().free(buf);
             const resolved = try http.resolveLocation(url, location, buf);

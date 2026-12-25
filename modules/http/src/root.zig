@@ -413,49 +413,69 @@ pub fn redirectMethodFor(status: u16, method: Method) ?Method {
 
 pub const ResolveError = error{ BadRedirect, RedirectTooLong };
 
-/// Resolve a Location header value against the request URL (RFC 3986 §5.2),
-/// producing an absolute http(s) URL in `out`. Handles absolute URLs,
-/// scheme-relative (`//host/…`), absolute-path and relative-path references
-/// (with dot-segment removal).
+/// The URL a `Location` names, seen from the request URL: RFC 3986 §5.2.2,
+/// strict. An empty reference is the base itself, and `http:x` is no
+/// relative path. A URL of another scheme comes back as such; `Url.parse`
+/// refuses it. The fragment is kept.
+///
+/// `out` has to hold the URL as it is before its dot segments go.
+/// `error.BadRedirect` is not returned any more.
 pub fn resolveLocation(base: Url, location: []const u8, out: []u8) ResolveError![]const u8 {
-    if (location.len == 0) return error.BadRedirect;
-    if (std.ascii.startsWithIgnoreCase(location, "http://") or
-        std.ascii.startsWithIgnoreCase(location, "https://"))
-    {
-        if (location.len > out.len) return error.RedirectTooLong;
-        @memcpy(out[0..location.len], location);
-        return out[0..location.len];
-    }
-
     var w: std.Io.Writer = .fixed(out);
-    if (std.mem.startsWith(u8, location, "//")) {
-        w.print("{t}:{s}", .{ base.scheme, location }) catch return error.RedirectTooLong;
-        return w.buffered();
+    return resolve(base, location, &w) catch |err| switch (err) {
+        error.WriteFailed, error.TooLong => error.RedirectTooLong,
+    };
+}
+
+fn resolve(base: Url, location: []const u8, w: *std.Io.Writer) error{ WriteFailed, TooLong }![]const u8 {
+    const scheme_len = schemeLen(location);
+    var rest = location[scheme_len..];
+    const own_authority = std.mem.startsWith(u8, rest, "//");
+    if (scheme_len != 0) {
+        try w.writeAll(location[0..scheme_len]);
+    } else try w.print("{t}:", .{base.scheme});
+    if (own_authority) {
+        const end = std.mem.findAnyPos(u8, rest, 2, "/?#") orelse rest.len;
+        try w.writeAll(rest[0..end]);
+        rest = rest[end..];
+    } else if (scheme_len == 0) {
+        try w.writeAll("//");
+        try base.writeHostHeaderValue(w);
     }
 
-    w.print("{t}://", .{base.scheme}) catch return error.RedirectTooLong;
-    base.writeHostHeaderValue(&w) catch return error.RedirectTooLong;
-
-    if (std.mem.startsWith(u8, location, "/")) {
-        w.writeAll(location) catch return error.RedirectTooLong;
+    const path = rest[0 .. std.mem.findAny(u8, rest, "?#") orelse rest.len];
+    const tail = rest[path.len..];
+    const start = w.end;
+    if (scheme_len != 0 or own_authority or std.mem.startsWith(u8, path, "/")) {
+        try w.writeAll(path);
+    } else if (path.len == 0) {
+        try w.writeAll(base.path);
+        if (base.query.len != 0 and !std.mem.startsWith(u8, tail, "?")) try w.print("?{s}", .{base.query});
+        try w.writeAll(tail);
         return w.buffered();
+    } else {
+        const dir = if (std.mem.findScalarLast(u8, base.path, '/')) |i| base.path[0 .. i + 1] else "/";
+        if (dir.len + path.len > max_merged_path) return error.TooLong;
+        try w.writeAll(dir);
+        try w.writeAll(path);
     }
-
-    // Relative path: merge with the base path's directory, then clean.
-    const loc_path_end = std.mem.findAny(u8, location, "?#") orelse location.len;
-    const dir_len = if (std.mem.findScalarLast(u8, base.path, '/')) |i| i + 1 else 0;
-    var merged: [max_merged_path]u8 = undefined;
-    const total = dir_len + loc_path_end;
-    if (total > merged.len) return error.RedirectTooLong;
-    @memcpy(merged[0..dir_len], base.path[0..dir_len]);
-    @memcpy(merged[dir_len..][0..loc_path_end], location[0..loc_path_end]);
-    const cleaned = merged[0..removeDotSegments(merged[0..total])];
-    w.writeAll(cleaned) catch return error.RedirectTooLong;
-    w.writeAll(location[loc_path_end..]) catch return error.RedirectTooLong;
+    w.end = start + removeDotSegments(w.buffered()[start..]);
+    try w.writeAll(tail);
     return w.buffered();
 }
 
-/// Scratch bound for relative-redirect path merging.
+/// With its colon; 0 if `ref` is a relative reference.
+fn schemeLen(ref: []const u8) usize {
+    for (ref, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z' => {},
+        '0'...'9', '+', '-', '.' => if (i == 0) return 0,
+        ':' => return if (i == 0) 0 else i + 1,
+        else => return 0,
+    };
+    return 0;
+}
+
+/// A relative path and the directory it is merged with may have this many octets.
 pub const max_merged_path = 4096;
 
 // ── ALPN (RFC 7301) — the bring-your-own-TLS seam ───────────────────────────
@@ -919,7 +939,7 @@ fn expectResolved(base_url: []const u8, location: []const u8, expected: []const 
 }
 
 test "resolveLocation" {
-    // Absolute — taken verbatim (scheme change allowed, e.g. http→https).
+    // Absolute (scheme change allowed, e.g. http→https).
     try expectResolved("http://a.example/x", "https://b.example/y", "https://b.example/y");
     // Scheme-relative.
     try expectResolved("https://a.example/x", "//b.example/z?k=1", "https://b.example/z?k=1");
@@ -940,8 +960,76 @@ test "resolveLocation" {
     const base = try Url.parse("http://a.example/");
     var tiny: [8]u8 = undefined;
     try testing.expectError(error.RedirectTooLong, resolveLocation(base, "http://very-long-host.example/path", &tiny));
-    var buf: [512]u8 = undefined;
-    try testing.expectError(error.BadRedirect, resolveLocation(base, "", &buf));
+}
+
+test "resolveLocation: the examples of RFC 3986 section 5.4" {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        // 5.4.1, normal.
+        .{ "g:h", "g:h" },
+        .{ "g", "http://a/b/c/g" },
+        .{ "./g", "http://a/b/c/g" },
+        .{ "g/", "http://a/b/c/g/" },
+        .{ "/g", "http://a/g" },
+        .{ "//g", "http://g" },
+        .{ "?y", "http://a/b/c/d;p?y" },
+        .{ "g?y", "http://a/b/c/g?y" },
+        .{ "#s", "http://a/b/c/d;p?q#s" },
+        .{ "g#s", "http://a/b/c/g#s" },
+        .{ "g?y#s", "http://a/b/c/g?y#s" },
+        .{ ";x", "http://a/b/c/;x" },
+        .{ "g;x", "http://a/b/c/g;x" },
+        .{ "g;x?y#s", "http://a/b/c/g;x?y#s" },
+        .{ "", "http://a/b/c/d;p?q" },
+        .{ ".", "http://a/b/c/" },
+        .{ "./", "http://a/b/c/" },
+        .{ "..", "http://a/b/" },
+        .{ "../", "http://a/b/" },
+        .{ "../g", "http://a/b/g" },
+        .{ "../..", "http://a/" },
+        .{ "../../", "http://a/" },
+        .{ "../../g", "http://a/g" },
+        // 5.4.2, abnormal.
+        .{ "../../../g", "http://a/g" },
+        .{ "../../../../g", "http://a/g" },
+        .{ "/./g", "http://a/g" },
+        .{ "/../g", "http://a/g" },
+        .{ "g.", "http://a/b/c/g." },
+        .{ ".g", "http://a/b/c/.g" },
+        .{ "g..", "http://a/b/c/g.." },
+        .{ "..g", "http://a/b/c/..g" },
+        .{ "./../g", "http://a/b/g" },
+        .{ "./g/.", "http://a/b/c/g/" },
+        .{ "g/./h", "http://a/b/c/g/h" },
+        .{ "g/../h", "http://a/b/c/h" },
+        .{ "g;x=1/./y", "http://a/b/c/g;x=1/y" },
+        .{ "g;x=1/../y", "http://a/b/c/y" },
+        .{ "g?y/./x", "http://a/b/c/g?y/./x" },
+        .{ "g?y/../x", "http://a/b/c/g?y/../x" },
+        .{ "g#s/./x", "http://a/b/c/g#s/./x" },
+        .{ "g#s/../x", "http://a/b/c/g#s/../x" },
+        .{ "http:g", "http:g" }, // the strict reading; `Url.parse` refuses it
+    }) |c| expectResolved("http://a/b/c/d;p?q", c[0], c[1]) catch |err| {
+        std.debug.print("reference: {s}\n", .{c[0]});
+        return err;
+    };
+}
+
+test "resolveLocation: dot segments wherever the path is from, and what looks like a scheme" {
+    for ([_][3][]const u8{
+        .{ "https://a/x", "http://b/y/../z?a/../b#c/../d", "http://b/z?a/../b#c/../d" },
+        .{ "https://a/x", "HTTP://b/./y", "HTTP://b/y" },
+        .{ "https://a/x", "//b:8443/y/../z", "https://b:8443/z" },
+        .{ "https://a/x", "//b?q", "https://b?q" },
+        .{ "https://a/x", "ftp://b/../y", "ftp://b/y" },
+        .{ "https://a/x", "./b:c", "https://a/b:c" },
+        .{ "https://a/x/", "8080:b", "https://a/x/8080:b" }, // a scheme begins with a letter
+        .{ "https://a/x/", "b?c:d", "https://a/x/b?c:d" },
+        .{ "https://a", "b", "https://a/b" },
+        .{ "https://a", "?b", "https://a/?b" },
+        .{ "https://a:8443/x?q", "?", "https://a:8443/x?" },
+        .{ "https://a/x?q", "", "https://a/x?q" },
+    }) |c| try expectResolved(c[0], c[1], c[2]);
 }
 
 test "removeDotSegments" {
