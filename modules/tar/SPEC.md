@@ -131,8 +131,8 @@ whole-stream gzip, encryption/signing, writing sparse members or special files (
 `packDir` skips them). `packDir` is best-effort (unstatable/unreadable
 entries skipped so one bad file never fails the archive). Its limits, as built: a file that shrinks, is replaced or fails
 to read while packed is zero-padded to its header size and counted in `skipped` (GNU tar behaviour); a refused
-DIRECTORY (uid/gid/mtime out of ustar range) is counted once in `skipped` whatever its subtree holds, and one whose
-`openDir` fails keeps its header and is not counted (open fds: one per stack frame, `RLIMIT_NOFILE`); `packDir`
+DIRECTORY (uid/gid/mtime out of ustar range) is counted once in `skipped` whatever its subtree holds, and so is one that
+cannot be opened or read to its end (its header stays), a path `statx`/`readlink` refuses and one that is too long (open fds: one per stack frame, `RLIMIT_NOFILE`); `packDir`
 neither stays on one device nor avoids pseudo filesystems (`/proc/kcore`, bind-mount loops can make the tree
 effectively infinite) unless `packDirOptions` is used: `PackOptions.same_device` (a mount point keeps its header, is
 not descended and not counted in `skipped`; GNU tar `--one-file-system`), `max_entries` and `max_bytes`

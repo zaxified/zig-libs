@@ -1662,8 +1662,10 @@ pub const PackStats = struct {
     /// would make a short archive indistinguishable from a complete one, so
     /// it is counted here. A regular file that cannot be opened is skipped
     /// and counted the same way; one that comes up short while read is
-    /// zero-padded to its header size and counted. A refused DIRECTORY is
-    /// counted once, whatever its subtree holds. A nonzero value means the archive is incomplete.
+    /// zero-padded to its header size and counted. So is a path that cannot
+    /// be looked at (a missing root too) or is too long, and a directory that
+    /// cannot be opened or read to its end. A directory is counted once,
+    /// whatever its subtree holds. A nonzero value means the archive is incomplete.
     skipped: usize = 0,
 };
 
@@ -1716,9 +1718,10 @@ const Walk = struct {
 /// shorter at read time than its `statx` size (or unreadable mid-way) is padded
 /// with zeros up to that size and counted in `PackStats.skipped`, the archive
 /// continues; a longer one is read only up to the `statx` size. A directory
-/// that cannot be opened or read keeps its header, is counted once (not per
-/// descendant) in `skipped` when its header is refused, and its subtree is
-/// not walked.
+/// that cannot be opened or read keeps its header, one whose header is refused
+/// does not; either is counted once (not per descendant) in `skipped`, and its
+/// subtree is not walked. The other skipped entries are counted too, except
+/// the types tar does not take here (fifo, device, socket).
 /// Stored paths are the given paths with any leading '/' trimmed. Linux-only
 /// (raw `statx`/`readlink` syscalls); the codec above stays portable.
 ///
@@ -1822,9 +1825,10 @@ fn emitPath(io: std.Io, gpa: Allocator, tw: Writer, fs_path: []const u8, tar_nam
     }
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
-        const next = top.it.next(io) catch |e| switch (e) {
-            error.Canceled => return canceled(io),
-            else => null,
+        const next = top.it.next(io) catch |e| next: {
+            if (e == error.Canceled) return canceled(io);
+            stats.skipped += 1; // the rest of the directory
+            break :next null;
         };
         const entry = next orelse {
             top.dir.close(io);
@@ -1835,7 +1839,10 @@ fn emitPath(io: std.Io, gpa: Allocator, tw: Writer, fs_path: []const u8, tar_nam
         const fl = top.fs_len;
         const tl = top.tar_len;
         // fs path must leave a byte for the NUL; a longer child is skipped.
-        if (fl + 1 + name.len >= fs_buf.len or tl + 1 + name.len > tar_buf.len) continue;
+        if (fl + 1 + name.len >= fs_buf.len or tl + 1 + name.len > tar_buf.len) {
+            stats.skipped += 1;
+            continue;
+        }
         fs_buf[fl] = '/';
         @memcpy(fs_buf[fl + 1 ..][0..name.len], name);
         tar_buf[tl] = '/';
@@ -1861,8 +1868,10 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
     const fs_path: []const u8 = pz;
 
     var stx: linux.Statx = undefined;
-    if (linux.errno(linux.statx(linux.AT.FDCWD, pz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &stx)) != .SUCCESS)
-        return null; // skip unstatable entries
+    if (linux.errno(linux.statx(linux.AT.FDCWD, pz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &stx)) != .SUCCESS) {
+        stats.skipped += 1;
+        return null;
+    }
     const ifmt = stx.mode & linux.S.IFMT;
     const perm: u32 = stx.mode & 0o7777;
     const mtime: i64 = stx.mtime.sec;
@@ -1885,14 +1894,18 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
                 walk.have_dev = true;
             } else if (dev != walk.dev) return null; // a mount point: header only
         }
-        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch |e| switch (e) {
-            error.Canceled => return canceled(io),
-            else => null,
+        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch |e| {
+            if (e == error.Canceled) return canceled(io);
+            stats.skipped += 1; // what it holds; its header is written
+            return null;
         };
     } else if (ifmt == linux.S.IFLNK) {
         var lbuf: [std.fs.max_path_bytes]u8 = undefined;
         const n = linux.readlink(pz, &lbuf, lbuf.len);
-        if (linux.errno(n) != .SUCCESS) return null;
+        if (linux.errno(n) != .SUCCESS) {
+            stats.skipped += 1;
+            return null;
+        }
         tw.writeHeader(.{ .path = tar_name, .kind = .symlink, .link_target = lbuf[0..n], .mode = perm, .uid = stx.uid, .gid = stx.gid, .mtime = mtime }) catch |e| {
             try skipOrFail(e, stats);
             return null;
@@ -4182,6 +4195,30 @@ test {
 }
 
 const testkit = @import("testkit");
+
+test "packDir counts what it had to leave out: a directory it cannot open, a root that is not there" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest; // root opens everything
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/shut");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a", .data = "abc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/shut/b", .data = "def" });
+    var tree_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tree = try std.mem.print(&tree_buf, ".zig-cache/tmp/{s}/tree", .{tmp.sub_path});
+    var none_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const none = try std.mem.print(&none_buf, ".zig-cache/tmp/{s}/none", .{tmp.sub_path});
+
+    try tmp.dir.setFilePermissions(io, "tree/shut", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "tree/shut", .fromMode(0o755), .{}) catch {};
+    var buf: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buf);
+    const stats = try packDir(io, testing.allocator, &.{ tree, none }, &sink.writer);
+    try testing.expectEqual(@as(usize, 1), stats.files);
+    try testing.expectEqual(@as(usize, 2), stats.dirs); // `shut` keeps its header
+    try testing.expectEqual(@as(usize, 2), stats.skipped);
+}
 
 test "packDir: a canceled walk fails instead of leaving entries out, and the cancel stays pending" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;

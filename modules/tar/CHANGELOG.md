@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** `PackStats.skipped` also counts a directory that cannot be opened or read to its end, a path that cannot be looked at (a missing root too), a symbolic link that cannot be read and a path that is too long. They were left out with `skipped` at 0, so an incomplete archive looked complete.
 - **2026-12-25** — **Fix, BEHAVIOURAL:** a cancel of the calling task stops `packDir` / `packDirOptions` / `packDirToPath`. Before, a canceled directory open or listing left the directory's content out, a canceled file open or read left the file out or zero-padded it, the call succeeded and the request was gone. Now `error.ReadFailed` (`WriteFailed` for the output file), with the request still pending (`io.recancel`). Since release `2026-08-14`.
 - **2026-12-25** — **BEHAVIOURAL:** a pax global header ('g') between an 'x', 'L' or 'K' header and its member is `error.BadHeader` (was: skipped, the extension kept; Go drops it there).
 - **2026-12-25** — **BEHAVIOURAL:** `Entry.link_target` is "" for every kind but `.symlink` and `.hardlink` (was: whatever link name the header, pax `linkpath` or GNU 'K' carried).
