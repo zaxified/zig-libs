@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for their run time: the corrupted-capture sweep derives its key once per capture instead of once per flipped octet; the v3 reply reach test runs 120 seeds (longer runs: `SNMP_FUZZ`).
 - **2026-12-25** — **ADDITIVE:** SNMPv3 notification receipt. `V3Receiver` (module `v3receiver`, sans-I/O) takes authenticated and encrypted SNMPv2-Trap and InformRequest datagrams and returns the event plus the Response of an inform, or the reason and RFC 3414 Report (`unknownEngineIDs` discovery, `notInTimeWindows`, unknown user, wrong digest, unsupported level, decryption error). `ReceiverUser` table (password or localized key, optional pinned engine id), caller-sized `EngineSlot` cache of trap senders written only after authentication, `Received.first_contact`. Also public: `v3.prependEnvelope`, `receiver.sysUpTimeOf`, `receiver.snmpTrapOidOf`. Checked against net-snmp's `snmptrap`/`snmpinform`/`snmptrapd` with `zig build interop-snmp`.
 
 - **2026-12-22** — **BREAKING:** no-panic sweep. `usm.computeDigest` returns `error{UnsupportedProtocol, BadAuthOffset}!void` instead of `void`: a protocol whose digest length is not the slice's was an `unreachable` (undefined behaviour in ReleaseFast). `usm.DigestIntoError` and `usm.SignError` gain `BadAuthOffset`: a digest field that does not fit inside the message was an out-of-bounds slice panic. `V3Client` reports it as `BadAuthParams`.
