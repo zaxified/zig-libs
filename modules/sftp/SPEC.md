@@ -150,6 +150,11 @@ served directory, since a directory's own `..` may have moved.
   directory moved out during a request is worked in until the request ends;
   somebody with local access can put a named pipe where a regular file was
   between the look and the open, and hold up the server.
+- Some file systems refuse a name or a move with EINVAL (FAT and its rules for
+  names; a directory moved into itself under another spelling, where case does
+  not count). `std.Io` takes that for a bug of the program: a FAILURE for the
+  client in an optimized build, a panic in Debug. Serve such a directory from
+  an optimized build.
 
 ## Limits and refusals
 
@@ -255,7 +260,7 @@ system that answers by lot and notes every wrong call. No ctgrind rows. The card
 ## Open
 
 Read by a second reader on 2026-12-25; no mutation run and no measurement of speed yet.
-The server has not been read by a second reader. Tried against OpenSSH only.
+The server, `DirectoryFs` and the trees too, the same day. Tried against OpenSSH only.
 
 ## Backlog / deferred
 
