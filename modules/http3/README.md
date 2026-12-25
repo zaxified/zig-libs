@@ -229,9 +229,10 @@ several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 `scripts/modtest http3`; `HTTP3_FUZZ=10000 scripts/modtest http3 -Doptimize=ReleaseSafe` for the fuzz
 driver (harnesses `http3-toy`, `http3-session`, `http3-server`); `zig build interop-http3` for clients of others
-(quic-go, ngtcp2 with nghttp3; [`tools/interop.zig`](tools/interop.zig) says what it needs),
-`zig build interop-http3-client` for their servers ([`tools/interop_client.zig`](tools/interop_client.zig)), and
-`zig build interop-h3spec` for the conformance cases of h3spec ([`tools/h3spec.zig`](tools/h3spec.zig)).
+(quic-go, ngtcp2 with nghttp3, curl with quiche; [`tools/interop.zig`](tools/interop.zig) says what it needs),
+`zig build interop-http3-client` for their servers (quic-go, ngtcp2, nginx, Caddy;
+[`tools/interop_client.zig`](tools/interop_client.zig)), and `zig build interop-h3spec` for the conformance cases of
+h3spec ([`tools/h3spec.zig`](tools/h3spec.zig)).
 
 Provenance: original work, written from RFC 9114 and RFC 9000, and for the kernel's manners from the public
 description of its socket interface; no source of it was read. The test vectors in

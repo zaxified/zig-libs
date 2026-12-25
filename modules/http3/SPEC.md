@@ -519,14 +519,15 @@ over TCP, as if it had not been early ("Sent or not").
   wait for what they need; `HTTP3_PATIENCE=<seconds>` (20) only ends a test that is stuck. Skipped without loopback.
 - `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig)): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
-  all three protocols by `alt-svc`) and ngtcp2's client with nghttp3 (three requests).
+  all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
+  down, 1 MB up on one connection).
 - `client_test`, `client_life_test`, `client_find_test`: `Client` behind `http.Client` over the loopback address, against
   `Server`, and against a server that does what no good one does (falls silent, rejects, resets, refuses streams, leaves);
   bodies larger than every window against slow readers and writers, 50 callers on one connection, cancels, time limits,
   tickets and 0-RTT, a UDP port where nobody answers, alternatives that lie, proxies, a filter whose no is checked
   against the lookups of names. No test bounds a measured time from above.
 - `tools/interop_client.zig`: against quic-go's server (12 kinds of requests, one after a graceful stop, 0-RTT, discovery and
-  falling back) and ngtcp2's with nghttp3.
+  falling back), ngtcp2's with nghttp3, nginx 1.29.3 and Caddy 2.10.2 (a 3 MB file, small ones, a 404, one connection).
 - `session_vectors_test`: frames of quic-go's client and server, recorded by `tools/go_vectors`.
 - `transport_test`: a type with every function passes; for each function a type in which only that one is wrong is
   refused with its name (`contractError` returns the message, so nothing has to fail to compile); names and imports of
