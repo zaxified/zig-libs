@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
 //! `zstd`, the command, on zig-libs' zstd module: a port of libzstd
-//! 1.5.7's `programs/zstdcli.c` (this file: options, defaults, the
+//! 1.6.0's `programs/zstdcli.c` (this file: options, defaults, the
 //! decisions about stdin/stdout, dispatch), `programs/fileio.c`
 //! (`fileio.zig`, `list.zig`) and the display helpers of `programs/util.c`
 //! (`display.zig`). Its frames are the C command's frames, byte for byte,
 //! for the same options; its messages are the same text. `smoke.sh` checks
-//! both against the real `zstd` when one of version 1.5.7 is installed.
+//! both against the real `zstd` when one of version 1.6.0 is installed.
 //!
 //! What is not ported yet is refused by name, never silently ignored: see
 //! `unsupported` below and README.md.
@@ -20,8 +20,8 @@ const bench = @import("bench.zig");
 const util = @import("util.zig");
 const dibio = @import("dibio.zig");
 
-const version = "v1.5.7";
-const version_string = "1.5.7";
+const version = "v1.6.0";
+const version_string = "1.6.0";
 /// `WELCOME_MESSAGE`: the C command's banner, naming this port.
 fn welcome(w: *std.Io.Writer) void {
     w.print("*** Zstandard CLI ({d}-bit) {s}, zig-libs port ***\n", .{ @bitSizeOf(usize), version }) catch {};
@@ -48,7 +48,9 @@ const Cli = struct {
     force_stdout: bool = false,
     follow_links: bool = false,
     next_are_files: bool = false,
-    nb_workers: ?u32 = null, // -1: unset
+    nb_workers: ?u32 = null, // NBWORKERS_UNSET
+    /// `-T#` / `--threads` was given with a value other than 1.
+    threads_non1: bool = false,
     single_thread: bool = false,
     mem_limit: u32 = 0,
     ldm: bool = false,
@@ -125,7 +127,7 @@ fn exeNameMatch(exe: []const u8, name: []const u8) bool {
     return std.mem.startsWith(u8, exe, name) and (exe.len == name.len or exe[name.len] == '.');
 }
 
-/// `readU32FromCharChecked`: digits, then an optional K/KB/KiB/M/MB/MiB.
+/// `readU32FromCharChecked`: digits, then an optional K/KB/KiB/M/MB/MiB/G/GB/GiB.
 /// Null on overflow; advances `s`.
 fn readU32Checked(s: *[]const u8) ?u32 {
     var r: u32 = 0;
@@ -135,19 +137,27 @@ fn readU32Checked(s: *[]const u8) ?u32 {
         r = r *% 10 +% (s.*[0] - '0');
         if (r < last) return null;
     }
-    if (s.len > 0 and (s.*[0] == 'K' or s.*[0] == 'M')) {
-        const max_k = std.math.maxInt(u32) >> 10;
-        if (r > max_k) return null;
-        r <<= 10;
-        if (s.*[0] == 'M') {
-            if (r > max_k) return null;
-            r <<= 10;
-        }
-        s.* = s.*[1..];
-        if (s.len > 0 and s.*[0] == 'i') s.* = s.*[1..];
-        if (s.len > 0 and s.*[0] == 'B') s.* = s.*[1..];
+    if (suffixShift(s)) |shift| {
+        if (r > @as(u32, std.math.maxInt(u32)) >> shift) return null;
+        r <<= shift;
     }
     return r;
+}
+
+/// The `K`, `M` or `G` suffix (then an optional `i` and `B`) as a shift;
+/// advances `s` past it.
+fn suffixShift(s: *[]const u8) ?u5 {
+    if (s.len == 0) return null;
+    const shift: u5 = switch (s.*[0]) {
+        'K' => 10,
+        'M' => 20,
+        'G' => 30,
+        else => return null,
+    };
+    s.* = s.*[1..];
+    if (s.len > 0 and s.*[0] == 'i') s.* = s.*[1..];
+    if (s.len > 0 and s.*[0] == 'B') s.* = s.*[1..];
+    return shift;
 }
 
 /// `parseCompressionParameters`: `--zstd=` into `cp` and the long-distance
@@ -310,7 +320,7 @@ fn displayCompressionParameters(prefs: *const fio.Prefs) void {
     const check = [3][]const u8{ " --no-check", "", " --check" };
     const row = [3][]const u8{ "", " --no-row-match-finder", " --row-match-finder" };
     const lit = [3][]const u8{ "", " --compress-literals", " --no-compress-literals" };
-    disp.always("--format=.zst --no-sparse{s}{s} --block-size={d}", .{ if (prefs.dict_id) "" else " --no-dictID", check[prefs.checksum], prefs.block_size });
+    disp.always("--format=.zst --no-sparse{s}{s} --jobsize={d}", .{ if (prefs.dict_id) "" else " --no-dictID", check[prefs.checksum], prefs.job_size });
     if (prefs.adaptive) disp.always(" --adapt=min={d},max={d}", .{ prefs.adapt_min, prefs.adapt_max });
     disp.always("{s}{s}", .{ row[@backingInt(prefs.row_match_finder)], if (prefs.rsyncable) " --rsyncable" else "" });
     if (prefs.stream_src_size != 0) disp.always(" --stream-size={d}", .{@as(u32, @truncate(prefs.stream_src_size))});
@@ -344,17 +354,9 @@ fn readSizeT(s: *[]const u8) u64 {
         r = std.math.mul(u64, r, 10) catch errorOut("error: numeric value overflows size_t");
         r = std.math.add(u64, r, s.*[0] - '0') catch errorOut("error: numeric value overflows size_t");
     }
-    if (s.len > 0 and (s.*[0] == 'K' or s.*[0] == 'M')) {
-        const max_k = std.math.maxInt(u64) >> 10;
-        if (r > max_k) errorOut("error: numeric value overflows size_t");
-        r <<= 10;
-        if (s.*[0] == 'M') {
-            if (r > max_k) errorOut("error: numeric value overflows size_t");
-            r <<= 10;
-        }
-        s.* = s.*[1..];
-        if (s.len > 0 and s.*[0] == 'i') s.* = s.*[1..];
-        if (s.len > 0 and s.*[0] == 'B') s.* = s.*[1..];
+    if (suffixShift(s)) |shift| {
+        if (r > @as(u64, std.math.maxInt(u64)) >> shift) errorOut("error: numeric value overflows size_t");
+        r <<= shift;
     }
     return r;
 }
@@ -366,7 +368,9 @@ fn readInt(s: *[]const u8) i32 {
         s.* = s.*[1..];
         sign = -1;
     }
-    return @as(i32, @bitCast(readU32(s))) *% sign;
+    const r = readU32(s);
+    if (r > std.math.maxInt(i32)) errorOut("error: numeric value overflows 32-bit int");
+    return @as(i32, @intCast(r)) * sign;
 }
 
 /// `parseAdaptParameters`: `min=#` and `max=#`, comma-separated, in any
@@ -392,6 +396,10 @@ fn parseAdaptParameters(s_in: []const u8, min: *i32, max: *i32) bool {
         return false;
     }
     if (s.len != 0) return false; // check the end of string
+    // clamped to the supported levels before the bounds are compared, so
+    // that one bound alone is clamped too
+    min.* = std.math.clamp(min.*, zstd.min_level, zstd.max_level);
+    max.* = std.math.clamp(max.*, zstd.min_level, zstd.max_level);
     if (min.* > max.*) {
         disp.at(4, "incoherent adaptation limits \n", .{});
         return false;
@@ -411,8 +419,9 @@ fn usage(w: *std.Io.Writer, program: []const u8) void {
     w.print("Usage: {s} [OPTIONS...] [INPUT... | -] [-o OUTPUT]\n\n", .{program}) catch {};
     w.writeAll("Options:\n") catch {};
     w.writeAll("  -o OUTPUT                     Write output to a single file, OUTPUT.\n") catch {};
+    w.writeAll("  -c, --stdout                  Write to STDOUT (even if it is a console) and keep the INPUT file(s).\n") catch {};
     w.writeAll("  -k, --keep                    Preserve INPUT file(s). [Default] \n") catch {};
-    w.writeAll("  --rm                          Remove INPUT file(s) after successful (de)compression.\n\n") catch {};
+    w.writeAll("  --rm                          Remove INPUT file(s) after successful (de)compression to file.\n\n") catch {};
     w.print("  -#                            Desired compression level, where `#` is a number between 1 and {d};\n", .{clevel_max}) catch {};
     w.writeAll("                                lower numbers provide faster compression, higher numbers yield\n") catch {};
     w.print("                                better compression ratios. [Default: {d}]\n\n", .{clevel_default}) catch {};
@@ -433,7 +442,7 @@ fn usage(w: *std.Io.Writer, program: []const u8) void {
     ) catch {};
 }
 
-fn usageAdvanced(program: []const u8) void {
+fn usageAdvanced(program: []const u8, environ: std.process.Environ) void {
     // C's text, less what this port does not have: `--trace`,
     // the gzip/xz/lzma/lz4 formats and the legacy trainer
     const w = disp.out();
@@ -442,8 +451,6 @@ fn usageAdvanced(program: []const u8) void {
     usage(w, program);
     w.writeAll(
         \\Advanced options:
-        \\  -c, --stdout                  Write to STDOUT (even if it is a console) and keep the INPUT file(s).
-        \\
         \\  -v, --verbose                 Enable verbose output; pass multiple times to increase verbosity.
         \\  -q, --quiet                   Suppress warnings; pass twice to suppress errors.
         \\
@@ -465,21 +472,26 @@ fn usageAdvanced(program: []const u8) void {
         \\
     ) catch {};
     w.print("  --ultra                       Enable levels beyond {d}, up to {d}; requires more memory.\n", .{ clevel_max, zstd.max_level }) catch {};
+    w.writeAll("  --max                         Enable the maximum compression settings.\n") catch {};
     w.print("  --fast[=#]                    Use to very fast compression levels. [Default: {d}]\n", .{1}) catch {};
     w.writeAll("  --adapt                       Dynamically adapt compression level to I/O conditions.\n") catch {};
     w.print("  --long[=#]                    Enable long distance matching with window log #. [Default: {d}]\n", .{default_max_window_log}) catch {};
     w.writeAll(
         \\  --patch-from=REF              Use REF as the reference point for Zstandard's diff engine. 
+        \\  --patch-apply                 Equivalent for `-d --patch-from` 
         \\
-        \\  -T#                           Spawn # compression threads. [Default: 1; pass 0 for core count.]
+        \\
+    ) catch {};
+    w.print("  -T#                           Spawn # compression threads. [Default: {d}; pass 0 for core count.]\n", .{initNbWorkers(environ, defaultNbWorkers())}) catch {};
+    w.writeAll(
         \\  --single-thread               Share a single thread for I/O and compression (slightly different than `-T1`).
         \\  --auto-threads={physical|logical}
         \\                                Use physical/logical cores when using `-T0`. [Default: Physical]
         \\
-        \\  -B#                           Set job size to #. [Default: 0 (automatic)]
+        \\  --jobsize=#                   Set job size to #. [Default: 0 (automatic)]
         \\
     ) catch {};
-    w.writeAll("  --rsyncable                   Compress using a rsync-friendly method (`-B` sets block size). \n") catch {};
+    w.writeAll("  --rsyncable                   Compress using a rsync-friendly method (`--jobsize=#` sets unit size). \n") catch {};
     w.writeAll(
         \\
         \\  --exclude-compressed          Only compress files that are not already compressed.
@@ -520,7 +532,7 @@ fn usageAdvanced(program: []const u8) void {
         \\  -b#                           Perform benchmarking with compression level #. [Default: 3]
         \\  -e#                           Test all compression levels up to #; starting level is `-b#`. [Default: 1]
         \\  -i#                           Set the minimum evaluation to time # seconds. [Default: 3]
-        \\  -B#                           Cut file into independent chunks of size #. [Default: No chunking]
+        \\  --split=#                     Split input into independent chunks of size #. [Default: No chunking]
         \\  -S                            Output one benchmark result per input file. [Default: Consolidated result]
         \\  -D dictionary                 Benchmark using dictionary 
         \\  --priority=rt                 Set process priority to real-time.
@@ -576,10 +588,17 @@ fn envLevel(environ: std.process.Environ) i32 {
     return clevel_default;
 }
 
-/// `ZSTDCLI_NBTHREADS_DEFAULT` / `ZSTD_NBTHREADS`.
-fn defaultThreads(environ: std.process.Environ) u32 {
+/// `ZSTDCLI_NBTHREADS_DEFAULT`.
+fn defaultNbWorkers() u32 {
     const cores: u32 = @intCast(std.Thread.getCpuCount() catch 1);
-    const def = @max(1, @min(4, cores / 4));
+    return @max(1, @min(4, cores / 4));
+}
+
+/// `init_nbWorkers`: `ZSTD_NBTHREADS`, or `default` when it is not set or
+/// not a number (then with a warning).
+fn initNbWorkers(environ: std.process.Environ, default: ?u32) u32 {
+    const unset = std.math.maxInt(u32); // NBWORKERS_UNSET
+    const def = default orelse unset;
     const v = environ.getPosix("ZSTD_NBTHREADS") orelse return def;
     var s: []const u8 = v;
     if (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
@@ -603,8 +622,10 @@ fn isConsole(io: std.Io, f: std.Io.File) bool {
 }
 
 /// The benchmark branch of `main` in zstdcli.c.
-fn runBench(env: Env, c: *Cli, nb_workers: u32) u8 {
-    c.bench.block_size = c.prefs.block_size;
+fn runBench(env: Env, c: *Cli) u8 {
+    const nb_workers = c.nb_workers orelse 1;
+    const threads_level: i32 = if (nb_workers <= 1) 3 else 2;
+    c.bench.chunk_size = c.prefs.job_size;
     c.bench.target_cblock_size = c.prefs.target_cblock_size;
     c.bench.nb_workers = nb_workers;
     c.bench.ldm = c.ldm;
@@ -623,10 +644,10 @@ fn runBench(env: Env, c: *Cli, nb_workers: u32) u8 {
     if (first > zstd.max_level) first = zstd.max_level;
     if (last > zstd.max_level) last = zstd.max_level;
     if (last < first) last = first;
-    disp.at(3, "Benchmarking ", .{});
+    disp.at(threads_level, "Benchmarking ", .{});
     if (c.names.items.len > 1) disp.at(3, "{d} files ", .{c.names.items.len});
     if (last > first) disp.at(3, "from level {d} to {d} ", .{ first, last }) else disp.at(3, "at level {d} ", .{first});
-    disp.at(3, "using {d} threads \n", .{nb_workers});
+    disp.at(threads_level, "using {d} threads \n", .{nb_workers});
     if (c.names.items.len == 0) return bench.syntheticTest(env, c.compressibility, first, last, c.cp, &c.bench);
     if (c.separate_files) {
         var r: u8 = 0;
@@ -640,6 +661,10 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
     var c: Cli = .{};
     const program = lastNameFromPath(argv[0]);
     c.level = envLevel(environ);
+    {
+        const n = initNbWorkers(environ, null);
+        if (n != std.math.maxInt(u32)) c.nb_workers = n;
+    }
 
     // preset behaviors
     if (exeNameMatch(program, "zstdmt")) {
@@ -697,13 +722,13 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
             fn nextU32(argv_: []const [:0]const u8, idx: *usize, rest: *[]const u8) ?u32 {
                 var v = next(argv_, idx, rest) orelse return null;
                 const r = readU32(&v);
-                if (v.len != 0) errorOut("error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB are allowed");
+                if (v.len != 0) errorOut("error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed");
                 return r;
             }
             fn nextSize(argv_: []const [:0]const u8, idx: *usize, rest: *[]const u8) ?u64 {
                 var v = next(argv_, idx, rest) orelse return null;
                 const r = readSizeT(&v);
-                if (v.len != 0) errorOut("error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB are allowed");
+                if (v.len != 0) errorOut("error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed");
                 return r;
             }
         };
@@ -739,7 +764,7 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
                 return 0;
             }
             if (eq(u8, a, "--help")) {
-                usageAdvanced(program);
+                usageAdvanced(program, environ);
                 return 0;
             }
             if (eq(u8, a, "--verbose")) {
@@ -911,14 +936,16 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
             if (std.mem.startsWith(u8, a, "--train-legacy")) return unsupported("--train-legacy");
             if (longCommandWArg(&a, "--threads")) {
                 c.nb_workers = Field.nextU32(argv, &i, &a) orelse return 1;
+                c.threads_non1 = c.nb_workers.? != 1;
                 continue;
             }
             if (longCommandWArg(&a, "--memlimit-decompress") or longCommandWArg(&a, "--memlimit") or longCommandWArg(&a, "--memory")) {
                 c.mem_limit = Field.nextU32(argv, &i, &a) orelse return 1;
                 continue;
             }
-            if (longCommandWArg(&a, "--block-size")) {
-                c.prefs.block_size = @intCast(@min(Field.nextSize(argv, &i, &a) orelse return 1, std.math.maxInt(u32)));
+            // --block-size is hidden; --split (benchmark) and --jobsize set the same
+            if (longCommandWArg(&a, "--block-size") or longCommandWArg(&a, "--split") or longCommandWArg(&a, "--jobsize")) {
+                c.prefs.job_size = @intCast(@min(Field.nextSize(argv, &i, &a) orelse return 1, std.math.maxInt(u32)));
                 continue;
             }
             if (longCommandWArg(&a, "--maxdict")) {
@@ -971,6 +998,12 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
                 c.ultra = true;
                 continue;
             }
+            if (longCommandWArg(&a, "--patch-apply")) {
+                c.operation = .decompress;
+                c.patch_from_name = Field.next(argv, &i, &a) orelse return 1;
+                c.mem_limit = @as(u32, 1) << zstd.limits.window_log_max;
+                continue;
+            }
             if (longCommandWArg(&a, "--long")) {
                 var wlog: u32 = default_max_window_log;
                 c.ldm = true;
@@ -1019,7 +1052,7 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
                     return 0;
                 },
                 'H' => {
-                    usageAdvanced(program);
+                    usageAdvanced(program, environ);
                     return 0;
                 },
                 'h' => {
@@ -1116,11 +1149,12 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
                 },
                 'B' => {
                     a = a[1..];
-                    c.prefs.block_size = readU32(&a);
+                    c.prefs.job_size = readU32(&a);
                 },
                 'T' => {
                     a = a[1..];
                     c.nb_workers = readU32(&a);
+                    c.threads_non1 = c.nb_workers.? != 1;
                 },
                 's' => {
                     a = a[1..];
@@ -1142,14 +1176,16 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
 
     disp.at(3, "*** Zstandard CLI ({d}-bit) {s}, zig-libs port ***\n", .{ @bitSizeOf(usize), version });
 
-    if (c.operation == .decompress and (c.nb_workers orelse 0) > 1)
+    if (c.operation == .decompress and c.threads_non1)
         disp.at(2, "Warning : decompression does not support multi-threading\n", .{});
     if (c.nb_workers != null and c.nb_workers.? == 0 and !c.single_thread) {
         c.nb_workers = @intCast(std.Thread.getCpuCount() catch 1);
         disp.at(3, "Note: {d} physical core(s) detected \n", .{c.nb_workers.?});
     }
-    const nb_workers: u32 = c.nb_workers orelse if (c.operation == .decompress) 1 else defaultThreads(environ);
-    disp.at(4, "Compressing with {d} worker threads \n", .{nb_workers});
+    // the C command prints NBWORKERS_UNSET (4294967295) here when no count
+    // was given; this prints the count that will be used
+    if (c.operation == .compress)
+        disp.at(4, "Compressing with {d} worker threads \n", .{c.nb_workers orelse defaultNbWorkers()});
 
     // symbolic links
     if (!c.follow_links) {
@@ -1188,10 +1224,12 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
         return list.listMultiple(env, c.names.items, disp.level, isConsole(env.io, std.Io.File.stdin()));
     }
 
-    if (c.operation == .bench) return runBench(env, &c, nb_workers);
+    if (c.operation == .bench) return runBench(env, &c);
 
-    if (c.operation == .train)
-        return dibio.trainFromFiles(env, c.out_name.?, c.max_dict_size, c.names.items, c.prefs.block_size, c.train, c.dict_level, c.dict_id, nb_workers, c.mem_limit);
+    if (c.operation == .train) {
+        const nb = c.nb_workers orelse initNbWorkers(environ, defaultNbWorkers());
+        return dibio.trainFromFiles(env, c.out_name.?, c.max_dict_size, c.names.items, c.prefs.job_size, c.train, c.dict_level, c.dict_id, nb, c.mem_limit);
+    }
 
     if (c.operation == .@"test") {
         c.prefs.test_mode = true;
@@ -1227,7 +1265,12 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
     {
         const max: i32 = if (c.ultra) zstd.max_level else clevel_max;
         if (c.level > max) {
-            disp.at(2, "Warning : compression level higher than max, reduced to {d} \n", .{max});
+            disp.at(2, "Warning : compression level higher than max, reduced to {d}. ", .{max});
+            disp.at(2, "Specify --ultra to raise the limit to 22 and use " ++
+                "--long=31 for maximum compression. Note that this " ++
+                "requires high amounts of memory, and the resulting data " ++
+                "might be rejected by third-party decoders and is " ++
+                "therefore only recommended for archival purposes. \n", .{});
             c.level = max;
         }
     }
@@ -1268,7 +1311,10 @@ fn run(env: Env, arena: std.mem.Allocator, argv: []const [:0]const u8, environ: 
 
     const result: u1 = switch (c.operation) {
         .compress => blk: {
+            const nb_workers = c.nb_workers orelse initNbWorkers(environ, defaultNbWorkers());
             c.prefs.nb_workers = nb_workers;
+            if (c.prefs.job_size != 0 and nb_workers == 0)
+                disp.at(2, "Setting block size is useless in single-thread mode \n", .{});
             if (c.prefs.overlap_log) |o| if (o != 0 and nb_workers == 0)
                 disp.at(2, "Setting overlapLog is useless in single-thread mode \n", .{});
             c.prefs.ldm = c.ldm;

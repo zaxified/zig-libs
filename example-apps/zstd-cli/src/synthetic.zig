@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! The synthetic inputs of `zstd -b` without a file: libzstd 1.5.7's
+//! The synthetic inputs of `zstd -b` without a file: libzstd 1.6.0's
 //! `programs/lorem.c` (the default: lorem ipsum text) and
 //! `programs/datagen.c` (`-P#`: data of a given compressibility), byte
 //! for byte, so that the benchmark's sizes and ratios are the C command's.
