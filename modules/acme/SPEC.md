@@ -198,6 +198,10 @@ the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of
   staging is the next oracle once it offers ML-DSA leaves.
 - **An ML-DSA leaf under an ECDSA/RSA CA** (the realistic case) is verified through the `x509` module's subject-side fallback (2026-12-04: std cannot name the leaf's own key OID; the link is still checked whole). Tests: `Client.zig` "Manager over AcmeIssuer ... ML-DSA leaf", `signing_ca_test.zig` "SigningCa + checkPair: an ML-DSA leaf".
 
+## Cancelation
+
+`DirStorage` operations are not interrupted by a cancel; it stays pending. The one wait on another node (the directory guard in `tryLock`) is cancelable: it answers `StorageFailed` with the request still pending.
+
 ## Threat model / Limits
 - **Account-key custody is the security boundary** — whoever holds the ES256 account key controls
   the ACME account; the `Client` wipes its own copy in `deinit` (and the old key after a rollover),
