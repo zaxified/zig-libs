@@ -301,6 +301,34 @@ fn charCount(t: []const u8) usize {
     return std.unicode.utf8CountCodepoints(t) catch t.len;
 }
 
+/// A writer that collects one result text and fails, before appending, once it would pass
+/// `max_text_result`: a regex replacement writes match by match, and a value taken from the data
+/// times a text of many matches asks for terabytes. `failure` says why a write failed.
+pub const BoundedText = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList(u8) = .empty,
+    over: bool = false,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    pub fn failure(b: *const BoundedText) error{ OutOfMemory, TooLarge } {
+        return if (b.over) error.TooLarge else error.OutOfMemory;
+    }
+
+    /// Unbuffered: every write comes here.
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const b: *BoundedText = @alignCast(@fieldParentPtr("writer", w));
+        const n = std.Io.Writer.countSplat(data, splat);
+        if (n > max_text_result - b.list.items.len) {
+            b.over = true;
+            return error.WriteFailed;
+        }
+        b.list.ensureUnusedCapacity(b.a, n) catch return error.WriteFailed;
+        for (data[0 .. data.len - 1]) |d| b.list.appendSliceAssumeCapacity(d);
+        for (0..splat) |_| b.list.appendSliceAssumeCapacity(data[data.len - 1]);
+        return n;
+    }
+};
+
 /// UTF-8 continuation bytes of `t` (one vectorised pass).
 fn continuationBytes(t: []const u8) usize {
     var n: usize = 0;

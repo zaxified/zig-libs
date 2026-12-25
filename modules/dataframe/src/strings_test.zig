@@ -131,3 +131,117 @@ test "bin.find_many: refusals as str.find_many" {
     try testing.expectError(error.BadExpr, evalOne(a, f, .{ .bin = .{ .x = &x, .op = .{ .find_many = .{ .patterns = &.{""} } } } }));
     try testing.expectError(error.BadExpr, evalOne(a, f, .{ .bin = .{ .x = &x, .op = .{ .find_many = .{ .patterns = &.{"a"}, .overlapping = true, .leftmost = true } } } }));
 }
+
+/// An allocator that refuses past `cap` live bytes and remembers the most that were live.
+const Peak = struct {
+    child: std.mem.Allocator,
+    cap: usize = std.math.maxInt(usize),
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(p: *Peak) std.mem.Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grow(p: *Peak, old: usize, new: usize) void {
+        p.live = p.live - old + new;
+        p.peak = @max(p.peak, p.live);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (len > p.cap - p.live) return null;
+        const r = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.grow(0, len);
+        return r;
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (len > m.len and len - m.len > p.cap - p.live) return false;
+        if (!p.child.rawResize(m, al, len, ra)) return false;
+        p.grow(m.len, len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (len > m.len and len - m.len > p.cap - p.live) return null;
+        const r = p.child.rawRemap(m, al, len, ra) orelse return null;
+        p.grow(m.len, len);
+        return r;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(m, al, ra);
+        p.live -= m.len;
+    }
+};
+
+/// A 32 KiB text times a 64 KiB replacement is 2 GiB. The evaluation must answer `TooLarge`
+/// with no more than a few times `max_text_result` live; a writer that checks only at the end
+/// runs into the cap and answers `OutOfMemory`.
+fn expectBounded(e: Expr) !void {
+    var peak: Peak = .{ .child = testing.allocator, .cap = 8 * fnx.max_text_result };
+    var arena = std.heap.ArenaAllocator.init(peak.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try a.alloc(u8, 1 << 15);
+    @memset(text, 'a');
+    const with = try a.alloc(u8, 1 << 16);
+    @memset(with, 'b');
+    const f = try textColumn(a, &.{ "s", "p", "v" }, &.{ &.{text}, &.{"."}, &.{with} });
+    var ex = e;
+    switch (ex) {
+        .replace_regex => |*r| r.with = with,
+        else => {},
+    }
+    try testing.expectError(error.TooLarge, evalOne(a, f, ex));
+    try testing.expect(peak.peak < 8 * fnx.max_text_result);
+}
+
+test "replace_regex: a result past max_text_result stops at the bound" {
+    const s: Expr = .{ .col = "s" };
+    try expectBounded(.{ .replace_regex = .{ .x = &s, .pattern = ".", .with = "" } });
+}
+
+test "replace_regex with a literal value: the same bound" {
+    const s: Expr = .{ .col = "s" };
+    try expectBounded(.{ .replace_regex = .{ .x = &s, .pattern = ".", .with = "", .literal = true } });
+}
+
+test "replace_expr: a value from the data times many matches stops at the bound" {
+    const s: Expr = .{ .col = "s" };
+    const p: Expr = .{ .col = "p" };
+    const v: Expr = .{ .col = "v" };
+    try expectBounded(.{ .replace_expr = .{ .x = &s, .pattern = &p, .value = &v, .all = true } });
+}
+
+test "replace_expr: the pattern cache holds no more for 10,000 distinct patterns than for 100" {
+    const rows = 10_000;
+    var peaks: [3]usize = undefined;
+    for ([_]usize{ 8, 100, rows }, &peaks) |distinct, *out| {
+        var input = std.heap.ArenaAllocator.init(testing.allocator);
+        defer input.deinit();
+        const ia = input.allocator();
+        const ss = try ia.alloc([]const u8, rows);
+        const ps = try ia.alloc([]const u8, rows);
+        for (ss, ps, 0..) |*s, *p, i| {
+            const k = 100_000 + i % distinct; // every pattern the same length
+            s.* = try ia.print("x{d}(z)", .{k});
+            p.* = try ia.print("x{d}\\(z", .{k});
+        }
+        const f = try textColumn(ia, &.{ "s", "p", "v" }, &.{ ss, ps, ss });
+        var peak: Peak = .{ .child = testing.allocator };
+        var arena = std.heap.ArenaAllocator.init(peak.allocator());
+        defer arena.deinit();
+        const x: Expr = .{ .col = "s" };
+        const p: Expr = .{ .col = "p" };
+        const v: Expr = .{ .col = "v" };
+        _ = try evalOne(arena.allocator(), f, .{ .replace_expr = .{ .x = &x, .pattern = &p, .value = &v } });
+        out.* = peak.peak;
+    }
+    // 100 patterns already miss on every row, so only the number of distinct ones differs.
+    try testing.expect(peaks[2] <= peaks[1] + (1 << 20));
+}

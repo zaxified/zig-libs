@@ -2797,13 +2797,12 @@ fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
             return .{ .text = span.slice(t) };
         },
         .replace => {
-            var out: std.Io.Writer.Allocating = .init(a);
-            defer out.deinit();
+            var out: fnx.BoundedText = .{ .a = a };
+            defer out.list.deinit(a);
             const limit: ?usize = r.limit orelse if (r.all) null else 1;
             const res = if (r.literal) r.m.replaceNLiteral(&out.writer, t, r.with, limit) else r.m.replaceN(&out.writer, t, r.with, limit);
-            res catch return error.OutOfMemory; // the only way an Allocating writer fails
-            if (out.written().len > fnx.max_text_result) return error.TooLarge;
-            return .{ .text = try out.toOwnedSlice() };
+            res catch return out.failure();
+            return .{ .text = try out.list.toOwnedSlice(a) };
         },
         .extract_all => {
             var pieces: std.ArrayList(Value) = .empty;
@@ -2848,11 +2847,10 @@ fn replaceExprCell(a: std.mem.Allocator, r: *ReplaceExpr, s: Value, p: Value, v:
     const t = s.text;
     if (limit) |n| if (n == 0) return s;
     if (m) |matcher| {
-        var out: std.Io.Writer.Allocating = .init(a);
-        defer out.deinit();
-        matcher.replaceN(&out.writer, t, v.text, limit) catch return error.OutOfMemory; // an Allocating writer fails only so
-        if (out.written().len > fnx.max_text_result) return error.TooLarge;
-        return .{ .text = try out.toOwnedSlice() };
+        var out: fnx.BoundedText = .{ .a = a };
+        defer out.list.deinit(a);
+        matcher.replaceN(&out.writer, t, v.text, limit) catch return out.failure();
+        return .{ .text = try out.list.toOwnedSlice(a) };
     }
     return .{ .text = try fnx.replaceLiteral(a, t, p.text, v.text, limit) };
 }

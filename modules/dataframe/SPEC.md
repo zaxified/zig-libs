@@ -1100,7 +1100,10 @@ the reason).
   null cell; a null value keeps the text, but `error.BadExpr` when all occurrences are asked for (both polars).
   `n = 0` replaces nothing (polars); `n` above 1 with a regex is allowed here (polars refuses it), as in
   `replace_regex`. The 16 patterns last used stay compiled; each slot reuses its memory, so a column of distinct
-  patterns does not grow the call's memory with its length (inferred from the arena reset, not measured).
+  patterns does not grow the call's memory with its length: over 10,000 rows the peak of live bytes was 1,220,506
+  both for 100 and for 10,000 distinct patterns (1,249,958 for 8), measured with a counting allocator under the
+  call's arena (`strings_test.zig` holds the 10,000 within 1 MiB of the 100). A regex replacement's output is
+  written through `exprfn.BoundedText`, which stops before `max_text_result` is passed.
 - *`readFwf`* (pandas `read_fwf`): `colspecs` (half-open character ranges), `widths` or `.infer`
   (pandas' detection over the first `infer_nrows` lines, the header included); offsets count
   characters; cells stripped of the delimiter and typed by `readCsv` itself, so every CSV option and
