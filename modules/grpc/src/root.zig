@@ -366,5 +366,6 @@ test {
     _ = retry_mod;
     _ = target_mod;
     _ = @import("client_test.zig");
+    _ = @import("server_options_test.zig");
     _ = @import("reference_replay.zig");
 }
