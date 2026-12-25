@@ -423,6 +423,10 @@ pub const Http2 = struct {
         open_upload: *const fn (conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, ask_gzip: bool) Error!void,
         upload_writer: *const fn (conn: *Conn) *std.Io.Writer,
         finish_upload: *const fn (conn: *Conn) Error!h1.ResponseHead,
+        /// The three of `Upload.beside`.
+        split_upload: *const fn (conn: *Conn, buffer: []u8) void,
+        end_upload: *const fn (conn: *Conn) Error!void,
+        upload_answer: *const fn (conn: *Conn) Error!h1.ResponseHead,
         setup_body: *const fn (conn: *Conn, method: http.Method) void,
         /// `Options.body_read_timeout_ms` for an h2 exchange: the stream's
         /// own stall limit (`h2_client.Session.setStallLimit`).
@@ -1924,7 +1928,7 @@ fn retire(c: *Client, conn: *Conn) void {
     const reusable = if (conn.h2 != null)
         true
     else
-        conn.keep_alive_eligible and isBodyDrained(conn) and !hasUnsolicited(conn);
+        conn.keep_alive_eligible and !conn.upload_open and isBodyDrained(conn) and !hasUnsolicited(conn);
     // A pooled connection reads its next head untimed again.
     if (conn.h2 == null) conn.disarmBodyTimeout();
     if (c.options.pool.enabled and reusable) {
@@ -2263,7 +2267,7 @@ pub const Upload = struct {
         left: u64,
         interface: std.Io.Writer,
 
-        const vtable: std.Io.Writer.VTable = .{ .drain = drain, .flush = flush, .sendFile = sendFile };
+        const vtable: std.Io.Writer.VTable = .{ .drain = drain, .flush = flushOut, .sendFile = sendFile };
 
         fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
             const d: *Declared = @alignCast(@fieldParentPtr("interface", w));
@@ -2279,7 +2283,7 @@ pub const Upload = struct {
             return w.consume(@intCast(total));
         }
 
-        fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        fn flushOut(w: *std.Io.Writer) std.Io.Writer.Error!void {
             const d: *Declared = @alignCast(@fieldParentPtr("interface", w));
             while (w.end != 0) _ = try drain(w, &.{""}, 1);
             try d.out.flush();
@@ -2340,13 +2344,80 @@ pub const Upload = struct {
     /// End the body and wait for the response head.
     fn finishHead(u: *Upload) Error!h1.ResponseHead {
         if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.finish_upload(u.conn);
+        try u.endBody();
+        return readResponseHead(u.conn);
+    }
+
+    /// The end of the body over HTTP/1.1.
+    fn endBody(u: *Upload) Error!void {
         if (u.chunked) |*cw| cw.finish() catch return u.conn.writeFailure();
         if (u.declared) |*d| {
             d.interface.flush() catch return u.conn.writeFailure();
             if (d.left != 0) return error.WriteFailed;
         }
         try u.conn.flushAll();
-        return readResponseHead(u.conn);
+        u.conn.upload_open = false;
+    }
+
+    /// The body and the response side by side, in place of `finish`: a server may
+    /// answer while the body is still on its way (RFC 9113 §8.1, RFC 9112 §9.3).
+    /// Call it before the first octet is written, and leave the `Upload` where it
+    /// is from then on. `buffer`, not empty, is the body writer's own; the
+    /// response has the connection's.
+    ///
+    /// Then one task writes the body: `writer`, `flush` when it is to leave, and
+    /// `end`. Another one waits in `answer` and reads the response. `shutdown` is
+    /// free to every task, whatever the other two do at the time.
+    ///
+    /// The writing task has to have ended before `Response.deinit`, or `abort`
+    /// where there was no response. An HTTP/1.1 connection whose body did not come
+    /// to its `end` is closed then, never used again.
+    pub fn beside(u: *Upload, buffer: []u8) void {
+        std.debug.assert(buffer.len != 0);
+        u.conn.upload_open = true;
+        if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.split_upload(u.conn, buffer);
+        if (u.chunked) |*cw| cw.writer.buffer = buffer;
+        if (u.declared) |*d| d.interface.buffer = buffer;
+    }
+
+    /// After `beside`, by the writing task: the body is whole; tell the server so.
+    /// Fails as `finish` does for a body short of its declared length. A failure
+    /// here, or of the writer, says nothing about the response: a server that has
+    /// answered may take no more.
+    pub fn end(u: *Upload) Error!void {
+        if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.end_upload(u.conn);
+        return u.endBody();
+    }
+
+    /// Send what was written so far, by the writing task.
+    pub fn flush(u: *Upload) Error!void {
+        u.writer().flush() catch return if (u.conn.h2 != null) error.WriteFailed else u.conn.writeFailure();
+        // The writer of a framed body leaves its octets in the connection's.
+        if (u.conn.h2 == null) try u.conn.flushAll();
+    }
+
+    /// After `beside`, by the other task: wait for the response head, however far
+    /// the body is. No `total_timeout_ms` here: how long the body takes is the
+    /// caller's affair, so the caller bounds the wait (`shutdown`). On an error the
+    /// `Upload` is still there, to be ended by `abort`.
+    pub fn answer(u: *Upload) Error!Response {
+        const c = u.conn.client;
+        const head = if (u.conn.h2 != null) try c.options.http2.?.vt.upload_answer(u.conn) else try readResponseHead(u.conn);
+        if (u.jar_url) |t| {
+            if (c.options.cookie_jar) |jar| jar.store(jar.ctx, http.Url.parse(t) catch unreachable, &head);
+            c.mem().free(t);
+            u.jar_url = null;
+        }
+        return c.makeResponse(u.conn, u.method, head, u.ask_gzip, u.read_timeout_ms);
+    }
+
+    /// After `beside`, from any task: give the exchange up. Whoever waits in the
+    /// writer, `end`, `answer` or a read of the response returns, with an error or,
+    /// over HTTP/1.1, the end of the connection. Also after `answer`, until
+    /// `Response.deinit`; the calls of that and of `abort` are not to race with it.
+    pub fn shutdown(u: *Upload) void {
+        if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.reset_tunnel(u.conn);
+        u.conn.stream.shutdown(u.conn.client.io, .both) catch {};
     }
 
     /// Drop the request without reading a response.
@@ -2966,6 +3037,8 @@ const Conn = struct {
     h2_stream: ?*H2Stream = null,
     /// `RequestOptions.interim` of the exchange; set by each one.
     interim: ?Interim = null,
+    /// `Upload.beside`: the request body has not come to its end.
+    upload_open: bool = false,
     /// The exchange is an accepted extended CONNECT (`Upgrade`): its body and
     /// its upload are the two directions of a tunnel.
     tunnel: bool = false,
@@ -3284,6 +3357,8 @@ const H2Stream = struct {
     /// The buffers of `body` and `upload` when the exchange is a tunnel, where
     /// both are in use at once.
     tunnel_buf: []u8 = &.{},
+    /// `Upload.beside`: a body that cannot go on does not fail the response.
+    beside: bool = false,
 
     const Failure = struct {
         /// `@intFromError`; 0 is no error's number.
@@ -3325,6 +3400,9 @@ const h2glue = struct {
         .open_upload = openUpload,
         .upload_writer = uploadWriter,
         .finish_upload = finishUpload,
+        .split_upload = splitUpload,
+        .end_upload = endUpload,
+        .upload_answer = uploadAnswer,
         .setup_body = setupBodyH2,
         .arm_stall = armStall,
         .drained = drained,
@@ -3620,6 +3698,26 @@ const h2glue = struct {
         return awaitHead(st);
     }
 
+    fn splitUpload(conn: *Conn, buffer: []u8) void {
+        const st = conn.h2_stream.?;
+        st.upload.buffer = buffer;
+        st.beside = true;
+    }
+
+    fn endUpload(conn: *Conn) Error!void {
+        const st = conn.h2_stream.?;
+        try send(st, st.upload.buffered());
+        st.upload.end = 0;
+        if ((st.upload_left orelse 0) != 0) return error.WriteFailed; // short body
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        st.shared.session.closeSend(st.sid.?) catch |err| return mapError(st.shared.conn, err);
+    }
+
+    fn uploadAnswer(conn: *Conn) Error!h1.ResponseHead {
+        return awaitHead(conn.h2_stream.?);
+    }
+
     /// Frame the response body: none after a HEAD or when the HEADERS frame
     /// ended the stream, else the stream's DATA.
     fn setupBodyH2(conn: *Conn, method: http.Method) void {
@@ -3850,7 +3948,7 @@ const h2glue = struct {
         h.shared.sync.lock();
         defer unlock(h.shared);
         h.shared.session.sendData(h.sid.?, bytes, false) catch |err| {
-            h.failure.set(mapError(h.shared.conn, err));
+            if (!h.beside) h.failure.set(mapError(h.shared.conn, err));
             return error.WriteFailed;
         };
     }
@@ -9830,6 +9928,114 @@ test "http2: gzip decoding and a streamed upload" {
         try testing.expectEqualSlices(u8, plain, body);
     }
     try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
+
+/// `/early` is answered without a look at the body; `/turns` answers each piece
+/// of it before it asks for the next; the rest says how many requests this
+/// connection had before.
+fn besideHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/early")) return rw.writeError(413, "no");
+    if (!std.mem.eql(u8, req.path, "/turns")) return rw.writer().print("{d}", .{req.connRequestIndex()});
+    var buf: [64]u8 = undefined;
+    while (true) {
+        var w: std.Io.Writer = .fixed(&buf);
+        _ = req.reader().stream(&w, .limited(buf.len)) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => |e| return e,
+        };
+        if (w.end == 0) continue;
+        try rw.writeAll(w.buffered());
+        try rw.flush();
+    }
+}
+
+fn besideStreams(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+    return true;
+}
+
+test "Upload.beside: the answer is read while the body is sent; half a body keeps the connection out of the pool" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]Proto{ .http1_1, .http2 }) |proto| {
+        errdefer std.debug.print("{t}\n", .{proto});
+        var server = Server.init(io, gpa, .{ .handler = besideHandler, .enable_h2c = true, .h2_stream_request = besideStreams, .read_timeout_ms = 4000 });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+        defer thread.join();
+        defer server.shutdown();
+        var client = Client.init(io, gpa, .{ .http2 = .alpn() });
+        defer client.deinit();
+        var url_buf: [3][64]u8 = undefined;
+        var urls: [3][]const u8 = undefined;
+        for (&urls, &url_buf, [_][]const u8{ "early", "turns", "index" }) |*url, *buf, path|
+            url.* = try std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/{s}", .{ server.boundAddress().getPort(), path });
+        if (proto == .http2) try primeH2c(&client, urls[2]);
+
+        var out_buf: [16]u8 = undefined;
+        for ([_]?u64{ null, 6 }) |length| {
+            var up = try client.requestStreaming(.post, urls[1], .{}, length);
+            up.beside(&out_buf);
+            try up.writer().writeAll("one");
+            try up.flush();
+            var res = up.answer() catch |err| {
+                up.abort();
+                return err;
+            };
+            defer res.deinit();
+            try testing.expectEqual(proto, res.proto());
+            try testing.expectEqualStrings("one", try res.reader().take(3));
+            try up.writer().writeAll("two");
+            try up.flush();
+            try testing.expectEqualStrings("two", try res.reader().take(3));
+            try up.end();
+            try testing.expectError(error.EndOfStream, res.reader().takeByte());
+        }
+        // Whole both ways: the connection has carried them all.
+        const used = try besideIndex(&client, urls[2]);
+        if (proto == .http1_1) try testing.expectEqual(@as(u32, 2), used);
+
+        for ([_]?u64{ null, 6 }) |length| {
+            var up = try client.requestStreaming(.post, urls[0], .{}, length);
+            up.beside(&out_buf);
+            try up.writer().writeAll("one");
+            try up.flush();
+            var res = up.answer() catch |err| {
+                up.abort();
+                return err;
+            };
+            {
+                defer res.deinit();
+                try testing.expectEqual(@as(u16, 413), res.status);
+                try testing.expectEqualStrings("no\n", try res.reader().take(3));
+                try testing.expectError(error.EndOfStream, res.reader().takeByte());
+            }
+            // The rest of that body is never sent: over HTTP/1.1 a new connection.
+            if (proto == .http1_1) try testing.expectEqual(@as(u32, 0), try besideIndex(&client, urls[2]));
+        }
+
+        // Nothing was said, so nothing is answered: another task ends the wait.
+        var up = try client.requestStreaming(.post, urls[1], .{}, null);
+        up.beside(&out_buf);
+        var waits = try io.concurrent(Upload.answer, .{&up});
+        up.shutdown();
+        if (waits.await(io)) |got| {
+            var res = got;
+            res.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| up.abort();
+        _ = try besideIndex(&client, urls[2]);
+    }
+}
+
+fn besideIndex(client: *Client, url: []const u8) !u32 {
+    var res = try client.request(.get, url, .{});
+    defer res.deinit();
+    const body = try res.readAllAlloc(testing.allocator, 16);
+    defer testing.allocator.free(body);
+    return std.fmt.parseInt(u32, body, 10);
 }
 
 /// Runs each h2 handler on its own thread (joined by `join` once the server

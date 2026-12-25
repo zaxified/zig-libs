@@ -86,6 +86,11 @@ defer res2.deinit();
 // otherwise the writer or `finish` fails with `error.WriteFailed`.
 ```
 
+`finish` ends the body and then reads the response. To read the response while the
+body is still being sent, over HTTP/1.1 or HTTP/2, `up.beside(&buffer)` parts the
+two: one task writes the body and calls `end`, another one calls `answer`; the
+documentation of `Upload.beside` says which call belongs to which task.
+
 ### Addresses given by the caller
 
 `RequestOptions.addresses` is where the connection goes in place of a lookup of
