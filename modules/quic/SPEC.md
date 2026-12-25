@@ -471,7 +471,7 @@ One owner; no call from another thread and none from inside a `Release`, which m
 **The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
-takes the notices before it runs the session: then `connected` (with the ALPN, and whether 0-RTT was accepted) comes
+takes the notices before it runs the session: then `connected` (with the ALPN, whether a session was resumed, and whether 0-RTT was accepted) comes
 before `early_data_rejected` and before the first stream of the peer; `signature_needed` before anything.
 **One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
 and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`

@@ -270,6 +270,14 @@ pub const Handshake = struct {
         };
     }
 
+    /// Whether the session of a ticket was taken up; final from `Progress.done` on.
+    pub fn resumed(h: *const Handshake) bool {
+        return switch (h.engine) {
+            .client => |e| e.tls.didResume(),
+            .server => |e| e.tls.isResumed(),
+        };
+    }
+
     /// Client: tickets go into a session cache as long as the handshake object lives.
     pub fn wantsTickets(h: *const Handshake) bool {
         return switch (h.engine) {

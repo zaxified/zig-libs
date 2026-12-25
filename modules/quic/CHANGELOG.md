@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Notice.connected` has `resumed`: whether the handshake took up the session of a ticket, at
+  both ends, also when 0-RTT was refused or not asked for.
 - **2026-12-25** — **Fix**, `quic.Connection` (before its first release; found against ngtcp2 and quic-go): a client dates a
   ticket by its arrival: `realtime_now` plus the time since `init`. Before, every ticket had the time of `init`, so the
   next ClientHello said too great an age, and a server refused 0-RTT when the ticket had come later than it tolerates.
