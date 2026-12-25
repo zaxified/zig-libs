@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix** (`subset`, in the releases since tag `2026-12-23`): real fonts were
+  `error.Malformed` (255 files of the Noto families Serif Devanagari, Serif Bengali, Looped Thai and
+  Lao, Sans Arabic, Adlam Unjoined and Siddham) because a coverage of a context rule names a glyph
+  twice or has ranges that touch. A coverage that pairs no value with its glyphs is read as a set,
+  as fontTools and HarfBuzz read it, and written without the doubles. One that does stays strict.
 - **2026-12-25** — **SECURITY, fix** (`subset`, in the releases since tag `2026-12-23`): a font of
   a few hundred KiB could cost minutes of CPU or gigabytes of memory, as many small records may
   name one large one and the walk of it was not counted. Variation store: the region indices of all

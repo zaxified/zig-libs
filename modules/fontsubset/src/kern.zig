@@ -189,7 +189,7 @@ pub const Kerning = struct {
                 const sets = mark_sets orelse return error.Malformed;
                 if (set >= try at(u16, sets, 2)) return error.Malformed;
                 const off = try at(u32, sets, 4 + @as(usize, set) * 4);
-                l.marks = try layout.Coverage.read(&cx, try from(sets, off));
+                l.marks = try layout.Coverage.readSet(&cx, try from(sets, off));
             }
             const subtables = try arena.alloc(Pairs, src.count);
             for (subtables, 0..) |*p, i| {
@@ -206,13 +206,14 @@ pub const Kerning = struct {
 
     /// A type 1 subtable, in the fields of a pair one.
     fn readSingle(cx: *layout.Cx, d: []const u8) layout.Error!Pairs {
-        const p: Pairs = .{
+        var p: Pairs = .{
             .d = d,
             .format = try at(u16, d, 0),
-            .cov = try layout.Coverage.read(cx, try need(d, 2)),
+            .cov = undefined,
             .vf1 = try at(u16, d, 4),
             .vf2 = 0,
         };
+        p.cov = try layout.Coverage.readAs(cx, try need(d, 2), p.format == 1);
         try layout.checkValueFormat(p.vf1);
         if (p.format != 1 and p.format != 2) return error.Malformed;
         return p;
@@ -222,10 +223,11 @@ pub const Kerning = struct {
         var p: Pairs = .{
             .d = d,
             .format = try at(u16, d, 0),
-            .cov = try layout.Coverage.read(cx, try need(d, 2)),
+            .cov = undefined,
             .vf1 = try at(u16, d, 4),
             .vf2 = try at(u16, d, 6),
         };
+        p.cov = try layout.Coverage.readAs(cx, try need(d, 2), p.format == 2);
         try layout.checkValueFormat(p.vf1);
         try layout.checkValueFormat(p.vf2);
         switch (p.format) {

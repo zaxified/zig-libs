@@ -897,6 +897,14 @@ test "every subtable a default feature reaches is checked: its format, its cover
                     ignored += 1;
                     continue;
                 }
+                // a coverage that only says which glyphs may name one twice
+                // (`Coverage.readSet`); its start indices say nothing
+                const set = (context and format == 2) or (p.kind == 1 and format == 1) or (!gsub and p.kind == 2 and format == 2);
+                if (damage == .coverage and set) {
+                    // the table may be shared with a subtable whose index picks a value
+                    result catch |e| try testing.expectEqual(error.Malformed, e);
+                    continue;
+                }
                 testing.expectError(error.Malformed, result) catch |e| {
                     std.debug.print("{s} lookup {d} type {d} format {d}: damaged {t} not refused\n", .{ tag, p.lookup, p.kind, format, damage });
                     return e;

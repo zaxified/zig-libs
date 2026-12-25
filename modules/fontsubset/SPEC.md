@@ -93,6 +93,11 @@ font's glyph ids in text order.
   (types 7, 8) positioning under `kern`, Apple's `kern` version 1.0, the `kerx` table, pixel-size
   device tables. HarfBuzz also splits an old-table value between the two glyphs; here it is all on
   the first, the pair's distance is the same.
+- **Coverages that only say which glyphs** (context rules but format 1's first, reverse
+  substitution's surroundings, single positioning and substitution of format 1, pair positioning by
+  class, mark sets) are read as sets (`Coverage.readSet`): a glyph named twice and ranges that touch
+  are taken, as real Noto fonts have them, and written once. Where the index picks a value the
+  coverage is strictly ascending.
 - **Hostile input, shared records:** whatever many records may name is counted each time it is
   walked: `VarData` region indices (at most the store's bytes over two plus 65 536, summed before
   the walk), extension subtables, rules and rule sets, lookup records, lookup lists compared,

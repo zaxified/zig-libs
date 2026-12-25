@@ -174,6 +174,8 @@ pub const Coverage = struct {
     n: usize,
     /// How many glyphs it lists.
     glyphs: usize,
+    /// Read by `readSet`: it may list a glyph twice and pairs no value with one.
+    set: bool,
 
     const Entry = struct { glyph: u16, index: u16 };
 
@@ -183,16 +185,31 @@ pub const Coverage = struct {
         if (count != c.glyphs) return error.Malformed;
     }
 
+    /// A coverage whose index picks a value: strictly ascending.
     pub fn read(cx: *Cx, d: []const u8) Error!Coverage {
+        return readAs(cx, d, false);
+    }
+
+    /// A coverage that only says which glyphs: one may be named twice (ranges
+    /// that touch), as fontTools and HarfBuzz take it. Real fonts have such
+    /// coverages in their context rules. `iter` names each glyph once; what
+    /// `index` answers says only that the glyph is in it.
+    pub fn readSet(cx: *Cx, d: []const u8) Error!Coverage {
+        return readAs(cx, d, true);
+    }
+
+    /// `readSet` when `set`, else `read`: for a subtable whose format decides.
+    pub fn readAs(cx: *Cx, d: []const u8, set: bool) Error!Coverage {
         const format = try at(u16, d, 0);
         const n: usize = try at(u16, d, 2);
         try cx.step(n);
         var prev: i32 = -1;
+        var prev_first: i32 = -1;
         var glyphs = n;
         switch (format) {
             1 => for (0..n) |i| {
                 const g = try at(u16, d, 4 + i * 2);
-                if (g <= prev) return error.Malformed;
+                if (g < prev or (g == prev and !set)) return error.Malformed;
                 prev = g;
             },
             2 => {
@@ -200,7 +217,13 @@ pub const Coverage = struct {
                 for (0..n) |i| {
                     const first = try at(u16, d, 4 + i * 6);
                     const last = try at(u16, d, 6 + i * 6);
-                    if (first <= prev or last < first or try at(u16, d, 8 + i * 6) != next_index) return error.Malformed;
+                    const start = try at(u16, d, 8 + i * 6);
+                    if (last < first) return error.Malformed;
+                    if (set) {
+                        // fontTools ignores the start indices and takes the ranges as they are
+                        if (first < prev_first or last < prev) return error.Malformed;
+                    } else if (first <= prev or start != next_index) return error.Malformed;
+                    prev_first = first;
                     next_index += @as(usize, last) - first + 1;
                     prev = last;
                 }
@@ -208,7 +231,7 @@ pub const Coverage = struct {
             },
             else => return error.Malformed,
         }
-        return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs };
+        return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs, .set = set };
     }
 
     pub fn index(c: Coverage, g: u16) ?u16 {
@@ -224,6 +247,7 @@ pub const Coverage = struct {
         const first = word(c.d, (4 + lo * rec) / 2);
         if (!c.ranges) return if (first == g) @intCast(lo) else null;
         if (g < first) return null;
+        if (c.set) return 0; // no index of its own, and the start indices are not checked
         return @intCast(word(c.d, (8 + lo * 6) / 2) + (g - first));
     }
 
@@ -233,17 +257,25 @@ pub const Coverage = struct {
         next_glyph: u32 = 1,
         last: u32 = 0,
         index: usize = 0,
+        /// The lowest glyph not named yet: a set may name one twice.
+        floor: u32 = 0,
 
         fn next(it: *Iter) ?Entry {
             if (!it.c.ranges) {
-                if (it.rec == it.c.n) return null;
-                defer it.rec += 1;
-                return .{ .glyph = word(it.c.d, 2 + it.rec), .index = @intCast(it.rec) };
+                while (it.rec < it.c.n) {
+                    const g = word(it.c.d, 2 + it.rec);
+                    it.rec += 1;
+                    if (g < it.floor) continue;
+                    it.floor = @as(u32, g) + 1;
+                    return .{ .glyph = g, .index = @intCast(it.rec - 1) };
+                }
+                return null;
             }
             while (it.next_glyph > it.last) {
                 if (it.rec == it.c.n) return null;
-                it.next_glyph = word(it.c.d, 2 + it.rec * 3);
+                it.next_glyph = @max(word(it.c.d, 2 + it.rec * 3), it.floor);
                 it.last = word(it.c.d, 3 + it.rec * 3);
+                it.floor = it.last + 1;
                 it.rec += 1;
             }
             defer {
@@ -908,7 +940,7 @@ const ClassMap = struct {
 fn singleSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 1);
     const field4 = try at(u16, d, 4);
     if (format == 2) try cov.sameCount(field4);
     var ents: std.ArrayList(Ent) = .empty;
@@ -1057,7 +1089,7 @@ fn reverseSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     var around: std.ArrayList([]u16) = .empty;
     for (0..back + ahead) |k| {
         const field = if (k < back) 6 + k * 2 else ahead_at + 2 + (k - back) * 2;
-        const kept = try keptOf(cx, try Coverage.read(cx, try need(d, field)), std.math.maxInt(usize));
+        const kept = try keptOf(cx, try Coverage.readSet(cx, try need(d, field)), std.math.maxInt(usize));
         if (kept.len == 0) return false;
         try around.append(cx.arena, try glyphsOf(cx, kept));
     }
@@ -1229,7 +1261,7 @@ fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
 }
 
 fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readSet(cx, try need(d, 2));
     const covered = try keptOf(cx, cov, std.math.maxInt(usize));
     if (covered.len == 0) return false;
     // backtrack, input, lookahead; a plain context has only the input's
@@ -1300,7 +1332,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
         kept[k] = try cx.arena.alloc([]u16, counts[k]);
         for (kept[k], 0..) |*g, i| {
             const t = try link(d, fields[k] + i * 2) orelse return false;
-            g.* = try glyphsOf(cx, try keptOf(cx, try Coverage.read(cx, t), std.math.maxInt(usize)));
+            g.* = try glyphsOf(cx, try keptOf(cx, try Coverage.readSet(cx, t), std.math.maxInt(usize)));
             if (g.len == 0) return false;
         }
     }
@@ -1332,7 +1364,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
 fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 1);
     const vf = try at(u16, d, 4);
     try checkValueFormat(vf);
     const size = valueSize(vf);
@@ -1357,7 +1389,7 @@ fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
 
 fn pairPos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 2);
     const vf1 = try at(u16, d, 4);
     const vf2 = try at(u16, d, 6);
     try checkValueFormat(vf1);
@@ -2180,7 +2212,7 @@ const Closure = struct {
                 const format = try at(u16, d, 0);
                 if (format != 1 and format != 2) return error.Malformed;
                 const field4 = try at(u16, d, 4);
-                const cov: Coverage = try .read(cx, try need(d, 2));
+                const cov: Coverage = try .readAs(cx, try need(d, 2), format == 1);
                 if (format == 2) try cov.sameCount(field4);
                 for (try cl.meet(cov, cur)) |e| {
                     cl.add(if (format == 1) e.glyph +% field4 else try at(u16, d, 6 + @as(usize, e.index) * 2));
@@ -2231,7 +2263,7 @@ const Closure = struct {
                 const ahead: usize = try at(u16, d, ahead_at);
                 for (0..back + ahead) |k| {
                     const field = if (k < back) 6 + k * 2 else ahead_at + 2 + (k - back) * 2;
-                    if (!try cl.meetsGlyphs(try .read(cx, try need(d, field)))) return;
+                    if (!try cl.meetsGlyphs(try .readSet(cx, try need(d, field)))) return;
                 }
                 for (hits) |e| cl.add(try at(u16, d, subst_at + 2 + @as(usize, e.index) * 2));
             },
@@ -2296,7 +2328,7 @@ const Closure = struct {
             },
             else => return error.Malformed,
         };
-        const hits = try cl.meet(try .read(cx, first_cov), cur);
+        const hits = try cl.meet(try .readAs(cx, first_cov, format != 1), cur);
         if (hits.len == 0) return;
         var hit_set = try cl.emptySet();
         defer hit_set.deinit(cl.gpa);
@@ -2376,7 +2408,7 @@ const Closure = struct {
                 try cx.step(counts[0] + counts[1] + counts[2]);
                 var inputs = try cx.arena.alloc(Coverage, counts[1]);
                 for (0..3) |k| for (0..counts[k]) |i| {
-                    const cov: Coverage = try .read(cx, try link(d, fields[k] + i * 2) orelse return);
+                    const cov: Coverage = try .readSet(cx, try link(d, fields[k] + i * 2) orelse return);
                     if (!try cl.meetsGlyphs(cov)) return;
                     if (k == 1) inputs[i] = cov;
                 };
@@ -2428,6 +2460,8 @@ const Closure = struct {
                         cur = .{ .set = p.hits };
                     } else {
                         made = try cl.emptySet();
+                        // the records of a set passed over, and the glyphs below
+                        try cl.cx.step(p.inputs[seq].n);
                         var it = p.inputs[seq].iter();
                         while (it.next()) |e| {
                             try cl.cx.step(1);
@@ -2728,7 +2762,7 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
         if (try at(u16, m, 0) != 1) return error.Malformed;
         const n: usize = try at(u16, m, 2);
         for (0..n) |i| {
-            const glyphs = try glyphsOf(cx, try keptOf(cx, try Coverage.read(cx, try from(m, try at(u32, m, 4 + i * 4))), std.math.maxInt(usize)));
+            const glyphs = try glyphsOf(cx, try keptOf(cx, try Coverage.readSet(cx, try from(m, try at(u32, m, 4 + i * 4))), std.math.maxInt(usize)));
             if (glyphs.len == 0) continue;
             try used_sets.append(cx.arena, @intCast(i));
             try sets.append(cx.arena, glyphs);
@@ -2840,7 +2874,7 @@ test "a coverage answers each glyph's index, of a list and of ranges" {
     // glyphs 3, 7..9, 20..21, 30: as a list and as four ranges
     const list = [_]u8{ 0, 1, 0, 7, 0, 3, 0, 7, 0, 8, 0, 9, 0, 20, 0, 21, 0, 30 };
     const ranges = [_]u8{ 0, 2, 0, 4, 0, 3, 0, 3, 0, 0, 0, 7, 0, 9, 0, 1, 0, 20, 0, 21, 0, 4, 0, 30, 0, 30, 0, 6 };
-    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7, .glyphs = 7 }, .{ .d = &ranges, .ranges = true, .n = 4, .glyphs = 7 } }) |c| {
+    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7, .glyphs = 7, .set = false }, .{ .d = &ranges, .ranges = true, .n = 4, .glyphs = 7, .set = false } }) |c| {
         var it = c.iter();
         var want: [32]?u16 = @splat(null);
         var n: u16 = 0;
@@ -2966,4 +3000,39 @@ test "the deltas and the device tables of value records come from budgets" {
     cx.delta_budget = 1999;
     _ = try device(&cx, &index, true);
     try std.testing.expectError(error.Malformed, device(&cx, &index, true));
+}
+
+test "a set coverage may name a glyph twice; one with a value a glyph may not" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var cx: Cx = .{ .arena = arena_state.allocator() };
+    const list = [_]u8{ 0, 1, 0, 4, 0, 0, 0, 3, 0, 3, 0, 9 }; // 0, 3, 3, 9
+    // 0..2, 2..6 and 4..4 would descend at its end: 0..2, 2..6, with start indices of no use
+    const ranges = [_]u8{ 0, 2, 0, 3, 0, 0, 0, 2, 0, 0, 0, 2, 0, 6, 0, 0, 0, 6, 0, 6, 0xff, 0xff };
+    for ([_][]const u8{ &list, &ranges }, [_][]const u16{ &.{ 0, 3, 9 }, &.{ 0, 1, 2, 3, 4, 5, 6 } }) |d, want| {
+        try std.testing.expectError(error.Malformed, Coverage.read(&cx, d));
+        const c = try Coverage.readSet(&cx, d);
+        var it = c.iter();
+        for (want) |g| try std.testing.expectEqual(g, it.next().?.glyph);
+        try std.testing.expectEqual(null, it.next());
+        for (0..12) |g| try std.testing.expectEqual(
+            std.mem.findScalar(u16, want, @intCast(g)) != null,
+            c.index(@intCast(g)) != null,
+        );
+    }
+    // a range whose end or start goes back is refused all the same
+    const back = [_]u8{ 0, 2, 0, 2, 0, 0, 0, 9, 0, 0, 0, 1, 0, 2, 0, 0 };
+    try std.testing.expectError(error.Malformed, Coverage.readSet(&cx, &back));
+}
+
+test "a context rule whose input coverage names a glyph twice is subset" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    // chaining context format 3: one input coverage of 1, 2, 2, nothing else
+    const d = [_]u8{ 0, 3, 0, 0, 0, 1, 0, 12, 0, 0, 0, 0 } ++ [_]u8{ 0, 1, 0, 3, 0, 1, 0, 2, 0, 2 };
+    var cx: Cx = .{ .arena = arena_state.allocator(), .map = &.{ 0, 1, 2 } };
+    var w: W = .{ .gpa = cx.arena };
+    try std.testing.expect(try subtable(&cx, true, 6, &d, &w));
+    // the coverage written names each once
+    try std.testing.expect(std.mem.endsWith(u8, w.buf.items, &.{ 0, 1, 0, 2, 0, 1, 0, 2 }));
 }
