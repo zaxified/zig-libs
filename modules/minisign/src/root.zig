@@ -577,6 +577,7 @@ pub fn formatKeyId(key_number: [key_number_length]u8) [16]u8 {
 
 // ── checksum ──────────────────────────────────────────────────────────────────
 
+// secret-api-ok: internal to the module; every caller runs it inside `burn.run`.
 pub fn computeChecksum(
     out: *[checksum_length]u8,
     sig_alg: [2]u8,
@@ -711,6 +712,7 @@ fn sealSecretKeyBody(
 
 /// The sealing of a 64-byte secret key of algorithm `sig_alg` (module-internal;
 /// `slh`). The caller runs it inside a burned frame and wipes `plain_sk`.
+// secret-api-ok: internal to the module; every caller runs it inside `burn.run`.
 pub fn sealBytes(
     allocator: std.mem.Allocator,
     out: *RawSecretKey,
@@ -882,6 +884,7 @@ fn openSecretKeyBody(
 /// `slh`), after the caller checked `raw.sig_alg`. `check_plain` verifies the
 /// checksum of an unencrypted file too (SLH-DSA; Ed25519 files carry none). The
 /// caller runs it inside a burned frame and wipes `sk_out`.
+// secret-api-ok: internal to the module; every caller runs it inside `burn.run`.
 pub fn unlockBytes(
     allocator: std.mem.Allocator,
     raw: *const RawSecretKey,

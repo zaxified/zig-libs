@@ -396,6 +396,7 @@ pub const SignError = std.mem.Allocator.Error || error{
 /// Certify `subject` with the CA key `ca` (Go `Certificate.SignCert`),
 /// returning the certificate blob (owned by `gpa`). An RSA CA signs with
 /// `rsa_hash` (null: its own hash; Go and `ssh-keygen` use SHA-512).
+// secret-api-ok: the key is touched only by `HostKey.signWithHash`, which burns its own frames.
 pub fn sign(gpa: std.mem.Allocator, subject: PublicKey, fields: Fields, ca: *const server.HostKey, rsa_hash: ?server.HostKey.RsaHash) SignError![]u8 {
     if (fields.principals.len == 0) return error.InvalidCertificate;
     for (fields.principals) |p| if (p.len == 0) return error.InvalidCertificate;

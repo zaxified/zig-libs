@@ -188,6 +188,7 @@ const Job = struct {
     /// Main thread, once the job is `completed`: wait out the worker's few
     /// remaining instructions on it (the wake-up).
     fn awaitLeft(job: *const Job) void {
+        if (comptime builtin.single_threaded) return; // run inline, `left` is set; `yield` needs libc on wasm
         while (!job.left.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
     }
 
