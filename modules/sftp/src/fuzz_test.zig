@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Fuzz harnesses: the codec, a session fed by a hostile server, and whole
-//! transfers against the server in memory.
+//! Fuzz harnesses: the codec, a session fed by a hostile server, whole
+//! transfers against the server in memory, and the server fed by a hostile
+//! client.
 //!
 //! Driver: `SFTP_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`,
 //! `_MS`, `_SEEDFILE`, `_INPUT` as documented there). Each harness is generic
@@ -20,7 +21,8 @@ const sftp = @import("root.zig");
 const wire = sftp.wire;
 const Session = sftp.Session;
 const Client = sftp.Client;
-const Server = @import("test_server.zig").Server;
+const FileSystem = sftp.FileSystem;
+const TestServer = @import("test_server.zig").Server;
 
 // ── things to say ───────────────────────────────────────────────────────────
 
@@ -319,7 +321,7 @@ fn sessionHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             try testing.expect(free <= whole.slots.len);
         }
         try testing.expectEqual(whole.available(), free);
-        try testing.expect(whole.packet.len <= whole.max_packet);
+        try testing.expect(whole.framer.packet.len <= whole.framer.max_packet);
         if (!alive) return;
     }
 }
@@ -357,7 +359,7 @@ fn transferHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     const data = data_buf[0..src.valueRangeAtMost(u16, 0, data_buf.len)];
     for (data, 0..) |*b, i| b.* = @truncate(i *% 31 ^ (i >> 7));
     var rb: [512]u8 = undefined;
-    var server: Server = .init(gpa, rb[0..src.valueRangeAtMost(u16, 1, rb.len)]);
+    var server: TestServer = .init(gpa, rb[0..src.valueRangeAtMost(u16, 1, rb.len)]);
     defer server.deinit();
     server.choices = .{ .context = src, .pick = Picker(S).pick };
     try server.put("f", data, 0o100644);
@@ -444,6 +446,334 @@ fn transferHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     try testing.expectEqual(@as(usize, 0), server.openHandles());
 }
 
+// ── the server and a hostile client ─────────────────────────────────────────
+
+/// A file system that answers by lot, the same each time for the same seed,
+/// and notes what is open. What the server must never do to a file system is
+/// an assertion here.
+const Lottery = struct {
+    state: u64,
+    nodes: [512]struct { open: bool = false, dir: bool = false } = @splat(.{}),
+    given: usize = 0,
+    faults: usize = 0,
+
+    const E = FileSystem.Error;
+    const long: [33000]u8 = @splat('n');
+
+    fn next(l: *Lottery, below: u64) u64 {
+        l.state = std.hash.int(l.state +% 0x9e3779b97f4a7c15);
+        return l.state % below;
+    }
+
+    fn self(c: *anyopaque) *Lottery {
+        return @ptrCast(@alignCast(c));
+    }
+
+    fn fault(l: *Lottery, what: bool) void {
+        if (what) l.faults += 1;
+    }
+
+    fn lot(l: *Lottery) E!void {
+        const errors = [_]E{ error.NoSuchFile, error.PermissionDenied, error.RemoteFailure, error.EndOfFile, error.FileAlreadyExists, error.NoSpaceLeft, error.UnsupportedOperation };
+        const n = l.next(200);
+        if (n == 0) return error.Canceled;
+        if (n < 40) return errors[@intCast(n % errors.len)];
+    }
+
+    fn path(c: *anyopaque, p: []const u8) *Lottery {
+        const l = self(c);
+        l.fault(std.mem.findScalar(u8, p, 0) != null);
+        return l;
+    }
+
+    fn used(c: *anyopaque, node: usize, dir: bool) *Lottery {
+        const l = self(c);
+        l.fault(node >= l.given or !l.nodes[node].open or l.nodes[node].dir != dir);
+        return l;
+    }
+
+    fn count(l: *const Lottery) usize {
+        var n: usize = 0;
+        for (l.nodes[0..l.given]) |node| n += @intFromBool(node.open);
+        return n;
+    }
+
+    fn give(l: *Lottery, dir: bool) E!usize {
+        try l.lot();
+        l.nodes[l.given] = .{ .open = true, .dir = dir };
+        l.given += 1;
+        return l.given - 1;
+    }
+
+    fn attributes(l: *Lottery) E!wire.Attributes {
+        try l.lot();
+        return .{ .size = l.next(1 << 40), .permissions = @intCast(l.next(1 << 17)), .times = .{ .access = 1, .modify = @intCast(l.next(1 << 32)) } };
+    }
+
+    fn open(c: *anyopaque, p: []const u8, _: wire.OpenFlags, _: wire.Attributes) E!usize {
+        return path(c, p).give(false);
+    }
+    fn openDir(c: *anyopaque, p: []const u8) E!usize {
+        return path(c, p).give(true);
+    }
+    fn close(c: *anyopaque, node: usize) E!void {
+        const l = used(c, node, false);
+        l.nodes[node].open = false;
+        return l.lot();
+    }
+    fn closeDir(c: *anyopaque, node: usize) E!void {
+        const l = used(c, node, true);
+        l.nodes[node].open = false;
+        return l.lot();
+    }
+    fn read(c: *anyopaque, node: usize, buffer: []u8, _: u64) E!usize {
+        const l = used(c, node, false);
+        l.fault(buffer.len == 0);
+        try l.lot();
+        @memset(buffer, 'd');
+        return @intCast(l.next(buffer.len + 1));
+    }
+    fn write(c: *anyopaque, node: usize, _: []const u8, _: u64) E!void {
+        return used(c, node, false).lot();
+    }
+    fn nextEntry(c: *anyopaque, node: usize) E!?wire.Entry {
+        const l = used(c, node, true);
+        try l.lot();
+        if (l.next(20) == 0) return null;
+        const len = switch (l.next(40)) {
+            0 => l.next(long.len),
+            1...9 => l.next(2000),
+            else => l.next(20),
+        };
+        return .{ .name = long[0..@intCast(len)], .long_name = "", .attributes = try l.attributes() };
+    }
+    fn fstat(c: *anyopaque, node: usize) E!wire.Attributes {
+        return used(c, node, false).attributes();
+    }
+    fn fsetstat(c: *anyopaque, node: usize, _: wire.Attributes) E!void {
+        return used(c, node, false).lot();
+    }
+    fn fsync(c: *anyopaque, node: usize) E!void {
+        return used(c, node, false).lot();
+    }
+    fn volume(l: *Lottery) E!wire.StatVfs {
+        try l.lot();
+        return std.mem.zeroes(wire.StatVfs);
+    }
+    fn fstatvfs(c: *anyopaque, node: usize) E!wire.StatVfs {
+        return used(c, node, false).volume();
+    }
+    fn statvfs(c: *anyopaque, p: []const u8) E!wire.StatVfs {
+        return path(c, p).volume();
+    }
+    fn stat(c: *anyopaque, p: []const u8) E!wire.Attributes {
+        return path(c, p).attributes();
+    }
+    fn setstat(c: *anyopaque, p: []const u8, _: wire.Attributes) E!void {
+        return path(c, p).lot();
+    }
+    fn one(c: *anyopaque, p: []const u8) E!void {
+        return path(c, p).lot();
+    }
+    fn two(c: *anyopaque, p: []const u8, q: []const u8) E!void {
+        _ = path(c, p);
+        return path(c, q).lot();
+    }
+    fn name(c: *anyopaque, p: []const u8) E![]const u8 {
+        const l = path(c, p);
+        try l.lot();
+        return long[0..@intCast(if (l.next(20) == 0) l.next(long.len) else l.next(20))];
+    }
+
+    const everything: FileSystem.VTable = .{
+        .open = open,
+        .close = close,
+        .read = read,
+        .write = write,
+        .fstat = fstat,
+        .fsetstat = fsetstat,
+        .stat = stat,
+        .lstat = stat,
+        .setstat = setstat,
+        .openDir = openDir,
+        .nextEntry = nextEntry,
+        .closeDir = closeDir,
+        .mkdir = setstat,
+        .rmdir = one,
+        .remove = one,
+        .rename = two,
+        .symlink = two,
+        .readlink = name,
+        .realpath = name,
+        .posixRename = two,
+        .hardlink = two,
+        .fsync = fsync,
+        .lsetstat = setstat,
+        .statvfs = statvfs,
+        .fstatvfs = fstatvfs,
+    };
+    const nothing: FileSystem.VTable = .{};
+};
+
+fn withHandle(request: wire.Request, handle: []const u8) ?wire.Request {
+    var r = request;
+    switch (r) {
+        .close, .readdir, .fstat, .fsync, .fstatvfs => |*h| h.* = handle,
+        inline .read, .write, .fsetstat => |*q| q.handle = handle,
+        else => return null,
+    }
+    return r;
+}
+
+/// Requests right and wrong, with handles that are open, closed and made up.
+/// The same octets in one piece and in many get the same answers; every
+/// request gets one, with its id; handles come back only once; the file
+/// system hears of no handle that is not open and no path with a NUL, and in
+/// the end everything is closed.
+fn serverHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    const seed = src.value(u64);
+    var worlds: [2]Lottery = .{ .{ .state = seed }, .{ .state = seed } };
+    const bare = src.valueRangeAtMost(u8, 0, 15) == 0;
+    const options: sftp.Server.Options = .{
+        .max_packet = 34000,
+        .max_handles = src.valueRangeAtMost(u16, 1, 5),
+        .max_read = src.valueRangeAtMost(u32, 1, 50),
+    };
+    var servers: [2]sftp.Server = undefined;
+    var ready: usize = 0;
+    defer for (servers[0..ready]) |*s| s.deinit();
+    for (&servers, &worlds) |*s, *world| {
+        s.* = try .init(gpa, .{ .context = world, .vtable = if (bare) &Lottery.nothing else &Lottery.everything }, options);
+        ready += 1;
+    }
+    const out = try gpa.alloc(u8, 2 * 80_000);
+    defer gpa.free(out);
+
+    const Known = struct { handle: [8]u8, open: bool, dir: bool };
+    var known: [64]Known = undefined;
+    var known_len: usize = 0;
+    // Whether every packet so far went out as it was written.
+    var exact = true;
+    for (0..src.valueRangeAtMost(u8, 1, 60)) |round| {
+        var buf: [1200]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        var small: [64]u8 = undefined;
+        var request = drawRequest(S, src, &small);
+        var held: ?usize = null;
+        if (round == 0) {
+            try wire.writeInit(&w, buf.len, .{ .version = if (src.valueRangeAtMost(u8, 0, 40) == 0) src.valueRangeAtMost(u32, 0, 5) else 3 });
+        } else {
+            if (known_len != 0 and src.valueRangeAtMost(u8, 0, 5) != 0) {
+                const i = src.index(known_len);
+                if (withHandle(request, &known[i].handle)) |r| {
+                    request = r;
+                    held = i;
+                }
+            }
+            try wire.writeRequest(&w, buf.len, @intCast(round), request);
+        }
+        var len = w.end;
+        if (src.valueRangeAtMost(u8, 0, 30) == 0) {
+            len = damage(S, src, &buf, len);
+            exact = false;
+        }
+
+        var ends: [2]?anyerror = .{ null, null };
+        var outs: [2]Writer = .{ .fixed(out[0..80_000]), .fixed(out[80_000..]) };
+        var at: usize = 0;
+        while (at < len and ends[0] == null) {
+            var bytes: []const u8 = buf[at..len];
+            at = len;
+            while (servers[0].feed(&bytes, &outs[0]) catch |err| failed: {
+                ends[0] = err;
+                break :failed false;
+            }) {}
+            if (ends[0] == null) try testing.expectEqual(@as(usize, 0), bytes.len);
+        }
+        at = 0;
+        while (at < len and ends[1] == null) {
+            const n = @min(len - at, src.valueRangeAtMost(u8, 1, 30));
+            var bytes: []const u8 = buf[at..][0..n];
+            at += n;
+            while (servers[1].feed(&bytes, &outs[1]) catch |err| failed: {
+                ends[1] = err;
+                break :failed false;
+            }) {}
+        }
+        try testing.expectEqual(ends[0], ends[1]);
+        try testing.expectEqualSlices(u8, outs[0].buffered(), outs[1].buffered());
+        for (&worlds, &servers) |*world, *s| {
+            try testing.expectEqual(@as(usize, 0), world.faults);
+            var used: usize = 0;
+            for (s.handles) |slot| used += @intFromBool(slot.what != .nothing);
+            try testing.expectEqual(used, world.count());
+        }
+        if (ends[0]) |err| {
+            switch (err) {
+                error.Canceled => driver.hit("server-canceled"),
+                error.MalformedPacket => driver.hit("server-malformed"),
+                error.PacketTooLong => driver.hit("server-too-long"),
+                error.UnsupportedVersion => driver.hit("server-version"),
+                else => driver.hit("server-other-error"),
+            }
+            if (exact) try testing.expect(err == error.Canceled or (round == 0 and err == error.UnsupportedVersion));
+            var nothing: []const u8 = "";
+            try testing.expectError(error.SessionBroken, servers[0].feed(&nothing, &outs[0]));
+            break;
+        }
+        const answer = outs[0].buffered();
+        if (!exact or round == 0) {
+            if (answer.len == 0) driver.hit("server-waits");
+            continue;
+        }
+        try testing.expectEqual(answer.len - 4, std.mem.readInt(u32, answer[0..4], .big));
+        try testing.expect(answer.len <= 34000);
+        const got = try wire.parseResponse(answer[4..]);
+        try testing.expectEqual(@as(u32, @intCast(round)), got.id);
+        const refused = got.response == .status and got.response.status.code != .ok;
+        if (!refused) try testing.expectEqual(wire.Request.answer(request), std.meta.activeTag(got.response));
+        if (bare) {
+            if (request != .limits) try testing.expect(refused);
+            driver.hit("server-bare");
+            continue;
+        }
+        if (held) |i| {
+            if (!known[i].open) {
+                try testing.expect(refused);
+                driver.hit("server-stale-handle");
+            } else switch (request) {
+                .close => known[i].open = false,
+                .readdir => if (got.response == .names) {
+                    try testing.expect(known[i].dir);
+                    try testing.expect(got.response.names.count != 0 and got.response.names.count <= sftp.Server.max_names);
+                    driver.hit("server-names");
+                },
+                .read => |q| if (got.response == .data) {
+                    try testing.expect(!known[i].dir and got.response.data.len <= @min(q.len, options.max_read));
+                    driver.hit("server-data");
+                },
+                else => if (!refused) driver.hit("server-handle-used"),
+            }
+        } else if (withHandle(request, "") != null) {
+            try testing.expect(refused);
+            driver.hit("server-made-up-handle");
+        }
+        if (got.response == .handle) {
+            const handle = got.response.handle;
+            try testing.expectEqual(@as(usize, 8), handle.len);
+            for (known[0..known_len]) |k| try testing.expect(!std.mem.eql(u8, &k.handle, handle));
+            known[known_len] = .{ .handle = handle[0..8].*, .open = true, .dir = request == .opendir };
+            known_len += 1;
+        } else if (request == .open and worlds[0].count() == options.max_handles) driver.hit("server-table-full");
+    }
+    while (ready != 0) {
+        ready -= 1;
+        servers[ready].deinit();
+        try testing.expectEqual(@as(usize, 0), worlds[ready].count());
+        try testing.expectEqual(@as(usize, 0), worlds[ready].faults);
+    }
+}
+
 // ── drivers ─────────────────────────────────────────────────────────────────
 
 fn codecSmith(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -467,6 +797,13 @@ fn transferSmith(_: void, smith: *std.testing.Smith) anyerror!void {
     try transferHarness(ScriptSource, &src, testing.allocator);
 }
 
+fn serverSmith(_: void, smith: *std.testing.Smith) anyerror!void {
+    var script: [1024]u8 = undefined;
+    const len = smith.slice(&script);
+    var src: ScriptSource = .init(script[0..len]);
+    try serverHarness(ScriptSource, &src, testing.allocator);
+}
+
 fn seeded(comptime harness: anytype, seeds: usize) !void {
     for (0..seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
@@ -487,12 +824,16 @@ test "fuzz: session" {
 test "fuzz: transfers" {
     try testing.fuzz({}, transferSmith, .{});
 }
+test "fuzz: server" {
+    try testing.fuzz({}, serverSmith, .{});
+}
 
 test "fuzz driver: SFTP_FUZZ" {
     try driver.runAll(.{
         .{ codecHarness, driver.Options{ .prefix = "SFTP_FUZZ", .name = "codec" } },
         .{ sessionHarness, driver.Options{ .prefix = "SFTP_FUZZ", .name = "session", .scale = 2 } },
         .{ transferHarness, driver.Options{ .prefix = "SFTP_FUZZ", .name = "transfers", .scale = 20 } },
+        .{ serverHarness, driver.Options{ .prefix = "SFTP_FUZZ", .name = "server", .scale = 4 } },
     });
 }
 
@@ -500,4 +841,5 @@ test "fuzz harnesses over a few hundred seeds each" {
     try seeded(codecHarness, 1000);
     try seeded(sessionHarness, 500);
     try seeded(transferHarness, 200);
+    try seeded(serverHarness, 500);
 }

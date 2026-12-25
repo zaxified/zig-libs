@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — A server: `Server` (`feed` without I/O, `serve` over a
+  reader and a writer) over a `FileSystem`, a table of functions of the
+  caller's; `DirectoryFs`, one local directory and nothing outside of it,
+  read-only if wanted; `writeLongName`. `ChannelStream` also takes the server's
+  channel of `ssh`. `meta.role` is now `.both`.
 - **2026-12-25** — New module: SFTP version 3 for clients with OpenSSH's
   extensions, over any byte stream: the codec both ways, a session without I/O,
   a blocking client with pipelined, resumable downloads and uploads.

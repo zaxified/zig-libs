@@ -1,6 +1,6 @@
 # sftp
 
-**SFTP** for clients: version 3 of the protocol (draft-ietf-secsh-filexfer-02,
+**SFTP**, client and server: version 3 of the protocol (draft-ietf-secsh-filexfer-02,
 what OpenSSH speaks) and OpenSSH's extensions, over any stream of octets. No
 dependencies.
 
@@ -13,10 +13,16 @@ dependencies.
   know: `posix-rename`, `statvfs`, `fstatvfs`, `hardlink`, `fsync`, `lsetstat`,
   `limits`, `expand-path` (all `@openssh.com`), `copy-data`, `home-directory`;
   any other with `Client.extended`.
+- **A server** over a file system you supply as a table of functions, or over
+  one directory on disk (`DirectoryFs`), which it does not leave: not by `..`,
+  not by a link, not when a name is swapped for a link during a request. What a
+  client can cost is fixed at the start.
 - **Layers** you can take one by one: `wire` (every packet, both ways),
   `Session` (requests and answers, no I/O), `Download` and `Upload` (one
-  transfer, no I/O), `Client` (blocking calls over a `Reader` and a `Writer`).
-- **Platform:** any. **Role:** client. **Concurrency:** one owner.
+  transfer, no I/O), `Client` (blocking calls over a `Reader` and a `Writer`);
+  `Server.feed` (octets in, answers out) and `Server.serve` (the loop).
+- **Platform:** any; `DirectoryFs` not Windows and WASI. **Role:** client and
+  server. **Concurrency:** one owner.
 
 ## Use
 
@@ -45,6 +51,41 @@ while (try client.readDir(&dir)) |entry| std.debug.print("{s}\n", .{entry.name})
 The client needs nothing of SSH: the two pipes of `ssh -s host sftp` or of
 `sftp-server` itself will do. A whole program without a network, server
 included: [`example/main.zig`](example/main.zig).
+
+### A server
+
+A directory, on a channel of the module `ssh` whose client asked for the
+subsystem `sftp` (`request` is the `channel_request` of `ServerConn.next`):
+
+```zig
+var root = try std.Io.Dir.cwd().openDir(io, "/srv/files", .{});
+defer root.close(io);
+var fs: sftp.DirectoryFs = try .init(gpa, io, root, .{ .read_only = true });
+
+var server: sftp.Server = try .init(gpa, fs.fileSystem(), .{});
+defer server.deinit();
+var stream: sftp.ChannelStream(ssh.serverconn.Channel) = .init(request.channel.?, &read_buffer, &write_buffer);
+try server.serve(&stream.reader, &stream.writer); // until the client closes
+```
+
+Any other pair of `Reader` and `Writer` will do; without them, hand
+`server.feed` octets as they come. One request is served at a time, and answers
+go out in the order of the requests.
+
+**Your own file system** is a `FileSystem`: a context and a table of functions
+with paths as the client sent them. A function you leave out is an operation
+the server refuses as unsupported, and does not announce. The example has one
+of six functions.
+
+**`DirectoryFs`** shows the client the directory as `/`. A link that stays
+inside works; one that is absolute or climbs out is `PermissionDenied`, and the
+client cannot make one. Only regular files are opened. Setuid, setgid and
+sticky bits and changes of the owner are off unless you allow them. On Windows
+and WASI `init` returns `UnsupportedPlatform`. It does not replace a user of
+its own for the process, and it does not limit how much a client may store:
+quotas are the file system's.
+
+### More about the client
 
 **When the server says no**, the call returns an error named after its code
 (`NoSuchFile`, `PermissionDenied`, `RemoteFailure`, …), and
@@ -91,12 +132,12 @@ send. Set `length` when that matters.
 
 ## Not provided
 
-A server (the codec writes and reads both sides), sharing one client between
-threads, `Reader`/`Writer` over an open remote file, walking or deleting trees,
+Sharing one client between threads, `Reader`/`Writer` over an open remote file,
+walking or deleting trees, `copy-data` and `statvfs` of a served directory,
 later drafts of the protocol. SPEC.md has the reasons and the plans.
 
 Provenance: clean-room from draft-ietf-secsh-filexfer-02 and section 4 of
 OpenSSH's `PROTOCOL`. [pkg/sftp](https://github.com/pkg/sftp) (BSD-2-Clause) is
 the reference whose surface was studied, with
 [russh-sftp](https://github.com/AspectUnk/russh-sftp) (Apache-2.0) beside it; no
-source was ported. OpenSSH's `sftp-server` is a black-box oracle.
+source was ported. OpenSSH's `sftp-server` and `sftp` are black-box oracles.

@@ -674,12 +674,15 @@ pub const Names = struct {
     /// Lays `entries` out in `buffer`, for an answer.
     pub fn encode(buffer: []u8, entries: []const Entry) error{NoSpaceLeft}!Names {
         var w: Writer = .fixed(buffer);
-        for (entries) |e| {
-            writeString(&w, e.name) catch return error.NoSpaceLeft;
-            writeString(&w, e.long_name) catch return error.NoSpaceLeft;
-            e.attributes.write(&w) catch return error.NoSpaceLeft;
-        }
+        for (entries) |e| append(&w, e) catch return error.NoSpaceLeft;
         return .{ .count = @intCast(entries.len), .bytes = w.buffered() };
+    }
+
+    /// One more entry of `bytes`.
+    pub fn append(w: *Writer, e: Entry) Writer.Error!void {
+        try writeString(w, e.name);
+        try writeString(w, e.long_name);
+        try e.attributes.write(w);
     }
 };
 

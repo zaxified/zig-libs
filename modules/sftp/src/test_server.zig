@@ -2,7 +2,8 @@
 
 //! A server in memory for the tests and the fuzz harnesses, joined to a client
 //! by a Reader and a Writer: what the client flushes is served when it reads.
-//! It can be told to answer out of order, in short pieces, or with a no.
+//! It can be told to answer out of order, in short pieces, or with a no: what
+//! `sftp.Server` never does, and a client has to bear.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

@@ -2,9 +2,10 @@
 
 //! A file up, down and half of it again, and a name that must not be believed.
 //!
-//! To run without a network the client talks to a server of forty lines in
-//! this file, which holds one file and is made of the module's codec. Over
-//! SSH, reader and writer are those of a `ChannelStream`; see the README.
+//! To run without a network the client talks to the module's `Server` in the
+//! same thread, over a file system in this file that holds one file. A
+//! directory on disk is served by `DirectoryFs` instead. Over SSH, reader and
+//! writer are those of a `ChannelStream`; see the README.
 
 const std = @import("std");
 const sftp = @import("sftp");
@@ -18,11 +19,15 @@ pub fn main() !void {
     defer if (da.deinit() != 0) @panic("leak");
     const gpa = da.allocator();
 
-    var buffer: [4096]u8 = undefined;
-    var server: OneFile = .init(gpa, &buffer);
+    var one: OneFile = .{ .gpa = gpa };
+    defer one.data.deinit(gpa);
+    var server: sftp.Server = try .init(gpa, .{ .context = &one, .vtable = &OneFile.vtable }, .{});
     defer server.deinit();
+    var buffer: [4096]u8 = undefined;
+    var link: Link = .init(gpa, &server, &buffer);
+    defer link.deinit();
 
-    var client: sftp.Client = try .init(gpa, &server.reader, &server.requests.writer, .{});
+    var client: sftp.Client = try .init(gpa, &link.reader, &link.requests.writer, .{});
     defer client.deinit();
 
     // Up: from any reader. The requests go out without waiting for each other.
@@ -60,76 +65,101 @@ pub fn main() !void {
     must(refused == 1, @src());
 }
 
-/// The far side: answers when it is read from.
+/// What the client may do here: an operation that is not in `vtable` the
+/// server refuses as unsupported.
 const OneFile = struct {
     gpa: std.mem.Allocator,
+    data: std.ArrayList(u8) = .empty,
+    listed: usize = 0,
+
+    const Error = sftp.FileSystem.Error;
+    const vtable: sftp.FileSystem.VTable = .{
+        .open = open,
+        .read = read,
+        .write = write,
+        .stat = stat,
+        .openDir = openDir,
+        .nextEntry = nextEntry,
+    };
+
+    fn self(context: *anyopaque) *OneFile {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn open(_: *anyopaque, path: []const u8, _: sftp.OpenFlags, _: sftp.Attributes) Error!usize {
+        return if (std.mem.eql(u8, path, "fox")) 0 else error.NoSuchFile;
+    }
+
+    fn read(context: *anyopaque, _: usize, buffer: []u8, offset: u64) Error!usize {
+        const data = self(context).data.items;
+        const rest = data[@intCast(@min(offset, data.len))..];
+        const n = @min(buffer.len, rest.len);
+        @memcpy(buffer[0..n], rest[0..n]);
+        return n;
+    }
+
+    fn write(context: *anyopaque, _: usize, data: []const u8, offset: u64) Error!void {
+        const s = self(context);
+        if (offset != s.data.items.len) return error.RemoteFailure;
+        s.data.appendSlice(s.gpa, data) catch return error.NoSpaceLeft;
+    }
+
+    fn stat(context: *anyopaque, path: []const u8) Error!sftp.Attributes {
+        _ = try open(context, path, .{}, .{});
+        return .{ .size = self(context).data.items.len };
+    }
+
+    fn openDir(context: *anyopaque, _: []const u8) Error!usize {
+        self(context).listed = 0;
+        return 0;
+    }
+
+    fn nextEntry(context: *anyopaque, _: usize) Error!?sftp.Entry {
+        const s = self(context);
+        defer s.listed += 1;
+        return switch (s.listed) {
+            0 => .{ .name = "fox", .attributes = .{ .size = s.data.items.len } },
+            // A server can say anything.
+            1 => .{ .name = "../../.profile" },
+            else => null,
+        };
+    }
+};
+
+/// Client and server in one thread: what the client has written is served
+/// when it reads. Between two processes this is `Server.serve`.
+const Link = struct {
+    server: *sftp.Server,
     requests: std.Io.Writer.Allocating,
     answers: std.Io.Writer.Allocating,
     sent: usize = 0,
-    listed: bool = false,
-    file: std.ArrayList(u8) = .empty,
     reader: std.Io.Reader,
 
-    fn init(gpa: std.mem.Allocator, buffer: []u8) OneFile {
+    fn init(gpa: std.mem.Allocator, server: *sftp.Server, buffer: []u8) Link {
         return .{
-            .gpa = gpa,
+            .server = server,
             .requests = .init(gpa),
             .answers = .init(gpa),
             .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 },
         };
     }
 
-    fn deinit(s: *OneFile) void {
-        s.requests.deinit();
-        s.answers.deinit();
-        s.file.deinit(s.gpa);
+    fn deinit(l: *Link) void {
+        l.requests.deinit();
+        l.answers.deinit();
     }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const s: *OneFile = @alignCast(@fieldParentPtr("reader", r));
-        if (s.sent == s.answers.written().len) {
-            s.answers.clearRetainingCapacity();
-            s.sent = 0;
-            var rest: []const u8 = s.requests.written();
-            while (rest.len != 0) {
-                const len = std.mem.readInt(u32, rest[0..4], .big);
-                s.answer(rest[4..][0..len]) catch return error.ReadFailed;
-                rest = rest[4 + len ..];
-            }
-            s.requests.clearRetainingCapacity();
+        const l: *Link = @alignCast(@fieldParentPtr("reader", r));
+        if (l.sent == l.answers.written().len) {
+            l.answers.clearRetainingCapacity();
+            l.sent = 0;
+            var octets: []const u8 = l.requests.written();
+            while (l.server.feed(&octets, &l.answers.writer) catch return error.ReadFailed) {}
+            l.requests.clearRetainingCapacity();
         }
-        const n = try w.write(limit.sliceConst(s.answers.written()[s.sent..]));
-        s.sent += n;
+        const n = try w.write(limit.sliceConst(l.answers.written()[l.sent..]));
+        l.sent += n;
         return n;
-    }
-
-    fn answer(s: *OneFile, body: []const u8) !void {
-        const w = &s.answers.writer;
-        const max = 34000;
-        if (sftp.wire.parseInit(body)) |_| return sftp.wire.writeVersion(w, max, .{}) else |_| {}
-        const got = try sftp.wire.parseRequest(body);
-        var buf: [256]u8 = undefined;
-        const response: sftp.Response = switch (got.request) {
-            .open, .opendir => .{ .handle = "1" },
-            .write => |q| response: {
-                if (q.offset != s.file.items.len) break :response .{ .status = .{ .code = .failure } };
-                try s.file.appendSlice(s.gpa, q.data);
-                break :response .{ .status = .{ .code = .ok } };
-            },
-            .read => |q| if (q.offset < s.file.items.len)
-                .{ .data = s.file.items[@intCast(q.offset)..][0..@min(q.len, s.file.items.len - q.offset)] }
-            else
-                .{ .status = .{ .code = .eof } },
-            .readdir => if (s.listed) .{ .status = .{ .code = .eof } } else response: {
-                s.listed = true;
-                break :response .{ .names = try .encode(&buf, &.{
-                    .{ .name = "fox", .attributes = .{ .size = s.file.items.len } },
-                    .{ .name = "../../.profile" },
-                }) };
-            },
-            .close => .{ .status = .{ .code = .ok } },
-            else => .{ .status = .{ .code = .no_such_file, .message = "never heard of it" } },
-        };
-        try sftp.wire.writeResponse(w, max, got.id, response);
     }
 };
