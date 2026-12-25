@@ -183,6 +183,7 @@ pub const KeyRing = struct {
     }
 
     /// Wipes both directions of a level (RFC 9001 §4.9).
+    // secret-api-ok: it only wipes, in place; no key enters the frame.
     pub fn discard(k: *KeyRing, level: Level) void {
         const had = (k.have[0] | k.have[1]) & bit(level) != 0;
         k.have[0] &= ~bit(level);
