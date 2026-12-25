@@ -2020,12 +2020,6 @@ const SseAdapter = struct {
         return self.started;
     }
 
-    fn hasQueued(self: *SseAdapter) bool {
-        lockSpin(&self.lock);
-        defer self.lock.unlock();
-        return !self.failed and self.queue.items.len != 0;
-    }
-
     /// Put everything queued on the response. May wait for the client for as
     /// long as the server lets it: never under `Transport.lock`, and from one
     /// thread at a time.
@@ -2126,9 +2120,14 @@ const Feeder = struct {
     /// Silence on the stream after which a comment is written; null = never.
     interval: ?std.Io.Duration = null,
     task: ?std.Io.Future(void) = null,
-    /// Set by `wake` and `stop`, reset by the task alone.
+    /// Set by `wake` and `stop` after what they have to tell is stored, reset
+    /// by the task alone before it looks. What it looks at is shared under
+    /// `adapter.lock`, which is what makes the two agree: `reset` is a plain
+    /// store and a later load can overtake it. Under the lock either `next`
+    /// sees what was stored, or the reset came before the `set`.
     news: std.Io.Event = .unset,
-    done: std.atomic.Value(bool) = .init(false),
+    /// Under `adapter.lock`.
+    done: bool = false,
 
     fn init(t: *const Transport, req: *const http.Server.Request, adapter: *SseAdapter) Feeder {
         adapter.progress_limit = t.listen_queue_bytes;
@@ -2181,23 +2180,36 @@ const Feeder = struct {
     fn stop(f: *Feeder) void {
         f.adapter.feeder = null;
         if (f.task) |*task| {
-            f.done.store(true, .release);
+            {
+                lockSpin(&f.adapter.lock);
+                defer f.adapter.lock.unlock();
+                f.done = true;
+            }
             f.news.set(f.io.?);
             task.await(f.io.?);
             f.task = null;
         }
     }
 
+    fn next(f: *Feeder) enum { stop, write, wait } {
+        lockSpin(&f.adapter.lock);
+        defer f.adapter.lock.unlock();
+        if (f.done) return .stop;
+        return if (!f.adapter.failed and f.adapter.queue.items.len != 0) .write else .wait;
+    }
+
     fn run(f: *Feeder, io: std.Io) void {
         var last = std.Io.Clock.awake.now(io);
         while (true) {
             f.news.reset();
-            // After the reset: what comes from here on wakes the wait below.
-            if (f.done.load(.acquire)) return;
-            if (f.adapter.hasQueued()) {
-                f.adapter.writeOut();
-                last = std.Io.Clock.awake.now(io);
-                continue;
+            switch (f.next()) {
+                .stop => return,
+                .write => {
+                    f.adapter.writeOut();
+                    last = std.Io.Clock.awake.now(io);
+                    continue;
+                },
+                .wait => {},
             }
             const interval = f.interval orelse {
                 f.news.waitUncancelable(io);
