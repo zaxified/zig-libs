@@ -325,6 +325,22 @@ const Pending = struct {
         return p.body.items[p.read_pos..];
     }
 
+    /// Forget the octets before `read_pos`, once they are at least half of the
+    /// buffer: what moves is then never longer than what was read. Waiting for
+    /// the reader to catch up is not enough, it may never do.
+    fn reclaim(p: *Pending) void {
+        const rest = p.body.items.len - p.read_pos;
+        if (p.read_pos < rest) return;
+        p.dropRead();
+    }
+
+    fn dropRead(p: *Pending) void {
+        const rest = p.unread().len;
+        std.mem.copyForwards(u8, p.body.items[0..rest], p.unread());
+        p.body.shrinkRetainingCapacity(rest);
+        p.read_pos = 0;
+    }
+
     fn deinit(p: *Pending, gpa: Allocator) void {
         if (p.headers) |*hl| hl.deinit(gpa);
         if (p.trailers) |*hl| hl.deinit(gpa);
@@ -768,12 +784,7 @@ pub const Session = struct {
         const n = @min(buf.len, src.len);
         @memcpy(buf[0..n], src[0..n]);
         p.read_pos += n;
-        // Fully drained: reclaim the buffer instead of letting a long
-        // download accumulate behind the cursor.
-        if (p.read_pos == p.body.items.len) {
-            p.body.clearRetainingCapacity();
-            p.read_pos = 0;
-        }
+        p.reclaim();
         s.grantConsumed(sid, n);
         return n;
     }
@@ -847,6 +858,7 @@ pub const Session = struct {
     pub fn awaitResponseCapped(s: *Session, stream_id: u31, max_body: ?u64) Error!Response {
         const head = try s.awaitHead(stream_id);
         const status = head.status;
+        s.streams.getPtr(stream_id).?.dropRead(); // `readBody` had that
         // Consume in place: the per-stream buffer *is* the accumulator, so
         // this costs no copy — only the read cursor advances, which is what
         // grants the window credit back.
@@ -2457,6 +2469,48 @@ test "h2 client: what is kept unread is one window for each request, whatever th
     try peer.fromClient(&out);
     try testing.expectEqual(s.conn.conn_recv_window + s.conn.conn_pad_owed, @as(i64, (Options{}).connection_window));
     try testing.expectEqual(s.conn.conn_recv_window, conn.conn_send_window);
+}
+
+test "h2 client: a reader that never catches up does not make the buffer grow with the body" {
+    const gpa = testing.allocator;
+    const w = h2.default_initial_window_size;
+    var in: Reader = .fixed("");
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var s: Session = try .init(gpa, &in, &out.writer, .{});
+    defer s.deinit();
+    const sid = try s.request(.get, "/big", .{ .authority = "t" });
+    var peer: Peer = try .init(&out.writer);
+    defer peer.deinit();
+    var pattern: [w + 251]u8 = undefined;
+    for (&pattern, 0..) |*b, i| b.* = @intCast(i % 251);
+    try peer.srv.conn.sendHeaders(&peer.srv.wire, sid, &ok_fields, false);
+    try peer.srv.conn.sendData(&peer.srv.wire, sid, pattern[0..w], false);
+    try peer.toClient(&in);
+    var sent: usize = w;
+    var read: usize = 0;
+    var most: usize = 0;
+    var rbuf: [5000]u8 = undefined;
+    for (0..200) |_| {
+        const n = try s.readBody(sid, &rbuf);
+        try testing.expectEqualSlices(u8, pattern[read % 251 ..][0..n], rbuf[0..n]);
+        read += n;
+        most = @max(most, s.streams.getPtr(sid).?.body.items.len);
+        // The server fills the window up again before the next read.
+        try peer.fromClient(&out.writer);
+        try peer.srv.conn.sendData(&peer.srv.wire, sid, pattern[sent % 251 ..][0..n], false);
+        sent += n;
+        try peer.toClient(&in);
+        try s.pump();
+    }
+    try testing.expect(most <= 3 * @as(usize, w));
+    // Collecting what is left gives that, not what was read before.
+    try peer.srv.conn.sendData(&peer.srv.wire, sid, "", true);
+    try peer.toClient(&in);
+    var res = try s.awaitResponse(sid);
+    defer res.deinit(gpa);
+    try testing.expectEqual(sent - read, res.body.len);
+    try testing.expectEqualSlices(u8, pattern[read % 251 ..][0..1000], res.body[0..1000]);
 }
 
 test "h2 client: a peer that shuts the send window mid-body, then reopens it (offline)" {
