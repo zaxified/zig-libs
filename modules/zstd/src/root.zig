@@ -765,6 +765,7 @@ test {
     _ = @import("dict_builder.zig");
     _ = @import("zdict.zig");
     _ = @import("dict_golden_test.zig");
+    _ = @import("test_long.zig");
     _ = @import("sweep_enc_test.zig");
     _ = @import("upstream160_test.zig");
 }

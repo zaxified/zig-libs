@@ -8,6 +8,7 @@ const std = @import("std");
 const zstd = @import("root.zig");
 const match = @import("match.zig");
 const corpus = @import("testdata/corpus.zig");
+const long = @import("test_long.zig");
 
 const gpa = std.testing.allocator;
 
@@ -71,12 +72,13 @@ test "block_asm: the same frames as the Zig loops over the corpus and the loops'
     defer match.setBlockAsmForTest(true);
     const entries0 = match.blockAsmEntriesForTest();
     var frames: usize = 0;
-    for (corpus.cases) |case| {
+    for (corpus.cases, 0..) |case, case_i| {
         if (case.len > 300_000) continue;
-        const src = try gpa.alloc(u8, case.len);
-        defer gpa.free(src);
-        corpus.generate(case, src);
-        for (option_sets) |opts| {
+        const src = try corpus.cached(case_i);
+        for (option_sets, 0..) |opts, set_i| {
+            // Short run: a large input takes every fourth parameter set, in
+            // turn, so each set still meets many of them.
+            if (!long.on() and case.len > 40_000 and (case_i + set_i) % 4 != 0) continue;
             try expectSame(src, opts);
             frames += 1;
         }

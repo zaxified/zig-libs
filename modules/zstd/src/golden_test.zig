@@ -23,6 +23,7 @@ const std = @import("std");
 const zstd = @import("root.zig");
 const frame = @import("frame.zig");
 const corpus = @import("testdata/corpus.zig");
+const long = @import("test_long.zig");
 const goldens = @import("testdata/goldens.zig");
 
 fn find(case: []const u8, level: i32, checksum: bool) ?goldens.Golden {
@@ -45,6 +46,21 @@ test "every covered corpus combination has a golden row, and nothing else does" 
     try std.testing.expectEqual(n, goldens.rows.len);
 }
 
+/// The rows the default run compresses; the long form runs every one.
+/// Cases up to 40 000 bytes and cases held at chosen levels only run whole.
+/// A larger case runs each level on every third case (so each level still meets
+/// each size tier, on many cases), with the checksum on every other one (the
+/// trailer and one header bit are all it changes). A case found by a seed search
+/// (`seed != 0`) keeps every level below the optimal parsers, without the
+/// checksum: it was found for one boundary at one of them.
+fn inShortRun(case: corpus.Case, case_i: usize, level_i: usize, level: i32, ck: bool) bool {
+    if (case.only_levels.len != 0 or case.len <= 40_000) return true;
+    if (case.seed != 0 and level < corpus.opt_level_min) return !ck;
+    if ((case_i + level_i) % 3 != 0) return false;
+    if (level >= corpus.opt_level_min) return true;
+    return ck == (((case_i + level_i) / 3) % 2 == 1);
+}
+
 test "output is byte-identical to libzstd 1.6.0 on the whole corpus, and decodes back" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -54,16 +70,15 @@ test "output is byte-identical to libzstd 1.6.0 on the whole corpus, and decodes
     var ctx: frame.Compressor = .initEmpty(gpa);
     defer ctx.deinit();
     var frames: u32 = 0;
-    for (corpus.cases) |case| {
-        const src = try gpa.alloc(u8, case.len);
-        defer gpa.free(src);
-        corpus.generate(case, src);
+    for (corpus.cases, 0..) |case, case_i| {
+        const src = try corpus.cached(case_i);
         const dst = try gpa.alloc(u8, zstd.compressBound(src.len));
         defer gpa.free(dst);
         const back = try gpa.alloc(u8, src.len + 1);
         defer gpa.free(back);
-        for (corpus.levels) |level| for ([_]bool{ false, true }) |ck| {
+        for (corpus.levels, 0..) |level, level_i| for ([_]bool{ false, true }) |ck| {
             if (!corpus.covered(case, level, ck)) continue;
+            if (!long.on() and !inShortRun(case, case_i, level_i, level, ck)) continue;
             const g = find(case.name, level, ck).?;
             var corrections: [2]u32 = .{ 0, 0 };
             const n = try ctx.compressFrame(dst, src, .{
@@ -112,14 +127,8 @@ test "corpus inputs are the ones the goldens were made from" {
     // Pins the generator itself: if it drifted, every golden above would fail
     // for a reason that has nothing to do with the encoder. The digest is
     // `sha256sum` over the recipe's corpus files concatenated in case order.
-    const gpa = std.testing.allocator;
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
-    for (corpus.cases) |case| {
-        const buf = try gpa.alloc(u8, case.len);
-        defer gpa.free(buf);
-        corpus.generate(case, buf);
-        h.update(buf);
-    }
+    for (0..corpus.cases.len) |i| h.update(try corpus.cached(i));
     const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
     try std.testing.expectEqualStrings("bf2543532067464a8aed643b721b0d51cc246e3e26338d0fccc2d957575e4a46", &hex);
 }
