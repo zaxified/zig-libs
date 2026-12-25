@@ -5414,6 +5414,11 @@ pub const ResponseWriter = struct {
     /// calls it after the handler, so handlers may omit it. Does not flush
     /// `out`. What is written behind it fails, or goes nowhere if there is no
     /// body.
+    ///
+    /// Fails if a write or a flush of a chunked or compressed response failed
+    /// before, whether the handler looked or not: octets are missing, and the
+    /// client has to see that. Over HTTP/1.1 the connection closes without the
+    /// last chunk, over HTTP/2 and HTTP/3 the stream is reset.
     pub fn end(rw: *ResponseWriter) Writer.Error!void {
         // Before `ended`: a handler that swallows this error and returns must
         // not leave the serving loop with a response that looks finished.
@@ -5425,6 +5430,7 @@ pub const ResponseWriter = struct {
         rw.ended = true;
         errdefer rw.failed = true;
         defer rw.complete = true;
+        if (rw.lostOctets()) return error.WriteFailed;
         // Trailers with no trailer section to put them in. `declareTrailer`
         // and `setTrailer` reject every framing that cannot carry one, so
         // the only way to get here is to declare trailers and *then* make
@@ -6023,7 +6029,7 @@ pub const ResponseWriter = struct {
 
     fn drainFn(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const rw: *ResponseWriter = @alignCast(@fieldParentPtr("interface", w));
-        if (rw.complete and rw.body != .discard) return error.WriteFailed;
+        if (rw.body != .discard and (rw.complete or rw.lostOctets())) return error.WriteFailed;
         if (rw.body == .buffering) try rw.beginStreaming();
         if (rw.body_tap) |t| tapDrain(t, w.buffered(), data, splat);
         return drainSink(rw, w, data, splat) catch |err| {
@@ -6035,6 +6041,12 @@ pub const ResponseWriter = struct {
             rw.failed = true;
             return err;
         };
+    }
+
+    /// The client can tell by the missing last chunk, so that must not come.
+    /// The other framings count for themselves, or cannot say it.
+    fn lostOctets(rw: *const ResponseWriter) bool {
+        return rw.failed and (rw.body == .chunked or rw.body == .encoded);
     }
 
     fn drainSink(rw: *ResponseWriter, w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {

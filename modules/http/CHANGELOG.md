@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (server): a compressed or chunked response that lost octets does not end as a whole one.** When an encoder failed
+  (`EncoderProvider`, `Encoder`) and the handler ignored the error of `flush` or of a write, `end` wrote the last chunk (END_STREAM over
+  HTTP/2 and HTTP/3) all the same, and the client had a short body for a complete one. `ResponseWriter.end` fails now, and so does every
+  write in between: the connection closes without the last chunk, or the stream is reset. In every release that has `Encoder`.
 - **2026-12-25** — **Fix (server): `ResponseWriter.upgrade` that fails leaves the response as it was**, as documented, so a handler can
   still answer. Over HTTP/1.1, in every release that has it, `Connection: Upgrade` stayed on the next answer when there was no room for
   `Upgrade`. Over HTTP/2 and HTTP/3 (new since the last release) the fields stayed with the framer and the body was thrown away; a `flush`

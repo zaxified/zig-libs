@@ -302,6 +302,18 @@ pub const handlers = struct {
         try testing.expectError(error.WriteFailed, rw.flush());
     }
 
+    /// Its encoder loses "b"; it goes on as if that had worked.
+    pub fn losesOctets(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.setHeader("Content-Type", "text/plain");
+        try rw.writeAll("a");
+        try rw.flush();
+        try rw.writeAll("b");
+        try testing.expectError(error.WriteFailed, rw.flush());
+        rw.writeAll("c") catch {};
+        rw.flush() catch {};
+        rw.end() catch {};
+    }
+
     /// Goes on as if its own `end` had worked.
     pub fn endsShort(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.setHeader("Content-Length", "9");
@@ -413,6 +425,10 @@ pub const set = struct {
         o.compression = .{ .min_size = 1 };
         o.gzip_scratch = &scratch;
     }
+    pub fn lossy(o: *mux.Options) void {
+        compress(o);
+        o.encoder_provider = Lossy.provider();
+    }
     pub fn connect(o: *mux.Options) void {
         o.allow_connect = true;
     }
@@ -421,6 +437,36 @@ pub const set = struct {
 /// "hello" as a gzip member with one stored block.
 const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" ++ "\x01\x05\x00\xfa\xffhello" ++
     "\x86\xa6\x10\x36\x05\x00\x00\x00";
+
+/// A coding that changes nothing and whose second flush fails.
+const Lossy = struct {
+    var w: Writer = undefined;
+    var dst: *Writer = undefined;
+    var flushes: u32 = 0;
+
+    fn provider() Server.EncoderProvider {
+        return .init("lossy", &w, acquire, release);
+    }
+    fn acquire(_: *anyopaque) ?Server.Encoder {
+        return .{ .name = "lossy", .ctx = &w, .begin = begin, .finish = finish };
+    }
+    fn release(_: *anyopaque, _: Server.Encoder) void {}
+    fn begin(_: *anyopaque, to: *Writer, _: ?u64) Writer.Error!*Writer {
+        dst = to;
+        flushes = 0;
+        w = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .flush = flush } };
+        return &w;
+    }
+    fn drain(_: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        if (flushes == 1) return Writer.countSplat(data, splat);
+        return dst.writeSplat(data, splat);
+    }
+    fn flush(_: *Writer) Writer.Error!void {
+        flushes += 1;
+        if (flushes == 2) return error.WriteFailed;
+    }
+    fn finish(_: *anyopaque) Writer.Error!void {}
+};
 
 const gzip_too: F = .{ .name = "accept-encoding", .value = "gzip" };
 
@@ -456,6 +502,7 @@ pub const scenarios = [_]Scenario{
     .{ .name = "octets behind the end", .fields = get("/", &.{}), .handler = handlers.writesOn, .want = ":status=200 content-length=1 | x | end" },
     .{ .name = "octets behind the end of one in pieces", .fields = get("/pieces", &.{}), .handler = handlers.writesOn, .want = ":status=200 | x | end" },
     .{ .name = "an end that failed", .fields = get("/", &.{}), .handler = handlers.endsShort, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
+    .{ .name = "octets lost in the encoder", .fields = get("/", &.{.{ .name = "accept-encoding", .value = "lossy" }}), .handler = handlers.losesOctets, .set = set.lossy, .want = ":status=200 content-type=text/plain vary=Accept-Encoding content-encoding=lossy | a | reset internal", .want_h3 = ":status=200 content-type=text/plain vary=Accept-Encoding content-encoding=lossy | reset internal" },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
