@@ -125,6 +125,12 @@ pub const Site = struct {
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
         }
+        if (is(path, "/hints")) {
+            try rw.sendInterim(103, &.{ .{ .name = "link", .value = "</a.css>" }, .{ .name = "link", .value = "</b.css>" } });
+            try rw.sendInterim(102, &.{});
+            s.wait();
+            return rw.writeAll("done");
+        }
         if (is(path, "/refuse")) {
             // No body before a tunnel is taken, as over HTTP/1.1, and no waiting for one.
             var buf: [8]u8 = undefined;

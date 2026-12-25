@@ -166,6 +166,8 @@ pub const Exchange = struct {
     early_ok: bool = false,
     /// What went through its memory is zeroed.
     wipe: bool = false,
+    /// The caller wants the interim answers, too.
+    wants_interims: bool = false,
     /// The largest buffer for the body of the answer.
     buffer: u32 = 64 << 10,
 
@@ -189,6 +191,8 @@ pub const Exchange = struct {
     up_closed: bool = false,
     status: u16 = 0,
     head: ?HeaderList = null,
+    /// Those the caller has not taken yet. All of them came before `head`.
+    interims: std.ArrayList(HeaderList) = .empty,
     down: Ring = .{},
     /// What came whole together with the end of the connection, behind `down`.
     rest: std.ArrayList(u8) = .empty,
@@ -247,6 +251,8 @@ pub const Exchange = struct {
         }
         gpa.free(x.fields);
         if (x.head) |*h| h.deinit(gpa);
+        for (x.interims.items) |*h| h.deinit(gpa);
+        x.interims.deinit(gpa);
         if (x.trailers) |*t| t.deinit(gpa);
         gpa.destroy(x);
     }
@@ -562,4 +568,12 @@ test Ring {
     try testing.expectEqual(0, r.len);
     const none: Ring = .{};
     try testing.expectEqual(0, none.readable().len + none.writable().len);
+}
+
+test "interim responses nobody took go with the exchange" {
+    const gpa = std.testing.allocator;
+    const x = try gpa.create(Exchange);
+    x.* = .{ .gpa = gpa, .io = std.testing.io, .refs = .init(1) };
+    for (0..2) |_| try x.interims.append(gpa, .{ .fields = try gpa.alloc(Field, 1), .storage = try gpa.alloc(u8, 3) });
+    x.unref();
 }

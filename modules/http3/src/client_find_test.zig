@@ -95,6 +95,13 @@ pub const Origin = struct {
         return std.mem.print(&o.url_buf, "https://{s}:{d}/", .{ host, o.server.boundAddress().getPort() }) catch unreachable;
     }
 
+    /// What `answer` says over HTTP/3 at `port`. The system may give the server over UDP the number of the one over TCP:
+    /// then it is at the origin's own place, and there is no `alt-used`.
+    fn overH3(o: *Origin, buf: []u8, port: u16) []const u8 {
+        if (port == o.server.boundAddress().getPort()) return "h3  -";
+        return std.mem.print(buf, "h3  localhost:{d}", .{port}) catch unreachable;
+    }
+
     pub fn expect(o: *Origin, want: []const u8) !void {
         return o.expectWith(.get, "localhost", .{}, want);
     }
@@ -140,7 +147,7 @@ test "the first answer comes over TCP and says where HTTP/3 is; the next one com
         o.says("h2=\":1\", h3=\":{d}\"; ma=60", .{port});
         try o.expect(first);
         var buf: [64]u8 = undefined;
-        const over_h3 = try std.mem.print(&buf, "h3  localhost:{d}", .{port});
+        const over_h3 = o.overH3(&buf, port);
         try o.expect(over_h3);
         try o.expect(over_h3);
         try testing.expectEqual(1, o.h3.stats().connections_opened);
@@ -173,7 +180,7 @@ test "alt-svc in two lines, HTTP/3 in the second" {
         try o.expect(if (http2 == null) "h1  -" else "h2  -");
         var buf: [64]u8 = undefined;
         // The second time because the answer over HTTP/3 says it in two lines, too.
-        for (0..2) |_| try o.expect(try std.mem.print(&buf, "h3  localhost:{d}", .{s.address().getPort()}));
+        for (0..2) |_| try o.expect(o.overH3(&buf, s.address().getPort()));
         try testing.expectEqual(0, o.h3.stats().fallbacks);
     }
 }
@@ -273,7 +280,7 @@ test "a request that HTTP/3 cannot carry goes over TCP, and is no word against t
         break :blk o.alt;
     });
     var buf: [64]u8 = undefined;
-    const over_h3 = try std.mem.print(&buf, "h3  localhost:{d}", .{port});
+    const over_h3 = o.overH3(&buf, port);
     try o.expect(over_h3);
     // More than the server's SETTINGS allow.
     const long: [20_000]u8 = @splat('x');
@@ -330,7 +337,7 @@ test "a WebSocket goes over HTTP/3 to a server that takes it there, and over HTT
         }
         // It is no word against the server.
         var buf: [64]u8 = undefined;
-        try o.expect(try std.mem.print(&buf, "h3  localhost:{d}", .{port}));
+        try o.expect(o.overH3(&buf, port));
         try testing.expectEqual(1, o.h3.stats().connections_opened);
     }
 }
@@ -420,7 +427,7 @@ test "the filter of destinations has a word about the alternative, before its na
 
     var yes: Filter = .{ .refuse = false };
     var buf: [64]u8 = undefined;
-    try o.expectWith(.get, "localhost", .{ .redirect_filter = .{ .ctx = &yes, .allow = Filter.allow } }, try std.mem.print(&buf, "h3  localhost:{d}", .{port}));
+    try o.expectWith(.get, "localhost", .{ .redirect_filter = .{ .ctx = &yes, .allow = Filter.allow } }, o.overH3(&buf, port));
     try testing.expectEqual(1, Watched.asked.load(.acquire));
 }
 

@@ -432,6 +432,11 @@ caller waits like any other. The clock for falling back runs; a connection that 
 to the next address, to TCP, or to an error; one of another address that is up first takes it over; and early data
 that the server did not take leaves it at the head of the line.
 
+**Interim responses** (103 and the like) go to `http.Client.RequestOptions.interim` on the caller's thread, while it waits
+for the head: in their order, all before the head or the error that came behind them, and without a lock, since the hook may
+take its time. While a body goes out they wait, as over TCP. A request that is sent once more (425, or not begun with) has
+those of each try.
+
 **The pool** (`client_pool.zig`). One connection for each pair of an origin and the place where it is served; requests
 beyond the server's stream limit wait for a free one, at most `max_waiting` in all. A connection goes after `idle_ms`
 without a request; at the limit of connections the one idle for longest goes, and an own attempt at an address that does
@@ -485,7 +490,7 @@ lies in memory then, at most what the windows let in. Everything else fails with
 | sends nothing | `silence_ms` 30 s, with a PING each `keep_alive_ms` 10 s | the connection counts as lost |
 | lives, and does not answer | the caller's `total_timeout_ms`, `body_read_timeout_ms` | the request is cancelled, the connection stays |
 | does not finish the handshake | `handshake_ms` 10 s, `connect_timeout_ms`, `fallback_ms` | the next address, TCP, or an error |
-| interim answers without end | 8 | `MalformedResponse` |
+| interim answers without end | 8, each at most as large as any head; they lie in the exchange until the caller takes them, or not at all when he has no `interim` hook | `MalformedResponse` |
 | `Alt-Svc` | 256 origins, of each the first offer of HTTP/3 in all lines of the field, without memory for the others; good for a day when it names no age | the origin used longest ago is forgotten |
 
 The PING is not only for an idle connection. A client that only receives has no other way to show a server its new port
@@ -804,9 +809,6 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
-- **Client: interim responses to `http.Client.RequestOptions.interim`** (2026-12-25). Over TCP the hook has them; over HTTP/3
-  they are read past (`client_pool` counts them), because the exchange keeps the final head only. It needs a short list
-  there, which the waiting caller empties before the head. Size: S.
 - **Client: moving to another network** by its own will (migration): the connection survives a new port, not a new
   interface.
 - **Client: speed.** Not measured. A chain of certificates is checked on the worker, and again when a ticket is used: its

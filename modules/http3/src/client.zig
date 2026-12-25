@@ -543,6 +543,7 @@ const Trip = struct {
             .io = c.io,
             .refs = .init(1),
             .early_ok = early,
+            .wants_interims = req.interim != null,
             .wipe = t.hc.options.wipe_buffers,
             .buffer = c.options.buffer,
             .read_timeout_ms = req.body_read_timeout_ms,
@@ -668,7 +669,18 @@ const Trip = struct {
         while (true) {
             x.acquire();
             defer x.release();
-            while (x.head == null) {
+            while (true) {
+                // In the order in which they came, and before whatever came behind them.
+                if (x.interims.items.len != 0) {
+                    var list = x.interims.orderedRemove(0);
+                    // The caller may take its time.
+                    x.release();
+                    defer x.acquire();
+                    defer list.deinit(c.gpa);
+                    try t.tellInterim(list.fields);
+                    continue;
+                }
+                if (x.head != null) return .head;
                 if (x.failure) |err| {
                     if (x.unprocessed) return .{ .unprocessed = err };
                     // It may have been carried out, so it is not asked again. The next ones go another way.
@@ -679,11 +691,29 @@ const Trip = struct {
                 if (x.stage != .sent) break;
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
                 try x.park(t.total);
-            } else return .head;
+            }
             x.release();
             defer x.acquire();
             if (try t.toBeSent(x)) |a| return a;
         }
+    }
+
+    /// `http.Client.RequestOptions.interim`, as over HTTP/2: the head as text of HTTP/1.1, without what only HTTP/3 has.
+    fn tellInterim(t: *Trip, fields: []const qpack.Field) Error!void {
+        const hook = t.req.interim.?;
+        const gpa = t.c.gpa;
+        var need: usize = 0;
+        for (fields[1..]) |f| need += f.name.len + f.value.len + 4;
+        const buf = try gpa.alloc(u8, need);
+        defer {
+            if (t.hc.options.wipe_buffers) std.crypto.secureZero(u8, buf);
+            gpa.free(buf);
+        }
+        // The session has checked names, values and the status, so nothing in there ends a line.
+        var text: Text = .{ .free = buf };
+        for (fields[1..]) |f| _ = text.print("{s}: {s}\r\n", .{ f.name, f.value });
+        const status = std.fmt.parseInt(u16, fields[0].value, 10) catch unreachable;
+        hook.received(hook.ctx, &.{ .status = status, .reason = http.Server.reasonPhrase(status), .http1_0 = false, .header_block = buf });
     }
 
     /// Until the head of the request is out, over a connection that is up: null. Else nothing was sent, and nothing will

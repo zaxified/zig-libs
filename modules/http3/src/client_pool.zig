@@ -726,9 +726,18 @@ pub fn Pool(comptime E: type) type {
             // The session has checked it: three digits, in front.
             const status = std.fmt.parseInt(u16, fields.fields[0].value, 10) catch unreachable;
             if (status < 200) {
-                fields.deinit(p.gpa);
                 x.interim_heads += 1;
-                if (x.interim_heads > max_interim_heads) p.abort(pl, x, error.MalformedResponse);
+                if (x.interim_heads <= max_interim_heads and x.wants_interims) {
+                    x.acquire();
+                    defer x.release();
+                    if (x.interims.append(p.gpa, fields)) {
+                        x.ring();
+                        return;
+                    } else |_| {}
+                }
+                fields.deinit(p.gpa);
+                if (x.interim_heads > max_interim_heads) return p.abort(pl, x, error.MalformedResponse);
+                if (x.wants_interims) p.abort(pl, x, error.OutOfMemory);
                 return;
             }
             var length: u64 = x.buffer;
