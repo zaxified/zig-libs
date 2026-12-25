@@ -203,6 +203,11 @@ pub const StreamOptions = struct {
     /// The `:method` token when the method is `.other` (an extension
     /// method such as "PURGE"); must be empty otherwise.
     method_token: []const u8 = "",
+    /// `:protocol` (RFC 8441): the stream becomes a tunnel for this protocol
+    /// once the server answers 2xx. Only with `.connect`, which is refused
+    /// without it, and only after the server's SETTINGS offered it
+    /// (`Session.offersConnect`): `error.InvalidHeader` otherwise.
+    protocol: []const u8 = "",
 };
 
 pub const RequestOptions = struct {
@@ -541,6 +546,22 @@ pub const Session = struct {
         return s.open(method, path, options, false);
     }
 
+    /// Whether the server takes an extended CONNECT (RFC 8441,
+    /// `StreamOptions.protocol`): its SETTINGS said so. Waits for its first
+    /// SETTINGS frame when that has not arrived, until `until` at the longest
+    /// (`error.Timeout`; null = no limit). The limit works on a shared session
+    /// only, as `setStallLimit` does.
+    pub fn offersConnect(s: *Session, until: ?std.Io.Clock.Timestamp) Error!bool {
+        while (s.conn.first_settings_pending) {
+            if (s.broken) |e| return e;
+            if (until) |d| if (s.sync) |sy| {
+                if (d.durationFromNow(sy.io).raw.nanoseconds <= 0) return error.Timeout;
+            };
+            try s.pumpUntil(until);
+        }
+        return s.conn.remote_settings.enable_connect_protocol;
+    }
+
     /// Shared by both: build the §8.3 request form and start the stream.
     fn open(
         s: *Session,
@@ -558,9 +579,12 @@ pub const Session = struct {
         // refused request allocates nothing.
         if (!h1.isValidRequestTarget(path) or !h1.isToken(options.scheme)) return error.InvalidHeader;
         // `.other` names its token; a standard method has its own. CONNECT
-        // takes the §8.5 form (no :scheme, no :path), which is not built.
+        // is built only in its extended form (RFC 8441); the plain one (§8.5,
+        // no :scheme, no :path) is not.
         const method_token = if (method == .other) options.method_token else method.token();
-        if (method == .connect or !h1.isToken(method_token) or
+        const extended = options.protocol.len != 0;
+        if (extended and (!h1.isToken(options.protocol) or !s.conn.remote_settings.enable_connect_protocol)) return error.InvalidHeader;
+        if ((method == .connect) != extended or !h1.isToken(method_token) or
             (method != .other and options.method_token.len != 0)) return error.InvalidHeader;
         if (options.authority) |a| {
             if (a.len != 0 and !h1.isValidHost(a)) return error.InvalidHeader;
@@ -579,6 +603,7 @@ pub const Session = struct {
         try fields.append(arena, .{ .name = ":method", .value = method_token });
         try fields.append(arena, .{ .name = ":scheme", .value = options.scheme });
         try fields.append(arena, .{ .name = ":path", .value = path });
+        if (extended) try fields.append(arena, .{ .name = ":protocol", .value = options.protocol });
         if (options.authority) |a| {
             if (a.len != 0) try fields.append(arena, .{ .name = ":authority", .value = a });
         }
@@ -831,6 +856,14 @@ pub const Session = struct {
         if (s.streams.getPtr(sid) == null) return;
         if (s.broken == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
         s.dropStream(sid); // also returns the unread octets' §6.9 credit
+    }
+
+    /// Ask the server for a sign of life (§6.7). The answer is not waited for:
+    /// whoever reads the connection sees it.
+    pub fn ping(s: *Session) void {
+        if (s.broken != null) return;
+        s.conn.sendPing(&s.wire, @splat(0)) catch return;
+        s.flushWire() catch {};
     }
 
     /// Release a finished stream's state. Idempotent; unknown ids are a

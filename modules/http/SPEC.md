@@ -279,7 +279,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   response: clients bound them too, and none is lost by hinting more fields in one.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
-  before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel (*Design notes by feature*). h1 CONNECT is authority-form
+  before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel, or `Options.h2_websocket` a WebSocket (*Design notes by feature*). h1 CONNECT is authority-form
   (RFC 9112 §3.2.3, `*` refused), needs no Host, `req.path` empty; `ResponseWriter.tunnel(2xx)` answers without
   framing (RFC 9110 §9.3.6) and hands the connection over through `Request.upgraded`. A CONNECT not taken over
   (`tunnel`, `upgrade`) closes the h1 connection, a refused one included, and no 2xx to CONNECT carries
@@ -414,7 +414,43 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   tunnel, the client's DATA arrives through `req.reader()` until its END_STREAM, the handler's writes and flushes
   are the other direction, returning ends the stream. `:scheme`/`:path` on a CONNECT, or no `:authority`, is a stream
   error. The handler runs the full duplex (with no `dispatcher` it owns the connection's task while the tunnel
-  lives: serve CONNECT from a dispatcher). Extended CONNECT (RFC 8441) is not offered.
+  lives: serve CONNECT from a dispatcher). Extended CONNECT is an option of its own, whichever way this one is set.
+- *Extended CONNECT for WebSockets (RFC 8441; RFC 9220 over `http3`):* `websocket` in the options of `h2_server`
+  (`Server.Options.h2_websocket`) and of `http3`'s server; the rules are in `mux`, once for both.
+
+  | Rule | Where | Test |
+  |---|---|---|
+  | the setting is sent as 1 only with the option on, and over h2 only with a dispatcher: inline, one tunnel would hold up every other request of its connection (RFC 8441 §3) | `h2_server.connOptions`, `http3` `session` | `WebSocket over h2: off, or without a dispatcher…` |
+  | a value that is not 0 or 1, or 0 after 1: PROTOCOL_ERROR of the connection (§3) | `h2.Connection.applySettings` | `SETTINGS_ENABLE_CONNECT_PROTOCOL…` |
+  | `:protocol` with CONNECT only, once, a token, and then with `:scheme`, `:path` and an authority; else malformed. Off: always malformed (§4) | `mux.checkHead` | `mux: every form of :protocol` |
+  | another protocol than `websocket`: 501 | `mux.checkHead` | the same |
+  | the handler sees `method == .get`, the path, the query and `Host`, checked and normalized as a GET's: it is one over HTTP/1.1, so routers, rules by method and logs hold on every protocol. `Request.connect_protocol` says what came | `mux.checkHead` | `WebSocket over h2 (RFC 8441)…` |
+  | a 2xx the handler gave without `ResponseWriter.upgrade` would tell the client that a tunnel is open: 501 goes out instead, and nothing of the handler's body | `mux.Framer` | the same |
+  | the handler returns: END_STREAM. It fails: CANCEL. The client resets: its reads and writes fail (§5) | `mux`, `h2_server` | `WebSocket over h2: a handler that fails…` |
+
+  Bounds of a tunnel. No body cap, no decompression, no body clock and no limit on how long the client may say nothing;
+  a write the client takes nothing of is bounded as any (`Dispatcher.stall_timeout_ms`). It holds one stream of
+  `Limits.max_concurrent_streams` and one handler of the dispatcher (`max_concurrent_handlers`, 8 by default) for its
+  life. The connection's receive window is no larger than one stream's, so a WebSocket whose handler does not read
+  would stop every upload beside it: each brings a window of its own (`initial_window_size`, 65 535 octets). What one
+  connection can make the server hold is (tunnels + 1) × 65 535 octets, 6.6 MB with 100 streams. A window cannot be
+  taken back: when a tunnel ends, the next credit of the connection is kept until the loan is even, so a thousand of
+  them one after another leave what a few at once need (test `…a thousand of them…`).
+
+  A connection with a tunnel is quiet for a good reason, and browsers send no pings of their own. After
+  `Server.Options.read_timeout_ms` without an octet the server sends one PING while a tunnel is open; any octet starts
+  the wait again, a second timeout without one closes the connection (test `…a peer that is quiet is asked…`). Without a
+  tunnel the timeout closes at once, as ever. The question needs an `Io` whose reads can give up
+  (`Io.Batch.awaitConcurrent`); with another the timeout holds as without a tunnel. `max_h2c_connection_ms` (4 h) holds for tunnels too: raise it
+  for WebSockets that live longer. `Server.shutdownGraceful(timeout)` waits for tunnels as for any request, and then
+  closes them.
+- *Client, `RequestOptions.upgrade`:* a pooled h2 connection whose server offers extended CONNECT carries it as one more
+  stream; one that does not is left to others and HTTP/1.1 is dialled. A new connection waits for the server's first
+  SETTINGS within the connect and total time limits before it knows. GET without a body only. No redirect is retried as an
+  upgrade by itself: `follow_redirects` holds as for any request. `Response.upgraded` gives the two directions;
+  `Upgraded.finish` ends in order (END_STREAM, then waits for the server's), `Response.deinit` before that cancels the
+  stream and sends a PING, so that a server blocked in a read hears of it at once. `total_timeout_ms` ends with the
+  answer; `Upgraded.setReadTimeout` bounds later reads.
 - *Dispatcher `.close`:* a worker whose handler returned `.close` shuts the socket's receive side down
   (`ConnControl.wakeRead`) so the connection task leaves its blocking read at once (Go closes after GOAWAY); a BYO
   transport has no socket and keeps the old wait.
@@ -510,6 +546,10 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
 `ErrorHandler`), one failure path `fail` for everything before the head; the default 502 page has a body (Go's is
 empty). A client's own `X-Forwarded-Proto`/`-Host` are not relayed in front of ours. Upgrade passthrough:
 client `Response.upgraded` + `Connection: Upgrade` passed on, spliced in two `Io` tasks, HTTP timeouts lifted.
+An extended CONNECT for a WebSocket (h2 or h3 in front) goes to an HTTP/1.1 backend as that upgrade (RFC 8441 §5): the
+client sent no `Sec-WebSocket-Key`, so the proxy makes one, checks the backend's `Sec-WebSocket-Accept` against it (else
+502, `error.UpgradeMismatch`) and relays neither. When the backend ends first, `Server.Upgraded.shutdown` ends the reads
+of that stream only and the handler's return sends END_STREAM (test `upgrade: the same request opens a tunnel…`).
 
 ## Threat model / out of scope
 Hardened for direct internet exposure (no reverse proxy required):
@@ -977,15 +1017,26 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **HTTP/2 over the TLS listener: send outside the lock** (2026-12-25). With `Options.tls` and an `h2_dispatcher` the
+  connection's lock (`tls_listener.Session.mutex`) is held while a send waits, and nothing is read meanwhile. A client on one
+  blocking thread that writes before it reads, and whose HTTP/2 window is larger than the socket buffers, can so stop both
+  sides: it is dropped after `write_timeout_ms`, and never with that at 0. Shape of the cure: a second output buffer that is
+  swapped in under the lock while the first is sent under a send lock of its own; about 34 KiB more for each connection with a
+  dispatcher. Go's `tls.Conn` has a lock for each direction and does not have this limit.
+- **`ProxyHandler`: a WebSocket to an HTTP/2 backend** (2026-12-25). A client's `Upgrade: websocket` or extended CONNECT
+  in front of an `.h2c`/`.h2` backend does not become an extended CONNECT there: the first goes on as a plain request,
+  the second is answered 501. Design: `h2_upstream.RequestParts` gets `protocol: ?[]const u8`, passed to
+  `h2_client.StreamOptions.protocol`; the pool waits for the first SETTINGS of a new connection as `Client` does
+  (`Session.offersConnect`) and answers 502 when it is not offered; `forwardH2` splices the stream's two directions with
+  the front's `Server.Upgraded` in place of `streamBody`; for an HTTP/1.1 client it computes `Sec-WebSocket-Accept` from
+  the key it does not forward, and answers 101 for the backend's 200. The pool's one reader per connection (`h2_upstream`)
+  has to serve a stream that both sides keep open for hours: its request deadline must not count there. Size: M.
 - **`OPTIONS *` through `ProxyHandler` to an HTTP/1.1 backend is a 502** (2026-12-25, reproduced): the client has no
   way to send `*` as the target, only a URL. Over h2 it goes on. `OPTIONS http://host` goes on as `/` there, where
   RFC 9112 §3.2.4 wants `*`. Needs an option of the client's request, kept off the redirects. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
-- **HTTP/2 Extended CONNECT (RFC 8441).** So that WebSocket works over h2 (Go 1.28 draft
-  `HTTP2Config.EnableConnectProtocol`); `h2_server` does not offer it. Add an opt-in setting and `:protocol` handling
-  in `mux`, wired to `websocket`. Size: M. (audit 2026-12-25)
 - **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
   Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
   (audit 2026-12-25)

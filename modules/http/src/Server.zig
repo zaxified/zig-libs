@@ -693,6 +693,11 @@ pub const Options = struct {
     max_h2c_connection_ms: u32 = 4 * std.time.ms_per_hour,
     /// Max time a single write may stall because the peer stopped reading
     /// (slow-read attack), per socket write; 0 = no timeout.
+    ///
+    /// Leave it on with `tls` and an `h2_dispatcher`: while a write of such a
+    /// connection waits, nothing is read from it, and a client on one
+    /// blocking thread that writes before it reads (its HTTP/2 window larger
+    /// than the socket buffers) is ended by this limit alone.
     write_timeout_ms: u32 = 10_000,
     /// Per-connection read buffer; also bounds a single request head line.
     read_buffer_size: usize = 16 * 1024,
@@ -892,6 +897,9 @@ pub const Options = struct {
     /// Hand HTTP/2 `CONNECT` to the handler (the stream is the tunnel) instead
     /// of answering 501: see `h2_server.Options.allow_connect`.
     h2_allow_connect: bool = false,
+    /// Take WebSockets over HTTP/2: see `h2_server.Options.websocket`. Only with
+    /// `h2_dispatcher`.
+    h2_websocket: bool = false,
     /// Run HTTP/2 handlers on a caller-supplied bounded worker pool instead
     /// of on the connection's own task (only meaningful with `enable_h2c`,
     /// or via `h2_server.serveStream`). Null (the default) keeps the
@@ -1884,6 +1892,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
             // drain state there.
             control.tr = null;
             control.tw = null;
+            tr.control = &control;
             if (control.state.cmpxchgStrong(.fresh, .active, .seq_cst, .seq_cst) != null) return;
             h2s.serve(s.gpa, .{
                 .handler = o.handler,
@@ -1914,6 +1923,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .limits = o.h2_limits,
                 .stream_request = o.h2_stream_request,
                 .allow_connect = o.h2_allow_connect,
+                .websocket = o.h2_websocket,
                 .dispatcher = o.h2_dispatcher,
             }, app_in, app_out);
             reportTimeout(o, stream, &tr, &tw, true);
@@ -2190,6 +2200,9 @@ const TimeoutReader = struct {
     reader: Reader,
     timed_out: bool = false,
     canceled: bool = false,
+    /// Whose `ConnControl.probe` is asked before the stall timeout ends the
+    /// connection.
+    control: ?*ConnControl = null,
 
     fn init(src: *net.Stream.Reader, io: std.Io, watch: ?*Watch, timeout_ms: u32, request_timeout_ms: u32, buffer: []u8) TimeoutReader {
         return .{
@@ -2299,6 +2312,10 @@ const TimeoutReader = struct {
             t.timed_out = true;
             return error.ReadFailed;
         }
+        if (t.watch != null and t.timeout_ms != 0 and in.bufferedLen() == 0) if (t.control) |c| if (c.probe) |p| if (p.wanted(p.ctx)) {
+            if (try t.readOrAsk(w, limit, p)) |n| return n;
+            // Asked: the wait below is the last one.
+        };
         var armed: ?*Watch = null;
         defer if (armed) |watch| watch.read_deadline_ns.store(0, .release);
         if (t.watch) |watch| if (in.bufferedLen() == 0) {
@@ -2325,6 +2342,49 @@ const TimeoutReader = struct {
             error.WriteFailed => error.WriteFailed,
             error.ReadFailed => t.readFailure(),
         };
+    }
+
+    /// One read that gives up after the stall timeout with nothing lost, and
+    /// then asks the peer. Null: asked, or this `Io` has no read that gives up
+    /// (then nobody is asked, and the stall timeout holds as ever). The read is
+    /// the client's (`Client.timedReadVec`): a one-operation `Io.Batch`, a poll
+    /// and no task, unlike the `Reaper`, which can only end the connection.
+    fn readOrAsk(t: *TimeoutReader, w: *Writer, limit: std.Io.Limit, probe: ConnControl.Probe) Reader.StreamError!?usize {
+        const wait_ns = @as(u64, t.timeout_ms) * std.time.ns_per_ms;
+        const deadline_ns = t.earliestDeadlineNs();
+        if (deadline_ns != 0) {
+            const left = deadline_ns -| nowNs(t.io);
+            if (left <= wait_ns) return null;
+        }
+        var dest: [1][]u8 = .{limit.slice(try w.writableSliceGreedy(1))};
+        var storage: [1]std.Io.Operation.Storage = undefined;
+        var batch: std.Io.Batch = .init(&storage);
+        defer batch.cancel(t.io);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = t.src.stream.socket.handle, .data = &dest, .control = &.{} } });
+        var canceled = false;
+        batch.awaitConcurrent(t.io, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => canceled = true,
+            error.ConcurrencyUnavailable => return null,
+        };
+        // A read that completed all the same took its octets off the socket.
+        batch.cancel(t.io);
+        if (batch.next()) |done| {
+            if (canceled) t.io.recancel();
+            const got = done.result.net_read catch |err| {
+                t.src.err = err;
+                return t.readFailure();
+            };
+            if (got.data_len == 0) return error.EndOfStream;
+            w.advance(got.data_len);
+            return got.data_len;
+        }
+        if (canceled) {
+            t.canceled = true;
+            return error.ReadFailed;
+        }
+        if (!probe.ask(probe.ctx)) return error.ReadFailed;
+        return null;
     }
 };
 
@@ -2454,7 +2514,19 @@ pub const ConnControl = struct {
     state: std.atomic.Value(State) = .init(.active),
     /// When the connection was accepted (`nowNs`), for `fresh_grace_ns`.
     accepted_ns: u64 = 0,
+    /// HTTP/2 only: asks a quiet peer whether it is there, while WebSockets are
+    /// open. Set by the session, and cleared before it ends. Read by the
+    /// connection's own task.
+    probe: ?Probe = null,
     node: std.DoublyLinkedList.Node = .{},
+
+    pub const Probe = struct {
+        ctx: *anyopaque,
+        /// Whether a quiet peer is to be asked at all.
+        wanted: *const fn (ctx: *anyopaque) bool,
+        /// Send the question. False: it cannot be sent any more.
+        ask: *const fn (ctx: *anyopaque) bool,
+    };
 
     /// `fresh`: accepted, its first request not begun (a PROXY header, a TLS
     /// handshake or the h2c preface may still be on the way). An HTTP/2
@@ -3376,6 +3448,13 @@ pub const Request = struct {
     /// The HTTP version the request came over; `.h1` covers 1.0 and 1.1
     /// (`head.http1_0` tells them apart). Set by whoever makes the Request.
     protocol: Protocol = .h1,
+    /// The `:protocol` of an extended CONNECT (RFC 8441, RFC 9220), "websocket":
+    /// how HTTP/2 and HTTP/3 ask for what `Upgrade` asks for over HTTP/1.1.
+    /// `ResponseWriter.upgrade` accepts it. `method` is `.get`, with the path,
+    /// the query and the host of the request; the head has no `Upgrade`,
+    /// `Connection` or `Sec-WebSocket-Key`. Null over HTTP/1.1, and for every
+    /// other request.
+    connect_protocol: ?[]const u8 = null,
     /// True when the transport this server ended delivered the request as
     /// TLS / QUIC early data (0-RTT), which an attacker can replay (RFC 8470).
     /// It is about that transport only: an `Early-Data` header, set by a
@@ -3487,7 +3566,9 @@ pub const Request = struct {
     /// per-write stalls, the request, phase and response deadlines) are
     /// lifted: the new protocol owns its liveness (a WebSocket ping, an
     /// idle bound of the handler's own). The serving loop closes the
-    /// connection when the handler returns. Null before a successful
+    /// connection when the handler returns. After an extended CONNECT it is the
+    /// stream: only it ends with the handler, the deadlines of a request never
+    /// held for it, and the connection keeps its own. Null before a successful
     /// `upgrade` or `tunnel`.
     pub fn upgraded(req: *Request, rw: *ResponseWriter) ?Upgraded {
         if (!rw.handed_over) return null;
@@ -3504,7 +3585,7 @@ pub const Request = struct {
                 w.response_deadline_ns = 0;
             }
         }
-        return .{ .reader = in, .writer = rw.out, .control = req.control };
+        return .{ .reader = in, .writer = rw.out, .control = req.control, .sink = if (rw.field_sink) |*sink| sink else null };
     }
 
     /// HTTP Basic credentials from the `Authorization` header (RFC 7617), as
@@ -3596,10 +3677,18 @@ pub const Upgraded = struct {
     /// Bytes to the client; flush to send them.
     writer: *Writer,
     control: ?*ConnControl,
+    /// Of an extended CONNECT: the stream's side.
+    sink: ?*const ResponseWriter.FieldSink = null,
 
     /// Shut the socket down both ways: a read blocked in another task
-    /// returns. A no-op when served socket-free.
+    /// returns. A no-op when served socket-free. After an extended CONNECT only
+    /// the reads of this stream end (`error.ReadFailed`, now or blocked); a write waits for
+    /// the client as before, and the handler's return ends the stream in order.
     pub fn shutdown(u: Upgraded) void {
+        if (u.sink) |sink| {
+            if (sink.cut) |cut| cut(sink.ctx);
+            return;
+        }
         const c = u.control orelse return;
         c.stream.shutdown(c.server.io, .both) catch {};
     }
@@ -5050,7 +5139,10 @@ pub const ResponseWriter = struct {
 
     pub const UpgradeError = Writer.Error || error{ HeadersSent, Unsupported, InvalidHeader, TooManyHeaders, HeaderBytesExhausted };
 
-    /// Answer `101 Switching Protocols` (RFC 9110 §15.2.2) with
+    /// Accept what the request asks to switch to, on every protocol: the answer
+    /// is put on the wire and `Request.upgraded` returns the two directions.
+    ///
+    /// Over HTTP/1.1: answer `101 Switching Protocols` (RFC 9110 §15.2.2) with
     /// `Connection: Upgrade` and `Upgrade: <protocol>` (§7.8), put it on the
     /// wire, and hand the connection over: the serving loop stops (`.close`)
     /// without reading another request, and the embedder speaks `protocol`
@@ -5064,24 +5156,32 @@ pub const ResponseWriter = struct {
     /// this exists at all: without it no handler could put
     /// `Connection: Upgrade` on the wire.
     ///
-    /// `error.Unsupported` where a 101 cannot be right: HTTP/2 (RFC 9113
-    /// §8.6 removed Upgrade), HTTP/1.0 (no 1xx), a HEAD request, and a
+    /// Over HTTP/2 and HTTP/3, to an extended CONNECT (`Request.connect_protocol`):
+    /// a 200 without those two fields (RFC 8441 §5), and only the stream is
+    /// handed over. It ends when the handler returns; an error of the handler
+    /// cancels it.
+    ///
+    /// `error.Unsupported` where neither can be right: another request over
+    /// HTTP/2 or HTTP/3 (RFC 9113 §8.6 removed Upgrade), HTTP/1.0 (no 1xx), a HEAD request, and a
     /// request that carries a body — whose unread bytes would otherwise sit
     /// in front of the new protocol's first byte. The writer is untouched
     /// then, so the handler can still answer normally (e.g. 400).
     pub fn upgrade(rw: *ResponseWriter, protocol: []const u8) UpgradeError!void {
         if (rw.sent_head) return error.HeadersSent;
-        if (!rw.upgradable or rw.field_sink != null or rw.http1_0 or rw.head_request)
-            return error.Unsupported;
+        if (!rw.upgradable or rw.http1_0 or rw.head_request) return error.Unsupported;
+        const open_tunnel = if (rw.field_sink) |sink| sink.tunnel orelse return error.Unsupported else null;
         // RFC 9110 §7.8: protocol-name ["/" protocol-version], both tokens.
         const slash = std.mem.findScalar(u8, protocol, '/');
         const name = protocol[0 .. slash orelse protocol.len];
         if (!h1.isToken(name)) return error.InvalidHeader;
         if (slash) |i| if (!h1.isToken(protocol[i + 1 ..])) return error.InvalidHeader;
-        try rw.putHeader("Connection", "Upgrade");
-        try rw.putHeader("Upgrade", protocol);
+        if (open_tunnel == null) {
+            try rw.putHeader("Connection", "Upgrade");
+            try rw.putHeader("Upgrade", protocol);
+        }
         if (rw.refused_status) return error.WriteFailed;
-        rw.status = 101;
+        if (open_tunnel) |open| open(rw.field_sink.?.ctx);
+        rw.status = if (open_tunnel == null) 101 else 200;
         // A 101 ends the HTTP exchange; `Connection: close` would contradict
         // the `Connection: Upgrade` above, and the loop stops either way.
         rw.close_connection = false;
@@ -5484,6 +5584,12 @@ pub const ResponseWriter = struct {
         /// come as the handler wrote them and a value may have blanks around it.
         /// The default drops it: a client can do without.
         interim: *const fn (ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void = dropInterim,
+        /// The head that follows accepts an extended CONNECT (`upgrade`), and
+        /// `ResponseWriter.out` is the tunnel's one direction behind it. Null:
+        /// this request cannot become one.
+        tunnel: ?*const fn (ctx: *anyopaque) void = null,
+        /// `Upgraded.shutdown` of that tunnel, from any task. Null: it does nothing.
+        cut: ?*const fn (ctx: *anyopaque) void = null,
 
         fn dropInterim(_: *anyopaque, _: u16, _: []const http.Header) Writer.Error!void {}
     };

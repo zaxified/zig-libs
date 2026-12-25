@@ -47,29 +47,24 @@ pub const AppReader = struct {
 };
 
 /// A writer that seals what it is given into `tlsserver.Connection`'s records.
+/// Not through `Connection.writer`: under an h2 dispatcher the handlers write
+/// on other threads than the one that reads, which only `append` allows.
 pub const AppWriter = struct {
     conn: *tlsserver.Connection,
     writer: Writer,
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const a: *AppWriter = @alignCast(@fieldParentPtr("writer", w));
-        const cw = a.conn.writer();
-        try cw.writeAll(w.buffer[0..w.end]);
+        a.conn.append(&.{w.buffer[0..w.end]}, 1) catch return error.WriteFailed;
         w.end = 0;
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try cw.writeAll(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try cw.writeAll(last);
-        return n + last.len * splat;
+        a.conn.append(data, splat) catch return error.WriteFailed;
+        return Writer.countSplat(data, splat);
     }
 
     fn flush(w: *Writer) Writer.Error!void {
         const a: *AppWriter = @alignCast(@fieldParentPtr("writer", w));
         try Writer.defaultFlush(w);
-        try a.conn.writer().flush();
+        a.conn.flush() catch return error.WriteFailed;
     }
 };
 
@@ -78,6 +73,9 @@ pub const Session = struct {
     gpa: std.mem.Allocator,
     cfg: tlsserver.Config,
     csprng: std.Random.DefaultCsprng,
+    io: std.Io,
+    /// Held while the connection seals or opens (`tlsserver.Connection.guard`).
+    mutex: std.Io.Mutex = .init,
     /// What the raw transport reads into / writes from (the server's TLS
     /// record buffers): the `TimeoutReader`'s and `TimeoutWriter`'s buffers.
     in_buf: []u8,
@@ -122,6 +120,7 @@ pub const Session = struct {
         errdefer gpa.free(joiner);
         s.* = .{
             .gpa = gpa,
+            .io = io,
             .cfg = o.config.*,
             .csprng = std.Random.DefaultCsprng.init(seed),
             .in_buf = in_buf,
@@ -154,6 +153,7 @@ pub const Session = struct {
     /// Returns the negotiated ALPN protocol, borrowed from the connection.
     pub fn handshake(s: *Session, raw_in: *Reader, raw_out: *Writer, read_buf: []u8, write_buf: []u8) !?[]const u8 {
         s.conn = tlsserver.Connection.init(&s.cfg, raw_in, raw_out, s.joiner);
+        s.conn.guard = .{ .ctx = s, .lock = lock, .unlock = unlock };
         s.started = true;
         try s.conn.handshake();
         s.app_in = .{
@@ -165,6 +165,16 @@ pub const Session = struct {
             .writer = .{ .vtable = &.{ .drain = AppWriter.drain, .flush = AppWriter.flush }, .buffer = write_buf },
         };
         return s.conn.server.alpnProtocol();
+    }
+
+    fn lock(ctx: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.mutex.lockUncancelable(s.io);
+    }
+
+    fn unlock(ctx: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.mutex.unlock(s.io);
     }
 
     /// close_notify, best effort.

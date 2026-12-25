@@ -235,6 +235,9 @@ pub const Settings = struct {
     max_frame_size: u32 = default_max_frame_size,
     /// null = unlimited (advisory, §6.5.2).
     max_header_list_size: ?u32 = null,
+    /// RFC 8441 §3: a client may send a CONNECT with `:protocol`. Only a server
+    /// says it, and it is not taken back on one connection. False is not sent.
+    enable_connect_protocol: bool = false,
 
     pub const Id = enum(u16) {
         header_table_size = 0x1,
@@ -243,6 +246,7 @@ pub const Settings = struct {
         initial_window_size = 0x4,
         max_frame_size = 0x5,
         max_header_list_size = 0x6,
+        enable_connect_protocol = 0x8,
         _,
     };
 };
@@ -479,6 +483,9 @@ fn appendHeader(
     try out.appendSlice(gpa, &h.encodeFitting());
 }
 
+/// SETTINGS with every parameter of `Settings`: the longest fixed payload.
+const max_settings_len = 7 * 6;
+
 /// A frame whose payload size is fixed and small (PRIORITY, RST_STREAM,
 /// SETTINGS, PING, WINDOW_UPDATE): it always fits, so only the list can fail.
 fn encodeFixedFrame(
@@ -489,7 +496,7 @@ fn encodeFixedFrame(
     stream_id: u31,
     payload: []const u8,
 ) Allocator.Error!void {
-    std.debug.assert(payload.len <= 36);
+    std.debug.assert(payload.len <= max_settings_len);
     const h: FrameHeader = .{ .length = @intCast(payload.len), .frame_type = frame_type, .flags = flags, .stream_id = stream_id };
     try out.appendSlice(gpa, &h.encodeFitting());
     try out.appendSlice(gpa, payload);
@@ -587,14 +594,14 @@ pub fn encodeRstStream(
 }
 
 /// SETTINGS (§6.5) advertising `settings`. The four always-meaningful
-/// parameters are emitted unconditionally; the two optional ones only when
-/// set (absent = unlimited, their initial value).
+/// parameters are emitted unconditionally; the optional ones only when set
+/// (absent = their initial value).
 pub fn encodeSettings(
     gpa: Allocator,
     out: *std.ArrayList(u8),
     settings: Settings,
 ) Allocator.Error!void {
-    var payload: [6 * 6]u8 = undefined;
+    var payload: [max_settings_len]u8 = undefined;
     var n: usize = 0;
     putSetting(&payload, &n, .header_table_size, settings.header_table_size);
     putSetting(&payload, &n, .enable_push, @intFromBool(settings.enable_push));
@@ -602,6 +609,7 @@ pub fn encodeSettings(
     putSetting(&payload, &n, .max_frame_size, settings.max_frame_size);
     if (settings.max_concurrent_streams) |v| putSetting(&payload, &n, .max_concurrent_streams, v);
     if (settings.max_header_list_size) |v| putSetting(&payload, &n, .max_header_list_size, v);
+    if (settings.enable_connect_protocol) putSetting(&payload, &n, .enable_connect_protocol, 1);
     try encodeFixedFrame(gpa, out, .settings, 0, 0, payload[0..n]);
 }
 
@@ -695,7 +703,7 @@ fn writePriorityBytes(bytes: *[5]u8, p: Priority) void {
     bytes[4] = p.weight;
 }
 
-fn putSetting(buf: *[36]u8, n: *usize, id: Settings.Id, value: u32) void {
+fn putSetting(buf: *[max_settings_len]u8, n: *usize, id: Settings.Id, value: u32) void {
     std.mem.writeInt(u16, buf[n.*..][0..2], @backingInt(id), .big);
     std.mem.writeInt(u32, buf[n.* + 2 ..][0..4], value, .big);
     n.* += 6;
@@ -858,6 +866,8 @@ pub const Connection = struct {
     preface_pending: bool,
     /// The first frame from the peer must be SETTINGS (§3.4).
     first_settings_pending: bool = true,
+    /// PINGs of ours without an answer.
+    pings_out: u32 = 0,
     assembling: ?Assembly = null,
     /// last_stream_id from a received / sent GOAWAY.
     goaway_recv: ?u31 = null,
@@ -1327,6 +1337,7 @@ pub const Connection = struct {
     /// PING (§6.7); expect a `ping_ack` event with the same payload.
     pub fn sendPing(c: *Connection, out: *std.ArrayList(u8), data: [8]u8) Allocator.Error!void {
         try encodePing(c.gpa, out, data, false);
+        c.pings_out +|= 1;
     }
 
     /// RST_STREAM (§6.4): abort a stream; it transitions to closed.
@@ -1720,7 +1731,9 @@ pub const Connection = struct {
                 // PING flood guard: still answered while under budget, but
                 // a peer pinging faster than it does real work gets CALM
                 // before we amplify its bytes any further.
-                try c.noteUnproductive();
+                // An answer we asked for costs the peer nothing: a connection
+                // that is only kept alive would else use up its budget.
+                if (p.ack and c.pings_out != 0) c.pings_out -= 1 else try c.noteUnproductive();
                 if (p.ack) {
                     try events.append(c.gpa, .{ .ping_ack = .{ .data = p.data } });
                 } else {
@@ -1972,6 +1985,12 @@ pub const Connection = struct {
                 c.remote_settings.max_frame_size = kv.value;
             },
             .max_header_list_size => c.remote_settings.max_header_list_size = kv.value,
+            // RFC 8441 §3: 0 or 1, and never 0 after 1.
+            .enable_connect_protocol => {
+                if (kv.value > 1 or (kv.value == 0 and c.remote_settings.enable_connect_protocol))
+                    return c.fail(.connection, 0, error.ProtocolError);
+                c.remote_settings.enable_connect_protocol = kv.value == 1;
+            },
             _ => {}, // §6.5.2: ignore unknown parameters
         };
     }
@@ -2159,6 +2178,7 @@ test "SETTINGS: round-trip via iterator; ACK; malformed lengths" {
         .max_frame_size = 32_768,
         .max_concurrent_streams = 128,
         .max_header_list_size = 16_384,
+        .enable_connect_protocol = true,
     });
     const s = try parseOne(out.items);
     try testing.expect(!s.settings.ack);
@@ -2172,9 +2192,11 @@ test "SETTINGS: round-trip via iterator; ACK; malformed lengths" {
         .initial_window_size => got.initial_window_size = kv.value,
         .max_frame_size => got.max_frame_size = kv.value,
         .max_header_list_size => got.max_header_list_size = kv.value,
+        .enable_connect_protocol => got.enable_connect_protocol = kv.value == 1,
         _ => {},
     };
-    try testing.expectEqual(@as(usize, 6), n);
+    try testing.expectEqual(@as(usize, 7), n);
+    try testing.expect(got.enable_connect_protocol);
     try testing.expectEqual(@as(u32, 8192), got.header_table_size);
     try testing.expect(!got.enable_push);
     try testing.expectEqual(@as(?u32, 128), got.max_concurrent_streams);
@@ -4014,6 +4036,8 @@ const warm_seeds = [_][]const u8{
     seed(&(frameArr(.headers, Flags.end_headers, 3, hpack_get_request) ++ request_headers)), // a stream id going backwards
     seed(&frameArr(.headers, Flags.end_headers, 1, "\xff\xff\xff\xff\xff")), // HEADERS whose HPACK block is malformed
     seed(request_headers[0 .. frame_header_len + 8]), // a frame body truncated mid-stream
+    seed(&frameArr(.headers, Flags.end_headers, 1, "\x02\x07CONNECT\x00\x09:protocol\x09websocket\x86\x84\x41\x0fwww.example.com")), // RFC 8441 §5: an extended CONNECT
+    seed(&(frameArr(.settings, 0, 0, "\x00\x08\x00\x00\x00\x01") ++ frameArr(.settings, 0, 0, "\x00\x08\x00\x00\x00\x00"))), // §3: offered, then taken back
 };
 
 test "fuzz: Connection.recv never panics on arbitrary bytes (post-handshake)" {
@@ -4107,8 +4131,8 @@ test "corpus: every recv seed reaches the connection, and the events raised are 
     // 15 / 10 / 17 warm after.
     try testing.expectEqual(@as(usize, 4), cold_events);
     try testing.expectEqual(@as(usize, 27), cold_written);
-    try testing.expectEqual(@as(usize, 10), warm_events);
-    try testing.expectEqual(@as(usize, 17), warm_written);
+    try testing.expectEqual(@as(usize, 12), warm_events);
+    try testing.expectEqual(@as(usize, 26), warm_written);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
@@ -4711,4 +4735,68 @@ test "wipeUsed: dispatched frames and the spare capacity are zero, a frame recei
 
     try conn.recv(wire.items[frame_len + 12 ..], &out, &events);
     try testing.expectEqualStrings("DDDDDDDD", &events.items[events.items.len - 1].ping.data);
+}
+
+test "SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441, 3): 0 or 1, and never 0 after 1" {
+    const gpa = testing.allocator;
+    for ([_]struct { []const u32, ?bool }{
+        .{ &.{0}, false },
+        .{ &.{1}, true },
+        .{ &.{ 0, 1, 1 }, true },
+        .{ &.{ 1, 0 }, null },
+        .{ &.{2}, null },
+        .{ &.{std.math.maxInt(u32)}, null },
+    }) |c| {
+        // Within one frame, and each value in a frame of its own.
+        for ([_]bool{ false, true }) |apart| {
+            var conn: Connection = .init(gpa, .client, .{});
+            defer conn.deinit();
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            var payload: [18]u8 = undefined;
+            for (c[0], 0..) |v, i| {
+                std.mem.writeInt(u16, payload[i * 6 ..][0..2], 0x8, .big);
+                std.mem.writeInt(u32, payload[i * 6 + 2 ..][0..4], v, .big);
+                if (apart) try encodeRawFrame(gpa, &wire, .settings, 0, 0, payload[i * 6 ..][0..6]);
+            }
+            if (!apart) try encodeRawFrame(gpa, &wire, .settings, 0, 0, payload[0 .. c[0].len * 6]);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var events: std.ArrayList(Event) = .empty;
+            defer events.deinit(gpa);
+            const got = conn.recv(wire.items, &out, &events);
+            if (c[1]) |want| {
+                try got;
+                try testing.expectEqual(want, conn.remote_settings.enable_connect_protocol);
+            } else try testing.expectError(error.ProtocolError, got);
+        }
+    }
+}
+
+test "PING: the answers to our own are no flood, answers nobody asked for are" {
+    const gpa = testing.allocator;
+    var conn: Connection = .init(gpa, .client, .{});
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer events.deinit(gpa);
+    try encodeSettings(gpa, &wire, .{});
+    try conn.recv(wire.items, &out, &events);
+    wire.clearRetainingCapacity();
+    try encodePing(gpa, &wire, "are-you?".*, true);
+    for (0..5000) |_| {
+        out.clearRetainingCapacity();
+        events.clearRetainingCapacity();
+        try conn.sendPing(&out, "are-you?".*);
+        try conn.recv(wire.items, &out, &events);
+    }
+    const flood: ?anyerror = for (0..100_000) |_| {
+        out.clearRetainingCapacity();
+        events.clearRetainingCapacity();
+        conn.recv(wire.items, &out, &events) catch |err| break err;
+    } else null;
+    try testing.expect(flood.? == error.EnhanceYourCalm);
 }

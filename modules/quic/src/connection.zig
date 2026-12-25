@@ -416,6 +416,8 @@ pub const Connection = struct {
     own_live: u32 = 0,
     handshake_done_owed: bool = false,
     ping_owed: bool = false,
+    /// `keepAlive`.
+    kept_alive: bool = false,
     /// Client: for our Initials. Server: for a NEW_TOKEN frame.
     token: []u8 = &.{},
     new_token_owed: bool = false,
@@ -729,8 +731,19 @@ pub const Connection = struct {
     }
 
     fn aliveDeadline(c: *const Connection) ?Instant {
-        if (c.config.keep_alive_ms == 0 or c.state != .confirmed or c.ping_owed) return null;
-        return c.alive_at +| @as(u64, c.config.keep_alive_ms) * ms;
+        if (c.state != .confirmed or c.ping_owed) return null;
+        var period = @as(u64, c.config.keep_alive_ms) * ms;
+        // A third, so that one PING may be lost.
+        const third = c.idle_timeout / 3;
+        if (c.kept_alive and third != 0 and (period == 0 or period > third)) period = third;
+        return if (period == 0) null else c.alive_at +| period;
+    }
+
+    /// True: until false is said, a silent peer is asked for a sign of life (a PING) often enough that the idle timeout
+    /// does not end the connection while it is there, whatever `Config.keep_alive_ms` says. A peer that does not
+    /// answer is found by that timeout as ever.
+    pub fn keepAlive(c: *Connection, on: bool) void {
+        c.kept_alive = on;
     }
 
     // ── closing ─────────────────────────────────────────────────────────────
