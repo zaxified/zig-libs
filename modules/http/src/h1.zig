@@ -796,6 +796,7 @@ pub const RequestHead = struct {
 };
 
 /// A `Sec-WebSocket-Key` as RFC 6455 §4.2.1 has it: 16 octets in base64.
+// secret-api-ok: a handshake header the client sends in the open.
 pub fn isWebSocketKey(key: []const u8) bool {
     if (key.len != 24) return false;
     // 24 characters without `==` are 17 or 18 octets, more than `out` takes, and

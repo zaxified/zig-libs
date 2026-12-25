@@ -409,6 +409,7 @@ pub const V3Client = struct {
     /// window without waiting for a `notInTimeWindows` Report. Saturating.
     /// Moves only the estimate (`timewin.advance`): an authentic message newer
     /// than the latest received one is still taken if the estimate ran ahead.
+    // secret-api-ok: moves a clock estimate; no key of the client is read.
     pub fn advanceEngineTime(c: *V3Client, seconds: u32) void {
         timewin.advance(&c.engine.clock, seconds);
     }
