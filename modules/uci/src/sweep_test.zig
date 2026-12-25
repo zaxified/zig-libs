@@ -2,6 +2,7 @@
 //! No-panic sweep tests (wave GY), findings UC-1 .. UC-3; from
 //! the 2026-10-29 no-panic sweep of `uci`.
 const std = @import("std");
+const testkit = @import("testkit");
 const testing = std.testing;
 const uci = @import("root.zig");
 
@@ -510,7 +511,8 @@ test "parseScript, Session.run, merge: random bytes never panic or leak" {
     const r = prng.random();
     var buf: [200]u8 = undefined;
     const alphabet = "set add_list del_list delete rename reorder revert t.a.k=@[]-0'\"\\;# \n\r\t\x00\xff";
-    for (0..1500) |_| {
+    const rounds: usize = if (testkit.longForm("UCI_FUZZ")) 1500 else 500;
+    for (0..rounds) |_| {
         const n = r.uintLessThan(usize, buf.len);
         for (buf[0..n]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
         if (uci.parseScript(gpa, buf[0..n], null)) |sc| {
