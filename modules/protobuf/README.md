@@ -243,6 +243,72 @@ const text = try json.encodeAlloc(gpa, any, .{ .any_types = &types });
 are a compile error, raised only for a message that is used with JSON. SPEC.md *JSON mapping* has the
 rules in full and every point where this differs from protobuf-go.
 
+## Text format
+
+`protobuf.text` reads and writes the same messages in the
+[text format](https://protobuf.dev/reference/protobuf/textformat-spec/) ("textproto"): configuration files, test data,
+debugging output.
+
+```zig
+const text = protobuf.text;
+
+const Config = struct {
+    name: []const u8 = "",
+    listen: ?struct {
+        port: u32 = 0,
+        pub const pb_fields = .{ .port = protobuf.Field{ .number = 1, .kind = .uint32 } };
+    } = null,
+    tags: []const []const u8 = &.{},
+    pub const pb_fields = .{
+        .name = protobuf.Field{ .number = 1, .kind = .string },
+        .listen = protobuf.Field{ .number = 2, .kind = .message },
+        .tags = protobuf.Field{ .number = 3, .kind = .string },
+    };
+};
+
+var parsed = try text.decode(Config, gpa,
+    \\# the listener
+    \\name: "edge"
+    \\listen { port: 8080 }
+    \\tags: ["a", "b"]
+, .{});
+defer parsed.deinit();
+
+const out = try text.encodeAlloc(gpa, parsed.value, .{});
+defer gpa.free(out);
+// name: "edge"
+// listen {
+//   port: 8080
+// }
+// tags: "a"
+// tags: "b"
+```
+
+`text.encode(w, gpa, value, options)` writes to a `std.Io.Writer`. After an error the writer holds a cut document, and a
+text message has no closing mark that would give that away: use `encodeAlloc` where it matters. The output is stable,
+the same bytes for the same value (protobuf-go adds random spaces).
+
+| `text.EncodeOptions` | Default | Effect |
+|---|---|---|
+| `indent` | `"  "` | One field a line; empty: everything on one line, `a: 1 b { c: 2 }`. |
+| `use_enum_numbers` | `false` | `1` instead of `red`. |
+| `print_unknown_fields` | `false` | Also write the `Unknown` sink, by field number. For people: a reader refuses numbers. |
+| `ascii` | `false` | Escape the non-ASCII bytes of strings too (`bytes` are always escaped). |
+| `any_types` | none | `Any` values of these types are written expanded, others as `type_url` and `value`. |
+| `max_depth`, `max_arena_bytes` | 64, 64 MiB | As for the wire format. |
+
+| `text.DecodeOptions` | Default | Effect |
+|---|---|---|
+| `ignore_unknown` | `false` | Skip fields (names, numbers, extensions) and enum names the schema does not have. Off, they are errors. |
+| `diagnostics` | none | Receives offset, line, column and field where a decode failed. |
+| `copy_strings`, `max_depth`, `max_arena_bytes`, `any_types` | `true`, 64, 64 MiB, none | As for the wire format; as above. |
+
+Fields go by their `.proto` names, which are the Zig names. Enum values go by `pb_enum_names` or the tag, or by number. A
+message may declare `pub const pb_reserved_names = .{"old_field"};` and a reader skips those. The well-known types are
+ordinary messages (`at { seconds: 1 }`); only `Any` has a form of its own, `[type.googleapis.com/acme.Car] { … }`,
+and `text.AnyType.of("acme.Car", Car)` makes it known. Extensions, groups and reading a field by number are not
+supported. SPEC.md *Text format* has the rules and every difference from the references.
+
 ## Verify
 
 ```bash
@@ -280,6 +346,5 @@ test run.
 ## Not provided
 
 Groups (wire types 3/4, removed in proto3), proto2 extensions and `required`, descriptors/reflection,
-streaming decode, and `.proto`-to-Zig code generation (a separate project, by decision) are refused;
-the text format is deferred. See
+streaming decode, and `.proto`-to-Zig code generation (a separate project, by decision) are refused. See
 SPEC.md *What is deliberately not done* and *Backlog / deferred* for why each, and for the threat model.
