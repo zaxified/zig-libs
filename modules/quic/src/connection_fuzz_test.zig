@@ -176,6 +176,10 @@ const Run = struct {
                 // Free for good once its host was: what left then is counted here, and not there. Never a victim.
                 const victim = for (&victims) |*x| (if (x.eql(&t.remote)) break true) else false;
                 if (c.path.remote.eql(&t.remote) and (c.path.validated or c.path.trusted)) a.free = true;
+                // Its answer may have come from the next address: proved, and left in the same moment.
+                if (c.side_paths) |s| for (&s.slots) |*x| if (x.*) |*q| {
+                    if (q.validated and q.remote.eql(&t.remote)) a.free = true;
+                };
                 if ((victim or !a.free) and a.out > 3 * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
@@ -608,7 +612,7 @@ fn arrived(r: *Run) !void {
                 const s = &e.c.streams;
                 std.debug.print("unread {d} of a window of {d}, early {t}, credit {d} of {d}, ready {b}, resend {b}, live {d}, wants {}", .{ s.recv_high - s.consumed, s.window.size, e.c.early, s.send_sent, s.send_max, s.ready, s.resend, s.desc_live, s.wantsWrite() });
                 for (&s.kinds) |*k| for (k.list.items) |st| std.debug.print("; {d}: sent {d}, end {d}, max {d}, got {d}", .{ st.id, st.send.sent, st.send.end, st.send_max, st.recv.high() });
-                std.debug.print("\n", .{});
+                std.debug.print("\n  {t}, probes {any}, asked {d}, again {?d}, ends {?d}, budget {d}, path {any}\n", .{ e.c.state, e.c.probes, e.c.path.asked, e.c.validation.again_at, e.c.validation.ends_at, e.c.path.budget(), e.c.path });
             }
             return error.NotDelivered;
         }
@@ -750,7 +754,8 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
                     try r.read(x, t, std.math.maxInt(usize));
                     if (t.read != before) quiet = 0;
                 };
-                if (r.end(x).recovery.nextTimeout() != null) quiet = 0;
+                // Nor for an answer to a challenge.
+                if (r.end(x).recovery.nextTimeout() != null or r.end(x).validation.ends_at != null) quiet = 0;
             }
         } else return error.NeverQuiet;
         if (!r.ends[0].closed and !r.ends[1].closed and !d.client().isOver() and !d.server().isOver() and

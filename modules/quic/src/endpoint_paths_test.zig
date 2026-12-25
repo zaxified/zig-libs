@@ -179,7 +179,7 @@ test "endpoint: a client whose address changes between the two datagrams of its 
         const two = c.transmit(r.t.now, &r.a, 1).?;
         try testing.expect(two.len >= 1200);
         try r.t.send(&two, r.a[0..two.len]);
-        w.e.rearm(a.handle);
+        w.e.rearm(a.handle, null);
         try r.t.run(12 * ms);
         // Neither half is a ClientHello. Both are connections, and both are counted.
         const held = sum(&r);

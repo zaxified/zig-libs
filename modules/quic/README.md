@@ -46,25 +46,31 @@ defer e.deinit();
 // 1. What came. A batch is what one receive gave: datagrams of one size, the last shorter (GRO).
 var batch: quic.endpoint.Batch = .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = bytes, .segment_size = size };
 while (e.receive(now, &batch, &reply)) |outcome| switch (outcome) {
-    .incoming => |id| _ = try e.accept(now, id, .{ .tls = &tls_config }), // or `refuse`, `retry`, `ignore`; now or later
+    .incoming => |id| _ = e.accept(now, id, .{ .tls = &tls_config }) catch |err| switch (err) { // or `refuse`, `retry`, `ignore`; now or later
+        error.Junk, error.Gone => {},     // ordinary: one forged datagram is enough
+        error.TooMany => e.ignore(id),    // or try again later
+        error.OutOfMemory, error.InvalidConfig => return err,
+    },
     .reply => |t| send(reply[0..t.len], t.remote),
     .other_worker => |x| ..., // several workers on one port: `x.batch` to `receive` of that one
 };
 // 2. Everybody whose turn it is.
 while (e.next(now)) |h| {
     const c = e.get(h).?; // the `quic.Connection`, for this turn
-    // `c.notice()` and `c.event()` until null, streams, then one batch:
+    // `c.notice()` and `c.event()` until null, streams. While the socket is full, `e.blocked`, nothing is sent:
+    if (e.blocked) { e.hold(h); continue; }
+    // Then one batch:
     if (c.transmit(now, &buf, 16)) |t| {
         if (send(buf[0..t.len], t)) e.wake(h) else e.hold(h); // full: keep the batch, send it before `e.writable()`
     }
-    e.rearm(h);
+    e.rearm(h, null);
     if (c.finished()) e.release(h);
 }
 // 3. Wait for the socket, at most until `e.nextTimeout()`. When it was full and takes datagrams again: `e.writable()`.
 ```
 
-- **Many clients at once.** Up to 1,000 handshakes come in at once; then a client proves its address with a Retry first; from 4,000 on
-  nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
+- **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
+  client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
   connection reaches its own host.

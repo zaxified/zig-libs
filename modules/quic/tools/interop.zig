@@ -277,7 +277,7 @@ const Runner = struct {
                 } else return error.Stranger;
                 try o.step(case);
                 try r.send(o);
-                e.rearm(h);
+                e.rearm(h, null);
             }
         } else for (all[0..n.*]) |*o| {
             try r.send(o);

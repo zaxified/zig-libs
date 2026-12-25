@@ -8,6 +8,8 @@ const testing = std.testing;
 const quic = @import("root.zig");
 const duo = @import("sim/duo.zig");
 const netmod = @import("sim/net.zig");
+const real = @import("sim/real.zig");
+const rigmod = @import("sim/rig.zig");
 const frame = @import("frame.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
@@ -62,13 +64,15 @@ fn read(c: *Connection, id: quic.StreamId) !usize {
     }
 }
 
-/// Every timer of the server until its validation is over, whatever it sends goes nowhere.
-fn silence(d: *Duo) !void {
+/// Every timer of the server until its validation is over, whatever it sends goes nowhere. How often it asked.
+fn silence(d: *Duo) !u8 {
     const s = d.server();
+    var asked: u8 = 0;
     for (0..200) |_| {
         _ = try d.send(1);
+        asked = @max(asked, s.path.asked);
         d.lose(0);
-        if (s.validation.ends_at == null) return;
+        if (s.validation.ends_at == null) return asked;
         d.now = @max(d.now, s.nextTimeout().?);
         s.handleTimeout(d.now);
     }
@@ -230,7 +234,7 @@ test "paths: the peer at its old address again wins against a copy of its packet
 
 test "paths: who does not answer is asked again, and then the path before is taken again" {
     // Three times where the round trip is known, twice where it is not.
-    for ([_]Address{ port(1), host(0) }, [_]u32{ 3, 2 }, [_]u64{ 3 * 999 * ms, 3 * (999 + 25) * ms }) |a, times, long| {
+    for ([_]Address{ port(1), host(0) }, [_]u8{ 3, 2 }, [_]u64{ 3 * 999 * ms, 3 * (999 + 25) * ms }) |a, times, long| {
         var b: Bench = try .connected(plain, null);
         defer b.deinit();
         const d = b.d;
@@ -238,10 +242,9 @@ test "paths: who does not answer is asked again, and then the path before is tak
         const id = s.remote_ids.current;
         try say(d, a, &.{.ping}, 1200);
         const began = d.now;
-        const asked = s.challenges;
-        try silence(d);
-        // One more at the old address.
-        try testing.expectEqual(asked + times + 1, s.challenges);
+        try testing.expectEqual(times, try silence(d));
+        // Once at the old address.
+        try testing.expectEqual(@as(u8, 1), s.path.asked);
         // RFC 9000 §8.2.4: three probe timeouts, and no less than of a path nobody has measured.
         try testing.expectEqual(long, d.now - began);
         try testing.expect(at(s, home) and s.path.validated and s.remote_ids.current == id);
@@ -371,6 +374,68 @@ test "paths: an address that has not paid for a full datagram is proved by a sma
     try expectOnePath(s);
 }
 
+test "paths: data leaves room for the challenges that may have to be repeated" {
+    // So many are sent there: three where the round trip is known, two where it is not.
+    for ([_]Address{ port(1), host(1) }, [_]usize{ 3, 2 }) |a, last| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const id = try request(d, 10);
+        try d.settle();
+        const chunk: [4096]u8 = @splat('a');
+        for (0..4) |_| _ = try s.write(id, &chunk);
+        // Its client waits in silence at the new address, and what goes there is lost, but for the last challenge.
+        d.outside = a;
+        try say(d, a, &.{.ping}, 460);
+        for (1..last + 1) |k| {
+            for (0..20) |_| {
+                _ = try d.send(1);
+                if (s.path.asked == k) break;
+                d.lose(0);
+                d.now = @max(d.now, s.nextTimeout().?);
+                s.handleTimeout(d.now);
+            }
+            try testing.expect(at(s, a) and s.path.asked == k and s.path.sent <= 3 * 460);
+            if (k != last) d.lose(0);
+        }
+        try d.deliver(0);
+        try d.settle();
+        try testing.expect(at(s, a) and s.path.validated and s.stats.paths_failed == 0);
+    }
+}
+
+test "paths: a challenge to the address before, sent late, does not take a number of the one in use" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    d.outside = port(1);
+    try say(d, port(1), &.{.ping}, 1200);
+    // The address before has nothing left of what it may get, so its challenge waits.
+    const side = s.side_paths.?;
+    const p = &side.slots[side.fallback.?].?;
+    p.ask = false;
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(s.path.asked == 1 and p.asked == 0);
+    p.ask = true;
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(s.path.asked == 1 and p.asked == 1);
+    // The second one arrives, and its answer is known.
+    while (s.path.asked == 1) {
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+    }
+    try d.deliver(0);
+    try d.settle();
+    try testing.expect(at(s, port(1)) and s.path.validated and s.stats.paths_validated == 1);
+    try testing.expectEqual(@as(u64, 0), s.stats.glitches);
+    try expectOnePath(s);
+}
+
 test "paths: a probe is answered where it came from, and moves nobody" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
@@ -428,23 +493,166 @@ test "paths: so many addresses at once, and not one more" {
     try testing.expect(s.state == .confirmed and d.client().state == .confirmed);
 }
 
-test "paths: a peer that jumps is followed so often in a round trip, then not, then again" {
-    var b: Bench = try .connected(plain, null);
-    defer b.deinit();
-    const d = b.d;
+test "paths: a peer that jumps from address to address is followed so often in a round trip, then not, then again" {
+    for ([_]bool{ false, true }) |ports| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        s.recovery.current.rtt.smoothed = 50 * ms;
+        for (1..31) |i| try say(d, if (ports) port(@intCast(i)) else host(@intCast(i)), &.{.ping}, 100);
+        try testing.expectEqual(@as(u64, paths.free_moves), s.stats.paths_followed);
+        try testing.expectEqual(@as(u64, 30 - paths.free_moves), s.stats.paths_refused);
+        try testing.expect(at(s, if (ports) port(paths.free_moves) else host(paths.free_moves)));
+        // Nothing is known of the round trip to another host.
+        d.now += s.recovery.current.rtt.smoothed;
+        const last = if (ports) port(60) else host(60);
+        try say(d, last, &.{.ping}, 100);
+        try testing.expect(at(s, last));
+        // The address that was proved is the one to go back to, however many came after it.
+        try say(d, home, &.{.ping}, 0);
+        try testing.expect(at(s, home) and s.path.validated);
+        try expectOnePath(s);
+    }
+}
+
+test "paths: thousands of ports, in one round trip and in many: what is kept for them does not grow" {
+    const w: *real.World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    var count: rigmod.Counting = .{ .child = testing.allocator };
+    defer count.deinit();
+    try d.init(testing.allocator, .{ .client = .{ .world = w }, .allocators = .{ null, count.allocator() } });
+    defer d.deinit();
+    try d.connect();
     const s = d.server();
-    s.recovery.current.rtt.smoothed = 50 * ms;
-    for (0..30) |i| try say(d, port(@intCast(i + 1)), &.{.ping}, 100);
-    try testing.expectEqual(@as(u64, paths.free_moves), s.stats.paths_followed);
-    try testing.expectEqual(@as(u64, 30 - paths.free_moves), s.stats.paths_refused);
-    try testing.expect(at(s, port(paths.free_moves)));
-    d.now += 50 * ms;
-    try say(d, port(60), &.{.ping}, 100);
-    try testing.expect(at(s, port(60)));
-    // The address that was proved is the one to go back to, however many came after it.
-    try say(d, home, &.{.ping}, 0);
-    try testing.expect(at(s, home) and s.path.validated);
+    const id = try request(d, 10);
+    try d.settle();
+    // A window full of data is under way.
+    const chunk: [4096]u8 = @splat('a');
+    for (0..10) |_| _ = try s.write(id, &chunk);
+    _ = try d.send(1);
+    d.lose(0);
+    const window = s.recovery.current.congestion.window();
+    const most = 2 * window + (paths.free_moves + 1) * s.max_datagram;
+    const active = s.recovery.active;
+    var in_flight = s.recovery.current.in_flight;
+    var held: usize = 0;
+    try testing.expect(in_flight > window / 4);
+
+    // All at once: eight are followed, and the others leave nothing behind.
+    var a = home;
+    for (0..1000) |i| {
+        a.setPort(@intCast(2000 + i));
+        try say(d, a, &.{.ping}, 40);
+        if (i == paths.free_moves) held = count.live;
+    }
+    try testing.expectEqual(held, count.live);
+    try testing.expect(s.stats.paths_followed == paths.free_moves and s.stats.paths_refused == 1000 - paths.free_moves);
+    try testing.expectEqual(in_flight, s.recovery.current.in_flight);
+
+    // Eight in each round trip, for 250 of them.
+    s.recovery.current.rtt.smoothed = ms;
+    var home_got: usize = 0;
+    for (0..2000) |i| {
+        if (i % paths.free_moves == 0) d.now += ms;
+        a.setPort(@intCast(4000 + i));
+        const size = 40 + i % 200;
+        try say(d, a, &.{.ping}, size);
+        try testing.expect(at(s, a) and !s.path.validated);
+        // The limit begins anew with each: nothing is left of what came from the port before.
+        try testing.expect(s.path.received == size and s.path.sent == 0);
+        // Now and then without an answer in between.
+        if (i % 3 != 0) {
+            _ = try d.send(1);
+            var got: usize = 0;
+            for (d.queue[0].items) |x| {
+                if (x.outside.eql(&a)) got += x.bytes.len else {
+                    try testing.expectEqual(home, x.outside);
+                    home_got += 1;
+                }
+            }
+            d.lose(0);
+            try testing.expect(got <= 3 * size and got == s.path.sent);
+        }
+        // One address to go back to, one proof, and nobody walks over what is under way.
+        const side = s.side_paths.?;
+        var known: usize = 0;
+        for (&side.slots) |*slot| known += @intFromBool(slot.* != null);
+        try testing.expect(known == 1 and side.slots[side.fallback.?].?.remote.eql(&home));
+        try testing.expect(s.path.asked <= 1 and s.recovery.other == null and s.recovery.active == active);
+        // Challenges go beside the window, but not for ever: nobody has acknowledged one.
+        try testing.expect(s.recovery.current.in_flight >= in_flight and s.recovery.current.in_flight <= most);
+        in_flight = s.recovery.current.in_flight;
+        if (i == 999) held = count.live;
+    }
+    try testing.expectEqual(held, count.live);
+    try testing.expectEqual(@as(usize, 1), home_got);
+    try testing.expect(s.stats.paths_refused == 1000 - paths.free_moves);
+    // The last one has not been asked: too much is under way. Its client is there and says nothing. What is under way
+    // is given up for lost, the challenge goes out, and the address is proved.
+    try testing.expect(s.path.ask and s.path.asked == 0 and in_flight > 2 * window);
+    d.outside = a;
+    try d.wait(1000 * ms);
+    try testing.expect(at(s, a) and s.path.validated and s.stats.paths_failed == 0);
     try expectOnePath(s);
+}
+
+test "paths: a copy from another port, before the packet or after it, does not keep the peer from its own" {
+    const Answer = enum { probes_only, with_an_ack, nothing };
+    for ([_]bool{ true, false }) |first| for (std.enums.values(Answer)) |answer| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const began = d.now;
+        d.client().ping_owed = true;
+        _ = try d.send(0);
+        try testing.expectEqual(@as(usize, 1), d.queue[1].items.len);
+        const copy = try testing.allocator.dupe(u8, d.queue[1].items[0].bytes);
+        defer testing.allocator.free(copy);
+        if (first) d.arrive(port(1), copy);
+        try d.deliver(1);
+        if (!first) {
+            // It was read already: it moves nobody and costs nothing.
+            d.arrive(port(1), copy);
+            try testing.expect(at(s, home) and s.path.validated and s.stats.paths_followed == 0);
+            try expectOnePath(s);
+            continue;
+        }
+        // The packet itself is the duplicate now, and does not bring the path back.
+        try testing.expect(at(s, port(1)) and !s.path.validated and s.stats.packets_received != 0);
+        switch (answer) {
+            .with_an_ack => {
+                // It is asked at its own port too; the answer acknowledges, so it is no probe.
+                _ = try d.send(1);
+                try d.deliver(0);
+                _ = try d.send(0);
+                try d.deliver(1);
+                try testing.expect(d.now == began);
+            },
+            .probes_only, .nothing => {
+                _ = try d.send(1);
+                if (answer == .probes_only) {
+                    const side = s.side_paths.?;
+                    const p = &side.slots[side.fallback.?].?;
+                    try testing.expect(p.remote.eql(&home) and p.asked == 1);
+                    try say(d, home, &.{.{ .path_response = paths.challenge(s, p.first_asked) }}, 0);
+                    // It is there, but says no more than that.
+                    try testing.expect(at(s, port(1)));
+                }
+                d.lose(0);
+                _ = try silence(d);
+                try testing.expectEqual(@as(u64, 3 * 999 * ms), d.now - began);
+            },
+        }
+        try testing.expect(at(s, home) and s.path.validated);
+        try expectOnePath(s);
+        _ = try request(d, 5000);
+        try d.settle();
+        try testing.expectEqual(@as(usize, 5000), try read(s, (try s.acceptStream(.bidi)).?));
+    };
 }
 
 test "paths: an old packet moves nobody" {

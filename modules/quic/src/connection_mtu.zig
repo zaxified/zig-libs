@@ -130,11 +130,12 @@ pub fn settle(c: *Connection, timeouts: u32) void {
     }
 }
 
-/// The peer is elsewhere: what is under way says nothing about the path in use now. `same`: only the
-/// port is another one, and the path most likely the same.
+/// The peer is elsewhere: what is under way says nothing about the path in use now, and least of all what
+/// is lost of it. `same`: only the port is another one, and the path most likely the same.
 pub fn moved(c: *Connection, same: bool) void {
     const s = &c.mtu;
-    s.* = if (same) .{ .bad = s.bad, .rest_until = s.rest_until, .from = s.from } else .{ .from = s.from };
+    const from = c.recovery.numbers()[@backingInt(recovery_mod.Space.application)];
+    s.* = if (same) .{ .bad = s.bad, .rest_until = s.rest_until, .from = from } else .{ .from = from };
 }
 
 /// The peer takes no more than that (`max_udp_payload_size`).

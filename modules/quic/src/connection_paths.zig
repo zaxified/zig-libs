@@ -26,7 +26,7 @@ pub const max_paths = 4;
 const max_side = max_paths - 1;
 /// Challenges of one validation at most, each after twice the pause of the one before (RFC 9000 §8.2.1).
 pub const max_challenges = 3;
-/// New addresses followed in one round trip. Each costs a walk over the packets under way.
+/// New addresses followed in one round trip. Each may cost a walk over the packets under way.
 pub const free_moves = 8;
 /// The probe timeout of a path nobody has measured: three times RFC 9002's kInitialRtt.
 const initial_timeout = 999 * std.time.ns_per_ms;
@@ -239,7 +239,7 @@ fn asked(c: *const Connection, p: *const Path, data: *const [8]u8) ?u8 {
 
 /// Eight octets that nobody can know who does not receive there (§8.2.1): SipHash-2-4 of a counter under a
 /// key only this has. Told from random ones by nobody, so each is guessed with a chance of 2^-64.
-fn challenge(c: *const Connection, number: u32) [8]u8 {
+pub fn challenge(c: *const Connection, number: u32) [8]u8 {
     var message: [4]u8 = undefined;
     std.mem.writeInt(u32, &message, number, .little);
     var out: [8]u8 = undefined;
@@ -368,6 +368,7 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
         back(c);
         return true;
     }
+    const same = sameHost(&c.path.remote, &d.remote);
     if (c.now -| c.moves_from >= c.recovery.current.rtt.smoothed) {
         c.moves_from = c.now;
         c.moves = 0;
@@ -393,7 +394,6 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
     // Where the connection began is worth a return before it is proved: a copy of a packet may have
     // been faster than the packet, before there was any proof.
     const keep = s.?.fallback == null and (before.validated or before.began);
-    const same = sameHost(&before.remote, &d.remote);
     if (same) {
         // §9.4: the path is probably the same one, but for the NAT.
         c.recovery.current.ecn = .{};
@@ -474,19 +474,27 @@ pub fn begin(c: *Connection) void {
     urge(c);
 }
 
-/// The challenge does not wait for a window full of what went to the address before.
+/// The challenge does not wait for a window full of what went to the address before. But whoever goes on moving
+/// need not acknowledge one, and packets under way would grow with each. Far above the window it waits, for room or
+/// for the probe timeout. Twice the window, because it may just have been cut; `free_moves` datagrams, because so
+/// many challenges may be due in the round trip in which nothing can be acknowledged yet.
 fn urge(c: *Connection) void {
+    const p = &c.recovery.current;
+    if (p.in_flight >= 2 * p.congestion.window() + free_moves * @as(u64, p.max_datagram)) return;
     const n = &c.probes[@backingInt(@import("recovery.zig").Space.application)];
     n.* = @max(n.*, 1);
 }
 
 /// The next PATH_CHALLENGE for `p`.
 pub fn nextChallenge(c: *Connection, p: *Path) [8]u8 {
-    if (p.asked == 0) p.first_asked = c.challenges;
+    // All the numbers it may need at once: another path may be asked in between.
+    if (p.asked == 0) {
+        p.first_asked = c.challenges;
+        c.challenges +%= max_challenges;
+    }
+    const data = challenge(c, p.first_asked +% p.asked);
     p.asked += 1;
     p.ask = false;
-    const data = challenge(c, c.challenges);
-    c.challenges +%= 1;
     return data;
 }
 
@@ -500,6 +508,12 @@ pub fn challenged(c: *Connection, size: usize) void {
 pub fn deadline(c: *const Connection) ?Instant {
     const end = c.validation.ends_at orelse return null;
     return @min(end, c.validation.again_at orelse end);
+}
+
+/// How many challenges may follow the next datagram to the path in use, if it stays without an answer.
+pub fn challengesLeft(c: *const Connection) u8 {
+    if (c.validation.ends_at == null) return 0;
+    return max_challenges - c.path.asked - @intFromBool(c.path.ask);
 }
 
 /// Whatever of it is due.

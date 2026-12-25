@@ -342,6 +342,28 @@ test "mtu: another host begins with 1200, another port keeps the size, and a ret
     }
 }
 
+test "mtu: what is lost on the way to the address before says nothing about the size" {
+    var b: Bench = try .connected(wide, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try busy(d);
+    try flow(d, id, 65535, 10);
+    try testing.expectEqual(@as(u16, 1452), s.max_datagram);
+    // A NAT forgets the client while many large datagrams are under way.
+    try more(d, id);
+    const lost = s.stats.packets_lost;
+    _ = try d.send(1);
+    try testing.expect(narrow(d, 1200) >= 8);
+    d.lose(0);
+    d.outside = elsewhere(false);
+    d.client().ping_owed = true;
+    // The first datagram to the new address is a small one: three times a PING is not much.
+    try d.settle();
+    try testing.expect(s.stats.paths_validated == 1 and s.stats.packets_lost >= lost + 8);
+    try testing.expect(s.stats.mtu_black_holes == 0 and s.max_datagram == 1452);
+}
+
 test "mtu: a path that carries less than before is noticed by what is lost, and by silence" {
     var b: Bench = try .connected(wide, null);
     defer b.deinit();

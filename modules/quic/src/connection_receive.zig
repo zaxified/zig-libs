@@ -36,6 +36,7 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     // Null: it comes from the address in use.
     var from: ?*const connection.Datagram = null;
     if (!c.path.remote.eql(&d.remote)) {
+        @branchHint(.unlikely);
         if (!paths.admit(c, d)) {
             c.stats.dropped_address += 1;
             return;
@@ -47,6 +48,7 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     c.stats.octets_received += d.bytes.len;
     if (from == null) c.path.received +|= d.bytes.len;
     if (c.state == .draining) return;
+    if (c.refuse_early and from == null) c.stats.dropped_early += dropEarly(c);
 
     // Taking protection off changes octets, so what may be a reset token is put aside first.
     const tail: ?[16]u8 = if (d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0 and (from == null or paths.isFallback(c, &d.remote))) d.bytes[d.bytes.len - 16 ..][0..16].* else null;
@@ -69,6 +71,8 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
         return c.drain(if (c.state == .closing) null else .stateless_reset);
     };
     if (from != null and !authentic) c.stats.dropped_address += 1;
+    // From elsewhere it had to be authentic first: anybody can send there.
+    if (c.refuse_early and authentic) c.stats.dropped_early += dropEarly(c);
     replay(c);
     if (from == null and !c.isOver()) c.recovery.setAmplificationBlocked(c.now, false);
 }
@@ -100,6 +104,10 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
             return .drop_rest;
         },
     };
+    if (level == .early and c.refuse_early) {
+        c.stats.dropped_early += 1;
+        return .refused;
+    }
     // Which of our connection IDs it came to; null for the one the client made up at the start.
     var used: ?u62 = null;
     const bytes, const pn_offset = switch (p.*) {
@@ -131,7 +139,9 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     const largest = c.recovery.largestReceived(space);
     const o = c.keys.open(level, bytes, pn_offset, largest) catch |err| switch (err) {
         error.NoKeys => {
-            if (!keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
+            // Anybody can send that from any address, and the places are few: only for the address in use.
+            // Another one is counted in `receive`.
+            if (from == null and !keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
             return .refused;
         },
         error.Refused => {
@@ -205,6 +215,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
         }
         eliciting = eliciting or rules.ackEliciting(f);
         if (from != null) {
+            @branchHint(.unlikely);
             probing = probing and rules.probing(f);
             if (f == .path_challenge) {
                 question = f.path_challenge;
@@ -218,6 +229,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     // fail; `.discarded` when a frame ended the space.
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);
     if (from) |d| {
+        @branchHint(.unlikely);
         // RFC 9000 §9.3. Not a 0-RTT packet: another one follows, with something newer.
         const moves = !probing and level != .early and (largest == null or o.pn > largest.?);
         paths.elsewhere(c, d, moves, used, question);
@@ -291,22 +303,24 @@ fn replay(c: *Connection) void {
         // It may have brought the keys of one passed over.
         i = 0;
     }
-    if (c.peer_params != null) dropEarly(c);
+    // A server with the ClientHello has decided about 0-RTT: keys that are not there now do not come.
+    if (c.peer_params != null) c.stats.dropped_no_keys += dropEarly(c);
 }
 
-/// A server with the ClientHello has decided about 0-RTT: keys that are not there now do not come.
-fn dropEarly(c: *Connection) void {
+/// Drops the 0-RTT packets that wait for their keys, and says how many.
+fn dropEarly(c: *Connection) u8 {
+    const before = c.kept_count;
     var left: u8 = 0;
     for (c.kept[0..c.kept_count]) |k| {
         if (k.level == .early) {
             c.pool.put(k.chunk, k.len);
-            c.stats.dropped_no_keys += 1;
         } else {
             c.kept[left] = k;
             left += 1;
         }
     }
     c.kept_count = left;
+    return before - left;
 }
 
 // ── the two packets a client takes on trust ─────────────────────────────────

@@ -63,6 +63,8 @@ const Label = enum {
     path_failed,
     returned,
     larger,
+    batch_kept,
+    early_waited,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -165,7 +167,7 @@ fn Run(comptime S: type) type {
             const air = r.t.air.items;
             if (air.len != 0 and (r.saved_n == 0 or r.src.index(3) == 0)) {
                 const f = &air[r.src.index(air.len)];
-                if (f.alarm == null and f.bytes.len != 0 and f.bytes.len <= 1500) {
+                if (f.bytes.len != 0 and f.bytes.len <= 1500) {
                     const x = &r.saved[r.saved_n % r.saved.len];
                     x.from = f.from;
                     x.to = f.to;
@@ -219,7 +221,7 @@ fn Run(comptime S: type) type {
                 const before = at.e.stats();
                 at.e.wake(h);
                 at.e.hold(h);
-                at.e.rearm(h);
+                at.e.rearm(h, null);
                 at.e.release(h);
                 if (!std.meta.eql(before, at.e.stats())) return error.StaleHandleDidSomething;
                 return;
@@ -242,7 +244,7 @@ fn Run(comptime S: type) type {
                 },
                 else => {
                     c.updateKeys();
-                    at.e.rearm(h);
+                    at.e.rearm(h, at.apps[h.index].due(c));
                 },
             }
         }
@@ -250,6 +252,7 @@ fn Run(comptime S: type) type {
         fn check(r: *Self) !void {
             for (r.t.workers) |*w| {
                 try town.audit(w.e);
+                for (w.e.slots) |*x| if (x.c) |c| for (c.kept[0..c.kept_count]) |*k| if (k.level == .early) mark(.early_waited);
                 const s = w.e.stats();
                 if (s.connections + s.waiting > w.cfg.max_connections) return error.TooManyConnections;
                 if (s.half_open.handshakes > w.cfg.drop_from.handshakes) return error.TooManyHandshakes;
@@ -319,6 +322,9 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .steered = src.index(3) != 0,
         .rebind = ([_]u64{ 0, 0, 20 * ms, 300 * ms })[src.index(4)],
         .mtu = ([_]usize{ 65535, 1452, 1400, 1200 })[src.index(4)],
+        .wide = ([_]u16{ 0, 500, 1000 })[src.index(3)],
+        .keeps_batch = src.index(2) == 0,
+        .minds_timers = src.index(2) == 0,
         .allocators = .{ r.failing[0].allocator(), r.failing[1].allocator() },
     });
     defer t.deinit();
@@ -340,7 +346,6 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 .version = if (src.index(3) == 0) .v2 else .v1,
                 .stay = src.index(4) == 0,
                 .token = src.index(2) == 0,
-                .wide = src.index(4) == 0,
             }) catch |e| switch (e) {
                 error.TooMany, error.AddressInUse, error.Closing => {},
                 error.OutOfMemory => if (!r.starving) return e,
@@ -374,6 +379,17 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 },
                 2 => t.shift = src.value(u8),
                 5, 6 => t.rebind(src.index(t.o.clients), if (src.index(3) == 0) .host else .port),
+                // One of a client comes from elsewhere, and only from there. If it was its last word, nobody answers.
+                7 => {
+                    for (0..8) |_| {
+                        if (t.air.items.len == 0) break;
+                        const f = &t.air.items[src.index(t.air.items.len)];
+                        if (!f.to.eql(&t.hosts[0].address) or f.bytes.len == 0 or f.bytes[0] & 0x80 != 0) continue;
+                        f.from = r.anyone();
+                        break;
+                    }
+                    try t.run(4000 * ms);
+                },
                 // Another key, without a word of the one before: tokens under way are good no more.
                 3, 4 => for (t.hosts[0].workers) |*x| {
                     x.cfg.keys.token = if (x.cfg.keys.token == &town.token_key) &town.other_token_key else &town.token_key;
@@ -422,6 +438,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         inline else => |x| mark(@field(Label, @tagName(x))),
     };
     if (t.mixed_batches != 0) mark(.mixed);
+    if (t.batches_kept != 0) mark(.batch_kept);
 }
 
 fn smithEndpoint(_: void, smith: *std.testing.Smith) !void {

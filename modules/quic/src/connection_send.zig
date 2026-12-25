@@ -153,8 +153,11 @@ const Builder = struct {
 
 /// Fills one datagram and returns its length, 0 when nothing goes out.
 fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
-    const budget = c.path.budget();
+    const all = c.path.budget();
     const least_budget: u64 = if (c.path.began) min_padded else if (c.state == .handshaking) min_handshake else min_one_rtt;
+    // What the next challenges need stays, or one lost datagram is the end of an address whose peer waits in silence.
+    const kept = if (c.path.began) 0 else min_one_rtt * @as(u64, paths.challengesLeft(c));
+    const budget = if (c.path.ask) @max(@min(all, least_budget), all -| kept) else all -| kept;
     if (budget < least_budget) {
         // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it.
         c.recovery.setAmplificationBlocked(c.now, true);

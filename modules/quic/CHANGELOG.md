@@ -27,11 +27,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `forgetPath` take the place of `openPath`, `usePath` and `Sent.path`, and the path that was left lies in memory of the caller. An idle connection is 240 octets smaller.
 - **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is
   nothing new. It could end the connection with CONNECTION_ID_LIMIT_ERROR.
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the tests of `quic.Endpoint` compile for 32-bit targets.
 - **2026-12-24** — **Fix**, `quic.Connection` (before its first release): handshake data that waits for the congestion window
   while nothing of its packet number space is in flight has a probe timer, and goes out as a probe. Before, a server
   that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,
   and the handshake ended after `handshake_timeout_ms`. The same for a client whose certificate takes two packets. New:
   `Recovery.heldBack`, for owners of a `Recovery` to call when `mayTransmit` keeps something back.
+- **2026-12-24** — **Change**, `quic.Endpoint` (before its first release): `rearm` takes a second time, `also`, of what the
+  owner runs over the connection, or null. The earlier of the two is in the endpoint's one deadline.
+- **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release; found by review): 0-RTT packets that arrive before their
+  ClientHello is whole count against `Config.retry_from` with all they may make a handshake hold; before, the datagram
+  that completed the ClientHello had all of them read at once, past both limits. A token from NEW_TOKEN spares a client
+  the Retry and no longer lifts the limit against amplification (RFC 9000 §8.1.4). A Retry is asked before half of the
+  places in `max_connections` are taken by clients that proved nothing. A connection that ends with the client's Finished no
+  longer counts as a handshake. New: `Connection.refuse_early`, `connection.Stats.dropped_early`.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** two more stack probes of `quic.Endpoint`: the keys it draws when it is made, and
   the seed it gives a new connection.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):

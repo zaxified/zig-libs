@@ -256,6 +256,8 @@ pub const Stats = struct {
     /// Packets of a connection ID or version that is not ours, or of a type that has no place.
     dropped_foreign: u64 = 0,
     dropped_no_keys: u64 = 0,
+    /// 0-RTT packets dropped because of `Connection.refuse_early`.
+    dropped_early: u64 = 0,
     /// Packets that did not authenticate.
     dropped_refused: u64 = 0,
     dropped_duplicate: u64 = 0,
@@ -419,6 +421,9 @@ pub const Connection = struct {
 
     kept: [max_kept]Kept = undefined,
     kept_count: u8 = 0,
+    /// Set by an owner that has no memory for 0-RTT now: `receive` drops such packets, and those that
+    /// wait for their keys. Their client sends the data again.
+    refuse_early: bool = false,
 
     /// When the idle timer started: the last packet received, or the first one sent after it.
     idle_from: Instant,
