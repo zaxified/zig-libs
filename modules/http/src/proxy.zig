@@ -51,6 +51,12 @@
 //!   chunked, matching the inbound framing); the response body streams
 //!   backend → client through the `ResponseWriter` (which re-frames it —
 //!   exact Content-Length when the backend declared one, else chunked).
+//! - **Both at once:** the request body has a task of its own (`BodyUpload`),
+//!   so either side may wait for the other (bidirectional gRPC), and an answer
+//!   may come first. A complete answer ends the upload (as in Go and nginx);
+//!   while it runs, the response is flushed after every read. In order, body
+//!   first, for a small body that is here already, and where no task can be
+//!   had: see "Known gaps".
 //! - **Error mapping:** an unreachable/refused/reset backend → `502 Bad
 //!   Gateway`, a backend timeout → `504 Gateway Timeout`, no selectable
 //!   backend → `503 Service Unavailable`. Once response bytes are already on
@@ -85,13 +91,20 @@
 //! header + body relay are shared with the h1 path; the pool owns
 //! connection multiplexing, reuse and failure recovery (see `h2_upstream`).
 //! Both bodies stream, as on the h1 path (Go's `ReverseProxy` over its h2
-//! `Transport`), each bounded by `Config.h2_max_body_bytes`. A response
-//! trailer section the backend announced (`Trailer`) is relayed to the
-//! client (as a chunked h1 trailer section, or h2 trailers), minus the
-//! fields no trailer may carry.
+//! `Transport`), each bounded by `Config.h2_max_body_bytes`. The
+//! trailers of a response are relayed to the client (as a chunked h1 trailer
+//! section, or h2 trailers), minus the fields no trailer may carry: what the
+//! backend announced (`Trailer`), and, where the response has a trailer
+//! section, what it did not (gRPC's `grpc-status`).
 //!
 //! ## Known gaps (this pass)
 //!
+//! - **An HTTP/2 request without an `h2_dispatcher`, or any without an `Io`
+//!   (`Request.io`), is forwarded body first**, the answer after it: a client
+//!   that waits for an answer before it sends more stands still until a
+//!   timeout.
+//! - **The trailers of a request are dropped**, as by Go and nginx (RFC 9110
+//!   §6.5.1 allows it).
 //! - **An `Upgrade` to anything but a WebSocket has no form in HTTP/2**: to an
 //!   `.h2c`/`.h2` backend it goes on as a plain request.
 //! - **Go's timed `FlushInterval`** (flush at most every N ms) has no
@@ -261,7 +274,8 @@ pub const ForwardError = error{
     /// target past the URL buffer, a rewritten path or query that is not
     /// origin-form (must start with `/`, no control octets, SP or `#`).
     BadOutboundRequest,
-    /// The client's request body could not be read or sent on.
+    /// The client's request body could not be read to its end, or is longer than
+    /// `Config.h2_max_body_bytes`.
     RequestBodyFailed,
     /// The backend's answer cannot go onto our response (see `relayFailed`).
     ResponseNotRelayable,
@@ -389,8 +403,8 @@ pub const Headers = struct {
     }
 };
 
-/// When the proxy flushes a relayed response body (h1 backends; an h2
-/// backend's body arrives whole, see "Known gaps").
+/// When the proxy flushes a relayed response body. While the request's body is
+/// still on its way, after every read, whatever is set here.
 pub const Flush = enum {
     /// Go's default: after every read for a `text/event-stream` response and
     /// for one whose length the backend did not declare (chunked or
@@ -512,24 +526,36 @@ pub const ProxyHandler = struct {
         const method_token = if (req.method == .other) req.methodName() else "";
         const body = bodyOf(req) catch return self.fail(rw, req, error.RequestBodyFailed, 502);
 
-        var res: Client.Response = if (body != .none) blk: {
+        var up: Client.Upload = undefined;
+        var upload: BodyUpload = undefined;
+        if (body != .none) {
             // Stream the request body through with the same framing shape.
-            const content_length: ?u64 = switch (body) {
-                .known => |n| n,
-                else => null,
-            };
-            var up = c.requestStreaming(req.method, url, .{
+            up = c.requestStreaming(req.method, url, .{
                 .headers = pr.headers.slice(),
                 .method_token = method_token,
                 .interim = interim,
                 .whole_server = whole_server,
-            }, content_length) catch |err|
-                return self.onBackendError(rw, req, err);
-            _ = req.reader().streamRemaining(up.writer()) catch {
-                up.abort();
-                return self.fail(rw, req, error.RequestBodyFailed, 502);
+            }, switch (body) {
+                .known => |n| n,
+                else => null,
+            }) catch |err| return self.onBackendError(rw, req, err);
+            upload.start(req, rw, c.io, body, .{ .h1 = &up }, std.math.maxInt(u64));
+        }
+        // Before `res.deinit`: the task still writes to the connection.
+        var res: Client.Response = if (body != .none) blk: {
+            const sent = upload.result.load(.acquire);
+            // `finish` ends the `Upload` on an error itself.
+            const got = (if (sent == .sent) up.finish() else if (upload.lost()) error.WriteFailed else up.answer()) catch |err| {
+                const why = upload.stop();
+                if (sent != .sent) up.abort();
+                return switch (why) {
+                    .failed => self.fail(rw, req, error.RequestBodyFailed, 502),
+                    .timed_out => self.onBackendError(rw, req, error.Timeout),
+                    else => self.onBackendError(rw, req, err),
+                };
             };
-            break :blk up.finish() catch |err| return self.onBackendError(rw, req, err);
+            upload.answered.set(upload.io);
+            break :blk got;
         } else c.request(req.method, url, .{
             .headers = pr.headers.slice(),
             .method_token = method_token,
@@ -538,6 +564,10 @@ pub const ProxyHandler = struct {
             .whole_server = whole_server,
         }) catch |err| return self.onBackendError(rw, req, err);
         defer res.deinit();
+        // Before that `deinit`: the task still has the connection.
+        defer if (body != .none) {
+            _ = upload.stop();
+        };
 
         // ── relay status + response headers ─────────────────────────────
         // The backend's three digits are not necessarily a status (000–099,
@@ -547,7 +577,18 @@ pub const ProxyHandler = struct {
         rw.setStatus(res.status);
         relayHead(rw, res.head) catch return self.relayFailed(rw, req);
         if (res.status == 101) return self.relayUpgrade(rw, req, &res, upgrade, &key_buf, &via_buf);
-        return self.finishResponse(rw, req, res.status, res.header("via"), res.reader(), &via_buf);
+        var names = res.head.iterate();
+        while (names.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
+        try self.finishResponse(rw, req, res.status, res.header("via"), res.reader(), &via_buf, if (body == .none) null else &upload);
+        // The end of the connection is the end of such a body; here it may be
+        // the one that `BodyUpload` made when the client failed.
+        if (body != .none and res.conn.body == .until_close and upload.result.load(.acquire) == .failed)
+            return error.ProxyBackendStreamAborted;
+        names = res.head.iterate();
+        while (names.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "trailer")) {
+            var it = std.mem.tokenizeAny(u8, f.value, ", \t");
+            while (it.next()) |name| if (res.trailer(name)) |v| rw.setTrailer(name, v) catch {};
+        };
     }
 
     /// The backend switched protocols: answer the client's upgrade with the
@@ -601,6 +642,7 @@ pub const ProxyHandler = struct {
         backend_via: ?[]const u8,
         body: *std.Io.Reader,
         via_buf: []u8,
+        upload: ?*BodyUpload,
     ) anyerror!void {
         // Response-side Via (append to the backend's own, if any).
         const via = buildVia(via_buf, backend_via, self.config.via_pseudonym) catch
@@ -614,7 +656,11 @@ pub const ProxyHandler = struct {
         }
 
         // ── stream the response body back (no full buffering) ───────────
-        const flush_each = switch (self.config.flush) {
+        // While the request is still on its way, both sides may wait for what the
+        // other one says next: nothing is held back then, the head neither.
+        const both_ways = if (upload) |u| u.running() else false;
+        if (both_ways) rw.commitHead() catch return error.ProxyBackendStreamAborted;
+        const flush_each = both_ways or switch (self.config.flush) {
             .immediate => true,
             .auto => rw.declared_len == null or isEventStream(rw.getHeader("content-type")),
         };
@@ -678,6 +724,27 @@ pub const ProxyHandler = struct {
         else
             buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
 
+        const cap = self.config.h2_max_body_bytes;
+        const body = bodyOf(req) catch return self.fail(rw, req, error.RequestBodyFailed, 502);
+        // Go's transport tells the length it knows, 0 for the methods that are
+        // expected to have a body (`shouldSendReqContentLength`). Nobody else
+        // sets it: it is no field of the client's to pass on (`buildRequestHeaders`).
+        pr.headers.del("content-length");
+        var length_buf: [20]u8 = undefined;
+        const length: ?u64 = switch (body) {
+            .known => |n| n,
+            .unknown => null,
+            .none => if (req.method == .post or req.method == .put or req.method == .patch) 0 else null,
+        };
+        if (length) |n| {
+            if (n > cap) return self.fail(rw, req, error.RequestBodyFailed, 502);
+            pr.headers.add("content-length", std.fmt.bufPrint(&length_buf, "{d}", .{n}) catch unreachable) catch
+                return self.fail(rw, req, error.BadOutboundRequest, 502);
+        }
+        // gRPC wants to hear that nobody on the way drops trailers (Go passes it
+        // on too, though `TE` is hop by hop).
+        if (acceptsTrailers(req)) pr.headers.add("te", "trailers") catch return self.fail(rw, req, error.BadOutboundRequest, 502);
+
         const be: h2_upstream.Backend = .{
             .host = backend.host,
             .port = backend.port,
@@ -693,35 +760,31 @@ pub const ProxyHandler = struct {
             .scheme = if (backend.protocol == .h2) "https" else "http",
             .headers = pr.headers.slice(),
         };
-        const cap = self.config.h2_max_body_bytes;
         // The request body streams through, piece by piece under §5.2 flow
         // control, as on the h1 path (Go's `ReverseProxy` over its h2
         // `Transport`); none: END_STREAM on HEADERS.
-        const has_body = (bodyOf(req) catch return self.fail(rw, req, error.RequestBodyFailed, 502)) != .none;
-        const call = (if (has_body or websocket) pool.beginStream(be, parts) else pool.begin(be, parts)) catch |err|
+        const call = (if (body != .none or websocket) pool.beginStream(be, parts) else pool.begin(be, parts)) catch |err|
             return self.onH2Error(rw, req, err);
         defer pool.finish(call);
-        if (has_body) {
-            var piece: [8 * 1024]u8 = undefined;
-            var sent: usize = 0;
-            while (true) {
-                const n = req.reader().readSliceShort(&piece) catch
-                    return self.fail(rw, req, error.RequestBodyFailed, 502);
-                sent += n;
-                // Over the cap: nothing of the response is on the wire yet.
-                if (sent > cap) return self.fail(rw, req, error.RequestBodyFailed, 502);
-                const last = n < piece.len;
-                pool.sendBody(&call, piece[0..n], last) catch |err| return self.onH2Error(rw, req, err);
-                if (last) break;
-            }
-        }
+        var upload: BodyUpload = undefined;
+        if (body != .none) upload.start(req, rw, self.config.client.io, body, .{ .h2 = .{ .pool = pool, .call = &call } }, cap);
+        // Before `finish`: the task still has the stream.
+        defer if (body != .none) {
+            _ = upload.stop();
+        };
+        // Nothing of the response is on the wire yet.
+        if (body != .none and upload.lost()) return self.fail(rw, req, error.RequestBodyFailed, 502);
 
-        while (pool.nextInterim(&call) catch |err| return self.onH2Error(rw, req, err)) |list| {
+        const up: ?*BodyUpload = if (body == .none) null else &upload;
+        while (pool.nextInterim(&call) catch |err| return self.onH2UploadError(rw, req, err, up)) |list| {
             defer pool.freeInterim(&call, list);
             const status = std.fmt.parseInt(u16, list.fields[0].value, 10) catch continue;
             relayInterim(rw, status, FieldIter{ .fields = list.fields });
         }
-        const head = pool.awaitHead(&call) catch |err| return self.onH2Error(rw, req, err);
+        const beside = if (up) |u| u.task != null else false;
+        var head = (if (beside) pool.awaitHeadOwned(&call, pool.gpa) else pool.awaitHead(&call)) catch |err|
+            return self.onH2UploadError(rw, req, err, up);
+        defer if (beside) head.headers.deinit(pool.gpa);
         const accepted = websocket and head.status >= 200 and head.status < 300;
         // Refused: an ordinary answer, and nothing more to say to it.
         if (websocket and !accepted) pool.sendBody(&call, "", true) catch {};
@@ -748,18 +811,17 @@ pub const ProxyHandler = struct {
         // Response trailers (RFC 9113 §8.1), as Go's `ReverseProxy`: the
         // names the backend announced in `Trailer` are declared before the
         // body, so the response goes out chunked with the section after it,
-        // and their values are set when the body ends (`H2Body`). A field a
-        // trailer section must never carry, one not announced, or one the
-        // writer cannot take (HEAD, no body), is dropped.
+        // and their values are set when the body ends (`H2Body`), with those
+        // of fields it did not announce. A field a trailer section must never
+        // carry, or one the writer cannot take (HEAD, no body, a declared
+        // length), is dropped.
         for (fields) |f| {
-            if (!std.ascii.eqlIgnoreCase(f.name, "trailer")) continue;
-            var it = std.mem.tokenizeAny(u8, f.value, ", \t");
-            while (it.next()) |name| rw.declareTrailer(name) catch {};
+            if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
         }
         // The body streams too: read off the stream as the client takes it.
-        var body: H2Body = .{ .pool = pool, .call = &call, .rw = rw, .cap = cap };
-        body.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &body.buf, .seek = 0, .end = 0 };
-        return self.finishResponse(rw, req, head.status, head.header("via"), &body.reader, &via_buf);
+        var answer: H2Body = .{ .pool = pool, .call = &call, .rw = rw, .cap = cap };
+        answer.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &answer.buf, .seek = 0, .end = 0 };
+        return self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, &via_buf, up);
     }
 
     /// The backend took the extended CONNECT: accept the client's WebSocket, 101
@@ -869,7 +931,7 @@ pub const ProxyHandler = struct {
             const n = b.pool.readBody(b.call, dest) catch return error.ReadFailed;
             if (n == 0) {
                 if (b.pool.trailers(b.call)) |tl| {
-                    for (tl.fields) |f| b.rw.setTrailer(f.name, f.value) catch {};
+                    for (tl.fields) |f| b.rw.setUnannouncedTrailer(f.name, f.value) catch {};
                 }
                 return error.EndOfStream;
             }
@@ -879,6 +941,12 @@ pub const ProxyHandler = struct {
             return n;
         }
     };
+
+    /// `onH2Error` for a wait beside an upload, whose failure ends the wait too.
+    fn onH2UploadError(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, err: anyerror, upload: ?*BodyUpload) anyerror!void {
+        if (upload) |u| if (u.stop() == .failed) return self.fail(rw, req, error.RequestBodyFailed, 502);
+        return self.onH2Error(rw, req, err);
+    }
 
     /// Map an `h2_upstream` forward error to a gateway status (or surface a
     /// genuine OOM as the server's 500).
@@ -1093,11 +1161,250 @@ fn bodyOf(req: *Server.Request) error{ReadFailed}!h1.RequestHead.BodyLength {
         .get, .head, .options, .trace, .delete => {},
         else => return said,
     }
-    _ = req.reader().peekGreedy(1) catch |err| switch (err) {
+    _ = bodyReader(req).peekGreedy(1) catch |err| switch (err) {
         error.EndOfStream => return .none,
         error.ReadFailed => |e| return e,
     };
     return said;
+}
+
+/// The body as it came: a coded one goes on coded, as its head says of it, even
+/// where the server decodes for its handlers. Asking invites the body
+/// (`Expect: 100-continue`).
+fn bodyReader(req: *Server.Request) *std.Io.Reader {
+    _ = req.reader();
+    return req.body.reader();
+}
+
+/// The way of a request body to the backend, beside the response: a backend may
+/// answer before it has the whole of it, and a client may wait for that answer
+/// before it says more (RFC 9113 §8.1; bidirectional gRPC). The body is a task of
+/// its own (`concurrent`), the response stays with the handler; so one task uses
+/// the request's body and another the `ResponseWriter`.
+///
+/// How one end reaches the other:
+/// - The client's body fails, or passes the limit: the exchange with the backend
+///   is cut, which must not take what it has for a whole request.
+/// - The backend takes no more: the body stops, the answer decides.
+/// - The answer is complete, or failed: `stop`. What the client still sends is
+///   not read; the server that serves it deals with the rest.
+///
+/// Where no second task may touch the request (HTTP/2 without a dispatcher, no
+/// `Io`), and for a small body that is here already, `start` sends all of it.
+const BodyUpload = struct {
+    from: *std.Io.Reader,
+    to: To,
+    /// Octets that are to come; null when nobody said.
+    left: ?u64,
+    /// Octets that may still come.
+    budget: u64,
+    io: std.Io,
+    result: std.atomic.Value(Result) = .init(.running),
+    /// The client's body has been read to its end: the rest is quick.
+    ending: std.atomic.Value(bool) = .init(false),
+    finished: std.Io.Event = .unset,
+    /// The response head is here.
+    answered: std.Io.Event = .unset,
+    /// Ends a read of the body that waits for the client, over HTTP/2 and HTTP/3.
+    cut: ?Server.ResponseWriter.FieldSink,
+    task: ?std.Io.Future(void) = null,
+    /// The piece on its way.
+    buf: [8 * 1024]u8 = undefined,
+    /// `Client.Upload.beside`; a piece goes past it.
+    out_buf: [64]u8 = undefined,
+
+    const Result = enum(u8) {
+        running,
+        /// All of it is with the backend, its end not told yet (`start` alone).
+        sent,
+        /// The backend has the whole request.
+        whole,
+        /// The client's body failed or was too long.
+        failed,
+        /// The backend took no more of it.
+        refused,
+        /// The whole request is with the backend, and no answer came in time.
+        timed_out,
+    };
+
+    const To = union(enum) {
+        h1: *Client.Upload,
+        h2: struct { pool: *h2_upstream.Pool, call: *const h2_upstream.Call },
+    };
+
+    /// Go's `maxWriteWaitBeforeConnReuse`: how long a body that was read to its
+    /// end may take to leave once the answer is complete.
+    const last_piece_ms = 50;
+
+    fn start(u: *BodyUpload, req: *Server.Request, rw: *Server.ResponseWriter, client_io: std.Io, body: h1.RequestHead.BodyLength, to: To, limit: u64) void {
+        u.* = .{
+            .from = bodyReader(req),
+            .to = to,
+            .left = switch (body) {
+                .known => |n| n,
+                else => null,
+            },
+            .budget = limit,
+            .io = client_io,
+            .cut = rw.field_sink,
+        };
+        if (!u.arrived(req)) if (taskIo(req, client_io)) |io| {
+            u.io = io;
+            if (to == .h1) to.h1.beside(&u.out_buf);
+            u.task = io.concurrent(run, .{u}) catch null;
+            if (u.task != null) return;
+        };
+        const how = u.copy(false);
+        // An HTTP/1.1 connection with half a request on it carries no other.
+        if (to == .h1 and how != .sent) to.h1.conn.upload_open = true;
+        u.result.store(how, .release);
+    }
+
+    /// The client's body failed; the request is not to be answered.
+    fn lost(u: *const BodyUpload) bool {
+        return u.result.load(.acquire) == .failed;
+    }
+
+    /// The `Io` on which a second task may work on this request, if any may.
+    fn taskIo(req: *const Server.Request, client_io: std.Io) ?std.Io {
+        // Without a dispatcher whoever waits for the client reads the connection.
+        if (req.protocol != .h1) return if (req.h2_live != null) req.io orelse client_io else null;
+        return req.io;
+    }
+
+    /// Whether the whole body is in the server's memory, and small: neither side
+    /// can keep the other waiting for it.
+    fn arrived(u: *const BodyUpload, req: *const Server.Request) bool {
+        const n = u.left orelse return false;
+        return n <= u.buf.len and n <= u.from.bufferedLen() + switch (req.body.*) {
+            .limited => |*l| l.in.bufferedLen(),
+            else => 0,
+        };
+    }
+
+    fn running(u: *const BodyUpload) bool {
+        return u.result.load(.acquire) == .running;
+    }
+
+    fn run(u: *BodyUpload) void {
+        // A write to an HTTP/2 backend is not to be canceled: other requests share
+        // the connection. `stop` ends one by `shutdown`; only the wait for the
+        // client is open to a cancelation.
+        const before = u.io.swapCancelProtection(.blocked);
+        defer _ = u.io.swapCancelProtection(before);
+        const how = u.copy(true);
+        // First why, then the cut that wakes the other task.
+        u.result.store(how, .release);
+        if (how == .failed) u.giveUp();
+        u.finished.set(u.io);
+        if (how != .whole or u.to != .h1) return;
+        // `Client.Upload.finish` bounds the wait for the head from here on.
+        const c = u.to.h1.conn.client;
+        const ms = c.options.total_timeout_ms;
+        if (ms == 0) return;
+        _ = u.io.swapCancelProtection(.unblocked);
+        u.answered.waitTimeout(u.io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |err| switch (err) {
+            error.Canceled => {},
+            error.Timeout => {
+                u.result.store(.timed_out, .release);
+                u.to.h1.shutdown();
+            },
+        };
+    }
+
+    /// Copy the body, piece by piece as it comes. `beside`: in a task of its own.
+    fn copy(u: *BodyUpload, beside: bool) Result {
+        while (true) {
+            if (u.left) |n| if (n == 0) break;
+            const n = u.step(beside) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed, error.TooLong => return .failed,
+                error.WriteFailed => return .refused,
+            };
+            u.budget -= n;
+            if (u.left) |*left| left.* -|= n;
+        }
+        u.ending.store(true, .release);
+        switch (u.to) {
+            .h1 => |up| {
+                if (!beside) return .sent;
+                up.end() catch return .refused;
+            },
+            .h2 => |b| if (u.left == null) b.pool.sendBody(b.call, "", true) catch return .refused,
+        }
+        return .whole;
+    }
+
+    fn step(u: *BodyUpload, beside: bool) error{ EndOfStream, ReadFailed, WriteFailed, TooLong }!usize {
+        if (u.to == .h1 and !beside) return u.from.stream(u.to.h1.writer(), .unlimited);
+        var w: std.Io.Writer = .fixed(&u.buf);
+        if (beside) _ = u.io.swapCancelProtection(.unblocked);
+        const n = u.from.stream(&w, .limited(u.buf.len));
+        if (beside) _ = u.io.swapCancelProtection(.blocked);
+        _ = try n;
+        const piece = w.buffered();
+        if (piece.len > u.budget) return error.TooLong;
+        if (piece.len == 0) return 0;
+        switch (u.to) {
+            .h1 => |up| {
+                try up.writer().writeAll(piece);
+                // A client that waits for the answer to this sends nothing behind it.
+                up.flush() catch return error.WriteFailed;
+            },
+            // END_STREAM on the last octet when it is known to be that.
+            .h2 => |b| b.pool.sendBody(b.call, piece, piece.len == u.left) catch return error.WriteFailed,
+        }
+        return piece.len;
+    }
+
+    /// The backend is not to take what it has for the whole request.
+    fn giveUp(u: *BodyUpload) void {
+        switch (u.to) {
+            .h1 => |up| up.shutdown(),
+            // Not `cancelTunnel`: the other task may be reading the head, which goes
+            // with the stream. The deadline ends its next wait, or `finish` the stream.
+            .h2 => |b| b.pool.setDeadline(b.call, .fromNow(u.io, .{ .raw = .zero, .clock = .awake })),
+        }
+    }
+
+    /// The answer is over: so is the upload. Says how it stood until then. More
+    /// than once is fine.
+    fn stop(u: *BodyUpload) Result {
+        const was = u.result.load(.acquire);
+        if (u.task) |*task| {
+            u.answered.set(u.io);
+            if (!u.finished.isSet()) {
+                if (u.ending.load(.acquire)) u.finished.waitTimeout(u.io, .{ .duration = .{ .raw = .fromMilliseconds(last_piece_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Canceled => u.io.recancel(),
+                    error.Timeout => {},
+                };
+            }
+            if (!u.finished.isSet()) {
+                switch (u.to) {
+                    .h1 => |up| up.shutdown(),
+                    .h2 => |b| b.pool.cancelTunnel(b.call),
+                }
+                if (u.cut) |sink| if (sink.cut) |cut| cut(sink.ctx);
+            }
+            task.cancel(u.io);
+            u.task = null;
+        }
+        return was;
+    }
+};
+
+/// Announce what a backend announced in one `Trailer` line; a name that cannot be
+/// a trailer of this response is left out.
+fn declareTrailers(rw: *Server.ResponseWriter, names: []const u8) void {
+    var it = std.mem.tokenizeAny(u8, names, ", \t");
+    while (it.next()) |name| rw.declareTrailer(name) catch {};
+}
+
+/// Whether the client's `TE` lists `trailers`.
+fn acceptsTrailers(req: *const Server.Request) bool {
+    var it = req.head.iterate();
+    while (it.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "te") and h1.tokenListContains(f.value, "trailers")) return true;
+    return false;
 }
 
 /// The protocol `req` asks to switch to, when this proxy can carry the
@@ -2861,6 +3168,7 @@ const FreeHop = struct {
     client_gpa: ?std.mem.Allocator = null,
     early_data: bool = false,
     alt_svc: ?[]const u8 = null,
+    max_decompressed_request_bytes: usize = 0,
 };
 
 /// `h.wire` through a socket-free proxy in front of a `ScriptBackend`.
@@ -2892,6 +3200,7 @@ fn freeHop(out: *HopOut, h: FreeHop) !void {
         .on_error_ctx = h.on_error_ctx,
         .early_data = h.early_data,
         .alt_svc = h.alt_svc,
+        .max_decompressed_request_bytes = h.max_decompressed_request_bytes,
     }, h.wire, .{});
     backend.release();
     bt.join();
@@ -4066,7 +4375,7 @@ test "proxy: the body of a request streamed over HTTP/2 arrives, its length decl
         });
         for ([_]struct { method: []const u8, length: ?[]const u8 = null, body: ?[]const []const u8, want: []const u8 }{
             .{ .method = "POST", .body = &.{ "01234", "56789" }, .want = "POST unknown 0123456789" },
-            .{ .method = "POST", .length = "10", .body = &.{ "01234", "56789" }, .want = if (protocol == .http1) "POST known 0123456789" else "POST unknown 0123456789" }, // SPEC, Backlog
+            .{ .method = "POST", .length = "10", .body = &.{ "01234", "56789" }, .want = "POST known 0123456789" },
             .{ .method = "POST", .body = null, .want = "POST none " },
             .{ .method = "GET", .body = null, .want = "GET none " },
             // Its end comes behind its head.
@@ -4100,5 +4409,385 @@ test "proxy: the body of a request streamed over HTTP/2 arrives, its length decl
             try testing.expectEqual(calls, note.calls);
             try testing.expectEqualStrings(c.want, note.text[0..note.len]);
         }
+    }
+}
+
+// ── both directions at once ─────────────────────────────────────────────────
+
+/// Handlers as tasks of an `Io`.
+const TaskDispatcher = struct {
+    io: std.Io,
+    group: std.Io.Group = .init,
+
+    fn iface(d: *TaskDispatcher) Server.H2Dispatcher {
+        return .{ .ctx = d, .spawn = spawn, .max_concurrent_handlers = 8 };
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: Server.H2Task) bool {
+        const d: *TaskDispatcher = @ptrCast(@alignCast(ctx.?));
+        d.group.concurrent(d.io, run, .{task}) catch return false;
+        return true;
+    }
+
+    fn run(task: Server.H2Task) void {
+        task.func(task.ctx);
+    }
+};
+
+fn streamAll(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+    return true;
+}
+
+/// A proxy between a client's connections and a backend, all over loopback.
+const Hop = struct {
+    io: std.Io,
+    dispatched: TaskDispatcher,
+    backend: Server,
+    client: Client,
+    pool: h2_upstream.Pool,
+    ph: ProxyHandler,
+    front: Server,
+    threads: [2]std.Thread,
+
+    const Setup = struct {
+        backend: UpstreamProtocol,
+        handler: Server.Handler,
+        context: ?*anyopaque = null,
+        client: Client.Options = .{},
+    };
+
+    fn start(h: *Hop, io: std.Io, setup: Setup) !void {
+        const gpa = testing.allocator;
+        h.io = io;
+        h.dispatched = .{ .io = io };
+        h.backend = .init(io, gpa, .{ .handler = setup.handler, .context = setup.context, .enable_h2c = true, .h2_stream_request = streamAll });
+        errdefer h.backend.deinit();
+        h.backend.bind() catch |err| return testkit.loopbackSkip("backend bind failed ({t})", .{err});
+        h.client = .init(io, gpa, setup.client);
+        errdefer h.client.deinit();
+        h.pool = .init(gpa, .{ .client = &h.client });
+        errdefer h.pool.deinit();
+        h.ph = try .init(.{
+            .client = &h.client,
+            .h2_upstream = &h.pool,
+            .backend = .{ .host = "127.0.0.1", .port = h.backend.boundAddress().getPort(), .protocol = setup.backend },
+        });
+        // What stands still ends here, so that a test fails and does not hang.
+        h.front = .init(io, gpa, .{
+            .handler = ProxyHandler.handler,
+            .context = &h.ph,
+            .enable_h2c = true,
+            .h2_stream_request = streamAll,
+            .h2_dispatcher = h.dispatched.iface(),
+            .read_timeout_ms = 4000,
+        });
+        errdefer h.front.deinit();
+        h.front.bind() catch |err| return testkit.loopbackSkip("proxy bind failed ({t})", .{err});
+        h.threads[0] = try .spawn(.{}, serveWrap, .{&h.backend});
+        errdefer {
+            h.backend.shutdown();
+            h.threads[0].join();
+        }
+        h.threads[1] = try .spawn(.{}, serveWrap, .{&h.front});
+    }
+
+    fn stop(h: *Hop) void {
+        h.front.shutdown();
+        h.threads[1].join();
+        h.dispatched.group.cancel(h.io);
+        h.pool.deinit();
+        h.client.deinit();
+        h.backend.shutdown();
+        h.threads[0].join();
+        h.front.deinit();
+        h.backend.deinit();
+    }
+
+    fn port(h: *const Hop) u16 {
+        return h.front.boundAddress().getPort();
+    }
+};
+
+/// Answers each piece of the body before it asks for the next one, and ends with
+/// a trailer nobody announced.
+fn turnsHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("X-Te", req.header("te") orelse "-");
+    var buf: [64]u8 = undefined;
+    while (true) {
+        var w: std.Io.Writer = .fixed(&buf);
+        _ = req.reader().stream(&w, .limited(buf.len)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (w.end == 0) continue;
+        try rw.writer().print("[{s}]", .{w.buffered()});
+        try rw.flush();
+    }
+    try rw.setUnannouncedTrailer("grpc-status", "7");
+}
+
+test "proxy: a client that waits for an answer to each piece it sends gets it, over either version on either side" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]UpstreamProtocol{ .http1, .h2c }) |backend| {
+        var hop: Hop = undefined;
+        try hop.start(io, .{ .backend = backend, .handler = turnsHandler });
+        defer hop.stop();
+        var client = Client.init(io, gpa, .{});
+        defer client.deinit();
+        errdefer std.debug.print("backend {t}\n", .{backend});
+        {
+            errdefer std.debug.print("over HTTP/1.1\n", .{});
+            var url_buf: [64]u8 = undefined;
+            const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/turns", .{hop.port()});
+            var up = try client.requestStreaming(.post, url, .{}, null);
+            var out_buf: [32]u8 = undefined;
+            up.beside(&out_buf);
+            try up.writer().writeAll("one");
+            try up.flush();
+            var res = up.answer() catch |err| {
+                up.abort();
+                return err;
+            };
+            defer res.deinit();
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expectEqualStrings("[one]", try res.reader().take(5));
+            try up.writer().writeAll("two");
+            try up.flush();
+            try testing.expectEqualStrings("[two]", try res.reader().take(5));
+            try up.end();
+            try testing.expectError(error.EndOfStream, res.reader().takeByte());
+            // Only the HTTP/2 client says which trailers there were without a name.
+            if (backend == .h2c) try testing.expectEqualStrings("7", res.trailer("grpc-status").?);
+        }
+        errdefer std.debug.print("over HTTP/2\n", .{});
+        var pool = h2_upstream.Pool.init(gpa, .{ .client = &client });
+        defer pool.deinit();
+        const call = try pool.beginStream(.{ .host = "127.0.0.1", .port = hop.port() }, .{
+            .method = .post,
+            .path = "/turns",
+            .authority = "t",
+            .headers = &.{.{ .name = "te", .value = "trailers" }},
+        });
+        defer pool.finish(call);
+        try pool.sendBody(&call, "one", false);
+        const head = try pool.awaitHead(&call);
+        try testing.expectEqual(@as(u16, 200), head.status);
+        try testing.expectEqualStrings(if (backend == .h2c) "trailers" else "-", head.header("x-te").?);
+        for ([_][]const u8{ "one", "two" }, 0..) |said, i| {
+            if (i != 0) try pool.sendBody(&call, said, false);
+            var got: [5]u8 = undefined;
+            var n: usize = 0;
+            while (n < got.len) {
+                const more = try pool.readBody(&call, got[n..]);
+                if (more == 0) return error.TestUnexpectedResult;
+                n += more;
+            }
+            try testing.expectEqualStrings(said, got[1..4]);
+        }
+        try pool.sendBody(&call, "", true);
+        var rest: [8]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try pool.readBody(&call, &rest));
+        if (backend == .h2c) {
+            const fields = pool.trailers(&call).?.fields;
+            try testing.expectEqual(@as(usize, 1), fields.len);
+            try testing.expectEqualStrings("grpc-status", fields[0].name);
+            try testing.expectEqualStrings("7", fields[0].value);
+        }
+    }
+}
+
+/// `/early` is refused without a look at the body; everything else is answered
+/// with the number of requests its connection had before.
+fn earlyHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/early")) return rw.writeError(413, "too much");
+    try rw.writer().print("{d}", .{req.connRequestIndex()});
+}
+
+test "proxy: an answer that comes before the body is through reaches the client at once, and its connection goes on" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]UpstreamProtocol{ .http1, .h2c }) |backend| {
+        errdefer std.debug.print("backend {t}\n", .{backend});
+        var hop: Hop = undefined;
+        try hop.start(io, .{ .backend = backend, .handler = earlyHandler });
+        defer hop.stop();
+        const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        var sw = s.writer(io, &wbuf);
+        const zeros: [1000]u8 = @splat('0');
+        try sw.interface.writeAll("POST /early HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+        try sw.interface.writeAll(&zeros);
+        try sw.interface.flush();
+        var head_buf: [2048]u8 = undefined;
+        const early = try h1.ResponseHead.parse(try h1.readHead(&sr.interface, &head_buf));
+        try testing.expectEqual(@as(u16, 413), early.status);
+        try testing.expectEqualStrings("too much\n", try sr.interface.take(@intCast(early.content_length.?)));
+        // The server reads what is left of a body, up to its limit.
+        for (0..99) |_| try sw.interface.writeAll(&zeros);
+        try sw.interface.writeAll("GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+        try sw.interface.flush();
+        const next = try h1.ResponseHead.parse(try h1.readHead(&sr.interface, &head_buf));
+        try testing.expectEqual(@as(u16, 200), next.status);
+        const index = try sr.interface.take(@intCast(next.content_length.?));
+        // Half a request is on the first connection to an HTTP/1.1 backend.
+        if (backend == .http1) try testing.expectEqualStrings("0", index);
+    }
+}
+
+/// How the backend saw the body end.
+const BodyEnd = struct {
+    io: std.Io,
+    got: std.atomic.Value(u32) = .init(0),
+    ended: std.Io.Event = .unset,
+    whole: bool = false,
+    /// Do not answer before this.
+    answer: ?*std.Io.Event = null,
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const b: *BodyEnd = @ptrCast(@alignCast(req.context.?));
+        defer b.ended.set(b.io);
+        while (true) {
+            const n = req.reader().discard(.limited(64)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => |e| return e,
+            };
+            _ = b.got.fetchAdd(@intCast(n), .acq_rel);
+        }
+        b.whole = true;
+        if (b.answer) |e| try e.wait(b.io);
+        try rw.writeAll("ok");
+    }
+};
+
+test "proxy: a body that breaks off is no whole request to the backend" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]UpstreamProtocol{ .http1, .h2c }) |backend| {
+        errdefer std.debug.print("backend {t}\n", .{backend});
+        var end: BodyEnd = .{ .io = io };
+        var hop: Hop = undefined;
+        try hop.start(io, .{ .backend = backend, .handler = BodyEnd.handler, .context = &end });
+        defer hop.stop();
+        {
+            const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+            defer s.close(io);
+            var sw = s.writer(io, &.{});
+            try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+            while (end.got.load(.acquire) < 3) try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try end.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+        try testing.expect(!end.whole);
+    }
+}
+
+test "proxy: a backend that has the whole request and does not answer is a 504 after `total_timeout_ms`, however slow the body was" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var never: std.Io.Event = .unset;
+    var end: BodyEnd = .{ .io = io, .answer = &never };
+    var hop: Hop = undefined;
+    try hop.start(io, .{ .backend = .http1, .handler = BodyEnd.handler, .context = &end, .client = .{ .total_timeout_ms = 200 } });
+    defer hop.stop();
+    defer never.set(io);
+    const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    var rbuf: [1024]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &.{});
+    try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+    while (end.got.load(.acquire) < 3) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try sw.interface.writeAll("3\r\ndef\r\n0\r\n\r\n");
+    var head_buf: [1024]u8 = undefined;
+    const head = try h1.ResponseHead.parse(try h1.readHead(&sr.interface, &head_buf));
+    try testing.expectEqual(@as(u16, 504), head.status);
+    try testing.expectEqual(@as(u32, 6), end.got.load(.acquire));
+}
+
+test "proxy: a backend that hangs up while the client still sends is a 502 at once" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("backend listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    const Hangup = struct {
+        fn run(l: *net.Server, i: std.Io) void {
+            const s = l.accept(i) catch return;
+            defer s.close(i);
+            var buf: [1024]u8 = undefined;
+            var r = s.reader(i, &buf);
+            r.interface.fill(1) catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Hangup.run, .{ &listener, io });
+    defer t.join();
+    var hop: Hop = undefined;
+    try hop.start(io, .{ .backend = .http1, .handler = earlyHandler });
+    defer hop.stop();
+    hop.ph.config.backend.?.port = listener.socket.address.getPort();
+    var cause: ?anyerror = null;
+    hop.ph.config.error_handler = .{ .ctx = &cause, .func = noteCause };
+    const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    var rbuf: [1024]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &.{});
+    try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 50000\r\n\r\nabc");
+    var head_buf: [1024]u8 = undefined;
+    const head = try h1.ResponseHead.parse(try h1.readHead(&sr.interface, &head_buf));
+    try testing.expectEqual(@as(u16, 502), head.status);
+    // Not because the client was waited for until its time was up.
+    try testing.expect(cause.? != error.RequestBodyFailed);
+}
+
+test "proxy: a coded request body goes on as it came, also where the server decodes for its handlers" {
+    // Not decoded by anybody, so it need not be gzip.
+    var out: HopOut = .{};
+    try freeHop(&out, .{
+        .wire = "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nCODED",
+        .max_decompressed_request_bytes = 1 << 20,
+    });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expect(std.mem.find(u8, out.seenBytes(), "Content-Encoding: gzip") != null);
+    try testing.expect(std.mem.endsWith(u8, out.seenBytes(), "\r\n\r\nCODED"));
+}
+
+fn noteCause(ctx: ?*anyopaque, rw: *Server.ResponseWriter, _: *Server.Request, f: Failure) anyerror!void {
+    @as(*?anyerror, @ptrCast(@alignCast(ctx.?))).* = f.err;
+    try rw.writeError(f.status, "no");
+}
+
+test "proxy h2: the length of a known body goes to the backend, and `te: trailers` of a client that gives it" {
+    for ([_]struct { wire: []const u8, length: ?[]const u8, te: bool = false }{
+        .{ .wire = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nTE: gzip, trailers\r\nConnection: close, TE\r\n\r\nhello", .length = "5", .te = true },
+        .{ .wire = "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", .length = null },
+        .{ .wire = "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .length = "0" },
+        .{ .wire = "DELETE / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .length = null },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.wire});
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = c.wire });
+        defer out.rec.deinit();
+        const seen = out.seenBytes();
+        var line_buf: [32]u8 = undefined;
+        const want = try std.fmt.bufPrint(&line_buf, "\ncontent-length: {s}\n", .{c.length orelse ""});
+        try testing.expectEqual(c.length != null, std.mem.find(u8, seen, want) != null);
+        try testing.expectEqual(@as(usize, @intFromBool(c.length != null)), std.mem.count(u8, seen, "content-length"));
+        try testing.expectEqual(c.te, std.mem.find(u8, seen, "\nte: trailers\n") != null);
     }
 }
