@@ -2930,6 +2930,7 @@ pub const H2Session = struct {
     /// Whether the write that failed did so for its task's cancelation: by the
     /// socket of ours, or `write_canceled`.
     pub fn writeCanceled(hs: *const H2Session) bool {
+        if (hs.session.clock_ended) return false;
         const o = if (hs.owned) |*o| o else return if (hs.write_canceled) |h| h.func(h.ctx) else false;
         return if (o.sw.err) |e| e == error.Canceled else false;
     }
@@ -2948,10 +2949,12 @@ pub const H2Session = struct {
     }
 
     /// The `Sync.resume_write` of a shared session: `hs` is the context. A write
-    /// to a socket of ours that is canceled took nothing.
+    /// to a socket of ours that is canceled took nothing. Except on Windows, where
+    /// it may have ended before the cancelation came, and std does not tell.
     pub fn resumeWrite(ctx: *anyopaque) bool {
         const hs: *H2Session = @ptrCast(@alignCast(ctx));
         if (hs.owned == null) return if (hs.resume_write) |h| h.func(h.ctx) else false;
+        if (@import("builtin").os.tag == .windows) return false;
         if (!hs.writeCanceled()) return false;
         hs.owned.?.sw.err = null;
         return true;
@@ -3166,6 +3169,8 @@ const Conn = struct {
     /// was handed out for: set by `watchSend`, whose vtable on `sw.interface`
     /// takes it back with the first write that succeeds, and itself off.
     nothing_sent: bool = false,
+    /// It came from the pool, over HTTP/1.1.
+    pooled: bool = false,
     sw_vtable: *const std.Io.Writer.VTable = undefined,
     /// Set when this plaintext connection goes to a forwarding proxy rather
     /// than the origin: requests on it carry an absolute-form target and
@@ -3277,6 +3282,7 @@ const Conn = struct {
     fn watchSend(conn: *Conn) void {
         if (conn.nothing_sent) return;
         conn.nothing_sent = true;
+        conn.pooled = true;
         conn.sw_vtable = conn.sw.interface.vtable;
         conn.sw.interface.vtable = &watched_sw_vtable;
     }
@@ -3447,16 +3453,17 @@ const Conn = struct {
         zeroize(w.buffer[w.end..]);
     }
 
-    /// How long `answerAhead` waits. What a server sent before its connection
-    /// ended the write is here already; nothing more will come.
+    /// How long each read of `answerAhead` waits. What a server sent before its
+    /// connection ended the write is here already; nothing more will come.
     const answer_ahead_ms = 100;
 
     /// For a request over HTTP/1.1 whose write failed: the head of the answer that
     /// the server gave without waiting for the end of it, a 413 say, or the error
     /// of that write. The connection is not used again.
     ///
-    /// None is looked for when nothing of the request left: what is there then is
-    /// not its answer. Nor after a cancelation, which is used up.
+    /// None is looked for when nothing of the request left on a pooled connection:
+    /// what is there then is not its answer. Nor after a cancelation, which is
+    /// used up.
     fn answerAhead(conn: *Conn) Error!h1.ResponseHead {
         const err = conn.writeFailure();
         if (err != error.WriteFailed or conn.nothing_sent) return err;
@@ -3685,8 +3692,10 @@ const h2glue = struct {
     }
 
     /// The canceled write took nothing, and the TLS writer keeps what it has
-    /// sealed in the socket writer's buffer: the next one goes on.
+    /// sealed in the socket writer's buffer: the next one goes on. Not on Windows
+    /// (`H2Session.resumeWrite`).
     fn resumeWrite(ctx: *anyopaque) bool {
+        if (@import("builtin").os.tag == .windows) return false;
         if (!writeCanceled(ctx)) return false;
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         conn.sw.err = null;
@@ -3938,7 +3947,7 @@ const h2glue = struct {
 
     /// `Conn.answerAhead` for an upload: sending failed with `err`.
     fn answerAhead(st: *H2Stream, err: Error) Error!h1.ResponseHead {
-        if (err != error.StreamReset and err != error.ConnectionClosed) return err;
+        if (err != error.StreamReset and err != error.ConnectionClosed and err != error.WriteFailed) return err;
         {
             st.shared.sync.lock();
             defer unlock(st.shared);
@@ -4878,6 +4887,9 @@ fn sendAndReadHead(
         conn.flushAll() catch break :h try conn.answerAhead();
         break :h try readResponseHead(conn);
     };
+    // An answer from before the request was sent: that the connection was idle for
+    // too long (as in Go), if it came from the pool.
+    if (head.status == 408 and conn.pooled and conn.upload_open and !payload.started() and method.isRepeatable(headers)) return error.WriteFailed;
     // Every hop's answer, a redirect's included: a login that sets its
     // session cookie on the 302 is the common case.
     if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &head);

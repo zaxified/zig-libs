@@ -1017,6 +1017,11 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   before the body was through (a 413, say) is the result, not a loss. `h2_upstream.Pool`
   does the same. Refused is what a GOAWAY leaves out, and what is reset with
   REFUSED_STREAM.
+- **A call that ends early on a shared HTTP/2 connection** (canceled, timed
+  out, or its response dropped unread) resets its stream and leaves the
+  connection to the others. If the server takes nothing at all for a second then,
+  with the socket full, the connection is ended, and the calls beside it fail or
+  go out again.
 - **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
   the client frees and what a finished exchange left in a connection that
   stays open (tokens, cookies, login bodies, TLS keys). Off by default; your

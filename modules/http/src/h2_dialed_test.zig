@@ -32,7 +32,9 @@ const Origin = struct {
     conns: std.atomic.Value(u32),
     heads: std.atomic.Value(u32),
 
-    const Act = enum { answer, refuse, goaway, close, early };
+    /// `early_close`: `early` with windows larger than any socket, and the
+    /// connection closed behind it with the body unread.
+    const Act = enum { answer, refuse, goaway, close, early, early_close };
 
     /// In place.
     fn start(o: *Origin, io: std.Io, acts: []const Act) !void {
@@ -94,13 +96,15 @@ const Origin = struct {
         defer tls.deinit();
         try tls.handshake();
 
-        var conn: h2.Connection = .init(gpa, .server, .{});
+        const wide = act == .early_close;
+        var conn: h2.Connection = .init(gpa, .server, .{ .settings = .{ .initial_window_size = if (wide) 1 << 30 else h2.default_initial_window_size } });
         defer conn.deinit();
         var wire: std.ArrayList(u8) = .empty;
         defer wire.deinit(gpa);
         var events: std.ArrayList(h2.Event) = .empty;
         defer events.deinit(gpa);
         try conn.sendPreface(&wire);
+        if (wide) try conn.sendWindowUpdate(&wire, 0, 1 << 30);
         while (true) {
             if (wire.items.len != 0) try tls.writeAll(wire.items);
             wire.clearRetainingCapacity();
@@ -126,6 +130,12 @@ const Origin = struct {
                         try conn.sendHeaders(&wire, id, &.{.{ .name = ":status", .value = "413" }}, false);
                         try conn.sendData(&wire, id, "big", true);
                         try conn.sendRstStream(&wire, id, .no_error);
+                    },
+                    .early_close => if (head) {
+                        try conn.sendHeaders(&wire, id, &.{.{ .name = ":status", .value = "413" }}, false);
+                        try conn.sendData(&wire, id, "big", true);
+                        try conn.sendGoaway(&wire, .no_error, "");
+                        return tls.writeAll(wire.items);
                     },
                 }
             }
@@ -239,27 +249,31 @@ test "h2 dialed: an early answer is the result of an upload that could not go on
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const much: [300_000]u8 = @splat('m'); // more than the server's window
+    // More than the server's window, or than the sockets.
+    const all = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(all);
+    @memset(all, 'm');
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "much", .data = &much });
     const Via = enum { request, stream, upload, file };
-    for (std.enums.values(Via)) |via| {
-        errdefer std.debug.print("{t}\n", .{via});
+    for ([_]Origin.Act{ .early, .early_close }) |act| for (std.enums.values(Via)) |via| {
+        errdefer std.debug.print("{t} {t}\n", .{ act, via });
+        const much = if (act == .early) all[0..300_000] else all;
+        try tmp.dir.writeFile(io, .{ .sub_path = "much", .data = much });
         var o: Origin = undefined;
-        try o.start(io, &.{ .early, .early });
+        try o.start(io, &.{ act, act });
         defer o.stop();
         var c = clientOf(io);
         defer c.deinit();
         var buf: [64]u8 = undefined;
         const url = try o.url(&buf);
-        var r: std.Io.Reader = .fixed(&much);
+        var r: std.Io.Reader = .fixed(much);
         var res = switch (via) {
-            .request => try c.request(.put, url, .{ .body = &much }),
+            .request => try c.request(.put, url, .{ .body = much }),
             .stream => try c.request(.put, url, .{ .body_stream = .{ .reader = &r, .length = much.len } }),
             .upload => res: {
                 var up = try c.requestStreaming(.put, url, .{}, much.len);
-                try testing.expectError(error.WriteFailed, up.writer().writeAll(&much));
+                try testing.expectError(error.WriteFailed, up.writer().writeAll(much));
                 break :res try up.finish();
             },
             .file => {
@@ -274,5 +288,5 @@ test "h2 dialed: an early answer is the result of an upload that could not go on
         defer gpa.free(body);
         try testing.expectEqualStrings("big", body);
         try testing.expectEqual(1, o.heads.load(.acquire));
-    }
+    };
 }

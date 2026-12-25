@@ -2564,3 +2564,52 @@ test "turns: the last words have an end also when the server takes an octet now 
     // Not at the first second, in which nothing was taken but something left.
     try testing.expect(l.asked > 12);
 }
+
+test "turns: an answer that is there when the write of the body fails is the result" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const much = try gpa.alloc(u8, 200_000);
+    defer gpa.free(much);
+    @memset(much, 'm');
+    for ([_]bool{ true, false }) |answered| {
+        errdefer std.debug.print("answered {}\n", .{answered});
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[0];
+        l.then = .{ .takes = 30_000 };
+        var post = try io.concurrent(Links.whole, .{ &all, .post, "/order", much });
+        defer _ = post.cancel(io) catch {};
+        try waitDialed(&all, 1);
+        try l.waitHeld();
+        if (answered) try l.say(answerTo(1, 200));
+        l.mutex.lockUncancelable(io);
+        l.broken = true;
+        l.mutex.unlock(io);
+        if (answered) {
+            try testing.expectEqual(200, try post.await(io));
+        } else try testing.expectError(error.RequestLost, post.await(io));
+        try testing.expectEqual(1, all.dialed);
+        try testing.expectEqual(0, all.pool.liveSessionCount());
+    }
+}
+
+test "turns: when the clock ends a write of a session with one owner, nobody was canceled" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server: Deaf = undefined;
+    try server.start(io);
+    defer server.stop();
+    var client = Links.Client.init(io, gpa, .{});
+    defer client.deinit();
+    const hs = try client.connectH2c("127.0.0.1", server.port(), .{});
+    defer hs.close();
+    const sid = try hs.request(.get, "/", .{});
+    try server.waitFirst();
+    try server.fill(hs.owned.?.stream);
+    hs.session.cancel(sid, .cancel);
+    try testing.expectError(error.WriteFailed, hs.request(.get, "/", .{}));
+    try testing.expect(!hs.writeCanceled());
+}
