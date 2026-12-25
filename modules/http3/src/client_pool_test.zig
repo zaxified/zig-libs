@@ -25,6 +25,10 @@ const Engine = struct {
     left: [4]bool = @splat(false),
     n: usize = 0,
     signs: u32 = 0,
+    /// Of `Sign.up` and `Sign.unreached`.
+    serves: u16 = 0,
+    unreached: [4]u16 = undefined,
+    fails: usize = 0,
 
     pub const Carrier = SocketModel;
 
@@ -49,9 +53,19 @@ const Engine = struct {
         return e.time;
     }
 
-    fn sign(ctx: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {
+    fn sign(ctx: *anyopaque, _: *const exchange.Route, what: exchange.Sign) void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
-        e.signs += 1;
+        switch (what) {
+            .up => |address| {
+                e.signs += 1;
+                if (address) |a| e.serves = a.getPort();
+            },
+            .answered => e.signs += 1,
+            .unreached => |a| {
+                e.unreached[e.fails] = a.getPort();
+                e.fails += 1;
+            },
+        }
     }
 
     /// The handshake of the connection `i` is over, and it has its turn.
@@ -325,4 +339,30 @@ test "an attempt for nobody that fails leaves its place to a request that waits"
     e.places[0].cause = .unknown;
     e.gone(&p, 0);
     try testing.expectEqualSlices(u16, &.{ 1, 9 }, e.ports[0..e.n]);
+}
+
+test "what is said of addresses: who failed, and who serves; nothing of those that were slower" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{ 1, 2, 3, 4 });
+    // The next one begins at once.
+    e.places[0].cause = .unknown;
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{1}, e.unreached[0..e.fails]);
+    for (1..3) |i| {
+        e.time += 250 * std.time.ns_per_ms;
+        _ = p.drive(e.places[i], e.time);
+    }
+    try testing.expectEqual(4, e.n);
+    e.up(&p, 2);
+    try testing.expectEqual(3, e.serves);
+    // Given up, and up in the same moment; and one that never was.
+    e.up(&p, 1);
+    try testing.expectEqual(3, e.serves);
+    e.gone(&p, 3);
+    try testing.expectEqual(1, e.fails);
 }

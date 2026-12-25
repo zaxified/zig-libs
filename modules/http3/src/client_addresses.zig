@@ -110,6 +110,18 @@ test Pin {
 /// Of one family that are looked at at all: a hosts file may have many lines for a name.
 const most = netaddr.max_sort_candidates / 2;
 
+pub fn ipOf(a: *const Address) netaddr.Ip {
+    return switch (a.*) {
+        .ip4 => |x| .{ .v4 = x.bytes },
+        .ip6 => |x| .{ .v6 = x.bytes },
+    };
+}
+
+/// Where this machine would send from; null: it has no way there, and such an address comes last.
+pub fn sourceOf(ip: netaddr.Ip) ?netaddr.Ip {
+    return if (comptime builtin.os.tag == .linux) netaddr.systemSource(ip) else ip;
+}
+
 /// What a lookup finds, one after another.
 pub const Found = struct {
     lists: [2][most]Address = undefined,
@@ -163,18 +175,6 @@ pub const Found = struct {
     fn find(f: *const Found, ip: netaddr.Ip) Address {
         for (&f.lists, f.counts) |*list, count| for (list[0..count]) |*a| if (ipOf(a).eql(ip)) return a.*;
         unreachable;
-    }
-
-    fn ipOf(a: *const Address) netaddr.Ip {
-        return switch (a.*) {
-            .ip4 => |x| .{ .v4 = x.bytes },
-            .ip6 => |x| .{ .v6 = x.bytes },
-        };
-    }
-
-    /// Where this machine would send from; null: it has no way there, and such an address comes last.
-    fn sourceOf(ip: netaddr.Ip) ?netaddr.Ip {
-        return if (comptime builtin.os.tag == .linux) netaddr.systemSource(ip) else ip;
     }
 };
 

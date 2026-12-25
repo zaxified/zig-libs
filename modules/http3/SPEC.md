@@ -451,10 +451,18 @@ closed in the same moment: they would hold a place of `connections` for up to `h
 meanwhile, or was canceled, does not end this: every address has its turn, or a server behind two silent ones would never lose its mark
 `late`. Only when `connections` is reached the rest is given up, for nobody, and an attempt under way ends there for a request that
 needs its place. That an address did not
-answer is held against nobody, and what happened to it is not the reason of a failure that comes later. Which family won is
-not remembered: where a name has an IPv6 address that does not answer, each new connection comes 250 ms late (a port where
-nobody listens is no different: the engine does not hear of ICMP), and a ticket that serves once is spent on the first attempt, so
-0-RTT does not come about there (→ Backlog).
+answer is held against nobody, and what happened to it is not the reason of a failure that comes later.
+
+*The one that answered last goes first* (`client_history.zig`; RFC 8305 section 4 prefers used addresses), the others behind it in their
+order. Without that, a name with a dead IPv6 address cost every new connection 250 ms, and its ticket as well: that goes with the
+first attempt and serves once, so 0-RTT never came about there (found with quic-go, 2026-12-25). Now it is the first connection
+alone; a port where nobody listens is no different, since the engine does not hear of ICMP (→ Backlog). It is kept for each origin and place, 256
+of them, the one used longest ago goes; not beside the ticket, whose store is `tlsclient`'s and may be the caller's own. It is
+forgotten when no connection to that address comes about, replaced when another one is up first, and passed over when the
+lookup does not find it. RFC 8305 forbids it across networks: it counts only while the system would send from the same address as then
+(Linux; elsewhere there is no such check, and a change of network costs one late connection at most). It has no
+end by time, so a server that was once reached over IPv4 stays there for as long as that works. A list the caller gives keeps
+his order, which `http` promises.
 
 Compared (2026-12-25, sources): Go's `net.Dialer` begins the second family after 300 ms and tries each in its own line; quic-go's
 `http3.Transport` takes one address of the lookup and no other; curl begins with IPv6 and alternates every 200 ms.
@@ -653,7 +661,9 @@ over TCP, as if it had not been early ("Sent or not").
   hosts, with a whole request; a lookup that does not end, its count and its clock; the README's hook
   with `dns` against a stub. The rules of the records are in `https_records.zig`, the table above in `alt_svc.zig`.
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
-  now and then: attempts at several addresses, step by step, and a connection that is up in the moment of its end.
+  now and then: attempts at several addresses, step by step, a connection that is up in the moment of its end, and what is said of
+  each address. `client_history` has the rules of what is remembered; `client_life_test` a server whose name has a dead address in
+  front, reached early from the second connection on.
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
   transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
   encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.
@@ -820,9 +830,8 @@ over a kernel's QUIC sockets has to answer these.
   (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
   later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are
   tried one after another, where a lookup's race. What it needs is a hint in `http`, used as a lookup's result is. Size: S, in `http`.
-- **Client: remember which family won** (2026-12-25), for the client as a whole and some minutes, so that new connections begin
-  with it (RFC 8305 section 4 allows that; a change of network has to end it), and hear of ICMP errors (`IP_RECVERR`, in `quicio`).
-  It would give back the 250 ms and the early data of "Several addresses". Size: S, and M for the second.
+- **Client: hear of ICMP errors** (2026-12-25; `IP_RECVERR`, in `quicio`). The first connection to a name whose first address has nobody who
+  listens would not be 250 ms late. Size: M.
 - **Client: a race with TCP.** HTTP/3 has `fallback_ms`, then TCP begins; both at once would cost less time when UDP is
   blocked.
 - **Client: falling back from a full connection** (2026-12-25). Under discovery a request behind a connection whose streams are

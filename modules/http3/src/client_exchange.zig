@@ -128,9 +128,11 @@ pub const Route = struct {
 };
 
 /// What a connection has shown of the place it goes to.
-pub const Sign = enum {
-    /// Who has to be there is there.
-    up,
+pub const Sign = union(enum) {
+    /// Who has to be there is there, at this address. Null: another one was there before, and serves.
+    up: ?Address,
+    /// Nobody was reached at this address, and it was not our wish to end the attempt.
+    unreached: Address,
     /// It has answered a request.
     answered,
 };

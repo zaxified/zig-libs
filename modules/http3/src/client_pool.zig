@@ -103,6 +103,7 @@ pub fn Pool(comptime E: type) type {
             link: E.Link = undefined,
 
             origin: *Origin,
+            address: Address,
             h3: H3,
             streams: std.ArrayList(*Exchange) = .empty,
             up: bool = false,
@@ -315,7 +316,7 @@ pub fn Pool(comptime E: type) type {
             try p.places.ensureUnusedCapacity(p.gpa, 1);
             const pl = try p.gpa.create(Place);
             errdefer p.gpa.destroy(pl);
-            pl.* = .{ .origin = o, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
+            pl.* = .{ .origin = o, .address = address.*, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
             errdefer pl.h3.deinit();
             try p.engine.connect(pl, address.*);
             p.places.appendAssumeCapacity(pl);
@@ -443,7 +444,7 @@ pub fn Pool(comptime E: type) type {
                 x.release();
             };
             // After `tell`: who gave up before that has said by now that it does not work.
-            p.sign(p.sign_ctx, &o.route, .up);
+            p.sign(p.sign_ctx, &o.route, .{ .up = if (o.current == pl) pl.address else null });
             // It serves those who went early with it, and is no way for the others.
             if (o.current == null) p.pump(o);
         }
@@ -463,6 +464,7 @@ pub fn Pool(comptime E: type) type {
             o.places -= 1;
             if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
             if (!pl.up) {
+                if (!pl.retired) p.sign(p.sign_ctx, &o.route, .{ .unreached = pl.address });
                 o.dialing -= 1;
                 // Somebody who is not who he should be says more than another address where nobody is. When another one is
                 // up, neither is a reason for what comes later.

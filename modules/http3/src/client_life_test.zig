@@ -742,6 +742,35 @@ test "a ticket brings the client back without a certificate, and early if it may
     }
 }
 
+test "a name whose first address is dead: the next connection begins with the one that answered, resumed and early" {
+    // "localhost" has "::1" in front, and the server is at 127.0.0.1 alone. Without IPv6 there is nothing to see.
+    {
+        const six: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+        const s = six.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch return error.SkipZigTest;
+        s.close(io);
+    }
+    var t: h.Tickets = undefined;
+    try t.init();
+    const Own = struct {
+        var tls: *const tlsserver.Config = undefined;
+        fn f(o: *serve.Options) void {
+            o.tls = tls;
+            o.early_data = .{};
+        }
+    };
+    Own.tls = &t.tls;
+    var r: Rig = undefined;
+    try r.initOver(io, early_bird, .{}, Own.f);
+    defer r.deinit();
+    try r.expect("/early", "false");
+    for (1..4) |n| {
+        try r.quiet();
+        try r.expect("/early", "true");
+        try testing.expectEqual(n, r.h3.stats().resumed);
+        try testing.expectEqual(n, r.h3.stats().early);
+    }
+}
+
 /// Early data, and connections that go as soon as they have nothing to do.
 const early_bird: client.Options = blk: {
     var o = ch.plain;
@@ -816,9 +845,20 @@ test "an early request to a server that is no more fails when its connection doe
     }
     // There is a ticket, and it is good for early data.
     try testing.expectEqual(1, p.h3.stats().early);
+    const remembered = struct {
+        fn f(x: *Pair) u32 {
+            const m = &x.h3.history;
+            m.lock.lockUncancelable(io);
+            defer m.lock.unlock(io);
+            return @intCast(m.used);
+        }
+    }.f;
+    try testing.expectEqual(1, remembered(&p));
     p.script.frozen.store(true, .release);
     try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
     try testing.expectEqual(0, p.h3.stats().waiting);
+    // Nor does the next connection begin there.
+    try testing.expectEqual(0, remembered(&p));
 }
 
 test "what cannot be is refused at the start, and http3_only has no other way" {

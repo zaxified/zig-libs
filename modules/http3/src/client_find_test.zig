@@ -823,7 +823,7 @@ test "a mark of the looked-up addresses says nothing about those the caller give
     try own(&o, &s);
     defer s.deinit();
     const port = s.address().getPort();
-    o.h3.known.broke("localhost", port, "localhost", port, .late, o.h3.now());
+    o.h3.known.broke("localhost", port, "localhost", port, .late, @import("alt_svc.zig").nanoseconds(io));
     try o.expect("h1  -");
     try pinned(&o, &.{here}, "h3  -");
     // The word that it is up comes before the answer.

@@ -18,6 +18,7 @@ const session = @import("session.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
 const addresses = @import("client_addresses.zig");
+const History = @import("client_history.zig").History;
 const https_records = @import("https_records.zig");
 const Desk = @import("client_ask.zig").Desk;
 const Question = @import("client_ask.zig").Question;
@@ -188,6 +189,8 @@ pub const Client = struct {
     tickets_lock: Io.Mutex = .init,
     sessions: tlsclient.Client.SessionCache,
     known: alt_svc.Cache,
+    /// Where connections came up.
+    history: History,
     /// Asks the DNS, if it is to be asked.
     desk: ?Desk = null,
     /// Calls that are in here.
@@ -213,9 +216,12 @@ pub const Client = struct {
             .tickets = tickets,
             .sessions = undefined,
             .known = known,
+            .history = undefined,
             .engine = .{ .user = undefined },
         };
         errdefer c.known.deinit();
+        c.history = try .init(gpa, io);
+        errdefer c.history.deinit();
         if (options.discovery.https_records) |records| {
             c.known.asks_dns = true;
             c.desk = .{ .gpa = gpa, .io = io, .records = records, .known = &c.known };
@@ -273,6 +279,7 @@ pub const Client = struct {
         }
         c.engine.user.deinit();
         c.known.deinit();
+        c.history.deinit();
         c.sessions.deinit();
         c.gpa.free(c.tickets);
         c.roots.deinit(c.gpa);
@@ -298,17 +305,23 @@ pub const Client = struct {
         return s;
     }
 
-    pub fn now(c: *const Client) u64 {
+    fn now(c: *const Client) u64 {
         return alt_svc.nanoseconds(c.io);
     }
 
     fn onSign(ctx: *anyopaque, r: *const exchange.Route, what: exchange.Sign) void {
         const c: *Client = @ptrCast(@alignCast(ctx));
+        // Of a list that a caller gave the order is his.
+        const looked_up = r.pin().len == 0;
         const at_most: alt_svc.Why = switch (what) {
-            .up => .late,
+            .up => |address| blk: {
+                if (looked_up) if (address) |a| c.history.worked(r.key, a);
+                break :blk .late;
+            },
+            .unreached => |a| return if (looked_up) c.history.failed(r.key, a),
             .answered => .failed,
         };
-        if (r.pin().len != 0) return c.known.worksAt(r.name(), r.name_port, r.pin(), at_most);
+        if (!looked_up) return c.known.worksAt(r.name(), r.name_port, r.pin(), at_most);
         c.known.works(r.name(), r.name_port, r.host(), r.port, at_most);
     }
 
@@ -763,6 +776,9 @@ const Trip = struct {
                 x.release();
                 var found: [exchange.max_addresses]exchange.Address = undefined;
                 const n = t.lookup(x.route.host(), x.route.port, &found, exchange.earlier(connect_by, t.total));
+                if (n) |count| {
+                    if (t.req.addresses.len == 0) c.history.arrange(x.route.key, found[0..count]);
+                } else |_| {}
                 x.acquire();
                 if (n) |count| {
                     x.address_count = count;
