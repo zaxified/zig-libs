@@ -2,13 +2,14 @@
 
 //! labelsheet — where each label goes on a sheet of labels: the measures of a
 //! sheet, a check of them, the page and position of the n-th label from any
-//! starting position, and a list of common A4 sheets. Millimetres from the
-//! upper left corner of the paper; no drawing.
+//! starting position or around used ones, and a list of common A4 and US
+//! Letter sheets. Millimetres from the upper left corner of the paper; no
+//! drawing.
 
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "Label sheets: the measures of a sheet with a validity check, the page and position of the n-th label from any start position, across or down, with a printer offset, and a list of common A4 sheets.",
+    .doc = "Label sheets: the measures of a sheet with a validity check, the page and position of the n-th label from any start position, across or down, with a printer offset, and a list of common A4 and US Letter sheets.",
     .platform_note = "any",
     .targets = .{ .linux64, .windows },
     .platform = .any,
@@ -74,23 +75,57 @@ pub const Sheet = struct {
 
     /// Sheets needed for `count` labels when the first goes to position
     /// `start` (1..`perSheet`, counted in the printing order).
-    pub fn pages(s: Sheet, count: u32, start: u32) (Error || error{BadStart})!u32 {
+    pub fn pages(s: Sheet, count: u32, start: u32) (Error || error{ BadStart, BadUsed })!u32 {
+        return s.pagesFor(count, .{ .start = start });
+    }
+
+    /// Sheets needed for `count` labels placed with `opts`, its `used`
+    /// positions included (`order` and the offsets change nothing here).
+    pub fn pagesFor(s: Sheet, count: u32, opts: Options) (Error || error{ BadStart, BadUsed })!u32 {
         try s.valid();
-        const per = s.perSheet();
-        if (start == 0 or start > per) return error.BadStart;
+        const free = try s.freeOnFirst(opts);
         if (count == 0) return 0;
-        // Not more than `count`, as at most `per - 1` positions are skipped.
-        return @intCast((@as(u64, start) - 1 + count - 1) / per + 1);
+        if (count <= free) return 1;
+        // Not more than `count`, as the first sheet takes at least one.
+        return @intCast((@as(u64, count) - free - 1) / s.perSheet() + 2);
+    }
+
+    /// Positions of the first sheet that get a label: those from `start` on
+    /// that are not in `used`. At least one.
+    fn freeOnFirst(s: Sheet, opts: Options) error{ BadStart, BadUsed }!u32 {
+        const per = s.perSheet();
+        if (opts.start == 0 or opts.start > per) return error.BadStart;
+        var before: u32 = 0;
+        var free = per - (opts.start - 1);
+        for (opts.used) |u| {
+            if (u <= before or u > per) return error.BadUsed;
+            before = u;
+            if (u >= opts.start) free -= 1;
+        }
+        if (free == 0) return error.BadUsed;
+        return free;
     }
 
     /// Where label `n` (from 0) goes.
-    pub fn place(s: Sheet, n: u32, opts: Options) (Error || error{ BadStart, BadOffset })!Place {
+    pub fn place(s: Sheet, n: u32, opts: Options) (Error || error{ BadStart, BadUsed, BadOffset })!Place {
         try s.valid();
         const per = s.perSheet();
-        if (opts.start == 0 or opts.start > per) return error.BadStart;
+        const free = try s.freeOnFirst(opts);
         if (!(@abs(opts.offset_x) <= max_offset and @abs(opts.offset_y) <= max_offset)) return error.BadOffset;
-        const at = @as(u64, opts.start) - 1 + n;
-        const i: u32 = @intCast(at % per);
+        var page: u32 = 0;
+        var i: u32 = undefined;
+        if (n < free) {
+            // The n-th free position: step over each used one up to it.
+            i = opts.start - 1 + n;
+            for (opts.used) |u| {
+                if (u >= opts.start and u - 1 <= i) i += 1;
+            }
+        } else {
+            const later = n - free;
+            // Page `n` at the latest, so it fits.
+            page = later / per + 1;
+            i = later % per;
+        }
         const col: u16 = @intCast(switch (opts.order) {
             .across => i % s.cols,
             .down => i / s.rows,
@@ -100,8 +135,7 @@ pub const Sheet = struct {
             .down => i % s.rows,
         });
         return .{
-            // Page `n` at the latest, so it fits.
-            .page = @intCast(at / per),
+            .page = page,
             .col = col,
             .row = row,
             .x = origin(s.left, s.pitch_x, col) + opts.offset_x,
@@ -125,6 +159,10 @@ pub const Order = enum {
 pub const Options = struct {
     /// First position used on the first sheet, 1..`perSheet`, in `order`.
     start: u32 = 1,
+    /// Positions of the first sheet that are already used, any of them: each
+    /// 1..`perSheet` in `order`, ascending, none twice. Labels go to the other
+    /// positions from `start` on; at least one must be left (`error.BadUsed`).
+    used: []const u32 = &.{},
     order: Order = .across,
     /// What the printer is off by, in mm; added to every position. A label
     /// moved this way may reach past the paper.
@@ -165,7 +203,14 @@ fn a4(left: f64, top: f64, width: f64, height: f64, pitch_x: f64, pitch_y: f64, 
     return .{ .left = left, .top = top, .width = width, .height = height, .pitch_x = pitch_x, .pitch_y = pitch_y, .cols = cols, .rows = rows };
 }
 
-/// Common A4 sheets. None was measured on paper: print a test page and set
+fn letter(left: f64, top: f64, width: f64, height: f64, pitch_x: f64, pitch_y: f64, cols: u16, rows: u16) Sheet {
+    var s = a4(left, top, width, height, pitch_x, pitch_y, cols, rows);
+    s.paper_width = 215.9;
+    s.paper_height = 279.4;
+    return s;
+}
+
+/// Common A4 sheets, then US Letter ones (paper 215.9 x 279.4). None was measured on paper: print a test page and set
 /// the offset before printing on stock.
 pub const sheets = [_]Named{
     .{ .name = "70x36", .codes = "Zweckform 3490, Herma 4360", .mark = .published, .sheet = a4(0, 4.5, 70, 36, 70, 36, 3, 8) },
@@ -194,6 +239,12 @@ pub const sheets = [_]Named{
     .{ .name = "L7165", .codes = "Avery L7165, J8165", .mark = .published, .sheet = a4(4.67, 13.04, 99.06, 67.73, 101.64, 67.73, 2, 4) },
     .{ .name = "L7169", .codes = "Avery L7169", .mark = .published, .sheet = a4(5.01, 7.06, 99.1, 138.99, 101.49, 138.99, 2, 2) },
     .{ .name = "L7651", .codes = "Avery L7651, L8651, J8651", .mark = .published, .sheet = a4(4.7, 10.9, 38.1, 21.2, 40.6, 21.2, 5, 13) },
+    // US Letter, in inches times 25.4.
+    .{ .name = "5160", .codes = "Avery 5160, 5260, 8160", .mark = .published, .sheet = letter(4.7625, 12.7, 66.675, 25.4, 69.85, 25.4, 3, 10) },
+    .{ .name = "5161", .codes = "Avery 5161, 5261, 8161", .mark = .published, .sheet = letter(3.96875, 12.7, 101.6, 25.4, 106.3625, 25.4, 2, 10) },
+    .{ .name = "5163", .codes = "Avery 5163, 5263, 8163", .mark = .published, .sheet = letter(3.96875, 12.7, 101.6, 50.8, 106.3625, 50.8, 2, 5) },
+    .{ .name = "5164", .codes = "Avery 5164, 5264, 8164", .mark = .published, .sheet = letter(3.96875, 12.7, 101.6, 254.0 / 3.0, 106.3625, 254.0 / 3.0, 2, 3) },
+    .{ .name = "5167", .codes = "Avery 5167, 5267, 8167", .mark = .published, .sheet = letter(7.14375, 12.7, 44.45, 12.7, 52.3875, 12.7, 4, 20) },
 };
 
 /// The sheet of this `name` in `sheets`.
@@ -212,13 +263,21 @@ test {
     _ = @import("fuzz_test.zig");
 }
 
-test "every built-in sheet is valid, fits A4 and has its own name" {
+fn isLetter(s: Named) bool {
+    return s.sheet.paper_width == 215.9;
+}
+
+test "every built-in sheet is valid, on A4 or US Letter, and has its own name" {
+    var us: usize = 0;
     for (sheets, 0..) |s, i| {
         try s.sheet.valid();
-        try testing.expectEqual(@as(f64, 210), s.sheet.paper_width);
+        us += @intFromBool(isLetter(s));
+        try testing.expectEqual(@as(f64, if (isLetter(s)) 279.4 else 297), s.sheet.paper_height);
+        if (!isLetter(s)) try testing.expectEqual(@as(f64, 210), s.sheet.paper_width);
         try testing.expectEqualStrings(s.name, find(s.name).?.name);
         for (sheets[0..i]) |other| try testing.expect(!std.mem.eql(u8, s.name, other.name));
     }
+    try testing.expectEqual(@as(usize, 5), us);
     try testing.expectEqual(@as(?Named, null), find("70x99"));
 }
 
@@ -255,7 +314,7 @@ test "a published sheet has the measures of its template" {
         .{ .name = "L7651", .part = "Avery 8651", .sheet = a4(4.699, 10.901, 38.100, 21.198, 40.601, 21.198, 5, 13) },
     };
     var published: usize = 0;
-    for (sheets) |s| published += @intFromBool(s.mark == .published);
+    for (sheets) |s| published += @intFromBool(s.mark == .published and !isLetter(s));
     try testing.expectEqual(templates.len, published);
     for (templates) |t| {
         errdefer std.debug.print("{s} ({s})\n", .{ t.name, t.part });
@@ -271,6 +330,37 @@ test "a published sheet has the measures of its template" {
         if (std.mem.eql(u8, t.name, "L7161")) want.height = want.pitch_y;
         inline for (.{ "left", "top", "width", "height", "pitch_x", "pitch_y" }) |field|
             try testing.expectApproxEqAbs(@field(want, field), @field(s.sheet, field), 0.0051);
+        try testing.expectEqual(want.cols, s.sheet.cols);
+        try testing.expectEqual(want.rows, s.sheet.rows);
+    }
+}
+
+test "a US Letter sheet has the measures two sources agree on" {
+    // Millimetres of the LibreOffice label list (rounded there to 0.01 and, for
+    // one margin, to a thousandth of an inch) and inches of the second source
+    // (SPEC names both), converted.
+    const inch = 25.4;
+    const Entry = struct { name: []const u8, sheet: Sheet };
+    const lo_office = [_]Entry{
+        .{ .name = "5160", .sheet = letter(4.78, 12.70, 66.68, 25.40, 69.85, 25.40, 3, 10) },
+        .{ .name = "5161", .sheet = letter(3.96, 12.70, 101.60, 25.40, 106.36, 25.40, 2, 10) },
+        .{ .name = "5163", .sheet = letter(3.96, 12.70, 101.60, 50.80, 106.36, 50.80, 2, 5) },
+        .{ .name = "5164", .sheet = letter(3.96, 12.70, 101.60, 84.67, 106.36, 84.67, 2, 3) },
+        .{ .name = "5167", .sheet = letter(7.14, 12.70, 44.45, 12.70, 52.40, 12.70, 4, 20) },
+    };
+    const second = [_]Entry{
+        .{ .name = "5160", .sheet = letter(0.1875 * inch, 0.5 * inch, 2.625 * inch, inch, 2.75 * inch, inch, 3, 10) },
+        .{ .name = "5161", .sheet = letter(0.15625 * inch, 0.5 * inch, 4 * inch, inch, 4.1875 * inch, inch, 2, 10) },
+        .{ .name = "5163", .sheet = letter(0.15625 * inch, 0.5 * inch, 4 * inch, 2 * inch, 4.1875 * inch, 2 * inch, 2, 5) },
+        .{ .name = "5164", .sheet = letter(0.15625 * inch, 0.5 * inch, 4 * inch, 3.333333333 * inch, 4.1875 * inch, 3.333333333 * inch, 2, 3) },
+        .{ .name = "5167", .sheet = letter(0.28125 * inch, 0.5 * inch, 1.75 * inch, 0.5 * inch, 2.0625 * inch, 0.5 * inch, 4, 20) },
+    };
+    for (lo_office ++ second) |source| {
+        const want = source.sheet;
+        const s = find(source.name).?;
+        try testing.expectEqual(Mark.published, s.mark);
+        inline for (.{ "left", "top", "width", "height", "pitch_x", "pitch_y" }) |field|
+            try testing.expectApproxEqAbs(@field(want, field), @field(s.sheet, field), 0.018);
         try testing.expectEqual(want.cols, s.sheet.cols);
         try testing.expectEqual(want.rows, s.sheet.rows);
     }
@@ -432,4 +522,46 @@ test "valid: every size, margin and count is checked; a thousandth of a mm is fo
     try s.valid();
     s.paper_width -= 0.001;
     try testing.expectError(error.OffPaper, s.valid());
+}
+
+test "used positions: labels take the free ones, then whole sheets" {
+    const s = find("70x37").?.sheet; // 3 x 8
+    const used = [_]u32{ 1, 3, 4, 24 };
+    const at = struct {
+        fn f(sh: Sheet, n: u32, o: Options) !struct { u32, u32 } {
+            const p = try sh.place(n, o);
+            return .{ p.page, @as(u32, p.row) * sh.cols + p.col + 1 };
+        }
+    }.f;
+    const o: Options = .{ .used = &used };
+    try testing.expectEqual(.{ @as(u32, 0), @as(u32, 2) }, try at(s, 0, o));
+    try testing.expectEqual(.{ @as(u32, 0), @as(u32, 5) }, try at(s, 1, o));
+    try testing.expectEqual(.{ @as(u32, 0), @as(u32, 23) }, try at(s, 19, o));
+    try testing.expectEqual(.{ @as(u32, 1), @as(u32, 1) }, try at(s, 20, o));
+    try testing.expectEqual(.{ @as(u32, 1), @as(u32, 24) }, try at(s, 43, o));
+    try testing.expectEqual(.{ @as(u32, 2), @as(u32, 1) }, try at(s, 44, o));
+    try testing.expectEqual(@as(u32, 0), try s.pagesFor(0, o));
+    try testing.expectEqual(@as(u32, 1), try s.pagesFor(20, o));
+    try testing.expectEqual(@as(u32, 2), try s.pagesFor(21, o));
+    try testing.expectEqual(@as(u32, 2), try s.pagesFor(44, o));
+    try testing.expectEqual(@as(u32, 3), try s.pagesFor(45, o));
+    // With a start: used positions before it change nothing.
+    const later: Options = .{ .used = &used, .start = 4 };
+    try testing.expectEqual(.{ @as(u32, 0), @as(u32, 5) }, try at(s, 0, later));
+    try testing.expectEqual(@as(u32, 2), try s.pagesFor(20, later));
+    // Down the columns, the positions are counted in that order.
+    const down = try s.place(0, .{ .used = &.{ 1, 2 }, .order = .down });
+    try testing.expectEqual(@as(u16, 2), down.row);
+    try testing.expectEqual(@as(u16, 0), down.col);
+}
+
+test "used positions: ascending, inside the sheet, one left" {
+    const s = find("105x148.5").?.sheet; // 2 x 2
+    for ([_][]const u32{ &.{0}, &.{5}, &.{ 2, 2 }, &.{ 3, 2 }, &.{ 1, 2, 3, 4 } }) |used| {
+        try testing.expectError(error.BadUsed, s.place(0, .{ .used = used }));
+        try testing.expectError(error.BadUsed, s.pagesFor(1, .{ .used = used }));
+    }
+    try testing.expectError(error.BadUsed, s.place(0, .{ .start = 3, .used = &.{ 3, 4 } }));
+    _ = try s.place(0, .{ .start = 3, .used = &.{ 1, 2 } });
+    try testing.expectError(error.BadStart, s.pagesFor(1, .{ .start = 5 }));
 }

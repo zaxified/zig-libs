@@ -32,3 +32,9 @@ HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
 WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
+
+The US Letter sheets carry numbers that two sources give each; no code was
+taken. They are compared with: the gLabels database above; the label list of
+LibreOffice (extras/source/labels/labels.xml, tag libreoffice-25.2.0.3,
+MPL-2.0); maelstrom-labs/label-sheet-generator (MIT), ak2k/mailwatch (MIT) and
+derekbreden/bomcad (MIT). SPEC.md names commits and which gives which.
