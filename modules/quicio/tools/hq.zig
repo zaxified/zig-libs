@@ -27,8 +27,7 @@ fn ownUpdate(c: *const Connection) bool {
 pub const Tally = struct {
     connections: Count = .init(0),
     requests: Count = .init(0),
-    /// Tickets that came back and opened. `quic` does not tell its owner whether a handshake resumed.
-    tickets: Count = .init(0),
+    resumed: Count = .init(0),
     early: Count = .init(0),
     retried: Count = .init(0),
     second_version: Count = .init(0),
@@ -118,7 +117,7 @@ pub const Server = struct {
             .mode = .{ .transport_parameters = "", .accept_early = s.config.acceptEarly() },
             .tls = undefined,
         };
-        a.tickets = .{ .ticketer = .{ .ctx = a, .seal = seal, .open = unseal }, .clock = .{ .ctx = s.shared, .now_ms = Shared.milliseconds } };
+        a.tickets = .{ .ticketer = a.stek.ticketer(), .clock = .{ .ctx = s.shared, .now_ms = Shared.milliseconds } };
         a.tls = .{
             .certificate = .{ .fixed = s.certificate },
             .alpn_protocols = &.{alpn},
@@ -128,20 +127,6 @@ pub const Server = struct {
             .early_data = if (s.early) &a.early else null,
         };
         if (s.chacha20) a.tls.cipher_suites = &.{.chacha20_poly1305_sha256};
-    }
-
-    fn seal(ctx: *const anyopaque, plaintext: []const u8, nonce: [12]u8, out: []u8) ?[]u8 {
-        const a: *const Server = @ptrCast(@alignCast(ctx));
-        const t = a.stek.ticketer();
-        return t.seal(t.ctx, plaintext, nonce, out);
-    }
-
-    fn unseal(ctx: *const anyopaque, blob: []const u8, now_s: i64, out: []u8) ?[]u8 {
-        const a: *const Server = @ptrCast(@alignCast(ctx));
-        const t = a.stek.ticketer();
-        const plaintext = t.open(t.ctx, blob, now_s, out) orelse return null;
-        _ = a.tally.tickets.fetchAdd(1, .monotonic);
-        return plaintext;
     }
 
     const Exchange = struct {
@@ -175,6 +160,7 @@ pub const Server = struct {
         };
         const t = a.tally;
         _ = t.connections.fetchAdd(1, .monotonic);
+        if (x.resumed) _ = t.resumed.fetchAdd(1, .monotonic);
         if (x.early) _ = t.early.fetchAdd(1, .monotonic);
         if (c.retry_scid != null) _ = t.retried.fetchAdd(1, .monotonic);
         if (c.version == .v2) _ = t.second_version.fetchAdd(1, .monotonic);
@@ -292,6 +278,7 @@ pub const Fetch = struct {
     /// From `.fetched` on: `leave` and `link.wake` end it.
     link: quicio.Link = undefined,
     leave: std.atomic.Value(bool) = .init(false),
+    resumed: bool = false,
     early: bool = false,
     early_refused: bool = false,
     retried: bool = false,
@@ -337,6 +324,7 @@ pub const ClientApp = struct {
     pub fn notice(_: *ClientApp, s: *Conn, c: *Connection, n: quic.connection.Notice) void {
         switch (n) {
             .connected => |x| {
+                s.f.resumed = x.resumed;
                 s.f.early = x.early;
                 s.f.retried = c.retry_scid != null;
                 s.f.negotiated = c.version;

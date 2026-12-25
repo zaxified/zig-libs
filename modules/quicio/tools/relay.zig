@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! A bad network on the loopback address: a socket that passes datagrams on to a server, and loses,
-//! doubles, swaps and damages some of them both ways. One thread; each client gets a socket of its own
+//! doubles, swaps and damages some of them both ways, or loses all of the first two seconds. One thread; each client gets a socket of its own
 //! towards the server, so that the server tells them apart.
 
 const std = @import("std");
@@ -13,6 +13,8 @@ const Address = Io.net.IpAddress;
 pub const Relay = struct {
     io: Io,
     to: Address,
+    kind: Kind,
+    began: Io.Timestamp,
     front: udpio.Socket,
     clients: [16]Client = undefined,
     n: usize = 0,
@@ -27,13 +29,14 @@ pub const Relay = struct {
     /// Kept back until the next one has gone.
     held: [2]struct { len: usize = 0, client: usize = 0, bytes: [2048]u8 = undefined } = @splat(.{}),
 
+    pub const Kind = enum { lossy, deaf };
     const Client = struct { address: Address, back: udpio.Socket };
     const options: udpio.Options = .{ .gro = false, .gso = false, .recv_buffer = 1 << 20 };
 
-    pub fn start(r: *Relay, io: Io, to: Address, seed: u64) !void {
+    pub fn start(r: *Relay, io: Io, to: Address, kind: Kind, seed: u64) !void {
         var here = to;
         here.setPort(0);
-        r.* = .{ .io = io, .to = to, .front = try .bind(io, here, options), .prng = .init(seed) };
+        r.* = .{ .io = io, .to = to, .kind = kind, .began = Io.Clock.awake.now(io), .front = try .bind(io, here, options), .prng = .init(seed) };
         errdefer r.front.close(io);
         r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
@@ -76,8 +79,12 @@ pub const Relay = struct {
     }
 
     fn pass(r: *Relay, way: usize, i: usize, bytes: []u8) void {
-        const die = r.prng.random().uintLessThan(u32, 1000);
         r.passed += 1;
+        if (r.kind == .deaf) {
+            if (r.began.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds() < 2000) r.lost += 1 else r.send(way, i, bytes);
+            return;
+        }
+        const die = r.prng.random().uintLessThan(u32, 1000);
         if (die < 30) {
             r.lost += 1;
             return;

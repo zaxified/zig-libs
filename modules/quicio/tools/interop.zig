@@ -46,6 +46,8 @@ const Case = struct {
     chacha20: bool = false,
     v2: bool = false,
     lossy: bool = false,
+    /// Our first Initials reach nobody, so the ticket comes seconds after the connection began.
+    late: bool = false,
 };
 
 const five = [_][]const u8{ "1", "1000", "20000", "300000", "50000" };
@@ -73,6 +75,8 @@ const cases = blk: {
             .{ .peer = peer, .ours = ours, .what = "v2", .v2 = true },
             .{ .peer = peer, .ours = ours, .what = "loss", .files = &.{ "300000-1", "300000-2" }, .lossy = true },
         };
+        // What a client does with the time a ticket comes at; wolfSSL allows its age little, Go nothing asks.
+        if (ours == .client) all = all ++ [_]Case{.{ .peer = peer, .ours = ours, .what = "late-ticket", .files = &two, .resume_ = true, .early = true, .connections = 2, .late = true }};
         // Go's TLS does not let its user choose the suite: as a server it takes the first it has.
         if (!(peer == .quicgo and ours == .client)) all = all ++ [_]Case{.{ .peer = peer, .ours = ours, .what = "chacha20", .chacha20 = true }};
         // ngtcp2's server has no option for it.
@@ -152,7 +156,7 @@ const Lab = struct {
         defer g.deinit();
         try g.start();
         var relay: Relay = undefined;
-        if (c.lossy) try relay.start(l.io, g.address(), 1);
+        if (c.lossy) try relay.start(l.io, g.address(), .lossy, 1);
         defer if (c.lossy) relay.deinit();
         const port = if (c.lossy) relay.front.address().getPort() else g.address().getPort();
 
@@ -201,7 +205,7 @@ const Lab = struct {
         const again = n - 1;
         const load = std.builtin.AtomicOrder.acquire;
         if (tally.connections.load(load) != n or tally.requests.load(load) < c.files.len or
-            tally.tickets.load(load) != (if (c.resume_) again else 0) or
+            tally.resumed.load(load) != (if (c.resume_) again else 0) or
             tally.early.load(load) != (if (c.early) again else 0) or
             tally.retried.load(load) != (if (c.retry) n else 0) or
             tally.second_version.load(load) != (if (c.v2) n else 0) or
@@ -262,8 +266,7 @@ const Lab = struct {
             if (!std.mem.startsWith(u8, line, "port ")) return error.PeerFailed;
             port = try std.fmt.parseInt(u16, line["port ".len..], 10);
         }
-        // It listens when its port cannot be had any more. An Initial sent before that comes again after a
-        // second, and `quic` counts a ticket's age from the start of its connection: more than wolfSSL allows.
+        // It listens when its port cannot be had any more; an Initial sent before that comes again after a second.
         if (c.peer == .ngtcp2) for (0..patience_s * 100) |_| {
             const s = udpio.Socket.bind(l.io, loopback(c.ip6, port), .{}) catch break;
             s.close(l.io);
@@ -271,11 +274,12 @@ const Lab = struct {
         };
         var to = loopback(c.ip6, port);
         var relay: Relay = undefined;
-        if (c.lossy) {
-            try relay.start(l.io, to, 2);
+        const relayed = c.lossy or c.late;
+        if (relayed) {
+            try relay.start(l.io, to, if (c.lossy) .lossy else .deaf, 2);
             to = relay.front.address();
         }
-        defer if (c.lossy) relay.deinit();
+        defer if (relayed) relay.deinit();
 
         const config: quic.connection.Config = .{};
         var info_storage: [16 * 1024]u8 = undefined;
@@ -329,15 +333,16 @@ const Lab = struct {
             try l.wait(&f, .over);
             const again = i != 0;
             for (got, names) |*x, name| if (!std.mem.eql(u8, x.items, try content(l.arena, name))) return error.FileDiffers;
-            if (info.did_resume != (c.resume_ and again) or f.early != (c.early and again) or f.early_refused or f.retried != c.retry or
+            if (f.resumed != (c.resume_ and again) or f.early != (c.early and again) or f.early_refused or f.retried != c.retry or
                 f.negotiated != (if (c.v2) quic.Version.v2 else .v1) or f.own_update != (c.update == .ours) or
                 (c.chacha20 and info.cipher_suite != .CHACHA20_POLY1305_SHA256))
             {
-                std.debug.print("     resumed {} early {} refused {} retried {} version {t} updates {d} own {} suite {t}\n", .{ info.did_resume, f.early, f.early_refused, f.retried, f.negotiated, f.updates, f.own_update, info.cipher_suite });
+                std.debug.print("     resumed {} early {} refused {} retried {} version {t} updates {d} own {} suite {t}\n", .{ f.resumed, f.early, f.early_refused, f.retried, f.negotiated, f.updates, f.own_update, info.cipher_suite });
                 return error.WrongFacts;
             }
         }
         if (c.lossy and (relay.lost == 0 or relay.damaged == 0 or relay.swapped == 0)) return error.NetworkTooGood;
+        if (c.late and relay.lost < 2) return error.NetworkTooGood;
     }
 };
 

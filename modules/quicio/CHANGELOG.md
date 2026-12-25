@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio` has two cases more: our client gets its ticket three
+  seconds after it began, and comes back with 0-RTT.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the key-update cases of `zig build interop-quicio` fail if we do not begin
   the update; quic-go makes one by itself, which counted before.
 - **2026-12-25** — BREAKING: `Turn.wait` carries a time, or null: when the App wants a turn if nothing happens before.
