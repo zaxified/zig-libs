@@ -334,11 +334,16 @@ Deflate and never writes):
 - **Implode / Shrink / Reduce** (legacy PKZIP methods 1-6; part of R17): no producer since the 1990s.
 - **atime/ctime and `ux`/`Ux` uid/gid** extra fields: nothing asked.
 
+## Cancelation
+
+A call that a cancel of the calling task stops answers with the error it has for the failed operation
+(`ReadFailed`, `WriteFailed`, `ZipBadCentralDirectory`) and puts the request back (`io.recancel`), so the task's
+next cancelation point gives `error.Canceled`; no error set names it. `extractAll` removes the partial entry with
+cancelation blocked. What `AesReader.authFailed` says after such a stop means nothing.
+
 ## Backlog / deferred
 
-- **A cancel while an archive is read ends in `ZipBadCentralDirectory` or `ReadFailed`** (extraction passes it on). Such work is long and should stay cancelable, so
-  the fix is a name for it in the public error set (**BREAKING** for an exhaustive `switch`) or `io.recancel()` before the
-  mapped error. Found by reading 2026-12-25. Size: S.
+None open.
 
 ## Anchoring
 

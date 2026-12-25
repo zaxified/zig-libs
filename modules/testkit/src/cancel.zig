@@ -87,6 +87,12 @@ pub fn At(comptime field: []const u8) type {
                     return @field(std.testing.io.vtable, field)(u, a, b, c, d);
                 }
             }.f,
+            6 => struct {
+                fn f(u: P[0].?, a: P[1].?, b: P[2].?, c: P[3].?, d: P[4].?, e: P[5].?) R {
+                    arrive(u);
+                    return @field(std.testing.io.vtable, field)(u, a, b, c, d, e);
+                }
+            }.f,
             else => @compileError("add an arm for " ++ field),
         };
 
