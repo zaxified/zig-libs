@@ -203,7 +203,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   failure was the cancelation (the `Client` and `h2_upstream.Pool` read the socket reader's error; a dialer's stream
   tells by `H2Session.read_canceled`), else a failed read latches the session
   as `ConnectionClosed`. A canceled read of a socket took nothing from it, and half a frame that came before stays in
-  `h2.Connection`, so the next reader goes on there; of a canceled write nobody knows the rest of the frame. Over TLS
+  `h2.Connection`, so the next reader goes on there; for a canceled write see *A cancelation in a write* below. Over TLS
   a read canceled inside a record may leave the record layer unusable, which then fails the session: an h2 request's `total_timeout_ms` firing while it is the reader can cost the other requests on
   that connection (Go avoids this with its dedicated read loop). The body stall limit (`body_read_timeout_ms`) is not
   like that: its read gives up between two reads of the record layer without consuming a byte, so it fails only its own
@@ -249,16 +249,26 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     sender. There is no order among the tasks that wait for a turn.
   - *A cancelation in a write* waits for the end of the turn if `Sync.timed_writes` says that somebody ends a
     write that lasts too long (`Sync.sending_since` is what to look at); no frame is cut, and the frames of others that
-    are left go to the next sender. Without that promise it ends the write and with it the session, as a canceled write
-    always has. The `Client`'s pool and `h2_upstream.Pool` make no such promise.
+    are left go to the next sender. Else it ends the wait, not the batch: a canceled write to a socket took nothing
+    (`Sync.resume_write`), and the session knows how much of the batch is gone (`write_at`), so the rest of it follows by
+    the clock of the last words, the call ends with `error.Canceled`, and the connection stays with the others. So it is
+    in the `Client`'s pool, over TLS too (its writer keeps the records it has sealed), and in `h2_upstream.Pool`. A
+    dialer's stream says so by `H2Session.resume_write`; without it the cancelation ends the session, since a frame may
+    be cut.
   - *A call canceled in a wait* leaves what is staged to one of the others that wait; it writes only when there is
     nobody.
   - *Last words have a clock.* What a call writes on its way out (the reset of `cancel`, what `release` finds staged, a
     `ping`, the GOAWAY of `shutdown`, the rest left by a canceled wait) is written with its cancelation used up or blocked,
     or by nobody anyone would cancel; a peer that takes nothing would hold it for ever, and with it `Future.cancel`. So a
-    task of its own writes it, and is canceled after one second (`Session.writeAway`); that ends the connection by the
-    ordinary way of a failed write, `Sync.write_failed` included. While others stage more and more behind it the limit is
-    three seconds in all. A cancelation that arrives meanwhile stays pending. An `Io` without room for one more task
+    task of its own writes it, and is canceled when nothing has left for one second (`Session.writeAway`); that ends the
+    connection by the ordinary way of a failed write, `Sync.write_failed` included. *Left* is what the writer has taken
+    (`write_at`) or the peer (`Sync.unsent`: on Linux the socket's send queue, `SIOCOUTQ`), looked at every 100 ms. The
+    queue is needed: a socket that was full takes nothing before a third of its buffer is free, which at 400 KiB/s and
+    4 MiB is 3.5 s, while the queue stood still for 0.3 to 0.8 s at a time. A peer opens its window in steps, too, and
+    at 100 KiB/s they were 1.3 to 3.1 s apart: one that slow, with full buffers, still loses its connection. Without
+    `unsent` (other systems, a dialer that does not say) only what the writer takes counts. In all the last words have
+    ten seconds (`Session.away_max_ms`), or an octet now and then would hold the task for ever; a canceled write and the
+    reset behind it are two of them. A cancelation that arrives meanwhile stays pending. An `Io` without room for one more task
     (`concurrent` fails): the connection ends without the write, since a cancel that may not return is worse than a lost
     connection. With `Sync.timed_writes` the owner's watch is the clock. A session without `Sync` has one if its `io` is
     set (`Client.connectH2c` does); over a caller's stream (`connectH2Over`) nobody knows the `Io`, and the write lasts as
@@ -1229,13 +1239,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
   that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
-- **A canceled upload ends the connection it writes to** (2026-12-25), in `Client`'s pool and in `h2_upstream.Pool`, when
-  the cancelation meets a write that stands still: a frame is cut there, and nobody has a clock that would end the write
-  if it were left to go on, so the task that cancels could wait for ever. The other calls of the connection fail or go
-  out again. Go lets the write end and resets the stream. The way there: the canceled sender leaves the rest of its
-  batch, whose place in the stream of octets the writer knows, and a reset behind it to another call that waits, and
-  ends the connection only when there is none. It needs a promise of the transport that a canceled write took nothing,
-  or says how much (`std.Io` on sockets: yes; a dialer's stream: unknown). Size: M.
+- **A canceled upload waits for the rest of its batch** (2026-12-25), up to 200 KiB, while the server takes it slowly:
+  seconds, ten at the most. It could leave the rest, and the reset behind it, to another call that waits, and return at
+  once; that one must not be the reader, which never waits for a write. Size: M.
 - **An idle HTTP/2 connection is not looked at when it leaves the pool** (2026-12-25), as an HTTP/1.1 one is
   (`stillIdle`). A GOAWAY that waits there is read with the answer and the request made again; a connection that was
   closed without one costs a POST its `error.RequestLost`. One read without waiting, through the session, would find

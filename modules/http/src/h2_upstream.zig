@@ -128,7 +128,8 @@ pub const RequestParts = struct {
 /// stream. The pool owns the returned session and closes it via `.close()`.
 /// Set its `end_transport`, or a call may wait on a connection whose write
 /// failed; `write_canceled` and `read_canceled`, or one that was canceled may be
-/// made again, and takes the connection from all others.
+/// made again; `resume_write` and `unsent`, or it takes the connection from all
+/// others.
 pub const Dialer = struct {
     ctx: ?*anyopaque = null,
     dialFn: *const fn (ctx: ?*anyopaque, backend: Backend) Client.Error!*Client.H2Session,
@@ -650,6 +651,8 @@ pub const Pool = struct {
         shared.sync.write_failed = .{ .ctx = hs, .func = Client.H2Session.writeFailed };
         shared.sync.read_canceled = .{ .ctx = hs, .func = Client.H2Session.readCanceled };
         shared.sync.write_canceled = .{ .ctx = hs, .func = writeCanceled };
+        shared.sync.resume_write = .{ .ctx = hs, .func = Client.H2Session.resumeWrite };
+        shared.sync.unsent = .{ .ctx = hs, .func = Client.H2Session.unsentOctets };
         hs.session.share(&shared.sync);
         lockSpin(&p.mutex);
         entry.current = shared;

@@ -681,6 +681,7 @@ test {
     _ = @import("flush_live_test.zig");
     _ = @import("h2_turns_test.zig");
     _ = @import("h2_dialed_test.zig");
+    _ = @import("h2_slow_peer_test.zig");
     _ = @import("early_answer_test.zig");
     _ = @import("loss_test.zig");
     _ = @import("credit_test.zig");

@@ -1152,23 +1152,8 @@ pub const Deaf = struct {
         return error.TestTimedOut;
     }
 
-    /// Leave no room in a client's socket, whose server does not read.
     pub fn fill(d: *Deaf, client: std.Io.net.Stream) !void {
-        if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-        const linux = std.os.linux;
-        const junk: [4096]u8 = @splat(0);
-        var still: usize = 0;
-        while (still < 50) {
-            const rc = linux.sendto(client.socket.handle, &junk, junk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
-            switch (linux.errno(rc)) {
-                .SUCCESS => still = 0,
-                .AGAIN => {
-                    still += 1;
-                    try d.io.sleep(.fromMilliseconds(1), .awake);
-                },
-                else => return error.TestUnexpectedResult,
-            }
-        }
+        return fillSocket(d.io, client);
     }
 
     /// Until the client's writing on `sync` stands still: its socket is full.
@@ -1187,6 +1172,27 @@ pub const Deaf = struct {
         return error.TestTimedOut;
     }
 };
+
+/// Leave no room in a client's socket, whose server does not read. A write that
+/// waits there already is no hindrance; one that is canceled may else find the
+/// little that is left enough.
+pub fn fillSocket(io: std.Io, client: std.Io.net.Stream) !void {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const junk: [4096]u8 = @splat(0);
+    var still: usize = 0;
+    while (still < 50) {
+        const rc = linux.sendto(client.socket.handle, &junk, junk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => still = 0,
+            .AGAIN => {
+                still += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
 
 const Calls = struct {
     pool: *h2_upstream.Pool,
@@ -1247,6 +1253,7 @@ test "turns: h2_upstream.Pool makes the calls again that waited behind a cancele
         try testing.expectEqual(1, pool.liveSessionCount());
         const sync = &pool.entries.items[0].current.?.sync;
         try server.waitStuck(sync);
+        try server.fill(pool.entries.items[0].current.?.hs.owned.?.stream);
         var get = try io.concurrent(Calls.whole, .{ &c, .get, null });
         defer _ = get.cancel(io) catch {};
         var post = try io.concurrent(Calls.whole, .{ &c, .post, "body" });
@@ -1521,6 +1528,11 @@ const Link = struct {
     /// octets more.
     then: union(enum) { nothing, broken, takes: usize } = .nothing,
     canceled: bool = false,
+    /// A write that was canceled goes on (`resume_write`).
+    resumes: bool = false,
+    /// Counts the questions of the clock (`unsent`): something always moves.
+    trickles: bool = false,
+    asked: usize = 0,
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, _: usize) std.Io.Writer.Error!usize {
         const l: *Link = @alignCast(@fieldParentPtr("out", w));
@@ -1553,6 +1565,18 @@ const Link = struct {
     fn wasCanceled(ctx: *anyopaque) bool {
         const l: *Link = @ptrCast(@alignCast(ctx));
         return l.canceled;
+    }
+
+    fn goesOn(ctx: *anyopaque) bool {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        defer l.canceled = false;
+        return l.canceled;
+    }
+
+    fn unsent(ctx: *anyopaque) ?usize {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        l.asked += 1;
+        return l.asked;
     }
 
     fn readWasCanceled(ctx: *anyopaque) bool {
@@ -1692,6 +1716,8 @@ const Links = struct {
         hs.end_transport = .{ .ctx = l, .func = Link.ended };
         hs.write_canceled = .{ .ctx = l, .func = Link.wasCanceled };
         hs.read_canceled = .{ .ctx = l, .func = Link.readWasCanceled };
+        if (l.resumes) hs.resume_write = .{ .ctx = l, .func = Link.goesOn };
+        if (l.trickles) hs.unsent = .{ .ctx = l, .func = Link.unsent };
         while (hs.session.conn.conn_send_window < 1 << 30) hs.session.poll() catch return error.ConnectionClosed;
         switch (l.then) {
             .nothing => {},
@@ -2467,4 +2493,74 @@ test "turns: a full socket holds neither a canceled call nor the end of a sessio
         hs.close();
         try testing.expect(!rescue.wasLate(io));
     }
+}
+
+test "turns: a canceled write goes on to the end of what it began, and only its call ends" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const much = try gpa.alloc(u8, 200_000);
+    defer gpa.free(much);
+    @memset(much, 'm');
+    // With one that waits for its turn, which has to be told.
+    for ([_]bool{ false, true }) |beside| {
+        errdefer std.debug.print("beside {}\n", .{beside});
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[0];
+        l.resumes = true;
+        const call = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/", .authority = "t" });
+        l.allow(30_000);
+        var up = try io.concurrent(h2_upstream.Pool.sendBody, .{ &all.pool, &call, much, true });
+        defer up.cancel(io) catch {};
+        try l.waitHeld();
+        var order: ?std.Io.Future(h2_upstream.Error!void) = null;
+        defer if (order) |*o| o.cancel(io) catch {};
+        if (beside) {
+            order = try io.concurrent(Links.order, .{ &all, .get, null });
+            _ = try all.waitStaged();
+        }
+        var later = try io.concurrent(struct {
+            fn run(link: *Link) void {
+                link.io.sleep(.fromMilliseconds(300), .awake) catch {};
+                link.free();
+            }
+        }.run, .{l});
+        defer later.await(io);
+        try testing.expectError(error.Canceled, up.cancel(io));
+        all.pool.finish(call);
+        if (order) |*o| try o.await(io);
+        try all.order(.get, null);
+        // Every frame is whole, or this fails.
+        const seen = try l.seen();
+        try testing.expectEqual(@as(usize, if (beside) 2 else 1), seen.orders);
+        try testing.expect(seen.resets != 0);
+        try testing.expectEqual(1, all.dialed);
+    }
+}
+
+test "turns: the last words have an end also when the server takes an octet now and then" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    const l = &all.links[0];
+    l.trickles = true;
+    const call = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/", .authority = "t" });
+    {
+        call.shared.sync.lock();
+        defer call.shared.sync.unlock();
+        call.shared.hs.session.away_max_ms = 2000;
+    }
+    l.allow(0);
+    var rescue: Rescue = undefined;
+    try rescue.start(io, l, Link.free);
+    all.pool.finish(call);
+    try testing.expect(!rescue.wasLate(io));
+    try testing.expectEqual(0, all.pool.liveSessionCount());
+    // Not at the first second, in which nothing was taken but something left.
+    try testing.expect(l.asked > 12);
 }

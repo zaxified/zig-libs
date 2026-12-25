@@ -2807,6 +2807,17 @@ pub const H2Session = struct {
     /// if it says no, all of them fail as on a connection that was lost. A stream
     /// that decrypts says no when the cancelation cost it a part of a record.
     read_canceled: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
+    /// For the same: whether the write that failed last did so because its task
+    /// was canceled, and took nothing, so that the next one goes on where it
+    /// stopped; the failure is cleared then (`h2_client.Session.Sync.resume_write`).
+    /// If so only that call ends; without this hook, or if it says no, the
+    /// connection does, and all calls on it.
+    resume_write: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
+    /// For the same: how many octets the peer has not taken yet
+    /// (`h2_client.Session.Sync.unsent`, `h2_client.unsentOctets` for a socket).
+    /// Without it the connection may be ended under a canceled call although the
+    /// peer still takes some, slowly.
+    unsent: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) ?usize } = null,
 
     const Owned = struct {
         client: *Client,
@@ -2877,14 +2888,30 @@ pub const H2Session = struct {
     ///
     /// A socket of ours is usable after it, also in the middle of a frame: a
     /// read that is canceled took nothing from the socket, and the part of a
-    /// frame that came before is kept (`h2.Connection`). A write is another
-    /// matter: it may have sent a part of a frame, whose rest nobody has any more.
+    /// frame that came before is kept (`h2.Connection`).
     pub fn readCanceled(ctx: *anyopaque) bool {
         const hs: *H2Session = @ptrCast(@alignCast(ctx));
         const o = if (hs.owned) |*o| o else return if (hs.read_canceled) |h| h.func(h.ctx) else false;
         if ((o.sr.err orelse return false) != error.Canceled) return false;
         o.sr.err = null;
         return true;
+    }
+
+    /// The `Sync.resume_write` of a shared session: `hs` is the context. A write
+    /// to a socket of ours that is canceled took nothing.
+    pub fn resumeWrite(ctx: *anyopaque) bool {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        if (hs.owned == null) return if (hs.resume_write) |h| h.func(h.ctx) else false;
+        if (!hs.writeCanceled()) return false;
+        hs.owned.?.sw.err = null;
+        return true;
+    }
+
+    /// The `Sync.unsent` of a shared session: `hs` is the context.
+    pub fn unsentOctets(ctx: *anyopaque) ?usize {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        const o = if (hs.owned) |*o| o else return if (hs.unsent) |h| h.func(h.ctx) else null;
+        return h2_client.unsentOctets(o.stream.socket);
     }
 
     /// Graceful GOAWAY (best effort), close the socket when this client
@@ -3563,6 +3590,8 @@ const h2glue = struct {
         h.sync.read_arm = .{ .ctx = conn, .func = armRead };
         h.sync.write_failed = .{ .ctx = conn, .func = endTransport };
         h.sync.write_canceled = .{ .ctx = conn, .func = writeCanceled };
+        h.sync.resume_write = .{ .ctx = conn, .func = resumeWrite };
+        h.sync.unsent = .{ .ctx = conn, .func = unsent };
         conn.h2 = h;
     }
 
@@ -3598,10 +3627,24 @@ const h2glue = struct {
         return true;
     }
 
-    /// The same of a writer, whose session does not live on.
+    /// The same of a writer.
     fn writeCanceled(ctx: *anyopaque) bool {
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         return conn.writeFailure() == error.Canceled;
+    }
+
+    /// The canceled write took nothing, and the TLS writer keeps what it has
+    /// sealed in the socket writer's buffer: the next one goes on.
+    fn resumeWrite(ctx: *anyopaque) bool {
+        if (!writeCanceled(ctx)) return false;
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        conn.sw.err = null;
+        return true;
+    }
+
+    fn unsent(ctx: *anyopaque) ?usize {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        return h2_client.unsentOctets(conn.stream.socket);
     }
 
     /// Whether the session takes a new stream: alive, no GOAWAY, under the
@@ -12246,6 +12289,7 @@ test "http2: requests that waited behind a canceled upload are made again, also 
     var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
     defer _ = up.cancel(io) catch {};
     try server.waitStuck(sync);
+    try server.fill(client.pool.idle.items[0].conn.stream);
     var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
     defer _ = get.cancel(io) catch {};
     var post = try io.concurrent(wholeRequest, .{ &client, .post, url, "body" });
@@ -12316,6 +12360,7 @@ test "http2: a request the server may have is not sent again when an upload besi
         var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
         defer _ = up.cancel(io) catch {};
         try server.waitStuck(sync);
+        try server.fill(client.pool.idle.items[0].conn.stream);
         try testing.expectError(error.Canceled, up.cancel(io));
         if (m == .post) {
             try testing.expectError(error.RequestLost, order.await(io));
