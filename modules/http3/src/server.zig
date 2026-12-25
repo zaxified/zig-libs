@@ -61,6 +61,14 @@ pub const DetachedEvent = union(enum) {
     gone: u62,
 };
 
+/// The connection of a request, as `Detached.ptr` names it. A handler that leaves its answer open notes this and
+/// `Request.stream_id`, by which `Options.on_detached` knows the answer again: the id alone is one of many
+/// connections. A name to compare, nothing to call. Null for a request that did not come over HTTP/3.
+pub fn connectionOf(req: *const http.Server.Request) ?*anyopaque {
+    if (req.protocol != .h3) return null;
+    return (req.h2_live orelse return null).ctx;
+}
+
 /// The first fields are those of every protocol; what they do is written at `http.h2_server.Options`.
 pub const Options = struct {
     handler: http.Server.Handler,
@@ -86,6 +94,11 @@ pub const Options = struct {
     on_error_ctx: ?*anyopaque = null,
     stream_request: ?mux.StreamRequestFn = null,
     allow_connect: bool = false,
+    /// A request that came as early data (0-RTT), with a method that is not safe: anybody who recorded it can
+    /// send it again. `.refuse`: 425 Too Early, no handler sees it, and the client sends it once more after the
+    /// handshake (RFC 8470 section 5.2). `.serve`: like any other, and the handler asks
+    /// `Request.requireNoEarlyData`. The safe ones, GET, HEAD, OPTIONS, TRACE and QUERY, are served as ever.
+    early_unsafe: enum { refuse, serve } = .refuse,
     /// Runs the handlers. Not optional here.
     dispatcher: ?mux.Dispatcher = null,
 
@@ -476,7 +489,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn onEvent(c: *Self, q: *T, event: Session.Event) void {
             switch (event) {
                 .head => |h| c.onHead(q, h.id, h.fields, h.early),
-                .head_too_large => |id| c.onLargeHead(q, @backingInt(id)),
+                .head_too_large => |id| c.answerHead(q, @backingInt(id), 431),
                 .body => |id| if (c.find(@backingInt(id))) |o| {
                     o.more_body = true;
                 },
@@ -540,6 +553,10 @@ pub fn ServerConnection(comptime T: type) type {
                 list.deinit(c.gpa);
                 return c.session.abort(q, sid, code.request_cancelled);
             }
+            if (early and c.opts.early_unsafe == .refuse and !isSafe(list.fields)) {
+                list.deinit(c.gpa);
+                return c.answerHead(q, id, 425);
+            }
             const taken = blk: {
                 _ = c.add(id) orelse break :blk false;
                 c.gate.lock();
@@ -559,15 +576,17 @@ pub fn ServerConnection(comptime T: type) type {
             if (c.admitted >= c.opts.max_requests) c.beginDrain(q);
         }
 
-        fn onLargeHead(c: *Self, q: *T, id: u62) void {
+        /// The server's own answer to a request no handler hears of. Its body is not read.
+        fn answerHead(c: *Self, q: *T, id: u62, status: u16) void {
             const sid: transport.StreamId = @fromBackingInt(id);
             const o = c.add(id) orelse return c.session.abort(q, sid, code.request_rejected);
-            o.read_over = true;
-            if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, 431, c.opts.peer);
+            // Of a head that was too large the session reads no more by itself.
+            if (status == 431) o.read_over = true else o.stop_reading = true;
+            if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, status, c.opts.peer);
             c.gate.lock();
             defer c.gate.unlock();
-            // The method went with the head.
-            _ = Core.answer(c, id, 431, false);
+            // Not a HEAD request: that is safe, and of one too large the method went with the head.
+            _ = Core.answer(c, id, status, false);
         }
 
         /// A record for a new stream, or null: too many, no memory, or the id is in use (a transport
@@ -1424,6 +1443,17 @@ fn firstHead(bytes: []const u8) usize {
 /// Belongs to requests (RFC 9114 section 4.2).
 fn unwelcome(f: hpack.Field) bool {
     return std.mem.eql(u8, f.name, "te");
+}
+
+/// RFC 9110 section 9.2.1, RFC 10008 section 2.
+fn isSafe(fields: []const hpack.Field) bool {
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, ":method")) return switch (http.Method.fromToken(f.value)) {
+            .get, .head, .options, .trace, .query => true,
+            .post, .put, .delete, .patch, .connect, .other => false,
+        };
+    }
+    return false;
 }
 
 /// The two header codecs decode into the same thing under two names.

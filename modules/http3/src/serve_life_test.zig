@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: MIT
+
+//! `Server` over loopback: what bodies, handlers and clients do that are long, slow, or gone.
+
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
+const tlsresume = @import("tlsresume");
+const workerpool = @import("workerpool");
+const serve = @import("serve.zig");
+const server = @import("server.zig");
+const code = @import("error_code.zig");
+const h = @import("serve_harness.zig");
+const Allocator = std.mem.Allocator;
+const Call = h.Call;
+const Visit = h.Visit;
+const Client = h.Client;
+const Request = http.Server.Request;
+const ResponseWriter = http.Server.ResponseWriter;
+const io = h.io;
+
+fn is(req: *const Request, path: []const u8) bool {
+    return std.mem.eql(u8, req.path, path);
+}
+
+/// What the handler and the test tell each other.
+const Site = struct {
+    /// Handlers that wait go on.
+    open: std.atomic.Value(bool) = .init(false),
+    entered: std.atomic.Value(u32) = .init(0),
+    left: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+    early: std.atomic.Value(u32) = .init(0),
+
+    fn of(req: *Request) *Site {
+        return @ptrCast(@alignCast(req.context.?));
+    }
+
+    fn wait(s: *Site) void {
+        while (!s.open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const s = of(req);
+        _ = s.entered.fetchAdd(1, .release);
+        defer _ = s.left.fetchAdd(1, .release);
+        errdefer _ = s.failed.fetchAdd(1, .release);
+        if (req.early_data) _ = s.early.fetchAdd(1, .release);
+        if (is(req, "/hello")) return rw.writeAll("hello");
+        if (is(req, "/count")) return count(req, rw);
+        if (is(req, "/big")) {
+            for (0..256) |i| {
+                var part: [4096]u8 = undefined;
+                for (&part, i * part.len..) |*b, at| b.* = h.octet(at);
+                try rw.writeAll(&part);
+            }
+            return;
+        }
+        if (is(req, "/slow")) {
+            s.wait();
+            return rw.writeAll("late");
+        }
+        if (is(req, "/halves")) {
+            try rw.sendInterim(103, &.{.{ .name = "link", .value = "</style.css>; rel=preload" }});
+            try rw.declareTrailer("x-sum");
+            try rw.writeAll("first,");
+            try rw.flush();
+            s.wait();
+            try rw.writeAll("second");
+            return rw.setTrailer("x-sum", "12");
+        }
+        if (is(req, "/endless")) {
+            const part: [4096]u8 = @splat('e');
+            while (true) try rw.writeAll(&part);
+        }
+        rw.setStatus(404);
+    }
+
+    /// How many octets came, whether they were the right ones, and the trailer.
+    fn count(req: *Request, rw: *ResponseWriter) !void {
+        var n: usize = 0;
+        var right = true;
+        while (true) {
+            var buf: [3000]u8 = undefined;
+            const got = try req.reader().readSliceShort(&buf);
+            for (buf[0..got], n..) |b, i| right = right and b == h.octet(i);
+            n += got;
+            if (got < buf.len) break;
+        }
+        try rw.writer().print("{d} {} {s}", .{ n, right, req.trailer("x-end") orelse "-" });
+    }
+
+    fn streams(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+        return true;
+    }
+};
+
+/// A server, its handler's site and one client.
+const Rig = struct {
+    site: Site = .{},
+    server: serve.Server = undefined,
+    client: Client = undefined,
+
+    fn init(r: *Rig, gpa: Allocator, tweak: anytype) !void {
+        r.* = .{};
+        var o = h.plain(Site.handler, &r.site);
+        o.http.stream_request = Site.streams;
+        o.http.max_body_bytes = null;
+        tweak.f(&o);
+        try h.begin(&r.server, gpa, o);
+        errdefer r.server.deinit();
+        try r.client.init(o.address);
+    }
+
+    fn deinit(r: *Rig) void {
+        r.site.open.store(true, .release);
+        r.client.deinit();
+        r.server.deinit();
+    }
+
+    fn visit(r: *Rig, calls: []Call) Visit {
+        return .{ .client = &r.client, .remote = r.server.address(), .calls = calls };
+    }
+
+    fn entered(r: *Rig, n: u32) !void {
+        try reached(&r.site.entered, n);
+    }
+
+    /// No connection, and no handler.
+    fn empty(r: *Rig) !void {
+        try h.wait(r, struct {
+            fn f(x: *Rig) bool {
+                const n = x.server.stats();
+                return n.connections == 0 and n.running == 0 and n.waiting == 0;
+            }
+        }.f);
+    }
+};
+
+fn reached(counter: *std.atomic.Value(u32), n: u32) !void {
+    const Want = struct { counter: *std.atomic.Value(u32), n: u32 };
+    try h.wait(Want{ .counter = counter, .n = n }, struct {
+        fn f(w: Want) bool {
+            return w.counter.load(.acquire) >= w.n;
+        }
+    }.f);
+}
+
+const as_it_is = struct {
+    fn f(_: *serve.Options) void {}
+};
+
+fn allDone(_: void, v: *Visit) bool {
+    for (v.calls) |*c| if (c.end == .open) return false;
+    return true;
+}
+
+test "a body larger than every window comes whole, with its trailer, and a large answer goes" {
+    const small = struct {
+        fn f(o: *serve.Options) void {
+            o.connections.max_stream_window = 40_000;
+            o.connections.max_connection_window = 60_000;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, small);
+    defer r.deinit();
+    var calls = [_]Call{
+        .{ .fields = h.request("POST", "/count"), .upload = 1_000_000, .trailers = &.{.{ .name = "x-end", .value = "yes" }} },
+        .{ .fields = h.request("POST", "/count"), .upload = 300_000 },
+        .{ .fields = h.request("GET", "/big") },
+    };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.run(&v);
+    try testing.expectEqualStrings("1000000 true yes", calls[0].body.items);
+    try testing.expectEqualStrings("300000 true -", calls[1].body.items);
+    try testing.expectEqual(@as(usize, 1 << 20), calls[2].body.items.len);
+    for (calls[2].body.items, 0..) |b, i| if (b != h.octet(i)) return error.WrongOctet;
+    try r.empty();
+}
+
+test "an answer in pieces: the client has each while the handler still works, and hints before, and a trailer behind" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/halves") }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return std.mem.eql(u8, x.calls[0].body.items, "first,");
+        }
+    }.f);
+    try testing.expectEqual(@as(u32, 0), r.site.left.load(.acquire));
+    r.site.open.store(true, .release);
+    try r.client.join(&v);
+    const c = &calls[0];
+    try testing.expect(std.mem.startsWith(u8, c.text.items, ":status: 103\nlink: </style.css>; rel=preload\n\n:status: 200\n"));
+    try testing.expect(std.mem.endsWith(u8, c.text.items, "\nx-sum: 12\n\n"));
+    try testing.expectEqualStrings("first,second", c.body.items);
+}
+
+/// Event streams that no thread waits for: the handler begins the answer and leaves it open, and whoever
+/// has news pushes them.
+const Feed = struct {
+    lock: std.Io.Mutex = .init,
+    list: [16]Subscriber = undefined,
+    n: usize = 0,
+    opened: u32 = 0,
+    /// Noted by the handlers: a connection and a stream of it.
+    expected: [16]?struct { *anyopaque, u62 } = @splat(null),
+    unexpected: u32 = 0,
+
+    const Subscriber = struct { events: http.mux.Detached, id: u62 };
+
+    fn expect(f: *Feed, conn: *anyopaque, id: u62) error{Full}!void {
+        f.lock.lockUncancelable(io);
+        defer f.lock.unlock(io);
+        for (&f.expected) |*x| if (x.* == null) {
+            x.* = .{ conn, id };
+            return;
+        };
+        return error.Full;
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const f: *Feed = @ptrCast(@alignCast(req.context.?));
+        try f.expect(server.connectionOf(req).?, @intCast(req.stream_id.?));
+        var events: http.sse.EventStream = try .start(rw);
+        // Only an answer that has begun stays open.
+        try events.send(.{ .retry = 1000, .data = null });
+        rw.detach();
+    }
+
+    /// On the thread of the connection. `gone` comes before the connection goes, and `publish` pushes under the
+    /// same lock: so it never pushes to one that is no more.
+    fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, e: server.DetachedEvent) void {
+        const f: *Feed = @ptrCast(@alignCast(ctx.?));
+        f.lock.lockUncancelable(io);
+        defer f.lock.unlock(io);
+        switch (e) {
+            .open => |id| {
+                for (&f.expected) |*x| {
+                    const y = x.* orelse continue;
+                    if (y[0] != d.ptr or y[1] != id) continue;
+                    x.* = null;
+                    break;
+                } else f.unexpected += 1;
+                f.list[f.n] = .{ .events = d, .id = id };
+                f.n += 1;
+                f.opened += 1;
+            },
+            .gone => |id| for (f.list[0..f.n], 0..) |s, i| {
+                if (s.id != id or s.events.ptr != d.ptr) continue;
+                f.n -= 1;
+                f.list[i] = f.list[f.n];
+                break;
+            },
+        }
+    }
+
+    fn publish(f: *Feed, event: http.sse.Event) !usize {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try http.sse.writeEvent(&w, event);
+        f.lock.lockUncancelable(io);
+        defer f.lock.unlock(io);
+        for (f.list[0..f.n]) |s| {
+            s.events.push(s.id, w.buffered()) catch continue;
+            s.events.flush() catch {};
+        }
+        return f.n;
+    }
+
+    fn subscribers(f: *Feed) usize {
+        f.lock.lockUncancelable(io);
+        defer f.lock.unlock(io);
+        return f.n;
+    }
+};
+
+test "event streams hold no thread, and end with their client" {
+    var feed: Feed = .{};
+    var o = h.plain(Feed.handler, &feed);
+    o.http.on_detached = Feed.onDetached;
+    o.http.on_detached_ctx = &feed;
+    // One thread for eight streams.
+    o.handlers.threads = 1;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, o);
+    defer s.deinit();
+    var c: Client = undefined;
+    try c.init(o.address);
+    defer c.deinit();
+    var calls: [2][4]Call = @splat(@splat(.{ .fields = h.request("GET", "/events") }));
+    var visits: [2]Visit = undefined;
+    for (&visits, &calls) |*v, *own| v.* = .{ .client = &c, .remote = s.address(), .calls = own };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try c.send(v);
+    try h.wait(&feed, struct {
+        fn f(x: *Feed) bool {
+            return x.subscribers() == 8;
+        }
+    }.f);
+    try testing.expectEqual(@as(usize, 8), try feed.publish(.{ .event = "news", .data = "one" }));
+    for (&visits) |*v| try c.until(v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            for (x.calls) |*call| if (std.mem.find(u8, call.body.items, "data: one\n") == null) return false;
+            return true;
+        }
+    }.f);
+    try testing.expect(calls[0][0].has("content-type: text/event-stream\n"));
+    // A client goes without a word to its streams.
+    c.change(&visits[0], {}, struct {
+        fn f(_: void, x: *Visit) void {
+            for (x.calls) |*call| {
+                call.end = .dropped;
+                call.sent_end = true;
+            }
+        }
+    }.f);
+    try h.wait(&feed, struct {
+        fn f(x: *Feed) bool {
+            return x.subscribers() == 4;
+        }
+    }.f);
+    try testing.expectEqual(@as(usize, 4), try feed.publish(.{ .data = "two" }));
+    s.stop(.{ .grace_ns = 0 });
+    try s.wait();
+    try testing.expectEqual(@as(usize, 0), feed.subscribers());
+    try testing.expectEqual(@as(u32, 8), feed.opened);
+    try testing.expectEqual(@as(u32, 0), feed.unexpected);
+}
+
+test "handlers that block hold up neither the other requests of the connection nor other clients" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{
+        .{ .fields = h.request("GET", "/slow") },
+        .{ .fields = h.request("GET", "/slow") },
+        .{ .fields = h.request("GET", "/slow") },
+        .{ .fields = h.request("GET", "/hello"), .go = false },
+    };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(3);
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[3].go = true;
+        }
+    }.f);
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.calls[3].end == .whole;
+        }
+    }.f);
+    var other = [_]Call{.{ .fields = h.request("GET", "/big") }};
+    var v2 = r.visit(&other);
+    defer v2.deinit();
+    try r.client.run(&v2);
+    try testing.expectEqual(@as(usize, 1 << 20), other[0].body.items.len);
+    try testing.expectEqual(@as(usize, 3), r.server.stats().running);
+    r.site.open.store(true, .release);
+    try r.client.join(&v);
+    for (calls[0..3]) |*c| try testing.expectEqualStrings("late", c.body.items);
+}
+
+test "a connection has no more handlers than it may, and its other requests wait in it" {
+    const narrow = struct {
+        fn f(o: *serve.Options) void {
+            o.handlers.per_connection = 2;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, narrow);
+    defer r.deinit();
+    var calls: [5]Call = @splat(.{ .fields = h.request("GET", "/slow") });
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(2);
+    // Another one is served meanwhile, and that is time enough for a third handler.
+    var other = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v2 = r.visit(&other);
+    defer v2.deinit();
+    try r.client.run(&v2);
+    try testing.expectEqual(@as(u32, 3), r.site.entered.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), r.server.stats().waiting);
+    r.site.open.store(true, .release);
+    try r.client.join(&v);
+    for (&calls) |*c| try testing.expectEqualStrings("late", c.body.items);
+    try testing.expectEqual(@as(u64, 6), r.server.stats().requests);
+    try testing.expectEqual(@as(u64, 0), r.server.stats().rejected);
+}
+
+test "what the pool has no room for is rejected, and may be sent again" {
+    const narrow = struct {
+        fn f(o: *serve.Options) void {
+            o.handlers = .{ .threads = 1, .queued = 1 };
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, narrow);
+    defer r.deinit();
+    var calls: [2]Call = @splat(.{ .fields = h.request("GET", "/slow") });
+    calls[1].go = false;
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    // Until then the first one has the only place there is to wait.
+    try r.entered(1);
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[1].go = true;
+        }
+    }.f);
+    try h.wait(&r, struct {
+        fn f(x: *Rig) bool {
+            return x.server.stats().waiting == 1;
+        }
+    }.f);
+    for ([_]bool{ false, true }) |again| {
+        var late = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v2 = r.visit(&late);
+        defer v2.deinit();
+        try r.client.run(&v2);
+        try testing.expectEqual(@as(u64, 1), r.server.stats().rejected);
+        if (again) {
+            try testing.expectEqualStrings("hello", late[0].body.items);
+            continue;
+        }
+        try testing.expectEqual(Call.End.reset, late[0].end);
+        try testing.expectEqual(code.request_rejected, late[0].code);
+        r.site.open.store(true, .release);
+        try r.client.join(&v);
+        for (&calls) |*c| try testing.expectEqualStrings("late", c.body.items);
+    }
+}
+
+test "a client that gives a download up ends the handler, and its connection goes on" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{
+        .{ .fields = h.request("GET", "/endless"), .reset_at = 100_000 },
+        .{ .fields = h.request("GET", "/hello"), .go = false },
+    };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try reached(&r.site.failed, 1);
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[1].go = true;
+        }
+    }.f);
+    try r.client.join(&v);
+    try testing.expectEqualStrings("hello", calls[1].body.items);
+    try r.empty();
+}
+
+test "a client that goes silent is forgotten, and the handler that wrote to it ends" {
+    const short = struct {
+        fn f(o: *serve.Options) void {
+            o.connections.idle_timeout_ms = 200;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, short);
+    defer r.deinit();
+    // It takes nothing: the handler waits for room.
+    var calls = [_]Call{ .{ .fields = h.request("GET", "/endless"), .appetite = 0 }, .{ .fields = h.request("GET", "/slow") } };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(2);
+    r.client.frozen.store(true, .release);
+    try reached(&r.site.failed, 1);
+    try h.wait(&r, struct {
+        fn f(x: *Rig) bool {
+            return x.server.stats().connections == 0;
+        }
+    }.f);
+    // The other one waits for something else, and nobody can tell it.
+    try testing.expectEqual(@as(usize, 1), r.server.stats().running);
+    r.site.open.store(true, .release);
+    try r.empty();
+    r.client.frozen.store(false, .release);
+    try r.client.join(&v);
+}
+
+test "stop: what has begun comes to its end, new requests and new clients do not" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{ .{ .fields = h.request("GET", "/halves") }, .{ .fields = h.request("GET", "/hello"), .go = false } };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(1);
+    r.server.stop(.{ .grace_ns = 60 * std.time.ns_per_s });
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.go_away != null;
+        }
+    }.f);
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            x.calls[1].go = true;
+        }
+    }.f);
+    var late = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v2 = r.visit(&late);
+    defer v2.deinit();
+    try r.client.run(&v2);
+    try testing.expectEqual(Call.End.dropped, late[0].end);
+    r.site.open.store(true, .release);
+    try r.server.wait();
+    try r.client.join(&v);
+    try testing.expectEqual(Call.End.whole, calls[0].end);
+    try testing.expectEqualStrings("first,second", calls[0].body.items);
+    try testing.expectEqual(Call.End.dropped, calls[1].end);
+    // Again is allowed.
+    r.server.stop(.{});
+    try r.server.wait();
+}
+
+test "stop during a download that has no end: at the end of the grace the connection is closed and the handler fails" {
+    for ([_]u64{ 0, 100 * h.ms }) |grace| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, as_it_is);
+        defer r.deinit();
+        var calls = [_]Call{.{ .fields = h.request("GET", "/endless") }};
+        var v = r.visit(&calls);
+        defer v.deinit();
+        try r.client.send(&v);
+        try r.client.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.calls[0].body.items.len > 50_000;
+            }
+        }.f);
+        r.server.stop(.{ .grace_ns = grace });
+        try r.server.wait();
+        try testing.expectEqual(@as(u32, 1), r.site.failed.load(.acquire));
+        try testing.expectEqual(@as(u32, 1), r.site.left.load(.acquire));
+        try r.client.join(&v);
+        try testing.expect(calls[0].end != .whole);
+        // H3_NO_ERROR.
+        try testing.expectEqual(@as(?@TypeOf(v.closed.?), .{ .application = code.no_error }), v.closed);
+    }
+}
+
+/// Keeps what is freed until the end, overwritten, and finds out whether somebody wrote there since.
+const Graveyard = struct {
+    under: Allocator = testing.allocator,
+    lock: std.Io.Mutex = .init,
+    dead: std.ArrayList(Block) = .empty,
+
+    const Block = struct { bytes: []u8, alignment: std.mem.Alignment };
+
+    fn allocator(g: *Graveyard) Allocator {
+        return .{ .ptr = g, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const g: *Graveyard = @ptrCast(@alignCast(ctx));
+        return g.under.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        const g: *Graveyard = @ptrCast(@alignCast(ctx));
+        return g.under.rawResize(m, a, len, ra);
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, _: usize) void {
+        const g: *Graveyard = @ptrCast(@alignCast(ctx));
+        @memset(m, 0xdd);
+        g.lock.lockUncancelable(io);
+        defer g.lock.unlock(io);
+        g.dead.append(testing.allocator, .{ .bytes = m, .alignment = a }) catch @panic("OOM");
+    }
+
+    fn close(g: *Graveyard) !void {
+        defer g.dead.deinit(testing.allocator);
+        var touched = false;
+        for (g.dead.items) |b| {
+            touched = touched or !std.mem.allEqual(u8, b.bytes, 0xdd);
+            g.under.rawFree(b.bytes, b.alignment, @returnAddress());
+        }
+        if (touched) return error.WrittenAfterFree;
+    }
+};
+
+/// Runs the tasks of a server on threads of its own, each of them late to end its task.
+const Threads = struct {
+    pool: *workerpool.WorkerPool,
+
+    fn dispatcher(t: *Threads, with: ?std.Io) http.mux.Dispatcher {
+        return .{ .ctx = t, .spawn = spawn, .io = with, .max_concurrent_handlers = 4 };
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: http.mux.Task) bool {
+        const t: *Threads = @ptrCast(@alignCast(ctx.?));
+        t.pool.submit(.{ .func = task.func, .ctx = task.ctx }) catch return false;
+        return true;
+    }
+};
+
+test "connections that die under running handlers are freed behind the last of them, and not before" {
+    // The lock of a connection is a spinning one without `io`, and one that sleeps with it.
+    for ([_]?std.Io{ null, io }) |with| for ([_]bool{ false, true }) |stops| {
+        var yard: Graveyard = .{};
+        {
+            var threads: Threads = .{ .pool = try .init(testing.allocator, .{ .io = io, .n_workers = 32, .max_queued = 4096 }) };
+            defer threads.pool.deinit();
+            const Own = struct {
+                d: http.mux.Dispatcher,
+                fn f(own: @This(), o: *serve.Options) void {
+                    o.http.dispatcher = own.d;
+                    o.workers = 2;
+                    o.connections.idle_timeout_ms = 5000;
+                }
+            };
+            var r: Rig = undefined;
+            try r.init(yard.allocator(), Own{ .d = threads.dispatcher(with) });
+            defer r.deinit();
+            var clients: [4]Client = undefined;
+            var made: usize = 0;
+            defer for (clients[0..made]) |*c| c.deinit();
+            for (&clients) |*c| {
+                try c.init(r.server.options.address);
+                made += 1;
+            }
+            var calls: [32][4]Call = undefined;
+            var visits: [calls.len]Visit = undefined;
+            for (0..4) |round| {
+                r.site.open.store(false, .release);
+                const before = r.site.entered.load(.acquire);
+                for (&visits, &calls, 0..) |*v, *own, i| {
+                    own.* = .{
+                        .{ .fields = h.request("GET", "/slow") },
+                        .{ .fields = h.request("GET", "/endless"), .appetite = 20_000 },
+                        .{ .fields = h.request("GET", "/hello") },
+                        .{ .fields = h.request("POST", "/count"), .upload = 10_000, .hold_end = true },
+                    };
+                    v.* = .{ .client = &clients[i % clients.len], .remote = r.server.address(), .calls = own };
+                }
+                defer for (&visits) |*v| v.deinit();
+                for (&visits) |*v| try v.client.send(v);
+                try reached(&r.site.entered, before + 16);
+                const last = stops and round == 3;
+                // All of them go at once, while handlers wait, write and read.
+                if (last) r.server.stop(.{ .grace_ns = 0 }) else for (&visits) |*v| v.client.change(v, {}, struct {
+                    fn f(_: void, x: *Visit) void {
+                        for (x.calls) |*c| {
+                            c.end = .dropped;
+                            c.sent_end = true;
+                        }
+                    }
+                }.f);
+                if (round % 2 == 0) io.sleep(.fromMilliseconds(5), .awake) catch {};
+                r.site.open.store(true, .release);
+                if (last) try r.server.wait();
+                for (&visits) |*v| try v.client.join(v);
+            }
+            try h.wait(&r, struct {
+                fn f(x: *Rig) bool {
+                    if (x.site.entered.load(.acquire) != x.site.left.load(.acquire) or x.server.stats().connections != 0) return false;
+                    return true;
+                }
+            }.f);
+        }
+        try yard.close();
+    };
+}
+
+test "workers share the port, and each of them has connections" {
+    const two = struct {
+        fn f(o: *serve.Options) void {
+            o.workers = 2;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, two);
+    defer r.deinit();
+    // Each from a port of its own, or all of them would come to one worker.
+    var clients: [16]Client = undefined;
+    var made: usize = 0;
+    defer for (clients[0..made]) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.init(r.server.options.address);
+        made += 1;
+    }
+    var calls: [clients.len][2]Call = @splat(.{ .{ .fields = h.request("GET", "/hello") }, .{ .fields = h.request("POST", "/count"), .upload = 100_000 } });
+    var visits: [clients.len]Visit = undefined;
+    for (&visits, &calls, &clients) |*v, *own, *c| v.* = .{ .client = c, .remote = r.server.address(), .calls = own };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try v.client.send(v);
+    for (&visits) |*v| try v.client.join(v);
+    for (&calls) |*own| {
+        try testing.expectEqualStrings("hello", own[0].body.items);
+        try testing.expectEqualStrings("100000 true -", own[1].body.items);
+    }
+    // One in 32768 that all came to the same.
+    for (r.server.engine.user.apps) |*a| try testing.expect(a.opened.load(.acquire) != 0);
+    try testing.expectEqual(@as(u64, 32), r.server.stats().requests);
+}
+
+/// The keys of tickets, as somebody who runs a server has them.
+const Tickets = struct {
+    ring: tlsresume.stek.DefaultRing,
+    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
+    tickets: tlsserver.Tickets,
+    tls: tlsserver.Config,
+
+    fn init(t: *Tickets) !void {
+        var secret: [32]u8 = undefined;
+        try io.randomSecure(&secret);
+        t.* = .{ .ring = .init(), .stek = .{ .ring = &t.ring }, .tickets = undefined, .tls = h.server_tls };
+        t.ring.rotate(1, &secret, std.Io.Clock.real.now(io).toSeconds());
+        t.tickets = .{ .ticketer = t.stek.ticketer(), .clock = .{ .now_ms = milliseconds } };
+        t.tls.tickets = &t.tickets;
+    }
+
+    fn milliseconds(_: ?*anyopaque) i64 {
+        return std.Io.Clock.real.now(io).toMilliseconds();
+    }
+};
+
+test "early data: safe requests are served, others get 425, and a ticket brings it once at whichever worker" {
+    var t: Tickets = undefined;
+    try t.init();
+    const Own = struct {
+        tls: *const tlsserver.Config,
+        early: bool,
+        fn f(own: @This(), o: *serve.Options) void {
+            o.tls = own.tls;
+            o.workers = 2;
+            if (own.early) o.early_data = .{};
+        }
+    };
+    for ([_]bool{ true, false }) |early| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, Own{ .tls = &t.tls, .early = early });
+        defer r.deinit();
+        var kept = [_]tlsclient.Client.ClientSession{.{}};
+        var cache: tlsclient.Client.SessionCache = .init(&kept, null);
+        defer cache.deinit();
+        var tls = h.client_tls;
+        tls.session_cache = &cache;
+        tls.early_data = true;
+        for (0..2) |round| {
+            var calls = [_]Call{
+                .{ .fields = h.request("GET", "/hello") },
+                .{ .fields = h.request("QUERY", "/count"), .upload = 1000 },
+                .{ .fields = h.request("POST", "/count"), .upload = 1000 },
+                .{ .fields = h.request("HEAD", "/hello") },
+            };
+            var v = r.visit(&calls);
+            defer v.deinit();
+            v.tls = &tls;
+            v.kept = &kept[0];
+            try r.client.run(&v);
+            const was_early = early and round == 1;
+            try testing.expectEqual(round == 1, v.resumed);
+            try testing.expectEqual(was_early, v.early);
+            try calls[0].status("200");
+            try testing.expectEqualStrings("hello", calls[0].body.items);
+            try testing.expectEqualStrings("1000 true -", calls[1].body.items);
+            try calls[3].status("200");
+            if (was_early) {
+                try calls[2].status("425");
+                try testing.expectEqual(@as(u32, 3), r.site.early.load(.acquire));
+            } else {
+                try testing.expectEqualStrings("1000 true -", calls[2].body.items);
+                try testing.expectEqual(@as(u32, 0), r.site.early.load(.acquire));
+            }
+        }
+    }
+}
+
+test "options that contradict themselves, and an address somebody has" {
+    var s: serve.Server = undefined;
+    const bad = [_]*const fn (*serve.Options) void{
+        struct {
+            fn f(o: *serve.Options) void {
+                o.workers = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.workers = 257;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.connections.max = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.handlers.threads = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.handlers.queued = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.handlers.per_connection = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.http.dispatcher = .{ .spawn = undefined, .max_concurrent_handlers = 0 };
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.http.peer = .{ .ip4 = .loopback(1) };
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.http.wake_ctx = o;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.http.wake = struct {
+                    fn g(_: ?*anyopaque) void {}
+                }.g;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.http.draining = &never;
+            }
+        }.f,
+        // Without tickets nobody comes back.
+        struct {
+            fn f(o: *serve.Options) void {
+                o.early_data = .{};
+            }
+        }.f,
+        // A certificate that is none.
+        struct {
+            fn f(o: *serve.Options) void {
+                o.tls = &broken_tls;
+            }
+        }.f,
+    };
+    for (bad, 0..) |f, i| {
+        var o = h.plain(Site.handler, null);
+        f(&o);
+        testing.expectError(error.InvalidOptions, s.init(testing.allocator, io, o)) catch |err| {
+            std.debug.print("case {d}\n", .{i});
+            return err;
+        };
+    }
+    var first: serve.Server = undefined;
+    try h.begin(&first, testing.allocator, h.plain(Site.handler, null));
+    defer first.deinit();
+    try testing.expectError(error.AlreadyStarted, first.start());
+    var o = h.plain(Site.handler, null);
+    o.address = first.address();
+    try testing.expectError(error.AddressInUse, s.init(testing.allocator, io, o));
+}
+
+const never: std.atomic.Value(bool) = .init(false);
+const no_key: tlsserver.CertifiedKey = .{ .chain = &.{}, .key = null };
+const broken_tls: tlsserver.Config = .{ .certificate = .{ .fixed = &no_key }, .random = h.server_tls.random };
+
+test "a server that never started, and one that was stopped before, end" {
+    var s: serve.Server = undefined;
+    try s.init(testing.allocator, io, h.plain(Site.handler, null));
+    s.deinit();
+    try s.init(testing.allocator, io, h.plain(Site.handler, null));
+    s.stop(.{});
+    try s.start();
+    try s.wait();
+    s.deinit();
+}
+
+test "init gives back everything when memory ends" {
+    var t: Tickets = undefined;
+    try t.init();
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = n });
+        var o = h.plain(Site.handler, null);
+        o.tls = &t.tls;
+        o.early_data = .{};
+        o.workers = 2;
+        o.handlers.threads = 2;
+        var s: serve.Server = undefined;
+        s.init(failing.allocator(), io, o) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        s.deinit();
+        break;
+    }
+    try testing.expect(n > 10);
+}
+
+test "only the driver of the engine knows sockets, datagrams and the endpoint of QUIC" {
+    const sources = [_][]const u8{
+        @embedFile("serve.zig"), @embedFile("server.zig"), @embedFile("session.zig"), @embedFile("transport.zig"), @embedFile("root.zig"),
+    };
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "quic.Connection", "packet" };
+    for (sources, 0..) |text, i| for (words) |word| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.findPos(u8, line, 0, word) orelse continue;
+            // What a comment says is free.
+            if (std.mem.find(u8, line[0..at], "//") != null) continue;
+            std.debug.print("source {d}: {s}\n", .{ i, line });
+            return error.SeamCrossed;
+        }
+    };
+}

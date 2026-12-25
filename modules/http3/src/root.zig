@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! http3 — HTTP/3 (RFC 9114). `transport` is the contract between HTTP/3 and whatever carries a QUIC
-//! connection, with the check that a type meets it; `Session(T)` is HTTP/3 over it, for a server or
-//! a client, without I/O and without a clock of its own.
+//! http3 — HTTP/3 (RFC 9114). `Server` listens at a UDP port and runs the handlers of `http`. Below it, without
+//! sockets: `ServerConnection(T)`, the handlers of one connection; `Session(T)`, the protocol for a server or a
+//! client, without I/O and without a clock of its own; `transport`, the contract between HTTP/3 and whatever
+//! carries a QUIC connection, with the check that a type meets it.
 
 pub const transport = @import("transport.zig");
 /// HTTP/3 over a transport: `Session(T)`, its events, limits and errors.
@@ -12,17 +13,23 @@ pub const Limits = session.Limits;
 /// The server side of a connection: `ServerConnection(T)`, the handlers of `http` over HTTP/3.
 pub const server = @import("server.zig");
 pub const ServerConnection = server.ServerConnection;
+pub const connectionOf = server.connectionOf;
+/// A server with sockets and threads: `Server` listens at a UDP port and runs the handlers of `http` over HTTP/3.
+pub const serve = @import("serve.zig");
+pub const Server = serve.Server;
+pub const altSvc = serve.altSvc;
+pub const alt_svc_len = serve.alt_svc_len;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
-    .doc = "HTTP/3 (RFC 9114): a session for server or client over any QUIC transport that meets a compile-time contract; no I/O.",
-    .platform_note = "any",
+    .doc = "HTTP/3 (RFC 9114): a server for the handlers of http, and a session for either side over any QUIC transport that meets a compile-time contract.",
+    .platform_note = "any; Server: Linux",
     .targets = .{.linux64},
     .platform = .any,
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{ "quic", "qpack", "http" },
+    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume" },
 };
 
 test {
@@ -38,6 +45,9 @@ test {
     _ = @import("server_fuzz_test.zig");
     _ = @import("server_stress_test.zig");
     _ = @import("server_bench_test.zig");
+    _ = serve;
+    _ = @import("serve_test.zig");
+    _ = @import("serve_life_test.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");

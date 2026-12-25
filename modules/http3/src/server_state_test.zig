@@ -1151,6 +1151,50 @@ test "early data is marked" {
     }
 }
 
+test "early data with a method that is not safe gets 425, and no handler sees it" {
+    const Case = struct { method: []const u8, safe: bool };
+    const cases = [_]Case{
+        .{ .method = "GET", .safe = true },     .{ .method = "HEAD", .safe = true },   .{ .method = "OPTIONS", .safe = true },
+        .{ .method = "TRACE", .safe = true },   .{ .method = "QUERY", .safe = true },  .{ .method = "POST", .safe = false },
+        .{ .method = "DELETE", .safe = false }, .{ .method = "PATCH", .safe = false }, .{ .method = "get", .safe = false },
+        .{ .method = "PURGE", .safe = false },
+    };
+    inline for (both) |T| for (cases) |c| for ([_]bool{ false, true }) |serves| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var o = p.options();
+        if (serves) o.early_unsafe = .serve;
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = o, .config = .{ .early_data = .accepted } });
+        defer r.deinit();
+        var fields = get;
+        fields[0].value = c.method;
+        const reaches = c.safe or serves;
+        // With a body that is still under way when the answer goes.
+        const a = try r.request(&fields, false);
+        r.send(a, "some", false) catch |err| if (reaches or err != error.Stopped) return err;
+        try r.run();
+        if (!reaches) {
+            try testing.expect(std.mem.startsWith(u8, r.seen(a).fields.items, ":status: 425\n"));
+            try testing.expectEqualStrings("Too Early\n", r.seen(a).body.items);
+            try testing.expect(r.seen(a).ended);
+            // The rest of the body is not wanted; a write may have found that out before the code came.
+            try testing.expect(r.seen(a).stopped != null);
+            try testing.expect(r.conn.idle());
+        } else r.send(a, "", true) catch {};
+        try r.run();
+        try testing.expectEqual(@as(u32, @intFromBool(reaches)), p.entered.load(.monotonic));
+        // After the handshake it is a request like others.
+        r.h.pair.completeHandshake();
+        try r.run();
+        _ = try r.request(&fields, true);
+        try r.run();
+        try testing.expectEqual(@as(u32, @intFromBool(reaches)) + 1, p.entered.load(.monotonic));
+        try testing.expect(!p.early);
+        try r.empty();
+    };
+}
+
 test "a handler that fails, before the head and behind it; a head that is none" {
     inline for (both) |T| {
         var p: Probe = .{};
