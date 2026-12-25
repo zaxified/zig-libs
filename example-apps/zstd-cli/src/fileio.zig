@@ -15,6 +15,7 @@
 //! lzma and lz4), sparse output, asynchronous I/O.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zstd = @import("zstd");
 const disp = @import("display.zig");
 const util = @import("util.zig");
@@ -272,6 +273,69 @@ fn removeFile(env: Env, at: Parent, path: []const u8, expected: ?File.Stat) bool
     return true;
 }
 
+// ------------------------------------------------------------- interrupt
+
+/// Ctrl-C removes the output being written (`INThandler`); Linux only.
+const interruptible = builtin.os.tag == .linux;
+
+/// What the handler removes. Written only while `armed` is false, and only
+/// for an output of the command's own: a regular file it has just opened.
+var artefact_dir: std.posix.fd_t = undefined;
+var artefact_name: [std.posix.PATH_MAX:0]u8 = undefined;
+var artefact_inode: u64 = undefined;
+var armed: std.atomic.Value(bool) = .init(false);
+
+/// The handler: async-signal-safe calls only. The name is removed only while
+/// it is still the file that was opened.
+fn onInterrupt(_: std.os.linux.SIG) callconv(.c) void {
+    const linux = std.os.linux;
+    setInterrupt(linux.SIG.IGN);
+    if (armed.load(.acquire)) {
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(artefact_dir, &artefact_name, linux.AT.SYMLINK_NOFOLLOW, .{ .INO = true }, &st);
+        if (linux.errno(rc) == .SUCCESS and st.ino == artefact_inode)
+            _ = linux.unlinkat(artefact_dir, &artefact_name, 0);
+    }
+    _ = linux.write(2, "\n", 1);
+    linux.exit_group(2);
+}
+
+fn setInterrupt(handler: ?std.os.linux.Sigaction.handler_fn) void {
+    const linux = std.os.linux;
+    const act: linux.Sigaction = .{ .handler = .{ .handler = handler }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(.INT, &act, null);
+}
+
+/// `addHandler`: `name` in `at` is the output just opened, `id` its stat.
+fn arm(at: Parent, id: File.Stat) void {
+    if (!interruptible) return;
+    if (id.kind != .file or at.name.len >= artefact_name.len) return;
+    @memcpy(artefact_name[0..at.name.len], at.name);
+    artefact_name[at.name.len] = 0;
+    artefact_dir = at.dir.handle;
+    artefact_inode = id.inode;
+    armed.store(true, .release);
+    setInterrupt(onInterrupt);
+}
+
+/// `clearHandler`: idempotent.
+fn disarm() void {
+    if (!interruptible) return;
+    if (!armed.load(.monotonic)) return;
+    setInterrupt(std.os.linux.SIG.DFL);
+    armed.store(false, .release);
+}
+
+/// Ctrl-C held back from this thread between creating an output and arming
+/// the handler for it.
+fn holdInterrupt(hold: bool) void {
+    if (!interruptible) return;
+    const linux = std.os.linux;
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, .INT);
+    _ = linux.sigprocmask(if (hold) linux.SIG.BLOCK else linux.SIG.UNBLOCK, &set, null);
+}
+
 // ------------------------------------------------------------ input side
 
 /// An opened source: the file, whether we own its handle, its stat.
@@ -407,7 +471,9 @@ const Dst = struct {
     /// then `UTIL_utime` once nothing more is written); false on a write
     /// error.
     fn close(d: *Dst, io: Io, st: ?File.Stat) bool {
-        d.w.interface.flush() catch return false;
+        const flushed = d.w.interface.flush();
+        disarm();
+        flushed catch return false;
         if (st) |s| {
             d.file.setPermissions(io, .fromMode(s.permissions.toMode() & 0o7777)) catch {};
             d.file.setTimestamps(io, .{
@@ -427,7 +493,8 @@ var dst_buf: [1 << 20]u8 = undefined;
 /// `TEMPORARY_FILE_PERMISSIONS` (0600). `src_st` is the opened source's.
 /// A new file is created exclusively, so output never goes through a
 /// symbolic link to a file that is not there yet.
-fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, at: Parent, src_st: ?File.Stat, dst_name: []const u8, mode: std.posix.mode_t) ?Dst {
+/// `own`: the output of one input, removed on Ctrl-C.
+fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, at: Parent, src_st: ?File.Stat, dst_name: []const u8, mode: std.posix.mode_t, own: bool) ?Dst {
     if (prefs.test_mode) return null;
     if (isStdout(dst_name)) {
         disp.at(4, "Using stdout for output \n", .{});
@@ -463,6 +530,10 @@ fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, at: Parent, src_st: ?
         }
     }
     var failure: ?anyerror = null;
+    // not held across the open of a pipe, which waits for its reader
+    const hold = own and (existing == null or existing.?.kind == .file);
+    if (hold) holdInterrupt(true);
+    defer if (hold) holdInterrupt(false);
     const opened: ?File = open: {
         const perms: File.Permissions = .fromMode(mode);
         const st = existing orelse break :open at.dir.createFile(env.io, at.name, .{ .permissions = perms, .exclusive = true }) catch |e| {
@@ -488,6 +559,7 @@ fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, at: Parent, src_st: ?
         break :open f;
     };
     const id: ?File.Stat = if (opened) |f| f.stat(env.io) catch null else null;
+    if (own) if (id) |st| arm(at, st);
     if (sparse == 1 and !(id != null and id.?.kind == .file)) {
         sparse = 0;
         disp.at(4, "Sparse File Support is disabled when output is not a file \n", .{});
@@ -994,7 +1066,7 @@ fn compressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, src_d
     disp.at(6, "FIO_compressFilename_dstFile: opening dst: {s} \n", .{dst_name});
     const at: Parent = if (isStdout(dst_name)) .unbound(dst_name) else .open(env.io, dst_name, src_dir);
     defer at.close(env.io);
-    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666) orelse
+    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666, true) orelse
         return if (prefs.test_mode) blk: {
             compressInternal(env, ctx, prefs, ress, null, dst_name, src, src_name);
             break :blk 0;
@@ -1104,7 +1176,7 @@ fn multiFilesConcatWarning(env: Env, ctx: *const Ctx, prefs: *Prefs, out_name: [
 fn openShared(env: Env, ctx: *const Ctx, prefs: *const Prefs, name: []const u8) ?Dst {
     const at: Parent = if (isStdout(name)) .unbound(name) else .open(env.io, name, null);
     defer at.close(env.io);
-    return openDst(env, ctx, prefs, at, null, name, 0o666);
+    return openDst(env, ctx, prefs, at, null, name, 0o666, false);
 }
 
 /// `FIO_compressMultipleFilenames`.
@@ -1412,7 +1484,7 @@ fn decompressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *DRess, src
     const transfer = !isStdin(src_name) and !isStdout(dst_name) and src.st != null and src.st.?.kind == .file;
     const at: Parent = if (isStdout(dst_name)) .unbound(dst_name) else .open(env.io, dst_name, src_dir);
     defer at.close(env.io);
-    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666) orelse return 1;
+    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666, true) orelse return 1;
     var result = decompressFrames(env, ctx, prefs, ress, src, &dst, dst_name, src_name);
     if (!dst.close(env.io, if (transfer) src.st.? else null)) {
         disp.at(1, "zstd: {s}: {s} \n", .{ dst_name, "Input/output error" });

@@ -133,6 +133,57 @@ printf '\x50\x2a\x4d\x18\x01\x00' > short.zst
 if "$BIN" -l short.zst > /dev/null 2>&1; then fail "--list of an incomplete skippable frame"; fi
 ok; ok; ok
 
+# ------------------------------------- Ctrl-C
+# The command is held inside a run by a pipe this script has not finished
+# writing (or has not opened for reading), so nothing here depends on timing.
+awaited() { for _ in $(seq 200); do eval "$1" && return 0; sleep 0.05; done; fail "waited in vain: $1"; }
+head -c 100000 text > part
+# incompressible, and past one 128 KiB read: the real command opens its output
+# only once a read of that size has come back
+"$BIN" -q -c noise > whole.zst; head -c 200000 whole.zst > cut.zst
+
+# $1 command, $2 directory, $3 pipe, $4 file fed to it, $5 expression true once
+# the run is inside, $6 what to do then, rest: arguments. Job control, so that
+# SIGINT is not ignored in the background.
+held() {
+    local bin="$1" dir="$2" pipe="$3" feed="$4" ready="$5" meanwhile="$6"
+    shift 6
+    (
+        cd "$dir"
+        set -m
+        "$bin" "$@" > stdout 2> stderr < /dev/null & pid=$!
+        exec 7> "$pipe"
+        cat "$feed" >&7
+        awaited "$ready"
+        eval "$meanwhile"
+        exec 7>&-
+        rc=0; wait "$pid" 2>/dev/null || rc=$?
+        echo "rc=$rc" > rc
+    ) 2>/dev/null
+}
+listing() { (cd "$1" && find . -mindepth 1 ! -name stderr -printf '%p %y\n' | sort && cat rc); }
+
+# Ctrl-C: $1 name, $2 pipe, $3 file fed, $4 output to wait for, rest: arguments
+interrupted() {
+    local name="$1" pipe="$2" feed="$3" out="$4"
+    shift 4
+    mkdir "int-$name"; mkfifo "int-$name/$pipe"; cp text "int-$name/first"
+    held "$BIN" "int-$name" "$pipe" "$WORK/$feed" "[ -e $out ]" 'sleep 0.2; kill -INT $pid' "$@"
+}
+interrupted c in "part" in.zst -q in
+[ "$(cat int-c/rc)" = rc=2 ] && [ ! -e int-c/in.zst ] || fail "Ctrl-C left a partial compressed file"
+interrupted o in "part" out -q in -o out
+[ "$(cat int-o/rc)" = rc=2 ] && [ ! -e int-o/out ] || fail "Ctrl-C left a partial -o file"
+interrupted d in.zst cut.zst in -q -d in.zst
+[ "$(cat int-d/rc)" = rc=2 ] && [ ! -e int-d/in ] || fail "Ctrl-C left a partial decompressed file"
+interrupted m in "part" in.zst -q first in
+[ "$(cat int-m/rc)" = rc=2 ] && [ -f int-m/first.zst ] && [ -f int-m/first ] && [ ! -e int-m/in.zst ] || fail "Ctrl-C with several inputs"
+interrupted s in "part" all -q -f first in -o all
+[ -f int-s/all ] || fail "Ctrl-C removed a shared output"
+interrupted p in "part" stdout -q -c in
+[ -f int-p/stdout ] || fail "Ctrl-C with stdout"
+ok; ok; ok; ok; ok; ok
+
 # ------------------------------------------------ parity with the real command
 REF="${ZSTD_REF:-$(command -v zstd || true)}"
 if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ "$("$REF" -qV 2>/dev/null)" = "1.6.0" ]; then
@@ -253,6 +304,24 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
     "$REF" -q -i0 -b1 --split=64K text | cols > bench.ref; "$BIN" -q -i0 -b1 --split=64K text | cols > bench.ours
     [ -s bench.ref ] && cmp -s bench.ref bench.ours || fail "-b --split sizes differ from zstd 1.6.0"
     ok; ok; ok
+    # Ctrl-C, the same scenarios with the real command
+    ours="$BIN"; BIN="$REF"
+    mkdir real; cp part cut.zst text real/
+    (
+        cd real
+        WORK="$PWD"
+        interrupted c in part in.zst -q in
+        interrupted o in part out -q in -o out
+        interrupted d in.zst cut.zst in -q -d in.zst
+        interrupted m in part in.zst -q first in
+        interrupted s in part all -q -f first in -o all
+        interrupted p in part stdout -q -c in
+    )
+    BIN="$ours"
+    for d in int-c int-o int-d int-m int-s int-p; do
+        cmp -s <(listing "real/$d") <(listing "$d") || { diff <(listing "real/$d") <(listing "$d") >&2 || true; fail "$d: files or exit code differ from zstd 1.6.0"; }
+        ok
+    done
     echo "smoke: parity with $REF (1.6.0) checked"
 else
     echo "smoke: no zstd 1.6.0 on PATH — parity with the real command NOT checked (round trips and verdicts only)"

@@ -90,6 +90,10 @@ no output through a symbolic link to a file that does not exist; a file that was
 replaced meanwhile is neither read nor removed; a destination directory renamed
 meanwhile does not redirect the output; `-l` on a truncated skippable frame.
 
+Ctrl-C while a file is being written removes that file and exits with 2, as the
+C command does (Linux only here); a shared output (`-o` for several inputs) and
+stdout are left.
+
 ## Adaptive level (`--adapt`)
 
 `--adapt[=min=#,max=#]` moves the level while it compresses, as the C
