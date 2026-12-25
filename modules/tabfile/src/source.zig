@@ -65,7 +65,7 @@ pub const Source = struct {
             d.* = s.diagnostics;
         };
         var head: [8]u8 = undefined;
-        const n = file.readPositionalAll(io, &head, 0) catch return error.ReadFailed;
+        const n = file.readPositionalAll(io, &head, 0) catch |e| return copy.failed(io, e, error.ReadFailed);
         if (copy.isWorkbook(head[0..n])) try s.openBook() else try s.openText();
         return s;
     }
@@ -143,7 +143,7 @@ pub const Source = struct {
         if (o.quote == '\n' or o.quote == '\r') return error.InvalidDialect;
         const buf = try s.gpa.alloc(u8, sample_len);
         defer s.gpa.free(buf);
-        const got = s.file.readPositionalAll(s.io, buf, 0) catch return error.ReadFailed;
+        const got = s.file.readPositionalAll(s.io, buf, 0) catch |e| return copy.failed(s.io, e, error.ReadFailed);
         const cut = got == buf.len;
         var sample: []const u8 = csvstream.stripBom(buf[0..got]);
         if (std.mem.findScalar(u8, sample, 0) != null) return error.NotATable;
@@ -350,7 +350,7 @@ pub const Source = struct {
                 s.diagnostics.row = std.math.cast(u32, reader.lines.line);
                 return s.over(.record_size);
             },
-            else => error.ReadFailed,
+            else => copy.failed(s.io, e, error.ReadFailed),
         };
     }
 
@@ -373,7 +373,7 @@ pub const Source = struct {
             .field_check = .none,
         }) catch |e| return switch (e) {
             error.InvalidDialect => error.InvalidDialect,
-            else => error.ReadFailed,
+            else => copy.failed(s.io, e, error.ReadFailed),
         };
     }
 

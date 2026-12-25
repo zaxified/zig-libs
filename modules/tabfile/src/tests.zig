@@ -1209,3 +1209,37 @@ test "LibreOffice: texts in windows-1250 and UTF-16, every cell" {
             "8 total(caption):Celkem|||34|103.5\n");
     }
 }
+
+const testkit = @import("testkit");
+
+test "a canceled task: copy and open fail as for a failed file, keep the cancel pending, and leave no part of a copy" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.csv", .data = "a;b\n1;2\n" });
+    var input = try tmp.dir.openFile(io, "in.csv", .{});
+    defer input.close(io);
+    var output = try tmp.dir.createFile(io, "out.csv", .{ .read = true });
+    defer output.close(io);
+
+    const Body = struct {
+        fn copyAt(on: std.Io, in: std.Io.File, out: std.Io.File, want: anyerror) !void {
+            try testing.expectError(want, tabfile.copy(on, in, out, .{}));
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            try testing.expectEqual(@as(u64, 0), (try out.stat(io)).size);
+        }
+        fn openAt(on: std.Io, in: std.Io.File) !void {
+            try testing.expectError(error.ReadFailed, tabfile.Source.open(gpa, on, in, .{}));
+        }
+    };
+    const Stat = testkit.cancel.At("fileStat");
+    const Read = testkit.cancel.At("fileReadPositional");
+    const Write = testkit.cancel.At("fileWritePositional");
+    try Stat.arrivesAt(0, false, Body.copyAt, .{ Stat.io(), input, output, @as(anyerror, error.ReadFailed) });
+    try Read.arrivesAt(1, false, Body.copyAt, .{ Read.io(), input, output, @as(anyerror, error.ReadFailed) });
+    try Write.arrivesAt(0, false, Body.copyAt, .{ Write.io(), input, output, @as(anyerror, error.WriteFailed) });
+    // The head, the sample, and the reader of the records.
+    try Read.arrivesAt(0, false, Body.openAt, .{ Read.io(), input });
+    try Read.arrivesAt(1, false, Body.openAt, .{ Read.io(), input });
+    try Stat.arrivesAt(0, false, Body.openAt, .{ Stat.io(), input });
+}
