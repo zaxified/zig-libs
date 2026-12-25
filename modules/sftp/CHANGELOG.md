@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: `DirectoryFs` with `change_owner` no longer ends the
+  process when a SETSTAT or LSETSTAT carries an owner (`Dir.setFileOwner` of
+  std 0.17.1 panics; the module calls `fchownat` itself). Outside Linux it
+  needs libc, else `UnsupportedOperation`.
 - **2026-12-25** — `users-groups-by-id@openssh.com`: `Client.usersGroupsById`,
   `FileSystem.VTable.userName` and `groupName` for the server, `NameList` and
   `wire.IdList`. **Breaking** for an exhaustive `switch` over `Extension` or

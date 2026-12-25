@@ -356,6 +356,51 @@ test "nothing outside the directory is reached" {
     try testing.expectEqual(null, try it.next(io));
 }
 
+const linux = std.os.linux;
+
+/// Owner and group of the name itself, a link's own.
+fn ownerOf(dir: std.Io.Dir, path: [*:0]const u8) ![2]u32 {
+    var st: linux.Statx = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.statx(dir.handle, path, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true }, &st)));
+    return .{ st.uid, st.gid };
+}
+
+test "owners: setstat and lsetstat change them, of a link or of what it leads to" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.init(.{ .change_owner = true }, .{});
+    defer b.deinit();
+    const c = &b.client;
+    const root = b.fs.root;
+    try root.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    try root.symLink(io, "f", "l", .{});
+
+    // A group of ours other than the usual one, so that a change can be seen;
+    // without one the calls still have to succeed.
+    const uid: u32 = linux.getuid();
+    const gid: u32 = linux.getgid();
+    var groups: [64]linux.gid_t = undefined;
+    const rc = linux.getgroups(groups.len, &groups);
+    const count = if (linux.errno(rc) == .SUCCESS) rc else 0;
+    const other: u32 = for (groups[0..count]) |g| {
+        if (g != gid) break g;
+    } else gid;
+
+    try c.setstat("f", .{ .owner = .{ .uid = uid, .gid = gid } });
+    try c.lsetstat("l", .{ .owner = .{ .uid = uid, .gid = other } });
+    try testing.expectEqual([2]u32{ uid, other }, try ownerOf(root, "l"));
+    try testing.expectEqual([2]u32{ uid, gid }, try ownerOf(root, "f"));
+    // Through the link: what it leads to changes, the link does not.
+    try c.lsetstat("l", .{ .owner = .{ .uid = uid, .gid = gid } });
+    try c.setstat("l", .{ .owner = .{ .uid = uid, .gid = other } });
+    try testing.expectEqual([2]u32{ uid, gid }, try ownerOf(root, "l"));
+    try testing.expectEqual([2]u32{ uid, other }, try ownerOf(root, "f"));
+
+    try testing.expectError(error.NoSuchFile, c.setstat("none", .{ .owner = .{ .uid = uid, .gid = gid } }));
+    // Giving a file away is for root.
+    if (uid != 0) try testing.expectError(error.PermissionDenied, c.setstat("f", .{ .owner = .{ .uid = 0, .gid = gid } }));
+}
+
 /// `std.testing.io` with a hand in it: right before a chosen call of a chosen
 /// kind, something else happens to the directory.
 const Meddler = struct {

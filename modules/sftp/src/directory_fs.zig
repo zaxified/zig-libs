@@ -456,8 +456,7 @@ pub const DirectoryFs = struct {
             file.setLength(d.io, size) catch |err| return refused(err);
         }
         // The owner first: changing it takes setuid bits away.
-        if (a.owner) |o|
-            dir.setFileOwner(d.io, w.name, o.uid, o.gid, .{ .follow_symlinks = false }) catch |err| return refused(err);
+        if (a.owner) |o| try chownAt(dir, w.name, o.uid, o.gid);
         if (a.permissions) |mode|
             dir.setFilePermissions(d.io, w.name, d.permissions(mode), .{ .follow_symlinks = false }) catch |err| return refused(err);
         if (a.times) |t| dir.setTimestamps(d.io, w.name, .{
@@ -465,6 +464,30 @@ pub const DirectoryFs = struct {
             .access_timestamp = .{ .new = timestamp(t.access) },
             .modify_timestamp = .{ .new = timestamp(t.modify) },
         }) catch |err| return refused(err);
+    }
+
+    /// Sets the owner of `name` in `dir`, of a link itself and not of what it
+    /// leads to (`fchownat` with `AT_SYMLINK_NOFOLLOW`).
+    ///
+    /// Not `Dir.setFileOwner`: in std 0.17.1 that function of `Io.Threaded` is
+    /// `@panic("TODO implement dirSetFileOwner")` and ends the process. A
+    /// system other than Linux needs libc linked for this, and without it the
+    /// answer is `UnsupportedOperation`.
+    fn chownAt(dir: Dir, name: []const u8, uid: u32, gid: u32) Error!void {
+        const path = std.posix.toPosixPath(name) catch return error.RemoteFailure;
+        if (builtin.os.tag != .linux and !builtin.link_libc) return error.UnsupportedOperation;
+        const system = if (builtin.os.tag == .linux) std.os.linux else std.c;
+        while (true) {
+            const rc = system.fchownat(dir.handle, &path, uid, gid, system.AT.SYMLINK_NOFOLLOW);
+            switch (system.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .ACCES, .PERM, .ROFS => return error.PermissionDenied,
+                .NOENT, .NOTDIR => return error.NoSuchFile,
+                .OPNOTSUPP => return error.UnsupportedOperation,
+                else => return error.RemoteFailure,
+            }
+        }
     }
 
     fn fsetstat(context: *anyopaque, node: Node, a: Attributes) Error!void {
