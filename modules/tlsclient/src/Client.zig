@@ -213,10 +213,12 @@ pub const Options = struct {
     /// Room for a Certificate or CertificateRequest message over 2^14 octets
     /// (post-quantum chains). Empty, the default: such a message is
     /// `error.TlsRecordOverflow` once it no longer fits the 2^14 + 1 octets
-    /// `init` joins a split message in. Lent: a split one of over 2^14
-    /// octets, its four-octet header included, is put together here, and one
-    /// longer than this buffer is `error.TlsRecordOverflow` as soon as its
-    /// header is read. No other message uses it. Borrowed until `init`
+    /// `init` joins a split message in, and so is one little shorter whose
+    /// last record goes on with the next message. Lent: a split one, its
+    /// four-octet header included, is put together here, and one of over
+    /// 2^14 octets that is longer than this buffer is
+    /// `error.TlsRecordOverflow` as soon as its header is read. No other
+    /// message uses it. Borrowed until `init`
     /// returns: `connection_info` and the session cache copy the chain.
     /// Those copies have their own bounds: a `ConnectionInfo.storage` too
     /// small for the server's chain is `error.ConnectionInfoTooSmall`, over
@@ -1583,13 +1585,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 const handshake_len = ctd.decode(u24);
                 var hsd = ctd.sub(handshake_len) catch {
                     const whole = 4 + @as(usize, handshake_len);
-                    if (whole > max_plaintext_len and options.handshake_buffer.len != 0 and
-                        (handshake_type == .certificate or handshake_type == .certificate_request))
+                    const lent = options.handshake_buffer;
+                    if ((handshake_type == .certificate or handshake_type == .certificate_request) and
+                        lent.len != 0 and (whole <= lent.len or whole > max_plaintext_len))
                     {
                         // Before an octet is copied.
-                        if (whole > options.handshake_buffer.len) return error.TlsRecordOverflow;
+                        if (whole > lent.len) return error.TlsRecordOverflow;
                         const partial = ctd.buf[msg_at..ctd.their_end];
-                        @memcpy(options.handshake_buffer[0..partial.len], partial);
+                        @memcpy(lent[0..partial.len], partial);
                         long_len = partial.len;
                         long_total = whole;
                         frag_cipher = record_cipher;

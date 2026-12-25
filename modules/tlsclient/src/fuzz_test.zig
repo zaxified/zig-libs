@@ -2254,3 +2254,34 @@ test "a TLS 1.2 CertificateRequest over 2^14 octets goes through handshake_buffe
     ov.handshake_buffer = long_hb[0..msg.len];
     try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(out.buffered(), null).init_err);
 }
+
+test "a CertificateRequest of exactly 2^14 octets whose last record goes on: only handshake_buffer has the room" {
+    try ensureTemplates();
+    var short: [4096]u8 = undefined;
+    const n = try buildFlight12(&short, .{});
+    const done_at = n - (5 + 4); // ServerHelloDone, the last record
+    var msg: [16384 + 4]u8 = undefined;
+    var w = Writer.fixed(&msg);
+    w.writeByte(@backingInt(tls.HandshakeType.certificate_request)) catch unreachable;
+    w.writeInt(u24, 16384 - 4, .big) catch unreachable;
+    w.writeAll(&.{ 1, 64, 0, 2, 4, 3 }) catch unreachable;
+    w.writeInt(u16, 16384 - 12, .big) catch unreachable;
+    for (0..54) |i| {
+        const len: u16 = if (i < 53) 300 else 16384 - 12 - 53 * 302 - 2;
+        w.writeInt(u16, len, .big) catch unreachable;
+        w.splatByteAll(0x30, len) catch unreachable;
+    }
+    try testing.expectEqual(16384, w.end);
+    w.writeAll(short[done_at + 5 .. n]) catch unreachable;
+    var out = Writer.fixed(&long_in);
+    out.writeAll(short[0..done_at]) catch unreachable;
+    putPlain(&out, msg[0..16000]);
+    putPlain(&out, msg[16000..]);
+    defer ov = .{};
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(out.buffered(), null).init_err);
+    ov.handshake_buffer = long_hb[0..16384];
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(out.buffered(), null).init_err);
+    // One too short for it: joined as without one.
+    ov.handshake_buffer = long_hb[0..16383];
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(out.buffered(), null).init_err);
+}

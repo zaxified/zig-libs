@@ -779,5 +779,8 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
   takes the key itself. `tlsserver` has the shape to follow (`signature_needed`).
 - **A CertificateRequest names at most 64 CAs** (`CertRequest.max_cas`; `TlsCertificateRequestTooLarge`), so a server that lists
   hundreds is refused whatever `handshake_buffer` holds. Size: S.
+- **A message just under 2^14 octets whose last record goes on with the next message** is `TlsRecordOverflow` too, when both do
+  not fit 2^14 + 1 octets; a lent `handshake_buffer` cures it for the two messages that use it. Without one it needs a join that
+  takes only the message's own octets. Size: S.
 - **No other message than Certificate and CertificateRequest may pass 2^14 octets** over TCP (`Options.handshake_buffer`). None is
   known to in practice; CompressedCertificate is not offered.
