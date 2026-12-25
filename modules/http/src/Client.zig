@@ -2855,7 +2855,11 @@ pub const H2Session = struct {
     /// nothing lost. The task that reads does it for all calls of the session.
     /// If so only its own call ends, with `error.Canceled`; without this hook, or
     /// if it says no, all of them fail as on a connection that was lost. A stream
-    /// that decrypts says no when the cancelation cost it a part of a record.
+    /// that decrypts says no when the cancelation cost it a part of a record. Set
+    /// it only for a stream whose read does end when its task is canceled: after a
+    /// write that failed the call that wrote reads what is there, for 100 ms.
+    /// Without the hook it does not, and an answer the server gave before it
+    /// closed is lost.
     read_canceled: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
     /// For the same: whether the write that failed last did so because its task
     /// was canceled, and took nothing, so that the next one goes on where it
@@ -2939,10 +2943,12 @@ pub const H2Session = struct {
     ///
     /// A socket of ours is usable after it, also in the middle of a frame: a
     /// read that is canceled took nothing from the socket, and the part of a
-    /// frame that came before is kept (`h2.Connection`).
+    /// frame that came before is kept (`h2.Connection`). Except on Windows, where
+    /// it may have ended before the cancelation came, and std does not tell.
     pub fn readCanceled(ctx: *anyopaque) bool {
         const hs: *H2Session = @ptrCast(@alignCast(ctx));
         const o = if (hs.owned) |*o| o else return if (hs.read_canceled) |h| h.func(h.ctx) else false;
+        if (@import("builtin").os.tag == .windows) return false;
         if ((o.sr.err orelse return false) != error.Canceled) return false;
         o.sr.err = null;
         return true;
@@ -3676,8 +3682,10 @@ const h2glue = struct {
     }
 
     /// The reader's failure was its task's cancelation, not the socket's:
-    /// the session lives on for the other exchanges.
+    /// the session lives on for the other exchanges. Not on Windows
+    /// (`H2Session.readCanceled`).
     fn readCanceled(ctx: *anyopaque) bool {
+        if (@import("builtin").os.tag == .windows) return false;
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         const e = conn.sr.err orelse return false;
         if (e != error.Canceled) return false;

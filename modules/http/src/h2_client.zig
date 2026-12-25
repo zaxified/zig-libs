@@ -1319,11 +1319,12 @@ pub const Session = struct {
     /// After a write that failed, before the session does: a server that answers
     /// before it has the whole request and closes makes the write fail, and its
     /// answer is in the transport still, which nobody reads after this. Not when
-    /// another task reads: that one has it. Not for long, since what is not here
-    /// yet will not come, and no place to be canceled in, as `writeAway`.
+    /// another task reads: that one has it. Not without `read_canceled`: a read
+    /// that no cancelation ends would hold this task. Not for long, since what is
+    /// not here yet will not come, and no place to be canceled in, as `writeAway`.
     fn readRest(s: *Session) void {
         const sy = s.sync.?;
-        if (s.broken != null or sy.reading or sy.own_reader) return;
+        if (s.broken != null or sy.reading or sy.own_reader or sy.read_canceled == null) return;
         const was = sy.io.swapCancelProtection(.blocked);
         defer _ = sy.io.swapCancelProtection(was);
         const until: std.Io.Clock.Timestamp = .fromNow(sy.io, .{ .raw = .fromMilliseconds(rest_ms), .clock = .awake });
@@ -1337,7 +1338,8 @@ pub const Session = struct {
             s.feed() catch break;
         }
         // If it was canceled, then by the clock.
-        if (sy.read_canceled) |h| _ = h.func(h.ctx);
+        const h = sy.read_canceled.?;
+        _ = h.func(h.ctx);
     }
 
     fn readBy(s: *Session, until: std.Io.Clock.Timestamp) bool {

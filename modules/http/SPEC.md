@@ -237,7 +237,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     the stream when its response head is there. When the server closed the connection behind it, it is the write that
     fails, with the answer still in the socket: the task that wrote reads what is there, 100 ms in all, before the
     session fails and `write_failed` ends the transport (`Session.readRest`); every stream gets its part. Not when
-    another task reads (it may be too late with it, see the backlog), and not without `Sync`.
+    another task reads (it may be too late with it, see the backlog), and not without `Sync` or its `read_canceled`.
   - *What may have left* goes out again only when it may be repeated (`Method.isRepeatable`, RFC 9110 §9.2.2), in
     `Client` as in `h2_upstream.Pool`. Any other request ends with `error.RequestLost`, which is not
     `error.ConnectionClosed`: that one stands for a pooled connection that was dead before the request. A connection
@@ -257,7 +257,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     the clock of the last words, the call ends with `error.Canceled`, and the connection stays with the others. So it is
     in the `Client`'s pool, over TLS too (its writer keeps the records it has sealed), and in `h2_upstream.Pool`. A
     dialer's stream says so by `H2Session.resume_write`; without it the cancelation ends the session, since a frame may
-    be cut. On Windows it does so always: std does not tell there how much a canceled write took.
+    be cut. On Windows it does so always, and so does a canceled read: std does not tell there how much either took.
   - *A call canceled in a wait* leaves what is staged to one of the others that wait; it writes only when there is
     nobody.
   - *Last words have a clock.* What a call writes on its way out (the reset of `cancel`, what `release` finds staged, a
@@ -1281,6 +1281,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   answer only after the call that wrote has failed. A PUT goes out again then, a POST is `error.RequestLost`. The cure: the
   writer waits until the reader has come to the end of the stream, 100 ms at the most, and only then ends the session;
   a rule for who waits for whom that has to be thought through beside `flushMore` and `poll`. Size: S-M.
+- **An early answer over HTTP/2 to a request without a body may be lost** (2026-12-25): `Session.request` asks `isAnswered` only
+  after `sendData`. A task that sent its head and goes on to write what another call left (a reset) fails when the server has
+  answered and closed: a POST is `error.RequestLost`, though its 200 was read. Rare. The cure: ask in `open`, too. Size: S.
 - **An early answer over HTTP/1.1 is looked for only when the write failed** (2026-12-25): a server that answers 413 and then
   neither reads nor closes holds `request` in its write until `total_timeout_ms`. Go and hyper read while they write. A
   caller can do so with `Upload.beside`; for `request` it takes a second task for each request with a long body, or a wait
