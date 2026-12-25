@@ -388,11 +388,15 @@ listing does. Both are streamed and cost no memory.
   `FileWriter` and `FileReader` (with seeks and a `stat` between), a copy from
   one remote file to another on one client, a refused write; and over a
   real `sshd` with `ssh`, more under way than the channel's window.
+  `Connection`: eight tasks at once with files of their own, through pipes and
+  over `SharedChannelStream` to that `sshd`, with some 27 key re-exchanges on
+  the way (2026-12-25).
   `--server PATH` puts another server in its place.
 - **External anchor:** the same program with OpenSSH's `sftp` as the client of
   `Server` and `DirectoryFs`, through pipes and over `ssh` as the server: a
   batch of its commands with trees, 250 names, resume, links and seven ways
-  out, and what is on the disk afterwards.
+  out, and what is on the disk afterwards. Each with `serve` and with
+  `serveParallel`; over `ssh` with a dozen key re-exchanges.
 - **Re-derived:** packets in `wire.zig` laid out by hand from the draft.
 - **Self:** the in-memory server of `src/test_server.zig`, which answers out of
   order, short and in pieces. `Server` does not take its place: it is right,
