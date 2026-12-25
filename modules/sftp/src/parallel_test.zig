@@ -21,6 +21,12 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
 
+/// Lets other tasks run. A target without threads has nothing to let run, and
+/// no such call (wasm32-wasi).
+pub fn pause() void {
+    if (!@import("builtin").single_threaded) std.Thread.yield() catch {};
+}
+
 /// One direction of a connection between two tasks.
 pub const Tube = struct {
     mutex: Io.Mutex = .init,
@@ -249,7 +255,7 @@ pub const MemoryFs = struct {
         const yields = if (m.lot) |*lot| lot.random().uintLessThan(u8, 12) else 0;
         for (0..yields) |_| {
             m.mutex.unlock(io);
-            std.Thread.yield() catch {};
+            pause();
             m.mutex.lockUncancelable(io);
         }
     }
@@ -389,8 +395,9 @@ pub const MemoryFs = struct {
         try m.dawdle(m.nodes.items[node].name, false);
         const data = m.nodes.items[node].file.?.data.items;
         if (offset >= data.len) return 0;
-        const n = @min(buffer.len, data.len - offset);
-        @memcpy(buffer[0..n], data[offset..][0..n]);
+        const from: usize = @intCast(offset);
+        const n = @min(buffer.len, data.len - from);
+        @memcpy(buffer[0..n], data[from..][0..n]);
         return n;
     }
 
@@ -709,7 +716,7 @@ const Deaf = struct {
     fn read(c: *anyopaque, _: FileSystem.Node, _: []u8, _: u64) FileSystem.Error!usize {
         of(c).asked.waitUncancelable(io);
         // Time for the other one to go on, if it does.
-        for (0..2000) |_| std.Thread.yield() catch {};
+        for (0..2000) |_| pause();
         return error.Canceled;
     }
     const vtable: FileSystem.VTable = .{ .open = open, .close = close, .fileId = fileId, .fileIdAt = fileIdAt, .setstat = setstat, .read = read };

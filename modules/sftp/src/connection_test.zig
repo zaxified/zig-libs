@@ -399,7 +399,7 @@ test "some are canceled at any moment, and the rest never notices" {
         defer for (tasks[0..n]) |*t| t.cancel(io) catch {};
         while (n < 4) : (n += 1)
             tasks[n] = io.concurrent(busyTask, .{ &r.connection, @as(u8, @intCast('a' + n)), seed + n, @as(usize, if (n < 2) 15 else 1 << 30) }) catch return error.SkipZigTest;
-        for (0..seed * 3) |_| std.Thread.yield() catch {};
+        for (0..seed * 3) |_| parallel_test.pause();
         for (tasks[2..]) |*t| {
             if (t.cancel(io)) |_| return error.TestExpectedError else |err| switch (err) {
                 error.ReadFailed, error.WriteFailed, error.SessionBroken => {},

@@ -471,6 +471,11 @@ The server, `DirectoryFs` and the trees too, the same day. Tried against OpenSSH
   would refuse the large files the extension is for.
 - **`statvfs` and `fstatvfs` in the server**: a call that `std.Io` does not
   have.
+- **A bound on `deinit` when the peer stops inside a packet**: a canceled
+  `Connection` or `serveParallel` takes in the rest of a packet or re-exchange
+  that has begun. Only the reader's time limit ends that wait, and a peer that
+  sends one octet just before each limit draws it out. A grace time after the
+  cancelation, then `error.BrokenTransport`, would bound it.
 - **Another server in the interop run**: pkg/sftp's `server_standalone` and
   russh-sftp's example through `--server`.
 - **Hardening for the next grade**: a mutation run, long
