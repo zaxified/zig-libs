@@ -889,6 +889,7 @@ fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
                 error.KeyMismatch => "issued certificate does not match its key",
                 error.NameNotCovered => "issued certificate does not cover every name",
                 error.Expired => "issued certificate is not valid now",
+                error.OutOfMemory, error.ThreadUnavailable => "no memory or no thread to check the issued certificate with",
                 else => "issued chain does not verify",
             });
             freeIssued(m.gpa, &got);
@@ -1183,9 +1184,9 @@ fn emit(m: *Manager, event: *const Event) void {
 /// whose issuance failed is remembered for its back-off only; every new
 /// on-demand name drops the expired failed ones first, so the set stays
 /// bounded without `maintain`. The whole issuance (key generation, signing,
-/// CSR; `burn` scrubs 8-32 KiB of stack per step) runs on the calling thread:
-/// give a handshake worker at least 128 KiB of stack (an estimate from the
-/// scrub sizes, measured: no). (Two allocations per
+/// CSR, and `checkPair` of the result) runs on the calling thread: give a
+/// handshake worker at least 1 MiB of stack (`checkPair` alone reached 383 KiB,
+/// with any kind of key; ReleaseFast, x86_64). (Two allocations per
 /// call; a server with a certificate store of its own installs from
 /// `Options.on_event` instead and asks here only for on-demand names.)
 pub fn certificate(m: *Manager, gpa: Allocator, sni: []const u8) error{OutOfMemory}!?Material {
@@ -1491,6 +1492,9 @@ pub const CheckError = error{
     NameNotCovered,
     /// The key PEM does not parse, or is not the leaf's key.
     KeyMismatch,
+    /// Nothing was found wrong: an ML-DSA key is derived on a thread of its own,
+    /// and the system gave none (`jws.ThreadError`).
+    ThreadUnavailable,
 };
 
 pub const LeafValidity = struct { not_before: i64, not_after: i64 };
@@ -1499,7 +1503,10 @@ pub const LeafValidity = struct { not_before: i64, not_after: i64 };
 /// `chain_pem` (leaf first) verifies under RFC 5280 at time `t` to
 /// `trust_anchors` (DER; empty: the chain's topmost certificate), with the
 /// serverAuth purpose; every one of `names` is covered by the leaf; and
-/// `key_pem` (EC, RSA or ML-DSA) is the leaf's key.
+/// `key_pem` (EC, RSA or ML-DSA) is the leaf's key. An ML-DSA public key is
+/// derived on a thread of its own; an ML-DSA signature of an issuer is verified on
+/// the caller's stack. Give the caller 1 MiB of stack: the chain verification
+/// reached 383 KiB with an EC and with an ML-DSA leaf (ReleaseFast, x86_64).
 pub fn checkPair(
     gpa: Allocator,
     names: []const []const u8,
@@ -1579,9 +1586,12 @@ fn checkKey(gpa: Allocator, leaf: []const u8, key_pem: []const u8) CheckError!vo
     if (x509.mlDsaPrivateKeyFromPem(&ml, key_pem)) {
         var pk_buf: [x509.MlDsaKeyPair.max_public_len]u8 = undefined;
         if (!spki.algorithmIs(x509.mlDsaOid(ml.set)) or spki.parameters != null) return error.KeyMismatch;
-        if (!std.mem.eql(u8, ml.publicKey(&pk_buf), spki.key_bits)) return error.KeyMismatch;
+        if (!std.mem.eql(u8, try x509.mlDsaPublic(&ml, &pk_buf), spki.key_bits)) return error.KeyMismatch;
         return;
-    } else |_| {} // not an ML-DSA key: the EC and RSA readers below decide
+    } else |err| switch (err) {
+        error.OutOfMemory, error.ThreadUnavailable => |e| return e,
+        else => {},
+    } // not an ML-DSA key: the EC and RSA readers below decide
     var pair: jws.AnyKeyPair = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
     x509.privateKeyFromPem(&pair, gpa, key_pem) catch |err| switch (err) {
@@ -1589,6 +1599,7 @@ fn checkKey(gpa: Allocator, leaf: []const u8, key_pem: []const u8) CheckError!vo
         // A PKCS#8 `PRIVATE KEY` may hold an RSA key.
         else => return checkRsaKey(gpa, spki.der, key_pem),
     };
+    if (!pair.alg().isEc()) return error.KeyMismatch; // ML-DSA was decided above
     var sec1_buf: [jws.AnyPublicKey.max_sec1_len]u8 = undefined;
     const sec1 = pair.publicKey().uncompressedSec1(&sec1_buf);
     if (!std.mem.eql(u8, sec1, spki.key_bits)) return error.KeyMismatch;
@@ -1627,12 +1638,16 @@ pub fn accountKeyPath(buf: *[storage_mod.max_key_len]u8, issuer_name: []const u8
     return std.mem.print(buf, "accounts/{s}/account.key", .{issuer_name}) catch buf[0..0];
 }
 
-pub const AccountKeyError = error{ OutOfMemory, InvalidKey, StorageFailed, MalformedKey, UnsupportedKeyType };
+/// `ThreadUnavailable` comes with an ML-DSA key only (`jws.ThreadError`).
+pub const AccountKeyError = error{ OutOfMemory, InvalidKey, StorageFailed, MalformedKey, UnsupportedKeyType, ThreadUnavailable };
 
 /// The account key for `issuer_name` from `storage`, or a fresh one of `alg`
-/// (ES256/ES384/ES512) generated and stored (autocert keeps its account key
-/// in the cache the same way). The account key IS the ACME account: losing
-/// it means a new account. The fresh key is stored with `Storage.create`, so
+/// (ES256/ES384/ES512, ML-DSA-44/65/87; `.rs256` is `UnsupportedKeyType`)
+/// generated and stored (autocert keeps its account key in the cache the same
+/// way). A stored key is loaded whatever its algorithm: `alg` chooses for a new
+/// one only, `Client.rolloverKey` changes an existing account's. An EC key is
+/// stored as `EC PRIVATE KEY`, an ML-DSA one as the PKCS#8 `PRIVATE KEY` of its
+/// seed. The account key IS the ACME account: losing it means a new account. The fresh key is stored with `Storage.create`, so
 /// two nodes of a fleet starting at once both end up with the one that was
 /// stored first (the other's is dropped), not one account each. `out` is
 /// written in place; wipe it when done.
@@ -1648,7 +1663,11 @@ pub fn loadOrCreateAccountKey(
     var path_buf: [storage_mod.max_key_len]u8 = undefined;
     const path = accountKeyPath(&path_buf, issuer_name);
     if (try loadAccountKey(out, gpa, store, path)) return;
-    jws.generateAnyKeyPair(out, alg, io) catch unreachable; // .rs256 refused above
+    jws.generateAnyKeyPair(out, alg, io) catch |err| return switch (err) {
+        error.UnsupportedAlgorithm => unreachable, // .rs256 refused above
+        error.OutOfMemory => error.OutOfMemory,
+        error.ThreadUnavailable => error.ThreadUnavailable,
+    };
     const pem = try x509.ecPrivateKeyToPem(gpa, out);
     defer {
         std.crypto.secureZero(u8, pem);
@@ -1673,6 +1692,7 @@ fn loadAccountKey(out: *jws.AnyKeyPair, gpa: Allocator, store: Storage, path: []
         }
         x509.privateKeyFromPem(out, gpa, pem) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.ThreadUnavailable => return error.ThreadUnavailable,
             else => return error.MalformedKey,
         };
         return true;

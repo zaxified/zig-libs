@@ -1,7 +1,7 @@
 # protobuf
 
-Protocol Buffers **wire format** (proto3) — encode and decode — with the schema derived at
-compile time from ordinary Zig structs. There is **no `.proto` compiler and no generated code**:
+Protocol Buffers (proto3), encode and decode: the **wire format** and the canonical **JSON
+mapping**, with the schema derived at compile time from ordinary Zig structs. There is **no `.proto` compiler and no generated code**:
 a message is a plain struct that declares `pub const pb_fields` (it must be `pub`: Zig 0.17's
 `@hasDecl` ignores private declarations, so a private `pb_fields` is not a message), and the codec is specialised
 from `@typeInfo`. Untrusted input is the design centre — every length-delimited field's declared
@@ -18,7 +18,9 @@ a loop, and embedded-message nesting is capped.
 
 Provenance: the protobuf encoding specification is a public specification (merger doctrine —
 CONVENTIONS.md §5); clean-room, no third-party source ported. The Python `protobuf` package is
-run as a black-box test oracle only. No NOTICE entry needed. Test data:
+run as a black-box test oracle only. Test data: the message and the JSON cases of protobuf's
+official conformance suite are BSD-3-Clause, see [NOTICE](NOTICE), which has to travel with this
+module.
 `tools/reference.py` is this repo's own script (`SPDX-License-Identifier:
 MIT`) that drives that oracle; it reproduces none of the `protobuf` package.
 
@@ -174,6 +176,73 @@ const Req = struct {
   (`fromNanos`, `toNanos`, `isValid`), `Empty`, the nine wrappers, `FieldMask`, `Any` (`pack`,
   `unpack`, `is`, `typeName`), and `Struct` / `Value` / `ListValue` / `NullValue`.
 
+## JSON
+
+`protobuf.json` reads and writes the same messages in the canonical proto3 JSON mapping
+([ProtoJSON](https://protobuf.dev/programming-guides/json/)): what gRPC-gateway, `grpcurl` and
+every REST face of a protobuf service speak.
+
+```zig
+const json = protobuf.json;
+
+const Color = enum(i32) {
+    unspecified = 0,
+    red = 1,
+    _,
+    // Optional: the names of the `.proto` file. Without it a tag is its own name.
+    pub const pb_enum_names = .{ .unspecified = "COLOR_UNSPECIFIED", .red = "COLOR_RED" };
+};
+const Car = struct {
+    color: Color = .unspecified,
+    top_speed: i32 = 0, // "topSpeed"; a parser takes "top_speed" too
+    id: i64 = 0,
+    built: ?protobuf.wkt.Timestamp = null,
+    pub const pb_fields = .{
+        .color = protobuf.Field{ .number = 1, .kind = .@"enum" },
+        .top_speed = protobuf.Field{ .number = 2, .kind = .int32 },
+        .id = protobuf.Field{ .number = 3, .kind = .int64, .json_name = "ID" }, // optional too
+        .built = protobuf.Field{ .number = 4, .kind = .message },
+    };
+};
+
+const text = try json.encodeAlloc(gpa, Car{ .color = .red, .id = 7, .built = .{ .seconds = 0 } }, .{});
+defer gpa.free(text); // {"color":"COLOR_RED","ID":"7","built":"1970-01-01T00:00:00Z"}
+
+var car = try json.decode(Car, gpa, text, .{});
+defer car.deinit();
+```
+
+`json.encode(w, gpa, value, options)` writes to a `std.Io.Writer`. The text goes out as it is made:
+**after an error the writer holds a document cut in the middle.** `encodeAlloc` gives all or nothing.
+
+| `json.EncodeOptions` | Default | Effect |
+|---|---|---|
+| `unset` | `.omit` | `.default_values`: also write fields without presence that hold their default (`0`, `""`, `[]`, `{}`); `.unpopulated`: the same and `null` for an unset message. |
+| `use_proto_names` | `false` | `top_speed` instead of `topSpeed`. |
+| `use_enum_numbers` | `false` | `1` instead of `"COLOR_RED"`. |
+| `indent` | `""` | One level of indentation; empty: one line without spaces. |
+| `any_types` | none | The types an `Any` may hold (below). |
+| `max_depth`, `max_arena_bytes` | 64, 64 MiB | As for the wire format. |
+
+| `json.DecodeOptions` | Default | Effect |
+|---|---|---|
+| `ignore_unknown` | `false` | Skip members and enum names the schema does not have. Off, they are errors, as the specification asks. |
+| `diagnostics` | none | Receives the byte offset and the field where a decode failed. |
+| `copy_strings`, `max_depth`, `max_arena_bytes`, `any_types` | `true`, 64, 64 MiB, none | As for the wire format; as above. |
+
+The types of `protobuf.wkt` have their special forms (`"1.5s"`, `"a,b.cD"`, bare scalars for the
+wrappers, plain JSON for `Struct`/`Value`/`ListValue`). An `Any` is `{"@type": …}` and needs to know
+its type:
+
+```zig
+const types = [_]json.AnyType{ .of("acme.Car", Car) } ++ json.wkt_any_types;
+const text = try json.encodeAlloc(gpa, any, .{ .any_types = &types });
+```
+
+`json.fieldName(Car, "top_speed")` is the JSON name at compile time. Two fields with one JSON name
+are a compile error, raised only for a message that is used with JSON. SPEC.md *JSON mapping* has the
+rules in full and every point where this differs from protobuf-go.
+
 ## Verify
 
 ```bash
@@ -212,5 +281,5 @@ test run.
 
 Groups (wire types 3/4, removed in proto3), proto2 extensions and `required`, descriptors/reflection,
 streaming decode, and `.proto`-to-Zig code generation (a separate project, by decision) are refused;
-the canonical JSON and text mappings (including the well-known types' JSON forms) are deferred. See
+the text format is deferred. See
 SPEC.md *What is deliberately not done* and *Backlog / deferred* for why each, and for the threat model.

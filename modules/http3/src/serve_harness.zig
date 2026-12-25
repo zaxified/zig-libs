@@ -10,13 +10,14 @@ const quicio = @import("quicio");
 const qpack = @import("qpack");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const tlsresume = @import("tlsresume");
 const testkit = @import("testkit");
 const serve = @import("serve.zig");
 const server = @import("server.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const code = @import("error_code.zig");
-const Carrier = @import("user_engine.zig").Carrier;
+const Carrier = @import("carrier.zig").Carrier;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -48,6 +49,27 @@ pub const client_tls: tlsclient.quic.Options = .{
     .entropy = undefined,
 };
 
+/// The keys of tickets, as somebody who runs a server has them.
+pub const Tickets = struct {
+    ring: tlsresume.stek.DefaultRing,
+    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
+    tickets: tlsserver.Tickets,
+    tls: tlsserver.Config,
+
+    pub fn init(t: *Tickets) !void {
+        var secret: [32]u8 = undefined;
+        try io.randomSecure(&secret);
+        t.* = .{ .ring = .init(), .stek = .{ .ring = &t.ring }, .tickets = undefined, .tls = server_tls };
+        t.ring.rotate(1, &secret, std.Io.Clock.real.now(io).toSeconds());
+        t.tickets = .{ .ticketer = t.stek.ticketer(), .clock = .{ .now_ms = milliseconds } };
+        t.tls.tickets = &t.tickets;
+    }
+
+    fn milliseconds(_: ?*anyopaque) i64 {
+        return std.Io.Clock.real.now(io).toMilliseconds();
+    }
+};
+
 /// `init`, `start` and the address; a skip where there is no loopback.
 pub fn begin(s: *serve.Server, gpa: Allocator, options: serve.Options) !void {
     s.init(gpa, io, options) catch |err| return switch (err) {
@@ -72,6 +94,18 @@ pub fn plain(handler: http.Server.Handler, context: ?*anyopaque) serve.Options {
 pub fn request(comptime method: []const u8, comptime path: []const u8) []const Field {
     const fields = [_]Field{
         .{ .name = ":method", .value = method },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = path },
+    };
+    return &fields;
+}
+
+/// Asks for a WebSocket (RFC 9220).
+pub fn webSocket(comptime path: []const u8) []const Field {
+    const fields = [_]Field{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":authority", .value = "localhost" },
         .{ .name = ":path", .value = path },
@@ -136,6 +170,14 @@ pub const Visit = struct {
     limits: session.Limits = .{},
     /// Stays when all calls are over, until `Client.leave`.
     stay: bool = false,
+    /// Unidirectional streams of a reserved type to open once the first call is over, as many as the server
+    /// gives credit for at a time.
+    grease: u32 = 0,
+    /// `.ends`: type, a few octets and the FIN. `.goes_on`: the same without the FIN. `.no_type`: the first octet
+    /// of a type of eight, so that the server waits for the rest and can refuse nothing.
+    grease_kind: enum { ends, goes_on, no_type } = .ends,
+    /// How many are open or were. Under the lock.
+    greased: u32 = 0,
     /// Stays until the ticket for the next visit has come.
     kept: ?*const tlsclient.Client.ClientSession = null,
 
@@ -219,6 +261,7 @@ const App = struct {
             }
             if (v.closed != null) return .done;
             for (v.calls) |*c| any = step(s, c, now) catch |err| std.debug.panic("client: {t}", .{err}) or any;
+            any = grease(s) or any;
             if (!any) break;
         }
         const done = for (v.calls) |*c| {
@@ -287,6 +330,20 @@ const App = struct {
         c.code = why;
     }
 
+    fn grease(s: *Conn) bool {
+        const v = s.v;
+        // Our own come first: a request answered says they are open.
+        if (v.greased == v.grease or v.calls[0].end == .open) return false;
+        const id = s.carrier.openStream(.uni) catch return false;
+        // 0x21 is the first reserved type (RFC 9114 section 6.2.3).
+        const octets = if (v.grease_kind == .no_type) "\xc0" else "\x21grease";
+        const n = s.carrier.write(id, octets) catch |err| std.debug.panic("client: {t}", .{err});
+        std.debug.assert(n == octets.len);
+        if (v.grease_kind == .ends) s.carrier.finish(id) catch |err| std.debug.panic("client: {t}", .{err});
+        v.greased += 1;
+        return true;
+    }
+
     /// True: something moved.
     fn step(s: *Conn, c: *Call, now: u64) !bool {
         if (c.end != .open and c.sent_end) return false;
@@ -295,6 +352,8 @@ const App = struct {
         var any = false;
         const id = c.id orelse blk: {
             if (!c.go or c.end != .open) return false;
+            // A tunnel is asked for when the server has said that it has them.
+            if (std.mem.eql(u8, c.fields[1].name, ":protocol") and s.h3.offersConnect() == null) return false;
             c.early = q.earlyData();
             c.id = s.h3.request(q, c.fields, bare, now) catch |err| switch (err) {
                 error.StreamLimit => return false,

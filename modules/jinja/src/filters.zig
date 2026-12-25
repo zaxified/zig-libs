@@ -1460,7 +1460,8 @@ fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
     // structural and keyed, because the items are context data: with `std`'s fixed hash they
     // can be chosen to collide, and every list and map used to hash alike.
     var memo: UniqueCtx.Memo = .empty;
-    const hasher: UniqueCtx = .{ .key = .local(), .arena = ctx.arena, .memo = &memo };
+    var too_deep = false;
+    const hasher: UniqueCtx = .{ .key = .local(), .arena = ctx.arena, .memo = &memo, .too_deep = &too_deep };
     var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
     for (items) |it| {
         var key = if (attribute != null and attribute.? != .none) try attrOf(ctx, it, attribute.?) else it;
@@ -1471,6 +1472,7 @@ fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
         // NaN would share one hash and none of them be found.
         if (key != .float or !std.math.isNan(key.float)) {
             const gop = try seen.getOrPutContext(ctx.arena, key, hasher);
+            if (too_deep) return error.OutOfRange;
             if (gop.found_existing) continue;
         }
         try out.append(ctx.arena, it);
@@ -1485,9 +1487,21 @@ const UniqueCtx = struct {
     /// (a template can build `[x, x]` over and over) is walked once.
     memo: *Memo,
 
+    /// A value deeper than `value.max_value_depth` was met: the context's two
+    /// functions cannot fail, so `fUnique` asks here.
+    too_deep: *bool,
+
     const Memo = std.AutoHashMapUnmanaged([2]usize, u64);
 
     pub fn hash(self: UniqueCtx, v: Value) u64 {
+        return self.hashAt(v, 0);
+    }
+
+    fn hashAt(self: UniqueCtx, v: Value, depth: usize) u64 {
+        if (depth > value.max_value_depth) {
+            self.too_deep.* = true;
+            return 0;
+        }
         if (value.isNumeric(v)) {
             // Through f64, as `valueEql` compares an int with a float.
             var x = value.asFloat(v).?;
@@ -1496,9 +1510,9 @@ const UniqueCtx = struct {
         }
         return switch (v) {
             .string => |s| self.tagged('s', s.bytes),
-            .list => |l| self.sequence('l', l),
-            .tuple => |l| self.sequence('t', l),
-            .map => |m| self.mapping(m.pairs),
+            .list => |l| self.sequence('l', l, depth),
+            .tuple => |l| self.sequence('t', l, depth),
+            .map => |m| self.mapping(m.pairs, depth),
             .namespace => |p| self.tagged('p', std.mem.asBytes(&@intFromPtr(p))),
             .loop => |p| self.tagged('o', std.mem.asBytes(&@intFromPtr(p))),
             .gadget => |p| self.tagged('g', std.mem.asBytes(&@intFromPtr(p))),
@@ -1516,12 +1530,12 @@ const UniqueCtx = struct {
         return h.finalInt();
     }
 
-    fn sequence(self: UniqueCtx, tag: u8, items: []const Value) u64 {
+    fn sequence(self: UniqueCtx, tag: u8, items: []const Value, depth: usize) u64 {
         const id: [2]usize = .{ @intFromPtr(items.ptr), items.len *% 2 };
         if (self.memo.get(id)) |h| if (items.len != 0) return h +% tag;
         var h = self.key.hasher();
         for (items) |x| {
-            const c = self.hash(x);
+            const c = self.hashAt(x, depth + 1);
             h.update(std.mem.asBytes(&c));
         }
         const r = h.finalInt();
@@ -1531,12 +1545,12 @@ const UniqueCtx = struct {
     }
 
     /// `valueEql` ignores the order of a map's pairs: the pair hashes are summed.
-    fn mapping(self: UniqueCtx, pairs: []const value.Pair) u64 {
+    fn mapping(self: UniqueCtx, pairs: []const value.Pair, depth: usize) u64 {
         const id: [2]usize = .{ @intFromPtr(pairs.ptr), pairs.len *% 2 +% 1 };
         if (self.memo.get(id)) |h| if (pairs.len != 0) return h;
         var sum: u64 = 0;
         for (pairs) |p| {
-            const both: [2]u64 = .{ self.hash(p.key), self.hash(p.value) };
+            const both: [2]u64 = .{ self.hashAt(p.key, depth + 1), self.hashAt(p.value, depth + 1) };
             sum +%= self.tagged('e', std.mem.asBytes(&both));
         }
         const r = self.tagged('d', std.mem.asBytes(&sum));
@@ -1544,9 +1558,12 @@ const UniqueCtx = struct {
         return r;
     }
 
-    pub fn eql(_: UniqueCtx, a: Value, b: Value) bool {
+    pub fn eql(self: UniqueCtx, a: Value, b: Value) bool {
         keyedhash.countCompare();
-        return value.valueEql(a, b);
+        return value.valueEql(a, b) catch {
+            self.too_deep.* = true;
+            return false;
+        };
     }
 };
 
@@ -1857,7 +1874,7 @@ fn fGroupby(ctx: *Ctx, input: Value, args: Args) Error!Value {
     var i: usize = 0;
     while (i < order.len) {
         var j = i + 1;
-        while (j < order.len and value.valueEql(keys[order[i]], keys[order[j]])) j += 1;
+        while (j < order.len and try value.valueEql(keys[order[i]], keys[order[j]])) j += 1;
         const members = try ctx.arena.alloc(Value, j - i);
         for (members, order[i..j]) |*m, idx| m.* = items[idx];
         const pair = try ctx.arena.alloc(Value, 2);
@@ -2180,7 +2197,7 @@ pub fn callMethod(
             }
             if (std.mem.eql(u8, name, "get")) {
                 const key = args.get(0, "key") orelse return error.BadArgument;
-                for (pairs) |p| if (value.valueEql(p.key, key)) return p.value;
+                for (pairs) |p| if (try value.valueEql(p.key, key)) return p.value;
                 return args.get(1, "default") orelse .none;
             }
             return error.Unsupported;
@@ -2189,14 +2206,14 @@ pub fn callMethod(
             if (std.mem.eql(u8, name, "count")) {
                 const needle = args.get(0, "value") orelse return error.BadArgument;
                 var n: i64 = 0;
-                for (items) |e| if (value.valueEql(e, needle)) {
+                for (items) |e| if (try value.valueEql(e, needle)) {
                     n += 1;
                 };
                 return .{ .integer = n };
             }
             if (std.mem.eql(u8, name, "index")) {
                 const needle = args.get(0, "value") orelse return error.BadArgument;
-                for (items, 0..) |e, i| if (value.valueEql(e, needle)) return .{ .integer = @intCast(i) };
+                for (items, 0..) |e, i| if (try value.valueEql(e, needle)) return .{ .integer = @intCast(i) };
                 return error.BadArgument;
             }
             return error.Unsupported;
@@ -2349,7 +2366,8 @@ test "hash flooding: unique keeps lists, maps and colliding strings apart cheapl
         items[3 * n + k] = .{ .map = .{ .pairs = pairs } };
     }
     var memo: UniqueCtx.Memo = .empty;
-    const hasher: UniqueCtx = .{ .key = .{ .bytes = @splat(3) }, .arena = a, .memo = &memo };
+    var too_deep = false;
+    const hasher: UniqueCtx = .{ .key = .{ .bytes = @splat(3) }, .arena = a, .memo = &memo, .too_deep = &too_deep };
     var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
     keyedhash.test_compares = 0;
     for (items) |it| _ = try seen.getOrPutContext(a, it, hasher);

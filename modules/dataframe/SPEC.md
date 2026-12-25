@@ -432,9 +432,9 @@ ndjson), and `types` fixes a column in every chunk. Engine answers: `tools/oracl
 **Cheap parity gaps (wave W10).** Seven items the survey found "missing and it
 matters"; each was asked of the engines first (`tools/oracle2i.py`, 231 cases, replayed by
 `src/s2w10_oracle_test.zig`; the edge cases no engine is asked are in `src/s2w10_test.zig`).
-- **`Expr.find_regex`** (polars `str.find(pattern, literal=False)`): the **byte** offset of the first match
-  (polars' unit, not the character index of pandas/Python `str.find`, which is also literal and answers -1),
-  null when there is none or the cell is not text; an invalid pattern is `error.BadPattern` (`strict=True`).
+- **`Expr.find_regex`** (polars `str.find(pattern, literal=False)`): the **character** offset of the first match
+  (polars py-2.2.0; byte offsets are `bin.find`), null when there is none or the cell is not text (pandas/Python
+  `str.find` is literal and answers -1); an invalid pattern is `error.BadPattern` (`strict=True`).
   `literal` quotes the pattern (`regex.quoteMetaAlloc`). Same plumbing and linear-time guarantee as
   `contains_regex`/`extract`.
 - **`corrWith(left, right, {method, drop})`** (pandas `DataFrame.corrwith`, `axis=0`): columns named in both
@@ -751,7 +751,7 @@ the `known_pd` list there, each entry with its reason (names that pandas prints 
 
 Where pandas and polars disagree the verb says which it follows: missing is null only
 (polars; pandas' `isna` is the `nan_is_missing` option); `find` is polars'
-(byte offset, null when absent; pandas gives -1 and counts characters); `round` scales
+(character offset, null when absent; pandas gives -1); `round` scales
 as numpy and polars do (`2.675` to 2 decimals is 2.68), ties to even by default;
 `transpose` names columns `column_0`… (polars) and a text/number mix is a boxed column
 declared `.text` (pandas' `object`); `concat(.horizontal)` pads a shorter frame with
@@ -1082,13 +1082,28 @@ the reason).
   `type` is polars' `dtype=` for the top level; the fields of a struct are inferred, not imposed.
   Kept differences: no Null or Int128 type here, a mix of kinds is text (polars refuses or coerces),
   a lone surrogate is `error.BadJson` (polars writes a NUL).
-- *`extract_many` / `find_many`* (row 96): the matched substrings, or their UInt32 byte offsets, for a
+- *`extract_many` / `find_many`* (row 96): the matched substrings, or their UInt32 character offsets, for a
   literal pattern list with `ascii_case_insensitive`, `overlapping` and `leftmost`, over
   `replace_many`'s matcher (the match that ends first, the longest of those; `leftmost` the earliest
   start, ties to the pattern listed first; `overlapping` every occurrence by match end). An empty
   pattern is `error.BadExpr` (polars matches at every byte and panics on non-ASCII text); an empty
   list gives empty lists (polars refuses it); a per-row pattern column is not taken, as for
-  `contains_any`/`replace_many`.
+  `contains_any`/`replace_many`. `bin.find_many` is the byte-offset twin over `.binary`.
+- **Offsets are characters** (2026-12-25, polars py-2.2.0, `oracle2l`): `find`, `rfind`, `find_regex` and
+  `find_many` count the characters before the match, as `slice` does, so the answer composes with it; a cell
+  that is not UTF-8 counts bytes (as `slice`). The search is by bytes and the offset is converted by one scan of
+  the text before it (continuation bytes subtracted): an ASCII prefix is that one pass and no more, the whole
+  cell is validated only when the prefix holds a high byte. `find_many` keeps a cursor, so a cell is scanned once
+  whatever the number of matches. `bin.find` / `bin.find_many` give bytes.
+- **`Expr.replace_expr`** (polars `str.replace` / `str.replace_all` with expression pattern and value; 2026-12-25):
+  `literal` makes both plain text (polars). A null pattern or an invalid regex is `error.BadPattern` even over a
+  null cell; a null value keeps the text, but `error.BadExpr` when all occurrences are asked for (both polars).
+  `n = 0` replaces nothing (polars); `n` above 1 with a regex is allowed here (polars refuses it), as in
+  `replace_regex`. The 16 patterns last used stay compiled; each slot reuses its memory, so a column of distinct
+  patterns does not grow the call's memory with its length: over 10,000 rows the peak of live bytes was 1,220,506
+  both for 100 and for 10,000 distinct patterns (1,249,958 for 8), measured with a counting allocator under the
+  call's arena (`strings_test.zig` holds the 10,000 within 1 MiB of the 100). A regex replacement's output is
+  written through `exprfn.BoundedText`, which stops before `max_text_result` is passed.
 - *`readFwf`* (pandas `read_fwf`): `colspecs` (half-open character ranges), `widths` or `.infer`
   (pandas' detection over the first `infer_nrows` lines, the header included); offsets count
   characters; cells stripped of the delimiter and typed by `readCsv` itself, so every CSV option and
@@ -1400,5 +1415,7 @@ the end cell with 0).
 - **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). The option on the verbs W3 left landed the same day (§ Reference roles, "Added 2026-11-29"; the JSON writers, `upsample`, `toMarkdown` and `glimpse` need none, reasons there). Left: polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.
-- **String find offsets follow the old polars unit.** polars py-2.2.0 (2026-11-24, #31026, breaking) returns CHARACTER offsets from `str.find` and `find_many`, regex included, and moves byte offsets to `bin.find`. `find`, `rfind`, `find_regex` and `find_many` (`src/expr.zig`) return byte offsets and document them as polars' unit. Return code point offsets (which compose with `slice`), offer byte offsets for binary, and correct the notes in this file. Size: M. (audit 2026-12-25)
-- **`replace` / `replace_all` with a pattern per row.** polars py-2.2.0 (#30950) takes the pattern and value from expressions; ours are compile-time strings. Allow expressions, with a small cache of the last compiled pattern. Size: M. (audit 2026-12-25)
+
+- **`replace_expr`: a bound on the work of a value template that comes from the data** (LOW, 2026-12-25, by reading). The template is parsed again at every match, so a long one made of empty references costs text times template although its output stays small. Parse it once per row, or count the work.
+- **`Expr.replace` (literal) has no `max_text_result` check** (LOW, 2026-12-25, by reading): only the call's budget bounds it; the regex forms and `replace_expr` stop at `max_text_result`.
+- **`replace_regex` against polars** (LOW, 2026-12-25): `literal` covers the value only, polars' the pattern too (`replace_expr` does as polars); `n = 0` is `error.BadExpr`, polars leaves the text.

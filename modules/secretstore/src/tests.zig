@@ -8,6 +8,7 @@ const dbus = @import("dbus.zig");
 const secretstore = @import("root.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
+const testkit = @import("testkit");
 const gpa = testing.allocator;
 const service = secretstore.service;
 const id: secretstore.Id = .{ .service = "Billing", .account = "novak@db" };
@@ -1112,4 +1113,30 @@ test "the serial number wraps to 1, not to 0" {
     bus.w = &w;
     bus.serial = std.math.maxInt(u32);
     try testing.expectEqual(@as(u32, 1), try bus.ask(.{ .destination = "d", .path = "/p", .interface = "i", .member = "m" }));
+}
+
+test "a canceled call fails as the bus does, and the cancel stays pending" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.net.UnixAddress.max_len]u8 = undefined;
+    const path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/bus", .{&tmp.sub_path});
+    // Listens and never answers: the handshake waits in its read.
+    var server = try (try std.Io.net.UnixAddress.init(path)).listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    var bus_buf: [256]u8 = undefined;
+    const bus = try std.mem.print(&bus_buf, "unix:path={s}", .{path});
+
+    const Body = struct {
+        fn get(on: std.Io, address: []const u8) !void {
+            const store: secretstore.Store = .{ .gpa = gpa, .io = on, .bus = address };
+            try testing.expectError(error.Unavailable, store.get(gpa, id));
+        }
+    };
+    const Connect = testkit.cancel.At("netConnectUnix");
+    try Connect.arrivesAt(0, false, Body.get, .{ Connect.io(), bus });
+    // The handshake: its write, then its read.
+    const Talk = testkit.cancel.At("operate");
+    try Talk.arrivesAt(0, false, Body.get, .{ Talk.io(), bus });
+    try Talk.arrivesAt(1, false, Body.get, .{ Talk.io(), bus });
 }

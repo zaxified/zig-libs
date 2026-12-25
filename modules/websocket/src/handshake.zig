@@ -256,12 +256,44 @@ pub fn acceptHandshake(head: h1.RequestHead, options: ServerAcceptOptions) Hands
     const connection = head.header("connection") orelse return error.MissingConnection;
     if (!h1.tokenListContains(connection, "upgrade")) return error.MissingConnection;
 
-    const version = head.header("sec-websocket-version") orelse return error.UnsupportedVersion;
-    if (!std.mem.eql(u8, version, "13")) return error.UnsupportedVersion;
+    try checkVersion(head);
 
     const key = head.header("sec-websocket-key") orelse return error.MissingKey;
     try validateKey(key);
 
+    const agreed = try negotiate(head, options);
+    return .{ .accept_key = computeAcceptKey(key), .protocol = agreed.protocol, .deflate = agreed.deflate };
+}
+
+/// What a handshake agreed on, whichever HTTP version carried it.
+pub const Negotiated = struct {
+    /// The subprotocol, or null.
+    protocol: ?[]const u8 = null,
+    /// Non-null when permessage-deflate was agreed on.
+    deflate: ?deflate.Params = null,
+};
+
+/// `acceptHandshake` for an extended CONNECT (RFC 8441 §5 over HTTP/2, RFC 9220
+/// over HTTP/3), whose `:protocol` said `websocket`
+/// (`http.Server.Request.connect_protocol`): version, origin, subprotocol and
+/// extensions by the same rules. There is no `Upgrade`, no `Connection` and no
+/// key there, and a key that came all the same is not looked at.
+pub fn acceptExtended(head: h1.RequestHead, options: ServerAcceptOptions) HandshakeError!Negotiated {
+    inline for (.{ "sec-websocket-version", "sec-websocket-protocol", "origin" }) |name| {
+        if (countHeader(head, name) > 1) return error.DuplicateHeader;
+    }
+    try checkVersion(head);
+    return negotiate(head, options);
+}
+
+fn checkVersion(head: h1.RequestHead) HandshakeError!void {
+    const version = head.header("sec-websocket-version") orelse return error.UnsupportedVersion;
+    if (!std.mem.eql(u8, version, "13")) return error.UnsupportedVersion;
+}
+
+/// The half of the checks that does not depend on the HTTP version: origin,
+/// then subprotocol and extensions.
+fn negotiate(head: h1.RequestHead, options: ServerAcceptOptions) HandshakeError!Negotiated {
     if (!originAllowed(head, options.origins)) return error.OriginNotAllowed;
 
     var protocol: ?[]const u8 = null;
@@ -277,7 +309,7 @@ pub fn acceptHandshake(head: h1.RequestHead, options: ServerAcceptOptions) Hands
         if (extensionLines(head.iterate(), &lines)) |values| negotiated = deflate.selectOfferWith(values, options.deflate_takeover);
     }
 
-    return .{ .accept_key = computeAcceptKey(key), .protocol = protocol, .deflate = negotiated };
+    return .{ .protocol = protocol, .deflate = negotiated };
 }
 
 /// How many header fields named `name` (case-insensitive) appear in `head`.
@@ -374,13 +406,26 @@ pub fn writeResponse(w: *std.Io.Writer, accept: ServerAccept) std.Io.Writer.Erro
 /// `writeResponse` is the same answer for a caller that owns the raw
 /// writer; this one is for a handler, whose `ResponseWriter` would refuse
 /// the `Connection: Upgrade` header `writeResponse` writes by hand.
-/// `error.Unsupported` (HTTP/2, a request with a body, HEAD) leaves the
-/// response untouched, so the handler can still answer with an error.
+/// `error.Unsupported` (a request with a body, HEAD) leaves the response
+/// untouched, so the handler can still answer with an error. A WebSocket over
+/// HTTP/2 or HTTP/3 does not get this far: its request has no `Upgrade` and no
+/// key, `acceptHandshake` says `error.MissingUpgrade`. `websocket.accept`
+/// answers either kind.
 pub fn respond(rw: *http.Server.ResponseWriter, accept: ServerAccept) http.Server.ResponseWriter.UpgradeError!void {
+    return answer(rw, &accept.accept_key, .{ .protocol = accept.protocol, .deflate = accept.deflate });
+}
+
+/// `respond` for a request validated by `acceptExtended`: the 2xx that turns the
+/// stream into the WebSocket, without `Sec-WebSocket-Accept` (RFC 8441 §5).
+pub fn respondExtended(rw: *http.Server.ResponseWriter, agreed: Negotiated) http.Server.ResponseWriter.UpgradeError!void {
+    return answer(rw, null, agreed);
+}
+
+fn answer(rw: *http.Server.ResponseWriter, accept_key: ?*const [28]u8, accept: Negotiated) http.Server.ResponseWriter.UpgradeError!void {
     // Checked before a header is set, so a refusal leaves no WebSocket
     // field behind on the ordinary answer the handler gives instead.
     if (!rw.upgradable) return error.Unsupported;
-    rw.setHeader("Sec-WebSocket-Accept", &accept.accept_key) catch |err| return switch (err) {
+    if (accept_key) |key| rw.setHeader("Sec-WebSocket-Accept", key) catch |err| return switch (err) {
         error.InvalidHeader => unreachable, // base64 of a digest: always valid
         else => |e| e,
     };
@@ -456,12 +501,12 @@ pub const ClientRequestOptions = struct {
 /// (`Server.zig:2282`), so the client side of this module is now held to the
 /// class of check the server side of the sibling module already has.
 /// Checked before anything is written, so a rejected call never puts a
-/// partially-built request on the wire.
+/// partially-built request on the wire. `writeRequest` checks it itself.
 /// The fields `writeRequest` writes itself; `extra_headers` may not repeat
 /// them.
 const reserved_request_fields = [_][]const u8{ "host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions" };
 
-fn validRequestFields(options: ClientRequestOptions) bool {
+pub fn validRequestFields(options: ClientRequestOptions) bool {
     if (!h1.isValidHost(options.host)) return false;
     if (!h1.isValidRequestTarget(options.target)) return false;
     if (!h1.isValidFieldValue(options.key)) return false;
@@ -535,7 +580,6 @@ pub fn verifyResponse(head: h1.ResponseHead, key: []const u8, offered_protocols:
 
 /// `verifyResponse` for a request that may have offered an extension.
 pub fn verifyResponseWith(head: h1.ResponseHead, key: []const u8, options: ClientVerifyOptions) HandshakeError!ClientVerifyResult {
-    const offered_protocols = options.protocols;
     if (head.status != 101) return error.UnexpectedStatus;
 
     // W3-websocket-F3: `verifyResponse` had no duplicate-header check at
@@ -559,7 +603,19 @@ pub fn verifyResponseWith(head: h1.ResponseHead, key: []const u8, options: Clien
     const accept = head.header("sec-websocket-accept") orelse return error.AcceptMismatch;
     const expected = computeAcceptKey(key);
     if (!std.mem.eql(u8, accept, &expected)) return error.AcceptMismatch;
+    return verifyAgreed(head, options);
+}
 
+/// `verifyResponseWith` for the answer to an extended CONNECT (RFC 8441 §5):
+/// any 2xx accepts, and there is no `Sec-WebSocket-Accept` to check.
+pub fn verifyExtended(head: h1.ResponseHead, options: ClientVerifyOptions) HandshakeError!ClientVerifyResult {
+    if (head.status < 200 or head.status > 299) return error.UnexpectedStatus;
+    if (countResponseHeader(head, "sec-websocket-protocol") > 1) return error.DuplicateHeader;
+    return verifyAgreed(head, options);
+}
+
+/// The server took nothing that was not offered: extension, then subprotocol.
+fn verifyAgreed(head: h1.ResponseHead, options: ClientVerifyOptions) HandshakeError!ClientVerifyResult {
     // W3-websocket-F1: RFC 6455 §4.1 point 5 (the item right before point 6,
     // which `UnexpectedSubprotocol` below already implements) requires
     // failing the connection if the response names an extension the client
@@ -580,7 +636,7 @@ pub fn verifyResponseWith(head: h1.ResponseHead, key: []const u8, options: Clien
         var matched = false;
         // Exact match (RFC 6455 §4.1: a subprotocol "not present in the
         // client's handshake" fails the connection) — see `selectProtocol`.
-        for (offered_protocols) |o| {
+        for (options.protocols) |o| {
             if (std.mem.eql(u8, o, p)) {
                 matched = true;
                 break;

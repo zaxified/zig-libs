@@ -1,0 +1,127 @@
+# jobworker
+
+The worker runtime over the durable queue [`jobqueue`](../jobqueue): it takes jobs, calls the handler of their type
+on tasks of the caller's `std.Io`, writes the results, fires cron entries, compacts the store and shuts down in order.
+What a user of Sidekiq or Asynq calls "the server", in the process of the application and without Redis.
+
+- **Model after:** Asynq v0.26 (server, scheduler, recoverer); Sidekiq and River for what users expect.
+- **Platform:** `posix` (through `jobqueue`), and an `Io` that gives concurrent tasks (`std.Io.Threaded` does).
+- **Role:** server. **Concurrency:** `threadsafe` (`Worker`); `Engine` is for one thread at a time.
+- **Deps:** `jobqueue`, `kv`.
+
+## Usage
+
+```zig
+const Mailer = struct {
+    fn send(m: *Mailer, job: *jobworker.Job) !void {
+        // Any blocking call on `job.io` is where a cancel arrives.
+        try m.deliver(job.io, job.payload, .{ .idempotency_key = job.id });
+    }
+};
+
+var worker: jobworker.Worker = try .init(gpa, io, &queue, .{
+    .handlers = &.{.of("send_email", &mailer, Mailer.send)},
+    .concurrency = 20,
+    .cron = &.{.{ .name = "report", .expr = "0 3 * * *", .job_type = "report" }},
+});
+defer worker.deinit();
+const report = try worker.run(); // on this task, until worker.stop() from another
+```
+
+`example/main.zig` is a complete program: retries, a time limit, a missed nightly run, a shutdown in the middle of a job.
+
+## What a handler has to know
+
+**At-least-once.** A job is done when its handler has succeeded *and* the result is in the store. A crash between the
+two, a time limit and a shutdown run the handler again. So:
+
+- make the effect idempotent: write with `job.id` as the key, or check whether it is done already;
+- let `error.Canceled` through. It arrives in a blocking call of `job.io`; a handler that computes for long asks
+  `job.isCanceled()` now and then. A handler that does neither keeps its place among the `concurrency` until it
+  returns: a task cannot be ended from outside;
+- within one process a job never runs twice at the same time, with one exception: a handler left behind by a shutdown
+  (`Report.stuck`) may still run when the next worker takes its job;
+- a **panic is not caught**: it ends the process, all handlers with it. Each job that was running then counts one
+  failed attempt at the next start, so one that always crashes the process ends in the dead letters (`count_crashes`).
+
+| The handler returns | The job |
+|---|---|
+| nothing | is done and gone |
+| any error | has failed: again after the queue's backoff, or a dead letter after `max_attempts` |
+| `error.SkipRetry` | is a dead letter at once |
+| `job.snooze(ns)` | comes again after that time, no attempt counted |
+| an error, after `Worker.cancel(id)` | is gone (a success still counts as done) |
+| an error, after the cancel of a shutdown | is ready again, no attempt counted |
+
+`job.arena` is freed after the return. `job.payload` and the other strings are copies that live as long.
+
+## What runs when
+
+- **How many:** `concurrency` in all, `Handler.max_running` of one type, `partition_max_running` /
+  `partition_limits` in one partition. With a partition cap of 1 the jobs of a partition run strictly one after another.
+- **In which order:** the queue's (strict priority, then oldest), or `.order = .{ .weighted = ... }` over partitions.
+- **How long:** `Handler.timeout_ns`, else `Options.timeout_ns` (30 min). After it the handler is canceled and the
+  attempt has failed; what the handler returns still counts, a success too.
+- **A type nobody handles:** `fallback`, else `unknown` (`.retry` like any failure, `.dead`, or `.snooze` for a store
+  that newer builds fill too).
+- **Not now:** `setPaused`, `setPartitionPaused`.
+
+## The schedule
+
+A `CronEntry` enqueues one job for each due time, also when the process dies between the two writes. The last due
+time is kept in the queue's store under the entry's `name`.
+
+- **Missed** while no worker ran: `.one` job for the latest (default), `.none` (unless it is less than a minute old),
+  `.all` (the newest `max_catch_up`, oldest first). `payload_fn` is given the due time, not the time of the call.
+- **Overlap:** `.allow`, or `.skip` while the previous job of the entry is not finished.
+- **Time zone:** the expression is read in UTC, shifted by the fixed `utc_offset_s`. Daylight saving is not known: an
+  entry for 03:00 in Prague with `3600` runs at 04:00 local time in summer.
+- **The wall clock steps back:** nothing fires twice; the entry waits until its last due time has passed again. If the
+  last due time is more than 24 h ahead, the clock was wrong before: the entry starts anew.
+- An entry with a changed `expr` or `utc_offset_s` starts anew.
+
+## Shutdown
+
+`stop()` (from another task, a handler or a hook): nothing new is taken, the running handlers may go on for `grace_ns`
+(8 s), are then canceled and get `cancel_grace_ns` (2 s) more. Then their jobs are given back, uncounted, and `run`
+returns a `Report`. Canceling the task of `run` is the same without the first grace.
+
+`deinit` **waits for a handler that ignored its cancel**, as long as it runs. A program that must not wait exits
+without it: the jobs were given back.
+
+The module installs no signal handler. `stop` takes a lock, so call it from a task that reads the signal
+(`signalfd`), not in the handler of the signal.
+
+## Watching it
+
+`Options.hooks` gets every `Event`: started, finished (outcome, error, duration), cron, compacted, trouble. Hooks run on
+the task of `run`, without a lock, and may call the `Worker`. `stats()` has the counters.
+
+After a failed write the store refuses to go on. `run` then cancels the handlers and returns `error.StoreFailed`; close the
+queue, open it, run a new `Worker`. `Worker.report.unsettled` jobs run again.
+
+Everything about the queue goes through the worker while it lives: `enqueue`, `cancel`, and `lockQueue`/`unlockQueue` for
+the rest (`status`, `deadLetterList`, `requeueDead`). To `ack` or `dequeue` there by hand is misuse.
+
+## A loop of your own
+
+`Engine` is the whole logic without tasks, locks and clocks of its own: `next()` says what to do (`start` this handler,
+`cancel` that one, `compact`, `wait` so long), `complete()` takes a result. `Worker` is one driver of it; the tests are
+another.
+
+## Not provided
+
+- Catching a panic, ending a handler by force, handlers in other processes.
+- Several processes on one store: `jobqueue`'s leases live in memory.
+- Named time zones, `@every`, seconds in a cron expression.
+- A web page, a command line, middleware (wrap the function), rate limits (`ratelimit` in the handler and `job.snooze`).
+- The text of the last error in the store: `Event.finished.err` has it once.
+
+## Verification
+
+`scripts/modtest jobworker`. A model test plays random jobs, failures, cancels, clock jumps, shutdowns and crashes at
+any write against `Engine` with clocks moved by hand; more in [SPEC.md](SPEC.md).
+
+Provenance: original work of the zig-libs authors (MIT). Asynq v0.26.0 (MIT) was read as a design reference: its
+defaults, the retry and shutdown rules, the recoverer; nothing was ported. Of Sidekiq (LGPL-3.0 or commercial) and
+River (MPL-2.0) only the public documentation was read. No `NOTICE` entry is required (root [`NOTICE`](../../NOTICE) §0).

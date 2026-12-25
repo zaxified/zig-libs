@@ -1662,8 +1662,10 @@ pub const PackStats = struct {
     /// would make a short archive indistinguishable from a complete one, so
     /// it is counted here. A regular file that cannot be opened is skipped
     /// and counted the same way; one that comes up short while read is
-    /// zero-padded to its header size and counted. A refused DIRECTORY is
-    /// counted once, whatever its subtree holds. A nonzero value means the archive is incomplete.
+    /// zero-padded to its header size and counted. So is a path that cannot
+    /// be looked at (a missing root too) or is too long, and a directory that
+    /// cannot be opened or read to its end. A directory is counted once,
+    /// whatever its subtree holds. A nonzero value means the archive is incomplete.
     skipped: usize = 0,
 };
 
@@ -1716,11 +1718,16 @@ const Walk = struct {
 /// shorter at read time than its `statx` size (or unreadable mid-way) is padded
 /// with zeros up to that size and counted in `PackStats.skipped`, the archive
 /// continues; a longer one is read only up to the `statx` size. A directory
-/// that cannot be opened or read keeps its header, is counted once (not per
-/// descendant) in `skipped` when its header is refused, and its subtree is
-/// not walked.
+/// that cannot be opened or read keeps its header, one whose header is refused
+/// does not; either is counted once (not per descendant) in `skipped`, and its
+/// subtree is not walked. The other skipped entries are counted too, except
+/// the types tar does not take here (fifo, device, socket).
 /// Stored paths are the given paths with any leading '/' trimmed. Linux-only
 /// (raw `statx`/`readlink` syscalls); the codec above stays portable.
+///
+/// A cancel of the task is not one of the skipped cases: the call ends with
+/// `error.ReadFailed` (or `WriteFailed` from `dst`), the destination holds an
+/// unfinished stream, and the request stays pending (`Io.recancel`).
 pub fn packDir(io: std.Io, gpa: Allocator, roots: []const []const u8, dst: *std.Io.Writer) PackDirError!PackStats {
     return packDirOptions(io, gpa, roots, dst, .{}) catch |e| switch (e) {
         error.LimitExceeded => unreachable, // no limit is set
@@ -1776,6 +1783,7 @@ pub fn packDirToPath(io: std.Io, gpa: Allocator, roots: []const []const u8, out_
     defer file.close(io);
     var wbuf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &wbuf);
+    errdefer if (fw.err) |e| if (e == error.Canceled) io.recancel();
     const stats = try packDir(io, gpa, roots, &fw.interface);
     try fw.interface.flush();
     return stats;
@@ -1817,7 +1825,12 @@ fn emitPath(io: std.Io, gpa: Allocator, tw: Writer, fs_path: []const u8, tar_nam
     }
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
-        const entry = (top.it.next(io) catch null) orelse {
+        const next = top.it.next(io) catch |e| next: {
+            if (e == error.Canceled) return canceled(io);
+            stats.skipped += 1; // the rest of the directory
+            break :next null;
+        };
+        const entry = next orelse {
             top.dir.close(io);
             stack.items.len -= 1;
             continue;
@@ -1826,7 +1839,10 @@ fn emitPath(io: std.Io, gpa: Allocator, tw: Writer, fs_path: []const u8, tar_nam
         const fl = top.fs_len;
         const tl = top.tar_len;
         // fs path must leave a byte for the NUL; a longer child is skipped.
-        if (fl + 1 + name.len >= fs_buf.len or tl + 1 + name.len > tar_buf.len) continue;
+        if (fl + 1 + name.len >= fs_buf.len or tl + 1 + name.len > tar_buf.len) {
+            stats.skipped += 1;
+            continue;
+        }
         fs_buf[fl] = '/';
         @memcpy(fs_buf[fl + 1 ..][0..name.len], name);
         tar_buf[tl] = '/';
@@ -1852,8 +1868,10 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
     const fs_path: []const u8 = pz;
 
     var stx: linux.Statx = undefined;
-    if (linux.errno(linux.statx(linux.AT.FDCWD, pz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &stx)) != .SUCCESS)
-        return null; // skip unstatable entries
+    if (linux.errno(linux.statx(linux.AT.FDCWD, pz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &stx)) != .SUCCESS) {
+        stats.skipped += 1;
+        return null;
+    }
     const ifmt = stx.mode & linux.S.IFMT;
     const perm: u32 = stx.mode & 0o7777;
     const mtime: i64 = stx.mtime.sec;
@@ -1876,11 +1894,18 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
                 walk.have_dev = true;
             } else if (dev != walk.dev) return null; // a mount point: header only
         }
-        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch null;
+        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch |e| {
+            if (e == error.Canceled) return canceled(io);
+            stats.skipped += 1; // what it holds; its header is written
+            return null;
+        };
     } else if (ifmt == linux.S.IFLNK) {
         var lbuf: [std.fs.max_path_bytes]u8 = undefined;
         const n = linux.readlink(pz, &lbuf, lbuf.len);
-        if (linux.errno(n) != .SUCCESS) return null;
+        if (linux.errno(n) != .SUCCESS) {
+            stats.skipped += 1;
+            return null;
+        }
         tw.writeHeader(.{ .path = tar_name, .kind = .symlink, .link_target = lbuf[0..n], .mode = perm, .uid = stx.uid, .gid = stx.gid, .mtime = mtime }) catch |e| {
             try skipOrFail(e, stats);
             return null;
@@ -1894,7 +1919,8 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
         // and counted, instead of an entry padded with `size` zero bytes -- a
         // mode-000 sparse file of terabytes would otherwise be written out as
         // terabytes of zeros.
-        var f = std.Io.Dir.cwd().openFile(io, fs_path, .{}) catch {
+        var f = std.Io.Dir.cwd().openFile(io, fs_path, .{}) catch |e| {
+            if (e == error.Canceled) return canceled(io);
             stats.skipped += 1;
             return null;
         };
@@ -1917,6 +1943,7 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
             const n = fr.interface.stream(tw.dst, .limited64(left)) catch |e| switch (e) {
                 error.WriteFailed => return error.WriteFailed,
                 error.EndOfStream, error.ReadFailed => {
+                    if (fr.err) |read_err| if (read_err == error.Canceled) return canceled(io);
                     short = true;
                     break;
                 },
@@ -1934,6 +1961,13 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
     }
     // other types (fifo/dev/socket) intentionally skipped
     return null;
+}
+
+/// A cancel met by the walk: it is delivered once and `PackDirError` has no
+/// name for it, so it goes back to the task.
+fn canceled(io: std.Io) error{ReadFailed} {
+    io.recancel();
+    return error.ReadFailed;
 }
 
 /// Narrow `writeHeader`'s error set for the best-effort packer.
@@ -4158,4 +4192,66 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
 
 test {
     _ = @import("sweep_test.zig");
+}
+
+const testkit = @import("testkit");
+
+test "packDir counts what it had to leave out: a directory it cannot open, a root that is not there" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest; // root opens everything
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/shut");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a", .data = "abc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/shut/b", .data = "def" });
+    var tree_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tree = try std.mem.print(&tree_buf, ".zig-cache/tmp/{s}/tree", .{tmp.sub_path});
+    var none_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const none = try std.mem.print(&none_buf, ".zig-cache/tmp/{s}/none", .{tmp.sub_path});
+
+    try tmp.dir.setFilePermissions(io, "tree/shut", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "tree/shut", .fromMode(0o755), .{}) catch {};
+    var buf: [256]u8 = undefined;
+    var sink: std.Io.Writer.Discarding = .init(&buf);
+    const stats = try packDir(io, testing.allocator, &.{ tree, none }, &sink.writer);
+    try testing.expectEqual(@as(usize, 1), stats.files);
+    try testing.expectEqual(@as(usize, 2), stats.dirs); // `shut` keeps its header
+    try testing.expectEqual(@as(usize, 2), stats.skipped);
+}
+
+test "packDir: a canceled walk fails instead of leaving entries out, and the cancel stays pending" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a", .data = "abc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/b", .data = "def" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/tree", .{tmp.sub_path});
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try std.mem.print(&out_buf, ".zig-cache/tmp/{s}/out.tar.gz", .{tmp.sub_path});
+
+    const Body = struct {
+        fn pack(on: std.Io, dir: []const u8) !void {
+            var buf: [256]u8 = undefined;
+            var sink: std.Io.Writer.Discarding = .init(&buf);
+            try testing.expectError(error.ReadFailed, packDir(on, testing.allocator, &.{dir}, &sink.writer));
+        }
+        fn toPath(on: std.Io, dir: []const u8, dest: []const u8) !void {
+            try testing.expectError(error.WriteFailed, packDirToPath(on, testing.allocator, &.{dir}, dest));
+        }
+    };
+    // Every directory opened, listed and every file opened and read.
+    const Open = testkit.cancel.At("dirOpenDir");
+    for (0..2) |i| try Open.arrivesAt(i, false, Body.pack, .{ Open.io(), root });
+    const List = testkit.cancel.At("dirRead");
+    for (0..3) |i| try List.arrivesAt(i, false, Body.pack, .{ List.io(), root });
+    const File = testkit.cancel.At("dirOpenFile");
+    for (0..2) |i| try File.arrivesAt(i, false, Body.pack, .{ File.io(), root });
+    const Read = testkit.cancel.At("fileReadPositional");
+    for (0..2) |i| try Read.arrivesAt(i, false, Body.pack, .{ Read.io(), root });
+    const Write = testkit.cancel.At("fileWritePositional");
+    try Write.arrivesAt(0, false, Body.toPath, .{ Write.io(), root, out });
 }

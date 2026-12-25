@@ -292,6 +292,15 @@ whichever call was flusher — an access log never fails the request. On the dir
   `-` only when the byte count is unknown (`0` prints `0`, as `writeCombined`; Apache prints `-`
   for 0). `%{Name}i` covers `Referer`, `User-Agent` and any header in `Entry.request_headers`.
 
+## Cancelation
+
+`RotatingFile.write` and its writer are not interrupted by a cancel of the calling task; it stays pending.
+
+`Sink` over a caller's writer loses a cancel that the writer consumed: `Writer` says only
+`WriteFailed`, and `log` swallows it. It does not block cancelation around the write, because
+the writer may be a socket or a pipe nobody reads, and a shutdown that cancels its tasks would
+then wait without an end, which is worse than a lost request. `RotatingFile` is a local file.
+
 ## Threat model / out of scope
 
 A codec for a machine-generated `Entry` (or a live HTTP request via `entryFromRequest`), not a

@@ -379,6 +379,26 @@ pub fn buffers(o: *const quic.Options) quic.Buffers {
     return .{ .in = &in_static, .out = out_static[0..QuicClient.outputLen(o)] };
 }
 
+/// A client in some state and what its two buffers held: a state that costs a
+/// key exchange or a chain verification is reached once and copied back.
+const Snapshot = struct {
+    c: QuicClient,
+    in: [quic.default_input_len]u8,
+    out: [64 * 1024]u8,
+
+    fn take(c: *const QuicClient) !*Snapshot {
+        const s = try testing.allocator.create(Snapshot);
+        s.* = .{ .c = c.*, .in = in_static, .out = out_static };
+        return s;
+    }
+
+    fn restore(s: *const Snapshot, c: *QuicClient) void {
+        c.* = s.c;
+        in_static = s.in;
+        out_static = s.out;
+    }
+};
+
 /// A whole handshake that must succeed with equal secrets, exporters and
 /// parameters on both sides; `c` is the caller's to `deinit`.
 fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
@@ -480,12 +500,18 @@ test "quic: the flights cut every way -- one octet at a time, in sevens, whole, 
     }
 }
 
-test "quic: the first flight cut in two at every octet gives the same handshake" {
+test "quic: the first flight cut in two anywhere gives the same handshake" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
     var g: Genuine = undefined;
     try g.make(w, .{}, 11);
-    for (0..g.sh.len + 1) |i| {
+    // Every second feed of the ServerHello is a whole key exchange: every octet
+    // over the header and fixed fields and at the end, every 11th between (the
+    // reassembly does not read what it has not got whole). Every octet with
+    // TLSCLIENT_FUZZ set.
+    const every = @import("testkit").longForm("TLSCLIENT_FUZZ");
+    var i: usize = 0;
+    while (i <= g.sh.len) : (i += if (every or i < 80 or i + 40 > g.sh.len) 1 else 11) {
         var c: QuicClient = undefined;
         try g.client(&c);
         defer c.deinit();
@@ -494,11 +520,14 @@ test "quic: the first flight cut in two at every octet gives the same handshake"
         try testing.expect(c.secret(.read, .handshake) != null);
     }
     var c: QuicClient = undefined;
-    var i: usize = 0;
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    const hello_done = try Snapshot.take(&c);
+    defer testing.allocator.destroy(hello_done);
+    i = 0;
     while (i <= g.hs.len) : (i += if (i < 300 or i + 200 > g.hs.len) 1 else 13) {
-        try g.client(&c);
+        hello_done.restore(&c);
         defer c.deinit();
-        _ = try c.feed(.initial, g.sh);
         const a = try c.feed(.handshake, g.hs[0..i]);
         const b = try c.feed(.handshake, g.hs[i..]);
         try testing.expect(a.handshake_done != b.handshake_done);
@@ -2710,15 +2739,19 @@ test "quic: a damaged self-signed certificate of every key type is the server's 
         const n: usize = mem.readInt(u24, m[4 + 1 + 3 ..][0..3], .big);
         @memcpy(der[0..m.len], m);
         const leaf = der[4 + 1 + 3 + 3 ..][0..n];
+        var before: QuicClient = undefined;
+        try g.client(&before);
+        _ = try before.feed(.initial, g.sh);
+        _ = try before.feed(.handshake, g.message(0));
+        const extensions_done = try Snapshot.take(&before);
+        defer testing.allocator.destroy(extensions_done);
         var at_octet: usize = 0;
         while (at_octet < n) : (at_octet += if (at_octet + 12 >= n) 1 else 7) {
             errdefer std.debug.print("{t}, octet {d}\n", .{ @as(@FieldType(ServerSetup, "cert"), cert), at_octet });
             leaf[at_octet] ^= 0x41;
             defer leaf[at_octet] ^= 0x41;
             var c: QuicClient = undefined;
-            try g.client(&c);
-            _ = try c.feed(.initial, g.sh);
-            _ = try c.feed(.handshake, g.message(0));
+            extensions_done.restore(&c);
             // Some octets between the signed part and the signature (the
             // algorithm's parameters) are read by nobody; the last ones are the
             // signature's.
@@ -2960,19 +2993,22 @@ test "quic: no input panics -- random octets and random calls in every state" {
     const r = prng.random();
     var c: QuicClient = undefined;
     var junk: [600]u8 = undefined;
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    const hello_done = try Snapshot.take(&c);
+    defer testing.allocator.destroy(hello_done);
+    try g.connected(&c);
+    const connected = try Snapshot.take(&c);
+    defer testing.allocator.destroy(connected);
     for (0..3000) |round| {
         switch (round % 4) {
             0 => try g.client(&c),
-            1 => {
-                try g.client(&c);
-                _ = try c.feed(.initial, g.sh);
-            },
+            1 => hello_done.restore(&c),
             2 => {
-                try g.client(&c);
-                _ = try c.feed(.initial, g.sh);
+                hello_done.restore(&c);
                 _ = try c.feed(.handshake, g.hs[0..r.uintLessThan(usize, g.hs.len)]);
             },
-            else => try g.connected(&c),
+            else => connected.restore(&c),
         }
         for (0..4) |_| {
             r.bytes(&junk);
@@ -3475,6 +3511,7 @@ test "fuzz driver: TLSCLIENT_FUZZ (quic)" {
     try fz.fuzz_driver.run(fuzzQuic, .{ .prefix = "TLSCLIENT_FUZZ", .name = "tlsclient-quic", .scale = 10 });
 }
 
-test "fuzz harness: quic, 1500 seeds, reaches every outcome" {
-    try FuzzMark.reach(fuzzQuic, "tlsclient-quic", 1500);
+test "fuzz harness: quic, 600 seeds, reaches every outcome" {
+    // Longer runs: TLSCLIENT_FUZZ, the driver above.
+    try FuzzMark.reach(fuzzQuic, "tlsclient-quic", 600);
 }

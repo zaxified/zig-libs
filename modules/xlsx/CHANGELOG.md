@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `SheetReader.columnHidden`, the columns `<cols>` hides, as `Row.hidden` does for rows.
+  Only a `<cols>` in front of the rows counts.
 - **2026-12-23** — FIXED, from the independent review of the reader. A small file whose relationship ids collide in a hash
   map took minutes to open (790 KB: 87 s, now 0.2 s: the worst case is n log n for any ids). The place of an error could
   be a row `cellName` panics on; `Diagnostics` has the column too, and both are null when a sheet has no such place.

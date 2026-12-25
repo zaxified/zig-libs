@@ -76,6 +76,9 @@ pub const Error = Client.Error || h2_client.Error || error{
     /// `Entry.max_host`). Reported rather than truncated: a truncated host
     /// silently defeated connection reuse and eventually wedged the pool.
     BackendHostTooLong,
+    /// `RequestParts.protocol` for a backend whose SETTINGS do not offer the
+    /// extended CONNECT (RFC 8441).
+    ConnectNotOffered,
 };
 
 /// One upstream origin to multiplex onto. `secure` selects h2-over-TLS,
@@ -109,6 +112,14 @@ pub const RequestParts = struct {
     /// Cap on the buffered response body (`error.BodyTooLarge` over it);
     /// null = the session's `h2_client.Options.max_response_body_bytes`.
     max_response_body_bytes: ?u64 = null,
+    /// An extended CONNECT for this protocol (`h2_client.StreamOptions.protocol`),
+    /// with `method` `.connect`; only through `Pool.beginStream`. A 2xx makes the
+    /// `Call` a tunnel: `sendBody` and `readBody` are its two directions, from a
+    /// task each, for as long as both sides like. No limit of the pool or of its
+    /// client counts for it.
+    protocol: []const u8 = "",
+    /// Keep the interim responses for `Pool.nextInterim`.
+    interim: bool = false,
 };
 
 /// Custom dial seam (bring-your-own-TLS). Return a NEW `*Client.H2Session`
@@ -341,6 +352,41 @@ pub const Pool = struct {
         };
     }
 
+    /// The next interim response of `call` (`RequestParts.interim`), waiting for
+    /// it; null once the final head is here. The caller gives it back with
+    /// `freeInterim`.
+    pub fn nextInterim(p: *Pool, call: *const Call) Error!?hpack.HeaderList {
+        const shared = call.shared;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        return shared.hs.session.nextInterim(call.sid) catch |err| {
+            if (isDeadSession(err)) p.retireLocked(call);
+            return err;
+        };
+    }
+
+    pub fn freeInterim(p: *Pool, call: *const Call, list: hpack.HeaderList) void {
+        _ = p;
+        var mine = list;
+        mine.deinit(call.shared.hs.session.gpa);
+    }
+
+    /// Give a tunnel up from any task: the backend hears of it, and whoever is
+    /// in `sendBody` or `readBody` for this `Call` returns with an error.
+    /// `finish` is still owed.
+    pub fn cancelTunnel(p: *Pool, call: *const Call) void {
+        _ = p;
+        const shared = call.shared;
+        const s = &shared.hs.session;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        s.cancel(call.sid, .cancel);
+        // The task that waits may be the one that reads the socket for all: the
+        // answer to this PING returns that read.
+        s.ping();
+        shared.sync.progress.broadcast(shared.sync.io);
+    }
+
     /// Block until the response head of `call` arrives. Borrowed from the
     /// session until `finish`.
     pub fn awaitHead(p: *Pool, call: *const Call) Error!h2_client.Head {
@@ -403,10 +449,17 @@ pub const Pool = struct {
 
     /// HEADERS without END_STREAM for `parts` on `shared`.
     fn open(p: *Pool, shared: *Shared, parts: RequestParts) Error!u31 {
-        _ = p;
         shared.sync.lock();
         defer shared.sync.unlock();
+        if (parts.protocol.len != 0) {
+            // A new connection has not said yet what it offers.
+            const ms = p.options.client.options.connect_timeout_ms;
+            const until: ?std.Io.Clock.Timestamp = if (ms == 0) null else .fromNow(p.io(), .{ .raw = .fromMilliseconds(ms), .clock = .awake });
+            if (!try shared.hs.session.offersConnect(until)) return error.ConnectNotOffered;
+        }
         return shared.hs.openStream(parts.method, parts.path, .{
+            .protocol = parts.protocol,
+            .interim = parts.interim,
             .method_token = parts.method_token,
             .scheme = parts.scheme,
             .authority = parts.authority,
@@ -422,6 +475,7 @@ pub const Pool = struct {
         shared.sync.lock();
         defer shared.sync.unlock();
         return shared.hs.request(parts.method, parts.path, .{
+            .interim = parts.interim,
             .method_token = parts.method_token,
             .scheme = parts.scheme,
             .authority = parts.authority,

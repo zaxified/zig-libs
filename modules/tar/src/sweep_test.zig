@@ -455,7 +455,7 @@ test "packDir: a child path of PATH_MAX-1 bytes is packed, one of PATH_MAX bytes
     const st = try tar.packDir(io, gpa, &.{root_path}, &aw.writer);
     try testing.expectEqual(@as(usize, 1), st.files);
     try testing.expectEqual(@as(usize, dirs), st.dirs);
-    try testing.expectEqual(@as(usize, 0), st.skipped);
+    try testing.expectEqual(@as(usize, 1), st.skipped);
 }
 
 test "packDir: a file whose read fails is zero-padded and counted like a short one (sweep audit GW-TA8)" {

@@ -50,7 +50,7 @@ fn expectCell(want: Value, got: Value) !void {
 
 const X: Expr = .{ .col = "x" };
 
-test "w10 find_regex: byte offsets, nulls, non-text, invalid UTF-8, literal, bad pattern" {
+test "w10 find_regex: character offsets, nulls, non-text, invalid UTF-8, literal, bad pattern" {
     try knob_skip.needRegex();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -58,7 +58,7 @@ test "w10 find_regex: byte offsets, nulls, non-text, invalid UTF-8, literal, bad
     const f = try frame1(a, "x", .text, &.{ .{ .text = "é1" }, .null, .{ .text = "" }, .{ .text = "\xff\xfe9" }, .{ .text = "a.b" } });
     const out = try df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .find_regex = .{ .x = &X, .pattern = "\\d" } } }});
     const s = out.series("o").?;
-    try expectCell(.{ .int = 2 }, s.get(0)); // the byte offset: é is two bytes
+    try expectCell(.{ .int = 1 }, s.get(0)); // characters: é is one; the invalid cell below counts bytes
     try expectCell(.null, s.get(1));
     try expectCell(.null, s.get(2));
     try expectCell(.{ .int = 2 }, s.get(3));

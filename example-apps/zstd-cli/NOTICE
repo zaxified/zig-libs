@@ -3,8 +3,8 @@ zstd-cli — third-party attribution
 This file carries a CONDITION. `src/main.zig`, `src/fileio.zig`, `src/list.zig`,
 `src/bench.zig`, `src/display.zig`, `src/util.zig`, `src/dibio.zig` and
 `src/synthetic.zig` are a translation of C source from libzstd's command-line
-program (github.com/facebook/zstd, tag v1.5.7, commit
-f8745da6ff1ad1e7bab384bd1f9d742439278e99) into Zig. The BSD licence that source
+program (github.com/facebook/zstd, tag v1.6.0, commit
+916e8e70b33317d469a41ee837e47317807815c8) into Zig. The BSD licence that source
 is offered under requires its copyright notice, conditions and disclaimer to
 travel with redistributions of the source and to be reproduced with binary
 redistributions. They are reproduced in full below. The compression library
@@ -27,6 +27,8 @@ messages verbatim):
                          --rm and permission handling; messages      -> src/fileio.zig, src/list.zig
   programs/util.c        UTIL_makeHumanReadableSize,
                          UTIL_requireUserConfirmation                -> src/display.zig, src/fileio.zig
+                         the *InDir functions (a path's last
+                         component in its parent directory)          -> src/fileio.zig
                          the file-name tables (-r, --filelist) and
                          the --output-dir-mirror directories         -> src/util.zig
   programs/benchzstd.c,  the -b benchmark: blocks, timed runs,

@@ -101,6 +101,8 @@ pub const h2_server = @import("h2_server.zig");
 /// framing: the seam a protocol module (HTTP/3) serves through. Not for
 /// applications.
 pub const mux = @import("mux.zig");
+/// Priorities of responses (RFC 9218): the value, and the order it gives.
+pub const priority = @import("priority.zig");
 /// The requests every protocol behind `mux` has to answer alike. In test
 /// builds only.
 pub const mux_scenarios = if (@import("builtin").is_test) @import("mux_scenarios.zig") else struct {};
@@ -652,6 +654,11 @@ test {
     _ = @import("h2_corpus_test.zig");
     _ = @import("mux_test.zig");
     _ = @import("own_answers_test.zig");
+    _ = @import("tls_threads_test.zig");
+    _ = @import("h2_send_test.zig");
+    _ = @import("loss_test.zig");
+    _ = @import("priority.zig");
+    _ = @import("priority_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

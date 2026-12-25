@@ -527,13 +527,23 @@ pub const Source = struct {
 
 /// A file as a `Source` (positional reads: `pread`, thread-safe). Keep it
 /// alive as long as the `Source` it hands out.
+///
+/// A read a cancel of the task stopped is `error.ReadFailed` like any other
+/// (`ZipBadCentralDirectory` where the central directory was being read), and
+/// the request stays pending (`Io.recancel`): the task's next cancelation
+/// point gives `error.Canceled`.
 pub const FileSource = struct {
     io: std.Io,
     file: std.Io.File,
     size: u64,
 
-    pub fn init(io: std.Io, file: std.Io.File) !FileSource {
-        const st = file.stat(io) catch return Error.ZipBadCentralDirectory;
+    /// `error.ReadFailed` when the size cannot be read, as for a read of the
+    /// source (a canceled one too).
+    pub fn init(io: std.Io, file: std.Io.File) error{ReadFailed}!FileSource {
+        const st = file.stat(io) catch |err| {
+            keepCancel(io, err);
+            return error.ReadFailed;
+        };
         return .{ .io = io, .file = file, .size = st.size };
     }
 
@@ -543,9 +553,18 @@ pub const FileSource = struct {
 
     fn readAt(context: *const anyopaque, offset: u64, buf: []u8) error{ReadFailed}!usize {
         const self: *const FileSource = @ptrCast(@alignCast(context));
-        return self.file.readPositionalAll(self.io, buf, offset) catch error.ReadFailed;
+        return self.file.readPositionalAll(self.io, buf, offset) catch |err| {
+            keepCancel(self.io, err);
+            return error.ReadFailed;
+        };
     }
 };
+
+/// For a place that reports a failed `std.Io` call under another name: a
+/// cancel is delivered once, so put it back for the caller.
+fn keepCancel(io: std.Io, err: anyerror) void {
+    if (err == error.Canceled) io.recancel();
+}
 
 /// A memory slice as a `Source`; keep it alive as long as the `Source`.
 pub const MemorySource = struct {
@@ -1255,7 +1274,13 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
         var fw = file.writer(io, wbuf);
         // A failed stream (CRC, AES auth, max_entry, I/O) must not leave attacker-chosen
         // partial content behind under the entry's name (sweep R-ZS-7).
-        errdefer parent.deleteFile(io, name) catch {};
+        errdefer {
+            // Also when a cancel is what stopped the entry.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            parent.deleteFile(io, name) catch {};
+        }
+        errdefer if (fw.err) |err| keepCancel(io, err);
         _ = try er.reader().streamRemaining(&fw.interface);
         try fw.interface.flush();
         if (opts.restore_mode) if (e.mode) |m| {
@@ -2379,7 +2404,10 @@ pub const ArchiveWriter = struct {
                     const w = try self.beginEntry(name.items, o);
                     // A short read is the end of the file; the entry writer has no buffer to stream into.
                     while (true) {
-                        const n = try fr.interface.readSliceShort(&block);
+                        const n = fr.interface.readSliceShort(&block) catch |err| {
+                            if (fr.err) |e| keepCancel(io, e);
+                            return err;
+                        };
                         try w.writeAll(block[0..n]);
                         if (n < block.len) break;
                     }
@@ -2922,6 +2950,89 @@ fn buildZip64(a: Allocator, name: []const u8, data: []const u8, method: std.zip.
     try buf.appendSlice(a, std.mem.asBytes(&eocd));
 
     return buf.toOwnedSlice(a);
+}
+
+test "FileSource.init: a size that cannot be read is a failed read, not a damaged archive" {
+    var vtable = testing.io.vtable.*;
+    vtable.fileStat = struct {
+        fn stat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.AccessDenied;
+        }
+    }.stat;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(testing.io, "t.zip", .{ .read = true });
+    defer file.close(testing.io);
+    try testing.expectError(error.ReadFailed, FileSource.init(io, file));
+    var archive: Archive = undefined;
+    try testing.expectError(error.ReadFailed, archive.init(io, testing.allocator, file));
+}
+
+const testkit = @import("testkit");
+
+test "a canceled task: an archive read ends in a failed read and the cancel stays pending" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var zw = ArchiveWriter.init(testing.allocator, &aw.writer);
+    defer zw.deinit();
+    try zw.addEntry("a.txt", "abc", .{ .method = .store });
+    try zw.finish();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "t.zip", .data = aw.written() });
+    var file = try tmp.dir.openFile(testing.io, "t.zip", .{});
+    defer file.close(testing.io);
+
+    const Body = struct {
+        fn open(f: std.Io.File, want: anyerror) !void {
+            var archive: Archive = undefined;
+            try testing.expectError(want, archive.init(testing.io, testing.allocator, f));
+        }
+    };
+    // At the size, and at the first read of the central directory.
+    try testkit.cancel.keptPending(Body.open, .{ file, @as(anyerror, error.ReadFailed) });
+    const Read = testkit.cancel.At("fileReadPositional");
+    const Later = struct {
+        fn open(io: std.Io, f: std.Io.File) !void {
+            var archive: Archive = undefined;
+            try testing.expectError(error.ZipBadCentralDirectory, archive.init(io, testing.allocator, f));
+        }
+    };
+    try Read.arrivesAt(0, false, Later.open, .{ Read.io(), file });
+}
+
+test "a canceled extract leaves no part of an entry and the cancel stays pending" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var zw = ArchiveWriter.init(testing.allocator, &aw.writer);
+    defer zw.deinit();
+    try zw.addEntry("a.txt", "abc", .{ .method = .store });
+    try zw.finish();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "t.zip", .data = aw.written() });
+    var file = try tmp.dir.openFile(testing.io, "t.zip", .{});
+    defer file.close(testing.io);
+
+    // The cancel arrives at the entry's write, and at the read of its data.
+    const Write = testkit.cancel.At("fileWritePositional");
+    const Read = testkit.cancel.At("fileReadPositional");
+    const Body = struct {
+        fn extract(io: std.Io, f: std.Io.File, dir: std.Io.Dir, want: anyerror) !void {
+            var archive: Archive = undefined;
+            try archive.init(testing.io, testing.allocator, f);
+            defer archive.deinit();
+            var source: FileSource = try .init(io, f);
+            archive.source = source.source();
+            try testing.expectError(want, extractAll(&archive, io, dir, .{}));
+            const protection = testing.io.swapCancelProtection(.blocked);
+            defer _ = testing.io.swapCancelProtection(protection);
+            try testing.expectError(error.FileNotFound, dir.statFile(testing.io, "a.txt", .{}));
+        }
+    };
+    try Write.arrivesAt(0, false, Body.extract, .{ Write.io(), file, tmp.dir, @as(anyerror, error.WriteFailed) });
+    try Read.arrivesAt(0, false, Body.extract, .{ Read.io(), file, tmp.dir, @as(anyerror, error.ReadFailed) });
 }
 
 test "Archive: enumerates members, skips dir entries, find + findSuffix" {

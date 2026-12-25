@@ -15,16 +15,17 @@ const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const space = 9000;
 
 test "receive buffer against an octet array: any order, overlaps, the first octet wins" {
-    try receiveModel(testing.allocator);
+    try receiveModel(testing.allocator, 600);
     var near: Neighbours = .init(testing.allocator);
     defer near.deinit();
-    try receiveModel(near.allocator());
+    // The second pass is for what neighbouring chunks change, not for new orders.
+    try receiveModel(near.allocator(), 150);
 }
 
-fn receiveModel(gpa: std.mem.Allocator) !void {
+fn receiveModel(gpa: std.mem.Allocator, seeds: usize) !void {
     var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 4 });
     defer pool.deinit();
-    for (0..600) |seed| {
+    for (0..seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         const r = prng.random();
         var b: RecvBuffer = .empty;

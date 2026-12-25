@@ -2,7 +2,7 @@
 //! What the `zstd` command prints, and how: display levels, the progress
 //! setting, human-readable sizes (`UTIL_makeHumanReadableSize`), and the
 //! printf conversions its messages use (`%6.2f`, `%-20s`, ...) with glibc's
-//! rounding, so that a message here is the same bytes as libzstd 1.5.7's
+//! rounding, so that a message here is the same bytes as libzstd 1.6.0's
 //! `programs/` prints.
 
 const std = @import("std");

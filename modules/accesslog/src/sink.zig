@@ -65,6 +65,9 @@ const spin_before_yield = 64;
 /// sink.log(accesslog.entryFromRequest(req, res, &addr_buf, .{ .timestamp_ns = now_ns }));
 /// ```
 ///
+/// Write errors are swallowed, a cancel of the calling task that the writer
+/// consumed (`WriteFailed`) included: such a request is lost.
+///
 /// Thread-safety: by default (`synchronized = true`) concurrent calls share
 /// `writer` through a group commit rather than a lock held across I/O (the
 /// `metrics` audit, F4: a spinlock held across `writer.flush()` made every

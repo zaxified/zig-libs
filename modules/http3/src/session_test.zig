@@ -384,3 +384,52 @@ test "frames cut everywhere read the same" {
         }
     }
 }
+
+test "a CONNECT with `:protocol` (RFC 9220): said by a server that takes one, sent when it was said, malformed where it was not" {
+    const tunnel = [_]Field{ field(":method", "CONNECT"), field(":protocol", "websocket"), field(":scheme", "https"), field(":authority", "a.example"), field(":path", "/chat") };
+    inline for (both) |T| for ([_]bool{ false, true }) |on| {
+        {
+            var h: Harness(T) = undefined;
+            try h.init(gpa, .{ .client = .{ .connect_protocol = true }, .server = .{ .connect_protocol = on } });
+            defer h.deinit();
+            const c = h.ses(.client);
+            try testing.expectEqual(null, c.offersConnect());
+            // Not before the SETTINGS are here.
+            try testing.expectError(error.InvalidMessage, c.request(h.t(.client), &tunnel, false, h.now));
+            try h.run();
+            try testing.expectEqual(@as(?bool, on), c.offersConnect());
+            // A client does not say it, whatever its limits are.
+            try testing.expect(!h.end(.server).settings.?.enable_connect_protocol);
+            if (!on) {
+                try testing.expectError(error.InvalidMessage, c.request(h.t(.client), &tunnel, false, h.now));
+            } else {
+                const id = try c.request(h.t(.client), &tunnel, false, h.now);
+                try h.run();
+                try testing.expectEqualStrings(":method: CONNECT\n:protocol: websocket\n:scheme: https\n:authority: a.example\n:path: /chat\n", h.seen(.server, id).fields.items);
+                try h.ses(.server).sendHead(h.t(.server), id, &ok, false, h.now);
+                try h.sendAll(.server, id, "down", false);
+                try h.sendAll(.client, id, "up", true);
+                try h.run();
+                try testing.expectEqualStrings("up", h.seen(.server, id).body.items);
+                try testing.expectEqualStrings("down", h.seen(.client, id).body.items);
+                try testing.expect(h.seen(.server, id).ended and !h.seen(.client, id).ended);
+            }
+            try h.blameless();
+        }
+        // Somebody who did not ask.
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .client = null, .server = .{ .connect_protocol = on } });
+        defer h.deinit();
+        _ = try h.control(.client);
+        try h.run();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        try harness.headersFrame(&bytes, gpa, &tunnel);
+        const id = try h.open(.client, .bidi);
+        try h.write(.client, id, bytes.items);
+        try h.run();
+        try testing.expectEqual(@as(u32, @intFromBool(on)), h.seen(.server, id).heads);
+        if (!on) try testing.expectEqual(@as(?u62, code.message_error), h.raw(.client, id).reset);
+        try testing.expectEqual(null, h.end(.server).closed);
+    };
+}

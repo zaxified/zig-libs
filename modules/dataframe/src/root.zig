@@ -687,6 +687,8 @@ test {
     _ = @import("map_mut_rest_test.zig");
     _ = @import("parity_c_test.zig");
     _ = @import("s2par_oracle_test.zig");
+    _ = @import("oracle2l_test.zig");
+    _ = @import("strings_test.zig");
     _ = @import("nested_test.zig");
     _ = @import("regex_test.zig");
     _ = @import("tz_test.zig");

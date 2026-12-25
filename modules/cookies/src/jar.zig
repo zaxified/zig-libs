@@ -4,7 +4,8 @@
 //! sends back in `Cookie` (RFC 6265 §5.2 parsing, §5.3 storage, §5.4
 //! retrieval), with RFC 6265bis's two Secure rules (a `Secure` cookie only
 //! from an `https://` response, and a plain response cannot shadow a secure
-//! cookie) and its `__Secure-` / `__Host-` name prefixes (§4.1.3). Plug it into `http.Client` with `jar.cookieJar()`.
+//! cookie) and its `__Secure-` / `__Host-` (§4.1.3) and `__Http-` /
+//! `__Host-Http-` (layered cookies draft) name prefixes. Plug it into `http.Client` with `jar.cookieJar()`.
 //!
 //! **Which domains a response may set cookies for** is the Public Suffix
 //! List's call (`Options.psl`): `bank.co.uk` must not set one for `co.uk`.
@@ -323,12 +324,15 @@ pub const Jar = struct {
         // path from a longer request URL is refused too, so no stored cookie
         // costs more than the caps say (no-panic sweep 2026-10-28, C-3).
         if (path.len > max_attribute_bytes) return false;
-        // 6265bis §4.1.3 / §5.7: the cookie name prefixes. `__Secure-` needs
-        // the Secure flag; `__Host-` needs Secure, host-only, and an explicit
-        // `Path=/` attribute. Matched without regard to case as browsers do
+        // 6265bis §4.1.3 / §5.7 and the layered cookies draft: the cookie name
+        // prefixes. `__Secure-` needs the Secure flag; `__Host-` needs Secure,
+        // host-only, and an explicit `Path=/` attribute; `__Http-` needs Secure
+        // and HttpOnly; `__Host-Http-` needs both of the last two. Matched without regard to case as browsers do
         // and as `SetCookie.check` does (the draft text says case-sensitive;
         // refusing more is the safe direction).
         if (startsWithIgnoreCase(sc.name, "__Secure-") and !sc.secure) return false;
+        if ((startsWithIgnoreCase(sc.name, "__Http-") or startsWithIgnoreCase(sc.name, "__Host-Http-")) and
+            !(sc.secure and sc.http_only)) return false;
         if (startsWithIgnoreCase(sc.name, "__Host-")) {
             const explicit_root = if (sc.path) |sp| std.mem.eql(u8, sp, "/") else false;
             if (!sc.secure or !host_only or !explicit_root) return false;
@@ -578,7 +582,7 @@ pub const Jar = struct {
     /// at `now`, and anything the jar would refuse from a `Set-Cookie` of the
     /// same host: the file is not trusted more than the network is (the cookie
     /// is stored as if that host had set it, so a public suffix keeps it
-    /// host-only, a `__Host-` name must be a secure host-only cookie for `/`, ...). Expiry 0 makes a session cookie, as in
+    /// host-only, a `__Host-` name must be a secure host-only cookie for `/`, a `__Http-` name needs a `#HttpOnly_` line, ...). Expiry 0 makes a session cookie, as in
     /// curl and Python. Cookies of the file replace jar cookies of the same
     /// name, domain and path.
     pub fn loadNetscapeAt(j: *Jar, text: []const u8, now: i64) error{OutOfMemory}!usize {
@@ -1656,6 +1660,25 @@ test "cookieJar: write_cookies reads the jar's clock, store stamps the expiry wi
     try testing.expectEqual(@as(usize, 1), j.count());
     const exp = j.entries.items[0].expiry.?;
     try testing.expect(exp >= before + 1000 and exp <= after + 1000);
+}
+
+test "name prefixes (layered cookies): __Http- needs Secure + HttpOnly, __Host-Http- the __Host- rules too" {
+    var j = Jar.init(testing.allocator, undefined, .{});
+    defer j.deinit();
+    const url = "https://www.example.com/";
+    try j.setCookieAt(u(url), "__Http-a=1; Secure", t0); // no HttpOnly
+    try j.setCookieAt(u(url), "__Http-a=1; HttpOnly", t0); // no Secure
+    try j.setCookieAt(u(url), "__hTTP-a=1; Secure", t0);
+    try j.setCookieAt(u(url), "__Host-Http-h=1; Secure; Path=/", t0); // no HttpOnly
+    try j.setCookieAt(u(url), "__Host-Http-h=1; HttpOnly; Path=/", t0); // no Secure
+    try j.setCookieAt(u(url), "__Host-Http-h=1; Secure; HttpOnly", t0); // no Path
+    try j.setCookieAt(u(url), "__Host-Http-h=1; Secure; HttpOnly; Path=/app", t0);
+    try j.setCookieAt(u(url), "__host-http-h=1; Secure; Path=/", t0);
+    try testing.expectEqual(@as(usize, 0), j.count());
+    try j.setCookieAt(u(url), "__Http-a=1; Secure; HttpOnly; Path=/app", t0); // any Path for __Http-
+    try testing.expectEqual(@as(usize, 1), j.count());
+    try j.setCookieAt(u(url), "__Host-Http-h=1; Secure; HttpOnly; Path=/", t0);
+    try testing.expectEqual(@as(usize, 2), j.count());
 }
 
 test "name prefixes (6265bis 4.1.3): __Secure- needs Secure, __Host- needs Secure + host-only + explicit Path=/" {

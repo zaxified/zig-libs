@@ -235,6 +235,13 @@ pub const Value = union(enum) {
 /// to be (string bytes are borrowed from `v`, so `v`'s backing memory must
 /// outlive the render).
 pub fn from(arena: std.mem.Allocator, v: anytype) Error!Value {
+    return fromDepth(arena, v, 0);
+}
+
+/// `depth`: a Zig type that holds itself (a tree node with a slice of nodes) is
+/// data too, and may be deep or, through pointers, a cycle.
+fn fromDepth(arena: std.mem.Allocator, v: anytype, depth: usize) Error!Value {
+    if (depth > max_value_depth) return error.OutOfRange;
     const T = @TypeOf(v);
     if (T == Value) return v;
     if (T == Str) return .{ .string = v };
@@ -245,25 +252,25 @@ pub fn from(arena: std.mem.Allocator, v: anytype) Error!Value {
         .float, .comptime_float => .{ .float = @floatCast(v) },
         .@"enum" => Value.str(@tagName(v)),
         .enum_literal => Value.str(@tagName(v)),
-        .optional => if (v) |inner| try from(arena, inner) else .none,
-        .array => try fromSlice(arena, &v),
+        .optional => if (v) |inner| try fromDepth(arena, inner, depth + 1) else .none,
+        .array => try fromSlice(arena, &v, depth),
         .pointer => |p| switch (p.size) {
             .one => switch (@typeInfo(p.child)) {
-                .array => try fromSlice(arena, @as([]const std.meta.Elem(p.child), v)),
-                else => try from(arena, v.*),
+                .array => try fromSlice(arena, @as([]const std.meta.Elem(p.child), v), depth),
+                else => try fromDepth(arena, v.*, depth + 1),
             },
-            .slice => try fromSlice(arena, v),
+            .slice => try fromSlice(arena, v, depth),
             else => error.Unsupported,
         },
         .@"struct" => |s| blk: {
             if (s.is_tuple) {
                 var items = try arena.alloc(Value, s.field_names.len);
-                inline for (s.field_names, 0..) |fname, i| items[i] = try from(arena, @field(v, fname));
+                inline for (s.field_names, 0..) |fname, i| items[i] = try fromDepth(arena, @field(v, fname), depth + 1);
                 break :blk .{ .tuple = items };
             }
             var pairs = try arena.alloc(Pair, s.field_names.len);
             inline for (s.field_names, 0..) |fname, i| {
-                pairs[i] = .{ .key = Value.str(fname), .value = try from(arena, @field(v, fname)) };
+                pairs[i] = .{ .key = Value.str(fname), .value = try fromDepth(arena, @field(v, fname), depth + 1) };
             }
             break :blk .{ .map = .{ .pairs = pairs } };
         },
@@ -271,11 +278,11 @@ pub fn from(arena: std.mem.Allocator, v: anytype) Error!Value {
     };
 }
 
-fn fromSlice(arena: std.mem.Allocator, s: anytype) Error!Value {
+fn fromSlice(arena: std.mem.Allocator, s: anytype, depth: usize) Error!Value {
     const Elem = std.meta.Elem(@TypeOf(s));
     if (Elem == u8) return Value.str(s);
     var items = try arena.alloc(Value, s.len);
-    for (s, 0..) |e, i| items[i] = try from(arena, e);
+    for (s, 0..) |e, i| items[i] = try fromDepth(arena, e, depth + 1);
     return .{ .list = items };
 }
 
@@ -817,23 +824,12 @@ pub fn compare(op: CmpOp, a: Value, b: Value) Error!bool {
             return if (op == .in) found else !found;
         },
         .eq, .ne => {
-            const e = valueEql(a, b);
+            const e = try valueEql(a, b);
             return if (op == .eq) e else !e;
         },
         else => {},
     }
-    if (a == .undef or b == .undef) return error.UndefinedValue;
-
-    const ord: std.math.Order = blk: {
-        if (isNumeric(a) and isNumeric(b)) {
-            if (a != .float and b != .float) break :blk std.math.order(asInt(a).?, asInt(b).?);
-            break :blk std.math.order(asFloat(a).?, asFloat(b).?);
-        }
-        if (a == .string and b == .string) break :blk std.mem.order(u8, a.string.bytes, b.string.bytes);
-        if (a == .list and b == .list) break :blk try orderLists(a.list, b.list);
-        if (a == .tuple and b == .tuple) break :blk try orderLists(a.tuple, b.tuple);
-        return error.TypeMismatch;
-    };
+    const ord = try order(a, b, 0);
     return switch (op) {
         .lt => ord == .lt,
         .le => ord != .gt,
@@ -843,19 +839,45 @@ pub fn compare(op: CmpOp, a: Value, b: Value) Error!bool {
     };
 }
 
-fn orderLists(a: []const Value, b: []const Value) Error!std.math.Order {
+/// The ordering behind `<` and friends, capped like `valueEql`. Lists of
+/// unequal length at every level are told apart by the equality test at once,
+/// so it is this walk that would follow them down.
+fn order(a: Value, b: Value, depth: usize) Error!std.math.Order {
+    if (depth > max_value_depth) return error.OutOfRange;
+    if (a == .undef or b == .undef) return error.UndefinedValue;
+
+    return blk: {
+        if (isNumeric(a) and isNumeric(b)) {
+            if (a != .float and b != .float) break :blk std.math.order(asInt(a).?, asInt(b).?);
+            break :blk std.math.order(asFloat(a).?, asFloat(b).?);
+        }
+        if (a == .string and b == .string) break :blk std.mem.order(u8, a.string.bytes, b.string.bytes);
+        if (a == .list and b == .list) break :blk try orderLists(a.list, b.list, depth);
+        if (a == .tuple and b == .tuple) break :blk try orderLists(a.tuple, b.tuple, depth);
+        return error.TypeMismatch;
+    };
+}
+
+fn orderLists(a: []const Value, b: []const Value, depth: usize) Error!std.math.Order {
     var i: usize = 0;
     while (i < a.len and i < b.len) : (i += 1) {
-        if (valueEql(a[i], b[i])) continue;
-        return if (try compare(.lt, a[i], b[i])) .lt else .gt;
+        if (try valueEql(a[i], b[i])) continue;
+        return if (try order(a[i], b[i], depth + 1) == .lt) .lt else .gt;
     }
     return std.math.order(a.len, b.len);
 }
 
 /// Python `==`. Numbers compare across int/float/bool; everything else must
 /// match in kind. Two undefineds are equal (mirroring `Undefined.__eq__`),
-/// and an undefined equals nothing else.
-pub fn valueEql(a: Value, b: Value) bool {
+/// and an undefined equals nothing else. Like the other walkers it stops at
+/// `max_value_depth` (`error.OutOfRange`): a template can build a value deep
+/// enough to overflow the stack.
+pub fn valueEql(a: Value, b: Value) Error!bool {
+    return eqlDepth(a, b, 0);
+}
+
+fn eqlDepth(a: Value, b: Value, depth: usize) Error!bool {
+    if (depth > max_value_depth) return error.OutOfRange;
     if (a == .undef or b == .undef) return a == .undef and b == .undef;
     if (isNumeric(a) and isNumeric(b)) {
         if (a != .float and b != .float) return asInt(a).? == asInt(b).?;
@@ -864,9 +886,9 @@ pub fn valueEql(a: Value, b: Value) bool {
     return switch (a) {
         .none => b == .none,
         .string => |s| b == .string and std.mem.eql(u8, s.bytes, b.string.bytes),
-        .list => |l| b == .list and listEql(l, b.list),
-        .tuple => |l| b == .tuple and listEql(l, b.tuple),
-        .map => |m| b == .map and pairsEql(m.pairs, b.map.pairs),
+        .list => |l| b == .list and try listEql(l, b.list, depth),
+        .tuple => |l| b == .tuple and try listEql(l, b.tuple, depth),
+        .map => |m| b == .map and try pairsEql(m.pairs, b.map.pairs, depth),
         .namespace => |n| b == .namespace and n == b.namespace,
         .loop => |l| b == .loop and l == b.loop,
         .gadget => |g| b == .gadget and g == b.gadget,
@@ -876,20 +898,20 @@ pub fn valueEql(a: Value, b: Value) bool {
     };
 }
 
-fn listEql(a: []const Value, b: []const Value) bool {
+fn listEql(a: []const Value, b: []const Value, depth: usize) Error!bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!valueEql(x, y)) return false;
+    for (a, b) |x, y| if (!try eqlDepth(x, y, depth + 1)) return false;
     return true;
 }
 
-fn pairsEql(a: []const Pair, b: []const Pair) bool {
+fn pairsEql(a: []const Pair, b: []const Pair, depth: usize) Error!bool {
     if (a.len != b.len) return false;
     // Python dict equality ignores order.
     for (a) |p| {
         var found = false;
         for (b) |q| {
-            if (valueEql(p.key, q.key)) {
-                if (!valueEql(p.value, q.value)) return false;
+            if (try eqlDepth(p.key, q.key, depth + 1)) {
+                if (!try eqlDepth(p.value, q.value, depth + 1)) return false;
                 found = true;
                 break;
             }
@@ -998,15 +1020,15 @@ pub fn contains(haystack: Value, needle: Value) Error!bool {
             break :blk findFrom(s.bytes, 0, needle.string.bytes) != null;
         },
         .list, .tuple => |l| blk: {
-            for (l) |e| if (valueEql(e, needle)) break :blk true;
+            for (l) |e| if (try valueEql(e, needle)) break :blk true;
             break :blk false;
         },
         .map => |m| blk: {
-            for (m.pairs) |p| if (valueEql(p.key, needle)) break :blk true;
+            for (m.pairs) |p| if (try valueEql(p.key, needle)) break :blk true;
             break :blk false;
         },
         .namespace => |ns| blk: {
-            for (ns.pairs.items) |p| if (valueEql(p.key, needle)) break :blk true;
+            for (ns.pairs.items) |p| if (try valueEql(p.key, needle)) break :blk true;
             break :blk false;
         },
         .undef => error.UndefinedValue,

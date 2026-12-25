@@ -554,7 +554,11 @@ before the error is returned. A transport that ends before the handshake or mid-
 that may park while sending (fibers of one thread, an HTTP/2 stream per fiber) need a `Connection.Guard` (a mutex that
 parks): it is held wherever the connection changes or sends its output and released while a read waits. Writers are still
 serialised among themselves, there is one reader, `deinit` comes after every fiber is done with the connection, and `err`
-holds whichever side's error came last. The guard does not make the connection safe across threads (`src/connection.zig`).
+holds whichever side's error came last. The guard does not make `writer()` safe across threads, because it buffers without
+calling in: where writers run on other threads than the reader, they use `append` (buffers with the guard held), `flush` and
+`writeAll` (test `append: a writer on one thread and the reader on another…`). The guard is held while a send waits, so nothing
+is read then: a client on one blocking thread that writes on and on before it reads stops both sides until the
+transport's write fails (give it a time limit; without one it does not end).
 
 RFC 8446 §5, record layer over a byte stream:
 

@@ -1272,3 +1272,68 @@ test "sweep: a needle that nearly matches at every position (count, find, in, re
     defer gpa.free(hit);
     try testing.expectEqualStrings("2|2|True|2|bb|['a', 'b', '', 'c']|baab|['a', 'b', '', 'c']|['', 'a']", hit);
 }
+
+/// 300 levels in `a.v` and `a.w`; `a.s` and `a.t` have another length at every
+/// level (only the ordering follows those down); `a.k` and `a.m` are tuples.
+const deep_build = "{% set a = namespace(v=[1], w=[1], s=[1], t=[1], k=(1,), m=(1,)) %}{% for i in range(300) %}" ++
+    "{% set a.v = [a.v] %}{% set a.w = [a.w] %}{% set a.s = [a.s] %}{% set a.t = [a.t, 0] %}" ++
+    "{% set a.k = (a.k,) %}{% set a.m = (a.m,) %}{% endfor %}";
+
+fn expectTooDeep(use: []const u8) !void {
+    const source = try std.mem.concat(testing.allocator, u8, &.{ deep_build, use });
+    defer testing.allocator.free(source);
+    const got = jinja.renderAlloc(testing.allocator, source, .{ .map = .{ .pairs = &.{} } }, .{}, null);
+    if (got) |out| testing.allocator.free(out) else |_| {}
+    errdefer std.debug.print("use: {s}\n", .{use});
+    try testing.expectError(error.OutOfRange, got);
+}
+
+test "too deep: equality and membership" {
+    // A million levels of this was a stack overflow; 300 is past the cap.
+    try expectTooDeep("{{ a.v == a.w }}");
+    try expectTooDeep("{{ a.v != a.w }}");
+    try expectTooDeep("{{ a.v is eq(a.w) }}");
+    try expectTooDeep("{{ a.v in [a.w] }}");
+    try expectTooDeep("{{ [a.v].count(a.w) }}");
+    try expectTooDeep("{{ [a.v].index(a.w) }}");
+    try expectTooDeep("{{ {a.k: 1}.get(a.m) }}");
+    try expectTooDeep("{{ {a.k: 1}[a.m] }}");
+}
+
+test "too deep: ordering" {
+    try expectTooDeep("{{ a.v < a.w }}");
+    try expectTooDeep("{{ a.s < a.t }}");
+    try expectTooDeep("{{ a.s is gt(a.t) }}");
+}
+
+test "too deep: unique" {
+    try expectTooDeep("{{ [a.v, a.w]|unique|list|length }}");
+    try expectTooDeep("{{ [a.v]|unique|list|length }}");
+}
+
+test "too deep: printing and serialising" {
+    try expectTooDeep("{{ a.v }}");
+    try expectTooDeep("{{ a.v|string }}");
+    try expectTooDeep("{{ a.v|tojson }}");
+    try expectTooDeep("{{ a.v|pprint }}");
+    // Sorting the keys of a mapping walked them before anything refused them.
+    try expectTooDeep("{{ {a.k: 1, a.m: 2}|pprint }}");
+}
+
+test "too deep: a Zig value that holds itself" {
+    const Node = struct { kids: []const @This() };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var nodes: [200]Node = undefined;
+    nodes[0] = .{ .kids = &.{} };
+    for (1..nodes.len) |i| nodes[i] = .{ .kids = nodes[i - 1 ..][0..1] };
+    // Each node is a mapping holding a list: two levels.
+    try testing.expectError(error.OutOfRange, jinja.valueFrom(arena_state.allocator(), nodes[nodes.len - 1]));
+    _ = try jinja.valueFrom(arena_state.allocator(), nodes[100]);
+}
+
+test "a shallow structure compares and sorts as before" {
+    const out = try jinja.renderAlloc(testing.allocator, "{{ [[[1]]] == [[[1]]] }} {{ [[2], [1, 0]] < [[2], [1]] }} {{ {(2,): 1, (1, 5): 2, (1,): 3}|pprint }}", .{ .map = .{ .pairs = &.{} } }, .{}, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("True False {(1,): 3, (1, 5): 2, (2,): 1}", out);
+}

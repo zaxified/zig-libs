@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const zstd = @import("root.zig");
+const long = @import("test_long.zig");
 const literals = @import("literals.zig");
 const huf = @import("huf.zig");
 const sequences = @import("sequences.zig");
@@ -271,7 +272,10 @@ test "superblocks into a stable output buffer: at every room near a sub-block's 
             var blk_buf: [64][2]usize = undefined;
             const blks = blocks(full, &blk_buf);
             try std.testing.expect(blks.len > 4); // sub-blocks are there
-            for (blks) |b| {
+            for (blks, 0..) |b, b_i| {
+                // Short run: the first sub-block (the table description), the
+                // second (repeat mode), a middle one and the last.
+                if (!long.on() and b_i > 1 and b_i != blks.len / 2 and b_i != blks.len - 1) continue;
                 const edges = [_][2]usize{ .{ b[0], b[0] + @min(b[1], 160) }, .{ b[0] + b[1] -| 24, b[0] + b[1] + 8 } };
                 for (edges) |e| for (e[0]..e[1]) |room| {
                     errdefer std.debug.print("kind {d} level {d} room {d}\n", .{ kind, level, room });

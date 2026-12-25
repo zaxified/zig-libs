@@ -153,7 +153,10 @@ dropped an entry). Delta mutation of the changed lines: 9 of 9 killed.
 
 ## Backlog / deferred
 
-Nothing open.
+- **A cancel of the calling task does not interrupt a call** (found 2026-12-25): the client reads, the accept
+  loops and their `poll` are raw system calls, which `std.Io` cannot cancel; a blocked call ends at its deadline
+  or with the peer, and the request stays pending. It would take reading, accepting and waiting through `std.Io`
+  operations instead of `std.os.linux`. Size: M.
 
 ## Roadmap
 

@@ -422,6 +422,39 @@ and our output (every NaN kept) is what it was before. A NaN inside a list or ma
 is still looked up: such items hash alike and are never equal, so n of them cost
 n^2/2 comparisons (context data only: JSON has no NaN).
 
+### 6.4 Step budget (D28)
+
+`Options.max_steps` (default null) bounds the work of one render; past it the render fails with
+`error.StepBudgetExceeded` and the diagnostic says so. The role is minijinja's fuel (read in minijinja 3.1.0,
+`vm/fuel.rs` and `Environment::set_fuel`): one fuel per instruction, one per 64 bytes of data produced or
+processed, items and sort comparisons at fractions of a fuel. This module walks a tree, so its unit is its own and
+the numbers of the two do not compare. One step is:
+
+- one statement rendered (text included) or one expression node evaluated, one loop iteration (the `if` filter
+  of a `for` counts each item once more), one filter applied, one test or macro or function called back by a
+  filter or host function, one template name an `include` asks the loader for;
+- one item of a list, tuple or mapping that an operation walks or builds (`range`, repetition, `*`/`**`
+  arguments, a string's characters when they are split apart, `import`'s scope copy);
+- 64 bytes of text read or written, rounded down per operation (output and captured output, loaded template
+  source).
+
+What a filter is charged: the deep weight of its input and arguments (everything they hold), then the shallow
+weight of its result; `length`, `count`, `first`, `last`, `default`, `d` and `random` only look at the value and
+pay for a string input. A test that only looks at the kind pays nothing; the others, the comparison operators,
+`in`, list methods and `loop.changed` pay the deep weight of what they walk. Lookups in a mapping are linear, so
+they cost `len / 64`; matching two mappings and building a namespace are quadratic and cost `len² / 64`. The deep
+weight is charged while walking, so a structure that holds itself twice at every level ends with the budget
+instead of after 2^n comparisons; deeper than `max_value_depth` it is `error.OutOfRange`.
+
+Choices: **one step per item, not per comparison**, also for `sort`: the factor left out is log n. **Charged after**
+the operation, except `range` and repetition, whose size is known first: one operation is bounded by the caps of
+§6 and `max_render_bytes`, so the overshoot is at most one of them. **Sticky**: once out, the render's result is
+`error.StepBudgetExceeded` whatever a host function did with the error from `Ctx.call`; no tag or filter of the
+template catches errors. **Read back** through `Diagnostic.steps` (per render, so a shared `Environment` stays
+immutable), as minijinja's `State::fuel_levels`. **Not measured:** the time inside a host function, filter or test
+beyond its arguments and result, and compiling the entry template. Off, the cost is a subtraction from a budget
+that cannot run out at each step and a flag test where a value would be weighed.
+
 ## Verification
 
 The anchor is **Python Jinja2 3.1.6**, the reference implementation, and the
@@ -613,11 +646,15 @@ template size is not limited; only depth is.
 It bounds the **syntax** tree, and nothing else. The depth of a `Value` is a
 separate quantity: a template can build one at render time
 (`{% set ns.v = [ns.v] %}` in a loop) and a caller can hand one in as context
-(`valueFromJson` over nested JSON). The three walkers over a value —
-`strTo`/`reprTo`, `tojson`'s `jsonWrite`, and `fromJson` itself — recursed over
-that depth with nothing stopping them, and 70 000 levels from a 103-byte
-template was a SIGSEGV in ReleaseFast. `value.max_value_depth` (256) bounds all
-three as `error.OutOfRange`.
+(`valueFromJson` over nested JSON). Every walker over a value recurses over
+that depth, so every one stops at `value.max_value_depth` (256) with
+`error.OutOfRange` (Python raises `RecursionError`): `strTo`/`reprTo`, `tojson`,
+`pprint` (its text and its sorting of keys), `valueEql` (so `==`, `in`, the list
+and mapping methods, `loop.changed`), the ordering operators, `unique`'s hash,
+the step budget's weighing, `valueFrom` and `valueFromJson`. 70 000 levels from a
+103-byte template were a SIGSEGV in ReleaseFast through the first of these
+(2026-09) and through comparison (2026-12-25). A new function that recurses over
+a `Value` takes the same limit. Freeing does not recurse (one arena).
 
 Escaping is a policy the caller sets, not a guess: with `autoescape = false` the
 module never escapes anything, and with it on the safe bit is the only way to
@@ -804,19 +841,15 @@ Nothing open.
   collection (`montint` is modular arithmetic), so it needs a decision on where one would live; waits for it.
   Project size: a bignum `Value` kind and every integer filter, plus a general bignum module that does not exist yet (weeks); needs a decision where the bignum lives.
 
-- **A step budget for rendering** (as minijinja's fuel). Allocation is bounded (`max_alloc`, `max_items`, the render
-  budget), time is not: nested `for` loops over two `range(4000000)` lists run about 1e13 iterations. Needs a step
-  counter in `render.zig`, an `Options` field and an error, so it is an API addition that waits for a consumer
-  rendering templates it did not write; until then such a template must be run under the caller's own time limit.
-  Size: S to M.
-
 ## No-panic sweep 2026-12-22
 
 Every pub entry point (`Environment.compile`/`render`/`renderAlloc`, the loader, `valueFrom`, every filter,
 test and string method reached from a template) was read for `assert`/`unreachable` on template or context data,
 unchecked casts, input-driven allocation or recursion without a cap, and time that grows faster than the input.
-None of the first three exists on a reachable path (`pySlice`, `range`, `**`, `round`, `int(base)`, `batch`,
-`center`, `indent`, `lipsum` and the lexer scans are all bounded or checked). Five MED findings of the last kind
+None of the first three was found on a reachable path (`pySlice`, `range`, `**`, `round`, `int(base)`, `batch`,
+`center`, `indent`, `lipsum` and the lexer scans are all bounded or checked). **Wrong about recursion, corrected
+2026-12-25:** value comparison, ordering, `unique`'s hash, `pprint`'s key sorting and `valueFrom` recursed over a
+value's depth with no cap, and a template could overflow the stack with them (§8, CHANGELOG). Five MED findings of the last kind
 were fixed; the first is shown by a test that never finished before the fix (pre-fix runs: the filtered suite
 hit a 900 s limit, the repeat test a 90 s one; after the fix the whole suite takes ~12 s). Sizes are chosen so the
 old code took minutes, no test bounds a time from above.

@@ -338,6 +338,144 @@ fn placeHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     }
 }
 
+fn invertHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const sane = src.value(bool);
+    const lo: i128 = if (sane) @as(i128, src.valueRangeAtMost(i32, -100_000, 100_000)) * pow10(src.valueRangeAtMost(u8, 6, 12)) else drawRaw(S, src);
+    const hi: i128 = if (sane) @as(i128, src.valueRangeAtMost(i32, -100_000, 100_000)) * pow10(src.valueRangeAtMost(u8, 6, 12)) else drawRaw(S, src);
+    const from: f64 = if (sane) @floatFromInt(src.valueRangeAtMost(i16, -4000, 4000)) else drawFloat(S, src);
+    const to: f64 = if (sane) @floatFromInt(src.valueRangeAtMost(i16, -4000, 4000)) else drawFloat(S, src);
+    const x: f64 = if (sane) @floatFromInt(src.valueRangeAtMost(i16, -8000, 8000)) else drawFloat(S, src);
+    const l: cs.Linear = .{ .lo = .{ .raw = lo }, .hi = .{ .raw = hi }, .from = from, .to = to };
+    const places: ?u8 = if (src.value(bool)) src.value(u8) else null;
+    const clamp = src.value(bool);
+    const v = l.invert(x, .{ .places = places, .clamp = clamp }) catch |err| {
+        try ensure(!sane or err == error.Overflow);
+        return;
+    };
+    if (places) |p| try ensure(@rem(v.raw, pow10(@intCast(Decimal.scale - @min(p, Decimal.scale)))) == 0);
+    if (sane and from != to) {
+        const unit: i128 = pow10(@intCast(Decimal.scale - if (places) |p| @min(p, Decimal.scale) else cs.ticks(l.lo, l.hi, 10, .{}).places()));
+        if (clamp) try ensure(@as(i256, v.raw) >= @min(lo, hi) - unit and @as(i256, v.raw) <= @max(lo, hi) + unit);
+        // The answer is within half a unit (and the float error) of the line.
+        if (!clamp) {
+            const t = (x - from) / (to - from);
+            const line = @as(f64, @floatFromInt(lo)) + t * @as(f64, @floatFromInt(hi - lo));
+            const slack = @as(f64, @floatFromInt(unit)) * 0.5 + (@abs(line) + @abs(@as(f64, @floatFromInt(lo)))) * 1e-12;
+            try ensure(@abs(@as(f64, @floatFromInt(v.raw)) - line) <= slack);
+        }
+        driver.hit("inverted");
+    }
+}
+
+fn roundBandHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const sane = src.value(bool);
+    const from: f64 = if (sane) @floatFromInt(src.valueRangeAtMost(i16, -4000, 4000)) else drawFloat(S, src);
+    const to: f64 = if (sane) @floatFromInt(src.valueRangeAtMost(i16, -4000, 4000)) else drawFloat(S, src);
+    const inner: f64 = if (sane) @as(f64, @floatFromInt(src.valueRangeAtMost(u8, 0, 100))) / 100 else drawFloat(S, src);
+    const outer: f64 = if (sane) @as(f64, @floatFromInt(src.valueRangeAtMost(u8, 0, 30))) / 10 else drawFloat(S, src);
+    const alignment: f64 = if (sane) @as(f64, @floatFromInt(src.valueRangeAtMost(u8, 0, 100))) / 100 else drawFloat(S, src);
+    const n: usize = if (sane) src.valueRangeAtMost(u8, 0, 60) else @intCast(src.value(u64));
+    const b = cs.Band.initRound(n, from, to, inner, outer, alignment);
+    _ = b.pos(@intCast(src.value(u64)));
+    if (b.hit(drawFloat(S, src))) |k| try ensure(k < n);
+    if (sane and n > 0) {
+        try ensure(b.step == @floor(b.step) and b.width == @floor(b.width) and b.start == @floor(b.start));
+        const lo = @min(from, to);
+        const hi = @max(from, to);
+        for (0..n) |k| {
+            const at = b.pos(k);
+            // Rounding the first edge and the width can pass the ends by one.
+            try ensure(at >= lo - 1 and at + b.width <= hi + 1);
+        }
+        driver.hit("round-band");
+    }
+}
+
+fn drawClock(comptime S: type, src: *S) cs.Date {
+    var d = drawDate(S, src);
+    const wild = src.valueRangeAtMost(u8, 0, 19) == 0;
+    d.hour = if (wild) src.value(u32) else src.valueRangeAtMost(u32, 0, 23);
+    d.minute = if (wild) src.value(u32) else src.valueRangeAtMost(u32, 0, 59);
+    d.second = if (wild) src.value(u32) else src.valueRangeAtMost(u32, 0, 59);
+    d.nanosecond = if (wild) src.value(u32) else if (src.value(bool)) 0 else src.valueRangeAtMost(u32, 0, 999_999_999);
+    return d;
+}
+
+fn clockHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const from = drawClock(S, src);
+    var to = drawClock(S, src);
+    if (isDay(from) and src.value(bool)) {
+        to = datefmt.epochDayToYmd(dayOf(from) + src.valueRangeAtMost(i32, -2, 2));
+        to.hour = src.valueRangeAtMost(u32, 0, 23);
+        to.minute = src.valueRangeAtMost(u32, 0, 59);
+    }
+    const want = drawWant(S, src);
+    const finest = src.value(cs.ClockUnit);
+    const chosen = cs.clockStep(from, to, want, finest) catch |err| {
+        try ensure(err == error.InvalidDate);
+        try ensure(std.meta.isError(cs.seconds(from)) or std.meta.isError(cs.seconds(to)));
+        return;
+    };
+    const step: cs.ClockStep = if (chosen) |c| blk: {
+        try ensure(@backingInt(c.unit) >= @backingInt(finest) and c.every >= 1);
+        break :blk c;
+    } else .{ .unit = src.value(cs.ClockUnit), .every = src.value(u8) };
+    var it = cs.clockTicks(from, to, step) catch |err| {
+        try ensure(err == error.TooMany);
+        driver.hit("clock-too-many");
+        return;
+    };
+    const count = it.count();
+    try ensure(count <= cs.max_periods);
+    if (chosen != null) try ensure(count <= 3 * std.math.clamp(want, 1, cs.max_want) + 2);
+    const a = (try cs.seconds(from)).raw;
+    const b = (try cs.seconds(to)).raw;
+    const len: i128 = @as(i128, @max(1, step.every)) * (if (step.unit == .second) 1 else if (step.unit == .minute) 60 else @as(i128, 3600));
+    var prev: ?i128 = null;
+    var seen: u32 = 0;
+    while (it.next()) |d| : (seen += 1) {
+        const at = (try cs.seconds(d)).raw;
+        try ensure(at >= @min(a, b) and at <= @max(a, b));
+        try ensure(@rem(@mod(@divExact(at, one), 86400), len) == 0);
+        if (prev) |p| try ensure(if (b < a) p > at else p < at);
+        prev = at;
+    }
+    try ensure(seen == count);
+    if (count > 1) driver.hit("clock");
+}
+
+fn logHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const a = if (src.value(bool)) drawRaw(S, src) else @as(i128, src.valueRangeAtMost(i32, 1, 100_000)) * pow10(src.valueRangeAtMost(u8, 0, 30));
+    const b = if (src.value(bool)) drawRaw(S, src) else a +| @as(i128, src.valueRangeAtMost(i32, -100_000, 100_000)) * pow10(src.valueRangeAtMost(u8, 0, 14));
+    const want = drawWant(S, src);
+    const l: cs.Log = .{ .lo = .{ .raw = a }, .hi = .{ .raw = b }, .from = 0, .to = 100 };
+    if (l.pos(.{ .raw = drawRaw(S, src) })) |y| try ensure(a > 0 and b > 0 and !std.math.isNan(y));
+    const t = cs.logTicks(.{ .raw = a }, .{ .raw = b }, want) catch |err| {
+        try ensure(err == error.NotPositive and (a <= 0 or b <= 0));
+        return;
+    };
+    try ensure(a > 0 and b > 0);
+    const w: u32 = @min(want, cs.max_want);
+    try ensure(t.count() <= @max(2 * w + 2, 9 * 39));
+    var prev: i128 = 0;
+    for (0..t.count()) |i| {
+        const v = t.at(@intCast(i)).raw;
+        try ensure(v >= @min(a, b) and v <= @max(a, b));
+        if (i != 0) try ensure(if (b > a) v > prev else v < prev);
+        try ensure(@rem(v, pow10(@as(u8, Decimal.scale) - t.places(@intCast(i)))) == 0);
+        prev = v;
+    }
+    switch (t.shape) {
+        .within => if (t.count() > 0) driver.hit("within"),
+        .powers => driver.hit("powers"),
+        .linear => driver.hit("linear"),
+    }
+}
+
 fn handHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     _ = gpa;
     const s: cs.Step = .{
@@ -369,6 +507,10 @@ const harnesses = .{
     .{ dateHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-dates", .scale = 4 } },
     .{ placeHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-places" } },
     .{ handHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-hand" } },
+    .{ invertHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-invert" } },
+    .{ roundBandHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-round-band" } },
+    .{ clockHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-clock" } },
+    .{ logHarness, .{ .prefix = "CHARTSCALE_FUZZ", .name = "chartscale-log" } },
 };
 
 test "fuzz driver: CHARTSCALE_FUZZ" {

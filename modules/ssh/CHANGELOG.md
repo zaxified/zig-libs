@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: a `HostKey.ed25519` assembled by hand from the public and secret halves of two pairs panicked at the server's first signature. `serverHandshake` (and `accept`) now refuses the configuration with `error.UnsupportedAlgorithm` before any byte is sent, the same for an `rsa` key whose `public_key` is not the secret key's. Keys loaded with `fromOpenSSH` were never affected. No signature changes. Since tag 2026-08-14.
 - **2026-12-25** — **ADDITIVE:** `knownhosts.preferKnown` puts the host-key algorithms `known_hosts` can vouch for at the head of a client's list
   (OpenSSH's ordering, Go's `KeyError.Want` use), so a server with several keys shows one the file knows.
 - **2026-12-25** — **ADDITIVE:** the key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042), client and server, not offered
@@ -20,6 +21,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   answer it SSH_MSG_UNIMPLEMENTED and go on, as OpenSSH's `sshd` does; after authentication nothing changes. New field `transport.Transport.refuse_peer_rekey`.
   A client here whose own `rekey()` (or `rekey_limit_*`) is refused this way goes on under the current keys (`kex_count` does not move) instead of waiting
   for a KEXINIT that never comes.
+- **2026-12-25** — BEHAVIOURAL: while a server refuses a client's re-exchange (before authentication), a key exchange message is answered SSH_MSG_UNIMPLEMENTED as
+  well, instead of ending the connection with `ProtocolError`. That is the guessed first packet a client may send behind its KEXINIT (`first_kex_packet_follows`),
+  which OpenSSH's `sshd` answers the same way.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probes of the handshake look for the keys of the cipher in use, not for the whole
   cipher state, whose unused part is undefined. A new test: the client's exponent in the
   fixed-group exchanges comes from the entropy source and is never zero. Tests only.

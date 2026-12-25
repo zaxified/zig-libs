@@ -144,6 +144,55 @@ test "unstable matches the model: 204-byte struct (fallback small sort)" {
     try sweep(Huge);
 }
 
+/// A sorted (or descending) head followed by noise: the head-and-tail path,
+/// with tails short enough for the stack buffer and long enough to be split.
+fn headTailSweep(comptime T: type) !void {
+    var prng = std.Random.DefaultPrng.init(0x7a11);
+    const r = prng.random();
+    const gpa = testing.allocator;
+    for ([_]usize{ 21, 40, 100, 1000, 4097, 20_000 }) |n| {
+        const buf = try gpa.alloc(T, n);
+        defer gpa.free(buf);
+        for ([_]usize{ 1, 2, 7, n / 100, n / 8, n / 2 - 1, n / 2, n / 2 + 1 }) |tail| {
+            if (tail == 0 or tail >= n) continue;
+            for ([_]bool{ false, true }) |down| {
+                // Keys spread over the head's range, so tail elements land
+                // everywhere in it, with duplicates of head keys.
+                for (buf, 0..) |*x, i| {
+                    const k: u64 = if (i >= n - tail) r.uintLessThan(u64, n) else if (down) n - i else i;
+                    x.* = make(T, k);
+                }
+                try checkAgainstModel(T, gpa, buf);
+            }
+        }
+    }
+}
+
+test "unstable: a sorted head with a short tail is merged, every element size" {
+    try headTailSweep(u8);
+    try headTailSweep(u64);
+    try headTailSweep(Ip17);
+    try headTailSweep(Big);
+    try headTailSweep(Huge);
+}
+
+test "unstable's in-place merge keeps the elements under a lying comparator" {
+    var prng = std.Random.DefaultPrng.init(0x11a3);
+    var data_rng = std.Random.DefaultPrng.init(0xda7b);
+    const gpa = testing.allocator;
+    const in = try gpa.alloc(u64, 6000);
+    defer gpa.free(in);
+    fill(u64, in, .random, data_rng.random());
+    for ([_]usize{ 1, 500, 600, 3000, 5400, 5999 }) |mid| {
+        const v = try gpa.dupe(u64, in);
+        defer gpa.free(v);
+        var calls: usize = 0;
+        const U = @import("unstable.zig").Unstable(u64, Liar, Liar.lessT(u64));
+        U.mergeInPlace(v.ptr, mid, v.len, .{ .r = &prng, .calls = &calls });
+        try expectSameMultiset(u64, gpa, in, v);
+    }
+}
+
 test "unstable on a zero-sized type is a no-op" {
     var v: [5]void = @splat({});
     sort.unstable(void, &v, {}, struct {

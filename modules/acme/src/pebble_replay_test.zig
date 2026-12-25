@@ -372,6 +372,9 @@ test "Pebble replay: the client reaches Pebble's outcome on Pebble's own answers
     bad_nonces += try replayScenario("rsa", &.{"r.test"}, .http_01, .{ .issued = &.{"r.test"} });
     bad_nonces += try replayScenario("ip-http01", &.{"127.0.0.1"}, .http_01, .{ .issued = &.{"127.0.0.1"} });
     bad_nonces += try replayScenario("ip-tlsalpn01", &.{"127.0.0.1"}, .tls_alpn_01, .{ .issued = &.{"127.0.0.1"} });
+    // 2026-12-25: an ML-DSA-65 leaf, and an account whose key is ML-DSA-65.
+    bad_nonces += try replayScenario("mldsa65", &.{"m.test"}, .http_01, .{ .issued = &.{"m.test"} });
+    bad_nonces += try replayScenario("account-mldsa65", &.{"k.test"}, .http_01, .{ .issued = &.{"k.test"} });
     // Pebble rejected some nonces (PEBBLE_WFE_NONCEREJECT=15 in tools/pebble.sh)
     // and the client retried through every one of them.
     try testing.expect(bad_nonces >= 1);

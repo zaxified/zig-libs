@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX:** a descriptor listed in `Spec.pass_fds` that is not open is `error.Unexpected` whatever its number. Before, a closed number that one of the spawner's own pipes took (error pipe, capture pipes) passed the check and the child got that pipe under it.
 - **2026-12-25** — **ADDITIVE:** `Spec.no_new_privs`, `Spec.landlock_ruleset_fd` and `Spec.landlock_restrict_flags` confine the child (Linux x86-64/aarch64), for instance with a `sandbox.Ruleset`. Where the spawn goes through `std.process.spawn` they are `error.OperationUnsupported`.
 - **2026-12-25** — **ADDITIVE:** `Spec.setsid`, `Spec.umask` and `Spec.parent_death_signal` (Linux x86-64/aarch64). Where the spawn goes through `std.process.spawn` they are `error.OperationUnsupported`.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the last 62 open mutants of the whole-module mutation run (error-name mappings, PATH-search precedence, `SIG_IGN` across exec, `.ignore` per stream, the capture deadline and its grace, reaping after a failed run, the line framer); no production line changed.

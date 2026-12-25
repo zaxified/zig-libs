@@ -775,7 +775,7 @@ pub fn lookupIp(r: *Resolver, name_in: []const u8) Error!Lookup(netaddr.Ip) {
     }
 
     if (r.options.use_hosts) hosts: {
-        const content = r.readHosts() orelse break :hosts;
+        const content = (try r.readHosts()) orelse break :hosts;
         defer r.gpa.free(content);
         var ips: [16]netaddr.Ip = undefined;
         const n = config.hostsIpsForName(content, name, &ips);
@@ -1082,7 +1082,7 @@ pub fn reverse(r: *Resolver, ip: netaddr.Ip) Error!Lookup([]const u8) {
     defer r.endCall(owns_call);
 
     if (r.options.use_hosts) hosts: {
-        const content = r.readHosts() orelse break :hosts;
+        const content = (try r.readHosts()) orelse break :hosts;
         defer r.gpa.free(content);
         var name_buf: [message.max_name_text_len]u8 = undefined;
         if (config.hostsNameForIp(content, ip, &name_buf)) |name| {
@@ -2369,7 +2369,7 @@ fn ensureConfig(r: *Resolver) Error!void {
     if (r.conf != null) return;
     // Stamped BEFORE the read: a file replaced in between is seen as changed
     // by the next check (one extra reload), never as unchanged.
-    const stamp = r.confStamp();
+    const stamp = try r.confStamp();
     const text = std.Io.Dir.cwd().readFileAlloc(
         r.io,
         r.options.resolv_conf_path,
@@ -2377,6 +2377,8 @@ fn ensureConfig(r: *Resolver) Error!void {
         .limited(64 * 1024),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        // Not "unreadable": nothing is loaded, the next call reads again.
+        error.Canceled => return error.Canceled,
         else => try r.gpa.alloc(u8, 0), // unreadable → glibc-style defaults
     };
     r.conf_text = text;
@@ -2401,8 +2403,11 @@ const ConfStamp = struct {
 };
 
 /// Null when resolv.conf cannot be stat'ed (missing: glibc-style defaults).
-fn confStamp(r: *Resolver) ?ConfStamp {
-    const st = std.Io.Dir.cwd().statFile(r.io, r.options.resolv_conf_path, .{}) catch return null;
+fn confStamp(r: *Resolver) error{Canceled}!?ConfStamp {
+    const st = std.Io.Dir.cwd().statFile(r.io, r.options.resolv_conf_path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
     return .{ .inode = st.inode, .size = st.size, .mtime_ns = st.mtime.nanoseconds };
 }
 
@@ -2417,20 +2422,26 @@ fn refreshConfig(r: *Resolver) void {
     if (r.conf == null) return; // never read yet: the first use reads it
     const now = std.Io.Clock.Timestamp.now(r.io, .awake);
     if (r.conf_checked) |t| if (t.durationTo(now).raw.toMilliseconds() < every) return;
+    // Nothing to report a cancel with here: it goes back to the task, and the
+    // copy that was loaded stays.
+    const stamp = r.confStamp() catch return r.io.recancel();
     r.conf_checked = now;
-    if (ConfStamp.same(r.confStamp(), r.conf_stamp)) return;
+    if (ConfStamp.same(stamp, r.conf_stamp)) return;
     if (r.conf_text) |t| r.gpa.free(t);
     r.conf_text = null;
     r.conf = null;
 }
 
-fn readHosts(r: *Resolver) ?[]u8 {
+fn readHosts(r: *Resolver) error{Canceled}!?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(
         r.io,
         r.options.hosts_path,
         r.gpa,
         .limited(1 << 20),
-    ) catch null;
+    ) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
 }
 
 fn sortIps(ips: []netaddr.Ip) void {
@@ -2782,7 +2793,10 @@ fn dotConnect(r: *Resolver, server: netaddr.Ip) Error!*DotConn {
     var entropy: [tlsclient.Client.Options.entropy_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &entropy);
     // Key material: fail closed instead of `io.random`'s fallback.
-    io.randomSecure(&entropy) catch return error.TlsFailed;
+    io.randomSecure(&entropy) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return error.TlsFailed,
+    };
     tlsclient.Client.initInto(&c.tc, &c.sr.interface, &c.sw.interface, .{
         .host = if (strict) .{ .explicit = host } else .no_verification,
         .ca = if (strict) .{ .bundle = .{
@@ -6797,4 +6811,54 @@ test "asciiName: a lone continuation byte is invalid UTF-8, a name at the 253-by
     const want = lab63 ++ ".".* ++ lab63 ++ ".".* ++ lab63 ++ ".a".* ++ tail60;
     try testing.expectEqual(@as(usize, message.max_name_text_len), want.len);
     try testing.expectEqualStrings(&want, try r.asciiName(&input, &buf));
+}
+
+test "a canceled read of resolv.conf or hosts is error.Canceled, and nothing of it is kept" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "resolv.conf", .data = "nameserver 192.0.2.1\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hosts", .data = "192.0.2.7 h.test\n" });
+    var conf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const conf = try std.mem.print(&conf_buf, ".zig-cache/tmp/{s}/resolv.conf", .{&tmp.sub_path});
+    var hosts_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const hosts = try std.mem.print(&hosts_buf, ".zig-cache/tmp/{s}/hosts", .{&tmp.sub_path});
+
+    const Body = struct {
+        fn load(on: std.Io, path: []const u8) !void {
+            var r = Resolver.init(on, testing.allocator, .{ .resolv_conf_path = path });
+            defer r.deinit();
+            try testing.expectError(error.Canceled, r.ensureConfig());
+            try testing.expect(r.conf == null);
+            try r.ensureConfig();
+            try testing.expectEqual(1, r.conf.?.servers().len);
+        }
+        /// Loaded before: a canceled look at the file keeps the copy.
+        fn recheck(on: std.Io, path: []const u8) !void {
+            var r = Resolver.init(testing.io, testing.allocator, .{ .resolv_conf_path = path, .resolv_conf_recheck_ms = 0 });
+            defer r.deinit();
+            try r.ensureConfig();
+            const own = r.io;
+            r.io = on;
+            defer r.io = own;
+            r.refreshConfig();
+            try testing.expect(r.conf != null);
+        }
+        fn byName(on: std.Io, path: []const u8) !void {
+            var r = Resolver.init(on, testing.allocator, .{ .hosts_path = path });
+            defer r.deinit();
+            try testing.expectError(error.Canceled, r.lookupIp("h.test"));
+        }
+        fn byAddress(on: std.Io, path: []const u8) !void {
+            var r = Resolver.init(on, testing.allocator, .{ .hosts_path = path });
+            defer r.deinit();
+            try testing.expectError(error.Canceled, r.reverse(.{ .v4 = .{ 192, 0, 2, 7 } }));
+        }
+    };
+    const Stat = testkit.cancel.At("dirStatFile");
+    const Open = testkit.cancel.At("dirOpenFile");
+    try Stat.arrivesAt(0, true, Body.load, .{ Stat.io(), conf });
+    try Open.arrivesAt(0, true, Body.load, .{ Open.io(), conf });
+    try Stat.arrivesAt(0, false, Body.recheck, .{ Stat.io(), conf });
+    try Open.arrivesAt(0, true, Body.byName, .{ Open.io(), hosts });
+    try Open.arrivesAt(0, true, Body.byAddress, .{ Open.io(), hosts });
 }

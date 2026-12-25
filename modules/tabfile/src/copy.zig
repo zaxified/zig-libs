@@ -43,13 +43,21 @@ const piece = 16 * 1024;
 /// keeps its lines: line n of the copy is line n of the original (a file whose
 /// lines end in carriage returns, as old Macs wrote them, gets line feeds, also
 /// inside its quoted fields). On an error `output` is emptied, if it can be.
+///
+/// A cancel of the task ends the copy with `ReadFailed` or `WriteFailed`,
+/// `output` emptied all the same, and the request stays pending
+/// (`Io.recancel`): the task's next cancelation point gives `error.Canceled`.
 pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Options) Error!Copy {
     var unused: root.Diagnostics = .{};
     const diag = options.diagnostics orelse &unused;
     diag.* = .{};
     // Half a copy would be read as a whole table.
-    errdefer output.setLength(io, 0) catch {};
-    const size = (input.stat(io) catch return error.ReadFailed).size;
+    errdefer {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        output.setLength(io, 0) catch {};
+    }
+    const size = (input.stat(io) catch |e| return failed(io, e, error.ReadFailed)).size;
     if (size > options.max_bytes) {
         diag.limit = .file_size;
         return error.LimitExceeded;
@@ -70,9 +78,9 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
                 diag.limit = .file_size;
                 return error.LimitExceeded;
             }
-            output.writePositionalAll(io, in[0..n], at - n) catch return error.WriteFailed;
+            output.writePositionalAll(io, in[0..n], at - n) catch |e| return failed(io, e, error.WriteFailed);
         }
-        output.setLength(io, at) catch return error.WriteFailed;
+        output.setLength(io, at) catch |e| return failed(io, e, error.WriteFailed);
         result.size = at;
         return result;
     }
@@ -161,7 +169,7 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
                     from = i + encoding.replacement_char.len;
                 }
                 line +|= @intCast(std.mem.countScalar(u8, text[from..], '\n'));
-                output.writePositionalAll(io, text, result.size) catch return error.WriteFailed;
+                output.writePositionalAll(io, text, result.size) catch |e| return failed(io, e, error.WriteFailed);
                 result.size += text.len;
                 if (p.status != .output_full) break;
             }
@@ -170,7 +178,7 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
         if (mac_lines or !ends.carriageOnly()) break;
         mac_lines = true;
     }
-    output.setLength(io, result.size) catch return error.WriteFailed;
+    output.setLength(io, result.size) catch |e| return failed(io, e, error.WriteFailed);
     return result;
 }
 
@@ -237,7 +245,14 @@ const LineEnds = struct {
 };
 
 fn read(io: std.Io, file: std.Io.File, buf: []u8, at: u64) Error!usize {
-    return file.readPositionalAll(io, buf, at) catch error.ReadFailed;
+    return file.readPositionalAll(io, buf, at) catch |e| failed(io, e, error.ReadFailed);
+}
+
+/// `as` for an `std.Io` call that failed with `e`. A cancel is delivered once
+/// and `Error` has no name for it: it goes back to the task.
+pub fn failed(io: std.Io, e: anyerror, as: Error) Error {
+    if (e == error.Canceled) io.recancel();
+    return as;
 }
 
 /// A zip archive, or what Excel wrote before it: the workbook reader tells

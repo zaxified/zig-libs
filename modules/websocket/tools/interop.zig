@@ -28,6 +28,9 @@
 //!   (`http.Server` + `handshake.respondUpgraded` + `conn.Conn`, the way the web-server consumer
 //!   serves it). The judge is the same Go client against its own library's
 //!   server: same client line, same server record.
+//! - `client-h2`, `server-h2`, `client-h3`, `server-h3` (`interop_over.zig`): the
+//!   first two over RFC 8441 and RFC 9220, with coder's library over
+//!   golang.org/x/net/http2 and quic-go. The same judges.
 //! - `raw`: fixed handshake and frame bytes (valid traffic, every class of
 //!   protocol violation, handshake defects) sent to all three servers; each
 //!   server's reaction (101 or not, messages echoed, the close code) is
@@ -62,8 +65,9 @@ const handshake = websocket.handshake;
 const frame = websocket.frame;
 const deflate = websocket.deflate;
 const Conn = websocket.conn.Conn;
+const over = @import("interop_over.zig");
 
-const work_dir = ".zig-cache/interop-websocket";
+pub const work_dir = ".zig-cache/interop-websocket";
 const go_dir = "modules/websocket/tools/go_oracle";
 const frag_len = 4096;
 const capture_dir = "modules/websocket/src/testdata/interop";
@@ -209,7 +213,7 @@ fn watchdog(io: std.Io) void {
     }
 }
 
-fn caseStart(io: std.Io, id: []const u8) void {
+pub fn caseStart(io: std.Io, id: []const u8) void {
     const n = @min(id.len, wd_case.len);
     @memcpy(wd_case[0..n], id[0..n]);
     wd_case_len.store(n, .release);
@@ -220,7 +224,7 @@ fn caseStart(io: std.Io, id: []const u8) void {
 
 /// What the server handler recorded about the last connection. Cases run
 /// one at a time, so one slot does.
-const Obs = struct {
+pub const Obs = struct {
     id_buf: [96]u8 = undefined,
     id_len: usize = 0,
     line_buf: [256]u8 = undefined,
@@ -237,7 +241,7 @@ const Obs = struct {
         o.ready.store(true, .release);
     }
 
-    fn take(o: *Obs, io: std.Io, id: []const u8, arena: std.mem.Allocator) ![]const u8 {
+    pub fn take(o: *Obs, io: std.Io, id: []const u8, arena: std.mem.Allocator) ![]const u8 {
         var waited: u32 = 0;
         while (!o.ready.load(.acquire)) : (waited += 1) {
             if (waited > 5000) return "none";
@@ -364,13 +368,13 @@ fn writeFragmented(c: *Conn, body: []const u8, d: ?DeflateState, mask: ?std.Rand
     try c.writer.flush();
 }
 
-fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+pub fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
     const obs: *Obs = @ptrCast(@alignCast(req.context.?));
     const id = queryValue(req.query, "case") orelse "-";
     const path = req.path;
     const takeover = isTakeover(path);
     const deflating = std.mem.endsWith(u8, path, "deflate") or takeover;
-    const accept = handshake.acceptHandshake(req.head, .{
+    const accept = websocket.accept(req, rw, .{
         .protocols = &.{ "chat", "echo" },
         .permessage_deflate = deflating,
         .deflate_takeover = .{ .server = takeover, .client = takeover },
@@ -378,7 +382,7 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
         obs.put(id, "accept:{t}", .{err});
         return rw.writeError(400, "bad websocket handshake");
     };
-    const up = try handshake.respondUpgraded(req, rw, accept);
+    const up = accept.up;
 
     const gpa = std.heap.page_allocator;
     const msg_buf = try gpa.alloc(u8, max_msg);
@@ -435,13 +439,13 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
     }
 }
 
-fn serveWrap(s: *http.Server) void {
+pub fn serveWrap(s: *http.Server) void {
     s.serve() catch {};
 }
 
 // ── this module's client ───────────────────────────────────────────────────
 
-const Env = struct {
+pub const Env = struct {
     io: std.Io,
     arena: std.mem.Allocator,
     go_exe: []const u8,
@@ -475,7 +479,7 @@ const Impl = enum {
     }
 };
 
-fn scenarioPath(scenario: []const u8) []const u8 {
+pub fn scenarioPath(scenario: []const u8) []const u8 {
     if (std.mem.eql(u8, scenario, "deflate")) return "/deflate";
     if (std.mem.eql(u8, scenario, "frag")) return "/frag";
     if (std.mem.eql(u8, scenario, "frag-deflate")) return "/frag-deflate";
@@ -516,16 +520,25 @@ fn ourClientInner(env: *Env, port: u16, scenario: []const u8, id: []const u8) ![
     var head_buf: [4096]u8 = undefined;
     const head = try http.h1.ResponseHead.parse(try http.h1.readHead(&sr.interface, &head_buf));
     const v = try handshake.verifyResponseWith(head, &key, .{ .protocols = protocols, .permessage_deflate = offer_deflate, .deflate_takeover = want });
-    const ext: u8 = if (v.deflate != null) '1' else '0';
+    return ourScenario(env, scenario, id, &sr.interface, &sw.interface, v.protocol, v.deflate);
+}
+
+/// `ourClient` behind the opening handshake.
+pub fn ourScenario(env: *Env, scenario: []const u8, id: []const u8, in: *std.Io.Reader, out: *std.Io.Writer, protocol: ?[]const u8, params: ?deflate.Params) ![]const u8 {
+    const io = env.io;
+    const arena = env.arena;
+    const rnd = env.prng.random();
+    const takeover = isTakeover(scenario);
+    const ext: u8 = if (params != null) '1' else '0';
 
     var ds: ?DeflateState = null;
-    if (v.deflate) |dp| ds = try DeflateState.init(arena, dp);
+    if (params) |dp| ds = try DeflateState.init(arena, dp);
     const msg_buf = try arena.alloc(u8, max_msg);
     var tap_buf: [64 * 1024]u8 = undefined;
-    var tap: Tap = .init(&sr.interface, arena, &tap_buf);
+    var tap: Tap = .init(in, arena, &tap_buf);
     const tapping = env.capture and isCaptured(scenario);
     defer if (tapping) tap.save(io, id);
-    var c: Conn = try .init(.client, if (tapping) &tap.reader else &sr.interface, &sw.interface, msg_buf, .{
+    var c: Conn = try .init(.client, if (tapping) &tap.reader else in, out, msg_buf, .{
         .mask_random = rnd,
         .deflate = if (ds) |d| d.opts() else null,
         .max_frame_size = max_msg,
@@ -578,7 +591,7 @@ fn ourClientInner(env: *Env, port: u16, scenario: []const u8, id: []const u8) ![
     }
     if (std.mem.eql(u8, scenario, "subproto")) {
         try closeNormally(&c, 1000, "");
-        return arena.print("ok proto={s} ext={c}", .{ v.protocol orelse "-", ext });
+        return arena.print("ok proto={s} ext={c}", .{ protocol orelse "-", ext });
     }
     return "err unknown scenario";
 }
@@ -643,7 +656,7 @@ fn report(env: *Env, server: Impl, id: []const u8) []const u8 {
     return goReport(env, server.port(env), id) catch |err| env.arena.print("report: {t}", .{err}) catch "none";
 }
 
-fn goReport(env: *Env, port: u16, id: []const u8) ![]const u8 {
+pub fn goReport(env: *Env, port: u16, id: []const u8) ![]const u8 {
     const io = env.io;
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const s = try addr.connect(io, .{ .mode = .stream });
@@ -895,14 +908,14 @@ fn runRawInner(env: *Env, c: *const RawCase, server: Impl) ![]const u8 {
 
 const Tally = struct { cases: usize = 0, surprises: usize = 0, stricter: usize = 0, differs: usize = 0 };
 
-const Out = struct {
+pub const Out = struct {
     w: *std.Io.Writer,
     tsv: *std.Io.Writer,
     families: std.StringArrayHashMapUnmanaged(Tally) = .empty,
     total: Tally = .{},
     arena: std.mem.Allocator,
 
-    fn row(o: *Out, id: []const u8, family: []const u8, expect: Expect, peer: []const u8, ours: []const u8, surprise: ?[]const u8, why: []const u8) !void {
+    pub fn row(o: *Out, id: []const u8, family: []const u8, expect: Expect, peer: []const u8, ours: []const u8, surprise: ?[]const u8, why: []const u8) !void {
         const fam = try o.families.getOrPut(o.arena, family);
         if (!fam.found_existing) fam.value_ptr.* = .{};
         inline for (.{ fam.value_ptr, &o.total }) |t| {
@@ -916,7 +929,7 @@ const Out = struct {
     }
 };
 
-fn matches(filters: []const [:0]const u8, id: []const u8) bool {
+pub fn matches(filters: []const [:0]const u8, id: []const u8) bool {
     if (filters.len == 0) return true;
     for (filters) |x| if (std.mem.find(u8, id, x) != null) return true;
     return false;
@@ -1123,6 +1136,9 @@ pub fn main(init: std.process.Init) !u8 {
             null;
         try o.row(id, "server", .agree, go_line, our_line, surprise, our_rep);
     };
+
+    // over HTTP/2 and HTTP/3, each way.
+    try over.run(&env, &o, init.gpa, filters);
 
     // karlseguin/websocket.zig, client family: this module's client against
     // its server. The judge is its own client on the same server and scenario:

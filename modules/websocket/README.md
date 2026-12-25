@@ -1,26 +1,129 @@
 # websocket
 
-The WebSocket protocol (RFC 6455): the HTTP-Upgrade **opening handshake** and the **frame layer**
-— transport-agnostic, so it drops onto any transport the caller has already set up (plain TCP,
-`std.crypto.tls`, a reverse-proxy-terminated stream). Built for the P2 production HTTPS server's
-WSS endpoint and WebSocket proxying, but has no dependency on that server beyond `http`'s
-`h1.RequestHead`/`ResponseHead` types.
+The WebSocket protocol (RFC 6455): the **opening handshake** over HTTP/1.1 (`Upgrade`), HTTP/2 (RFC 8441) and HTTP/3
+(RFC 9220), the **frame layer**, permessage-deflate (RFC 7692), and a message loop over any
+`std.Io.Reader` and `std.Io.Writer`.
+
+## One handler over HTTP/1.1, HTTP/2 and HTTP/3
+
+`websocket.accept` in a handler of `http` takes the WebSocket whichever version it came over;
+`websocket.connect` opens one through an `http.Client`.
+
+```zig
+const std = @import("std");
+const http = @import("http");
+const http3 = @import("http3");
+const tlsserver = @import("tlsserver");
+const websocket = @import("websocket");
+const workerpool = @import("workerpool");
+
+fn echo(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    const ws = websocket.accept(req, rw, .{ .protocols = &.{"chat"} }) catch |err| switch (err) {
+        error.OriginNotAllowed => return rw.writeError(403, "origin not allowed"),
+        else => return rw.writeError(400, "a WebSocket, please"),
+    };
+    var message: [64 * 1024]u8 = undefined;
+    var c: websocket.conn.Conn = try .init(.server, ws.reader(), ws.writer(), &message, .{});
+    while (true) {
+        // Closed in order, or broken; what a client did wrong it has been told in a Close. An error returned here would
+        // reset the stream, and over HTTP/3 could overtake that.
+        const m = c.readMessage() catch return;
+        try c.writeMessage(m.opcode, m.payload);
+    }
+}
+
+/// The handlers of HTTP/2 and HTTP/3 run on one pool; a WebSocket holds a thread of it while it is open.
+fn spawn(ctx: ?*anyopaque, task: http.mux.Task) bool {
+    const pool: *workerpool.WorkerPool = @ptrCast(@alignCast(ctx.?));
+    pool.submit(.{ .func = task.func, .ctx = task.ctx }) catch return false;
+    return true;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 4) return error.Usage; // port chain.pem key.pem
+    const port = try std.fmt.parseInt(u16, args[1], 10);
+    const chain = try std.Io.Dir.cwd().readFileAlloc(io, args[2], init.arena.allocator(), .limited(1 << 20));
+    const key = try std.Io.Dir.cwd().readFileAlloc(io, args[3], init.arena.allocator(), .limited(1 << 20));
+    var pair: tlsserver.CertKeyPair = undefined;
+    try pair.fromPem(gpa, chain, key);
+    defer pair.deinit(gpa);
+    const certificate = pair.certifiedKey();
+    const tls: tlsserver.Config = .{
+        .certificate = .{ .fixed = &certificate },
+        .alpn_protocols = &.{ "h2", "http/1.1" },
+        .random = undefined, // each server brings its own
+    };
+    const pool: *workerpool.WorkerPool = try .init(gpa, .{ .io = io, .n_workers = 256 });
+    defer pool.deinit();
+    const dispatcher: http.mux.Dispatcher = .{ .ctx = pool, .spawn = spawn, .max_concurrent_handlers = 32 };
+
+    var quick: http3.Server = undefined;
+    try quick.init(gpa, io, .{
+        .http = .{ .handler = echo, .websocket = true, .dispatcher = dispatcher },
+        .tls = &tls,
+        .address = try .parse("0.0.0.0", port),
+    });
+    defer quick.deinit();
+    try quick.start();
+
+    var classic: http.Server = .init(io, gpa, .{
+        .handler = echo,
+        .addr = "0.0.0.0",
+        .port = port,
+        .tls = .{ .config = &tls },
+        .h2_websocket = true,
+        .h2_dispatcher = dispatcher,
+    });
+    defer classic.deinit();
+    try classic.bind();
+    try classic.serve();
+}
+```
+
+The same call on the client's side. Which version carries it is the `http.Client`'s business: HTTP/1.1 as it stands, a
+stream of its HTTP/2 connection with `.http2 = .alpn()` when the server takes WebSockets there (else HTTP/1.1), HTTP/3 with
+an `http3.Client` as its `round_tripper`.
+
+```zig
+var ws = try websocket.connect(&client, "wss://example.com/chat", .{ .protocols = &.{"chat"} });
+defer ws.deinit(); // cuts it off, unless `finish` ended it
+var seed: u64 = undefined;
+try io.randomSecure(std.mem.asBytes(&seed));
+var prng: std.Random.DefaultPrng = .init(seed);
+var c: websocket.conn.Conn = try .init(.client, ws.reader(), ws.writer(), &message, .{ .mask_random = prng.random() });
+try c.writeMessage(.text, "hello");
+const m = try c.readMessage();
+// …
+try c.close(1000, "");
+while (c.readMessage()) |_| {} else |err| if (err != error.Closed) return err;
+_ = ws.finish(5_000);
+```
+
+What to know before serving them over HTTP/2 and HTTP/3:
+
+- Both are off until the server's option says otherwise (`h2_websocket`, `http3`'s `websocket`), and HTTP/2 needs a
+  dispatcher: a client then keeps to HTTP/1.1 by itself.
+- An open WebSocket holds one handler. A connection has 8 of them by default (`max_concurrent_handlers`); a
+  browser puts all its WebSockets to one origin on one connection, and the ninth waits.
+- A handler that returns an error resets its stream; the other WebSockets go on. Over HTTP/3 a reset may overtake what
+  was written before it: a Close with its code, or the answer to the handshake (`connect` then fails with
+  `error.StreamReset`). After `close`, or an error of `readMessage` that `Conn` answered with a Close, just return.
+- `Origin` is checked as over HTTP/1.1 (`origins`), against `:authority`.
+- A compressed frame has to fit the reader's buffer, which is 16 KiB over HTTP/2 and HTTP/3; uncompressed ones may be as
+  long as `message`. A larger compressed one is answered with 1009; to take it, read through a buffer of your own:
+  `var wide = ws.reader().limited(.unlimited, &buf)` and `&wide.interface` for `Conn.init`.
+
+## Handshake and frames by hand
+
+For a transport that is not a server of `http`.
 
 ```zig
 // server: validate the client's Upgrade request, answer 101
 const accept = try websocket.handshake.acceptHandshake(request_head, .{ .protocols = &.{"chat"} });
 try websocket.handshake.writeResponse(response_writer, accept);
-// ...or, inside an `http.Server` handler: answer the 101 and take the
-// connection over (HTTP timeouts lifted; works behind `http.proxy` too):
-const up = try websocket.handshake.respondUpgraded(req, rw, try websocket.handshake.acceptHandshake(req.head, .{}));
-var c = try websocket.conn.Conn.init(.server, up.reader, up.writer, &message_buf, .{});
-while (true) {
-    const m = c.readMessage() catch |err| switch (err) {
-        error.Closed => return, // closing handshake done
-        else => return err,
-    };
-    try c.writeMessage(m.opcode, m.payload); // echo
-}
 
 // then, per received frame:
 switch (try websocket.frame.parseFrame(read_buf, .server, max_frame_size)) {
@@ -44,9 +147,13 @@ try websocket.handshake.writeRequest(w, .{ .host = "example.com", .target = "/ws
 const result = try websocket.handshake.verifyResponse(response_head, &key, &.{});
 ```
 
+- **`accept` / `connect`** (`over_http`) — the above: `accept(req, rw, ServerAcceptOptions) AcceptError!Accepted`,
+  `connect(client, url, ConnectOptions) ConnectError!Connected`; both give `reader()`, `writer()`, `protocol`, `deflate`
+  (for `conn.Options.deflate`).
 - **`handshake`** — `acceptHandshake(head, options) ServerAccept` / `writeResponse(w, accept)` /
   `respond(rw, accept)` / `respondUpgraded(req, rw, accept)` (server; from an `http.Server`
-  handler, the latter also hands over the connection); `generateKey(random) [24]u8` / `writeRequest(w, options)` /
+  handler, the latter also hands over the connection, over HTTP/1.1 only; `acceptExtended` / `respondExtended` /
+  `verifyExtended` are their counterparts for RFC 8441, without key and accept field); `generateKey(random) [24]u8` / `writeRequest(w, options)` /
   `verifyResponse(head, key, offered_protocols) ClientVerifyResult` (client); shared
   `computeAcceptKey(key) [28]u8`. Subprotocol negotiation via `ServerAcceptOptions.protocols` /
   `ClientRequestOptions.protocols`. `ServerAcceptOptions.origins` is the server's `Origin`

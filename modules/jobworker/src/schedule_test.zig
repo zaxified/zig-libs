@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+
+//! The schedule through the engine: due times, missed runs, restarts, clocks
+//! that jump, and a crash at every write of a firing.
+
+const std = @import("std");
+const jobqueue = @import("jobqueue");
+const root = @import("root.zig");
+const support = @import("engine_test.zig");
+const testing = std.testing;
+const Engine = root.Engine;
+const Queue = jobqueue.Queue;
+const World = support.World;
+
+const min: i64 = std.time.ns_per_min;
+const hour: i64 = std.time.ns_per_hour;
+const day: i64 = std.time.ns_per_day;
+/// 2023-11-14 00:00 UTC, a Tuesday.
+const midnight: i64 = support.epoch0 - (22 * 3600 + 13 * 60 + 20) * std.time.ns_per_s;
+
+fn writeDue(_: ?*anyopaque, due_ns: i64, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.print("{d}", .{due_ns});
+}
+
+fn entry(expr: []const u8) root.CronEntry {
+    return .{ .name = "c", .expr = expr, .job_type = "t", .payload_fn = writeDue };
+}
+
+/// An engine that only schedules: nothing takes the jobs.
+fn openEngine(q: *Queue, entries: []const root.CronEntry) !Engine {
+    var e: Engine = try .init(testing.allocator, q, .{ .handlers = &.{support.h("t")}, .cron = entries, .compaction = null });
+    e.setPaused(true);
+    return e;
+}
+
+fn expectFired(e: *Engine, due: i64, what: std.meta.Tag(@FieldType(root.Fired, "what"))) !root.Fired {
+    const st = e.next();
+    if (st != .event or st.event != .cron) {
+        std.debug.print("expected a cron event, found {any}\n", .{st});
+        return error.WrongStep;
+    }
+    try testing.expectEqual(due, st.event.cron.due_ns);
+    try testing.expectEqual(what, @as(std.meta.Tag(@FieldType(root.Fired, "what")), st.event.cron.what));
+    return st.event.cron;
+}
+
+fn expectWait(e: *Engine) !u64 {
+    const st = e.next();
+    if (st != .wait) {
+        std.debug.print("expected wait, found {any}\n", .{st});
+        return error.WrongStep;
+    }
+    return st.wait;
+}
+
+test "each due time enqueues one job, and the wait ends at the next" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var e: Engine = try .init(testing.allocator, &q, .{ .handlers = &.{support.h("t")}, .compaction = null, .max_wait_ns = std.math.maxInt(u64), .cron = &.{
+        .{ .name = "half", .expr = "*/30 * * * *", .job_type = "t", .payload = "p", .partition = "x", .priority = .high, .max_attempts = 7 },
+    } });
+    defer e.deinit();
+    e.setPaused(true);
+    // Not the minute the entry was added in: that one began before it.
+    try testing.expectEqual(@as(u64, @intCast(30 * min)), try expectWait(&e));
+    w.advance(@intCast(30 * min - 1));
+    try testing.expectEqual(@as(u64, 1), try expectWait(&e));
+    w.advance(1);
+    const f = try expectFired(&e, midnight + 30 * min, .enqueued);
+    try testing.expectEqualStrings("half", f.name);
+    try testing.expectEqual(@as(?i64, null), f.dropped_from_ns);
+    try testing.expectEqual(@as(u64, @intCast(30 * min)), try expectWait(&e));
+    e.setPaused(false);
+    const s = e.next().start;
+    try testing.expectEqualStrings("p", s.job.payload);
+    try testing.expectEqualStrings("x", s.job.partition);
+    try testing.expectEqual(@as(u64, 1), e.stats().cron_enqueued);
+}
+
+test "missed runs after a pause of the process: one, none, all, and none within its minute" {
+    const Case = struct { missed: root.Missed, late_ns: i64, jobs: []const i64, dropped: ?i64 };
+    // Every hour on the hour; stopped at 00:10, started again at 05:00 + late.
+    for ([_]Case{
+        .{ .missed = .one, .late_ns = 20 * min, .jobs = &.{5}, .dropped = 1 },
+        .{ .missed = .none, .late_ns = min, .jobs = &.{}, .dropped = 1 },
+        .{ .missed = .none, .late_ns = min - 1, .jobs = &.{5}, .dropped = 1 },
+        .{ .missed = .all, .late_ns = 20 * min, .jobs = &.{ 3, 4, 5 }, .dropped = 1 },
+    }) |c| {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight + 10 * min);
+        var en = entry("0 * * * *");
+        en.missed = c.missed;
+        en.max_catch_up = 3;
+        {
+            var q = try w.open();
+            defer q.close();
+            var e = try openEngine(&q, &.{en});
+            defer e.deinit();
+            _ = try expectWait(&e);
+        }
+        w.wall.set(midnight + 5 * hour + c.late_ns);
+        var q = try w.open();
+        defer q.close();
+        var e = try openEngine(&q, &.{en});
+        defer e.deinit();
+        if (c.jobs.len == 0) {
+            const f = try expectFired(&e, midnight + 5 * hour, .missed);
+            try testing.expectEqual(@as(?i64, midnight + hour), f.dropped_from_ns);
+        }
+        for (c.jobs, 0..) |j, i| {
+            const f = try expectFired(&e, midnight + j * hour, .enqueued);
+            try testing.expectEqual(if (i == 0) @as(?i64, midnight + c.dropped.? * hour) else null, f.dropped_from_ns);
+        }
+        _ = try expectWait(&e);
+        try testing.expectEqual(c.jobs.len, q.totalCount());
+        // Six o'clock is an ordinary run again.
+        w.wall.set(midnight + 6 * hour);
+        const f = try expectFired(&e, midnight + 6 * hour, .enqueued);
+        try testing.expectEqual(@as(?i64, null), f.dropped_from_ns);
+        const dl = try q.dequeue(.{ .visibility_timeout_ns = 1 });
+        const first = midnight + (if (c.jobs.len == 0) 6 else c.jobs[0]) * hour;
+        try testing.expectEqual(first, try std.fmt.parseInt(i64, dl.?.payload, 10));
+    }
+}
+
+test "a restart fires nothing twice" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    for (0..5) |_| {
+        var q = try w.open();
+        defer q.close();
+        var e = try openEngine(&q, &.{entry("0 * * * *")});
+        defer e.deinit();
+        w.advance(@intCast(20 * min));
+        while (e.next() == .event) {}
+    }
+    var q = try w.open();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
+}
+
+test "overlap skip: not while the last job lives, but a dead one does not stop the schedule" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var en = entry("0 * * * *");
+    en.overlap = .skip;
+    en.max_attempts = 1;
+    var e = try openEngine(&q, &.{en});
+    defer e.deinit();
+    w.advance(@intCast(hour));
+    const f1 = try expectFired(&e, midnight + hour, .enqueued);
+    w.advance(@intCast(hour));
+    const f2 = try expectFired(&e, midnight + 2 * hour, .overlap);
+    try testing.expectEqual(f1.what.enqueued, f2.what.overlap);
+    const lease = (try q.dequeue(.{ .visibility_timeout_ns = 1 << 62 })).?;
+    w.advance(@intCast(hour));
+    _ = try expectFired(&e, midnight + 3 * hour, .overlap); // running
+    try q.nack(lease, .{});
+    try testing.expectEqual(@as(usize, 1), q.deadLetterCount());
+    w.advance(@intCast(hour));
+    _ = try expectFired(&e, midnight + 4 * hour, .enqueued);
+    try q.ack((try q.dequeue(.{ .visibility_timeout_ns = 1 << 62 })).?);
+    w.advance(@intCast(hour));
+    _ = try expectFired(&e, midnight + 5 * hour, .enqueued);
+}
+
+test "the offset moves the expression, the due time stays UTC" {
+    const Case = struct { offset: i32, first: i64 };
+    for ([_]Case{
+        .{ .offset = 0, .first = midnight + 3 * hour },
+        .{ .offset = 3600, .first = midnight + 2 * hour },
+        .{ .offset = 5 * 3600 + 1800, .first = midnight + day - 2 * hour - 30 * min },
+        .{ .offset = -3600, .first = midnight + 4 * hour },
+    }) |c| {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight);
+        var q = try w.open();
+        defer q.close();
+        var en = entry("0 3 * * *");
+        en.utc_offset_s = c.offset;
+        var e = try openEngine(&q, &.{en});
+        defer e.deinit();
+        w.wall.set(c.first - 1);
+        _ = try expectWait(&e);
+        w.wall.set(c.first);
+        _ = try expectFired(&e, c.first, .enqueued);
+        w.wall.set(c.first + 3 * day);
+        const f = try expectFired(&e, c.first + 3 * day, .enqueued);
+        try testing.expectEqual(@as(?i64, c.first + day), f.dropped_from_ns);
+    }
+}
+
+test "a wall clock set back fires nothing twice; one that was days ahead starts the entry anew" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var second = entry("0 0 1 1 *");
+    second.name = "second";
+    var e = try openEngine(&q, &.{ entry("0 * * * *"), second });
+    defer e.deinit();
+    w.wall.set(midnight + 3 * hour);
+    _ = try expectFired(&e, midnight + 3 * hour, .enqueued);
+    w.wall.set(midnight + 30 * min);
+    _ = try expectWait(&e);
+    w.wall.set(midnight + 3 * hour);
+    _ = try expectWait(&e);
+    w.wall.set(midnight + 4 * hour);
+    _ = try expectFired(&e, midnight + 4 * hour, .enqueued);
+    // The year 2050 for a moment, then the truth.
+    w.wall.set(midnight + 26 * 365 * day);
+    _ = try expectFired(&e, midnight + 26 * 365 * day, .enqueued);
+    try testing.expectEqualStrings("second", e.next().event.cron.name);
+    w.wall.set(midnight + 5 * hour + min);
+    // Every entry, not the first one only.
+    try testing.expectEqualStrings("c", (try expectFired(&e, midnight + 5 * hour + min, .clock_reset)).name);
+    try testing.expectEqualStrings("second", (try expectFired(&e, midnight + 5 * hour + min, .clock_reset)).name);
+    _ = try expectWait(&e);
+    w.wall.set(midnight + 6 * hour);
+    _ = try expectFired(&e, midnight + 6 * hour, .enqueued);
+}
+
+test "another expression or offset under the same name starts anew; the same one goes on" {
+    var w: World = .init();
+    defer w.deinit();
+    const Try = struct { en: root.CronEntry, fires: bool };
+    var shifted = entry("0 * * * *");
+    shifted.utc_offset_s = 1800;
+    for ([_]Try{
+        .{ .en = entry("0 * * * *"), .fires = true },
+        .{ .en = entry("0 */1 * * *"), .fires = false },
+        .{ .en = shifted, .fires = false },
+    }) |c| {
+        w.wall.set(midnight);
+        var q = try w.open();
+        defer q.close();
+        {
+            var e = try openEngine(&q, &.{entry("0 * * * *")});
+            defer e.deinit();
+            _ = try e.removeCron("c");
+            try e.addCron(entry("0 * * * *"));
+        }
+        w.wall.set(midnight + hour + 10 * min);
+        var e = try openEngine(&q, &.{c.en});
+        defer e.deinit();
+        try testing.expectEqual(c.fires, e.next() == .event);
+    }
+}
+
+test "add and remove: names, limits, the stored state, and a name used again" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var e = try openEngine(&q, &.{entry("* * * * *")});
+    defer e.deinit();
+    try testing.expectError(error.DuplicateName, e.addCron(entry("* * * * *")));
+    var bad = entry("0 0 31 2 *");
+    bad.name = "never";
+    try testing.expectError(error.InvalidCron, e.addCron(bad));
+    bad = entry("* * * * *");
+    bad.name = "";
+    try testing.expectError(error.InvalidName, e.addCron(bad));
+    const long: [root.max_cron_name_len + 1]u8 = @splat('n');
+    bad.name = &long;
+    try testing.expectError(error.InvalidName, e.addCron(bad));
+    bad.name = "o";
+    bad.utc_offset_s = 86400;
+    try testing.expectError(error.InvalidOffset, e.addCron(bad));
+    bad.utc_offset_s = std.math.minInt(i32);
+    try testing.expectError(error.InvalidOffset, e.addCron(bad));
+
+    // The longest name works to the end: its keys have to fit.
+    var ok = entry("* * * * *");
+    ok.name = long[1..];
+    try e.addCron(ok);
+    w.advance(@intCast(min));
+    _ = try expectFired(&e, midnight + min, .enqueued);
+    _ = try expectFired(&e, midnight + min, .enqueued);
+    try testing.expect(try e.removeCron(ok.name));
+    try testing.expect(!try e.removeCron(ok.name));
+
+    try testing.expect(try e.removeCron("c"));
+    try testing.expectEqual(@as(?[]u8, null), try q.db.get(testing.allocator, "w/cron/c"));
+    w.advance(@intCast(5 * min));
+    _ = try expectWait(&e);
+    try e.addCron(entry("* * * * *"));
+    _ = try expectWait(&e);
+    w.advance(@intCast(min));
+    _ = try expectFired(&e, midnight + 7 * min, .enqueued);
+
+    var buf: [16]u8 = undefined;
+    for (1..root.max_cron_entries) |i| {
+        var more = entry("0 0 1 1 *");
+        more.name = std.mem.print(&buf, "n{d}", .{i}) catch unreachable;
+        try e.addCron(more);
+    }
+    bad = entry("* * * * *");
+    bad.name = "one too many";
+    try testing.expectError(error.TooManyEntries, e.addCron(bad));
+}
+
+test "a damaged state is an error, not a schedule that starts anew in silence" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    for ([_][]const u8{ "", "\x01short", "\x02" ++ "01234567890123456789" ++ "* * * * *" }) |v| {
+        try q.db.put("w/cron/c", v);
+        try testing.expectError(error.CorruptRecord, openEngine(&q, &.{entry("* * * * *")}));
+    }
+}
+
+test "a crash at every write of a firing: each due time gets exactly one job" {
+    var writes: usize = 0;
+    var crashed = true;
+    while (crashed) : (writes += 1) {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight);
+        var en = entry("*/10 * * * *");
+        en.missed = .all;
+        {
+            var q = try w.open();
+            defer q.close();
+            var e = try openEngine(&q, &.{en});
+            defer e.deinit();
+            _ = try expectWait(&e);
+            w.wall.set(midnight + 30 * min);
+            w.sim.ops_until_crash = writes;
+            for (0..3) |_| {
+                if (e.next().event == .trouble) break;
+            }
+            crashed = w.sim.crashed;
+        }
+        w.sim.reboot();
+        var q = try w.open();
+        defer q.close();
+        var e = try openEngine(&q, &.{en});
+        defer e.deinit();
+        while (e.next() == .event) {}
+        try testing.expectEqual(@as(usize, 3), q.totalCount());
+        for (1..4) |i| {
+            const l = (try q.dequeue(.{ .visibility_timeout_ns = 1 << 62 })).?;
+            try testing.expectEqual(midnight + @as(i64, @intCast(i)) * 10 * min, try std.fmt.parseInt(i64, l.payload, 10));
+        }
+    }
+    try testing.expect(writes > 9); // three firings of three durable writes at least
+}

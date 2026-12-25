@@ -212,6 +212,8 @@ pub const Store = struct {
     /// `NotRegularFile`. Absent `name`: returned as is. The result is written
     /// into `buf`.
     fn resolve(self: Store, dir: std.Io.Dir, name: []const u8, buf: []u8) StoreError![]const u8 {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         const st = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch |e| switch (classify(e)) {
             .absent => return name,
             .denied => return error.AccessDenied,
@@ -251,6 +253,8 @@ pub const Store = struct {
     /// window still blocks `open` (`OpenFileOptions` has no non-blocking flag),
     /// as in `blobstore`.
     fn readRegular(self: Store, gpa: Allocator, dir: std.Io.Dir, name: []const u8) StoreError!?[]u8 {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         const io = self.io;
         const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |e| switch (classify(e)) {
             .absent => return null,
@@ -298,6 +302,8 @@ pub const Store = struct {
     /// The stamp of the config file `name` (null: there is none), to be taken
     /// BEFORE the load it guards and handed to `commitEditor`.
     pub fn stamp(self: Store, name: []const u8) StoreError!?Stamp {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         try self.checkName(name);
         var rb: [512]u8 = undefined;
         const target = try self.resolve(self.conf, name, &rb);
@@ -334,6 +340,8 @@ pub const Store = struct {
     /// listed (`allow_paths` names cannot appear in a directory listing). No save directory: none.
     /// The caller frees each name and the slice.
     pub fn stagedPackages(self: Store, gpa: Allocator) (StoreError || Allocator.Error)![][]u8 {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         var out: std.ArrayList([]u8) = .empty;
         errdefer {
             for (out.items) |n| gpa.free(n);
@@ -423,6 +431,8 @@ pub const Store = struct {
     /// `lstat`ed (a symlink, FIFO or directory is `NotRegularFile`), then
     /// opened without following links and WITHOUT creating, then truncated.
     pub fn revert(self: Store, name: []const u8) StoreError!void {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         try self.checkName(name);
         const save = self.save orelse return;
         const st = save.statFile(self.io, name, .{ .follow_symlinks = false }) catch |e| switch (classify(e)) {
@@ -456,6 +466,8 @@ pub const Store = struct {
     /// `Options.lock_timeout_ms`. A package with no file yet has nothing to lock.
     /// The lock lives as long as the returned file; `close` releases it.
     fn lockPkg(self: Store, name: []const u8) StoreError!?std.Io.File {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         var rb: [512]u8 = undefined;
         const target = try self.resolve(self.conf, name, &rb);
         // never `open` a FIFO: stat first (a directory or device is refused too)
@@ -494,7 +506,16 @@ pub const Store = struct {
             }
             f.close(self.io);
             if (waited >= self.options.lock_timeout_ms) return error.LockTimeout;
-            if (!got) self.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            if (!got) {
+                // The wait for another writer stays cancelable: the caller's
+                // own protection is restored for it.
+                _ = self.io.swapCancelProtection(protection);
+                defer _ = self.io.swapCancelProtection(.blocked);
+                self.io.sleep(.fromMilliseconds(20), .awake) catch {
+                    self.io.recancel();
+                    return error.LockFailed;
+                };
+            }
             waited +|= 20; // saturating: a huge timeout must not wrap
         }
     }
@@ -517,6 +538,8 @@ pub const Store = struct {
     }
 
     fn commitLocked(self: Store, gpa: Allocator, name: []const u8, pkg: *const Package, locked: bool) CommitError!void {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         var durable = true;
         self.replaceLocked(gpa, name, pkg, locked) catch |e| switch (e) {
             error.CommittedNotDurable => durable = false,

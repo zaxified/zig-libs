@@ -897,13 +897,13 @@ test "interop: KeyUpdate -- the server's update_requested is answered before our
         try sin.interface.flush();
         const line = (try c.reader.takeDelimiter('\n')) orelse return error.EndOfStream;
         try testing.expectEqualStrings("hello", line);
-        try testing.expectEqual(std.mem.eql(u8, cmd, "K"), c.key_update_pending);
+        try testing.expectEqual(std.mem.eql(u8, cmd, "K"), c.key_update_pending.load(.acquire));
         // Our next record: preceded by our KeyUpdate after "K"; either way the
         // server must read it.
         try c.writer.writeAll("ping-after-update\n");
         try c.writer.flush();
         try sw.interface.flush();
-        try testing.expect(!c.key_update_pending);
+        try testing.expect(!c.key_update_pending.load(.acquire));
         try c.end(); // close_notify: s_server ends the connection and exits (-naccept 1)
         try sw.interface.flush();
         try testing.expect(srv.reported(io, "ping-after-update"));

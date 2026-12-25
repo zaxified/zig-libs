@@ -127,11 +127,11 @@ pub fn decode(
 /// granted" already tracks peak live closely, and counting grants also caps
 /// the amplifying churn itself (e.g. `MergeBuf`'s `ArrayList` regrowing and
 /// abandoning its old buffer in the arena) rather than only its residue.
-const CappedAllocator = struct {
+pub const CappedAllocator = struct {
     child: std.mem.Allocator,
     remaining: usize,
 
-    fn allocator(self: *CappedAllocator) std.mem.Allocator {
+    pub fn allocator(self: *CappedAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -515,7 +515,7 @@ fn dedupeMap(comptime E: type, arena: std.mem.Allocator, items: []E) error{OutOf
     return items[0..n];
 }
 
-fn keyOrder(a: anytype, b: @TypeOf(a)) std.math.Order {
+pub fn keyOrder(a: anytype, b: @TypeOf(a)) std.math.Order {
     if (@TypeOf(a) == []const u8) return std.mem.order(u8, a, b);
     if (@TypeOf(a) == bool) return std.math.order(@intFromBool(a), @intFromBool(b));
     return std.math.order(a, b);

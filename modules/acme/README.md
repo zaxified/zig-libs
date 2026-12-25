@@ -3,7 +3,7 @@
 ACME v2 (RFC 8555) client: automated certificate issuance + renewal with the
 **HTTP-01**, **TLS-ALPN-01** (RFC 8737) and **DNS-01** challenges, wildcard
 certificates included (Let's Encrypt et al.) —
-directory discovery, nonce management, ES256 / ES384 / ES512 or RS256 account keys (JWS), order →
+directory discovery, nonce management, ES256 / ES384 / ES512, RS256 or ML-DSA account keys (JWS), order →
 authorization → challenge → CSR finalize → PEM chain download, external
 account binding, key rollover, revocation, ARI renewal timing, plus the
 renewal predicate.
@@ -62,8 +62,9 @@ only). A local test CA on `http://` gets `http` for its own URLs.
 | File | Role |
 |------|------|
 | `src/Client.zig` | The RFC 8555 protocol client (`register`, `obtain`) + `Responder` (HTTP-01 middleware) + `TlsAlpnResponder` (TLS-ALPN-01 validation-cert store). Robust nonce handling (`Replay-Nonce` harvested from every response, transparent `badNonce` retry), status polling with `Retry-After`, problem-document diagnostics via `lastProblem()` (text) and `lastProblemInfo()` (`kind` from RFC 8555 §6.7 to branch on, `detail`, HTTP `status`, `subproblems` with their identifiers; bounded, cuts flagged `truncated`). Challenge type is `Options.challenge_type`. |
-| `src/jws.zig` | JOSE layer: base64url (no pad), canonical P-256 / P-384 / P-521 and RSA JWK, RFC 7638 thumbprint, RFC 8555 §8.1 key authorization, RFC 8737 §3 `acmeIdentifier` (`SHA-256(keyAuthorization)`), ES256 / ES384 / ES512 / RS256 flattened-JSON JWS sign **and verify** (the verify half powers the mock CA), the HS256 external-account-binding JWS (`signEab` / `verifyEab`), `Alg` / `AnyKeyPair` / `AnyPublicKey`. |
+| `src/jws.zig` | JOSE layer: base64url (no pad), canonical P-256 / P-384 / P-521, RSA and ML-DSA (`AKP`, RFC 9964) JWK, RFC 7638 thumbprint, RFC 8555 §8.1 key authorization, RFC 8737 §3 `acmeIdentifier` (`SHA-256(keyAuthorization)`), ES256 / ES384 / ES512 / RS256 / ML-DSA-44 / -65 / -87 flattened-JSON JWS sign **and verify** (the verify half powers the mock CA), the HS256 external-account-binding JWS (`signEab` / `verifyEab`), `Alg` / `AnyKeyPair` / `AnyPublicKey`. |
 | `src/x509.zig` | PKCS#10 CSR (DER through `rsa.der_writer`; empty subject, SAN dNSNames — the modern Let's Encrypt shape; ecdsa-with-SHA256/384), bounds-checked CSR parse-back, **RFC 8737 TLS-ALPN-01 self-signed validation cert** (`tlsAlpnCertDer` / `tlsAlpnCert`: dNSName SAN + critical `id-pe-acmeIdentifier` extension), PEM, RFC 5915 `EC PRIVATE KEY` and RFC 5958 PKCS#8 `PRIVATE KEY` read/write (P-256, P-384, P-521; RSA keys through `rsa`), the RFC 9773 ARI CertID (`ariCertId`), certificate `notAfter` via `std.crypto.Certificate`. |
+| `src/mldsa.zig` | The ML-DSA keys behind `x509.MlDsaKeyPair` and `jws.MlDsa44` / `MlDsa65` / `MlDsa87`: seed form, burned frames, the thread an account key signs on. |
 | `src/Manager.zig` | Certificates that renew themselves (`autocert` / CertMagic): managed set, ARI/ratio renewal with back-off, issuer fallback (`Issuer`, `AcmeIssuer`), on-demand issuance, fleet locks, HTTP-01 middleware with redirect, TLS-ALPN-01 lookup, `checkPair` (chain, names, key). |
 | `src/storage.zig` | `Storage` (load / atomic store / delete / lease locks), `DirStorage` (0700/0600, fsync + rename), `MemStorage`. |
 | `src/root.zig` | Re-exports + `needsRenewal(cert_pem, now, within_days)`. |
@@ -103,7 +104,7 @@ if (acme.needsRenewal(cert.chain_pem, now_unix, 30)) {
 ```
 
 Scope notes: HTTP-01, TLS-ALPN-01 and DNS-01 (wildcards with DNS-01 only);
-ES256 / ES384 / ES512 and RS256 keys, account and certificate; key PEM I/O
+ES256 / ES384 / ES512, RS256 and ML-DSA keys, account and certificate; key PEM I/O
 covers RFC 5915 `EC PRIVATE KEY`, RFC 5958 PKCS#8 `PRIVATE KEY` and PKCS#1;
 external account binding, account update / key rollover / deactivation,
 revocation and ARI renewal timing (below). For a server that should simply
@@ -234,7 +235,8 @@ var renewed = try client.obtainWith(&.{"example.org"}, .{ .replaces = id });
 
 `error.NotSupported` means the CA's directory lacks `keyChange`, `revokeCert` or
 `renewalInfo`. `Reason` is the RFC 5280 CRLReason code (non-exhaustive: the CA
-refuses an unwanted one with `badRevocationReason`).
+refuses an unwanted one with `badRevocationReason`). `revokeWithCertKey` takes the certificate key as any
+`jws` pair, as `jws.AnyKeyPair` (`x509.privateKeyFromPem`) or as `x509.MlDsaKeyPair`.
 
 ## Order options: profiles, chains, CSR, rate limits
 
@@ -280,8 +282,28 @@ DNS-01. Let's Encrypt issues IP certificates only on the `shortlived` profile.
 ML-DSA certificate keys (RFC 9881, ahead of Let's Encrypt's Merkle Tree Certificates, February 2027):
 `.cert_key_alg = .ml_dsa_65` (also `.ml_dsa_44`, `.ml_dsa_87`; never the default). The CSR is signed with
 the ML-DSA key and `Certificate.key_pem` is a PKCS#8 `PRIVATE KEY` in the seed form
-(`x509.mlDsaPrivateKeyFromPem` reads it back). The account key stays ECDSA/RSA, and a CA that does not issue
-ML-DSA leaves refuses the finalize (Pebble v2.10.1 does: `badCSR`).
+(`x509.mlDsaPrivateKeyFromPem` reads it back). The account key is a separate choice (next), and a CA that does not issue
+ML-DSA leaves refuses the finalize with `badCSR`.
+
+ML-DSA account keys (RFC 9964: JWK `kty` `AKP`; `ML-DSA-44`, `-65`, `-87`; never the default):
+
+```zig
+var key: acme.jws.AnyKeyPair = undefined;
+try acme.jws.generateAnyKeyPair(&key, .ml_dsa_65, io); // or Manager.loadOrCreateAccountKey(…, .ml_dsa_65)
+defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+// persist: x509.ecPrivateKeyToPem (a PKCS#8 `PRIVATE KEY` of the seed) / load: x509.privateKeyFromPem
+try client.rolloverKey(&key); // an existing account changes its key; EC to ML-DSA and back
+```
+
+Few CAs take one, and no production CA is confirmed to: SPEC § ML-DSA account keys lists them. A CA that does
+not should answer `badSignatureAlgorithm`: `lastProblemInfo().?.algorithms` then holds the names it takes. One
+whose software does not know the key type may say `malformed` instead (Pebble v2.10.1 does). Either way the
+client keeps its key; changing it is the caller's decision. Every request signed with such a key starts a thread
+and waits for it (its stack is 2.4 to 3.3 MiB of address space; the caller's own need stays that of an EC key), so
+`error.ThreadUnavailable` can come out of every signed request, `rolloverKey`, `jws.generateAnyKeyPair` and
+the PEM reader. An ML-DSA certificate key works the same way in `obtain`, `x509.csrDer` and
+`Manager.checkPair` (which needs 1 MiB of the caller's stack with any kind of key: it verifies the chain there).
+In a single-threaded build the work runs on the caller's stack: give it 3 MiB.
 
 `ES512` (P-521, via `p521`) is the third key type next to ES256 and ES384:
 `try jws.generateAnyKeyPair(&key, .es512, io)`, `Options.cert_key_alg = .es512`.
@@ -464,7 +486,7 @@ contacted**:
   the CSR before "issuing" the fixture chain. Skipped only if the
   loopback bind itself fails.
 - **Pebble (outside the lane):** `tools/pebble.sh` runs the real client against
-  Let's Encrypt's test CA Pebble (HTTP-01, DNS-01 wildcard, TLS-ALPN-01, RSA,
+  Let's Encrypt's test CA Pebble (HTTP-01, DNS-01 wildcard, TLS-ALPN-01, RSA, ML-DSA,
   IP identifiers, the account lifecycle, the `Manager`); its answers are frozen
   in `src/testdata/pebble_transcript.zig` and replayed offline by the test lane
   (`tools/README.md`).

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! http3 — HTTP/3 (RFC 9114). `Server` listens at a UDP port and runs the handlers of `http`. Below it, without
-//! sockets: `ServerConnection(T)`, the handlers of one connection; `Session(T)`, the protocol for a server or a
+//! http3 — HTTP/3 (RFC 9114). `Client` carries the requests of `http.Client`. `Server` listens at a UDP port and runs
+//! the handlers of `http`. Below them, without sockets: `ServerConnection(T)`, the handlers of one connection; `Session(T)`, the protocol for a server or a
 //! client, without I/O and without a clock of its own; `transport`, the contract between HTTP/3 and whatever
 //! carries a QUIC connection, with the check that a type meets it.
 
@@ -19,17 +19,20 @@ pub const serve = @import("serve.zig");
 pub const Server = serve.Server;
 pub const altSvc = serve.altSvc;
 pub const alt_svc_len = serve.alt_svc_len;
+/// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.
+pub const client = @import("client.zig");
+pub const Client = client.Client;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
-    .doc = "HTTP/3 (RFC 9114): a server for the handlers of http, and a session for either side over any QUIC transport that meets a compile-time contract.",
-    .platform_note = "any; Server: Linux",
+    .doc = "HTTP/3 (RFC 9114): a client behind http.Client with TCP as the way back, a server for the handlers of http, and a session for either side over any QUIC transport that meets a compile-time contract.",
+    .platform_note = "any; Client, Server: Linux",
     .targets = .{.linux64},
     .platform = .any,
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume" },
+    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline" },
 };
 
 test {
@@ -48,6 +51,16 @@ test {
     _ = serve;
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = @import("serve_uni_test.zig");
+    _ = client;
+    _ = @import("carrier.zig");
+    _ = @import("client_exchange.zig");
+    _ = @import("client_test.zig");
+    _ = @import("client_life_test.zig");
+    _ = @import("client_find_test.zig");
+    _ = @import("client_trailer_test.zig");
+    _ = @import("client_uni_test.zig");
+    _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");

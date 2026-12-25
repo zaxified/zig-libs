@@ -177,7 +177,7 @@ pub const module_list = [_]Module{
     // concurrency invariants can only be exercised by real threads.
     // `zig build check-testonly` proves the published module never needs it.
     .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver", "deadline" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true },
-    .{ .name = "websocket", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "websocket", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{ "testkit", "tlsserver", "workerpool", "http3" }, .loopback = true }, // tests only: http3: the same handler and client over HTTP/3 (`over_http_test.zig`); workerpool: the handlers of its h2 server; tlsserver: the certificate
     .{ .name = "qpack", .libs = &.{ "web", "format" }, .test_deps = &.{"testkit"} }, // RFC 9204; sans-I/O, no dependency on `http`
     .{ .name = "accesslog", .libs = &.{"web"}, .deps = &.{ "http", "router", "datefmt", "jsontext" }, .test_deps = &.{"testkit"} },
     .{ .name = "staticfiles", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"} },
@@ -275,7 +275,8 @@ pub const module_list = [_]Module{
     .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec", "aesct" }, .test_deps = &.{"testkit"}, .heavy = true }, // aesct: the OpenSSH aes256-ctr/cbc key schedule (table-free on std's software AES backend)
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
     .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p256", "p384", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
-    .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
+    .{ .name = "sftp", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"ssh"} }, // SFTP version 3, client and server, over any byte stream; ssh (interop only): the channel under it, against a real sshd and OpenSSH's sftp
+    .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml", "x509", "deadline" }, .test_deps = &.{ "testkit", "tlsclient", "tlsserver" }, .loopback = true }, // tlsclient, tlsserver (tests only): the two ends of NETCONF over TLS; the adapter is generic over the client
     .{ .name = "nftables", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "sort", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
@@ -289,6 +290,8 @@ pub const module_list = [_]Module{
     .{ .name = "modbus", .libs = &.{"net"}, .deps = &.{"deadline"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "dkim", .libs = &.{"net"}, .deps = &.{ "rsa", "ct25519" }, .test_deps = &.{"testkit"} }, // DKIM mail signatures (RFC 6376/8301/8463): sign and verify, DNS and time from the caller
+    .{ .name = "mailauth", .libs = &.{"net"}, .deps = &.{ "dkim", "netaddr" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"rsa"} }, // what a receiver of mail asks after DKIM; dkim: its results, and one DNS lookup for both; netaddr: the client address; rsa (interop only): the key shared with dkimpy
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt", "sasl" }, .test_deps = &.{"testkit"}, .timing = true },
     .{ .name = "deadline", .libs = &.{"net"} }, // a call given a deadline: run on a concurrent std.Io task, canceled at the deadline (http, dns, llmclient, modbus, whois, pg)
     .{ .name = "sasl", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "unitext", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"} }, // SASL mechanisms (SCRAM, PLAIN, OAUTHBEARER, ...); x509: RSASSA-PSS parameters for tls-server-end-point; unitext: SASLprep; b64ct: the SCRAM proof without a secret-indexed table; wipealloc: unitext's intermediate copies of a password wiped
@@ -361,7 +364,7 @@ pub const module_list = [_]Module{
     .{ .name = "jinja", .libs = &.{"format"}, .deps = &.{ "unitext", "jsontext", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "cbor", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
-    .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool" }, .test_deps = &.{"testkit"} },
+    .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool", "deadline", "tlsclient" }, .test_deps = &.{ "testkit", "tlsserver" } },
     .{ .name = "webauthn", .libs = &.{"crypto"}, .deps = &.{ "jsontext", "cbor", "rsa", "p256", "p384", "p521", "x509" }, .test_deps = &.{"testkit"} },
     .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the WinZip AES-128/256 key schedule (table-free on std's software AES backend)
     .{ .name = "qr", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -388,6 +391,7 @@ pub const module_list = [_]Module{
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock", "keyedhash" } },
+    .{ .name = "jobworker", .libs = &.{"storage"}, .deps = &.{ "jobqueue", "kv" }, .test_deps = &.{"clock"} }, // kv: the schedule's state and the compaction of the queue's store
     .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{ "resilience", "keyedhash" } },
     .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },
@@ -414,7 +418,7 @@ pub const module_list = [_]Module{
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
     .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); keyedhash: the routing table of an endpoint, whose keys peers choose; chachapoly: its tokens; tlsresume (tests): the keys of session tickets
-    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume" }, .test_deps = &.{ "testkit", "tlsclient" }, .loopback = true }, // RFC 9114; session and connection sans-I/O; `http` for the handlers, never the other way round; quicio: `user_engine.zig` alone; workerpool: the handlers' threads; tlsserver: the identity `Server` takes; tlsresume: its replay register; tlsclient (tests): the other end
+    .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline" }, .test_deps = &.{"testkit"}, .loopback = true }, // RFC 9114; session and connection sans-I/O; `http` for the handlers and in front of the client, never the other way round; quicio: `user_engine.zig` and `client_engine.zig` alone; workerpool: the handlers' threads; tlsserver: the identity `Server` takes; tlsresume: its replay register; tlsclient: the trust `Client` takes; deadline: its lookups of names
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
     .{ .name = "bip340", .libs = &.{"crypto"}, .deps = &.{"k256"}, .test_deps = &.{"testkit"} },
@@ -904,9 +908,13 @@ pub fn build(b: *std.Build) void {
         //
         // Discovered by existence, not declared in a table: a module either has
         // the file or does not, and a table would be a second place to forget.
-        if (moduleHasInterop(b, m.name)) {
+        // `tools/interop_client.zig` is a second one, for a module whose client and
+        // server are each run against others: step `interop-<m>-client`.
+        for ([_][]const u8{ "", "-client" }) |side| {
+            const program = b.fmt("modules/{s}/tools/interop{s}.zig", .{ m.name, if (side.len == 0) "" else "_client" });
+            if (side.len == 0 and !moduleHasInterop(b, m.name) or side.len != 0 and !configureExists(b, program)) continue;
             const interop_mod = b.createModule(.{
-                .root_source_file = b.path(b.fmt("modules/{s}/tools/interop.zig", .{m.name})),
+                .root_source_file = b.path(program),
                 .target = target,
                 .optimize = if (m.heavy) heavy_optimize else optimize,
             });
@@ -916,15 +924,15 @@ pub fn build(b: *std.Build) void {
             for (m.interop_deps) |dep| interop_mod.addImport(dep, mods.get(dep).?);
 
             const interop_exe = b.addExecutable(.{
-                .name = b.fmt("interop-{s}", .{m.name}),
+                .name = b.fmt("interop-{s}{s}", .{ m.name, side }),
                 .root_module = interop_mod,
                 .use_llvm = use_llvm,
             });
             const interop_run = b.addRunArtifact(interop_exe);
             interop_run.addPassthruArgs();
             const interop_one = b.step(
-                b.fmt("interop-{s}", .{m.name}),
-                b.fmt("Run the {s} interop program against a real foreign peer (needs that peer)", .{m.name}),
+                b.fmt("interop-{s}{s}", .{ m.name, side }),
+                b.fmt("Run the {s}{s} interop program against a real foreign peer (needs that peer)", .{ m.name, side }),
             );
             interop_one.dependOn(&interop_run.step);
             interop_all.dependOn(&interop_run.step);
@@ -941,12 +949,31 @@ pub fn build(b: *std.Build) void {
             // times or as another user (seglog's `tools/crash-dm/run.sh`,
             // under sudo, once per crash point). Reached only on request.
             const interop_install = b.step(
-                b.fmt("install-interop-{s}", .{m.name}),
-                b.fmt("Install the {s} interop program into zig-out/interop/", .{m.name}),
+                b.fmt("install-interop-{s}{s}", .{ m.name, side }),
+                b.fmt("Install the {s}{s} interop program into zig-out/interop/", .{ m.name, side }),
             );
             interop_install.dependOn(&b.addInstallArtifact(interop_exe, .{
                 .dest_dir = .{ .override = .{ .custom = "interop" } },
             }).step);
+        }
+
+        // http3 only: `tools/h3spec.zig` runs the h3spec conformance binary against its server
+        // (step `interop-h3spec`). Not part of `interop`: the binary is a download of its own.
+        if (std.mem.eql(u8, m.name, "http3")) {
+            const h3spec_mod = b.createModule(.{
+                .root_source_file = b.path("modules/http3/tools/h3spec.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            h3spec_mod.addImport(m.name, mod);
+            for (m.deps) |dep| h3spec_mod.addImport(dep, mods.get(dep).?);
+            for (m.test_deps) |dep| h3spec_mod.addImport(dep, mods.get(dep).?);
+            const h3spec_exe = b.addExecutable(.{ .name = "interop-h3spec", .root_module = h3spec_mod, .use_llvm = use_llvm });
+            const h3spec_run = b.addRunArtifact(h3spec_exe);
+            h3spec_run.addPassthruArgs();
+            h3spec_run.has_side_effects = true;
+            b.step("interop-h3spec", "Run h3spec 0.1.15 against http3.Server (needs the binary, see the program)").dependOn(&h3spec_run.step);
+            if (in_group) check_interop.dependOn(&h3spec_exe.step);
         }
 
         // The live-network program, discovered by existence exactly like the

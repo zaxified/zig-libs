@@ -169,6 +169,7 @@ fn fromYaml(arena: std.mem.Allocator, v: yaml.Value) !jinja.Value {
 | `max_call_depth` | 64 | Macro, `{% call %}` and `loop()` recursion bound. |
 | `max_templates` | 256 | Distinct templates one render may load. |
 | `max_nesting_depth` | 256 | How deep one template's syntax may nest — brackets, `not`/unary chains, `else` arms, each link of a `1+1+1`/`x\|f\|g`/`a.b.c` chain, each nested block body, each `{% elif %}`. Refused at compile time as `error.TooDeep`, which also bounds the recursive evaluator. Bounds the **syntax** tree only; `value.max_value_depth` (256) bounds how deep a *value* may be walked. |
+| `max_steps` | null | Work one render may do (statements, expressions, loop iterations, items filters and operators walk, 64 bytes of text each one step); `Diagnostic.steps` reads it back. `error.StepBudgetExceeded`, which the template cannot catch. Set it for templates you did not write: the other caps bound memory, not time (SPEC §6.4). |
 | `max_render_bytes` | 256 MiB | Total scratch one render may take. The depth caps bound depth and the `value.zig` caps bound one operation; neither bounds total work, and a macro fan-out well inside `max_call_depth` took 3.8 GB while emitting nothing. `error.RenderBudgetExceeded`. |
 
 **The `.strict` default inverts the reference implementation's.** That is

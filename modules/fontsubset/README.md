@@ -70,6 +70,17 @@ instance at other values, parse the subset and ask it by the set's ids:
 location's too, as fontTools' instancer writes them: the glyphs a font swaps in by location
 (`FeatureVariations`, `rvrn`) and anchors and kerning moved by their variation deltas.
 
+**Kerning** for a writer that places glyphs one after another: the pairs of `GPOS` (or the old
+`kern` table), read once per font, applied to runs of the source font's glyph ids.
+
+```zig
+var kerning = try fontsubset.Kerning.init(gpa, &font, .{}); // .script, .language, .axes
+defer kerning.deinit();
+var adjust: [2]i32 = undefined;
+try kerning.adjust(&.{ font.glyph('A').?, font.glyph('V').? }, &adjust);
+// adjust[0] (font units, mostly negative) is added to the advance of 'A'
+```
+
 **Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
 (format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'
 sanitizer wants. Leave it off for PDF. A web font also keeps the font's `GSUB`, `GPOS` and

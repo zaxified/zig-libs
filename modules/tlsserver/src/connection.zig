@@ -44,9 +44,11 @@
 //! be serialised among themselves (`writer()` buffers without calling in),
 //! there is one reader, `deinit` comes after every fiber is done with the
 //! connection, and `err` holds whichever side's error came last. The guard
-//! does not make the connection safe across threads: the octets a writer
+//! does not make `writer()` safe across threads: the octets a writer
 //! buffers are sealed by whichever side calls in next, and that is only
 //! safe where nothing runs between a writer's octets and its next park.
+//! With writers on other threads than the reader use `append`, which
+//! buffers with the guard held, `flush` and `writeAll` instead.
 
 const std = @import("std");
 const record = @import("record.zig");
@@ -308,6 +310,32 @@ pub const Connection = struct {
             done += n;
         }
         try self.flushOut();
+    }
+
+    /// Buffer the slices of `data`, the last one `splat` times, as
+    /// `writer()` does: a record is sealed when it is full, and what is left
+    /// over with the next `flush`. Under the `guard` from the first octet to
+    /// the last, so the reader may be on another thread. Octets already in
+    /// `writer()` go first.
+    ///
+    /// The guard stays held while a send waits, and `read` waits for it then:
+    /// a client that only writes until somebody reads stops both sides. Give
+    /// the transport's writes a time limit.
+    /// secret-api-ok: chains `Server` calls only; their secret work (record seal/open, HKDF, the handshake steps) runs under burns of its own, and no secret is held in this frame.
+    pub fn append(self: *Connection, data: []const []const u8, splat: usize) Error!void {
+        self.enter();
+        defer self.leave();
+        for (data, 1..) |bytes, i| {
+            for (0..if (i == data.len) splat else 1) |_| {
+                var rest = bytes;
+                while (rest.len != 0) {
+                    rest = rest[fill(&self.app_out, &.{rest}, 1)..];
+                    if (rest.len == 0) break;
+                    try self.emit();
+                    try self.reserve();
+                }
+            }
+        }
     }
 
     /// Seal what `writer()` holds and send everything queued.
@@ -674,6 +702,8 @@ test "a writer that keeps its bytes (Writer.fixed) is refused, not corrupted" {
 /// buffers, so a writer blocks soon), a `tlsclient` on the other end in a
 /// thread of its own. Heap-allocated: the threads hold pointers into it.
 const GuardRig = struct {
+    const records_sent = 2000;
+
     const linux = std.os.linux;
     const Client = @import("tlsclient").Client;
     const certs = @import("test_certs.zig");
@@ -828,7 +858,7 @@ const GuardRig = struct {
     const Peer = struct {
         rig: *GuardRig,
         /// What it does once the handshake is done.
-        mode: enum { send_then_read, junk_after_slot, read_then_send },
+        mode: enum { send_then_read, junk_after_slot, read_then_send, send_and_read },
         got: []u8,
         err: ?anyerror = null,
         /// The server's alert, when the handshake ends in one (`error.TlsAlert`).
@@ -873,6 +903,33 @@ const GuardRig = struct {
                     try c.end();
                     try sw.interface.flush();
                 },
+                .send_and_read => {
+                    // Records come while the server writes. On a thread of
+                    // their own: the server does not read while a send of
+                    // its own waits, so a peer that has to read first must
+                    // not be stuck in a write.
+                    const Sender = struct {
+                        fn run(client: anytype, out: *std.Io.Writer, failed: *?anyerror) void {
+                            for (0..records_sent) |_| {
+                                client.writer.writeAll("a") catch |err| return set(failed, err);
+                                client.writer.flush() catch |err| return set(failed, err);
+                                out.flush() catch |err| return set(failed, err);
+                            }
+                        }
+                        fn set(failed: *?anyerror, err: anyerror) void {
+                            failed.* = err;
+                        }
+                    };
+                    var failed: ?anyerror = null;
+                    var sender: Joined = .{ .t = try std.Thread.spawn(.{}, Sender.run, .{ &c, &sw.interface, &failed }) };
+                    defer sender.join();
+                    errdefer p.rig.shutdown();
+                    try c.reader.readSliceAll(p.got);
+                    sender.join();
+                    if (failed) |err| return err;
+                    try c.end();
+                    try sw.interface.flush();
+                },
                 .read_then_send => {
                     // Everything the server sends, then one record, then
                     // the server's close_notify.
@@ -902,6 +959,64 @@ const GuardRig = struct {
         }
     };
 };
+
+test "append: a writer on one thread and the reader on another keep every octet in its place" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const g = try GuardRig.create(gpa);
+    defer g.destroy();
+    const payload = try gpa.alloc(u8, 512 * 1024);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    @memset(payload[payload.len - 300 ..], 'z');
+    const got = try gpa.alloc(u8, payload.len);
+    defer gpa.free(got);
+
+    var peer: GuardRig.Peer = .{ .rig = g, .mode = .send_and_read, .got = got };
+    var peer_thread: GuardRig.Joined = .{ .t = try std.Thread.spawn(.{}, GuardRig.Peer.run, .{&peer}) };
+    defer peer_thread.join();
+    errdefer g.shutdown();
+    try g.conn.handshake();
+
+    const Writer = struct {
+        fn run(rig: *GuardRig, data: []const u8, failed: *?anyerror) void {
+            go(rig, data) catch |err| {
+                failed.* = err;
+                rig.shutdown();
+            };
+        }
+        fn go(rig: *GuardRig, data: []const u8) !void {
+            // Pieces of every size against the record's, as an h2 frame's header
+            // and payload are, and a flush now and then.
+            var at: usize = 0;
+            var n: usize = 0;
+            while (at < data.len) : (n += 1) {
+                const size = @min(1 + n * 37 % 3000, data.len - at);
+                const head = @min(9, size);
+                try rig.conn.append(&.{ data[at..][0..head], data[at..][head..size] }, 1);
+                at += size;
+                if (n % 5 == 0) try rig.conn.flush();
+            }
+            try rig.conn.append(&.{ "", "zzz" }, 100);
+            try rig.conn.flush();
+        }
+    };
+    var failed: ?anyerror = null;
+    var writer_thread: GuardRig.Joined = .{ .t = try std.Thread.spawn(.{}, Writer.run, .{ g, payload[0 .. payload.len - 300], &failed }) };
+    defer writer_thread.join();
+    errdefer g.shutdown();
+    var records: usize = 0;
+    while (try g.conn.read()) |data| {
+        for (data) |b| try testing.expectEqual(@as(u8, 'a'), b);
+        records += data.len;
+    }
+    writer_thread.join();
+    peer_thread.join();
+    try testing.expectEqual(@as(?anyerror, null), failed);
+    try testing.expectEqual(@as(?anyerror, null), peer.err);
+    try testing.expectEqual(GuardRig.records_sent, records);
+    try testing.expectEqualSlices(u8, payload, got);
+}
 
 /// The call a guard test's writer thread blocks in, sending.
 const ParkedSend = enum { write_all, flush, key_update, close };

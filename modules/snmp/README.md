@@ -97,6 +97,29 @@ network-device management work (alongside `netlink`, `nftables`, `icmp`).
     recoverable Report; downgrade rejection; `get`/`getNext`/`getBulk`/`set`
     a v3 `walker` and `bulkWalker`. Makes no time-of-day calls — a stale clock self-corrects
     from the engine's authenticated `notInTimeWindows` Report.
+  - **v3 notification receiver** (`V3Receiver`, sans-I/O): authenticated and
+    encrypted SNMPv2-Trap and InformRequest. `rx.receive(datagram, .{ .boots,
+    .time })` returns the event and, for an inform, the Response to send back —
+    or the reason and the RFC 3414 Report (discovery, time synchronisation,
+    bad credentials). The user table is yours (`ReceiverUser.init`, passwords or
+    localized keys, optionally pinned to an engine id), as is the fixed-size
+    cache of trap senders (`[]EngineSlot`): a flood of made-up engine ids
+    writes nothing into it. A message must arrive at exactly the user's
+    security level. `Received.first_contact` marks a trap whose sender clock
+    was not known yet (a replay of an old capture is possible there).
+
+    ```zig
+    var users: [1]snmp.ReceiverUser = undefined;
+    try users[0].init(.{ .name = "ops", .level = .auth_priv, .auth_protocol = .hmac_sha256,
+        .auth = .{ .password = auth_pw }, .priv = .{ .password = priv_pw } });
+    var cache: [64]snmp.EngineSlot = undefined;
+    var rx = try snmp.V3Receiver.init(.{ .users = &users, .cache = &cache,
+        .engine_id = my_engine_id, .salt_seed = .{ .csprng = seed64 } });
+    switch (try rx.receive(datagram, .{ .boots = boots, .time = uptime_s })) {
+        .notification => |n| { handle(n); if (n.reply) |r| try send(r); },
+        .rejected => |x| if (x.reply) |r| try send(r), // a Report; rate-limit as you like
+    }
+    ```
   - **DES note.** Zig's `std.crypto` has no DES, so this module carries its own
     (`des.zig`, from FIPS 46-3). It is provided **for interop with legacy
     agents only and is not a recommendation** — single DES has a 56-bit key and this implementation is table-driven, not constant time.
@@ -104,8 +127,11 @@ network-device management work (alongside `netlink`, `nftables`, `icmp`).
     protocols over MD5/SHA-1.
 ## Not provided
 
-No agent/engine (server) side, no MIB/SMI parsing, no SNMPv3 over TLS/DTLS (RFC 6353), no v3
-notification receipt. What is deferred is in SPEC *Roadmap*.
+No agent/engine (server) side, no MIB/SMI parsing, no SNMPv3 over TLS/DTLS (RFC 6353). What is
+deferred is in SPEC *Roadmap*.
+
+**Notification receipt** is checked against net-snmp 5.9.4.pre2 (`snmptrap`, `snmpinform`, `snmptrapd`,
+every auth x privacy pair, both directions): `zig build interop-snmp`.
 
 **Verified against a real agent.** The v3 stack is checked three ways: the
 RFC 3414 Appendix A.3 key-derivation KATs; byte-exact goldens captured from

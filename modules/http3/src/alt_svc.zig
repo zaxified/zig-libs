@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: MIT
+
+//! `Alt-Svc` (RFC 7838) for a client: what the field says about HTTP/3, and a bounded memory of which
+//! origins said it, how long it holds, and where it did not work.
+//!
+//! An alternative says only where to connect. Who answers there has to prove to be the ORIGIN
+//! (section 2.1); that is for whoever connects.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+/// How long an alternative is good without `ma` (section 3.1).
+pub const default_age_s = 24 * 60 * 60;
+
+/// The longest host of an alternative that is kept: a name of the DNS, or an address.
+pub const max_host = 253;
+
+pub const Alternative = struct {
+    /// Empty: the origin's own. IPv6 without brackets.
+    host: []const u8,
+    port: u16,
+    /// Seconds.
+    max_age: u64 = default_age_s,
+};
+
+pub const Said = union(enum) {
+    /// `clear`: whatever was known is no more.
+    clear,
+    /// The first alternative with HTTP/3.
+    h3: Alternative,
+    /// There are alternatives, and none with HTTP/3.
+    other,
+    /// Not the grammar of RFC 7838, or an alternative with HTTP/3 nobody could connect to: as if the
+    /// field were not there.
+    invalid,
+};
+
+/// A field that came in several lines is one list (RFC 9110 section 5.3). Give it all of them in their order; it keeps
+/// what counts so far and nothing else, however many there are.
+pub const Field = struct {
+    said: ?Said = null,
+
+    pub fn add(f: *Field, line: []const u8) void {
+        // Nothing but empty members of the list.
+        if (std.mem.trim(u8, line, " \t,").len == 0) return;
+        const next = parse(line);
+        const before = f.said orelse {
+            f.said = next;
+            return;
+        };
+        f.said = if (before == .invalid or next == .invalid)
+            .invalid
+        else if (before == .clear or next == .clear)
+            // It is no member of a list. Said twice it is as clear as once.
+            if (before == .clear and next == .clear) .clear else .invalid
+        else if (before == .h3) before else next;
+    }
+};
+
+/// One field value. The host points into `text`.
+pub fn parse(text: []const u8) Said {
+    var p: Parser = .{ .rest = text };
+    p.space();
+    // Case-sensitive (section 3).
+    if (std.mem.eql(u8, std.mem.trim(u8, p.rest, " \t"), "clear")) return .clear;
+    var found: ?Alternative = null;
+    var any = false;
+    while (true) {
+        p.space();
+        // Empty members of a list are legal (RFC 9110 section 5.6.1).
+        if (p.take(',')) continue;
+        if (p.rest.len == 0) break;
+        const id = p.token() orelse return .invalid;
+        if (!p.take('=')) return .invalid;
+        const authority = p.quoted() orelse return .invalid;
+        var age: u64 = default_age_s;
+        while (true) {
+            p.space();
+            if (!p.take(';')) break;
+            p.space();
+            const name = p.token() orelse return .invalid;
+            if (!p.take('=')) return .invalid;
+            const value = if (p.rest.len != 0 and p.rest[0] == '"') p.quoted() orelse return .invalid else p.token() orelse return .invalid;
+            if (std.ascii.eqlIgnoreCase(name, "ma")) age = seconds(value) orelse return .invalid;
+        }
+        if (p.rest.len != 0 and p.rest[0] != ',') return .invalid;
+        any = true;
+        if (found != null or !std.mem.eql(u8, id, "h3")) continue;
+        // One that nobody can connect to is passed over; the next may do.
+        const at = splitAuthority(authority) orelse continue;
+        found = .{ .host = at.host, .port = at.port, .max_age = age };
+    }
+    if (found) |a| return .{ .h3 = a };
+    return if (any) .other else .invalid;
+}
+
+/// delta-seconds; as large as it gets when it does not fit (RFC 9111 section 1.2.2).
+fn seconds(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    var n: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n *| 10 +| (c - '0');
+    }
+    return n;
+}
+
+fn splitAuthority(text: []const u8) ?struct { host: []const u8, port: u16 } {
+    const colon = std.mem.findScalarLast(u8, text, ':') orelse return null;
+    const digits = text[colon + 1 ..];
+    for (digits) |c| if (c < '0' or c > '9') return null;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return null;
+    if (port == 0) return null;
+    var host = text[0..colon];
+    if (host.len != 0 and host[0] == '[') {
+        if (host[host.len - 1] != ']') return null;
+        host = host[1 .. host.len - 1];
+        _ = Io.net.IpAddress.parseIp6(host, port) catch return null;
+        return .{ .host = host, .port = port };
+    }
+    if (host.len > max_host) return null;
+    for (host) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '_' => {},
+        else => return null,
+    };
+    return .{ .host = host, .port = port };
+}
+
+const Parser = struct {
+    rest: []const u8,
+
+    fn space(p: *Parser) void {
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+    }
+
+    fn take(p: *Parser, c: u8) bool {
+        if (p.rest.len == 0 or p.rest[0] != c) return false;
+        p.rest = p.rest[1..];
+        return true;
+    }
+
+    fn token(p: *Parser) ?[]const u8 {
+        var n: usize = 0;
+        while (n < p.rest.len) : (n += 1) switch (p.rest[n]) {
+            'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+            else => break,
+        };
+        if (n == 0) return null;
+        defer p.rest = p.rest[n..];
+        return p.rest[0..n];
+    }
+
+    /// What is between the quotes. Escapes are legal but no host has a use for one, so they stay as they are and
+    /// what holds one is no authority.
+    fn quoted(p: *Parser) ?[]const u8 {
+        if (!p.take('"')) return null;
+        var n: usize = 0;
+        while (n < p.rest.len) : (n += 1) switch (p.rest[n]) {
+            '"' => {
+                defer p.rest = p.rest[n + 1 ..];
+                return p.rest[0..n];
+            },
+            '\\' => n += 1,
+            else => {},
+        };
+        return null;
+    }
+};
+
+/// What origins said. Times are of a monotonic clock, in nanoseconds. Any thread.
+pub const Cache = struct {
+    gpa: Allocator,
+    io: Io,
+    /// How long an alternative that did not work is left alone.
+    broken_ns: u64,
+    lock: Io.Mutex = .init,
+    entries: []Entry,
+    used: usize = 0,
+
+    const Entry = struct {
+        /// "host:port", lower case.
+        origin: Text,
+        host: Text,
+        port: u16,
+        expires: u64,
+        /// It did not work, and is not tried before.
+        broken_until: u64 = 0,
+        touched: u64,
+    };
+
+    const Text = struct {
+        buf: [max_host + 1 + 5]u8 = undefined,
+        len: u16 = 0,
+
+        fn of(text: []const u8) Text {
+            var t: Text = .{ .len = @intCast(text.len) };
+            for (t.buf[0..text.len], text) |*to, c| to.* = std.ascii.toLower(c);
+            return t;
+        }
+
+        fn slice(t: *const Text) []const u8 {
+            return t.buf[0..t.len];
+        }
+    };
+
+    pub const Found = struct {
+        text: Text,
+        port: u16,
+
+        /// Lower case; the origin's own if the alternative named none.
+        pub fn host(f: *const Found) []const u8 {
+            return f.text.slice();
+        }
+    };
+
+    pub fn init(gpa: Allocator, io: Io, most: u32, broken_ns: u64) error{OutOfMemory}!Cache {
+        return .{ .gpa = gpa, .io = io, .broken_ns = broken_ns, .entries = try gpa.alloc(Entry, most) };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        c.gpa.free(c.entries);
+        c.* = undefined;
+    }
+
+    fn find(c: *Cache, key: []const u8) ?*Entry {
+        for (c.entries[0..c.used]) |*e| if (std.mem.eql(u8, e.origin.slice(), key)) return e;
+        return null;
+    }
+
+    fn drop(c: *Cache, e: *Entry) void {
+        c.used -= 1;
+        e.* = c.entries[c.used];
+    }
+
+    fn keyOf(buf: *Text, host: []const u8, port: u16) ?[]const u8 {
+        if (host.len > max_host) return null;
+        buf.* = .of(host);
+        const tail = std.mem.print(buf.buf[host.len..], ":{d}", .{port}) catch unreachable;
+        buf.len += @intCast(tail.len);
+        return buf.slice();
+    }
+
+    /// `text`: one value of `Alt-Svc` from the origin `host`:`port`. `age_s`: how old the answer was that brought
+    /// it (`Age`); so much is off its time.
+    pub fn learn(c: *Cache, host: []const u8, port: u16, text: []const u8, age_s: u64, now: u64) void {
+        c.note(host, port, parse(text), age_s, now);
+    }
+
+    /// The same for a field that was read already.
+    pub fn note(c: *Cache, host: []const u8, port: u16, said: Said, age_s: u64, now: u64) void {
+        if (said == .invalid) return;
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const known = c.find(key);
+        const a = switch (said) {
+            .h3 => |a| a,
+            // A new field takes the place of all that was said before (section 3.1).
+            .clear, .other => return if (known) |e| c.drop(e),
+            .invalid => unreachable,
+        };
+        if (a.max_age <= age_s) return if (known) |e| c.drop(e);
+        const where = if (a.host.len == 0) host else a.host;
+        const expires = now +| (a.max_age - age_s) *| std.time.ns_per_s;
+        if (known) |e| {
+            // The same one said again is no reason to try it again.
+            const same = e.port == a.port and std.ascii.eqlIgnoreCase(e.host.slice(), where);
+            e.* = .{ .origin = e.origin, .host = .of(where), .port = a.port, .expires = expires, .touched = now, .broken_until = if (same) e.broken_until else 0 };
+            return;
+        }
+        const e = c.room(now) orelse return;
+        e.* = .{ .origin = buf, .host = .of(where), .port = a.port, .expires = expires, .touched = now };
+    }
+
+    /// A free entry, or the one that is over or was not used for longest.
+    fn room(c: *Cache, now: u64) ?*Entry {
+        if (c.used < c.entries.len) {
+            c.used += 1;
+            return &c.entries[c.used - 1];
+        }
+        var oldest: ?*Entry = null;
+        for (c.entries) |*e| {
+            if (e.expires <= now) return e;
+            if (oldest == null or e.touched < oldest.?.touched) oldest = e;
+        }
+        return oldest;
+    }
+
+    /// Where the origin serves HTTP/3, if that is known, still holds, and worked the last time.
+    pub fn get(c: *Cache, host: []const u8, port: u16, now: u64) ?Found {
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return null;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const e = c.find(key) orelse return null;
+        if (e.expires <= now) {
+            c.drop(e);
+            return null;
+        }
+        if (now < e.broken_until) return null;
+        e.touched = now;
+        return .{ .text = e.host, .port = e.port };
+    }
+
+    /// The alternative at `alt_host`:`alt_port` did not work: it is left alone for a while.
+    pub fn broke(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, now: u64) void {
+        c.set(host, port, alt_host, alt_port, now +| c.broken_ns);
+    }
+
+    /// It works after all.
+    pub fn works(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16) void {
+        c.set(host, port, alt_host, alt_port, 0);
+    }
+
+    fn set(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, until: u64) void {
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const e = c.find(key) orelse return;
+        // The origin may have named another one meanwhile.
+        if (e.port == alt_port and std.ascii.eqlIgnoreCase(e.host.slice(), alt_host)) e.broken_until = until;
+    }
+
+    /// The origin is not served there (421): as if it had never been said.
+    pub fn forget(c: *Cache, host: []const u8, port: u16) void {
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        if (c.find(key)) |e| c.drop(e);
+    }
+
+    pub fn count(c: *Cache) usize {
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        return c.used;
+    }
+};
+
+const testing = std.testing;
+
+fn expectAlt(text: []const u8, host: []const u8, port: u16, age: u64) !void {
+    const said = parse(text);
+    testing.expect(said == .h3) catch |err| {
+        std.debug.print("'{s}' is {t}\n", .{ text, said });
+        return err;
+    };
+    try testing.expectEqualStrings(host, said.h3.host);
+    try testing.expectEqual(port, said.h3.port);
+    try testing.expectEqual(age, said.h3.max_age);
+}
+
+test "parse: the examples of RFC 7838, and what servers send" {
+    try expectAlt("h3=\":443\"; ma=86400", "", 443, 86400);
+    try expectAlt("h3=\":443\"", "", 443, default_age_s);
+    try expectAlt("h2=\"alt.example.com:8000\", h3=\"new.example.org:80\"; persist=1; ma=5", "new.example.org", 80, 5);
+    try expectAlt("h3=\":443\";ma=2592000,h3-29=\":443\";ma=2592000", "", 443, 2592000);
+    try expectAlt(" , ,h3-Q050=\":1\", h3=\"[2001:db8::1]:8443\";MA=\"7\" ,", "2001:db8::1", 8443, 7);
+    try expectAlt("h3=\":443\"; ma=99999999999999999999999", "", 443, std.math.maxInt(u64));
+    // Of two the first one, and one that cannot be is passed over.
+    try expectAlt("h3=\":1\", h3=\":2\"", "", 1, default_age_s);
+    try expectAlt("h3=\"nowhere\", h3=\":2\"", "", 2, default_age_s);
+    try testing.expectEqual(Said.clear, parse("clear"));
+    try testing.expectEqual(Said.clear, parse("  clear\t"));
+    try testing.expectEqual(Said.other, parse("h2=\":443\""));
+    // The protocol's name is no less exact than ALPN (section 3), and %-escaped only where it has to be.
+    try testing.expectEqual(Said.other, parse("H3=\":443\""));
+}
+
+test "several lines are one list" {
+    const Case = struct { lines: []const []const u8, port: u16 = 0, said: std.meta.Tag(Said) = .h3 };
+    for ([_]Case{
+        .{ .lines = &.{ "h2=\":1\"", "h3=\":2\"" }, .port = 2 },
+        .{ .lines = &.{ "h2=\":1\"", "", " , ", "h3=\":2\"", "h3=\":3\"" }, .port = 2 },
+        .{ .lines = &.{ "h3=\":2\"", "h2=\":1\"" }, .port = 2 },
+        .{ .lines = &.{ "h3=\"nowhere\"", "h3=\":3\"" }, .port = 3 },
+        .{ .lines = &.{ "h2=\":1\"", "h2=\":2\"" }, .said = .other },
+        .{ .lines = &.{ "clear", "clear" }, .said = .clear },
+        .{ .lines = &.{ "clear", "h3=\":2\"" }, .said = .invalid },
+        .{ .lines = &.{ "h3=\":2\"", "clear" }, .said = .invalid },
+        .{ .lines = &.{ "h3=\":2\"", "h3=:2" }, .said = .invalid },
+        .{ .lines = &.{ "h3=:2", "h3=\":2\"" }, .said = .invalid },
+    }) |case| {
+        var f: Field = .{};
+        for (case.lines) |line| f.add(line);
+        try testing.expectEqual(case.said, std.meta.activeTag(f.said.?));
+        if (case.said == .h3) try testing.expectEqual(case.port, f.said.?.h3.port);
+    }
+    var none: Field = .{};
+    none.add(" ,");
+    try testing.expectEqual(null, none.said);
+}
+
+test "parse: what is not the grammar says nothing" {
+    for ([_][]const u8{
+        "",                    ",",                     "Clear",                "clear, h3=\":443\"",
+        "h3",                  "h3=",                   "h3=:443",              "h3=\":443",
+        "h3=\":443\\",         "h3=\":443\" ma=5",      "h3=\":443\"; ma",      "h3=\":443\"; ma=",
+        "h3=\":443\"; ma=-1",  "h3=\":443\"; ma=1x",    "=\":443\"",            "h3 =\":443\"",
+        "h3=\":443\"; ma=\"5", "h3=\":443\" h2=\":1\"", "h3=\":443\", h2=\":1", "h3=\":443\"; =5",
+    }) |text| testing.expectEqual(Said.invalid, parse(text)) catch |err| {
+        std.debug.print("'{s}'\n", .{text});
+        return err;
+    };
+    // Grammar, but nowhere to go.
+    for ([_][]const u8{
+        "h3=\"\"",              "h3=\"host\"",    "h3=\":\"",       "h3=\":0\"",         "h3=\":65536\"",
+        "h3=\":+1\"",           "h3=\":1_0\"",    "h3=\"[::1:1\"",  "h3=\"::1:443\"",    "h3=\"[host]:1\"",
+        "h3=\"a b:443\"",       "h3=\"a/b:443\"", "h3=\"u@h:443\"", "h3=\"a\\\"b:443\"", "h3=\"" ++ @as([254]u8, @splat('a')) ++ ":1\"",
+        "h3=\"a\r\nx: y:443\"",
+    }) |text| testing.expectEqual(Said.other, parse(text)) catch |err| {
+        std.debug.print("'{s}'\n", .{text});
+        return err;
+    };
+}
+
+test "cache: what is said holds for its time, for that origin, and the last word counts" {
+    const s = std.time.ns_per_s;
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.learn("A.example", 443, "h3=\":443\"; ma=100", 0, 10 * s);
+    try testing.expectEqual(443, c.get("a.EXAMPLE", 443, 10 * s).?.port);
+    try testing.expectEqual(null, c.get("a.example", 444, 10 * s));
+    try testing.expectEqual(null, c.get("b.example", 443, 10 * s));
+    try testing.expect(c.get("a.example", 443, 110 * s - 1) != null);
+    try testing.expectEqual(null, c.get("a.example", 443, 110 * s));
+    try testing.expectEqual(0, c.count());
+
+    // How old the answer was is off its time.
+    c.learn("a.example", 443, "h3=\"other.example:8443\"; ma=100", 40, 0);
+    try testing.expectEqualStrings("other.example", c.get("a.example", 443, 60 * s - 1).?.host());
+    try testing.expectEqual(null, c.get("a.example", 443, 60 * s));
+    c.learn("a.example", 443, "h3=\":443\"; ma=100", 100, 0);
+    try testing.expectEqual(0, c.count());
+
+    for ([_][]const u8{ "clear", "h2=\":443\"", "h3=\":443\"; ma=0" }) |gone| {
+        c.learn("a.example", 443, "h3=\":443\"", 0, 0);
+        c.learn("a.example", 443, "h3=garbage", 0, 0);
+        try testing.expectEqual(1, c.count());
+        c.learn("a.example", 443, gone, 0, 0);
+        try testing.expectEqual(0, c.count());
+    }
+    c.learn("a.example", 443, "h3=\":1\"", 0, 0);
+    c.forget("a.example", 443);
+    try testing.expectEqual(0, c.count());
+}
+
+test "cache: an alternative that did not work is left alone for a while, also when it is said again" {
+    const s = std.time.ns_per_s;
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.learn("a.example", 443, "h3=\":443\"", 0, 0);
+    try testing.expectEqualStrings("a.example", c.get("a.example", 443, 0).?.host());
+    c.broke("a.example", 443, "a.example", 443, 0);
+    try testing.expectEqual(null, c.get("a.example", 443, 300 * s - 1));
+    c.learn("a.example", 443, "h3=\":443\"", 0, s);
+    try testing.expectEqual(null, c.get("a.example", 443, 300 * s - 1));
+    try testing.expect(c.get("a.example", 443, 300 * s) != null);
+
+    // Another one is another matter, and a late verdict about the first is not about it.
+    c.broke("a.example", 443, "A.example", 443, 0);
+    c.learn("a.example", 443, "h3=\":444\"", 0, 0);
+    try testing.expectEqual(444, c.get("a.example", 443, 0).?.port);
+    c.broke("a.example", 443, "A.example", 443, 0);
+    try testing.expectEqual(444, c.get("a.example", 443, 0).?.port);
+
+    c.broke("a.example", 443, "a.example", 444, 0);
+    try testing.expectEqual(null, c.get("a.example", 443, 0));
+    c.works("a.example", 443, "a.example", 444);
+    try testing.expect(c.get("a.example", 443, 0) != null);
+}
+
+test "cache: bounded; who was not used for longest makes room, and first who is over" {
+    var c: Cache = try .init(testing.allocator, testing.io, 3, 1);
+    defer c.deinit();
+    for ([_][]const u8{ "a", "b", "c" }, 1..) |host, now| c.learn(host, 443, "h3=\":443\"", 0, now);
+    _ = c.get("a", 443, 5);
+    c.learn("d", 443, "h3=\":443\"; ma=1", 0, 6);
+    try testing.expectEqual(3, c.count());
+    try testing.expectEqual(null, c.get("b", 443, 7));
+    for ([_][]const u8{ "a", "c", "d" }) |host| try testing.expect(c.get(host, 443, 7) != null);
+    const late = 2 * std.time.ns_per_s;
+    c.learn("e", 443, "h3=\":443\"", 0, late);
+    for ([_][]const u8{ "a", "c", "e" }) |host| try testing.expect(c.get(host, 443, late) != null);
+    try testing.expectEqual(null, c.get("d", 443, late));
+
+    // A name longer than any is not kept, and does not harm.
+    const long: [max_host + 1]u8 = @splat('x');
+    c.learn(&long, 443, "h3=\":443\"", 0, late);
+    try testing.expectEqual(null, c.get(&long, 443, late));
+    c.learn(long[1..], 65535, "h3=\"" ++ @as([max_host]u8, @splat('y')) ++ ":65535\"", 0, late);
+    try testing.expectEqual(65535, c.get(long[1..], 65535, late).?.port);
+
+    var none: Cache = try .init(testing.allocator, testing.io, 0, 1);
+    defer none.deinit();
+    none.learn("a", 443, "h3=\":443\"", 0, 0);
+    try testing.expectEqual(null, none.get("a", 443, 0));
+}

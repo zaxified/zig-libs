@@ -2267,3 +2267,81 @@ test "a FIFO among the source files is not opened" {
     defer u.deinit();
     try testing.expectError(error.Unreachable, u.check(t.a()));
 }
+
+/// Test aid: an `Io` on which the task's cancel request arrives at one chosen
+/// call (after `skip` earlier ones of the hooked kinds). A call made with
+/// cancelation blocked goes through and the request stays pending.
+const Arrival = struct {
+    var skip: usize = 0;
+    var armed: bool = false;
+    var vtable: std.Io.VTable = undefined;
+
+    fn hook() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.dirRename = dirRename;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn arrive(userdata: ?*anyopaque) void {
+        if (!armed) return;
+        if (skip > 0) {
+            skip -= 1;
+            return;
+        }
+        armed = false;
+        std.testing.io.vtable.recancel(userdata);
+    }
+
+    fn dirRename(userdata: ?*anyopaque, from: std.Io.Dir, old: []const u8, to: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+        arrive(userdata);
+        return std.testing.io.vtable.dirRename(userdata, from, old, to, new);
+    }
+};
+
+/// Runs `body(args)` in a canceled task, with the request due to arrive again
+/// at the `skip`th hooked call on `Arrival.hook()`; checks that it arrived and
+/// was not lost.
+fn cancelArrivesAt(skip: usize, comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(n: usize, a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            Arrival.skip = n;
+            Arrival.armed = true;
+            defer Arrival.armed = false;
+            try @call(.auto, body, a);
+            try std.testing.expect(!Arrival.armed);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{ skip, args });
+    try task.cancel(std.testing.io);
+}
+
+fn canceledRollback(u: *selfupdate.Updater) !void {
+    try testing.expectEqual(@as(selfupdate.Begin, .restart), try u.begin());
+}
+
+test "a cancel arriving at the rollback does not lose it" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    {
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        try u.download(&(try u.check(t.a())).?, null);
+        try u.install();
+    }
+    for (0..2) |_| {
+        var u = try t.updater("1.1.0");
+        defer u.deinit();
+        try testing.expectEqual(@as(selfupdate.Begin, .run), try u.begin());
+    }
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    u.io = Arrival.hook();
+    // The second rename: the first stores the state, this one brings the file back.
+    try cancelArrivesAt(1, canceledRollback, .{&u});
+    try testing.expectEqualStrings("version 1.0.0", try t.read("app/shop"));
+}

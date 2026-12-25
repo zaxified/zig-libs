@@ -4,7 +4,8 @@
 //
 //	h3go HOST:PORT CASE
 //
-// It asks the handler there, compares every octet, and prints "ok" or what was wrong (exit 1).
+// It asks the handler there, compares every octet, and prints "ok" or what was wrong (exit 1). `h3go serve` is in
+// `server.go`.
 package main
 
 import (
@@ -258,6 +259,13 @@ func three() error {
 }
 
 func main() {
+	if os.Args[1] == "serve" {
+		if err := serve(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	base = "https://" + os.Args[1]
 	cases := map[string]func() error{
 		"get":    func() error { return h3(trust()).want("GET", "/hello", nil, "hello h3") },

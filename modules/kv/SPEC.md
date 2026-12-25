@@ -516,6 +516,10 @@ or not at all.
   is caught. `Replayer` does not append a garbage tail to a manifest (a store with batches is a
   manifest store; the live runner never did).
 
+## Cancelation
+
+A cancel of the calling task does not interrupt an `FsStorage` operation: each runs under `swapCancelProtection(.blocked)` and the request stays pending. Between two operations of a `Db` call there is no cancelation point (the locks are uncancelable), so a multi-step mutation needs no protection of its own.
+
 ## Threat model / Limits
 
 Reliability, not adversarial security:

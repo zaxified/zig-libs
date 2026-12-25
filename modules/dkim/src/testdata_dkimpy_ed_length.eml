@@ -1,0 +1,20 @@
+DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com;
+ i=@example.com; l=36; q=dns/txt; s=sel; t=1798194487; h=from : to :
+ subject : date : from;
+ bh=LQ/wryB5PnAGfuf+Rv/MH99hniX89RtK4xBbkOf4chs=;
+ b=58l/KrbZtTpI/ZnMmPLE+3D/3/brYZdiIZQVnB8DkzJUk4YJ75y2OagTHQnmbh1Rj2bqL
+ WMzvpuEAeXJHdFECQ==
+Received: by one
+Received: by two
+From: Joe <joe@example.com>
+To: Suzie <suzie@example.net>
+Subject:  Is 	 dinner
+	ready?  
+Date: Fri, 11 Jul 2003 21:00:37 -0700
+
+Hi.  
+
+We lost 	 the game.
+8bit: č
+
+

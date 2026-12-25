@@ -415,6 +415,11 @@ pub const Http2 = struct {
         start: *const fn (conn: *Conn) Error!void,
         open_stream: *const fn (phys: *Conn) Error!?*Conn,
         exchange: *const fn (conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, body: ?[]const u8, strip_sensitive: bool, ask_gzip: bool) Error!h1.ResponseHead,
+        /// Whether the server takes an extended CONNECT; waits for its first
+        /// SETTINGS until `until`.
+        offers_connect: *const fn (conn: *Conn, until: ?std.Io.Clock.Timestamp) Error!bool,
+        /// The extended CONNECT and its answer; `Conn.tunnel` is set by a 2xx.
+        connect: *const fn (conn: *Conn, url: http.Url, headers: []const http.Header, protocol: []const u8, strip_sensitive: bool) Error!h1.ResponseHead,
         open_upload: *const fn (conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, ask_gzip: bool) Error!void,
         upload_writer: *const fn (conn: *Conn) *std.Io.Writer,
         finish_upload: *const fn (conn: *Conn) Error!h1.ResponseHead,
@@ -424,6 +429,11 @@ pub const Http2 = struct {
         arm_stall: *const fn (conn: *Conn, ms: u32) void,
         drained: *const fn (conn: *const Conn) bool,
         read_failure: *const fn (conn: *const Conn) ?Error,
+        /// End the request side of a tunnel: END_STREAM.
+        end_tunnel: *const fn (conn: *Conn) Error!void,
+        /// Reset the stream of a tunnel; a reader waiting on it in another
+        /// task fails at the server's next octet, which this asks for.
+        reset_tunnel: *const fn (conn: *Conn) void,
         trailer: *const fn (conn: *const Conn, name: []const u8) ?[]const u8,
         release: *const fn (conn: *Conn) bool,
         destroy: *const fn (conn: *Conn) bool,
@@ -613,6 +623,73 @@ pub const RequestOptions = struct {
     /// This request's `Options.body_read_timeout_ms`; null = the client's,
     /// 0 = no limit for this request.
     body_read_timeout_ms: ?u32 = null,
+    /// Ask for another protocol on this request's connection or stream (a
+    /// WebSocket), whatever HTTP version it goes over; see `Upgrade`. Only with
+    /// `.get` (`error.InvalidHeader`) and without a body
+    /// (`error.BodyNotAllowed`), and not with `requestStreaming`.
+    upgrade: ?Upgrade = null,
+    /// Told of every interim response (RFC 9110 §15.2) before the final one:
+    /// 103 Early Hints, 102, a 100. Without it they are read past. Of a
+    /// redirect hop's too.
+    interim: ?Interim = null,
+    /// Ask the server as a whole: the target is `*` (RFC 9110 §9.3.7), and the
+    /// URL says only which server, so it has no path but `/` and no query
+    /// (`error.BadUrl`). Only with `.options` (`error.InvalidHeader`). A
+    /// redirect is returned, not followed: it has no resource to lead from.
+    whole_server: bool = false,
+};
+
+/// Who is told of interim responses (`RequestOptions.interim`).
+pub const Interim = struct {
+    ctx: ?*anyopaque = null,
+    /// `head`, valid for the call only, has the status and the fields. Called
+    /// inside the exchange, on another task when `total_timeout_ms` is set, and
+    /// at most 8 times for a response: a server that sends more is refused
+    /// (`error.MalformedResponse`).
+    received: *const fn (ctx: ?*anyopaque, head: *const h1.ResponseHead) void,
+};
+
+/// `RequestOptions.whole_server`: `url` with the target it stands for.
+fn wholeServer(method: http.Method, url: http.Url) Error!http.Url {
+    if (method != .options) return error.InvalidHeader;
+    if (!std.mem.eql(u8, url.path, "/") or url.query.len != 0) return error.BadUrl;
+    var out = url;
+    out.path = "*";
+    return out;
+}
+
+/// `RequestOptions.upgrade`: one request for a protocol change, in the form the
+/// connection's HTTP version has for it.
+///   * HTTP/1.1: `Connection: Upgrade` and `Upgrade: <protocol>` (RFC 9110
+///     §7.8), accepted by a 101.
+///   * HTTP/2: an extended CONNECT (RFC 8441), accepted by any 2xx. Only the
+///     one stream changes its protocol; the connection goes on.
+///   * HTTP/3, through `http3.Client`: the same (RFC 9220).
+///
+/// `Response.upgraded` hands over the accepted one, over either. An h2 server
+/// that does not offer the extended CONNECT is asked over HTTP/1.1 instead, on
+/// another connection. Its answer is known with its first SETTINGS, which a new
+/// connection waits for, `Options.connect_timeout_ms` at the longest
+/// (`error.Timeout`).
+pub const Upgrade = struct {
+    /// The name in the `Upgrade` field and in `:protocol`, e.g. "websocket"; a
+    /// token.
+    protocol: []const u8,
+    /// Fields sent over HTTP/1.1 only, e.g. `Sec-WebSocket-Key`. What
+    /// `RequestOptions.headers` holds is sent over every version; `Connection`
+    /// and `Upgrade` are written by the client, and either of them here or there
+    /// is `error.InvalidHeader`.
+    h1_headers: []const http.Header = &.{},
+
+    /// The rules above, before anything is dialed.
+    fn check(u: Upgrade, method: http.Method, o: *const RequestOptions) error{ InvalidHeader, BodyNotAllowed }!void {
+        if (method != .get or !h1.isToken(u.protocol)) return error.InvalidHeader;
+        if (o.body != null or o.body_stream != null) return error.BodyNotAllowed;
+        try validateHeaders(u.h1_headers);
+        for ([_][]const http.Header{ o.headers, u.h1_headers }) |list| for (list) |hd| {
+            if (std.ascii.eqlIgnoreCase(hd.name, "connection") or std.ascii.eqlIgnoreCase(hd.name, "upgrade")) return error.InvalidHeader;
+        };
+    }
 };
 
 pub const RedirectFilter = struct {
@@ -832,6 +909,19 @@ pub const RoundTripRequest = struct {
     /// the peer sees no complete body. A round tripper that ignores this field
     /// sends the request without its body.
     stream: ?RequestBody = null,
+    /// `RequestOptions.redirect_filter`. `url` has passed it. A round tripper
+    /// that connects to another host or port than `url` names (an alternative
+    /// service, RFC 7838) asks it before it resolves or dials that one.
+    redirect_filter: ?RedirectFilter = null,
+    /// `body_read_timeout_ms` of this request, or the client's; 0: none. For the
+    /// reader of `SyntheticBody`, which bounds its own waits.
+    body_read_timeout_ms: u32 = 0,
+    /// `RequestOptions.upgrade`, checked, with `method` `.get` and no body: the
+    /// caller wants a tunnel. A round tripper that cannot give one sends the
+    /// request as it is or fails it; it does not ignore a server that accepted.
+    upgrade: ?Upgrade = null,
+    /// `RequestOptions.interim`. A round tripper that ignores it drops them.
+    interim: ?Interim = null,
 };
 
 /// What `Client.synthetic` builds a `Response` from.
@@ -852,6 +942,25 @@ pub const SyntheticOptions = struct {
     decompress: bool = false,
     /// What `Response.proto` says.
     proto: Proto = .http1_1,
+    /// The answer accepts `RoundTripRequest.upgrade`: `Response.upgraded` hands
+    /// this over, and the response has no body. With `stream`, of which only
+    /// `ctx`, `close` and `failure` are used then.
+    tunnel: ?SyntheticTunnel = null,
+};
+
+/// `SyntheticOptions.tunnel`: the two directions of a tunnel, borrowed until
+/// `SyntheticBody.close`. One task may be in `reader` while another is in
+/// `writer`.
+pub const SyntheticTunnel = struct {
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    ctx: ?*anyopaque = null,
+    /// `Upgraded.setReadTimeout`.
+    set_read_timeout: *const fn (ctx: ?*anyopaque, ms: u32) void,
+    /// The server is to be told that nothing more comes; all of it was flushed.
+    end: *const fn (ctx: ?*anyopaque) void,
+    /// `Upgraded.shutdown`: whoever reads or writes returns.
+    shutdown: *const fn (ctx: ?*anyopaque) void,
 };
 
 /// `SyntheticOptions.stream`. Everything here belongs to the `Response` from
@@ -947,7 +1056,8 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
     for (o.headers) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "content-length") or std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) has_len = true;
     }
-    const no_body = o.status == 204 or o.status == 304 or (o.status >= 100 and o.status < 200);
+    std.debug.assert(o.tunnel == null or o.stream != null);
+    const no_body = o.tunnel != null or o.status == 204 or o.status == 304 or (o.status >= 100 and o.status < 200);
     const body: []const u8 = if (no_body or o.stream != null) "" else o.body;
     const length: ?u64 = if (o.stream) |s| s.length else body.len;
     var head_len: usize = "HTTP/1.1 ".len + 3 + 1 + reason.len + 2 + 2;
@@ -996,6 +1106,8 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         .origin = undefined,
         .synthetic = true,
         .synthetic_proto = o.proto,
+        .tunnel = o.tunnel != null,
+        .synthetic_tunnel = o.tunnel,
     };
     // No socket behind `sr`, but `Conn.readFailure` asks it for the reason.
     conn.sr.err = null;
@@ -1034,10 +1146,12 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     if (plain and url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    if (options.upgrade) |up| try up.check(method, &options);
     var payload: Payload = try .init(&options);
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     // Points into `url_text`, as in `requestInner`.
     const original_url = url;
     var current_method = method;
@@ -1054,6 +1168,10 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .headers = try c.hopHeaders(arena.allocator(), url, options.headers, crossOrigin(original_url, url)),
             .body = payload.bytes(),
             .stream = if (payload == .stream) payload.stream.body else null,
+            .redirect_filter = options.redirect_filter,
+            .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
+            .upgrade = options.upgrade,
+            .interim = options.interim,
         });
         errdefer res.deinit();
         if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
@@ -1069,7 +1187,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             }
         }
         const status = res.status;
-        if (!options.follow_redirects) return res;
+        if (!options.follow_redirects or options.whole_server) return res;
         const next_method = redirectMethod(res.status, current_method, options.method_token) orelse return res;
         if (payload == .stream and redirectKeepsBody(status, next_method)) return res;
         const location = res.head.header("location") orelse {
@@ -1263,6 +1381,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     var url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    if (options.upgrade) |up| try up.check(method, &options);
     var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11): the caller's OWN destination is gated
     // too, not just a redirect target — before this, `redirect_filter`
@@ -1273,6 +1392,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     // Slices in `original_url` point into `url_text` (caller-owned, valid for
     // the whole call), so keeping this copy around stays valid even after
     // `url` itself gets reassigned to a redirect target below.
@@ -1293,10 +1413,13 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         // (CVE-2018-18074 class: cleartext credential / cross-service leak).
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
-        const ask_gzip = c.requestsGzip(current_method, options.headers);
+        const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
 
         var reused = false;
-        var conn = try c.acquireConn(url, &reused, deadline, h1_only);
+        var conn = if (options.upgrade != null)
+            try c.acquireUpgradable(url, &reused, deadline, true)
+        else
+            try c.acquireConn(url, &reused, deadline, h1_only);
         // `owned` guards the errdefer below across the two places later in
         // this same iteration that explicitly `conn.destroy()` and then may
         // still return an error (the stale-connection retry's redial, and
@@ -1308,8 +1431,9 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         // idiom as `requestInnerPlain`'s `owned` flag; see its doc comment.
         var owned = true;
         errdefer if (owned) conn.destroy();
+        conn.interim = options.interim;
 
-        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip) catch |err| retry: {
+        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
             // Retry exactly once, and only when BOTH hold: (1) `conn` came
             // from the pool (`reused`), so it might have gone stale while
             // parked — a freshly dialed connection failing this way is a
@@ -1336,13 +1460,17 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
-            conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
+            conn = if (options.upgrade != null)
+                try c.acquireUpgradable(url, &reused, deadline, false)
+            else
+                try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
             owned = true;
-            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip);
+            conn.interim = options.interim;
+            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
         };
 
         redirect: {
-            if (!options.follow_redirects) break :redirect;
+            if (!options.follow_redirects or options.whole_server) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
@@ -1433,11 +1561,13 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    if (options.upgrade) |up| try up.check(method, &options);
     var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11) — see `requestInner`'s identical gate.
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const original_url = url;
     var current_method = method;
     var url_owned: ?[]u8 = null;
@@ -1449,7 +1579,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
 
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
-        const ask_gzip = c.requestsGzip(current_method, options.headers);
+        const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
 
         var reused = false;
         var conn = try c.acquireConnPlain(url, &reused, deadline);
@@ -1464,19 +1594,21 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         // of assumed from scope alone.
         var owned = true;
         errdefer if (owned) conn.destroy();
+        conn.interim = options.interim;
 
-        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip) catch |err| retry: {
+        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
             if (!reused or !isStaleConnError(err) or payload.started()) return err;
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
             conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
             owned = true;
-            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip);
+            conn.interim = options.interim;
+            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
         };
 
         redirect: {
-            if (!options.follow_redirects) break :redirect;
+            if (!options.follow_redirects or options.whole_server) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
@@ -1575,7 +1707,8 @@ pub const Response = struct {
     /// only once the body has been read to its end; null before and when
     /// there is none. An HTTP/1.1 trailer section shares `max_head_bytes`
     /// with the head: lines past it are dropped (`trailersTruncated`).
-    /// Valid until `deinit`.
+    /// Valid until `deinit`. Over HTTP/3 the call may wait for the end of the
+    /// stream, at most as long as one read of the body may.
     pub fn trailer(res: *const Response, name: []const u8) ?[]const u8 {
         if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailer(res.conn, name);
         if (res.conn.synthetic_body) |s| return switch (res.conn.body) {
@@ -1616,6 +1749,7 @@ pub const Response = struct {
     pub fn readFailure(res: *Response) Error {
         if (res.gunzip) |g| if (g.failure) |f| return f;
         if (res.conn.h2 != null) if (res.conn.client.options.http2.?.vt.read_failure(res.conn)) |f| return f;
+        if (res.conn.synthetic_tunnel != null) return res.conn.tunnelFailure() orelse error.ReadFailed;
         if (res.conn.body == .streamed) {
             const b = &res.conn.body.streamed;
             const s = res.conn.synthetic_body.?;
@@ -1665,8 +1799,14 @@ pub const Response = struct {
     /// body as an `io.ReadWriteCloser`. Its reader may already hold bytes
     /// the server sent behind the 101. Valid until `deinit`, which closes the
     /// connection (a 101 is never pooled). Null for any other status, and for
-    /// a response `Client.synthetic` built: it has no connection.
+    /// a response `Client.synthetic` built without a `tunnel`: it has no
+    /// connection.
+    ///
+    /// With `RequestOptions.upgrade` also after the 2xx of an h2 or h3 server: the
+    /// stream, which `deinit` resets unless both sides ended it
+    /// (`Upgraded.finish`), leaving its connection in the pool.
     pub fn upgraded(res: *Response) ?Upgraded {
+        if (res.conn.tunnel) return .{ .conn = res.conn };
         // A synthetic 101 has no connection to hand over.
         if (res.status != 101 or res.conn.synthetic) return null;
         return .{ .conn = res.conn };
@@ -1727,28 +1867,90 @@ fn needsHttp1(headers: []const http.Header) bool {
     return asks_upgrade and has_upgrade;
 }
 
-/// An upgraded connection (see `Response.upgraded`).
+/// An upgraded connection, or the one stream of an h2 or h3 connection that an
+/// extended CONNECT turned into a tunnel (see `Response.upgraded`).
+///
+/// One task may read while another writes.
 pub const Upgraded = struct {
     conn: *Conn,
 
-    /// Bytes from the server.
+    /// Bytes from the server. `error.EndOfStream` when it closed the
+    /// connection, or ended the stream; `Response.readFailure` says why a read
+    /// failed.
     pub fn reader(u: Upgraded) *std.Io.Reader {
+        if (u.conn.synthetic_tunnel) |t| return t.reader;
+        if (u.conn.tunnel) switch (u.conn.body) {
+            .h2 => |r| return r,
+            .none => |*r| return r,
+            else => unreachable,
+        };
         return u.conn.plainReader();
     }
 
-    /// Bytes to the server; `flush` sends them.
+    /// Bytes to the server; `flush`, or the writer's own, sends them. Over h2 and h3 a flush waits
+    /// while the server takes no more, as a full socket makes it wait.
     pub fn writer(u: Upgraded) *std.Io.Writer {
+        if (u.conn.synthetic_tunnel) |t| return t.writer;
+        if (u.conn.tunnel) return u.conn.client.options.http2.?.vt.upload_writer(u.conn);
+        // A flush of the TLS writer alone leaves the records in the socket's.
+        if (u.conn.tls_client != null or u.conn.parent != null) return &u.conn.through;
         return u.conn.plainWriter();
     }
 
     /// Push what was written onto the socket (through TLS on `https`).
     pub fn flush(u: Upgraded) Error!void {
-        return u.conn.flushAll();
+        if (!u.conn.tunnel) return u.conn.flushAll();
+        u.writer().flush() catch return u.conn.tunnelFailure() orelse error.WriteFailed;
     }
 
-    /// Shut the socket down both ways: a read blocked in another task
-    /// returns. The connection is still closed by `Response.deinit`.
+    /// Let every later read of `reader` wait this long at most (0: no limit,
+    /// the default whatever `body_read_timeout_ms` says): `error.ReadFailed`
+    /// then, with `error.Timeout` from `Response.readFailure`, and the
+    /// connection or stream is of no use any more. Not while another task
+    /// reads.
+    pub fn setReadTimeout(u: Upgraded, ms: u32) void {
+        if (u.conn.synthetic_tunnel) |t| return t.set_read_timeout(t.ctx, ms);
+        if (u.conn.tunnel) return u.conn.client.options.http2.?.vt.arm_stall(u.conn, ms);
+        if (ms == 0) u.conn.disarmBodyTimeout() else u.conn.armBodyTimeout(ms);
+    }
+
+    /// End in good order: flush, tell the server nothing more comes (the end of
+    /// the stream over h2 and h3, the end of the sending half of the socket otherwise), then read
+    /// and drop what it still sends until it ends too, `timeout_ms` at the
+    /// longest. True when it did. A stream that ended this way is no reset
+    /// to the server, and the connection goes on; without `finish`,
+    /// `Response.deinit` resets it. Not while another task reads or writes.
+    pub fn finish(u: Upgraded, timeout_ms: u32) bool {
+        const c = u.conn.client;
+        u.flush() catch return false;
+        // Under TLS the end of the sending half would be a cut connection to the
+        // server, not a closed one, unless a close_notify went out before it.
+        if (u.conn.synthetic_tunnel) |t| {
+            t.end(t.ctx);
+        } else if (u.conn.tunnel) {
+            c.options.http2.?.vt.end_tunnel(u.conn) catch return false;
+        } else if (u.conn.tls_client) |*t| {
+            t.end() catch return false;
+            u.conn.sw.interface.flush() catch return false;
+        } else u.conn.stream.shutdown(c.io, .send) catch return false;
+        const deadline: std.Io.Clock.Timestamp = .fromNow(c.io, .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake });
+        const r = u.reader();
+        while (true) {
+            r.tossBuffered();
+            const left = deadline.durationFromNow(c.io).raw.toMilliseconds();
+            if (left <= 0) return false;
+            u.setReadTimeout(@intCast(@min(left, std.math.maxInt(u32))));
+            r.fillMore() catch |err| return err == error.EndOfStream;
+        }
+    }
+
+    /// Cut it off: a read blocked in another task returns, over h2 as soon as
+    /// the server sends anything on the connection (a PING asks it to), and the
+    /// server sees a reset stream. The connection is still closed, or the
+    /// stream released, by `Response.deinit`.
     pub fn shutdown(u: Upgraded) void {
+        if (u.conn.synthetic_tunnel) |t| return t.shutdown(t.ctx);
+        if (u.conn.tunnel) return u.conn.client.options.http2.?.vt.reset_tunnel(u.conn);
         u.conn.stream.shutdown(u.conn.client.io, .both) catch {};
     }
 };
@@ -1794,7 +1996,7 @@ fn makeResponse(c: *Client, conn: *Conn, method: http.Method, head: h1.ResponseH
     // Stall limit on the body's socket reads (h1; see `armBodyTimeout`). Not
     // for an upgraded connection: it is not a body, and a client-wide limit
     // must not time the protocol that follows a 101.
-    if (read_timeout_ms != 0 and head.status != 101 and conn.body != .none and !conn.synthetic) {
+    if (read_timeout_ms != 0 and head.status != 101 and !conn.tunnel and conn.body != .none and !conn.synthetic) {
         if (conn.h2 == null) conn.armBodyTimeout(read_timeout_ms) else c.options.http2.?.vt.arm_stall(conn, read_timeout_ms);
     }
     var res: Response = .{ .status = head.status, .reason = head.reason, .head = head, .conn = conn };
@@ -2083,12 +2285,14 @@ pub const Upload = struct {
 pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, options: RequestOptions, content_length: ?u64) Error!Upload {
     try c.checkOptions();
     if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
-    const url = try http.Url.parse(url_text);
+    if (options.upgrade != null) return error.InvalidHeader;
+    var url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -2104,6 +2308,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     // identical shape, and its own regression test below reproduces it too).
     var owned = true;
     errdefer if (owned) conn.destroy();
+    conn.interim = options.interim;
 
     c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |err| {
         // Recover the real cause the same way `sendAndReadHead` does, and
@@ -2127,6 +2332,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         owned = false;
         conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
         owned = true;
+        conn.interim = options.interim;
         c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |e|
             return if (e == error.WriteFailed) conn.writeFailure() else e;
     };
@@ -2166,13 +2372,15 @@ fn writeUploadHead(c: *Client, conn: *Conn, method: http.Method, method_token: [
 pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const u8, options: RequestOptions, content_length: ?u64) Error!Upload {
     try c.checkOptions();
     if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
-    const url = try http.Url.parse(url_text);
+    if (options.upgrade != null) return error.InvalidHeader;
+    var url = try http.Url.parse(url_text);
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
+    if (options.whole_server) url = try wholeServer(method, url);
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -2183,6 +2391,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
     // `errdefer conn.destroy()` would double-free if the redial below fails.
     var owned = true;
     errdefer if (owned) conn.destroy();
+    conn.interim = options.interim;
 
     writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch {
         // See `requestStreaming`'s identical catch for why this must consult
@@ -2194,6 +2403,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         owned = false;
         conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
         owned = true;
+        conn.interim = options.interim;
         writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
     };
     return .{
@@ -2298,6 +2508,7 @@ pub fn putFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const u
 fn putFileRoundTrip(c: *Client, rt: RoundTripper, url: []const u8, options: RequestOptions, fr: *std.Io.File.Reader, size: u64, plain: bool) Error!u16 {
     try c.checkOptions();
     if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
+    if (options.upgrade != null) return error.InvalidHeader;
     var opts = options;
     opts.body_stream = .{ .reader = &fr.interface, .length = size };
     opts.follow_redirects = false;
@@ -2640,12 +2851,22 @@ const Conn = struct {
     /// and TLS this one speaks through), and the stream's state.
     parent: ?*Conn = null,
     h2_stream: ?*H2Stream = null,
+    /// `RequestOptions.interim` of the exchange; set by each one.
+    interim: ?Interim = null,
+    /// The exchange is an accepted extended CONNECT (`Upgrade`): its body and
+    /// its upload are the two directions of a tunnel.
+    tunnel: bool = false,
     /// Built by `Client.synthetic`: no socket, no pool slot, `slab` holds the
     /// head text and the body.
     synthetic: bool = false,
     synthetic_proto: Proto = .http1_1,
     /// `SyntheticOptions.stream`, to be closed with this `Conn`.
     synthetic_body: ?SyntheticBody = null,
+    /// `SyntheticOptions.tunnel`; `tunnel` is set with it.
+    synthetic_tunnel: ?SyntheticTunnel = null,
+    /// `Upgraded.writer` over TLS: `plainWriter`, with a flush that reaches the
+    /// socket.
+    through: std.Io.Writer = .{ .vtable = &.{ .drain = throughDrain, .flush = throughFlush }, .buffer = &.{} },
 
     const BodyState = union(enum) {
         unset,
@@ -2659,6 +2880,13 @@ const Conn = struct {
         streamed: StreamedBody,
     };
 
+    /// Why a direction of a tunnel failed, when it is known.
+    fn tunnelFailure(conn: *Conn) ?Error {
+        if (conn.synthetic_tunnel == null) return conn.client.options.http2.?.vt.read_failure(conn);
+        const s = conn.synthetic_body.?;
+        return if (s.failure) |why| why(s.ctx) else null;
+    }
+
     /// Decrypted (or plain) byte stream from the server.
     fn plainReader(conn: *Conn) *std.Io.Reader {
         if (conn.parent) |p| return p.plainReader();
@@ -2671,6 +2899,16 @@ const Conn = struct {
         if (conn.parent) |p| return p.plainWriter();
         if (conn.tls_client) |*t| return &t.writer;
         return &conn.sw.interface;
+    }
+
+    fn throughDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const conn: *Conn = @alignCast(@fieldParentPtr("through", w));
+        return conn.plainWriter().writeSplat(data, splat);
+    }
+
+    fn throughFlush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const conn: *Conn = @alignCast(@fieldParentPtr("through", w));
+        conn.flushAll() catch return error.WriteFailed;
     }
 
     fn flushAll(conn: *Conn) Error!void {
@@ -2929,6 +3167,9 @@ const H2Stream = struct {
     upload: std.Io.Writer,
     /// What the declared `Content-Length` still allows; null without one.
     upload_left: ?u64 = null,
+    /// The buffers of `body` and `upload` when the exchange is a tunnel, where
+    /// both are in use at once.
+    tunnel_buf: []u8 = &.{},
 };
 
 /// The h2 half of `Client`, reached only through `Http2.alpn`'s function
@@ -2951,6 +3192,8 @@ const h2glue = struct {
         .start = start,
         .open_stream = openStream,
         .exchange = exchange,
+        .offers_connect = offersConnect,
+        .connect = connect,
         .open_upload = openUpload,
         .upload_writer = uploadWriter,
         .finish_upload = finishUpload,
@@ -2958,6 +3201,8 @@ const h2glue = struct {
         .arm_stall = armStall,
         .drained = drained,
         .read_failure = readFailure,
+        .end_tunnel = endTunnel,
+        .reset_tunnel = resetTunnel,
         .trailer = trailer,
         .release = release,
         .destroy = destroy,
@@ -3096,6 +3341,7 @@ const h2glue = struct {
         const st = conn.h2_stream.?;
         const h = st.shared;
         if (st.sid != null or (conn.client.options.wipe_buffers and !st.wiped)) _ = release(conn);
+        conn.client.mem().free(st.tunnel_buf);
         conn.client.mem().destroy(st);
         conn.h2_stream = null;
         _ = h.streams.fetchSub(1, .monotonic);
@@ -3121,9 +3367,73 @@ const h2glue = struct {
                 .authority = head.authority,
                 .headers = head.fields,
                 .body = body,
+                .interim = conn.interim != null,
             }) catch |err| return fail(st, err);
         }
         return awaitHead(st);
+    }
+
+    fn offersConnect(conn: *Conn, until: ?std.Io.Clock.Timestamp) Error!bool {
+        const st = conn.h2_stream.?;
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        return st.shared.session.offersConnect(until) catch |err| return fail(st, err);
+    }
+
+    fn connect(conn: *Conn, url: http.Url, headers: []const http.Header, protocol: []const u8, strip_sensitive: bool) Error!h1.ResponseHead {
+        const st = conn.h2_stream.?;
+        const o = &conn.client.options;
+        // Both directions run at once: a buffer for each, as large as those of
+        // an HTTP/1.1 connection.
+        st.tunnel_buf = try conn.client.mem().alloc(u8, o.read_buffer_size + o.write_buffer_size);
+        st.body.buffer = st.tunnel_buf[0..o.read_buffer_size];
+        st.upload.buffer = st.tunnel_buf[o.read_buffer_size..];
+        var head: Rendered = try .init(conn, .get, "", url, headers, .none, strip_sensitive, false);
+        defer head.deinit();
+        begin(st);
+        {
+            st.shared.sync.lock();
+            defer unlock(st.shared);
+            st.sid = st.shared.session.openStream(.connect, head.target, .{
+                .scheme = @tagName(url.scheme),
+                .authority = head.authority,
+                .headers = head.fields,
+                .protocol = protocol,
+                .interim = conn.interim != null,
+            }) catch |err| return fail(st, err);
+        }
+        const answer = try awaitHead(st);
+        conn.tunnel = answer.status >= 200 and answer.status < 300;
+        // Refused: an ordinary answer, with nothing more to say to it.
+        if (!conn.tunnel) try endTunnel(conn);
+        return answer;
+    }
+
+    fn endTunnel(conn: *Conn) Error!void {
+        const st = conn.h2_stream.?;
+        const sid = st.sid orelse return;
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        const s = &st.shared.session;
+        if (s.sendEnded(sid)) return;
+        s.closeSend(sid) catch |err| switch (err) {
+            // The server is done with the stream: nobody is left to tell.
+            error.StreamReset, error.UnknownStream => {},
+            else => return fail(st, err),
+        };
+    }
+
+    fn resetTunnel(conn: *Conn) void {
+        const st = conn.h2_stream.?;
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        const s = &st.shared.session;
+        const sid = st.sid orelse return;
+        s.cancel(sid, .cancel);
+        // The reader that waits may be the one that reads the socket for all:
+        // the answer to this PING returns that read.
+        s.ping();
+        st.shared.sync.progress.broadcast(st.shared.sync.io);
     }
 
     /// A new exchange: forget the last one's outcome.
@@ -3151,6 +3461,7 @@ const h2glue = struct {
             .scheme = @tagName(url.scheme),
             .authority = head.authority,
             .headers = head.fields,
+            .interim = conn.interim != null,
         }) catch |err| return fail(st, err);
     }
 
@@ -3223,6 +3534,8 @@ const h2glue = struct {
         defer unlock(h);
         const s = &h.session;
         if (st.sid) |sid| {
+            // The server ended a tunnel: so do we, that is no failure.
+            if (conn.tunnel and s.ended(sid) and s.unreadLen(sid) == 0 and !s.sendEnded(sid)) s.closeSend(sid) catch {};
             const finished = s.ended(sid) and s.unreadLen(sid) == 0 and s.sendEnded(sid);
             if (finished) s.release(sid) else s.cancel(sid, .cancel);
             st.sid = null;
@@ -3248,6 +3561,20 @@ const h2glue = struct {
 
     fn awaitHead(st: *H2Stream) Error!h1.ResponseHead {
         const h = st.shared;
+        if (st.conn.interim) |hook| while (true) {
+            h.sync.lock();
+            const next = h.session.nextInterim(st.sid.?);
+            unlock(h);
+            var list = (next catch |err| return fail(st, err)) orelse break;
+            defer list.deinit(h.session.gpa);
+            const status = std.fmt.parseInt(u16, list.fields[0].value, 10) catch 0;
+            const head = headFromFields(status, list.fields, st.conn.head_buf) catch |err| {
+                st.failure = err;
+                return err;
+            };
+            // Without the lock: the caller may take its time.
+            hook.received(hook.ctx, &head);
+        };
         h.sync.lock();
         defer unlock(h);
         const head = h.session.awaitHead(st.sid.?) catch |err| return fail(st, err);
@@ -3765,6 +4092,33 @@ fn acquireConn(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock
     return c.checkoutConn(url, reused, deadline, true, h1_only, dialConn);
 }
 
+/// `acquireConn` for a request with `RequestOptions.upgrade`: an h2 connection
+/// (an exchange on it) whose server takes an extended CONNECT, else an HTTP/1.1
+/// one. `take_idle` as `checkoutConn` has it.
+fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, take_idle: bool) Error!*Conn {
+    const until = until: {
+        const connecting = c.connectDeadline() orelse break :until deadline;
+        const whole = deadline orelse break :until connecting;
+        break :until if (whole.compare(.lt, connecting)) whole else connecting;
+    };
+    var idle = take_idle;
+    while (true) {
+        const conn = try c.checkoutConn(url, reused, deadline, idle, false, dialConn);
+        if (conn.h2 == null) return conn;
+        const offered = c.options.http2.?.vt.offers_connect(conn, until) catch |err| {
+            conn.destroy();
+            // A pooled connection found dead: once more on a new one.
+            if (!reused.* or !isStaleConnError(err)) return err;
+            idle = false;
+            continue;
+        };
+        if (offered) return conn;
+        // No stream was opened: the connection stays as it was.
+        c.retire(conn);
+        return c.checkoutConn(url, reused, deadline, take_idle, true, dialConn);
+    }
+}
+
 /// Get a connection to `url`'s origin within `PoolOptions.max_conns_per_host`
 /// (when 0, exactly the old pool-then-dial): `take_idle` = an ordinary
 /// checkout (`acquireConn`), false = a fresh dial for a stale-connection
@@ -3961,6 +4315,7 @@ fn sendAndReadHead(
     payload: *Payload,
     strip_sensitive: bool,
     ask_gzip: bool,
+    upgrade: ?Upgrade,
 ) Error!h1.ResponseHead {
     const body = payload.bytes();
     // `writeRequestHead`'s own `w: *std.Io.Writer` parameter has nowhere to
@@ -3975,10 +4330,14 @@ fn sendAndReadHead(
     // interrupt it.
     const head = if (payload.* == .stream)
         try c.sendStreamed(conn, method, method_token, url, headers, payload, ask_gzip)
+    else if (conn.h2 != null and upgrade != null)
+        try c.options.http2.?.vt.connect(conn, url, headers, upgrade.?.protocol, strip_sensitive)
     else if (conn.h2 != null)
         try c.options.http2.?.vt.exchange(conn, method, method_token, url, headers, plan, body, strip_sensitive, ask_gzip)
     else h: {
-        writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, method_token, url, headers, c.options.user_agent, plan, strip_sensitive, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
+        const fields = if (upgrade) |up| try upgradeFields(c.mem(), up, headers) else headers;
+        defer if (upgrade != null) c.mem().free(fields);
+        writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, method_token, url, fields, c.options.user_agent, plan, strip_sensitive, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
         if (body) |b| conn.plainWriter().writeAll(b) catch return conn.writeFailure();
         try conn.flushAll();
         break :h try readResponseHead(conn);
@@ -3987,6 +4346,17 @@ fn sendAndReadHead(
     // session cookie on the 302 is the common case.
     if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &head);
     return head;
+}
+
+/// The fields of an HTTP/1.1 upgrade request: `headers`, what only HTTP/1.1
+/// carries, and the two of the upgrade itself. The caller frees the list.
+fn upgradeFields(gpa: std.mem.Allocator, up: Upgrade, headers: []const http.Header) error{OutOfMemory}![]const http.Header {
+    const out = try gpa.alloc(http.Header, headers.len + up.h1_headers.len + 2);
+    @memcpy(out[0..headers.len], headers);
+    @memcpy(out[headers.len..][0..up.h1_headers.len], up.h1_headers);
+    out[out.len - 2] = .{ .name = "Connection", .value = "Upgrade" };
+    out[out.len - 1] = .{ .name = "Upgrade", .value = up.protocol };
+    return out;
 }
 
 /// The narrow set of failures that mean *this* connection was already dead
@@ -4531,7 +4901,9 @@ fn writeHead(
         try w.writeAll("http://");
         try url.writeHostHeaderValue(w);
     }
-    try w.writeAll(url.path);
+    const whole_server = std.mem.eql(u8, url.path, "*"); // `RequestOptions.whole_server`
+    // To a proxy it is the URL without a path (RFC 9112 §3.2.4).
+    if (!whole_server or proxy == null) try w.writeAll(url.path);
     if (url.query.len != 0) try w.print("?{s}", .{url.query});
     try w.writeAll(" HTTP/1.1\r\nHost: ");
     if (custom_host) |hv| {
@@ -4586,7 +4958,7 @@ fn writeHead(
 }
 
 /// Most interim (1xx, not 101) response heads accepted before the final one.
-const max_interim_heads = 8;
+const max_interim_heads = h2_client.max_interim_heads;
 
 /// Read + parse the response head, skipping interim 1xx responses
 /// (100-continue etc.; 101 is returned as-is). More than `max_interim_heads`
@@ -4616,6 +4988,7 @@ fn readResponseHead(conn: *Conn) Error!h1.ResponseHead {
         if (head.status >= 100 and head.status < 200 and head.status != 101) {
             interim += 1;
             if (interim > max_interim_heads) return error.MalformedResponse;
+            if (conn.interim) |hook| hook.received(hook.ctx, &head);
             continue;
         }
         return head;
@@ -4996,6 +5369,7 @@ test "readResponseHead: a bounded run of interim 1xx heads is skipped, an endles
     conn.sr = undefined;
 
     var wire: [1024]u8 = undefined;
+    conn.interim = null;
     conn.sr.interface = .fixed(try fakeInterimResponse(&wire, max_interim_heads));
     const head = try readResponseHead(&conn);
     try testing.expectEqual(@as(u16, 200), head.status);
@@ -12303,18 +12677,26 @@ test "body_stream: the time the reader takes counts in total_timeout_ms" {
 const HopRecorder = struct {
     /// "name=value;" of each hop's headers, one hop a line.
     text: std.Io.Writer.Allocating,
+    limits: [2]u32 = @splat(0),
+    filters: [2]?*const fn (?*anyopaque, http.Url, http.Url) bool = @splat(null),
     hops: usize = 0,
 
     fn trip(ctx: ?*anyopaque, c: *Client, req: RoundTripRequest) Error!Response {
         const r: *HopRecorder = @ptrCast(@alignCast(ctx.?));
         for (req.headers) |hd| r.text.writer.print("{s}={s};", .{ hd.name, hd.value }) catch return error.OutOfMemory;
         r.text.writer.writeByte('\n') catch return error.OutOfMemory;
+        r.limits[r.hops] = req.body_read_timeout_ms;
+        r.filters[r.hops] = if (req.redirect_filter) |f| f.allow else null;
         r.hops += 1;
         if (r.hops == 1) return c.synthetic(.{ .status = 302, .headers = &.{
             .{ .name = "Location", .value = "https://other.example/b" },
             .{ .name = "Set-Cookie", .value = "s=1" },
         } });
         return c.synthetic(.{ .body = "end" });
+    }
+
+    fn allow(_: ?*anyopaque, _: http.Url, _: http.Url) bool {
+        return true;
     }
 };
 
@@ -12333,7 +12715,7 @@ const HostJar = struct {
     }
 };
 
-test "round tripper: no credentials go to another origin, and the cookie jar works on every hop" {
+test "round tripper: every hop has the filter and the body's limit, and no credentials go to another origin" {
     const gpa = testing.allocator;
     const given = [_]http.Header{
         .{ .name = "Authorization", .value = "Basic x" },
@@ -12342,16 +12724,21 @@ test "round tripper: no credentials go to another origin, and the cookie jar wor
         .{ .name = "Proxy-Authorization", .value = "Basic y" },
         .{ .name = "X-Kept", .value = "k" },
     };
-    for ([_]bool{ false, true }) |with_jar| {
+    for ([_]bool{ false, true }) |with_jar| for ([_]?u32{ null, 0, 70 }) |own| {
         var rec: HopRecorder = .{ .text = .init(gpa) };
         defer rec.text.deinit();
         var jar: HostJar = .{};
         var client = Client.init(testing.io, gpa, .{
             .round_tripper = .{ .ctx = &rec, .round_trip = HopRecorder.trip },
+            .body_read_timeout_ms = 50,
             .cookie_jar = if (with_jar) .{ .ctx = &jar, .write_cookies = HostJar.write, .store = HostJar.store } else null,
         });
         defer client.deinit();
-        var res = try client.request(.get, "https://first.example/a", .{ .headers = &given });
+        var res = try client.request(.get, "https://first.example/a", .{
+            .headers = &given,
+            .redirect_filter = .{ .allow = HopRecorder.allow },
+            .body_read_timeout_ms = own,
+        });
         res.deinit();
         try testing.expectEqualStrings(if (with_jar)
             "Authorization=Basic x;Host=first.example;Cookie=mine=1; host=first.example;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
@@ -12359,6 +12746,273 @@ test "round tripper: no credentials go to another origin, and the cookie jar wor
         else
             "Authorization=Basic x;Host=first.example;Cookie=mine=1;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
                 "X-Kept=k;\n", rec.text.written());
+        try testing.expectEqual([2]u32{ own orelse 50, own orelse 50 }, rec.limits);
+        for (rec.filters) |f| try testing.expect(f == &HopRecorder.allow);
         try testing.expectEqual(@as(usize, if (with_jar) 1 else 0), jar.stored);
+    };
+}
+
+// ── tests (RequestOptions.upgrade) ──────────────────────────────────────────
+
+/// Takes a WebSocket over either version and echoes octets; no frames here.
+/// `/bye` says a word and ends first, `/wrong` accepts another key than it was
+/// given, `/no` refuses.
+fn upgradeHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/no")) return rw.writeError(403, "no");
+    try testing.expectEqualStrings("echo", req.header("sec-websocket-protocol").?);
+    if (req.header("sec-websocket-key")) |key| {
+        try testing.expect(req.connect_protocol == null);
+        var h: std.crypto.hash.Sha1 = .init(.{});
+        h.update(if (std.mem.eql(u8, req.path, "/wrong")) "another" else key);
+        h.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        var accept: [28]u8 = undefined;
+        try rw.setHeader("Sec-WebSocket-Accept", std.base64.standard.Encoder.encode(&accept, &h.finalResult()));
+    } else try testing.expectEqualStrings("websocket", req.connect_protocol.?);
+    try rw.setHeader("X-Up", "1");
+    try rw.upgrade("websocket");
+    const up = req.upgraded(rw).?;
+    if (std.mem.eql(u8, req.path, "/bye")) {
+        try up.writer.writeAll("bye");
+        return up.writer.flush();
     }
+    while (true) {
+        _ = up.reader.stream(up.writer, .unlimited) catch return;
+        try up.writer.flush();
+    }
+}
+
+test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and through a proxy between any two of them" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var td: H2ThreadDispatcher = .{};
+    defer td.join();
+    var origins: [2]Server = undefined;
+    for (&origins, 0..) |*s, i| s.* = Server.init(io, gpa, .{
+        .handler = upgradeHandler,
+        .enable_h2c = i == 1,
+        .h2_websocket = true,
+        .h2_dispatcher = td.iface(),
+    });
+    defer for (&origins) |*s| s.deinit();
+    for (&origins) |*s| s.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+
+    var back = Client.init(io, gpa, .{});
+    defer back.deinit();
+    var ph = try http.proxy.ProxyHandler.init(.{
+        .client = &back,
+        .backend = .{ .host = "127.0.0.1", .port = origins[0].boundAddress().getPort() },
+    });
+    var front = Server.init(io, gpa, .{
+        .handler = http.proxy.ProxyHandler.handler,
+        .context = &ph,
+        .enable_h2c = true,
+        .h2_websocket = true,
+        .h2_dispatcher = td.iface(),
+    });
+    defer front.deinit();
+    front.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+
+    // The backend of this one speaks HTTP/2. Its limits are those of a request:
+    // a tunnel sits idle past them.
+    var back2 = Client.init(io, gpa, .{ .body_read_timeout_ms = 50, .total_timeout_ms = 200 });
+    defer back2.deinit();
+    var pool = http.h2_upstream.Pool.init(gpa, .{ .client = &back2 });
+    defer pool.deinit();
+    var ph2 = http.proxy.ProxyHandler.init(.{
+        .client = &back2,
+        .h2_upstream = &pool,
+        .backend = .{ .host = "127.0.0.1", .port = origins[1].boundAddress().getPort(), .protocol = .h2c },
+    });
+    var front2 = Server.init(io, gpa, .{
+        .handler = http.proxy.ProxyHandler.handler,
+        .context = &ph2,
+        .enable_h2c = true,
+        .h2_websocket = true,
+        .h2_dispatcher = td.iface(),
+    });
+    defer front2.deinit();
+    front2.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+
+    const servers = [_]*Server{ &origins[0], &origins[1], &front, &front2 };
+    var threads: [servers.len]std.Thread = undefined;
+    for (servers, &threads) |s, *t| t.* = try std.Thread.spawn(.{}, h2ServeWrap, .{s});
+    defer for (&threads) |t| t.join();
+    defer for (servers) |s| s.shutdown();
+
+    const Route = struct { server: *Server, h2: bool, h1_backend: bool = false, idle_ms: u32 = 0 };
+    for ([_]Route{
+        .{ .server = &origins[0], .h2 = false },
+        .{ .server = &origins[1], .h2 = true },
+        .{ .server = &front, .h2 = true, .h1_backend = true },
+        .{ .server = &front2, .h2 = true, .idle_ms = 300 },
+        .{ .server = &front2, .h2 = false, .idle_ms = 300 },
+    }) |route| {
+        errdefer std.debug.print("route {any}\n", .{route});
+        const server = route.server;
+        var client = Client.init(io, gpa, .{ .http2 = .alpn() });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        if (route.h2) try primeH2c(&client, try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.boundAddress().getPort()}));
+        for ([_][]const u8{ "/ws", "/bye", "/wrong", "/no" }) |path| {
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}{s}", .{ server.boundAddress().getPort(), path });
+            var res = try client.request(.get, url, .{
+                .headers = &.{.{ .name = "Sec-WebSocket-Protocol", .value = "echo" }},
+                .upgrade = .{ .protocol = "websocket", .h1_headers = &.{.{ .name = "Sec-WebSocket-Key", .value = "dGhlIHNhbXBsZSBub25jZQ==" }} },
+            });
+            defer res.deinit();
+            const refused: ?u16 = if (std.mem.eql(u8, path, "/no")) 403 else if (route.h1_backend and std.mem.eql(u8, path, "/wrong")) 502 else null;
+            if (refused) |status| {
+                try testing.expectEqual(status, res.status);
+                try testing.expect(res.upgraded() == null);
+                continue;
+            }
+            try testing.expectEqual(@as(u16, if (route.h2) 200 else 101), res.status);
+            try testing.expectEqualStrings("1", res.header("x-up").?);
+            // Over HTTP/2 nobody was given a key.
+            try testing.expectEqual(!route.h2, res.header("sec-websocket-accept") != null);
+            // From a backend over HTTP/2 the proxy answered the key itself.
+            if (!route.h2 and server == &front2) try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", res.header("sec-websocket-accept").?);
+            const up = res.upgraded().?;
+            up.setReadTimeout(10_000);
+            if (std.mem.eql(u8, path, "/bye")) {
+                try testing.expectEqualStrings("bye", try up.reader().takeArray(3));
+                try testing.expectError(error.EndOfStream, up.reader().takeByte());
+                continue;
+            }
+            for ([_][]const u8{ "hello", "again" }) |word| {
+                if (route.idle_ms != 0 and std.mem.eql(u8, path, "/ws")) try io.sleep(.fromMilliseconds(route.idle_ms), .awake);
+                try up.writer().writeAll(word);
+                try up.flush();
+                try testing.expectEqualStrings(word, try up.reader().takeArray(5));
+            }
+            try testing.expect(up.finish(10_000));
+        }
+        // Every tunnel over HTTP/2 was a stream of the one connection.
+        if (route.h2) try testing.expectEqual(@as(usize, 1), client.dialCount());
+    }
+    // And those of the proxy were streams of one connection to the backend.
+    try testing.expectEqual(@as(usize, 1), pool.dials.load(.monotonic));
+}
+
+/// Answers with `n` interim responses, 103 with the number, then 200.
+fn interimHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    const n = try std.fmt.parseInt(u8, req.path[1..], 10);
+    for (0..n) |i| {
+        var buf: [4]u8 = undefined;
+        try rw.sendInterim(103, &.{.{ .name = "x-n", .value = try std.mem.print(&buf, "{d}", .{i}) }});
+    }
+    try rw.writeAll("done");
+}
+
+const InterimLog = struct {
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn received(ctx: ?*anyopaque, head: *const h1.ResponseHead) void {
+        const l: *InterimLog = @ptrCast(@alignCast(ctx.?));
+        l.len += (std.mem.print(l.text[l.len..], "{d}={s};", .{ head.status, head.header("x-n") orelse "?" }) catch return).len;
+    }
+};
+
+test "interim: the hook has every interim response in order before the head, over HTTP/1.1 and HTTP/2, buffered and streamed" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = interimHandler, .enable_h2c = true });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    for ([_]bool{ false, true }) |h2_conn| for ([_]u32{ 0, 5000 }) |total| {
+        var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = total });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/3", .{server.boundAddress().getPort()});
+        if (h2_conn) try primeH2c(&client, url);
+        {
+            var log: InterimLog = .{};
+            var res = try client.request(.get, url, .{ .interim = .{ .ctx = &log, .received = InterimLog.received } });
+            defer res.deinit();
+            try testing.expectEqual(@as(u16, 200), res.status);
+            try testing.expectEqualStrings("103=0;103=1;103=2;", log.text[0..log.len]);
+            _ = try res.reader().discardRemaining();
+        }
+        {
+            var log: InterimLog = .{};
+            var up = try client.requestStreaming(.post, url, .{ .interim = .{ .ctx = &log, .received = InterimLog.received } }, 1);
+            up.writer().writeAll("x") catch |err| {
+                up.abort();
+                return err;
+            };
+            var res = try up.finish();
+            defer res.deinit();
+            try testing.expectEqualStrings("103=0;103=1;103=2;", log.text[0..log.len]);
+            _ = try res.reader().discardRemaining();
+        }
+        // Nobody asked: read past, on the same connection.
+        var res = try client.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqual(@as(usize, 1), client.dialCount());
+    };
+}
+
+fn targetHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("Location", "/elsewhere");
+    rw.setStatus(307);
+    try rw.writeAll(req.target);
+}
+
+test "whole_server: OPTIONS * over HTTP/1.1 and HTTP/2, a redirect is returned; any other method or a path is refused" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = targetHandler, .enable_h2c = true });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    for ([_]bool{ false, true }) |h2_conn| {
+        var client = Client.init(io, gpa, .{ .http2 = .alpn() });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{server.boundAddress().getPort()});
+        if (h2_conn) try primeH2c(&client, url);
+        var res = try client.request(.options, url, .{ .whole_server = true });
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 307), res.status);
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("*", body);
+        try testing.expectError(error.InvalidHeader, client.request(.get, url, .{ .whole_server = true }));
+        try testing.expectError(error.BadUrl, client.request(.options, "http://127.0.0.1:1/x", .{ .whole_server = true }));
+        try testing.expectError(error.BadUrl, client.request(.options, "http://127.0.0.1:1/?q", .{ .whole_server = true }));
+        try testing.expectEqual(@as(usize, 1), client.dialCount());
+    }
+}
+
+test "upgrade: a request that cannot be one is refused before anything is dialed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var client = Client.init(threaded.io(), testing.allocator, .{});
+    defer client.deinit();
+    const ws: Upgrade = .{ .protocol = "websocket" };
+    const field: []const http.Header = &.{.{ .name = "upgrade", .value = "h2c" }};
+    const Case = struct { method: http.Method = .get, o: RequestOptions, err: anyerror };
+    for ([_]Case{
+        .{ .method = .post, .o = .{ .upgrade = ws }, .err = error.InvalidHeader },
+        .{ .o = .{ .upgrade = .{ .protocol = "" } }, .err = error.InvalidHeader },
+        .{ .o = .{ .upgrade = .{ .protocol = "web socket" } }, .err = error.InvalidHeader },
+        .{ .o = .{ .upgrade = ws, .headers = field }, .err = error.InvalidHeader },
+        .{ .o = .{ .upgrade = .{ .protocol = "websocket", .h1_headers = field } }, .err = error.InvalidHeader },
+        .{ .o = .{ .upgrade = ws, .body = "x" }, .err = error.BodyNotAllowed },
+    }) |case| try testing.expectError(case.err, client.request(case.method, "http://127.0.0.1:1/", case.o));
+    try testing.expectEqual(@as(usize, 0), client.dialCount());
 }

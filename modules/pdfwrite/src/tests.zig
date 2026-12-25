@@ -10,6 +10,9 @@ const pdf = @import("root.zig");
 
 pub const fixture = @embedFile("testdata/fixture.ttf");
 pub const fixture_cff = @embedFile("testdata/fixture_cff.otf");
+/// `fontsubset`'s kerning fixture: 1000 units to the em, glyph `i` of its
+/// order `500 + 7 * i` wide; A V -80, V A -70, A o -40, A A -10 and -20.
+pub const fixture_kern = @embedFile("testdata/fixture_kern.ttf");
 
 /// A finished document, read through its own table of objects.
 pub const File = struct {
@@ -908,4 +911,113 @@ test "a CFF and a TrueType font in one document" {
     try p.text(.{ .font = b, .size = 10 }, 0, 20, "A");
     try p.end();
     try d.finish();
+}
+
+test "kerned text is TJ with what the pairs move, and Tj where none does" {
+    var m = try make(.{}, struct {
+        fn draw(d: *pdf.Document) !void {
+            const font = try d.addFont(fixture_kern, 0);
+            var p = try d.addPage(.{ .w = 200, .h = 100 });
+            defer p.deinit();
+            const kerned: pdf.TextStyle = .{ .font = font, .size = 10, .kerning = true };
+            try p.text(kerned, 10, 20, "AVAo");
+            try p.text(.{ .font = font, .size = 10 }, 10, 30, "AVAo");
+            try p.text(kerned, 10, 40, "oo"); // no pair
+            try p.text(kerned, 10, 50, "A");
+            try p.text(kerned, 10, 60, "");
+            try p.text(kerned, 10, 70, "AA"); // the last glyph's own adjustment moves nothing
+            try p.textRotated(kerned, 10, 20, 90, "AV");
+            try p.end();
+        }
+    }.draw);
+    defer m.deinit();
+    const got = try m.content(0);
+    defer testing.allocator.free(got);
+    var lines = std.mem.splitScalar(u8, got, '\n');
+    // A = 0001, V = 0002, o = 0003, in thousandths of the em to the left
+    try testing.expectEqualStrings("0 g BT /F0 10 Tf 10 80 Td [<0001> 80 <0002> 70 <0001> 40 <0003>] TJ ET", lines.next().?);
+    try testing.expectEqualStrings("0 g BT /F0 10 Tf 10 70 Td <0001000200010003> Tj ET", lines.next().?);
+    try testing.expectEqualStrings("0 g BT /F0 10 Tf 10 60 Td <00030003> Tj ET", lines.next().?);
+    try testing.expectEqualStrings("0 g BT /F0 10 Tf 10 50 Td <0001> Tj ET", lines.next().?);
+    try testing.expectEqualStrings("0 g BT /F0 10 Tf 10 30 Td [<0001> 10 <0001>] TJ ET", lines.next().?);
+    try testing.expect(std.mem.endsWith(u8, lines.next().?, " Tm [<0001> 80 <0002>] TJ ET"));
+    try testing.expectEqualStrings("", lines.rest());
+}
+
+test "the width of a kerned text is the sum of the advances and the pairs" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    const font = try d.addFont(fixture_kern, 0);
+    const plain: pdf.TextStyle = .{ .font = font, .size = 1000 }; // one point, one unit
+    const kerned: pdf.TextStyle = .{ .font = font, .size = 1000, .kerning = true };
+    // A 514, V 521, o 542
+    try testing.expectEqual(2091, try d.textWidth(plain, "AVAo"));
+    try testing.expectEqual(2091 - 80 - 70 - 40, try d.textWidth(kerned, "AVAo"));
+    // the second A's own -20 is part of the width, as in HarfBuzz's advances
+    try testing.expectEqual(1028 - 30, try d.textWidth(kerned, "AA"));
+    try testing.expectEqual(514, try d.textWidth(kerned, "A"));
+    try testing.expectEqual(0, try d.textWidth(kerned, ""));
+    try testing.expectError(error.InvalidUtf8, d.textWidth(kerned, "A\xff"));
+
+    // a font without kerning measures the same either way
+    const other = try d.addFont(fixture, 0);
+    try testing.expectEqual(
+        try d.textWidth(.{ .font = other, .size = 12 }, "AB A"),
+        try d.textWidth(.{ .font = other, .size = 12, .kerning = true }, "AB A"),
+    );
+}
+
+test "a font with damaged kerning refuses only the kerned text" {
+    const gpa = testing.allocator;
+    const bad = try gpa.dupe(u8, fixture_kern);
+    defer gpa.free(bad);
+    const count = std.mem.readInt(u16, bad[4..6], .big);
+    for (0..count) |i| {
+        const record = bad[12 + 16 * i ..][0..16];
+        if (!std.mem.eql(u8, record[0..4], "GPOS")) continue;
+        const at = std.mem.readInt(u32, record[8..12], .big);
+        std.mem.writeInt(u16, bad[at + 8 ..][0..2], 0xffff, .big); // the lookup list
+        break;
+    } else return error.NoGpos;
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    const font = try d.addFont(bad, 0);
+    const kerned: pdf.TextStyle = .{ .font = font, .size = 10, .kerning = true };
+    var p = try d.addPage(.{ .w = 100, .h = 100 });
+    defer p.deinit();
+    try testing.expectError(error.BadFont, d.textWidth(kerned, "AV"));
+    try testing.expectError(error.BadFont, p.text(kerned, 1, 2, "AV"));
+    try p.text(.{ .font = font, .size = 10 }, 1, 2, "AV");
+    try p.end();
+    try d.finish();
+    try testing.expect(std.mem.find(u8, out.written(), "<00010002> Tj") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "TJ") == null);
+}
+
+test "kerned text under allocation failure" {
+    const Run = struct {
+        fn draw(gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
+            var d: pdf.Document = try .init(gpa, w, .{ .compress = false });
+            defer d.deinit();
+            const font = try d.addFont(fixture_kern, 0);
+            var p = try d.addPage(.{ .w = 100, .h = 100 });
+            defer p.deinit();
+            try p.text(.{ .font = font, .size = 10, .kerning = true }, 1, 2, "AVAo");
+        }
+        fn run(gpa: std.mem.Allocator) !void {
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            // the only writer here allocates: a failed write is a failed allocation
+            draw(gpa, &out.writer) catch |e| switch (e) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => return e,
+            };
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }

@@ -18,6 +18,10 @@
 //!   reply to the discovery probe or to the request is damaged: undamaged it
 //!   returns the agent's value; over an authenticated level a damaged reply is
 //!   never data; whatever the level, a reply never panics the client.
+//! - `snmp-v3-notify`: a genuine v3 trap or inform (from `V3Client`) damaged
+//!   and handed to `V3Receiver`: undamaged it is delivered (and an inform
+//!   acknowledged); at an authenticated level a damaged one never is; whatever
+//!   the level it never panics, and a Report stays under `max_report_len`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -28,6 +32,7 @@ const v3 = @import("v3.zig");
 const usm = @import("usm.zig");
 const priv = @import("priv.zig");
 const receiver = @import("receiver.zig");
+const v3receiver = @import("v3receiver.zig");
 const v3client = @import("v3client.zig");
 const client_mod = @import("client.zig");
 const Oid = @import("oid.zig").Oid;
@@ -543,6 +548,141 @@ test "fuzz driver: SNMP_FUZZ (v3 reply)" {
     try fuzz_driver.run(fuzzV3Reply, .{ .prefix = "SNMP_FUZZ", .name = "snmp-v3-reply", .scale = 64 });
 }
 
-test "fuzz harness: v3 reply, 500 seeds, reaches every outcome" {
-    try ReplyMark.reach(fuzzV3Reply, "snmp-v3-reply", 500);
+test "fuzz harness: v3 reply, 120 seeds, reaches every outcome" {
+    // Each authenticated seed derives its keys several times (1 MiB of hashing
+    // each): longer runs are SNMP_FUZZ, the driver above.
+    try ReplyMark.reach(fuzzV3Reply, "snmp-v3-reply", 120);
+}
+
+// ── snmp-v3-notify ──────────────────────────────────────────────────────────
+
+const NotifyMark = Marker(enum {
+    genuine_trap,
+    genuine_inform,
+    damaged_refused,
+    damaged_report,
+    damaged_noauth_accepted,
+    known_sender,
+});
+
+const notify_own = [_]u8{ 0x80, 0x00, 0x1f, 0x88, 0x04, 'f', 'z', 'r' };
+const notify_peer = [_]u8{ 0x80, 0x00, 0x1f, 0x88, 0x04, 'f', 'z', 's' };
+const notify_clock: v3receiver.LocalClock = .{ .boots = 3, .time = 1000 };
+
+const notify_levels = [_]struct { name: []const u8, level: v3client.SecurityLevel, auth: usm.AuthProtocol, priv: priv.PrivProtocol }{
+    .{ .name = "n0", .level = .no_auth_no_priv, .auth = .hmac_sha1, .priv = .aes128_cfb },
+    .{ .name = "n1", .level = .auth_no_priv, .auth = .hmac_md5, .priv = .aes128_cfb },
+    .{ .name = "n2", .level = .auth_priv, .auth = .hmac_sha1, .priv = .des_cbc },
+    .{ .name = "n3", .level = .auth_priv, .auth = .hmac_sha512, .priv = .aes256_cfb },
+};
+
+/// The genuine datagrams and the user table, built once: password-to-key costs
+/// 1 MiB of hashing, far too much per input.
+const Notify = struct {
+    const Frame = struct { bytes: [512]u8 = undefined, len: usize = 0, level: v3client.SecurityLevel = .no_auth_no_priv, inform: bool = false };
+    var ready = false;
+    var users: [notify_levels.len]v3receiver.ReceiverUser = undefined;
+    var frames: [notify_levels.len * 2]Frame = undefined;
+
+    const Sink = struct {
+        frame: *Frame,
+        fn transport(s: *Sink) client_mod.Transport {
+            return .{ .ctx = s, .exchangeFn = exchange, .sendFn = send };
+        }
+        fn exchange(ctx: *anyopaque, req: []const u8, _: []u8) client_mod.TransportError!usize {
+            try send(ctx, req);
+            return error.Timeout;
+        }
+        fn send(ctx: *anyopaque, req: []const u8) client_mod.TransportError!void {
+            const s: *Sink = @ptrCast(@alignCast(ctx));
+            @memcpy(s.frame.bytes[0..req.len], req);
+            s.frame.len = req.len;
+        }
+    };
+
+    fn build() !void {
+        if (ready) return;
+        for (notify_levels, 0..) |l, i| {
+            try users[i].init(.{ .name = l.name, .level = l.level, .auth_protocol = l.auth, .auth = .{ .password = "authpassphrase" }, .priv_protocol = l.priv, .priv = .{ .password = "privpassphrase" } });
+            for ([_]bool{ false, true }) |inform| {
+                const f = &frames[i * 2 + @intFromBool(inform)];
+                f.* = .{ .level = l.level, .inform = inform };
+                var sink: Sink = .{ .frame = f };
+                var c = v3client.V3Client.init(sink.transport(), .{ .name = l.name, .level = l.level, .auth_protocol = l.auth, .auth_password = "authpassphrase", .priv_protocol = l.priv, .priv_password = "privpassphrase" }, .{ .salt_seed = .{ .fixed_for_test = 5 } });
+                const n: message.Notification = .{ .uptime = 42, .trap_oid = try Oid.parse("1.3.6.1.6.3.1.1.5.1") };
+                if (inform) {
+                    try c.seedEngine(&notify_own, notify_clock.boots, notify_clock.time);
+                    _ = c.inform(n) catch |e| if (e != error.Timeout) return e;
+                } else {
+                    try c.seedEngine(&notify_peer, 7, 500);
+                    try c.trap(n);
+                }
+            }
+        }
+        ready = true;
+    }
+};
+
+pub fn fuzzV3Notify(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    try Notify.build();
+    var cache: [2]v3receiver.EngineSlot = undefined;
+    var rx = try v3receiver.V3Receiver.init(.{ .users = &Notify.users, .cache = &cache, .engine_id = &notify_own, .salt_seed = .{ .fixed_for_test = 9 } });
+    const f = &Notify.frames[src.index(Notify.frames.len)];
+    const good = f.bytes[0..f.len];
+    var buf: [client_mod.max_message_len]u8 = undefined;
+    var n: []const u8 = good;
+    const tamper = if (S == fuzz_driver.Rng) src.valueRangeAtMost(u8, 0, 3) != 0 else true;
+    if (tamper) {
+        const m = if (S == fuzz_driver.Rng) damage(src, &buf, good) else src.slice(&buf);
+        n = buf[0..m];
+    }
+    // Half the time the sender is already known when the tampered one arrives.
+    if (src.value(bool)) {
+        if (rx.receive(good, notify_clock)) |_| {} else |_| {}
+        NotifyMark.mark(.known_sender);
+    }
+    const unchanged = std.mem.eql(u8, n, good);
+    const r = rx.receive(n, notify_clock) catch |e| {
+        if (unchanged) return e;
+        NotifyMark.mark(.damaged_refused);
+        return;
+    };
+    switch (r) {
+        .notification => |got| {
+            if (unchanged) {
+                if (got.sysUpTime() != 42 or (got.reply != null) != f.inform) return error.GenuineNotificationWrong;
+                if (f.inform) NotifyMark.mark(.genuine_inform) else NotifyMark.mark(.genuine_trap);
+            } else {
+                if (f.level.hasAuth()) return error.DamagedAuthenticatedNotificationAccepted;
+                NotifyMark.mark(.damaged_noauth_accepted);
+            }
+        },
+        .rejected => |x| {
+            if (unchanged) return error.GenuineNotificationRejected;
+            if (x.reply) |reply| {
+                if (reply.len > v3receiver.max_report_len) return error.ReportTooLong;
+                NotifyMark.mark(.damaged_report);
+            }
+            NotifyMark.mark(.damaged_refused);
+        },
+    }
+}
+
+fn fuzzV3NotifySmith(_: void, smith: *std.testing.Smith) !void {
+    var script: [1024]u8 = undefined;
+    var src: testkit.fuzz.ScriptSource = .init(script[0..smith.slice(&script)]);
+    try fuzzV3Notify(testkit.fuzz.ScriptSource, &src, testing.allocator);
+}
+
+test "fuzz: a damaged v3 notification never panics and is never delivered over an authenticated level" {
+    try testing.fuzz({}, fuzzV3NotifySmith, .{});
+}
+
+test "fuzz driver: SNMP_FUZZ (v3 notify)" {
+    try fuzz_driver.run(fuzzV3Notify, .{ .prefix = "SNMP_FUZZ", .name = "snmp-v3-notify", .scale = 4 });
+}
+
+test "fuzz harness: v3 notify, 600 seeds, reaches every outcome" {
+    try NotifyMark.reach(fuzzV3Notify, "snmp-v3-notify", 600);
 }

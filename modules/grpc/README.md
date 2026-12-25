@@ -12,14 +12,18 @@ ordinary Zig structs with a `pb_fields` descriptor.
   **Python `grpcio` 1.83** (the reference implementation) in **both directions** — as the server
   our client calls, and as the client calling our server. It is also the first third-party
   HTTP/2 peer the `http` module's h2 client and h2 server have talked to.
-- **Platform:** any. **Role:** both. **Concurrency:** single-owner (one task drives a channel;
-  the server's handlers run on the connection's task).
-- **Deps:** `http`, `protobuf`, `b64ct` (constant-time `-bin` base64), `clock`.
+- **Platform:** any. **Role:** both. **Concurrency:** a `Client` takes calls of any number of tasks;
+  a `Channel` is single-owner (one task drives it) unless its session is shared (`Channel.sync`); the
+  server's handlers run on the connection's task unless `Router.pool` is set.
+- **Deps:** `http`, `protobuf`, `b64ct` (constant-time `-bin` base64), `clock`, `workerpool`, `deadline`,
+  `tlsclient`.
 
 Provenance: the `grpc-over-http2` protocol specification and `doc/compression.md` are public
-specifications (merger doctrine — CONVENTIONS.md §5); clean-room, no gRPC implementation source
-ported or studied. The Python `grpcio` package is run as a black-box test oracle only. No NOTICE
-entry needed. The two scripts that drive that oracle — `tools/reference_client.py` and
+specifications (merger doctrine — CONVENTIONS.md §5); clean-room. `Client` is written from the gRPC
+project's published documents (`connection-backoff.md`, `connectivity-semantics-and-api.md`, `naming.md`,
+`wait-for-ready.md`, `service_config.md`, gRFC A6 and A8); where one leaves a choice open, what grpc-go
+(Apache-2.0) does was looked up. No gRPC implementation source was ported. The Python `grpcio` package and
+grpc-go are run as black-box test oracles only. No NOTICE entry needed. The two scripts that drive that oracle — `tools/reference_client.py` and
 `tools/reference_server.py` — are this repo's own (`SPDX-License-Identifier: MIT`) and neither
 reproduces any part of `grpcio`. They live in `tools/`, **outside the module**: `src/` is
 standalone Zig with no external dependency, and nothing under `src/` spawns a process. What the
@@ -62,10 +66,54 @@ defer reply.deinit();
 // reply.value.text
 ```
 
-Over TLS: do the handshake with your own TLS library offering `http.alpn_offer`, and when ALPN
+A `Channel` over TLS (`Client`, below, has it built in): do the handshake with your own TLS library offering `http.alpn_offer`, and when ALPN
 selects `h2`, hand the plaintext reader/writer to `http.Client.connectH2Over`; then set
 `.scheme = "https"` in `grpc.Options`. The `http` module is BYO-TLS throughout
 (CONVENTIONS.md §2) and this module inherits that seam unchanged.
+
+## A client that connects itself
+
+`Channel` is one HTTP/2 connection the caller opened. `grpc.Client` is what grpc-go calls a `ClientConn`: it is
+given a target, connects when a call needs it, connects again after a loss, and takes calls of any number of
+tasks at once. TLS is built in.
+
+```zig
+const c: *grpc.Client = try .init(gpa, io, "dns:///echo.example:443", .{
+    .tls = .{},                       // the system's certificates; null (the default): cleartext
+    .balancing = .round_robin,        // default .pick_first
+    .service_config = .{ .methods = &.{.{
+        .names = &.{.{ .service = "echo.Echo" }},   // .{} alone: every method
+        .timeout_ms = 2_000,
+        .retry = .{ .max_attempts = 4, .initial_backoff_ms = 100, .max_backoff_ms = 1_000, .retryable = &.{.unavailable} },
+    }} },
+    .keepalive = .{ .time_ms = 300_000 },
+});
+defer c.deinit();
+
+var reply = try c.unary(EchoRequest, EchoReply, "/echo.Echo/Unary", .{ .text = "hi" }, .{});
+defer reply.deinit();
+
+var s = try grpc.ClientStream(EchoRequest, EchoReply).start(c, "/echo.Echo/Bidi", .{});  // as `Stream`
+defer s.deinit();
+```
+
+- **Targets:** `host[:port]` (443 when none), `[v6]:port`, `dns:///host:port`, `ipv4:a:p,b:p`, `ipv6:[a]:p,…`;
+  or `.addresses`, a `Resolver` of your own, or `updateAddresses` when something tells you of changes. A name is
+  asked for again after a loss. Addresses only say where to connect: `:authority` and the name the certificate
+  is checked against stay the target's (`.authority`, `.tls.server_name` change them).
+- **Errors:** what goes wrong below gRPC is a status, with the reason in the message: `error.Unavailable`,
+  "10.0.0.7:443: ConnectionRefused". While the client cannot connect a call fails like that at once, or waits with
+  `.wait_for_ready = true`. `sendMessage` on a call that is over is `error.CallEnded`; `finish` says how it ended.
+- **Deadlines** cover the wait for a connection, every attempt and the pauses between them.
+- **Retries** follow gRFC A6: per method, with throttling and the server's pushback, never after the response has
+  begun, at most five attempts. A call the server says it did not process (`REFUSED_STREAM`, or left out by GOAWAY)
+  is sent again once without any policy.
+- **One call, two tasks:** one may send while another receives.
+- **Closing:** `close(grace_ms)` takes no new calls and lets the running ones end; `deinit` ends them at once
+  (CANCELLED). Calls other tasks still hold stay valid until their own `deinit`.
+- **Bounded:** connections (64), waiting calls (1024), messages kept for a retry (256 KiB a call, 16 MiB in all).
+- **Costs a task** (a thread, with `std.Io.Threaded`) for each connection, and one that watches them. `gpa` must be
+  thread-safe.
 
 ## The four call shapes
 
@@ -242,6 +290,15 @@ try srv.listen();
 guarantee it. It forces `enable_h2c` on, because gRPC is HTTP/2 only. Over TLS, terminate it
 yourself and call `http.h2_server.serveStream` with `Router.h2ServerOptions` instead.
 
+Two limits to set yourself:
+
+- **`max_body_bytes`** of `http.Server.Options` (1 MiB by default) counts all messages of a request stream together:
+  a longer one ends with INTERNAL, "RequestFailed". Pass null, or a number that fits, when clients stream;
+  `max_recv_message_size` still bounds each message.
+- **Handlers.** Without `Router.pool` a connection's calls run one after another. Give a connection at least as many
+  handlers (`grpc.HandlerPool.Options.per_connection`, `global_cap`) as a client has calls open at once: with fewer,
+  concurrent calls with bodies can stand still until their deadline (SPEC.md, *Known defect*).
+
 **Registration is a data table, not comptime reflection.** `Service(MyImpl)` scanning a struct's
 decls was rejected because the *call shape* cannot be read off a Zig signature without guessing:
 `fn(*Stream) !Rep` could be client-streaming or a unary method that likes streams, and inferring
@@ -323,6 +380,7 @@ can find a *new* divergence:
 zig build interop-grpc               # live, both directions (needs grpcio)
 zig build interop-grpc -- --capture  # …and rewrite the replay fixture
 zig build check-interop              # compile it; run no peer (rot guard)
+zig build interop-grpc-client        # `Client` and the server against grpc-go (needs `go` and its module cache)
 ```
 
 `$GRPC_PYTHON` points it at a virtualenv with `grpcio` and `protobuf`; without one it says so and
@@ -336,7 +394,7 @@ Trailers-Only distinction, since both shapes use the same field names.
 
 ## Not provided
 
-Message compression other than `gzip`/`deflate` (`snappy`, `zstd`). **Retries**, **channel load balancing
-/ name resolution**, a typed `google.rpc.Status` (`grpc-status-details-bin` is carried as raw bytes: `ServerCall.setStatusDetails`, `Failure.details`),
+Message compression other than `gzip`/`deflate` (`snappy`, `zstd`). **Hedging**, a service config as JSON,
+xDS, `unix:` targets, a typed `google.rpc.Status` (`grpc-status-details-bin` is carried as raw bytes: `ServerCall.setStatusDetails`, `Failure.details`),
 a gRPC-Web *client*, and **reflection** services (the standard health service is provided, see Server). On the server: preemptive deadline cancellation, and concurrent handlers unless you set `Router.pool` (a `grpc.HandlerPool`; the default stays
 sequential per connection). See SPEC.md *What is deliberately not done* for why each, and *Backlog / deferred* for the ones that are open work.

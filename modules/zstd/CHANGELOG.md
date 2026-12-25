@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** test time. The slow test grids run a subset in Debug, and whole in an optimized build or with
+  `ZSTD_LONG=1` (SPEC.md, Verification); the two `pub` functions added are test helpers.
+- **2026-12-25** — `example-apps/zstd-cli` follows the 1.6.0 command: `--patch-apply`, `--jobsize` and `--split`, `G` size suffixes, safer handling of
+  output paths, the changed defaults and messages. Its smoke test compares with a `zstd` 1.6.0 binary.
 - **2026-12-25** — **BREAKING (bytes and refusals):** the reference is libzstd **1.6.0** (was 1.5.7; `version_number` 10600). Other bytes for the
   same input, still valid frames: long-distance matching (`Advanced.long_distance_matching`, and level 22 above 64 MB), `btopt` and up with a
   zstd-format dictionary whose tables omit symbols, and blocks that reach the splitter's limit of 196. Refused now: with `ddicts`, a frame that

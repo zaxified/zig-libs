@@ -5,6 +5,42 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Internal: the priority of RFC 9218 (type, parser, order) comes from `http.priority`, which HTTP/2 uses too.
+  `transport.Priority` keeps its name and its form.
+- **2026-12-25** — **ADDED (client):** a request that goes over TCP takes `http.Client.RequestOptions.interim` and
+  `whole_server` (`OPTIONS *`) with it.
+- **2026-12-25** — **ADDED: WebSocket over HTTP/3 (RFC 9220), server and client.** `server.Options.websocket` (off by
+  default) announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and takes an extended CONNECT, which the handler sees as over the
+  other two protocols of `http`; the idle timeout does not end a connection with one open whose client is there.
+  `Client` carries `http.Client`'s `RequestOptions.upgrade` where the server offers it, else over TCP. In the session:
+  `Limits.connect_protocol`, `Session.offersConnect`, `:protocol` in `message`. **BREAKING for an own transport** (not in a
+  release yet): it needs `keepAlive(on)`.
+- **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): `trust = .insecure` takes a certificate of any name, as it
+  says; it still compared the name. Such a connection leaves no ticket behind.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** a test of `Client` froze its scripted server before that one was
+  done with the connection before, and then waited for ever; the harness counts the connections it has forgotten.
+- **2026-12-25** — **BEHAVIOURAL** (`Client`, not in a release yet): a server may have 8 unidirectional streams open
+  at once instead of 3, room for streams of reserved and extension types (RFC 9114 section 6.2).
+- **2026-12-25** — **Fix** (`Client`, not in a release yet): `Response.trailer` could answer null for a trailer that
+  was on its way, when the answer declared its length: the body ends with the last octet of that length, the
+  trailers come behind it. It now waits for the end of the stream, at most `body_read_timeout_ms` and once for a
+  response; with no such limit (the default) as long as the connection lives.
+- **2026-12-25** — **ADDED, BEHAVIOURAL** (`Server`): a client may have 8 unidirectional streams open at once instead
+  of 3, settable as `serve.Options.connections.max_streams_uni` (under 3: `InvalidOptions`). Room for streams of
+  reserved and extension types (RFC 9114 section 6.2).
+- **2026-12-25** — **ADDED:** `Client`: HTTP/3 behind `http.Client` (`Client.roundTripper` for its `Options.round_tripper`),
+  one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
+  by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only
+  a session or the server compiles neither the client nor these.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Client` (content, life of connections, discovery), and what
+  they found in it before any release: a connection attempt in the way of the next address at the limit of connections, a
+  request that waited for ever for a place, the reason given for a request cut by the end of its connection, one
+  unsendable request that marked its server as broken. Addresses without a route are skipped at once.
+- **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request whose early data was not taken could keep
+  all requests to its origin waiting when that connection took none after it; an early request did not fall back to TCP
+  when no connection came. `alt-svc` in several lines is read as one list.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the transport over a connection of `quic` moved to `carrier.zig`,
+  unchanged, so that a client can share it.
 - **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,
   a graceful stop and counts (Linux). `altSvc`, the header by which the other two protocols name it. `connectionOf`, by which
   a handler that leaves its answer open finds it again in `on_detached`. The module now depends on `quicio`,

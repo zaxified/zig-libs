@@ -135,8 +135,13 @@ pub const RotatingFile = struct {
         self.list_dir = null;
     }
 
-    /// Append `bytes` as one unit (see the module doc for rotation).
+    /// Append `bytes` as one unit (see the module doc for rotation). A cancel of
+    /// the calling task does not interrupt it and stays pending, here and in the
+    /// `interface()` writer: an access log line is not lost with a canceled
+    /// request.
     pub fn write(self: *RotatingFile, bytes: []const u8) (File.WritePositionalError || error{Closed})!void {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         if (bytes.len == 0) return;
         if (self.file == null) return error.Closed;
         const max = self.options.max_size;
@@ -152,6 +157,8 @@ pub const RotatingFile = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *RotatingFile = @fieldParentPtr("writer", w);
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         // Closed first: rotation would reach for the file (audit H F1).
         const f = self.file orelse {
             self.last_write_error = error.Closed;
@@ -1106,4 +1113,38 @@ test "mutation 2026-11-12: slices before a huge splat saturate the byte count, t
     // 3 + 1 * maxInt(usize) does not fit a u64; the total saturates and the write fails, no overflow trap
     try testing.expectError(error.WriteFailed, RotatingFile.drain(w, &.{ "abc", "x" }, std.math.maxInt(usize)));
     rf.file = null; // already closed above
+}
+
+/// Runs `body(args)` in a task whose cancel request is pending, and checks that
+/// it is still pending when `body` returns.
+fn inCanceledTask(comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            tio.recancel();
+            try @call(.auto, body, a);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{args});
+    try task.cancel(std.testing.io);
+}
+
+fn canceledAppend(rf: *RotatingFile) !void {
+    try rf.write("two\n");
+    try rf.interface().writeAll("three\n");
+    try rf.interface().flush();
+}
+
+test "a pending cancel loses no line and no rotation" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rf = try RotatingFile.open(tmp.dir, testing.io, "a.log", .{ .max_size = 4, .max_backups = 3 });
+    defer rf.close();
+    try rf.write("one\n");
+    try inCanceledTask(canceledAppend, .{&rf});
+    try testing.expectEqual(@as(u64, 0), rf.rotate_failures);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("three\n", try readAll(tmp.dir, "a.log", &buf));
 }

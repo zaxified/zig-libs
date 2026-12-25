@@ -48,7 +48,7 @@ PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's R
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
 no alpha or luminosity masks, no uncoloured patterns,
-no kerning (gopdf, fpdf2, pdfkit), no colour fonts, no PDF/A-1 (krilla, printpdf). **Where we
+no colour fonts, no PDF/A-1 (krilla, printpdf); pair kerning is here since 2026-12-25 (Kerning). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
 ## What this module is, and what it is not
@@ -58,7 +58,7 @@ any viewer and printer takes. It knows the width of text (the font says so) and 
 about layout.
 
 **Not here:** line breaking, tables, pagination, shaping (ligatures, marks, right-to-left),
-kerning, reading or changing PDF files, encryption, forms, PDF/A-1 (see Backlog). Tagged PDF is here, opt-in.
+reading or changing PDF files, encryption, forms, PDF/A-1 (see Backlog). Tagged PDF and pair kerning are here, opt-in.
 
 ## Design decisions
 
@@ -447,6 +447,31 @@ from the commit before this feature).
 - **Not done:** `/XYZ` with a left or a zoom (the destination is always "this height, same zoom"), `/Fit*`
   destinations, a link to a page of another file, a destination for the outline other than the bookmarks'.
 
+## Kerning (done 2026-12-25)
+
+`TextStyle.kerning`, false by default: `Page.text` and `textRotated` kern the glyphs of the text
+and `Document.textWidth` with the same style measures the kerned width, so right-aligning,
+centring and a caller's own line breaking agree with what is drawn.
+
+- **What is read** is `fontsubset.Kerning` (its SPEC, "Kerning"): `GPOS` `kern` or else the old
+  `kern` table, script `latn` with `DFLT` as the fallback, no language. **There is no option for
+  script or language**: add one with a consumer whose font kerns them differently. `addFont`
+  accepts no variable font, so there is no instance to choose.
+- **Written as `TJ`** with the adjustment, in thousandths of the em, before the glyph the pair
+  closes. A text in which no pair moves a glyph is written with `Tj`, byte for byte as without
+  kerning, so the option costs nothing in the file where the font has nothing to say. The
+  `/W` widths stay the font's advances.
+- **The width** includes the adjustment of the last glyph, which moves nothing drawn: it is the
+  sum of HarfBuzz's advances. (A font rarely has one; the fixture's "A A" pair does.)
+- **Damaged layout tables** do not refuse the font: unkerned text goes on as before, and only a
+  kerned `textWidth`, `text` or `textRotated` is `BadFont`.
+- **Not kerned:** `freeText` (its appearance stream is what a viewer may redraw on editing).
+- **Checked** (2026-12-25, by hand, not committed): DejaVu Sans, horizontal lines: `pdftotext`
+  gives the same text with and without kerning, `-raw` also with a line turned 30 degrees (its
+  layout mode orders the letters of a turned line by position, with and without); veraPDF 1.30.4
+  accepts the kerned file as PDF/A-3u. The adjustments themselves are anchored in `fontsubset`
+  (HarfBuzz goldens).
+
 ## Limits and refusals
 
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
@@ -799,8 +824,6 @@ rectangle before it records a glyph.
 
 - **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
   the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
-- **Kerning** (`TJ`), once `fontsubset` reads `GPOS` (gopdf, fpdf2 with shaping, pdfkit via fontkit have it; krilla's
-  README does not mention kerning or shaping).
 
 ## No-panic sweep 2026-12-22
 

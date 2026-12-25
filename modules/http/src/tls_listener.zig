@@ -47,29 +47,24 @@ pub const AppReader = struct {
 };
 
 /// A writer that seals what it is given into `tlsserver.Connection`'s records.
+/// Not through `Connection.writer`: under an h2 dispatcher the handlers write
+/// on other threads than the one that reads, which only `append` allows.
 pub const AppWriter = struct {
-    conn: *tlsserver.Connection,
+    s: *Session,
     writer: Writer,
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const a: *AppWriter = @alignCast(@fieldParentPtr("writer", w));
-        const cw = a.conn.writer();
-        try cw.writeAll(w.buffer[0..w.end]);
+        try a.s.put(&.{w.buffer[0..w.end]}, 1);
         w.end = 0;
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try cw.writeAll(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try cw.writeAll(last);
-        return n + last.len * splat;
+        try a.s.put(data, splat);
+        return Writer.countSplat(data, splat);
     }
 
     fn flush(w: *Writer) Writer.Error!void {
         const a: *AppWriter = @alignCast(@fieldParentPtr("writer", w));
         try Writer.defaultFlush(w);
-        try a.conn.writer().flush();
+        try a.s.push();
     }
 };
 
@@ -78,6 +73,10 @@ pub const Session = struct {
     gpa: std.mem.Allocator,
     cfg: tlsserver.Config,
     csprng: std.Random.DefaultCsprng,
+    io: std.Io,
+    /// Held while the connection seals or opens (`tlsserver.Connection.guard`),
+    /// and without `share` also while it sends.
+    mutex: std.Io.Mutex = .init,
     /// What the raw transport reads into / writes from (the server's TLS
     /// record buffers): the `TimeoutReader`'s and `TimeoutWriter`'s buffers.
     in_buf: []u8,
@@ -87,6 +86,38 @@ pub const Session = struct {
     app_in: AppReader = undefined,
     app_out: AppWriter = undefined,
     started: bool = false,
+
+    // ── after `share`: sealed under the mutex, sent outside it ───────────
+    //
+    // The connection "sends" into `queue` while a task writes. That task puts
+    // it on the transport once the mutex is free, so whoever reads never waits
+    // for a peer that takes nothing. `queue` is filled under the mutex, in the
+    // order of sealing, and emptied by one task.
+
+    /// The transport, unbuffered then; null before `share`.
+    raw: ?*Writer = null,
+    /// The connection's `output`: `out_buf` is its buffer.
+    relay: Writer = undefined,
+    /// Sealed records that wait for the writing task. Under the mutex.
+    queue: std.ArrayList(u8) = .empty,
+    /// The records that task is sending. Its own.
+    batch: std.ArrayList(u8) = .empty,
+    /// From the first octets of a flush to its end: `queue` has somebody to
+    /// send it. Changed by the writing task alone, under the mutex.
+    writing: bool = false,
+    /// A send failed, perhaps in the middle of a record: none follows. Under
+    /// the mutex.
+    failed: bool = false,
+
+    /// Sealed octets after which the writing task sends before it seals more.
+    const batch_max = 32 * 1024;
+    /// What the reading task may add to `queue` (a KeyUpdate answer, an alert:
+    /// tens of octets each) while a send waits. A peer that asks for more and
+    /// takes none of it loses the connection.
+    const late_max = 16 * 1024;
+    /// What the writing task itself leads to: less than a batch, a piece of its
+    /// data of the same length, the record that was open.
+    const queue_max = 2 * batch_max + tlsserver.server.full_record_output_len + late_max;
 
     /// The connection's CSPRNG is seeded here: the seed and the keystream
     /// `ChaCha.init` derives from it are wiped from the stack before return
@@ -122,6 +153,7 @@ pub const Session = struct {
         errdefer gpa.free(joiner);
         s.* = .{
             .gpa = gpa,
+            .io = io,
             .cfg = o.config.*,
             .csprng = std.Random.DefaultCsprng.init(seed),
             .in_buf = in_buf,
@@ -137,6 +169,8 @@ pub const Session = struct {
 
     pub fn destroy(s: *Session) void {
         if (s.started) s.conn.deinit();
+        s.queue.deinit(s.gpa); // sealed records: nothing to wipe
+        s.batch.deinit(s.gpa);
         std.crypto.secureZero(u8, s.joiner);
         s.gpa.free(s.joiner);
         s.gpa.free(s.in_buf);
@@ -154,6 +188,7 @@ pub const Session = struct {
     /// Returns the negotiated ALPN protocol, borrowed from the connection.
     pub fn handshake(s: *Session, raw_in: *Reader, raw_out: *Writer, read_buf: []u8, write_buf: []u8) !?[]const u8 {
         s.conn = tlsserver.Connection.init(&s.cfg, raw_in, raw_out, s.joiner);
+        s.conn.guard = .{ .ctx = s, .lock = lock, .unlock = unlock };
         s.started = true;
         try s.conn.handshake();
         s.app_in = .{
@@ -161,10 +196,116 @@ pub const Session = struct {
             .reader = .{ .vtable = &.{ .stream = AppReader.streamFn }, .buffer = read_buf, .seek = 0, .end = 0 },
         };
         s.app_out = .{
-            .conn = &s.conn,
+            .s = s,
             .writer = .{ .vtable = &.{ .drain = AppWriter.drain, .flush = AppWriter.flush }, .buffer = write_buf },
         };
         return s.conn.server.alpnProtocol();
+    }
+
+    /// From here on the connection may be read by one task and written by
+    /// another at the same time, and a send that waits does not stop the
+    /// reading. Called when the handshake is over, before there is a second
+    /// task. Writers take turns, as ever, and flush when they are done. Costs a
+    /// copy of the sealed octets and a list for them (up to about 80 KiB, for
+    /// flushes that long; it stays), and a second, short one while the reading
+    /// task has something to say during a send.
+    pub fn share(s: *Session) void {
+        const raw = s.conn.output;
+        std.debug.assert(raw.end == 0);
+        s.raw = raw;
+        s.relay = .{ .vtable = &.{ .drain = relayDrain, .flush = relayFlush }, .buffer = raw.buffer };
+        raw.buffer = &.{};
+        s.conn.output = &s.relay;
+    }
+
+    /// Seal `data`, its last slice `splat` times; send whole batches of it.
+    fn put(s: *Session, data: []const []const u8, splat: usize) Writer.Error!void {
+        if (s.raw == null) return s.conn.append(data, splat) catch return error.WriteFailed;
+        try s.beginWriting();
+        for (data, 1..) |bytes, i| for (0..if (i == data.len) splat else 1) |_| {
+            var rest = bytes;
+            while (rest.len != 0) {
+                const n = @min(rest.len, batch_max);
+                s.conn.append(&.{rest[0..n]}, 1) catch return error.WriteFailed;
+                rest = rest[n..];
+                try s.sendQueue(.when_long);
+            }
+        };
+    }
+
+    /// Seal the last record and send everything.
+    fn push(s: *Session) Writer.Error!void {
+        if (s.raw == null) return s.conn.flush() catch return error.WriteFailed;
+        try s.beginWriting();
+        s.conn.flush() catch return error.WriteFailed;
+        try s.sendQueue(.all);
+    }
+
+    fn beginWriting(s: *Session) Writer.Error!void {
+        if (s.writing) return;
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (s.failed) return error.WriteFailed;
+        s.writing = true;
+    }
+
+    /// `all`: until the queue is empty, and then nobody writes any more.
+    fn sendQueue(s: *Session, how: enum { when_long, all }) Writer.Error!void {
+        const raw = s.raw.?;
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        while (s.queue.items.len >= @as(usize, if (how == .all) 1 else batch_max)) {
+            std.mem.swap(std.ArrayList(u8), &s.queue, &s.batch);
+            s.mutex.unlock(s.io);
+            const sent = send(raw, s.batch.items);
+            s.mutex.lockUncancelable(s.io);
+            s.batch.clearRetainingCapacity();
+            if (s.queue.capacity == 0) std.mem.swap(std.ArrayList(u8), &s.queue, &s.batch);
+            sent catch |err| {
+                s.failed = true;
+                return err;
+            };
+        }
+        if (how == .when_long) return;
+        s.writing = false;
+        s.batch.clearAndFree(s.gpa);
+    }
+
+    fn send(raw: *Writer, bytes: []const u8) Writer.Error!void {
+        try raw.writeAll(bytes);
+        try raw.flush();
+    }
+
+    /// The connection sends its records, with the mutex held.
+    fn relayFlush(w: *Writer) Writer.Error!void {
+        const s: *Session = @alignCast(@fieldParentPtr("relay", w));
+        if (s.failed) return error.WriteFailed;
+        if (!s.writing) {
+            // The reading task, and nobody else is sending.
+            send(s.raw.?, w.buffered()) catch |err| {
+                s.failed = true;
+                return err;
+            };
+        } else {
+            if (s.queue.items.len > queue_max) return error.WriteFailed;
+            s.queue.appendSlice(s.gpa, w.buffered()) catch return error.WriteFailed;
+        }
+        w.end = 0;
+    }
+
+    /// The connection fills the buffer itself and only ever flushes.
+    fn relayDrain(_: *Writer, _: []const []const u8, _: usize) Writer.Error!usize {
+        return error.WriteFailed;
+    }
+
+    fn lock(ctx: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.mutex.lockUncancelable(s.io);
+    }
+
+    fn unlock(ctx: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.mutex.unlock(s.io);
     }
 
     /// close_notify, best effort.

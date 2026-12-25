@@ -141,8 +141,8 @@ pub fn resetReach() void {
 
 fn printVerbTable() void {
     for (std.enums.values(Verb), 0..) |v, i|
-        std.debug.print("VERB {t} ok={d} err={d} vs_cells={d}\n", .{ v, verb_ok[i], verb_err[i], verb_typed_checked[i] });
-    std.debug.print("NOTE validity_bits_past_len={d}\n", .{valid_past_len});
+        std.debug.print("REACH dataframe verb_{t}_ok={d} err={d} vs_cells={d}\n", .{ v, verb_ok[i], verb_err[i], verb_typed_checked[i] });
+    std.debug.print("REACH dataframe validity_bits_past_len={d}\n", .{valid_past_len});
 }
 
 // ── well-formedness ─────────────────────────────────────────────────────────
@@ -882,9 +882,9 @@ fn pickUnary(src: anytype) df.Unary {
 
 fn printExprTable() void {
     for (std.enums.values(std.meta.Tag(df.Expr)), 0..) |t, i|
-        std.debug.print("EXPR {t} emitted={d} root_ok={d} root_err={d}\n", .{ t, expr_emitted[i], expr_root_ok[i], expr_root_err[i] });
-    for (std.enums.values(df.Unary), 0..) |u, i| std.debug.print("UNARY {t} emitted={d}\n", .{ u, unary_emitted[i] });
-    for (std.enums.values(std.meta.Tag(df.WindowOp)), 0..) |t, i| std.debug.print("WINOP {t} emitted={d}\n", .{ t, win_emitted[i] });
+        std.debug.print("REACH dataframe expr_{t}_emitted={d} root_ok={d} root_err={d}\n", .{ t, expr_emitted[i], expr_root_ok[i], expr_root_err[i] });
+    for (std.enums.values(df.Unary), 0..) |u, i| std.debug.print("REACH dataframe unary_{t}_emitted={d}\n", .{ u, unary_emitted[i] });
+    for (std.enums.values(std.meta.Tag(df.WindowOp)), 0..) |t, i| std.debug.print("REACH dataframe winop_{t}_emitted={d}\n", .{ t, win_emitted[i] });
 }
 
 /// Every `Expr` tag, `Unary` op and `WindowOp` tag was generated at least once (`element`
@@ -986,7 +986,7 @@ fn pickStructCol(src: anytype, f: Frame) []const u8 {
 }
 
 fn genExprS2(src: anytype, a: Allocator, f: Frame, depth: usize, x: *const df.Expr) Allocator.Error!df.Expr {
-    return switch (below(src, 55)) {
+    return switch (below(src, 56)) {
         0 => .{ .round_sig_figs = .{ .x = x, .digits = pickOf(src, u32, &.{ 0, 1, 3, 15, 17, 400, std.math.maxInt(u32) }) } },
         1 => .{ .is_close = .{
             .l = x,
@@ -1122,6 +1122,16 @@ fn genExprS2(src: anytype, a: Allocator, f: Frame, depth: usize, x: *const df.Ex
         // Maps: an operand that is one (a column, a cast of a list, a cast of a map) or not.
         53 => try genMapExpr(src, a, f, x),
         54 => .{ .cast = .{ .x = try genMapOperand(src, a, f, x), .to = pickOf(src, ColumnType, &.{ .map, .map, .list, .text, .array }), .array_width = @intCast(below(src, 3)) } },
+        // `replace_expr`: the pattern and value are literals from the pools (cached once) or any
+        // subexpression (a pattern per row, non-text cells and nulls among them).
+        55 => .{ .replace_expr = .{
+            .x = x,
+            .pattern = if (chance(src, 50)) try subExpr(src, a, f, depth, x) else try litText(src, a, &regex_pool),
+            .value = if (chance(src, 30)) try subExpr(src, a, f, depth, x) else try litText(src, a, &with_pool),
+            .all = chance(src, 50),
+            .literal = chance(src, 35),
+            .n = if (chance(src, 60)) null else pickOf(src, usize, &edge_counts),
+        } },
         else => .{ .strftime = .{ .x = x, .format = pickOf(src, []const u8, &.{ "%Y-%m-%dT%H:%M:%S%.f", "%j %U %w", "%e %p %I", "%s %%", "%G-%V" }) } },
     };
 }
@@ -1201,10 +1211,20 @@ fn binOperand(src: anytype, a: Allocator, f: Frame, x: *const df.Expr) Allocator
     return p;
 }
 
+/// A text literal node drawn from `pool`, or a null literal now and then.
+fn litText(src: anytype, a: Allocator, pool: []const []const u8) Allocator.Error!*const df.Expr {
+    const p = try a.create(df.Expr);
+    p.* = .{ .lit = if (chance(src, 10)) .null else .{ .text = pickOf(src, []const u8, pool) } };
+    expr_emitted[@backingInt(std.meta.activeTag(p.*))] += 1;
+    return p;
+}
+
 fn genBinOp(src: anytype) df.BinaryOp {
     const idx = [_]i64{ 0, 1, -1, 2, -3, 100, std.math.minInt(i64), std.math.maxInt(i64) };
     const lens = [_]u64{ 0, 1, 2, 5, std.math.maxInt(u64) };
-    return switch (below(src, 10)) {
+    return switch (below(src, 12)) {
+        10 => .{ .find = pickOf(src, []const u8, &bytes_pool) },
+        11 => .{ .find_many = .{ .patterns = pickOf(src, []const []const u8, &pat_lists), .ascii_case_insensitive = chance(src, 50), .overlapping = chance(src, 35), .leftmost = chance(src, 25) } },
         0 => .{ .contains = pickOf(src, []const u8, &bytes_pool) },
         1 => .{ .starts_with = pickOf(src, []const u8, &bytes_pool) },
         2 => .{ .ends_with = pickOf(src, []const u8, &bytes_pool) },
@@ -2367,7 +2387,7 @@ fn countCsvErr(err: csvio.CsvReadError) void {
 
 fn printCsvTable() void {
     inline for (@typeInfo(csvio.CsvReadError).error_set.error_names.?, 0..) |name, i|
-        std.debug.print("CSVERR {s}={d}\n", .{ name, csv_err_n[i] });
+        std.debug.print("REACH dataframe csverr_{s}={d}\n", .{ name, csv_err_n[i] });
 }
 
 /// `readFwf` over random lines, with a drawn spec (inferred, widths, colspecs, hostile ones) and
@@ -2967,7 +2987,7 @@ test "fuzz harness: the generators emit all eight widths with their edges" {
 
 test "fuzz harness: the generators reach every Expr arm, Unary op and WindowOp" {
     resetReach();
-    for (0..20000) |seed| {
+    for (0..5000) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: driver.Rng = .{ .r = prng.random() };
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

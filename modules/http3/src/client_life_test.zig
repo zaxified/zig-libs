@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: MIT
+
+//! `Client` behind `http.Client` over loopback: connections, and requests that end in another way than well.
+
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http");
+const tlsserver = @import("tlsserver");
+const workerpool = @import("workerpool");
+const transport = @import("transport.zig");
+const serve = @import("serve.zig");
+const client = @import("client.zig");
+const code = @import("error_code.zig");
+const h = @import("serve_harness.zig");
+const ch = @import("client_harness.zig");
+const Rig = ch.Rig;
+const Script = ch.Script;
+
+const io = testing.io;
+const gpa = testing.allocator;
+const Error = http.Client.Error;
+
+fn hello(r: *Rig) !void {
+    try r.expect("/hello", "Hello over HTTP/3\n");
+}
+
+/// `http.Client` over HTTP/3 to a `Script`.
+const Pair = struct {
+    script: Script = undefined,
+    h3: client.Client = undefined,
+    http: http.Client = undefined,
+    buf: [96]u8 = undefined,
+
+    fn init(p: *Pair, on: @FieldType(Script, "on"), options: client.Options, outer: http.Client.Options) !void {
+        return p.initTls(on, h.server_tls, options, outer);
+    }
+
+    fn initTls(p: *Pair, on: @FieldType(Script, "on"), tls: tlsserver.Config, options: client.Options, outer: http.Client.Options) !void {
+        p.* = .{};
+        try p.script.initTls(on, tls);
+        errdefer p.script.deinit();
+        try p.h3.init(gpa, io, options);
+        p.http = .init(io, gpa, Rig.with(outer, &p.h3));
+    }
+
+    fn deinit(p: *Pair) void {
+        p.http.deinit();
+        p.h3.deinit();
+        p.script.deinit();
+    }
+
+    fn url(p: *Pair) []const u8 {
+        return ch.urlOf(&p.buf, p.script.port(), "/");
+    }
+
+    fn expect(p: *Pair, status: u16, body: []const u8) !void {
+        var res = try p.http.request(.get, p.url(), .{});
+        defer res.deinit();
+        try testing.expectEqual(status, res.status);
+        const got = try res.readAllAlloc(gpa, 1 << 20);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(body, got);
+    }
+};
+
+fn ok(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+    p.say(id, "200", "ok");
+}
+
+test "fifty callers share one connection, though the server lets eight in at once" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, struct {
+        fn f(o: *serve.Options) void {
+            o.http.limits.max_streams_bidi = 8;
+        }
+    }.f);
+    defer r.deinit();
+    const Caller = struct {
+        fn run(x: *Rig, failed: *std.atomic.Value(u32)) void {
+            for (0..4) |_| hello(x) catch |err| {
+                std.debug.print("caller: {t}\n", .{err});
+                _ = failed.fetchAdd(1, .acq_rel);
+            };
+        }
+    };
+    var failed: std.atomic.Value(u32) = .init(0);
+    var threads: [50]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &failed });
+    for (threads) |t| t.join();
+    try testing.expectEqual(0, failed.load(.acquire));
+    const s = r.h3.stats();
+    try testing.expectEqual(1, s.connections_opened);
+    try testing.expectEqual(200, s.answered);
+    try testing.expectEqual(0, s.waiting);
+}
+
+test "several workers: each origin keeps to one of them" {
+    var o = ch.plain;
+    o.workers = 3;
+    var r: Rig = undefined;
+    try r.init(o, .{}, null);
+    defer r.deinit();
+    for (0..6) |_| try hello(&r);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+/// A request on a thread of its own.
+const Aside = struct {
+    http: *http.Client,
+    buf: [96]u8 = undefined,
+    url: []const u8 = "",
+    thread: ?std.Thread = null,
+    result: Error!u16 = 0,
+
+    fn start(a: *Aside, url: []const u8) !void {
+        @memcpy(a.buf[0..url.len], url);
+        a.url = a.buf[0..url.len];
+        a.thread = try std.Thread.spawn(.{}, run, .{a});
+    }
+
+    fn run(a: *Aside) void {
+        a.result = a.ask();
+    }
+
+    fn ask(a: *Aside) Error!u16 {
+        var res = try a.http.request(.get, a.url, .{});
+        defer res.deinit();
+        const body = res.readAllAlloc(gpa, 1 << 20) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => |e| e,
+        };
+        gpa.free(body);
+        return res.status;
+    }
+
+    fn join(a: *Aside) Error!u16 {
+        a.thread.?.join();
+        return a.result;
+    }
+};
+
+test "GOAWAY: what is under way is finished, and what comes next goes over a new connection" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, struct {
+        fn f(o: *serve.Options) void {
+            o.http.max_requests = 3;
+        }
+    }.f);
+    defer r.deinit();
+    var slow: [2]Aside = @splat(.{ .http = &r.http });
+    for (&slow) |*a| try a.start(r.url("/slow"));
+    try r.entered(2);
+    for (0..5) |_| try hello(&r);
+    try testing.expect(r.h3.stats().connections_opened >= 2);
+    r.site.open.store(true, .release);
+    for (&slow) |*a| try testing.expectEqual(200, try a.join());
+}
+
+test "a request the server did not begin with is sent once more, and not a third time" {
+    const Refuse = struct {
+        pool: *workerpool.WorkerPool,
+        left: std.atomic.Value(u32),
+
+        fn spawn(ctx: ?*anyopaque, task: http.mux.Task) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            while (true) {
+                const n = s.left.load(.acquire);
+                if (n == 0) break;
+                if (s.left.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) == null) return false;
+            }
+            s.pool.submit(.{ .func = task.func, .ctx = task.ctx }) catch return false;
+            return true;
+        }
+
+        var current: *@This() = undefined;
+
+        fn tweak(o: *serve.Options) void {
+            o.http.dispatcher = .{ .ctx = current, .spawn = spawn };
+        }
+    };
+    const pool: *workerpool.WorkerPool = try .init(gpa, .{ .io = io, .n_workers = 2 });
+    defer pool.deinit();
+    var refuse: Refuse = .{ .pool = pool, .left = .init(1) };
+    Refuse.current = &refuse;
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Refuse.tweak);
+    defer r.deinit();
+    try hello(&r);
+    try testing.expectEqual(1, r.h3.stats().repeated);
+    refuse.left.store(2, .release);
+    try testing.expectError(error.StreamReset, r.get("/hello"));
+    try testing.expectEqual(0, refuse.left.load(.acquire));
+    try testing.expectEqual(2, r.h3.stats().repeated);
+
+    // A body in memory goes again; one from a reader does not.
+    refuse.left.store(1, .release);
+    var res = try r.http.request(.post, r.url("/count"), .{ .body = "\x00" });
+    defer res.deinit();
+    try testing.expectEqual(200, res.status);
+    refuse.left.store(1, .release);
+    var source: ch.Octets = .{ .left = 10 };
+    try testing.expectError(error.StreamReset, r.http.request(.post, r.url("/count"), .{ .body_stream = .{ .reader = &source.reader } }));
+    try testing.expectEqual(3, r.h3.stats().repeated);
+}
+
+test "a server that falls silent: the request fails when the silence is long enough, and the next one gets a new connection" {
+    var o = ch.plain;
+    o.connections.silence_ms = 400;
+    o.connections.keep_alive_ms = 100;
+    var p: Pair = undefined;
+    try p.init(ok, o, .{});
+    defer p.deinit();
+    try p.expect(200, "ok");
+    p.script.frozen.store(true, .release);
+    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    p.script.frozen.store(false, .release);
+    try p.expect(200, "ok");
+    try testing.expectEqual(2, p.h3.stats().connections_opened);
+}
+
+test "a sign of life goes out while an answer is under way and the server says nothing" {
+    const S = struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.head(id, "200", false);
+            p.data(id, "first", false);
+        }
+    };
+    var o = ch.plain;
+    o.connections.keep_alive_ms = 50;
+    o.connections.silence_ms = 10_000;
+    var p: Pair = undefined;
+    try p.init(S.on, o, .{});
+    defer p.deinit();
+    var res = try p.http.request(.get, p.url(), .{});
+    defer res.deinit();
+    try testing.expectEqualStrings("first", try res.reader().take(5));
+    // The handshake and the request are over, nothing of the application is on its way: what makes the server's
+    // connection move from here on are the client's PINGs.
+    io.sleep(.fromMilliseconds(100), .awake) catch {};
+    const before = p.script.came.load(.acquire);
+    try ch.reached(&p.script.came, before + 5);
+    try testing.expectEqual(1, p.h3.stats().connections);
+}
+
+test "a caller that is canceled lets go of its request and leaves the connection to the others" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    try hello(&r);
+    var a: Aside = .{ .http = &r.http };
+    @memcpy(a.buf[0..r.url("/slow").len], r.url("/slow"));
+    a.url = a.buf[0..r.url("/slow").len];
+    var f = io.concurrent(Aside.ask, .{&a}) catch return error.SkipZigTest;
+    try r.entered(2);
+    try testing.expectError(error.Canceled, f.cancel(io));
+    r.site.open.store(true, .release);
+    try hello(&r);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "a caller that is canceled at the body gets that as the reason; the server hears that nobody listens" {
+    const S = struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.head(id, "200", false);
+        }
+
+        fn read(res: *http.Client.Response) Error!void {
+            _ = res.reader().takeByte() catch return res.readFailure();
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{});
+    defer p.deinit();
+    {
+        var res = try p.http.request(.get, p.url(), .{});
+        defer res.deinit();
+        var f = io.concurrent(S.read, .{&res}) catch return error.SkipZigTest;
+        io.sleep(.fromMilliseconds(20), .awake) catch {};
+        try testing.expectError(error.Canceled, f.cancel(io));
+    }
+    try ch.reached(&p.script.resets, @as(u32, 1));
+    try testing.expectEqual(code.request_cancelled, p.script.reset_code.load(.acquire));
+}
+
+test "a response that is closed before its end stops the server, and only that answer" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    for (0..3) |_| {
+        var res = try r.http.request(.get, r.url("/endless"), .{});
+        _ = try res.reader().take(100);
+        res.deinit();
+    }
+    try ch.reached(&r.site.failed, @as(u32, 3));
+    try hello(&r);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "time limits: of the whole request, and of one read of the body" {
+    const S = struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            if (n != 0) p.head(id, "200", false);
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{ .total_timeout_ms = 200, .body_read_timeout_ms = 100 });
+    defer p.deinit();
+    try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
+    var res = try p.http.request(.get, p.url(), .{});
+    defer res.deinit();
+    try testing.expectError(error.ReadFailed, res.reader().takeByte());
+    try testing.expectEqual(error.Timeout, res.readFailure());
+    try testing.expectEqual(1, p.h3.stats().connections_opened);
+}
+
+test "nobody there, and somebody else there" {
+    // A socket that never answers.
+    var deaf = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+    defer deaf.close(io);
+    var h3: client.Client = undefined;
+    try h3.init(gpa, io, ch.plain);
+    defer h3.deinit();
+    var hc: http.Client = .init(io, gpa, Rig.with(.{ .connect_timeout_ms = 150 }, &h3));
+    defer hc.deinit();
+    var buf: [96]u8 = undefined;
+    try testing.expectError(error.Timeout, hc.request(.get, ch.urlOf(&buf, deaf.address.getPort(), "/"), .{}));
+    try testing.expectError(error.UnknownHostName, hc.request(.get, "https://-.invalid/", .{}));
+
+    // No way there at all: nobody waits for an answer, and there is no limit of time here that would end it.
+    {
+        var o = ch.plain;
+        o.connections.handshake_ms = 3_600_000;
+        var far: client.Client = undefined;
+        try far.init(gpa, io, o);
+        defer far.deinit();
+        var c: http.Client = .init(io, gpa, Rig.with(.{ .connect_timeout_ms = 0 }, &far));
+        defer c.deinit();
+        try testing.expectError(error.ConnectFailed, c.request(.get, "https://255.255.255.255/", .{}));
+    }
+
+    // Its certificate is for "localhost" and signs itself: neither a name of its own nor a root makes it good.
+    var o = ch.plain;
+    o.tls.trust = .system;
+    o.connections.handshake_ms = 1_000;
+    var r: Rig = undefined;
+    try r.init(o, .{}, null);
+    defer r.deinit();
+    try testing.expectError(error.TlsFailed, r.get("/hello"));
+    try testing.expectEqual(0, r.h3.stats().connections_opened);
+    try testing.expectEqual(0, r.site.entered.load(.acquire));
+
+    // `insecure` is anybody, under any name; `self_signed` looks at the name still.
+    for ([_]client.Options.Trust{ .insecure, .self_signed }) |trust| {
+        o.tls.trust = trust;
+        var other: client.Client = undefined;
+        try other.init(gpa, io, o);
+        defer other.deinit();
+        var c: http.Client = .init(io, gpa, Rig.with(.{}, &other));
+        defer c.deinit();
+        var at: [96]u8 = undefined;
+        const url = try std.mem.print(&at, "https://127.0.0.1:{d}/hello", .{r.server.address().getPort()});
+        if (trust == .insecure) {
+            var res = try c.request(.get, url, .{});
+            defer res.deinit();
+            try testing.expectEqual(200, res.status);
+        } else try testing.expectError(error.TlsFailed, c.request(.get, url, .{}));
+    }
+}
+
+test "a name with several addresses: the one that answers is used" {
+    // "localhost" is `::1` too on most systems; the server is at 127.0.0.1 alone.
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    try hello(&r);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "a connection with nothing to do ends after its time, and the next request makes a new one" {
+    var o = ch.plain;
+    o.connections.idle_ms = 60;
+    var r: Rig = undefined;
+    try r.init(o, .{}, null);
+    defer r.deinit();
+    try hello(&r);
+    try r.quiet();
+    try hello(&r);
+    try testing.expectEqual(2, r.h3.stats().connections_opened);
+}
+
+test "at the limit of connections the one that is idle makes room" {
+    var o = ch.plain;
+    o.connections.max = 1;
+    var r: Rig = undefined;
+    try r.init(o, .{}, null);
+    defer r.deinit();
+    var other: serve.Server = undefined;
+    try h.begin(&other, gpa, h.plain(ch.Site.handler, &r.site));
+    defer other.deinit();
+    var buf: [96]u8 = undefined;
+    const url = ch.urlOf(&buf, other.address().getPort(), "/hello");
+    for (0..3) |_| {
+        try hello(&r);
+        var res = try r.http.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+    }
+    try testing.expect(r.h3.stats().connections_opened >= 6);
+
+    // Nor does one have to be idle already.
+    var slow: Aside = .{ .http = &r.http };
+    try slow.start(r.url("/slow"));
+    try r.entered(7);
+    var next: Aside = .{ .http = &r.http };
+    try next.start(url);
+    try h.wait(&r, struct {
+        fn f(x: *Rig) bool {
+            return x.h3.stats().waiting == 1;
+        }
+    }.f);
+    r.site.open.store(true, .release);
+    try testing.expectEqual(200, try slow.join());
+    try testing.expectEqual(200, try next.join());
+    try testing.expect(r.h3.stats().connections <= 1);
+}
+
+test "requests that may not wait any more are told so" {
+    var o = ch.plain;
+    o.max_waiting = 2;
+    const never = struct {
+        fn on(_: *Script.Peer, _: transport.StreamId, _: u32) void {}
+    }.on;
+    var p: Pair = undefined;
+    try p.init(never, o, .{ .total_timeout_ms = 60_000, .connect_timeout_ms = 60_000 });
+    defer p.deinit();
+    // The server does not even do the handshake.
+    p.script.frozen.store(true, .release);
+    var first: Aside = .{ .http = &p.http };
+    try first.start(p.url());
+    _ = &first;
+    var deaf = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+    defer deaf.close(io);
+    var buf: [96]u8 = undefined;
+    const url = ch.urlOf(&buf, deaf.address.getPort(), "/");
+    var second: Aside = .{ .http = &p.http };
+    try second.start(url);
+    var third: Aside = .{ .http = &p.http };
+    try third.start(url);
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().waiting == 2;
+        }
+    }.f);
+    // Two of them wait, or two and one has gone; whoever comes now finds no room.
+    try testing.expectError(error.ConnectFailed, p.http.request(.get, url, .{}));
+    p.script.frozen.store(false, .release);
+    p.http.options.round_tripper = null;
+    p.h3.deinit();
+    for ([_]*Aside{ &first, &second, &third }) |a| {
+        if (a.join()) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    try p.h3.init(gpa, io, o);
+}
+
+test "the end of the client: requests under way fail, an open response gives what it has and may be closed later" {
+    const S = struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            if (n == 0) {
+                p.head(id, "200", false);
+                p.data(id, "some", false);
+            }
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{});
+    var res = try p.http.request(.get, p.url(), .{});
+    // It has come, but was not read.
+    try testing.expectEqualStrings("some", try res.reader().peek(4));
+    var a: Aside = .{ .http = &p.http };
+    try a.start(p.url());
+    try ch.reached(&p.script.requests, @as(u32, 2));
+    p.h3.deinit();
+    try testing.expectError(error.ConnectionClosed, a.join());
+    try testing.expectEqualStrings("some", try res.reader().take(4));
+    try testing.expectError(error.ReadFailed, res.reader().takeByte());
+    try testing.expectEqual(error.ConnectionClosed, res.readFailure());
+    res.deinit();
+    p.http.deinit();
+    p.script.deinit();
+}
+
+test "an answer that came whole with the end of the connection is whole" {
+    const body: [60_000]u8 = @splat('w');
+    const S = struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "200", &body);
+        }
+    };
+    var o = ch.plain;
+    o.buffer = 1000;
+    o.connections.silence_ms = 300;
+    o.connections.keep_alive_ms = 0;
+    var p: Pair = undefined;
+    try p.init(S.on, o, .{});
+    defer p.deinit();
+    var res = try p.http.request(.get, p.url(), .{});
+    defer res.deinit();
+    try ch.reached(&p.script.delivered, @as(u32, 1));
+    p.script.frozen.store(true, .release);
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().connections == 0;
+        }
+    }.f);
+    const got = try res.readAllAlloc(gpa, 1 << 20);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(&body, got);
+}
+
+test "a server that breaks the rules, or gives up in the middle" {
+    const S = struct {
+        var half: transport.StreamId = undefined;
+
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            switch (n) {
+                0 => for (0..9) |_| p.head(id, "103", false),
+                1 => p.reset(id, code.internal_error),
+                2 => {
+                    p.head(id, "200", false);
+                    p.data(id, "half", false);
+                    half = id;
+                },
+                3 => {
+                    p.reset(half, code.internal_error);
+                    p.say(id, "200", "ok");
+                },
+                4 => p.h3.close(&p.carrier, code.no_error),
+                else => p.say(id, "200", "ok"),
+            }
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{});
+    defer p.deinit();
+    try testing.expectError(error.MalformedResponse, p.http.request(.get, p.url(), .{}));
+    try testing.expectError(error.StreamReset, p.http.request(.get, p.url(), .{}));
+    {
+        var res = try p.http.request(.get, p.url(), .{});
+        defer res.deinit();
+        try testing.expectEqualStrings("half", try res.reader().take(4));
+        try p.expect(200, "ok");
+        try testing.expectError(error.StreamReset, res.readAllAlloc(gpa, 100));
+    }
+    try testing.expectEqual(1, p.h3.stats().connections_opened);
+    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    try p.expect(200, "ok");
+}
+
+test "a server that takes connections and no requests is given up" {
+    var o = ch.plain;
+    o.connections.silence_ms = 100;
+    o.connections.keep_alive_ms = 0;
+    var p: Pair = undefined;
+    try p.init(ok, o, .{});
+    defer p.deinit();
+    p.script.config.streams.max_streams_bidi = 0;
+    try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+    try testing.expectEqual(3, p.h3.stats().connections_opened);
+}
+
+test "a ticket brings the client back without a certificate, and early if it may" {
+    var t: h.Tickets = undefined;
+    try t.init();
+    const Own = struct {
+        var tls: *const tlsserver.Config = undefined;
+        fn f(o: *serve.Options) void {
+            o.tls = tls;
+            o.early_data = .{};
+        }
+    };
+    Own.tls = &t.tls;
+    for ([_]bool{ false, true }) |early| {
+        var o = ch.plain;
+        o.connections.idle_ms = 60;
+        o.tls.early_data = early;
+        var r: Rig = undefined;
+        try r.init(o, .{}, Own.f);
+        defer r.deinit();
+        try r.expect("/early", "false");
+        try r.quiet();
+        try testing.expectEqual(0, r.h3.stats().resumed);
+        try r.expect("/early", if (early) "true" else "false");
+        try testing.expectEqual(1, r.h3.stats().resumed);
+        try testing.expectEqual(@as(u64, if (early) 1 else 0), r.h3.stats().early);
+        try r.quiet();
+        // Nothing with an effect goes early.
+        var res = try r.http.request(.post, r.url("/early"), .{ .body = "x" });
+        defer res.deinit();
+        const got = try res.readAllAlloc(gpa, 100);
+        defer gpa.free(got);
+        try testing.expectEqualStrings("false", got);
+    }
+}
+
+/// Early data, and connections that go as soon as they have nothing to do.
+const early_bird: client.Options = blk: {
+    var o = ch.plain;
+    o.tls.early_data = true;
+    o.connections.idle_ms = 60;
+    break :blk o;
+};
+
+test "early data the server does not take: the request goes again on that connection" {
+    var e: ch.Early = undefined;
+    try e.init();
+    e.take.store(false, .release);
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, early_bird, .{});
+    defer p.deinit();
+    try p.expect(200, "ok");
+    try ch.alone(&p.h3);
+    try p.expect(200, "ok");
+    const s = p.h3.stats();
+    try testing.expectEqual(1, e.asked.load(.acquire));
+    try testing.expectEqual(1, s.resumed);
+    try testing.expectEqual(0, s.early);
+    try testing.expectEqual(2, s.connections_opened);
+    try testing.expectEqual(2, p.script.requests.load(.acquire));
+}
+
+test "early data the server does not take, on a connection that takes nothing at all: the next one serves everybody" {
+    var e: ch.Early = undefined;
+    try e.init();
+    e.take.store(false, .release);
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, early_bird, .{});
+    defer p.deinit();
+    try p.expect(200, "ok");
+    try ch.alone(&p.h3);
+    // The server may still have the end of that connection to take in; frozen in the middle of it, its one thread
+    // would never read the next client's first packet, and the replay guard would not be asked.
+    try ch.reached(&p.script.forgotten, @as(u32, 1));
+    p.script.turnAway();
+    p.script.frozen.store(true, .release);
+    // It goes early, and is the first in line again when that was for nothing: then the addresses are asked of it.
+    var first: Aside = .{ .http = &p.http };
+    try first.start(p.url());
+    try ch.reached(&e.asked, @as(u32, 1));
+    var second: Aside = .{ .http = &p.http };
+    try second.start(p.url());
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().waiting == 2;
+        }
+    }.f);
+    p.script.frozen.store(false, .release);
+    try testing.expectEqual(200, try first.join());
+    try testing.expectEqual(200, try second.join());
+    const s = p.h3.stats();
+    try testing.expectEqual(0, s.early);
+    try testing.expectEqual(3, s.connections_opened);
+    try testing.expectEqual(3, p.script.requests.load(.acquire));
+}
+
+test "an early request to a server that is no more fails when its connection does" {
+    var e: ch.Early = undefined;
+    try e.init();
+    var o = early_bird;
+    o.connections.handshake_ms = 300;
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, o, .{ .connect_timeout_ms = 0 });
+    defer p.deinit();
+    for (0..2) |_| {
+        try p.expect(200, "ok");
+        try ch.alone(&p.h3);
+    }
+    // There is a ticket, and it is good for early data.
+    try testing.expectEqual(1, p.h3.stats().early);
+    p.script.frozen.store(true, .release);
+    try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
+    try testing.expectEqual(0, p.h3.stats().waiting);
+}
+
+test "what cannot be is refused at the start, and http3_only has no other way" {
+    const Wrong = struct {
+        fn f(comptime name: []const u8, v: anytype) client.Options {
+            var o = ch.plain;
+            @field(o, name) = v;
+            return o;
+        }
+    };
+    var h3: client.Client = undefined;
+    for ([_]client.Options{ Wrong.f("workers", 0), Wrong.f("workers", 257), Wrong.f("buffer", 0), blk: {
+        var o = ch.plain;
+        o.connections.max = 0;
+        break :blk o;
+    } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, io, o));
+
+    try h3.init(gpa, io, ch.plain);
+    defer h3.deinit();
+    var hc: http.Client = .init(io, gpa, Rig.with(.{ .proxy = .{ .https = "http://127.0.0.1:1", .no_proxy = "-.invalid" } }, &h3));
+    defer hc.deinit();
+    try testing.expectError(error.UnsupportedScheme, hc.request(.get, "http://localhost/", .{}));
+    // Never past the proxy without a word.
+    try testing.expectError(error.BadProxy, hc.request(.get, "https://proxied.invalid/", .{}));
+    try testing.expectError(error.UnknownHostName, hc.request(.get, "https://-.invalid/", .{}));
+    try testing.expectError(error.InvalidHeader, hc.request(.get, "https://-.invalid/", .{ .headers = &.{.{ .name = "Upgrade", .value = "websocket" }} }));
+
+    // It would call itself for ever.
+    var o = ch.plain;
+    o.mode = .{ .discover = &hc };
+    var second: client.Client = undefined;
+    try testing.expectError(error.InvalidOptions, second.init(gpa, io, o));
+}
+
+test "init with every allocation failing in turn leaves nothing behind" {
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = n });
+        var c: client.Client = undefined;
+        c.init(failing.allocator(), io, ch.plain) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        c.deinit();
+        break;
+    }
+    try testing.expect(n > 5);
+}

@@ -94,6 +94,9 @@ pub const Options = struct {
     on_error_ctx: ?*anyopaque = null,
     stream_request: ?mux.StreamRequestFn = null,
     allow_connect: bool = false,
+    /// Take WebSockets (RFC 9220): the client is told so, and an extended CONNECT reaches the handler as the
+    /// GET it is over HTTP/1.1, with `Request.connect_protocol` set. Each holds a handler while it is open.
+    websocket: bool = false,
     /// A request that came as early data (0-RTT), with a method that is not safe: anybody who recorded it can
     /// send it again. `.refuse`: 425 Too Early, no handler sees it, and the client sends it once more after the
     /// handshake (RFC 8470 section 5.2). `.serve`: like any other, and the handler asks
@@ -291,6 +294,8 @@ pub fn ServerConnection(comptime T: type) type {
         phase: Phase = .serving,
         phase_since: u64 = 0,
         begun: bool = false,
+        /// The transport was asked to keep the connection (`keepAlive`).
+        kept_alive: bool = false,
         /// Nothing of the connection is left but handlers that have not returned.
         left: bool = false,
         /// Handlers have to be told that something moved.
@@ -310,6 +315,7 @@ pub fn ServerConnection(comptime T: type) type {
             // Both clocks are kept here, where it is known what the handler does.
             limits.stuck_reader = 0;
             limits.body_timeout = 0;
+            limits.connect_protocol = options.websocket;
             c.* = .{
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
@@ -418,7 +424,18 @@ pub fn ServerConnection(comptime T: type) type {
                     break;
                 }
             }
+            c.keepAlive(q);
             return c.rest();
+        }
+
+        /// A tunnel may be silent for as long as it likes, and is not to end for that.
+        fn keepAlive(c: *Self, q: *T) void {
+            c.gate.lock();
+            const on = c.gate.tunnels != 0 and !c.left;
+            c.gate.unlock();
+            if (on == c.kept_alive) return;
+            c.kept_alive = on;
+            q.keepAlive(on);
         }
 
         /// The end of a turn: frees what is over and says what comes next.
@@ -1334,6 +1351,15 @@ pub fn ServerConnection(comptime T: type) type {
             if (o.ended) return;
             o.stop = true;
             o.dirty = true;
+            c.mark();
+        }
+
+        /// Its octets lie within `Options.max_unread_stream`, as those of every body that is read.
+        pub fn tunnelOpened(c: *Self, _: StreamId) void {
+            c.mark();
+        }
+
+        pub fn tunnelClosed(c: *Self, _: usize) void {
             c.mark();
         }
 

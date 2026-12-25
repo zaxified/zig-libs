@@ -149,7 +149,7 @@
 //! **Five invariants that used to hold for free.** One thread made them
 //! true; `Session.mu` makes them true now, and each is stated where it is
 //! enforced: stateful HPACK (`Framer.sendHead`, `Session.respondError`) ·
-//! one shared `wire` (every `flushWire` caller) · flow control's
+//! one shared `wire` (one sender at a time, `Session.sendBatch`) · flow control's
 //! check-then-act (`Framer.emit`) · job lifetime (`Session.dropJob`) · the
 //! rehashing jobs map (`Session.jobs`). `Session.lock` documents the whole
 //! scheme, including what deliberately runs *outside* the lock.
@@ -196,6 +196,7 @@ const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
 const zeroize = @import("zeroize.zig");
 const mux = @import("mux.zig");
+const rfc9218 = @import("priority.zig");
 const Gate = mux.Gate;
 const Job = mux.Job;
 const Disposition = mux.Disposition;
@@ -342,10 +343,40 @@ pub const Options = struct {
     /// (its half-close). The handler answers by setting the status (a 2xx
     /// opens the tunnel; anything else refuses it) and flushing, then writes
     /// and flushes the tunnel's other direction; returning ends the stream
-    /// (RFC 8441's extended CONNECT is not offered). Full duplex is the
+    /// (extended CONNECT is `websocket`, whatever this says). Full duplex is the
     /// handler's to run: with no `dispatcher` it owns the connection's task
     /// while the tunnel lives, so serve CONNECT from a dispatcher.
     allow_connect: bool = false,
+    /// Take WebSockets (RFC 8441): announce SETTINGS_ENABLE_CONNECT_PROTOCOL and
+    /// hand a CONNECT with `:protocol: websocket` to the handler, at HEADERS, as
+    /// the GET it is over HTTP/1.1 (`Server.Request.connect_protocol`).
+    /// `ResponseWriter.upgrade` accepts it; any other 2xx is a 501 to the client,
+    /// for which it would open the tunnel. Another protocol is answered 501. Off,
+    /// `:protocol` is malformed.
+    ///
+    /// The handler runs for as long as the WebSocket lives, and holds one of
+    /// `Limits.max_concurrent_streams` and one slot of the `dispatcher`:
+    /// `Dispatcher.max_concurrent_handlers` has to allow for them beside the
+    /// ordinary requests. Without a `dispatcher` handlers run one after another,
+    /// and one WebSocket would hold up every other request of its client: then
+    /// nothing is announced, whatever this says, and clients open theirs over
+    /// HTTP/1.1.
+    websocket: bool = false,
+    /// Follow what the client says of the order of its responses (RFC 9218): the
+    /// `priority` field of a request and PRIORITY_UPDATE frames. The most urgent
+    /// request is started first, and with a `dispatcher` DATA goes out by urgency;
+    /// of equal ones, not incremental responses one after the other as they were
+    /// asked for, incremental ones in turns. Responses of a connection on which the client says nothing are not
+    /// touched. A request without a word of its own has urgency 3.
+    ///
+    /// A less urgent response waits for as long as a more urgent one has octets to
+    /// send and room for them, and no timeout for a slow peer runs meanwhile: one that is fed without
+    /// an end (an event stream, a long download at `u=0`) can hold the others up
+    /// for as long as it lives. RFC 9218 §10 leaves that to the server. The
+    /// handler's own deadline, a reset and the end of the connection end the wait.
+    /// Tunnels take no part. Not for a server behind a proxy that puts requests of
+    /// many clients on one connection: they would order each other's (§13.1 there).
+    priorities: bool = false,
     /// Run handlers on a caller-supplied bounded worker pool instead of on
     /// the connection's own task. Null (the default) is the historical
     /// sequential behavior, byte-for-byte — the locking below is compiled
@@ -472,7 +503,10 @@ fn connOptions(opts: Options) h2.Connection.Options {
             .max_concurrent_streams = opts.limits.max_concurrent_streams,
             .max_header_list_size = std.math.cast(u32, opts.max_header_bytes) orelse
                 std.math.maxInt(u32),
+            .enable_connect_protocol = opts.websocket and opts.dispatcher != null,
+            .no_rfc7540_priorities = opts.priorities,
         },
+        .priority_updates = opts.priorities,
         .max_header_block = opts.limits.max_header_block,
         .max_continuation_frames = opts.limits.max_continuation_frames,
         .max_reset_streams = opts.limits.max_reset_streams,
@@ -489,6 +523,8 @@ pub fn serve(gpa: Allocator, opts: Options, in: *Reader, out: *Writer) void {
         .gate = .init(opts.dispatcher),
         .conn = .init(gpa, .server, connOptions(opts)),
     };
+    if (s.gate.threaded) s.gate.leave = Session.leaveHandler;
+    s.opts.websocket = opts.websocket and opts.dispatcher != null;
     defer s.deinit();
     s.run();
 }
@@ -654,6 +690,9 @@ const Session = struct {
     /// Connection-level credit returned by the handlers/discards but not yet
     /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
     conn_unsent: usize = 0,
+    /// Credit lent to tunnels that are gone. A window cannot be taken back: the
+    /// next credit of the connection is kept until it is even.
+    conn_withheld: usize = 0,
     /// How often the connection's receive window was opened.
     opened: u32 = 0,
     /// Request streams in flight, in arrival order (served in that order).
@@ -678,6 +717,32 @@ const Session = struct {
     detached_closed: std.ArrayList(u31) = .empty,
     gate: Gate,
 
+    // ── sending beside other tasks (`Options.dispatcher`; else unused) ───
+    //
+    // Everything here is under the gate, but `spare`, which is the sender's
+    // while `sending`, and `out`, which only the sender touches.
+
+    /// A task is writing `out`, with the gate let go.
+    sending: bool = false,
+    /// The section staged a part of a response: its task waits until that is
+    /// sent. What a handler may leave behind is bounded so.
+    owes: bool = false,
+    /// A write failed: nothing goes out any more.
+    broken: bool = false,
+    /// The batch being sent. Has memory of its own only while others stage
+    /// during a send.
+    spare: std.ArrayList(u8) = .empty,
+    /// DATA of the task that leaves the gate next, behind `wire`: it sends
+    /// that itself, so its slices outlive the send.
+    lent: h2.LentData = .{},
+    /// Batches taken from `wire`, and those of them that are sent.
+    taken: u64 = 0,
+    sent: u64 = 0,
+    /// Tasks waiting for the sender. Bumped after each batch: `turns`.
+    waiting: u32 = 0,
+    turns: std.atomic.Value(u32) = .init(0),
+    turned: std.Io.Condition = .init,
+
     /// A response left open, and what may still come of its request.
     const OpenResponse = struct {
         id: u31,
@@ -696,6 +761,7 @@ const Session = struct {
         s.jobs.deinit(s.gpa);
         s.events.deinit(s.gpa); // always drained by processEvents
         s.wire.deinit(s.gpa);
+        s.spare.deinit(s.gpa);
         s.detached.deinit(s.gpa);
         s.detached_closed.deinit(s.gpa);
         s.conn.deinit();
@@ -725,18 +791,26 @@ const Session = struct {
         defer {
             s.gate.lock();
             s.flushWire() catch {};
-            s.gate.unlock();
+            s.unlockOwner();
         }
         defer if (s.gate.threaded) core.drain(s);
+        if (s.opts.control) |c| c.probe = .{ .ctx = s, .wanted = tunnelsOpen, .ask = askPeer };
+        defer if (s.opts.control) |c| {
+            c.probe = null;
+        };
         // §3.4 server preface: our SETTINGS, before anything else.
-        s.conn.sendPreface(&s.wire) catch return;
-        s.flushWire() catch return;
+        {
+            s.gate.lock();
+            defer s.unlockOwner();
+            s.conn.sendPreface(&s.wire) catch return;
+            s.flushWire() catch return;
+        }
         while (true) {
             if (s.gate.threaded) {
                 s.gate.lock();
                 core.dispatchReady(s);
                 const done = s.gate.closing and s.gate.inflight == 0;
-                s.gate.unlock();
+                s.unlockOwner();
                 if (done) return;
             } else while (core.takeReady(s)) |id| {
                 core.fireConnState(s, .active);
@@ -779,7 +853,7 @@ const Session = struct {
                 s.flushWire() catch {};
             }
             s.publishIdle();
-            s.gate.unlock();
+            s.unlockOwner();
             if (over_total or drained) return;
             // The embedder's turn, before the loop blocks on the peer: with
             // detached streams live (or their resets unreported) the next
@@ -811,7 +885,7 @@ const Session = struct {
                     s.gate.lock();
                     s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                     s.flushWire() catch {};
-                    s.gate.unlock();
+                    s.unlockOwner();
                 }
                 return;
             }
@@ -822,7 +896,7 @@ const Session = struct {
                 // side may still carry the GOAWAY.
                 if (s.isDraining()) {
                     s.gate.lock();
-                    defer s.gate.unlock();
+                    defer s.unlockOwner();
                     // A connection error has said its GOAWAY, with the code
                     // the peer has to see last.
                     if (s.conn.violation == null) {
@@ -847,6 +921,25 @@ const Session = struct {
             if (job.complete or job.over_cap or job.streaming) continue;
             s.conn.sendRstStream(&s.wire, id, .refused_stream) catch {};
         }
+    }
+
+    /// A WebSocket may be quiet for hours, and browsers send no pings of their
+    /// own: with one open, a read timeout is answered by a question first
+    /// (`Server.ConnControl.Probe`).
+    fn tunnelsOpen(ctx: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.gate.lock();
+        defer s.gate.unlock();
+        return s.gate.tunnels != 0;
+    }
+
+    fn askPeer(ctx: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        s.gate.lock();
+        defer s.unlockOwner();
+        s.conn.sendPing(&s.wire, "are-you?".*) catch return false;
+        s.flushWire() catch return false;
+        return true;
     }
 
     /// RST_STREAM(REFUSED_STREAM) + drop the state. **Caller holds `mu`.**
@@ -880,10 +973,10 @@ const Session = struct {
     /// response while the connection task is *already* blocked in that read;
     /// nothing would then push the bytes out until the peer sent something
     /// unprompted, which for a peer waiting on this very response is never.
-    /// So a worker flushes immediately and only the single-task path
-    /// accumulates.
+    /// So there what a section stages is sent when it leaves the gate
+    /// (`leaveHandler`, `unlockOwner`).
     fn stageWire(s: *Session) Writer.Error!void {
-        if (s.gate.threaded) return s.flushWire();
+        if (s.gate.threaded) return s.stillWrites();
         if (s.wire.items.len >= wire_flush_threshold) return s.spillWire();
     }
 
@@ -914,8 +1007,8 @@ const Session = struct {
     /// DATA on stream `id`, flow control already checked by the caller:
     /// small payloads staged in `wire` like every other frame, large ones
     /// written to `out` without the copy (`h2.Connection.writeData`).
-    /// **Caller holds `mu`**, and follows with `stageWire` as after any
-    /// other staged frame.
+    /// Followed by `stageWire` as any other staged frame. Not with a
+    /// dispatcher (`lendData`).
     ///
     /// **Invariant 2 across two buffers.** The bypass is only FIFO because
     /// `wire` is spilled into `out` first, in the same critical section:
@@ -942,9 +1035,140 @@ const Session = struct {
     /// and every caller of this function is about to block on (or hand the
     /// connection back to) a peer who may be waiting on exactly those bytes.
     /// On an empty buffer the flush is a no-op, not a syscall.
+    /// With a dispatcher the caller's section is sent when it is over.
     fn flushWire(s: *Session) Writer.Error!void {
+        if (s.gate.threaded) return s.stillWrites();
         try s.spillWire();
         try s.out.flush();
+    }
+
+    // ── with a dispatcher: staged under the gate, sent outside it ────────
+    //
+    // A send waits for as long as the peer takes nothing. If it did so with the
+    // gate held, `pump` could not take what the peer sends meanwhile, and a peer
+    // that writes before it reads would wait for a server that waits for it.
+    // So whoever staged frames sends them on its way out of the gate, one task
+    // at a time: it swaps `wire` for an empty list, and what the others stage
+    // during the send is the next batch. `wire` is filled in the order of the
+    // sections and emptied by one task, so the order on the wire is the one the
+    // frames were made in, as HPACK and the stream states need it.
+
+    /// How much of one response is staged when another task is sending, or
+    /// lent when none is.
+    const staged_data_max = 16 * 1024;
+    const lent_data_max = 64 * 1024;
+
+    /// Own frames of the connection's task that may wait for a sender (acks,
+    /// credit, resets): beyond that it waits for it too. A peer gets there that
+    /// asks and asks and reads nothing.
+    const owner_backlog_max = 64 * 1024;
+
+    fn stillWrites(s: *Session) Writer.Error!void {
+        if (s.broken) return error.WriteFailed;
+    }
+
+    /// `Gate.leave`: a task other than the connection's lets the gate go.
+    fn leaveHandler(g: *Gate) void {
+        const s: *Session = @alignCast(@fieldParentPtr("gate", g));
+        const owes = s.owes;
+        s.owes = false;
+        const busy = s.sending or s.waiting != 0;
+        if (s.broken or (s.wire.items.len == 0 and s.lent.len == 0) or (busy and !owes)) {
+            // A sender looks at `wire` again before it leaves.
+            s.lent.len = 0;
+            return g.release();
+        }
+        std.debug.assert(!busy or s.lent.len == 0);
+        g.leaving += 1;
+        s.awaitStaged();
+        // Left there by tasks that do not wait.
+        while (!s.sending and s.waiting == 0 and !s.broken and s.wire.items.len != 0) s.sendBatch();
+        g.leaving -= 1;
+        // `waitIdle` waits for this, once the last handler has retired.
+        if (g.leaving == 0 and g.inflight == 0 and g.gone.load(.acquire)) g.announce();
+        g.release();
+    }
+
+    /// The connection's own task lets the gate go. It never waits for a sender:
+    /// the peer is to be read. (Alone it sends its few octets itself.)
+    fn unlockOwner(s: *Session) void {
+        if (!s.gate.threaded) return;
+        s.owes = false;
+        const busy = s.sending or s.waiting != 0;
+        if (!s.broken and s.wire.items.len > @as(usize, if (busy) owner_backlog_max else 0)) s.awaitStaged();
+        s.gate.release();
+    }
+
+    /// Until all that is staged now is sent, by this task or another. Lets the
+    /// gate go meanwhile.
+    fn awaitStaged(s: *Session) void {
+        const mine = s.taken;
+        while (s.sent <= mine and !s.broken) {
+            if (s.sending) s.awaitTurn() else s.sendBatch();
+        }
+    }
+
+    fn awaitTurn(s: *Session) void {
+        s.waiting += 1;
+        defer s.waiting -= 1;
+        if (s.gate.io) |io| return s.turned.waitUncancelable(io, &s.gate.io_mu);
+        const seen = s.turns.load(.monotonic);
+        s.gate.release();
+        Gate.futexIo().futexWaitUncancelable(u32, &s.turns.raw, seen);
+        s.gate.lock();
+    }
+
+    /// Take what is staged and send it, with the gate let go.
+    fn sendBatch(s: *Session) void {
+        const lent = s.lent;
+        s.lent.len = 0;
+        s.sending = true;
+        s.taken += 1;
+        std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare);
+        s.gate.release();
+        const sent = s.writeBatch(&lent);
+        s.gate.lock();
+        s.sending = false;
+        s.sent = s.taken;
+        s.spare.clearRetainingCapacity();
+        if (s.wire.items.len == 0) {
+            // Nobody staged meanwhile: one list is enough.
+            if (s.wire.capacity == 0) std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare) else s.spare.clearAndFree(s.gpa);
+        }
+        sent catch {
+            // The rest of a frame may be missing on the wire: nothing can follow.
+            s.broken = true;
+            s.wire.clearRetainingCapacity();
+            s.gate.closing = true;
+            s.wakeOwner();
+        };
+        if (s.waiting == 0) return;
+        _ = s.turns.fetchAdd(1, .release);
+        if (s.gate.io) |io| return s.turned.broadcast(io);
+        Gate.futexIo().futexWake(u32, &s.turns.raw, std.math.maxInt(u32));
+    }
+
+    fn writeBatch(s: *Session, lent: *const h2.LentData) Writer.Error!void {
+        try s.out.writeAll(s.spare.items);
+        for (lent.frames[0..lent.len]) |*f| {
+            try s.out.writeAll(&f.head);
+            try s.out.writeAll(f.payload);
+        }
+        try s.out.flush();
+    }
+
+    /// `sendData` with a dispatcher: a part of `bytes`, `end` with its last
+    /// octet. The caller lets the gate go next.
+    fn lendData(s: *Session, id: u31, bytes: []const u8, end: bool) h2.Connection.WriteDataError!usize {
+        try s.stillWrites();
+        s.owes = true;
+        const alone = !s.sending and s.waiting == 0;
+        const max: usize = if (!alone) staged_data_max else @min(lent_data_max, s.lent.frames.len * @as(usize, @max(1, s.conn.remote_settings.max_frame_size)));
+        const n = @min(bytes.len, max);
+        if (alone and n >= direct_data_min) {
+            try s.conn.lendData(&s.lent, id, bytes[0..n], end and n == bytes.len);
+        } else try s.conn.sendData(&s.wire, id, bytes[0..n], end and n == bytes.len);
+        return n;
     }
 
     /// Block for at least one byte, feed everything buffered to the h2
@@ -962,12 +1186,12 @@ const Session = struct {
         // bytes that are sitting in `wire` while we wait on the peer.
         {
             s.gate.lock();
-            defer s.gate.unlock();
+            defer s.unlockOwner();
             s.flushWire() catch return error.Closed;
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
         s.gate.lock();
-        defer s.gate.unlock();
+        defer s.unlockOwner();
         // Runs before the unlock: whatever this batch carried (credit, DATA,
         // a reset) is visible to a woken worker the moment it holds the lock.
         defer s.gate.announce();
@@ -1009,6 +1233,7 @@ const Session = struct {
                 s.detachedReset(r.stream_id);
             },
             .goaway => s.peer_goaway = true,
+            .priority_update => |p| if (s.jobs.getPtr(p.stream_id)) |job| s.setPriority(job, p.priority),
             // SETTINGS/PING are acknowledged by the layer; WINDOW_UPDATE
             // already raised the send windows; PRIORITY is advisory.
             else => {},
@@ -1063,7 +1288,35 @@ const Session = struct {
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
             s.conn.sendRstStream(&s.wire, hd.stream_id, .refused_stream) catch {};
+            return;
         };
+        if (!s.opts.priorities) return;
+        const job = s.jobs.getPtr(hd.stream_id).?;
+        job.turn = hd.stream_id;
+        // The frame wins over the field, whichever came first (RFC 9218 §7).
+        if (s.conn.takePriority(hd.stream_id) orelse fieldPriority(job.headers.fields)) |p| s.setPriority(job, p);
+    }
+
+    fn fieldPriority(fields: []const hpack.Field) ?rfc9218.Priority {
+        var found: ?rfc9218.Priority = null;
+        for (fields) |f| if (std.mem.eql(u8, f.name, "priority")) {
+            // Two lines are one list (RFC 9110 §5.3), in which the last word counts.
+            if (rfc9218.parse(f.value)) |p| found = p;
+        };
+        return found;
+    }
+
+    fn setPriority(s: *Session, job: *Job, p: rfc9218.Priority) void {
+        s.gate.ordered = true;
+        job.priority = p;
+        if (p.incremental) s.gate.turns += 1;
+        job.turn = if (p.incremental) s.gate.turns else job.id;
+    }
+
+    /// `mux`: whether the peer has room for DATA of `id` alone.
+    pub fn hasCredit(s: *const Session, id: u31) bool {
+        const st = s.conn.streams.getPtr(id) orelse return false;
+        return st.send_window > 0 and (st.state == .open or st.state == .half_closed_remote);
     }
 
     /// ## Where the receive window is replenished, and why it is two answers
@@ -1210,8 +1463,10 @@ const Session = struct {
     /// WINDOW_UPDATE(0) for all of it once `shouldSendCredit` says so.
     /// Returns whether a frame was staged.
     fn creditConn(s: *Session, n: usize) bool {
-        if (n == 0) return false;
-        s.conn_unsent += n;
+        const kept = @min(n, s.conn_withheld);
+        s.conn_withheld -= kept;
+        if (n == kept) return false;
+        s.conn_unsent += n - kept;
         return s.offerConn();
     }
 
@@ -1338,7 +1593,8 @@ const Session = struct {
             if (job.complete or l.body_timeout == 0) return null;
             return .{ .limit = l.body_timeout, .mark = job.pieces };
         }
-        if (job.owed == 0 or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
+        // A tunnel holds up nobody: its octets lie in the window it brought.
+        if (job.owed == 0 or job.lent != 0 or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
         return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
     }
 
@@ -1353,6 +1609,7 @@ const Session = struct {
 
     /// A head or a trailer section.
     pub fn sendFields(s: *Session, id: u31, fields: []const hpack.Field, end_stream: bool) Sent {
+        s.owes = true;
         s.conn.sendHeaders(&s.wire, id, fields, end_stream) catch |err| switch (err) {
             error.OutOfMemory => return .closed,
             else => return .gone, // stream reset by the peer meanwhile
@@ -1391,20 +1648,25 @@ const Session = struct {
         }
         const win = @min(s.conn.conn_send_window, st.send_window);
         if (win <= 0) return .none;
-        const n = @min(bytes.len, @as(usize, @intCast(win)));
-        s.sendDataFrames(id, bytes[0..n], end_stream and n == bytes.len) catch |err|
-            switch (err) {
-                error.OutOfMemory, error.WriteFailed => return .closed,
-                // Raced a SETTINGS window shrink applied meanwhile.
-                error.WindowExhausted => return .none,
-                else => return .gone, // stream reset: abandon
-            };
+        var n = @min(bytes.len, @as(usize, @intCast(win)));
+        const end = end_stream and n == bytes.len;
+        if (s.gate.threaded) n = s.lendData(id, bytes[0..n], end) catch |err| return refusedData(err) else s.sendDataFrames(id, bytes[0..n], end) catch |err| return refusedData(err);
         s.stageWire() catch return .closed;
         return .{ .some = n };
     }
 
+    fn refusedData(err: h2.Connection.WriteDataError) Taken {
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => .closed,
+            // Raced a SETTINGS window shrink applied meanwhile.
+            error.WindowExhausted => .none,
+            else => .gone, // stream reset: abandon
+        };
+    }
+
     /// The end of a response whose last octets are gone already.
     pub fn sendEnd(s: *Session, id: u31) Sent {
+        s.owes = true;
         s.conn.sendData(&s.wire, id, "", true) catch return .gone;
         s.stageWire() catch return .closed;
         return .ok;
@@ -1412,6 +1674,7 @@ const Session = struct {
 
     /// A short answer of the server's own, whole.
     pub fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
+        s.owes = true;
         // Stream gone (reset) or overloaded: nothing to do.
         s.conn.sendHeaders(&s.wire, id, fields, body.len == 0) catch return .keep;
         if (body.len != 0) s.conn.sendData(&s.wire, id, body, true) catch {
@@ -1468,6 +1731,28 @@ const Session = struct {
     pub fn stopReading(s: *Session, id: u31) void {
         if (s.openStream(id) != null) s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
         s.flushWire() catch {};
+    }
+
+    /// The connection's window is no larger than one stream's, so a WebSocket
+    /// whose handler does not read would stop every other upload. It brings a
+    /// window of its own: what it leaves unread is bounded by that.
+    pub fn tunnelOpened(s: *Session, id: u31) void {
+        const job = s.jobs.getPtr(id) orelse return;
+        const window = s.conn.local_settings.initial_window_size;
+        if (job.lent != 0 or window == 0) return;
+        job.lent = window;
+        const kept = @min(window, s.conn_withheld);
+        s.conn_withheld -= kept;
+        if (kept == window) return;
+        s.grant(0, window - kept);
+        s.stageWire() catch {};
+    }
+
+    pub fn tunnelClosed(s: *Session, lent: usize) void {
+        // Credit not yet given pays first.
+        const kept = @min(lent, s.conn_unsent);
+        s.conn_unsent -= kept;
+        s.conn_withheld += lent - kept;
     }
 
     /// The connection task may sit in a blocking read the peer will not end
@@ -1929,6 +2214,16 @@ const TestPeer = struct {
         try w.writeAll(p.wire.items);
         try w.flush();
         p.wire.clearRetainingCapacity();
+    }
+
+    /// `pumpSocket` that counts the PINGs which ask something.
+    fn pumpSocketLogged(p: *TestPeer, r: *Reader, asked: *usize) !void {
+        _ = try r.peekGreedy(1);
+        const bytes = r.buffered();
+        try p.conn.recv(bytes, &p.wire, &p.events);
+        r.toss(bytes.len);
+        for (p.events.items) |ev| asked.* += @intFromBool(ev == .ping);
+        try p.fold();
     }
 
     fn pumpSocket(p: *TestPeer, r: *Reader) !void {
@@ -9308,8 +9603,16 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     try testing.expectEqual(Disposition.close, s.sendAnswer(c, &fields, "x"));
     try testing.expectEqual(Disposition.close, s.abort(a, .malformed));
     try testing.expectEqual(Disposition.close, s.abort(a, .internal));
-    s.gate.threaded = true; // with handlers on threads every frame goes out at once
-    try testing.expectEqual(Disposition.close, s.abort(a, .canceled));
+    // With handlers on threads the frame goes out when the task leaves the gate:
+    // the failure shows then, and to every call after it.
+    s.gate.threaded = true;
+    s.gate.leave = Session.leaveHandler;
+    s.gate.lock();
+    try testing.expectEqual(Disposition.keep, s.abort(a, .canceled));
+    try testing.expect(!s.gate.closing);
+    s.gate.unlock();
+    try testing.expect(s.gate.closing);
+    try testing.expectEqual(Disposition.close, s.abort(c, .canceled));
 }
 
 test "seam: a closed stream gets no frame, and a complete response no error code" {
@@ -9445,4 +9748,315 @@ test "a request with an empty field name and value ends its stream, not the proc
     try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
     try testing.expectEqual(@as(u16, 200), peer.resp(sid).status);
     try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid_bad).rst);
+}
+
+// ── WebSockets (RFC 8441) ───────────────────────────────────────────────────
+
+/// Handlers of an extended CONNECT: `/ws` takes it and answers every octet in
+/// upper case, a `!` behind the client's end; any other path is an ordinary GET.
+const TunnelHandler = struct {
+    echoed: std.atomic.Value(usize) = .init(0),
+    opened: std.atomic.Value(usize) = .init(0),
+    /// What `ResponseWriter.upgrade` said for `/101`.
+    refusal: ?anyerror = null,
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const t: *TunnelHandler = @ptrCast(@alignCast(req.context.?));
+        if (!std.mem.eql(u8, req.path, "/ws")) {
+            if (std.mem.eql(u8, req.path, "/no")) return rw.writeError(403, "no");
+            try rw.setHeader("Content-Length", "5");
+            return rw.writeAll("plain");
+        }
+        try testing.expectEqual(http.Method.get, req.method);
+        try testing.expectEqualStrings("websocket", req.connect_protocol.?);
+        try testing.expectEqualStrings("a=1", req.query);
+        try testing.expectEqualStrings("t", req.header("host").?);
+        try rw.setHeader("X-Extra", "1");
+        try rw.upgrade("websocket");
+        _ = t.opened.fetchAdd(1, .release);
+        const up = req.upgraded(rw).?;
+        while (true) {
+            const b = up.reader.takeByte() catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            try up.writer.writeByte(std.ascii.toUpper(b));
+            try up.writer.flush();
+            _ = t.echoed.fetchAdd(1, .release);
+        }
+        try up.writer.writeAll("!");
+    }
+};
+
+fn extendedConnect(path: []const u8, protocol: []const u8) [5]hpack.Field {
+    return .{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = protocol },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = path },
+        .{ .name = ":authority", .value = "t" },
+    };
+}
+
+test "WebSocket over h2 (RFC 8441): a taken stream is a tunnel, a GET handler's 2xx does not open one, and neither touches the others" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const ws = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws?a=1", "websocket"), false);
+    try peer.conn.sendData(&peer.wire, ws, "ping", false);
+    // None of these ends its side: an answer must not wait for that.
+    const plain = try peer.conn.startStream(&peer.wire, &extendedConnect("/plain", "WebSocket"), false);
+    const refused = try peer.conn.startStream(&peer.wire, &extendedConnect("/no", "websocket"), false);
+    const unknown = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws", "connect-udp"), false);
+    const bad = try peer.conn.startStream(&peer.wire, &(fieldsFor("GET", "/ws") ++ .{hpack.Field{ .name = ":protocol", .value = "websocket" }}), true);
+    const get = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/get"), true);
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendData(&peer.wire, ws, "pong", true);
+
+    var state: TunnelHandler = .{};
+    const not_implemented = "Not Implemented\n";
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .counter = &state.echoed, .at_least = 4, .bytes = peer.wire.items },
+        .{ .counter = &fw.data_bytes, .at_least = "PINGPONG!".len + "no".len + 2 * not_implemented.len + "plain".len, .bytes = "" },
+    }, &rbuf);
+    var pd = try PoolDispatcher.init(gpa, io, 4, 8);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = TunnelHandler.handler, .context = &state, .websocket = true, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try peer.feed(fw.buf.items);
+    try testing.expect(peer.conn.remote_settings.enable_connect_protocol);
+    const c = peer.resp(ws);
+    try testing.expectEqual(@as(u16, 200), c.status);
+    try testing.expectEqualStrings("1", c.header("x-extra").?);
+    for ([_][]const u8{ "content-length", "connection", "upgrade", "transfer-encoding" }) |name| try testing.expectEqual(null, c.header(name));
+    try testing.expectEqualStrings("PINGPONG!", c.body.items);
+    try testing.expect(c.data_end_stream);
+    try testing.expectEqual(null, c.rst);
+    for ([_]u31{ plain, unknown }) |sid| {
+        try testing.expectEqual(@as(u16, 501), peer.resp(sid).status);
+        try testing.expectEqualStrings(not_implemented, peer.resp(sid).body.items);
+    }
+    try testing.expectEqual(@as(u16, 403), peer.resp(refused).status);
+    try testing.expect(std.mem.startsWith(u8, peer.resp(refused).body.items, "no"));
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(bad).rst);
+    try testing.expectEqual(@as(u16, 200), peer.resp(get).status);
+    try testing.expectEqualStrings("plain", peer.resp(get).body.items);
+    try testing.expectEqual(null, peer.goaway);
+}
+
+test "WebSocket over h2: off, or without a dispatcher, nothing is announced and `:protocol` is malformed" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    for ([_]bool{ false, true }) |on| {
+        for ([_]bool{ false, true }) |allow_connect| {
+            var peer: TestPeer = .init(gpa, .{});
+            defer peer.deinit();
+            try peer.conn.sendPreface(&peer.wire);
+            const ws = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws?a=1", "websocket"), false);
+            const get = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/get"), true);
+            var state: TunnelHandler = .{};
+            var wbuf: [4096]u8 = undefined;
+            var fw: FrameWatcher = .init(gpa, &wbuf);
+            defer fw.deinit();
+            var rbuf: [4096]u8 = undefined;
+            var sr: StagedReader = .init(threaded.io(), &.{
+                .{ .bytes = peer.wire.items },
+                .{ .counter = &fw.data_bytes, .at_least = "plain".len, .bytes = "" },
+            }, &rbuf);
+            var pd = try PoolDispatcher.init(gpa, threaded.io(), 2, 4);
+            defer pd.deinit();
+            serve(gpa, .{
+                .handler = TunnelHandler.handler,
+                .context = &state,
+                .websocket = on,
+                .allow_connect = allow_connect,
+                // On and with a dispatcher is the test above.
+                .dispatcher = if (on) null else pd.iface(2),
+            }, &sr.reader, &fw.writer);
+            try peer.feed(fw.buf.items);
+            try testing.expect(!peer.conn.remote_settings.enable_connect_protocol);
+            try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(ws).rst);
+            try testing.expectEqual(@as(u16, 200), peer.resp(get).status);
+            try testing.expectEqual(@as(usize, 0), state.opened.load(.acquire));
+        }
+    }
+}
+
+test "WebSocket over h2: a thousand of them, one after another, leave a connection window of a few streams, not of a thousand" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const rounds = 1000;
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    var state: TunnelHandler = .{};
+    var stages: std.ArrayList(StagedReader.Stage) = .empty;
+    defer {
+        for (stages.items) |st| gpa.free(st.bytes);
+        stages.deinit(gpa);
+    }
+    try peer.conn.sendPreface(&peer.wire);
+    var last: ?u31 = null;
+    var octets: usize = 0;
+    for (0..rounds) |i| {
+        if (last) |sid| {
+            try peer.conn.sendData(&peer.wire, sid, "abc", true);
+            octets += 3;
+        }
+        last = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws?a=1", "websocket"), false);
+        try stages.append(gpa, .{ .counter = &state.opened, .at_least = i, .bytes = try gpa.dupe(u8, peer.wire.items) });
+        peer.wire.clearRetainingCapacity();
+    }
+    try stages.append(gpa, .{ .counter = &state.opened, .at_least = rounds, .bytes = "" });
+
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, stages.items, &rbuf);
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var pd = try PoolDispatcher.init(gpa, io, 4, 8);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = TunnelHandler.handler, .context = &state, .websocket = true, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+    try testing.expectEqual(@as(usize, rounds), state.opened.load(.acquire));
+
+    // The client's side of the connection window: what it was given beyond what
+    // it sent. At most four handlers ran at once, and each brings one window.
+    var given: usize = 0;
+    var at: usize = 0;
+    while (at + 9 <= fw.buf.items.len) {
+        const f = fw.buf.items[at..];
+        const len = std.mem.readInt(u24, f[0..3], .big);
+        if (f[3] == @backingInt(h2.FrameType.window_update) and std.mem.readInt(u32, f[5..9], .big) == 0)
+            given += std.mem.readInt(u32, f[9..13], .big);
+        at += 9 + @as(usize, len);
+    }
+    const window = (h2.Settings{}).initial_window_size;
+    try testing.expect(given >= window); // each has room beside the others
+    try testing.expect(given <= 4 * window + octets);
+}
+
+test "WebSocket over h2: a handler that fails cancels its stream, a client that resets it frees the handler" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const H = struct {
+        opened: std.atomic.Value(usize) = .init(0),
+        ended: std.atomic.Value(usize) = .init(0),
+        got: ?anyerror = null,
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const t: *@This() = @ptrCast(@alignCast(req.context.?));
+            try rw.upgrade("websocket");
+            _ = t.opened.fetchAdd(1, .release);
+            defer _ = t.ended.fetchAdd(1, .release);
+            if (std.mem.eql(u8, req.path, "/fail")) return error.Boom;
+            _ = req.upgraded(rw).?.reader.takeByte() catch |err| {
+                t.got = err;
+                return err;
+            };
+        }
+    };
+    var state: H = .{};
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const failing = try peer.conn.startStream(&peer.wire, &extendedConnect("/fail", "websocket"), false);
+    const left = try peer.conn.startStream(&peer.wire, &extendedConnect("/wait", "websocket"), false);
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendRstStream(&peer.wire, left, .cancel);
+
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .counter = &state.opened, .at_least = 2, .bytes = "" },
+        .{ .counter = &fw.resets, .at_least = 1, .bytes = peer.wire.items },
+        .{ .counter = &state.ended, .at_least = 2, .bytes = "" },
+    }, &rbuf);
+    var pd = try PoolDispatcher.init(gpa, io, 4, 8);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = H.handler, .context = &state, .websocket = true, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try testing.expectEqual(@as(?anyerror, error.ReadFailed), state.got);
+    try peer.feed(fw.buf.items);
+    try testing.expectEqual(@as(u16, 200), peer.resp(failing).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .cancel), peer.resp(failing).rst);
+    try testing.expectEqual(null, peer.goaway);
+}
+
+test "WebSocket over h2: a peer that is quiet is asked, one that does not answer is closed; without a WebSocket nobody is asked" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+    defer pd.deinit();
+    var state: TunnelHandler = .{};
+    const read_timeout_ms = 150;
+    var server = Server.init(io, gpa, .{
+        .handler = TunnelHandler.handler,
+        .context = &state,
+        .enable_h2c = true,
+        .h2_websocket = true,
+        .h2_dispatcher = pd.iface(2),
+        .read_timeout_ms = read_timeout_ms,
+    });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    for ([_]bool{ true, false }) |websocket| {
+        const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+            return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+        };
+        defer stream.close(io);
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        _ = if (websocket)
+            try peer.conn.startStream(&peer.wire, &extendedConnect("/ws?a=1", "websocket"), false)
+        else
+            try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/get"), true);
+        try peer.sendWire(&sw.interface);
+
+        // Answer four questions, then none; read to the end of the connection.
+        const t0 = nowNs(io);
+        var asked: usize = 0;
+        while (true) {
+            peer.pumpSocketLogged(&sr.interface, &asked) catch break;
+            if (asked <= 4) try peer.sendWire(&sw.interface) else peer.wire.clearRetainingCapacity();
+        }
+        const waited = nowNs(io) - t0;
+        if (websocket) {
+            try testing.expectEqual(@as(usize, 5), asked);
+            // Five questions and the wait for the last answer.
+            try testing.expect(waited >= 6 * (read_timeout_ms - 20) * std.time.ns_per_ms);
+        } else try testing.expectEqual(@as(usize, 0), asked);
+    }
 }

@@ -424,6 +424,9 @@ pub const golden = @import("testdata/golden_bytes.zig");
 /// `tools/interop.zig` cannot reach into `src/` — it needs the committed
 /// record to tell a stale fixture from a real divergence.
 pub const vectors = @import("testdata/interop_vectors.zig");
+/// The message of the official conformance suite, for the program that answers
+/// it (`tools/conformance_testee.zig`) and for the replay of its JSON cases.
+pub const suite = @import("suite_proto3.zig");
 
 // ── generic structural comparison ───────────────────────────────────────────
 

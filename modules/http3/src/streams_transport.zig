@@ -42,6 +42,8 @@ pub const StreamsTransport = struct {
     closed: ?Closed = null,
     told: bool = false,
     early: bool = false,
+    /// The last word of `keepAlive`; nothing here is ever lost for silence.
+    kept_alive: bool = false,
     rejected: bool = false,
     close_code: ?u62 = null,
 
@@ -146,6 +148,10 @@ pub const StreamsTransport = struct {
 
     pub fn earlyData(t: *const StreamsTransport) bool {
         return t.early;
+    }
+
+    pub fn keepAlive(t: *StreamsTransport, on: bool) void {
+        t.kept_alive = on;
     }
 
     /// For tests: streams that hold state.

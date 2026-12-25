@@ -7,7 +7,6 @@ const testing = std.testing;
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
-const tlsresume = @import("tlsresume");
 const workerpool = @import("workerpool");
 const serve = @import("serve.zig");
 const server = @import("server.zig");
@@ -17,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const Call = h.Call;
 const Visit = h.Visit;
 const Client = h.Client;
+const Tickets = h.Tickets;
 const Request = http.Server.Request;
 const ResponseWriter = http.Server.ResponseWriter;
 const io = h.io;
@@ -70,6 +70,18 @@ const Site = struct {
             s.wait();
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
+        }
+        if (is(req, "/tunnel")) {
+            try rw.upgrade("websocket");
+            const up = req.upgraded(rw).?;
+            while (true) {
+                const b = up.reader.takeByte() catch |err| switch (err) {
+                    error.EndOfStream => return up.writer.writeAll("!"),
+                    else => return err,
+                };
+                try up.writer.writeByte(b);
+                try up.writer.flush();
+            }
         }
         if (is(req, "/endless")) {
             const part: [4096]u8 = @splat('e');
@@ -126,6 +138,16 @@ const Rig = struct {
 
     fn entered(r: *Rig, n: u32) !void {
         try reached(&r.site.entered, n);
+    }
+
+    /// As many handlers as that are running, now or soon.
+    fn running(r: *Rig, n: usize) !void {
+        const Want = struct { r: *Rig, n: usize };
+        try h.wait(Want{ .r = r, .n = n }, struct {
+            fn f(w: Want) bool {
+                return w.r.server.stats().running == w.n;
+            }
+        }.f);
     }
 
     /// No connection, and no handler.
@@ -365,7 +387,8 @@ test "handlers that block hold up neither the other requests of the connection n
     defer v2.deinit();
     try r.client.run(&v2);
     try testing.expectEqual(@as(usize, 1 << 20), other[0].body.items.len);
-    try testing.expectEqual(@as(usize, 3), r.server.stats().running);
+    // The handler of the last answer may not have returned yet.
+    try r.running(3);
     r.site.open.store(true, .release);
     try r.client.join(&v);
     for (calls[0..3]) |*c| try testing.expectEqualStrings("late", c.body.items);
@@ -488,11 +511,84 @@ test "a client that goes silent is forgotten, and the handler that wrote to it e
         }
     }.f);
     // The other one waits for something else, and nobody can tell it.
-    try testing.expectEqual(@as(usize, 1), r.server.stats().running);
+    // The first one may still be on its way out.
+    try r.running(1);
     r.site.open.store(true, .release);
     try r.empty();
     r.client.frozen.store(false, .release);
     try r.client.join(&v);
+}
+
+test "a tunnel that is quiet for longer than the idle timeout stays, and one whose client is gone does not" {
+    const short = struct {
+        fn f(o: *serve.Options) void {
+            o.http.websocket = true;
+            o.connections.idle_timeout_ms = 200;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, short);
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = h.webSocket("/tunnel"), .upload = 5, .hold_end = true }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    const Has = struct {
+        fn five(_: void, x: *Visit) bool {
+            return x.calls[0].body.items.len == 5;
+        }
+    };
+    try r.client.until(&v, {}, Has.five);
+    try io.sleep(.fromMilliseconds(1200), .awake);
+    try testing.expectEqual(@as(u32, 0), r.site.left.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), r.server.stats().connections);
+    r.client.frozen.store(true, .release);
+    // The PINGs of the server do not make its own silence longer.
+    try reached(&r.site.failed, 1);
+    try r.empty();
+    r.client.frozen.store(false, .release);
+    try r.client.join(&v);
+    try calls[0].status("200");
+}
+
+test "tunnels and stop: one that ends within the grace ends in order, one that does not is cut off" {
+    const takes = struct {
+        fn f(o: *serve.Options) void {
+            o.http.websocket = true;
+        }
+    };
+    for ([_]bool{ true, false }) |ends| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, takes);
+        defer r.deinit();
+        var calls = [_]Call{.{ .fields = h.webSocket("/tunnel"), .upload = 5, .hold_end = true }};
+        var v = r.visit(&calls);
+        defer v.deinit();
+        try r.client.send(&v);
+        try r.entered(1);
+        const stopper = try std.Thread.spawn(.{}, struct {
+            fn run(s: *serve.Server, grace: u64) void {
+                s.stop(.{ .grace_ns = grace });
+            }
+        }.run, .{ &r.server, @as(u64, if (ends) 20_000 else 100) * h.ms });
+        try r.client.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.go_away != null or x.over();
+            }
+        }.f);
+        if (ends) r.client.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.calls[0].hold_end = false;
+            }
+        }.f);
+        stopper.join();
+        try r.client.join(&v);
+        try testing.expectEqual(@as(u32, @intFromBool(!ends)), r.site.failed.load(.acquire));
+        if (ends) {
+            try testing.expectEqual(.whole, calls[0].end);
+            try testing.expectEqual(@as(usize, 6), calls[0].body.items.len);
+        } else try testing.expect(calls[0].end != .whole);
+    }
 }
 
 test "stop: what has begun comes to its end, new requests and new clients do not" {
@@ -716,27 +812,6 @@ test "workers share the port, and each of them has connections" {
     try testing.expectEqual(@as(u64, 32), r.server.stats().requests);
 }
 
-/// The keys of tickets, as somebody who runs a server has them.
-const Tickets = struct {
-    ring: tlsresume.stek.DefaultRing,
-    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
-    tickets: tlsserver.Tickets,
-    tls: tlsserver.Config,
-
-    fn init(t: *Tickets) !void {
-        var secret: [32]u8 = undefined;
-        try io.randomSecure(&secret);
-        t.* = .{ .ring = .init(), .stek = .{ .ring = &t.ring }, .tickets = undefined, .tls = h.server_tls };
-        t.ring.rotate(1, &secret, std.Io.Clock.real.now(io).toSeconds());
-        t.tickets = .{ .ticketer = t.stek.ticketer(), .clock = .{ .now_ms = milliseconds } };
-        t.tls.tickets = &t.tickets;
-    }
-
-    fn milliseconds(_: ?*anyopaque) i64 {
-        return std.Io.Clock.real.now(io).toMilliseconds();
-    }
-};
-
 test "early data: safe requests are served, others get 425, and a ticket brings it once at whichever worker" {
     var t: Tickets = undefined;
     try t.init();
@@ -916,18 +991,30 @@ test "init gives back everything when memory ends" {
     try testing.expect(n > 10);
 }
 
-test "only the driver of the engine knows sockets, datagrams and the endpoint of QUIC" {
-    const sources = [_][]const u8{
-        @embedFile("serve.zig"), @embedFile("server.zig"), @embedFile("session.zig"), @embedFile("transport.zig"), @embedFile("root.zig"),
+test "only the drivers of the engine know sockets, datagrams and the endpoint of QUIC" {
+    // All but `user_engine.zig` (the server's) and `client_engine.zig`: each side has one. `carrier.zig` knows the
+    // connection itself, which is its purpose, and nothing of how it is driven.
+    const sources = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "carrier.zig", .text = @embedFile("carrier.zig") },
+        .{ .name = "client.zig", .text = @embedFile("client.zig") },
+        .{ .name = "client_pool.zig", .text = @embedFile("client_pool.zig") },
+        .{ .name = "client_exchange.zig", .text = @embedFile("client_exchange.zig") },
+        .{ .name = "alt_svc.zig", .text = @embedFile("alt_svc.zig") },
+        .{ .name = "serve.zig", .text = @embedFile("serve.zig") },
+        .{ .name = "server.zig", .text = @embedFile("server.zig") },
+        .{ .name = "session.zig", .text = @embedFile("session.zig") },
+        .{ .name = "transport.zig", .text = @embedFile("transport.zig") },
+        .{ .name = "root.zig", .text = @embedFile("root.zig") },
     };
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "quic.Connection", "packet" };
-    for (sources, 0..) |text, i| for (words) |word| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "packet", "quic.Connection" };
+    for (sources) |source| for (words) |word| {
+        if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
+        var lines = std.mem.splitScalar(u8, source.text, '\n');
         while (lines.next()) |line| {
             const at = std.mem.findPos(u8, line, 0, word) orelse continue;
             // What a comment says is free.
             if (std.mem.find(u8, line[0..at], "//") != null) continue;
-            std.debug.print("source {d}: {s}\n", .{ i, line });
+            std.debug.print("{s}: {s}\n", .{ source.name, line });
             return error.SeamCrossed;
         }
     };

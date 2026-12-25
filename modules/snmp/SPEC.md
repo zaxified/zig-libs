@@ -38,7 +38,7 @@ exceptions) → `oid` (dotted parse/format, wire packing, prefix/order) → `mes
 SEQUENCE{version,community,PDU}, all 8 request/response PDUs **plus Report [8]**, shared
 encode/decode) → `client` (v1/v2c manager behind a `Transport` seam: get/next/bulk/set + walker) →
 `receiver` (datagram → normalized `TrapEvent` + `Dispatcher` + `ackInform`, covering v1 Trap /
-v2c Trap / Inform) → `v3` (RFC 3412 envelope + ScopedPDU) → `usm` (RFC 3414 + RFC 7860 security
+v2c Trap / Inform), `v3receiver` (the v3 Trap/Inform receiver, below) → `v3` (RFC 3412 envelope + ScopedPDU) → `usm` (RFC 3414 + RFC 7860 security
 parameters + auth) → `priv`/`des` (RFC 3414 §8 + RFC 3826 privacy) → `timewin` (RFC 3414 §3.2
 window) → `report` (Report-PDU classification) → `v3client` (`V3Client`: the USM manager over the
 same `Transport` seam). Zero-allocation, transport-agnostic: codecs fill caller buffers;
@@ -81,7 +81,24 @@ types), X.690 (BER) — see README "Provenance"; no NOTICE entry needed.
   per `retries` on the v1/v2c client). For v2c and v3 the library inserts `sysUpTime.0` and `snmpTrapOID.0` as the first
   two varbinds (RFC 3416 §4.2.6); a payload varbind naming either is `error.ReservedVarbind`, and more than
   `max_notification_varbinds` (32) payload varbinds is `error.TooManyOids` (`client.zig`,
-  `message.zig`). `V3Client.trap` sends an SNMPv2-Trap over v3 (fire and forget, through `Transport.sendFn`): the sender is the authoritative engine (RFC 3414 §2.2.3), so the client must represent the LOCAL engine, `seedEngine(own_engine_id, boots, time)` (which localizes the user's keys to that id) and a current clock (`setEngineTime`/`advanceEngineTime`); the message has `reportable = false`, and the receiving manager configures the same user and passwords and localizes them to the sender's engine id. An unseeded client is `error.NotDiscovered`, authPriv needs a `SaltSeed` as for any encrypted message. v3 notification *receipt* is under *Roadmap*.
+  `message.zig`). `V3Client.trap` sends an SNMPv2-Trap over v3 (fire and forget, through `Transport.sendFn`): the sender is the authoritative engine (RFC 3414 §2.2.3), so the client must represent the LOCAL engine, `seedEngine(own_engine_id, boots, time)` (which localizes the user's keys to that id) and a current clock (`setEngineTime`/`advanceEngineTime`); the message has `reportable = false`, and the receiving manager configures the same user and passwords and localizes them to the sender's engine id. An unseeded client is `error.NotDiscovered`, authPriv needs a `SaltSeed` as for any encrypted message.
+- **v3 notification receipt** (`v3receiver.zig`, RFC 3412 §7.2 and RFC 3414 §3.2; sans-I/O, no allocation).
+  Order: engine id, user (by name, and pinned engine id), security level, digest (constant time), time window,
+  decryption, PDU type; nothing of a failed message reaches the event. An engine id equal to ours is the
+  authoritative path (Inform: window against the caller's boots/time, Response at the same level, msgID echoed);
+  any other id is a Trap's sender, keys localized to it, judged by the non-authoritative rule (boots not lower,
+  time not more than 150 s behind the newest seen). A message that sets reportableFlag and is not a deliverable
+  trap for a foreign id (discovery probe, Inform to a stale id) gets `usmStatsUnknownEngineIDs` with our id.
+  **Level:** equal to the user's, stricter than USM (which leaves a lower level to VACM). **Key localization
+  bound:** `Ku` (1 MiB of hashing) is made once per password in `ReceiverUser.init`; localization is one short
+  hash; an `EngineSlot` (keys + clock, caller's array, LRU) is written only after the digest verified and never
+  for noAuthNoPriv, so forged engine ids cost one hash and one HMAC each and leave no state. The Cisco AES-192/256
+  extension costs another 1 MiB per engine and runs for authentic messages only. **Replay:** a repeat inside the
+  window is accepted (RFC 3414; informs are re-acknowledged); the first message of an engine sets the clock, so
+  after a start or an eviction an old capture is accepted once (`Received.first_contact`). **Reports** only when
+  reportableFlag is set: noAuthNoPriv, except notInTimeWindows (authNoPriv); at most `max_report_len` (256)
+  octets, about 3x a minimal probe; no rate limit inside (the caller owns the socket). Not reported:
+  snmpUnknownSecurityModels and snmpInvalidMsgs (such a datagram is a decode error).
 - **`msgID` / `msgMaxSize` ranges.** RFC 3412 §6 gives `msgID` 0..2147483647 and `msgMaxSize` 484..2147483647 and
   §7.2.2 says a message outside them is no SNMPv3Message. `v3.decode` refuses a negative `msgID` and a `msgMaxSize`
   below `min_msg_max_size` (484) with `error.InvalidValue` (`v3.zig`); above `i32` max stays
@@ -244,6 +261,13 @@ test that asserts the repeat is *not* caught; the DES 2^32-per-boots budget refu
 two `V3Client`s against engines with different clocks start their counters at different values.
 One test is gated live. Run: `scripts/modtest snmp` (`zig build test-snmp`).
 
+**v3 notification receipt** is anchored on net-snmp 5.9.4.pre2 as a black box (`zig build interop-snmp`,
+`tools/interop.zig`, image from `tools/netsnmp/Containerfile`): `snmptrap`/`snmpinform` of noAuthNoPriv, the six
+auth protocols and all 36 auth x privacy pairs into `V3Receiver`, and `V3Client.trap`/`inform` of the same into
+`snmptrapd` (with a wrong-password control): 173 checks, 0 failures on 2026-12-25. Captured datagrams are
+replayed hermetically in `src/interop_notify.zig`; hermetic sender/receiver round-trips, floods, time windows and
+damage are in `src/v3receiver_test.zig`, and the fuzz harness `snmp-v3-notify`.
+
 The v3 stack is anchored three independent ways:
 
 1. **RFC KATs.** RFC 3414 Appendix A.3.1/A.3.2: MD5 `Ku` = `9f af 32 …`, MD5 `Kul` =
@@ -317,7 +341,6 @@ None open.
 
 ## Roadmap
 
-- **v3 notification receipt** (authenticated Trap / Inform receive; `receiver` is v1/v2c only). Needs a USM user table, a per-sender engine cache with key localization and the RFC 3414 §3.2 time-window and replay rules for traps, the receiver's own authoritative engine (id, boots, time, Report generation) for informs. Size: a receiver engine, a few weeks.
 - **Deferred, no plan:** the agent (engine/server) role; a MIB compiler / SMI parsing; SNMPv3 over TLS/DTLS
   (RFC 6353); RFC 3826 `usmDHKickstart` and the `KeyChange` textual convention; context-engine-ID proxy forwarding. Size: each is its own protocol family or tool (agent engine, SMI compiler, TLS/DTLS transport), weeks to months.
 

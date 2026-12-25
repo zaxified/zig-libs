@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Both servers in this process, and what a client learns over HTTP/1.1 and HTTP/2: the same handler
-//! answers, and `alt-svc` says where HTTP/3 is. The client that comes over HTTP/3 is somebody else's:
-//! `tools/interop.zig` runs some.
+//! answers, and `alt-svc` says where HTTP/3 is. Then a client that goes there by itself.
 
 const std = @import("std");
 const http = @import("http");
@@ -76,6 +75,28 @@ pub fn run(init: std.process.Init) !void {
         var body: [64]u8 = undefined;
         const n = try res.reader().readSliceShort(&body);
         print("{s} (alt-svc: {s})\n", .{ body[0..n], res.header("alt-svc") orelse "none" });
+    }
+
+    {
+        var tcp: http.Client = .init(io, gpa, .{ .tls = .{ .verify = .insecure_no_verify } });
+        defer tcp.deinit();
+        var h3: http3.Client = undefined;
+        try h3.init(gpa, io, .{
+            .mode = .{ .discover = &tcp },
+            .tls = .{ .trust = .self_signed },
+            // A demonstration of HTTP/3: rather late than over TCP.
+            .discovery = .{ .fallback_ms = 10_000 },
+        });
+        defer h3.deinit();
+        var client: http.Client = .init(io, gpa, .{ .round_tripper = h3.roundTripper() });
+        defer client.deinit();
+        for (0..2) |_| {
+            var res = try client.request(.get, url, .{});
+            defer res.deinit();
+            const body = try res.readAllAlloc(gpa, 64);
+            defer gpa.free(body);
+            print("one client: {s}\n", .{body});
+        }
     }
 
     quick.stop(.{});

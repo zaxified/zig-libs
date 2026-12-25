@@ -22,6 +22,9 @@
 //!   ip-http01          an IP identifier, 127.0.0.1, over HTTP-01 (RFC 8738)
 //!   ip-tlsalpn01       the same IP over TLS-ALPN-01: Pebble's SNI is the
 //!                      reverse name `1.0.0.127.in-addr.arpa` (RFC 8738 §6)
+//!   mldsa65            an ML-DSA-65 certificate key (RFC 9881), ES256 account
+//!   account-mldsa44, account-mldsa65, account-mldsa87
+//!                      an ML-DSA account key (RFC 9964), P-256 certificate key
 //!   lifecycle          one account through the calls beyond issuance
 //!                      (2026-10-16): the `shortlived` profile (leaf lifetime
 //!                      checked), ARI `renewalInfo`, a renewal with
@@ -30,6 +33,8 @@
 //!                      order with the new key, the alternate chain to
 //!                      Pebble's second root (`preferred_chain`), deactivation
 //!                      (an order afterwards must be refused)
+//!   mldsa-lifecycle    rollover ES256 -> ML-DSA-65 -> ML-DSA-44 -> ES384, an
+//!                      ML-DSA-44 certificate revoked by its own key
 //!
 //! Pebble requires external account binding (`pebble.sh`), so every account
 //! in every scenario is EAB-bound (RFC 8555 §7.3.4).
@@ -322,6 +327,65 @@ fn lifecycle(
     } else |err| err == error.AcmeProblem;
     step("lifecycle", &failures, "refused-after-deactivate", refused, &client);
     return failures;
+}
+
+/// The `mldsa-lifecycle` scenario: the account key changes its kind both ways, an
+/// order is signed under each, and an ML-DSA certificate is revoked by its own
+/// key. Returns the number of failed steps.
+fn mldsaLifecycle(gpa: std.mem.Allocator, io: std.Io, transport: *http.Client, eab_key: []const u8, root_pem: []const u8) !usize {
+    var failures: usize = 0;
+    const name = "mldsa-lifecycle";
+    const names: []const []const u8 = &.{"k.test"};
+    var ec: acme.jws.KeyPair = undefined;
+    try acme.jws.Es256.KeyPair.generateDeterministicInto(&ec, &@as([32]u8, @splat(0x70)));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    var client = acme.Client.init(io, gpa, transport, &ec, .{
+        .directory_url = "https://localhost:14001/dir",
+        .eab = .{ .kid = eab_kid, .hmac_key = eab_key },
+        .cert_key_alg = .ml_dsa_44,
+        .poll_interval_ms = 200,
+        .max_polls = 100,
+    });
+    defer client.deinit();
+    current = &client;
+    defer current = null;
+    errdefer std.debug.print("{s}: last problem: {s}\n", .{ name, client.lastProblem() orelse "-" });
+    try client.register();
+
+    inline for (.{ acme.jws.Alg.ml_dsa_65, acme.jws.Alg.ml_dsa_44, acme.jws.Alg.es384 }) |alg| {
+        const tag = @tagName(alg);
+        var next: acme.jws.AnyKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&next));
+        try acme.jws.generateAnyKeyPair(&next, alg, io);
+        step(name, &failures, "rollover-" ++ tag, if (client.rolloverKey(&next)) true else |_| false, &client);
+        var cert = try client.obtainWith(names, .{ .profile = "default" });
+        defer cert.deinit(gpa);
+        step(name, &failures, "order-under-" ++ tag, pairOk(gpa, io, &cert, root_pem, names), &client);
+        if (alg != .ml_dsa_65) continue;
+        const der = try acme.x509.pemDecode(gpa, "CERTIFICATE", cert.chain_pem);
+        defer gpa.free(der);
+        var cert_key: acme.x509.MlDsaKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&cert_key));
+        try acme.x509.mlDsaPrivateKeyFromPem(&cert_key, cert.key_pem);
+        step(name, &failures, "revoke-by-ml-dsa-cert-key", if (client.revokeWithCertKey(der, &cert_key, .superseded)) true else |_| false, &client);
+        // Revoked is revoked: the second time the CA says so.
+        const again = if (client.revokeWithCertKey(der, &cert_key, null)) false else |err| err == error.AcmeProblem and
+            client.lastProblemInfo().?.kind == .already_revoked;
+        step(name, &failures, "already-revoked", again, &client);
+    }
+    return failures;
+}
+
+/// The chain verifies to `root_pem`, names `names` and is `cert.key_pem`'s. For
+/// an ML-DSA leaf, whose key std's certificate parser does not know.
+fn pairOk(gpa: std.mem.Allocator, io: std.Io, cert: *const acme.Client.Certificate, root_pem: []const u8, names: []const []const u8) bool {
+    const root = acme.x509.pemDecode(gpa, "CERTIFICATE", root_pem) catch return false;
+    defer gpa.free(root);
+    _ = acme.Manager.checkPair(gpa, names, cert.chain_pem, cert.key_pem, std.Io.Clock.real.now(io).toSeconds(), &.{root}) catch |err| {
+        std.debug.print("certificate and key do not check: {t}\n", .{err});
+        return false;
+    };
+    return true;
 }
 
 /// HTTP-01 through a caller's `Solver` (serving from the client's own
@@ -660,6 +724,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         rsa: bool = false,
         /// ML-DSA certificate key (RFC 9881) instead of the default P-256.
         ml_dsa: ?acme.x509.MlDsa = null,
+        /// ML-DSA account key (RFC 9964) instead of ES256.
+        account: ?acme.jws.Alg = null,
     };
     const scenarios = [_]Scenario{
         .{ .name = "http01", .domains = &.{"a.test"}, .challenge = .http_01, .expect = .issued },
@@ -671,10 +737,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         .{ .name = "rsa", .domains = &.{"r.test"}, .challenge = .http_01, .expect = .issued, .rsa = true },
         .{ .name = "ip-http01", .domains = &.{"127.0.0.1"}, .challenge = .http_01, .expect = .issued },
         .{ .name = "ip-tlsalpn01", .domains = &.{"127.0.0.1"}, .challenge = .tls_alpn_01, .expect = .issued },
-        // 2026-12-04: Pebble v2.10.1 parses the finalize CSR with Go's crypto/x509, which has no ML-DSA
-        // public-key algorithm, so an ML-DSA CSR is expected to be refused (badCSR); `issued` here would
-        // mean a newer Pebble grew it and the acme SPEC's "interop pending" note can go.
-        .{ .name = "mldsa65", .domains = &.{"m.test"}, .challenge = .http_01, .expect = .acme_problem, .ml_dsa = .ml_dsa_65 },
+        // ML-DSA needs Pebble v2.10.3 built with Go 1.27 (`pebble.sh` checks both); v2.10.1 refuses all four.
+        .{ .name = "mldsa65", .domains = &.{"m.test"}, .challenge = .http_01, .expect = .issued, .ml_dsa = .ml_dsa_65 },
+        .{ .name = "account-mldsa44", .domains = &.{"k.test"}, .challenge = .http_01, .expect = .issued, .account = .ml_dsa_44 },
+        .{ .name = "account-mldsa65", .domains = &.{"k.test"}, .challenge = .http_01, .expect = .issued, .account = .ml_dsa_65 },
+        .{ .name = "account-mldsa87", .domains = &.{"k.test"}, .challenge = .http_01, .expect = .issued, .account = .ml_dsa_87 },
     };
 
     var failures: usize = 0;
@@ -692,6 +759,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         if (sc.rsa) {
             try acme.jws.generateRsaKeyPair(rsa_key, 2048, io);
             account_key = .{ .rs256 = rsa_key };
+        } else if (sc.account) |alg| {
+            try acme.jws.generateAnyKeyPair(&account_key, alg, io);
         } else account_key = .{ .es256 = ec_key };
         defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
         var client = acme.Client.init(io, gpa, &transport, &account_key, .{
@@ -715,7 +784,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         const got: Expect = if (client.obtain(sc.domains)) |cert_const| blk: {
             var cert = cert_const;
             defer cert.deinit(gpa);
-            verifyChain(gpa, cert.chain_pem, root_pem, sc.domains, std.Io.Clock.real.now(io).toSeconds()) catch |err| {
+            if (sc.ml_dsa != null) {
+                if (!pairOk(gpa, io, &cert, root_pem, sc.domains)) failures += 1;
+            } else verifyChain(gpa, cert.chain_pem, root_pem, sc.domains, std.Io.Clock.real.now(io).toSeconds()) catch |err| {
                 std.debug.print("{s}: issued, but the chain does not verify: {t}\n", .{ sc.name, err });
                 failures += 1;
             };
@@ -730,6 +801,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             },
         };
         if (got != sc.expect) failures += 1;
+        if (client.lastProblemInfo()) |info| for (info.algorithms) |name|
+            std.debug.print("{s}: the CA takes {s}\n", .{ sc.name, name });
         std.debug.print("{s}: {s} {t} (want {t}){s}{s}\n", .{
             sc.name,                                          if (got == sc.expect) "OK  " else "FAIL",
             got,                                              sc.expect,
@@ -739,6 +812,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     try mark(&transport, "lifecycle");
     const lifecycle_failures = lifecycle(gpa, io, &transport, eab_key, root_pem, alt_root_pem) catch |err| blk: {
         std.debug.print("lifecycle: aborted: {t}\n", .{err});
+        break :blk 1;
+    };
+    try mark(&transport, "mldsa-lifecycle");
+    const mldsa_failures = mldsaLifecycle(gpa, io, &transport, eab_key, root_pem) catch |err| blk: {
+        std.debug.print("mldsa-lifecycle: aborted: {t}\n", .{err});
         break :blk 1;
     };
     try mark(&transport, "steps");
@@ -752,8 +830,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         break :blk 1;
     };
     try mark(&transport, "");
-    std.debug.print("interop-acme: {d} of {d} scenarios as expected against Pebble, lifecycle {d} failed step(s), steps {d} failed step(s), manager {d} failed step(s)\n", .{
-        scenarios.len - failures, scenarios.len, lifecycle_failures, steps_failures, manager_failures,
+    std.debug.print("interop-acme: {d} of {d} scenarios as expected against Pebble, lifecycle {d} failed step(s), mldsa-lifecycle {d} failed step(s), steps {d} failed step(s), manager {d} failed step(s)\n", .{
+        scenarios.len - failures, scenarios.len, lifecycle_failures, mldsa_failures, steps_failures, manager_failures,
     });
-    return if (failures == 0 and lifecycle_failures == 0 and steps_failures == 0 and manager_failures == 0) 0 else 1;
+    return if (failures == 0 and lifecycle_failures == 0 and mldsa_failures == 0 and steps_failures == 0 and manager_failures == 0) 0 else 1;
 }

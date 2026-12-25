@@ -60,6 +60,34 @@ silently stops comparing what you think it compares.
   failing on those would cry wolf every run. Read its buckets instead. `camp2.py`
   and `camp4.py` sit between the two — see their headers.
 
+## The conformance suite (`interop.zig --testee`, `freeze_suite.py`)
+
+`conformance_testee.zig` is the program the official suite tests: `interop-protobuf --testee`, started by the suite's runner. It
+answers for `TestAllTypesProto3` (`../src/suite_proto3.zig`), binary and JSON, and skips everything else. Taken 2026-12-25 with
+the runner of protobuf v36.2 (commit `2c74169b34066ceb8ddb6b882fcb3fb32d737a55`):
+
+1. Build `conformance_test_runner` in a checkout of that tag (`cmake -Dprotobuf_BUILD_CONFORMANCE=ON`), or compile
+   `conformance/*.cc` against installed libraries of the same version.
+2. `zig build install-interop-protobuf`, then
+   `conformance_test_runner --enforce_recommended --maximum_edition 2023 --failure_list empty.txt
+   --text_format_failure_list empty.txt testee.sh`, `testee.sh` being `exec zig-out/interop/interop-protobuf --testee`
+   (the runner passes no arguments). Expected: 1503 successes, 0 failures.
+3. To freeze: let the FIRST process of the run write a record (`--testee --record record.bin`; the text format suite starts a
+   second one) and the runner print the name of each test: one `fprintf` in `ForkPipeRunner::RunTest`, the protocol does not
+   carry names. Then `python3 freeze_suite.py record.bin names.txt > ../src/testdata/suite_json.zig && zig fmt …`.
+
+Freeze only after a green run: the answers in the file are this module's own, and the suite is what vouches for them.
+
+## `gen_json_goldens.go` (2026-12-25)
+
+Recipe for `../src/testdata/json_goldens.zig`: what protobuf-go's `protojson` (v1.36.12, public API, `dynamicpb`) reads and
+writes. With that version in a `go.mod` and `protoc`:
+
+    protoc --proto_path=<protobuf>/src --include_imports --descriptor_set_out=set.pb google/protobuf/test_messages_proto3.proto
+    go run gen_json_goldens.go set.pb v1.36.12 > ../src/testdata/json_goldens.zig && zig fmt ...
+
+A new difference shows in `json_replay_test.zig`, which lists the intended ones with their reasons.
+
 ## `gen_core_vectors.py` (2026-10-04)
 
 Recipe for `../src/testdata/core_vectors.zig`: the reference (Python `protobuf`, public API

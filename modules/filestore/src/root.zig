@@ -517,6 +517,8 @@ pub const Store = struct {
         if (!segmentSafe(kind) or !segmentSafe(key)) return error.InvalidName;
         var kl = try self.lockKey(kind, key);
         defer kl.unlock();
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
 
         const current = try self.getBytes(arena, kind, key);
         const current_version: ?Version = if (current) |b| versionOf(b) else null;
@@ -543,6 +545,8 @@ pub const Store = struct {
     /// fix covered the write path only, and a deleted record could come back
     /// after a crash (measured: 20 `delete`s -> 40 `unlinkat`, 0 `fsync`).
     pub fn delete(self: Store, kind: []const u8, key: []const u8) !bool {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         var pbuf: [768]u8 = undefined;
         const path = try self.recordPath(&pbuf, kind, key);
         const existed = blk: {
@@ -605,6 +609,8 @@ pub const Store = struct {
         if (!segmentSafe(kind) or !segmentSafe(key)) return error.InvalidName;
         var kl = try self.lockKey(kind, key);
         defer kl.unlock();
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         try self.writeExpiryAt(kind, key, self.clock.now() +| ttl_ns);
         try self.putBytes(kind, key, bytes);
     }
@@ -633,6 +639,8 @@ pub const Store = struct {
             if (!try self.isExpired(kind, key)) continue;
             var kl = try self.lockKey(kind, key);
             defer kl.unlock();
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
             if (try self.isExpired(kind, key)) {
                 _ = try self.delete(kind, key);
                 swept += 1;
@@ -781,7 +789,8 @@ pub const Store = struct {
                 // Some filesystems report no type in `readdir` (DT_UNKNOWN):
                 // ask `stat`, or every record would be hidden.
                 const is_file = if (entry.kind == .unknown) blk: {
-                    const st = it.dir.?.statFile(it.io, entry.name, .{ .follow_symlinks = false }) catch break :blk false;
+                    const st = it.dir.?.statFile(it.io, entry.name, .{ .follow_symlinks = false }) catch |e|
+                        if (e == error.Canceled) return error.Canceled else break :blk false;
                     break :blk st.kind == .file;
                 } else entry.kind == .file;
                 if (!is_file) continue;
@@ -843,6 +852,9 @@ pub const Store = struct {
         const dir = it.dir orelse return 0;
         var erased: usize = 0;
         while (try it.next()) |key| {
+            // The record and its sidecar go together; a cancel is taken between keys.
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
             dir.deleteFile(self.io, key) catch |e| switch (e) {
                 error.FileNotFound => continue, // raced a concurrent delete
                 else => return e,
@@ -1089,6 +1101,9 @@ pub fn writeFileAtomic(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, bytes:
         if (opts.sync_file) try f.sync(io);
         f.close(io);
     }
+    // From the rename on a cancel waits: a change already visible is made durable.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     dir.rename(tmp, dir, sub_path, io) catch |e| {
         dir.deleteFile(io, tmp) catch {};
         return e;
@@ -2407,4 +2422,92 @@ test {
     _ = @import("sweep_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("mutation_test.zig");
+}
+
+/// Test aid: an `Io` on which the task's cancel request arrives at one chosen
+/// call (after `skip` earlier ones of the hooked kinds). A call made with
+/// cancelation blocked goes through and the request stays pending.
+const Arrival = struct {
+    var skip: usize = 0;
+    var armed: bool = false;
+    var vtable: std.Io.VTable = undefined;
+
+    fn hook() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.dirDeleteFile = dirDeleteFile;
+        vtable.dirRename = dirRename;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn arrive(userdata: ?*anyopaque) void {
+        if (!armed) return;
+        if (skip > 0) {
+            skip -= 1;
+            return;
+        }
+        armed = false;
+        std.testing.io.vtable.recancel(userdata);
+    }
+
+    fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+        arrive(userdata);
+        return std.testing.io.vtable.dirDeleteFile(userdata, dir, path);
+    }
+
+    fn dirRename(userdata: ?*anyopaque, from: std.Io.Dir, old: []const u8, to: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+        arrive(userdata);
+        return std.testing.io.vtable.dirRename(userdata, from, old, to, new);
+    }
+};
+
+/// Runs `body(args)` in a canceled task, with the request due to arrive again
+/// at the `skip`th hooked call on `Arrival.hook()`; checks that it arrived and
+/// was not lost.
+fn cancelArrivesAt(skip: usize, comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(n: usize, a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            Arrival.skip = n;
+            Arrival.armed = true;
+            defer Arrival.armed = false;
+            try @call(.auto, body, a);
+            try std.testing.expect(!Arrival.armed);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{ skip, args });
+    try task.cancel(std.testing.io);
+}
+
+fn deleteTtlRecord(store: Store) !void {
+    try std.testing.expect(try store.delete("k", "a"));
+}
+
+fn putTtlRecord(store: Store) !void {
+    try store.putWithTTL("k", "b", "new", std.time.ns_per_hour);
+}
+
+test "a cancel arriving mid-operation leaves no half of a record and its expiry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var hooked = store;
+    hooked.io = Arrival.hook();
+
+    // Arrives at the delete of the sidecar, after the record's: a sidecar left
+    // behind would expire the next plain `putBytes` of the key.
+    try store.putWithTTL("k", "a", "old", 0);
+    try cancelArrivesAt(1, deleteTtlRecord, .{hooked});
+    try store.putBytes("k", "a", "again");
+    try std.testing.expectEqualStrings("again", (try store.getBytes(arena.allocator(), "k", "a")).?);
+
+    // Arrives at the second rename, the record's: a deadline without it would
+    // fall on the old bytes.
+    try store.putBytes("k", "b", "old");
+    try cancelArrivesAt(1, putTtlRecord, .{hooked});
+    try std.testing.expectEqualStrings("new", (try store.getBytes(arena.allocator(), "k", "b")).?);
 }

@@ -1263,6 +1263,13 @@ capability_check() {
         _CAP_GAP_MODS="$_CAP_GAP_MODS ssh"; gaps+=("OpenSSH missing: ${ssh_missing[*]}|ssh live interop tests skip — the only ones that prove the transport against a real peer rather than against our own encoder|sudo apt install openssh-server openssh-client")
     fi
 
+    # sftp's interop program talks to OpenSSH's `sftp-server` through pipes and,
+    # with `ssh` in between, to a real `sshd`, and serves OpenSSH's `sftp`. Its
+    # tests replay a transcript.
+    if _cap_wants sftp && [[ ! -x /usr/lib/openssh/sftp-server || ! -x /usr/sbin/sshd || ! -x /usr/bin/sftp ]]; then
+        gaps+=("OpenSSH's sftp-server, sshd or sftp missing|'zig build interop-sftp' cannot run in full (test-sftp replays its transcript hermetically)|sudo apt install openssh-sftp-server openssh-server openssh-client")
+    fi
+
     # jinja's oracle is a real Python Jinja2, and its VERSION is part of the
     # claim rather than an implementation detail: the committed golden records
     # the version that produced it, and on 2026-08-15 a runner carrying a
@@ -2784,6 +2791,10 @@ interop_take_one() {
     # hold the lane until the job is cancelled (interop-mqtt, 2026-10-07:
     # 22 minutes, and every program after it never ran).
     ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 ${wrap[@]+"${wrap[@]}"} zig build "interop-$m" "${EXTRA_ZIG_ARGS[@]}" ${prog_args[@]+"${prog_args[@]}"}
+    # A second program, for the module's client (http3).
+    if [[ -f "modules/$m/tools/interop_client.zig" ]]; then
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m-client" timeout -k 10 900 zig build "interop-$m-client" "${EXTRA_ZIG_ARGS[@]}"
+    fi
 }
 
 # The `modules` lane: every module compiled and tested in ONE optimize mode.

@@ -245,6 +245,10 @@ reason in *What is deliberately not done*; none is something the router-tool con
   caller's sort over it). `putLimited` bounds a stream (`error.StreamTooLong`, nothing committed);
   `putNamed` above 64 MiB is `StreamTooLong` before any I/O, and `readNamed` reads a record of exactly 64 MiB.
 
+## Cancelation
+
+The wait for the ingest lock is cancelable. Once it is held (`casCommit`, `casDelete`, `gc`), from a commit's rename on, and in `casHas` and `discardTemp`, a cancel waits and stays pending: a refcount is never left behind the change it counts.
+
 ## Threat model / out of scope
 Not a security boundary against a co-resident attacker with filesystem access to `<base>` — no
 encryption, no access control (that's the caller's filesystem permissions). `verify` detects bit-rot

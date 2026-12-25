@@ -335,14 +335,15 @@ echo "::group::interop: Pebble (acme)"
 # interop-acme step by name.
 if needs acme acmedns; then
 PEBBLE_DIR="$HOME/.local/share/zig-libs/oracle-bin/pebble"
-if built_from "$PEBBLE_DIR" "pebble v2.10.1"; then
-    echo "pebble: v2.10.1 (cached)"
+# Go 1.27 for this one build: Pebble takes ML-DSA keys only then.
+if built_from "$PEBBLE_DIR" "pebble v2.10.3 go1.27.5"; then
+    echo "pebble: v2.10.3 (cached)"
 else
-    GOBIN="$PEBBLE_DIR" \
-        go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.1 \
-        github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.1 >/dev/null 2>&1 \
-        && mark_built "$PEBBLE_DIR" "pebble v2.10.1" \
-        && echo "pebble: v2.10.1" || echo "pebble: install failed"
+    GOTOOLCHAIN=go1.27.5 GOBIN="$PEBBLE_DIR" \
+        go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 \
+        github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3 >/dev/null 2>&1 \
+        && mark_built "$PEBBLE_DIR" "pebble v2.10.3 go1.27.5" \
+        && echo "pebble: v2.10.3" || echo "pebble: install failed"
 fi
 else not_needed acme acmedns; fi
 echo "::endgroup::"
@@ -751,12 +752,12 @@ mkdir -p .zig-cache/interop-quicio
 podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
     && echo "ngtcp2 image: OK" || echo "ngtcp2 image: pull failed"
 else not_needed quicio; fi
-# http3: quic-go's HTTP/3 client (tools/h3go, versions and hashes in its go.sum) and the client of the
-# same ngtcp2 image.
+# http3: quic-go's HTTP/3 client and server (tools/h3go, versions and hashes in its go.sum) and those of
+# the same ngtcp2 image.
 if needs http3; then
 mkdir -p .zig-cache/interop-http3
 (cd modules/http3/tools/h3go && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-http3/h3go" .) >/tmp/h3go.log 2>&1 \
-    && echo "http3's quic-go client: OK" || { echo "http3's quic-go client: build failed"; tail -20 /tmp/h3go.log; }
+    && echo "http3's quic-go peer: OK" || { echo "http3's quic-go peer: build failed"; tail -20 /tmp/h3go.log; }
 podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
     && echo "ngtcp2 image (http3): OK" || echo "ngtcp2 image (http3): pull failed"
 else not_needed http3; fi

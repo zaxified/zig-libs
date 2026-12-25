@@ -26,6 +26,8 @@
 //!   - (`bench`, the comparison skeleton, is its own module `benchkit`: no test imports it, and here every edit re-keyed 221
 //!     modules' tests.)
 //!   - `guard` — input/output buffers bounded by unreadable pages.
+//!   - `cancel` — a call made by a canceled task; a cancel that arrives at a
+//!     chosen `std.Io` call.
 //!   - `arbitrary` — typed values (structs, unions, slices, UTF-8 strings…) drawn
 //!     from the same choice source, so the tape shrinker shrinks them too.
 //!
@@ -69,10 +71,15 @@ test {
     _ = @import("fault.zig");
     _ = der;
     _ = wipespy;
+    _ = cancel;
     _ = @import("fuzz_test.zig");
 }
 
 pub const hex = @import("hex.zig");
+
+/// A call made by a canceled task, and a cancel request that arrives at a chosen
+/// `std.Io` call (`cancel.zig`).
+pub const cancel = @import("cancel.zig");
 
 /// DER TLV builders for test fixtures (`der.tlv`, `der.tlvInto`, `der.Buf`).
 pub const der = @import("der.zig");
@@ -140,6 +147,13 @@ pub const expectSnapshotHex = snapshot.expectSnapshotHex;
 pub fn getEnv(name: []const u8) ?[]const u8 {
     if (builtin.target.os.tag == .windows) return null;
     return std.process.Environ.getPosix(std.testing.environ, name);
+}
+
+/// Whether a test that thins its grid or its number of trials to be quick in
+/// an unoptimized build runs the whole of it: in every optimized build (what a
+/// full CI run is), and in Debug with the variable `name` set.
+pub fn longForm(name: []const u8) bool {
+    return builtin.mode != .debug or getEnv(name) != null;
 }
 
 /// Whether a skipping test may explain itself on stderr.

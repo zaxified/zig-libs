@@ -119,6 +119,14 @@ pub const Hasher = struct {
 
 // ── file (size-0 / virtual-file safe) ─────────────────────────────────────────
 
+/// The `null` of a file that could not be read. A `null` cannot say
+/// `error.Canceled`, so a cancel request that stopped the call is left
+/// pending for the caller's next cancelation point.
+fn unreadable(io: std.Io, err: ?anyerror) ?u64 {
+    if (err) |e| if (e == error.Canceled) io.recancel();
+    return null;
+}
+
 /// Hash the file at `path` by streaming to EOF; write lowercase hex into `out`,
 /// return the byte count, or `null` on open/read error. Correct on size-0 virtual
 /// files (reads until EOF, does not trust `stat().size`).
@@ -130,7 +138,7 @@ pub const Hasher = struct {
 /// `sha256FileMax`. The stack use is
 /// about 128 KiB (two 64 KiB buffers).
 pub fn sha256File(io: std.Io, path: []const u8, out: *[hex_len]u8) ?u64 {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| return unreadable(io, e);
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var fr = std.Io.File.Reader.initStreaming(file, io, &buf);
@@ -138,7 +146,7 @@ pub fn sha256File(io: std.Io, path: []const u8, out: *[hex_len]u8) ?u64 {
     var total: u64 = 0;
     var chunk: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = fr.interface.readSliceShort(&chunk) catch return null;
+        const n = fr.interface.readSliceShort(&chunk) catch return unreadable(io, fr.err);
         if (n == 0) break;
         h.update(chunk[0..n]);
         total += n;
@@ -378,7 +386,7 @@ pub fn hashFileMax(algo: Algorithm, io: std.Io, path: []const u8, out: []u8, max
 /// `hashFileMax` with `path` relative to `dir`.
 pub fn hashFileInMax(algo: Algorithm, io: std.Io, dir: std.Io.Dir, path: []const u8, out: []u8, max_bytes: ?u64) error{ ShortBuffer, FileTooLarge }!?u64 {
     if (out.len < hexLength(algo)) return error.ShortBuffer;
-    var file = dir.openFile(io, path, .{}) catch return null;
+    var file = dir.openFile(io, path, .{}) catch |e| return unreadable(io, e);
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var fr = std.Io.File.Reader.initStreaming(file, io, &buf);
@@ -386,7 +394,7 @@ pub fn hashFileInMax(algo: Algorithm, io: std.Io, dir: std.Io.Dir, path: []const
     var total: u64 = 0;
     var chunk: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = fr.interface.readSliceShort(&chunk) catch return null;
+        const n = fr.interface.readSliceShort(&chunk) catch return unreadable(io, fr.err);
         if (n == 0) break;
         if (max_bytes) |m| if (n > m - total) return error.FileTooLarge;
         h.update(chunk[0..n]);

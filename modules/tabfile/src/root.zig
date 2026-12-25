@@ -131,7 +131,9 @@ pub const Value = union(enum) {
             /// A quote of a text file that was never closed, or that closed
             /// only lines further down. After one that never closed, the later
             /// lines of the field it began come back as rows of their own, and
-            /// nothing marks them.
+            /// nothing marks them. One that closed further down is seen when
+            /// the record is then not as wide as the table; a record of just
+            /// its width is read as a text with line breaks.
             unclosed_quote,
         };
     };
@@ -204,6 +206,12 @@ pub const Options = struct {
     delimiters: []const u8 = ";\t,|",
     quote: u8 = '"',
     header: Header = .auto,
+    /// Text files: how far a `header` row given beyond the sample (the first
+    /// 200 records, at most 64 KiB) is read on to, as a line number; 0 for not
+    /// at all, which is `error.NoSuchRow`. The delimiter is still the sample's:
+    /// set `delimiter` where the lines above the table are not of its shape.
+    /// A workbook's header is found wherever it is.
+    max_header_row: u32 = 0,
     /// Captions and names of the columns the caller expects, compared without
     /// case; two of them in one row make it the header. Must outlive the source.
     known_names: []const []const u8 = &.{},

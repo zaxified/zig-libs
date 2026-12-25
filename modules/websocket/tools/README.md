@@ -93,6 +93,10 @@ A fourth peer, karlseguin/websocket.zig, adds the families `client-ks` and `serv
 binary exists (`tools/ks_build.sh` builds `ks_peer.zig` against a clone outside the repository and
 prints the path; `KS_PEER=<binary>` overrides the default `.zig-cache/ks-work/bin/bin/ks_peer`);
 its own client on its own server is the judge, as the Go libraries are for theirs.
+`interop_over.zig` + `go_oracle/over.go` add HTTP/2 and HTTP/3: families `client-h2`, `client-h3` (this module's
+`connect` against the Go server) and `server-h2`, `server-h3` (the Go client against this module's `accept`), five
+scenarios each. The frames are coder/websocket's, over golang.org/x/net/http2 (extended CONNECT needs
+`GODEBUG=http2xconnect=1`, which the runner sets) and github.com/quic-go/quic-go v0.60.0. `-- h2` or `-- h3` runs one version.
 Verdicts: `.zig-cache/interop-websocket/verdicts.tsv`.
 
 `-- --capture` rewrites `src/testdata/interop/*.bin`: the bytes the Go libraries sent after the

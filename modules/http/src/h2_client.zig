@@ -140,7 +140,8 @@ pub const Error = error{
     Canceled,
     /// A stream's own stall limit (`Session.setStallLimit`) ran out: nothing
     /// arrived on THAT stream for the limit. The stream is canceled (RST_STREAM
-    /// CANCEL) and the session lives on for the others.
+    /// CANCEL) and the session lives on for the others. A stream's deadline
+    /// (`Session.setDeadline`) ends the same way.
     Timeout,
     WriteFailed,
     OutOfMemory,
@@ -203,6 +204,14 @@ pub const StreamOptions = struct {
     /// The `:method` token when the method is `.other` (an extension
     /// method such as "PURGE"); must be empty otherwise.
     method_token: []const u8 = "",
+    /// `:protocol` (RFC 8441): the stream becomes a tunnel for this protocol
+    /// once the server answers 2xx. Only with `.connect`, which is refused
+    /// without it, and only after the server's SETTINGS offered it
+    /// (`Session.offersConnect`): `error.InvalidHeader` otherwise.
+    protocol: []const u8 = "",
+    /// Keep the interim responses (1xx, RFC 9110 §15.2) for `nextInterim`;
+    /// they are read past otherwise.
+    interim: bool = false,
 };
 
 pub const RequestOptions = struct {
@@ -220,9 +229,11 @@ pub const RequestOptions = struct {
     /// The `:method` token when the method is `.other` (an extension
     /// method such as "PURGE"); must be empty otherwise.
     method_token: []const u8 = "",
+    /// `StreamOptions.interim`.
+    interim: bool = false,
 
     fn head(o: RequestOptions) StreamOptions {
-        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token };
+        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token, .interim = o.interim };
     }
 };
 
@@ -289,10 +300,19 @@ pub const Head = struct {
     }
 };
 
+/// Most interim (1xx) response heads accepted before the final one; more are a
+/// malformed response. The same number as over HTTP/1.1 (`Client`).
+pub const max_interim_heads = 8;
+
 /// One response stream being assembled from demultiplexed frames.
 const Pending = struct {
-    /// Final response header list (interim 1xx responses are skipped).
+    /// Final response header list.
     headers: ?hpack.HeaderList = null,
+    /// `StreamOptions.interim`, and those nobody took yet.
+    keep_interim: bool = false,
+    interims: std.ArrayList(hpack.HeaderList) = .empty,
+    /// All that came (`max_interim_heads`).
+    interim_count: u8 = 0,
     /// Trailer section: a second HEADERS frame after the DATA frames.
     trailers: ?hpack.HeaderList = null,
     body: std.ArrayList(u8) = .empty,
@@ -319,6 +339,8 @@ const Pending = struct {
     /// Bumped by every frame that lands on this stream (head, trailers,
     /// DATA): the stall clock restarts when it moves.
     activity: u32 = 0,
+    /// `Session.setDeadline`.
+    deadline: ?std.Io.Clock.Timestamp = null,
 
     /// Received but not yet consumed by the caller.
     fn unread(p: *const Pending) []const u8 {
@@ -336,7 +358,7 @@ const Pending = struct {
 
     fn dropRead(p: *Pending) void {
         const rest = p.unread().len;
-        std.mem.copyForwards(u8, p.body.items[0..rest], p.unread());
+        @memmove(p.body.items[0..rest], p.unread()); // `copyForwards` goes octet by octet
         p.body.shrinkRetainingCapacity(rest);
         p.read_pos = 0;
     }
@@ -344,6 +366,8 @@ const Pending = struct {
     fn deinit(p: *Pending, gpa: Allocator) void {
         if (p.headers) |*hl| hl.deinit(gpa);
         if (p.trailers) |*hl| hl.deinit(gpa);
+        for (p.interims.items) |*hl| hl.deinit(gpa);
+        p.interims.deinit(gpa);
         p.body.deinit(gpa);
     }
 };
@@ -541,6 +565,22 @@ pub const Session = struct {
         return s.open(method, path, options, false);
     }
 
+    /// Whether the server takes an extended CONNECT (RFC 8441,
+    /// `StreamOptions.protocol`): its SETTINGS said so. Waits for its first
+    /// SETTINGS frame when that has not arrived, until `until` at the longest
+    /// (`error.Timeout`; null = no limit). The limit works on a shared session
+    /// only, as `setStallLimit` does.
+    pub fn offersConnect(s: *Session, until: ?std.Io.Clock.Timestamp) Error!bool {
+        while (s.conn.first_settings_pending) {
+            if (s.broken) |e| return e;
+            if (until) |d| if (s.sync) |sy| {
+                if (d.durationFromNow(sy.io).raw.nanoseconds <= 0) return error.Timeout;
+            };
+            try s.pumpUntil(until);
+        }
+        return s.conn.remote_settings.enable_connect_protocol;
+    }
+
     /// Shared by both: build the §8.3 request form and start the stream.
     fn open(
         s: *Session,
@@ -558,9 +598,12 @@ pub const Session = struct {
         // refused request allocates nothing.
         if (!h1.isValidRequestTarget(path) or !h1.isToken(options.scheme)) return error.InvalidHeader;
         // `.other` names its token; a standard method has its own. CONNECT
-        // takes the §8.5 form (no :scheme, no :path), which is not built.
+        // is built only in its extended form (RFC 8441); the plain one (§8.5,
+        // no :scheme, no :path) is not.
         const method_token = if (method == .other) options.method_token else method.token();
-        if (method == .connect or !h1.isToken(method_token) or
+        const extended = options.protocol.len != 0;
+        if (extended and (!h1.isToken(options.protocol) or !s.conn.remote_settings.enable_connect_protocol)) return error.InvalidHeader;
+        if ((method == .connect) != extended or !h1.isToken(method_token) or
             (method != .other and options.method_token.len != 0)) return error.InvalidHeader;
         if (options.authority) |a| {
             if (a.len != 0 and !h1.isValidHost(a)) return error.InvalidHeader;
@@ -579,6 +622,7 @@ pub const Session = struct {
         try fields.append(arena, .{ .name = ":method", .value = method_token });
         try fields.append(arena, .{ .name = ":scheme", .value = options.scheme });
         try fields.append(arena, .{ .name = ":path", .value = path });
+        if (extended) try fields.append(arena, .{ .name = ":protocol", .value = options.protocol });
         if (options.authority) |a| {
             if (a.len != 0) try fields.append(arena, .{ .name = ":authority", .value = a });
         }
@@ -615,7 +659,7 @@ pub const Session = struct {
                 // A freshly opened client stream is always writable.
                 else => return s.fail(error.ProtocolError),
             };
-        s.streams.put(s.gpa, sid, .{ .send_end = end_stream }) catch return error.OutOfMemory;
+        s.streams.put(s.gpa, sid, .{ .send_end = end_stream, .keep_interim = options.interim }) catch return error.OutOfMemory;
         s.flushWire() catch return s.fail(error.WriteFailed);
         return sid;
     }
@@ -642,7 +686,8 @@ pub const Session = struct {
         while (off < bytes.len) {
             const n = try s.sendSome(sid, bytes[off..], end_stream);
             if (n == 0) {
-                try s.pump(); // window shut: wait for a §6.9 grant
+                const until = try s.untilDeadline(sid);
+                try s.pumpUntil(until); // window shut: wait for a §6.9 grant
                 continue;
             }
             off += n;
@@ -722,6 +767,17 @@ pub const Session = struct {
         const headers = p.headers orelse return error.MalformedResponse;
         const status = statusOf(headers) orelse return error.MalformedResponse;
         return .{ .status = status, .headers = headers };
+    }
+
+    /// The next interim response of `sid`, waiting for it; null once the final head
+    /// is here (`awaitHead`). For a stream opened with `StreamOptions.interim`,
+    /// before anything else is asked of it. The caller frees the list
+    /// (`deinit(gpa)`), whose first field is `:status`.
+    pub fn nextInterim(s: *Session, sid: u31) Error!?hpack.HeaderList {
+        try s.waitHeadOr(sid, true);
+        const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
+        if (p.interims.items.len == 0) return null;
+        return p.interims.orderedRemove(0);
     }
 
     /// Copy up to `buf.len` octets of the response body into `buf` and
@@ -823,6 +879,29 @@ pub const Session = struct {
         if (s.streams.getPtr(sid)) |p| p.stall_ms = ms;
     }
 
+    /// The time by which `sid` has to be over: a call that would wait past it
+    /// (`awaitHead`, `readBody`, a `sendData` with a shut window) cancels the
+    /// stream (RST_STREAM CANCEL) and fails `error.Timeout`; what has arrived
+    /// is delivered first. The session and its other streams carry on. null
+    /// takes the deadline away. For a shared session only, as
+    /// `setStallLimit`; a call that reads the transport itself keeps it only
+    /// over a transport that honours `Sync.read_deadline`.
+    pub fn setDeadline(s: *Session, sid: u31, at: ?std.Io.Clock.Timestamp) void {
+        if (s.streams.getPtr(sid)) |p| p.deadline = at;
+    }
+
+    /// One turn of the connection's reading, for a task whose only work that
+    /// is: wait until something arrives, fold it into the streams, answer
+    /// PING and SETTINGS, wake whoever waits (`Sync`). A session with such a
+    /// task sees a GOAWAY, a PING and the end of the connection when they
+    /// come, not when the next request looks. The calls on the streams then
+    /// never read themselves, as long as the task polls again before it lets
+    /// go of the `Sync`'s mutex. If another call is the reader already, waits
+    /// for that one's turn to end.
+    pub fn poll(s: *Session) Error!void {
+        return s.pump();
+    }
+
     /// Abort `sid` with RST_STREAM (§6.4) and release its state — for a
     /// download the caller no longer wants, or an upload it is giving up
     /// on. Other streams are untouched. Best effort: a dead session just
@@ -831,6 +910,14 @@ pub const Session = struct {
         if (s.streams.getPtr(sid) == null) return;
         if (s.broken == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
         s.dropStream(sid); // also returns the unread octets' §6.9 credit
+    }
+
+    /// Ask the server for a sign of life (§6.7). The answer is not waited for:
+    /// whoever reads the connection sees it.
+    pub fn ping(s: *Session) void {
+        if (s.broken != null) return;
+        s.conn.sendPing(&s.wire, @splat(0)) catch return;
+        s.flushWire() catch {};
     }
 
     /// Release a finished stream's state. Idempotent; unknown ids are a
@@ -894,12 +981,20 @@ pub const Session = struct {
     /// Block until `sid` has a response head, or fails. Shared by
     /// `awaitHead` and `awaitResponse`.
     fn waitHead(s: *Session, sid: u31) Error!void {
+        return s.waitHeadOr(sid, false);
+    }
+
+    /// `interim`: or until an interim one is kept.
+    fn waitHeadOr(s: *Session, sid: u31, interim: bool) Error!void {
         while (true) {
             const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
             if (p.malformed) {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // A head that arrived is told before the loss that came behind it
+            // (`waitBody` does the same for the body).
+            if (p.headers != null or (interim and p.interims.items.len != 0)) return;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -911,10 +1006,24 @@ pub const Session = struct {
             }
             // `end` without headers is a headerless response: let the caller
             // surface it as MalformedResponse rather than block forever.
-            if (p.headers != null or p.end) return;
+            if (p.end) return;
             if (s.broken) |e| return e;
-            try s.pump();
+            const until = try s.untilDeadline(sid);
+            // A connection that broke may have brought it with its last octets.
+            s.pumpUntil(until) catch |e| if (s.broken == null) return e;
         }
+    }
+
+    /// How long a wait on `sid` may last (null = no limit). At the deadline:
+    /// the stream is canceled, `error.Timeout`. Asked only when nothing is
+    /// there to deliver.
+    fn untilDeadline(s: *Session, sid: u31) error{Timeout}!?std.Io.Clock.Timestamp {
+        const sy = s.sync orelse return null;
+        const p = s.streams.getPtr(sid) orelse return null;
+        const at = p.deadline orelse return null;
+        if (at.durationFromNow(sy.io).raw.nanoseconds > 0) return at;
+        s.cancel(sid, .cancel);
+        return error.Timeout;
     }
 
     /// Block until `sid` has unread body octets (→ true) or the response has
@@ -929,6 +1038,9 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // What arrived before a loss is delivered before the loss is told,
+            // as on HTTP/1.1. The body still ends in an error, never in an end.
+            if (p.read_pos < p.body.items.len) return true;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -938,7 +1050,6 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.StreamRefused;
             }
-            if (p.read_pos < p.body.items.len) return true;
             // Only END_STREAM ends the body — a lull in the DATA frames does
             // not, and neither does a trailer section that has not landed
             // yet. Reporting "done" any earlier would let a caller act on a
@@ -958,7 +1069,11 @@ pub const Session = struct {
                     return error.Timeout;
                 }
             };
-            try s.pumpUntil(limit_at);
+            const deadline = try s.untilDeadline(sid);
+            // Both only on a shared session; the clocks may differ.
+            const deadline_first = limit_at == null or deadline != null and
+                deadline.?.durationFromNow(s.sync.?.io).raw.nanoseconds < limit_at.?.durationFromNow(s.sync.?.io).raw.nanoseconds;
+            s.pumpUntil(if (deadline_first) deadline else limit_at) catch |e| if (s.broken == null) return e;
         }
     }
 
@@ -1099,7 +1214,14 @@ pub const Session = struct {
                     if (p.headers == null) {
                         const st = statusOf(hd.headers) orelse 0;
                         if (st >= 100 and st < 200 and !hd.end_stream) {
-                            hd.headers.deinit(s.gpa); // interim 1xx (§8.1): skip
+                            // Interim (§8.1), with no end to them: as over HTTP/1.1.
+                            p.interim_count += 1;
+                            if (p.interim_count > max_interim_heads or !fieldsValid(hd.headers)) {
+                                hd.headers.deinit(s.gpa);
+                                s.refuseResponse(p, hd.stream_id);
+                            } else if (p.keep_interim) {
+                                try p.interims.append(s.gpa, hd.headers); // ownership moves
+                            } else hd.headers.deinit(s.gpa);
                         } else if (!fieldsValid(hd.headers)) {
                             // §8.2.1/§8.1.1: a field name with an uppercase
                             // letter or a byte outside a token, or a value
@@ -3459,4 +3581,169 @@ test "h2 client: differing or unparsable content-length lines make the response 
             try testing.expectError(error.MalformedResponse, s.awaitHead(sid));
         }
     }
+}
+
+// ── deadline per stream, and a reader of the session's own (2026-12-25) ─────
+
+/// A task that waits for one stream's head, or sends to it.
+const DeadlineWaiter = struct {
+    s: *Session,
+    sync: *Session.Sync,
+    sid: u31,
+    send: []const u8 = "",
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?Error = null,
+
+    fn run(w: *DeadlineWaiter) void {
+        w.sync.lock();
+        defer w.sync.unlock();
+        defer w.done.store(true, .release);
+        if (w.send.len != 0) {
+            w.s.sendData(w.sid, w.send, true) catch |e| {
+                w.err = e;
+            };
+            return;
+        }
+        _ = w.s.awaitHead(w.sid) catch |e| {
+            w.err = e;
+        };
+    }
+};
+
+fn sinceMs(io: std.Io, t0: i64) i64 {
+    return nowMs(io) - t0;
+}
+
+test "deadline: a wait for the head ends at it, whether the call reads for the others or follows; they carry on" {
+    for ([_]bool{ true, false }) |leads| {
+        errdefer std.debug.print("leads: {}\n", .{leads});
+        var r: StallRig = undefined;
+        try r.init(0);
+        defer r.deinit();
+        r.sync.lock();
+        const sid = try r.s.request(.get, "/late", .{ .authority = "t" });
+        const t0 = nowMs(r.io);
+        r.s.setDeadline(sid, .fromNow(r.io, .{ .raw = .fromMilliseconds(150), .clock = .awake }));
+        r.sync.unlock();
+        var w: DeadlineWaiter = .{ .s = &r.s, .sync = &r.sync, .sid = sid };
+        if (!leads) {
+            r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+            try awaitReading(r.io, &r.sync, true, 1);
+        }
+        const t = try std.Thread.spawn(.{}, DeadlineWaiter.run, .{&w});
+        defer t.join();
+        if (leads) {
+            try awaitReading(r.io, &r.sync, true, 1);
+            r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+        }
+        try awaitTrue(r.io, &w.done);
+        try testing.expectEqual(@as(?Error, error.Timeout), w.err);
+        try testing.expect(sinceMs(r.io, t0) >= 150);
+        try testing.expect(try r.sentCancel(sid));
+        try testing.expectEqual(@as(?Error, null), r.s.broken);
+        try testing.expect(!r.b.done.load(.acquire));
+        // B, with no deadline, reads on from there.
+        try r.data(r.sid_b, "BB", true);
+        try awaitTrue(r.io, &r.b.done);
+        try testing.expectEqual(@as(?Error, null), r.b.err);
+        try testing.expectEqualStrings("BB", r.b.body[0..r.b.len]);
+    }
+}
+
+test "deadline: a body that arrived is delivered past it, then the wait for more fails; the earlier of it and the stall limit counts" {
+    var r: StallRig = undefined;
+    try r.init(60_000);
+    defer r.deinit();
+    try r.data(r.sid_a, "kept", false);
+    r.sync.lock();
+    defer r.sync.unlock();
+    r.s.setDeadline(r.sid_a, .fromNow(r.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }));
+    // The octets are read from the transport by another stream's wait.
+    _ = try r.s.awaitHead(r.sid_b);
+    while (r.s.unreadLen(r.sid_a) == 0) try r.s.poll();
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept", buf[0..try r.s.readBody(r.sid_a, &buf)]);
+    try testing.expectError(error.Timeout, r.s.readBody(r.sid_a, &buf));
+    try testing.expectError(error.UnknownStream, r.s.readBody(r.sid_a, &buf));
+    try testing.expectEqual(@as(?Error, null), r.s.broken);
+    // The other way round: the stall limit is the earlier one.
+    r.s.setStallLimit(r.sid_b, 50);
+    r.s.setDeadline(r.sid_b, .fromNow(r.io, .{ .raw = .fromMilliseconds(60_000), .clock = .awake }));
+    try testing.expectError(error.Timeout, r.s.readBody(r.sid_b, &buf));
+    // Taking one away on a stream that is gone is nothing.
+    r.s.setDeadline(r.sid_b, null);
+}
+
+test "deadline: a send that waits for the window ends at it" {
+    var r: StallRig = undefined;
+    try r.init(0);
+    defer r.deinit();
+    const big = try testing.allocator.alloc(u8, h2.default_initial_window_size + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    // Room for what the window lets through.
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    r.sync.lock();
+    r.s.out = &sink.writer;
+    const sid = try r.s.openStream(.post, "/up", .{ .authority = "t" });
+    r.s.setDeadline(sid, .fromNow(r.io, .{ .raw = .fromMilliseconds(120), .clock = .awake }));
+    r.sync.unlock();
+    var w: DeadlineWaiter = .{ .s = &r.s, .sync = &r.sync, .sid = sid, .send = big };
+    const t = try std.Thread.spawn(.{}, DeadlineWaiter.run, .{&w});
+    defer t.join();
+    try awaitTrue(r.io, &w.done);
+    try testing.expectEqual(@as(?Error, error.Timeout), w.err);
+    r.sync.lock();
+    defer r.sync.unlock();
+    try testing.expectEqual(@as(?Error, null), r.s.broken);
+    r.s.out = &r.out;
+}
+
+test "poll: a session with a reader of its own answers a PING and sees a GOAWAY with no request waiting" {
+    const Poller = struct {
+        s: *Session,
+        sync: *Session.Sync,
+        goaway: std.atomic.Value(bool) = .init(false),
+        err: ?Error = null,
+
+        fn run(w: *@This()) void {
+            w.sync.lock();
+            defer w.sync.unlock();
+            while (true) {
+                w.s.poll() catch |e| {
+                    w.err = e;
+                    return;
+                };
+                if (w.s.goaway != null) w.goaway.store(true, .release);
+            }
+        }
+    };
+    var r: StallRig = undefined;
+    try r.init(0);
+    defer r.deinit();
+    var p: Poller = .{ .s = &r.s, .sync = &r.sync };
+    const t = try std.Thread.spawn(.{}, Poller.run, .{&p});
+    defer t.join();
+    defer r.gate.close();
+    try awaitReading(r.io, &r.sync, true, 1);
+    // A follower gets its stream from what the reader folds.
+    r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+    try r.srv.conn.sendPing(&r.srv.wire, "are-you?".*);
+    try r.data(r.sid_b, "BB", true);
+    try awaitTrue(r.io, &r.b.done);
+    try testing.expectEqualStrings("BB", r.b.body[0..r.b.len]);
+    try r.srv.conn.sendGoaway(&r.srv.wire, .no_error, "");
+    try r.push();
+    try awaitTrue(r.io, &p.goaway);
+    r.sync.lock();
+    defer r.sync.unlock();
+    var chk = try ScriptedServer.init(r.out.buffered());
+    defer chk.deinit();
+    var acked = false;
+    for (chk.events.items) |ev| switch (ev) {
+        .ping_ack => |a| acked = acked or std.mem.eql(u8, &a.data, "are-you?"),
+        else => {},
+    };
+    try testing.expect(acked);
 }

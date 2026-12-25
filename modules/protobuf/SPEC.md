@@ -17,15 +17,16 @@
 **Downstream consumer:** no
 
 Design + threat notes for auditors. Usage: see ./README.md. Provenance: the Protocol Buffers
-encoding specification is a public specification (CONVENTIONS.md §5 merger doctrine — no NOTICE
-entry); clean-room, no third-party source ported. The Python `protobuf` package is executed as a
+encoding specification and the ProtoJSON page are public specifications (CONVENTIONS.md §5 merger
+doctrine); clean-room, no third-party source ported. The official conformance suite's proto3 message
+and its JSON cases are test data under BSD-3-Clause: `NOTICE`. The Python `protobuf` package is executed as a
 black-box compatibility oracle only, which CONVENTIONS.md §5 explicitly says needs no entry.
 
 ## Compared with
 
 Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date. A protobuf user's yardstick is the
-whole toolchain (`protoc`, generated code, `.proto` grammar, JSON mapping); this module deliberately implements only the
-proto3 **wire format** with comptime-derived schemas, so the comparison is against each project's wire-format codec.
+whole toolchain (`protoc`, generated code, `.proto` grammar); this module deliberately implements only the proto3
+**wire format** and **JSON mapping** with comptime-derived schemas, so the comparison is against each project's codecs.
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
@@ -45,7 +46,9 @@ opt-in unknown-field preservation that forwards byte-exact; an allocation-free `
 with the cardinality in the Zig type (no wrapper types, no generated code, no `protoc` dependency). A
 proto3 schema can be declared faithfully: `oneof` as a Zig tagged union, `map<K, V>` with the reference's duplicate-key
 rule, and the well-known types (Timestamp, Duration, Empty, wrappers, FieldMask, Any, Struct/Value/ListValue) as
-ordinary messages — each checked against the reference's bytes and parse verdicts. **Where we are behind:** no `.proto` compiler or generator (a decision, see *Decisions*), no canonical JSON or text mapping (*Backlog / deferred*), no
+ordinary messages — each checked against the reference's bytes and parse verdicts. The canonical JSON mapping passes the
+official conformance suite with an empty failure list, recommended cases included. **Where we are behind:** no `.proto`
+compiler or generator (a decision, see *Decisions*), no text format (*Roadmap*), no
 proto2 (groups, extensions, required), no reflection/descriptors, no streaming decode (*What is deliberately not done*).
 
 ## Decisions
@@ -160,6 +163,66 @@ per-write check was measured at about 1–2 % of encode time in ReleaseFast, ins
 ### `encodeAlloc` caches submessage sizes only for deep messages
 
 The emit pass needs each nested submessage's size again, and recomputing it makes encoding O(depth squared). `encodeInto` (the allocation-free path) has nowhere to put a cache without an allocator and stays O(depth x fields); staying allocator-free is the reason the module has two encode entry points. `encodeAlloc`'s first sizing pass tracks the deepest nesting it saw (free: `depth` is already threaded through) and only at `size_cache_min_depth` (8, `encode.zig`) builds a `SizeTree`, one node per submessage, in a throwaway arena over its own `gpa`, freed before the function returns, and consults it during emit. Below the threshold emit recomputes as it always did, so a typical shallow gRPC message (depth 1 to 4) pays no extra allocation. Always caching was measured and rejected: it made depth 1 to 4 slower (the cache's own arena cost), crossing to a net win only around depth 8, which is the chosen threshold; deep messages gain several-fold at depth 16 and more beyond (about 25x at 255 levels). The figures are not repeated here; the card's Performance line is authoritative.
+
+### JSON mapping
+
+A second codec over the same `schema.infos` table (`json.zig`: the API; `json_names.zig`: names and their checks; `json_encode.zig`, `json_decode.zig`;
+`json_text.zig`: numbers, base64, RFC 3339, `FieldMask`). Reference: the
+[ProtoJSON page](https://protobuf.dev/programming-guides/json/) (read 2026-12-25), protobuf-go v1.36.12's `protojson` for what
+the page leaves open, and the conformance suite of protobuf v36.2 as the judge. Where they differ the page decides, except
+for two of its recommendations ("should"), which the suite and protobuf-go do not follow either:
+
+- *A bare number for an int64 goes through a double.* That would change `9007199254740993` without a word, and the suite wants
+  the bare 64-bit limits read exactly. An integer is computed here from the digits and the exponent of its text; no float is in
+  its path.
+- *Of duplicate members the last one wins.* The suite's `FieldNameDuplicate` cases and protobuf-go refuse them, and so does this:
+  two readers of one document must not see two different messages. A key given twice in a map or a `Struct` is refused too.
+
+**The schema extension is additive.** `Field.json_name` overrides the lowerCamelCase name; an enum may declare
+`pb_enum_names`, a name or a list of names (`allow_alias`) for each tag. Both are optional, and the wire codec looks at
+neither. The checks (two fields with one JSON name, two values with one name, a name for a tag that does not exist, an empty or
+bracketed `json_name`) are compile errors raised when a message is first used with JSON, so a message that only goes over the
+wire is not held to rules it does not use. A JSON name wins over another field's `.proto` name.
+
+**Tokens** come from `std.json.Scanner`, which gives a number as its text, checks UTF-8 and refuses lone surrogates. Duplicates
+and depth are checked here.
+
+**What is written.** 64-bit integers as strings; floats as the shortest text that reads back, plain from 1e-6 up to 1e21, else
+with an exponent; NaN and the infinities as strings; bytes in standard base64 with padding; enums by name, an unknown number as
+the number; map entries in slice order; the active `oneof` member always. Fields in the order of the struct. The `Unknown` sink is
+not written: JSON has no place for it.
+
+**What is read.** Either name of a field; integers in any JSON spelling of a whole number, quoted or not (`1e3`, `1.0`, `"5"`);
+both base64 alphabets, padding optional; enums by any name or by number; `null` as "unset" everywhere except for `Value` and
+`NullValue`. Refused: unknown members (`ignore_unknown` skips them), a field or key given twice, two members of a `oneof`, a
+value out of range, `null` in a list or as a map value.
+
+**`Any`** needs its type: the caller gives a list of `AnyType`, there is no registry. The message is found by what follows the last
+`/` of the URL. Reading looks for `@type` with a second scanner over the same object, because it may stand last; the payload is
+then built, encoded and dropped, in memory of its own charged to the same budget. `Empty` has no special form (the page says so);
+`"value":{}` beside its `@type` is read all the same, as protobuf-go reads it.
+
+**Where this differs from protobuf-go**, each pinned by `json_replay_test.zig` (1109 documents, 20 differences):
+
+| Input | protobuf-go | here | why |
+|---|---|---|---|
+| `1e` for an integer field | takes it | `InvalidJson` | not a JSON number (RFC 8259 §6) |
+| map keys `"01"`, `"+1"`, `"-0"` | takes them | `InvalidValue` | one spelling a key, so a duplicate is always seen |
+| a line break in base64 | takes it | `InvalidValue` | RFC 4648 §3.1 |
+| timestamps with `,1`, `T0:00`, `+24:00`, `+00:60` | takes them | `InvalidValue` | not RFC 3339 |
+| duration `".s"` | takes it | `InvalidValue` | no digit |
+| `@type` without a `/` | takes it | `InvalidAny` | `any.proto`: the URL has at least one |
+| `null` for `repeated Value` | refuses it | unset | the page: null is valid for any field and leaves it unset |
+
+A NaN has the bits of Zig's `nan`, not of the sender's: JSON has one NaN. A `NullValue` that holds a number other than 0
+(only a broken peer sends one) is `null` as well and reads back as 0, as in protobuf-go. `unset = .unpopulated` writes `null` for an unset
+`Value`, which reads back as a `Value` holding null (protobuf-go has the same property).
+
+**Bounds.** `max_depth` counts messages, `Struct`s, `ListValue`s and `Any`s, inside skipped values too, on both sides. A `Struct`
+level is one here and three on the wire, so a document of 64 nested `Struct`s needs a wire `max_depth` of its own. All memory of a
+decode is charged to `max_arena_bytes`; the encoder allocates only for an `Any` and for a map whose keys are not in ascending order
+(the duplicate check sorts an index: the keys may be a sender's), under the same cap. Finding `@type` costs one more pass over the
+object at each level of `Any`, so at most `max_depth` passes over the input.
 
 ## Threat model
 
@@ -361,6 +424,19 @@ Four layers, in increasing order of what they can prove.
 - **Adversarial and sweeps:** `adversarial.zig` (4 GiB length claims, off-by-one boundaries, the nesting bomb, duplicate-field merge shapes); decoding every prefix of a valid message and a byte-flip sweep over every offset x five patch values, both requiring a typed error, never a panic.
 - **Fuzz:** `fuzz_test.zig`, deterministic driver `PROTOBUF_FUZZ=<runs>[,<seed>]` (testkit; 300 seeds run in every test run), over random maps/oneofs/`Struct` documents damaged at tags, lengths and duplicated fields: no crash, hang or leak, intact input round-trips byte for byte, every accepted input is a fixed point after one re-encode, no decoded map keeps a duplicate key.
 - **Differential rig:** `tools/README.md` describes the live side-by-side rig (`probe.zig`, `oracle.py`, the `camp*.py` campaigns) against the reference over well-formed and hostile bytes; not wired into `zig build`.
+- **JSON, the official suite:** `conformance_test_runner` of protobuf v36.2 with `--enforce_recommended` against
+  `interop-protobuf --testee` (2026-12-25): 1503 successes, 0 failures, failure list empty; 4146 skipped are proto2 and editions, and the
+  text format suite (909) is skipped whole. No proto3 binary or JSON case is skipped, so the wire codec went through the official
+  suite here too. 796 of them have JSON on one side; `freeze_suite.py` froze them with
+  the answers that passed (`src/testdata/suite_json.zig`), and `json_replay_test.zig` replays them.
+- **JSON against protobuf-go v1.36.12:** `gen_json_goldens.go` froze its verdict and message for 1109 documents, with and without
+  `DiscardUnknown`, its text of an empty and a full message under four sets of options, and of 275 floats and doubles. Same
+  everywhere but for the table in *JSON mapping*.
+- **JSON, own tests:** `json_test.zig` (every kind and well-known type both ways, each error, depth in four shapes, the memory cap,
+  allocation failures, every prefix and byte changes) and `json_fuzz_test.zig`, driver `PROTOBUF_JSON_FUZZ=<runs>[,<seed>]`, 300 seeds
+  in every test run: a random message comes back from JSON bit for bit, damaged wire bytes and damaged JSON are refused or a fixed
+  point. 2026-12-25: 1,000,000 runs clean in 40 s, after a run that stopped at seed 195084 (a `NullValue` other than 0, see
+  *JSON mapping*).
 - **ctgrind:** n/a, a data codec.
 - **Mutation, whole module (2026-12-16):** 272 mutants (mutant schemata, one test binary, 5 s per mutant, baseline 0.7 s), 259 killed, 13 equivalent or unobservable, 0 open. First pass 234/266 killed; the 32 survivors asked for 13 new tests (`boundary_test.zig`, plus tests in `wire.zig`, `encode.zig`, `decode.zig`): negative enum as a ten-byte varint, bool read from any non-zero varint, uint32 truncation of a wider varint, a wire-type mismatch on a repeated packable field, the `max_depth` boundary for repeated-message and oneof-message members and on the encode side (hand-derived 14-byte chain), the size-cache threshold at depth 7/8, `copy_strings` for `bytes`, merging a short and a 150-byte occurrence (past the list's growth slack), `skipValue` refusing groups and returning bytes from its start, `CappedAllocator` budget/resize/remap, `encodeAlloc` under allocation failure, and `-0.0` in an implicit-presence float/double field written as the sign bit alone (a defect the run exposed: `isDefault` used `== 0`; fixed, protobuf.dev "Default Field Values"). Expected values come from the encoding spec's examples and arithmetic by hand. Equivalent argument classes: invariant (`atEnd` `>=` vs `==`, `!consumed`, a redundant `packable()`), bit-width (`| wire` in `tagLen`), no-op assignment (`depth > ctx.*`), weaker-recheck (emit-side and cached-pass `depth + 1` after the sizing pass already passed), redundant overwrite (oneof `= null`), cost-only (dedupe of one entry); unobservable: the two `e.pos != size` panics, which need an encoder defect to fire. Functions without a mutant: comptime schema derivation (`infosImpl`, `classify`, `checkElem`, `validateNumber`, `oneofMembers*`, `MapEntry`, `defaultOf`, `Lists`, `unknownFieldName`, `isMapEntry`, `isMessage`, `fieldRecs`; the switch is false in comptime code and their guards are `@compileError`), `keyOrder` (comptime type dispatch), `unknownOf`, `encodeAlloc`'s `comptime builtin.is_test` counter, and the `info.boxed` branches (comptime-selected arms); `conformance.zig` and the test helpers are fixtures.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
@@ -371,7 +447,7 @@ Four layers, in increasing order of what they can prove.
 - **Groups (wire types 3/4), proto2 extensions and `required`:** removed in proto3; groups are recognised and refused (*Decisions*).
 - **Descriptors/reflection.**
 - **Streaming decode:** the API takes a complete buffer. gRPC frames arrive length-prefixed, so the framing layer above this one is the natural place for it.
-- **Canonical JSON and text mapping:** deferred, see *Backlog / deferred*.
+- **Text format:** deferred, see *Roadmap*.
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `decode` / `Decoded`, `encodedSize` / `encodeInto` / `encodeAlloc`, `sortMap`, `MapEntry`, `infos`, `wire.Cursor` (`take`, `varint`, `tag`, `skipValue`, `fixed32`, `fixed64`), `wire.Emitter` and the `wkt` types. The decoder bounds every length against the bytes present before slicing, rejects a non-minimal tag and a 10th varint byte above 1, caps nesting (`Options.max_depth`, a `u8`), caps arena growth (`Options.max_arena_bytes`, so peer-driven allocation, `MergeBuf` amplification included, is bounded) and sorts map entries in O(n log n); the encoder's `@panic(size_mismatch_message)` guards an internal sizing/emit disagreement, not caller data. One MED: `wkt.Timestamp.fromUnixNanos` and `Duration.fromNanos` (`src/wkt.zig:44-45`, `80-81`) did `@intCast(@divFloor(ns, std.time.ns_per_s))` of a caller `i128` into the `i64` seconds field; a count beyond about 9.2e27 ns trapped in Debug / ReleaseSafe and was undefined in ReleaseFast. They now saturate `seconds` at the `i64` range (the result then fails `isValid`). Test `wkt.test.sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping`: pre-fix `integer does not fit in destination type` (crash), post-fix green.
 
@@ -387,7 +463,9 @@ Nothing open.
 
 ## Roadmap
 
-- **Canonical proto3 JSON mapping** (and with it the well-known types' JSON forms: RFC 3339 timestamps, `"1.5s"` durations, `Struct` as an object, `Any` with `@type`) and the text format. zig-protobuf ships it (beta); gRPC-gateway and REST users need it. A layer above the wire format: the comptime schema carries no JSON names (`json_name`, lowerCamelCase), int64-as-string and base64 rules, enum names, or a resolver for `Any`, and JSON is a second codec over every kind with its own conformance suite. `std.json` is in std (see also the sibling `jsonshape`). Size: a second codec over every field kind plus a conformance suite, weeks; needs a schema extension (JSON names) first.
+- **Text format** (`TextFormat`, "textproto"): configuration files and debugging output of the reference. Its own grammar and
+  its own part of the conformance suite (909 cases); the names it needs (`pb_enum_names`, `AnyType`) are there. No consumer
+  asks for it.
 
 ## Anchoring
 

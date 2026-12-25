@@ -82,6 +82,14 @@ Per-module design/threat-model lives in each module's `SPEC.md`.
     compile error instead of a silent mis-map.
   - `Timeout` / "nothing this round" and `Canceled` are three different things together
     with a real failure. Never fold any of them into another.
+- **A cancelation must not leave half of a change on disk.** The file operations of `std.Io` are
+  cancelation points: a task canceled between a write and the write that belongs to it stops there
+  (found 2026-12-25 in seven modules: a poisoned database, a lock never released, a change applied
+  twice). A module that keeps state on disk runs each step that must not stay half done under
+  `io.swapCancelProtection(.blocked)`, restored by `defer`; it leaves cancelable only a wait for
+  something outside it (the network, somebody else's lock); and it never swallows `error.Canceled`:
+  where its error set has no name for it, `io.recancel()` keeps the request pending for the caller.
+  A `catch continue` or `catch return false` around a file operation is where to look.
 
 ### 2.1 Zeroization of secret material
 

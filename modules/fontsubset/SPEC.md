@@ -64,10 +64,43 @@ still draws the text. The fonts read are OpenType ones with TrueType (`glyf`) or
 static instance at the axis values the caller gives. On request the subset is a web font
 instead: with a character map and the tables a browser asks for.
 
-**Not here:** drawing glyphs, shaping (ligatures, marks, Arabic), kerning, choosing a font,
+**Not here:** drawing glyphs, shaping (ligatures, marks, Arabic), choosing a font,
 installable fonts, a variable font limited to a smaller range (it is always pinned), variable
 CFF2 fonts. A web font keeps the layout tables a browser's
-shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
+shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them, except pair kerning
+(below) for a writer that does not shape.
+
+## Kerning
+
+`Kerning.init(gpa, font, .{ .script, .language, .axes })` reads once, `adjust(glyphs, out)` then
+allocates nothing: what to add to each glyph's advance, in font units, for a run of the source
+font's glyph ids in text order.
+
+- **What is read:** the `kern` feature (and a required feature tagged `kern`) of one script and
+  language system of `GPOS`; its lookups once each, in lookup-list order; pair subtables (type 2,
+  formats 1 and 2), through extension lookups; in a lookup the first subtable that covers the pair
+  wins; a second value record that is not empty uses the second glyph up. Single positioning (type 1)
+  lookups of the feature apply to each glyph they cover (the variable fixture has one). `lookupFlag`'s ignored
+  classes, mark attachment class and mark filtering set are honoured with `GDEF`'s tables; without
+  `GDEF` nothing is ignored. Without a `kern` feature, the old `kern` table (version 0, format 0,
+  horizontal; `override` honoured).
+- **Script:** default `latn`, then `DFLT`, `latn` again when the font lacks the tag asked for.
+  HarfBuzz picks the script from the text; a caller that knows it passes it. `latn` rather than
+  `DFLT` as the default: it is what HarfBuzz picks for Latin text.
+- **Instance:** a variable font's values are those at `axes`, the default location when empty:
+  `FeatureVariations` applied and the `GDEF` variation store's deltas added, each rounded.
+- **Not read:** placements and vertical advances of a value record, contextual
+  (types 7, 8) positioning under `kern`, Apple's `kern` version 1.0, the `kerx` table, pixel-size
+  device tables. HarfBuzz also splits an old-table value between the two glyphs; here it is all on
+  the first, the pair's distance is the same.
+- **Hostile input:** every offset and count checked; at most `max_subtables` (1024) pair subtables
+  and `kern` subtables, so a glyph costs at most that many binary searches; more is `Malformed`.
+  A run costs linear time in its length.
+- **Oracle:** HarfBuzz 11.5.0 (uharfbuzz 0.51.5) with `kern` on less off, 161 recorded runs over
+  two fixtures of our own and the variable layout fixture (`tools/make_kern_fixture.py`,
+  `testdata/kern_goldens.txt`); 7 500 damaged tables end in an error or an answer. Once, not
+  committed (2026-12-25, `--font`): 10 696 random runs of DejaVu Sans, Liberation Sans and the
+  variable Ubuntu at its default location, every adjustment equal to HarfBuzz's.
 
 ## Design decisions
 
@@ -758,8 +791,8 @@ None.
 - Decompose `seac` glyphs (base and accent charstrings merged, the accent moved by adx/ady,
   hints dropped or merged) instead of refusing them (`SeacGlyph`). No font on hand uses it.
 - ~~Drop CFF hints when `Options.hinting` is off, and optionally desubroutinize~~ **Done 2026-12-22.**
-- Kerning from `GPOS` for a document writer (pair adjustments read for the glyphs of a run):
-  none of the writers here shapes text. (The web font keeps GPOS since 2026-12-22.)
+- ~~Kerning from `GPOS` for a document writer.~~ **Done 2026-12-25**: `Kerning` (above). Left: contextual
+  positioning under `kern`, if a font on hand kerns that way.
 - ~~**Variable fonts to static instances**~~ **Done 2026-12-22** for TrueType outlines:
   `Options.axes` (defaults from `fvar`, named instances through `Font.namedInstance`) writes the
   `glyf` outlines, metrics, `cvt `, `hhea`/`OS/2`/`post` at the location, as fontTools' instancer

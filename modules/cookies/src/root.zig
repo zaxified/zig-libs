@@ -158,8 +158,9 @@ pub const WriteError = error{
     InsecurePartitioned,
     /// The name uses a reserved prefix (RFC 6265bis §4.1.3, matched without
     /// regard to case) whose constraints are not met: `__Secure-` requires `secure`; `__Host-` requires `secure`,
-    /// `Path=/`, and no `Domain`. Browsers silently reject such a cookie, so it
-    /// is refused here loudly rather than sent and dropped.
+    /// `Path=/`, and no `Domain`; `__Http-` (layered cookies draft) requires `secure` and `http_only`;
+    /// `__Host-Http-` requires what `__Host-` and `__Http-` do. A browser silently rejects such a cookie (or will,
+    /// once it knows the newer two), so it is refused here loudly rather than sent and dropped.
     CookiePrefixViolation,
     /// The destination buffer is too small (`bufPrint`).
     BufferTooSmall,
@@ -329,12 +330,16 @@ pub const SetCookie = struct {
             if (ss == .none and !sc.secure) return error.InsecureSameSiteNone;
         }
         if (sc.partitioned and !sc.secure) return error.InsecurePartitioned;
-        // RFC 6265bis §4.1.3 cookie name prefixes, matched without regard to
+        // RFC 6265bis §4.1.3 (`__Http-`, `__Host-Http-`: the layered cookies
+        // draft) cookie name prefixes, matched without regard to
         // case as browsers match them (Chrome drops `__secure-a=1` too). A
         // browser silently drops a cookie that violates these; reject it
         // here instead.
         if (startsWithIgnoreCase(sc.name, "__Secure-") and !sc.secure)
             return error.CookiePrefixViolation;
+        if ((startsWithIgnoreCase(sc.name, "__Http-") or startsWithIgnoreCase(sc.name, "__Host-Http-")) and
+            !(sc.secure and sc.http_only)) return error.CookiePrefixViolation;
+        // `__Host-Http-` starts with `__Host-`, so it gets these rules too.
         if (startsWithIgnoreCase(sc.name, "__Host-")) {
             const path_is_root = sc.path != null and std.mem.eql(u8, sc.path.?, "/");
             if (!sc.secure or sc.domain != null or !path_is_root)
@@ -795,6 +800,34 @@ test "SetCookie: __Host-/__Secure- prefix constraints enforced (audit MED)" {
     // __Secure- requires Secure.
     _ = try (SetCookie{ .name = "__Secure-sid", .value = "x", .secure = true }).bufPrint(&buf);
     try testing.expectError(error.CookiePrefixViolation, (SetCookie{ .name = "__Secure-sid", .value = "x" }).bufPrint(&buf));
+    // __Http- requires Secure and HttpOnly, without regard to case.
+    _ = try (SetCookie{ .name = "__Http-sid", .value = "x", .secure = true, .http_only = true }).bufPrint(&buf);
+    for ([_][]const u8{ "__Http-sid", "__hTTP-sid" }) |name| {
+        try testing.expectError(error.CookiePrefixViolation, (SetCookie{ .name = name, .value = "x", .secure = true }).bufPrint(&buf));
+        try testing.expectError(error.CookiePrefixViolation, (SetCookie{ .name = name, .value = "x", .http_only = true }).bufPrint(&buf));
+    }
+    // __Host-Http- requires the __Host- rules and HttpOnly.
+    const host_http: SetCookie = .{ .name = "__Host-Http-sid", .value = "x", .secure = true, .http_only = true, .path = "/" };
+    _ = try host_http.bufPrint(&buf);
+    var bad = host_http;
+    bad.secure = false;
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
+    bad = host_http;
+    bad.http_only = false;
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
+    bad = host_http;
+    bad.path = "/app";
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
+    bad = host_http;
+    bad.path = null;
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
+    bad = host_http;
+    bad.domain = "example.com";
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
+    bad = host_http;
+    bad.name = "__host-HTTP-sid";
+    bad.http_only = false;
+    try testing.expectError(error.CookiePrefixViolation, bad.bufPrint(&buf));
 }
 
 test "SetCookie: minimal name=value" {

@@ -178,6 +178,19 @@ pub const Timeout = struct {
 
     pub const max_value: u64 = 99_999_999;
 
+    /// Rounded up, and at most what 64 bits hold.
+    pub fn toMillis(t: Timeout) u64 {
+        const per_milli: u64, const millis: u64 = switch (t.unit) {
+            .nanoseconds => .{ 1_000_000, 1 },
+            .microseconds => .{ 1_000, 1 },
+            .milliseconds => .{ 1, 1 },
+            .seconds => .{ 1, 1_000 },
+            .minutes => .{ 1, 60_000 },
+            .hours => .{ 1, 3_600_000 },
+        };
+        return (t.value / per_milli + @intFromBool(t.value % per_milli != 0)) *| millis;
+    }
+
     /// Longest wire form: 8 digits + unit.
     pub const max_len = 9;
 
@@ -265,6 +278,18 @@ pub const Channel = struct {
     /// `:authority`; null lets the session's own default stand.
     authority: ?[]const u8 = null,
     options: Options = .{},
+    /// Set when several tasks have calls on this session (`Session.share`):
+    /// every step of a call then takes the session's lock itself, and the
+    /// caller must not hold it. One `Call` still belongs to one task.
+    sync: ?*h2c.Session.Sync = null,
+
+    fn lock(ch: *const Channel) void {
+        if (ch.sync) |sy| sy.lock();
+    }
+
+    fn unlock(ch: *const Channel) void {
+        if (ch.sync) |sy| sy.unlock();
+    }
 
     pub fn init(gpa: Allocator, session: *h2c.Session, options: Options) Channel {
         return .{ .gpa = gpa, .session = session, .options = options };
@@ -284,69 +309,168 @@ pub const Channel = struct {
     /// Open a stream and send the request head. Nothing else goes out yet:
     /// the messages follow via `Call.sendMessage`.
     pub fn start(ch: *Channel, path: []const u8, opts: CallOptions) Error!Call {
-        var arena_state: std.heap.ArenaAllocator = .init(ch.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        var attempt: Attempt = .{};
+        return startAttempt(ch, path, opts, &attempt);
+    }
+};
 
-        var fields: std.ArrayList(http.Header) = .empty;
-        // `te: trailers` is mandatory (it is what says "I can read a trailer
-        // section", and the status lives there); `content-type` selects the
-        // gRPC framing and its subtype the message codec.
-        try fields.append(arena, .{ .name = "te", .value = "trailers" });
-        try fields.append(arena, .{
-            .name = "content-type",
-            .value = try arena.print("application/grpc+{s}", .{ch.options.content_subtype}),
-        });
-        if (ch.options.user_agent) |ua| try fields.append(arena, .{ .name = "user-agent", .value = ua });
-        if (opts.timeout) |t| {
-            const buf = try arena.alloc(u8, Timeout.max_len);
-            try fields.append(arena, .{ .name = "grpc-timeout", .value = t.write(buf) });
+/// What `Client` tells and learns about one attempt of a call.
+pub const Attempt = struct {
+    /// `grpc-previous-rpc-attempts`; 0: not sent.
+    previous: u32 = 0,
+    /// For the stream (`Session.setDeadline`).
+    deadline: ?std.Io.Clock.Timestamp = null,
+    /// The session was asked to write the request's HEADERS, whatever became
+    /// of them. Never set back.
+    wrote: bool = false,
+};
+
+/// `Channel.start` with an `Attempt`; not exported from the module.
+pub fn startAttempt(ch: *Channel, path: []const u8, opts: CallOptions, attempt: *Attempt) Error!Call {
+    var arena_state: std.heap.ArenaAllocator = .init(ch.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fields: std.ArrayList(http.Header) = .empty;
+    // `te: trailers` is mandatory (it is what says "I can read a trailer
+    // section", and the status lives there); `content-type` selects the
+    // gRPC framing and its subtype the message codec.
+    try fields.append(arena, .{ .name = "te", .value = "trailers" });
+    try fields.append(arena, .{
+        .name = "content-type",
+        .value = try arena.print("application/grpc+{s}", .{ch.options.content_subtype}),
+    });
+    if (ch.options.user_agent) |ua| try fields.append(arena, .{ .name = "user-agent", .value = ua });
+    if (opts.timeout) |t| {
+        const buf = try arena.alloc(u8, Timeout.max_len);
+        try fields.append(arena, .{ .name = "grpc-timeout", .value = t.write(buf) });
+    }
+    // `grpc-encoding` only when request messages are compressed (identity
+    // is the default); the accept list is always advertised.
+    if (ch.options.request_encoding != .identity)
+        try fields.append(arena, .{ .name = "grpc-encoding", .value = ch.options.request_encoding.name() });
+    try fields.append(arena, .{ .name = "grpc-accept-encoding", .value = ch.options.accept_encoding });
+
+    for (opts.metadata) |e| {
+        if (metadata.isReserved(e.name)) return error.ReservedMetadata;
+        const buf = try arena.alloc(u8, metadata.encodedValueLen(e));
+        try fields.append(arena, .{ .name = e.name, .value = metadata.encodeValue(e, buf) });
+    }
+    if (ch.options.interceptors.len != 0) {
+        var added: std.ArrayList(metadata.Entry) = .empty;
+        var out: Outgoing = .{ .arena = arena, .entries = &added };
+        for (ch.options.interceptors) |ic| {
+            if (ic.on_start) |f| try f(ic.ctx, path, &out);
         }
-        // `grpc-encoding` only when request messages are compressed (identity
-        // is the default); the accept list is always advertised.
-        if (ch.options.request_encoding != .identity)
-            try fields.append(arena, .{ .name = "grpc-encoding", .value = ch.options.request_encoding.name() });
-        try fields.append(arena, .{ .name = "grpc-accept-encoding", .value = ch.options.accept_encoding });
-
-        for (opts.metadata) |e| {
-            if (metadata.isReserved(e.name)) return error.ReservedMetadata;
+        for (added.items) |e| {
             const buf = try arena.alloc(u8, metadata.encodedValueLen(e));
             try fields.append(arena, .{ .name = e.name, .value = metadata.encodeValue(e, buf) });
         }
-        if (ch.options.interceptors.len != 0) {
-            var added: std.ArrayList(metadata.Entry) = .empty;
-            var out: Outgoing = .{ .arena = arena, .entries = &added };
-            for (ch.options.interceptors) |ic| {
-                if (ic.on_start) |f| try f(ic.ctx, path, &out);
-            }
-            for (added.items) |e| {
-                const buf = try arena.alloc(u8, metadata.encodedValueLen(e));
-                try fields.append(arena, .{ .name = e.name, .value = metadata.encodeValue(e, buf) });
-            }
+    }
+
+    if (attempt.previous != 0) try fields.append(arena, .{
+        .name = "grpc-previous-rpc-attempts",
+        .value = try arena.print("{d}", .{attempt.previous}),
+    });
+
+    const read_buf = try ch.gpa.alloc(u8, ch.options.read_chunk);
+    errdefer ch.gpa.free(read_buf);
+    // `on_finish` needs the path after `start` returns, and the caller's
+    // slice may not live that long.
+    const path_owned: ?[]u8 = if (ch.options.interceptors.len != 0) try ch.gpa.dupe(u8, path) else null;
+    errdefer if (path_owned) |b| ch.gpa.free(b);
+
+    ch.lock();
+    defer ch.unlock();
+    const sid = try openStream(ch.session, path, .{
+        .scheme = ch.options.scheme,
+        .authority = ch.authority,
+        .headers = fields.items,
+    }, attempt);
+    ch.session.setDeadline(sid, attempt.deadline);
+    return .{
+        .ch = ch,
+        .sid = sid,
+        .path_owned = path_owned,
+        .read_buf = read_buf,
+        .de = .{ .max_recv_message_size = ch.options.max_recv_message_size },
+        .failure_out = opts.failure,
+    };
+}
+
+fn openStream(session: *h2c.Session, path: []const u8, head: h2c.StreamOptions, attempt: *Attempt) Error!u31 {
+    // The two states in which the session refuses before it writes; asked
+    // here because the same errors also stand for a loss after it wrote.
+    if (session.broken) |e| return e;
+    if (session.goaway != null) return error.GoawayReceived;
+    return session.openStream(.post, path, head) catch |err| {
+        switch (err) {
+            // Every stream id is used up, or the head is not one HTTP can carry.
+            error.GoawayReceived, error.InvalidHeader => {},
+            else => attempt.wrote = true,
         }
+        return err;
+    };
+}
 
-        const sid = try ch.session.openStream(.post, path, .{
-            .scheme = ch.options.scheme,
-            .authority = ch.authority,
-            .headers = fields.items,
-        });
-        errdefer ch.session.cancel(sid, .cancel);
-
-        const read_buf = try ch.gpa.alloc(u8, ch.options.read_chunk);
-        errdefer ch.gpa.free(read_buf);
-        // `on_finish` needs the path after `start` returns, and the caller's
-        // slice may not live that long.
-        const path_owned: ?[]u8 = if (ch.options.interceptors.len != 0) try ch.gpa.dupe(u8, path) else null;
-        return .{
-            .ch = ch,
-            .sid = sid,
-            .path_owned = path_owned,
-            .read_buf = read_buf,
-            .de = .{ .max_recv_message_size = ch.options.max_recv_message_size },
-            .failure_out = opts.failure,
+/// Send `framed` (whole length-prefixed messages, or nothing) for `Client`,
+/// whose sessions have a reader of their own: a shut window is waited out
+/// only while an open one still helps. `error.SendClosed`: the call is over
+/// on the other side, or this one gave it up. Not exported from the module.
+pub fn sendFramed(c: *Call, framed: []const u8, end: bool) Error!void {
+    const s = c.ch.session;
+    const sy = c.ch.sync.?;
+    sy.lock();
+    defer sy.unlock();
+    var rest = framed;
+    while (true) {
+        const p = s.streams.getPtr(c.sid) orelse return error.SendClosed;
+        if (p.end or p.send_end) return error.SendClosed;
+        const window = if (s.conn.stream(c.sid)) |st| @min(s.conn.conn_send_window, st.send_window) else 0;
+        // Room for all of it: END_STREAM can ride on the last DATA frame.
+        if (rest.len <= window) return s.sendData(c.sid, rest, end) catch |err| c.noteReset(err);
+        const n = s.sendDataPartial(c.sid, rest) catch |err| return c.noteReset(err);
+        rest = rest[n..];
+        if (n != 0) continue;
+        const at = p.deadline orelse {
+            try sy.progress.wait(sy.io, &sy.mutex);
+            continue;
+        };
+        if (at.durationFromNow(sy.io).raw.nanoseconds <= 0) return error.Timeout;
+        sy.progress.waitTimeout(sy.io, &sy.mutex, .{ .deadline = at }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
         };
     }
-};
+}
+
+/// Copies of the response's head and trailer fields, made with the session's
+/// lock held; null for a section that is not there. Not exported.
+pub fn copyMetadata(c: *const Call, arena: Allocator, section: enum { head, trailers }) Allocator.Error!?hpack.HeaderList {
+    c.ch.lock();
+    defer c.ch.unlock();
+    const p = c.ch.session.streams.getPtr(c.sid) orelse return null;
+    const list = (if (section == .head) p.headers else p.trailers) orelse return null;
+    const fields = try arena.alloc(hpack.Field, list.fields.len);
+    for (fields, list.fields) |*to, from| {
+        to.* = from;
+        to.name = try arena.dupe(u8, from.name);
+        to.value = try arena.dupe(u8, from.value);
+    }
+    var copy = list;
+    copy.fields = fields;
+    return copy;
+}
+
+/// Give the stream up, unless it has ended, and wake a `sendFramed` that waits
+/// on it. The response's fields are gone with it. Not exported.
+pub fn abandon(c: *Call) void {
+    const sy = c.ch.sync.?;
+    sy.lock();
+    defer sy.unlock();
+    if (!c.ch.session.ended(c.sid)) c.ch.session.cancel(c.sid, .cancel);
+    sy.progress.broadcast(sy.io);
+}
 
 /// One RPC. Send with `sendMessage`/`closeSend`, receive with `receive`
 /// until it returns null, then `finish` for the status. `deinit` always.
@@ -363,7 +487,8 @@ pub const Call = struct {
     response_encoding: compress.Encoding = .identity,
     inflated: ?[]u8 = null,
 
-    /// Borrowed from the session; valid until this call is released.
+    /// Borrowed from the session, which frees it when the stream is reset:
+    /// read it through `initialMetadata`.
     head: ?h2c.Head = null,
     /// The whole response was one HEADERS frame with END_STREAM.
     trailers_only: bool = false,
@@ -373,6 +498,8 @@ pub const Call = struct {
     status: ?Status = null,
     status_message: []const u8 = "",
     status_message_owned: bool = false,
+    /// The code of the RST_STREAM behind an `error.StreamReset`.
+    reset_code: ?http.h2.ErrorCode = null,
 
     /// Release the call. The underlying HTTP/2 stream is released **here**,
     /// not in `finish` — the response header and trailer lists are borrowed
@@ -397,7 +524,10 @@ pub const Call = struct {
         gpa.free(c.read_buf);
         // A call abandoned before its stream ended is a cancellation — the
         // peer is told, rather than left producing into a void.
-        if (c.ch.session.ended(c.sid)) c.ch.session.release(c.sid) else c.ch.session.cancel(c.sid, .cancel);
+        const ch = c.ch;
+        ch.lock();
+        defer ch.unlock();
+        if (ch.session.ended(c.sid)) ch.session.release(c.sid) else ch.session.cancel(c.sid, .cancel);
         c.* = undefined;
     }
 
@@ -426,14 +556,18 @@ pub const Call = struct {
         const wire = packed_msg orelse message;
         var hdr: [frame.header_len]u8 = undefined;
         frame.writeHeader(&hdr, packed_msg != null, @intCast(wire.len));
-        try c.ch.session.sendData(c.sid, &hdr, false);
-        try c.ch.session.sendData(c.sid, wire, end);
+        c.ch.lock();
+        defer c.ch.unlock();
+        c.ch.session.sendData(c.sid, &hdr, false) catch |err| return c.noteReset(err);
+        c.ch.session.sendData(c.sid, wire, end) catch |err| return c.noteReset(err);
     }
 
     /// Half-close the request side with no further message.
     pub fn closeSend(c: *Call) Error!void {
+        c.ch.lock();
+        defer c.ch.unlock();
         if (c.ch.session.sendEnded(c.sid)) return;
-        return c.ch.session.closeSend(c.sid);
+        c.ch.session.closeSend(c.sid) catch |err| return c.noteReset(err);
     }
 
     // ── receive ─────────────────────────────────────────────────────────────
@@ -443,7 +577,11 @@ pub const Call = struct {
     /// call is already over.
     pub fn readHead(c: *Call) Error!void {
         if (c.head != null) return;
-        const head = try c.ch.session.awaitHead(c.sid);
+        const head = head: {
+            c.ch.lock();
+            defer c.ch.unlock();
+            break :head c.ch.session.awaitHead(c.sid) catch |err| return c.noteReset(err);
+        };
         c.head = head;
 
         if (head.status != 200) {
@@ -500,7 +638,11 @@ pub const Call = struct {
                 c.inflated = plain;
                 return plain;
             }
-            const n = try c.ch.session.readBody(c.sid, c.read_buf);
+            const n = n: {
+                c.ch.lock();
+                defer c.ch.unlock();
+                break :n c.ch.session.readBody(c.sid, c.read_buf) catch |err| return c.noteReset(err);
+            };
             if (n == 0) {
                 c.de.endOfStream() catch |e| return c.mapFrameError(e);
                 c.recv_done = true;
@@ -526,15 +668,26 @@ pub const Call = struct {
 
     // ── metadata ────────────────────────────────────────────────────────────
 
-    /// Response header section (initial metadata); null before `readHead`.
+    /// Response header section (initial metadata); null before `readHead`, and
+    /// null again once the server has reset the stream: the session frees the
+    /// section with the stream. What was returned is valid until the next call
+    /// on the stream; copy what is needed longer. So it is on a shared session
+    /// (`Channel.sync`) too: a task that reads for the others only marks the
+    /// stream as reset, and this call's next step frees it. `ClientCall` has
+    /// copies.
     pub fn initialMetadata(c: *const Call) ?hpack.HeaderList {
         const h = c.head orelse return null;
+        c.ch.lock();
+        defer c.ch.unlock();
+        if (!c.ch.session.streams.contains(c.sid)) return null;
         return h.headers;
     }
 
     /// Response trailer section; null for a Trailers-Only response (whose
     /// fields are in `initialMetadata`) and before the stream ends.
     pub fn trailingMetadata(c: *const Call) ?hpack.HeaderList {
+        c.ch.lock();
+        defer c.ch.unlock();
         return c.ch.session.trailers(c.sid);
     }
 
@@ -566,9 +719,16 @@ pub const Call = struct {
 
     // ── internals ───────────────────────────────────────────────────────────
 
+    /// Under the session's lock: the next reset of another stream replaces
+    /// `last_reset_code`.
+    fn noteReset(c: *Call, err: h2c.Error) h2c.Error {
+        if (err == error.StreamReset) c.reset_code = c.ch.session.last_reset_code;
+        return err;
+    }
+
     fn readTrailers(c: *Call) Error!void {
         if (c.status != null) return; // Trailers-Only already resolved it
-        const hl = c.ch.session.trailers(c.sid) orelse return error.MissingStatus;
+        const hl = c.trailingMetadata() orelse return error.MissingStatus;
         const v = findField(hl, "grpc-status") orelse return error.MissingStatus;
         try c.adoptStatus(v, findField(hl, "grpc-message"));
     }
@@ -617,10 +777,10 @@ pub const Call = struct {
         }
         // The details ride in the trailers, or in the head of a Trailers-Only
         // response.
-        const wire = if (c.ch.session.trailers(c.sid)) |hl|
+        const wire = if (c.trailingMetadata()) |hl|
             findField(hl, "grpc-status-details-bin")
-        else if (c.head) |h|
-            h.header("grpc-status-details-bin")
+        else if (c.initialMetadata()) |hl|
+            findField(hl, "grpc-status-details-bin")
         else
             null;
         if (wire) |w| {
@@ -630,7 +790,7 @@ pub const Call = struct {
     }
 };
 
-fn findField(hl: hpack.HeaderList, name: []const u8) ?[]const u8 {
+pub fn findField(hl: hpack.HeaderList, name: []const u8) ?[]const u8 {
     for (hl.fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
     }

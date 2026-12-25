@@ -39,6 +39,9 @@
 //!   zig build interop-protobuf -- --capture     # …and rewrite the fixtures
 //!   zig build interop-protobuf -- --driver P    # non-default reference.py
 //!
+//! `--testee` is another program in the same binary: what the official
+//! conformance suite runs, see `conformance_testee.zig`.
+//!
 //! Needs `python3` with `pip install protobuf`. It does not skip: an absent
 //! reference is a failure here, because running this program IS the request to
 //! consult the reference.
@@ -528,12 +531,18 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var driver: []const u8 = default_driver;
     var scratch: []const u8 = default_scratch;
     var capture = false;
+    var testee = false;
+    var record: ?[]const u8 = null;
 
     var args = init.args.iterate();
     _ = args.skip();
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--capture")) {
             capture = true;
+        } else if (std.mem.eql(u8, a, "--testee")) {
+            testee = true;
+        } else if (std.mem.eql(u8, a, "--record")) {
+            record = args.next() orelse return usage();
         } else if (std.mem.eql(u8, a, "--driver")) {
             driver = args.next() orelse return usage();
         } else if (std.mem.eql(u8, a, "--scratch")) {
@@ -542,6 +551,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             std.debug.print("unknown argument '{s}'\n", .{a});
             return usage();
         }
+    }
+
+    if (testee) {
+        try @import("conformance_testee.zig").run(gpa, io, record);
+        return 0;
     }
 
     var ref = Ref.init(gpa, io, driver, scratch) catch |e| {
@@ -581,6 +595,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 fn usage() u8 {
     std.debug.print(
         \\usage: zig build interop-protobuf -- [--capture] [--driver PATH] [--scratch DIR]
+        \\       interop-protobuf --testee [--record FILE]   (started by the conformance suite's runner)
         \\
     , .{});
     return 2;

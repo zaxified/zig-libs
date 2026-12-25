@@ -13,6 +13,7 @@ const Manager = @import("Manager.zig");
 const Client = @import("Client.zig");
 const storage = @import("storage.zig");
 const jws = @import("jws.zig");
+const x509 = @import("x509.zig");
 const fx = @import("testdata/manager_fixtures.zig");
 
 const testing = std.testing;
@@ -1049,6 +1050,46 @@ test "loadOrCreateAccountKey: generated once, then loaded" {
     try testing.expectEqual(jws.Alg.es384, k3.alg());
     try testing.expectError(error.UnsupportedKeyType, Manager.loadOrCreateAccountKey(&k3, io, testing.allocator, s, "ca-three", .rs256));
     try testing.expectError(error.InvalidKey, Manager.loadOrCreateAccountKey(&k3, io, testing.allocator, s, "../x", .es256));
+}
+
+test "loadOrCreateAccountKey: an ML-DSA key is stored as the PKCS#8 seed form and loads back; a stored key wins over `alg`" {
+    var f: Fixture = undefined;
+    f.init(day0);
+    defer f.deinit();
+    const io = f.threaded.io();
+    const s = f.mem.storage();
+    inline for (.{ jws.Alg.ml_dsa_44, jws.Alg.ml_dsa_65, jws.Alg.ml_dsa_87 }) |alg| {
+        const issuer = "ca-" ++ @tagName(alg);
+        var made: jws.AnyKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&made));
+        try Manager.loadOrCreateAccountKey(&made, io, testing.allocator, s, issuer, alg);
+        try testing.expectEqual(alg, made.alg());
+        try testing.expect(!std.mem.allEqual(u8, &@field(made, @tagName(alg)).seed, 0));
+
+        var path_buf: [storage.max_key_len]u8 = undefined;
+        const pem = try s.load(testing.allocator, Manager.accountKeyPath(&path_buf, issuer));
+        defer testing.allocator.free(pem);
+        try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN PRIVATE KEY-----"));
+        var cert_form: x509.MlDsaKeyPair = undefined; // the same file is a certificate-key PEM
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&cert_form));
+        try x509.mlDsaPrivateKeyFromPem(&cert_form, pem);
+        try testing.expectEqualSlices(u8, &@field(made, @tagName(alg)).seed, &cert_form.seed);
+
+        var back: jws.AnyKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&back));
+        try Manager.loadOrCreateAccountKey(&back, io, testing.allocator, s, issuer, .es256);
+        try testing.expectEqual(alg, back.alg());
+        try testing.expect(back.publicKey().eql(made.publicKey()));
+    }
+    // An EC key stored before stays what it is when the caller asks for ML-DSA.
+    var ec: jws.AnyKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    try Manager.loadOrCreateAccountKey(&ec, io, testing.allocator, s, "ca-old", .es256);
+    var again: jws.AnyKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&again));
+    try Manager.loadOrCreateAccountKey(&again, io, testing.allocator, s, "ca-old", .ml_dsa_65);
+    try testing.expectEqual(jws.Alg.es256, again.alg());
+    try testing.expect(again.publicKey().eql(ec.publicKey()));
 }
 
 /// A storage whose first `load` misses what is there: the window between

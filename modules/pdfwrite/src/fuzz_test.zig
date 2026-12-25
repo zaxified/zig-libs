@@ -7,7 +7,8 @@
 //! bytes. Properties:
 //!   - calls refused and pages given up leave the document whole: its table
 //!     points at every object, every stream has its length and inflates;
-//!   - a third of the documents use the CFF fixture, a font of the other embedding;
+//!   - a third of the documents use the CFF fixture, a font of the other embedding,
+//!     and a sixth a font with kerning pairs; half the texts ask for kerning;
 //!   - `q` and `Q` balance on every page;
 //!   - every object, font and shading that is named exists;
 //!   - a tagged document (a third of them, with tag calls among the rest):
@@ -405,7 +406,8 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     // a third of the documents carry the CFF font: its own embedding path
     const cff = src.index(3) == 0;
     if (cff) mark(.cff_font);
-    const font = try d.addFont(if (cff) tests.fixture_cff else tests.fixture, 0);
+    const paired = !cff and src.index(4) == 0;
+    const font = try d.addFont(if (cff) tests.fixture_cff else if (paired) tests.fixture_kern else tests.fixture, 0);
     var image: ?pdf.ImageId = null;
     var shading: ?pdf.ShadingId = null;
     for (0..src.index(4)) |_| {
@@ -423,7 +425,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
 fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
     switch (src.index(23)) {
         0, 1 => {
-            try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
+            try p.text(.{ .font = font, .size = number(src), .kerning = src.index(2) == 0 }, number(src), number(src), text(src, buf));
             mark(.text);
         },
         2 => try p.line(number(src), number(src), number(src), number(src), .{ .width = number(src), .dash = if (src.index(2) == 0) .{ number(src), number(src) } else null }),
@@ -450,7 +452,7 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
             mark(.bookmark);
         },
         10 => {
-            try p.textRotated(.{ .font = font, .size = number(src) }, number(src), number(src), number(src), text(src, buf));
+            try p.textRotated(.{ .font = font, .size = number(src), .kerning = src.index(2) == 0 }, number(src), number(src), number(src), text(src, buf));
             mark(.text);
         },
         11 => {

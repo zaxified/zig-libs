@@ -68,7 +68,7 @@ unwind out of a sort, so this module returns instead.
 
 | | time | extra memory |
 |---|---|---|
-| `unstable` | `O(n log n)` worst; `O(n)` if sorted or strictly descending | none (≤ 4 KiB of stack) |
+| `unstable` | `O(n log n)` worst; `O(n)` if sorted or strictly descending, near that for a sorted head with a short tail | none (≤ 4 KiB of stack) |
 | `stable` | `O(n log n)` worst; `O(n)` on a few long sorted or strictly descending runs | `gpa`, see above |
 | `stableBuffer` | same | the caller's scratch, ≥ `max(n - n/2, 48)` |
 | `selectNth` | `O(n)` worst (honest comparator) | none |
@@ -85,7 +85,7 @@ Ours ÷ theirs, lower is better (vs Rust by user-mode cycles, vs C++ by wall tim
 | `stable`, random `u64` / 32-byte records | 0.97–1.02× / 0.99–1.00× | 0.34–0.35× / 0.70–0.77× |
 | `stable`, strings | 0.55–0.63× | 0.54–0.60× |
 | `selectNth` (median), random `u64` | 1.03–1.04× | 0.24–0.31× |
-| sorted with a 1 % random tail (`unstable`) | 0.98× | 1.53× |
+| sorted with a 1 % random tail (`unstable`), before the merge of 2026-12-25 that made it about 12× faster | 0.98× | 1.53× |
 | ascending runs of 1 000 (`stable`) | 0.78× | 1.80× |
 
 Against `std` (1 000 random elements, one-off probe): `u64` 7.1 µs vs

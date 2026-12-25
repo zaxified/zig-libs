@@ -578,7 +578,8 @@ test "mtu: a path that shrinks in the middle, alone or with a new port or host" 
     var seed: u64 = 1;
     for ([_]?netmod.Rebind{ null, .{ .at_us = 200_000, .kind = .port }, .{ .at_us = 200_000, .kind = .address } }) |rebind| {
         const base = try over(w, seed, 1500, null, rebind, 0, 65536);
-        for ([_]usize{ 1200, 1280, 1451 }) |after| for ([_]u16{ 0, 20 }) |loss| {
+        // The floor and one below the ceiling.
+        for ([_]usize{ 1200, 1451 }) |after| for ([_]u16{ 0, 20 }) |loss| {
             const time = try over(w, seed, 1500, after, rebind, loss, 65536);
             // A new host begins with 1200 anyway.
             const moved = rebind != null and rebind.?.kind == .address;

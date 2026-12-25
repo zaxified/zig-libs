@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! chartscale — the arithmetic of a chart's axes: round ticks and ends of a
-//! value axis, places of categories, steps of a date axis, stacks and shares.
+//! value axis (linear or logarithmic), places of categories, steps of a date or
+//! time axis, stacks and shares.
 //! No drawing, no text, no allocation.
 //!
 //! Values are `decimal.Decimal` and every tick is exact; `f64` appears only in
@@ -10,8 +11,9 @@
 //! Ported from D3 (ISC, Copyright 2010-2026 Mike Bostock; see NOTICE):
 //! `ticks` from d3-array `src/ticks.js` (commit
 //! 24c015e4d894ee44af6cf6a2cc9e300b1885b0d9), `nice` and `Band` from d3-scale
-//! `src/linear.js`, `src/band.js` (69056cda92e3d1d72ddd68a84f42246da5b1560d),
-//! the date steps from d3-time `src/ticks.js`
+//! `src/linear.js`, `src/band.js`, `src/log.js`, `src/continuous.js`
+//! (69056cda92e3d1d72ddd68a84f42246da5b1560d),
+//! the date and time steps from d3-time `src/ticks.js`
 //! (9831a9355322c09188a50b00665f0a3e984c77ac), `stack` from d3-shape
 //! `src/offset/diverging.js` (48978638595cf677f6e6c0bdf195e132568fca58).
 
@@ -22,13 +24,13 @@ const places_of_raw: i16 = Decimal.scale;
 const datefmt = @import("datefmt");
 
 pub const meta = .{
-    .doc = "The arithmetic of chart axes on exact decimals: round ticks and nice ends (D3's rule), band places of categories, steps and periods of a date axis, stacking with negatives, percent shares that add up to 100.",
+    .doc = "The arithmetic of chart axes on exact decimals: round ticks and nice ends (D3's rule), band places of categories, a logarithmic axis, steps and periods of a date or time axis, stacking with negatives, percent shares that add up to 100.",
     .platform_note = "any",
     .targets = .{ .linux64, .windows },
     .platform = .any,
     .role = .util,
     .concurrency = .reentrant,
-    .model_after = "d3-array ticks, d3-scale linear and band, d3-time ticks, d3-shape stackOffsetDiverging",
+    .model_after = "d3-array ticks, d3-scale linear, log and band, d3-time ticks, d3-shape stackOffsetDiverging",
     .deps = .{ "decimal", "datefmt" },
 };
 
@@ -277,7 +279,72 @@ pub const Linear = struct {
         const t: f64 = difference(v.raw, l.lo.raw) / difference(l.hi.raw, l.lo.raw);
         return l.from + t * (l.to - l.from);
     }
+
+    /// The value at position `x` (d3 `linear.invert`), rounded half away from
+    /// zero to `opts.places` decimal places. A scale with equal ends is `lo`
+    /// everywhere; one of no length (`from == to`) is the middle of the ends.
+    ///
+    /// The value is computed in integers from the float `(x - from) / (to - from)`,
+    /// so the only rounding before the last one is that quotient's. An `x` that is
+    /// not a number (or a scale with such a position) is `error.NotFinite`; a
+    /// value outside a `Decimal` is `error.Overflow`.
+    pub fn invert(l: Linear, x: f64, opts: Invert) error{ NotFinite, Overflow }!Decimal {
+        if (std.math.isNan(x)) return error.NotFinite;
+        var t: f64 = 0.5;
+        if (l.from != l.to) t = (x - l.from) / (l.to - l.from);
+        if (std.math.isNan(t)) return error.NotFinite;
+        if (opts.clamp) t = @min(@max(t, 0), 1);
+        if (!std.math.isFinite(t)) return error.NotFinite;
+        const places: u8 = @min(opts.places orelse ticks(l.lo, l.hi, 10, .{}).places(), places_of_raw);
+        return along(l.lo.raw, @as(i256, l.hi.raw) - l.lo.raw, t, pow10(@intCast(places_of_raw - places)));
+    }
 };
+
+pub const Invert = struct {
+    /// Decimal places of the answer (at most 12). Null: those of the ticks of
+    /// this scale's ends, about ten of them; `axis.step.places()` are those of
+    /// an axis that `nice` made.
+    places: ?u8 = null,
+    /// The position is held between `from` and `to` (d3 `clamp`; off as there).
+    /// The answer may still pass an end that has more places than asked for.
+    clamp: bool = false,
+};
+
+/// `lo + t * range`, rounded half away from zero to a multiple of `unit`.
+/// `t` is finite, `|range| < 2^129`.
+fn along(lo: i128, range: i256, t: f64, unit: i128) error{Overflow}!Decimal {
+    const bits: u64 = @bitCast(t);
+    const biased: u11 = @truncate(bits >> 52);
+    var mantissa: u64 = bits & ((1 << 52) - 1);
+    var exp: i32 = -1074;
+    if (biased != 0) {
+        mantissa |= 1 << 52;
+        exp = @as(i32, biased) - 1075;
+    }
+    // `t * range` is `part * 2^exp`.
+    var part: i512 = @as(i512, range) * mantissa;
+    if (bits >> 63 != 0) part = -part;
+    var down: u32 = 0;
+    if (exp < 0) {
+        down = @intCast(-exp);
+        // Far below the last place: only its sign can still decide a tie.
+        if (down > 300) {
+            down = 300;
+            part = std.math.sign(part);
+        }
+    } else if (part != 0) {
+        if (exp > 200) return error.Overflow;
+        part <<= @intCast(exp);
+    }
+    const total: i512 = (@as(i512, lo) << @intCast(down)) + part;
+    const divisor: i512 = @as(i512, unit) << @intCast(down);
+    var q: i512 = @divTrunc(total, divisor);
+    const rest = total - q * divisor;
+    if (@abs(rest) * 2 >= @abs(divisor)) q += std.math.sign(total);
+    const out = q * unit;
+    if (out < std.math.minInt(i128) or out > std.math.maxInt(i128)) return error.Overflow;
+    return .{ .raw = @intCast(out) };
+}
 
 /// `n` equal places on a length, one for each category (d3 `band`, centred).
 pub const Band = struct {
@@ -309,6 +376,27 @@ pub const Band = struct {
         };
     }
 
+    /// `init` on whole pixels (d3 `scaleBand().rangeRound`): the step is rounded
+    /// down, the width and the first edge to the nearest whole number, and what
+    /// is left over goes outside, `alignment` of it (0..1) before the first band
+    /// (0.5 centres, D3's default; not a number counts as 0.5).
+    pub fn initRound(n: usize, from: f64, to: f64, inner: f64, outer: f64, alignment: f64) Band {
+        const in: f64 = if (inner > 0) @min(inner, 1) else 0;
+        const out: f64 = if (outer > 0) outer else 0;
+        const a: f64 = if (std.math.isNan(alignment)) 0.5 else @min(@max(alignment, 0), 1);
+        const lo = @min(from, to);
+        const length = @max(from, to) - lo;
+        const count: f64 = @floatFromInt(n);
+        const step = @floor(length / @max(1, count - in + out * 2));
+        return .{
+            .step = step,
+            .width = roundHalfUp(step * (1 - in)),
+            .start = roundHalfUp(lo + (length - step * (count - in)) * a),
+            .n = n,
+            .reversed = to < from,
+        };
+    }
+
     /// The lower edge of the band of category `i`.
     pub fn pos(b: Band, i: usize) f64 {
         const k: f64 = if (b.reversed)
@@ -329,10 +417,296 @@ pub const Band = struct {
     }
 };
 
+/// JavaScript's `Math.round`, which D3 uses: halves go up.
+fn roundHalfUp(x: f64) f64 {
+    const down = @floor(x);
+    return if (x - down >= 0.5) down + 1 else down;
+}
+
+// ── logarithmic axis ────────────────────────────────────────────────────────
+
+/// Values `lo`..`hi`, both above zero, on the length `from`..`to` by their
+/// base-10 logarithm (d3 `scaleLog`); either pair may run downwards.
+pub const Log = struct {
+    lo: Decimal,
+    hi: Decimal,
+    from: f64,
+    to: f64,
+
+    /// Where `v` is, also outside the ends; null when `v` or an end is zero or
+    /// less. Equal ends put everything in the middle.
+    pub fn pos(l: Log, v: Decimal) ?f64 {
+        if (v.raw <= 0 or l.lo.raw <= 0 or l.hi.raw <= 0) return null;
+        const low = std.math.log10(l.lo.toFloat());
+        const range = std.math.log10(l.hi.toFloat()) - low;
+        if (range == 0) return l.from + 0.5 * (l.to - l.from);
+        const t = (std.math.log10(v.toFloat()) - low) / range;
+        return l.from + t * (l.to - l.from);
+    }
+};
+
+/// The ticks of a logarithmic axis, every one exact. Made by `logTicks`.
+pub const LogTicks = struct {
+    shape: Shape,
+    /// The ends were given upside down: tick 0 is the greatest.
+    reversed: bool = false,
+
+    pub const Shape = union(enum) {
+        /// 1 to 9 times each power of ten: index `9 * e + k - 1` is `k * 10^e`
+        /// in raw units (`e` 0 is 10^-12).
+        within: struct { first: u32, count: u32 },
+        /// Powers of ten alone, every `step`-th: exponents of the value.
+        powers: struct { first: i16, step: u8, count: u32 },
+        /// A range too narrow for either: the ticks of a plain axis.
+        linear: Step,
+    };
+
+    pub fn count(t: LogTicks) u32 {
+        return switch (t.shape) {
+            .within => |w| w.count,
+            .powers => |p| p.count,
+            .linear => |s| s.count,
+        };
+    }
+
+    /// Tick `i`. An `i` past the last gives the last; zero when there are none.
+    /// A tick made by hand outside a `Decimal` is cut to its limit.
+    pub fn at(t: LogTicks, i: u32) Decimal {
+        const n = t.count();
+        if (n == 0) return .zero;
+        const j = @min(i, n - 1);
+        const k: u32 = if (t.reversed) n - 1 - j else j;
+        switch (t.shape) {
+            .within => |w| {
+                const index = @as(u64, w.first) + k;
+                const e = index / 9;
+                if (e > 38) return .{ .raw = std.math.maxInt(i128) };
+                const v = @mulWithOverflow(@as(i128, @intCast(index % 9 + 1)), pow10(@intCast(e)));
+                return .{ .raw = if (v[1] == 0) v[0] else std.math.maxInt(i128) };
+            },
+            .powers => |p| {
+                const e = @as(i64, p.first) + @as(i64, k) * p.step + places_of_raw;
+                return .{ .raw = pow10(@intCast(std.math.clamp(e, 0, 38))) };
+            },
+            // The linear ticks already run from the given first end.
+            .linear => |s| return s.at(j),
+        }
+    }
+
+    /// Decimal places needed to write tick `i` (ticks of different decades
+    /// need different numbers).
+    pub fn places(t: LogTicks, i: u32) u8 {
+        if (t.shape == .linear) return t.shape.linear.places();
+        var raw = t.at(i).raw;
+        var spare: u8 = 0;
+        while (spare < places_of_raw and raw != 0 and @rem(raw, 10) == 0) : (spare += 1) raw = @divExact(raw, 10);
+        return @intCast(places_of_raw - spare);
+    }
+};
+
+/// The `e` with `10^e <= v < 10^(e+1)`; `v > 0`.
+fn exponentOf(v: i128) u8 {
+    var e: u8 = 0;
+    while (e < 38 and pows[e + 1] <= v) e += 1;
+    return e;
+}
+
+/// The ticks of a logarithmic axis from `lo` to `hi` with about `want` of them
+/// (d3 `scaleLog().ticks`, base 10): under `want` decades, each power of ten
+/// with its 2 to 9 (a plain axis's ticks when that gives fewer than half of
+/// `want`); over that, powers of ten alone, every one, second, fifth, … one.
+/// `want` 0 gives none. `error.NotPositive` for an end of zero or less.
+pub fn logTicks(lo: Decimal, hi: Decimal, want: u32) error{NotPositive}!LogTicks {
+    if (lo.raw <= 0 or hi.raw <= 0) return error.NotPositive;
+    const reversed = hi.raw < lo.raw;
+    const u = @min(lo.raw, hi.raw);
+    const v = @max(lo.raw, hi.raw);
+    const n = @min(want, max_want);
+    if (n == 0) return .{ .shape = .{ .within = .{ .first = 0, .count = 0 } } };
+    const low = exponentOf(u);
+    const high = exponentOf(v);
+    // Fewer than `n` decades: v / u < 10^n (all of a Decimal is under 39).
+    if (n > 38 or v < @as(i256, u) * pow10(@intCast(n))) {
+        var e: u32 = low;
+        var k: u32 = @intCast(@divFloor(u - 1, pows[low]) + 1);
+        if (k == 10) {
+            e += 1;
+            k = 1;
+        }
+        const first = e * 9 + k - 1;
+        const last = @as(u32, high) * 9 + @as(u32, @intCast(@divFloor(v, pows[high]))) - 1;
+        const found: u32 = if (last + 1 > first) last + 1 - first else 0;
+        if (2 * found < n) {
+            return .{ .shape = .{ .linear = ticks(lo, hi, n, .{}) } };
+        }
+        return .{ .shape = .{ .within = .{ .first = first, .count = found } }, .reversed = reversed };
+    }
+    // d3 `ticks(log10 u, log10 v, n)`: the step is chosen by the span in
+    // decades (a float; the ticks themselves are counted in whole exponents).
+    const span = std.math.log10(@as(f64, @floatFromInt(v))) - std.math.log10(@as(f64, @floatFromInt(u)));
+    const bottom: i16 = @as(i16, low) + @intFromBool(u != pows[low]) - places_of_raw;
+    const top: i16 = @as(i16, high) - places_of_raw;
+    var around = n;
+    while (true) {
+        const raw_step = span / @as(f64, @floatFromInt(around));
+        const power = @floor(std.math.log10(raw_step));
+        const ratio = raw_step / std.math.pow(f64, 10, power);
+        const factor: u8 = if (ratio >= std.math.sqrt(50.0)) 10 else if (ratio >= std.math.sqrt(10.0)) 5 else if (ratio >= std.math.sqrt(2.0)) 2 else 1;
+        // At least one decade per tick wanted, so `power` is 0 or 1.
+        const step: i16 = @as(i16, factor) * (if (power >= 1) @as(i16, 10) else 1);
+        const first = -@divFloor(-bottom, step);
+        const last = @divFloor(top, step);
+        if (last < first and around == 1) {
+            around = 2;
+            continue;
+        }
+        return .{
+            .shape = .{ .powers = .{
+                .first = first * step,
+                .step = @intCast(step),
+                .count = @intCast(@max(0, last - first + 1)),
+            } },
+            .reversed = reversed,
+        };
+    }
+}
+
+// ── time axis, finer than a day ─────────────────────────────────────────────
+
+pub const ClockUnit = enum { second, minute, hour };
+
+/// Every `every`-th `unit`, counted from midnight: a tick each 15 minutes, each
+/// 6 hours. 0 counts as 1.
+pub const ClockStep = struct { unit: ClockUnit, every: u8 };
+
+fn unitSeconds(unit: ClockUnit) u32 {
+    return switch (unit) {
+        .second => 1,
+        .minute => 60,
+        .hour => 3600,
+    };
+}
+
+fn daySecond(d: Date) error{InvalidDate}!i64 {
+    const day = try dayNumber(d);
+    if (d.hour > 23 or d.minute > 59 or d.second > 59 or d.nanosecond > 999_999_999) return error.InvalidDate;
+    return day * 86400 + d.hour * 3600 + d.minute * 60 + d.second;
+}
+
+/// The seconds of `d` since 1970-01-01 00:00 of the same clock, exactly, with
+/// the nanoseconds: the value of a time on a `Linear` axis.
+pub fn seconds(d: Date) error{InvalidDate}!Decimal {
+    const s = try daySecond(d);
+    return .{ .raw = @as(i128, s) * Decimal.scale_factor + @as(i128, d.nanosecond) * 1000 };
+}
+
+/// The step between the labels of a time axis from `from` to `to` with about
+/// `want` labels (d3 `timeTicks` below a day): 1, 5, 15 or 30 seconds or
+/// minutes, 1, 3, 6 or 12 hours, nothing finer than `finest`. Null when a day
+/// or more fits better: then this is a date axis (`dateStep`). `want` 0 counts
+/// as 1. The times are the caller's own clock, without a zone.
+pub fn clockStep(from: Date, to: Date, want: u32, finest: ClockUnit) error{InvalidDate}!?ClockStep {
+    const a = try daySecond(from);
+    const b = try daySecond(to);
+    const n: f64 = @floatFromInt(std.math.clamp(want, 1, max_want));
+    const target = @as(f64, @floatFromInt(@abs(b - a))) / n;
+
+    const table = [_]ClockStep{
+        .{ .unit = .second, .every = 1 },  .{ .unit = .second, .every = 5 },  .{ .unit = .second, .every = 15 },
+        .{ .unit = .second, .every = 30 }, .{ .unit = .minute, .every = 1 },  .{ .unit = .minute, .every = 5 },
+        .{ .unit = .minute, .every = 15 }, .{ .unit = .minute, .every = 30 }, .{ .unit = .hour, .every = 1 },
+        .{ .unit = .hour, .every = 3 },    .{ .unit = .hour, .every = 6 },    .{ .unit = .hour, .every = 12 },
+    };
+    var before: ?ClockStep = null;
+    var before_length: f64 = 0;
+    for (table) |e| {
+        if (@backingInt(e.unit) < @backingInt(finest)) continue;
+        const length: f64 = @floatFromInt(unitSeconds(e.unit) * e.every);
+        if (length > target) {
+            const p = before orelse return e;
+            return if (target / before_length < length / target) p else e;
+        }
+        before = e;
+        before_length = length;
+    }
+    // Between the longest step and a day.
+    if (target < 86400 and target / before_length < 86400 / target) return before;
+    return null;
+}
+
+pub const ClockTicks = struct {
+    /// Index of the next tick: days since 1970 times the ticks of a day, and
+    /// the tick within the day.
+    index: i64,
+    left: u32,
+    /// Seconds of the step.
+    step: u32,
+    down: bool,
+
+    fn perDay(step: u32) i64 {
+        return @divFloor(86399, @as(i64, step)) + 1;
+    }
+
+    /// Ticks still to come.
+    pub fn count(it: ClockTicks) u32 {
+        return it.left;
+    }
+
+    pub fn next(it: *ClockTicks) ?Date {
+        if (it.left == 0) return null;
+        const step = @max(1, it.step);
+        const per = perDay(step);
+        var d = datefmt.epochDayToYmd(@divFloor(it.index, per));
+        const second: i64 = @mod(it.index, per) * step;
+        const s: u32 = @intCast(second);
+        d.hour = s / 3600;
+        d.minute = s / 60 % 60;
+        d.second = s % 60;
+        it.left -= 1;
+        if (it.left != 0) it.index += if (it.down) -1 else 1;
+        return d;
+    }
+};
+
+/// The instants of `step` from `from` to `to`, both included (d3 `timeTicks`):
+/// whole multiples of the step counted from midnight; downwards when `to` is
+/// earlier. `error.TooMany` above `max_periods`.
+pub fn clockTicks(from: Date, to: Date, step: ClockStep) error{ InvalidDate, TooMany }!ClockTicks {
+    var a = try daySecond(from);
+    var b = try daySecond(to);
+    var an = from.nanosecond;
+    var bn = to.nanosecond;
+    const down = b < a or (b == a and bn < an);
+    if (down) {
+        std.mem.swap(i64, &a, &b);
+        std.mem.swap(u32, &an, &bn);
+    }
+    const s: u32 = @as(u32, @max(1, step.every)) * unitSeconds(step.unit);
+    const per = ClockTicks.perDay(s);
+    // The last tick at or before `t`.
+    const upTo = struct {
+        fn f(t: i64, len: u32, ticks_of_day: i64) i64 {
+            return @divFloor(t, 86400) * ticks_of_day + @divFloor(@mod(t, 86400), len);
+        }
+    }.f;
+    // A fraction of a second past `a` is past a tick on `a`.
+    const first = upTo(a - @intFromBool(an == 0), s, per) + 1;
+    const last = upTo(b, s, per);
+    const apart = last - first + 1;
+    if (apart > max_periods) return error.TooMany;
+    return .{
+        .index = if (down) last else first,
+        .left = @intCast(@max(0, apart)),
+        .step = s,
+        .down = down,
+    };
+}
+
 // ── date axis ───────────────────────────────────────────────────────────────
 
-/// A day of the proleptic Gregorian calendar; only year, month and day are
-/// read, and the year must be 1..9999.
+/// A day of the proleptic Gregorian calendar; year, month and day are
+/// read (and the time of day by the clock functions), and the year must be
+/// 1..9999.
 pub const Date = datefmt.DateParts;
 
 pub const Span = enum { day, week, month, quarter, year };

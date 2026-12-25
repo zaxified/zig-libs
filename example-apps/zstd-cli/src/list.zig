@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! `zstd --list`: a port of libzstd 1.5.7's `FIO_listMultipleFiles`
+//! `zstd --list`: a port of libzstd 1.6.0's `FIO_listMultipleFiles`
 //! (`programs/fileio.c`). Walks the frame and block headers without
 //! decoding, as the C command does with `fread`/`fseek` -- here with
 //! positional reads, a seek being just a new offset (and, as with `fseek`,
@@ -91,6 +91,8 @@ fn analyzeFrames(io: std.Io, info: *FileInfo, f: File) InfoError {
             }
             info.num_actual_frames += 1;
         } else if (magic & 0xFFFFFFF0 == 0x184D2A50) {
+            // the minimum header check above lets six or seven bytes through
+            if (n < 8) return fail(.truncated_input, "Error: reached end of file with incomplete skippable frame", .{});
             const frame_size = std.mem.readInt(u32, hb[4..8], .little);
             pos = pos - n + 8 + frame_size;
             info.num_skippable_frames += 1;

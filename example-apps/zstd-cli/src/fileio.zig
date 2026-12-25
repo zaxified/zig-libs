@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! File handling of the `zstd` command: a port of libzstd 1.5.7's
+//! File handling of the `zstd` command: a port of libzstd 1.6.0's
 //! `programs/fileio.c` (`FIO_*`) onto `zig-libs`' zstd module and `std.Io`.
 //!
 //! Compression drives `zstd.Stream` with the plan the C command uses
@@ -15,6 +15,7 @@
 //! lzma and lz4), sparse output, asynchronous I/O.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zstd = @import("zstd");
 const disp = @import("display.zig");
 const util = @import("util.zig");
@@ -53,8 +54,8 @@ pub const Prefs = struct {
     /// Decompression window limit in bytes (`--memory`), 0 until resolved.
     mem_limit: u32 = 0,
     nb_workers: u32 = 1,
-    /// `ZSTD_c_jobSize` (`-B#`).
-    block_size: u32 = 0,
+    /// `ZSTD_c_jobSize` (`--jobsize`, `-B#`).
+    job_size: u32 = 0,
     overlap_log: ?u32 = null,
     ldm: bool = false,
     ldm_hash_log: u32 = 0,
@@ -171,6 +172,7 @@ pub fn strerror(e: anyerror) []const u8 {
         .{ "ReadOnlyFileSystem", "Read-only file system" },
         .{ "SymLinkLoop", "Too many levels of symbolic links" },
         .{ "NameTooLong", "File name too long" },
+        .{ "PathAlreadyExists", "File exists" },
         .{ "FileBusy", "Text file busy" },
         .{ "DeviceBusy", "Device or resource busy" },
         .{ "BrokenPipe", "Broken pipe" },
@@ -203,18 +205,135 @@ fn sameFile(a: File.Stat, b: File.Stat) bool {
     return a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.kind == b.kind;
 }
 
-/// `FIO_removeFile`: only a regular file, and quietly nothing otherwise.
-fn removeFile(env: Env, name: []const u8) bool {
-    const st = stat(env, name) orelse {
-        disp.at(2, "zstd: Failed to stat {s} while trying to remove it\n", .{name});
+/// `UTIL_openParentDir`: the directory a path's last component is resolved
+/// in, opened when the file is first touched, so that a directory renamed or
+/// replaced meanwhile does not redirect the open, the overwrite or the
+/// removal elsewhere. Unbound (the working directory and the whole path) when
+/// the directory cannot be opened.
+const Parent = struct {
+    dir: Io.Dir,
+    name: []const u8,
+    /// The path up to and including its last `/`.
+    prefix: []const u8,
+    bound: bool,
+    owned: bool,
+
+    fn unbound(path: []const u8) Parent {
+        return .{ .dir = Io.Dir.cwd(), .name = path, .prefix = "", .bound = false, .owned = false };
+    }
+
+    /// `ref`'s directory is shared when the two paths name it alike.
+    fn open(io: Io, path: []const u8, ref: ?Parent) Parent {
+        const cut = if (std.mem.findScalarLast(u8, path, '/')) |i| i + 1 else 0;
+        const base = path[cut..];
+        const prefix = path[0..cut];
+        if (base.len == 0) return unbound(path);
+        if (ref) |r| if (r.bound and std.mem.eql(u8, r.prefix, prefix))
+            return .{ .dir = r.dir, .name = base, .prefix = prefix, .bound = true, .owned = false };
+        const d = Io.Dir.cwd().openDir(io, if (cut == 0) "." else prefix, .{}) catch return unbound(path);
+        return .{ .dir = d, .name = base, .prefix = prefix, .bound = true, .owned = true };
+    }
+
+    fn close(p: Parent, io: Io) void {
+        if (p.owned) p.dir.close(io);
+    }
+
+    fn stat(p: Parent, io: Io) ?File.Stat {
+        return p.dir.statFile(io, p.name, .{}) catch null;
+    }
+
+    fn isLink(p: Parent, io: Io) bool {
+        const st = p.dir.statFile(io, p.name, .{ .follow_symlinks = false }) catch return false;
+        return st.kind == .sym_link;
+    }
+};
+
+/// `UTIL_isFileDescriptorPipe`: a process substitution's path.
+pub fn isFdPath(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "/dev/fd/") or std.mem.startsWith(u8, name, "/proc/self/fd/");
+}
+
+/// `FIO_removeFile`: only a regular file, and quietly nothing otherwise. With
+/// `expected` (the file actually opened or created), only that one; true when
+/// removed or refused.
+fn removeFile(env: Env, at: Parent, path: []const u8, expected: ?File.Stat) bool {
+    const st = at.stat(env.io) orelse {
+        disp.at(2, "zstd: Failed to stat {s} while trying to remove it\n", .{path});
         return true;
     };
     if (st.kind != .file) {
-        disp.at(2, "zstd: Refusing to remove non-regular file {s}\n", .{name});
+        disp.at(2, "zstd: Refusing to remove non-regular file {s}\n", .{path});
         return true;
     }
-    Io.Dir.cwd().deleteFile(env.io, name) catch return false;
+    if (expected) |e| if (e.inode != st.inode) {
+        disp.at(1, "zstd: {s} changed while processing -- ignored for removal\n", .{path});
+        return true;
+    };
+    at.dir.deleteFile(env.io, at.name) catch return false;
     return true;
+}
+
+// ------------------------------------------------------------- interrupt
+
+/// Ctrl-C removes the output being written (`INThandler`); Linux only.
+const interruptible = builtin.os.tag == .linux;
+
+/// What the handler removes. Written only while `armed` is false, and only
+/// for an output of the command's own: a regular file it has just opened.
+var artefact_dir: std.posix.fd_t = undefined;
+var artefact_name: [std.posix.PATH_MAX:0]u8 = undefined;
+var artefact_inode: u64 = undefined;
+var armed: std.atomic.Value(bool) = .init(false);
+
+/// The handler: async-signal-safe calls only. The name is removed only while
+/// it is still the file that was opened.
+fn onInterrupt(_: std.os.linux.SIG) callconv(.c) void {
+    const linux = std.os.linux;
+    setInterrupt(linux.SIG.IGN);
+    if (armed.load(.acquire)) {
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(artefact_dir, &artefact_name, linux.AT.SYMLINK_NOFOLLOW, .{ .INO = true }, &st);
+        if (linux.errno(rc) == .SUCCESS and st.ino == artefact_inode)
+            _ = linux.unlinkat(artefact_dir, &artefact_name, 0);
+    }
+    _ = linux.write(2, "\n", 1);
+    linux.exit_group(2);
+}
+
+fn setInterrupt(handler: ?std.os.linux.Sigaction.handler_fn) void {
+    const linux = std.os.linux;
+    const act: linux.Sigaction = .{ .handler = .{ .handler = handler }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(.INT, &act, null);
+}
+
+/// `addHandler`: `name` in `at` is the output just opened, `id` its stat.
+fn arm(at: Parent, id: File.Stat) void {
+    if (!interruptible) return;
+    if (id.kind != .file or at.name.len >= artefact_name.len) return;
+    @memcpy(artefact_name[0..at.name.len], at.name);
+    artefact_name[at.name.len] = 0;
+    artefact_dir = at.dir.handle;
+    artefact_inode = id.inode;
+    armed.store(true, .release);
+    setInterrupt(onInterrupt);
+}
+
+/// `clearHandler`: idempotent.
+fn disarm() void {
+    if (!interruptible) return;
+    if (!armed.load(.monotonic)) return;
+    setInterrupt(std.os.linux.SIG.DFL);
+    armed.store(false, .release);
+}
+
+/// Ctrl-C held back from this thread between creating an output and arming
+/// the handler for it.
+fn holdInterrupt(hold: bool) void {
+    if (!interruptible) return;
+    const linux = std.os.linux;
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, .INT);
+    _ = linux.sigprocmask(if (hold) linux.SIG.BLOCK else linux.SIG.UNBLOCK, &set, null);
 }
 
 // ------------------------------------------------------------ input side
@@ -236,25 +355,37 @@ const Src = struct {
     }
 };
 
-/// `FIO_openSrcFile`.
-fn openSrc(env: Env, prefs: *const Prefs, name: []const u8) ?Src {
+/// `FIO_openSrcFile`. The metadata kept is the opened file's.
+fn openSrc(env: Env, prefs: *const Prefs, at: Parent, name: []const u8) ?Src {
     if (isStdin(name)) {
         disp.at(4, "Using stdin for input \n", .{});
         return .{ .file = File.stdin(), .owned = false, .st = null };
     }
-    const st = Io.Dir.cwd().statFile(env.io, name, .{}) catch |e| {
+    const st = at.dir.statFile(env.io, at.name, .{}) catch |e| {
         disp.at(1, "zstd: can't stat {s} : {s} -- ignored \n", .{ name, strerror(e) });
         return null;
     };
-    if (st.kind != .file and st.kind != .named_pipe and !(prefs.allow_block_devices and st.kind == .block_device)) {
+    if (st.kind != .file and st.kind != .named_pipe and !isFdPath(name) and
+        !(prefs.allow_block_devices and st.kind == .block_device))
+    {
         disp.at(1, "zstd: {s} is not a regular file -- ignored \n", .{name});
         return null;
     }
-    const f = Io.Dir.cwd().openFile(env.io, name, .{}) catch |e| {
+    const f = at.dir.openFile(env.io, at.name, .{}) catch |e| {
         disp.at(1, "zstd: {s}: {s} \n", .{ name, strerror(e) });
         return null;
     };
-    return .{ .file = f, .owned = true, .st = st };
+    const opened = f.stat(env.io) catch |e| {
+        disp.at(1, "zstd: can't stat open file {s} : {s} -- ignored \n", .{ name, strerror(e) });
+        f.close(env.io);
+        return null;
+    };
+    if (opened.inode != st.inode) {
+        disp.at(1, "zstd: {s} changed while opening -- ignored\n", .{name});
+        f.close(env.io);
+        return null;
+    }
+    return .{ .file = f, .owned = true, .st = opened };
 }
 
 /// The read side of `AIO_ReadPool`: a buffer of loaded bytes that
@@ -317,6 +448,9 @@ const Dst = struct {
     owned: bool,
     w: File.Writer,
     written: u64 = 0,
+    /// The file this opened, as it was then: only that one is removed after
+    /// a failure. Null for stdout.
+    id: ?File.Stat = null,
 
     fn write(d: *Dst, bytes: []const u8) void {
         if (bytes.len >= direct_write_min) {
@@ -337,14 +471,17 @@ const Dst = struct {
     /// then `UTIL_utime` once nothing more is written); false on a write
     /// error.
     fn close(d: *Dst, io: Io, st: ?File.Stat) bool {
-        d.w.interface.flush() catch return false;
-        if (st) |s| {
+        const flushed = d.w.interface.flush();
+        disarm();
+        flushed catch return false;
+        // a pipe or a device given as the output keeps its own
+        if (st) |s| if (d.id != null and d.id.?.kind == .file) {
             d.file.setPermissions(io, .fromMode(s.permissions.toMode() & 0o7777)) catch {};
             d.file.setTimestamps(io, .{
                 .access_timestamp = .init(s.atime),
                 .modify_timestamp = .{ .new = s.mtime },
             }) catch {};
-        }
+        };
         if (d.owned) d.file.close(io);
         return true;
     }
@@ -354,8 +491,11 @@ var dst_buf: [1 << 20]u8 = undefined;
 
 /// `FIO_openDstFile`. `mode`: `DEFAULT_FILE_PERMISSIONS` (0666) or, when
 /// the source's permissions will be copied afterwards,
-/// `TEMPORARY_FILE_PERMISSIONS` (0600).
-fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, src_name: ?[]const u8, dst_name: []const u8, mode: std.posix.mode_t) ?Dst {
+/// `TEMPORARY_FILE_PERMISSIONS` (0600). `src_st` is the opened source's.
+/// A new file is created exclusively, so output never goes through a
+/// symbolic link to a file that is not there yet.
+/// `own`: the output of one input, removed on Ctrl-C.
+fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, at: Parent, src_st: ?File.Stat, dst_name: []const u8, mode: std.posix.mode_t, own: bool) ?Dst {
     if (prefs.test_mode) return null;
     if (isStdout(dst_name)) {
         disp.at(4, "Using stdout for output \n", .{});
@@ -366,20 +506,13 @@ fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, src_name: ?[]const u8
         const f = File.stdout();
         return .{ .file = f, .owned = false, .w = f.writerStreaming(env.io, &dst_buf) };
     }
-    if (src_name) |s| {
-        if (!isStdin(s)) {
-            if (stat(env, s)) |a| if (stat(env, dst_name)) |b| if (sameFile(a, b)) {
-                disp.at(1, "zstd: Refusing to open an output file which will overwrite the input file \n", .{});
-                return null;
-            };
-        }
-    }
-    const is_reg_file = if (stat(env, dst_name)) |st| st.kind == .file else false;
-    if (sparse == 1 and !is_reg_file) {
-        sparse = 0;
-        disp.at(4, "Sparse File Support is disabled when output is not a file \n", .{});
-    }
-    if (stat(env, dst_name)) |st| if (st.kind == .file) {
+    var existing = at.stat(env.io);
+    if (src_st) |a| if (existing) |b| if (sameFile(a, b)) {
+        disp.at(1, "zstd: Refusing to open an output file which will overwrite the input file \n", .{});
+        return null;
+    };
+    // a dangling symbolic link counts as an existing file
+    if (if (existing) |st| st.kind == .file else at.isLink(env.io)) {
         if (std.mem.eql(u8, dst_name, nulmark))
             fatal(40, "{s} is unexpectedly categorized as a regular file", .{dst_name});
         if (!prefs.overwrite) {
@@ -391,13 +524,56 @@ fn openDst(env: Env, ctx: *const Ctx, prefs: *const Prefs, src_name: ?[]const u8
             if (requireConfirmation(env, "overwrite (y/n) ? ", "Not overwritten  \n", "yY", ctx.has_stdin_input))
                 return null;
         }
-        _ = removeFile(env, dst_name);
+        if (existing != null) {
+            if (removeFile(env, at, dst_name, null)) existing = null;
+        } else {
+            at.dir.deleteFile(env.io, at.name) catch {}; // dangling link
+        }
+    }
+    var failure: ?anyerror = null;
+    // not held across the open of a pipe, which waits for its reader
+    const hold = own and (existing == null or existing.?.kind == .file);
+    if (hold) holdInterrupt(true);
+    defer if (hold) holdInterrupt(false);
+    const opened: ?File = open: {
+        const perms: File.Permissions = .fromMode(mode);
+        const st = existing orelse break :open at.dir.createFile(env.io, at.name, .{ .permissions = perms, .exclusive = true }) catch |e| {
+            failure = e;
+            break :open null;
+        };
+        // a regular file that could not be removed, or not a regular file
+        // (/dev/null, a pipe), opened as it is
+        if (st.kind == .file) break :open at.dir.createFile(env.io, at.name, .{ .permissions = perms }) catch |e| {
+            failure = e;
+            break :open null;
+        };
+        const f = at.dir.openFile(env.io, at.name, .{ .mode = .write_only }) catch |e| {
+            failure = e;
+            break :open null;
+        };
+        // replaced by a regular file since it was checked: not written into
+        if (f.stat(env.io) catch null) |now_st| if (now_st.kind == .file) {
+            f.close(env.io);
+            failure = error.PathAlreadyExists;
+            break :open null;
+        };
+        break :open f;
     };
-    const f = Io.Dir.cwd().createFile(env.io, dst_name, .{ .permissions = .fromMode(mode) }) catch |e| {
-        disp.at(1, "zstd: {s}: {s}\n", .{ dst_name, strerror(e) });
+    const id: ?File.Stat = if (opened) |f| f.stat(env.io) catch null else null;
+    if (own) if (id) |st| arm(at, st);
+    if (sparse == 1 and !(id != null and id.?.kind == .file)) {
+        sparse = 0;
+        disp.at(4, "Sparse File Support is disabled when output is not a file \n", .{});
+    }
+    const f = opened orelse {
+        if (isFdPath(dst_name)) {
+            disp.at(1, "zstd: error: no output specified (use -o or -c). \n", .{});
+        } else {
+            disp.at(1, "zstd: {s}: {s}\n", .{ dst_name, strerror(failure.?) });
+        }
         return null;
     };
-    return .{ .file = f, .owned = true, .w = f.writerStreaming(env.io, &dst_buf) };
+    return .{ .file = f, .owned = true, .w = f.writerStreaming(env.io, &dst_buf), .id = id };
 }
 
 /// `UTIL_requireUserConfirmation`: true = abort.
@@ -463,7 +639,8 @@ fn adjustMemLimitForPatchFrom(prefs: *Prefs, dict_size: u64, max_src_size: u64) 
 /// long-distance matching when the level's tables do not reach that far.
 fn adjustParamsForPatchFrom(prefs: *Prefs, cp: *CParams, dict_size: u64, max_src_size: u64, level: i32) void {
     const L = zstd.limits;
-    const file_window_log = highbit64(max_src_size) + 1;
+    // an empty source only needs the smallest window
+    const file_window_log = if (max_src_size == 0) L.window_log_min else highbit64(max_src_size) + 1;
     const d = zstd.getCParams(level, max_src_size, dict_size);
     adjustMemLimitForPatchFrom(prefs, dict_size, max_src_size);
     if (file_window_log > L.window_log_max)
@@ -555,7 +732,7 @@ pub const CRess = struct {
             .enable_dedicated_dict_search = true,
             // libzstd clamps these two where the module refuses them
             .nb_workers = @min(prefs.nb_workers, zstd.limits.nb_workers_max),
-            .job_size = @min(prefs.block_size, zstd.limits.job_size_max),
+            .job_size = @min(prefs.job_size, zstd.limits.job_size_max),
             .rsyncable = prefs.rsyncable,
         };
         // libzstd clamps the overlap log where the module refuses it
@@ -881,14 +1058,16 @@ fn compressInternal(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, dst:
 }
 
 /// `FIO_compressFilename_dstFile`: 0 ok, 1 failed.
-fn compressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, dst_name: []const u8, src: Src, src_name: []const u8) u1 {
+fn compressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, src_dir: Parent, dst_name: []const u8, src: Src, src_name: []const u8) u1 {
     if (ress.shared) |d| {
         compressInternal(env, ctx, prefs, ress, d, dst_name, src, src_name);
         return 0;
     }
     const transfer = !isStdin(src_name) and !isStdout(dst_name) and src.st != null and src.st.?.kind == .file;
     disp.at(6, "FIO_compressFilename_dstFile: opening dst: {s} \n", .{dst_name});
-    var dst = openDst(env, ctx, prefs, src_name, dst_name, if (transfer) 0o600 else 0o666) orelse
+    const at: Parent = if (isStdout(dst_name)) .unbound(dst_name) else .open(env.io, dst_name, src_dir);
+    defer at.close(env.io);
+    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666, true) orelse
         return if (prefs.test_mode) blk: {
             compressInternal(env, ctx, prefs, ress, null, dst_name, src, src_name);
             break :blk 0;
@@ -900,7 +1079,7 @@ fn compressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, dst_n
         disp.at(1, "zstd: {s}: {s} \n", .{ dst_name, "Input/output error" });
         result = 1;
     }
-    if (result != 0 and !isStdout(dst_name)) _ = removeFile(env, dst_name);
+    if (result != 0 and dst.id != null) _ = removeFile(env, at, dst_name, dst.id);
     return result;
 }
 
@@ -946,11 +1125,13 @@ fn compressSrcFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *CRess, dst_n
         disp.at(4, "File is already compressed : {s} \n", .{src_name});
         return 0;
     }
-    const src = openSrc(env, prefs, src_name) orelse return 1;
-    const result = compressDstFile(env, ctx, prefs, ress, dst_name, src, src_name);
+    const at: Parent = if (isStdin(src_name)) .unbound(src_name) else .open(env.io, src_name, null);
+    defer at.close(env.io);
+    const src = openSrc(env, prefs, at, src_name) orelse return 1;
+    const result = compressDstFile(env, ctx, prefs, ress, at, dst_name, src, src_name);
     src.close(env.io);
     if (prefs.remove_src and result == 0 and !isStdin(src_name)) {
-        if (!removeFile(env, src_name)) fatal(1, "zstd: {s}: {s}", .{ src_name, "Operation not permitted" });
+        if (!removeFile(env, at, src_name, src.st)) fatal(1, "zstd: {s}: {s}", .{ src_name, "Operation not permitted" });
     }
     return result;
 }
@@ -992,6 +1173,13 @@ fn multiFilesConcatWarning(env: Env, ctx: *const Ctx, prefs: *Prefs, out_name: [
     return requireConfirmation(env, "Proceed? (y/n): ", "Aborting...", "yY", ctx.has_stdin_input);
 }
 
+/// The one output of several inputs (`-o`, `-c`).
+fn openShared(env: Env, ctx: *const Ctx, prefs: *const Prefs, name: []const u8) ?Dst {
+    const at: Parent = if (isStdout(name)) .unbound(name) else .open(env.io, name, null);
+    defer at.close(env.io);
+    return openDst(env, ctx, prefs, at, null, name, 0o666, false);
+}
+
 /// `FIO_compressMultipleFilenames`.
 pub fn compressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []const u8, mirror_root: ?[]const u8, out_dir: ?[]const u8, out_name: ?[]const u8, suffix: []const u8, dict_name: ?[]const u8, level: i32, cp: CParams) u1 {
     var ress: CRess = .init(env, prefs, dict_name, largestFileSize(env, names[0..ctx.nb_files_total]), level, cp);
@@ -999,7 +1187,7 @@ pub fn compressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []con
     var err: u1 = 0;
     if (out_name) |o| {
         if (multiFilesConcatWarning(env, ctx, prefs, o)) return 1;
-        var dst = openDst(env, ctx, prefs, null, o, 0o666);
+        var dst = openShared(env, ctx, prefs, o);
         if (dst == null and !prefs.test_mode) {
             err = 1;
         } else {
@@ -1016,6 +1204,12 @@ pub fn compressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []con
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         if (mirror_root) |root| util.mirrorSourceFilesDirectories(env, arena, names[0..ctx.nb_files_total], root);
+        if (out_dir != null and mirror_root == null) {
+            const included = arena.alloc(?[]const u8, ctx.nb_files_total) catch fatal(74, "not enough memory for includedNamesTable", .{});
+            for (names[0..ctx.nb_files_total], included) |n, *i|
+                i.* = if (prefs.exclude_compressed and isCompressedFile(n)) null else n;
+            if (checkFilenameCollisions(arena, included)) return 1;
+        }
         while (ctx.curr_file_idx < ctx.nb_files_total) : (ctx.curr_file_idx += 1) {
             const src_name = names[ctx.curr_file_idx];
             var dir = out_dir;
@@ -1032,7 +1226,6 @@ pub fn compressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []con
             if (status == 0) ctx.nb_files_processed += 1;
             err |= status;
         }
-        if (out_dir != null) checkFilenameCollisions(env.gpa, names[0..ctx.nb_files_total]);
     }
     if (ctx.multiSummary()) {
         const hi = disp.hrs(ctx.total_in);
@@ -1077,22 +1270,30 @@ fn fromOutDir(src_name: []const u8, out_dir: ?[]const u8) [3][]const u8 {
     return .{ d, if (d[d.len - 1] == '/') "" else "/", base };
 }
 
-/// `FIO_checkFilenameCollisions`: a warning for each file name (the part
-/// after the last `/`) met twice, in sorted order.
-fn checkFilenameCollisions(gpa: std.mem.Allocator, names: []const []const u8) void {
-    const sorted = gpa.alloc([]const u8, names.len) catch {
-        disp.at(1, "Allocation error during filename collision checking \n", .{});
-        return;
+/// `FIO_checkFilenameCollisions`: true when two of the names (null: skipped)
+/// have the same file name, the part after the last `/`; each such pair is
+/// reported, in sorted order.
+fn checkFilenameCollisions(arena: std.mem.Allocator, names: []const ?[]const u8) bool {
+    const sorted = arena.alloc([]const u8, names.len) catch fatal(1, "Allocation error during filename collision checking", .{});
+    var count: usize = 0;
+    for (names) |name| if (name) |n| {
+        sorted[count] = if (std.mem.findScalarLast(u8, n, '/')) |i| n[i + 1 ..] else n;
+        count += 1;
     };
-    defer gpa.free(sorted);
-    for (names, sorted) |n, *s| s.* = if (std.mem.findScalarLast(u8, n, '/')) |i| n[i + 1 ..] else n;
-    std.mem.sort([]const u8, sorted, {}, struct {
+    if (count < 2) return false;
+    std.mem.sort([]const u8, sorted[0..count], {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lt);
-    for (sorted[1..], 0..) |n, k| if (std.mem.eql(u8, sorted[k], n))
-        disp.at(2, "WARNING: Two files have same filename: {s}\n", .{sorted[k]});
+    var collision = false;
+    for (sorted[1..count], 0..) |n, k| if (std.mem.eql(u8, sorted[k], n)) {
+        disp.at(1, "zstd: {s}: multiple input files map to the same output file name\n", .{n});
+        collision = true;
+    };
+    if (collision)
+        disp.at(1, "zstd: no files were processed; --output-dir-mirror can preserve the input directory structure\n", .{});
+    return collision;
 }
 
 // ---------------------------------------------------------- decompression
@@ -1277,18 +1478,20 @@ fn decompressFrames(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *DRess, src:
 }
 
 /// `FIO_decompressDstFile`.
-fn decompressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *DRess, dst_name: []const u8, src: Src, src_name: []const u8) u1 {
+fn decompressDstFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *DRess, src_dir: Parent, dst_name: []const u8, src: Src, src_name: []const u8) u1 {
     if (ress.shared != null or prefs.test_mode) {
         return decompressFrames(env, ctx, prefs, ress, src, ress.shared, dst_name, src_name);
     }
     const transfer = !isStdin(src_name) and !isStdout(dst_name) and src.st != null and src.st.?.kind == .file;
-    var dst = openDst(env, ctx, prefs, src_name, dst_name, if (transfer) 0o600 else 0o666) orelse return 1;
+    const at: Parent = if (isStdout(dst_name)) .unbound(dst_name) else .open(env.io, dst_name, src_dir);
+    defer at.close(env.io);
+    var dst = openDst(env, ctx, prefs, at, src.st, dst_name, if (transfer) 0o600 else 0o666, true) orelse return 1;
     var result = decompressFrames(env, ctx, prefs, ress, src, &dst, dst_name, src_name);
     if (!dst.close(env.io, if (transfer) src.st.? else null)) {
         disp.at(1, "zstd: {s}: {s} \n", .{ dst_name, "Input/output error" });
         result = 1;
     }
-    if (result != 0 and !isStdout(dst_name)) _ = removeFile(env, dst_name);
+    if (result != 0 and dst.id != null) _ = removeFile(env, at, dst_name, dst.id);
     return result;
 }
 
@@ -1298,11 +1501,13 @@ fn decompressSrcFile(env: Env, ctx: *Ctx, prefs: *const Prefs, ress: *DRess, dst
         disp.at(1, "zstd: {s} is a directory -- ignored \n", .{src_name});
         return 1;
     };
-    const src = openSrc(env, prefs, src_name) orelse return 1;
-    const result = decompressDstFile(env, ctx, prefs, ress, dst_name, src, src_name);
+    const at: Parent = if (isStdin(src_name)) .unbound(src_name) else .open(env.io, src_name, null);
+    defer at.close(env.io);
+    const src = openSrc(env, prefs, at, src_name) orelse return 1;
+    const result = decompressDstFile(env, ctx, prefs, ress, at, dst_name, src, src_name);
     src.close(env.io);
     if (prefs.remove_src and result == 0 and !isStdin(src_name)) {
-        if (!removeFile(env, src_name)) {
+        if (!removeFile(env, at, src_name, src.st)) {
             disp.at(1, "zstd: {s}: {s} \n", .{ src_name, "Operation not permitted" });
             return 1;
         }
@@ -1353,7 +1558,7 @@ pub fn decompressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []c
         if (multiFilesConcatWarning(env, ctx, prefs, o)) return 1;
         var dst: ?Dst = null;
         if (!prefs.test_mode) {
-            dst = openDst(env, ctx, prefs, null, o, 0o666) orelse fatal(19, "cannot open {s}", .{o});
+            dst = openShared(env, ctx, prefs, o) orelse fatal(19, "cannot open {s}", .{o});
         }
         ress.shared = if (dst) |*d| d else null;
         while (ctx.curr_file_idx < ctx.nb_files_total) : (ctx.curr_file_idx += 1) {
@@ -1367,6 +1572,14 @@ pub fn decompressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []c
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         if (mirror_root) |root| util.mirrorSourceFilesDirectories(env, arena, names[0..ctx.nb_files_total], root);
+        // different suffixes can give one destination (a.tar.zst, a.tzst)
+        var table: ?[]?[]const u8 = null;
+        if (out_dir != null and mirror_root == null) {
+            const t = arena.alloc(?[]const u8, ctx.nb_files_total) catch fatal(74, "not enough memory for dstNamesTable", .{});
+            for (names[0..ctx.nb_files_total], t) |n, *d| d.* = dstName(arena, n, out_dir);
+            if (checkFilenameCollisions(arena, t)) return 1;
+            table = t;
+        }
         while (ctx.curr_file_idx < ctx.nb_files_total) : (ctx.curr_file_idx += 1) {
             const src_name = names[ctx.curr_file_idx];
             var dir = out_dir;
@@ -1377,16 +1590,14 @@ pub fn decompressMultiple(env: Env, ctx: *Ctx, prefs: *Prefs, names: []const []c
                     continue;
                 };
             }
-            const dst_name = dstName(env.gpa, src_name, dir) orelse {
+            const dst_name = (if (table) |t| t[ctx.curr_file_idx] else dstName(arena, src_name, dir)) orelse {
                 err = 1;
                 continue;
             };
-            defer if (!isStdout(dst_name)) env.gpa.free(dst_name);
             const status = decompressSrcFile(env, ctx, prefs, &ress, dst_name, src_name);
             if (status == 0) ctx.nb_files_processed += 1;
             err |= status;
         }
-        if (out_dir != null) checkFilenameCollisions(env.gpa, names[0..ctx.nb_files_total]);
     }
     if (ctx.multiSummary()) {
         disp.clearProgress();

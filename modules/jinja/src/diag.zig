@@ -10,6 +10,9 @@ const std = @import("std");
 pub const Diagnostic = struct {
     /// 1-based line in the template source; 0 when unknown.
     line: usize = 0,
+    /// Steps the last render used, when `Options.max_steps` is set (all of the
+    /// budget after `error.StepBudgetExceeded`); 0 otherwise.
+    steps: u64 = 0,
     buf: [512]u8 = undefined,
     len: usize = 0,
 
