@@ -72,6 +72,10 @@ pub const Error = Allocator.Error || error{
     StoreFailed,
 };
 
+// A cancel while a call talks to the store ends it as any failure of the bus
+// does (`Unavailable` while connecting, else `StoreFailed`), and the request
+// stays pending (`Io.recancel`): `Error` has no `Canceled`.
+
 /// Wipes and frees what `get` returned.
 // secret-api-ok: it is the wipe itself; no secret passes through its own frame.
 pub fn free(gpa: Allocator, secret: []u8) void {
@@ -272,15 +276,28 @@ pub const service = struct {
                 std.mem.print(&pb, "/run/user/{d}/bus", .{uid}) catch return error.Unavailable;
             l.* = .{ .stream = if (path[0] == 0) try abstract(path) else stream: {
                 const address = std.Io.net.UnixAddress.init(path) catch return error.Unavailable;
-                break :stream address.connect(s.io) catch return error.Unavailable;
+                break :stream address.connect(s.io) catch |e| {
+                    if (e == error.Canceled) s.io.recancel();
+                    return error.Unavailable;
+                };
             } };
             errdefer l.stream.close(s.io);
             l.reader = l.stream.reader(s.io, &l.rb);
             l.writer = l.stream.writer(s.io, &l.wb);
-            return dbus.Bus.open(s.gpa, &l.reader.interface, &l.writer.interface, uid) catch |e| switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.Unavailable,
+            return dbus.Bus.open(s.gpa, &l.reader.interface, &l.writer.interface, uid) catch |e| {
+                l.keepCancel(s.io);
+                return switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Unavailable,
+                };
             };
+        }
+
+        /// The bus sees the stream through `std.Io.Reader`/`Writer`, which
+        /// cannot say `Canceled`; the concrete ones record it.
+        fn keepCancel(l: *const Link, io: std.Io) void {
+            if (l.reader.err) |e| if (e == error.Canceled) return io.recancel();
+            if (l.writer.err) |e| if (e == error.Canceled) io.recancel();
         }
 
         /// `UnixAddress.connect` of 0.17.1 counts a NUL after the name, which
@@ -315,21 +332,30 @@ pub const service = struct {
         var link: Link = undefined;
         var bus = try link.open(s);
         defer link.close(s);
-        return getFrom(&bus, s.prompt, gpa, id) catch |e| return plain(&bus, e);
+        return getFrom(&bus, s.prompt, gpa, id) catch |e| {
+            link.keepCancel(s.io);
+            return plain(&bus, e);
+        };
     }
 
     fn put(s: Store, id: Id, label: []const u8, secret: []const u8) Error!void {
         var link: Link = undefined;
         var bus = try link.open(s);
         defer link.close(s);
-        return putInto(&bus, s.prompt, id, label, secret) catch |e| return plain(&bus, e);
+        return putInto(&bus, s.prompt, id, label, secret) catch |e| {
+            link.keepCancel(s.io);
+            return plain(&bus, e);
+        };
     }
 
     fn delete(s: Store, id: Id) Error!bool {
         var link: Link = undefined;
         var bus = try link.open(s);
         defer link.close(s);
-        return deleteFrom(&bus, s.prompt, id) catch |e| return plain(&bus, e);
+        return deleteFrom(&bus, s.prompt, id) catch |e| {
+            link.keepCancel(s.io);
+            return plain(&bus, e);
+        };
     }
 
     const Failure = dbus.Error || error{ Locked, Dismissed };
