@@ -249,13 +249,15 @@ comes for those that run, and no handler gets free. The contract does not show t
 it sees; a quiet upload or tunnel beside a request that waits looks the same, and then that request is rejected
 although it was in nobody's way.
 
-**The server of this module does not come into it** (2026-12-25): it gives a stream at first no more than its share of the
-connection's window, `max_connection_window` / `limits.max_streams_bidi`, and announces the sum from the start (`user_engine`).
-A window grows only as its octets are read, so what waits never holds more than its shares, and the running ones keep
-theirs. Before, a stream began with 256 KiB and the connection with 1 MiB: with 8 handlers at bodies that had begun and 90
+**The server of this module does not come into it** (2026-12-25): it gives a stream at first no more than its share of seven
+eighths of the connection's window, 7/8 `max_connection_window` / `limits.max_streams_bidi`, and announces 8/7 of the sum
+from the start (`user_engine`, `firstWindows`). A window grows only as its octets are read, so what waits never holds more
+than its shares, and the running ones keep theirs. The eighth beside them is there because `quic` raises a limit only once an
+eighth of the window was read, or when the client says that it is blocked, which RFC 9000 section 4.1 leaves to it: with the
+whole window shared out, a client that keeps quiet stood still behind waiting uploads for ever. Before, a stream began with 256 KiB and the connection with 1 MiB: with 8 handlers at bodies that had begun and 90
 uploads waiting, nothing moved any more, and only `unread_timeout` would have ended it, by rejecting the waiting ones (test `uploads that wait for a handler do
 not keep the rest of the running ones out`). The price: one client can have 16 MiB lie there at once, where it had to
-be read first before (a window grew from 1 MiB); and a first window of 167 KiB, not 256 KiB. A transport of your own should
+be read first before (a window grew from 1 MiB); and a first window of 143 KiB, not 256 KiB. A transport of your own should
 do the same.
 
 What a running handler leaves unread below `max_unread` may still shut the window, if it had read enough before for its

@@ -16,6 +16,7 @@ const Records = lookup_impl.Records;
 
 pub const AuthorError = address.Error;
 pub const authorDomain = address.authorDomain;
+pub const authorDomainIdna = address.authorDomainIdna;
 
 /// Questions of one tree walk (§4.10).
 pub const max_walk_queries = 8;
@@ -185,6 +186,10 @@ pub const Input = struct {
 pub const Options = struct {
     /// Longest policy record taken; a longer one counts as none.
     max_record_bytes: usize = 4096,
+    /// Internationalized mail (RFC 8616 §6): U-labels in the `From` domain, or in
+    /// `Input.author_domain`, are turned into A-labels. Null refuses them
+    /// (`from_non_ascii_domain`, `from_invalid_domain`).
+    idna: ?dkim.ToAscii = null,
 };
 
 pub const Status = enum {
@@ -344,7 +349,8 @@ const Evaluator = struct {
         };
         for (input.dkim, 0..) |d, i| {
             if (d.status != .pass or (r.dkim_aligned != null and (d.testing or !r.dkim_testing))) continue;
-            const ok = e.aligned(d.domain, author, record.dkim_alignment, &organization) catch |err| switch (err) {
+            const signer = if (d.domain_ascii.len > 0) d.domain_ascii else d.domain;
+            const ok = e.aligned(signer, author, record.dkim_alignment, &organization) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.TemporaryFailure => {
                     failed = true;
@@ -383,7 +389,17 @@ const Evaluator = struct {
 
     fn authorOf(e: *Evaluator, input: Input, reason: *Reason) (Allocator.Error || error{NoAuthor})![]const u8 {
         if (input.author_domain) |given| {
-            const d = names.withoutRoot(given);
+            var d = names.withoutRoot(given);
+            if (e.options.idna) |convert| {
+                for (d) |c| {
+                    if (c < 0x80) continue;
+                    if (std.unicode.utf8ValidateSlice(d)) d = names.withoutRoot(convert(e.a, d) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidDomain => d,
+                    });
+                    break;
+                }
+            }
             if (names.isDomain(d)) return e.a.dupe(u8, d);
             reason.* = .from_invalid_domain;
             return error.NoAuthor;
@@ -393,8 +409,13 @@ const Evaluator = struct {
             return error.NoAuthor;
         };
         var buf: [names.max_len]u8 = undefined;
-        const d = address.authorDomain(from, &buf) catch |err| {
+        const read = if (e.options.idna) |convert|
+            address.authorDomainIdna(e.a, from, &buf, convert)
+        else
+            @as((AuthorError || Allocator.Error)![]const u8, address.authorDomain(from, &buf));
+        const d = read catch |err| {
             reason.* = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
                 error.Syntax => .from_syntax,
                 error.NoAddress => .from_without_address,
                 error.SeveralDomains => .from_several_domains,

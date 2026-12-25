@@ -656,6 +656,7 @@ test {
     _ = @import("own_answers_test.zig");
     _ = @import("tls_threads_test.zig");
     _ = @import("h2_send_test.zig");
+    _ = @import("h2_turns_test.zig");
     _ = @import("loss_test.zig");
     _ = @import("credit_test.zig");
     _ = @import("priority.zig");

@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const jws = @import("jws.zig");
 const mldsa = @import("mldsa.zig");
+const ownstack = @import("ownstack.zig");
 const x509 = @import("x509.zig");
 const rfc = @import("testdata/rfc9964.zig");
 
@@ -234,9 +235,9 @@ test "onOwnStack: a stack no address space can hold is OutOfMemory, and nothing 
         }
     };
     var ran = false;
-    try testing.expectError(error.OutOfMemory, mldsa.onOwnStack(1 << 50, void, Job.run, .{&ran}));
+    try testing.expectError(error.OutOfMemory, ownstack.onOwnStack(1 << 50, void, Job.run, .{&ran}));
     try testing.expect(!ran);
-    try mldsa.onOwnStack(256 * 1024, void, Job.run, .{&ran});
+    try ownstack.onOwnStack(256 * 1024, void, Job.run, .{&ran});
     try testing.expect(ran);
 }
 
@@ -253,7 +254,7 @@ test "onOwnStack: the thread's stack keeps 512 KiB free in every build mode" {
         };
         var sig: [E.signature_length]u8 = undefined;
         var pk: [E.PublicKey.encoded_length]u8 = undefined;
-        const r = try mldsa.onOwnStack(comptime mldsa.stackSize(E.set) - 512 * 1024, error{SigningFailed}!void, Job.run, .{ &sig, &pk });
+        const r = try ownstack.onOwnStack(comptime mldsa.stackSize(E.set) - 512 * 1024, error{SigningFailed}!void, Job.run, .{ &sig, &pk });
         try r;
         try mldsa.verify(E.set, &pk, &sig, "m");
     }

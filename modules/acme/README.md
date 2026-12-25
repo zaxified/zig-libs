@@ -117,7 +117,10 @@ The `autocert` / CertMagic layer. A `Manager` keeps a set of certificates
 current: it loads them from storage, obtains what is missing, renews on the
 CA's ARI window (RFC 9773) or two thirds into the lifetime, backs off on
 failure (a valid certificate keeps serving), and checks every issued chain
-before it stores or serves it.
+before it stores or serves it. A chain it could not check (no memory, no thread)
+is kept, checked again and never stored over a verified one; storage that cannot
+be read delays the first order for a few back-offs rather than replacing what may
+be there.
 
 ```zig
 var dir = try std.Io.Dir.cwd().openDir(io, "/var/lib/myapp/acme", .{}); // create it 0700
@@ -304,6 +307,8 @@ and waits for it (its stack is 2.4 to 3.3 MiB of address space; the caller's own
 the PEM reader. An ML-DSA certificate key works the same way in `obtain`, `x509.csrDer` and
 `Manager.checkPair` (which verifies the chain on the caller's stack: give it 512 KiB if an issuer may sign with ML-DSA;
 with EC issuers it reached 51 KiB, ReleaseFast, x86_64).
+RSA certificate keys are generated, loaded and used for the CSR on threads of their own as well (loading needs
+about 513 KiB); `x509.rsaPrivateKeyFromPem` and `jws.generateRsaKeyPair` themselves run on the caller's stack.
 In a single-threaded build the work runs on the caller's stack: give it 3 MiB.
 
 `ES512` (P-521, via `p521`) is the third key type next to ES256 and ES384:

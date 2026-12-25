@@ -56,7 +56,7 @@ modules/matrix-sas/src/sas.zig	2
 modules/mcp/src/root.zig	1
 modules/megolm/src/cipher.zig	1
 modules/megolm/src/pickle.zig	1
-modules/minisign/src/root.zig	2
+modules/minisign/src/secret.zig	2
 # mlkem kem 2026-11-01: the constant-time compare is pairwiseConsistencyCheck's two shared secrets; the plain one is SecretKey.fromBytes's §7.3 H(ek) check (public data). The decaps select is a mask, not a compare.
 modules/mlkem/src/kem.zig	1
 modules/mls/src/keyschedule.zig	2

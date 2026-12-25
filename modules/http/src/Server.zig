@@ -183,6 +183,11 @@ aux_listeners: []net.Server,
 /// before `serve` returns. In the multicore path each accept thread owns
 /// its own group instead.
 group: std.Io.Group,
+/// How many tasks of `group` run.
+running: Running = .{},
+/// While `serve` runs the multicore engine: its threads, each with the
+/// connections it accepted.
+accepting: []AcceptThread = &.{},
 /// Enforces the read/write timeouts of every connection (see `Reaper`).
 reaper: Reaper,
 /// Connections currently admitted and being served (see
@@ -195,6 +200,8 @@ draining: std.atomic.Value(bool) = .init(false),
 /// Set by `close` before it sweeps: a connection that registers behind the
 /// sweep ends at its first wait.
 closed: std.atomic.Value(bool) = .init(false),
+/// Set by `endServing`: what breaks now was broken here.
+ended: std.atomic.Value(bool) = .init(false),
 /// `setKeepAlivesEnabled`: off answers every request `Connection: close`.
 keep_alives: std.atomic.Value(bool) = .init(true),
 /// Every live socket connection, for `shutdownGraceful` and `close`.
@@ -1412,6 +1419,10 @@ pub const ServeError = error{ AcceptFailed, Canceled, NotBound };
 /// connection tasks to finish before returning. Call `bind` first. With
 /// `Options.accept_threads` > 1 this fans the accept work out across N
 /// core-pinned threads (see `serveMulti`).
+///
+/// An error, a cancelation at any time included, also while the connections are
+/// waited for, ends them as `close` does, and cancels their tasks. The server is
+/// then closed.
 pub fn serve(s: *Server) ServeError!void {
     if (s.listener == null) return error.NotBound;
     // The timeouts' enforcer outlives every connection: the groups are
@@ -1426,17 +1437,72 @@ pub fn serve(s: *Server) ServeError!void {
         r.cancel(s.io) catch {};
         s.reaper.running = false;
     };
-    if (s.aux_listeners.len == 0) {
-        defer s.group.await(s.io) catch {};
-        return s.acceptLoop(&s.listener.?, &s.group);
-    }
+    if (s.aux_listeners.len == 0) return s.serveOn(&s.listener.?, &s.group, &s.running);
     return s.serveMulti();
 }
+
+/// Accept on `listener` until `shutdown`, then wait for its connections.
+fn serveOn(s: *Server, listener: *net.Server, group: *std.Io.Group, running: *Running) ServeError!void {
+    // Every way out but the orderly one: a cancelation of either wait, and an
+    // accept that failed for good.
+    errdefer {
+        s.endServing();
+        group.cancel(s.io);
+    }
+    try s.acceptLoop(listener, group, running);
+    try running.drain(s.io);
+    try group.await(s.io);
+}
+
+/// `serve` fails: no connection may keep it waiting. A cancelation reaches a
+/// task once, and a handler or a write may have used it up, so their sockets
+/// are shut as well.
+fn endServing(s: *Server) void {
+    s.ended.store(true, .seq_cst);
+    s.close();
+    for (s.accepting) |*t| t.running.end(s.io);
+}
+
+/// The connection tasks of one accept loop, counted. What `serve` waits on before
+/// it awaits their group: canceled there, a group cancels its tasks and waits for
+/// them all before it says so.
+const Running = struct {
+    /// Twice the tasks that run; and 1 once `drain` is to wait no longer.
+    state: std.atomic.Value(u32) = .init(0),
+
+    fn spawn(r: *Running, group: *std.Io.Group, s: *Server, stream: net.Stream) std.Io.ConcurrentError!void {
+        _ = r.state.fetchAdd(2, .acq_rel);
+        errdefer _ = r.state.fetchSub(2, .acq_rel);
+        try group.concurrent(s.io, run, .{ r, s, stream });
+    }
+
+    fn run(r: *Running, s: *Server, stream: net.Stream) void {
+        // The group is awaited after this task, so `r` outlives the wake.
+        defer if (r.state.fetchSub(2, .acq_rel) <= 3) s.io.futexWake(u32, &r.state.raw, 1);
+        connMain(s, stream);
+    }
+
+    /// Until no task is left. `Canceled`: this wait was canceled, or `end` called.
+    fn drain(r: *Running, io: std.Io) std.Io.Cancelable!void {
+        while (true) {
+            const now = r.state.load(.acquire);
+            if (now & 1 != 0) return error.Canceled;
+            if (now == 0) return;
+            try io.futexWait(u32, &r.state.raw, now);
+        }
+    }
+
+    /// Another thread's `drain` ends. It alone may cancel its group.
+    fn end(r: *Running, io: std.Io) void {
+        _ = r.state.fetchOr(1, .acq_rel);
+        io.futexWake(u32, &r.state.raw, 1);
+    }
+};
 
 /// One accept loop over `listener`, dispatching each admitted connection as
 /// a concurrent task into `group`. Returns on `shutdown` (the listener
 /// stops listening) or a fatal accept error; the caller awaits `group`.
-fn acceptLoop(s: *Server, listener: *net.Server, group: *std.Io.Group) ServeError!void {
+fn acceptLoop(s: *Server, listener: *net.Server, group: *std.Io.Group, running: *Running) ServeError!void {
     while (true) {
         const stream = listener.accept(s.io) catch |err| switch (err) {
             error.SocketNotListening => return, // shutdown()
@@ -1475,7 +1541,7 @@ fn acceptLoop(s: *Server, listener: *net.Server, group: *std.Io.Group) ServeErro
         }
         if (s.options.tcp_nodelay) setTcpNoDelay(stream.socket.handle);
         _ = s.active_conns.fetchAdd(1, .monotonic); // connMain decrements
-        group.concurrent(s.io, connMain, .{ s, stream }) catch |err| {
+        running.spawn(group, s, stream) catch |err| {
             // No task for it (thread or pid limit). Served inline, one
             // keep-alive client would hold the only accept loop for up to
             // `max_requests_per_conn` requests and nothing else would be
@@ -1509,19 +1575,24 @@ const AcceptThread = struct {
     s: *Server,
     listener: *net.Server,
     group: std.Io.Group = .init,
+    running: Running = .{},
     cpu: usize,
+    /// Threads that have not finished, which `serveMulti` waits on.
+    left: *std.atomic.Value(u32),
     result: ServeError!void = {},
 
     fn main(t: *AcceptThread) void {
         pinToCpu(t.cpu);
-        defer t.group.await(t.s.io) catch {};
-        t.result = t.s.acceptLoop(t.listener, &t.group);
+        t.result = t.s.serveOn(t.listener, &t.group, &t.running);
+        // `serveMulti` joins the thread, so `left` outlives the wake.
+        if (t.left.fetchSub(1, .acq_rel) == 1) t.s.io.futexWake(u32, &t.left.raw, 1);
     }
 };
 
 /// Multicore accept engine: one core-pinned OS thread per listener, each
 /// with its own accept loop and connection group. Joins them all (drains
-/// every connection) before returning; reports the first fatal accept error.
+/// every connection) before returning; reports the first fatal accept error,
+/// which ends the other loops and their connections too.
 fn serveMulti(s: *Server) ServeError!void {
     const n = s.aux_listeners.len + 1;
     const gpa = s.gpa;
@@ -1531,34 +1602,51 @@ fn serveMulti(s: *Server) ServeError!void {
     const handles = gpa.alloc(?std.Thread, n) catch return error.AcceptFailed;
     defer gpa.free(handles);
 
+    var left: std.atomic.Value(u32) = .init(@intCast(n));
     for (threads, 0..) |*t, i| {
         t.* = .{
             .s = s,
             .listener = if (i == 0) &s.listener.? else &s.aux_listeners[i - 1],
             .cpu = i,
+            .left = &left,
         };
     }
+    s.accepting = threads;
+    defer s.accepting = &.{};
 
     var spawn_failed = false;
     for (threads, handles) |*t, *h| {
         h.* = std.Thread.spawn(.{}, AcceptThread.main, .{t}) catch blk: {
             spawn_failed = true;
+            _ = left.fetchSub(1, .acq_rel);
             break :blk null;
         };
     }
     // A spawn failure leaves some loops running; stop them all so the join
     // below cannot hang, then report the failure.
-    if (spawn_failed) s.shutdown();
+    if (spawn_failed) s.endServing();
 
-    var first_err: ?ServeError = null;
-    for (threads, handles) |*t, h| {
-        if (h) |handle| {
-            handle.join();
-            if (t.result) |_| {} else |e| first_err = first_err orelse e;
-        }
-    }
-    if (spawn_failed) return error.AcceptFailed;
-    if (first_err) |e| return e;
+    // Joining a thread is no cancelation point; this is.
+    const waited: std.Io.Cancelable!void = while (true) {
+        const now = left.load(.acquire);
+        if (now == 0) break {};
+        s.io.futexWait(u32, &left.raw, now) catch |err| break err;
+    };
+    if (waited) |_| {} else |_| s.endServing();
+
+    var failed = spawn_failed;
+    var canceled = false;
+    for (threads, handles) |*t, h| if (h) |handle| {
+        handle.join();
+        // A thread's own `Canceled` is mostly `endServing` for another's failure.
+        t.result catch |err| switch (err) {
+            error.Canceled => canceled = true,
+            else => failed = true,
+        };
+    };
+    try waited;
+    if (failed) return error.AcceptFailed;
+    if (canceled) return error.Canceled;
 }
 
 /// Best-effort core pinning (Linux `sched_setaffinity`; a no-op elsewhere).
@@ -1846,7 +1934,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
             .max_v2_len = @min(proxyproto.default_max_v2_len, o.read_buffer_size),
         }) catch |e| {
             fireError(o.on_error, o.on_error_ctx, .request_refused, e, 0, stream.socket.address);
-            sum_end = if (tr.timed_out or tw.timed_out) connEnd(&tr, &tw) else .errored;
+            sum_end = if (tr.timed_out or tw.timed_out) s.connEnd(&tr, &tw) else .errored;
             return;
         };
         if (got) |h| if (h.command == .proxy and (h.family == .tcp4 or h.family == .tcp6)) {
@@ -1865,7 +1953,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
     if (tls_sess) |t| {
         const alpn = t.handshake(&tr.reader, &tw.writer, read_buf, write_buf) catch |e| {
             fireError(o.on_error, o.on_error_ctx, .request_refused, e, 0, stream.socket.address);
-            sum_end = if (tr.timed_out or tw.timed_out) connEnd(&tr, &tw) else .errored;
+            sum_end = if (tr.timed_out or tw.timed_out) s.connEnd(&tr, &tw) else .errored;
             return;
         };
         app_in = &t.app_in.reader;
@@ -1884,7 +1972,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
     // below (A1 http F7).
     if ((tls_sess != null and tls_h2) or (tls_sess == null and o.enable_h2c)) {
         const is_h2 = if (tls_sess != null) true else detectH2Preface(&tr.reader) catch { // stalled/reset: drop
-            sum_end = connEnd(&tr, &tw);
+            sum_end = s.connEnd(&tr, &tw);
             // The peer never got past the protocol peek: no request began, so
             // the reader's phase (still its initial one) says nothing; idle.
             sum_phase = timeoutPhase(&tr, &tw, true);
@@ -1933,7 +2021,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .dispatcher = o.h2_dispatcher,
             }, app_in, app_out);
             reportTimeout(o, stream, &tr, &tw, true);
-            sum_end = connEnd(&tr, &tw);
+            sum_end = s.connEnd(&tr, &tw);
             sum_phase = timeoutPhase(&tr, &tw, true);
             sum_requests = control.requests.load(.monotonic);
             lingerClose(s.io, stream, &tr.reader);
@@ -1966,15 +2054,17 @@ fn connMain(s: *Server, stream: net.Stream) void {
         .control = &control,
     }, app_in, app_out, bufs);
     reportTimeout(o, stream, &tr, &tw, false);
-    sum_end = connEnd(&tr, &tw);
+    sum_end = s.connEnd(&tr, &tw);
     sum_phase = timeoutPhase(&tr, &tw, false);
     sum_requests = control.requests.load(.monotonic);
 }
 
 /// How a served connection ended, from what its reader and writer recorded.
-fn connEnd(tr: *const TimeoutReader, tw: *const TimeoutWriter) ConnEnd {
+fn connEnd(s: *const Server, tr: *const TimeoutReader, tw: *const TimeoutWriter) ConnEnd {
     if (tr.timed_out or tw.timed_out) return .timed_out;
-    // A canceled wait is the server shutting down, not a fault of the peer.
+    // A canceled wait is the server shutting down, not a fault of the peer; so is
+    // a socket that `endServing` shut.
+    if (s.ended.load(.seq_cst)) return .normal;
     if (tr.src.err != null and !tr.canceled) return .errored;
     if (tw.dst.err != null and !tw.canceled) return .errored;
     return .normal;
@@ -10197,10 +10287,6 @@ test "on_conn_closed: a write stall is timed_out; a reset during the write is er
 /// What `canceledSummary` observes instead of sleeping. Each field is a fact
 /// the test waits for (with a deadline that fails loudly), never a guess.
 const CancelProbe = struct {
-    /// The accept loop has returned (after `shutdown`): from then on a
-    /// cancelation can only reach the connection tasks, never be consumed by
-    /// the blocked `accept`. Set by `serveObserved`.
-    accept_done: std.atomic.Value(bool) = .init(false),
     /// `.idle` states seen: the connection answered and is about to wait for
     /// its next request (`on_conn_state`).
     idle: std.atomic.Value(u32) = .init(0),
@@ -10224,14 +10310,48 @@ fn countingBigHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
     }
 }
 
-/// `serve`'s single-listener path (without the timeout reaper, which the test's
-/// 20 s limits never need), plus the one fact `serve` does not expose: that the
-/// accept loop has returned and the connection tasks are what is awaited.
-fn serveObserved(s: *Server, probe: *CancelProbe) void {
-    defer s.group.await(s.io) catch {};
-    s.acceptLoop(&s.listener.?, &s.group) catch {};
-    probe.accept_done.store(true, .release);
-}
+/// An `Io` that tells when `serve` waits for its connections, and
+/// whose accept can fail for good.
+const ServeIo = struct {
+    inner: std.Io,
+    vtable: std.Io.VTable,
+
+    /// The word `serve` waits on for its connections.
+    var draining_on: std.atomic.Value(?*const u32) = .init(null);
+    var waits: std.atomic.Value(bool) = .init(false);
+    var fail_accept: std.atomic.Value(bool) = .init(false);
+    var base: *const std.Io.VTable = undefined;
+
+    fn init(t: *ServeIo, inner: std.Io) void {
+        t.* = .{ .inner = inner, .vtable = inner.vtable.* };
+        base = inner.vtable;
+        draining_on.store(null, .release);
+        waits.store(false, .release);
+        fail_accept.store(false, .release);
+        t.vtable.futexWait = futexWait;
+        t.vtable.netAccept = netAccept;
+    }
+
+    fn io(t: *ServeIo) std.Io {
+        return .{ .userdata = t.inner.userdata, .vtable = &t.vtable };
+    }
+
+    fn futexWait(ud: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        if (ptr == draining_on.load(.acquire)) waits.store(true, .release);
+        return base.futexWait(ud, ptr, expected, timeout);
+    }
+
+    fn netAccept(ud: ?*anyopaque, handle: net.Socket.Handle, options: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket {
+        const socket = try base.netAccept(ud, handle, options);
+        if (!fail_accept.load(.acquire)) return socket;
+        base.netClose(ud, &.{socket});
+        return error.NetworkDown;
+    }
+
+    fn draining(_: void) bool {
+        return waits.load(.acquire);
+    }
+};
 
 /// Poll `ready(ctx)` every 2 ms for at most 10 s; the test fails (printing
 /// `what`) when it never holds. A generous deadline, so load only slows the
@@ -10251,10 +10371,6 @@ fn probeIdle(p: *CancelProbe) bool {
     return p.idle.load(.acquire) != 0;
 }
 
-fn probeAcceptDone(p: *CancelProbe) bool {
-    return p.accept_done.load(.acquire);
-}
-
 /// True once the response has stopped advancing for 60 ms (the write is
 /// blocked on a full socket) or has been written whole. Only the coverage of
 /// the test rides on this: a cancelation delivered a moment early meets the
@@ -10272,7 +10388,9 @@ fn probeWriteBlocked(last: *u32) bool {
 fn canceledSummary(big: bool) !SummaryRec {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var watched: ServeIo = undefined;
+    watched.init(threaded.io());
+    const io = watched.io();
     var rec: SummaryRec = .{};
     var probe: CancelProbe = .{};
     CancelProbe.chunks.store(0, .release);
@@ -10289,9 +10407,9 @@ fn canceledSummary(big: bool) !SummaryRec {
         });
         defer server.deinit();
         server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
-        var serving = try io.concurrent(serveObserved, .{ &server, &probe });
+        var serving = try io.concurrent(serve, .{&server});
         const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
-            serving.cancel(io);
+            serving.cancel(io) catch {};
             return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
         };
         defer stream.close(io);
@@ -10302,15 +10420,15 @@ fn canceledSummary(big: bool) !SummaryRec {
         var sr = stream.reader(io, &rbuf);
         var sw = stream.writer(io, &wbuf);
         sw.interface.writeAll(if (big) "GET /big HTTP/1.1\r\nHost: t\r\n\r\n" else "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n") catch |err| {
-            serving.cancel(io);
+            serving.cancel(io) catch {};
             return err;
         };
         sw.interface.flush() catch |err| {
-            serving.cancel(io);
+            serving.cancel(io) catch {};
             return err;
         };
         if (!big) expectHelloResponse(&sr.interface) catch |err| {
-            serving.cancel(io);
+            serving.cancel(io) catch {};
             return err;
         };
         // The server is now blocked in its read (the `.idle` state fires right
@@ -10320,19 +10438,18 @@ fn canceledSummary(big: bool) !SummaryRec {
             break :blk awaitCondition(io, "the response write to block", &last, probeWriteBlocked);
         } else awaitCondition(io, "the connection to go idle", &probe, probeIdle);
         reached catch |err| {
-            serving.cancel(io);
+            serving.cancel(io) catch {};
             return err;
         };
-        // Stop the accept loop first: `serve` then waits for its connection
-        // tasks, and a cancelation arriving THERE cancels them (one consumed
-        // by the blocked `accept` would not reach them). Wait until the loop
-        // has actually returned before canceling.
+        // Stop the accept loop first: the cancelation is to meet the wait for
+        // the connections, not the blocked `accept`.
+        ServeIo.draining_on.store(&server.running.state.raw, .release);
         server.shutdown();
-        awaitCondition(io, "the accept loop to return after shutdown", &probe, probeAcceptDone) catch |err| {
-            serving.cancel(io);
+        awaitCondition(io, "serve to wait for its connections", {}, ServeIo.draining) catch |err| {
+            serving.cancel(io) catch {};
             return err;
         };
-        serving.cancel(io);
+        try testing.expectError(error.Canceled, serving.cancel(io));
     }
     return rec;
 }
@@ -10344,6 +10461,79 @@ test "on_conn_closed: a server canceled under a blocked read or write ends the c
         try testing.expectEqual(ConnEnd.normal, rec.sum.end);
         try testing.expectEqual(@as(u64, 1), rec.sum.requests);
     }
+}
+
+/// Uses up a cancelation, then waits for a body that does not come.
+const Deaf = struct {
+    io: std.Io,
+    in: std.atomic.Value(u32) = .init(0),
+
+    fn run(req: *Request, _: *ResponseWriter) anyerror!void {
+        const d: *Deaf = @ptrCast(@alignCast(req.context.?));
+        _ = d.in.fetchAdd(1, .release);
+        sleepMs(d.io, 8000) catch {};
+        _ = try req.reader().discardRemaining();
+    }
+
+    fn both(d: *Deaf) bool {
+        return d.in.load(.acquire) == 2;
+    }
+};
+
+test "serve: whatever ends it, no connection that used up its cancelation keeps it waiting" {
+    const Way = enum { canceled_accepting, canceled_draining, accept_failed };
+    for ([_]u32{ 1, 3 }) |loops| for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("{d} accept loops, {t}\n", .{ loops, way });
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        var watched: ServeIo = undefined;
+        watched.init(threaded.io());
+        const io = watched.io();
+        var deaf: Deaf = .{ .io = io };
+        const limit_ms = 4000;
+        var server = init(io, testing.allocator, .{
+            .handler = Deaf.run,
+            .context = &deaf,
+            .accept_threads = loops,
+            // What ended such a connection before.
+            .read_timeout_ms = limit_ms,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        var serving = try io.concurrent(serve, .{&server});
+        errdefer serving.cancel(io) catch {};
+        var streams: [2]net.Stream = undefined;
+        for (&streams, 0..) |*stream, i| {
+            errdefer for (streams[0..i]) |x| x.close(io);
+            stream.* = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err|
+                return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+            var sw = stream.writer(io, &.{});
+            try sw.interface.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n");
+        }
+        defer for (streams) |x| x.close(io);
+        try awaitCondition(io, "both handlers to run", &deaf, Deaf.both);
+
+        const began = nowNs(io);
+        switch (way) {
+            .canceled_accepting => try testing.expectError(error.Canceled, serving.cancel(io)),
+            .canceled_draining => {
+                // With several loops their threads wait for the connections, and
+                // `serve` for the threads, from the start.
+                if (loops == 1) ServeIo.draining_on.store(&server.running.state.raw, .release);
+                server.shutdown();
+                if (loops == 1) try awaitCondition(io, "serve to wait for its connections", {}, ServeIo.draining);
+                try testing.expectError(error.Canceled, serving.cancel(io));
+            },
+            .accept_failed => {
+                ServeIo.fail_accept.store(true, .release);
+                const last = try server.boundAddress().connect(io, .{ .mode = .stream });
+                defer last.close(io);
+                try testing.expectError(error.AcceptFailed, serving.await(io));
+            },
+        }
+        try testing.expect(nowNs(io) - began < limit_ms / 2 * std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, 0), server.activeConnections());
+    };
 }
 
 test "on_conn_closed: a connection the server cannot size working memory for is refused (requests 0)" {

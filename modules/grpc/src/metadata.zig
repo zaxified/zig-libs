@@ -93,10 +93,10 @@ pub fn decodeValue(gpa: Allocator, name: []const u8, wire_value: []const u8) Dec
 /// request smuggling happens elsewhere.
 pub fn isReserved(name: []const u8) bool {
     const reserved = [_][]const u8{
-        ":method",              ":scheme",     ":path",        ":authority",
-        "content-type",         "te",          "grpc-timeout", "grpc-encoding",
-        "grpc-accept-encoding", "grpc-status", "grpc-message", "grpc-status-details-bin",
-        "user-agent",
+        ":method",              ":scheme",                    ":path",        ":authority",
+        "content-type",         "te",                         "grpc-timeout", "grpc-encoding",
+        "grpc-accept-encoding", "grpc-status",                "grpc-message", "grpc-status-details-bin",
+        "user-agent",           "grpc-previous-rpc-attempts",
     };
     for (reserved) |r| {
         if (std.ascii.eqlIgnoreCase(name, r)) return true;
@@ -181,10 +181,10 @@ test "metadata: reserved names are recognised however they are spelled" {
 // Mutation run 2026-12-15: every name of the reserved list is reserved, in any case.
 test "metadata: each reserved name is refused, and an ordinary one is not" {
     const names = [_][]const u8{
-        ":method",              ":scheme",     ":path",        ":authority",
-        "content-type",         "te",          "grpc-timeout", "grpc-encoding",
-        "grpc-accept-encoding", "grpc-status", "grpc-message", "grpc-status-details-bin",
-        "user-agent",
+        ":method",              ":scheme",                    ":path",        ":authority",
+        "content-type",         "te",                         "grpc-timeout", "grpc-encoding",
+        "grpc-accept-encoding", "grpc-status",                "grpc-message", "grpc-status-details-bin",
+        "user-agent",           "grpc-previous-rpc-attempts",
     };
     for (names) |n| {
         try testing.expect(isReserved(n));

@@ -10,11 +10,13 @@
 //! while it looks or writes.
 //!
 //! What nobody can wait out here is a write: a peer that takes nothing leaves
-//! the writer in the socket, and with it the session's lock. So writers leave
-//! the time they began in `write_since`, and the client's watch task ends a
-//! connection whose write has stood still, or whose server has been silent
-//! past the keepalive timeout, by shutting the socket down (`kill`). That needs
-//! no lock and wakes the reader and the writer alike.
+//! the writer in the socket. It writes without the session's lock
+//! (`Session.Sync`), so the other calls go on; but everything they send waits
+//! behind it, and it is not canceled there, for that could cut a frame. So the
+//! client's watch task ends a connection whose turn of sending
+//! (`Sync.sending_since`) lasts too long, or whose server has been silent past
+//! the keepalive timeout, by shutting the socket down (`kill`). That needs no
+//! lock and wakes the reader and the writer alike.
 
 const std = @import("std");
 const http = @import("http");
@@ -73,10 +75,6 @@ pub const Config = struct {
     write_buffer_size: usize,
 };
 
-/// The longest piece handed to the socket at once: a peer that has taken none
-/// of it within `write_timeout_ms` is stuck, however large the message is.
-const write_piece = 64 * 1024;
-
 pub const Conn = struct {
     gpa: Allocator,
     io: Io,
@@ -84,8 +82,6 @@ pub const Conn = struct {
     stream: net.Stream,
     sr: net.Stream.Reader,
     sw: net.Stream.Writer,
-    /// std's socket writer, under `write_since` and `write_piece`.
-    std_sw: *const Writer.VTable,
     tls_client: ?tls.Client = null,
     slab: []u8,
     /// The session's writer: its flush goes through TLS to the socket.
@@ -113,10 +109,8 @@ pub const Conn = struct {
     /// A response head came: the server is one that works.
     answered: std.atomic.Value(bool) = .init(false),
     killed: std.atomic.Value(bool) = .init(false),
-    /// `nowMs` of the last octets read, and of the start of a socket write
-    /// that has not returned (0: none).
+    /// `nowMs` of the last octets read.
     last_read: std.atomic.Value(i64),
-    write_since: std.atomic.Value(i64) = .init(0),
 
     // ── the watch task's ──
     /// When the PING that waits for a sign of life was due; with the client's
@@ -155,18 +149,15 @@ pub const Conn = struct {
             .stream = stream,
             .sr = stream.reader(io, slab[0..sock_r]),
             .sw = stream.writer(io, slab[sock_r..][0..sock_w]),
-            .std_sw = undefined,
             .slab = slab,
             .sync = .init(io),
             .channel = undefined,
             .last_read = .init(nowMs(io)),
         };
         // The interfaces find their owners by address: only from here on.
-        conn.std_sw = conn.sw.interface.vtable;
-        conn.sw.interface.vtable = &.{ .drain = socketDrain };
         if (cfg.tls) |*t| try conn.startTls(cfg, t, slab[sock_r + sock_w ..][0..plain_r], slab[sock_r + sock_w + plain_r ..]);
 
-        conn.session = try h2c.Session.init(gpa, conn.plainReader(), &conn.out, cfg.h2);
+        conn.session = h2c.Session.init(gpa, conn.plainReader(), &conn.out, cfg.h2) catch |err| return conn.failure(err);
         errdefer conn.session.deinit();
         conn.session.share(&conn.sync);
         conn.channel = .{
@@ -183,12 +174,20 @@ pub const Conn = struct {
         // READY is "the connection works", not "somebody accepted a socket".
         conn.sync.lock();
         defer conn.sync.unlock();
-        _ = conn.session.offersConnect(null) catch |err| {
-            if (conn.sr.err) |e| if (e == error.Canceled) return error.Canceled;
-            return err;
-        };
+        _ = conn.session.offersConnect(null) catch |err| return conn.failure(err);
+        // From here on nobody but this task's `poll` reads, however late it
+        // comes to that, and no cancelation cuts a frame.
+        conn.sync.own_reader = true;
+        conn.sync.timed_writes = true;
         conn.note();
         return conn;
+    }
+
+    /// This task's cancelation comes out of the socket as a failed read or write.
+    fn failure(conn: *const Conn, err: DialError) DialError {
+        if (conn.sr.err) |e| if (e == error.Canceled) return error.Canceled;
+        if (conn.sw.err) |e| if (e == error.Canceled) return error.Canceled;
+        return err;
     }
 
     fn startTls(conn: *Conn, cfg: *const Config, t: *const Tls, read_buffer: []u8, write_buffer: []u8) DialError!void {
@@ -223,11 +222,7 @@ pub const Conn = struct {
             .allow_truncation_attacks = true,
             .alpn_protocols = &.{"h2"},
             .client_auth = t.client_auth,
-        }) catch |err| {
-            if (conn.sr.err) |e| if (e == error.Canceled) return error.Canceled;
-            if (conn.sw.err) |e| if (e == error.Canceled) return error.Canceled;
-            return err;
-        };
+        }) catch |err| return conn.failure(err);
         const chosen = conn.tls_client.?.alpn_protocol orelse return error.NoHttp2;
         if (!std.mem.eql(u8, chosen, "h2")) return error.NoHttp2;
     }
@@ -247,15 +242,22 @@ pub const Conn = struct {
         conn.stream.shutdown(conn.io, .both) catch {};
     }
 
-    /// GOAWAY and close_notify when nobody is writing, then `kill`.
+    /// GOAWAY and close_notify when nobody is writing, then `kill`. The writes
+    /// are on the clock of `Sync.sending_since`: only while somebody looks at it.
     pub fn sayGoodbye(conn: *Conn) void {
         if (!conn.killed.load(.acquire) and conn.sync.mutex.tryLock()) {
             defer conn.sync.unlock();
-            conn.session.shutdown();
-            if (conn.tls_client) |*t| {
+            // Not behind a write that may never end.
+            if (!conn.sync.sending) conn.session.shutdown();
+            // `shutdown` let the lock go while it wrote.
+            if (conn.tls_client) |*t| if (!conn.sync.sending) {
+                const was = conn.io.swapCancelProtection(.blocked);
+                defer _ = conn.io.swapCancelProtection(was);
+                conn.sync.sending_since.store(nowMs(conn.io), .release);
+                defer conn.sync.sending_since.store(0, .release);
                 t.end() catch {};
                 conn.sw.interface.flush() catch {};
-            }
+            };
         }
         conn.kill();
     }
@@ -281,28 +283,20 @@ pub const Conn = struct {
     fn outDrain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const conn: *Conn = @alignCast(@fieldParentPtr("out", w));
         const plain = if (conn.tls_client) |*t| &t.writer else &conn.sw.interface;
-        return plain.writeSplat(data, splat);
+        return plain.writeSplat(data, splat) catch conn.unwritten();
     }
 
     /// TLS's own flush only seals records into the socket's buffer.
     fn outFlush(w: *Writer) Writer.Error!void {
         const conn: *Conn = @alignCast(@fieldParentPtr("out", w));
-        if (conn.tls_client) |*t| try t.writer.flush();
-        try conn.sw.interface.flush();
+        if (conn.tls_client) |*t| t.writer.flush() catch return conn.unwritten();
+        conn.sw.interface.flush() catch return conn.unwritten();
     }
 
-    fn socketDrain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
-        const sw: *net.Stream.Writer = @alignCast(@fieldParentPtr("interface", w));
-        const conn: *Conn = @alignCast(@fieldParentPtr("sw", sw));
-        // The writer is a call's task, the connection is everybody's: canceled
-        // in the middle of a frame it would take all other calls with it. The
-        // cancelation waits until the write is over, which `kill` bounds.
-        const was = conn.io.swapCancelProtection(.blocked);
-        defer _ = conn.io.swapCancelProtection(was);
-        conn.write_since.store(nowMs(conn.io), .release);
-        defer conn.write_since.store(0, .release);
-        if (data[0].len > write_piece) return conn.std_sw.drain(w, &.{data[0][0..write_piece]}, 1);
-        return conn.std_sw.drain(w, data[0..1], if (data.len == 1) splat else 1);
+    /// The reading task hears of it now, and nobody gets this connection again.
+    fn unwritten(conn: *Conn) error{WriteFailed} {
+        conn.kill();
+        return error.WriteFailed;
     }
 };
 

@@ -8,6 +8,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-25** — **ADDITIVE:** `connection.Session.pumpPacket` and `serverconn.ServerConn.pumpPacket` read one packet and come back, also when it was
   the transport's own (`pumpOnce` and `next` read on then), over the new `transport.Transport.recvSome` and `hasPending`. For a caller that shares a
   connection between tasks under a lock and must not hold it while nothing comes. The transport itself stays single-owner.
+- **2026-12-25** — **BEHAVIOURAL:** after a key re-exchange fails with `error.KexFailed` the transport is dead: `sendPacket`,
+  `sendPacketUnflushed`, `recvPacket` (queued packets too), `rekey` and `sendUnimplemented` return `error.KexFailed`, and only
+  `sendDisconnect` still writes; before, a caller that went on was served under the old keys. New field `transport.Transport.dead`.
+- **2026-12-25** — Fix: SSH_MSG_DISCONNECT arriving while `rekey` waits for the peer's KEXINIT is `error.PeerDisconnected`; it was
+  queued as data and the call went on reading.
 - **2026-12-25** — **ADDITIVE:** `server.HostKey.check()` tells whether both halves of a key belong together, for every key
   type (the public half derived again from the private one; rsa makes and verifies one signature), for a program to call
   once at its start. `serverHandshake` still only compares what is stored.

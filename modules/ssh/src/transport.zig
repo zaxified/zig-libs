@@ -3672,6 +3672,12 @@ pub const Transport = struct {
     /// Client: set once SSH_MSG_USERAUTH_SUCCESS has come in. A server may
     /// refuse a re-exchange only before that (`rekey`).
     userauth_done: bool = false,
+    /// A key re-exchange failed with `error.KexFailed`: nothing more is sent
+    /// or received under the keys that were to be replaced. `sendPacket`,
+    /// `sendPacketUnflushed`, `recvPacket` and `recvSome` (queued packets too), `rekey` and
+    /// `sendUnimplemented` return `error.KexFailed` from then on; only
+    /// `sendDisconnect` still writes.
+    dead: bool = false,
     pending: std.ArrayList(PendingPacket) = .empty,
     /// Index of the next queued packet (popping from the front without
     /// shifting the list each time).
@@ -3762,6 +3768,7 @@ pub const Transport = struct {
     /// A re-exchange started here flushes everything before it (its KEXINIT
     /// goes out through `writePacket`), so the order on the wire holds.
     pub fn sendPacketUnflushed(t: *Transport, payload: []const u8) TransportError!void {
+        if (t.dead) return error.KexFailed;
         if (t.wantsRekey()) try t.rekey();
         try writePacketUnflushed(t.writer, &t.write_cipher, t.entropy, payload);
         t.noteTraffic(payload.len);
@@ -3790,6 +3797,7 @@ pub const Transport = struct {
     /// hold it while there is nothing to read: with an octet at `reader`, or
     /// `hasPending`, this waits only for the rest of what has begun.
     pub fn recvSome(t: *Transport, buf: []u8) TransportError!?Packet {
+        if (t.dead) return error.KexFailed;
         if (t.pending_head < t.pending.items.len) return try t.popPending(buf);
         if (t.wantsRekey()) {
             try t.rekey();
@@ -3816,7 +3824,7 @@ pub const Transport = struct {
                 const gpa = t.gpa orelse return error.ProtocolError;
                 const peer = try gpa.dupe(u8, pkt.payload);
                 defer gpa.free(peer);
-                try t.kexRound(peer, null);
+                t.kexRound(peer, null) catch |err| return t.latchFailure(err);
                 return null;
             },
             else => |n| {
@@ -3852,6 +3860,7 @@ pub const Transport = struct {
     /// number `seq` — for a layer above that meets a message number it does
     /// not handle (`last_recv_seq` is the one `recvPacket` just returned).
     pub fn sendUnimplemented(t: *Transport, seq: u32) TransportError!void {
+        if (t.dead) return error.KexFailed;
         var b: [5]u8 = undefined;
         b[0] = @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED);
         std.mem.writeInt(u32, b[1..5], seq, .big);
@@ -3870,7 +3879,22 @@ pub const Transport = struct {
     /// Anywhere else (a server's re-exchange, a client after
     /// SSH_MSG_USERAUTH_SUCCESS) no peer has a reason to refuse, and carrying
     /// on would keep the old keys without anybody knowing: `error.KexFailed`.
+    ///
+    /// A `KexFailed` from here (or from a re-exchange `recvPacket` ran) ends
+    /// the transport (`dead`). SSH_MSG_DISCONNECT in place of the peer's
+    /// KEXINIT is `error.PeerDisconnected`; what was queued before it can
+    /// still be read.
     pub fn rekey(t: *Transport) TransportError!void {
+        if (t.dead) return error.KexFailed;
+        t.runRekey() catch |err| return t.latchFailure(err);
+    }
+
+    fn latchFailure(t: *Transport, err: TransportError) TransportError {
+        if (err == error.KexFailed) t.dead = true;
+        return err;
+    }
+
+    fn runRekey(t: *Transport) TransportError!void {
         const gpa = t.gpa orelse return error.ProtocolError;
         if (t.in_kex) return;
         t.in_kex = true;
@@ -3911,6 +3935,9 @@ pub const Transport = struct {
                     t.in_kex = false; // kexRound sets it again
                     return t.kexRound(peer, ours);
                 },
+                // Not a packet for the layers above: nothing follows it
+                // (RFC 4253 §11.1).
+                @backingInt(messages.MessageType.SSH_MSG_DISCONNECT) => return error.PeerDisconnected,
                 else => |n| {
                     if (isKexMessage(n)) return error.ProtocolError;
                     if (!isRecognized(n)) {
@@ -7423,7 +7450,34 @@ test "rekey: UNIMPLEMENTED ends the connection where no peer may refuse a re-exc
         }
         try t.expectError(error.KexFailed, tr.rekey());
         try t.expectEqual(@as(u32, 1), tr.kex_count);
+        // Dead from here on: nothing more goes out or comes in.
+        const sent = sink.end;
+        var rbuf: [256]u8 = undefined;
+        try t.expectError(error.KexFailed, tr.sendPacket(&success));
+        try t.expectError(error.KexFailed, tr.sendPacketUnflushed(&success));
+        try t.expectError(error.KexFailed, tr.sendUnimplemented(0));
+        try t.expectError(error.KexFailed, tr.recvPacket(&rbuf));
+        try t.expectError(error.KexFailed, tr.rekey());
+        try t.expectEqual(sent, sink.end);
     }
+}
+
+test "rekey: DISCONNECT while waiting for the peer's KEXINIT is PeerDisconnected, the queue kept" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var wire: [128]u8 = undefined;
+    const data = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_DATA), 0, 0, 0, 0 };
+    const framed = try framePlain(&wire, &.{ &data, &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_DISCONNECT), 0, 0, 0, 11 } });
+    var r: std.Io.Reader = .fixed(framed);
+    var sink_buf: [4096]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    var tr = Transport.init(&r, &sink);
+    tr.gpa = gpa;
+    defer tr.deinit();
+    tr.kex_count = 1;
+    try t.expectError(error.PeerDisconnected, tr.rekey());
+    var buf: [256]u8 = undefined;
+    try t.expectEqualSlices(u8, &data, (try tr.recvPacket(&buf)).payload);
 }
 
 test "msgType: an empty payload is message 0; magnitudeBits: an empty magnitude has 0 bits" {

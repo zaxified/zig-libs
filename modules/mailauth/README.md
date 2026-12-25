@@ -170,6 +170,10 @@ A chain that came broken gets one last set with `cv=fail`; after that `seal` ans
 
 ## `Authentication-Results`
 
+- `addDkim` writes `header.b` (RFC 6008): the first 8 characters of each signature, more when two
+  begin alike.
+- `authres.receivedSpf` writes the older `Received-SPF` field (RFC 7208 §9.1), without the
+  comment; values that cannot be carried are left out.
 - `strip` removes the fields that carry one of your names, and those that cannot be read far
   enough to tell; control octets in the field name do not hide it. Do it after the DKIM check, since a signature may cover such a field.
 - `Builder` quotes every value that is not a plain word and refuses what quoting cannot carry,
@@ -179,9 +183,11 @@ A chain that came broken gets one last set with `cv=fail`; after that `seal` ans
 
 ## Names
 
-All names are compared as ASCII, without regard to case. **There is no IDNA conversion inside:**
-give U-labels as A-labels (`xn--…`), for `From` through `dmarc.Input.author_domain`. A `From`
-whose domain is not ASCII is otherwise `from_non_ascii_domain`.
+All names are compared as ASCII, without regard to case. For internationalized mail (RFC 8616)
+pass `dkim.idnaToAscii` as `idna` to `spf.check`, `dmarc.check` and `dkim.verify`: U-labels are then
+compared and asked for as A-labels. Without it a `From` domain that is not ASCII is
+`from_non_ascii_domain`, and such a MAIL FROM domain `none`. A UTF-8 local part matches no SPF term
+that uses `%{s}` or `%{l}`. `arc.verify` reads ASCII names only.
 
 Provenance: from RFC 7208, RFC 9989, RFC 8617 and RFC 8601. `mail-auth`, `go-msgauth` and
 `blitiri.com.ar/go/spf` were studied, nothing was copied. The SPF test suite of the OpenSPF

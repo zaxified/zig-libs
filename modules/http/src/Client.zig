@@ -2649,7 +2649,12 @@ pub const H2Session = struct {
     /// stream (`connectH2Over`) the transport is left open — close it
     /// yourself afterwards (e.g. the TLS close_notify + socket close).
     pub fn close(hs: *H2Session) void {
-        hs.session.shutdown();
+        {
+            // Shared or not, nobody else is in it any more.
+            if (hs.session.sync) |sy| sy.lock();
+            defer if (hs.session.sync) |sy| sy.unlock();
+            hs.session.shutdown();
+        }
         hs.session.deinit();
         const gpa = hs.gpa;
         if (hs.owned) |*o| {
@@ -3556,11 +3561,11 @@ const h2glue = struct {
             st.sid = null;
         }
         // Also without a stream: the header block of a request that failed was
-        // encoded. While another exchange reads the socket its buffers are in
-        // use: that one wipes when it ends.
+        // encoded. While another exchange reads the socket, or writes to it, its
+        // buffers are in use: that one wipes when it ends.
         if (conn.client.options.wipe_buffers and !st.wiped) {
             s.wipeUsed();
-            if (!h.sync.reading) h.conn.wipeUsed();
+            if (!h.sync.reading and !h.sync.sending) h.conn.wipeUsed();
             st.wiped = true;
         }
         return s.broken == null and s.goaway == null;
@@ -3624,7 +3629,8 @@ const h2glue = struct {
             .reason = Server.reasonPhrase(status),
             .http1_0 = false,
             .header_block = w.buffered(),
-            // Informational only: END_STREAM frames an h2 body.
+            // Informational only: END_STREAM frames an h2 body, and the session
+            // checks that it comes after this many octets.
             .content_length = if (lengths == 1) content_length else null,
         };
     }
@@ -11376,6 +11382,8 @@ const RawH2Peer = struct {
     got_request: std.atomic.Value(u32) = .init(0),
     /// Set by the test: release the second half of the script.
     gate: std.atomic.Value(u32) = .init(0),
+    /// The head of the answer.
+    head: []const hpack.Field = &wave4_ok_fields,
 
     const Script = enum {
         /// 200 HEADERS without END_STREAM, then (gate) RST_STREAM(CANCEL).
@@ -11453,14 +11461,14 @@ const RawH2Peer = struct {
             switch (p.script) {
                 .silent => {},
                 .head_then_rst => {
-                    try conn.sendHeaders(&wire, id, &wave4_ok_fields, false);
+                    try conn.sendHeaders(&wire, id, p.head, false);
                     try flush(w, &wire);
                     p.awaitGate();
                     try conn.sendRstStream(&wire, id, .cancel);
                     try flush(w, &wire);
                 },
                 .head_then_data => {
-                    try conn.sendHeaders(&wire, id, &wave4_ok_fields, false);
+                    try conn.sendHeaders(&wire, id, p.head, false);
                     try flush(w, &wire);
                     p.awaitGate();
                     try conn.sendData(&wire, id, "boo", true);
@@ -11518,6 +11526,48 @@ test "wave4: http2: a stream reset after the head is StreamReset on the first an
     // Sticky: the same failure again, not a new one.
     try testing.expectError(error.ReadFailed, res.reader().readSliceShort(&buf));
     try testing.expectEqual(@as(Error, error.StreamReset), res.readFailure());
+}
+
+test "http2: a body cut short of its content-length by END_STREAM is no whole body, with either way to read it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ false, true }) |buffered| {
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var listener = addr.listen(io, .{}) catch |err| {
+            return testkit.loopbackSkip("h2 cut body test listen failed ({t})", .{err});
+        };
+        defer listener.deinit(io);
+        const port = listener.socket.address.getPort();
+
+        var peer: RawH2Peer = .{ .io = io, .listener = &listener, .script = .head_then_data, .head = &.{
+            .{ .name = ":status", .value = "200" },
+            .{ .name = "content-length", .value = "100" },
+        } };
+        peer.gate.store(1, .release);
+        const peer_thread = try std.Thread.spawn(.{}, RawH2Peer.run, .{&peer});
+        defer peer_thread.join();
+        defer peer.release(port);
+
+        var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try wave4Url(&url_buf, port);
+        try primeH2c(&client, url);
+
+        var res = try client.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        if (buffered) {
+            try testing.expectError(error.MalformedResponse, res.readAllAlloc(testing.allocator, 1024));
+        } else {
+            var buf: [3]u8 = undefined;
+            try res.reader().readSliceAll(&buf);
+            try testing.expectEqualStrings("boo", &buf);
+            try testing.expectError(error.ReadFailed, res.reader().takeByte());
+            try testing.expectEqual(@as(Error, error.MalformedResponse), res.readFailure());
+        }
+    }
 }
 
 // 9132 / 9134: after a HEAD request the response has no body, whatever a

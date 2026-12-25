@@ -56,6 +56,9 @@ pub const Config = struct {
     /// peer does not read cannot stop the rest: all together hold at most `send_conn_cap` and this for
     /// each open stream.
     send_stream_share: u32 = 16 << 10,
+    /// Whether we say that a limit of the peer stops us (DATA_BLOCKED, STREAM_DATA_BLOCKED). RFC 9000 §4.1 only
+    /// recommends it; off is for tests of a receiver, which must not depend on it.
+    say_blocked: bool = true,
 };
 
 /// What closes the connection: a transport error and the type of the frame that caused it.
@@ -554,7 +557,7 @@ pub const Streams = struct {
 
     /// DATA_BLOCKED is owed once for a limit while new data waits for it.
     fn noteBlocked(s: *Streams) void {
-        if (s.ready != 0 and s.connCredit() == 0 and !s.data_blocked_sent) s.data_blocked_owed = true;
+        if (s.config.say_blocked and s.ready != 0 and s.connCredit() == 0 and !s.data_blocked_sent) s.data_blocked_owed = true;
     }
 
     /// Puts the stream where its state says. One already there keeps its place.
@@ -564,7 +567,7 @@ pub const Streams = struct {
             if (st.send.hasLost() or st.send.finAlone()) break :blk .resend;
             if (st.send.sent == st.send.end) break :blk .none;
             if (st.send.sent >= st.send_max) {
-                if (!st.flags.blocked_sent) {
+                if (s.config.say_blocked and !st.flags.blocked_sent) {
                     st.flags.ctl_blocked = true;
                     s.queueCtl(st);
                 }

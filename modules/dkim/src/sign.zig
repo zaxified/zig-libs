@@ -8,6 +8,7 @@ const ct25519 = @import("ct25519");
 const tags = @import("tags.zig");
 const canon = @import("canon.zig");
 const header = @import("header.zig");
+const ToAscii = @import("idna.zig").ToAscii;
 const Algorithm = @import("verify.zig").Algorithm;
 const Format = @import("verify.zig").Format;
 
@@ -58,6 +59,14 @@ pub const SignOptions = struct {
     expires_after: ?u64 = null,
     max_header_bytes: usize = 256 * 1024,
     max_header_fields: usize = 1000,
+    /// Internationalized mail (RFC 8616): `domain`, `selector` and the domain of `identity` may
+    /// then hold U-labels, written as given. `idnaToAscii` is the converter of this repository.
+    idna: ?ToAscii = null,
+    /// `z=`: a copy of each field of these names, for diagnosis. A verifier does not use it, and
+    /// whatever is in these fields is then twice in the message (`Bcc` among them, if named).
+    copied_headers: []const []const u8 = &.{},
+    /// Longest `z=` value before folding; more is `error.CopiedHeadersTooLarge`.
+    max_copied_bytes: usize = 4096,
 };
 
 pub const max_signed_headers = 512;
@@ -82,7 +91,7 @@ pub const Signature = struct {
     }
 };
 
-pub const InitError = error{
+pub const InitError = Allocator.Error || error{
     InvalidDomain,
     InvalidSelector,
     /// `identity` has no `@`, or its domain is not `domain` or below it.
@@ -99,6 +108,8 @@ pub const FinishError = header.Error || Allocator.Error || error{
     /// The message has no `From` field.
     MissingFrom,
     TooManySignedHeaders,
+    /// The fields of `copied_headers` do not fit in `max_copied_bytes`.
+    CopiedHeadersTooLarge,
     /// A time past the 12 digits of `t=` and `x=`.
     InvalidTime,
     /// The private key operation failed: a fault was detected, the blinding generator gave
@@ -130,12 +141,18 @@ pub const Signer = struct {
     cr: bool = false,
 
     pub fn init(gpa: Allocator, options: SignOptions) InitError!Signer {
-        if (!tags.isDomainName(options.domain)) return error.InvalidDomain;
-        if (!tags.isDomainName(options.selector)) return error.InvalidSelector;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const domain_ascii = try aLabels(a, options.idna, options.domain) orelse return error.InvalidDomain;
+        if (try aLabels(a, options.idna, options.selector) == null) return error.InvalidSelector;
         if (options.identity) |identity| {
             const at = std.mem.findScalarLast(u8, identity, '@') orelse return error.InvalidIdentity;
-            const domain = identity[at + 1 ..];
-            if (!tags.isDomainName(domain) or !tags.isSameOrSubdomain(domain, options.domain)) return error.InvalidIdentity;
+            const domain = try aLabels(a, options.idna, identity[at + 1 ..]) orelse return error.InvalidIdentity;
+            if (!tags.isSameOrSubdomain(domain, domain_ascii)) return error.InvalidIdentity;
+        }
+        for (options.copied_headers) |name| {
+            if (!header.isFieldName(name)) return error.InvalidHeaderName;
         }
         var from = false;
         for ([_][]const []const u8{ options.headers, options.oversign }) |list| for (list) |name| {
@@ -225,6 +242,7 @@ pub const Signer = struct {
             const end: []const u8 = if (i + 1 == names.items.len) ";" else ":";
             if (i == 0) try out.word(&.{ "h=", name, end }) else try out.glue(&.{ name, end });
         }
+        try s.writeCopies(&out);
         var b64: [std.base64.standard.Encoder.calcSize(Sha256.digest_length)]u8 = undefined;
         try out.word(&.{ "bh=", std.base64.standard.Encoder.encode(&b64, &body_hash), ";" });
         try out.word(&.{"b="});
@@ -247,6 +265,27 @@ pub const Signer = struct {
         try out.fill(std.base64.standard.Encoder.encode(encoded, signature));
         try out.text.appendSlice(gpa, "\r\n");
         return .{ .field = try out.text.toOwnedSlice(gpa), .gpa = gpa };
+    }
+
+    /// `z=` (RFC 6376 §3.5): the fields, `|` between them, everything that is not printable
+    /// ASCII (white space included) and `;`, `=`, `|` as `=XX`.
+    fn writeCopies(s: *Signer, out: *Folder) FinishError!void {
+        const o = &s.options;
+        var z: std.ArrayList(u8) = .empty;
+        defer z.deinit(s.gpa);
+        for (s.head.fields.items) |f| {
+            if (!contains(o.copied_headers, f.name)) continue;
+            if (z.items.len > 0) try z.append(s.gpa, '|');
+            for (f.raw) |c| {
+                if (z.items.len > o.max_copied_bytes) return error.CopiedHeadersTooLarge;
+                if (tags.isQpSafe(c) and c != '|') try z.append(s.gpa, c) else try z.print(s.gpa, "={X:0>2}", .{c});
+            }
+        }
+        if (z.items.len > o.max_copied_bytes) return error.CopiedHeadersTooLarge;
+        if (z.items.len == 0) return;
+        try z.append(s.gpa, ';');
+        try out.word(&.{"z="});
+        try out.fill(z.items);
     }
 
     /// The names of `h=`: each of `headers` and `oversign` once per field of that name, one
@@ -276,6 +315,20 @@ pub const Signer = struct {
         return false;
     }
 };
+
+/// The ASCII form of a name for `d=` and `s=`; null when it is none.
+fn aLabels(gpa: Allocator, idna: ?ToAscii, name: []const u8) Allocator.Error!?[]const u8 {
+    for (name) |c| {
+        if (c >= 0x80) break;
+    } else return if (tags.isDomainName(name)) name else null;
+    const convert = idna orelse return null;
+    if (!std.unicode.utf8ValidateSlice(name)) return null;
+    const ascii = convert(gpa, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDomain => return null,
+    };
+    return if (tags.isDomainName(ascii)) ascii else null;
+}
 
 /// Longest signature `signData` makes.
 pub const max_signature_len = rsa.max_modulus_len;

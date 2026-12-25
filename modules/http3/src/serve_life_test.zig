@@ -6,6 +6,7 @@ const std = @import("std");
 const testkit = @import("testkit");
 const testing = std.testing;
 const http = @import("http");
+const quic = @import("quic");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const workerpool = @import("workerpool");
@@ -395,55 +396,101 @@ test "handlers that block hold up neither the other requests of the connection n
     for (calls[0..3]) |*c| try testing.expectEqualStrings("late", c.body.items);
 }
 
-test "uploads that wait for a handler do not keep the rest of the running ones out" {
-    var r: Rig = undefined;
-    try r.init(testing.allocator, as_it_is);
-    defer r.deinit();
-    // Every handler the connection may have is at a body that has begun, and as many requests as
-    // the connection may have beside them bring theirs: together more than its window is.
-    const running = 8;
-    const waiting = 90;
-    var calls: [running + waiting]Call = undefined;
-    for (&calls, 0..) |*c, i| c.* = .{
-        .fields = h.request("POST", "/count"),
-        .upload = if (i < running) 1 else 100_000,
-        .hold_end = i < running,
-        .go = i < running,
-    };
-    var v = r.visit(&calls);
-    defer v.deinit();
-    try r.client.send(&v);
-    try r.entered(running);
-    r.client.change(&v, {}, struct {
-        fn f(_: void, x: *Visit) void {
-            for (x.calls[running..]) |*c| c.go = true;
+test "the first windows leave an eighth of the connection's to those that are read" {
+    for ([_]u16{ 1, 7, 100, 10_000 }) |streams| {
+        for ([_]u64{ 1, 7, 8, 9, 115, 9_999, 11_428, 11_429, 60_001, 1 << 20, (16 << 20) - 1, 16 << 20 }) |most| {
+            for ([_]u32{ 1, 999, 40_000, 6 << 20 }) |one| {
+                errdefer std.debug.print("{d} streams, connection {d}, stream {d}\n", .{ streams, most, one });
+                var o = h.plain(Site.handler, null);
+                o.http.limits.max_streams_bidi = streams;
+                o.connections.max_connection_window = most;
+                o.connections.max_stream_window = one;
+                var s: serve.Server = undefined;
+                const made = s.init(testing.allocator, io, o);
+                // No octet for each: refused, not a server that can stand still.
+                if (most * 7 / 8 < streams) {
+                    try testing.expectError(error.InvalidOptions, made);
+                    continue;
+                }
+                made catch |err| return switch (err) {
+                    error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
+                    else => err,
+                };
+                defer s.deinit();
+                const said = &s.engine.user.config.streams;
+                const waiting = @as(u64, said.stream_data_bidi_remote) * streams;
+                try testing.expect(waiting >= streams and said.stream_data_bidi_remote <= one);
+                try testing.expect(said.max_data <= most and said.max_data_window == most);
+                // What `quic` asks for before it raises a limit without the client's word, at the
+                // first size of the window and at the last.
+                for ([_]u64{ said.max_data, most }) |size| {
+                    try testing.expect(size > waiting and size - waiting >= size / 8);
+                }
+            }
         }
-    }.f);
-    // Until they have filled what there is to fill and stand still. Told so too early, this
-    // hides a defect, and fails nothing.
-    var filled: usize = 0;
-    while (true) {
-        try io.sleep(.fromMilliseconds(300), .awake);
-        const before = filled;
-        r.client.change(&v, &filled, struct {
-            fn f(sum: *usize, x: *Visit) void {
-                sum.* = 0;
-                for (x.calls[running..]) |*c| sum.* += c.sent;
+    }
+}
+
+test "uploads that wait for a handler do not keep the rest of the running ones out" {
+    const narrow = struct {
+        fn f(o: *serve.Options) void {
+            o.handlers.per_connection = running;
+            o.http.limits.max_streams_bidi = running + waiting;
+            o.connections.max_connection_window = 4 << 20;
+            // What waits lies in the transport, but for `min_share` of each request.
+            o.http.max_unread = 4096;
+        }
+        const running = 2;
+        const waiting = 38;
+        const upload = 110_000;
+    };
+    const running = narrow.running;
+    // A client that is stopped need not say so (RFC 9000 section 4.1).
+    const silent: quic.connection.Config = .{ .streams = .{ .say_blocked = false } };
+    for ([_]?*const quic.connection.Config{ null, &silent }) |config| {
+        errdefer std.debug.print("a client that says it is blocked: {}\n", .{config == null});
+        var r: Rig = undefined;
+        try r.init(testing.allocator, narrow);
+        defer r.deinit();
+        // Every handler the connection may have is at a body that has begun, and as many requests as
+        // the connection may have beside them bring theirs, each more than its share of the window.
+        var calls: [running + narrow.waiting]Call = undefined;
+        for (&calls, 0..) |*c, i| c.* = .{
+            .fields = h.request("POST", "/count"),
+            .upload = if (i < running) 1 else narrow.upload,
+            .hold_end = i < running,
+            .go = i < running,
+        };
+        var v = r.visit(&calls);
+        defer v.deinit();
+        v.config = config;
+        try r.client.send(&v);
+        try r.entered(running);
+        r.client.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                for (x.calls[running..]) |*c| c.go = true;
             }
         }.f);
-        if (filled != 0 and filled == before) break;
-    }
-    r.client.change(&v, {}, struct {
-        fn f(_: void, x: *Visit) void {
-            for (x.calls[0..running]) |*c| {
-                c.upload = 400_000;
-                c.hold_end = false;
+        // Until they have filled what there is to fill.
+        const share = r.server.engine.user.config.streams.stream_data_bidi_remote;
+        try testing.expect(share < narrow.upload);
+        try r.client.until(&v, @as(u64, share) * narrow.waiting, struct {
+            fn f(all: u64, x: *Visit) bool {
+                return x.on_wire >= all;
             }
-        }
-    }.f);
-    // Long before `unread_timeout`, which would reject the waiting ones.
-    try r.client.join(&v);
-    for (&calls, 0..) |*c, i| try testing.expectEqualStrings(if (i < running) "400000 true -" else "100000 true -", c.body.items);
+        }.f);
+        r.client.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                for (x.calls[0..running]) |*c| {
+                    c.upload = 400_000;
+                    c.hold_end = false;
+                }
+            }
+        }.f);
+        // Long before `unread_timeout`, which would reject the waiting ones.
+        try r.client.join(&v);
+        for (&calls, 0..) |*c, i| try testing.expectEqualStrings(if (i < running) "400000 true -" else "110000 true -", c.body.items);
+    }
 }
 
 test "a connection has no more handlers than it may, and its other requests wait in it" {
