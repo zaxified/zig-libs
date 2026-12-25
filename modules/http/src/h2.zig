@@ -485,7 +485,8 @@ pub fn encodeRawFrame(
 pub const EncodeError = error{FrameTooLarge} || Allocator.Error;
 
 /// Append a frame header for a payload of `len` octets, refusing one over
-/// 2^24-1 (the wire field is 24 bits).
+/// 2^24-1 (the wire field is 24 bits). Makes room for the payload too, so that
+/// no half of a frame stays behind when there is none.
 fn appendHeader(
     gpa: Allocator,
     out: *std.ArrayList(u8),
@@ -496,7 +497,8 @@ fn appendHeader(
 ) EncodeError!void {
     if (len > max_allowed_frame_size) return error.FrameTooLarge;
     const h: FrameHeader = .{ .length = @intCast(len), .frame_type = frame_type, .flags = flags, .stream_id = stream_id };
-    try out.appendSlice(gpa, &h.encodeFitting());
+    try out.ensureUnusedCapacity(gpa, frame_header_len + len);
+    out.appendSliceAssumeCapacity(&h.encodeFitting());
 }
 
 /// SETTINGS with every parameter of `Settings`: the longest fixed payload.
@@ -514,8 +516,9 @@ fn encodeFixedFrame(
 ) Allocator.Error!void {
     std.debug.assert(payload.len <= max_settings_len);
     const h: FrameHeader = .{ .length = @intCast(payload.len), .frame_type = frame_type, .flags = flags, .stream_id = stream_id };
-    try out.appendSlice(gpa, &h.encodeFitting());
-    try out.appendSlice(gpa, payload);
+    try out.ensureUnusedCapacity(gpa, frame_header_len + payload.len);
+    out.appendSliceAssumeCapacity(&h.encodeFitting());
+    out.appendSliceAssumeCapacity(payload);
 }
 
 pub const PadOptions = struct {
@@ -1187,13 +1190,16 @@ pub const Connection = struct {
             .send_window = c.remote_settings.initial_window_size,
             .recv_window = c.local_settings.initial_window_size,
         });
+        // The peer never hears of this id; it may be left out (§5.1.1).
+        errdefer _ = c.streams.remove(id);
         try c.sendHeaders(out, id, fields, end_stream);
         return id;
     }
 
     /// HPACK-encode `fields` and emit HEADERS (+ CONTINUATIONs when the
     /// block exceeds the peer's SETTINGS_MAX_FRAME_SIZE, §4.3/§6.10) on an
-    /// existing stream. Servers use this for responses and trailers.
+    /// existing stream. Servers use this for responses and trailers. On an
+    /// error `out` is as before, and the connection can go on.
     pub fn sendHeaders(
         c: *Connection,
         out: *std.ArrayList(u8),
@@ -1212,6 +1218,15 @@ pub const Connection = struct {
         }
         const block = &c.hpack_block;
         block.clearRetainingCapacity();
+        const before = out.items.len;
+        errdefer {
+            out.shrinkRetainingCapacity(before);
+            // The peer does not see what this block put into the dynamic table:
+            // both ends start again with an empty one (RFC 7541 §4.2).
+            const max = c.hpack_enc.table.max_size;
+            c.hpack_enc.setMaxTableSize(0);
+            c.hpack_enc.setMaxTableSize(max);
+        }
         try c.hpack_enc.encodeBlock(fields, block);
 
         // `remote_settings` is a pub field: a hand-set 0 must not spin.
@@ -1242,8 +1257,8 @@ pub const Connection = struct {
 
     /// Send DATA, split across frames per the peer's SETTINGS_MAX_FRAME_SIZE
     /// and charged against both flow-control windows (§5.2). Fails with
-    /// `WindowExhausted` (nothing is sent) when `data` does not fit — the
-    /// caller implements backpressure/queueing on top.
+    /// `WindowExhausted` when `data` does not fit — the caller implements
+    /// backpressure/queueing on top. On any error `out` is as before.
     pub fn sendData(
         c: *Connection,
         out: *std.ArrayList(u8),
@@ -1251,6 +1266,8 @@ pub const Connection = struct {
         data: []const u8,
         end_stream: bool,
     ) SendError!void {
+        const before = out.items.len;
+        errdefer out.shrinkRetainingCapacity(before); // no frame without its charge
         return c.dataFrames(ListSink, .{ .gpa = c.gpa, .out = out }, stream_id, data, end_stream);
     }
 
@@ -2154,6 +2171,43 @@ fn parseOne(bytes: []const u8) !Frame {
     const h = FrameHeader.decode(bytes[0..frame_header_len]);
     try testing.expectEqual(bytes.len - frame_header_len, h.length);
     return parseFrame(h, bytes[frame_header_len..]);
+}
+
+test "sends without memory: nothing of the frame is left, and nothing is counted" {
+    const gpa = testing.allocator;
+    const data: [40_000]u8 = @splat('d'); // three frames
+    const Kind = enum { data, data_end, headers, ping, reset };
+    // Room for nothing more, or for the head of a frame.
+    for (std.enums.values(Kind)) |what| for ([_]usize{ 0, frame_header_len }) |room| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var failing: std.testing.FailingAllocator = .init(gpa, .{});
+            var c: Connection = .init(failing.allocator(), .client, .{});
+            defer c.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            const id = try c.startStream(&out, &.{.{ .name = ":method", .value = "POST" }}, false);
+            out.shrinkAndFree(failing.allocator(), out.items.len);
+            try out.ensureTotalCapacityPrecise(failing.allocator(), out.items.len + room);
+            const before = out.items.len;
+            const windows = .{ c.conn_send_window, c.stream(id).?.send_window };
+            failing.fail_index = failing.alloc_index + i;
+            failing.resize_fail_index = failing.resize_index;
+            const sent = switch (what) {
+                .data, .data_end => c.sendData(&out, id, &data, what == .data_end),
+                .headers => c.sendHeaders(&out, id, &.{.{ .name = "x-end", .value = &data }}, true),
+                .ping => c.sendPing(&out, @splat(0)),
+                .reset => encodeRstStream(failing.allocator(), &out, id, .cancel),
+            };
+            if (sent) |_| {
+                try testing.expect(i != 0);
+                break;
+            } else |err| try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(before, out.items.len);
+            try testing.expectEqual(windows, .{ c.conn_send_window, c.stream(id).?.send_window });
+            try testing.expectEqual(.open, c.stream(id).?.state);
+        }
+    };
 }
 
 test "frame header: encode/decode round-trip, reserved bit ignored" {

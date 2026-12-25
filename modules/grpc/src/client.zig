@@ -258,7 +258,7 @@ pub const Client = struct {
         c.changed.broadcast(c.io);
         if (deadline.fromMillis(c.io, grace_ms)) |until| {
             while (c.running != 0) {
-                c.changed.waitTimeout(c.io, &c.mutex, .{ .deadline = until }) catch |err| switch (err) {
+                c.waitChanged(.{ .deadline = until }) catch |err| switch (err) {
                     error.Timeout => break,
                     // The closing task was canceled: no more grace, and it
                     // finds the cancelation again at its next wait.
@@ -299,7 +299,7 @@ pub const Client = struct {
         while (true) {
             const now = c.stateNow();
             if (now != from) return now;
-            try c.changed.waitTimeout(c.io, &c.mutex, until);
+            try c.waitChanged(until);
         }
     }
 
@@ -726,7 +726,7 @@ pub const Client = struct {
             };
             var why: ?error{ Timeout, Canceled } = null;
             while (!d.done and why == null and sub.renewals == renewals) {
-                c.changed.waitTimeout(c.io, &c.mutex, until) catch |err| {
+                c.waitChanged(until) catch |err| {
                     why = err;
                 };
             }
@@ -891,9 +891,17 @@ pub const Client = struct {
         }
     }
 
+    /// Every wait for `changed` that can end without it. Whoever leaves so may
+    /// take a wake-up along that a broadcast meant for another waiter
+    /// (`std.Io.Condition`, 0.17.1); so all of them look once more.
+    fn waitChanged(c: *Client, until: Io.Timeout) Io.Condition.WaitTimeoutError!void {
+        errdefer c.changed.broadcast(c.io);
+        return c.changed.waitTimeout(c.io, &c.mutex, until);
+    }
+
     fn waitMs(c: *Client, ms: i64) Io.Cancelable!void {
         const for_ms: Io.Clock.Duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake };
-        c.changed.waitTimeout(c.io, &c.mutex, .{ .duration = for_ms }) catch |err| switch (err) {
+        c.waitChanged(.{ .duration = for_ms }) catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => return error.Canceled,
         };
@@ -933,7 +941,7 @@ pub const Client = struct {
                 const next_try: Timestamp = .fromNow(c.io, .{ .raw = .fromMilliseconds(@max(1, c.no_task_until - nowMs(c.io))), .clock = .awake });
                 if (at == null or next_try.compare(.lt, at.?)) until = .{ .deadline = next_try };
             }
-            c.changed.waitTimeout(c.io, &c.mutex, until) catch |err| switch (err) {
+            c.waitChanged(until) catch |err| switch (err) {
                 error.Timeout => {}, // looks once more
                 error.Canceled => return error.Canceled,
             };
@@ -1484,7 +1492,7 @@ const Exchange = struct {
                 const over = if (x.deadline) |d| if (d.compare(.lt, until)) d else until else until;
                 while (over.durationFromNow(c.io).raw.nanoseconds > 0) {
                     if (c.closing) return true; // `pick` says so
-                    c.changed.waitTimeout(c.io, &c.mutex, .{ .deadline = over }) catch |err| switch (err) {
+                    c.waitChanged(.{ .deadline = over }) catch |err| switch (err) {
                         error.Timeout => {},
                         error.Canceled => {
                             x.endLocked(.cancelled, "the task was canceled between two attempts", true);
@@ -1549,7 +1557,7 @@ const Exchange = struct {
             },
             error.ConnectionClosed, error.WriteFailed, error.ProtocolError, error.GoawayReceived => {
                 const kind = f.conn;
-                f = x.lost(.server, switch (err) {
+                f = x.lost(if (x.call.never_sent) .not_sent else .server, switch (err) {
                     error.ProtocolError => "the server broke the HTTP/2 protocol",
                     else => "the connection was lost during the call",
                 });

@@ -2593,6 +2593,12 @@ pub const H2Session = struct {
     owned: ?Owned,
     session: h2_client.Session,
     authority: []u8,
+    /// For a session over a caller-provided stream that several tasks share, as
+    /// those of an `h2_upstream.Pool`: ends that stream, so that a read of it
+    /// returns (`h2_client.Session.Sync.write_failed`, which also says when it is
+    /// called). Without it the task that reads hears of a write that failed only
+    /// when the server sends or closes.
+    end_transport: ?h2_client.Session.Sync.Hook = null,
 
     const Owned = struct {
         client: *Client,
@@ -2642,6 +2648,21 @@ pub const H2Session = struct {
         var opts = options;
         if (opts.authority == null) opts.authority = hs.authority;
         return hs.session.openStream(method, path, opts);
+    }
+
+    /// The `Sync.write_failed` of a shared session: `hs` is the context.
+    pub fn writeFailed(ctx: *anyopaque) void {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        if (hs.owned) |*o| {
+            o.stream.shutdown(o.client.io, .both) catch {};
+        } else if (hs.end_transport) |h| h.func(h.ctx);
+    }
+
+    /// Whether the write that failed did so for its task's cancelation. Known
+    /// for a socket of ours only.
+    pub fn writeCanceled(hs: *const H2Session) bool {
+        const o = if (hs.owned) |*o| o else return false;
+        return if (o.sw.err) |e| e == error.Canceled else false;
     }
 
     /// Graceful GOAWAY (best effort), close the socket when this client
@@ -3246,6 +3267,7 @@ const h2glue = struct {
         h.session.share(&h.sync);
         h.sync.read_canceled = .{ .ctx = conn, .func = readCanceled };
         h.sync.read_arm = .{ .ctx = conn, .func = armRead };
+        h.sync.write_failed = .{ .ctx = conn, .func = endTransport };
         conn.h2 = h;
     }
 
@@ -3255,6 +3277,12 @@ const h2glue = struct {
     fn armRead(ctx: *anyopaque) void {
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         if (conn.sr_vtable == null) conn.armBodyTimeout(0);
+    }
+
+    /// A write failed: whoever reads the socket for all hears of it now.
+    fn endTransport(ctx: *anyopaque) void {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        conn.stream.shutdown(conn.client.io, .both) catch {};
     }
 
     /// Give the exchange's stream its stall limit.
@@ -3482,6 +3510,9 @@ const h2glue = struct {
             .authority = head.authority,
             .headers = head.fields,
             .interim = conn.interim != null,
+            // Nothing of the body is taken yet: a head that never left is made
+            // again (`requestStreaming`), later that is no longer possible.
+            .wait_sent = true,
         }) catch |err| return fail(st, err);
     }
 
@@ -11638,6 +11669,58 @@ test "wave4: http2: a canceled head read surfaces Canceled, not ConnectionClosed
     const result = fut.cancel(io);
     try testing.expect(reached);
     try testing.expectError(error.Canceled, result);
+}
+
+fn streamedPost(c: *Client, url: []const u8) anyerror!u16 {
+    var up = try c.requestStreaming(.post, url, .{}, null);
+    up.writer().writeAll("body") catch |err| {
+        up.abort();
+        return err;
+    };
+    var res = try up.finish();
+    defer res.deinit();
+    return res.status;
+}
+
+fn wholeRequest(c: *Client, method: http.Method, url: []const u8, body: ?[]const u8) anyerror!u16 {
+    var res = try c.request(method, url, .{ .body = body });
+    defer res.deinit();
+    return res.status;
+}
+
+test "http2: requests that waited behind a canceled upload are made again, also without a limit of time" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Deaf = @import("h2_turns_test.zig").Deaf;
+    var server: Deaf = undefined;
+    try server.start(io);
+    defer server.stop();
+    var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 0 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try wave4Url(&url_buf, server.port());
+    try primeH2c(&client, url);
+    const sync = &client.pool.idle.items[0].conn.h2.?.sync;
+
+    const much = try testing.allocator.alloc(u8, 32 << 20);
+    defer testing.allocator.free(much);
+    @memset(much, 'm');
+    var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
+    defer _ = up.cancel(io) catch {};
+    try server.waitStuck(sync);
+    var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
+    defer _ = get.cancel(io) catch {};
+    var post = try io.concurrent(wholeRequest, .{ &client, .post, url, "body" });
+    defer _ = post.cancel(io) catch {};
+    var streamed = try io.concurrent(streamedPost, .{ &client, url });
+    defer _ = streamed.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(30), .awake); // until they wait
+    try testing.expectError(error.Canceled, up.cancel(io));
+    try server.waitLater(3);
+    for ([_]*std.Io.Future(anyerror!u16){ &get, &post, &streamed }) |f| try testing.expectEqual(200, try f.await(io));
+    try testing.expectEqual(1, server.first.load(.acquire));
+    try testing.expectEqual(3, server.later.load(.acquire));
 }
 
 /// Origin for the redial test: answers one request on the first connection

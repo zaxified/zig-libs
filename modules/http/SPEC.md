@@ -215,7 +215,15 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     nobody waits for that pile up past 64 KiB during a turn (a flood of PINGs from a peer that takes nothing) end the
     session, ENHANCE_YOUR_CALM.
   - *A failed write* ends the session: every waiting call is woken at once with `ConnectionClosed`, the sender gets
-    `WriteFailed`, and no octet follows, not even the rest of what was staged.
+    `WriteFailed`, and no octet follows, not even the rest of what was staged. The owner ends the transport
+    (`Sync.write_failed`): the task that reads it may wait for the answer to a request that was dropped with the rest.
+  - *What never left:* each stream knows the turn that has its head (`Pending.turn`). When the session breaks, what is
+    staged is dropped, so a head whose turn had not begun is known not to go out (`Session.neverSent`), and the request
+    can be made again whatever its method. A turn that had begun counts as seen, also when its write failed at once.
+    `Client.requestStreaming`, `h2_upstream.Pool.begin` and `beginStream` wait until the head is written
+    (`StreamOptions.wait_sent`), since later they could not make it again.
+  - *Sending for others* ends after two turns: then whoever has more credit or answers takes the next one
+    (`Sync.relief`). There is no order among the tasks that wait for a turn.
   - *A cancelation in a write* waits for the end of the turn if `Sync.timed_writes` says that somebody ends a
     write that lasts too long (`Sync.sending_since` is what to look at); no frame is cut, and the frames of others that
     are left go to the next sender. Without that promise it ends the write and with it the session, as a canceled write
