@@ -1,6 +1,7 @@
 # mailauth
 
-**What a receiver of mail asks next to DKIM:** SPF (RFC 7208) and DMARC (RFC 9989). With the [`dkim`](../dkim/README.md) module this is
+**What a receiver of mail asks next to DKIM:** SPF (RFC 7208), DMARC (RFC 9989) and the
+`Authentication-Results` field (RFC 8601). With the [`dkim`](../dkim/README.md) module this is
 the check of an incoming message.
 
 - **Model after:** `mail-auth`; `go-msgauth`; `blitiri.com.ar/go/spf`.
@@ -32,6 +33,17 @@ var dmarc = try mailauth.dmarc.check(gpa, lookup, .{
     .dkim = signatures.results,
 }, .{});
 defer dmarc.deinit();
+
+// 4. fields that pretend to be ours go out, ours goes in, above everything else
+var clean = try mailauth.authres.strip(gpa, header_section, &.{"mx.example.net"});
+defer clean.deinit();
+var builder: mailauth.authres.Builder = try .init(gpa, "mx.example.net");
+defer builder.deinit();
+try builder.addSpf(&spf);
+try builder.addDkim(signatures.results);
+try builder.addDmarc(&dmarc);
+var field = try builder.finish();
+defer field.deinit();
 ```
 
 The whole of it, with a DNS in memory, is [`example/main.zig`](example/main.zig)
@@ -110,12 +122,20 @@ lists.
   `permerror` (`from_several_domains`). So is a missing or a second `From`.
 - Reports are not written; the addresses are in `record`.
 
+## `Authentication-Results`
+
+- `strip` removes the fields that carry one of your names, and those that cannot be read far
+  enough to tell. Do it after the DKIM check, since a signature may cover such a field.
+- `Builder` quotes every value that is not a plain word and refuses what quoting cannot carry.
+  Other methods go in with `add`.
+- `parse` reads a field. Trust it only if your own server wrote it.
+
 ## Names
 
 All names are compared as ASCII, without regard to case. **There is no IDNA conversion inside:**
 give U-labels as A-labels (`xn--…`), for `From` through `dmarc.Input.author_domain`. A `From`
 whose domain is not ASCII is otherwise `from_non_ascii_domain`.
 
-Provenance: from RFC 7208 and RFC 9989. `mail-auth`, `go-msgauth` and
+Provenance: from RFC 7208, RFC 9989 and RFC 8601. `mail-auth`, `go-msgauth` and
 `blitiri.com.ar/go/spf` were studied, nothing was copied. The SPF test suite of the OpenSPF
 project is test data under its own licence (see [`NOTICE`](NOTICE)).

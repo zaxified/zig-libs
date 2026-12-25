@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! A message at the border: SPF, DKIM and DMARC. The DNS is a table in memory.
+//! A message at the border: SPF, DKIM and DMARC, then a forged `Authentication-Results` out and
+//! our own in. The DNS is a table in memory.
 
 const std = @import("std");
 const mailauth = @import("mailauth");
@@ -32,6 +33,7 @@ const Zone = struct {
 };
 
 const message =
+    "Authentication-Results: mx.example.net; dmarc=pass header.from=bank.example\r\n" ++
     "From: Joe <joe@example.com>\r\n" ++
     "To: Suzie <suzie@example.net>\r\n" ++
     "Subject: Is dinner ready?\r\n" ++
@@ -75,5 +77,20 @@ pub fn main() !void {
     must(spf.status == .pass, @src());
     must(signatures.results[0].status == .pass, @src());
     must(dmarc.status == .pass and dmarc.spf_aligned and dmarc.dkim_aligned.? == 0, @src());
-    std.debug.print("spf={t} dkim={t} dmarc={t}\n", .{ spf.status, signatures.results[0].status, dmarc.status });
+
+    const end = std.mem.find(u8, received, "\r\n\r\n").? + 2;
+    var clean = try mailauth.authres.strip(gpa, received[0..end], &.{"mx.example.net"});
+    defer clean.deinit();
+    must(clean.removed == 1, @src());
+
+    var builder: mailauth.authres.Builder = try .init(gpa, "mx.example.net");
+    defer builder.deinit();
+    try builder.addSpf(&spf);
+    try builder.addDkim(signatures.results);
+    try builder.addDmarc(&dmarc);
+    var field = try builder.finish();
+    defer field.deinit();
+
+    // What goes on into the mailbox.
+    std.debug.print("{s}{s}{s}", .{ field.field, clean.header, received[end..] });
 }

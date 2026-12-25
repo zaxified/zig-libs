@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Deterministic fuzz harnesses (`MAILAUTH_FUZZ=<runs>[,<seed>]`, testkit's driver; harness names
-//! `mailauth-spf` and `mailauth-dmarc`).
+//! `mailauth-spf`, `mailauth-dmarc` and `mailauth-authres`).
 //!
 //! `mailauth-spf`: a made-up zone of SPF records from random pieces that include and redirect to
 //! each other, a client that says anything. The number of questions stays under `max_queries`,
@@ -10,6 +10,9 @@
 //! `mailauth-dmarc`: a zone of policy records, `From` fields and signatures from pieces. The
 //! questions stay under `max_queries`; a pass always rests on a domain that shares the last
 //! label with the author domain.
+//!
+//! `mailauth-authres`: a field from pieces. What `parse` accepts and the builder takes comes back
+//! the same from `parse`; what `parse` reads as ours, `claim` calls ours.
 
 const std = @import("std");
 const testing = std.testing;
@@ -34,6 +37,10 @@ const Label = enum {
     dmarc_no_author,
     dmarc_temporary,
     dmarc_bad_policy,
+    field_read,
+    field_refused,
+    field_rebuilt,
+    field_ours,
 };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
@@ -211,12 +218,70 @@ pub fn fuzzDmarc(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     }
 }
 
+const field_pieces = [_][]const u8{
+    "mx.example", ";",                          " ",                 "\r\n ",                   "=",             "/", "1", "2", "spf", "dkim", "pass", "none", "reason", "smtp", ".", "mailfrom", "\"", "\"a\\\"b\"", "(", ")", "(x)", "\\", "@", "\x00", "\xc3\xa9", "\n", "a@b.example",
+    "; spf=pass", " smtp.mailfrom=a@b.example", " header.b=\"x y\"", " reason=\"; dkim=pass\"", "; dkim/1=fail",
+};
+
+pub fn fuzzAuthres(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const authres = mailauth.authres;
+    var raw: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&raw);
+    if (src.index(3) != 0) {
+        w.writeAll(([_][]const u8{ "mx.example", "other.example", "\"MX.example\" 1", "(mx.example)x.example" })[src.index(4)]) catch {};
+        pieces(S, src, &w, field_pieces[field_pieces.len - 5 ..] ++ field_pieces[10..13], 6);
+        if (src.index(2) == 0) pieces(S, src, &w, &field_pieces, 3);
+    } else pieces(S, src, &w, &field_pieces, 14);
+    const text = w.buffered();
+    const claim = authres.claim(text, &.{"mx.example."});
+    var p = authres.parse(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return mark(.field_refused),
+    };
+    defer p.deinit();
+    mark(.field_read);
+    if (names.eql(p.authserv_id, "mx.example") != (claim == .ours)) return error.ClaimDiffers;
+    if (claim == .ours) mark(.field_ours);
+
+    var b = authres.Builder.init(gpa, p.authserv_id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidAuthservId => return,
+    };
+    defer b.deinit();
+    for (p.entries) |e| b.add(e) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidEntry => return,
+    };
+    var f = try b.finish();
+    defer f.deinit();
+    for (f.field, 0..) |c, i| {
+        const line_break = (c == '\r' and f.field[i + 1] == '\n') or (c == '\n' and f.field[i - 1] == '\r');
+        const folded = i + 2 >= f.field.len or c != '\n' or f.field[i + 1] == '\t';
+        if ((c < 0x20 and c != '\t' and !line_break) or c > 0x7e or !folded) return error.DirtyField;
+    }
+    var q = try authres.parse(gpa, f.value());
+    defer q.deinit();
+    if (!std.mem.eql(u8, p.authserv_id, q.authserv_id) or p.entries.len != q.entries.len) return error.RoundTrip;
+    for (p.entries, q.entries) |x, y| {
+        if (!std.mem.eql(u8, x.method, y.method) or !std.mem.eql(u8, x.result, y.result) or x.version != y.version) return error.RoundTrip;
+        if (!std.mem.eql(u8, x.reason orelse "", y.reason orelse "") or x.properties.len != y.properties.len) return error.RoundTrip;
+        for (x.properties, y.properties) |m, n| {
+            if (!std.mem.eql(u8, m.type, n.type) or !std.mem.eql(u8, m.name, n.name) or !std.mem.eql(u8, m.value, n.value)) return error.RoundTrip;
+        }
+    }
+    mark(.field_rebuilt);
+}
+
 fn fuzzSpfSmith(_: void, smith: *testing.Smith) !void {
     try fuzzSpf(testing.Smith, smith, testing.allocator);
 }
 
 fn fuzzDmarcSmith(_: void, smith: *testing.Smith) !void {
     try fuzzDmarc(testing.Smith, smith, testing.allocator);
+}
+
+fn fuzzAuthresSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzAuthres(testing.Smith, smith, testing.allocator);
 }
 
 test "fuzz: SPF" {
@@ -227,10 +292,15 @@ test "fuzz: DMARC" {
     try testing.fuzz({}, fuzzDmarcSmith, .{});
 }
 
+test "fuzz: Authentication-Results" {
+    try testing.fuzz({}, fuzzAuthresSmith, .{});
+}
+
 test "fuzz driver: MAILAUTH_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ fuzzSpf, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-spf" } },
         .{ fuzzDmarc, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-dmarc" } },
+        .{ fuzzAuthres, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-authres" } },
     });
 }
 
@@ -239,7 +309,7 @@ test "fuzz harness: 1500 seeds reach every label" {
     for (0..1500) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
-        inline for (.{ fuzzSpf, fuzzDmarc }) |f| f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+        inline for (.{ fuzzSpf, fuzzDmarc, fuzzAuthres }) |f| f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("seed {d}: {t}\n", .{ seed, err });
             return err;
         };
