@@ -154,3 +154,95 @@ test "damaged layout tables are refused or read, never a crash" {
     // The damage reaches both outcomes.
     try testing.expect(refused > 100 and read > 100);
 }
+
+const kern = @import("kern.zig");
+
+const Crafted = struct {
+    /// Lookups of the `kern` feature, all naming one lookup table.
+    lookups: u16,
+    /// Subtables of that table, all naming one pair subtable, whose coverage
+    /// is empty.
+    subtables: u16 = 0,
+    /// The lookup type: 2 is a pair adjustment.
+    kind: u16 = 2,
+    /// Instead: one format 2 subtable of 0xFFFF x 0xFFFF classes.
+    huge_classes: bool = false,
+};
+
+fn be(out: *std.ArrayList(u8), values: []const u16) !void {
+    for (values) |v| try out.appendSlice(testing.allocator, &.{ @intCast(v >> 8), @truncate(v) });
+}
+
+/// `fixture_kern.ttf` with a `GPOS` of this shape; the caller frees it.
+fn crafted(c: Crafted) ![]u8 {
+    const gpa = testing.allocator;
+    var t: std.ArrayList(u8) = .empty;
+    defer t.deinit(gpa);
+    const n = c.lookups;
+    const script_len = 20;
+    const feature_len = 12 + 2 * n;
+    try be(&t, &.{ 1, 0, 10, 10 + script_len, 10 + script_len + feature_len });
+    try be(&t, &.{ 1, 0x6c61, 0x746e, 8, 4, 0, 0, 0xffff, 1, 0 }); // latn: feature 0
+    try be(&t, &.{ 1, 0x6b65, 0x726e, 8, 0, n }); // kern
+    for (0..n) |i| try be(&t, &.{@intCast(i)});
+    try be(&t, &.{n});
+    for (0..n) |_| try be(&t, &.{2 + 2 * n});
+    const count = if (c.huge_classes) 1 else c.subtables;
+    try be(&t, &.{ c.kind, 0, count });
+    for (0..count) |_| try be(&t, &.{6 + 2 * count});
+    if (c.huge_classes) {
+        try be(&t, &.{ 2, 16, 4, 0, 16, 16, 0xffff, 0xffff });
+        try be(&t, &.{ 2, 0 }); // coverage and both class definitions: empty
+    } else {
+        try be(&t, &.{ 1, 10, 4, 0, 0 }); // format 1, no pair sets
+        try be(&t, &.{ 1, 0 }); // coverage: empty
+    }
+
+    const data = dataOf("fixture_kern.ttf");
+    const out = try std.mem.concat(gpa, u8, &.{ data, t.items });
+    const tables = std.mem.readInt(u16, out[4..6], .big);
+    for (0..tables) |i| {
+        const rec = out[12 + i * 16 ..][0..16];
+        if (!std.mem.eql(u8, rec[0..4], "GPOS")) continue;
+        std.mem.writeInt(u32, rec[8..12], @intCast(data.len), .big);
+        std.mem.writeInt(u32, rec[12..16], @intCast(t.items.len), .big);
+    }
+    return out;
+}
+
+test "what a run costs is bounded however the lookups are laid out" {
+    const Case = struct { font: Crafted, refused: bool = false };
+    for ([_]Case{
+        .{ .font = .{ .lookups = 30000 } }, // empty lookups: dropped
+        .{ .font = .{ .lookups = 30000, .subtables = 1 }, .refused = true },
+        // another type's long list, named by every lookup: reading it is charged
+        .{ .font = .{ .lookups = 30000, .subtables = 3000, .kind = 3 }, .refused = true },
+        .{ .font = .{ .lookups = 1025, .subtables = 1 }, .refused = true },
+        .{ .font = .{ .lookups = 1024, .subtables = 1 } },
+        .{ .font = .{ .lookups = 1, .subtables = 1024 } },
+        .{ .font = .{ .lookups = 2, .subtables = 1024 }, .refused = true },
+    }) |c| {
+        const data = try crafted(c.font);
+        defer testing.allocator.free(data);
+        const font = try root.Font.parse(data, 0);
+        if (c.refused) {
+            try testing.expectError(error.Malformed, root.Kerning.init(testing.allocator, &font, .{}));
+            continue;
+        }
+        var kerning = try root.Kerning.init(testing.allocator, &font, .{});
+        defer kerning.deinit();
+        const glyphs: [64]u16 = @splat(1);
+        var out: [64]i32 = undefined;
+        kern.test_steps = 0;
+        try kerning.adjust(&glyphs, &out);
+        try testing.expect(kern.test_steps <= glyphs.len * 2 * kern.max_subtables);
+        if (c.font.subtables == 0) try testing.expectEqual(@as(usize, 0), kern.test_steps);
+    }
+}
+
+test "class counts whose product passes 32 bits are refused" {
+    const data = try crafted(.{ .lookups = 1, .huge_classes = true });
+    defer testing.allocator.free(data);
+    const font = try root.Font.parse(data, 0);
+    try testing.expectError(error.Malformed, root.Kerning.init(testing.allocator, &font, .{}));
+}

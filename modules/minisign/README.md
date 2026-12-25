@@ -26,6 +26,7 @@ format and design notes.
 | `src/kat_test.zig` | Byte-exact KAT assertions + negative tests |
 | `src/blake2b.zig` | `Blake2b512` for streaming digests: AVX2 row-vectorized on x86-64, std's elsewhere, byte-identical |
 | `src/burn.zig` | Stack burn for the secret entry points |
+| `src/secret.zig` | Secret-key paths shared by `root.zig` and `slh.zig`; not exported |
 | `src/sweep_test.zig`, `fuzz_test.zig`, `stackprobe_test.zig`, `stackprobe2_test.zig`, `ctgrind_harness.zig` | No-panic sweep, fuzz driver plumbing, dead-stack probes, ctgrind program |
 
 ## Import
