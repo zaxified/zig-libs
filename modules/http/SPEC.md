@@ -407,7 +407,8 @@ streaming handlers, shutdown left to `RegisterOnShutdown`); hyper/axum `Sse` (a 
 **Response encoding.** `Server.EncoderProvider` (`acquire`/`release` per response, no codec linked here) in
 `Options`, `StreamOptions` and `h2_server.Options` as `encoder_provider`: `preferredBy` is the q-value choice
 against gzip (a tie goes to the provider, an absent header admits nothing); acquired only past the eligibility
-gate, released when the request is over; none free → gzip or identity. Inbound gzip on h2 uses the same
+gate, released when the request is over; none free → gzip or identity. `ResponseWriter.flush` flushes the encoder too
+(gzip and provider), but only when it got octets since the last flush: a codec may end a block for nothing. Inbound gzip on h2 uses the same
 `GunzipBody`, cap and 413 as h1 (`h2_server.Options.max_decompressed_request_bytes` / `verify_inbound_trailer`,
 forwarded by `connMain`; working memory from the stream's arena only for a gzip request).
 

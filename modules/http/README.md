@@ -498,7 +498,7 @@ response engine that cannot drift from itself:
 try rw.setHeader("Content-Type", "text/event-stream");
 while (try next_event()) |ev| {
     try rw.writeAll(ev);
-    try rw.flush();     // h1: a chunk. h2: a DATA frame.
+    try rw.flush();     // h1: a chunk. h2: a DATA frame. Compressed or not.
 }
 ```
 
@@ -917,7 +917,10 @@ negotiates a coding itself arms `encoder: ?Server.Encoder` -- a token for
 wins over `accept_gzip`; it does nothing while `compression` is null). The
 eligibility gate, chunked framing, declared-length enforcement, weak `ETag`
 and `Vary` are the gzip pipeline's, unchanged; `plain_len` is the plain
-body's exact size when known (buffered, or declared). This module links no
+body's exact size when known (buffered, or declared). A flush of the writer
+`begin` returned must put everything written so far into `dst`, decodable at
+once (a sync flush): `ResponseWriter.flush` relies on it, and with it every
+Server-Sent Event. This module links no
 codec for it -- a server that never builds an `Encoder` carries none.
 
 **The serving loops negotiate one themselves: `encoder_provider`.** Give
@@ -935,7 +938,8 @@ given back when the request is over, a detached one included. `acquire`
 returning null (pool empty) falls back to gzip, else identity. With streams
 served concurrently (a threaded `serve`, the h2 dispatcher or fibers) the
 provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
-(`initScratch` + `reset` per response) is such an encoder.
+(`initScratch` + `reset` per response) is such an encoder, and so is
+`brotli.StreamWriter`; both flush as asked above.
 
 ## Client behavior notes
 

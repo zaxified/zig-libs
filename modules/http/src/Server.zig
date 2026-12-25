@@ -504,6 +504,13 @@ pub const Encoder = struct {
     /// written into, valid until `finish`. `plain_len` is the plain body's
     /// exact size when known (fully buffered, or declared), for a codec
     /// that records it in its header or sizes its state by it.
+    ///
+    /// **A flush of that writer puts all of the plain body so far into `dst`,
+    /// in a form the client can decode at once** (zlib's `Z_SYNC_FLUSH`,
+    /// `ZSTD_e_flush`, brotli's `BROTLI_OPERATION_FLUSH`; `dst` itself is not
+    /// flushed). It is what `ResponseWriter.flush` relies on: an encoder that
+    /// holds octets back holds back Server-Sent Events too. It is called only
+    /// when something was written since the last one.
     begin: *const fn (ctx: *anyopaque, dst: *Writer, plain_len: ?u64) Writer.Error!*Writer,
     /// Everything written so far, and the coding's own end, into `dst`.
     /// `dst` itself is not flushed.
@@ -4387,6 +4394,9 @@ pub const ResponseWriter = struct {
         /// (enforced exactly like the identity sink, though the length
         /// itself never reaches the wire); null = no declared length.
         plain_remaining: ?u64,
+        /// The encoder got octets since it was last flushed. A flush without
+        /// any would add an empty block each time.
+        unflushed: bool = false,
     };
 
     /// An observer of the body bytes this writer drains out of its buffer
@@ -5192,13 +5202,24 @@ pub const ResponseWriter = struct {
     /// headers before it. A flush with nothing buffered is a no-op (the head
     /// is not forced out until there is a byte to send). Each one is a write to
     /// the socket, and the end of the response is one more, so the last piece
-    /// needs none: it leaves with the end. Does nothing useful on
+    /// needs none: it leaves with the end. A compressed response is flushed
+    /// through its encoder, which costs a few octets and some of the ratio each
+    /// time (gzip: an empty block). Does nothing useful on
     /// HTTP/1.0 peers, which get an until-close identity body.
     pub fn flush(rw: *ResponseWriter) Writer.Error!void {
         try rw.interface.flush(); // interface buffer → sink (begins streaming)
         switch (rw.body) {
             .chunked => |*cw| try cw.writer.flush(), // chunk buffer → rw.out
-            .encoded => |*g| try g.chunked.writer.flush(),
+            .encoded => |*g| {
+                if (g.unflushed) {
+                    g.unflushed = false;
+                    g.plain.flush() catch |err| {
+                        rw.failed = true; // as in `drainFn`
+                        return err;
+                    };
+                }
+                try g.chunked.writer.flush();
+            },
             else => {},
         }
         try rw.out.flush(); // connection writer → socket
@@ -5966,6 +5987,7 @@ pub const ResponseWriter = struct {
                 return consumed;
             },
             .encoded => |*g| {
+                g.unflushed = true; // a drain always brings octets, or costs one flush
                 if (g.plain_remaining) |rem| {
                     // Same over-delivery guard as the identity sink —
                     // counted in plain bytes, pre-compression.

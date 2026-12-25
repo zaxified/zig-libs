@@ -77,6 +77,14 @@ const Site = struct {
             try rw.commitHead();
             return s.wait();
         }
+        if (is(req, "/events")) {
+            try rw.setHeader("content-type", "text/event-stream");
+            for ([_][]const u8{ "data: one\n\n", "data: two\n\n" }) |event| {
+                try rw.writeAll(event);
+                try rw.flush();
+            }
+            return s.wait();
+        }
         if (is(req, "/tunnel")) {
             try rw.upgrade("websocket");
             const up = req.upgraded(rw).?;
@@ -253,6 +261,53 @@ test "a head by itself: the client has it while the handler still works" {
         try testing.expectEqual(Call.End.whole, c.end);
         try testing.expectEqual(@as(usize, 0), c.body.items.len);
     }
+}
+
+/// What a client can decode of a gzip body that may go on.
+fn gunzipped(body: []const u8, buf: []u8) []const u8 {
+    var in: std.Io.Reader = .fixed(body);
+    var out: std.Io.Writer = .fixed(buf);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var d: std.compress.flate.Decompress = .init(&in, .gzip, &window);
+    // Where the body breaks off, what is decoded by then waits in the window.
+    _ = d.reader.streamRemaining(&out) catch {
+        out.writeAll(d.reader.buffered()) catch {};
+    };
+    return out.buffered();
+}
+
+test "events of a compressed stream: the client can read them while the handler still works" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, struct {
+        fn f(o: *serve.Options) void {
+            o.http.compression = .{};
+        }
+    });
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = &.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/events" },
+        .{ .name = "accept-encoding", .value = "gzip" },
+    } }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    const both = "data: one\n\ndata: two\n\n";
+    try r.client.send(&v);
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            var buf: [256]u8 = undefined;
+            return std.mem.eql(u8, gunzipped(x.calls[0].body.items, &buf), both);
+        }
+    }.f);
+    try testing.expectEqual(@as(u32, 0), r.site.left.load(.acquire));
+    r.site.open.store(true, .release);
+    try r.client.join(&v);
+    try testing.expect(calls[0].has("content-encoding: gzip\n"));
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(both, gunzipped(calls[0].body.items, &buf));
+    try testing.expectEqual(Call.End.whole, calls[0].end);
 }
 
 /// Event streams that no thread waits for: the handler begins the answer and leaves it open, and whoever

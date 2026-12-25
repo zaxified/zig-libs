@@ -209,3 +209,43 @@ test "commitHead: the client has the head while the handler still works" {
         try visit(mode, "/head", "", null);
     }
 }
+
+test "flush: the client has every event of a compressed stream while the handler still works" {
+    for (modes) |mode| {
+        errdefer std.debug.print("over {t}\n", .{mode});
+        try visit(mode, "/events", "", null);
+        try visit(mode, "/events", "gzip", null);
+        var h: Holding = .{};
+        try visit(mode, "/events", "x-hold", &h);
+        // The flushes behind each event had nothing to add.
+        try testing.expectEqual(events.len, h.flushes);
+    }
+}
+
+test "flush: a gzip response gets no empty blocks for flushes with nothing new" {
+    var lens: [2]usize = undefined;
+    for (&lens, [_]usize{ 1, 50 }) |*len, times| {
+        const gz = try testing.allocator.create(Server.GzipScratch);
+        defer testing.allocator.destroy(gz);
+        var out_buf: [4096]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var body_buf: [64]u8 = undefined;
+        var chunk_buf: [64]u8 = undefined;
+        var rw: Server.ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{ .compression = .{}, .accept_gzip = true, .gzip_scratch = gz });
+        try rw.setHeader("Content-Type", "text/plain");
+        for (0..times) |_| try rw.flush();
+        try testing.expectEqual(0, out.end);
+        try rw.writeAll("event");
+        for (0..times) |_| try rw.flush();
+        try rw.end();
+        len.* = out.end;
+        var body: [256]u8 = undefined;
+        var chunks: Writer = .fixed(&body);
+        dechunked(out.buffered(), &chunks);
+        var plain_buf: [64]u8 = undefined;
+        var plain: Writer = .fixed(&plain_buf);
+        try decoded("gzip", chunks.buffered(), &plain);
+        try testing.expectEqualStrings("event", plain.buffered());
+    }
+    try testing.expectEqual(lens[0], lens[1]);
+}
