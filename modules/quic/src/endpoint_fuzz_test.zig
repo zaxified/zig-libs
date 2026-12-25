@@ -57,6 +57,8 @@ const Label = enum {
     damaged,
     repeated,
     mixed,
+    batch_kept,
+    early_waited,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -159,7 +161,7 @@ fn Run(comptime S: type) type {
             const air = r.t.air.items;
             if (air.len != 0 and (r.saved_n == 0 or r.src.index(3) == 0)) {
                 const f = &air[r.src.index(air.len)];
-                if (f.alarm == null and f.bytes.len != 0 and f.bytes.len <= 1500) {
+                if (f.bytes.len != 0 and f.bytes.len <= 1500) {
                     const x = &r.saved[r.saved_n % r.saved.len];
                     x.from = f.from;
                     x.to = f.to;
@@ -211,7 +213,7 @@ fn Run(comptime S: type) type {
                 const before = at.e.stats();
                 at.e.wake(h);
                 at.e.hold(h);
-                at.e.rearm(h);
+                at.e.rearm(h, null);
                 at.e.release(h);
                 if (!std.meta.eql(before, at.e.stats())) return error.StaleHandleDidSomething;
                 return;
@@ -234,7 +236,7 @@ fn Run(comptime S: type) type {
                 },
                 else => {
                     c.updateKeys();
-                    at.e.rearm(h);
+                    at.e.rearm(h, at.apps[h.index].due(c));
                 },
             }
         }
@@ -242,6 +244,7 @@ fn Run(comptime S: type) type {
         fn check(r: *Self) !void {
             for (r.t.workers) |*w| {
                 try town.audit(w.e);
+                for (w.e.slots) |*x| if (x.c) |c| for (c.kept[0..c.kept_count]) |*k| if (k.level == .early) mark(.early_waited);
                 const s = w.e.stats();
                 if (s.connections + s.waiting > w.cfg.max_connections) return error.TooManyConnections;
                 if (s.half_open.handshakes > w.cfg.drop_from.handshakes) return error.TooManyHandshakes;
@@ -301,6 +304,9 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .full = ([_]u16{ 0, 0, 80 })[src.index(3)],
         .early = src.index(3) == 0,
         .steered = src.index(3) != 0,
+        .wide = ([_]u16{ 0, 500, 1000 })[src.index(3)],
+        .keeps_batch = src.index(2) == 0,
+        .minds_timers = src.index(2) == 0,
         .allocators = .{ r.failing[0].allocator(), r.failing[1].allocator() },
     });
     defer t.deinit();
@@ -400,6 +406,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         inline else => |x| mark(@field(Label, @tagName(x))),
     };
     if (t.mixed_batches != 0) mark(.mixed);
+    if (t.batches_kept != 0) mark(.batch_kept);
 }
 
 fn smithEndpoint(_: void, smith: *std.testing.Smith) !void {

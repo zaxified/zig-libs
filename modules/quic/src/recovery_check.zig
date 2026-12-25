@@ -89,7 +89,8 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
         if (s.skips) |k| if (k.next < s.next) return error.SkipPassed;
         if (s.sent.len > 0 and s.sent.at(0).flags.settled) return error.SettledPacketInFront;
         if (eliciting != s.eliciting) return error.ElicitingCount;
-        eliciting_total += eliciting;
+        // Data that is held back has the timer too.
+        eliciting_total += eliciting + @intFromBool(s.held);
     }
     if (flying != ledger.fates.items.len - ledger.count(.acked) - ledger.count(.lost) - ledger.count(.dropped)) return error.PacketMissing;
     for (&r.paths, in_flight) |*p, n| {

@@ -90,12 +90,12 @@ test "routes: a quarter is free, and coming and going does not wear it out" {
         for (&steps) |*s| {
             routes_mod.test_steps = 0;
             for (0..2000) |i| {
-                var it = t.search(hashOf(&t, 1 << 40 | i));
+                var it = t.search(hashOf(&t, @as(u64, 1) << 40 | i));
                 while (it.next()) |_| {}
             }
             s.* = routes_mod.test_steps;
             // Many more rows than there is room for, one after another.
-            for (0..@max(60_000, n)) |_| {
+            for (0..@intCast(@max(60_000, n))) |_| {
                 t.remove(hashOf(&t, next - n), .{ .row = .own0, .slot = @intCast(next - n) });
                 t.insert(hashOf(&t, next), .{ .row = .own0, .slot = @intCast(next) });
                 next += 1;

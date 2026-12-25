@@ -507,7 +507,7 @@ const Many = struct {
                     var b: quic.endpoint.Batch = .{ .local = server, .remote = client, .bytes = buf[0..t.len], .segment_size = t.segment_size };
                     while (e.receive(now, &b, &reply)) |o| mine = try e.accept(now, o.incoming, .{ .tls = &Wire.server_tls });
                 }
-                c.rearm(x);
+                c.rearm(x, null);
             }
             while (e.next(now)) |x| {
                 while (e.get(x).?.transmit(now, &buf, 16)) |t| {
@@ -516,7 +516,7 @@ const Many = struct {
                     while (c.receive(now, &b, &reply)) |_| {}
                 }
                 while (e.get(x).?.notice()) |_| {}
-                e.rearm(x);
+                e.rearm(x, null);
             }
             now += 100_000;
         }
@@ -547,7 +547,7 @@ const Many = struct {
         now += std.time.ns_per_s;
         while (e.next(now)) |x| {
             while (e.get(x).?.transmit(now, &buf, 1)) |_| {}
-            e.rearm(x);
+            e.rearm(x, null);
         }
     }
 
@@ -573,7 +573,7 @@ const Many = struct {
         var k: u64 = 0;
         while (e.next(now)) |h| {
             k += @intFromBool(e.get(h).?.transmit(now, &out_buf, 1) != null);
-            e.rearm(h);
+            e.rearm(h, null);
         }
         return k;
     }

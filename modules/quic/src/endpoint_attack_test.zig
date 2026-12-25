@@ -104,7 +104,10 @@ test "attack: a flood of Initials from everywhere, at four workers and aimed at 
         // that worker has no more half-open connections and clients that wait than the others, above.
         if (aimed) try testing.expect(trials > 1000);
         try testing.expectEqual(over - before, nobody);
-        try testing.expect(most <= retry_from.octets + 64 * 1024);
+        // By no more than the one that came in last, and the honest one, who comes with the token of a Retry.
+        // Without AES instructions a handshake holds 102 KB, not 34.
+        const each: u64 = if (@sizeOf(@import("quic-crypto").PacketKey) > 1024) 104 * 1024 else 36 * 1024;
+        try testing.expect(most <= retry_from.octets + 2 * each);
         try testing.expect(in_use <= retry_from.octets + 256 * 1024);
         // Nobody is flooded through us: under a quarter of what came.
         try testing.expect(octets[1] * 4 < octets[0]);

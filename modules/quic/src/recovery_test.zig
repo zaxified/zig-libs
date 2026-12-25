@@ -326,6 +326,43 @@ test "a server at the amplification limit has no probe timer" {
     try expectProbes(due, .initial, 2);
 }
 
+test "handshake data that waits for the window has a probe timer without anything in flight" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    try testing.expectEqual(null, s.r.nextTimeout());
+    const start = s.now;
+    s.r.heldBack(s.now, .initial);
+    try testing.expectEqual(@as(?u64, start + 999 * ms), s.r.nextTimeout());
+    // Asked again and again it counts from the first time.
+    s.now += 100 * ms;
+    s.r.heldBack(s.now, .initial);
+    try testing.expectEqual(@as(?u64, start + 999 * ms), s.r.nextTimeout());
+    const due = try s.fire();
+    try expectProbes(due, .initial, 2);
+    // Not sent: again, twice as far.
+    try testing.expectEqual(@as(?u64, s.now + 2 * 999 * ms), s.r.nextTimeout());
+    // Sent: from then on that packet counts, and once it is acknowledged nothing.
+    s.now += 1 * ms;
+    const n = try s.send(.initial, .{});
+    try testing.expectEqual(@as(?u64, s.now + 2 * 999 * ms), s.r.nextTimeout());
+    // What is in flight has its timer already.
+    s.now += 50 * ms;
+    s.r.heldBack(s.now, .initial);
+    try testing.expectEqual(@as(?u64, s.now + (2 * 999 - 50) * ms), s.r.nextTimeout());
+    _ = try s.ackOne(.initial, n, n);
+    try testing.expectEqual(null, s.r.nextTimeout());
+
+    // A space that is gone waits for nothing, whether it did before or not.
+    s.r.heldBack(s.now, .initial);
+    try testing.expect(s.r.nextTimeout() != null);
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    try testing.expectEqual(null, s.r.nextTimeout());
+    s.r.heldBack(s.now, .initial);
+    try testing.expectEqual(null, s.r.nextTimeout());
+    try check.invariants(&s.r, &s.l);
+}
+
 test "persistent congestion: two losses further apart than three timeouts, nothing between" {
     // The period is 3 * (smoothed + 4 variances + 25 ms) at the time of the verdict.
     const Case = struct { gap_ms: u64, ack_between: bool = false, eliciting: bool = true, want: bool };

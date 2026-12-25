@@ -280,7 +280,12 @@ const Program = struct {
                 try from.arrived(now, p, reply[0..t.len], 0);
             },
             // Or `refuse`, `retry`, `ignore`, or later.
-            .incoming => |id| _ = try p.e.accept(now, id, .{ .tls = p.tls }),
+            .incoming => |id| _ = p.e.accept(now, id, .{ .tls = p.tls }) catch |err| switch (err) {
+                // Anybody can cause these: the first with one forged datagram.
+                error.Junk, error.Gone => {},
+                error.TooMany => p.e.ignore(id), // or try again later
+                error.OutOfMemory, error.InvalidConfig => return err,
+            },
             // With several workers: to that one's endpoint.
             .other_worker => unreachable,
         };
@@ -296,7 +301,7 @@ const Program = struct {
             // `writable()` when it takes datagrams again.
             const t = c.transmit(now, &buf, 16);
             if (t != null) p.e.wake(h);
-            p.e.rearm(h);
+            p.e.rearm(h, null);
             if (c.finished()) p.e.release(h);
             if (t) |x| try to.arrived(now, p, buf[0..x.len], x.segment_size);
         }
