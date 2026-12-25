@@ -111,10 +111,18 @@ same channel, where answers were put aside during the writes.
 `FileReader` and `FileWriter` (`stream.zig`) are `Download` and `Upload` on the
 client's session, with the client as their one owner.
 
-- **Routing.** A stream is in a list of its `Client`; `Client.step`, which every
-  wait goes through, offers each answer to the streams first and tells their
-  owner only that a place is free. So any call may run while a stream has
+- **Routing.** A stream is in a list of its `Client`, and so is a transfer
+  while `download` or `upload` runs; `Client.step`, which every
+  wait goes through, offers each answer to those in the list first and tells
+  the one who waits only that a place is free. So any call may run while a stream has
   requests on the way, and no answer is taken for another's.
+- **Calls within a transfer.** The sink of a `download` and the source of an
+  `upload` may use the client themselves, as a stream does. Answers to the
+  transfer that come during such a call are kept by its `Download` (at most its
+  `window`) and go to the sink when that has returned. DATA normally goes to
+  the sink out of the buffer it came in, which the next answer overwrites; so
+  only the writers of `std` for memory and local files, which cannot come back
+  to the client, get it like this. For any other sink it is copied first.
 - **The reader's room.** `Download.stop` keeps the requests within what the
   buffer holds behind its end, so an answer that arrives during any other call
   is appended and never moves what a `peek` gave out. The buffer is moved to
@@ -132,7 +140,8 @@ client's session, with the client as their one owner.
   writing DATA does not read; a client blocked in writing a WRITE does not read
   either. So a writer's drain and `upload` wait for the readers' answers first
   (`Client.takeReadAhead`), those of abandoned READs too; the answers of the
-  readers have their room. A copy between two
+  readers have their room. `upload` does so before each WRITE, since its source
+  may have asked for more. A copy between two
   files of one client therefore alternates between a window of reading and one
   of writing. Writes wait only for acks, which are small.
 
@@ -283,7 +292,8 @@ listing does. Both are streamed and cost no memory.
 `refusal`, `channel`), `client_test.zig` (calls, transfers, hostile servers,
 waiting), `stream_test.zig` (`FileReader` and
 `FileWriter` with answers out of order, short and refused, a failing transport,
-every allocation failing), `replay_test.zig` (OpenSSH's packets), `server_test.zig` (our client
+every allocation failing; transfers with a stream at the other end, and
+transfers, streams and calls inside one another by lot), `replay_test.zig` (OpenSSH's packets), `server_test.zig` (our client
 against `Server` over a real directory, links swapped in during a request,
 hostile clients), `tree_test.zig` (a real tree with links, and trees no file
 system has). Fuzz: `SFTP_FUZZ=<runs>` drives
