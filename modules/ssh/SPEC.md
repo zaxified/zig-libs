@@ -298,6 +298,8 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   their bodies (std's X25519, the `mlkem` module's ML-KEM and the modexp frames included); the KEX rounds, `installCipher`,
   `deriveKeys` and `writePacket`/`readPacket` burn theirs (`burn.zig`). `stackprobe_test.zig` and
   `stackprobe2_test.zig` probe each method and role and a whole handshake per role for residue.
+  The RFC 10042 hybrids joined the probe on 2026-12-25 (they run under `burn.kex_mlkem_burn`,
+  192 KiB, and dirty about half of it in ReleaseFast; ReleaseSmall not measured).
   `installCipher` builds the new state in a zeroed local (`buildCipherInto`), so an installed
   `CipherState` has no undefined byte: a union literal defines only its arm, and the bytes past the
   72-byte chacha20-poly1305 arm of the 448-byte union carried whatever the install frame last held

@@ -88,6 +88,10 @@ pub const kex_ecdh_burn = 96 * 1024;
 /// found 198 KiB down).
 pub const kex_gex_burn = 256 * 1024;
 pub const kex_dh_burn = 128 * 1024;
+/// The three ML-KEM hybrids. The two RFC 10042 ones (`mlkemNistKex` /
+/// `mlkemNistKexServer`) dirtied, in ReleaseFast with a 64 B burn (2026-12-25,
+/// probe frames included): client 96 KiB, server 62 / 66 KiB; 99 and 65 / 70 KiB
+/// for `-Dcpu=x86_64`.
 pub const kex_mlkem_burn = 192 * 1024;
 
 /// `clientKexRound` / `serverKexRound`: the round's own frame, key derivation
