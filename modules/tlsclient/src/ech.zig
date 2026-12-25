@@ -86,8 +86,9 @@ const Reader = struct {
 };
 
 /// RFC 9849 §6.1 / Go `validDNSName`: at most 253 octets, at least two
-/// labels, each 1..63 LDH octets with no hyphen at either end; and not an
-/// IPv4 address.
+/// labels, each 1..63 LDH octets with no hyphen at either end; and nothing
+/// that a client could take for an IPv4 address: neither one itself nor, per
+/// §6.1.7, a name whose last label is all digits, or `0x` and hex digits.
 pub fn validPublicName(name: []const u8) bool {
     if (name.len == 0 or name.len > 253) return false;
     var labels: usize = 0;
@@ -102,6 +103,11 @@ pub fn validPublicName(name: []const u8) bool {
         labels += 1;
     }
     if (labels < 2) return false;
+    const last = name[std.mem.findScalarLast(u8, name, '.').? + 1 ..];
+    const hex = last.len >= 2 and last[0] == '0' and (last[1] | 0x20) == 'x';
+    for (last[if (hex) 2 else 0..]) |c| {
+        if (!(if (hex) std.ascii.isHex(c) else std.ascii.isDigit(c))) break;
+    } else return false;
     const h = x509.hostname.parseHost(name) orelse return false;
     return h == .dns;
 }
@@ -441,6 +447,11 @@ fn longName(buf: []u8, n: usize) []u8 {
         }
     }
     return buf[0..n];
+}
+
+test "ech validPublicName: a last label of digits, or 0x and hex digits, is skipped (RFC 9849 §6.1.7)" {
+    for ([_][]const u8{ "a.123", "a.0", "a.0x1f", "a.0X1F", "a.0x", "public.example.1" }) |n| try testing.expect(!validPublicName(n));
+    for ([_][]const u8{ "a.x1", "a.0x1g", "a.1a", "a.00y", "123.example", "0x1.a" }) |n| try testing.expect(validPublicName(n));
 }
 
 test "mutation 2026-11-28: validPublicName accepts 253 octets and refuses 254; upper case letters are LDH" {

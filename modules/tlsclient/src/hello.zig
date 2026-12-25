@@ -88,6 +88,29 @@ pub const Psk = struct {
     binder_len: u8,
 };
 
+/// Whether this client sends or reads extension `t` in any message.
+pub fn known(t: u16) bool {
+    return switch (t) {
+        @backingInt(tls.ExtensionType.server_name),
+        @backingInt(tls.ExtensionType.status_request),
+        @backingInt(tls.ExtensionType.supported_groups),
+        @backingInt(tls.ExtensionType.signature_algorithms),
+        @backingInt(tls.ExtensionType.application_layer_protocol_negotiation),
+        @backingInt(tls.ExtensionType.signed_certificate_timestamp),
+        @backingInt(tls.ExtensionType.pre_shared_key),
+        @backingInt(tls.ExtensionType.early_data),
+        @backingInt(tls.ExtensionType.supported_versions),
+        @backingInt(tls.ExtensionType.cookie),
+        @backingInt(tls.ExtensionType.psk_key_exchange_modes),
+        @backingInt(tls.ExtensionType.certificate_authorities),
+        @backingInt(tls.ExtensionType.key_share),
+        ext_quic_transport_parameters,
+        @import("ech.zig").ext_encrypted_client_hello,
+        => true,
+        else => false,
+    };
+}
+
 pub const Params = struct {
     random: *const [32]u8,
     /// legacy_session_id, at most 32 octets: 32 random ones over TCP (the
