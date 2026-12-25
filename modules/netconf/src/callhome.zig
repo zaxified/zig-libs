@@ -96,6 +96,9 @@ pub fn checkDevices(devices: []const Device) DeviceError!void {
 ///
 /// The handshake checks the server's signature with the accepted key, so a
 /// peer that only replays a device's public key does not get through it.
+///
+/// One pin for each connection: `matched` is its state, so handshakes that run
+/// at the same time must not share one, or it can name the wrong device.
 pub const HostKeyPin = struct {
     devices: []const Device,
     /// Set when a key was accepted. It is proven only once the handshake has
@@ -153,6 +156,11 @@ pub const TlsPolicyError = DeviceError || error{
 /// `ca = .bundle`: every certificate must chain to the bundle, a pinned one
 /// included, and `.name` proofs are matched against it. `ca =
 /// .no_verification` (or `.self_signed`): only `.certificate` pins.
+///
+/// The client certificate option has to be set (`ClientCertificateRequired`),
+/// but a server that sends no CertificateRequest, or a `client_auth_select`
+/// that picks none, still gives a session without the mutual authentication of
+/// RFC 7589: enforcing it is the server's part.
 ///
 /// The device check runs after the server's signature over the handshake was
 /// verified and before the client's Certificate is sent (TLS 1.3 and 1.2), so
