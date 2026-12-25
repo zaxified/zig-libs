@@ -937,9 +937,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
-- **`ProxyHandler` over h2 sends an absolute-form target as `:path`.** With no `rewrite` hook, `forwardH2`
-  (`src/proxy.zig`) passes `req.target`, so `GET http://host/x` goes on with the whole URI where the h1 path sends
-  `req.path` (RFC 9113 §8.3.1 wants path and query). Found by reading 2026-12-25, not reproduced. Size: S.
+- **`OPTIONS *` through `ProxyHandler` to an HTTP/1.1 backend is a 502** (2026-12-25, reproduced): the client has no
+  way to send `*` as the target, only a URL. Over h2 it goes on. `OPTIONS http://host` goes on as `/` there, where
+  RFC 9112 §3.2.4 wants `*`. Needs an option of the client's request, kept off the redirects. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)

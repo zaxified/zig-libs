@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BUG FIX (proxy, HTTP/2):** an absolute-form target (`GET http://host/x`) goes on to an h2 backend as `:path: /x`, as over HTTP/1.1; the whole URI was sent (RFC 9113 §8.3.1). `OPTIONS http://host` goes on as `*`, and `OPTIONS *` passes a `rewrite` hook that leaves the path alone (it was a 502).
 - **2026-12-25** — **SECURITY (server, request smuggling):** a CONNECT that the handler does not take over with `tunnel` or `upgrade` now closes the connection, a refused one included; what followed it was read as further requests. A 2xx to CONNECT carries no `Content-Length` or `Transfer-Encoding` on HTTP/1.1, HTTP/2 and `mux`; a body written over h1 follows the head as it is.
 - **2026-12-25** — **SECURITY (proxy):** `ProxyHandler` no longer relays the `Content-Length` of a chunked backend response, which framed a different body than the one sent. Identical repeated `Content-Length` lines are relayed as one instead of a 502.
 - **2026-12-25** — **SECURITY (client):** `requestStreaming` with a `content_length` counts the body. Short of it, `Upload.finish` fails; past it, the writer does (at the latest on flush); both `error.WriteFailed`, and the connection (h1) or stream (h2) is not used again. Before, a short body could leave a desynchronised connection in the pool.

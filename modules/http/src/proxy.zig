@@ -463,7 +463,10 @@ pub const ProxyHandler = struct {
         }
         if (self.config.rewrite) |hook| {
             hook.func(hook.ctx, &pr) catch |e| return self.fail(rw, req, e, 502);
-            if (!originForm(pr.path, pr.query)) return self.fail(rw, req, error.BadOutboundRequest, 502);
+            // `*` is no path, but what an OPTIONS came with may stay (h2
+            // only: the h1 client sends no such target).
+            const whole_server = req.method == .options and std.mem.eql(u8, pr.path, "*") and pr.query.len == 0;
+            if (!whole_server and !originForm(pr.path, pr.query)) return self.fail(rw, req, error.BadOutboundRequest, 502);
         }
         // A request that may be a replay says so to the backend, which can
         // then refuse it with 425 (RFC 8470 section 5.1: an intermediary that
@@ -618,14 +621,18 @@ pub const ProxyHandler = struct {
         pr.headers.del("connection");
         pr.headers.del("upgrade");
 
-        // Origin-form target: the raw inbound target unless a hook rewrote it.
+        // `:path` (RFC 9113 §8.3.1): the raw inbound target unless a hook
+        // rewrote it, or it is not what the path was routed as: an
+        // absolute-form one (its scheme and authority do not belong here), or
+        // one whose dot segments were resolved, as on the h1 path.
         var target_buf: [max_url_len]u8 = undefined;
-        // A target whose dot segments routing resolved goes on resolved, as
-        // on the h1 path.
-        const resolved = req.target.len != 0 and req.target[0] == '/' and
-            !std.mem.eql(u8, req.target[0 .. std.mem.findScalar(u8, req.target, '?') orelse req.target.len], req.path);
-        const target = if (self.config.rewrite == null and !resolved)
+        const routed = std.mem.eql(u8, req.target[0 .. std.mem.findScalar(u8, req.target, '?') orelse req.target.len], req.path);
+        const target = if (self.config.rewrite != null)
+            buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502)
+        else if (routed)
             (if (req.target.len == 0) "/" else req.target)
+        else if (req.method == .options and namesNoPath(req.target))
+            "*"
         else
             buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
 
@@ -997,6 +1004,14 @@ fn originForm(path: []const u8, query: []const u8) bool {
         if (c <= 0x20 or c == 0x7f or c == '#') return false;
     };
     return true;
+}
+
+/// Whether an absolute-form target ends with its authority. For OPTIONS that
+/// asks about the server as a whole, which `*` says in a request without
+/// scheme and authority (RFC 9112 §3.2.4, RFC 9113 §8.3.1).
+fn namesNoPath(target: []const u8) bool {
+    const at = std.mem.find(u8, target, "://") orelse return false;
+    return std.mem.findAny(u8, target[at + 3 ..], "/?") == null;
 }
 
 /// Whether the path of `target` has a segment that is `.` or `..` once `%2e`
@@ -3431,4 +3446,35 @@ test "proxy h2: plain dot segments are forwarded resolved, as on the h1 path" {
     defer out.rec.deinit();
     try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
     try testing.expect(std.mem.find(u8, out.seenBytes(), ":path: /a/c/d?x=..\n") != null);
+}
+
+test "proxy h2: an absolute-form target goes on as path and query, `*` stays `*`" {
+    for ([_]struct { line: []const u8, path: []const u8, rewrite: ?Rewrite = null }{
+        .{ .line = "GET http://t/x", .path = "/x" },
+        .{ .line = "GET HTTPS://t/a/b?q=1&r", .path = "/a/b?q=1&r" },
+        .{ .line = "GET http://t/a/../b", .path = "/b" },
+        .{ .line = "GET http://t?q=1", .path = "/?q=1" },
+        .{ .line = "OPTIONS *", .path = "*" },
+        .{ .line = "OPTIONS http://t/", .path = "/" },
+        .{ .line = "OPTIONS http://t?q", .path = "/?q" },
+        // RFC 9112 section 3.2.4: no path and no query is the server as a whole.
+        .{ .line = "OPTIONS http://t", .path = "*" },
+        .{ .line = "GET http://t", .path = "/" },
+        // A hook that does not touch the target.
+        .{ .line = "OPTIONS *", .path = "*", .rewrite = .{ .func = dropEarlyData } },
+        .{ .line = "GET http://t/x?q", .path = "/x?q", .rewrite = .{ .func = dropEarlyData } },
+        .{ .line = "OPTIONS *", .path = "/rewritten?q=1", .rewrite = .{ .func = hookRewritePath } },
+    }) |case| {
+        errdefer std.debug.print("line {s}\n", .{case.line});
+        var wire_buf: [128]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "{s} HTTP/1.1\r\nHost: t\r\n\r\n", .{case.line});
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = wire, .rewrite = case.rewrite });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+        var want_buf: [64]u8 = undefined;
+        const want = try std.mem.print(&want_buf, ":path: {s}\n", .{case.path});
+        errdefer std.debug.print("seen {s}\n", .{out.seenBytes()});
+        try testing.expect(std.mem.find(u8, out.seenBytes(), want) != null);
+    }
 }
