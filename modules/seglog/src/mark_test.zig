@@ -142,7 +142,10 @@ test "records appended after a mark and torn are cut by the walk past it" {
 test "a damaged or truncated mark is ignored, whichever byte it is" {
     var base = SimStorage.init(gpa);
     defer base.deinit();
-    try written(&base, 120);
+    // Every variant of the mark reads and seeks every record, so a Debug run
+    // keeps the segment short (still over ten index entries).
+    const records: usize = if (@import("builtin").mode != .debug or testing.environ.getPosix("SEGLOG_FUZZ") != null) 120 else 30;
+    try written(&base, records);
     const mark = try gpa.dupe(u8, base.fileContent("TAIL").?);
     defer gpa.free(mark);
     const seg = try gpa.dupe(u8, base.fileContent(seg1).?);
@@ -172,7 +175,7 @@ test "a damaged or truncated mark is ignored, whichever byte it is" {
         // the format) cannot exist: every byte is under the CRC.
         try testing.expect(!log.stats().open_mark_used);
         try testing.expectEqual(@as(u64, seg.len - seglog.segment_header_len), log.stats().open_walked_bytes);
-        try expectRecords(&log, 120);
+        try expectRecords(&log, records);
     }
 }
 
