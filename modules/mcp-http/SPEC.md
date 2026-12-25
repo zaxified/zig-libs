@@ -130,6 +130,14 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   transport lock (the watch fired before any call was in flight to cancel) never runs it, and a disconnect that
   beats the call's registration inside `mcp` is kept (`cancelInflightSticky`) and cancels the call at once. Over a
   socket only; socket-free there is no peer to watch.
+- **No write to a peer under `Transport.lock` (2026-12-25).** `mcp` writes into memory (`SseAdapter`), and the
+  request's thread puts it on the response after the release. While a tool runs, a `Feeder` task writes its progress: the
+  lock stays with the tool, the wait for the client with the feeder. Giving the lock up around each write was the other
+  way, refused because a handler would then run interleaved with others at every progress report. Waiting progress is
+  bounded by `listen_queue_bytes` and left out past it (a client that is behind needs the newest state, and the count only
+  has to grow); requests to the client and the response are the application's output and are kept whole. A listen is
+  registered under the lock and acknowledged after it; what is sent in between waits in `Held.early`. Tests:
+  `src/lock_test.zig`, every such path with a client that does not read, over HTTP/1.1 and with an HTTP/2 window of zero.
 - **`subscriptions/listen` held open (`Transport.listens`).** With `mcp.Server.push` on, `mcp`
   acknowledges a listen and keeps it open. With a `Listens` registry the POST then stays open on an
   `http.Server.Hold`: the listen gets a private peer handle, is registered under it in the same
@@ -142,6 +150,13 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   client re-subscribes (subscriptions.mdx "Graceful Closure"). Without a registry, or with push
   off, a listen is answered at once as before; one that cannot be held (`max_held_responses`) is
   closed gracefully at once.
+- **`events/stream` held open (`mcp.events`, Beta).** The same machinery: a private peer, the same `Listens`, the same final
+  result when the server or `Listens.finishAll` ends it. Different: a full queue refuses the line and keeps the
+  connection (`mcp` holds the stream's position and goes on from it; ending it would only make the client replay), the
+  queue is at least one longest event, and one stream can be ended alone: `mcp.PushSink.end` hands over the last lines, which the
+  request's own thread writes after the queue is delivered, so a full queue cannot swallow the reason. `Transport.runEvents`
+  calls `Events.tick` under `lock` and lets go of it between calls; it is a second thread, so it needs a real `lock`.
+  A held `subscriptions/listen` and a session's `GET` do not end when their token expires.
 
 ## Threat model / limits
 
@@ -340,6 +355,17 @@ path (`versionNegotiation` pinned), and authorization (a 401 whose `WWW-Authenti
 `extractWWWAuthenticateParams` reads, the RFC 9728 document through
 `discoverOAuthProtectedResourceMetadata` and its schema, a wrong token refused at connect, the right
 one served). Taken 2026-11-25: 23 checks, 0 failed, 1 GET resumed with `Last-Event-ID`.
+
+### Oracle: the Events extension of the TypeScript SDK 2.6.0 over a socket (`--events`)
+
+`tools/events_oracle/drive.mjs` subscribes with `EventsClientExtension` (`@modelcontextprotocol/client` 2.6.0, where Events
+is experimental; black box, Node 22, in a network namespace of its own) to the two types of `tools/events_oracle/app.zig`,
+one checked and one emit-fed with a mirrored argument. Checked: the declaration and `events/list`; delivery, time stamp
+and payload by poll and by push; resuming from a cursor; the gap reported for another server's cursor;
+`invalidParams`, `forbidden` and `notFound` as the SDK names them; 16 s of silence on a stream with 5 s heartbeats without
+a new connection (that client reconnects when heartbeats stay away); the end by `terminate` and by `removeType`; and no error
+reported by the client. Taken 2026-12-25: 28 checks, 0 failed. By poll that SDK's cursor moves by whole pages, so a page
+left in the middle comes again after a resume; that is its at-least-once rule, not ours.
 
 ### Benchmark
 

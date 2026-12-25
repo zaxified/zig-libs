@@ -97,8 +97,10 @@
 //! `mcp.Server` holds mutable state (e.g. `client_initialized`) and is not
 //! internally synchronized; `http.Server` serves from several connection
 //! threads. Inject `Transport.lock` (see `Lock`) to serialize `handleMessage`
-//! under a threaded server, or run the server single-threaded. Body reads and
-//! response framing happen outside the lock.
+//! under a threaded server, or run the server single-threaded. Nothing is read
+//! from or written to a peer under the lock: what `mcp` says goes into memory
+//! (`SseAdapter`, `Listens`), and a client that does not read keeps only its
+//! own request waiting.
 
 const std = @import("std");
 const clock_lib = @import("clock");
@@ -134,8 +136,7 @@ pub const meta = .{
 /// `http.Server` (same shape as `jwt.Lock`). Default `.none` is a no-op —
 /// correct for a single-threaded server or an externally-synchronized one.
 /// Plug a `std.Io.Mutex` in for the default threaded server (the example is at
-/// `jwt.Lock`). Never a spinlock: the lock is held while a tool runs and while
-/// an SSE stream's messages are written to the socket.
+/// `jwt.Lock`). Never a spinlock: the lock is held while a tool runs.
 pub const Lock = struct {
     ctx: ?*anyopaque = null,
     lockFn: *const fn (?*anyopaque) void = noop,
@@ -604,7 +605,7 @@ fn privatePeer() u64 {
 pub const Listens = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    map: std.AutoHashMapUnmanaged(u64, *http.Server.Hold) = .empty,
+    map: std.AutoHashMapUnmanaged(u64, *Held) = .empty,
     /// The sink's writer and its routing state: used only inside
     /// `mcp.Server.notify*`, which run under `Transport.lock`.
     feed: std.Io.Writer = .{ .vtable = &.{ .drain = feedDrain }, .buffer = &.{} },
@@ -641,10 +642,10 @@ pub const Listens = struct {
         while (it.next()) |h| h.*.finish();
     }
 
-    fn add(self: *Listens, peer: u64, hold: *http.Server.Hold) error{OutOfMemory}!void {
+    fn add(self: *Listens, peer: u64, held: *Held) error{OutOfMemory}!void {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        try self.map.put(self.gpa, peer, hold);
+        try self.map.put(self.gpa, peer, held);
     }
 
     fn remove(self: *Listens, peer: u64) void {
@@ -653,7 +654,7 @@ pub const Listens = struct {
         _ = self.map.remove(peer);
     }
 
-    fn holdOf(self: *Listens, peer: u64) ?*http.Server.Hold {
+    fn heldOf(self: *Listens, peer: u64) ?*Held {
         lockSpin(&self.lock);
         defer self.lock.unlock();
         return self.map.get(peer);
@@ -685,7 +686,7 @@ pub const Listens = struct {
 
     fn route(self: *Listens, line: []const u8) bool {
         if (line.len == 0) return true;
-        if (self.holdOf(self.cur_peer)) |h| {
+        if (self.heldOf(self.cur_peer)) |h| {
             var aw: std.Io.Writer.Allocating = .init(self.gpa);
             defer aw.deinit();
             http.sse.writeEvent(&aw.writer, .{ .data = line }) catch return false;
@@ -694,6 +695,57 @@ pub const Listens = struct {
         }
         const sessions = self.cur_sessions orelse return false;
         return sessions.pushTag(self.cur_peer, line) catch false;
+    }
+};
+
+/// One held listen, from the moment `mcp` has registered it: its request thread
+/// first writes the acknowledgment and commits the response, which may take as
+/// long as the client likes, and what is sent meanwhile waits here (`early`,
+/// as large as the hold's queue).
+const Held = struct {
+    gpa: std.mem.Allocator,
+    lock: std.atomic.Mutex = .unlocked,
+    hold: http.Server.Hold = .{},
+    open: bool = false,
+    limit: usize,
+    on_full: http.Server.Hold.OnFull,
+    early: std.ArrayList(u8) = .empty,
+    /// `finish` was called, or `early` ran over under `.end_stream`.
+    finished: bool = false,
+    /// What `mcp` ended the stream with (`mcp.PushSink.end`), for after the
+    /// queue. Under `Transport.lock`.
+    last: []u8 = &.{},
+
+    fn deinit(h: *Held) void {
+        h.early.deinit(h.gpa);
+        h.gpa.free(h.last);
+    }
+
+    fn send(h: *Held, bytes: []const u8) error{ Closed, Full }!void {
+        lockSpin(&h.lock);
+        defer h.lock.unlock();
+        if (h.open) return h.hold.send(bytes);
+        if (h.finished) return error.Closed;
+        const fits = bytes.len <= h.limit - h.early.items.len;
+        if (fits) if (h.early.appendSlice(h.gpa, bytes)) |_| return else |_| {};
+        if (h.on_full == .end_stream) h.finished = true;
+        return error.Full;
+    }
+
+    fn finish(h: *Held) void {
+        lockSpin(&h.lock);
+        defer h.lock.unlock();
+        h.finished = true;
+        if (h.open) h.hold.finish();
+    }
+
+    /// `hold` has begun: hand over what came before.
+    fn begun(h: *Held) void {
+        lockSpin(&h.lock);
+        defer h.lock.unlock();
+        h.open = true;
+        h.hold.send(h.early.items) catch {}; // it fits: the queue is empty and as large
+        if (h.finished) h.hold.finish();
     }
 };
 
@@ -763,15 +815,26 @@ pub const Transport = struct {
     /// with a registry every POST carries its session's peer handle and the
     /// question does not arise. See `StatelessResponses`.
     stateless_responses: StatelessResponses = .reject,
-    /// Held-open `subscriptions/listen` streams (see `Listens`). Null (the
-    /// default): a listen is acknowledged and closed at once.
+    /// Held-open `subscriptions/listen` and `events/stream` streams (see
+    /// `Listens`). Null (the default): each is acknowledged and closed at once.
     listens: ?*Listens = null,
     /// Bytes of notifications one held listen may have queued and not yet
     /// written; a burst past it ends that stream with the graceful close
     /// (the client re-subscribes) rather than dropping notifications unseen.
+    /// Of the stream of a POSTed request it bounds the progress: a
+    /// `notifications/progress` past it, because the client reads slower than
+    /// the tool reports, is left out. The response and everything else the
+    /// server writes for that request is kept, whatever its size.
     listen_queue_bytes: usize = 64 * 1024,
+    /// Runs the task that writes a running tool's progress to its client while
+    /// the tool holds `lock` (started with the first such message, ended with
+    /// the request). Null: the server's own `io`, over HTTP/1.1 and over
+    /// HTTP/2 with `h2_dispatcher`. Where that is not to be had (HTTP/3,
+    /// `serveStream` without a socket) and this is null too, progress goes out
+    /// together with the response. `post_keepalive.io` serves as well.
+    stream_io: ?std.Io = null,
     /// Idle timeout and heartbeat of a held listen (`http.Server.Hold.Options`;
-    /// `on_full` is always `.end_stream`). Default: neither, as the
+    /// `on_full` is the transport's own). Default: neither, as the
     /// reference SDKs.
     listen_hold: http.Server.Hold.Options = .{},
     /// Keep an idle SSE response of a POSTed request open with comment lines
@@ -797,7 +860,7 @@ pub const Transport = struct {
 
     /// See `post_keepalive`.
     pub const PostKeepAlive = struct {
-        /// Runs the per-request ticker (`io.concurrent`; where that is
+        /// Runs the task that writes the comments (`io.concurrent`; where that is
         /// unavailable the request is served without comments). Must be able
         /// to use the server's socket, so normally the server's own `io`.
         io: std.Io,
@@ -811,13 +874,42 @@ pub const Transport = struct {
     /// `notify*` functions under `lock`, like every other `mcp.Server` call.
     /// Needs `listens`; without it every peer is skipped.
     pub fn pushSink(t: *const Transport) mcp.PushSink {
-        return .{ .ctx = @constCast(t), .writerFor = sinkWriterFor };
+        return .{ .ctx = @constCast(t), .writerFor = sinkWriterFor, .end = sinkEnd };
+    }
+
+    /// The clock of the Events extension over this transport: calls
+    /// `mcp.events.Events.tick` under `lock` whenever it is due, until
+    /// canceled. Start it with `io.concurrent` once `Events.attach` ran, and
+    /// cancel it before the server's `Events` goes away. Needs `listens`, or
+    /// there is no stream to serve, and a real `lock`: this is a second thread
+    /// on `mcp.Server`, and the default `Lock.none` lets it race the requests
+    /// even of a server that has one thread.
+    pub fn runEvents(t: *const Transport, io: std.Io) std.Io.Cancelable!void {
+        const events = t.server.events orelse return;
+        while (true) {
+            t.lock.acquire();
+            const wait_ms = events.tick(t.pushSink());
+            t.lock.release();
+            // At least a moment, so that others get the lock.
+            const wait: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(@max(wait_ms, 1)), .clock = .awake };
+            try wait.sleep(io);
+        }
+    }
+
+    /// `mcp` has ended an `events/stream`: its own thread writes `last` once
+    /// the queue is delivered (`heldListen`). Out of memory it ends without.
+    fn sinkEnd(ctx: ?*anyopaque, peer: u64, last: []const u8) void {
+        const t: *const Transport = @ptrCast(@alignCast(ctx.?));
+        const l = t.listens orelse return;
+        const h = l.heldOf(peer) orelse return;
+        if (h.last.len == 0) h.last = h.gpa.dupe(u8, last) catch &.{};
+        h.finish();
     }
 
     fn sinkWriterFor(ctx: ?*anyopaque, peer: u64) ?*std.Io.Writer {
         const t: *const Transport = @ptrCast(@alignCast(ctx.?));
         const l = t.listens orelse return null;
-        if (l.holdOf(peer) == null) {
+        if (l.heldOf(peer) == null) {
             const sessions = t.sessions orelse return null;
             if (!sessions.hasTag(peer)) return null;
         }
@@ -1461,20 +1553,21 @@ fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer:
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     defer adapter.deinit();
     adapter.track_ok_response = minted != null;
-    var ticker: Ticker = undefined;
-    ticker.start(t, &adapter, body);
-    defer ticker.stop();
+    var feeder: Feeder = .init(t, ctx.req, &adapter);
+    defer feeder.stop();
+    feeder.startKeepAlive(t, body);
 
     t.lock.acquire();
     const rc = t.server.handleMessageAs(body, &adapter.writer, peer, ctx.getTyped(mcp.AuthInfo));
-    t.lock.release();
-    adapter.writer.flush() catch {}; // drain any bytes still buffered
     adapter.finish(); // emit a trailing partial line (defensive; mcp ends with \n)
-    ticker.stop(); // before `adapter.started` is read
+    t.lock.release();
+    feeder.stop();
+    adapter.writeOut();
     if (minted) |sid| {
-        if (std.meta.isError(rc) or !adapter.saw_ok_response) releaseMinted(t, sid);
+        if (std.meta.isError(rc) or adapter.failed or !adapter.saw_ok_response) releaseMinted(t, sid);
     }
     rc catch |err| return err;
+    if (adapter.failed) return error.WriteFailed;
 
     if (!adapter.started) ctx.res.setStatus(202); // notification: no stream, no body
     // else: the SSE stream carried the response; returning ends it (end() writes
@@ -1534,7 +1627,7 @@ fn modernJsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8) a
     var watch: http.Server.PeerWatch = .{};
     // A listen needs an SSE stream to stay open: here it is closed at once, on
     // a peer of its own so that only this one is closed.
-    const listen = isListen(ctx);
+    const listen = isSubscription(t, ctx);
     const peer = if (listen) privatePeer() else cancel.watch(t, ctx, body, id_arena.allocator(), &watch);
     defer watch.stop();
 
@@ -1591,7 +1684,7 @@ fn lastLine(written: []const u8) []const u8 {
 /// (`CallCancel`), so the running tool sees `ToolCall.cancelled()` as soon as
 /// the connection goes, not only at its next write.
 fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!void {
-    if (isListen(ctx)) return heldListen(t, ctx, body);
+    if (isSubscription(t, ctx)) return heldListen(t, ctx, body);
     var id_arena: std.heap.ArenaAllocator = .init(t.gpa);
     defer id_arena.deinit();
     var cancel: CallCancel = undefined;
@@ -1603,9 +1696,9 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     adapter.hold_lone_response = true;
     defer adapter.deinit();
-    var ticker: Ticker = undefined;
-    ticker.start(t, &adapter, body);
-    defer ticker.stop();
+    var feeder: Feeder = .init(t, ctx.req, &adapter);
+    defer feeder.stop();
+    feeder.startKeepAlive(t, body);
 
     t.lock.acquire();
     // See `modernJsonResponse`: a client gone before the call started.
@@ -1614,17 +1707,21 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
         return;
     }
     const rc = t.server.handleMessageAs(body, &adapter.writer, peer, ctx.getTyped(mcp.AuthInfo));
-    t.lock.release();
-    adapter.writer.flush() catch {};
     adapter.finish();
-    ticker.stop(); // the tail writes to the response itself
+    t.lock.release();
+    feeder.stop(); // from here on only this thread writes the response
+    adapter.writeOut();
     return modernStreamTail(t, ctx, &adapter, rc);
 }
 
 /// Whether the request opens a subscription. `modern.classify` has compared
 /// the header with the body's method.
-fn isListen(ctx: *router.Ctx) bool {
-    return std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "subscriptions/listen");
+fn isSubscription(t: *const Transport, ctx: *router.Ctx) bool {
+    return std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "subscriptions/listen") or isEventStream(t, ctx);
+}
+
+fn isEventStream(t: *const Transport, ctx: *router.Ctx) bool {
+    return t.server.events != null and std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "events/stream");
 }
 
 /// What follows `handleMessageFrom` on a 2026-07-28 SSE request: a refused
@@ -1658,6 +1755,9 @@ fn modernStreamTail(t: *const Transport, ctx: *router.Ctx, adapter: *SseAdapter,
 /// A listen `mcp` answered at once (push off, a refusal) is not held; without
 /// `Transport.listens` none is, and it is closed right after its
 /// acknowledgment.
+///
+/// An `events/stream` (`mcp.events`) is held the same way, but a full queue
+/// does not end it: `mcp` keeps its place and writes on when there is room.
 fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!void {
     const peer = privatePeer();
     var buf: [4096]u8 = undefined;
@@ -1665,47 +1765,69 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
     adapter.hold_lone_response = true;
     adapter.track_response = true;
     defer adapter.deinit();
-    const queue = try t.gpa.alloc(u8, if (t.listens == null) 0 else @max(t.listen_queue_bytes, 1));
+    const event_stream = isEventStream(t, ctx);
+    var queue_bytes: usize = if (t.listens == null) 0 else @max(t.listen_queue_bytes, 1);
+    if (event_stream and t.listens != null) {
+        // Room for any one event, or a stream could wait for it for ever.
+        t.lock.acquire();
+        defer t.lock.release();
+        queue_bytes = @max(queue_bytes, t.server.events.?.maxLineBytes() + 16); // `data: ` and the blank line
+    }
+    const queue = try t.gpa.alloc(u8, queue_bytes);
     defer t.gpa.free(queue);
-    var hold: http.Server.Hold = .{};
     var opts = t.listen_hold;
-    opts.on_full = .end_stream;
+    opts.on_full = if (event_stream) .reject else .end_stream;
+    var held: Held = .{ .gpa = t.gpa, .limit = queue_bytes, .on_full = opts.on_full };
+    defer held.deinit();
 
     // Under one lock with the call: no notification can be written to this
     // peer between the acknowledgment and the registration (`notify*` runs
-    // under `lock` too).
-    var holding = false;
+    // under `lock` too). The acknowledgment itself is written after it.
+    var registered = false;
     t.lock.acquire();
     const rc = t.server.handleMessageAs(body, &adapter.writer, peer, ctx.getTyped(mcp.AuthInfo));
-    adapter.writer.flush() catch {};
     adapter.finish();
     if (rc) |_| {
         if (adapter.started and !adapter.saw_response) {
-            if (t.listens) |l| if (hold.begin(ctx.req, ctx.res, queue, opts)) |_| {
-                if (l.add(peer, &hold)) |_| {
-                    holding = true;
-                } else |_| hold.end();
+            if (t.listens) |l| if (l.add(peer, &held)) |_| {
+                registered = true;
             } else |_| {};
-            // Cannot be held (`max_held_responses`, memory): end it now, as
-            // the server ending it would.
-            if (!holding) closeListen(t, &adapter, peer);
+            if (!registered) closeListen(t, &adapter, peer);
         }
     } else |_| {}
-    if (!holding) t.server.forgetPeer(peer);
+    if (!registered) t.server.forgetPeer(peer);
     t.lock.release();
-    if (!holding) return modernStreamTail(t, ctx, &adapter, rc);
+    adapter.writeOut();
+    if (!registered) return modernStreamTail(t, ctx, &adapter, rc);
 
-    const why = hold.run();
+    var why: http.Server.Hold.End = .write_failed;
+    var holding = false;
+    if (!adapter.failed) if (held.hold.begin(ctx.req, ctx.res, queue, opts)) |_| {
+        holding = true;
+        held.begun();
+        why = held.hold.run();
+    } else |e| {
+        // Cannot be held (`max_held_responses`, memory): end it now, as the
+        // server ending it would.
+        if (e != error.WriteFailed) why = .shutdown;
+    };
+    defer if (holding) held.hold.end();
     t.lock.acquire();
     t.listens.?.remove(peer);
-    if (why != .peer_gone and why != .write_failed) closeListen(t, &adapter, peer);
+    const alive = why != .peer_gone and why != .write_failed;
+    if (alive) if (held.last.len != 0) {
+        adapter.writer.writeAll(held.last) catch {};
+        adapter.writer.flush() catch {};
+    } else closeListen(t, &adapter, peer);
     t.server.forgetPeer(peer);
     t.lock.release();
-    hold.end();
+    if (!alive) return;
+    if (!holding) ctx.res.writeAll(held.early.items) catch return;
+    adapter.writeOut();
 }
 
-/// The graceful close of `peer`'s listen, as the stream's last event.
-/// Caller holds `lock`.
+/// The graceful close of `peer`'s listen, as the stream's last event, for
+/// `writeOut`. Caller holds `lock`.
 fn closeListen(t: *const Transport, adapter: *SseAdapter, peer: u64) void {
     _ = t.server.endSubscriptions(&adapter.writer, peer) catch {};
     adapter.writer.flush() catch {};
@@ -1763,23 +1885,25 @@ fn topLevelId(arena: std.mem.Allocator, body: []const u8) ?std.json.Value {
 }
 
 /// A `std.Io.Writer` that turns the server's newline-delimited JSON-RPC output
-/// into SSE `data:` events on `rw`. Each complete line (the server writes one
-/// JSON object per line, flushing after each) is emitted as its own event and
-/// flushed to the socket; the `text/event-stream` head is written lazily on the
-/// first event, so a no-output notification leaves the response free for a 202.
+/// into SSE `data:` events. Each complete line (the server writes one JSON
+/// object per line, flushing after each) becomes one event.
+///
+/// Writing to it never waits for the client: `mcp` writes under
+/// `Transport.lock`. The events are kept in `queue`, and `writeOut` puts them on
+/// the response, each flushed on its own: the request's thread after the lock is
+/// released, and while a tool still runs the `Feeder`. The `text/event-stream`
+/// head goes out with the first event, so a no-output notification leaves the
+/// response free for a 202.
 const SseAdapter = struct {
     rw: *http.Server.ResponseWriter,
     gpa: std.mem.Allocator,
     pending: std.ArrayList(u8) = .empty,
-    es: http.sse.EventStream = undefined,
-    started: bool = false,
     writer: std.Io.Writer,
     /// 2026-07-28 only: keep a *response* that would be the stream's first
     /// event back instead (in `held`), so the caller can send it as
     /// `application/json` with its own status. A notification opens the
     /// stream as usual.
     hold_lone_response: bool = false,
-    held: ?[]u8 = null,
     /// Note whether a JSON-RPC response went out (`saw_response`): a
     /// `subscriptions/listen` still open has written none.
     track_response: bool = false,
@@ -1789,8 +1913,25 @@ const SseAdapter = struct {
     /// session only then (`streamResponse`).
     track_ok_response: bool = false,
     saw_ok_response: bool = false,
-    /// Set while a `Ticker` shares the response with this adapter.
-    ticker: ?*Ticker = null,
+    /// Woken by what a running tool says; null: nobody writes before the
+    /// request's own thread does.
+    feeder: ?*Feeder = null,
+    /// Progress is left out while this much waits in `queue`.
+    progress_limit: usize = 64 * 1024,
+
+    /// Of what follows, shared with the feeder; never held while writing.
+    lock: std.atomic.Mutex = .unlocked,
+    /// The events accepted and not yet taken by `writeOut`, as SSE text.
+    queue: std.ArrayList(u8) = .empty,
+    /// What was taken last: the two change places.
+    taken: std.ArrayList(u8) = .empty,
+    held: ?[]u8 = null,
+    /// The response is a stream: an event is queued, or a comment went out.
+    started: bool = false,
+    /// The client is gone, or stopped reading for too long.
+    failed: bool = false,
+    /// Used by whoever writes, one at a time.
+    head_set: bool = false,
 
     fn init(gpa: std.mem.Allocator, rw: *http.Server.ResponseWriter, buffer: []u8) SseAdapter {
         return .{
@@ -1802,6 +1943,8 @@ const SseAdapter = struct {
 
     fn deinit(self: *SseAdapter) void {
         self.pending.deinit(self.gpa);
+        self.queue.deinit(self.gpa);
+        self.taken.deinit(self.gpa);
         if (self.held) |h| self.gpa.free(h);
     }
 
@@ -1834,34 +1977,111 @@ const SseAdapter = struct {
     fn emitLine(self: *SseAdapter, line: []const u8) std.Io.Writer.Error!void {
         const trimmed = std.mem.trimEnd(u8, line, "\r"); // tolerate CRLF
         if (trimmed.len == 0) return; // never seen from mcp, but skip blanks
-        if (self.ticker) |k| k.mutex.lockUncancelable(k.io);
-        defer if (self.ticker) |k| {
-            k.last_write = std.Io.Clock.awake.now(k.io);
-            k.mutex.unlock(k.io);
-        };
-        if (self.hold_lone_response and !self.started) {
-            if (self.held == null and isResponse(self.gpa, trimmed)) {
+        const lone = self.hold_lone_response and !self.isStarted() and isResponse(self.gpa, trimmed);
+        if (self.track_response and isResponse(self.gpa, trimmed)) self.saw_response = true;
+        if (self.track_ok_response and isResponse(self.gpa, trimmed) and !responseIsError(self.gpa, trimmed)) self.saw_ok_response = true;
+        {
+            lockSpin(&self.lock);
+            defer self.lock.unlock();
+            if (self.failed) return error.WriteFailed;
+            // A comment may have opened the stream since `lone` was made.
+            if (lone and !self.started and self.held == null) {
                 self.held = self.gpa.dupe(u8, trimmed) catch return error.WriteFailed;
                 return;
             }
+            if (self.queue.items.len + trimmed.len > self.progress_limit and isProgress(trimmed)) return;
             // More follows a held line (never from `mcp`, whose response is
             // its last line): it was not alone after all — stream both.
             if (self.held) |h| {
+                try self.enqueue(h);
                 self.held = null;
-                defer self.gpa.free(h);
-                try self.startStream();
-                self.es.send(.{ .data = h }) catch return error.WriteFailed;
+                self.gpa.free(h);
             }
+            try self.enqueue(trimmed);
+            self.started = true;
         }
-        if (!self.started) try self.startStream();
-        if (self.track_response and isResponse(self.gpa, trimmed)) self.saw_response = true;
-        if (self.track_ok_response and isResponse(self.gpa, trimmed) and !responseIsError(self.gpa, trimmed)) self.saw_ok_response = true;
-        self.es.send(.{ .data = trimmed }) catch return error.WriteFailed;
+        // The request's thread sends a response itself, in a moment.
+        if (self.feeder) |f| if (!isAnswer(trimmed)) f.wake();
     }
 
-    fn startStream(self: *SseAdapter) std.Io.Writer.Error!void {
-        self.es = http.sse.EventStream.start(self.rw) catch return error.WriteFailed;
-        self.started = true;
+    fn enqueue(self: *SseAdapter, line: []const u8) error{WriteFailed}!void {
+        const before = self.queue.items.len;
+        var aw: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &self.queue);
+        defer self.queue = aw.toArrayList();
+        http.sse.writeEvent(&aw.writer, .{ .data = line }) catch {
+            aw.writer.end = before;
+            return error.WriteFailed;
+        };
+    }
+
+    fn isStarted(self: *SseAdapter) bool {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        return self.started;
+    }
+
+    fn hasQueued(self: *SseAdapter) bool {
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        return !self.failed and self.queue.items.len != 0;
+    }
+
+    /// Put everything queued on the response. May wait for the client for as
+    /// long as the server lets it: never under `Transport.lock`, and from one
+    /// thread at a time.
+    fn writeOut(self: *SseAdapter) void {
+        while (true) {
+            {
+                lockSpin(&self.lock);
+                defer self.lock.unlock();
+                self.taken.clearRetainingCapacity();
+                if (self.failed or self.queue.items.len == 0) return;
+                std.mem.swap(std.ArrayList(u8), &self.queue, &self.taken);
+            }
+            self.writeEvents(self.taken.items) catch {
+                lockSpin(&self.lock);
+                defer self.lock.unlock();
+                self.failed = true;
+                return;
+            };
+        }
+    }
+
+    /// `text` is whole events. Each ends with an empty line and has none inside.
+    fn writeEvents(self: *SseAdapter, text: []const u8) !void {
+        try self.setHead();
+        var rest = text;
+        while (rest.len != 0) {
+            const end = (std.mem.find(u8, rest, "\n\n") orelse rest.len - 2) + 2;
+            try self.rw.writer().writeAll(rest[0..end]);
+            try self.rw.flush();
+            rest = rest[end..];
+        }
+    }
+
+    fn setHead(self: *SseAdapter) !void {
+        if (self.head_set) return;
+        _ = try http.sse.EventStream.start(self.rw);
+        self.head_set = true;
+    }
+
+    /// One comment, if the stream may have one: not once a response is held
+    /// back for `application/json`, which a comment would commit to a stream.
+    /// False: no more of them.
+    fn comment(self: *SseAdapter) bool {
+        {
+            lockSpin(&self.lock);
+            defer self.lock.unlock();
+            if (self.held != null or self.failed) return false;
+            self.started = true;
+        }
+        const out = self.rw.writer();
+        const ok = if (self.setHead()) |_| if (http.sse.writeComment(out, "keep-alive")) |_| if (self.rw.flush()) |_| true else |_| false else |_| false else |_| false;
+        if (ok) return true;
+        lockSpin(&self.lock);
+        defer self.lock.unlock();
+        self.failed = true;
+        return false;
     }
 
     fn isResponse(gpa: std.mem.Allocator, line: []const u8) bool {
@@ -1870,84 +2090,130 @@ const SseAdapter = struct {
         return modern.isResponseLine(arena_state.allocator(), line);
     }
 
-    /// Flush a trailing line with no final newline (defensive — mcp always ends
-    /// its messages with one). Best-effort.
+    /// The text `mcp.Progress.report` begins with.
+    fn isProgress(line: []const u8) bool {
+        return std.mem.startsWith(u8, line, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"");
+    }
+
+    /// Whether `mcp`'s line is a response, without parsing it: it begins with
+    /// `jsonrpc`, `id` and `result` or `error`. A wrong "no" costs a task.
+    fn isAnswer(line: []const u8) bool {
+        const lead = "{\"jsonrpc\":\"2.0\",\"id\":";
+        if (!std.mem.startsWith(u8, line, lead)) return false;
+        const head = line[lead.len..@min(line.len, lead.len + 512)];
+        const answer = @min(std.mem.find(u8, head, ",\"result\":") orelse head.len, std.mem.find(u8, head, ",\"error\":") orelse head.len);
+        return answer < (std.mem.find(u8, head, ",\"method\":") orelse head.len);
+    }
+
+    /// Flush the writer, and a trailing line with no final newline (defensive —
+    /// mcp always ends its messages with one). Best-effort.
     fn finish(self: *SseAdapter) void {
+        self.writer.flush() catch {};
         const rest = std.mem.trimEnd(u8, self.pending.items, "\r\n");
         if (rest.len != 0) self.emitLine(rest) catch {};
+        self.pending.clearRetainingCapacity();
     }
 };
 
-/// The `Transport.post_keepalive` task of one POST: writes a comment on the
-/// adapter's stream whenever it has been silent for the interval. `mutex`
-/// orders it with the request thread's events; nothing else touches the
-/// response until `stop`.
-const Ticker = struct {
-    io: std.Io,
-    interval: std.Io.Duration,
+/// The task that writes one POST's stream while its request's thread runs the
+/// tool under `Transport.lock`: what the tool reports, as it reports it, and the
+/// `Transport.post_keepalive` comments. Started by the first of them that is
+/// needed; until `stop` returns nobody else touches the response.
+const Feeder = struct {
     adapter: *SseAdapter,
-    mutex: std.Io.Mutex,
-    done: std.Io.Event,
-    last_write: std.Io.Timestamp,
-    task: ?std.Io.Future(void),
+    /// Null: no task to be had; everything goes out after the call.
+    io: ?std.Io,
+    /// Silence on the stream after which a comment is written; null = never.
+    interval: ?std.Io.Duration = null,
+    task: ?std.Io.Future(void) = null,
+    /// Set by `wake` and `stop`, reset by the task alone.
+    news: std.Io.Event = .unset,
+    done: std.atomic.Value(bool) = .init(false),
 
-    /// A no-op unless configured and `body` is a request (it has an id and is
-    /// not a response): anything else is answered 202 with no stream.
-    fn start(k: *Ticker, t: *const Transport, adapter: *SseAdapter, body: []const u8) void {
-        k.task = null;
+    fn init(t: *const Transport, req: *const http.Server.Request, adapter: *SseAdapter) Feeder {
+        adapter.progress_limit = t.listen_queue_bytes;
+        return .{ .adapter = adapter, .io = t.stream_io orelse if (t.post_keepalive) |k| k.io else serverIo(req) };
+    }
+
+    /// The `Io` of the server the request came over, when a task of it may
+    /// write the response while the request's thread is busy.
+    fn serverIo(req: *const http.Server.Request) ?std.Io {
+        if (req.h2_live) |l| {
+            if (!l.can_block) return null;
+            return if (l.server) |s| s.io else null;
+        }
+        if (req.stream_id != null) return null;
+        const c = req.control orelse return null;
+        return if (c.tr != null) c.server.io else null;
+    }
+
+    /// With `post_keepalive`, start at once. A no-op unless `body` is a request
+    /// (it has an id and is not a response): anything else is answered 202 with
+    /// no stream. `f` must stay at its address from here on.
+    fn startKeepAlive(f: *Feeder, t: *const Transport, body: []const u8) void {
+        f.adapter.feeder = f;
         const ka = t.post_keepalive orelse return;
         var arena_state = std.heap.ArenaAllocator.init(t.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         if (topLevelId(arena, body) == null or modern.isResponseLine(arena, body)) return;
-        k.* = .{
-            .io = ka.io,
-            .interval = .fromMilliseconds(@max(ka.interval_ms, 1)),
-            .adapter = adapter,
-            .mutex = .init,
-            .done = .unset,
-            .last_write = std.Io.Clock.awake.now(ka.io),
-            .task = null,
-        };
-        adapter.ticker = k;
-        k.task = ka.io.concurrent(run, .{k}) catch {
-            adapter.ticker = null;
+        f.interval = .fromMilliseconds(@max(ka.interval_ms, 1));
+        f.start(ka.io);
+    }
+
+    fn start(f: *Feeder, io: std.Io) void {
+        f.io = io;
+        f.task = io.concurrent(run, .{ f, io }) catch {
+            f.io = null; // not tried again
             return;
         };
     }
 
-    /// Idempotent. On return the task has ended.
-    fn stop(k: *Ticker) void {
-        if (k.task) |*task| {
-            k.done.set(k.io);
-            task.await(k.io);
-            k.task = null;
-            k.adapter.ticker = null;
+    /// Something was queued. Called by the request's thread.
+    fn wake(f: *Feeder) void {
+        const io = f.io orelse return;
+        if (f.task == null) return f.start(io);
+        f.news.set(io);
+    }
+
+    /// Idempotent. Waits for a write that is under way: never under
+    /// `Transport.lock`. What is still queued is for the caller to write.
+    fn stop(f: *Feeder) void {
+        f.adapter.feeder = null;
+        if (f.task) |*task| {
+            f.done.store(true, .release);
+            f.news.set(f.io.?);
+            task.await(f.io.?);
+            f.task = null;
         }
     }
 
-    fn run(k: *Ticker) void {
-        var wait = k.interval;
+    fn run(f: *Feeder, io: std.Io) void {
+        var last = std.Io.Clock.awake.now(io);
         while (true) {
-            k.done.waitTimeout(k.io, .{ .duration = .{ .raw = wait, .clock = .awake } }) catch |err| switch (err) {
+            f.news.reset();
+            // After the reset: what comes from here on wakes the wait below.
+            if (f.done.load(.acquire)) return;
+            if (f.adapter.hasQueued()) {
+                f.adapter.writeOut();
+                last = std.Io.Clock.awake.now(io);
+                continue;
+            }
+            const interval = f.interval orelse {
+                f.news.waitUncancelable(io);
+                continue;
+            };
+            const silent = last.durationTo(std.Io.Clock.awake.now(io));
+            if (silent.nanoseconds >= interval.nanoseconds) {
+                if (!f.adapter.comment()) f.interval = null;
+                last = std.Io.Clock.awake.now(io);
+                continue;
+            }
+            const left: std.Io.Duration = .fromNanoseconds(interval.nanoseconds - silent.nanoseconds);
+            f.news.waitTimeout(io, .{ .duration = .{ .raw = left, .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
                 error.Canceled => return,
             };
-            if (k.done.isSet()) return;
-            k.mutex.lockUncancelable(k.io);
-            defer k.mutex.unlock(k.io);
-            const silent = k.last_write.durationTo(std.Io.Clock.awake.now(k.io));
-            if (silent.nanoseconds < k.interval.nanoseconds) {
-                wait = .fromNanoseconds(k.interval.nanoseconds - silent.nanoseconds);
-                continue;
-            }
-            // A response held back for `application/json` is the answer: a
-            // comment now would commit the stream under it.
-            if (k.adapter.held != null) return;
-            if (!k.adapter.started) k.adapter.startStream() catch return;
-            k.adapter.es.comment("keep-alive") catch return; // the peer is gone
-            k.last_write = std.Io.Clock.awake.now(k.io);
-            wait = k.interval;
         }
     }
 };
@@ -3873,6 +4139,7 @@ test {
     _ = sidhex;
     _ = @import("sdk_oracle.zig");
     _ = @import("mutation_test.zig");
+    _ = @import("lock_test.zig");
 }
 
 /// A POST with arbitrary extra header lines (each ending `\r\n`).
@@ -6230,7 +6497,7 @@ test "mutation 2026-11-27: closing one of two overlapping tools/call with the sa
 const sse_accept = "Accept: application/json, text/event-stream\r\n";
 
 /// A transport lock that sleeps, to keep a request silent before dispatch
-/// (`acquire_ms`) or between the response and the ticker's end (`release_ms`).
+/// (`acquire_ms`) or between the response and the feeder's end (`release_ms`).
 const SlowLock = struct {
     acquire_ms: u32 = 0,
     release_ms: u32 = 0,
@@ -6247,7 +6514,7 @@ const SlowLock = struct {
     }
 };
 
-/// One request through a transport with `slow` as its lock and the ticker at
+/// One request through a transport with `slow` as its lock and comments at
 /// `interval_ms` (null: off).
 fn keepAliveWire(slow: *SlowLock, interval_ms: ?u32, wire: []const u8, out: []u8) ![]const u8 {
     const gpa = testing.allocator;
@@ -6308,7 +6575,7 @@ test "post keep-alive 2026-07-28: a comment commits the stream; a response alrea
     const data = std.mem.find(u8, got, "data: {") orelse return error.NoResponse;
     try testing.expect(beat < data);
 
-    // The lone response is held for `application/json`; the ticker, due while
+    // The lone response is held for `application/json`; a comment, due while
     // the lock is being released, must leave it that way.
     var after: SlowLock = .{ .release_ms = 1500 };
     const late = try keepAliveWire(&after, 500, wire, &out);
@@ -6518,7 +6785,7 @@ test "post keep-alive: the server's response deadline ends the stream while the 
     try testing.expectEqual(@as(u32, 1), response_timeouts.load(.acquire));
 }
 
-test "post keep-alive: the ticker orders itself with the events and stops at once" {
+test "post keep-alive: the feeder stops at once, and a response held back gets no comment" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
@@ -6528,35 +6795,116 @@ test "post keep-alive: the ticker orders itself with the events and stops at onc
     var adapter = SseAdapter.init(gpa, undefined, &buf); // a held response writes nothing
     defer adapter.deinit();
     adapter.hold_lone_response = true;
-    var ticker: Ticker = undefined;
-    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
-    try testing.expectEqual(@as(?*Ticker, &ticker), adapter.ticker);
-    ticker.last_write = .{ .nanoseconds = 0 };
+    var feeder: Feeder = .{ .adapter = &adapter, .io = null };
+    feeder.startKeepAlive(&transport, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    try testing.expect(feeder.task != null);
     try adapter.emitLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
-    // An event restarts the silence.
-    try testing.expect(ticker.last_write.nanoseconds > 0);
-    ticker.stop();
-    try testing.expectEqual(@as(?*Ticker, null), adapter.ticker);
-    ticker.stop(); // idempotent
+    try testing.expect(adapter.held != null);
+    try testing.expect(!adapter.comment());
+    feeder.stop();
+    try testing.expectEqual(null, adapter.feeder);
+    feeder.stop(); // idempotent
 }
 
-/// A handler that runs the ticker over a stream written to "in the future".
+test "a stream's queue: progress past the bound is left out, everything else is kept, in order" {
+    const gpa = testing.allocator;
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, undefined, &buf);
+    defer adapter.deinit();
+    adapter.progress_limit = 1000;
+    const progress = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n";
+    for (0..100) |_| try adapter.writer.writeAll(progress);
+    try adapter.writer.flush();
+    try testing.expect(adapter.queue.items.len <= 1000 + "data: \n\n".len);
+    const kept = std.mem.count(u8, adapter.queue.items, "progress\":1");
+    try testing.expect(kept > 5);
+    const others = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"sampling/createMessage\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/elicitation/complete\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}",
+    };
+    for (others) |line| {
+        try adapter.writer.writeAll(line);
+        try adapter.writer.writeAll("\n" ++ progress);
+    }
+    adapter.finish();
+    try testing.expectEqual(kept, std.mem.count(u8, adapter.queue.items, "progress\":1"));
+    var at: usize = 0;
+    for (others) |line| at = (std.mem.findPos(u8, adapter.queue.items, at, line) orelse return error.Missing) + line.len;
+    try testing.expectEqualStrings("\n\n", adapter.queue.items[at..]);
+
+    // Which lines need no task: a response's thread writes it at once.
+    try testing.expect(SseAdapter.isAnswer(others[2]));
+    try testing.expect(SseAdapter.isAnswer("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"error\":{\"code\":-32601}}"));
+    try testing.expect(!SseAdapter.isAnswer(others[0]));
+    try testing.expect(!SseAdapter.isAnswer(others[1]));
+    try testing.expect(!SseAdapter.isAnswer(progress));
+}
+
+/// `mode` 0: notifications before and after the hold begins, then the end; 1:
+/// more before it than the queue takes; 2: ended before it.
+fn earlyHandler(req: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
+    const mode: *const u8 = @ptrCast(@alignCast(req.context.?));
+    _ = try http.sse.EventStream.start(res);
+    var queue: [16]u8 = undefined;
+    var held: Held = .{ .gpa = testing.allocator, .limit = queue.len, .on_full = .end_stream };
+    defer held.deinit();
+    try held.send("one ");
+    try held.send("two ");
+    switch (mode.*) {
+        1 => {
+            try testing.expectError(error.Full, held.send("three too many"));
+            try testing.expectError(error.Closed, held.send("x"));
+        },
+        2 => held.finish(),
+        else => {},
+    }
+    try held.hold.begin(req, res, &queue, .{});
+    defer held.hold.end();
+    held.begun();
+    if (mode.* == 0) {
+        try held.send("three ");
+        held.finish();
+    }
+    try testing.expectError(error.Closed, held.send("late"));
+    try testing.expectEqual(.finished, held.hold.run());
+}
+
+test "held listen: what is sent before the response is committed comes first, bounded like the rest" {
+    for ([_][]const u8{ "one two three ", "one two ", "one two " }, 0..) |want, i| {
+        var mode: u8 = @intCast(i);
+        var in: Reader = .fixed("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        var out_buf: [1024]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var head_buf: [1024]u8 = undefined;
+        var request_body_buf: [64]u8 = undefined;
+        var response_body_buf: [256]u8 = undefined;
+        var chunk_buf: [256]u8 = undefined;
+        http.Server.serveStream(.{ .handler = earlyHandler, .context = &mode, .server_name = null }, &in, &out, .{
+            .head = &head_buf,
+            .request_body = &request_body_buf,
+            .response_body = &response_body_buf,
+            .chunk = &chunk_buf,
+        });
+        try testing.expect(std.mem.find(u8, out.buffered(), want) != null);
+        try testing.expect(std.mem.endsWith(u8, out.buffered(), "0\r\n\r\n"));
+        if (i != 0) try testing.expect(std.mem.find(u8, out.buffered(), "three") == null);
+    }
+}
+
+/// A handler whose stream always has something to say before an hour is over.
 fn recentlyWrittenHandler(_: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 10 } };
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(gpa, res, &buf);
     defer adapter.deinit();
-    var ticker: Ticker = undefined;
-    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
-    defer ticker.stop();
-    ticker.mutex.lockUncancelable(testing.io);
-    ticker.last_write = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(3600));
-    ticker.mutex.unlock(testing.io);
-    sleepMs(testing.io, 100);
-    ticker.stop();
+    var feeder: Feeder = .{ .adapter = &adapter, .io = null };
+    feeder.startKeepAlive(&transport, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    sleepMs(testing.io, 50);
+    feeder.stop();
     try res.writer().writeAll(if (adapter.started) "commented" else "silent");
 }
 
@@ -6576,4 +6924,299 @@ test "post keep-alive: a stream written to within the interval gets no comment" 
     });
     try testing.expect(std.mem.endsWith(u8, out.buffered(), "silent"));
     try testing.expect(std.mem.find(u8, out.buffered(), "keep-alive\n\n") == null);
+}
+
+// ── the Events extension over HTTP ──────────────────────────────────────────
+
+const events_clock = struct {
+    var ms: std.atomic.Value(i64) = .init(1_771_515_000_000);
+
+    fn now(_: ?*anyopaque, _: mcp.events.Clock.Which) i64 {
+        return ms.load(.monotonic);
+    }
+};
+
+/// A server with the event type `x`, whose argument `region` is mirrored in a header.
+fn buildEvents(server: *mcp.Server) !mcp.events.Events {
+    server.push = true;
+    var ev: mcp.events.Events = try .init(testing.allocator, testing.io, .{ .clock = .{ .now = events_clock.now } });
+    errdefer ev.deinit();
+    try ev.addType(.{ .name = "x", .description = "d", .input_schema = "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"}}}" });
+    return ev;
+}
+
+fn eventsWire(comptime accept: []const u8, comptime method: []const u8, comptime headers: []const u8, comptime params: []const u8) []const u8 {
+    return postHeaders("Accept: " ++ accept ++ "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: " ++ method ++ "\r\n" ++ headers, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"" ++ method ++ "\",\"params\":{" ++ params ++ modern_meta ++ "}}");
+}
+
+const both = "application/json, text/event-stream";
+const stream_wire = eventsWire(both, "events/stream", "Mcp-Name: x\r\n", "\"name\":\"x\",");
+
+test "events: Mcp-Name and the type's Mcp-Param headers are checked, with the extension only" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var buf: [8192]u8 = undefined;
+    // Not attached: not a method here, whatever the headers.
+    try testing.expect(std.mem.startsWith(u8, runWire(&r, eventsWire(both, "events/poll", "", "\"name\":\"x\","), &buf), "HTTP/1.1 404"));
+    try ev.attach(&server);
+    inline for (.{ "events/poll", "events/stream", "events/subscribe", "events/unsubscribe" }) |m| {
+        const Case = struct { []const u8, []const u8, bool };
+        inline for ([_]Case{
+            .{ "", "\"name\":\"x\",", false },
+            .{ "Mcp-Name: y\r\n", "\"name\":\"x\",", false },
+            .{ "Mcp-Name: x\r\n", "", false },
+            .{ "Mcp-Name: x\r\n", "\"name\":\"x\",\"arguments\":{\"region\":\"eu\"},", false },
+            .{ "Mcp-Name: x\r\nMcp-Param-Region: us\r\n", "\"name\":\"x\",\"arguments\":{\"region\":\"eu\"},", false },
+            .{ "Mcp-Name: x\r\nMcp-Param-Region: eu\r\n", "\"name\":\"x\",\"arguments\":{\"region\":\"eu\"},", true },
+            .{ "Mcp-Name: =?base64?eA==?=\r\n", "\"name\":\"x\",", true },
+            .{ "Mcp-Name: gone\r\n", "\"name\":\"gone\",", true },
+        }) |c| {
+            const got = runWire(&r, eventsWire(both, m, c[0], c[1]), &buf);
+            try testing.expect(std.mem.startsWith(u8, got, if (c[2]) "HTTP/1.1 200" else "HTTP/1.1 400"));
+            try testing.expectEqual(!c[2], std.mem.find(u8, got, "-32020") != null);
+        }
+    }
+    // `events/list` names nothing.
+    try testing.expect(std.mem.startsWith(u8, runWire(&r, eventsWire(both, "events/list", "", ""), &buf), "HTTP/1.1 200"));
+}
+
+test "events: a stream that cannot be held is opened and closed, and leaves nothing" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    for ([_]?*Listens{ null, &listens }) |l| {
+        var transport = Transport{ .gpa = gpa, .server = &server, .listens = l };
+        var r = router.Router.init(gpa);
+        defer r.deinit();
+        try r.use(transport.middleware());
+        var buf: [8192]u8 = undefined;
+        if (l == null) for (0..300) |_| {
+            const got = runWire(&r, stream_wire, &buf);
+            const active = std.mem.find(u8, got, "notifications/events/active").?;
+            const done = std.mem.find(u8, got, "\"id\":7,\"result\"").?;
+            try testing.expect(active < done);
+        };
+        const got = runWire(&r, eventsWire("application/json", "events/stream", "Mcp-Name: x\r\n", "\"name\":\"x\","), &buf);
+        try testing.expect(std.mem.find(u8, got, "\"id\":7,\"result\"") != null);
+        try testing.expectEqual(0, ev.subscriptionCount());
+    }
+}
+
+fn runEventsWrap(t: *const Transport, io: std.Io) void {
+    t.runEvents(io) catch {};
+}
+
+test "events: a held stream lives on emit and runEvents, and ends from either side" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    var clock_task = try io.concurrent(runEventsWrap, .{ &transport, io });
+    defer clock_task.cancel(io);
+
+    const emit = struct {
+        fn one(t: *const Transport, e: *mcp.events.Events, data: []const u8) !usize {
+            t.lock.acquire();
+            defer t.lock.release();
+            return e.emit(t.pushSink(), "x", .{ .data = data });
+        }
+    }.one;
+
+    // Ended by the server: the reason, the answer, the end of the body.
+    {
+        const stream = try live.connect();
+        defer stream.close(io);
+        try sendAll(io, stream, stream_wire);
+        try waitFor(io, &listens, oneListen);
+        try testing.expectEqual(1, try emit(&transport, &ev, "{\"n\":1}"));
+        _ = events_clock.ms.fetchAdd(30_000, .monotonic);
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var got: std.Io.Writer.Allocating = .init(gpa);
+        defer got.deinit();
+        // `runEvents` sends it without anyone else's doing.
+        while (std.mem.find(u8, got.written(), "events/heartbeat") == null) _ = try sr.interface.stream(&got.writer, .limited(4096));
+        transport.lock.acquire();
+        const n = try ev.terminate(transport.pushSink(), "x", mcp.events.forbidden("over"), null);
+        transport.lock.release();
+        try testing.expectEqual(1, n);
+        _ = try sr.interface.streamRemaining(&got.writer);
+        const text = got.written();
+        var at: usize = 0;
+        for ([_][]const u8{ "HTTP/1.1 200", "text/event-stream", "events/active", "events/event", "\"data\":{\"n\":1}", "events/heartbeat", "events/terminated", "\"id\":7,\"result\"", "0\r\n\r\n" }) |part| {
+            at = std.mem.findPos(u8, text, at, part) orelse return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
+        try waitFor(io, &listens, noListen);
+    }
+    // Ended by the transport: the answer.
+    {
+        const stream = try live.connect();
+        defer stream.close(io);
+        try sendAll(io, stream, stream_wire);
+        try waitFor(io, &listens, oneListen);
+        listens.finishAll();
+        var buf: [4096]u8 = undefined;
+        const text = readToEnd(io, stream, &buf);
+        try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
+        try testing.expect(std.mem.find(u8, text, "terminated") == null);
+        try waitFor(io, &listens, noListen);
+    }
+    // Ended by the client.
+    {
+        const stream = try live.connect();
+        try sendAll(io, stream, stream_wire);
+        try waitFor(io, &listens, oneListen);
+        stream.close(io);
+        try waitFor(io, &listens, noListen);
+        try testing.expectEqual(0, try emit(&transport, &ev, "{}"));
+    }
+    transport.lock.acquire();
+    defer transport.lock.release();
+    try testing.expectEqual(0, ev.subscriptionCount());
+}
+
+test "events: a client that reads late gets every event, whatever the queue holds" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    ev.options.ring_bytes = 64 * 1024 * 1024;
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var mu: IoLock = .{};
+    // One byte: the queue is as large as one event needs, no larger.
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 1 };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    const stream = try live.connect();
+    defer stream.close(io);
+    try sendAll(io, stream, stream_wire);
+    try waitFor(io, &listens, oneListen);
+    const data = try gpa.alloc(u8, 30_000);
+    defer gpa.free(data);
+    @memset(data, 'a');
+    data[0..6].* = "{\"d\":\"".*;
+    data[data.len - 2 ..][0..2].* = "\"}".*;
+    // Until the socket and the queue are full (how much a socket takes is the
+    // kernel's choice), then twenty more.
+    var sent: usize = 0;
+    var waiting: usize = 0;
+    while (waiting < 20) : (sent += 1) {
+        try testing.expect(sent < 1000);
+        transport.lock.acquire();
+        defer transport.lock.release();
+        if (try ev.emit(transport.pushSink(), "x", .{ .data = data }) == 0 or waiting != 0) waiting += 1;
+    }
+    var clock_task = try io.concurrent(runEventsWrap, .{ &transport, io });
+    defer clock_task.cancel(io);
+    var rbuf: [64 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var got: std.Io.Writer.Allocating = .init(gpa);
+    defer got.deinit();
+    var from: usize = 0;
+    var events_seen: usize = 0;
+    while (events_seen < sent) {
+        _ = try sr.interface.stream(&got.writer, .limited(64 * 1024));
+        // A name cut in two by the end of what is here is found next time.
+        while (std.mem.findPos(u8, got.written(), from, "\"eventId\"")) |at| : (events_seen += 1) from = at + 1;
+    }
+    try testing.expect(std.mem.find(u8, got.written(), "\"truncated\":true") == null);
+}
+
+test "events: a stream ended while its client is behind still says why, after what was queued" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    ev.options.ring_bytes = 64 * 1024 * 1024;
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 1 };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    const stream = try live.connect();
+    defer stream.close(io);
+    try sendAll(io, stream, stream_wire);
+    try waitFor(io, &listens, oneListen);
+    const data = try gpa.alloc(u8, 30_000);
+    defer gpa.free(data);
+    @memset(data, 'a');
+    data[0..6].* = "{\"d\":\"".*;
+    data[data.len - 2 ..][0..2].* = "\"}".*;
+    // Until the queue refuses many in a row: the socket is full too.
+    var taken: usize = 0;
+    var refused: usize = 0;
+    var tries: usize = 0;
+    while (refused < 20) : (tries += 1) {
+        try testing.expect(tries < 1000);
+        {
+            transport.lock.acquire();
+            defer transport.lock.release();
+            const before = ev.subs.items[0].kind.stream.seq;
+            const wrote = try ev.emit(transport.pushSink(), "x", .{ .data = data });
+            taken += @intCast(ev.subs.items[0].kind.stream.seq - before);
+            refused = if (wrote == 0) refused + 1 else 0;
+        }
+        sleepMs(io, 2);
+    }
+    {
+        transport.lock.acquire();
+        defer transport.lock.release();
+        try testing.expectEqual(1, try ev.terminate(transport.pushSink(), "x", mcp.events.forbidden("over"), null));
+        try testing.expectEqual(0, ev.subscriptionCount());
+    }
+    var rbuf: [64 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var got: std.Io.Writer.Allocating = .init(gpa);
+    defer got.deinit();
+    _ = try sr.interface.streamRemaining(&got.writer);
+    const text = got.written();
+    try testing.expectEqual(taken, countOf(text, "\"eventId\""));
+    var at = std.mem.findLast(u8, text, "\"eventId\"").?;
+    for ([_][]const u8{ "events/terminated", "\"message\":\"over\"", "\"id\":7,\"result\"", "0\r\n\r\n" }) |part| {
+        at = std.mem.findPos(u8, text, at, part) orelse return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
+    try waitFor(io, &listens, noListen);
 }

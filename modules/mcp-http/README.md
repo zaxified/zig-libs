@@ -87,9 +87,15 @@ deployment, not a hope.
 `mcp.Server` is not internally synchronized and `http.Server` serves from
 several connection threads. Inject `Transport.lock` (a `Lock` seam, same shape
 as `jwt.Lock`, with the `std.Io.Mutex` example there) to serialize `handleMessage`,
-or run the server single-threaded. The lock is held while a tool runs and while an SSE
-stream's messages are written to the socket, so never a spinlock. Body reads and the
-framing of a JSON response happen outside it.
+or run the server single-threaded. The lock is held while a tool runs, so never a
+spinlock. Nothing is read from or written to a client under it: a client that does not
+read keeps its own request waiting, not the others.
+
+A running tool's progress is written by a task of its own (on the server's `Io`, started
+by the first message), at most `listen_queue_bytes` (64 KiB) of it waiting: progress that a
+slow client has no room for is left out, the response never is. Over HTTP/3 or a stream
+you serve yourself, set `Transport.stream_io`; without it progress arrives together with
+the response.
 
 - **Role:** server. **Platform:** any. **Deps:** `router`,
   `http`, `mcp`, `clock`.
@@ -219,6 +225,22 @@ session-era clients on the same endpoint:
   lock.acquire(); _ = server.notifyListChanged(transport.pushSink(), .tools); lock.release();
   // shutting down: listens.finishAll() (http.Server.shutdownGraceful does it too)
   ```
+
+- **Events (Beta).** With an `mcp.events.Events` attached to the server, `events/stream` is held open the same way (same
+  two conditions), and `Mcp-Name` / `Mcp-Param-*` are checked on the methods that name an event type. The extension
+  needs a clock; `runEvents` is that loop. It is a second thread on the `mcp.Server`: set `Transport.lock`, also on a
+  server that has one thread.
+
+  ```zig
+  var clock = try io.concurrent(mcphttp.Transport.runEvents, .{ &transport, io });
+  defer clock.cancel(io) catch {}; // before the `Events` goes away
+  // elsewhere, under the same lock: _ = try ev.emit(transport.pushSink(), "ticket.updated", .{ .data = json });
+  ```
+
+  A stream's queue is made large enough for one event of the size `events.Options.max_event_bytes` allows. A client that
+  reads slowly is not disconnected for it: its stream waits and goes on, or says what it lost. Behind a proxy that
+  cuts silent connections the granted heartbeat (30 s unless the client asks for less) has to be shorter than the
+  proxy's timeout.
 
 ## Not provided
 

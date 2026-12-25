@@ -119,6 +119,10 @@ pub const apps = @import("apps.zig");
 /// Agent Skills served as `skill://` resources with `skills/list`,
 /// `skills/get` and `resources/directory/read`; see `skills.zig`.
 pub const skills = @import("skills.zig");
+
+/// MCP Events (`io.modelcontextprotocol/events`, Beta): event types a client
+/// polls or streams.
+pub const events = @import("events.zig");
 /// The JSON Schema text for a Zig type, for `Tool.input_schema` /
 /// `Tool.output_schema` (see `typed.zig` for the mapping).
 pub const schemaOf = typed.schemaOf;
@@ -2806,6 +2810,7 @@ const ListKind = enum {
     resources,
     templates,
     prompts,
+    events,
 
     fn tag(self: ListKind) u8 {
         return switch (self) {
@@ -2813,6 +2818,7 @@ const ListKind = enum {
             .resources => 'r',
             .templates => 'u',
             .prompts => 'p',
+            .events => 'e',
         };
     }
 
@@ -2822,6 +2828,7 @@ const ListKind = enum {
             .resources => "failed to build resources/list",
             .templates => "failed to build resources/templates/list",
             .prompts => "failed to build prompts/list",
+            .events => "failed to build events/list",
         };
     }
 
@@ -3933,6 +3940,13 @@ pub const ListChange = enum { tools, prompts, resources };
 pub const PushSink = struct {
     ctx: ?*anyopaque = null,
     writerFor: *const fn (ctx: ?*anyopaque, peer: u64) ?*std.Io.Writer,
+    /// The server ended an `events/stream` of `peer`. `last` is what the client
+    /// still has to get: whole lines, `notifications/events/terminated` when
+    /// there is a reason and then the request's result. A transport whose peer
+    /// is one held response copies them, delivers them after everything it took
+    /// before, however full its queue is, and closes the response. Null
+    /// (stdio): they go to the peer's writer, and there is nothing to close.
+    end: ?*const fn (ctx: ?*anyopaque, peer: u64, last: []const u8) void = null,
 };
 
 /// Subscriptions one peer may hold, each kind (resources/subscribe uris;
@@ -3958,6 +3972,7 @@ const Listen = struct {
     tools: bool,
     prompts: bool,
     resources: bool,
+    events: bool = false,
     uris: [][]u8,
 
     fn uriBytes(self: Listen) usize {
@@ -4183,6 +4198,8 @@ pub const Server = struct {
     push: bool = false,
     session_subs: std.ArrayList(SessionSub) = .empty,
     listens: std.ArrayList(Listen) = .empty,
+    /// Set by `events.Events.attach`.
+    events: ?*events.Events = null,
     custom_notifications: std.ArrayList(Method) = .empty,
     /// `capabilities.extensions` / `.experimental` (JSON object text, ""
     /// = none), set through `setCapabilityExtras`.
@@ -4287,6 +4304,7 @@ pub const Server = struct {
         }
         self.inflight_lock.unlock();
         self.dropPeerSubscriptions(peer);
+        if (self.events) |ev| ev.forgetPeer(peer);
         var i: usize = self.pending.items.len;
         while (i > 0) {
             i -= 1;
@@ -4530,6 +4548,7 @@ pub const Server = struct {
     /// a custom handler can never shadow the protocol. Slices must outlive
     /// the server.
     pub fn addMethod(self: *Server, method: Method) MethodError!void {
+        if (self.events != null and events.Method.parse(method.name) != null) return error.ReservedMethod;
         try checkCustomName(self.custom_methods.items, method.name);
         try self.custom_methods.append(self.gpa, method);
     }
@@ -4557,7 +4576,9 @@ pub const Server = struct {
     /// settings object, e.g. `{"io.modelcontextprotocol/ui":{}}`) and
     /// `capabilities.experimental`, in both `initialize` and
     /// `server/discover`. Each must be a JSON object ("" = none). The text is
-    /// borrowed and must outlive the server.
+    /// borrowed and must outlive the server. The Events extension declares
+    /// itself (`events.Events.attach`); naming it here too is
+    /// `error.InvalidCapabilityJson`.
     pub fn setCapabilityExtras(self: *Server, extensions_json: []const u8, experimental_json: []const u8) error{ OutOfMemory, InvalidCapabilityJson }!void {
         for ([_][]const u8{ extensions_json, experimental_json }) |text| {
             if (text.len == 0) continue;
@@ -4568,12 +4589,35 @@ pub const Server = struct {
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidCapabilityJson;
         }
+        if (self.events != null and try events.declaredIn(self.gpa, extensions_json)) return error.InvalidCapabilityJson;
         self.extensions_json = extensions_json;
         self.experimental_json = experimental_json;
     }
 
-    fn writeCapabilityExtras(self: *const Server, jw: *std.json.Stringify) std.Io.Writer.Error!void {
-        const pairs = [_]struct { []const u8, []const u8 }{ .{ "extensions", self.extensions_json }, .{ "experimental", self.experimental_json } };
+    /// `extensions` of `server/discover`: what `setCapabilityExtras` was given
+    /// and the Events extension, which exists in that revision only.
+    fn writeEventsExtension(self: *const Server, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jw.objectField("extensions");
+        try jw.beginWriteRaw();
+        const w = jw.writer;
+        try w.writeAll("{\"" ++ events.extension_id ++ "\":");
+        try w.writeAll(if (self.push) "{\"listChanged\":true}" else "{}");
+        const others = std.mem.trim(u8, self.extensions_json, " \t\r\n");
+        if (others.len > 2) {
+            const members = std.mem.trim(u8, others[1 .. others.len - 1], " \t\r\n");
+            if (members.len != 0) {
+                try w.writeByte(',');
+                try writeStrippingNewlines(w, members);
+            }
+        }
+        try w.writeByte('}');
+        jw.endWriteRaw();
+    }
+
+    fn writeCapabilityExtras(self: *const Server, jw: *std.json.Stringify, discover: bool) std.Io.Writer.Error!void {
+        const with_events = discover and self.events != null;
+        if (with_events) try self.writeEventsExtension(jw);
+        const pairs = [_]struct { []const u8, []const u8 }{ .{ "extensions", if (with_events) "" else self.extensions_json }, .{ "experimental", self.experimental_json } };
         for (pairs) |pair| {
             if (pair[1].len == 0) continue;
             try jw.objectField(pair[0]);
@@ -5068,7 +5112,8 @@ pub const Server = struct {
                 if (params != .object) return;
                 const rid = params.object.get("requestId") orelse return;
                 if (rid != .string and rid != .integer) return;
-                if (!self.cancelInflight(peer, rid)) _ = self.cancelListen(peer, rid);
+                if (self.cancelInflight(peer, rid) or self.cancelListen(peer, rid)) return;
+                if (self.events) |ev| _ = ev.cancelStream(peer, try std.json.Stringify.valueAlloc(arena, rid, .{}));
                 return;
             }
             if (dm == null) if (findCustom(self.custom_notifications.items, method)) |cm| {
@@ -5083,6 +5128,7 @@ pub const Server = struct {
             return;
         }
         const m = dm orelse {
+            if (self.events) |ev| if (events.Method.parse(method)) |em| return self.handleEvents(ev, arena, out, id.?, em, obj.get("params"), peer);
             const cm = findCustom(self.custom_methods.items, method) orelse
                 return sendError(arena, out, id, error_code.method_not_found, "Method not found");
             const modern_c: ?*const ModernRequest = switch (classifyRequest(obj.get("params"))) {
@@ -5198,12 +5244,13 @@ pub const Server = struct {
         // emitted when the application calls `notify*`), register, and answer
         // the request only when the server ends it (`endSubscriptions`). A
         // client ends it with notifications/cancelled; that gets no response.
-        var l: Listen = .{ .peer = peer, .id_json = &.{}, .tools = false, .prompts = false, .resources = false, .uris = &.{} };
+        var l: Listen = .{ .peer = peer, .id_json = &.{}, .tools = false, .prompts = false, .resources = false, .events = false, .uris = &.{} };
         var uris: std.ArrayList([]const u8) = .empty;
         if (filter) |f| {
             l.tools = flagTrue(f, "toolsListChanged");
             l.prompts = flagTrue(f, "promptsListChanged");
             l.resources = flagTrue(f, "resourcesListChanged");
+            l.events = self.events != null and flagTrue(f, "eventsListChanged");
             if (present(f.get("resourceSubscriptions"))) |rs| {
                 if (rs != .array) return sendError(arena, out, id, error_code.invalid_params, "Invalid resourceSubscriptions");
                 for (rs.array.items) |u| {
@@ -5391,6 +5438,22 @@ pub const Server = struct {
         return sent;
     }
 
+    /// Tell every open `subscriptions/listen` that asked for
+    /// `eventsListChanged` that the set of event types changed
+    /// (`events.Events.addType`, `removeType`). Same rules as
+    /// `notifyListChanged`; the session era has no such notification.
+    pub fn notifyEventsListChanged(self: *Server, sink: PushSink) usize {
+        if (!self.push) return 0;
+        var sent: usize = 0;
+        for (self.listens.items) |l| {
+            if (!l.events) continue;
+            const w = sink.writerFor(sink.ctx, l.peer) orelse continue;
+            writeStreamNotification(w, "notifications/events/list_changed", l.id_json, null) catch continue;
+            sent += 1;
+        }
+        return sent;
+    }
+
     /// Tell every peer subscribed to `uri` (`resources/subscribe`, or a
     /// listen's `resourceSubscriptions`) that it changed. Same rules as
     /// `notifyListChanged`.
@@ -5423,9 +5486,10 @@ pub const Server = struct {
         return sent;
     }
 
-    /// End every open `subscriptions/listen` of `peer` gracefully: the
-    /// completion result each request was waiting for (subscriptions.mdx
-    /// "Graceful Closure"), e.g. at shutdown. Returns how many were ended.
+    /// End every open `subscriptions/listen` and `events/stream` of `peer`
+    /// gracefully: the completion result each request was waiting for
+    /// (subscriptions.mdx "Graceful Closure"), e.g. at shutdown. Returns how
+    /// many were ended.
     pub fn endSubscriptions(self: *Server, out: *std.Io.Writer, peer: u64) Error!usize {
         var n: usize = 0;
         var i: usize = self.listens.items.len;
@@ -5441,7 +5505,52 @@ pub const Server = struct {
             try flushLine(out, aw.written());
             n += 1;
         }
+        const ev = self.events orelse return n;
+        var id_buf: [128]u8 = undefined;
+        while (ev.takeStream(peer, &id_buf)) |id_json| : (n += 1) {
+            var aw: std.Io.Writer.Allocating = .init(self.gpa);
+            defer aw.deinit();
+            self.writeStreamClose(&aw.writer, id_json) catch return error.OutOfMemory;
+            try flushLine(out, aw.written());
+        }
         return n;
+    }
+
+    /// The answer that ends a stream whose request id is `id_json`. For `events`.
+    pub fn writeStreamClose(self: *const Server, w: *std.Io.Writer, id_json: []const u8) std.Io.Writer.Error!void {
+        return buildListenClose(w, id_json, &self.info);
+    }
+
+    /// The Events extension's methods; 2026-07-28 only.
+    fn handleEvents(self: *Server, ev: *events.Events, arena: std.mem.Allocator, out: *std.Io.Writer, id: std.json.Value, method: events.Method, params: ?std.json.Value, peer: u64) Error!void {
+        switch (classifyRequest(params)) {
+            .legacy => return sendError(arena, out, id, error_code.method_not_found, "Method not found"),
+            .modern => {},
+            .malformed => |why| return sendError(arena, out, id, error_code.invalid_params, why),
+            .unsupported => |requested| return sendErrorWithData(arena, out, id, error_code.unsupported_protocol_version, "Unsupported protocol version", .{ .supported = all_versions[0..], .requested = requested }),
+        }
+        switch (method) {
+            .@"events/list" => return self.handleList(arena, out, id, params, true, .events),
+            .@"events/poll" => {
+                const page = switch (try ev.answerPoll(arena, params, self.request_auth)) {
+                    .refused => |pe| return sendProtocolError(arena, out, id, pe),
+                    .page => |p| p,
+                };
+                var aw: std.Io.Writer.Allocating = .init(arena);
+                var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{} };
+                buildPollResult(&jw, &page, &self.info) catch return error.OutOfMemory;
+                return sendResultRaw(arena, out, id, aw.written());
+            },
+            .@"events/stream" => {
+                const id_json = try std.json.Stringify.valueAlloc(arena, id, .{});
+                if (try ev.openStream(arena, out, id_json, params, peer, self.request_auth)) |pe| return sendProtocolError(arena, out, id, pe);
+            },
+            .@"events/subscribe", .@"events/unsubscribe" => return sendProtocolError(arena, out, id, .{
+                .code = events.code.unsupported,
+                .message = "This server does not offer webhook delivery",
+                .data_json = "{\"feature\":\"deliveryMode\",\"value\":\"webhook\"}",
+            }),
+        }
     }
 
     /// Remove a tool from the catalog (dynamic servers; follow with
@@ -5515,7 +5624,7 @@ pub const Server = struct {
             try jw.beginObject();
             try jw.endObject();
         }
-        try self.writeCapabilityExtras(jw);
+        try self.writeCapabilityExtras(jw, true);
         try jw.endObject();
         if (self.info.instructions) |instr| {
             try jw.objectField("instructions");
@@ -5605,7 +5714,7 @@ pub const Server = struct {
             try jw.beginObject();
             try jw.endObject();
         }
-        try self.writeCapabilityExtras(jw);
+        try self.writeCapabilityExtras(jw, false);
         try jw.endObject();
         try jw.objectField("serverInfo");
         try jw.beginObject();
@@ -5669,6 +5778,7 @@ pub const Server = struct {
             .resources => self.resources.items.len,
             .templates => self.resource_templates.items.len,
             .prompts => self.prompts.items.len,
+            .events => self.events.?.types.items.len,
         };
         var start: usize = 0;
         // Pagination off: this server never minted a cursor, so any cursor is
@@ -5700,12 +5810,14 @@ pub const Server = struct {
             .resources => try self.buildResourcesList(arena, jw, start, end),
             .templates => try self.buildTemplatesList(arena, jw, start, end),
             .prompts => try self.buildPromptsList(arena, jw, start, end),
+            .events => try self.events.?.writeTypes(jw, start, end),
         }
         if (end < len) {
             try jw.objectField("nextCursor");
             try jw.write(try kind.cursor(arena, end));
         }
-        try endResult(jw, &self.info, modern, self.list_cache);
+        // `EventsListResult` has no caching hint.
+        try endResult(jw, &self.info, modern, if (kind == .events) null else self.list_cache);
     }
 
     fn handleCall(self: *Server, arena: std.mem.Allocator, out: *std.Io.Writer, id: ?std.json.Value, params_opt: ?std.json.Value, peer: u64, modern: ?*const ModernRequest) Error!void {
@@ -6084,6 +6196,10 @@ fn buildListenAck(w: *std.Io.Writer, l: Listen) std.Io.Writer.Error!void {
         try jw.objectField("resourcesListChanged");
         try jw.write(true);
     }
+    if (l.events) {
+        try jw.objectField("eventsListChanged");
+        try jw.write(true);
+    }
     if (l.uris.len != 0) {
         try jw.objectField("resourceSubscriptions");
         try jw.write(l.uris);
@@ -6194,6 +6310,12 @@ fn buildCompleteResult(jw: *std.json.Stringify, req: *const CompletionRequest, i
     try jw.write(req.has_more or req.values.items.len > max_completion_values);
     try jw.endObject();
     try endResult(jw, info, modern, null);
+}
+
+fn buildPollResult(jw: *std.json.Stringify, page: *const events.Events.Page, info: *const Info) std.Io.Writer.Error!void {
+    try beginResult(jw, true);
+    try page.writeMembers(jw);
+    try endResult(jw, info, true, null);
 }
 
 fn buildCustomResult(jw: *std.json.Stringify, members: std.json.ObjectMap, info: *const Info, modern: bool) std.Io.Writer.Error!void {
@@ -6520,6 +6642,7 @@ test {
     _ = typed;
     _ = apps;
     _ = skills;
+    _ = events;
     _ = @import("sdk_oracle.zig");
 }
 
@@ -11001,8 +11124,28 @@ const message_seeds = [_][]const u8{
     seed("[{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"ping\"}]"), // a batch, which this server does not accept
     seed("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"ping\""), // truncated → -32700
     seed("not json at all"),
+    seed(eventsLine("events/list", "")),
+    seed(eventsLine("events/poll", "\"name\":\"e\",\"arguments\":{\"n\":1},\"cursor\":\"e0000000000000000.0\",\"maxAgeMs\":9,\"maxEvents\":2,")),
+    seed(eventsLine("events/stream", "\"name\":\"e\",\"cursor\":null,\"heartbeatMs\":15000,")),
+    seed(eventsLine("events/subscribe", "\"name\":\"e\",\"delivery\":{\"mode\":\"webhook\"},")),
     seed(""), // zero length: the ONLY input this target ever ran
 };
+
+fn eventsLine(comptime method: []const u8, comptime params: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"" ++ method ++ "\",\"params\":{" ++ params ++ "\"_meta\":{\"" ++ meta_key.protocol_version ++ "\":\"2026-07-28\",\"" ++ meta_key.client_info ++ "\":{\"name\":\"f\",\"version\":\"1\"},\"" ++ meta_key.client_capabilities ++ "\":{}}}}";
+}
+
+/// `testServer` with an event type; `e` ends after the server's last message.
+fn attachFuzzEvents(s: *Server, e: *events.Events) !void {
+    s.push = true;
+    try e.addType(.{ .name = "e", .description = "d", .input_schema = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}" });
+    _ = try e.emit(.{ .writerFor = noPushWriter }, "e", .{ .data = "{}" });
+    try e.attach(s);
+}
+
+fn noPushWriter(_: ?*anyopaque, _: u64) ?*std.Io.Writer {
+    return null;
+}
 
 test "fuzz: handleMessage never panics on an arbitrary JSON-RPC line" {
     try testing.fuzz({}, fuzzScript(fuzzHandleMessage), .{ .corpus = &message_seeds });
@@ -11046,6 +11189,9 @@ fn handleOne(comptime S: type, src: *S, gpa: std.mem.Allocator, mutated: bool) a
     var app: TestApp = .{};
     var s = testServer(&app);
     defer s.deinit();
+    var e: events.Events = try .init(testing.allocator, testing.io, .{});
+    defer e.deinit();
+    try attachFuzzEvents(&s, &e);
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     s.handleMessage(buf[0..len], &aw.writer) catch return;
@@ -11065,6 +11211,7 @@ test "corpus: every JSON-RPC seed reaches the dispatcher, and the replies are pi
     var nonempty: usize = 0;
     var reply_octets: usize = 0;
     var errors: usize = 0;
+    var events_reached: usize = 0;
     for (message_seeds) |sd| {
         var smith: std.testing.Smith = .{ .in = sd };
         var buf: [512]u8 = undefined;
@@ -11074,17 +11221,27 @@ test "corpus: every JSON-RPC seed reaches the dispatcher, and the replies are pi
         var app: TestApp = .{}; // live ctx — see the harness above
         var s = testServer(&app);
         defer s.deinit();
+        var e: events.Events = try .init(testing.allocator, testing.io, .{});
+        defer e.deinit();
+        try attachFuzzEvents(&s, &e);
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);
         defer aw.deinit();
         s.handleMessage(buf[0..len], &aw.writer) catch continue;
         const out = aw.written();
+        if (std.mem.find(u8, buf[0..len], "\"events/") != null) {
+            const wanted = [_][]const u8{ "\"nextPollMs\"", "\"inputSchema\"", "events/active", "-32026" };
+            events_reached += for (wanted) |x| {
+                if (std.mem.find(u8, out, x) != null) break 1;
+            } else 0;
+        }
         reply_octets += out.len;
         if (std.mem.find(u8, out, "\"error\":") != null) errors += 1;
     }
     // Measured. Before: 1 round, `handleMessage("")`, one -32700.
+    try testing.expectEqual(@as(usize, 4), events_reached);
     try testing.expectEqual(message_seeds.len - 1, nonempty); // the deliberate empty seed
-    try testing.expectEqual(@as(usize, 1731), reply_octets);
-    try testing.expectEqual(@as(usize, 9), errors);
+    try testing.expectEqual(@as(usize, 2638), reply_octets);
+    try testing.expectEqual(@as(usize, 10), errors);
 }
 
 // ── fuzz: the inbound RESPONSE path(F4) ───────────────

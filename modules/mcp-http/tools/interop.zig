@@ -38,6 +38,9 @@
 //! RFC 9728 document). Its verdict is the exit code; no transcript is written.
 //! Node at `MCP_ORACLE_NODE` (default ~/.local/share/zig-libs/oracle-bin/node/bin/node),
 //! the SDK as `tools/ts_oracle/drive.mjs` describes.
+//!
+//! `-- --events` runs the same SDK at 2.6.0 against the Events extension
+//! (`mcp.events`): `tools/events_oracle/{app.zig,drive.mjs}`.
 
 const std = @import("std");
 const http = @import("http");
@@ -47,6 +50,8 @@ const mcphttp = @import("mcp-http");
 const catalog = @import("sdk_oracle/catalog.zig");
 
 const script = "modules/mcp-http/tools/sdk_oracle/drive.py";
+const events_app = @import("events_oracle/app.zig");
+const events_script = "modules/mcp-http/tools/events_oracle/drive.mjs";
 const ts_script = "modules/mcp-http/tools/ts_oracle/drive.mjs";
 
 const oracle_scopes = [_][]const u8{"mcp:tools"};
@@ -232,6 +237,10 @@ fn serveWrap(s: *http.Server) void {
     s.serve() catch {};
 }
 
+fn eventsClock(t: *const mcphttp.Transport, io: std.Io) void {
+    t.runEvents(io) catch {};
+}
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
     var da: std.heap.DebugAllocator(.{}) = .init;
     const gpa = da.allocator();
@@ -246,13 +255,16 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     _ = args.next();
     var check = false;
     var ts = false;
+    var with_events = false;
     if (args.next()) |a| {
         if (std.mem.eql(u8, a, "--check")) {
             check = true;
         } else if (std.mem.eql(u8, a, "--ts")) {
             ts = true;
+        } else if (std.mem.eql(u8, a, "--events")) {
+            with_events = true;
         } else {
-            std.debug.print("usage: interop-mcp-http [--check | --ts]\n", .{});
+            std.debug.print("usage: interop-mcp-http [--check | --ts | --events]\n", .{});
             return 2;
         }
     }
@@ -284,6 +296,14 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var live_ctx: LiveCtx = .{ .transport = &transport, .listens = &listens, .server = &server };
     var live: catalog.Live = .{ .touch = LiveCtx.touch, .finish = LiveCtx.finish, .ctx = &live_ctx };
     try catalog.register(&server, &live);
+    // `--events` only.
+    var ev: mcp.events.Events = try .init(gpa, io, .{ .next_poll_ms = 200, .heartbeat_ms = 5000, .check_interval_ms = 200 });
+    defer ev.deinit();
+    var app: events_app.App = .{ .server = &server, .events = &ev, .sink = transport.pushSink() };
+    if (with_events) {
+        try app.register();
+        try ev.attach(&server);
+    }
 
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.list.deinit(gpa);
@@ -341,6 +361,25 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         } else std.debug.print("interop-mcp-http: {d} GET stream(s) resumed with Last-Event-ID\n", .{resumed});
         std.debug.print("interop-mcp-http: TypeScript SDK oracle {s}\n", .{if (ts_ok) "passed" else "FAILED"});
         return if (ts_ok) 0 else 1;
+    }
+    if (with_events) {
+        const node = env.get("MCP_ORACLE_NODE") orelse try std.fmt.allocPrint(arena, "{s}/.local/share/zig-libs/oracle-bin/node/bin/node", .{env.get("HOME") orelse ""});
+        var clock_task = try io.concurrent(eventsClock, .{ &transport, io });
+        var events_ok = false;
+        if (std.process.spawn(io, .{ .argv = &.{ node, events_script, port_s }, .stdin = .close })) |child_v| {
+            var child = child_v;
+            events_ok = switch (try child.wait(io)) {
+                .exited => |code| code == 0,
+                else => false,
+            };
+        } else |e| std.debug.print("interop-mcp-http: could not run {s} ({t})\n", .{ node, e });
+        clock_task.cancel(io);
+        hs.shutdownGraceful(2000) catch {};
+        hs.shutdown();
+        thread.join();
+        hs.deinit();
+        std.debug.print("interop-mcp-http: Events oracle {s}\n", .{if (events_ok) "passed" else "FAILED"});
+        return if (events_ok) 0 else 1;
     }
     std.debug.print("interop-mcp-http: MCP Python SDK ({s}) against 127.0.0.1:{d} ...\n", .{ venv, port });
     var ok = false;
