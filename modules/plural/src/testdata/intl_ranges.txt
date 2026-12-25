@@ -1003,15 +1003,6 @@ gd	4	2	other
 gd	4	12	other
 gd	4	3	other
 gd	4	4	other
-gl	0	0	other
-gl	0	2	other
-gl	0	1	one
-gl	2	0	other
-gl	2	2	other
-gl	2	1	one
-gl	1	0	other
-gl	1	2	other
-gl	1	1	other
 gsw	0	0	other
 gsw	0	2	other
 gsw	0	1	one
@@ -2894,10 +2885,6 @@ vec	1000000	0	other
 vec	1000000	2	other
 vec	1000000	1	other
 vec	1000000	1000000	other
-vi	0	0	other
-vi	0	1	other
-vi	1	0	other
-vi	1	1	other
 vun	0	0	other
 vun	0	2	other
 vun	0	1	other

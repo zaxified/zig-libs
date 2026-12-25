@@ -67,3 +67,5 @@ tools/script-assets/
 
 # The CLDR and UCD files collate's generator and oracle read (modules/collate/tools/cldr_gen/fetch.sh): re-fetchable.
 modules/collate/tools/cldr_gen/data/
+# The CLDR files plural's generator reads (modules/plural/tools/cldr_plurals_gen.py <dir> --fetch): re-fetchable.
+modules/plural/tools/data/
