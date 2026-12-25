@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the transport over a connection of `quic` moved to `carrier.zig`,
+  unchanged, so that a client can share it.
 - **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,
   a graceful stop and counts (Linux). `altSvc`, the header by which the other two protocols name it. `connectionOf`, by which
   a handler that leaves its answer open finds it again in `on_detached`. The module now depends on `quicio`,

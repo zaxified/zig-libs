@@ -50,7 +50,7 @@ runs over both.
 - **Exact types.** A function's return type has to be the contract's, error set included: a session switches over
   the errors, and a set with a member more or less would not compile there with a much worse message.
 - **`Event` is the contract's own type.** `quic` cannot import this module, so our engine gets an adapter here
-  (`Carrier` in `user_engine.zig`).
+  (`Carrier` in `carrier.zig`).
   From `quic` the contract takes ids, side, direction and address, plain values; a test reads the source for more.
   An adapter for another implementation therefore compiles nothing of our engine.
 - **Capabilities are for what a session has to do differently**, each with its rule (`Caps`). What a value says
@@ -332,7 +332,7 @@ at the shared port and connections of its own.
 
 A turn of a connection is 8 rounds or 256 KiB, then the worker goes to the next one.
 
-**The seam.** Only `user_engine.zig` imports `quicio` or names a connection of `quic` (a test reads the sources). An engine
+**The seam.** Only `user_engine.zig` (the client's: `client_engine.zig`) imports `quicio`, and beside it only `carrier.zig` names a connection of `quic` (a test reads the sources). An engine
 gets a `Setup` (options, the finished `server.Options`, the guard against replays) and has `init`, `deinit`, `start`,
 `stop`, `wait`, `address` and `counts`; which one runs is a field, `Options.engine`, with one value today. An engine over
 sockets of the kernel, one for each connection, would bring another transport and another loop and find everything

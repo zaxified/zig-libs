@@ -916,18 +916,26 @@ test "init gives back everything when memory ends" {
     try testing.expect(n > 10);
 }
 
-test "only the driver of the engine knows sockets, datagrams and the endpoint of QUIC" {
-    const sources = [_][]const u8{
-        @embedFile("serve.zig"), @embedFile("server.zig"), @embedFile("session.zig"), @embedFile("transport.zig"), @embedFile("root.zig"),
+test "only the drivers of the engine know sockets, datagrams and the endpoint of QUIC" {
+    // All but `user_engine.zig` (the server's) and `client_engine.zig`: each side has one. `carrier.zig` knows the
+    // connection itself, which is its purpose, and nothing of how it is driven.
+    const sources = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "carrier.zig", .text = @embedFile("carrier.zig") },
+        .{ .name = "serve.zig", .text = @embedFile("serve.zig") },
+        .{ .name = "server.zig", .text = @embedFile("server.zig") },
+        .{ .name = "session.zig", .text = @embedFile("session.zig") },
+        .{ .name = "transport.zig", .text = @embedFile("transport.zig") },
+        .{ .name = "root.zig", .text = @embedFile("root.zig") },
     };
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "quic.Connection", "packet" };
-    for (sources, 0..) |text, i| for (words) |word| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "packet", "quic.Connection" };
+    for (sources) |source| for (words) |word| {
+        if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
+        var lines = std.mem.splitScalar(u8, source.text, '\n');
         while (lines.next()) |line| {
             const at = std.mem.findPos(u8, line, 0, word) orelse continue;
             // What a comment says is free.
             if (std.mem.find(u8, line[0..at], "//") != null) continue;
-            std.debug.print("source {d}: {s}\n", .{ i, line });
+            std.debug.print("{s}: {s}\n", .{ source.name, line });
             return error.SeamCrossed;
         }
     };

@@ -16,7 +16,7 @@ const server = @import("server.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const code = @import("error_code.zig");
-const Carrier = @import("user_engine.zig").Carrier;
+const Carrier = @import("carrier.zig").Carrier;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
