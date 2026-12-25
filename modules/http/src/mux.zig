@@ -1299,6 +1299,9 @@ pub fn Mux(comptime Session: type) type {
         /// The request ends here. False: its body is shorter than declared, the
         /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
         pub fn takeEnd(job: *Job) bool {
+            // Given up: `takeBody` drops what comes for it, so this is not the end
+            // of what its reader has. The job is not judged by it either.
+            if (job.rst) return true;
             // One that is short gets no end: its reader would take it for whole.
             if ((job.remaining orelse 0) != 0) return false;
             job.complete = true;
