@@ -417,7 +417,7 @@ test "the filter of destinations has a word about the alternative, before its na
     try testing.expectEqual(1, Watched.asked.load(.acquire));
 }
 
-test "421 from the alternative: it is forgotten, and the origin is asked if the body can be sent again" {
+test "421 from the alternative: the origin is asked if the body can be sent again, and its offer is left alone for a while" {
     var o: Origin = undefined;
     try o.init(patient, .{}, .{});
     defer o.deinit();
@@ -432,11 +432,15 @@ test "421 from the alternative: it is forgotten, and the origin is asked if the 
     try o.expect("h1  -");
     try o.expectWith(.post, "localhost", .{ .body = "again" }, "h1 again -");
     try testing.expectEqual(1, s.requests.load(.acquire));
-    // The answer over TCP named it anew. This body is gone once it was read, so the answer is the caller's.
-    var source: Io.Reader = .fixed("once");
-    try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "not me");
-    try testing.expectEqual(2, s.requests.load(.acquire));
+    // The answers over TCP name it anew each time, and it is not asked: a body that can be sent once gets there.
+    for (0..2) |_| {
+        var source: Io.Reader = .fixed("once");
+        try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "h1 once -");
+    }
+    try testing.expectEqual(1, s.requests.load(.acquire));
     try testing.expectEqual(1, o.h3.stats().fallbacks);
+    // It is remembered nevertheless, for when that time is over.
+    try testing.expectEqual(1, o.h3.known.count());
 }
 
 test "the Alt-Svc of a 421 is not heard, over TCP or HTTP/3" {
@@ -559,6 +563,60 @@ test "an alternative that breaks off without ever having answered is left alone;
         if (answers == 0) try o.expect("h1  -");
         try testing.expectEqual(answers + 1, s.requests.load(.acquire));
     }
+}
+
+test "an alternative that breaks off at every request: after three connections, whoever was not sent goes over TCP" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, _: transport.StreamId, _: u32) void {
+            p.h3.close(&p.carrier, code.internal_error);
+        }
+    }.on);
+    defer s.deinit();
+    s.config.streams.max_streams_bidi = 1;
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    var hold: ch.Hold = undefined;
+    try hold.begin(&o.h3);
+    const Caller = struct {
+        o: *Origin,
+        over_tcp: http.Client.Error!bool = error.ConnectFailed,
+
+        fn run(c: *@This(), url: []const u8) void {
+            c.over_tcp = c.ask(url);
+        }
+
+        fn ask(c: *@This(), url: []const u8) http.Client.Error!bool {
+            var res = try c.o.http.request(.get, url, .{});
+            defer res.deinit();
+            return res.proto() != .http3;
+        }
+    };
+    var callers: [6]Caller = @splat(.{ .o = &o });
+    var threads: [6]std.Thread = undefined;
+    const url = o.url("localhost");
+    for (&threads, &callers) |*t, *c| t.* = try std.Thread.spawn(.{}, Caller.run, .{ c, url });
+    try h.wait(&o, struct {
+        fn f(x: *Origin) bool {
+            return x.h3.stats().waiting == 6;
+        }
+    }.f);
+    try hold.release();
+    for (threads) |t| t.join();
+    var failed: u32 = 0;
+    for (callers) |c| if (c.over_tcp) |yes| {
+        try testing.expect(yes);
+    } else |err| {
+        try testing.expectEqual(error.ConnectionClosed, err);
+        failed += 1;
+    };
+    try testing.expectEqual(3, failed);
+    try testing.expectEqual(3, o.h3.stats().connections_opened);
+    // The handshakes that came after the first failure have not made it good again.
+    try testing.expectEqual(null, o.h3.known.get("localhost", o.server.boundAddress().getPort(), 0));
 }
 
 test "at the limit of connections a request goes over TCP in its time, and that is no word against the alternative" {

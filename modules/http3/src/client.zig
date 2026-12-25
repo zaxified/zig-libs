@@ -107,7 +107,8 @@ pub const Options = struct {
         /// How long a request waits for a new connection of HTTP/3 before it goes over TCP; the lookup of the name does
         /// not count. The connection goes on being made, for later requests.
         fallback_ms: u32 = 300,
-        /// How long an alternative that did not work is left alone. One that answers late is used again at once.
+        /// How long an alternative that did not work is left alone. One whose connection only came late is used again
+        /// as soon as it is there.
         broken_ms: u32 = 300_000,
         /// Origins whose offers are remembered.
         max_origins: u32 = 256,
@@ -160,9 +161,9 @@ pub const Setup = struct {
     ca: @FieldType(tlsclient.quic.Options, "ca"),
     sessions: ?*tlsclient.Client.SessionCache,
     limits: session.Limits,
-    /// A connection for this route is up. Called on the engine's threads.
-    up_ctx: *anyopaque,
-    up: *const fn (ctx: *anyopaque, route: *const exchange.Route) void,
+    /// What a connection for this route has shown. Called on the engine's threads.
+    sign_ctx: *anyopaque,
+    sign: *const fn (ctx: *anyopaque, route: *const exchange.Route, what: exchange.Sign) void,
 };
 
 pub const Client = struct {
@@ -213,8 +214,8 @@ pub const Client = struct {
             },
             .sessions = options.tls.sessions orelse if (tickets.len != 0) &c.sessions else null,
             .limits = limits,
-            .up_ctx = c,
-            .up = isUp,
+            .sign_ctx = c,
+            .sign = onSign,
         });
         errdefer {
             c.engine.user.finish();
@@ -278,9 +279,12 @@ pub const Client = struct {
         return @intCast(@max(0, Io.Clock.awake.now(c.io).nanoseconds));
     }
 
-    fn isUp(ctx: *anyopaque, r: *const exchange.Route) void {
+    fn onSign(ctx: *anyopaque, r: *const exchange.Route, what: exchange.Sign) void {
         const c: *Client = @ptrCast(@alignCast(ctx));
-        c.known.works(r.name(), r.name_port, r.host(), r.port);
+        c.known.works(r.name(), r.name_port, r.host(), r.port, switch (what) {
+            .up => .late,
+            .answered => .failed,
+        });
     }
 
     fn enter(c: *Client) bool {
@@ -428,7 +432,7 @@ const Trip = struct {
                     }
                     if (c.options.mode != .discover) return err;
                     // A server that is about to go does that to every request.
-                    t.broke(x);
+                    t.broke(x, .failed);
                     return if (t.repeatable()) .{ .elsewhere = err } else err;
                 },
             }
@@ -439,8 +443,9 @@ const Trip = struct {
                 continue;
             }
             if (x.status == 421 and c.options.mode == .discover) {
-                // RFC 7838 section 6: whoever is there does not speak for this origin.
-                c.known.forget(t.req.url.host, t.req.url.port);
+                // RFC 7838 section 6: whoever is there does not speak for this origin, though the origin's next answer
+                // may well name him again.
+                t.broke(x, .misdirected);
                 if (t.repeatable()) return .{ .elsewhere = error.ConnectFailed };
             }
             _ = c.answered.fetchAdd(1, .monotonic);
@@ -609,7 +614,7 @@ const Trip = struct {
                 if (x.failure) |err| {
                     if (x.unprocessed) return .{ .unprocessed = err };
                     // It may have been carried out, so it is not asked again. The next ones go another way.
-                    if (x.barren and c.options.mode == .discover) t.broke(x);
+                    if (x.barren and c.options.mode == .discover) t.broke(x, .failed);
                     return err;
                 }
                 // Taken back: it waits like any other, and the owner may need something of this thread.
@@ -643,7 +648,7 @@ const Trip = struct {
                     error.OutOfMemory => return err,
                     // Of this request; the alternative is as good as before.
                     error.InvalidHeader, error.HeadTooLarge => {},
-                    else => if (falls_back) t.broke(x),
+                    else => if (falls_back) t.broke(x, .failed),
                 }
                 return .{ .elsewhere = err };
             }
@@ -694,7 +699,7 @@ const Trip = struct {
                 x.poke();
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
                 // Before the lock is given up: a connection that comes up behind it says that it works after all.
-                if (falls_back and x.stage != .connected and !held) t.broke(x);
+                if (falls_back and x.stage != .connected and !held) t.broke(x, .late);
                 return .{ .elsewhere = error.Timeout };
             }
             try x.park(until);
@@ -702,9 +707,9 @@ const Trip = struct {
         return null;
     }
 
-    fn broke(t: *Trip, x: *Exchange) void {
+    fn broke(t: *Trip, x: *Exchange, why: alt_svc.Why) void {
         const u = &t.req.url;
-        t.c.known.broke(u.host, u.port, x.route.host(), x.route.port, t.c.now());
+        t.c.known.broke(u.host, u.port, x.route.host(), x.route.port, why, t.c.now());
     }
 
     fn lookup(t: *Trip, host: []const u8, port: u16, out: *[exchange.max_addresses]exchange.Address, until: ?Io.Timestamp) Error!u8 {

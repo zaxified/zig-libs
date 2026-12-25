@@ -119,7 +119,16 @@ pub const Route = struct {
     }
 };
 
-/// It goes up, but for one step: back from `connected` when that connection takes no more requests (`Pool.leave`).
+/// What a connection has shown of the place it goes to.
+pub const Sign = enum {
+    /// Who has to be there is there.
+    up,
+    /// It has answered a request.
+    answered,
+};
+
+/// It goes up, but for two steps: back from `connected` when that connection takes no more requests (`Pool.leave`), and
+/// from `sent` when the server did not take early data (`Pool.takeBack`).
 pub const Stage = enum {
     /// Nothing is known of a connection.
     queued,

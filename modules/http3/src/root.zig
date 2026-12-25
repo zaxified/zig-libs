@@ -58,6 +58,7 @@ test {
     _ = @import("client_test.zig");
     _ = @import("client_life_test.zig");
     _ = @import("client_find_test.zig");
+    _ = @import("client_pool_test.zig");
     _ = @import("client_trailer_test.zig");
     _ = @import("client_uni_test.zig");
     _ = @import("alt_svc.zig");
