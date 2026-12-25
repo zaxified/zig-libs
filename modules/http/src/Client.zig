@@ -832,6 +832,13 @@ pub const RoundTripRequest = struct {
     /// the peer sees no complete body. A round tripper that ignores this field
     /// sends the request without its body.
     stream: ?RequestBody = null,
+    /// `RequestOptions.redirect_filter`. `url` has passed it. A round tripper
+    /// that connects to another host or port than `url` names (an alternative
+    /// service, RFC 7838) asks it before it resolves or dials that one.
+    redirect_filter: ?RedirectFilter = null,
+    /// `body_read_timeout_ms` of this request, or the client's; 0: none. For the
+    /// reader of `SyntheticBody`, which bounds its own waits.
+    body_read_timeout_ms: u32 = 0,
 };
 
 /// What `Client.synthetic` builds a `Response` from.
@@ -1054,6 +1061,8 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .headers = try c.hopHeaders(arena.allocator(), url, options.headers, crossOrigin(original_url, url)),
             .body = payload.bytes(),
             .stream = if (payload == .stream) payload.stream.body else null,
+            .redirect_filter = options.redirect_filter,
+            .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
         });
         errdefer res.deinit();
         if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
@@ -12303,18 +12312,26 @@ test "body_stream: the time the reader takes counts in total_timeout_ms" {
 const HopRecorder = struct {
     /// "name=value;" of each hop's headers, one hop a line.
     text: std.Io.Writer.Allocating,
+    limits: [2]u32 = @splat(0),
+    filters: [2]?*const fn (?*anyopaque, http.Url, http.Url) bool = @splat(null),
     hops: usize = 0,
 
     fn trip(ctx: ?*anyopaque, c: *Client, req: RoundTripRequest) Error!Response {
         const r: *HopRecorder = @ptrCast(@alignCast(ctx.?));
         for (req.headers) |hd| r.text.writer.print("{s}={s};", .{ hd.name, hd.value }) catch return error.OutOfMemory;
         r.text.writer.writeByte('\n') catch return error.OutOfMemory;
+        r.limits[r.hops] = req.body_read_timeout_ms;
+        r.filters[r.hops] = if (req.redirect_filter) |f| f.allow else null;
         r.hops += 1;
         if (r.hops == 1) return c.synthetic(.{ .status = 302, .headers = &.{
             .{ .name = "Location", .value = "https://other.example/b" },
             .{ .name = "Set-Cookie", .value = "s=1" },
         } });
         return c.synthetic(.{ .body = "end" });
+    }
+
+    fn allow(_: ?*anyopaque, _: http.Url, _: http.Url) bool {
+        return true;
     }
 };
 
@@ -12333,7 +12350,7 @@ const HostJar = struct {
     }
 };
 
-test "round tripper: no credentials go to another origin, and the cookie jar works on every hop" {
+test "round tripper: every hop has the filter and the body's limit, and no credentials go to another origin" {
     const gpa = testing.allocator;
     const given = [_]http.Header{
         .{ .name = "Authorization", .value = "Basic x" },
@@ -12342,16 +12359,21 @@ test "round tripper: no credentials go to another origin, and the cookie jar wor
         .{ .name = "Proxy-Authorization", .value = "Basic y" },
         .{ .name = "X-Kept", .value = "k" },
     };
-    for ([_]bool{ false, true }) |with_jar| {
+    for ([_]bool{ false, true }) |with_jar| for ([_]?u32{ null, 0, 70 }) |own| {
         var rec: HopRecorder = .{ .text = .init(gpa) };
         defer rec.text.deinit();
         var jar: HostJar = .{};
         var client = Client.init(testing.io, gpa, .{
             .round_tripper = .{ .ctx = &rec, .round_trip = HopRecorder.trip },
+            .body_read_timeout_ms = 50,
             .cookie_jar = if (with_jar) .{ .ctx = &jar, .write_cookies = HostJar.write, .store = HostJar.store } else null,
         });
         defer client.deinit();
-        var res = try client.request(.get, "https://first.example/a", .{ .headers = &given });
+        var res = try client.request(.get, "https://first.example/a", .{
+            .headers = &given,
+            .redirect_filter = .{ .allow = HopRecorder.allow },
+            .body_read_timeout_ms = own,
+        });
         res.deinit();
         try testing.expectEqualStrings(if (with_jar)
             "Authorization=Basic x;Host=first.example;Cookie=mine=1; host=first.example;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
@@ -12359,6 +12381,8 @@ test "round tripper: no credentials go to another origin, and the cookie jar wor
         else
             "Authorization=Basic x;Host=first.example;Cookie=mine=1;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
                 "X-Kept=k;\n", rec.text.written());
+        try testing.expectEqual([2]u32{ own orelse 50, own orelse 50 }, rec.limits);
+        for (rec.filters) |f| try testing.expect(f == &HopRecorder.allow);
         try testing.expectEqual(@as(usize, if (with_jar) 1 else 0), jar.stored);
-    }
+    };
 }
