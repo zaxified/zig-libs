@@ -3343,12 +3343,14 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // about the detach keeps writing the body (an SSE pump, say) before it
     // closes the socket. An embedder that does not know simply closes, which
     // is the h1 behavior `ResponseWriter.detach` documents.
-    // A response whose status cannot go out has nothing to stay open: `end`
-    // below answers for it.
-    if (rw.detached and !rw.statusRefused()) {
+    // One that does not stay open (`staysOpen`), or whose status cannot go
+    // out, `end` below answers for.
+    if (rw.staysOpen() and !rw.statusRefused()) {
         rw.flush() catch return .close;
         return .close;
     }
+    // Its handler wants the connection for itself, so no next request on it.
+    if (rw.detached) rw.close_connection = true;
     rw.end() catch {
         // Framing failed. When nothing hit the wire yet (e.g. the body did
         // not match a declared Content-Length), a 500 still fits; either
@@ -4348,7 +4350,7 @@ pub const ResponseWriter = struct {
     /// A head with a 1xx status was asked for (`refuseStatus`): this response
     /// stays failed, whatever status the handler sets afterwards.
     refused_status: bool = false,
-    /// See `detach`. Only the single-task h2 serve loop reads it.
+    /// See `detach` and `staysOpen`.
     detached: bool = false,
     /// See `upgrade`: only the h1 serving loop sets it, and only for a
     /// request that carries no body.
@@ -5270,8 +5272,22 @@ pub const ResponseWriter = struct {
     ///
     /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
     /// request may still be arriving: what is left of it is thrown away.
+    ///
+    /// A response without a body (to HEAD, 204, 304) ends all the same, on
+    /// every protocol: nothing may follow its head. So does one the handler
+    /// has ended. `staysOpen` says it, after this call. Whoever pushes to such
+    /// a stream gets `error.StreamGone` (`mux.Detached.push`), and the
+    /// `on_detached` of HTTP/3 never hears of it; on h1 the connection closes
+    /// behind the response.
     pub fn detach(rw: *ResponseWriter) void {
         rw.detached = true;
+    }
+
+    /// Whether the response is one that `detach`, or `upgrade` and `tunnel`,
+    /// leave open when the handler returns.
+    pub fn staysOpen(rw: *const ResponseWriter) bool {
+        if (rw.handed_over) return true;
+        return rw.detached and !rw.ended and !rw.failed and !rw.noBody();
     }
 
     pub const UpgradeError = Writer.Error || error{ HeadersSent, Unsupported, InvalidHeader, TooManyHeaders, HeaderBytesExhausted };

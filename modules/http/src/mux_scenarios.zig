@@ -35,6 +35,8 @@ pub const Probe = struct {
     go: std.atomic.Value(u32) = .init(0),
     /// The response a handler left open. Whoever may push to it ends it.
     left_open: std.atomic.Value(u64) = .init(0),
+    /// That response may take no octets any more: see `pushMore`.
+    nothing_more: std.atomic.Value(bool) = .init(false),
     /// Set by the test of the hooks: the gate they must be able to take.
     gate: ?*mux.Gate = null,
 
@@ -57,8 +59,14 @@ pub const Probe = struct {
     /// `on_detached_idle` over HTTP/2.
     fn onIdle(ctx: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
         const p: *Probe = @ptrCast(@alignCast(ctx.?));
+        p.pushMore(d);
         d.close(@intCast(p.left_open.load(.monotonic)));
         return .proceed;
+    }
+
+    /// What the client must not see, if the response has to have ended.
+    pub fn pushMore(p: *Probe, d: mux.Detached) void {
+        if (p.nothing_more.load(.monotonic)) d.push(@intCast(p.left_open.load(.monotonic)), "later") catch {};
     }
 
     /// Hangs if the caller holds it already.
@@ -96,7 +104,7 @@ pub const Scenario = struct {
 
     /// The handler returns before the response ends.
     pub fn leavesOpen(sc: Scenario) bool {
-        for (sc.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.eql(u8, f.value, "/open")) return true;
+        for (sc.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.endsWith(u8, f.value, "open")) return true;
         return sc.handler == &handlers.leavesOpen;
     }
 
@@ -249,8 +257,9 @@ pub const handlers = struct {
         try testing.expectError(error.HeadersSent, rw.setHeader("X-Late", "1"));
         try rw.commitHead();
         if (std.mem.eql(u8, p, "/fails")) return error.Broken;
-        if (std.mem.eql(u8, p, "/open")) {
-            Probe.of(req).left_open.store(req.stream_id.?, .monotonic);
+        if (std.mem.eql(u8, p, "/open") or std.mem.eql(u8, req.query, "open")) {
+            Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+            Probe.of(req).nothing_more.store(req.method == .head or rw.status != 200, .monotonic);
             return rw.detach();
         }
         if (std.mem.eql(u8, p, "/length") or std.mem.eql(u8, p, "/trailer-body")) try rw.writeAll("hello");
@@ -260,6 +269,14 @@ pub const handlers = struct {
             try rw.writeAll("o");
         }
         if (std.mem.startsWith(u8, p, "/trailer")) try rw.setTrailer("x-end", "1");
+    }
+
+    /// Leaves a response open before anything of it is sent.
+    pub fn leavesUnbegun(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+        Probe.of(req).nothing_more.store(true, .monotonic);
+        try rw.setHeader("X-Name", "v");
+        rw.detach();
     }
 
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -393,6 +410,10 @@ pub const scenarios = [_]Scenario{
     .{ .name = "a head committed behind octets of the body", .fields = get("/buffered", &.{}), .handler = handlers.commits, .want = ":status=200 | hello | end" },
     .{ .name = "a head by itself, then an error", .fields = get("/fails", &.{}), .handler = handlers.commits, .want = ":status=200 | reset internal" },
     .{ .name = "a head by itself, left open", .fields = get("/open", &.{}), .handler = handlers.commits, .want = ":status=200 | end", .h1 = .none },
+    .{ .name = "HEAD, left open", .fields = head("HEAD", "/length?open", &.{}), .handler = handlers.commits, .want = ":status=200 content-length=5 | end" },
+    .{ .name = "204, left open", .fields = get("/204?open", &.{}), .handler = handlers.commits, .want = ":status=204 | end" },
+    .{ .name = "304, left open", .fields = get("/304?open", &.{}), .handler = handlers.commits, .want = ":status=304 | end" },
+    .{ .name = "HEAD, left open before its head", .fields = head("HEAD", "/?open", &.{}), .handler = handlers.leavesUnbegun, .want = ":status=200 x-name=v | end" },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },

@@ -70,8 +70,9 @@ pub const Detached = struct {
 
     /// Stage `bytes` as DATA on detached stream `id` — all of it or none of
     /// it (`error.WouldBlock`). Staged, not flushed: call `flush` once the
-    /// round of pushes is done. `error.StreamGone` means the stream is dead;
-    /// call `close(id)` to retire it.
+    /// round of pushes is done. `error.StreamGone` means the stream is dead,
+    /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
+    /// to retire it.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
         return d.vtable.push(d.ptr, id, bytes);
     }
@@ -2042,7 +2043,7 @@ pub fn Mux(comptime Session: type) type {
             // response the handler is asking to keep open. Where the framing
             // cannot keep one, the flag is ignored and the response ends
             // normally — as `ResponseWriter.detach` documents.
-            if (!failed and rw.detached and !rw.handed_over and s.canDetach()) {
+            if (!failed and rw.staysOpen() and !rw.handed_over and s.canDetach()) {
                 if (detachJob(s, &framer, rw, id, &sb)) return .keep;
             }
             if (!failed) rw.end() catch {

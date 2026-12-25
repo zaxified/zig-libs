@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix, server): a response without a body (to HEAD, 204, 304) ends although its handler calls
+  `ResponseWriter.detach`.** Over HTTP/2 and HTTP/3 its stream stayed open, `mux.Detached.push` put DATA on it, which such a response must
+  not have, and a client that waits for the end waited for ever; over HTTP/1.1 nothing was answered at all if the head was not out yet.
+  `push` answers `error.StreamGone` now, and `on_detached` of HTTP/3 is not called. New since the last release over HTTP/2 and HTTP/3, since
+  tag `2026-09-02` over HTTP/1.1. A held response (`Hold`) to such a request held it for ever, in every release that has `Hold`; `run`
+  returns `.finished` at once. ADDED: `ResponseWriter.staysOpen`.
 - **2026-12-25** — **BEHAVIOURAL (fix, client): `resolveLocation` follows RFC 3986 §5.2.2 whole**, with the table of §5.4 as its test.
   Since `v0.1.0`: `?page=2` went to the directory and lost the last segment (`/a/b` → `/a/?page=2`, now `/a/b?page=2`), so did `#frag`; dot
   segments of an absolute path or URL stayed in (`/public/../admin`), where Go and the browsers take them out before they ask a

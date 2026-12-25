@@ -1104,7 +1104,8 @@ and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these
 `http3` over its own server (`http.mux_scenarios`, in test builds only).
 
 **A response left open** (`ResponseWriter.detach`) needs one that has begun, and somebody who goes on with it: without
-`h2_server.Options.on_detached_idle` it ends. The request may still arrive, because
+`h2_server.Options.on_detached_idle` it ends. So does one without a body (to HEAD, 204, 304; `ResponseWriter.staysOpen`):
+nothing may follow its head. The request may still arrive, because
 whether its end comes with its head is up to the network. Nobody reads the rest, but over HTTP/2 it is still held to its
 `content-length` (RFC 9113 section 8.1.1). HTTP/3 asks the peer to stop
 (H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
