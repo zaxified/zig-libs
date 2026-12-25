@@ -389,3 +389,33 @@ test "mutation 2026-11-28: synthetic: reason, framing headers, bodiless statuses
     try testing.expectEqualStrings("333", r.header("c").?);
     try testing.expectEqualStrings("1", r.header("content-length").?);
 }
+
+test "round_tripper redirects: the method token goes with the extension method only, QUERY is kept on 302" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const Rt = struct {
+        methods: [2]http.Method = undefined,
+        token_lens: [2]usize = undefined,
+        calls: usize = 0,
+
+        fn trip(ctx: ?*anyopaque, c: *Client, req: Client.RoundTripRequest) Client.Error!Client.Response {
+            const r: *@This() = @ptrCast(@alignCast(ctx.?));
+            r.methods[r.calls] = req.method;
+            r.token_lens[r.calls] = req.method_token.len;
+            r.calls += 1;
+            if (r.calls == 1) return c.synthetic(.{ .status = 302, .headers = &.{.{ .name = "Location", .value = "/b" }} });
+            return c.synthetic(.{});
+        }
+    };
+    for ([_][]const u8{ "PURGE", "QUERY" }) |token| {
+        const query = std.mem.eql(u8, token, "QUERY");
+        var rt: Rt = .{};
+        var c = Client.init(threaded.io(), testing.allocator, .{ .round_tripper = .{ .ctx = &rt, .round_trip = Rt.trip } });
+        defer c.deinit();
+        var res = try c.request(.other, "http://example.invalid/a", .{ .method_token = token });
+        res.deinit();
+        try testing.expectEqual(@as(usize, 2), rt.calls);
+        try testing.expectEqual(@as(http.Method, if (query) .other else .get), rt.methods[1]);
+        try testing.expectEqual(@as(usize, if (query) token.len else 0), rt.token_lens[1]);
+    }
+}

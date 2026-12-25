@@ -243,11 +243,17 @@ pub const Iterator = struct {
 /// what a browser sends; refusing beats guessing.
 fn wellFormedHeaders(raw: []const u8) bool {
     if (raw.len == 0) return true;
+    // Two dispositions would let two parsers read two field names.
+    var disposed = false;
     var lines = std.mem.splitSequence(u8, raw, "\r\n");
     while (lines.next()) |line| {
         const colon = std.mem.findScalar(u8, line, ':') orelse return false;
         if (colon == 0) return false;
         for (line[0..colon]) |c| if (!h1.isTchar(c)) return false;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "content-disposition")) {
+            if (disposed) return false;
+            disposed = true;
+        }
     }
     return true;
 }
@@ -1486,4 +1492,17 @@ test "mutation-a: a part's unquoted name and filename are returned as sent" {
     const sp = (try mr.nextPart()).?;
     try testing.expectEqualStrings("field", sp.name.?);
     try testing.expectEqualStrings("up.bin", sp.filename.?);
+}
+
+test "a part with two Content-Disposition lines is refused" {
+    const src = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Y: z\r\n" ++
+        "content-disposition: form-data; name=\"admin\"\r\n\r\nv\r\n--b--\r\n";
+    var buf: [src.len]u8 = src.*;
+    var it = parse(&buf, "b", .{});
+    try testing.expectError(error.MalformedBody, it.next());
+
+    var fixed: std.Io.Reader = .fixed(src);
+    var hdr: [header_buf_len]u8 = undefined;
+    var mr = try Reader.init(&fixed, "b", &hdr, .{});
+    try testing.expectError(error.MalformedBody, mr.nextPart());
 }
