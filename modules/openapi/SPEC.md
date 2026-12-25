@@ -173,7 +173,8 @@ Run: `scripts/modtest openapi` (offline). Interop instruments: `zig build intero
 
 ## Backlog / deferred
 
-None open.
+- **OpenAPI 3.2 output, reconsider.** It was refused because routes have no QUERY method; RFC 10008 has defined QUERY since
+  and `router` has a backlog item for it. Take this up only once `router` routes QUERY. Size: M, value: low. (audit 2026-12-25)
 
 ## Anchoring
 
