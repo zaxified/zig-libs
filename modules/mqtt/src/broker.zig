@@ -5507,6 +5507,8 @@ pub const TcpServer = struct {
     broker: *Broker,
     listener: ?std.Io.net.Server = null,
     group: std.Io.Group = .init,
+    /// Set while a canceled `serve` ends its connections.
+    stopping: std.atomic.Value(bool) = .init(false),
     /// Set TCP_NODELAY on every accepted connection (Mosquitto's
     /// `set_tcp_nodelay`, default false there too). Without it the kernel's
     /// Nagle holds each small ack behind the previous one's ACK, and a peer
@@ -5582,16 +5584,30 @@ pub const TcpServer = struct {
         stream.shutdown(s.io, .both) catch {};
     }
 
-    /// Serve until `shutdown`. Calling it before a successful `bind` is a
-    /// caller error: `@panic("mqtt: TcpServer.serve before bind")`.
+    /// Serve until `shutdown` or a cancel of the calling task. `shutdown`
+    /// stops accepting and waits for the connections; a cancel ends the
+    /// connections too and returns `error.Canceled`. Calling it before a
+    /// successful `bind` is a caller error:
+    /// `@panic("mqtt: TcpServer.serve before bind")`.
     pub fn serve(s: *TcpServer) !void {
         defer s.group.await(s.io) catch {};
+        s.stopping.store(false, .release);
         // The broker reads no clock; this task is its upkeep against one:
         // offline sessions past their expiry go, 5.0 Wills whose delay ran out
         // are published. Without a task for it the server runs, without them.
         var upkeep = try s.io.concurrent(maintain, .{s});
         defer upkeep.cancel(s.io) catch {};
         const listener = &(s.listener orelse @panic("mqtt: TcpServer.serve before bind"));
+        s.acceptUntilShutdown(listener) catch |err| {
+            // Set first: a connection task whose cancel request is used up by
+            // a write still leaves before it reads again.
+            s.stopping.store(true, .release);
+            s.group.cancel(s.io);
+            return err;
+        };
+    }
+
+    fn acceptUntilShutdown(s: *TcpServer, listener: *std.Io.net.Server) std.Io.Cancelable!void {
         // A persistent accept error (EMFILE/ENFILE: the open sockets are the
         // cause) must not spin this thread at 100% CPU: back off from 10 ms
         // to 1 s, reset by the next success (review R-MQ-4).
@@ -5599,8 +5615,9 @@ pub const TcpServer = struct {
         while (true) {
             const stream = listener.accept(s.io) catch |err| switch (err) {
                 error.SocketNotListening => return, // shutdown()
+                error.Canceled => return error.Canceled,
                 else => {
-                    s.io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
+                    try s.io.sleep(.fromMilliseconds(backoff_ms), .awake);
                     backoff_ms = @min(backoff_ms * 2, 1000);
                     continue;
                 },
@@ -5674,7 +5691,7 @@ pub const TcpServer = struct {
         defer s.broker.remove(conn);
 
         var read_buf: [4096]u8 = undefined;
-        while (true) {
+        while (!s.stopping.load(.acquire)) {
             // Take-over (FIX C), a contained delivery failure (FIX B) or the
             // watchdog shuts this socket down; the read then returns
             // EndOfStream/ReadFailed and we reap promptly. A cancel (server
@@ -6004,6 +6021,56 @@ const testing = std.testing;
 
 fn serveTask(srv: *TcpServer) void {
     srv.serve() catch {};
+}
+
+test "a canceled serve ends its connections and returns Canceled" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(io, &b);
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    const Server = struct {
+        fn run(s: *TcpServer) anyerror!void {
+            return s.serve();
+        }
+        /// So that a serve a cancel does not end fails the test instead of
+        /// hanging it.
+        fn guard(on: std.Io, done: *std.Io.Event, s: *TcpServer, client: std.Io.net.Stream) void {
+            done.waitTimeout(on, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {
+                s.shutdown();
+                client.shutdown(on, .both) catch {};
+            };
+        }
+    };
+    var serving = try io.concurrent(Server.run, .{&srv});
+    const stream = srv.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        srv.shutdown();
+        serving.await(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var wbuf: [64]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(try packet.encodeConnect(&buf, .{ .client_id = "cancel", .keep_alive_s = 30 }));
+    try w.interface.flush();
+    var rbuf: [64]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    _ = try r.interface.takeArray(4); // CONNACK
+
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(Server.guard, .{ io, &done, &srv, stream });
+    const result = serving.cancel(io);
+    done.set(io);
+    guard.await(io);
+    try testing.expectError(error.Canceled, result);
+    // The connection is closed, with nothing more on it.
+    try testing.expectError(error.EndOfStream, r.interface.takeByte());
 }
 
 test "TcpServer serves a CONNECT over loopback and shuts down cleanly" {
