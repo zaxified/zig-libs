@@ -156,6 +156,8 @@ test "an App that says nothing more after the end of a connection: its Conn is g
     try p.start();
     // More than there are places for.
     for (1..6) |i| {
+        // A time that is over is no reason to keep it either.
+        p.apps[0].late = i > 3;
         var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
         try p.run(&jobs);
         if (i < 2) continue;

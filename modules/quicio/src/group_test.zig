@@ -478,13 +478,52 @@ test "wakes: none is lost while the worker falls asleep between them" {
     try p.wait(@as([]Job, &jobs), app.allOver);
 }
 
-test "an App that always wants another turn: the socket, the others and the stop have theirs" {
+test "an App that always wants another turn, or names a time that is over: the socket, the others and the stop have theirs" {
+    for ([_]bool{ false, true }) |late| {
+        var p: Pair = .{};
+        try p.init(.{ .servers = 1 });
+        defer p.deinit();
+        p.apps[0].greedy = !late;
+        p.apps[0].late = late;
+        try p.start();
+        var jobs: [8]Job = undefined;
+        make(&jobs, &p, 100_000);
+        try p.run(&jobs);
+    }
+}
+
+test "deadlines of an App: they come when nothing else happens, a nearer one replaces the first, and the end does not wait" {
     var p: Pair = .{};
-    try p.init(.{ .servers = 1 });
+    try p.init(.{});
     defer p.deinit();
-    p.apps[0].greedy = true;
     try p.start();
-    var jobs: [8]Job = undefined;
-    make(&jobs, &p, 100_000);
-    try p.run(&jobs);
+    var jobs: [3]Job = undefined;
+    make(&jobs, &p, 1);
+    const hour = 3600 * std.time.ns_per_s;
+    for (&jobs) |*j| {
+        j.stay = true;
+        j.alarm.store(hour, .release);
+    }
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), struct {
+        fn f(x: []Job) bool {
+            for (x) |*j| if (j.state.load(.acquire) != .settled) return false;
+            return true;
+        }
+    }.f);
+    const Rang = struct { j: *Job, n: u32 };
+    for (jobs[0..2], [_]u64{ std.time.ns_per_ms, 3 * std.time.ns_per_ms }) |*j, every| {
+        j.alarm.store(every, .release);
+        j.link.wake();
+    }
+    // The connections are silent: nobody but the clock gives them turns.
+    for (jobs[0..2]) |*j| try p.wait(Rang{ .j = j, .n = 100 }, struct {
+        fn f(x: Rang) bool {
+            return x.j.rang.load(.acquire) >= x.n;
+        }
+    }.f);
+    try testing.expect(p.client.stats(0).sleeps > 20);
+    try testing.expectEqual(@as(u32, 0), jobs[2].rang.load(.acquire));
+    p.client.stop(.{});
+    try p.wait(@as([]Job, &jobs), app.allOver);
 }

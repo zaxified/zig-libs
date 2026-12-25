@@ -35,7 +35,7 @@ const Shouter = struct {
             .closed => return .done,
             else => {},
         };
-        return .wait;
+        return .{ .wait = null };
     }
 
     pub fn gone(_: *Shouter, s: *Conn) void {
@@ -111,7 +111,7 @@ const Asker = struct {
             c.finish(id) catch return .done;
         }
         // Set by the main thread, which then calls `link.wake`.
-        return if (s.q.leave.load(.acquire)) .done else .wait;
+        return if (s.q.leave.load(.acquire)) .done else .{ .wait = null };
     }
 
     pub fn gone(_: *Asker, _: *Conn) void {}

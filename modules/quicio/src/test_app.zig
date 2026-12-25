@@ -52,6 +52,11 @@ pub const Job = struct {
     /// `drive` copies the one to the other while the connection stays.
     want: std.atomic.Value(u32) = .init(0),
     seen: std.atomic.Value(u32) = .init(0),
+    /// Nanoseconds between turns it asks for; 0: none. `rang` counts them, `due` is the next.
+    alarm: std.atomic.Value(u64) = .init(0),
+    alarm_seen: u64 = 0,
+    due: quic.Instant = 0,
+    rang: std.atomic.Value(u32) = .init(0),
     back: u64 = 0,
     closed: ?std.meta.Tag(quic.connection.Closed) = null,
     code: u62 = 0,
@@ -78,8 +83,9 @@ pub const Peer = struct {
     fail_open: bool = false,
     /// False: `drive` does not return, as an App must not do.
     gate: std.atomic.Value(bool) = .init(true),
-    /// Has something to do for ever.
+    /// Has something to do for ever; or names a time that is always over.
     greedy: bool = false,
+    late: bool = false,
     tickets: ?tlsserver.Tickets = null,
     early: tlsserver.server.EarlyData = undefined,
     /// Does not say that it has finished with a connection.
@@ -141,7 +147,7 @@ pub const Peer = struct {
         _ = p.opened.fetchAdd(1, .release);
     }
 
-    pub fn drive(p: *Peer, s: *Conn, c: *Connection, _: quic.Instant) root.Turn {
+    pub fn drive(p: *Peer, s: *Conn, c: *Connection, now: quic.Instant) root.Turn {
         while (!p.gate.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
         while (c.event()) |x| switch (x) {
             .stream_opened => |dir| while (c.acceptStream(dir) catch null) |id| {
@@ -165,12 +171,26 @@ pub const Peer = struct {
             else => {},
         };
         if (s.job) |j| ask(s, j, c) else echo(s, c);
-        return if (p.greedy) .again else .wait;
+        if (s.job) |j| if (j.alarm.load(.acquire) != 0) return .{ .wait = tick(j, now) };
+        return if (p.greedy) .again else .{ .wait = if (p.late) now -| 1 else null };
     }
 
     pub fn gone(p: *Peer, s: *Conn) void {
         _ = p.gone_count.fetchAdd(1, .monotonic);
         if (s.job) |j| if (j.state.load(.monotonic) != .wrong) j.state.store(.over, .release);
+    }
+
+    /// When it wants its next turn.
+    fn tick(j: *Job, now: quic.Instant) quic.Instant {
+        const alarm = j.alarm.load(.acquire);
+        if (alarm != j.alarm_seen) {
+            j.alarm_seen = alarm;
+            j.due = now + alarm;
+        } else if (now >= j.due) {
+            _ = j.rang.fetchAdd(1, .release);
+            j.due = now + alarm;
+        }
+        return j.due;
     }
 
     fn echo(s: *Conn, c: *Connection) void {

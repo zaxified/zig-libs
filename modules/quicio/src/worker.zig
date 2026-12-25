@@ -52,12 +52,15 @@ pub const Decision = union(enum) {
 };
 
 /// What `App.drive` says at the end of a turn.
-pub const Turn = enum {
+pub const Turn = union(enum) {
     /// There is more to do: another turn, after the others.
     again,
-    /// Nothing until something happens at the connection, or `Link.wake`. For a connection that is
-    /// finished, some time after its `closed`, there is one more turn; after a second `wait` it is `gone`.
-    wait,
+    /// Nothing until something happens at the connection, or `Link.wake`, or it is this time (of the clock
+    /// `drive` is given). Each turn says it anew: null, and there is no time. One that is over is as `again`,
+    /// so do what is due before. While the socket is full it waits until there is room. For a
+    /// connection that is finished, some time after its `closed`, there is one more turn; after a second
+    /// `wait` it is `gone`.
+    wait: ?Instant,
     /// The App has finished with the connection. `gone` follows at once. A connection that is not over is
     /// closed with code 0.
     done,
@@ -661,6 +664,7 @@ pub fn Worker(comptime App: type) type {
             const c = w.e.get(h) orelse return;
             const entry = w.entries[h.index].?;
             var again = false;
+            var also: ?Instant = null;
             if (!entry.done) {
                 while (c.notice()) |x| if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, x);
                 var said = @as(Turn, w.app.drive(&entry.conn, c, w.now));
@@ -671,7 +675,7 @@ pub fn Worker(comptime App: type) type {
                 }
                 switch (said) {
                     .again => again = true,
-                    .wait => {},
+                    .wait => |t| also = t,
                     .done => {
                         entry.done = true;
                         w.app.gone(&entry.conn);
@@ -688,7 +692,7 @@ pub fn Worker(comptime App: type) type {
             } else if (c.transmit(w.now, w.out, udpio.segments_max)) |t| {
                 if (w.sendBatch(&t)) w.e.wake(h) else w.e.hold(h);
             } else if (again) w.e.wake(h);
-            w.e.rearm(h);
+            w.e.rearm(h, also);
         }
 
         fn release(w: *Self, entry: *Entry) void {

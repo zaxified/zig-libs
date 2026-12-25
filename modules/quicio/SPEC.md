@@ -66,7 +66,10 @@ and the longest call of an App or of a task.
 ## What sleeps on what
 
 A worker sleeps in one place, `ppoll` on the socket (`POLLIN`; `POLLOUT` only while it is full) and its eventfd, until
-the endpoint's next deadline.
+the endpoint's next deadline: the earliest of all connections, of each the protocol's own or the one its App named, if that
+is earlier. The App's is asked for in every turn and handed to `Endpoint.rearm` at the end of it, and nowhere else, so an old
+one never comes back. A time that is over makes the connection ask for a turn at once, behind the others that wait; the
+share of 5 holds, so it costs its worker time and nobody a turn.
 
 | somebody | leaves | then |
 |---|---|---|
@@ -203,7 +206,7 @@ stream, datagrams of 1200 octets, AES-128-GCM. The CPU is that of the server's t
 
 Peers control what arrives and when. What they can cost: a turn, a place in a ring, a trial, each with a bound above.
 Everything about addresses, amplification and handshakes is `quic.Endpoint`'s. The App is trusted: one that blocks stops its
-worker, one that always answers `.again` costs its worker's time but not the turns of others. Who may send UDP can make workers
+worker, one that always answers `.again` or with a time that is over costs its worker's time but not the turns of others. Who may send UDP can make workers
 hand packets to each other as fast as the kernel delivers them: that costs a copy and a wake each, and what does not fit is
 dropped.
 
@@ -216,7 +219,7 @@ dropped.
   return, clients that come back to another worker with and without 0-RTT and with ClientHellos of one datagram and of two,
   both roles in one group, a flood of packets from outside that name other workers (100,000 handed over, `QUICIO_FLOOD`;
   then all slabs are counted), IPv4 peers of a dual-stack socket on both ways, 200 connections at once (`QUICIO_CONNECTIONS`), 5 MB each way (`QUICIO_OCTETS`), 20,000 wakes
-  between which the worker sleeps (`QUICIO_WAKES`). Every wait of a test ends by state, or after 20 s with the state of all
+  between which the worker sleeps (`QUICIO_WAKES`), deadlines of the App on silent connections. Every wait of a test ends by state, or after 20 s with the state of all
   workers.
 - **Start and stop**: each step of the start fails once and nothing is left; stop under load, twice, before the start,
   without a wait; tasks that post tasks while `deinit` runs them; a socket that breaks, also of a worker that waits for the
@@ -241,7 +244,6 @@ dropped.
 
 ## Backlog / deferred
 
-- **Deadlines of an App** (`Turn.wait` with a time), once `quic.Endpoint.rearm` takes one: `http3` needs it for its timeouts.
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.
 - **Another protocol on the same port**, and a socket the caller made.
 - **Hand-over in batches**: a GRO run that belongs to another worker is copied and announced datagram by datagram.

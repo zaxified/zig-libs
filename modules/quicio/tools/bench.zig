@@ -100,7 +100,7 @@ const App = struct {
             else => {},
         };
         if (s.job) |j| ask(s, j, c) else answer(s, c);
-        return .wait;
+        return .{ .wait = null };
     }
 
     pub fn gone(_: *App, s: *Conn) void {

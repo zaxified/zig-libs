@@ -32,7 +32,8 @@ const App = struct {
     }
     /// The connection is there. `Conn` is undefined: fill it in. May return an error.
     pub fn open(a: *App, s: *Conn, c: *quic.Connection, l: *quicio.Link, arg: ?*anyopaque) void { … }
-    /// Something has happened: take `c.event()` until null, read and write streams.
+    /// Something has happened: take `c.event()` until null, read and write streams. What it returns is when
+    /// it wants its next turn: `.{ .wait = null }` when something happens again, `.{ .wait = t }` at `t` at the latest.
     pub fn drive(a: *App, s: *Conn, c: *quic.Connection, now: quic.Instant) quicio.Turn { … }
     /// The last call.
     pub fn gone(a: *App, s: *Conn) void { … }
@@ -109,6 +110,12 @@ that thread call `stop`: then there is only that thread to wait for.
   50 ms makes round trips of its neighbours up to 50 ms longer; one longer than
   a peer's idle timeout ends connections. Work that takes long belongs on
   another thread, which calls `wake` when it is done.
+- **Timeouts of yours** are the time in `.{ .wait = t }`, on the clock of `now` in
+  `drive` (nanoseconds; `Group.now` for other threads). Each turn says it anew:
+  the last answer holds, and null takes the time away. A turn may come earlier
+  for another reason, so compare with `now`, do what is due, and only then say
+  the next time: one that is over gives a turn at once, as `.again` does. While
+  the socket is full a turn, and so the time, waits until there is room.
 - **`.done` gives the place of a connection back**, at once after `closed`. An App
   that says `.wait` instead has it until the connection is finished, which is
   some round trips later, and one turn more; then comes `gone` all the same.

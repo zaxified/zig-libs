@@ -193,7 +193,7 @@ pub const Server = struct {
             },
             else => {},
         };
-        return .wait;
+        return .{ .wait = null };
     }
 
     pub fn gone(a: *Server, s: *Conn) void {
@@ -360,7 +360,7 @@ pub const ClientApp = struct {
             if (f.state.load(.monotonic) == .waiting) f.state.store(.fetched, .release);
             if (f.leave.load(.acquire)) c.close(0, "");
         }
-        return .wait;
+        return .{ .wait = null };
     }
 
     pub fn gone(a: *ClientApp, s: *Conn) void {

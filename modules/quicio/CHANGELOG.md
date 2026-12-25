@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — BREAKING: `Turn.wait` carries a time, or null: when the App wants a turn if nothing happens before.
 - **2026-12-25** — BEHAVIOURAL, from two reviews. The hand-over between workers could lose its slabs for good when a thread was
   preempted at the wrong place, until nothing was handed over any more: fixed. `connect` reaches an IPv4 peer from a
   dual-stack socket, and gives `AddressFamilyUnsupported` for one the socket never reaches. `init` refuses a port another
@@ -21,4 +22,3 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   and two seams that exist in test builds only.
 - **2026-12-25** — New module (ADDITIVE): `Group`, workers that run `quic.Endpoint` over UDP sockets, each with a
   thread, a socket and an App of the caller; steering by connection ID, hand-over between workers, stop with a grace.
-  In work: an App has no deadlines of its own yet.
