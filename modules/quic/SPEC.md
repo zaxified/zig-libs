@@ -625,14 +625,15 @@ server has one address, and is not followed to another.
 | New port, same IP address | A NAT, most likely (§9.4): window, round trip and datagram size stay; ECN is tested anew |
 | New IP address | A window, a round trip and a pacer of its own. Those of the path before are kept until the new address is proved |
 | The peer uses the connection ID of ours that it used before | We keep the one of its: it did not move by its own will, and may have none to spare |
-| It uses another one | So do we (§9.5). Without a spare one nobody moves: the packet counts, the connection goes on at the old address |
+| It uses another one | So do we (§9.5). Without a spare one nobody moves: the packet counts (`paths_refused`), the connection goes on at the old address |
 | Its own connection ID is empty | It is followed always. There is nothing to choose, and nothing that could link two addresses |
 | No memory for the block | Not followed; its next packet tries again |
 
 **Proof after the handshake** (§8.2). PATH_CHALLENGE in the first datagram there, again after one probe timeout and after
-two more, at most three times; after three probe timeouts, and no less than 3 s, the address is given up. The time runs from the moment the last
-proved address was left, not from the last move: copies from a new address each time would else keep the connection from its
-peer for ever. The path before
+two more, at most three times; after three probe timeouts, and no less than 3 s, the address is given up. A peer that moves on before that
+has the same time at the next address, but twice the time of one proof after the last proved address was left it is over, 6 s as a rule: copies
+from a new address each time would else keep the connection from its peer for ever. So a second address has all of its time, however late in the
+proof of the first it comes, and only from the third on they share what is left. The path before
 is asked once at the same time (§9.3.3). Until the answer the server sends three times what came from there, in datagrams
 as small as that allows (72 octets hold a challenge; so many are kept for each challenge still to come, or one lost datagram
 would be the end of an address whose client waits in silence); an answer to a challenge that was smaller than 1200 octets proves the
@@ -642,6 +643,16 @@ what it had said since: found lost in the usual way, it would wait for an answer
 acknowledges once more what it has received: an ACK that went elsewhere is never repeated by itself, and a client without one
 sends the same again after twice the time, and twice that. If there is no
 address that was proved, or where it began, to go back to, it is over (`Closed.path_lost`).
+
+**Not asked again.** An address that was asked beside the one in use, and is taken again after it answered, is not asked for a full datagram even if three times what
+came from it paid for a smaller question only. It can only be the address where the connection began, and that has carried Initial packets of 1200 octets.
+
+**Connection IDs given up.** Each address that is left takes a connection ID of the peer with it, and that number is remembered until every lower
+one is gone too, or a NEW_CONNECTION_ID sent twice would count as new. The lowest is often the one in use, and nothing in the RFC ever retires it. So when
+4 of the 8 places are taken, a path that is proved goes on with an unused connection ID and gives its own up, which empties the list: any number of moves may
+fail, and the next is followed. An address that only probed and has the same one goes along. Nothing changes while the peer has given no unused one, and while 4 of its
+retirements wait for an acknowledgment, because a `retire_prior_to` of its needs a place for each. A peer that acknowledges none is followed 7 times
+and then no more, and nothing else happens to it.
 
 **How often.** A peer is followed 8 times in a round trip, to whatever address, host or port: a change may cost a walk over the packets
 under way. What comes after that is read, and answered where the connection is; the first packet of the next round trip moves it again. Each
@@ -664,26 +675,29 @@ next packet from the old address, if it is not copied too, brings the path back 
 limit. Who copies *every* datagram, and is faster each time, may end the handshake that way. He gains nothing by it: the keys
 of Initial packets are made of a connection ID that anybody on the way reads (RFC 9001 §5.2), so with one Initial and a
 CONNECTION_CLOSE in it he ends any handshake he can see, whether servers follow their clients or not. After the handshake
-he ends nothing. Every address of his is given up after 3 s, the connection goes back and moves about a window of data
+he ends nothing. His addresses are given up after 6 s at most, the connection goes back and moves about a window of data
 before the next copy takes it away: slow, and whole at the end (§9.3.3 asks for no more).
 
 If the copy arrives *first* it is the packet, and moves the path; the packet itself is then the duplicate, and a duplicate moves
 nothing. The path stays with the copy until one of three things: the next packet of the peer that is no probe; its answer to the challenge that goes to
-the old address at once, because that answer acknowledges; or the end of the proof, 3 s. A peer that receives is back after one round trip, one that is
-silent after 3 s at most, and what went elsewhere is said again. A copy that arrives after its packet does nothing at all. The same for a port as for a host.
+the old address at once, because that answer acknowledges; or the end of the proof, 3 s, or 6 s if he goes on. A peer that receives is back after one round trip, one that is
+silent after that time, and what went elsewhere is said again. A copy that arrives after its packet does nothing at all. The same for a port as for a host.
 
 **During the handshake** nobody can answer a challenge, and RFC 9000 §9 lets no client move by its own will. A NAT asks
 nobody, so the server follows here too, on Initial packets until it drops their keys, and on Handshake packets.
 
 - *A Handshake packet proves the host that the Initial packets went to*, and no other: only who read them can make it
   (§8.1). One that comes from another host may be a copy, and proves nothing. If Initial packets went to two hosts, it proves
-  neither.
+  neither. If they went to two ports of one, it proves the host and neither port: they may have been read at the other one, and many clients share a host. Then the
+  first port is asked after the handshake like any other. That costs a client whose port changed and changed back one round trip in which it gets at most three times what it sent.
 - *During the handshake the limit is one of hosts, not of ports.* The limit protects others from being flooded. A host that
   has proved itself is free of it at each of its ports; what somebody could aim at is another port of his own address, with
   the rest of one handshake. §8.1.3 lets tokens do the same. Many clients behind one address share it, and in IPv6 the whole
   address counts, not a prefix. When the handshake is over a new port is asked like a new address, and the limit holds.
 - *To another host* three times what came from there is all there is until the handshake is over.
 - The first address, or one that a Retry token has proved, stays the one to go back to.
+- *When a Handshake packet proves nothing* the rest of the handshake is short of octets at each loss. With 7 KB of certificates, over 200 seeds for each of seven ways to get there,
+  every handshake ends well with up to 5 % loss, 1 of 1400 does not with 10 %, and 8 of 1400 with 20 %; when nobody copies and nothing moves, none of 200 fails at either (→ *Backlog*).
 
 A client keeps the timer of RFC 9002 §6.2.2.1 until the handshake is confirmed, and not only until the first ACK of a
 Handshake packet (`recovery.Options.patient`): its server may take it for somebody new in the middle of the handshake, and
@@ -792,8 +806,14 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   it these cases are left out, and said to be): in the middle of a ClientHello of two datagrams, also behind a Retry, during the
   handshake, every 40 to 300 datagrams of 3 MB, and with each datagram once the client has HANDSHAKE_DONE. Then both move by their own will: quic-go probes a
   second socket and goes there, ngtcp2 does that and also changes its port without a word. Every transfer is whole.
-  `zig build interop-quic -- measure <times>` counts what no server can cure, and fails for nothing.
-- **Addresses that change** (`connection_paths_test.zig`: 32 tests by hand; `connection_test.zig`: the network): a NAT that takes
+  `zig build interop-quic -- measure <times> [case]` counts what no server can cure, logs each datagram, and fails for nothing.
+- **A limit of the protocol: HANDSHAKE_DONE is lost, and the client's address changes in the same moment.** Of 100 connections of quic-go's client, whose only
+  request is 100 octets, 23 got through to our server and 37 to quic-go's own. With either, one thing decides: a client that still
+  had its request to send sent it from the new address, was followed, and got everything; none did whose request had left before (76 with us and one
+  more whose request was in the datagram with its Finished, 63 with quic-go). RFC 9002 §6.2.1 gives such a client no timer for 1-RTT packets, so it repeats Handshake packets. The server has no keys
+  for those any more (RFC 9001 §4.9.2), and may not follow what it cannot read. It repeats HANDSHAKE_DONE, 15 to 17 times until its idle timeout, to the only address it
+  knows, and the NAT has forgotten that. Our client sends a 1-RTT packet with each probe of the handshake, so it gets through.
+- **Addresses that change** (`connection_paths_test.zig`: 43 tests by hand; `connection_test.zig`: the network): a NAT that takes
   another port, another host, or first one and then the other, at every 5 ms from the first Initial until after the end of a transfer, over a clean path,
   with 8 % loss, and with loss and reordering; one that changes every 7 to 900 ms; on paths that take ECN away or mark each packet;
   somebody who copies the client's datagrams and is faster, with every second to fifth of them, with and without a Retry, and with each one once the handshake is over. Everything arrives, and no address
@@ -1212,6 +1232,9 @@ not change.
   connection: the share of records reported lost that are acknowledged later, at which reordering depth (packets),
   and the stream octets retransmitted for them per connection; the cost is 32 octets per frame for as long.
 - **Paths**: a client that moves by its own will and `preferred_address`.
+- **A client's probes with Handshake packets, padded to 1200 octets** until an ACK of one or HANDSHAKE_DONE says that its server believes its address. Tried on the 7 KB handshakes with two hosts
+  (→ *Paths*): 0 instead of 1 of 1400 fail with 10 % loss, 6 instead of 8 with 20 %, and with a change of host after 25 or 40 ms and no loss it takes 248 ms instead of 1010. It cures too little of
+  the losses to be worth two large datagrams a probe for every client. What is left was not traced; look at the back-off of both ends first.
 - **The first use of a NEW_TOKEN token** could lift the 3x limit, as RFC 9000 §8.1.4 allows if replays are prevented: a server with a certificate chain over three datagrams would
   save a round trip. Needs a memory of the tokens used within their 24 hours, shared by the workers and hosts that share the key; a filter that forgets by the hour is enough, since a wrong "seen" costs only the round trip.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
