@@ -141,9 +141,8 @@ const len = try dec.decompress(out, frame); // error.DictionaryWrong if frame/di
 
 `zstd.getDictId(dict_bytes)` and `zstd.getFrameDictId(frame)` read a
 dictionary's or a frame's dictionary ID without decoding (see SPEC.md, §
-Decoder, for exactly what a dictionary's content covers as history — a
-digested `DDict`'s whole buffer, an undigested `.dictionary`'s only the
-part past its entropy header). Compressing with a dictionary is described
+Decoder; a frame reaches a dictionary's content as history, never its
+entropy header). Compressing with a dictionary is described
 below; a frame made by this module or by libzstd decodes with the same
 dictionary.
 

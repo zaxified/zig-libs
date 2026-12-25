@@ -411,15 +411,12 @@ pub const Options = struct {
     /// `ZSTD_decompress_usingDict`: raw dictionary bytes, applied
     /// directly (not digested into a `DDict`) to every frame. Content
     /// type is auto-detected; a zstd-format dictionary's header (magic,
-    /// dictionary ID, entropy tables) is *not* itself reachable as
-    /// history -- only the content past it is (see ddict.zig and
-    /// SPEC.md, § Dictionaries -- `ddict` below differs here). At most
-    /// one of `dictionary`, `ddict`, `ddicts` should be set.
+    /// dictionary ID, entropy tables) is not reachable as history, only
+    /// the content past it is. At most one of `dictionary`, `ddict`,
+    /// `ddicts` should be set.
     dictionary: ?[]const u8 = null,
     /// `ZSTD_decompress_usingDDict`: a pre-digested dictionary, applied
-    /// to every frame. Its whole buffer (header included, for a
-    /// zstd-format dictionary) is reachable as history -- libzstd's real
-    /// behaviour (`ZSTD_copyDDictParameters`), not a simplification. Its
+    /// to every frame, with the same history as `dictionary`. Its
     /// entropy tables are read in place, not copied: the `DDict` value
     /// (as every entry of `ddicts`) must stay alive and unmoved while a
     /// frame that uses it is decoded.
@@ -611,6 +608,17 @@ pub const Decompressor = struct {
             d.prefix_addr = a;
             d.prev_end_addr = a;
         }
+        // The older segment and the prefix share the frame's window (libzstd
+        // 1.6.0): as the prefix grows after the ring wrapped, what of the
+        // older lap the window no longer covers is about to be written over,
+        // and a corrupt offset into it would copy out stale bytes. Only once
+        // a whole window is decoded: until then a dictionary is reachable in
+        // full, however long.
+        if (dst.len > 0 and d.decoded_size > 0 and d.decoded_size >= d.fparams.window_size) {
+            const prefix_len = d.prev_end_addr - d.prefix_addr;
+            const keep: usize = @intCast(@min(d.ext.len, d.fparams.window_size -| prefix_len));
+            d.ext = d.ext[d.ext.len - keep ..];
+        }
     }
 
     /// The block decoder's view of the history for output at `dst`: the
@@ -705,7 +713,7 @@ pub const Decompressor = struct {
     /// and to the history `checkContinuity` will pick up on the next real
     /// write. Ports `ZSTD_decompress_insertDictionary` (raw bytes: the
     /// entropy header is stripped from history) and
-    /// `ZSTD_copyDDictParameters` (a `DDict`: the whole buffer is history).
+    /// `ZSTD_copyDDictParameters` (a `DDict`: the same, `DDict.history`).
     /// Called once per frame, right after the header is parsed (so
     /// `frame_dict_id` -- and hence `ddicts` selection -- is known), and
     /// always before this frame's first real `checkContinuity`.
@@ -734,7 +742,7 @@ pub const Decompressor = struct {
         if (d.selectDDict(frame_dict_id)) |dd| {
             d.dict_id = dd.dict_id;
             if (dd.entropy_present) d.applyDDictEntropy(&dd.entropy);
-            d.setHistoryFrom(dd.content);
+            d.setHistoryFrom(dd.history());
         }
     }
 
@@ -754,7 +762,7 @@ pub const Decompressor = struct {
         if (fixed_ddict) |dd| {
             d.dict_id = dd.dict_id;
             if (dd.entropy_present) d.applyDDictEntropy(&dd.entropy);
-            d.setHistoryFrom(dd.content);
+            d.setHistoryFrom(dd.history());
         }
     }
 
@@ -848,6 +856,7 @@ pub const Decompressor = struct {
                 },
                 else => return error.CorruptionDetected,
             };
+            if (decoded > d.fparams.block_size_max) return error.CorruptionDetected;
             if (d.validate) d.xxh.update(dst[op..][0..decoded]);
             op += decoded;
             ip.* += c_block_size;
@@ -983,8 +992,13 @@ pub const Decompressor = struct {
                     d.stage = if (bp.last) .decompress_last_block else .decompress_block;
                     return 0;
                 }
-                // empty block
+                // empty block: only a raw one has no payload, and as the last
+                // one it ends the frame here, content size and all
+                if (bp.block_type != 0) return error.CorruptionDetected;
                 if (bp.last) {
+                    if (d.fparams.content_size) |fcs| {
+                        if (d.decoded_size != fcs) return error.CorruptionDetected;
+                    }
                     if (d.fparams.checksum) {
                         d.expected = 4;
                         d.stage = .check_checksum;

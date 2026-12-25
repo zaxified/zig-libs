@@ -240,14 +240,16 @@ pub const Stream = struct {
             // input held back by an earlier call is taken back below (`pos -=`):
             // a `pos` under it breaks the stable-input contract
             if (s.opts.advanced.stable_in_buffer and input.pos < s.stable_in_not_consumed) return error.StabilityConditionNotRespected;
+            // ... and so does another buffer or position, whether this call
+            // holds its input back too or starts the frame
+            if (s.stable_in_not_consumed != 0) {
+                if (input.src.ptr != s.expected_in.ptr) return error.StabilityConditionNotRespected;
+                if (input.pos != s.expected_in.len) return error.StabilityConditionNotRespected;
+            }
             const total_input_size = input_size + s.stable_in_not_consumed;
             // input presumed stable across calls, no flush requested, not
             // even one block yet: wait for more, for better parameters
             if (s.opts.advanced.stable_in_buffer and end_op == .@"continue" and total_input_size < params.block_size_max_abs) {
-                if (s.stable_in_not_consumed != 0) { // not the first time
-                    if (input.src.ptr != s.expected_in.ptr) return error.StabilityConditionNotRespected;
-                    if (input.pos != s.expected_in.len) return error.StabilityConditionNotRespected;
-                }
                 // pretend the input was consumed, and keep track of where
                 // compression resumes
                 input.pos = input.src.len;

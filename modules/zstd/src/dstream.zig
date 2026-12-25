@@ -58,12 +58,7 @@ pub const Options = struct {
     format: dec.Format = .zstd1,
     /// `ZSTD_DCtx_loadDictionary`: raw bytes, digested internally (an
     /// owned copy, content type auto-detected) and applied to every
-    /// frame. Unlike the one-shot `Decompressor`'s `dictionary` option,
-    /// this goes through the same digested path as `ddict` -- libzstd
-    /// always builds a `DDict` for streaming, even from raw bytes -- so
-    /// its whole buffer (header included, for a zstd-format dictionary)
-    /// is reachable as history. At most one of `dictionary`, `ddict`
-    /// should be set.
+    /// frame. At most one of `dictionary`, `ddict` should be set.
     dictionary: ?[]const u8 = null,
     /// `ZSTD_DCtx_refDDict`: a caller-owned digested dictionary, applied
     /// to every frame (unless `ddicts` selects a better match). Must
@@ -272,8 +267,12 @@ pub const DecompressStream = struct {
     }
 
     /// `ZSTD_DCtx_reset(ZSTD_reset_session_only)`: abandon the frame in
-    /// progress; the next call starts a new one. Buffers are kept.
+    /// progress; the next call starts a new one. Buffers are kept. A
+    /// `prefix` serves one frame: if that frame was started, whatever became
+    /// of it, the prefix goes with it (the caller may free it); if no input
+    /// was taken yet, it stays for the first frame.
     pub fn reset(s: *DecompressStream) void {
+        if (s.stage != .init) s.d.options.prefix_once = null;
         s.stage = .init;
         s.no_forward_progress = 0;
     }
@@ -363,7 +362,10 @@ pub const DecompressStream = struct {
                     }
 
                     // single-pass shortcut: the whole frame is here and fits
-                    if (d.fparams.content_size) |fcs| if (d.fparams.frame_type != .skippable and oend - op >= fcs) {
+                    // (not when a part of the header came with an earlier
+                    // call: this input then starts inside the frame)
+                    const header_from_this_call = ip - istart == s.lh_size;
+                    if (d.fparams.content_size) |fcs| if (header_from_this_call and d.fparams.frame_type != .skippable and oend - op >= fcs) {
                         if (dec.findFrameCompressedSizeAdvanced(in.src[istart..iend], format)) |c_size| {
                             const n = try d.decompress(out.dst[op..oend], in.src[istart..][0..c_size]);
                             d.options.prefix_once = null; // consumed by that one frame, see above

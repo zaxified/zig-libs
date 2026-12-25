@@ -355,10 +355,10 @@ test "the single-pass shortcut needs room for exactly the content" {
     }
 }
 
-test "an RLE block over the block maximum: one-shot takes it, the stream does not" {
+test "an RLE block over the block maximum is refused, one-shot and streamed" {
     const f = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, @truncate((1025 << 3) | 3), @truncate(((1025 << 3) | 3) >> 8), @truncate(((1025 << 3) | 3) >> 16), 'r' };
     var out: [4096]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1025), try zstd.decompress(gpa, &out, &f));
+    try std.testing.expectError(error.CorruptionDetected, zstd.decompress(gpa, &out, &f));
     var s = try zstd.DecompressStream.init(gpa, .{});
     defer s.deinit();
     var o: zstd.OutBuffer = .{ .dst = &out };

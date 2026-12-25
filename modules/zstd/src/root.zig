@@ -766,6 +766,7 @@ test {
     _ = @import("zdict.zig");
     _ = @import("dict_golden_test.zig");
     _ = @import("sweep_enc_test.zig");
+    _ = @import("upstream160_test.zig");
 }
 
 /// Decode with std. std's own checksum verification is a TODO panic in the
