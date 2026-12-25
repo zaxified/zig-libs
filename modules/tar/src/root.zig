@@ -1721,6 +1721,10 @@ const Walk = struct {
 /// not walked.
 /// Stored paths are the given paths with any leading '/' trimmed. Linux-only
 /// (raw `statx`/`readlink` syscalls); the codec above stays portable.
+///
+/// A cancel of the task is not one of the skipped cases: the call ends with
+/// `error.ReadFailed` (or `WriteFailed` from `dst`), the destination holds an
+/// unfinished stream, and the request stays pending (`Io.recancel`).
 pub fn packDir(io: std.Io, gpa: Allocator, roots: []const []const u8, dst: *std.Io.Writer) PackDirError!PackStats {
     return packDirOptions(io, gpa, roots, dst, .{}) catch |e| switch (e) {
         error.LimitExceeded => unreachable, // no limit is set
@@ -1776,6 +1780,7 @@ pub fn packDirToPath(io: std.Io, gpa: Allocator, roots: []const []const u8, out_
     defer file.close(io);
     var wbuf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &wbuf);
+    errdefer if (fw.err) |e| if (e == error.Canceled) io.recancel();
     const stats = try packDir(io, gpa, roots, &fw.interface);
     try fw.interface.flush();
     return stats;
@@ -1817,7 +1822,11 @@ fn emitPath(io: std.Io, gpa: Allocator, tw: Writer, fs_path: []const u8, tar_nam
     }
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
-        const entry = (top.it.next(io) catch null) orelse {
+        const next = top.it.next(io) catch |e| switch (e) {
+            error.Canceled => return canceled(io),
+            else => null,
+        };
+        const entry = next orelse {
             top.dir.close(io);
             stack.items.len -= 1;
             continue;
@@ -1876,7 +1885,10 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
                 walk.have_dev = true;
             } else if (dev != walk.dev) return null; // a mount point: header only
         }
-        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch null;
+        return std.Io.Dir.cwd().openDir(io, fs_path, .{ .iterate = true }) catch |e| switch (e) {
+            error.Canceled => return canceled(io),
+            else => null,
+        };
     } else if (ifmt == linux.S.IFLNK) {
         var lbuf: [std.fs.max_path_bytes]u8 = undefined;
         const n = linux.readlink(pz, &lbuf, lbuf.len);
@@ -1894,7 +1906,8 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
         // and counted, instead of an entry padded with `size` zero bytes -- a
         // mode-000 sparse file of terabytes would otherwise be written out as
         // terabytes of zeros.
-        var f = std.Io.Dir.cwd().openFile(io, fs_path, .{}) catch {
+        var f = std.Io.Dir.cwd().openFile(io, fs_path, .{}) catch |e| {
+            if (e == error.Canceled) return canceled(io);
             stats.skipped += 1;
             return null;
         };
@@ -1917,6 +1930,7 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
             const n = fr.interface.stream(tw.dst, .limited64(left)) catch |e| switch (e) {
                 error.WriteFailed => return error.WriteFailed,
                 error.EndOfStream, error.ReadFailed => {
+                    if (fr.err) |read_err| if (read_err == error.Canceled) return canceled(io);
                     short = true;
                     break;
                 },
@@ -1934,6 +1948,13 @@ fn emitNode(io: std.Io, tw: Writer, fs_buf: *[std.fs.max_path_bytes]u8, fs_len: 
     }
     // other types (fifo/dev/socket) intentionally skipped
     return null;
+}
+
+/// A cancel met by the walk: it is delivered once and `PackDirError` has no
+/// name for it, so it goes back to the task.
+fn canceled(io: std.Io) error{ReadFailed} {
+    io.recancel();
+    return error.ReadFailed;
 }
 
 /// Narrow `writeHeader`'s error set for the best-effort packer.
@@ -4158,4 +4179,42 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
 
 test {
     _ = @import("sweep_test.zig");
+}
+
+const testkit = @import("testkit");
+
+test "packDir: a canceled walk fails instead of leaving entries out, and the cancel stays pending" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a", .data = "abc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/sub/b", .data = "def" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/tree", .{tmp.sub_path});
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try std.mem.print(&out_buf, ".zig-cache/tmp/{s}/out.tar.gz", .{tmp.sub_path});
+
+    const Body = struct {
+        fn pack(on: std.Io, dir: []const u8) !void {
+            var buf: [256]u8 = undefined;
+            var sink: std.Io.Writer.Discarding = .init(&buf);
+            try testing.expectError(error.ReadFailed, packDir(on, testing.allocator, &.{dir}, &sink.writer));
+        }
+        fn toPath(on: std.Io, dir: []const u8, dest: []const u8) !void {
+            try testing.expectError(error.WriteFailed, packDirToPath(on, testing.allocator, &.{dir}, dest));
+        }
+    };
+    // Every directory opened, listed and every file opened and read.
+    const Open = testkit.cancel.At("dirOpenDir");
+    for (0..2) |i| try Open.arrivesAt(i, false, Body.pack, .{ Open.io(), root });
+    const List = testkit.cancel.At("dirRead");
+    for (0..3) |i| try List.arrivesAt(i, false, Body.pack, .{ List.io(), root });
+    const File = testkit.cancel.At("dirOpenFile");
+    for (0..2) |i| try File.arrivesAt(i, false, Body.pack, .{ File.io(), root });
+    const Read = testkit.cancel.At("fileReadPositional");
+    for (0..2) |i| try Read.arrivesAt(i, false, Body.pack, .{ Read.io(), root });
+    const Write = testkit.cancel.At("fileWritePositional");
+    try Write.arrivesAt(0, false, Body.toPath, .{ Write.io(), root, out });
 }

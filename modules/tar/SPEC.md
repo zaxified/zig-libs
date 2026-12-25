@@ -140,6 +140,9 @@ not descended and not counted in `skipped`; GNU tar `--one-file-system`), `max_e
 (`root.zig`); stored names are the given paths (a root `../x` yields an escaping archive). The module has no
 extractor: path-escape checks belong to whoever extracts.
 
+A cancel is not a skipped entry: the walk ends with `ReadFailed` (`WriteFailed` for the file
+`packDirToPath` writes) and the request is put back (`io.recancel`); `PackDirError` has no name for it.
+
 ## Verification
 
 `scripts/modtest tar` (`zig build test-tar`); `zig build bench-tar` (needs go and cargo; tar-rs is built offline from the registry cache, one online `cargo build --release` in `tools/rust_bench` fills it); `zig build interop-tar` re-takes the Go
