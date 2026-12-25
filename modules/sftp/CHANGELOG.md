@@ -5,6 +5,32 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix (`serveParallel`, not released yet): a CLOSE or FSETSTAT
+  did not wait for a READ or WRITE of nothing at offset 0 or of the last offset
+  there is, so a client could have a file used after it was closed. READs and
+  WRITEs of one file also keep their order where the WRITE makes the file longer.
+  A cancelation while the file system is asked for a path is not lost.
+  `ParallelOptions.requests` counts as 1024 at most.
+  `Connection.release` closes files whose HANDLE had come and was not looked at.
+  `Connection.acquire` in one task beside `release` in another no longer fails
+  with `TooManyClients` while there is room.
+  `SharedChannelStream`: a cancelation waits for the rest of a packet;
+  `finish` has `BrokenTransport`; memory that runs out no longer leaves half a
+  packet in front of others; no look at the buffer another task reads into;
+  a client's keepalive is answered while a server's channel is shared.
+- **2026-12-25** — ADDITIVE: `SharedChannelStream`, a `ChannelStream` that one
+  task may read while others write, for `Connection` and `serveParallel` on a
+  channel of `ssh`. `gate`, `finish`.
+- **2026-12-25** — ADDITIVE: `Connection`: several tasks with a `Client` each
+  over one stream (`acquire`, `release`), one task that reads all answers.
+  Canceling one leaves the others alone; an error of the stream reaches all.
+  `Client` itself is as before. `Session.likewise`.
+- **2026-12-25** — ADDITIVE: `Server.serveParallel` serves requests side by side
+  (`ParallelOptions`: workers, requests, held): a slow READ of one file no
+  longer holds up the others, and requests for one file keep their order. For a
+  `FileSystem` that says `side_by_side`, as `DirectoryFs` does; new optional
+  functions `fileId` and `fileIdAt`. `serve` and `feed` are as before.
+  Fix: `Download.accept` after `hold` keeps the order of the octets of a chunk.
 - **2026-12-25** — Fix: the sink of `Client.download` and the source of
   `Client.upload` may use the same client, as the `interface` of a `FileWriter`
   or a `FileReader` does. Before, the transfer lost its answers and waited for

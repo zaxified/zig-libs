@@ -10,7 +10,8 @@
 //!                                             that talks on stdin and stdout
 //!   zig build interop-sftp -- --capture PATH  writes the exchange that
 //!                                             `src/replay_test.zig` replays
-//!   … -- --serve DIR [--read-only]            is our server for DIR on stdin
+//!   … -- --serve DIR [--read-only] [--parallel]
+//!                                             is our server for DIR on stdin
 //!                                             and stdout, for part 3 and by hand:
 //!                                             `sftp -D "<this program> --serve DIR"`
 //!
@@ -21,14 +22,17 @@
 //! Part 2 puts the module `ssh` in between: a real `sshd` on loopback as the
 //! user who runs this, its `sftp` subsystem, and `ChannelStream`. The point is
 //! the channel's window: an upload with more octets under way than the window
-//! holds, alone and with a download on the same channel at the same time.
+//! holds, alone and with a download on the same channel at the same time. Then
+//! `Connection` over `SharedChannelStream`: several tasks that send files up and
+//! down at once, through re-exchanges that both sides begin every few MiB.
 //! Without `/usr/sbin/sshd` this part says SKIP.
 //!
 //! Part 3 is our server: `/usr/bin/sftp` runs batches of commands against
 //! `--serve` of this program, and once over the module `ssh` as the server
 //! (`ServerConn`, `ChannelStream` over its channel). What came of it is looked
 //! at in the file system, and something outside of the served directory is
-//! reached for. Our own client makes every call against it as in part 1.
+//! reached for. Our own client makes every call against it as in part 1. All
+//! this also with `serveParallel`, over SSH with re-exchanges from both sides.
 //! Without `/usr/bin/sftp` this part says SKIP.
 //!
 //! Everything happens in a directory of its own under `.zig-cache/`, which is
@@ -71,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
     var capture: ?[]const u8 = null;
     var serve: ?[]const u8 = null;
     var read_only = false;
+    var parallel = false;
     var args = try init.minimal.args.iterateAllocator(gpa);
     defer args.deinit();
     _ = args.next();
@@ -83,9 +88,11 @@ pub fn main(init: std.process.Init) !void {
             serve = args.next() orelse return error.Usage;
         } else if (std.mem.eql(u8, arg, "--read-only")) {
             read_only = true;
+        } else if (std.mem.eql(u8, arg, "--parallel")) {
+            parallel = true;
         } else return error.Usage;
     }
-    if (serve) |path| return serveOn(gpa, io, path, read_only);
+    if (serve) |path| return serveOn(gpa, io, path, read_only, parallel);
 
     var random: [6]u8 = undefined;
     try io.randomSecure(&random);
@@ -98,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (capture) |path| return captureExchange(gpa, io, dir, path);
     try overPipes(gpa, io, dir, scratch, server orelse default_server);
+    try severalOverPipes(gpa, io, dir, &.{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", server orelse default_server });
     if (server != null) return;
     const user = init.environ_map.get("USER") orelse init.environ_map.get("LOGNAME") orelse {
         std.debug.print("SKIP over ssh and our server: neither USER nor LOGNAME is set\n", .{});
@@ -221,6 +229,61 @@ fn thereAndBack(io: Io, c: *sftp.Client, dir: Io.Dir, name: []const u8, len: usi
     try sink.writer.flush();
     try expect(sink.len == len, "the sink has them all");
     try expect(std.mem.eql(u8, &want, &sink.hash.finalResult()), "the downloaded file has the hash of the source");
+}
+
+const at_once = 8;
+
+/// A file of its own up and down, and what else a task may ask meanwhile.
+fn oneOfSeveral(io: Io, connection: *sftp.Connection, dir: Io.Dir, i: usize, len: usize) anyerror!void {
+    const c = try connection.acquire();
+    defer connection.release(c);
+    var name_buf: [32]u8 = undefined;
+    const name = try std.mem.print(&name_buf, "several{d}", .{i});
+    var source_buf: [4096]u8 = undefined;
+    var source: Noise = .init(len, &source_buf);
+    source.prng = .init(i);
+    try expect(try c.uploadFile(name, &source.reader, .{}, .{}) == len, "all octets are uploaded");
+    try expect((try c.stat(name)).size == len, "stat between transfers of others");
+    const want = source.hash.finalResult();
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, name)), "the file of each task arrives whole");
+    // Once in one go, once as a stream.
+    var sink_buf: [4096]u8 = undefined;
+    var sink: Hashing = .init(&sink_buf);
+    try expect(try c.downloadFile(name, &sink.writer, .{}) == len, "all octets are downloaded");
+    try sink.writer.flush();
+    try expect(std.mem.eql(u8, &want, &sink.hash.finalResult()), "and comes back whole");
+    const file = try c.open(name, .{ .read = true }, .{});
+    var ahead: [256 * 1024]u8 = undefined;
+    var reader: sftp.FileReader = undefined;
+    try reader.init(c, file, &ahead, .{});
+    defer reader.deinit();
+    var again: Hashing = .init(&sink_buf);
+    try expect(try reader.interface.streamRemaining(&again.writer) == len, "a FileReader has all octets");
+    try again.writer.flush();
+    try expect(std.mem.eql(u8, &want, &again.hash.finalResult()), "and they are right");
+    try c.close(file);
+}
+
+/// Many at once over one connection.
+fn several(gpa: Allocator, io: Io, r: *Io.Reader, w: *Io.Writer, dir: Io.Dir, len: usize) !void {
+    var connection: sftp.Connection = undefined;
+    try connection.init(gpa, io, r, w, .{});
+    defer connection.deinit();
+    var tasks: [at_once]Io.Future(anyerror!void) = undefined;
+    var n: usize = 0;
+    defer for (tasks[0..n]) |*t| t.cancel(io) catch {};
+    while (n < tasks.len) : (n += 1) tasks[n] = try io.concurrent(oneOfSeveral, .{ io, &connection, dir, n, len + n * 1001 });
+    for (&tasks) |*t| t.await(io) catch |err| {
+        std.debug.print("a task: {t}, the connection: {?t}\n", .{ err, connection.err });
+        return err;
+    };
+}
+
+fn severalOverPipes(gpa: Allocator, io: Io, dir: Io.Dir, argv: []const []const u8) !void {
+    const p = try Piped.start(gpa, io, argv, dir);
+    try several(gpa, io, &p.r.interface, &p.w.interface, dir, big / at_once);
+    try p.stop(gpa, io);
+    std.debug.print("ok   {d} tasks at once on one connection, {d} MiB up and twice down\n", .{ at_once, big >> 20 });
 }
 
 fn overPipes(gpa: Allocator, io: Io, dir: Io.Dir, scratch: []const u8, server: []const u8) !void {
@@ -581,7 +644,7 @@ fn overSsh(gpa: Allocator, io: Io, dir: Io.Dir, user: []const u8) !void {
         "-o",               "UsePAM=no",                                                             "-o",   "StrictModes=no",
         "-o",               "PidFile=none",                                                          "-o",   "PasswordAuthentication=no",
         "-o",               try arena.print("AuthorizedKeysFile={s}.pub", .{client_key}),            "-o",   "KbdInteractiveAuthentication=no",
-        "-o",               try arena.print("Subsystem=sftp {s} -d {s}", .{ default_server, root }),
+        "-o",               try arena.print("Subsystem=sftp {s} -d {s}", .{ default_server, root }), "-o",   "RekeyLimit=5M",
     }, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
 
@@ -620,7 +683,8 @@ fn overSsh(gpa: Allocator, io: Io, dir: Io.Dir, user: []const u8) !void {
         std.debug.print("channel: {?t}\n", .{cs.err});
         return err;
     };
-    defer c.deinit();
+    var c_there = true;
+    defer if (c_there) c.deinit();
 
     // More under way than the window holds: the last octets of the pipeline
     // can leave only when the server has taken in the first and said so, and
@@ -638,6 +702,33 @@ fn overSsh(gpa: Allocator, io: Io, dir: Io.Dir, user: []const u8) !void {
 
     try bothWays(gpa, io, &c, dir, under_way);
     std.debug.print("ok   up and down at once on one channel\n", .{});
+    c.deinit();
+    c_there = false;
+    try session.sendEof();
+    try session.drain();
+
+    // On the same connection, a new channel for several tasks.
+    var second: ssh.connection.Session = try .open(&t, gpa, .{});
+    defer second.deinit();
+    try second.subsystem("sftp");
+    t.rekey_limit_bytes = 3 << 20;
+    const before = t.kex_count;
+    var shared: sftp.SharedChannelStream(ssh.connection.Session) = undefined;
+    try shared.init(gpa, io, &second, &cr, &cw);
+    const all = several(gpa, io, &shared.reader, &shared.writer, dir, 4 << 20);
+    all catch std.debug.print("channel: {?t}\n", .{shared.err});
+    shared.finish() catch |err| {
+        try all;
+        return err;
+    };
+    try all;
+    const exchanges = t.kex_count - before;
+    try expect(exchanges >= 10, "the keys are exchanged again and again");
+    // The channel is ours again.
+    try second.sendEof();
+    try second.drain();
+    try expect(second.exitStatus() == 0, "the server ends well");
+    std.debug.print("ok   {d} tasks at once on one channel, 32 MiB up and twice down, {d} key exchanges\n", .{ at_once, exchanges });
 }
 
 /// Passes writes on and looks at what the channel put aside meanwhile.
@@ -713,7 +804,7 @@ fn bothWays(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, under_way: u32
 
 // ── part 3: our server ──────────────────────────────────────────────────────
 
-fn serveOn(gpa: Allocator, io: Io, path: []const u8, read_only: bool) !void {
+fn serveOn(gpa: Allocator, io: Io, path: []const u8, read_only: bool, parallel: bool) !void {
     var root = try Io.Dir.cwd().openDir(io, path, .{});
     defer root.close(io);
     var fs: sftp.DirectoryFs = try .init(gpa, io, root, .{ .read_only = read_only });
@@ -723,6 +814,7 @@ fn serveOn(gpa: Allocator, io: Io, path: []const u8, read_only: bool) !void {
     var wbuf: [64 * 1024]u8 = undefined;
     var r = Io.File.stdin().readerStreaming(io, &rbuf);
     var w = Io.File.stdout().writerStreaming(io, &wbuf);
+    if (parallel) return server.serveParallel(io, &r.interface, &w.interface, .{});
     try server.serve(&r.interface, &w.interface);
 }
 
@@ -784,7 +876,25 @@ fn ourServer(gpa: Allocator, io: Io, scratch_dir: Io.Dir, scratch: []const u8) !
         std.debug.print("ok   our client against our server: every call, sizes, 64 MiB\n", .{});
     }
 
+    {
+        try scratch_dir.createDir(io, "ours-parallel", .default_dir);
+        var dir = try scratch_dir.openDir(io, "ours-parallel", .{});
+        defer dir.close(io);
+        const argv = [_][]const u8{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", program, "--serve", ".", "--parallel" };
+        const p = try Piped.start(gpa, io, &argv, dir);
+        var c: sftp.Client = try .init(gpa, &p.r.interface, &p.w.interface, .{});
+        defer c.deinit();
+        try everyCall(gpa, io, &c, dir, scratch, .ours);
+        for ([_]usize{ 0, 1, 261120, 261121, 1_000_003, big }) |len| try thereAndBack(io, &c, dir, "sizes", len, .{});
+        try resume_(io, &c, dir);
+        try p.stop(gpa, io);
+        std.debug.print("ok   our client against our server side by side: the same\n", .{});
+        try severalOverPipes(gpa, io, dir, &argv);
+    }
+
     const command = try arena.print("{s} --serve {s}", .{ program, "served" });
+    try sftpRun(gpa, io, scratch_dir, here, "pipes-parallel", &.{ "-D", try arena.print("{s} --parallel", .{command}) });
+    std.debug.print("ok   OpenSSH's sftp against our server side by side, through pipes\n", .{});
     try sftpRun(gpa, io, scratch_dir, here, "pipes", &.{ "-D", command });
     std.debug.print("ok   OpenSSH's sftp against our server, through pipes\n", .{});
 
@@ -798,8 +908,10 @@ fn ourServer(gpa: Allocator, io: Io, scratch_dir: Io.Dir, scratch: []const u8) !
     try expect((try pipes.statFile(io, "served/moved", .{})).permissions.toMode() & 0o777 == 0o640, "a read-only server changes no mode");
     std.debug.print("ok   the same read-only\n", .{});
 
-    try overOurSsh(gpa, io, scratch_dir, here);
-    std.debug.print("ok   OpenSSH's sftp against our server, over the ssh module as the server\n", .{});
+    for ([_]bool{ false, true }) |parallel| {
+        const exchanges = try overOurSsh(gpa, io, scratch_dir, here, parallel);
+        std.debug.print("ok   OpenSSH's sftp against our server{s}, over the ssh module as the server, {d} key exchanges\n", .{ if (parallel) " side by side" else "", exchanges });
+    }
 }
 
 /// Lays out `name/`, a served directory with traps and a local one, runs the
@@ -916,11 +1028,12 @@ const OneKey = struct {
     }
 };
 
-fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !void {
-    var dir = try layOut(gpa, io, scratch_dir, here, "ssh-server");
+fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8, parallel: bool) !usize {
+    const place = if (parallel) "ssh-server-parallel" else "ssh-server";
+    var dir = try layOut(gpa, io, scratch_dir, here, place);
     defer dir.close(io);
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const key_path = try std.mem.print(&path_buf, "{s}/ssh-server/key", .{here});
+    const key_path = try std.mem.print(&path_buf, "{s}/{s}/key", .{ here, place });
     try keygen(io, key_path);
     var pub_buf: [1024]u8 = undefined;
     var words = std.mem.tokenizeAny(u8, try dir.readFile(io, "key.pub", &pub_buf), " \n");
@@ -947,7 +1060,8 @@ fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !vo
             "/usr/bin/setpriv", "--pdeathsig",                  "KILL",               "--",                             "/usr/bin/sftp",      "-b",                "batch",
             "-F",               "/dev/null",                    "-P",                 port,                             "-i",                 "key",               "-o",
             "BatchMode=yes",    "-o",                           "IdentitiesOnly=yes", "-o",                             "IdentityAgent=none", "-o",                "StrictHostKeyChecking=no",
-            "-o",               "UserKnownHostsFile=/dev/null", "-o",                 "GlobalKnownHostsFile=/dev/null", "-o",                 "ConnectTimeout=20", "somebody@127.0.0.1",
+            "-o",               "UserKnownHostsFile=/dev/null", "-o",                 "GlobalKnownHostsFile=/dev/null", "-o",                 "ConnectTimeout=20", "-o",
+            "RekeyLimit=1M",    "somebody@127.0.0.1",
         },
         .cwd = .{ .dir = dir },
         .stdin = .ignore,
@@ -959,6 +1073,7 @@ fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !vo
     var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&fds, 30_000) == 0) return error.PeerNeverConnected;
     const stream = try listener.accept(io);
+    var exchanges: usize = 0;
     {
         defer stream.close(io);
         var rbuf: [64 * 1024]u8 = undefined;
@@ -967,6 +1082,7 @@ fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !vo
         var w = stream.writer(io, &wbuf);
         var t = try ssh.server.accept(&r.interface, &w.interface, gpa, .{ .host_keys = &host_keys });
         defer t.deinit();
+        t.rekey_limit_bytes = 1536 << 10;
         var conn = try ssh.serverconn.newServerConn(&t, gpa, .{ .authorized_key = .{ .ctx = &auth, .checkFn = OneKey.check } }, .{});
         defer conn.deinit();
         var served = false;
@@ -987,11 +1103,23 @@ fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !vo
                 defer server.deinit();
                 var cr: [32 * 1024]u8 = undefined;
                 var cw: [32 * 1024]u8 = undefined;
-                var cs: sftp.ChannelStream(ssh.serverconn.Channel) = .init(channel, &cr, &cw);
-                server.serve(&cs.reader, &cs.writer) catch |err| {
-                    std.debug.print("serve: {t}, channel: {?t}\n", .{ err, cs.err });
-                    return err;
-                };
+                if (parallel) {
+                    var cs: sftp.SharedChannelStream(ssh.serverconn.Channel) = undefined;
+                    try cs.init(gpa, io, channel, &cr, &cw);
+                    server.serveParallel(io, &cs.reader, &cs.writer, .{}) catch |err| {
+                        std.debug.print("serveParallel: {t}, channel: {?t}\n", .{ err, cs.err });
+                        cs.finish() catch {};
+                        return err;
+                    };
+                    try cs.finish();
+                } else {
+                    var cs: sftp.ChannelStream(ssh.serverconn.Channel) = .init(channel, &cr, &cw);
+                    server.serve(&cs.reader, &cs.writer) catch |err| {
+                        std.debug.print("serve: {t}, channel: {?t}\n", .{ err, cs.err });
+                        return err;
+                    };
+                }
+                exchanges = t.kex_count - 1;
                 try channel.exit(0);
                 try channel.close();
                 served = true;
@@ -1003,6 +1131,8 @@ fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !vo
     }
     try sftpEnded(io, dir, "log", try child.wait(io));
     try inspect(gpa, io, dir);
+    try expect(exchanges >= 5, "the keys are exchanged again and again");
+    return exchanges;
 }
 
 // ── the capture ─────────────────────────────────────────────────────────────

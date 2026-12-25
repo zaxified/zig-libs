@@ -3674,7 +3674,7 @@ pub const Transport = struct {
     userauth_done: bool = false,
     /// A key re-exchange failed with `error.KexFailed`: nothing more is sent
     /// or received under the keys that were to be replaced. `sendPacket`,
-    /// `sendPacketUnflushed`, `recvPacket` (queued packets too), `rekey` and
+    /// `sendPacketUnflushed`, `recvPacket` and `recvSome` (queued packets too), `rekey` and
     /// `sendUnimplemented` return `error.KexFailed` from then on; only
     /// `sendDisconnect` still writes.
     dead: bool = false,
@@ -3788,55 +3788,67 @@ pub const Transport = struct {
     /// SSH_MSG_DISCONNECT is returned:
     /// what it means is the caller's to decide.
     pub fn recvPacket(t: *Transport, buf: []u8) TransportError!Packet {
-        while (true) {
-            if (t.dead) return error.KexFailed;
-            if (t.pending_head < t.pending.items.len) return t.popPending(buf);
-            if (t.wantsRekey()) {
-                try t.rekey();
-                continue; // the exchange may have queued packets
-            }
-            const seq = t.read_cipher.sequenceNumber();
-            const pkt = try readPacket(t.reader, &t.read_cipher, buf);
-            t.noteTraffic(pkt.payload.len);
-            t.last_recv_seq = seq;
-            switch (msgType(pkt)) {
-                @backingInt(messages.MessageType.SSH_MSG_IGNORE),
-                @backingInt(messages.MessageType.SSH_MSG_DEBUG),
-                => continue,
-                @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED) => {
-                    var c = SliceReader{ .b = pkt.payload[1..] };
-                    t.peer_unimplemented = c.uint32() catch null;
-                    continue;
-                },
-                @backingInt(messages.MessageType.SSH_MSG_KEXINIT) => {
-                    if (t.refuse_peer_rekey) {
-                        try t.sendUnimplemented(seq);
-                        continue;
-                    }
-                    const gpa = t.gpa orelse return error.ProtocolError;
-                    const peer = try gpa.dupe(u8, pkt.payload);
-                    defer gpa.free(peer);
-                    t.kexRound(peer, null) catch |err| return t.latchFailure(err);
-                    continue;
-                },
-                else => |n| {
-                    if (isKexMessage(n)) {
-                        // While a re-exchange is refused, the peer may have
-                        // sent its guessed first packet behind the KEXINIT
-                        // (§7): refused the same way, as `sshd` does.
-                        if (!t.refuse_peer_rekey) return error.ProtocolError; // outside an exchange
-                        try t.sendUnimplemented(seq);
-                        continue;
-                    }
-                    if (!isRecognized(n)) {
-                        try t.sendUnimplemented(seq);
-                        continue;
-                    }
-                    t.noteUserauthSuccess(n);
-                    return pkt;
-                },
-            }
+        while (true) if (try t.recvSome(buf)) |pkt| return pkt;
+    }
+
+    /// `recvPacket` that comes back after one packet, whoever it was for: null
+    /// when the transport layer has seen to it (a re-exchange included). For a
+    /// caller that shares the transport under a lock of its own and must not
+    /// hold it while there is nothing to read: with an octet at `reader`, or
+    /// `hasPending`, this waits only for the rest of what has begun.
+    pub fn recvSome(t: *Transport, buf: []u8) TransportError!?Packet {
+        if (t.dead) return error.KexFailed;
+        if (t.pending_head < t.pending.items.len) return try t.popPending(buf);
+        if (t.wantsRekey()) {
+            try t.rekey();
+            return null; // the exchange may have queued packets
         }
+        const seq = t.read_cipher.sequenceNumber();
+        const pkt = try readPacket(t.reader, &t.read_cipher, buf);
+        t.noteTraffic(pkt.payload.len);
+        t.last_recv_seq = seq;
+        switch (msgType(pkt)) {
+            @backingInt(messages.MessageType.SSH_MSG_IGNORE),
+            @backingInt(messages.MessageType.SSH_MSG_DEBUG),
+            => return null,
+            @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED) => {
+                var c = SliceReader{ .b = pkt.payload[1..] };
+                t.peer_unimplemented = c.uint32() catch null;
+                return null;
+            },
+            @backingInt(messages.MessageType.SSH_MSG_KEXINIT) => {
+                if (t.refuse_peer_rekey) {
+                    try t.sendUnimplemented(seq);
+                    return null;
+                }
+                const gpa = t.gpa orelse return error.ProtocolError;
+                const peer = try gpa.dupe(u8, pkt.payload);
+                defer gpa.free(peer);
+                t.kexRound(peer, null) catch |err| return t.latchFailure(err);
+                return null;
+            },
+            else => |n| {
+                if (isKexMessage(n)) {
+                    // While a re-exchange is refused, the peer may have
+                    // sent its guessed first packet behind the KEXINIT
+                    // (§7): refused the same way, as `sshd` does.
+                    if (!t.refuse_peer_rekey) return error.ProtocolError; // outside an exchange
+                    try t.sendUnimplemented(seq);
+                    return null;
+                }
+                if (!isRecognized(n)) {
+                    try t.sendUnimplemented(seq);
+                    return null;
+                }
+                t.noteUserauthSuccess(n);
+                return pkt;
+            },
+        }
+    }
+
+    /// Whether packets that came during a re-exchange wait for `recvPacket`.
+    pub fn hasPending(t: *const Transport) bool {
+        return t.pending_head < t.pending.items.len;
     }
 
     fn noteUserauthSuccess(t: *Transport, n: u8) void {
@@ -6473,6 +6485,40 @@ test "recvPacket answers an unrecognized message number with SSH_MSG_UNIMPLEMENT
     const reply = try readPacket(&rr, &c, &rbuf);
     try t.expectEqualSlices(u8, &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 0 }, reply.payload);
     try t.expectError(error.EndOfStream, readPacket(&rr, &c, &rbuf));
+}
+
+test "recvSome comes back after every packet, also one that is not for the layer above" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var wire: [512]u8 = undefined;
+    const framed = try framePlain(&wire, &.{
+        &[_]u8{@backingInt(messages.MessageType.SSH_MSG_IGNORE)},
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_DEBUG), 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 9 },
+        &[_]u8{ 254, 1 }, // answered
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF), 0, 0, 0, 0 },
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), 0, 0, 0, 0 },
+    });
+    var r: std.Io.Reader = .fixed(framed);
+    var sink_buf: [128]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    var tr = Transport.init(&r, &sink);
+    tr.gpa = gpa;
+    defer tr.deinit();
+    var buf: [64]u8 = undefined;
+    for (0..4) |_| try t.expectEqual(null, try tr.recvSome(&buf));
+    try t.expect(sink.buffered().len != 0);
+    try t.expectEqual(@as(u8, @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF)), (try tr.recvSome(&buf)).?.payload[0]);
+    try t.expect(!tr.hasPending());
+    const p = try gpa.dupe(u8, &[_]u8{ 94, 0, 0, 0, 0 });
+    try tr.pending.append(gpa, .{ .payload = p, .seq = 17 });
+    tr.pending_bytes += p.len;
+    // Before what is on the wire.
+    try t.expect(tr.hasPending());
+    try t.expectEqual(@as(u8, 94), (try tr.recvSome(&buf)).?.payload[0]);
+    try t.expect(!tr.hasPending());
+    try t.expectEqual(@as(u8, @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE)), (try tr.recvSome(&buf)).?.payload[0]);
+    try t.expectError(error.EndOfStream, tr.recvSome(&buf));
 }
 
 test "recvPacket refuses key-exchange messages outside an exchange" {

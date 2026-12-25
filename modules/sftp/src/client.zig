@@ -62,8 +62,9 @@ pub const TransferOptions = struct {
     }
 };
 
-/// One owner, one call at a time: no lock and no thread of its own. Several
-/// transfers at once are made of `Session`, `Download` and `Upload`.
+/// One owner, one call at a time: no lock and no thread of its own. For several
+/// tasks there is `Connection`, which has a client for each; several transfers
+/// at once in one task are made of `Session`, `Download` and `Upload`.
 ///
 /// **Waiting.** Every call waits for its answer, and a call that finds no
 /// place for its request, because abandoned ones (`error.Stopped`, a failed

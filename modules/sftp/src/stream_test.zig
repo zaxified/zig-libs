@@ -697,3 +697,21 @@ test "file data behind the last offset there is, and a writer that was closed" {
     try c.close(f);
     try testing.expectEqual(@as(?sftp.stream.Error, error.Closed), w.finish());
 }
+
+test "a chunk whose first octets were held is given to the sink in order" {
+    var b: Bench = undefined;
+    try b.init(.{});
+    defer b.deinit();
+    const s = &b.client.session;
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: sftp.Download = try .init(gpa, s, try .from("h"), .{ .length = 6, .chunk = 6, .requests = 1 });
+    defer d.deinit();
+    try d.pump(s, b.client.writer);
+    try d.hold(.{ .id = d.ring[0].id.?, .context = 0, .kind = .read, .response = .{ .data = "abc" } });
+    try d.pump(s, b.client.writer);
+    // `settle` has not been called.
+    try d.accept(.{ .id = d.ring[0].id.?, .context = 0, .kind = .read, .response = .{ .data = "def" } }, &out.writer);
+    try testing.expectEqualStrings("abcdef", out.written());
+    try testing.expectEqual(.complete, d.outcome);
+}
