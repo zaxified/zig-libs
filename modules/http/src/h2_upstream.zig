@@ -290,8 +290,6 @@ pub const Pool = struct {
             defer p.releaseShared(shared);
             const refused = err == error.StreamReset and !written;
             if (!isDeadSession(err) and !refused) return err;
-            // That was this task's own cancelation: it goes no further.
-            if (err == error.WriteFailed and shared.hs.writeCanceled()) return error.Canceled;
             if (written and !parts.method.isRepeatable(parts.headers)) return switch (err) {
                 error.ConnectionClosed, error.WriteFailed => error.RequestLost,
                 else => err,
@@ -320,10 +318,16 @@ pub const Pool = struct {
     fn completeOr(p: *Pool, call: Call, refused: *bool) Error!h2_client.Response {
         const shared = call.shared;
         shared.sync.lock();
-        const res = shared.hs.session.awaitResponseCapped(call.sid, call.max_body orelse shared.hs.session.max_response_body_bytes);
-        if (res) |_| {} else |err| {
-            refused.* = err == error.StreamRefused or
-                err == error.StreamReset and shared.hs.session.last_reset_code == .refused_stream;
+        const res = res: {
+            // Once its head is here the backend did look at it, whatever it says.
+            _ = shared.hs.session.awaitHead(call.sid) catch |err| {
+                refused.* = err == error.StreamRefused or
+                    err == error.StreamReset and shared.hs.session.last_reset_code == .refused_stream;
+                break :res err;
+            };
+            break :res shared.hs.session.awaitResponseCapped(call.sid, call.max_body orelse shared.hs.session.max_response_body_bytes);
+        };
+        if (res) |_| {} else |_| {
             // Canceled, or without memory: the backend hears that nobody waits.
             shared.hs.session.cancel(call.sid, .cancel);
         }
@@ -621,7 +625,9 @@ pub const Pool = struct {
 
         // Cold/retired: dial under the per-entry dial lock (other backends
         // and the global pool lock stay free during the connect).
-        entry.dial_mutex.lockUncancelable(p.io());
+        // As long as another call's connect takes, which this one's cancelation ends
+        // here and not there.
+        try entry.dial_mutex.lock(p.io());
         defer entry.dial_mutex.unlock(p.io());
 
         // Re-check: someone may have dialed while we waited for the lock.

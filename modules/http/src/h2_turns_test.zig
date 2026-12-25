@@ -1152,6 +1152,25 @@ pub const Deaf = struct {
         return error.TestTimedOut;
     }
 
+    /// Leave no room in a client's socket, whose server does not read.
+    pub fn fill(d: *Deaf, client: std.Io.net.Stream) !void {
+        if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+        const linux = std.os.linux;
+        const junk: [4096]u8 = @splat(0);
+        var still: usize = 0;
+        while (still < 50) {
+            const rc = linux.sendto(client.socket.handle, &junk, junk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+            switch (linux.errno(rc)) {
+                .SUCCESS => still = 0,
+                .AGAIN => {
+                    still += 1;
+                    try d.io.sleep(.fromMilliseconds(1), .awake);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+
     /// Until the client's writing on `sync` stands still: its socket is full.
     pub fn waitStuck(d: *Deaf, sync: *Session.Sync) !void {
         var last: u64 = 0;
@@ -1239,7 +1258,7 @@ test "turns: h2_upstream.Pool makes the calls again that waited behind a cancele
         try server.waitLater(3);
         for ([_]*std.Io.Future(anyerror!u16){ &get, &post, &streamed }) |f| try testing.expectEqual(200, try f.await(io));
         // Not a WriteFailed that `begin` would take for a dead connection.
-        try testing.expectError(if (in_begin) error.Canceled else error.WriteFailed, canceled);
+        try testing.expectError(error.Canceled, canceled);
         try testing.expectEqual(2, pool.dialCount());
         try testing.expectEqual(1, server.first.load(.acquire));
         try testing.expectEqual(3, server.later.load(.acquire));
@@ -1562,6 +1581,13 @@ const Link = struct {
         l.limit = l.got.items.len + l.pending + n;
     }
 
+    /// Take what comes.
+    fn free(l: *Link) void {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        l.limit = std.math.maxInt(usize);
+    }
+
     /// Until a write waits, with all taken that may be.
     fn waitHeld(l: *Link) !void {
         for (0..patience_ms) |_| {
@@ -1749,7 +1775,7 @@ test "turns: h2_upstream.Pool does not make a request again that the server may 
         // of the upload's next piece, in one turn with the order.
         l.allow(try all.waitStaged() + 100);
         try l.waitHeld();
-        try testing.expectError(error.WriteFailed, up.cancel(io));
+        try testing.expectError(error.Canceled, up.cancel(io));
         const got = order.await(io);
         try testing.expectEqual(1, try l.orders());
         if (m == .post) {
@@ -2162,4 +2188,283 @@ test "turns: reads of octets that are here wait once for a turn that stands stil
     try r.takeUntil(&up.done);
     // One wait for each would be five times that.
     try testing.expect(took < reads);
+}
+
+/// Lets a call go that would never return, and says so.
+pub const Rescue = struct {
+    late: std.atomic.Value(bool) = .init(false),
+    task: std.Io.Future(void) = undefined,
+
+    /// Longer than a call on its way out may take, on a busy machine too.
+    const wait_ms = 10_000;
+
+    pub fn start(r: *Rescue, io: std.Io, ctx: anytype, comptime letGo: fn (@TypeOf(ctx)) void) !void {
+        r.* = .{};
+        r.task = try io.concurrent(struct {
+            fn run(rescue: *Rescue, i: std.Io, c: @TypeOf(ctx)) void {
+                i.sleep(.fromMilliseconds(wait_ms), .awake) catch return;
+                rescue.late.store(true, .release);
+                letGo(c);
+            }
+        }.run, .{ r, io, ctx });
+    }
+
+    pub fn wasLate(r: *Rescue, io: std.Io) bool {
+        r.task.cancel(io);
+        return r.late.load(.acquire);
+    }
+};
+
+/// The head of a response whose body follows, and two octets of that.
+const begun_answer = [_]u8{ 0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88 };
+const two_octets = [_]u8{ 0, 0, 2, 0, 0, 0, 0, 0, 1, 'y', 'y' };
+
+test "turns: whoever ends a call of h2_upstream.Pool returns, also when the server takes nothing" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Way = enum { canceled, left_to_it, finish, tunnel, close };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("{t}\n", .{way});
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[0];
+        var rescue: Rescue = undefined;
+        switch (way) {
+            .canceled, .left_to_it => {
+                var get = try io.concurrent(Links.whole, .{ &all, .get, "/", null });
+                defer _ = get.cancel(io) catch {};
+                try waitDialed(&all, 1);
+                try all.waitReading(0);
+                if (way == .left_to_it) {
+                    const shared = all.pool.entries.items[0].current.?;
+                    shared.sync.lock();
+                    defer shared.sync.unlock();
+                    try shared.hs.session.conn.sendPing(&shared.hs.session.wire, @splat(1));
+                }
+                l.allow(0);
+                try rescue.start(io, l, Link.free);
+                try testing.expectError(error.Canceled, get.cancel(io));
+            },
+            .finish, .tunnel => {
+                const call = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/", .authority = "t" });
+                l.allow(0);
+                try rescue.start(io, l, Link.free);
+                if (way == .tunnel) all.pool.cancelTunnel(&call);
+                all.pool.finish(call);
+            },
+            .close => {
+                try all.order(.get, null);
+                l.allow(0);
+                try rescue.start(io, l, Link.free);
+                all.pool.deinit();
+                all.pool = .init(gpa, .{ .client = &all.client, .dialer = .{ .ctx = &all, .dialFn = Links.dial } });
+            },
+        }
+        try testing.expect(!rescue.wasLate(io));
+        try testing.expectEqual(0, all.pool.liveSessionCount());
+        try all.order(.get, null);
+        try testing.expectEqual(2, all.dialed);
+    }
+}
+
+test "turns: without room for one more task the reset of a canceled call is not written, and the connection ends" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    var get = try io.concurrent(Links.whole, .{ &all, .get, "/", null });
+    defer _ = get.cancel(io) catch {};
+    try waitDialed(&all, 1);
+    try all.waitReading(0);
+    threaded.concurrent_limit = .nothing;
+    const got = get.cancel(io);
+    threaded.concurrent_limit = .unlimited;
+    try testing.expectError(error.Canceled, got);
+    try testing.expectEqual(0, (try all.links[0].seen()).resets);
+    try testing.expectEqual(0, all.pool.liveSessionCount());
+}
+
+test "turns: a reader hears of the cancelation that ended the write of its credit" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Reads = struct {
+        fn run(p: *h2_upstream.Pool, call: *const h2_upstream.Call, whole: bool) anyerror!usize {
+            if (whole) {
+                var res = try p.complete(call.*);
+                defer res.deinit(gpa);
+                return res.body.len;
+            }
+            var one: [1]u8 = undefined;
+            return p.readBody(call, &one);
+        }
+    };
+    for ([_]bool{ false, true }) |whole| {
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[0];
+        const call = try all.pool.beginStream(Links.backend, .{ .method = .get, .path = "/", .authority = "t" });
+        defer if (!whole) all.pool.finish(call);
+        try l.say(&begun_answer);
+        _ = try all.pool.awaitHead(&call);
+        l.allow(0);
+        try l.say(&two_octets);
+        var reads = try io.concurrent(Reads.run, .{ &all.pool, &call, whole });
+        defer _ = reads.cancel(io) catch {};
+        try l.waitHeld();
+        try testing.expectError(error.Canceled, reads.cancel(io));
+    }
+}
+
+test "turns: a reset as refused behind the head of a response makes h2_upstream.Pool repeat nothing" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    var post = try io.concurrent(Links.whole, .{ &all, .post, "/order", null });
+    defer _ = post.cancel(io) catch {};
+    try waitDialed(&all, 1);
+    try all.links[0].waitHeads(1);
+    try all.links[0].say(&begun_answer ++ resetOf(1, .refused_stream));
+    // A second one would wait for its answer.
+    var rescue: Rescue = undefined;
+    try rescue.start(io, &all.links[0], struct {
+        fn end(l: *Link) void {
+            Link.ended(l);
+        }
+    }.end);
+    const got = post.await(io);
+    try testing.expect(!rescue.wasLate(io));
+    try testing.expectError(error.StreamReset, got);
+    try testing.expectEqual(1, try all.links[0].orders());
+}
+
+test "turns: a stream that only the server has ended is released with an end, not a reset" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    const l = &all.links[0];
+    const call = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/order", .authority = "t" });
+    defer all.pool.finish(call);
+    try l.say(answerTo(1, 200));
+    _ = try all.pool.awaitHead(&call);
+    {
+        call.shared.sync.lock();
+        defer call.shared.sync.unlock();
+        call.shared.hs.session.releaseEnding(call.sid);
+    }
+    try testing.expectEqual(0, all.streams());
+    const seen = try l.seen();
+    try testing.expectEqual(1, seen.orders);
+    try testing.expectEqual(0, seen.resets);
+}
+
+/// A backend whose connect takes until the test ends it.
+const SlowDial = struct {
+    io: std.Io,
+    dialing: std.atomic.Value(u32) = .init(0),
+    over: std.Io.Event = .unset,
+
+    fn dial(ctx: ?*anyopaque, _: h2_upstream.Backend) Links.Client.Error!*Links.Client.H2Session {
+        const d: *SlowDial = @ptrCast(@alignCast(ctx.?));
+        _ = d.dialing.fetchAdd(1, .acq_rel);
+        d.over.wait(d.io) catch return error.Canceled;
+        return error.ConnectFailed;
+    }
+
+    fn end(d: *SlowDial) void {
+        d.over.set(d.io);
+    }
+};
+
+test "turns: a call canceled while another one connects for it does not wait for that" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dialer: SlowDial = .{ .io = io };
+    var client = Links.Client.init(io, gpa, .{});
+    defer client.deinit();
+    var pool = h2_upstream.Pool.init(gpa, .{ .client = &client, .dialer = .{ .ctx = &dialer, .dialFn = SlowDial.dial } });
+    defer pool.deinit();
+    var c: Calls = .{ .pool = &pool, .backend = Links.backend };
+    var first = try io.concurrent(Calls.whole, .{ &c, .get, null });
+    defer _ = first.cancel(io) catch {};
+    while (dialer.dialing.load(.acquire) == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    var second = try io.concurrent(Calls.whole, .{ &c, .get, null });
+    defer _ = second.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(20), .awake); // until it waits
+    var rescue: Rescue = undefined;
+    try rescue.start(io, &dialer, SlowDial.end);
+    const got = second.cancel(io);
+    try testing.expect(!rescue.wasLate(io));
+    try testing.expectError(error.Canceled, got);
+    try testing.expectEqual(1, dialer.dialing.load(.acquire));
+}
+
+/// A client's socket that its server does not read.
+pub const FullSocket = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+
+    pub fn cut(s: *FullSocket) void {
+        s.stream.shutdown(s.io, .both) catch {};
+    }
+};
+
+test "turns: a full socket holds neither a canceled call nor the end of a session" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Client = Links.Client;
+    {
+        var server: Deaf = undefined;
+        try server.start(io);
+        defer server.stop();
+        var client = Client.init(io, gpa, .{});
+        defer client.deinit();
+        var pool = h2_upstream.Pool.init(gpa, .{ .client = &client });
+        defer pool.deinit();
+        var c: Calls = .{ .pool = &pool, .backend = .{ .host = "127.0.0.1", .port = server.port() } };
+        var get = try io.concurrent(Calls.whole, .{ &c, .get, null });
+        defer _ = get.cancel(io) catch {};
+        try server.waitFirst();
+        const shared = pool.entries.items[0].current.?;
+        try waitSync(io, &shared.sync, 0);
+        var socket: FullSocket = .{ .io = io, .stream = shared.hs.owned.?.stream };
+        try server.fill(socket.stream);
+        var rescue: Rescue = undefined;
+        try rescue.start(io, &socket, FullSocket.cut);
+        const got = get.cancel(io);
+        try testing.expect(!rescue.wasLate(io));
+        try testing.expectError(error.Canceled, got);
+        try testing.expectEqual(0, pool.liveSessionCount());
+    }
+    // A session with one owner, whose last words are a reset and a GOAWAY.
+    for ([_]bool{ false, true }) |reset| {
+        var server: Deaf = undefined;
+        try server.start(io);
+        defer server.stop();
+        var client = Client.init(io, gpa, .{});
+        defer client.deinit();
+        const hs = try client.connectH2c("127.0.0.1", server.port(), .{});
+        const sid = try hs.request(.get, "/", .{});
+        try server.waitFirst();
+        var socket: FullSocket = .{ .io = io, .stream = hs.owned.?.stream };
+        try server.fill(socket.stream);
+        var rescue: Rescue = undefined;
+        try rescue.start(io, &socket, FullSocket.cut);
+        if (reset) hs.session.cancel(sid, .cancel);
+        hs.close();
+        try testing.expect(!rescue.wasLate(io));
+    }
 }
