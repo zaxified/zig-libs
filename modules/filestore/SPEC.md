@@ -146,6 +146,10 @@ Three optional layers sit beside the raw-bytes/typed-JSON layer, all keyed off t
   for callers who never touch TTL/CAS. The lock file itself is never deleted (an empty per-key file
   persists once ever locked) — harmless, hidden from `list`, cheaper than a racy cleanup.
 
+## Cancelation
+
+A cancel interrupts neither a record-and-sidecar pair (`delete`, `eraseKind`, `sweep`, `putWithTTL` and `casPutBytes` once the key lock is held) nor the step after a rename. The wait for a key lock stays cancelable.
+
 ## Threat model / out of scope
 Path traversal via `kind`/`key` is the primary threat modeled: `segmentSafe` rejects any segment
 containing `/`, a leading dot, or `.`/`..`, checked on every public entry point, so a hostile/buggy
