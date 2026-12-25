@@ -16,9 +16,6 @@ const connection = @import("connection.zig");
 const real = @import("sim/real.zig");
 const duo = @import("sim/duo.zig");
 
-/// Set by hand to see where a needle lies.
-const loud = false;
-
 /// Each call is made once: it cannot be repeated on a connection.
 const P = sp.Probe(.{ .window = 768 * 1024, .repeats = 1 });
 const Pkeys = sp.Probe(.{ .window = 128 * 1024, .min_burn = burn.mask_burn });
@@ -50,8 +47,30 @@ fn callDeinit() void {
     c.deinit();
 }
 
+/// Zeros where a key is not there yet. `KeyRing` leaves those fields undefined, so they hold what was
+/// in that memory before, addresses and public data among it. Taken for needles, those octets were
+/// found again on the stack, in some runs and builds only (2026-12-25).
+fn blank(k: *keys.KeyRing) void {
+    if (!k.has(.write, .application)) {
+        @memset(std.mem.asBytes(&k.write), 0);
+        @memset(&k.write_secret, 0);
+    }
+    if (!k.has(.read, .application)) {
+        @memset(std.mem.asBytes(&k.read), 0);
+        @memset(std.mem.asBytes(&k.read_odd), 0);
+        @memset(&k.read_secret, 0);
+    }
+    const b = k.before orelse return;
+    for ([_]keys.Direction{ .read, .write }) |dir| {
+        if (!k.has(dir, .initial)) @memset(std.mem.asBytes(&b.initial[@backingInt(dir)]), 0);
+        if (!k.has(dir, .handshake)) @memset(std.mem.asBytes(&b.handshake[@backingInt(dir)]), 0);
+    }
+    if (!k.has(.read, .early) and !k.has(.write, .early)) @memset(std.mem.asBytes(&b.early), 0);
+}
+
 fn probe(comptime label: []const u8, comptime f: fn () void, before: ?*anyopaque) !void {
     const k = &c.keys;
+    blank(k);
     saved = undefined;
     @memset(std.mem.asBytes(&saved), 0);
     if (k.before) |b| {
@@ -65,11 +84,11 @@ fn probe(comptime label: []const u8, comptime f: fn () void, before: ?*anyopaque
     // The block of the early keys is in memory that is never given back, and wiped when it goes.
     const early: []const u8 = if (before) |b| @as([*]const u8, @ptrCast(b))[0..@sizeOf(@TypeOf(k.before.?.*))] else "";
     // As they are after the call, and as they were before it. What is not there yet or wiped already is all
-    // zeros, no needle: `quiet` keeps that from being told at each call.
+    // zeros, no needle: `blind_ok` keeps that from being told at each call.
     _ = P.run(label, f, .{}, &.{
         std.mem.asBytes(&saved),      early,           std.mem.asBytes(&k.write), std.mem.asBytes(&k.read),
         std.mem.asBytes(&k.read_odd), &k.write_secret, &k.read_secret,
-    }, .{ .burn = false, .residue = false, .quiet = !loud }) catch |err| {
+    }, .{ .burn = false, .residue = false, .blind_ok = true }) catch |err| {
         std.debug.print("STACKPROBE {s}: {t}\n", .{ label, err });
         return err;
     };

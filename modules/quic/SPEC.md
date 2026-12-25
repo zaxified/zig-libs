@@ -660,7 +660,8 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   packet number length in the header just unmasked and the verdict of the AEAD.
 - **Dead stack** (`connection_stackprobe_test.zig`, ReleaseFast): after each `receive`, `transmit`, `handleTimeout`, `event` and
   `deinit` of a connection through handshake, data and two key updates no key is found in the 768 KiB below; the same for each
-  function of `KeyRing`.
+  function of `KeyRing`. A key that is not installed yet is no needle: its fields are undefined until then, and what lay
+  in that memory (a connection ID) was once taken for one.
 - **No panic:** any datagram of up to two octets, every header with little behind it, every frame type with little or
   nonsense behind it, at every level (`nopanic_test.zig`). RFC 9001 appendix A goes through `receive`.
 
