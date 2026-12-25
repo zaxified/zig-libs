@@ -494,6 +494,11 @@ pub const Script = struct {
     }
 
     pub fn initTls(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void, tls: tlsserver.Config) !void {
+        return s.initAt(on, tls, 0);
+    }
+
+    /// At a port of the test's.
+    pub fn initAt(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void, tls: tlsserver.Config, at: u16) !void {
         s.* = .{ .on = on };
         var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
         try io.randomSecure(&seed);
@@ -504,7 +509,7 @@ pub const Script = struct {
         s.tls.quic = &quic_tls;
         s.apps[0] = .{ .s = s };
         s.group.init(gpa, io, &s.apps, .{
-            .address = .{ .ip4 = .loopback(0) },
+            .address = .{ .ip4 = .loopback(at) },
             .endpoint = .{ .connection = &s.config, .server = true, .max_connections = 64, .unix_at_zero = 0 },
             .close_code = code.no_error,
         }) catch |err| return switch (err) {

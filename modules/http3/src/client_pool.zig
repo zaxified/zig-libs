@@ -287,10 +287,10 @@ pub fn Pool(comptime E: type) type {
                     if (o.dialing == 0) p.giveUp(o, o.last_error);
                     return;
                 }
-                if (p.places.items.len >= p.settings.connections) {
-                    // For nobody, nothing is taken from others.
-                    return if (p.needed(o)) p.stall(o) else p.giveUp(o, o.last_error);
-                }
+                const full = p.places.items.len >= p.settings.connections;
+                // For nobody, nothing is taken from others, nor a place for which somebody waits.
+                if ((full or p.stalled) and !p.needed(o)) return p.giveUp(o, o.last_error);
+                if (full) return p.stall(o);
                 const at = o.at;
                 p.connect(o, &o.addresses[at]) catch |err| switch (err) {
                     error.Unreachable => {
@@ -336,7 +336,8 @@ pub fn Pool(comptime E: type) type {
             x.ring();
         }
 
-        /// There are as many as may be. The one that was idle for longest goes; when it has gone it is `o`'s turn.
+        /// There are as many as may be. The one that was idle for longest goes, or else the oldest attempt for which nobody
+        /// waits any more; when it has gone it is `o`'s turn.
         fn stall(p: *Self, o: *Origin) void {
             o.stalled = true;
             p.stalled = true;
@@ -348,6 +349,12 @@ pub fn Pool(comptime E: type) type {
                 if (pl.retired) return;
                 if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
             }
+            if (oldest == null) for (p.places.items) |pl| {
+                if (pl.up) continue;
+                if (pl.retired) return;
+                if (p.needed(pl.origin)) continue;
+                if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
+            };
             // Else its own attempt at an address that does not answer is in the way of the next one.
             if (oldest == null) for (p.places.items) |pl| if (pl.origin == o and !pl.up) {
                 oldest = pl;

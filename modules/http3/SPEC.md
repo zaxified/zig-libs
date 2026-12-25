@@ -439,8 +439,8 @@ those of each try.
 
 **The pool** (`client_pool.zig`). One connection for each pair of an origin and the place where it is served; requests
 beyond the server's stream limit wait for a free one, at most `max_waiting` in all. A connection goes after `idle_ms`
-without a request; at the limit of connections the one idle for longest goes, and an own attempt at an address that does
-not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one.
+without a request. At the limit of connections the one idle for longest goes; if there is none, the oldest attempt for which nobody waits
+any more; and else an own attempt at an address that does not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one.
 
 **Several addresses** (RFC 8305; `client_addresses.zig` has the order). The lookup's result is freed of what is there twice,
 sorted by RFC 6724, and then the families take turns, beginning with that of the best address: `std`'s lookup gives all of
@@ -449,7 +449,8 @@ never those of one family alone when there are others. One is tried after anothe
 has failed or this machine has no route to it; those before it go on. The first whose handshake is done has the requests, and the others are
 closed in the same moment: they would hold a place of `connections` for up to `handshake_ms`. A request that has gone over TCP
 meanwhile, or was canceled, does not end this: every address has its turn, or a server behind two silent ones would never lose its mark
-`late`. Only when `connections` is reached the rest is given up, for nobody. That an address did not
+`late`. Only when `connections` is reached the rest is given up, for nobody, and an attempt under way ends there for a request that
+needs its place. That an address did not
 answer is held against nobody, and what happened to it is not the reason of a failure that comes later. Which family won is
 not remembered: where a name has an IPv6 address that does not answer, each new connection comes 250 ms late (a port where
 nobody listens is no different: the engine does not hear of ICMP), and a ticket that serves once is spent on the first attempt, so
@@ -464,8 +465,15 @@ place, whoever offers it, sends the request over TCP to those addresses. They ar
 after the last and not only when that has failed. **The pool:** the list, its order and repeats left out, is part of the key
 (`client_addresses.Pin`). So a connection made with one serves requests with the same one, and none without; `http` lets it serve
 any list that has its peer. The stricter rule is for those who wait: they get whatever connection their origin makes next, and that may
-go to any address of the list. Who gives a new list each time gets a new connection each time. Marks of an
-offer are shared with everybody: a list where nobody answers over UDP costs the origin HTTP/3 for `broken_ms`.
+go to any address of the list. Who gives a new list each time gets a new connection each time.
+
+*Marks* (`alt_svc.Why`, below) of an offer are kept for each origin and list apart, and apart from the mark for the addresses that
+are looked up. So a list where nobody answers over UDP, or where a 421 comes from, sends requests with this list over TCP for `broken_ms`,
+and no others; a connection to a list that comes up, or answers, lifts the mark of that list and no other; and a mark
+for the looked-up addresses does not keep a list from HTTP/3, because it says nothing about addresses that were never tried.
+That holds for its 421, too: another address may be another server. What is shared is the offer itself, and its end by
+`Alt-Svc: clear`, which the origin says over TLS wherever it is reached. As many marks are kept as `max_origins`, 48 octets each; behind them
+the oldest goes, and its list is tried once more.
 
 **Who waits behind a connection that ends.** However it ends (GOAWAY, idle, room for another one, the server's close, loss),
 one function, `Pool.leave`, takes it from those who wait. They go back to "a connection is being made", with the clocks of
@@ -516,7 +524,7 @@ meanwhile. The mark remembers why (`alt_svc.Why`), because a handshake is not ye
 |---|---|---|
 | `late` | no connection within `fallback_ms` or `connect_timeout_ms` | a connection that stands |
 | `failed` | no address could be connected to; three connections in a row of no use (above); a request that the server did not begin with twice (it goes over TCP; one that cannot be repeated fails, and marks it the first time); a connection that ends before it answered any request (that request fails, because it may have been carried out) | the first answer on a connection |
-| `misdirected` | 421: it does not speak for the origin | nothing |
+| `misdirected` | 421: it does not speak for the origin | nothing; nor is the DNS asked before |
 
 Of two reasons the one further down counts. A 421 takes the offer away as well (RFC 7838 section 6): it is used again when
 the time is over AND the origin has made it anew. Without the mark the origin's next answer over TCP would bring it back at
@@ -536,6 +544,10 @@ record as it came, and every rule is on this side:
 - AliasMode is followed eight times, "." ends it. Of ServiceMode the record counts whose `alpn` has `h3`, whose `mandatory`
   has nothing unknown (encrypted ClientHello is unknown here), and whose priority is the lowest; equal ones are drawn. Only
   that one is tried, since TCP stands behind it, and TCP goes to the origin itself, whatever an alias says.
+- What stands behind the target of an AliasMode record is not looked at (section 2.4.2), not even whether it is well-formed.
+- A place the DNS named is looked up by the rules of the DNS: labels of 1 to 63 octets, 253 in all, and `_` and `-` anywhere. The rules
+  for the names of hosts would refuse `_8443._https.a.example`, which is what "." means beside port 443. The host
+  of an `Alt-Svc` and of the origin has to be the name of a host as before.
 - "." as the target is the name the record belongs to. For an origin at port 443 that is the origin, also at the end of a
   CNAME: the addresses are the same, and so stays the connection.
 - `ipv4hint` and `ipv6hint` are checked for their form and not used. Section 7.3 prefers the target's own addresses to
@@ -564,7 +576,8 @@ would have the records of an `Alt-Svc` alternative asked for as well; that is no
 
 *Who ends what.* A request that waits is woken by the answer, by the clocks above, by its own cancellation and by `deinit`.
 One that leaves leaves the question running: what it brings is for the next one. The tasks belong to the client, 64
-questions at once and beyond that TCP without a question; `deinit` cancels them before anything else and waits for them, so
+questions at once and beyond that TCP without a question. A question counts until both its tasks have ended, and its lookup of the
+addresses has 10 s; `deinit` cancels them before anything else and waits for them, so
 **the function has to end when it is canceled**. One that does not holds up `deinit`, and nobody else, for as long as it takes.
 
 *A forged answer.* Without DNSSEC anybody on the way to the resolver can write one, as he can an address. What it gives him: the
@@ -636,7 +649,8 @@ over TCP, as if it had not been early ("Sent or not").
   wait of a stream that does not end (a simulated clock).
 - `client_dns_test`: discovery by DNS over loopback, with an answer and a lookup that come when the test wants them: six first requests with
   one question, one lookup and one connection; an answer that does not come, or comes later; a caller that is canceled, and `deinit`,
-  while the question is open; the filter; an answer that leads to a server with another certificate; 421; the README's hook
+  while the question is open; the filter; an answer that leads to a server with another certificate; 421; names that are none of
+  hosts, with a whole request; a lookup that does not end, its count and its clock; the README's hook
   with `dns` against a stub. The rules of the records are in `https_records.zig`, the table above in `alt_svc.zig`.
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
   now and then: attempts at several addresses, step by step, and a connection that is up in the moment of its end.

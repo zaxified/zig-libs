@@ -94,6 +94,10 @@ fn deaf(_: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {}
 
 /// A GET that is in the mailbox.
 fn ask(p: *Pool, early_ok: bool) !*Exchange {
+    return askAt(p, "a:443>a:443", early_ok);
+}
+
+fn askAt(p: *Pool, key: []const u8, early_ok: bool) !*Exchange {
     const fields = try gpa.dupe(@typeInfo(@FieldType(Exchange, "fields")).pointer.child, &.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
@@ -105,7 +109,7 @@ fn ask(p: *Pool, early_ok: bool) !*Exchange {
     x.* = .{
         .gpa = gpa,
         .io = testing.io,
-        .route = .{ .key = "a:443>a:443", .name_len = 1, .name_port = 443, .port = 443 },
+        .route = .{ .key = key, .name_len = 1, .name_port = 443, .port = 443 },
         .fields = fields,
         .early_ok = early_ok,
     };
@@ -272,4 +276,53 @@ test "who asked has left: the other addresses are tried all the same, but not in
     }
     try testing.expectEqual(2, e.n);
     try testing.expectEqual(0, p.origins.items.len);
+}
+
+test "attempts nobody waits for make room for a request that waits, and take none back" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 2, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const left = try ask(&p, false);
+    p.look();
+    try located(&p, left, &.{ 1, 2, 3 });
+    e.time += 250 * std.time.ns_per_ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    left.drop();
+    p.look();
+
+    const x = try askAt(&p, "b:443>b:443", false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{9});
+    // The one that has tried for longest, and that one alone.
+    try testing.expect(e.places[0].retired and !e.places[1].retired);
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    // The place is not for the third address of the first origin.
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 9 }, e.ports[0..e.n]);
+    try testing.expectEqual(.dialing, x.stage);
+    e.up(&p, 2);
+    try testing.expectEqual(.sent, x.stage);
+}
+
+test "an attempt for nobody that fails leaves its place to a request that waits" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 1, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const left = try ask(&p, false);
+    p.look();
+    try located(&p, left, &.{ 1, 2 });
+    const x = try askAt(&p, "b:443>b:443", false);
+    defer x.drop();
+    p.look();
+    // Somebody waits for both, so nobody has to go.
+    try located(&p, x, &.{9});
+    try testing.expectEqual(.held, x.stage);
+    try testing.expect(!e.places[0].retired);
+    left.drop();
+    p.look();
+    e.places[0].cause = .unknown;
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{ 1, 9 }, e.ports[0..e.n]);
 }

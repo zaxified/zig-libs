@@ -298,16 +298,18 @@ pub const Client = struct {
         return s;
     }
 
-    fn now(c: *const Client) u64 {
+    pub fn now(c: *const Client) u64 {
         return alt_svc.nanoseconds(c.io);
     }
 
     fn onSign(ctx: *anyopaque, r: *const exchange.Route, what: exchange.Sign) void {
         const c: *Client = @ptrCast(@alignCast(ctx));
-        c.known.works(r.name(), r.name_port, r.host(), r.port, switch (what) {
+        const at_most: alt_svc.Why = switch (what) {
             .up => .late,
             .answered => .failed,
-        });
+        };
+        if (r.pin().len != 0) return c.known.worksAt(r.name(), r.name_port, r.pin(), at_most);
+        c.known.works(r.name(), r.name_port, r.host(), r.port, at_most);
     }
 
     fn enter(c: *Client) bool {
@@ -360,6 +362,7 @@ pub const Client = struct {
             // Before anything is known of it, its addresses included.
             if (!f.allow(f.ctx, req.url, to)) return c.overTcp(tcp, &req);
         };
+        trip.by_dns = alt.by == .dns;
         // `alt-used` is a word about `Alt-Svc` (RFC 7838 section 5).
         switch (try trip.run(alt.host(), alt.port, moved and alt.by == .alt_svc)) {
             .answer => |r| return r,
@@ -421,6 +424,8 @@ const Trip = struct {
     total: ?Io.Timestamp,
     /// The question this request waited at. The addresses it found are good for its first connection.
     asked: ?*Question = null,
+    /// The place it goes to is one the DNS named.
+    by_dns: bool = false,
 
     const Outcome = union(enum) {
         answer: Response,
@@ -444,7 +449,11 @@ const Trip = struct {
         const c = t.c;
         const u = &t.req.url;
         // Who brings the addresses wants no question to the DNS.
-        if (t.req.addresses.len != 0) return c.known.get(u.host, u.port, c.now());
+        if (t.req.addresses.len != 0) {
+            var buf: [addresses.Pin.max_key]u8 = undefined;
+            // Of the only place he may go to, which is the origin's.
+            return c.known.getAt(u.host, u.port, addresses.Pin.of(t.req.addresses, u.port).key(&buf), c.now());
+        }
         const look = c.known.look(u.host, u.port, c.now());
         if (look.ask) if (c.desk) |*d| if (!t.hc.options.inline_blocking) {
             const q = d.ask(u.host, u.port, look.what == .unknown) orelse return offer(c.known.look(u.host, u.port, c.now()));
@@ -806,6 +815,7 @@ const Trip = struct {
 
     fn broke(t: *Trip, x: *Exchange, why: alt_svc.Why) void {
         const u = &t.req.url;
+        if (x.route.pin().len != 0) return t.c.known.brokeAt(u.host, u.port, x.route.pin(), why, t.c.now());
         t.c.known.broke(u.host, u.port, x.route.host(), x.route.port, why, t.c.now());
     }
 
@@ -820,7 +830,10 @@ const Trip = struct {
             out[0] = a;
             return 1;
         } else |_| {}
-        const name = Io.net.HostName.init(host) catch return error.UnknownHostName;
+        const name = if (t.by_dns)
+            addresses.nameOfDns(host) orelse return error.UnknownHostName
+        else
+            Io.net.HostName.init(host) catch return error.UnknownHostName;
         const io = t.c.io;
         if (t.asked) |q| {
             // Once: the next connection is made later.

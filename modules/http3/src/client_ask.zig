@@ -7,6 +7,7 @@
 //! a little longer. There is one question for an origin at a time, and all who come meanwhile wait at it.
 
 const std = @import("std");
+const deadline = @import("deadline");
 const alt_svc = @import("alt_svc.zig");
 const https_records = @import("https_records.zig");
 const exchange = @import("client_exchange.zig");
@@ -36,7 +37,9 @@ pub const Question = struct {
     addresses: [exchange.max_addresses]Address = undefined,
     address_count: u8 = 0,
     lookup_error: ?exchange.Error = null,
+    /// Under the lock of the desk, both.
     next: ?*Question = null,
+    tasks: u8,
 
     const Bit = struct {
         /// The lookup of the addresses is over.
@@ -110,9 +113,12 @@ pub const Desk = struct {
     io: Io,
     records: https_records.HttpsRecords,
     known: *alt_svc.Cache,
+    /// How long the addresses of one question are looked up. Whoever still waits then goes over TCP.
+    lookup_ms: u32 = 10_000,
     lock: Io.Mutex = .init,
     closed: bool = false,
     first: ?*Question = null,
+    /// Questions of which a task still runs, whether the DNS has answered or not.
     count: u32 = 0,
     tasks: Io.Group = .init,
 
@@ -143,6 +149,7 @@ pub const Desk = struct {
             .began = now,
             .located_at = now,
             .state = .init(if (locate) 0 else Question.Bit.located),
+            .tasks = if (locate) 2 else 1,
         };
         @memcpy(q.host_buf[0..host.len], host);
         d.tasks.concurrent(d.io, record, .{ d, q }) catch {
@@ -156,6 +163,7 @@ pub const Desk = struct {
             _ = q.refs.fetchAdd(1, .monotonic);
             d.tasks.concurrent(d.io, address, .{ d, q }) catch {
                 // Who needs them looks them up.
+                d.ended(q);
                 q.tell(d.io, Question.Bit.located);
                 q.unref();
             };
@@ -191,9 +199,15 @@ pub const Desk = struct {
                 link.* = q.next;
                 break;
             };
-            d.count -= 1;
+            d.ended(q);
         }
         q.tell(d.io, Question.Bit.answered);
+    }
+
+    /// One of its tasks. Under the lock.
+    fn ended(d: *Desk, q: *Question) void {
+        q.tasks -= 1;
+        if (q.tasks == 0) d.count -= 1;
     }
 
     fn note(d: *Desk, q: *Question, answer: ?https_records.Outcome) void {
@@ -203,10 +217,20 @@ pub const Desk = struct {
     fn address(d: *Desk, q: *Question) void {
         defer q.unref();
         const name: Io.net.HostName = .{ .bytes = q.host() };
-        if (addresses.lookup(d.io, name, q.port, &q.addresses)) |n| {
+        if (deadline.run(d.io, deadline.fromMillis(d.io, d.lookup_ms), addresses.lookup, .{ d.io, name, q.port, &q.addresses })) |n| {
             q.address_count = n;
-        } else |err| q.lookup_error = if (err == error.Canceled) error.ConnectionClosed else err;
+        } else |err| switch (err) {
+            // Without a clock nobody looks them up here: who needs them does.
+            error.ConcurrencyUnavailable => {},
+            error.Canceled => q.lookup_error = error.ConnectionClosed,
+            else => |e| q.lookup_error = e,
+        }
         q.located_at = Io.Clock.awake.now(d.io);
+        {
+            d.lock.lockUncancelable(d.io);
+            defer d.lock.unlock(d.io);
+            d.ended(q);
+        }
         q.tell(d.io, Question.Bit.located);
     }
 };

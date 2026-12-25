@@ -362,6 +362,8 @@ test "an alternative that cannot show to be the origin gets no request" {
 pub const Watched = struct {
     vtable: Io.VTable,
     pub var asked: std.atomic.Value(u32) = .init(0);
+    /// Of those, the ones that were canceled while they waited for `open`.
+    pub var canceled: std.atomic.Value(u32) = .init(0);
     /// Lookups wait while it is false.
     pub var open: std.atomic.Value(bool) = .init(true);
     var real: *const Io.VTable = undefined;
@@ -371,6 +373,7 @@ pub const Watched = struct {
         w.vtable = real.*;
         w.vtable.netLookup = lookup;
         asked.store(0, .release);
+        canceled.store(0, .release);
         open.store(true, .release);
         return .{ .userdata = io.userdata, .vtable = &w.vtable };
     }
@@ -378,6 +381,7 @@ pub const Watched = struct {
     fn lookup(ctx: ?*anyopaque, name: Io.net.HostName, results: *Io.Queue(Io.net.HostName.LookupResult), o: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
         _ = asked.fetchAdd(1, .acq_rel);
         while (!open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch |err| {
+            _ = canceled.fetchAdd(1, .acq_rel);
             results.close(io);
             return err;
         };
@@ -781,4 +785,71 @@ test "addresses the caller gives: no offer leads elsewhere, and TCP goes there, 
     // Through a proxy they have no meaning, and are not dropped without a word.
     o.tcp.options.proxy = .{ .https = "http://127.0.0.1:1" };
     try testing.expectError(error.InvalidOptions, o.http.request(.get, o.url("www.localhost"), .{ .addresses = &.{here} }));
+}
+
+/// An origin whose HTTP/3 is at its own place, where addresses of the caller count.
+fn own(o: *Origin, s: *serve.Server) !void {
+    var options = h.plain(Origin.answer, null);
+    options.address = .{ .ip4 = .loopback(o.server.boundAddress().getPort()) };
+    try h.begin(s, gpa, options);
+    errdefer s.deinit();
+    o.says("h3=\":{d}\"", .{s.address().getPort()});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+}
+
+test "addresses the caller gives where nobody has HTTP/3: a mark for that list, and not for the others" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try own(&o, &s);
+    defer s.deinit();
+    try o.expect("h3  -");
+    // Neither over UDP nor over TCP. The second time UDP is not tried again.
+    o.h3.options.discovery.fallback_ms = 30;
+    for (0..2) |_| try testing.expectError(error.ConnectFailed, o.http.request(.get, o.url("localhost"), .{ .addresses = &.{nobody} }));
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    o.h3.options.discovery.fallback_ms = 20_000;
+    try o.expect("h3  -");
+    try pinned(&o, &.{here}, "h3  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
+test "a mark of the looked-up addresses says nothing about those the caller gives, and is not lifted by them" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try own(&o, &s);
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.h3.known.broke("localhost", port, "localhost", port, .late, o.h3.now());
+    try o.expect("h1  -");
+    try pinned(&o, &.{here}, "h3  -");
+    // The word that it is up comes before the answer.
+    try o.expect("h1  -");
+    try testing.expectEqual(0, o.h3.stats().fallbacks);
+}
+
+test "421 from an address the caller gave: that list goes over TCP, the others go on" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.initAt(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+            if (n == 0) p.say(id, "421", "not me") else p.say(id, "200", "over h3");
+        }
+    }.on, h.server_tls, o.server.boundAddress().getPort());
+    defer s.deinit();
+    o.h3.learn(try .parse(o.url("localhost")), blk: {
+        o.says("h3=\":{d}\"", .{s.port()});
+        break :blk o.alt;
+    });
+    // The answers over TCP do not say it anew.
+    o.alt = "";
+    try pinned(&o, &.{here}, "h1  -");
+    try o.expect("over h3");
+    try pinned(&o, &.{here}, "h1  -");
+    try testing.expectEqual(2, s.requests.load(.acquire));
 }

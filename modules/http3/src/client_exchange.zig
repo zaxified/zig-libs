@@ -120,6 +120,11 @@ pub const Route = struct {
         const at = std.mem.findScalarPos(u8, r.key, r.name_len, '>').? + 1;
         return r.key[at..std.mem.findScalarLast(u8, r.key[0 .. r.key.len - r.pin_len], ':').?];
     }
+
+    /// `client_addresses.Pin.key` of the addresses the caller gave; empty: they are looked up.
+    pub fn pin(r: *const Route) []const u8 {
+        return r.key[r.key.len - r.pin_len ..];
+    }
 };
 
 /// What a connection has shown of the place it goes to.

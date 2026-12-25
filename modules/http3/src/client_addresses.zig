@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const http = @import("http");
 const netaddr = @import("netaddr");
 const exchange = @import("client_exchange.zig");
+const https_records = @import("https_records.zig");
 
 const Io = std.Io;
 const Address = exchange.Address;
@@ -177,6 +178,19 @@ pub const Found = struct {
     }
 };
 
+/// A name out of an answer of the DNS, to be looked up: what holds for it are the lengths of the DNS, and not the rules for the
+/// names of hosts. `_8443._https.a.example` is one (RFC 9460 section 2.3), and so is a target with "_". Null: it cannot
+/// be asked for.
+pub fn nameOfDns(text: []const u8) ?Io.net.HostName {
+    if (text.len > https_records.max_name) return null;
+    var labels = std.mem.splitScalar(u8, text, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return null;
+        for (label) |c| if (!https_records.Name.allowed(c)) return null;
+    }
+    return .{ .bytes = text };
+}
+
 /// Asks the system for the addresses of `name`, on this thread.
 pub fn lookup(io: Io, name: Io.net.HostName, port: u16, out: *[exchange.max_addresses]Address) exchange.Error!u8 {
     // The lookup must not block on it; a hosts file may have many lines for a name.
@@ -246,4 +260,13 @@ test "many addresses of one family do not push the other one out" {
     for (out[1..]) |a| try testing.expect(a == .ip4);
     // With what this machine really has.
     try testing.expectEqual(out.len, f.arrange(&out));
+}
+
+test "a name of the DNS: its lengths count, and nothing that is only for hosts" {
+    const l63: [63]u8 = @splat('a');
+    const long = l63 ++ "." ++ l63 ++ "." ++ l63 ++ "." ++ l63[0..61];
+    for ([_][]const u8{ "_8443._https.a.example", "svc_1.a.example", "-x-.example", "a", &l63, long }) |name|
+        try testing.expectEqualStrings(name, nameOfDns(name).?.bytes);
+    for ([_][]const u8{ "", ".", "a.", ".a", "a..b", "a b", "a\x00", l63 ++ "a", long ++ "a" }) |name|
+        try testing.expect(nameOfDns(name) == null);
 }
