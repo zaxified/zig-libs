@@ -175,7 +175,7 @@ test "the time limit cancels a waiting handler, `cancel` removes its job, the ho
     try log.retried.until(1);
     try testing.expectEqual(@as(u32, 1), b.canceled.raw);
     {
-        const raw = w.lockQueue();
+        const raw = try w.lockQueue();
         defer w.unlockQueue();
         try testing.expectEqual(@as(?jobqueue.Status, .scheduled), raw.status(slow));
     }
@@ -221,6 +221,13 @@ test "stop: a handler that obeys gives its job back; one that does not is left, 
     try testing.expectEqual(@as(u32, 0), report.unsettled);
     try testing.expectEqual(@as(?jobqueue.Status, .ready), q.status(obeys));
     try testing.expectEqual(@as(?jobqueue.Status, .ready), q.status(deaf));
+    // Nothing here uses the queue any more: it may go.
+    try testing.expectError(error.Stopped, w.enqueue("add", "1", .{}));
+    try testing.expectError(error.Stopped, w.cancel(obeys));
+    try testing.expectError(error.Stopped, w.lockQueue());
+    try testing.expectError(error.Stopped, w.addCron(.{ .name = "c", .expr = "* * * * *", .job_type = "add" }));
+    try testing.expectError(error.Stopped, w.removeCron("c"));
+    w.stop();
     // The queue may go while the handler still runs.
     q.close();
     q_open = false;
@@ -376,7 +383,7 @@ test "a store that fails ends the run with an error and says how many jobs run a
     var run = try start(&w);
     try b.started.until(1);
     {
-        _ = w.lockQueue();
+        _ = try w.lockQueue();
         defer w.unlockQueue();
         world.sim.ops_until_crash = 0;
     }

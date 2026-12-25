@@ -63,9 +63,22 @@ State of one entry, at `w/cron/<name>` in the queue's store, little-endian: vers
 ns), last job `u64`, offset `i32` (s), the expression. A record that does not decode is `error.CorruptRecord`, not a
 schedule that starts anew.
 
+A backwards reset of the clock (last due time more than 24 h ahead) keeps the old last due time as a floor at
+`w/cron-floor/<name>` (`i64`), a key of its own so that the state record stays as it is. The floor does nothing while the
+clock is short of it (the clock may have been wrong ahead); when the clock reaches it, `last` is lifted to it and the
+floor is deleted, so a due time that ran before the wrong step does not run again. The floor is written before the state
+it belongs to and deleted after it. Another expression or offset drops it. The engine looks at every entry at its first
+step and after `addCron`, so a stored time far ahead is seen at once.
+
 A firing is `enqueue` with the `unique_key` `cron/<name>/<due>` and then the state. A crash between them finds the key
-held by the job and only writes the state. The key is free again when the job is done, so the state has to be written
+held by the job and only writes the state. Under `Overlap.skip` the key is `cron/<name>/after/<previous job>` instead:
+after a crash the state still names that job, whatever due time the restart is at (a dead holder of the key does not
+count; the key after it is tried). The key is free again when the job is done, so the state has to be written
 before the job can be acknowledged: `step` is called before any dispatch, and an error blocks dispatch.
+
+**Whose failure it is.** A failure of `payload_fn` or a payload over `max_payload` belongs to the one entry: its due time
+is settled like a run (`Fired.what.failed`) and nothing else waits. No memory (also in the payload writer) and a failure
+of the store are everybody's: `trouble`, everything held back, tried again.
 
 The latest due time in a gap is found by bisection over minutes with `Cron.next`, about 25 calls for ten years.
 
@@ -97,7 +110,8 @@ and expected values written by hand.
 - `engine_test.zig`: every rule of the engine with clocks moved by hand and the driver played by the test: outcomes,
   time limit to the nanosecond, caps, parking, cancel in each state, the phases of the shutdown, a store that fails
   between success and acknowledgement or at the charge, compaction, each single failed allocation.
-- `schedule_test.zig`: missed runs, overlap, offsets, clocks set back, a crash at each write of a firing; bisection
+- `schedule_test.zig`: missed runs, overlap, offsets, clocks set back and put right (also across a restart), an entry
+  that cannot make its job, a crash at each write of a firing; bisection
   against a walk (in `schedule.zig`).
 - `model_test.zig`: seeded random runs with a floor for each hard place reached. No job twice at once, no cap exceeded,
   no job told as ended starts again, none lost, exactly one job for each due time.

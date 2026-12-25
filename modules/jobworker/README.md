@@ -71,13 +71,25 @@ two, a time limit and a shutdown run the handler again. So:
 A `CronEntry` enqueues one job for each due time, also when the process dies between the two writes. The last due
 time is kept in the queue's store under the entry's `name`.
 
+**When to register:** put the entries in `Options.cron`, or call `addCron` before `run`. With `addCron` after `run`, the
+job of a firing that a crash interrupted can run and be acknowledged before the entry is there, and is then enqueued
+once more.
+
 - **Missed** while no worker ran: `.one` job for the latest (default), `.none` (unless it is less than a minute old),
   `.all` (the newest `max_catch_up`, oldest first). `payload_fn` is given the due time, not the time of the call.
-- **Overlap:** `.allow`, or `.skip` while the previous job of the entry is not finished.
+- **Overlap:** `.allow`, or `.skip` while the previous job of the entry is not finished (also across a crash between
+  the two writes).
+- **A run that cannot be made** (`payload_fn` returns an error, or its payload is longer than the queue's
+  `max_payload`) is passed over like a run that was made: one `cron` event with `.failed` for each such due time, no job,
+  and everything else goes on. A static `payload` over the limit is refused by `addCron`. Only a failure of the store
+  (or no memory) is `trouble`, which holds everything back and is tried again.
 - **Time zone:** the expression is read in UTC, shifted by the fixed `utc_offset_s`. Daylight saving is not known: an
   entry for 03:00 in Prague with `3600` runs at 04:00 local time in summer.
 - **The wall clock steps back:** nothing fires twice; the entry waits until its last due time has passed again. If the
-  last due time is more than 24 h ahead, the clock was wrong before: the entry starts anew.
+  last due time is more than 24 h ahead, the clock was wrong before: the entry starts anew from the time shown. This is
+  noticed after a restart too. The old last due time is remembered: once the clock is past it again, the due times up to
+  it are not run a second time. (Only one such time is remembered, the latest: after a clock that was far ahead, a
+  second wrong step backwards can repeat runs.)
 - An entry with a changed `expr` or `utc_offset_s` starts anew.
 
 ## Shutdown
@@ -88,6 +100,10 @@ returns a `Report`. Canceling the task of `run` is the same without the first gr
 
 `deinit` **waits for a handler that ignored its cancel**, as long as it runs. A program that must not wait exits
 without it: the jobs were given back.
+
+The queue may be closed once `run` has returned, before `deinit`. If handlers are still running (`Report.stuck`), their
+`enqueue`, `cancel`, `addCron`, `removeCron` and `lockQueue` get `error.Stopped` from then on. Calls made by other tasks
+of your own have to be over before the queue is closed.
 
 The module installs no signal handler. `stop` takes a lock, so call it from a task that reads the signal
 (`signalfd`), not in the handler of the signal.
