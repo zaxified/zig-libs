@@ -355,6 +355,9 @@ const Pending = struct {
     /// Bumped by every frame that lands on this stream (head, trailers,
     /// DATA): the stall clock restarts when it moves.
     activity: u32 = 0,
+    /// The session broke in this call's own read or write, and how. What is
+    /// latched is for the others and does not tell of a cancelation.
+    lost: ?Error = null,
     /// Credit owed for this stream while another task sends (`Session.credit`).
     credit: usize = 0,
     /// `Session.setDeadline`.
@@ -835,7 +838,7 @@ pub const Session = struct {
         const sy = s.sync.?;
         // A long body may never wait for anything.
         try sy.io.checkCancel();
-        if (s.broken) |e| return e;
+        if (s.broken) |e| return if (s.streams.getPtr(sid)) |p| p.lost orelse e else e;
         const until = try s.untilDeadline(sid);
         if (s.wire.items.len >= staged_max) {
             errdefer s.flushWire() catch {};
@@ -997,7 +1000,7 @@ pub const Session = struct {
             try s.awaitTurn(until);
         }
         if (s.broken) |e| return e;
-        s.flushWire() catch {}; // what this call came for is sent
+        return s.flushWire(); // what this call came for is sent
     }
 
     /// Wait for the end of another task's turn, until `until` at the longest.
@@ -1200,6 +1203,8 @@ pub const Session = struct {
     /// over a transport that honours `Sync.read_deadline`.
     pub fn setDeadline(s: *Session, sid: u31, at: ?std.Io.Clock.Timestamp) void {
         if (s.streams.getPtr(sid)) |p| p.deadline = at;
+        // A send that waits for another task's turn looks at its clock again.
+        if (s.sync) |sy| sy.turned.broadcast(sy.io);
     }
 
     /// One turn of the connection's reading, for a task whose only work that
@@ -1329,10 +1334,13 @@ pub const Session = struct {
             // `end` without headers is a headerless response: let the caller
             // surface it as MalformedResponse rather than block forever.
             if (p.end) return;
-            if (s.broken) |e| return e;
+            if (s.broken) |e| return p.lost orelse e;
             const until = try s.untilDeadline(sid);
             // A connection that broke may have brought it with its last octets.
-            s.pumpUntil(until) catch |e| if (s.broken == null) return e;
+            s.pumpUntil(until) catch |e| {
+                if (s.broken == null) return e;
+                if (s.streams.getPtr(sid)) |q| q.lost = e;
+            };
         }
     }
 
@@ -1378,7 +1386,7 @@ pub const Session = struct {
             // yet. Reporting "done" any earlier would let a caller act on a
             // truncated body and miss the trailers entirely.
             if (p.end) return false;
-            if (s.broken) |e| return e;
+            if (s.broken) |e| return p.lost orelse e;
             // The stream's own stall clock (`setStallLimit`): restarted by
             // anything that lands on THIS stream, not by the socket or by
             // other streams' traffic.
@@ -1396,7 +1404,10 @@ pub const Session = struct {
             // Both only on a shared session; the clocks may differ.
             const deadline_first = limit_at == null or deadline != null and
                 deadline.?.durationFromNow(s.sync.?.io).raw.nanoseconds < limit_at.?.durationFromNow(s.sync.?.io).raw.nanoseconds;
-            s.pumpUntil(if (deadline_first) deadline else limit_at) catch |e| if (s.broken == null) return e;
+            s.pumpUntil(if (deadline_first) deadline else limit_at) catch |e| {
+                if (s.broken == null) return e;
+                if (s.streams.getPtr(sid)) |q| q.lost = e;
+            };
         }
     }
 
@@ -1480,8 +1491,7 @@ pub const Session = struct {
                         return error.Canceled;
                     },
                 };
-                s.flushWire() catch {}; // latched; this call may have what it waited for
-                return;
+                return s.flushWire(); // this call may have what it waited for
             }
             sy.reading = true;
             sy.reads += 1;

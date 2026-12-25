@@ -422,6 +422,46 @@ test "turns: a write that fails is the end for every call at once" {
     }
 }
 
+test "turns: a call whose own write is canceled hears of that, not of a lost connection" {
+    // The answer to a PING, written by the call that reads for all. An owner
+    // that took this for a stale connection would dial again, and the
+    // cancelation would be gone (`Client`, `error.ConnectionClosed`).
+    for ([_]@FieldType(Job, "does"){ .head, .body }) |does| {
+        var r: Rig = undefined;
+        try r.start(false, false);
+        defer r.stop();
+        const id = try r.open(null);
+        var other: Job = .{ .id = try r.open(null), .does = .head };
+        defer other.deinit();
+        try r.take();
+        if (does == .body) try r.server.sendHeaders(&r.wire, id, &ok, false);
+        r.to_server.mutex.lockUncancelable(r.io);
+        r.to_server.cap = 0;
+        r.to_server.mutex.unlock(r.io);
+        r.to_server.full.store(false, .release);
+        var reads: Job = .{ .id = id, .does = does };
+        defer reads.deinit();
+        try reads.begin(&r);
+        for (0..patience_ms) |_| {
+            r.sync.lock();
+            const there = r.sync.reading;
+            r.sync.unlock();
+            if (there) break;
+            try r.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try other.begin(&r);
+        try r.server.sendPing(&r.wire, @splat('p'));
+        try r.tell();
+        try r.to_server.waitFull();
+        try reads.cancel();
+        try reads.wait();
+        try testing.expectEqual(@as(?Error, error.WriteFailed), reads.err);
+        r.to_client.end(.closed);
+        try other.wait();
+        try testing.expectEqual(@as(?Error, error.ConnectionClosed), other.err);
+    }
+}
+
 test "turns: a server that asks and takes nothing is told to calm down" {
     var r: Rig = undefined;
     try r.start(true, true);
