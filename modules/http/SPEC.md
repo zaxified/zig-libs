@@ -416,7 +416,9 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   reads at once (Go: `BreakWithError`). The h2 client gives the head of a response that was reset behind it, too.
 - *Sending beside the reading (dispatcher only):* frames are staged under the session lock and sent outside it. Whoever leaves
   the lock with frames staged sends them (`Gate.leave` → `Session.leaveHandler`), one task at a time: it swaps `wire` for an
-  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. The order on the wire is so the
+  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. *Nobody goes while frames are
+  staged and no other task is here to send them:* `Session.awaitStaged`, the one way in to a send and to the wait for one,
+  looks again at its end, so a task that finds one there may leave its frames to it. The order on the wire is so the
   order the frames were made in, which HPACK and the stream states need. A handler waits until its own frames are sent, so it
   leaves at most 16 KiB behind. Its large DATA is not copied when nobody else is sending: up to four frames, 64 KiB, are
   *lent* (`h2.LentData`), and it does not return before the send of them has, whether the stream was reset, the write failed

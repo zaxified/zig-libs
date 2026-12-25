@@ -1074,15 +1074,13 @@ const Session = struct {
         s.owes = false;
         const busy = s.sending or s.waiting != 0;
         if (s.broken or (s.wire.items.len == 0 and s.lent.len == 0) or (busy and !owes)) {
-            // A sender looks at `wire` again before it leaves.
+            // Whoever sends or waits looks at `wire` again (`awaitStaged`).
             s.lent.len = 0;
             return g.release();
         }
         std.debug.assert(!busy or s.lent.len == 0);
         g.leaving += 1;
         s.awaitStaged();
-        // Left there by tasks that do not wait.
-        while (!s.sending and s.waiting == 0 and !s.broken and s.wire.items.len != 0) s.sendBatch();
         g.leaving -= 1;
         // `waitIdle` waits for this, once the last handler has retired.
         if (g.leaving == 0 and g.inflight == 0 and g.gone.load(.acquire)) g.announce();
@@ -1101,11 +1099,17 @@ const Session = struct {
 
     /// Until all that is staged now is sent, by this task or another. Lets the
     /// gate go meanwhile.
+    ///
+    /// The one way in to a send and to the wait for one, so the promise that
+    /// `leaveHandler` and `unlockOwner` rely on when they leave frames behind is
+    /// kept here: nobody goes while frames are staged and no other task is here to
+    /// send them. A task that waits is one: it comes by this end as well.
     fn awaitStaged(s: *Session) void {
         const mine = s.taken;
         while (s.sent <= mine and !s.broken) {
             if (s.sending) s.awaitTurn() else s.sendBatch();
         }
+        while (!s.sending and s.waiting == 0 and !s.broken and s.wire.items.len != 0) s.sendBatch();
     }
 
     fn awaitTurn(s: *Session) void {
@@ -10058,5 +10062,146 @@ test "WebSocket over h2: a peer that is quiet is asked, one that does not answer
             // Five questions and the wait for the last answer.
             try testing.expect(waited >= 6 * (read_timeout_ms - 20) * std.time.ns_per_ms);
         } else try testing.expectEqual(@as(usize, 0), asked);
+    }
+}
+
+// ── sending beside other tasks: nothing staged is left behind ───────────────
+
+/// A session with a dispatcher whose transport is this: during a write the gate
+/// is free, and `meanwhile` is what another task does then.
+const SendBeside = struct {
+    out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    s: *Session = undefined,
+    got: std.ArrayList(u8) = .empty,
+    /// Handlers that give credit back while a write is under way, one each.
+    credits: usize = 0,
+
+    fn session(b: *SendBeside, in: *Reader) Session {
+        const opts: Options = .{ .handler = undefined };
+        var s: Session = .{ .gpa = testing.allocator, .opts = opts, .in = in, .out = &b.out, .gate = .init(null), .conn = .init(testing.allocator, .server, connOptions(opts)) };
+        s.gate.threaded = true;
+        s.gate.leave = Session.leaveHandler;
+        return s;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const b: *SendBeside = @alignCast(@fieldParentPtr("out", w));
+        for (data[0 .. data.len - 1]) |d| b.got.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+        for (0..splat) |_| b.got.appendSlice(testing.allocator, data[data.len - 1]) catch return error.WriteFailed;
+        if (b.credits != 0) {
+            b.credits -= 1;
+            b.s.gate.lock();
+            defer b.s.gate.unlock();
+            // It owes no answer, so it does not wait.
+            h2.encodeWindowUpdate(testing.allocator, &b.s.wire, 0, 7) catch return error.WriteFailed;
+        }
+        return Writer.countSplat(data, splat);
+    }
+};
+
+test "beside a send: what a handler leaves behind during the last one goes out too, whoever sent" {
+    for ([_]bool{ true, false }) |owner| for (0..4) |credits| {
+        var b: SendBeside = .{ .credits = credits };
+        defer b.got.deinit(testing.allocator);
+        var in: Reader = .failing;
+        var s = b.session(&in);
+        defer s.deinit();
+        b.s = &s;
+        s.gate.lock();
+        try h2.encodePing(testing.allocator, &s.wire, @splat('p'), true);
+        s.owes = !owner;
+        if (owner) s.unlockOwner() else s.gate.unlock();
+        // Now the owner waits for the peer, and a handler is gone.
+        try testing.expectEqual(@as(usize, 0), s.wire.items.len);
+        try testing.expectEqual(17 + credits * 13, b.got.items.len);
+    };
+}
+
+/// Four tasks, the first of them the owner, that stage small frames in a random
+/// order and leave: some wait for the send, some do not.
+const SendCrowd = struct {
+    s: Session,
+    out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    seed: u64,
+    writes: u32 = 0,
+    /// The next number each task's frames have to bear.
+    next: [tasks]u32 = @splat(0),
+    right: bool = true,
+    /// Frames were staged while nobody sent and nobody waited to.
+    left_behind: bool = false,
+
+    const tasks = 4;
+    const each = 12;
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const c: *SendCrowd = @alignCast(@fieldParentPtr("out", w));
+        // One task at a time gets here.
+        var rng: std.Random.DefaultPrng = .init(c.seed +% c.writes);
+        c.writes += 1;
+        // Until somebody staged beside it, or not at all.
+        for (0..rng.random().uintLessThan(u32, 2) * 200) |_| {
+            c.s.gate.lock();
+            const staged = c.s.wire.items.len != 0;
+            c.s.gate.release();
+            if (staged) break;
+            std.Thread.yield() catch {};
+        }
+        for (data[0 .. data.len - 1]) |d| c.take(d);
+        for (0..splat) |_| c.take(data[data.len - 1]);
+        return Writer.countSplat(data, splat);
+    }
+
+    fn take(c: *SendCrowd, bytes: []const u8) void {
+        var rest = bytes;
+        while (rest.len != 0) : (rest = rest[17..]) {
+            const who = std.mem.readInt(u32, rest[9..13], .big);
+            const n = std.mem.readInt(u32, rest[13..17], .big);
+            c.right = c.right and n == c.next[who];
+            c.next[who] += 1;
+        }
+    }
+
+    fn run(c: *SendCrowd, who: u32) void {
+        var rng: std.Random.DefaultPrng = .init(c.seed *% 31 +% who);
+        for (0..each) |n| {
+            var word: [8]u8 = undefined;
+            std.mem.writeInt(u32, word[0..4], who, .big);
+            std.mem.writeInt(u32, word[4..8], @intCast(n), .big);
+            c.s.gate.lock();
+            h2.encodePing(testing.allocator, &c.s.wire, word, true) catch unreachable;
+            if (who == 0) {
+                c.s.unlockOwner();
+            } else {
+                c.s.owes = rng.random().uintLessThan(u32, 4) == 0;
+                c.s.gate.unlock();
+            }
+            c.s.gate.lock();
+            if (!c.s.sending and c.s.waiting == 0 and c.s.wire.items.len != 0) c.left_behind = true;
+            c.s.gate.release();
+            for (0..rng.random().uintLessThan(u32, 3)) |_| std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "beside a send: tasks that stage and leave in any order leave nothing behind" {
+    for (0..300) |seed| {
+        var in: Reader = .failing;
+        const opts: Options = .{ .handler = undefined };
+        var c: SendCrowd = .{ .seed = seed, .s = undefined };
+        c.s = .{ .gpa = testing.allocator, .opts = opts, .in = &in, .out = &c.out, .gate = .init(null), .conn = .init(testing.allocator, .server, connOptions(opts)) };
+        defer c.s.deinit();
+        c.s.gate.threaded = true;
+        c.s.gate.leave = Session.leaveHandler;
+        var threads: [SendCrowd.tasks]std.Thread = undefined;
+        var n: usize = 0;
+        defer for (threads[0..n]) |t| t.join();
+        while (n < threads.len) : (n += 1) threads[n] = try std.Thread.spawn(.{}, SendCrowd.run, .{ &c, @as(u32, @intCast(n)) });
+        for (threads[0..n]) |t| t.join();
+        n = 0;
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        try testing.expect(!c.left_behind);
+        try testing.expectEqual(@as(usize, 0), c.s.wire.items.len);
+        try testing.expect(c.right);
+        for (c.next) |got| try testing.expectEqual(@as(u32, SendCrowd.each), got);
     }
 }
