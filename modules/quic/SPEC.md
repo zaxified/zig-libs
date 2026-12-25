@@ -533,7 +533,7 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 ### Sending
 
 One datagram gets at most one packet of each level, Initial first. Each has in this order: the ACK, whenever one is
-pending and there is a reason for a packet; CRYPTO; HANDSHAKE_DONE, PATH_RESPONSE, RETIRE_CONNECTION_ID,
+pending and there is a reason for a packet; PATH_CHALLENGE; CRYPTO; HANDSHAKE_DONE, PATH_RESPONSE, RETIRE_CONNECTION_ID,
 NEW_CONNECTION_ID, NEW_TOKEN; then what the streams have. `mayTransmit` is asked only with something to send, probes
 pass it by. Datagrams with an Initial (server: an ack-eliciting one) or a PATH_RESPONSE have 1200 octets. A batch is
 datagrams of one size and one ECN mark, only the last shorter; up to 64 octets missing from a full one are padded
@@ -748,14 +748,18 @@ All of it is in `connection_mtu.zig`.
 
 ### Speed
 
-`tools/bench.zig`, one thread for both ends, AES-128-GCM, Intel i7-7920HQ, three cores set apart, 2026-12-23, best of 3
-runs (within 1 %):
+`tools/bench.zig`, one thread for both ends, AES-128-GCM, Intel i7-7920HQ, three cores set apart, 2026-12-25, medians of
+5 turns, each the best of 3 runs:
 
 | | |
 |---|---|
-| `conn_bulk`: a full packet written, sealed, opened, read, its share of an ACK every second one | 1.35 us, 5,030 cycles: 6.8 Gbit/s |
-| `conn_requests`: a request of 60 octets on a stream of its own, its answer of 300 | 1.29 us, 4,740 cycles |
-| `conn_handshake`: both ends, Ed25519, X25519, objects made and freed | 0.50 ms |
+| `conn_bulk`: a full packet written, sealed, opened, read, its share of an ACK every second one | 1.39 us, 5,100 cycles: 6.6 Gbit/s |
+| `conn_bulk_1452`: the same octets in datagrams of 1452 | 9 % less time |
+| `conn_requests`: a request of 60 octets on a stream of its own, its answer of 300 | 1.30 us, 4,790 cycles |
+| `conn_handshake`: both ends, Ed25519, X25519, objects made and freed | 0.52 ms |
+
+Paths, and the search for a size, cost 2.1 % in `conn_bulk`, 2.5 % in `conn_requests`, 0.7 % in the receiving half alone and nothing in
+`conn_handshake`, measured in turns with the commit before them.
 
 Where the time of `conn_bulk` goes: AES-GCM 31 %, copying 8 %, `onPacket` 5 %, `Streams.writeFrames` 5 %, clearing the stack below
 the AEAD and the header mask 5 %, the bench itself 8 %. The clearing is per packet: `quic-crypto` clears 2 KiB on x86_64 behind
@@ -786,8 +790,9 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
 - **Foreign clients whose address changes** (the same program, `Endpoint` as the server, 15 cases, one of them with an ngtcp2 that stays): between them and us stands a
   NAT that takes a new port, or another address of 127.0.0.0/8, and forgets the old one. quic-go and ngtcp2 (its interop image; without
   it these cases are left out, and said to be): in the middle of a ClientHello of two datagrams, also behind a Retry, during the
-  handshake, every 40 to 300 datagrams of 3 MB, and with each datagram. Then both move by their own will: quic-go probes a
+  handshake, every 40 to 300 datagrams of 3 MB, and with each datagram once the client has HANDSHAKE_DONE. Then both move by their own will: quic-go probes a
   second socket and goes there, ngtcp2 does that and also changes its port without a word. Every transfer is whole.
+  `zig build interop-quic -- measure <times>` counts what no server can cure, and fails for nothing.
 - **Addresses that change** (`connection_paths_test.zig`: 32 tests by hand; `connection_test.zig`: the network): a NAT that takes
   another port, another host, or first one and then the other, at every 5 ms from the first Initial until after the end of a transfer, over a clean path,
   with 8 % loss, and with loss and reordering; one that changes every 7 to 900 ms; on paths that take ECN away or mark each packet;
