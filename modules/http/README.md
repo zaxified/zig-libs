@@ -115,14 +115,15 @@ interceptor. A retry of a request with `body_stream` must set a new reader
 first. Bearer-token and tracing interceptors exist as test-only
 examples in `src/interceptor_test.zig`, not as module API.
 
-### No network: round tripper and synthetic responses
+### Another transport: round tripper and synthetic responses
 
 `Client.Options.round_tripper` (Go's `Client.Transport`) answers every hop of
 `request`/`requestPlain` (redirects included) instead of a connection, and
 `client.synthetic(.{ .status = 200, .headers = ..., .body = "..." })` builds
 the `Response` for it, or for an interceptor that answers by itself. Tests and
 in-process backends need no socket (`src/roundtrip_test.zig`). `.proto` is what
-`Response.proto` then says (`.http3` for a transport of that kind).
+`Response.proto` then says (`.http3` for a transport of that kind: the client of
+[`http3`](../http3/README.md) is one).
 
 A streamed request body arrives as `RoundTripRequest.stream`
 (`RequestOptions.body_stream`, and the file of `putFile*`); send it with

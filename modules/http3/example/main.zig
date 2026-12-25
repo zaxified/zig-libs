@@ -4,8 +4,8 @@
 //!
 //!     zig build run-example-http3 -- 4433 chain.pem key.pem
 //!
-//! Without arguments a demonstration that ends by itself (`demo.zig`), and HTTP/3 over a transport
-//! that is not ours (`own_transport.zig`).
+//! With one argument, a URL, a client instead (`fetch.zig`). Without arguments a demonstration that ends by
+//! itself (`demo.zig`), and HTTP/3 over a transport that is not ours (`own_transport.zig`).
 
 const std = @import("std");
 const http = @import("http");
@@ -21,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2) return @import("fetch.zig").main(init);
     if (args.len != 4) {
         try @import("demo.zig").run(init);
         return @import("own_transport.zig").run(init);
