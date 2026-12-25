@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `connection.Session.pumpPacket` and `serverconn.ServerConn.pumpPacket` read one packet and come back, also when it was
+  the transport's own (`pumpOnce` and `next` read on then), over the new `transport.Transport.recvSome` and `hasPending`. For a caller that shares a
+  connection between tasks under a lock and must not hold it while nothing comes. The transport itself stays single-owner.
 - **2026-12-25** — **ADDITIVE:** `server.HostKey.check()` tells whether both halves of a key belong together, for every key
   type (the public half derived again from the private one; rsa makes and verifies one signature), for a program to call
   once at its start. `serverHandshake` still only compares what is stored.

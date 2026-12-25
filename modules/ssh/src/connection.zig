@@ -540,8 +540,15 @@ pub const Session = struct {
     /// this returns `.other`.
     // secret-api-ok: channel layer; it reaches the Transport only through sendPacket/recvPacket, which run under record_burn (writePacket/readPacket), and holds no key material itself.
     pub fn pumpOnce(self: *Session) ChannelError!Event {
-        if (self.conn) |c| return c.pumpFor(self);
-        const pkt = try self.t.recvPacket(self.scratch);
+        while (true) if (try self.pumpPacket()) |event| return event;
+    }
+
+    /// `pumpOnce` that comes back after one packet: null when it was the
+    /// transport's own (`Transport.recvSome`).
+    // secret-api-ok: channel layer, as `pumpOnce`.
+    pub fn pumpPacket(self: *Session) ChannelError!?Event {
+        if (self.conn) |c| return c.pumpPacketFor(self);
+        const pkt = try self.t.recvSome(self.scratch) orelse return null;
         const mt: messages.MessageType = @fromBackingInt(@intCast(msgType(pkt)));
         switch (mt) {
             .SSH_MSG_IGNORE, .SSH_MSG_DEBUG => return .other,
@@ -554,7 +561,7 @@ pub const Session = struct {
                 try refuseChannelOpen(self.t, pkt.payload);
                 return .other;
             },
-            else => return self.handleChannelPacket(pkt.payload),
+            else => return try self.handleChannelPacket(pkt.payload),
         }
     }
 
@@ -959,7 +966,11 @@ pub const Connection = struct {
     /// Read and apply one message; the event is reported only if it
     /// concerns `target` (`.other` otherwise).
     fn pumpFor(self: *Connection, target: ?*Session) ChannelError!Session.Event {
-        const pkt = try self.t.recvPacket(self.scratch);
+        while (true) if (try self.pumpPacketFor(target)) |event| return event;
+    }
+
+    fn pumpPacketFor(self: *Connection, target: ?*Session) ChannelError!?Session.Event {
+        const pkt = try self.t.recvSome(self.scratch) orelse return null;
         const mt: messages.MessageType = @fromBackingInt(@intCast(msgType(pkt)));
         switch (mt) {
             .SSH_MSG_DISCONNECT => return error.ChannelClosed,
