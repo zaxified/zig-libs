@@ -47,7 +47,8 @@ address — mixing requires explicit `Ip.unmap`. All prefix bit math runs on the
 big-endian unsigned int, so numeric order equals address order for both families. RFC 6724
 destination-rule coverage matches Go: rules 1/2/5/6/8/9 (rule 9 IPv6-only, per Go issues
 13283/18518); source rules 1/2/6/8. Rules needing OS state (deprecated, home address, interface, transport)
-are skipped, as glibc and Go document. Sorts are stable (rule 10) via insertion sort. `Scope` is a
+are skipped, as glibc and Go document. The policy table is a value (`PolicyTable`): RFC 6724 by
+default, RFC 10076 or the caller's rows through the `…Table` variants. Sorts are stable (rule 10) via insertion sort. `Scope` is a
 numeric-backed non-exhaustive enum so unnamed multicast scopes order correctly. The RFC 6724
 selection logic is clean-room from the RFC, covering the full rule
 set and cross-checked row-for-row against Go `net/addrselect.go` + glibc getaddrinfo; CIDR/prefix
@@ -140,7 +141,10 @@ dependency of a widely consumed module (`set_build` is already well below Go).
 
 ## Backlog / deferred
 
-None open.
+- **RFC 10076 as the default table, and learned known-local ULAs** (§3.3, from RA RIO/PIO): the default
+  stays RFC 6724 because the order is checked against glibc `getaddrinfo`, which still has that table;
+  a caller opts in with `PolicyTable`. Switch when glibc does. Learning the prefixes and rule 5.5 need
+  next-hop state. Ref: RFC 10076. Size S (default) / M (learning).
 
 ## Anchoring
 

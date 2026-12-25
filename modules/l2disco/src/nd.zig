@@ -49,6 +49,8 @@ pub const OptionType = struct {
     pub const mtu: u8 = 5;
     /// RFC 8106 Recursive DNS Server.
     pub const rdnss: u8 = 25;
+    /// RFC 8910 Captive-Portal.
+    pub const captive_portal: u8 = 37;
 };
 
 pub const RouterAdvertisement = struct {
@@ -139,6 +141,18 @@ pub const Message = struct {
         var it = m.options();
         while (it.next() catch null) |o| {
             if (o.type == which and o.data.len >= 6) return .{ .octets = o.data[0..6].* };
+        }
+        return null;
+    }
+
+    /// The captive portal API URI of the first Captive-Portal option (RFC 8910
+    /// §2.3), without its NUL padding; null when there is none or it is empty.
+    pub fn captivePortal(m: *const Message) ?[]const u8 {
+        var it = m.options();
+        while (it.next() catch null) |o| {
+            if (o.type != OptionType.captive_portal) continue;
+            const uri = o.data[0 .. std.mem.findScalar(u8, o.data, 0) orelse o.data.len];
+            return if (uri.len == 0) null else uri;
         }
         return null;
     }
@@ -427,4 +441,17 @@ test "checksum: odd-length input pads the last byte, as RFC 1071 sums" {
     // Pseudo-header for ::→:: with length 1 and next header 58, plus the
     // single byte 0x01 padded to 0x0100: 1 + 58 + 0x0100 = 0x013b → ~ = 0xfec4.
     try testing.expectEqual(@as(u16, 0xfec4), checksum(zero16, zero16, &.{0x01}));
+}
+
+test "RA captive portal option (type 37, RFC 8910 §2.3): NUL padding is not part of the URI" {
+    // RA header (16 bytes), then the option: 2 + 9 bytes of URI padded to 16.
+    const ra = [_]u8{ 134, 0, 0, 0, 64, 0, 0x07, 0x08 } ++ @as([8]u8, @splat(0)) ++
+        [_]u8{ 37, 2 } ++ "https://p".* ++ @as([5]u8, @splat(0));
+    const m = try Message.parse(&ra);
+    try testing.expectEqualStrings("https://p", m.captivePortal().?);
+    // Filling the option exactly: no NUL at all.
+    const full = ra[0..16].* ++ [_]u8{ 37, 1 } ++ "urn:ab".*;
+    try testing.expectEqualStrings("urn:ab", (try Message.parse(&full)).captivePortal().?);
+    const empty = ra[0..16].* ++ [_]u8{ 37, 1 } ++ @as([6]u8, @splat(0));
+    try testing.expectEqual(@as(?[]const u8, null), (try Message.parse(&empty)).captivePortal());
 }

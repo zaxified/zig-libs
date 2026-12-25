@@ -208,6 +208,7 @@ probing, banner grabbing, TLS/protocol handshakes, port-range sweeping, IPv6 zon
 
 ## What is deliberately not done
 
+- **A self-connect check in `LiveConnector`.** `std.Io.net.Stream` exposes one address, whose meaning is the `Io`'s, and not the peer's; a connect to a local ephemeral port with no listener can there still report `.up`. `PosixConnector` reports it `.refused`.
 - **Bounding name resolution by `timeout_ns`**: a `poll`-based connector cannot; see *Threat model* for what
   each `Resolve` mode promises.
 - **A bounded `LiveConnector` connect on `std.Io.Threaded`**: its `timeout_ns` stays advisory there, because
@@ -274,7 +275,8 @@ probing, banner grabbing, TLS/protocol handshakes, port-range sweeping, IPv6 zon
 
 ## Backlog / deferred
 
-None open.
+- **Name resolution time in `Result`** (`resolve_ns`): measured and charged to the budget but not
+  returned, so a slow lookup cannot be told from a slow connect. Ref: tcping (#45). Size S.
 
 ## Anchoring
 

@@ -178,7 +178,9 @@ Run: `scripts/modtest l2disco` (the module's tests; the Go benchmark is `zig bui
 
 ## Backlog / deferred
 
-None open.
+- **SNAC Router flag in the RA** (RFC 10075): bit of the RA Flags Extension option (type 26, RFC 5175).
+  No typed reader for that option, so a scanner cannot tell a stub-network router apart. Confirm the bit
+  against the IANA registry. Size S.
 
 ## Anchoring
 

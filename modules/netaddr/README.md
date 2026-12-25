@@ -56,6 +56,7 @@ _ = ip.isLinkLocalUnicast();
 _ = netaddr.scopeOf(ip);        // Scope (RFC 4007-valued enum)
 _ = netaddr.precedenceOf(ip);   // policy-table precedence (higher = preferred)
 _ = netaddr.labelOf(ip);        // policy-table label
+_ = netaddr.PolicyTable.rfc10076.policyOf(ip); // RFC 10076 table; `sortDestinationsTable` takes one
 _ = netaddr.commonPrefixLen(a, b);
 
 // Destination ordering (what glibc getaddrinfo does before connect)

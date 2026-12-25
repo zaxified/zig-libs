@@ -1039,7 +1039,7 @@ pub const PosixConnector = struct {
         };
         switch (linux.errno(conn_rc)) {
             // Loopback and same-host connects frequently complete right here.
-            .SUCCESS => return .{ .done = .{ .status = .up } },
+            .SUCCESS => return .{ .done = if (selfConnected(fd)) self_connect_verdict else .{ .status = .up } },
             // The handshake is under way; EINTR means the same thing — POSIX
             // requires polling for completion, NOT a second connect().
             .INPROGRESS, .INTR => {
@@ -1072,7 +1072,36 @@ pub const PosixConnector = struct {
         // No pending error and not writable: POLLERR/POLLHUP on their own do
         // not mean a completed handshake.
         if (so_error == 0 and revents & linux.POLL.OUT == 0) return .{ .status = .@"error" };
+        if (so_error == 0 and selfConnected(fd)) return self_connect_verdict;
         return .{ .status = classifyErrno(so_error), .errno = so_error };
+    }
+
+    /// Nothing listens: the connect met itself (see `selfConnected`).
+    const self_connect_verdict: Verdict = .{
+        .status = .refused,
+        .errno = @backingInt(std.os.linux.E.CONNREFUSED),
+    };
+
+    /// TCP simultaneous open: a connect to a local port in the ephemeral range
+    /// can draw that very port as its source and succeed against itself. Both
+    /// ends then have the same address and port.
+    fn selfConnected(fd: i32) bool {
+        const linux = std.os.linux;
+        var local: linux.sockaddr.storage = undefined;
+        var peer: linux.sockaddr.storage = undefined;
+        var local_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+        var peer_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+        if (linux.errno(linux.getsockname(fd, @ptrCast(&local), &local_len)) != .SUCCESS) return false;
+        if (linux.errno(linux.getpeername(fd, @ptrCast(&peer), &peer_len)) != .SUCCESS) return false;
+        if (local.family != peer.family) return false;
+        if (local.family == linux.AF.INET) {
+            const a: *const linux.sockaddr.in = @ptrCast(&local);
+            const b: *const linux.sockaddr.in = @ptrCast(&peer);
+            return a.port == b.port and a.addr == b.addr;
+        }
+        const a: *const linux.sockaddr.in6 = @ptrCast(&local);
+        const b: *const linux.sockaddr.in6 = @ptrCast(&peer);
+        return a.port == b.port and std.mem.eql(u8, &a.addr, &b.addr);
     }
 
     const RaceResult = struct {
@@ -3856,4 +3885,21 @@ test "live: LiveConnector closes the stream of every successful connect" {
     const before = try lowestFreeFd();
     for (0..12) |_| try testing.expectEqual(Status.up, lc.connector().connect(t, 5 * std.time.ns_per_s).status);
     try testing.expectEqual(before, try lowestFreeFd());
+}
+
+test "PosixConnector: a socket connected to itself is a refused port, not an open one" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sock_rc = tl.socket(tl.AF.INET, tl.SOCK.STREAM | tl.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(.SUCCESS, tl.errno(sock_rc));
+    const fd: i32 = @intCast(sock_rc);
+    defer _ = tl.close(fd);
+    var sa: tl.sockaddr.in = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &[4]u8{ 127, 0, 0, 1 }) };
+    try testing.expectEqual(.SUCCESS, tl.errno(tl.bind(fd, @ptrCast(&sa), @sizeOf(tl.sockaddr.in))));
+    var alen: tl.socklen_t = @sizeOf(tl.sockaddr.in);
+    try testing.expectEqual(.SUCCESS, tl.errno(tl.getsockname(fd, @ptrCast(&sa), &alen)));
+    // No listen(): the handshake completes against the socket itself.
+    try testing.expectEqual(.SUCCESS, tl.errno(tl.connect(fd, @ptrCast(&sa), @sizeOf(tl.sockaddr.in))));
+    const v = PosixConnector.finishAttempt(fd, tl.POLL.OUT);
+    try testing.expectEqual(Status.refused, v.status);
+    try testing.expectEqual(@as(?i32, @backingInt(tl.E.CONNREFUSED)), v.errno);
 }

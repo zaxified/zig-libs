@@ -33,6 +33,8 @@ pub const OpenError = error{
     SourceAddressBind,
     /// SO_BINDTODEVICE failed; requires CAP_NET_RAW.
     InterfaceBind,
+    /// `dont_fragment` and `allow_fragmentation` are both set.
+    ConflictingOptions,
     Unexpected,
 };
 
@@ -55,6 +57,10 @@ pub const Options = struct {
     tos: ?u8 = null,
     /// Set the Don't Fragment flag (fping -M).
     dont_fragment: bool = false,
+    /// Turn path MTU discovery off (IP_PMTUDISC_DONT) so that routers may
+    /// fragment a large probe (fping --frag). The kernel default still sets DF.
+    /// Excludes `dont_fragment`.
+    allow_fragmentation: bool = false,
     /// Routing mark (fping -k/--fwmark); requires CAP_NET_ADMIN.
     fwmark: ?u32 = null,
     /// Bind to a specific interface (fping -I); requires CAP_NET_RAW.
@@ -104,6 +110,7 @@ oiface_index: u32 = 0,
 pktinfo_src4: u32 = 0,
 
 pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
+    if (opts.dont_fragment and opts.allow_fragmentation) return error.ConflictingOptions;
     const domain: u32 = switch (family) {
         .v4 => linux.AF.INET,
         .v6 => linux.AF.INET6,
@@ -171,6 +178,8 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IP, linux.IP.TOS, @as(u32, v));
             if (opts.dont_fragment)
                 setOptInt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_DO);
+            if (opts.allow_fragmentation)
+                setOptInt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_DONT);
         },
         .v6 => {
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVHOPLIMIT, 1);
@@ -181,6 +190,8 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.TCLASS, @as(u32, v));
             if (opts.dont_fragment)
                 setOptInt(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_DO);
+            if (opts.allow_fragmentation)
+                setOptInt(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_DONT);
         },
     }
 
@@ -1000,6 +1011,16 @@ test "open v6: every option and ancillary request reaches the kernel" {
     defer d.close();
     try std.testing.expect((try getOptU32(d.fd, linux.SOL.IPV6, linux.IPV6.UNICAST_HOPS)) != 77);
     try std.testing.expect((try getOptU32(d.fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER)) != linux.IPV6.PMTUDISC_DO);
+}
+
+test "open: allow_fragmentation turns path MTU discovery off and excludes dont_fragment" {
+    try std.testing.expectError(error.ConflictingOptions, Socket.open(.v4, .dgram, .{ .dont_fragment = true, .allow_fragmentation = true }));
+    var s = try openOrSkip(.v4, .dgram, .{ .allow_fragmentation = true });
+    defer s.close();
+    try std.testing.expectEqual(@as(u32, linux.IP.PMTUDISC_DONT), try getOptU32(s.fd, linux.SOL.IP, linux.IP.MTU_DISCOVER));
+    var s6 = try openOrSkip(.v6, .dgram, .{ .allow_fragmentation = true });
+    defer s6.close();
+    try std.testing.expectEqual(@as(u32, linux.IPV6.PMTUDISC_DONT), try getOptU32(s6.fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER));
 }
 
 test "open: mode, source, interface and outgoing-interface options" {

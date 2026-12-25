@@ -62,7 +62,9 @@ MESSAGE-INTEGRITY → 400, failing MAC → 401 (error responses are not signed �
 not have proven the key). Success: SOFTWARE, XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY,
 FINGERPRINT, in that order; the transaction id is the request's.
 
-**`query`** sends per `Schedule` (RFC 8489 §6.2.1) and waits each window against one clock
+**`query`** fails a success response holding an unknown comprehension-required attribute
+(`error.UnknownAttribute`, §6.3.3); the mapped-address types and the RFC 3489 ones old servers
+send count as known. It sends per `Schedule` (RFC 8489 §6.2.1) and waits each window against one clock
 (`Clock.awake`) from the first send, so `timeout_ms` caps every window, not only the start of
 the next. Options whose worst-case wait is above `max_worst_case_wait_ms` (120 s; the defaults are 39.5 s)
 are refused with `error.InvalidOptions` before a socket is opened (`worstCaseWaitMs`: the §6.2.1

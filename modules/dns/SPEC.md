@@ -188,6 +188,10 @@ host"). Design choices:
   `resolve` returns every record's TTL for the caller who wants them.
 - **`clone(gpa)`** gives a copy independent of the Resolver and of the original — the unit a
   cache stores; `ttl_s` is relative to the moment the call returned.
+- **`localhost` names** (`lookupIp`): after /etc/hosts, `localhost` and any name ending in that label
+  is 127.0.0.1 and ::1 without a query or search list (RFC 6761 §6.3). An /etc/hosts entry wins and
+  is not filtered to loopback addresses (that file is the host's own configuration). `resolve` and the
+  typed lookups stay raw.
 - **resolv.conf reload:** `Options.resolv_conf_recheck_ms` (default 5000, Go's interval): the
   outermost public call re-stats the file at most that often and re-reads it when inode, size or
   mtime changed (size catches a same-tick rewrite). Chosen over a `reload()` call because
@@ -217,7 +221,7 @@ meanwhile gained an address of the due family is not noticed until the whole ent
 | rule | behaviour | source of the default |
 |---|---|---|
 | key | (lookup kind, name ASCII-lowercased); a trailing root dot is part of the key (the Resolver skips the search list for a rooted name); `reverse` keys by family + address bytes, `lookupSrv` by the three arguments | RFC 4343 |
-| what is cached | only DNS answers (`canonical != null`); IP literals, /etc/hosts entries and `.onion`/`.invalid` names pass through uncached, because the hosts file can change. Literals and `.onion`/`.invalid` names are answered before any accounting (no budget token, no pool slot, no `network_lookups`, no `misses`); an /etc/hosts hit is only known after asking, so its token and `network_lookups` count are given back. The cached `canonical` keeps the letter case of the caller that filled the entry; `x.example.com` and `x.example.com.` are separate entries | — |
+| what is cached | only DNS answers (`canonical != null`); IP literals, /etc/hosts entries, `.onion`/`.invalid` names and `localhost` address lookups pass through uncached, because the hosts file can change. Literals and `.onion`/`.invalid` names are answered before any accounting (no budget token, no pool slot, no `network_lookups`, no `misses`); an /etc/hosts hit is only known after asking, so its token and `network_lookups` count are given back. The cached `canonical` keeps the letter case of the caller that filled the entry; `x.example.com` and `x.example.com.` are separate entries | — |
 | positive TTL | `clamp(ttl_s, min_ttl_s = 0, max_ttl_s = 86 400)` | hickory `positive_max_ttl` default 1 day |
 | negative TTL | NXDOMAIN / NODATA: `clamp(ttl_s, negative_min_ttl_s = 0, negative_max_ttl_s = 3600)`; the TTL is the SOA's `min(TTL, MINIMUM)` | RFC 2308 §5 allows 3 h; c-ares 1 h |
 | no TTL | an empty answer without SOA: `no_ttl_s` (default 0 = not cached), taken as is, not clamped | RFC 2308 §5: without SOA there is nothing to cache by |

@@ -40,7 +40,9 @@ const mounts = @import("mounts.zig");
 /// `splitScalar(u8, super_options, ',')` and then `mounts.unescapeOctal` on
 /// whatever value you keep. (A path containing a literal comma is
 /// unrepresentable in this format at all — the kernel escapes space, tab,
-/// newline and backslash, and nothing else.)
+/// newline and backslash, and nothing else.) `super_options` is the whole rest
+/// of the line, so it can also hold literal spaces that a filesystem did not
+/// escape (WSL2's 9p, in `aname=…;path=…`).
 pub const MountinfoEntry = struct {
     /// Unique ID for this mount (field 1) — not stable across
     /// unmount/remount, only within one `/proc/self/mountinfo` snapshot.
@@ -188,7 +190,10 @@ fn parseLine(gpa: std.mem.Allocator, line: []const u8) !MountinfoEntry {
 
     const fs_type = toks.next() orelse return error.Malformed;
     const mount_source_raw = toks.next() orelse return error.Malformed;
-    const super_options = toks.next() orelse return error.Malformed;
+    // The last field runs to the end of the line: WSL2's 9p writes unescaped
+    // spaces into it.
+    const super_options = std.mem.trim(u8, toks.rest(), " \t");
+    if (super_options.len == 0) return error.Malformed;
 
     const root = try mounts.unescapeOctal(gpa, root_raw);
     errdefer gpa.free(root);
@@ -580,4 +585,14 @@ fn shapeInput(raw: *const [fuzz_input_len]u8, buf: []u8) []const u8 {
         buf[((@as(usize, body[i]) << 8) | body[i + 1]) % len] = body[i + 2];
     }
     return buf[0..len];
+}
+
+test "super_options is the rest of the line, unescaped spaces included (WSL2 9p)" {
+    // The row shape of prometheus/procfs's WSL2 fixture: a space in the Windows path.
+    const text = "1 0 0:1 / /mnt/c rw,noatime - 9p C:\\134 rw,dirsync,aname=drvfs;path=C:\\Program Files;uid=1000,trans=fd \t\n";
+    const entries = try parseMountinfo(testing.allocator, text);
+    defer freeAll(testing.allocator, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings("rw,dirsync,aname=drvfs;path=C:\\Program Files;uid=1000,trans=fd", entries[0].super_options);
+    try testing.expectEqualStrings("C:\\", entries[0].mount_source);
 }
