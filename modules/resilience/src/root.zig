@@ -77,11 +77,12 @@
 //! for the whole run (every attempt and wait); the rest applies **per
 //! attempt**:
 //!
-//! 1. `breaker.allow()` gates *every* attempt (including the first) — an
+//! 1. `breaker.admit()` gates *every* attempt (including the first) — an
 //!    open breaker fast-fails the whole `run` with `error.CircuitOpen`,
 //!    before any delay or call.
 //! 2. Each admitted attempt is timeout-classified (below) and its outcome —
-//!    success, error, or timeout — is recorded to the breaker.
+//!    success, error, or timeout — is recorded to the breaker under that
+//!    admission's ticket.
 //! 3. A failed attempt is retried while attempts remain and
 //!    `retry.retryable(err)` says yes, sleeping `retry.nextDelay()` via the
 //!    injected `Delay` in between.
@@ -286,9 +287,13 @@ pub fn RateCircuitBreaker(comptime n: u32) type {
 ///   default, the first failure). A probe slower than
 ///   `slow_call_duration_ms` (when set) counts as a failure.
 ///
-/// Usage contract: ask `allow()` before each call; when it returns true,
-/// report the outcome with **exactly one** of `onSuccess()`/`onFailure()`/
-/// `record()`. A half-open probe whose outcome is never reported occupies
+/// Usage contract: ask `admit()` before each call; when it returns a ticket,
+/// report the outcome with **exactly one** `recordTicket()`. A verdict belongs
+/// to the state generation that admitted the call: once the state has changed
+/// (or the mode was set) since, it moves nothing and frees no probe slot.
+/// `allow()` with `onSuccess()`/`onFailure()`/`record()` remains, but carries
+/// no ticket: such a late report is scored in whatever state the breaker is in
+/// by then, including as a half-open probe's verdict. A half-open probe whose outcome is never reported occupies
 /// its probe slot until `Options.probe_timeout_ms` (default: `cooldown_ms`)
 /// elapses, or until `abandonProbe()` releases it. Results reported while
 /// `open` (from calls admitted before the trip that finished late) are
@@ -308,6 +313,8 @@ fn Breaker(comptime Trip: type) type {
         lock: std.atomic.Mutex = .unlocked,
         cur_state: BreakerState = .closed,
         cur_mode: Mode = .normal,
+        /// Bumped on every state change and mode call; see `Ticket`.
+        generation: u64 = 0,
         trip_state: Trip = .{},
         /// Open only: instant of the trip (cooldown anchor).
         opened_at_ns: u64 = 0,
@@ -356,6 +363,16 @@ fn Breaker(comptime Trip: type) type {
                     return @as(*Self, @ptrCast(@alignCast(p))).options.slow_call_duration_ms != null;
                 }
             }.f,
+            .admit = struct {
+                fn f(p: *anyopaque) ?Ticket {
+                    return @as(*Self, @ptrCast(@alignCast(p))).admit();
+                }
+            }.f,
+            .recordTicket = struct {
+                fn f(p: *anyopaque, t: Ticket, o: Outcome, duration_ns: ?u64) void {
+                    @as(*Self, @ptrCast(@alignCast(p))).recordTicket(t, o, duration_ns);
+                }
+            }.f,
         };
 
         /// May this call proceed? `false` = fast-fail now (breaker open, or
@@ -363,10 +380,19 @@ fn Breaker(comptime Trip: type) type {
         /// breaker admits a probe — report its outcome (see the usage
         /// contract).
         pub fn allow(cb: *Self) bool {
+            return cb.admit() != null;
+        }
+
+        /// `allow()` that also names the admission: `null` = fast-fail, else
+        /// report this call with `recordTicket`.
+        pub fn admit(cb: *Self) ?Ticket {
             var tr: ?[2]BreakerState = null;
+            var generation: u64 = 0;
             const ok = blk: {
                 lockSpin(&cb.lock);
                 defer cb.lock.unlock();
+                // Runs before the unlock above: the state this call was admitted in.
+                defer generation = cb.generation;
                 switch (cb.cur_mode) {
                     .disabled => break :blk true,
                     .forced_open => {
@@ -406,7 +432,7 @@ fn Breaker(comptime Trip: type) type {
                 }
             };
             cb.notify(tr);
-            return ok;
+            return if (ok) .{ .generation = generation } else null;
         }
 
         /// Probes admitted and not yet reported.
@@ -466,6 +492,17 @@ fn Breaker(comptime Trip: type) type {
         /// and closes or re-opens once decided. Open: ignored (late result).
         /// `ignore` releases a half-open probe slot and changes nothing else.
         pub fn record(cb: *Self, outcome: Outcome, duration_ns: ?u64) void {
+            cb.report(null, outcome, duration_ns);
+        }
+
+        /// `record` for a call admitted by `admit()`. A ticket from an earlier
+        /// state generation still counts in the lifetime totals, but moves no
+        /// state, feeds no window and takes or frees no probe slot.
+        pub fn recordTicket(cb: *Self, ticket: Ticket, outcome: Outcome, duration_ns: ?u64) void {
+            cb.report(ticket, outcome, duration_ns);
+        }
+
+        fn report(cb: *Self, ticket: ?Ticket, outcome: Outcome, duration_ns: ?u64) void {
             var tr: ?[2]BreakerState = null;
             {
                 lockSpin(&cb.lock);
@@ -480,7 +517,8 @@ fn Breaker(comptime Trip: type) type {
                     .ignore => cb.totals.ignored += 1,
                 }
                 if (slow) cb.totals.slow += 1;
-                if (cb.cur_mode == .normal) switch (cb.cur_state) {
+                const stale = if (ticket) |t| t.generation != cb.generation else false;
+                if (cb.cur_mode == .normal and !stale) switch (cb.cur_state) {
                     // The clock is read only when a time window needs it
                     // or the breaker trips.
                     .closed => if (outcome != .ignore) {
@@ -583,6 +621,7 @@ fn Breaker(comptime Trip: type) type {
                 const before = cb.visibleState();
                 cb.cur_mode = m;
                 cb.cur_state = .closed;
+                cb.generation +%= 1;
                 cb.trip_state.clear();
                 cb.probes_admitted = 0;
                 cb.probes_succeeded = 0;
@@ -601,6 +640,7 @@ fn Breaker(comptime Trip: type) type {
             const from = cb.cur_state;
             if (from == to) return null;
             cb.cur_state = to;
+            cb.generation +%= 1;
             cb.totals.transitions += 1;
             return .{ from, to };
         }
@@ -621,6 +661,10 @@ fn Breaker(comptime Trip: type) type {
     };
 }
 
+/// One admission by a breaker's `admit()`: the state generation the call was
+/// let in under. Hand it back to the same breaker's `recordTicket`.
+pub const Ticket = struct { generation: u64 };
+
 /// A breaker of either kind behind one pointer — what `Policy.breaker`
 /// holds. Get one with `breaker.handle()`.
 pub const BreakerHandle = struct {
@@ -632,8 +676,20 @@ pub const BreakerHandle = struct {
         record: *const fn (*anyopaque, Outcome, ?u64) void,
         /// Does the breaker want call durations (slow-call rule set)?
         timesCalls: *const fn (*anyopaque) bool,
+        /// Ticketed admission; a hand-made table may leave both null and gets
+        /// `allow`/`record`, without the stale-verdict protection.
+        admit: ?*const fn (*anyopaque) ?Ticket = null,
+        recordTicket: ?*const fn (*anyopaque, Ticket, Outcome, ?u64) void = null,
     };
 
+    pub fn admit(h: BreakerHandle) ?Ticket {
+        if (h.vtable.admit) |f| return f(h.ptr);
+        return if (h.allow()) .{ .generation = 0 } else null;
+    }
+    pub fn recordTicket(h: BreakerHandle, t: Ticket, o: Outcome, duration_ns: ?u64) void {
+        if (h.vtable.recordTicket) |f| return f(h.ptr, t, o, duration_ns);
+        h.record(o, duration_ns);
+    }
     pub fn allow(h: BreakerHandle) bool {
         return h.vtable.allow(h.ptr);
     }
@@ -1332,8 +1388,9 @@ pub fn run(op: anytype, policy: Policy) RunResult(@TypeOf(op)) {
 
     var attempt: u32 = 1;
     while (true) : (attempt += 1) {
+        var ticket: Ticket = undefined; // read only when there is a breaker
         if (policy.breaker) |h| {
-            if (!h.allow()) return error.CircuitOpen;
+            ticket = h.admit() orelse return error.CircuitOpen;
         }
         if (comptime @hasDecl(T, "setDeadline")) {
             if (policy.timeout_ms != 0)
@@ -1353,25 +1410,25 @@ pub fn run(op: anytype, policy: Policy) RunResult(@TypeOf(op)) {
                 if (!timed_out) {
                     if (comptime @hasDecl(T, "retryOnResult")) {
                         if (op.retryOnResult(&value)) {
-                            if (policy.breaker) |h| h.record(.failure, duration_ns);
+                            if (policy.breaker) |h| h.recordTicket(ticket, .failure, duration_ns);
                             rejected = value;
                             break :blk error.Timeout; // unused: `rejected` wins below
                         }
                     }
-                    if (policy.breaker) |h| h.record(.success, duration_ns);
+                    if (policy.breaker) |h| h.recordTicket(ticket, .success, duration_ns);
                     return value;
                 }
                 break :blk error.Timeout; // too-late success = failure
             } else |err| {
                 if (timed_out) break :blk error.Timeout;
                 const outcome = policy.classify(err);
-                if (policy.breaker) |h| h.record(outcome, duration_ns);
+                if (policy.breaker) |h| h.recordTicket(ticket, outcome, duration_ns);
                 if (outcome != .failure) return err;
                 break :blk err;
             }
         };
         if (rejected == null and failure == error.Timeout and timed_out) {
-            if (policy.breaker) |h| h.record(.failure, duration_ns);
+            if (policy.breaker) |h| h.recordTicket(ticket, .failure, duration_ns);
         }
 
         const give_up = attempt >= max_attempts or
@@ -1498,6 +1555,57 @@ test "CircuitBreaker: trips open after threshold consecutive failures; success r
     try testing.expectEqual(.open, cb.state());
     try testing.expect(!cb.allow());
     try testing.expect(!cb.allow()); // fast-fail stays
+}
+
+test "CircuitBreaker: a call admitted while closed cannot decide or free a half-open probe" {
+    var tc: TestClock = .{};
+    for ([_]Outcome{ .success, .failure, .ignore }) |late| {
+        var cb: CircuitBreaker = .init(.{ .failure_threshold = 1, .cooldown_ms = 1000, .clock = tc.clock() });
+        const slow = cb.admit().?;
+        const quick = cb.admit().?;
+        cb.recordTicket(quick, .failure, null); // trips
+        tc.advanceMs(1000);
+        const probe = cb.admit().?;
+        try testing.expectEqual(.half_open, cb.state());
+
+        cb.recordTicket(slow, late, null);
+        try testing.expectEqual(.half_open, cb.state());
+        try testing.expect(cb.admit() == null); // the one slot is still the probe's
+
+        cb.recordTicket(probe, .success, null);
+        try testing.expectEqual(.closed, cb.state());
+    }
+}
+
+test "CircuitBreaker: a ticket from before reset() feeds nothing; the handle carries tickets" {
+    var tc: TestClock = .{};
+    var cb: CircuitBreaker = .init(.{ .failure_threshold = 1, .cooldown_ms = 1000, .clock = tc.clock() });
+    const h = cb.handle();
+    const old = h.admit().?;
+    cb.reset();
+    h.recordTicket(old, .failure, null);
+    try testing.expectEqual(.closed, cb.state());
+    try testing.expectEqual(@as(u64, 1), cb.counts().failures);
+    h.recordTicket(h.admit().?, .failure, null);
+    try testing.expectEqual(.open, cb.state());
+}
+
+test "run: an attempt that outlived its state generation is not the probe's verdict" {
+    var tc: TestClock = .{};
+    var cb: CircuitBreaker = .init(.{ .failure_threshold = 1, .cooldown_ms = 1000, .clock = tc.clock() });
+    var op: struct {
+        cb: *CircuitBreaker,
+        tc: *TestClock,
+        pub fn call(o: *@This()) error{Never}!u8 {
+            // While this call is in flight: trip, cool down, admit a probe.
+            o.cb.onFailure();
+            o.tc.advanceMs(1000);
+            std.debug.assert(o.cb.allow());
+            return 1;
+        }
+    } = .{ .cb = &cb, .tc = &tc };
+    try testing.expectEqual(@as(u8, 1), try run(&op, .{ .breaker = cb.handle(), .clock = tc.clock() }));
+    try testing.expectEqual(.half_open, cb.state());
 }
 
 test "CircuitBreaker: cooldown elapses -> half_open probe; probe success closes" {

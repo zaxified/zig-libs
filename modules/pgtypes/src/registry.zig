@@ -172,6 +172,17 @@ pub const Registry = struct {
     pub const load_max_types = 10_000;
     pub const load_max_depth = 32;
 
+    /// `load`'s catalog queries. Every table, type and operator is qualified: a
+    /// schema ahead of `pg_catalog` in `search_path` may define its own.
+    const sql = struct {
+        pub const type_oid = "SELECT $1::pg_catalog.regtype::pg_catalog.oid";
+        pub const type_row = "SELECT typname, typtype, typcategory, typelem, typbasetype, typrelid, typarray, typdelim, (SELECT proname FROM pg_catalog.pg_proc WHERE oid OPERATOR(pg_catalog.=) typsend) FROM pg_catalog.pg_type WHERE oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid";
+        pub const enum_labels = "SELECT enumlabel FROM pg_catalog.pg_enum WHERE enumtypid OPERATOR(pg_catalog.=) $1::pg_catalog.oid ORDER BY enumsortorder";
+        pub const composite_attrs = "SELECT attname, atttypid FROM pg_catalog.pg_attribute WHERE attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND attnum OPERATOR(pg_catalog.>) 0 AND NOT attisdropped ORDER BY attnum";
+        pub const range_row = "SELECT rngsubtype, rngcanonical::pg_catalog.oid OPERATOR(pg_catalog.<>) 0 FROM pg_catalog.pg_range WHERE rngtypid OPERATOR(pg_catalog.=) $1::pg_catalog.oid";
+        pub const multirange_row = "SELECT rngtypid FROM pg_catalog.pg_range WHERE rngmultitypid OPERATOR(pg_catalog.=) $1::pg_catalog.oid";
+    };
+
     /// Loads the named types (any form `::regtype` reads: `mood`,
     /// `public.comp`, `comp[]`) from the server, with every user-defined
     /// type they are built from and each one's array type. A base type of
@@ -188,7 +199,7 @@ pub const Registry = struct {
         var count: usize = 0;
         for (names) |name| {
             // 42704 comes with the query or with its first row, by exec mode.
-            var rows = c.query("SELECT $1::regtype::oid", .{ .values = &.{name} }) catch |e| return mapUnknown(c, e);
+            var rows = c.query(sql.type_oid, .{ .values = &.{name} }) catch |e| return mapUnknown(c, e);
             defer rows.deinit();
             const row = (rows.next() catch |e| return mapUnknown(c, e)) orelse return error.InvalidCatalog;
             const t = parseOid(row.get(0)) orelse return error.InvalidCatalog;
@@ -219,7 +230,7 @@ pub const Registry = struct {
         var delim: u8 = undefined;
         var send: []const u8 = undefined;
         {
-            var rows = try c.query("SELECT typname, typtype, typcategory, typelem, typbasetype, typrelid, typarray, typdelim, (SELECT proname FROM pg_proc WHERE oid = typsend) FROM pg_type WHERE oid = $1::oid", .{ .values = &.{key} });
+            var rows = try c.query(sql.type_row, .{ .values = &.{key} });
             defer rows.deinit();
             const row = (try rows.next()) orelse return error.InvalidCatalog;
             name = try a.dupe(u8, row.get(0) orelse return error.InvalidCatalog);
@@ -234,12 +245,12 @@ pub const Registry = struct {
             while (try rows.next()) |_| {}
         }
         const kind: Kind = switch (typtype) {
-            'e' => .{ .enumeration = try r.strings(c, "SELECT enumlabel FROM pg_enum WHERE enumtypid = $1::oid ORDER BY enumsortorder", key) },
+            'e' => .{ .enumeration = try r.strings(c, sql.enum_labels, key) },
             'c' => blk: {
                 var rel: [16]u8 = undefined;
                 const rel_key = std.fmt.bufPrint(&rel, "{d}", .{relid}) catch unreachable;
                 var attrs: std.ArrayList(Attribute) = .empty;
-                var rows = try c.query("SELECT attname, atttypid FROM pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum", .{ .values = &.{rel_key} });
+                var rows = try c.query(sql.composite_attrs, .{ .values = &.{rel_key} });
                 defer rows.deinit();
                 while (try rows.next()) |row| try attrs.append(a, .{
                     .name = try a.dupe(u8, row.get(0) orelse return error.InvalidCatalog),
@@ -253,7 +264,7 @@ pub const Registry = struct {
                 break :blk .{ .domain = base };
             },
             'r' => blk: {
-                var rows = try c.query("SELECT rngsubtype, rngcanonical <> 0 FROM pg_range WHERE rngtypid = $1::oid", .{ .values = &.{key} });
+                var rows = try c.query(sql.range_row, .{ .values = &.{key} });
                 defer rows.deinit();
                 const row = (try rows.next()) orelse return error.InvalidCatalog;
                 const sub = parseOid(row.get(0)) orelse return error.InvalidCatalog;
@@ -263,7 +274,7 @@ pub const Registry = struct {
                 break :blk .{ .range = .{ .sub = sub, .canonical = canon } };
             },
             'm' => blk: {
-                var rows = try c.query("SELECT rngtypid FROM pg_range WHERE rngmultitypid = $1::oid", .{ .values = &.{key} });
+                var rows = try c.query(sql.multirange_row, .{ .values = &.{key} });
                 defer rows.deinit();
                 const row = (try rows.next()) orelse return error.InvalidCatalog;
                 const rng = parseOid(row.get(0)) orelse return error.InvalidCatalog;
@@ -285,10 +296,10 @@ pub const Registry = struct {
         try r.loadOid(c, array, depth + 1, count);
     }
 
-    fn strings(r: *Registry, c: *pg.conn.Conn, sql: []const u8, key: []const u8) LoadError![]const []const u8 {
+    fn strings(r: *Registry, c: *pg.conn.Conn, query: []const u8, key: []const u8) LoadError![]const []const u8 {
         const a = r.arena.allocator();
         var out: std.ArrayList([]const u8) = .empty;
-        var rows = try c.query(sql, .{ .values = &.{key} });
+        var rows = try c.query(query, .{ .values = &.{key} });
         defer rows.deinit();
         while (try rows.next()) |row| try out.append(a, try a.dupe(u8, row.get(0) orelse return error.InvalidCatalog));
         return out.items;
@@ -434,4 +445,26 @@ test "registry: a user element type's delimiter (a domain over box: `;`, observe
     const back2 = try textOf(try r.decode(a, 71011, .binary, aw.written()));
     defer testing.allocator.free(back2);
     try testing.expectEqualStrings(s, back2);
+}
+
+test "registry: the catalog queries resolve nothing through search_path" {
+    // A schema listed ahead of pg_catalog may hold its own tables, types and operators.
+    const info = @typeInfo(Registry.sql).@"struct";
+    inline for (info.decl_names) |name| {
+        const q: []const u8 = @field(Registry.sql, name);
+        var i: usize = 0;
+        while (std.mem.findPos(u8, q, i, "FROM ")) |at| : (i = at + 5)
+            try testing.expect(std.mem.startsWith(u8, q[at + 5 ..], "pg_catalog."));
+        i = 0;
+        while (std.mem.findPos(u8, q, i, "::")) |at| : (i = at + 2)
+            try testing.expect(std.mem.startsWith(u8, q[at + 2 ..], "pg_catalog."));
+        i = 0;
+        while (std.mem.findAnyPos(u8, q, i, "=<>")) |at| {
+            // only inside OPERATOR(pg_catalog.…)
+            const open = std.mem.findLast(u8, q[0..at], "OPERATOR(pg_catalog.") orelse return error.TestUnexpectedResult;
+            const close = std.mem.findScalarPos(u8, q, open, ')') orelse return error.TestUnexpectedResult;
+            try testing.expect(at < close);
+            i = close;
+        }
+    }
 }

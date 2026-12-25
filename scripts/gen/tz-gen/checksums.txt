@@ -8,3 +8,4 @@
 # Format: "<sha256>  <tarball>", i.e. sha256sum output.
 
 77b541725937bb53bd92bd484c0b43bec8545e2d3431ee01f04ef8f2203ba2b7  tzdata2026a.tar.gz
+01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d  tzdata2026f.tar.gz

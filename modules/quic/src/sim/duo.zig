@@ -134,10 +134,14 @@ pub const Duo = struct {
     /// A packet of `from` with these frames, under its keys and its next number, that it knows
     /// nothing about. Valid until the next one.
     pub fn forge(d: *Duo, from: u1, frames: []const frame.Frame, o: Forge) ![]u8 {
-        const c = d.ends[from].c;
+        return forgeOf(d.ends[from].c, d.now, &d.made, frames, o);
+    }
+
+    /// The same for a connection of an endpoint, into `made`.
+    pub fn forgeOf(c: *Connection, now: u64, made: *[2048]u8, frames: []const frame.Frame, o: Forge) ![]u8 {
         const pn = o.pn orelse try c.recovery.nextPacketNumber(o.level.space());
         const dcid = c.remote_ids.cid().slice();
-        const head = if (o.level == .application) try packet.writeShort(&d.made, .{ .dcid = dcid, .pn = pn, .pn_len = 4, .key_phase = c.keys.write_phase != 0 }) else try packet.writeLong(&d.made, .{
+        const head = if (o.level == .application) try packet.writeShort(made, .{ .dcid = dcid, .pn = pn, .pn_len = 4, .key_phase = c.keys.write_phase != 0 }) else try packet.writeLong(made, .{
             .version = c.version,
             .type = switch (o.level) {
                 .initial => .initial,
@@ -149,18 +153,18 @@ pub const Duo = struct {
             .pn = pn,
             .pn_len = 4,
         });
-        if (o.reserved) d.made[0] |= if (o.level == .application) 0x08 else 0x04;
+        if (o.reserved) made[0] |= if (o.level == .application) 0x08 else 0x04;
         var n: usize = 0;
-        for (frames) |f| n += try f.write(d.made[head.len + n ..]);
-        @memcpy(d.made[head.len + n ..][0..o.raw.len], o.raw);
+        for (frames) |f| n += try f.write(made[head.len + n ..]);
+        @memcpy(made[head.len + n ..][0..o.raw.len], o.raw);
         n += o.raw.len;
         const fill = o.pad_to -| (head.len + n + 16);
-        @memset(d.made[head.len + n ..][0..fill], 0);
+        @memset(made[head.len + n ..][0..fill], 0);
         n += fill;
-        if (o.level != .application) try packet.setLength(&d.made, head, n + 16);
-        const len = try c.keys.seal(o.level, &d.made, head, n, pn);
-        if (o.pn == null) try c.recovery.packetSent(c.gpa, d.now, o.level.space(), .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty });
-        return d.made[0..len];
+        if (o.level != .application) try packet.setLength(made, head, n + 16);
+        const len = try c.keys.seal(o.level, made, head, n, pn);
+        if (o.pn == null) try c.recovery.packetSent(c.gpa, now, o.level.space(), .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty });
+        return made[0..len];
     }
 
     /// `forge`, and the other end receives it.

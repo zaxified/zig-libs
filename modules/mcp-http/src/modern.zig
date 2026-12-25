@@ -254,8 +254,8 @@ fn walkProperties(arena: std.mem.Allocator, schema: std.json.Value, path: *std.A
 /// Check every `Mcp-Param-{Name}` the tool's schema declares against the
 /// call's arguments ("Server Behavior for Custom Headers"): a value in the
 /// body needs its header, a header needs its value, and the two must agree —
-/// strings exactly, integers numerically (the spec's SHOULD: `42.0` = `42`),
-/// booleans as `true`/`false`. Returns the mismatch line, or null.
+/// strings exactly, integers numerically (the spec's SHOULD: `42.0` = `42`)
+/// and exactly, refusing one outside the safe range ±(2^53 - 1), booleans as `true`/`false`. Returns the mismatch line, or null.
 fn checkParamHeaders(arena: std.mem.Allocator, headers: Headers, input_schema: []const u8, args: ?std.json.Value, id: ?std.json.Value) error{OutOfMemory}!?[]const u8 {
     for (try paramHeaders(arena, input_schema)) |ph| {
         const hname = try arena.print("Mcp-Param-{s}", .{ph.name});
@@ -292,15 +292,37 @@ fn headerMatches(header: []const u8, body: std.json.Value) bool {
     return switch (body) {
         .string => |s| std.mem.eql(u8, header, s),
         .bool => |b| std.mem.eql(u8, header, if (b) "true" else "false"),
-        .integer => |i| numericEq(header, @floatFromInt(i)),
-        .float => |f| numericEq(header, f),
-        .number_string => |s| blk: {
-            const f = std.fmt.parseFloat(f64, s) catch break :blk false;
-            break :blk numericEq(header, f);
-        },
+        .integer => |i| integerEq(header, i),
+        .float => |f| if (@trunc(f) != f)
+            numericEq(header, f)
+        else
+            @abs(f) <= max_safe_integer and integerEq(header, @intFromFloat(f)),
+        // A number the parser could not hold is far outside the safe range.
+        .number_string => false,
         // Not a primitive the annotation can apply to; no header can match.
         .null, .array, .object => false,
     };
+}
+
+/// The specification's bound on integer argument values (JavaScript's safe range).
+const max_safe_integer = (1 << 53) - 1;
+
+/// A decimal integer header (an all-zero fraction allowed) against `body`,
+/// with no rounding through f64.
+fn integerEq(header: []const u8, body: i64) bool {
+    if (body > max_safe_integer or body < -max_safe_integer) return false;
+    var whole = header;
+    if (std.mem.findScalar(u8, header, '.')) |dot| {
+        const frac = header[dot + 1 ..];
+        if (frac.len == 0) return false;
+        for (frac) |c| if (c != '0') return false;
+        whole = header[0..dot];
+    }
+    // `parseInt` alone would also take `+` and `_`.
+    const digits = if (std.mem.startsWith(u8, whole, "-")) whole[1..] else whole;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    const v = std.fmt.parseInt(i64, whole, 10) catch return false;
+    return v == body;
 }
 
 fn numericEq(header: []const u8, body: f64) bool {
@@ -618,6 +640,14 @@ test "x-mcp-header: only properties chains count; nested, integer and boolean va
         .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":42}}", .extra = &.{}, .ok = false },
         .{ .args = "{\"region\":\"eu\",\"opts\":{\"dry\":false}}", .extra = &.{.{ "Mcp-Param-Dry", "false" }}, .ok = true },
         .{ .args = "{\"region\":\"eu\",\"opts\":{\"dry\":false}}", .extra = &.{.{ "Mcp-Param-Dry", "False" }}, .ok = false },
+        // Integers are compared exactly, and only inside the safe range.
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":9007199254740991}}", .extra = &.{.{ "Mcp-Param-Shard", "9007199254740991" }}, .ok = true },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":-9007199254740991}}", .extra = &.{.{ "Mcp-Param-Shard", "-9007199254740991.0" }}, .ok = true },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":9007199254740991}}", .extra = &.{.{ "Mcp-Param-Shard", "9007199254740991.0000001" }}, .ok = false },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":9007199254740993}}", .extra = &.{.{ "Mcp-Param-Shard", "9007199254740992" }}, .ok = false },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":9007199254740992}}", .extra = &.{.{ "Mcp-Param-Shard", "9007199254740992" }}, .ok = false },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":18446744073709551617}}", .extra = &.{.{ "Mcp-Param-Shard", "18446744073709551617" }}, .ok = false },
+        .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":42.0}}", .extra = &.{.{ "Mcp-Param-Shard", "42" }}, .ok = true },
         // Absent or null in the body: no header expected, and one sent is refused.
         .{ .args = "{\"region\":\"eu\",\"opts\":{\"shard\":null}}", .extra = &.{}, .ok = true },
         .{ .args = "{\"region\":\"eu\"}", .extra = &.{.{ "Mcp-Param-Shard", "1" }}, .ok = false },

@@ -60,6 +60,8 @@ pub const max_token = 512;
 /// The longest token of a Retry that is followed: an Initial of 1200 octets with it still has 105 for
 /// the ClientHello. After a longer one there would be no connection anyway.
 pub const max_retry_token = 1024;
+/// Versions a server offers at most: more than there are.
+pub const max_versions = 4;
 /// Packets kept because their keys are not there yet (during the handshake only).
 pub const max_kept = 4;
 /// CRYPTO octets a peer may send past what was read (RFC 9000 §7.5 wants 4096 at least): during the
@@ -95,6 +97,19 @@ pub const Config = struct {
     grease: bool = true,
     handshake: handshake.Limits = .{},
 
+    /// `Connection.init` refuses what no connection can work with, and what no transport parameter can
+    /// say. An endpoint asks at its start, before the first client comes.
+    pub fn check(c: *const Config) error{InvalidConfig}!void {
+        const s = &c.streams;
+        const most = std.math.maxInt(u62);
+        if (c.max_datagram < 1200 or c.max_datagram > 65527 or
+            c.glitch_rate == 0 or c.glitch_rate > std.time.ns_per_s or
+            s.max_data > most or s.max_data_window > most or
+            // Nothing could ever be written.
+            s.send_stream_cap == 0 or (s.send_conn_cap == 0 and s.send_stream_share == 0) or
+            !c.handshake.valid()) return error.InvalidConfig;
+    }
+
     /// For `tlsserver.server.Quic.accept_early`: a ticket's 0-RTT is taken only if none of the limits
     /// it was issued under has become smaller since (RFC 9000 §7.4.1). `c` has to live as long as the
     /// TLS configuration.
@@ -125,17 +140,6 @@ pub const Config = struct {
 
 const resumption_len = 1 + 6 * 8;
 
-/// What no connection can work with, or no transport parameter can say.
-fn checkConfig(c: *const Config) error{InvalidConfig}!void {
-    const s = &c.streams;
-    const most = std.math.maxInt(u62);
-    if (c.max_datagram < 1200 or c.max_datagram > 65527 or
-        c.glitch_rate == 0 or c.glitch_rate > std.time.ns_per_s or
-        s.max_data > most or s.max_data_window > most or
-        // Nothing could ever be written.
-        s.send_stream_cap == 0 or (s.send_conn_cap == 0 and s.send_stream_share == 0)) return error.InvalidConfig;
-}
-
 pub const Options = struct {
     now: Instant,
     config: *const Config,
@@ -148,6 +152,10 @@ pub const Options = struct {
     /// The version a Version Negotiation packet made a client give up before this attempt. Then the
     /// server has to prove that it did not offer it after all (RFC 9368 §4).
     given_up: ?Version = null,
+    /// Server: what it offers, at most `max_versions`. A client that was told otherwise by a forged
+    /// Version Negotiation finds out by this list (RFC 9368 §4), so it has to be the one such packets
+    /// carry.
+    versions: []const Version = &.{ .v1, .v2 },
     local: Address,
     remote: Address,
     /// Ours: the Source Connection ID of our long headers.
@@ -238,6 +246,8 @@ pub const Stats = struct {
     /// Packets of a connection ID or version that is not ours, or of a type that has no place.
     dropped_foreign: u64 = 0,
     dropped_no_keys: u64 = 0,
+    /// 0-RTT packets dropped because of `Connection.refuse_early`.
+    dropped_early: u64 = 0,
     /// Packets that did not authenticate.
     dropped_refused: u64 = 0,
     dropped_duplicate: u64 = 0,
@@ -322,7 +332,7 @@ const Bucket = struct {
 
     /// Spends `n`; false when there were not so many.
     fn take(b: *Bucket, c: *const Config, now: Instant, n: u32) bool {
-        // 1 to 10^9, by `checkConfig`. The rest of the time counts for the next one.
+        // 1 to 10^9, by `Config.check`. The rest of the time counts for the next one.
         const each = std.time.ns_per_s / c.glitch_rate;
         const back = (now -| b.at) / each;
         b.level -|= std.math.lossyCast(u32, back);
@@ -390,6 +400,9 @@ pub const Connection = struct {
 
     kept: [max_kept]Kept = undefined,
     kept_count: u8 = 0,
+    /// Set by an owner that has no memory for 0-RTT now: `receive` drops such packets, and those that
+    /// wait for their keys. Their client sends the data again.
+    refuse_early: bool = false,
 
     /// When the idle timer started: the last packet received, or the first one sent after it.
     idle_from: Instant,
@@ -433,8 +446,8 @@ pub const Connection = struct {
         const side: Side = o.tls;
         const cfg = o.config;
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
-        if (o.token.len > max_token or o.given_up == o.version) return error.InvalidConfig;
-        try checkConfig(cfg);
+        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions) return error.InvalidConfig;
+        try cfg.check();
         const max_ack_delay = @as(u64, cfg.max_ack_delay_ms) * ms;
         c.* = .{
             .gpa = o.pool.gpa,
@@ -500,11 +513,17 @@ pub const Connection = struct {
         };
         c.streams.transportParameters(&p);
         // A client that could not follow a change of version offers no other (RFC 9368 §2.3).
-        const all = [_]u32{ c.version.wire(), if (c.version == .v1) Version.v2.wire() else Version.v1.wire() };
-        var list: [8]u8 = undefined;
+        var all: [1 + max_versions]u32 = undefined;
+        all[0] = c.version.wire();
+        var count: usize = 1;
+        if (c.side == .server) for (o.versions) |v| if (v != c.version) {
+            all[count] = v.wire();
+            count += 1;
+        };
+        var list: [4 * all.len]u8 = undefined;
         p.version_information = .{
             .chosen = c.version.wire(),
-            .available = transport_params.encodeVersions(&list, all[0..if (c.side == .client) 1 else 2]) catch unreachable, // 8 octets hold two
+            .available = transport_params.encodeVersions(&list, all[0..count]) catch unreachable, // unreachable: room for all of `all`
         };
         if (c.side == .server) {
             p.original_destination_connection_id = o.original_dcid;

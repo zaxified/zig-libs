@@ -7,7 +7,7 @@ Python must read the SAME tzdata release the committed table was generated
 from, never the host's /usr/share/zoneinfo:
 
     scripts/gen/tz-gen/fetch-and-build.sh --check     # builds .zig-cache/tz-gen/<release>/zoneinfo
-    python3 modules/tz/tools/gen_local_kat.py .zig-cache/tz-gen/2026a/zoneinfo > modules/tz/src/local_kat.zig
+    python3 modules/tz/tools/gen_local_kat.py .zig-cache/tz-gen/2026f/zoneinfo > modules/tz/src/local_kat.zig
 
 For every offset change of the listed zones in the listed years, five local
 times are classified: the last second before the gap/fold, its first second,

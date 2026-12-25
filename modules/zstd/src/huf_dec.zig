@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Huffman decoder: table header (`HUF_readStats`), single-symbol (X1) and
 //! double-symbol (X2) decoding tables, one- and four-stream decoding.
 //!
 //! Port of lib/decompress/huf_decompress.c and `HUF_readStats` from
-//! lib/common/entropy_common.c (v1.5.7). Four-stream decoding goes through
+//! lib/common/entropy_common.c (v1.6.0). Four-stream decoding goes through
 //! libzstd's "fast" loop whenever it applies (table log 11, every stream at
 //! least 8 bytes) and falls back to the checked loop otherwise, as libzstd
 //! does on every 64-bit little-endian target except an x86 CPU without

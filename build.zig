@@ -412,7 +412,7 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
-    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); tlsresume (tests): the keys of session tickets
+    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); keyedhash: the routing table of an endpoint, whose keys peers choose; chachapoly: its tokens; tlsresume (tests): the keys of session tickets
     .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack", "http" }, .test_deps = &.{"testkit"} }, // RFC 9114; sans-I/O; `http` for `server.zig` alone (its handlers), never the other way round
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
@@ -439,7 +439,7 @@ pub const module_list = [_]Module{
     .{ .name = "opaque", .libs = &.{"crypto"}, .deps = &.{ "voprf", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "bulletproofs", .libs = &.{"crypto"}, .deps = &.{"ct25519"}, .test_deps = &.{"testkit"} },
     .{ .name = "xmss", .libs = &.{"crypto"}, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "minisign", .libs = &.{"crypto"}, .deps = &.{ "entropy", "b64ct", "wipealloc" }, .heavy = true, .test_deps = &.{"testkit"} },
+    .{ .name = "minisign", .libs = &.{"crypto"}, .deps = &.{ "entropy", "b64ct", "wipealloc", "slhdsa" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "otp", .libs = &.{"crypto"}, .deps = &.{"base32"}, .test_deps = &.{"testkit"} },
     .{ .name = "ctap2pin", .libs = &.{"crypto"}, .deps = &.{"p256"}, .test_deps = &.{"testkit"} },
     .{ .name = "ctap2", .libs = &.{"crypto"}, .deps = &.{ "cbor", "ctap2pin", "unitext" }, .test_deps = &.{ "testkit", "webauthn" } },

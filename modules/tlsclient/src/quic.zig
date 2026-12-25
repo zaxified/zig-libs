@@ -1038,14 +1038,8 @@ pub const QuicClient = struct {
         c.transcript.update(msg);
         var d: tls.Decoder = .fromTheirSlice(msg[4..]);
         const host = if (c.ech_rejected) c.ech_picked.?.public_name else c.explicitHost();
-        var list = try shared.acceptServerCertificate(&c.server_cert, &c.opts, .tls_1_3, &d, host, c.ech_rejected, c.opts.realtime_now.toSeconds());
+        _ = try shared.acceptServerCertificate(&c.server_cert, &c.opts, .tls_1_3, &d, host, c.ech_rejected, c.opts.realtime_now.toSeconds());
         if (!d.eof()) return error.TlsDecodeError;
-        while (!list.eof()) {
-            try list.ensure(3);
-            _ = try list.sub(list.decode(u24));
-            try list.ensure(2);
-            try checkPlaces(try list.sub(list.decode(u16)), &.{ ext_status_request, ext_sct });
-        }
         // The chain goes into the session cache at Finished: its octets stay
         // in front of the next messages, if a CertificateVerify fits after
         // them. If not, this connection makes no session.
@@ -1169,7 +1163,7 @@ pub const QuicClient = struct {
             if (e.data.len != 4) return error.TlsDecodeError;
             max_early = mem.readInt(u32, e.data[0..4], .big);
             if (max_early != early_data_unlimited) return error.QuicTicketEarlyData;
-        } else if (recognized(e.ext_type)) return error.TlsIllegalParameter;
+        } else if (hello.known(e.ext_type)) return error.TlsIllegalParameter;
         const cache = c.opts.session_cache orelse return false;
         const entry = c.entry orelse return false;
         if (t.ticket_lifetime == 0 or t.ticket.len > session.max_ticket_len) return false;
@@ -1352,43 +1346,20 @@ const ext_sct = @backingInt(tls.ExtensionType.signed_certificate_timestamp);
 /// The error for an extension no rule above takes (RFC 8446 §4.2): one this
 /// client knows is in the wrong message, any other answers nothing it sent.
 fn misplaced(t: u16) Error {
-    return if (recognized(t)) error.TlsIllegalParameter else error.TlsUnsupportedExtension;
+    return if (hello.known(t)) error.TlsIllegalParameter else error.TlsUnsupportedExtension;
 }
 
-/// The extensions of a message that is no answer (CertificateRequest, a
-/// certificate's entry): one this client knows must belong there, others are
-/// ignored. The TCP client does not ask, as Go's does not.
+/// The extensions of a CertificateRequest, which is no answer: one this client
+/// knows must belong there, others are ignored. The TCP client does not ask,
+/// as Go's does not.
 fn checkPlaces(exts: tls.Decoder, belong: []const u16) Error!void {
     var d = exts;
     while (!d.eof()) {
         try d.ensure(4);
         const t = d.decode(u16);
         _ = try d.sub(d.decode(u16));
-        if (recognized(t) and mem.findScalar(u16, belong, t) == null) return error.TlsIllegalParameter;
+        if (hello.known(t) and mem.findScalar(u16, belong, t) == null) return error.TlsIllegalParameter;
     }
-}
-
-/// Whether this client sends or reads extension `t` in any message.
-fn recognized(t: u16) bool {
-    return switch (t) {
-        @backingInt(tls.ExtensionType.server_name),
-        ext_status_request,
-        @backingInt(tls.ExtensionType.supported_groups),
-        @backingInt(tls.ExtensionType.signature_algorithms),
-        @backingInt(tls.ExtensionType.application_layer_protocol_negotiation),
-        ext_sct,
-        @backingInt(tls.ExtensionType.pre_shared_key),
-        @backingInt(tls.ExtensionType.early_data),
-        @backingInt(tls.ExtensionType.supported_versions),
-        @backingInt(tls.ExtensionType.cookie),
-        @backingInt(tls.ExtensionType.psk_key_exchange_modes),
-        @backingInt(tls.ExtensionType.certificate_authorities),
-        @backingInt(tls.ExtensionType.key_share),
-        hello.ext_quic_transport_parameters,
-        ech.ext_encrypted_client_hello,
-        => true,
-        else => false,
-    };
 }
 
 /// An extension block walked once, none twice (RFC 8446 §4.2).

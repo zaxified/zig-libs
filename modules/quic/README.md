@@ -1,16 +1,16 @@
 # quic
 
-A QUIC connection ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 9001, 9002), client or server, without
-I/O: datagrams and time go in, datagrams, one deadline and events come out. Version 1 and version 2
-([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)). Its parts, down to the wire codecs, can be used alone.
+QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 9001, 9002), client and server, without I/O: an endpoint
+with many connections behind one UDP socket. Datagrams and time go in, datagrams, one deadline and events come out. Version 1
+and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)). Its parts, one connection and down to the wire codecs, can be used alone.
 
-**Status: one connection over one path.** Not yet here: an endpoint for many connections (connection ID table,
-Retry and tokens of a server, sending stateless resets and Version Negotiation) and path validation, so a client whose
-address changes loses its connection.
+**Status: each connection over one path.** Not yet here: path validation, so a client whose address changes loses its
+connection. The socket itself is the caller's, or that of a driver.
 
 | Part | What it gives |
 |---|---|
-| `quic.Connection` | the whole: TLS 1.3 handshake, keys and key update, 0-RTT, streams, recovery, closing |
+| `quic.Endpoint` | what one socket needs around its connections: which one a datagram is for, new clients, Retry and tokens, Version Negotiation, stateless resets, connection IDs, turns, one deadline, limits for handshakes |
+| `quic.Connection` | one connection: TLS 1.3 handshake, keys and key update, 0-RTT, streams, recovery, closing |
 | `quic.handshake`, `quic.keys` | its TLS behind a sink that knows no packets; its packet protection keys |
 | `quic.packet` | long, short, Retry and Version Negotiation headers, the walk over a coalesced datagram, unknown versions by the invariants of RFC 8999; writers for a packet built in place |
 | `quic.frame` | every frame of RFC 9000 §19: `parse`, `Frame.write`, `Frame.encodedLen`, ACK ranges without a list, header-only writers for STREAM and CRYPTO, `maxStreamData` / `maxCryptoData` |
@@ -27,6 +27,56 @@ address changes loses its connection.
 The codecs allocate nothing; the streams allocate through the pool, `recovery` for its table of packets in flight,
 and both return `OutOfMemory`; a connection closes when it has no memory for what the peer sends. Nothing panics on input: any octets give a value or an error. Parsed values
 borrow from the input.
+
+## Endpoint
+
+```zig
+const config: quic.endpoint.Config = .{
+    .connection = &connection_config, // of each connection: windows, timeouts, ...
+    .server = true,                   // false: only `connect`
+    .unix_at_zero = unix_seconds_at_instant_0,
+};
+var e: quic.Endpoint = undefined; // stays where it is
+try e.init(gpa, &config, &secure_random_32);
+defer e.deinit();
+
+// 1. What came. A batch is what one receive gave: datagrams of one size, the last shorter (GRO).
+var batch: quic.endpoint.Batch = .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = bytes, .segment_size = size };
+while (e.receive(now, &batch, &reply)) |outcome| switch (outcome) {
+    .incoming => |id| _ = e.accept(now, id, .{ .tls = &tls_config }) catch |err| switch (err) { // or `refuse`, `retry`, `ignore`; now or later
+        error.Junk, error.Gone => {},     // ordinary: one forged datagram is enough
+        error.TooMany => e.ignore(id),    // or try again later
+        error.OutOfMemory, error.InvalidConfig => return err,
+    },
+    .reply => |t| send(reply[0..t.len], t.remote),
+    .other_worker => |x| ..., // several workers on one port: `x.batch` to `receive` of that one
+};
+// 2. Everybody whose turn it is.
+while (e.next(now)) |h| {
+    const c = e.get(h).?; // the `quic.Connection`, for this turn
+    // `c.notice()` and `c.event()` until null, streams. While the socket is full, `e.blocked`, nothing is sent:
+    if (e.blocked) { e.hold(h); continue; }
+    // Then one batch:
+    if (c.transmit(now, &buf, 16)) |t| {
+        if (send(buf[0..t.len], t)) e.wake(h) else e.hold(h); // full: keep the batch, send it before `e.writable()`
+    }
+    e.rearm(h, null);
+    if (c.finished()) e.release(h);
+}
+// 3. Wait for the socket, at most until `e.nextTimeout()`. When it was full and takes datagrams again: `e.writable()`.
+```
+
+- **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
+  client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
+- **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
+  host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
+  connection reaches its own host.
+- **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
+  octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
+  the same is handed over once, also in the middle of a handshake, so workers may come and go.
+- **Several connections of one client** in a day: keep the token of `Notice.new_token` and give it to the next `connect`.
+- Bounds, the order of calls with reasons, and what one connection costs: [`SPEC.md`](SPEC.md) § Endpoint. The last part of
+  `example/main.zig` is a server and its clients.
 
 ## Connection
 
@@ -177,7 +227,8 @@ switch (r.mayTransmit(now)) {
         try r.packetSent(gpa, now, .application, .{ .number = pn, .size = size, .ack_eliciting = true, .ecn = ecn, .record = id });
         // ... only now hand it to the socket.
     },
-    .congested, .paced => {},
+    // What waits in a space with nothing in flight has a probe timer from now on.
+    .congested, .paced => r.heldBack(now, .application),
 }
 // An ACK frame arrived. `handler` has onAcked, onLost and onDropped(space, packet, record).
 _ = try r.ackReceived(gpa, now, .application, &ack, &handler);

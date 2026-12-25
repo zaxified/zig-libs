@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Every destination capacity, against libzstd 1.5.7: the block API
+//! Every destination capacity, against libzstd 1.6.0: the block API
 //! (`compressBlockOnly`, libzstd's `ZSTD_compressBlock`), the buffer-less
 //! API (`begin` / `compressContinue` / `compressEnd`) and
 //! `compressSequences`. `room_test.zig` pins the least room of one-shot

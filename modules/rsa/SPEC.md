@@ -414,7 +414,9 @@ Consumer build options (CONVENTIONS §4.2), first in zig-libs (2026-10-17):
 
 ## Backlog / deferred
 
-- None open.
+- **Exponent blinding on private operations** (size M, low). RustCrypto/RSA adds a fresh `d_p + r(p-1)` per operation
+  (RustCrypto/RSA #771); here there is base blinding and the fault check only. To be considered under
+  `Blinding.csprng`; measure the cost first.
 
 
 ## Anchoring

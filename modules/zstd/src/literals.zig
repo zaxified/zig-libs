@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! Literals section (port of libzstd lib/compress/zstd_compress_literals.c, v1.5.7).
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! Literals section (port of libzstd lib/compress/zstd_compress_literals.c, v1.6.0).
 
 const std = @import("std");
 const huf = @import("huf.zig");

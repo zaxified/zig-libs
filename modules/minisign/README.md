@@ -6,6 +6,9 @@ files/releases: Ed25519 signatures over a small `untrusted comment:` /
 base64-payload text framing, with an optional password-encrypted (scrypt)
 secret key.
 
+**SLH-DSA (minisign 2.0, algorithm "SL")** is in `minisign.slh` (`src/slh.zig`): parse, verify, generate, sign and
+the secret-key file. Ed25519 stays the default of the top-level functions.
+
 **Status: complete** — public/secret-key and signature-file parsing +
 writing, both signature algorithms (legacy `"Ed"` over the raw file, and
 the modern prehashed `"ED"` over a BLAKE2b-512 digest), the trusted-comment
@@ -18,6 +21,7 @@ format and design notes.
 | File | Contents |
 |---|---|
 | `src/root.zig` | Raw struct codecs, text-file parse/write, `KeyPair`, sign/verify, scrypt seal/open |
+| `src/slh.zig`, `slh_vectors.zig` | SLH-DSA-SHA2-128s keys and signatures of minisign 2.0; vectors from the 2.0.1 binary |
 | `src/kat_vectors.zig` | Real `minisign`-generated fixtures (keys + signatures), embedded |
 | `src/kat_test.zig` | Byte-exact KAT assertions + negative tests |
 | `src/blake2b.zig` | `Blake2b512` for streaming digests: AVX2 row-vectorized on x86-64, std's elsewhere, byte-identical |
@@ -109,6 +113,11 @@ public API — the module itself stays buffer-in/writer-out and does no filesyst
 (SPEC.md "Out of scope"). Its output has been cross-checked in both directions against
 the real `minisign` binary; see the module CHANGELOG.
 
+`minisign.slh` mirrors this for "SL": `KeyPair.generate`, `sealSecretKey`/`openSecretKey`,
+`parsePublicKeyFile`/`parseSecretKeyFile`/`parseSignatureFile`/`writeSignatureFile` (3 lines, no global signature),
+`signFile`/`signDigest`, `verifyFile`/`verifyDigest` (SHA-256 digest). Key files are written by the top-level
+`writePublicKeyFile`/`writeSecretKeyFile`.
+
 ## Verify
 
 ```
@@ -116,7 +125,7 @@ zig build test-minisign --summary all
 zig build test-minisign -Doptimize=ReleaseFast --summary all
 ```
 
-`meta.deps = .{ "entropy", "b64ct", "wipealloc" }`.
+`meta.deps = .{ "entropy", "b64ct", "wipealloc", "slhdsa" }`.
 
 Provenance: clean-room from the minisign wire-format facts in
 jedisct1/minisign's `minisign.h`/`minisign.c` (ISC License), cross-checked

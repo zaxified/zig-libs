@@ -26,6 +26,7 @@ var s = crc32.Crc32.init();                    // std.hash.Crc32's shape
 s.update(part1);
 s.update(part2);
 _ = s.final();
+_ = s.len; // bytes passed to update, what combine needs for a second block
 
 _ = crc32.backend();                           // .pclmul / .armv8 / .table
 ```

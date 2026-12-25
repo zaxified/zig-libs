@@ -286,8 +286,10 @@ test "dayNumber: separators and month range are checked" {
 test "varHistoric: confidence below 0 and a non-finite series are NaN" {
     const a = testing.allocator;
     try testing.expect(std.math.isNan(try fs.varHistoric(a, &.{ 0.1, -0.2, 0.3 }, -0.5)));
-    // the NaN sorts last, so q = 0.5 would otherwise read the finite middle value
-    try testing.expect(std.math.isNan(try fs.varHistoric(a, &.{ nan, 0.1, 0.2 }, 0.5)));
+    // an infinity is not a missing return: it would sort last and leave a finite middle value
+    try testing.expect(std.math.isNan(try fs.varHistoric(a, &.{ inf, 0.1, 0.2 }, 0.5)));
+    // NaN is one: the median of what is left, 0.15
+    try testing.expectApproxEqAbs(@as(f64, -0.15), try fs.varHistoric(a, &.{ nan, 0.1, 0.2 }, 0.5), 1e-15);
 }
 
 test "ulcerIndex: -1.5 is not a return; a 2^1100 level is renormalised" {
@@ -649,14 +651,22 @@ test "gpdVarEs and gpdRiskEstimates: guards, loss counting and the threshold lad
     const a = testing.allocator;
     try testing.expect(std.math.isNan(fs.gpdVarEs(0.2, 0.1, 0.3, 0, 5, 0.01).var_estimate));
     try testing.expect(std.math.isNan(fs.gpdVarEs(0.2, 0.1, 0.3, 5, 0, 0.01).var_estimate));
-    // thin tail (CV < 1): the optimum is the exponential, shape 0, scale = mean 0.225;
-    // VaR = u - scale ln(n_losses p / n_exceed) with n_losses = n_exceed = 6 (zeros are no losses)
+    // the excesses over 0.2 are 0.01 .. 0.05 (the tie at 0.2 is none): a thin tail, so the
+    // exponential, shape 0, scale = their mean 0.03; VaR = u - scale ln(p n / n_exceed)
+    // with n = 10 ALL returns and n_exceed = 5
     const xs = [_]f64{ -0.2, -0.21, -0.22, -0.23, -0.24, -0.25, 0, 0, 0, 0 };
     const g = try fs.gpdRiskEstimates(a, &xs, 0.05);
     try testing.expectEqual(@as(f64, 0.2), g.threshold);
     try testing.expectEqual(@as(f64, 0), g.shape);
-    try near(0.225, g.scale, 1e-15);
-    try near(0.2 - 0.225 * @log(0.05), g.var_estimate, 1e-12);
+    try near(0.03, g.scale, 1e-12);
+    try near(0.2 - 0.03 * @log(0.1), g.var_estimate, 1e-12);
+    // a probability above the share of losses (6 of 10) has no tail estimate: five zeros
+    const none = try fs.gpdRiskEstimates(a, &xs, 0.61);
+    try testing.expectEqual(@as(f64, 0), none.threshold);
+    try testing.expectEqual(@as(f64, 0), none.var_estimate);
+    // and neither have fewer than three returns
+    const two = try fs.gpdRiskEstimates(a, &.{ -0.3, -0.4 }, 0.05);
+    try testing.expectEqual(@as(f64, 0), two.threshold);
     // losses of 1e-5 .. 2e-5: the ladder 0.2 / 2^k must go down to 0.2 / 2^14, the first
     // rung two of them reach (below 1e-3, where a shorter ladder would stop)
     const tiny = try fs.gpdRiskEstimates(a, &.{ -1e-5, -2e-5, -1.5e-5 }, 0.05);

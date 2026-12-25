@@ -338,7 +338,12 @@ pub const Client = struct {
         const first = sc.clientFirst(&out) catch return error.InvalidCredential;
         var r1 = try c.bindSasl(gpa, .{ .mechanism = mech, .credentials = first });
         defer r1.deinit(gpa);
-        if (r1.result.code != .sasl_bind_in_progress) return r1.result;
+        switch (r1.result.code) {
+            .sasl_bind_in_progress => {},
+            // before the server has sent a signature: anyone can say so
+            .success => return error.ServerNotAuthenticated,
+            else => return r1.result,
+        }
         const server_first = r1.server_creds orelse return error.ProtocolViolation;
 
         const prepared = sasl.saslprep.prepare(gpa, opts.password, .query) catch |e| switch (e) {

@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgxlisten (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-23 (122/131, 8 eq) · src db2ef5db92cae449
+**Audit:** review 2026-12-18 · mutation 2026-12-23 (122/131, 8 eq) · src 1fd0b89eddcdba2c
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s) · panic 2026-12-22 (every pub entry point read; a cancellation swallowed by an ignored event's handler fixed; LOW noted)
 

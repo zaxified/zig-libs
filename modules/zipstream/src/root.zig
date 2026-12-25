@@ -111,6 +111,11 @@ pub const Error = error{
     /// READ: the central directory lists more entries than
     /// `Archive.Options.max_entries` (opt-in; 0 = no limit).
     ZipTooManyEntries,
+    /// WRITE: the archive comment contains the end record signature
+    /// (`PK\x05\x06`); a reader scanning backwards would take it for the end
+    /// record. `finish` writes nothing, so the comment can be changed and
+    /// `finish` called again.
+    ZipCommentHasEndRecord,
 };
 
 /// A compression method beyond Store and Deflate, as a pair of factories —
@@ -1149,8 +1154,10 @@ pub const ExtractOptions = struct {
     /// Symlink entries: skipped (default), created (their target must be
     /// relative and free of `..`), or refused (`ZipUnsafeSymlink`).
     symlinks: enum { skip, create, refuse } = .skip,
-    /// Replace existing files; by default an existing file is an error
-    /// (`error.PathAlreadyExists`), never silently overwritten.
+    /// Replace what is already at an entry's name; by default that is an error
+    /// (`error.PathAlreadyExists`). The name is deleted and created anew, so a
+    /// symlink or hard link there is replaced and its target stays untouched.
+    /// Symlinked parent directories in the destination are still followed.
     overwrite: bool = false,
     /// Restore Unix permission bits / the modification time when the entry
     /// carries them.
@@ -1201,7 +1208,13 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
             const n = try er.reader().readSliceShort(&tbuf);
             const target = tbuf[0..n];
             if (!isSafeEntryNameOpts(target, .{ .windows = opts.windows_names })) return ExtractError.ZipUnsafeSymlink;
-            try dir.symLink(io, target, e.name, .{});
+            dir.symLink(io, target, e.name, .{}) catch |err| switch (err) {
+                error.PathAlreadyExists => if (opts.overwrite) {
+                    try dir.deleteFile(io, e.name);
+                    try dir.symLink(io, target, e.name, .{});
+                } else return err,
+                else => return err,
+            };
             continue;
         }
         if (e.uncompressed_size > opts.max_total - total) return ExtractError.ZipExtractTooLarge;
@@ -1209,7 +1222,14 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
         var er: EntryReader = undefined;
         try er.open(archive, e, window, .{ .max_output = opts.max_entry, .password = opts.password });
         defer er.deinit();
-        var file = try dir.createFile(io, e.name, .{ .exclusive = !opts.overwrite, .truncate = true });
+        // Always exclusive: opening an existing name would follow a symlink.
+        var file = dir.createFile(io, e.name, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => if (opts.overwrite) replaced: {
+                try dir.deleteFile(io, e.name);
+                break :replaced try dir.createFile(io, e.name, .{ .exclusive = true });
+            } else return err,
+            else => return err,
+        };
         defer file.close(io);
         var fw = file.writer(io, wbuf);
         // A failed stream (CRC, AES auth, max_entry, I/O) must not leave attacker-chosen
@@ -1857,7 +1877,8 @@ pub const ArchiveWriter = struct {
     /// positioned at `archive.cd_start` of the file that holds the archive (the bytes before
     /// it stay as they are; this writer's offsets start there), and the caller truncates the
     /// file to `offset` (the archive's length) after `finish`. `archive` is read at `finish` and must stay open until then;
-    /// its comment becomes this writer's `comment` (change it before `finish` to replace it).
+    /// its comment becomes this writer's `comment` (change it before `finish` to replace it; a
+    /// comment that holds an end record signature must be, see `ZipCommentHasEndRecord`).
     /// An archive with bytes in front of it (a self-extractor stub whose offsets were not
     /// adjusted) is refused with `error.ZipAppendPrefixed`: its records' offsets cannot
     /// be carried over. Nothing is checked about names: an appended name that the
@@ -2425,6 +2446,7 @@ pub const ArchiveWriter = struct {
     pub fn finish(self: *ArchiveWriter) !void {
         if (self.finished) @panic("zipstream: finish() called twice");
         if (self.open != null) @panic("zipstream: finish() while a streamed entry is open (call endEntry first)");
+        if (std.mem.find(u8, self.comment, &std.zip.end_record_sig) != null) return Error.ZipCommentHasEndRecord;
         self.finished = true;
         if (self.comment.len > std.math.maxInt(u16)) return Error.ZipWriteTooLarge;
 

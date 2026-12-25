@@ -760,7 +760,8 @@ fn localLookup(comptime T: type, gpa: std.mem.Allocator, items: []const T) error
 /// error, as Go does: an outage is not "no such host". One family failing
 /// while the other answers is tolerated and marked `partial`. A `.onion` /
 /// `.invalid` name not in /etc/hosts is NXDOMAIN without a query (RFC 7686,
-/// RFC 6761). Free with `deinit`.
+/// RFC 6761), and a `localhost` name not in /etc/hosts is 127.0.0.1 and ::1
+/// (as `Options.family` allows) without a query. Free with `deinit`.
 pub fn lookupIp(r: *Resolver, name_in: []const u8) Error!Lookup(netaddr.Ip) {
     const owns_call = r.beginCall();
     defer r.endCall(owns_call);
@@ -789,6 +790,20 @@ pub fn lookupIp(r: *Resolver, name_in: []const u8) Error!Lookup(netaddr.Ip) {
             sortIps(ips[0..kept]);
             return localLookup(netaddr.Ip, r.gpa, ips[0..kept]);
         }
+    }
+
+    // RFC 6761 §6.3: after /etc/hosts, `localhost` names are answered here
+    // and never go to DNS or through the search list.
+    if (config.isLocalhost(name)) {
+        var ips: [2]netaddr.Ip = undefined;
+        var n: usize = 0;
+        for ([_]netaddr.Ip{ .{ .v4 = .{ 127, 0, 0, 1 } }, .{ .v6 = @as([15]u8, @splat(0)) ++ [_]u8{1} } }) |ip| {
+            if (!familyAllows(r.options.family, ip)) continue;
+            ips[n] = ip;
+            n += 1;
+        }
+        sortIps(ips[0..n]);
+        return localLookup(netaddr.Ip, r.gpa, ips[0..n]);
     }
 
     var lk = try newLookup(netaddr.Ip, r.gpa);
@@ -3634,6 +3649,45 @@ test "lookupIp/resolve: .onion and .invalid never reach the server (RFC 7686 \u{
         try testing.expectError(error.BadName, r.resolve(n, .a));
     }
     try testing.expect(t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds() < 500);
+    // Nothing arrived at the server.
+    var buf: [64]u8 = undefined;
+    const quick: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
+    try testing.expectError(error.Timeout, silent.receiveTimeout(io, &buf, quick.toDeadline(io)));
+}
+
+test "lookupIp: localhost names are answered locally, never asked of DNS (RFC 6761 \u{a7}6.3)" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // Silent server: any query sent would end in Timeout.
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const silent = addr.bind(io, .{ .mode = .dgram }) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer silent.close(io);
+    var r = Resolver.init(io, testing.allocator, .{
+        .servers = &loopback_servers,
+        .port = silent.address.getPort(),
+        .timeout_ms = 200,
+        .attempts = 1,
+        .use_hosts = false,
+    });
+    defer r.deinit();
+    for ([_][]const u8{ "localhost", "LOCALHOST.", "db.localhost" }) |name| {
+        var found = try r.lookupIp(name);
+        defer found.deinit();
+        try testing.expectEqual(Status.found, found.status);
+        try testing.expectEqual(@as(usize, 2), found.items.len);
+        var seen: [2]bool = .{ false, false };
+        for (found.items) |ip| switch (ip) {
+            .v4 => |b| seen[0] = std.mem.eql(u8, &b, &.{ 127, 0, 0, 1 }),
+            .v6 => |b| seen[1] = std.mem.eql(u8, &b, &(@as([15]u8, @splat(0)) ++ [_]u8{1})),
+        };
+        try testing.expect(seen[0] and seen[1]);
+    }
+    r.options.family = .v4;
+    var v4 = try r.lookupIp("localhost");
+    defer v4.deinit();
+    try testing.expectEqual(@as(usize, 1), v4.items.len);
+    try testing.expect(v4.items[0] == .v4);
     // Nothing arrived at the server.
     var buf: [64]u8 = undefined;
     const quick: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };

@@ -16,7 +16,10 @@
 //! src/mcp/shared/uri_template.py, MIT — see ../NOTICE — with the stricter
 //! percent-decoding noted below):
 //!
-//!   - literal text matches exactly; the variable parts are what is captured;
+//!   - literal text matches exactly, except that a template literal holding
+//!     non-ASCII text or a pct-triplet is compared percent-encoded with
+//!     upper-case hex on both sides (RFC 6570 §3.1), so `é`, `%C3%A9` and
+//!     `%c3%a9` are one; the variable parts are what is captured;
 //!   - `{v}` captures up to the next `/ ? # & ,` and `{.v}`, `{/v}`, `{;v}`,
 //!     `{?v}`, `{&v}` up to their own delimiters (never across `/` for the
 //!     simple form); a percent-encoded `%2F` still decodes to `/` in the value;
@@ -159,6 +162,9 @@ pub const Template = struct {
     query: []const QueryVar = &.{},
     /// Why `match` cannot work on this template, or null if it can.
     unmatchable: ?[]const u8 = null,
+    /// A literal holds non-ASCII text or a pct-triplet: `match` normalises
+    /// the URI as the literals were.
+    encoded_literals: bool = false,
 
     /// Parses `text`. `InvalidTemplate`: unclosed or stray brace, empty
     /// expression, bad or reserved operator, bad variable name or modifier,
@@ -218,11 +224,12 @@ pub const Template = struct {
         if (self.unmatchable != null or uri.len > max_uri_len) return null;
         const slots = try arena.alloc(?Value, self.names.len);
         @memset(slots, null);
-        var m: Matcher = .{ .arena = arena, .uri = uri, .slots = slots };
+        const subject = if (self.encoded_literals) try normalizeEncoding(arena, uri) else uri;
+        var m: Matcher = .{ .arena = arena, .uri = subject, .slots = slots };
         var query: ?[]const u8 = null;
         if (self.query.len > 0) {
             // The template's {?...} tail never describes a fragment.
-            const no_frag = uri[0 .. std.mem.findScalar(u8, uri, '#') orelse uri.len];
+            const no_frag = subject[0 .. std.mem.findScalar(u8, subject, '#') orelse subject.len];
             const q = std.mem.findScalar(u8, no_frag, '?');
             m.uri = no_frag[0 .. q orelse no_frag.len];
             if (q) |p| query = no_frag[p + 1 ..];
@@ -250,7 +257,12 @@ pub const Template = struct {
         var queries: usize = 0;
         for (self.parts) |part| {
             const e = switch (part) {
-                .literal => continue,
+                .literal => |l| {
+                    for (l) |c| {
+                        if (c >= 0x80 or c == '%') self.encoded_literals = true;
+                    }
+                    continue;
+                },
                 .expr => |e| e,
             };
             if (e.op == .query) queries += 1;
@@ -344,7 +356,7 @@ fn flatten(arena: std.mem.Allocator, parts: []const Part) error{OutOfMemory}![]c
     var atoms: std.ArrayList(Atom) = .empty;
     var lit: std.ArrayList(u8) = .empty;
     for (parts) |part| switch (part) {
-        .literal => |l| try lit.appendSlice(arena, l),
+        .literal => |l| try lit.appendSlice(arena, try normalizeEncoding(arena, l)),
         .expr => |e| {
             const oi = info(e.op);
             for (e.vars, 0..) |v, k| {
@@ -367,6 +379,24 @@ fn flatten(arena: std.mem.Allocator, parts: []const Part) error{OutOfMemory}![]c
     };
     if (lit.items.len > 0) try atoms.append(arena, .{ .lit = try arena.dupe(u8, lit.items) });
     return try atoms.toOwnedSlice(arena);
+}
+
+/// Non-ASCII bytes as pct-triplets and every triplet's hex in upper case.
+/// Percent-decoding the result gives what decoding `s` gave.
+fn normalizeEncoding(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const hex = "0123456789ABCDEF";
+            try out.appendSlice(arena, &.{ '%', hex[c >> 4], hex[c & 0xf] });
+        } else if (c == '%' and i + 2 < s.len and std.ascii.isHex(s[i + 1]) and std.ascii.isHex(s[i + 2])) {
+            try out.appendSlice(arena, &.{ '%', std.ascii.toUpper(s[i + 1]), std.ascii.toUpper(s[i + 2]) });
+            i += 2;
+        } else try out.append(arena, c);
+    }
+    return out.items;
 }
 
 // ── parsing ──────────────────────────────────────────────────────────────
@@ -1338,4 +1368,24 @@ test "mutation 2026-11-11: round two — ifemp belongs to ; alone, and a bare ; 
     try expectNoMatch(a, "a{?x}b", "a?xb");
     try expectNoMatch(a, "a{&x}b", "a&xb");
     try expectNoMatch(a, "{;x}/{+g}", ";xZ/rest");
+}
+
+// RFC 6570 §3.1: a literal outside the URI character set stands for its
+// UTF-8 bytes percent-encoded (é = C3 A9).
+test "match: non-ASCII and pct-encoded literals compare in percent-encoded form" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{ "x://café/{id}", "x://caf%c3%a9/{id}" }) |template| {
+        const t = try Template.parse(a, template);
+        for ([_][]const u8{ "x://café/é", "x://caf%C3%A9/%c3%a9", "x://caf%c3%a9/%C3%A9" }) |uri| {
+            const vars = (try t.match(a, uri)).?;
+            try std.testing.expectEqualStrings("é", vars[0].value.string);
+        }
+        try std.testing.expect((try t.match(a, "x://cafe/1")) == null);
+        try std.testing.expect((try t.match(a, "x://caf%C3%A8/1")) == null);
+    }
+    const q = try Template.parse(a, "x://ž{?k}");
+    const vars = (try q.match(a, "x://%C5%BE?k=v")).?;
+    try std.testing.expectEqualStrings("v", vars[0].value.string);
 }

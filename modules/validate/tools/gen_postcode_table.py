@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes src/postcode_table.zig: the per-country postcode patterns of
-go-playground/validator v10.30.5 (MIT, Copyright (c) 2015 Dean Karn), taken
+go-playground/validator v10.30.6 (MIT, Copyright (c) 2015 Dean Karn), taken
 verbatim from `postcode_regexes.go` in the module cache of `go_formats/`.
 
     python3 modules/validate/tools/gen_postcode_table.py > modules/validate/src/postcode_table.zig
@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 
-VERSION = "v10.30.5"
+VERSION = "v10.30.6"
 
 
 def main():

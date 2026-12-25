@@ -117,6 +117,12 @@ pub const Options = struct {
     /// its size, and N SAN entries against M accumulated subtrees cost N·M:
     /// a few thousand of each fit in a 64 KiB post-quantum certificate.
     max_constraint_comparisons: u64 = 250_000,
+    /// SHA-256 digests of DER `SubjectPublicKeyInfo` values that path building
+    /// never uses as an intermediate or a trust anchor (distrust of a named
+    /// CA key, as webpki's built-in distrust), so that another path, e.g.
+    /// through a cross-signed certificate, can still be found. The leaf is not
+    /// checked against it.
+    distrusted_spki: []const [32]u8 = &.{},
     /// Critical extensions to accept in addition to
     /// `extensions.handled_critical_oids` (OID content bytes, e.g.
     /// `&.{ 0x2b, 0x06, 0x01, 0x04, 0x01, … }`), for a caller that processes
@@ -558,6 +564,14 @@ fn buildPathMemo(
     return try path.toOwnedSlice(gpa);
 }
 
+fn isDistrusted(opts: Options, spki: []const u8) bool {
+    if (opts.distrusted_spki.len == 0) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(spki, &digest, .{});
+    for (opts.distrusted_spki) |d| if (std.mem.eql(u8, &d, &digest)) return true;
+    return false;
+}
+
 const Candidate = struct {
     der: CertDer,
     is_anchor: bool,
@@ -591,6 +605,7 @@ fn findIssuerAndVerify(
         if (used_chain[i]) continue;
         const shape = memo.shape(c_der) catch continue;
         if (!std.mem.eql(u8, shape.subject, cur_shape.issuer)) continue;
+        if (isDistrusted(opts, shape.spki)) continue;
         if (cur_aki) |aki| {
             if (findSki(c_der) catch null) |ski| {
                 if (!std.mem.eql(u8, aki, ski)) continue;
@@ -601,6 +616,7 @@ fn findIssuerAndVerify(
     for (trust_anchors, 0..) |a_der, i| {
         const shape = memo.shape(a_der) catch continue;
         if (!std.mem.eql(u8, shape.subject, cur_shape.issuer)) continue;
+        if (isDistrusted(opts, shape.spki)) continue;
         if (cur_aki) |aki| {
             if (findSki(a_der) catch null) |ski| {
                 if (!std.mem.eql(u8, aki, ski)) continue;
@@ -761,6 +777,8 @@ fn checkIsCaSigner(cand_der: CertDer) VerifyChainError!void {
 fn verifyLink(subject_der: CertDer, issuer_der: CertDer, now_sec: i64, allow_sha1: bool, memo: *Memo) VerifyChainError!void {
     const subject_shape = try memo.shape(subject_der);
     if (!allow_sha1 and try signedWithSha1(subject_shape)) return error.WeakSignatureAlgorithm;
+    if (!signatureParamsOk(subject_shape.sig_alg_oid, subject_shape.sig_alg_params))
+        return error.CertificateSignatureAlgorithmUnsupported;
 
     if (algorithm.MlDsa.map.get(subject_shape.sig_alg_oid) != null) {
         return verifyMlDsaLink(subject_der, issuer_der, now_sec);
@@ -809,6 +827,30 @@ fn verifyLink(subject_der: CertDer, issuer_der: CertDer, now_sec: i64, allow_sha
 }
 
 const oid_sha1_with_rsa = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05 };
+
+/// The `parameters` of a signature AlgorithmIdentifier: for PKCS#1 v1.5 RSA
+/// (RFC 4055 §5) and ECDSA absent or NULL, as Go's `crypto/x509` accepts them
+/// (ECDSA NULL: deployed firmware certificates, golang/go 97fc06af0). Other
+/// algorithms are not judged here.
+fn signatureParamsOk(oid: []const u8, params: ?[]const u8) bool {
+    const alg = Certificate.Algorithm.map.get(oid) orelse return true;
+    switch (alg) {
+        .sha1WithRSAEncryption,
+        .sha224WithRSAEncryption,
+        .sha256WithRSAEncryption,
+        .sha384WithRSAEncryption,
+        .sha512WithRSAEncryption,
+        .ecdsa_with_SHA224,
+        .ecdsa_with_SHA256,
+        .ecdsa_with_SHA384,
+        .ecdsa_with_SHA512,
+        => {
+            const p = params orelse return true;
+            return std.mem.eql(u8, p, &.{ 0x05, 0x00 });
+        },
+        else => return true,
+    }
+}
 
 /// Whether a certificate's own signature uses SHA-1: PKCS#1 v1.5
 /// `sha1WithRSAEncryption`, or RSASSA-PSS whose hash is SHA-1 — including the
@@ -1085,6 +1127,8 @@ pub fn verifySignedBy(data: SignedData, issuer_der: CertDer) VerifyChainError!vo
     const data_issuer = data.buffer[data.issuer_slice.start..data.issuer_slice.end];
     const message = data.buffer[data.message_slice.start..data.message_slice.end];
     const signature = data.buffer[data.signature_slice.start..data.signature_slice.end];
+    if (!signatureParamsOk(data.sig_alg_oid, data.sig_alg_params))
+        return error.CertificateSignatureAlgorithmUnsupported;
 
     if (algorithm.MlDsa.map.get(data.sig_alg_oid)) |set| {
         switch (issuer_shape.pub_key_algo) {
@@ -1400,6 +1444,11 @@ fn parseShape(cert: Certificate) Certificate.ParseError!Shape {
     try expectTag(pub_key_alg_seq, tag_sequence);
     const pub_key_alg_oid = try extensions.parseElement(bytes, pub_key_alg_seq.slice.start);
     if (pub_key_alg_oid.identifier.tag != .object_identifier) return error.CertificateFieldHasWrongDataType;
+    // AlgorithmIdentifier is an OID and at most one element, nothing after it.
+    if (pub_key_alg_oid.slice.end != pub_key_alg_seq.slice.end) {
+        const params = try extensions.parseElement(bytes, pub_key_alg_oid.slice.end);
+        if (params.slice.end != pub_key_alg_seq.slice.end) return error.CertificateFieldHasInvalidLength;
+    }
     const pub_key_alg_oid_bytes = bytes[pub_key_alg_oid.slice.start..pub_key_alg_oid.slice.end];
     const pub_key_algo: algorithm.PubKeyAlgo = switch (algorithm.fromOid(pub_key_alg_oid_bytes) orelse
         return error.CertificateHasUnrecognizedObjectId) {
@@ -1424,8 +1473,9 @@ fn parseShape(cert: Certificate) Certificate.ParseError!Shape {
     try expectTag(sig_algo, tag_sequence);
     const algo_oid_elem = try extensions.parseElement(bytes, sig_algo.slice.start);
     if (algo_oid_elem.identifier.tag != .object_identifier) return error.CertificateFieldHasWrongDataType;
-    const sig_alg_params: ?[]const u8 = if (algo_oid_elem.slice.end < sig_algo.slice.end) params: {
+    const sig_alg_params: ?[]const u8 = if (algo_oid_elem.slice.end != sig_algo.slice.end) params: {
         const params_elem = try extensions.parseElement(bytes, algo_oid_elem.slice.end);
+        if (params_elem.slice.end != sig_algo.slice.end) return error.CertificateFieldHasInvalidLength;
         break :params bytes[algo_oid_elem.slice.end..params_elem.slice.end];
     } else null;
     const sig_elem = try extensions.parseElement(bytes, sig_algo.slice.end);

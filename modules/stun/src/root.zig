@@ -587,15 +587,11 @@ pub fn bindingResponse(request: Message, from: AddressPort, out: []u8, opts: Res
     var unknown: [32]u16 = undefined;
     var n_unknown: usize = 0;
     var it = request.attributes();
-    while (it.next()) |a| {
-        // §14.5: nothing after MESSAGE-INTEGRITY is looked at (FINGERPRINT,
-        // the one exception, is comprehension-optional anyway).
-        if (a.type == attrCode(.message_integrity) or a.type == attrCode(.message_integrity_sha256)) break;
-        if (a.type >= 0x8000 or stunUnderstands(a.type)) continue;
-        if (std.mem.findScalar(u16, opts.known_attributes, a.type) != null) continue;
-        if (std.mem.findScalar(u16, unknown[0..n_unknown], a.type) != null) continue;
+    while (nextUnknownRequired(&it)) |t| {
+        if (std.mem.findScalar(u16, opts.known_attributes, t) != null) continue;
+        if (std.mem.findScalar(u16, unknown[0..n_unknown], t) != null) continue;
         if (n_unknown < unknown.len) {
-            unknown[n_unknown] = a.type;
+            unknown[n_unknown] = t;
             n_unknown += 1;
         }
     }
@@ -641,6 +637,31 @@ fn errorResponse(request: Message, out: []u8, code: u16, reason: []const u8, opt
     try b.addErrorCode(code, reason);
     if (opts.fingerprint) try b.addFingerprint();
     return b.finish();
+}
+
+/// The next comprehension-required attribute (type < 0x8000) that
+/// `stunUnderstands` does not list. Nothing behind MESSAGE-INTEGRITY is looked
+/// at (RFC 8489 §14.5; FINGERPRINT, the one exception, is comprehension-optional).
+fn nextUnknownRequired(it: *AttributeIterator) ?u16 {
+    while (it.next()) |a| {
+        if (a.type == attrCode(.message_integrity) or a.type == attrCode(.message_integrity_sha256)) return null;
+        if (a.type < 0x8000 and !stunUnderstands(a.type)) return a.type;
+    }
+    return null;
+}
+
+/// A success response `query` may not accept (RFC 8489 §6.3.3). Besides what
+/// `stunUnderstands` lists it knows the mapped-address types, the RFC 3489
+/// attributes (0x0002-0x0005, 0x0007, 0x000B) old servers still send, and
+/// ERROR-CODE and UNKNOWN-ATTRIBUTES (0x0009, 0x000A): out of place in a
+/// success response, but understood, so ignored (§14).
+fn hasUnknownRequired(response: Message) bool {
+    var it = response.attributes();
+    while (nextUnknownRequired(&it)) |t| switch (t) {
+        0x0001...0x0005, 0x0007, 0x0009...0x000B, attrCode(.xor_mapped_address) => {},
+        else => return true,
+    };
+    return false;
 }
 
 /// Comprehension-required STUN attributes a Binding server handles itself.
@@ -1230,7 +1251,9 @@ fn windowDeadline(start: std.Io.Clock.Timestamp, until_ms: u64) std.Io.Timeout {
 /// and the wait goes on (§6.3.4); if nothing better arrives, the give-up error
 /// is that stray's (`TransactionMismatch`, `BadCookie`, …) instead of
 /// `error.Timeout`, the error a silent server earns. A STUN error response for
-/// our transaction stops the exchange with `error.ErrorResponse`. Options
+/// our transaction stops the exchange with `error.ErrorResponse`; a success
+/// response with a comprehension-required attribute this module does not know
+/// fails it with `error.UnknownAttribute` (§6.3.3). Options
 /// whose worst-case wait exceeds `max_worst_case_wait_ms` are refused with
 /// `error.InvalidOptions` (see `QueryOptions.timeout_ms`).
 pub fn query(
@@ -1288,6 +1311,7 @@ pub fn query(
                 return error.ErrorResponse;
             }
             if (parsed.class != .success_response) continue;
+            if (hasUnknownRequired(parsed)) return error.UnknownAttribute;
             return (try parsed.mappedAddress()) orelse error.NoMappedAddress;
         }
     }
@@ -1941,6 +1965,8 @@ const FakeStunServer = struct {
     sock: std.Io.net.Socket,
     reply_ip: netaddr.Ip,
     reply_port: u16,
+    /// An attribute type to add behind the mapped address.
+    extra: ?u16 = null,
 
     /// Receive one Binding request, echo its transaction id back inside a
     /// success response carrying `reply_ip`/`reply_port` as an XOR-MAPPED-ADDRESS.
@@ -1952,6 +1978,7 @@ const FakeStunServer = struct {
         var resp_buf: [64]u8 = undefined;
         var b = Builder.init(&resp_buf, .success_response, .binding, req_msg.transaction_id) catch return;
         b.addMappedAddress(self.reply_ip, self.reply_port, true) catch return;
+        if (self.extra) |t| b.addAttribute(t, "abcd") catch return;
         self.sock.send(self.io, &incoming.from, b.finish()) catch return;
     }
 };
@@ -1977,6 +2004,39 @@ test "query: normal answered path still works, unaffected by the bound" {
     const result = try query(io, server_sock.address, txid, &buf, .{ .timeout_ms = 5000 });
     try testing.expect(result.ip.eql(want_ip));
     try testing.expectEqual(@as(u16, 4989), result.port);
+}
+
+test "query: an unknown comprehension-required attribute in a success response fails the transaction" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const server_sock = try bind_addr.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer server_sock.close(io);
+    const want_ip = netaddr.parseIp("203.0.113.9").?;
+    const txid: TransactionId = @splat(5);
+
+    // 0x0030 and 0x7fff are unassigned; 0x0004 is SOURCE-ADDRESS (RFC 3489),
+    // 0x000b REFLECTED-FROM, 0x8070 is comprehension-optional.
+    const cases = [_]struct { extra: u16, accepted: bool }{
+        .{ .extra = 0x0030, .accepted = false },
+        .{ .extra = 0x7fff, .accepted = false },
+        .{ .extra = 0x0004, .accepted = true },
+        .{ .extra = 0x0009, .accepted = true },
+        .{ .extra = 0x000a, .accepted = true },
+        .{ .extra = 0x000b, .accepted = true },
+        .{ .extra = 0x8070, .accepted = true },
+    };
+    for (cases) |c| {
+        var fake: FakeStunServer = .{ .io = io, .sock = server_sock, .reply_ip = want_ip, .reply_port = 4989, .extra = c.extra };
+        var th = try std.Thread.spawn(.{}, FakeStunServer.respondOnce, .{&fake});
+        defer th.join();
+        var buf: [512]u8 = undefined;
+        const result = query(io, server_sock.address, txid, &buf, .{ .timeout_ms = 5000 });
+        if (c.accepted) {
+            try testing.expectEqual(@as(u16, 4989), (try result).port);
+        } else try testing.expectError(error.UnknownAttribute, result);
+    }
 }
 
 // ──: retransmission, responder, URIs, long-term credentials ─────

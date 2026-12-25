@@ -373,8 +373,9 @@ pub const ParseLocaleOptions = struct {
     /// month number.
     style: DateStyle = .short,
     /// A year typed with exactly two digits (and no BC era) is the first year at or after
-    /// `century_start` that ends in them. 2000 (Babel: `26` → 2026, `99` →
-    /// 2099); ICU's window is "80 years before now": pass `this_year - 80`.
+    /// `century_start` that ends in them. 2000 (as Babel up to 2.18: `26` → 2026,
+    /// `99` → 2099). The window of ICU, Java and Babel 2.19 is "80 years before
+    /// today to 19 after": pass `this_year - 80`; this library reads no clock.
     century_start: i32 = 2000,
     /// The year of a date typed without one (`5. 12.`, `Dec 5`); null refuses
     /// such a date. A data-entry form passes the current year.

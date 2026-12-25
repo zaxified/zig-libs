@@ -9,6 +9,8 @@ pub const BrotliError = error{
     ReservedBitSet,
     /// Window-bits field encodes an invalid value.
     InvalidWindowBits,
+    /// The stream declares a window over `Options.max_window_bits`.
+    WindowTooLarge,
     /// A meta-block length nibble/byte violated the "no leading zero" rule.
     InvalidLength,
     /// Padding bits before a byte boundary were not zero.

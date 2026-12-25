@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Sequence store and sequence-section encoding.
 //!
 //! Ports `SeqStore_t` and friends (lib/compress/zstd_compress_internal.h), the
 //! code tables of lib/common/zstd_internal.h, and the encoder of
-//! lib/compress/zstd_compress_sequences.c (v1.5.7).
+//! lib/compress/zstd_compress_sequences.c (v1.6.0).
 //!
 //! Encoding-type selection follows both of libzstd's branches: below the
 //! `lazy` strategy it picks by count heuristics, from `lazy` on it prices the

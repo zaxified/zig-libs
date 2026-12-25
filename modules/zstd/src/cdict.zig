@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Compression dictionaries (port of libzstd lib/compress/zstd_compress.c,
-//! v1.5.7): loading a dictionary into a match state and a block state
+//! v1.6.0): loading a dictionary into a match state and a block state
 //! (`ZSTD_compress_insertDictionary`, `ZSTD_loadZstdDictionary`,
 //! `ZSTD_loadCEntropy`, `ZSTD_loadDictionaryContent`), and `CDict`, a
 //! dictionary digested once for many frames (`ZSTD_createCDict_advanced2`,
@@ -94,6 +94,13 @@ pub fn insertDictionary(bs: *frame.BlockState, ms: *match.MatchState, ls: ?*ldm.
     const dict_id: u32 = if (lp.no_dict_id) 0 else std.mem.readInt(u32, dict[4..8], .little);
     const e_size = try loadCEntropy(bs, dict);
     loadDictionaryContent(ms, null, dict[e_size..], dtlm, tfp, lp);
+    if (tfp == .for_cdict) {
+        // Only the end of a large dictionary may have been kept (16 MB where
+        // the indices carry a tag), and a repcode past its start would be a
+        // match before the window (libzstd 1.6.0's check).
+        const kept = ms.src_base + ms.src.len - ms.low_limit;
+        for (bs.rep) |r| if (r == 0 or r > kept) return error.DictionaryCorrupted;
+    }
     return dict_id;
 }
 
@@ -144,7 +151,9 @@ pub fn loadCEntropy(bs: *frame.BlockState, dict: []const u8) Error!usize {
         const header_size = dbits.readNCount(&ml_ncount, &ml_max_value, &ml_log, dict[p..]) catch return error.DictionaryCorrupted;
         if (ml_log > sequences.ml_fse_log) return error.DictionaryCorrupted;
         bs.fse.ml = zeroedCTable();
-        bs.fse.ml.build(&ml_ncount, ml_max_value, ml_log) catch return error.DictionaryCorrupted;
+        // every symbol: the optimal parser reads the absent ones' costs too
+        // (`readNCount` zero-fills the counts past `ml_max_value`)
+        bs.fse.ml.build(&ml_ncount, sequences.max_ml, ml_log) catch return error.DictionaryCorrupted;
         bs.fse.ml_repeat = dictNCountRepeat(&ml_ncount, ml_max_value, sequences.max_ml);
         p += header_size;
     }
@@ -155,7 +164,7 @@ pub fn loadCEntropy(bs: *frame.BlockState, dict: []const u8) Error!usize {
         const header_size = dbits.readNCount(&ll_ncount, &ll_max_value, &ll_log, dict[p..]) catch return error.DictionaryCorrupted;
         if (ll_log > sequences.ll_fse_log) return error.DictionaryCorrupted;
         bs.fse.ll = zeroedCTable();
-        bs.fse.ll.build(&ll_ncount, ll_max_value, ll_log) catch return error.DictionaryCorrupted;
+        bs.fse.ll.build(&ll_ncount, sequences.max_ll, ll_log) catch return error.DictionaryCorrupted; // as above
         bs.fse.ll_repeat = dictNCountRepeat(&ll_ncount, ll_max_value, sequences.max_ll);
         p += header_size;
     }
@@ -659,6 +668,28 @@ test "repcodes must be nonzero and within the content" {
     std.mem.writeInt(u32, buf[reps + 8 ..][0..4], 0, .little);
     std.mem.writeInt(u32, buf[reps..][0..4], 1, .little);
     try std.testing.expectError(error.DictionaryCorrupted, loadCEntropy(&bs, buf[0..n]));
+}
+
+test "a digested dictionary's repcodes must be within the part of it that is kept" {
+    // the fast strategies' CDict keeps the last (1 << 24) - 2 bytes
+    const gpa = std.testing.allocator;
+    const kept = (1 << 24) - 2;
+    const content = try gpa.alloc(u8, kept + 100_000);
+    defer gpa.free(content);
+    @memset(content, 'a');
+    const buf = try gpa.alloc(u8, content.len + 2048);
+    defer gpa.free(buf);
+    var counts: [256]u32 = undefined;
+    for (&counts, 0..) |*c, i| c.* = 1 + @as(u32, @intCast(i % 7));
+    const n = try testDictionary(buf, &counts, 255, sequences.max_off, content);
+    const reps = n - content.len - 12;
+    for ([_]struct { rep: u32, ok: bool }{ .{ .rep = kept, .ok = true }, .{ .rep = kept + 1, .ok = false }, .{ .rep = kept + 100_000, .ok = false } }) |c| {
+        std.mem.writeInt(u32, buf[reps + 4 ..][0..4], c.rep, .little);
+        if (c.ok) {
+            var cd = try CDict.init(gpa, buf[0..n], 1);
+            cd.deinit();
+        } else try std.testing.expectError(error.DictionaryCorrupted, CDict.init(gpa, buf[0..n], 1));
+    }
 }
 
 test "a Huffman header's zero weight is a symbol without a code" {

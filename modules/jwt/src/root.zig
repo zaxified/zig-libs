@@ -1216,6 +1216,9 @@ pub const Jwk = struct {
     /// `use` (§4.2) — `enc`/`other` keys are never selected for signature
     /// verification.
     use: ?KeyUse = null,
+    /// `key_ops` (§4.3) lets the key verify: the member is absent or lists
+    /// `verify`. A key without it is never selected for verification.
+    may_verify: bool = true,
     /// `alg` (§4.4) — when present the JWK is pinned to that algorithm and
     /// is only selected for tokens with exactly that `alg`.
     alg: ?Alg = null,
@@ -1260,7 +1263,7 @@ pub const JwkSet = struct {
     }
 
     /// First key with this `kid` that is usable for signature verification
-    /// (`use` absent or `"sig"`). No alg check — use `selectKey` when you
+    /// (`use` absent or `"sig"`, `key_ops` absent or with `"verify"`). No alg check — use `selectKey` when you
     /// have the token header.
     pub fn keyForKid(self: *const JwkSet, kid: []const u8) ?ResolvedKey {
         for (self.keys) |*jwk| {
@@ -1274,7 +1277,7 @@ pub const JwkSet = struct {
     /// Select the verification key for a token header (RFC 7517 §4.5 spirit):
     ///
     /// - Token has a `kid` → the first key matching that `kid` which is
-    ///   usable for signatures (`use` absent or `"sig"`) and whose pinned
+    ///   usable for signatures (as in `keyForKid`) and whose pinned
     ///   `alg` (if any) equals the token's `alg`.
     /// - Token has no `kid` → only an unambiguous set resolves: exactly one
     ///   sig-usable key (whose `alg` pin, if any, must also match). More
@@ -1311,6 +1314,7 @@ pub const JwkSet = struct {
     }
 
     fn usableForSig(jwk: *const Jwk) bool {
+        if (!jwk.may_verify) return false;
         const use = jwk.use orelse return true;
         return use == .sig;
     }
@@ -1551,6 +1555,16 @@ fn jwkFromValue(
         if (std.mem.eql(u8, s, "enc")) break :blk .enc;
         break :blk .other;
     };
+    const may_verify = blk: {
+        const v = obj.get("key_ops") orelse break :blk true;
+        if (v != .array) return error.InvalidMember;
+        var found = false;
+        for (v.array.items) |op| {
+            if (op != .string) return error.InvalidMember;
+            if (std.mem.eql(u8, op.string, "verify")) found = true;
+        }
+        break :blk found;
+    };
     const alg: ?Alg = blk: {
         const s = (try jwkString(obj, "alg")) orelse break :blk null;
         // Unrecognized names pin as .unknown — the token side maps them the
@@ -1562,6 +1576,7 @@ fn jwkFromValue(
         .key = key,
         .kid = try jwkString(obj, "kid"),
         .use = use,
+        .may_verify = may_verify,
         .alg = alg,
     };
 }
@@ -5833,6 +5848,37 @@ fn testJwksJson(buf: []u8) ![]const u8 {
         \\ {{"kty":"OKP","kid":"ed","crv":"Ed25519","x":"{s}"}}
         \\]}}
     , .{ k_s, x_s, y_s, rfc7515_a2_n_b64, ed_s });
+}
+
+test "JWKS: a key whose key_ops lacks verify is not selected" {
+    const Case = struct { member: []const u8, usable: bool };
+    for ([_]Case{
+        .{ .member = "", .usable = true },
+        .{ .member = ",\"key_ops\":[\"verify\"]", .usable = true },
+        .{ .member = ",\"key_ops\":[\"sign\",\"verify\"],\"use\":\"sig\"", .usable = true },
+        .{ .member = ",\"key_ops\":[\"verify\"],\"use\":\"enc\"", .usable = false },
+        .{ .member = ",\"key_ops\":[\"sign\"]", .usable = false },
+        .{ .member = ",\"key_ops\":[\"encrypt\",\"Verify\"],\"use\":\"sig\"", .usable = false },
+        .{ .member = ",\"key_ops\":[]", .usable = false },
+    }) |c| {
+        const json = try testing.allocator.print("{{\"keys\":[{{\"kty\":\"oct\",\"kid\":\"a\",\"k\":\"c2VjcmV0\"{s}}}]}}", .{c.member});
+        defer testing.allocator.free(json);
+        var jwks = try parseJwks(testing.allocator, json);
+        defer jwks.deinit();
+        try testing.expectEqual(@as(usize, 1), jwks.keys.len);
+        try testing.expectEqual(c.usable, jwks.keyForKid("a") != null);
+        try testing.expectEqual(c.usable, jwks.selectKey(.{ .alg = "HS256", .kid = "a" }) != null);
+        try testing.expectEqual(c.usable, jwks.selectKey(.{ .alg = "HS256" }) != null);
+    }
+    // not an array of strings: the key is skipped, as for the other members
+    for ([_][]const u8{ "\"verify\"", "[1]", "null" }) |v| {
+        const json = try testing.allocator.print("{{\"keys\":[{{\"kty\":\"oct\",\"k\":\"c2VjcmV0\",\"key_ops\":{s}}}]}}", .{v});
+        defer testing.allocator.free(json);
+        var jwks = try parseJwks(testing.allocator, json);
+        defer jwks.deinit();
+        try testing.expectEqual(@as(usize, 0), jwks.keys.len);
+        try testing.expectEqual(@as(usize, 1), jwks.skipped.len);
+    }
 }
 
 test "JWKS: RFC 7517 A.1 example set parses into typed keys" {

@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Streaming decompression: `ZSTD_decompressStream` over buffered input and
 //! output, and a `std.Io.Reader` on top of it.
 //!
 //! Port of the streaming half of lib/decompress/zstd_decompress.c
-//! (v1.5.7). Input is taken in whatever pieces the caller has; a frame
+//! (v1.6.0). Input is taken in whatever pieces the caller has; a frame
 //! header or block that arrives split is gathered in an input buffer of one
 //! block. Output goes through a window-sized ring (`ZSTD_decodingBufferSize`:
 //! the window plus two blocks) unless the caller promises a stable output
@@ -58,12 +58,7 @@ pub const Options = struct {
     format: dec.Format = .zstd1,
     /// `ZSTD_DCtx_loadDictionary`: raw bytes, digested internally (an
     /// owned copy, content type auto-detected) and applied to every
-    /// frame. Unlike the one-shot `Decompressor`'s `dictionary` option,
-    /// this goes through the same digested path as `ddict` -- libzstd
-    /// always builds a `DDict` for streaming, even from raw bytes -- so
-    /// its whole buffer (header included, for a zstd-format dictionary)
-    /// is reachable as history. At most one of `dictionary`, `ddict`
-    /// should be set.
+    /// frame. At most one of `dictionary`, `ddict` should be set.
     dictionary: ?[]const u8 = null,
     /// `ZSTD_DCtx_refDDict`: a caller-owned digested dictionary, applied
     /// to every frame (unless `ddicts` selects a better match). Must
@@ -76,8 +71,8 @@ pub const Options = struct {
     /// to the first frame decoded by this stream only.
     prefix: ?[]const u8 = null,
     /// `ZSTD_d_refMultipleDDicts`: pick the dictionary by each frame's
-    /// dictionary ID from this set (falling back to `ddict`, then to no
-    /// dictionary). Must outlive the `DecompressStream`.
+    /// dictionary ID from this set, as `DecompressOptions.ddicts`: an ID it
+    /// does not have is `error.DictionaryWrong`. Must outlive the `DecompressStream`.
     ddicts: []const *const ddict_mod.DDict = &.{},
     /// `ZSTD_d_maxBlockSize`, as `DecompressOptions.max_block_size`: a
     /// frame with a larger block is refused, and the input buffer and the
@@ -272,8 +267,12 @@ pub const DecompressStream = struct {
     }
 
     /// `ZSTD_DCtx_reset(ZSTD_reset_session_only)`: abandon the frame in
-    /// progress; the next call starts a new one. Buffers are kept.
+    /// progress; the next call starts a new one. Buffers are kept. A
+    /// `prefix` serves one frame: if that frame was started, whatever became
+    /// of it, the prefix goes with it (the caller may free it); if no input
+    /// was taken yet, it stays for the first frame.
     pub fn reset(s: *DecompressStream) void {
+        if (s.stage != .init) s.d.options.prefix_once = null;
         s.stage = .init;
         s.no_forward_progress = 0;
     }
@@ -363,7 +362,10 @@ pub const DecompressStream = struct {
                     }
 
                     // single-pass shortcut: the whole frame is here and fits
-                    if (d.fparams.content_size) |fcs| if (d.fparams.frame_type != .skippable and oend - op >= fcs) {
+                    // (not when a part of the header came with an earlier
+                    // call: this input then starts inside the frame)
+                    const header_from_this_call = ip - istart == s.lh_size;
+                    if (d.fparams.content_size) |fcs| if (header_from_this_call and d.fparams.frame_type != .skippable and oend - op >= fcs) {
                         if (dec.findFrameCompressedSizeAdvanced(in.src[istart..iend], format)) |c_size| {
                             const n = try d.decompress(out.dst[op..oend], in.src[istart..][0..c_size]);
                             d.options.prefix_once = null; // consumed by that one frame, see above

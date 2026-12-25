@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Long-distance matching (port of the no-dictionary paths of libzstd
-//! lib/compress/zstd_ldm.c and zstd_ldm_geartab.h, v1.5.7).
+//! lib/compress/zstd_ldm.c and zstd_ldm_geartab.h, v1.6.0).
 //!
 //! A gear rolling hash picks split points about every 2^hashRateLog bytes;
 //! each split's `minMatchLength` preceding bytes are hashed with XXH64 into a
@@ -64,9 +64,9 @@ pub fn adjustParameters(cp: params.CParams, adv: params.Advanced) Params {
             hash_rate_log = 7 - strategy / 3;
         }
     }
-    // (unsigned in libzstd: a rate above the window log wraps, and the
-    // table takes the largest size)
-    if (hash_log == 0) hash_log = std.math.clamp(window_log -% hash_rate_log, params.hash_log_min, params.hash_log_max);
+    // (a rate at or above the window log: the smallest table, as libzstd
+    // 1.6.0; 1.5.7 wrapped, and took the largest)
+    if (hash_log == 0) hash_log = std.math.clamp(window_log -| hash_rate_log, params.hash_log_min, params.hash_log_max);
     const min_match_length = params.nonZero(adv.ldm_min_match) orelse
         if (strategy >= @backingInt(params.Strategy.btultra)) min_match_length_default / 2 else min_match_length_default;
     const bucket_size_log = params.nonZero(adv.ldm_bucket_size_log) orelse
@@ -590,13 +590,13 @@ const GearState = struct {
         return .{ .rolling = ~@as(u32, 0), .stop_mask = stop_mask };
     }
 
-    /// `ZSTD_ldm_gear_reset` is meant to feed `data` into the hash without
-    /// registering splits, but in 1.5.7 it rolls a local copy and never
-    /// stores it: the state is left as it was. Output depends on that, so it
-    /// is a no-op here too.
+    /// `ZSTD_ldm_gear_reset`: feeds `data` into the hash without registering
+    /// splits, when data is skipped over. (libzstd 1.5.7 never stored the
+    /// result, so its long-distance matches differ from 1.6.0's.)
     fn reset(g: *GearState, data: []const u8) void {
-        _ = g;
-        _ = data;
+        var hash = g.rolling;
+        for (data) |b| hash = (hash << 1) +% gear_tab[b];
+        g.rolling = hash;
     }
 
     /// Registers the split points in `data` (offsets just past each split)
@@ -649,7 +649,9 @@ test "LDM parameters set by hand, and the ones derived from them" {
     try std.testing.expectEqual(@as(u32, 1), adjustParameters(cp, .{ .ldm_hash_log = 19 }).hash_rate_log);
     // a rate sets the hash log; one past the window log wraps to the largest
     try std.testing.expectEqual(@as(u32, 15), adjustParameters(cp, .{ .ldm_hash_rate_log = 5 }).hash_log);
-    try std.testing.expectEqual(@as(u32, params.hash_log_max), adjustParameters(cp, .{ .ldm_hash_rate_log = 21 }).hash_log);
+    // a rate at, one past and far past the window log (20) is the smallest table, not a wrapped size
+    for ([_]u32{ 20, 21, 25 }) |rate|
+        try std.testing.expectEqual(@as(u32, params.hash_log_min), adjustParameters(cp, .{ .ldm_hash_rate_log = rate }).hash_log);
     // the bucket never exceeds the table; 0 is "not set"
     try std.testing.expectEqual(@as(u32, 6), adjustParameters(cp, .{ .ldm_hash_log = 6, .ldm_bucket_size_log = 8 }).bucket_size_log);
     try std.testing.expectEqual(Params{ .window_log = 20, .hash_log = 13, .bucket_size_log = 4, .min_match_length = 64, .hash_rate_log = 7 }, adjustParameters(cp, .{ .ldm_hash_log = 0, .ldm_min_match = 0, .ldm_bucket_size_log = 0, .ldm_hash_rate_log = 0 }));

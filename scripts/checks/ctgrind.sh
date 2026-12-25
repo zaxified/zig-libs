@@ -292,8 +292,9 @@ declare -A TARGETS=(
     [tlsserver]="hs app ticket ech load"
     # ── 2026-10-10: ct-wave: QUIC 1-RTT traffic secret, packet + header protection ──
     [quic-crypto]="aes chacha suite"
-    # ── 2026-12-23: quic: the key ring of a connection, and two connections whole ──
-    [quic]="keys path"
+    # ── 2026-12-23: quic: the key ring of a connection, and two connections whole; 2026-12-24: an endpoint's
+    #    keys for tokens and stateless resets ──
+    [quic]="keys path endpoint"
     # ── 2026-10-10: ct-wave: Megolm ratchet + signing key, session export, sealed pickle ──
     [megolm]="msg skey pickle"
     [olm]="session account codec import"
@@ -891,6 +892,7 @@ declare -A PATTERN=(
     [quic-crypto/chacha]='keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [quic/keys]='keys[.]zig|burn[.]zig|packet[.]zig|packet_number[.]zig|suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|version[.]zig'
     [quic/path]='keys[.]zig|burn[.]zig|connection[.]zig|connection_ids[.]zig|connection_receive[.]zig|connection_send[.]zig|packet[.]zig|packet_number[.]zig|frame[.]zig|rules[.]zig|cursor[.]zig|varint[.]zig|types[.]zig|streams[.]zig|recv_buffer[.]zig|send_buffer[.]zig|pool[.]zig|flow[.]zig|range_set[.]zig|recovery[.]zig|recovery_path[.]zig|sent_packets[.]zig|ack_tracker[.]zig|congestion[.]zig|congestion_cubic[.]zig|pacer[.]zig|transport_params[.]zig|duo[.]zig|suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|version[.]zig'
+    [quic/endpoint]='token[.]zig|burn[.]zig|endpoint[.]zig|endpoint_answers[.]zig|endpoint_routes[.]zig|root[.]zig'
     [quic-crypto/suite]='suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [megolm/msg]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
     [megolm/skey]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
@@ -1381,6 +1383,7 @@ declare -A LABEL=(
     [quic-crypto/chacha]='quic-crypto keys+seal/open+HP ChaCha (traffic secret tainted)'
     [quic/keys]='quic KeyRing: install, seal, open, key update (traffic secrets tainted)'
     [quic/path]='quic two connections: receive, transmit, timers, events (every 1-RTT key tainted)'
+    [quic/endpoint]='quic endpoint: tokens and stateless resets (both keys tainted)'
     [quic-crypto/suite]='quic-crypto run-time suite: keys, seal/open, masks, next key (traffic secret tainted)'
     [megolm/msg]='megolm encrypt/decrypt (ratchet+signing key tainted)'
     [megolm/skey]='megolm SessionKey/Exported base64 round trip (ratchet tainted)'
@@ -2732,7 +2735,12 @@ while IFS=$'\t' read -r am amode avg ataint atarget atotal _ _ aun aacc _ alog a
         echo "FAIL $am/$amode/$atarget: untainted control reported $atotal contexts, expected $exp_ctrl" >&2
         fail=1
     fi
-    if [[ "$avg" == "false" && "$atotal" != "$exp_trap" ]]; then
+    # memcheck stops at 1000 contexts, and which of them it still counts there
+    # is not the same in every run: one source gave 999 and 1000 (matrix-crypto
+    # receive, 2026-12-24 and -25). At the cap the number says only "at the
+    # cap", so there 990 and more are one value. The claim rows stay exact.
+    if [[ "$avg" == "false" && "$atotal" != "$exp_trap" ]] &&
+        ! ((exp_trap >= 990 && atotal >= 990)); then
         echo "FAIL $am/$amode/$atarget: no-fvalgrind trap reported $atotal contexts, expected $exp_trap" >&2
         fail=1
     fi

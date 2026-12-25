@@ -208,7 +208,10 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
 
 ## Backlog / deferred
 
-None.
+- **Regenerate the locale table and both Babel goldens from Babel 2.19.0 (CLDR 49)**, together with `datefmt`'s:
+  new locales (Adyghe, Moroccan Arabic, ...) and changed locale data (python-babel/babel#1427).
+  `tools/babel-oracle.py --gen-table`, the golden and `--format-golden` runs, `MIN_GROUPING` and `--check-cldr`
+  against `cldr-common-49.0.zip`, `CLDR_VERSION_FALLBACK`, NOTICE and the Scope line. Size S.
 
 ## Anchoring
 

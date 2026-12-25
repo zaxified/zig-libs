@@ -47,6 +47,8 @@ const divergences = [_]Divergence{
     .{ .id = "uid_b256_neg", .why = "base-256 uid -1: Go reports -1; GNU tar refuses it as out of uid_t range, so do we" },
     .{ .id = "uid_b256_2p32", .why = "base-256 uid 2^32: as pax_uid_2p32, truncation would read root; GNU tar and we refuse it" },
     .{ .id = "pax_key_empty", .why = "a record with an empty keyword: Go refuses the archive; GNU tar ignores the record with a warning, as we do (it cannot override any field)" },
+    .{ .id = "gnuK_on_file", .why = "a GNU 'K' link name before a regular file: Go reports it on the file; GNU tar lists a plain file, and we report a link target for links only" },
+    .{ .id = "pax_linkpath_on_file", .why = "as gnuK_on_file for a pax linkpath record" },
     .{ .id = "eof_mid_padding", .why = "the stream ends inside the last entry's block padding: GNU tar (\"Unexpected EOF in archive\", exit 2) and we report truncation, Go a clean end" },
 };
 

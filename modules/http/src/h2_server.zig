@@ -2180,6 +2180,28 @@ test "h2 CONNECT (allow_connect): the stream is a tunnel, the target is the auth
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
+fn connectAnswerHandler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.setHeader("Content-Length", "2");
+    try rw.writeAll("ok");
+}
+
+test "h2 CONNECT: a 2xx answered without flushing carries no content-length" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "backend.example:443" },
+    }, true);
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = connectAnswerHandler, .allow_connect = true }, &out_buf);
+    const c = peer.resp(sid);
+    try testing.expectEqual(@as(u16, 200), c.status);
+    try testing.expectEqual(@as(?[]const u8, null), c.header("content-length"));
+    try testing.expectEqualStrings("ok", c.body.items);
+}
+
 test "h2c serve: malformed requests → RST_STREAM(PROTOCOL_ERROR), CONNECT → 501, connection survives (offline)" {
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});

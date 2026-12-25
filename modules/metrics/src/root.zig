@@ -1647,8 +1647,7 @@ pub const Sink = struct {
         const fam = try s.begin(desc, .histogram, values) orelse return;
         for (upper_bounds, cumulative) |b, c| try writeSample(s.w, fam.name, "_bucket", fam.label_names, values, leLabel(b), .{ .count = c }, s.format);
         try writeSample(s.w, fam.name, "_bucket", fam.label_names, values, leLabel(std.math.inf(f64)), .{ .count = count }, s.format);
-        try writeSample(s.w, fam.name, "_sum", fam.label_names, values, null, .{ .float = sum }, s.format);
-        try writeSample(s.w, fam.name, "_count", fam.label_names, values, null, .{ .count = count }, s.format);
+        try writeHistogramTotals(s.w, fam.name, fam.label_names, values, upper_bounds, sum, count, s.format);
     }
 
     /// A summary sample (client_golang `MustNewConstSummary`): quantiles as
@@ -2024,9 +2023,17 @@ fn writeHistogram(w: *std.Io.Writer, fam: *const Family, c: *const Child, h: *Hi
         try writeSampleEx(w, fam.name, "_bucket", fam.label_names, c.label_values, leLabel(bound), .{ .count = cumulative }, format, h.exemplars.slot(i));
     }
     try writeSampleEx(w, fam.name, "_bucket", fam.label_names, c.label_values, leLabel(std.math.inf(f64)), .{ .count = h.observation_count }, format, h.exemplars.slot(h.upper_bounds.len));
-    try writeSample(w, fam.name, "_sum", fam.label_names, c.label_values, null, .{ .float = h.observation_sum }, format);
-    try writeSample(w, fam.name, "_count", fam.label_names, c.label_values, null, .{ .count = h.observation_count }, format);
+    try writeHistogramTotals(w, fam.name, fam.label_names, c.label_values, h.upper_bounds, h.observation_sum, h.observation_count, format);
     try writeCreated(w, fam, c, format);
+}
+
+/// `_sum` and `_count`. OpenMetrics 1.0 forbids a histogram with a negative
+/// bucket threshold to have a sum, and allows `_count` only beside a sum (the
+/// `+Inf` bucket still carries the count). `bounds` is ascending.
+fn writeHistogramTotals(w: *std.Io.Writer, name: []const u8, label_names: []const []const u8, values: []const []const u8, bounds: []const f64, sum: f64, count: u64, format: Format) std.Io.Writer.Error!void {
+    if (format == .openmetrics and bounds.len > 0 and bounds[0] < 0) return;
+    try writeSample(w, name, "_sum", label_names, values, null, .{ .float = sum }, format);
+    try writeSample(w, name, "_count", label_names, values, null, .{ .count = count }, format);
 }
 
 /// The `_created` sample of a series that recorded its creation time (see
@@ -2786,6 +2793,30 @@ test "gauge: set/inc/dec/add/sub go up and down" {
     try testing.expectEqual(-3, g.value());
     g.sub(1);
     try testing.expectEqual(-4, g.value());
+}
+
+// OpenMetrics 1.0, "Histogram": negative thresholds, no sum; no sum, no count.
+test "openmetrics: a histogram with a negative bound has no _sum or _count" {
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    const neg = try reg.histogram("delta", "d", &.{}, &.{ -1, 1 });
+    const zero = try reg.histogram("size", "s", &.{}, &.{ 0, 1 });
+    neg.observe(-0.5);
+    zero.observe(0.5);
+
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try reg.writeOpenMetrics(&w);
+    const om = w.buffered();
+    try testing.expect(std.mem.find(u8, om, "delta_bucket{le=\"+Inf\"} 1\n") != null);
+    try testing.expect(std.mem.find(u8, om, "delta_sum") == null);
+    try testing.expect(std.mem.find(u8, om, "delta_count") == null);
+    try testing.expect(std.mem.find(u8, om, "size_sum 0.5\n") != null);
+    try testing.expect(std.mem.find(u8, om, "size_count 1\n") != null);
+
+    w = .fixed(&buf);
+    try reg.writeText(&w);
+    try testing.expect(std.mem.find(u8, w.buffered(), "delta_sum -0.5\ndelta_count 1\n") != null);
 }
 
 test "histogram: cumulative buckets (le inclusive), _sum and _count" {

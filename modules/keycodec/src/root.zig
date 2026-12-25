@@ -241,6 +241,8 @@ pub const oid = struct {
     pub const ed448 = [_]u8{ 0x2b, 0x65, 0x71 }; // 1.3.101.113
     pub const rsa_encryption = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 }; // 1.2.840.113549.1.1.1
     pub const rsassa_pss = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a }; // 1.2.840.113549.1.1.10
+    /// Read in an SPKI only, as an RSA key.
+    pub const rsaes_oaep = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x07 }; // 1.2.840.113549.1.1.7
     pub const ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 }; // 2.16.840.1.101.3.4.3.17
     pub const ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 }; // 2.16.840.1.101.3.4.3.18
     pub const ml_dsa_87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 }; // 2.16.840.1.101.3.4.3.19
@@ -771,7 +773,9 @@ pub const PublicKey = struct {
 };
 
 /// A SubjectPublicKeyInfo (`openssl pkey -pubout`, the key inside a
-/// certificate).
+/// certificate). An id-RSAES-OAEP key comes back as `.rsa`: its parameters
+/// (absent or one SEQUENCE) are not interpreted and not kept, as in OpenSSL,
+/// so `writeSpki` writes it as rsaEncryption.
 pub fn parseSpki(bytes: []const u8) ParseError!PublicKey {
     var top = der.Reader.init(bytes);
     var spki = try top.sub(0x30);
@@ -787,6 +791,12 @@ pub fn parseSpki(bytes: []const u8) ParseError!PublicKey {
         try alg.end();
         try checkPoint(curve, key);
         return .{ .algorithm = curve, .key = key };
+    }
+    if (std.mem.eql(u8, key_oid, &oid.rsaes_oaep)) {
+        if (!alg.atEnd()) _ = try alg.sub(0x30);
+        try alg.end();
+        try checkPkcs1Public(key);
+        return .{ .algorithm = .rsa, .key = key };
     }
     const a = Algorithm.fromKeyOid(key_oid) orelse return error.UnsupportedAlgorithm;
     var pk: PublicKey = .{ .algorithm = a, .key = key };

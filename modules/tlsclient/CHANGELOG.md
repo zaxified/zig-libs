@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (conformance, TCP and `QuicClient`): malformed answers other clients now refuse are refused here too** (fixed in rustls, OpenSSL and BoringSSL in October to December 2026). All of them are visible only to a server that breaks the protocol; none lets an attacker without the certificate's key go further.
+  - TLS 1.3 is chosen by `supported_versions` alone, beside `legacy_version` 0x0303. Before, a ServerHello with `legacy_version` 0x0304 and no extension negotiated it. A `supported_versions` that names an older version, and a `key_share` in a TLS 1.2 ServerHello, are `error.TlsIllegalParameter`, as is a compression method other than null.
+  - Every CertificateEntry's extensions are read, not only the leaf's: `status_request` or SCTs the ClientHello did not ask for, or an unknown extension, end the handshake with the new `InitError.TlsUnsupportedExtension`; one that repeats or belongs in another message is `error.TlsIllegalParameter`. **Source-breaking** for an exhaustive `switch` over `InitError`.
+  - A record with over 2^14 octets of plaintext (TLS 1.3: over 2^14 + 1 with the content type) is `error.TlsRecordOverflow`, in the handshake and after it; the buffers were bounded before, at the ciphertext's limit.
+  - Accepted now: a protected handshake record filled to 2^14 octets (with the content type 2^14 + 1), which a server with a long certificate chain sends. It was `error.TlsRecordOverflow`: the buffer was one octet short.
+  - Octets after the list in a CertificateRequest's `signature_algorithms` or `certificate_authorities` are `error.TlsDecodeError`.
+  - An ECH config whose `public_name` ends in a label of digits, or of `0x` and hex digits, is skipped (RFC 9849 §6.1.7).
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the replayed connections with Go's `tls.QUICServer` (`src/quic_vectors.zig`) include SHA-384, full and resumed with 0-RTT, and ChaCha20.
 - **2026-12-23** — **BEHAVIOURAL (`QuicClient`, not in a release yet):** a CertificateRequest without `signature_algorithms` is `error.TlsMissingExtension`, alert `missing_extension` (RFC 8446 §9.2), instead of `illegal_parameter`. The TCP client, which sends no alert there, keeps `error.TlsIllegalParameter`.
 - **2026-12-23** — **BEHAVIOURAL (`QuicClient`, not in a release yet):** an extension the client knows, `quic_transport_parameters` among them, in a CertificateRequest, a certificate's entry or a ticket it does not belong to ends the connection with `illegal_parameter` (RFC 8446 §4.2); unknown ones are ignored there. The TCP client ignores both, as Go's does.

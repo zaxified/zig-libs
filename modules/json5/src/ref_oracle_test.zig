@@ -225,6 +225,35 @@ fn firstReportedLine(out: []const u8) ?u32 {
     return null;
 }
 
+const Pos = struct { line: u32, column: u32 };
+
+/// json5 2.2.3 ends a line at `\n` only; its master since 6d21f2f86 (and this
+/// module) also at a lone CR, U+2028 and U+2029. Restate the recorded position
+/// that way. `column` counts UTF-16 units, as the reference does.
+fn refPosition(src: []const u8, line: u32, column: u32) Pos {
+    var off: usize = 0;
+    for (1..line) |_| off = mem.findScalarPos(u8, src, off, '\n').? + 1;
+    var units: u32 = 1;
+    while (units < column and off < src.len) {
+        const n = std.unicode.utf8ByteSequenceLength(src[off]) catch 1;
+        units += if (n == 4) 2 else 1;
+        off += n;
+    }
+    var pos: Pos = .{ .line = 1, .column = 1 };
+    var i: usize = 0;
+    while (i < off) {
+        const n = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
+        const cp = src[i..@min(i + n, src.len)];
+        const ends = mem.eql(u8, cp, "\n") or mem.eql(u8, cp, "\u{2028}") or mem.eql(u8, cp, "\u{2029}") or
+            (mem.eql(u8, cp, "\r") and !mem.startsWith(u8, src[i + 1 ..], "\n"));
+        if (ends) {
+            pos = .{ .line = pos.line + 1, .column = 1 };
+        } else pos.column += if (n == 4) 2 else 1;
+        i += n;
+    }
+    return pos;
+}
+
 test "ref oracle: the editor mode never turns a refused document into valid JSON, and reports where the reference stops" {
     // Every document the reference refuses, through `preprocessAnnotated`:
     // the output must be refused by `std.json` too, or carry `$err` entries
@@ -253,18 +282,20 @@ test "ref oracle: the editor mode never turns a refused document into valid JSON
         };
         parsed.deinit();
         const line = if (r.next_id > 1) firstReportedLine(r.out) else null;
+        const ref = refPosition(c.src, c.line, c.column);
         if (line) |l| {
-            if (l == c.line) {
+            if (l == ref.line) {
                 same_line += 1;
                 continue;
             }
-            if (l + 1 == c.line and c.column <= 1) {
+            // Two terminators when an empty line follows the broken key.
+            if (l < ref.line and ref.line - l <= 2 and ref.column <= 1) {
                 token_start += 1;
                 continue;
             }
         }
         bad += 1;
-        std.debug.print("refused by the reference at {d}:{d}, annotated gives {?d}: src={f}\n    out={s}\n", .{ c.line, c.column, line, std.json.fmt(c.src, .{}), r.out });
+        std.debug.print("refused by the reference at {d}:{d}, annotated gives {?d}: src={f}\n    out={s}\n", .{ ref.line, ref.column, line, std.json.fmt(c.src, .{}), r.out });
     }
     try testing.expectEqual(@as(usize, 0), bad);
     // Pinned so a regenerated corpus that stopped reaching either branch shows.

@@ -107,6 +107,8 @@ pub const OptionCode = struct {
     pub const ia_prefix: u16 = 26;
     pub const sntp_servers: u16 = 31;
     pub const information_refresh_time: u16 = 32;
+    /// RFC 8910.
+    pub const captive_portal: u16 = 103;
     pub const client_fqdn: u16 = 39;
     pub const reconfigure_message: u16 = 19;
     pub const reconfigure_accept: u16 = 20;
@@ -627,6 +629,12 @@ pub const Message = struct {
         const v = m.option(code) orelse return null;
         if (v.len % 16 != 0) return error.BadOptionLength;
         return .{ .bytes = v };
+    }
+
+    /// The captive portal API URI (103, RFC 8910 §2.2),
+    /// `urn:ietf:params:capport:unrestricted` when there is none.
+    pub fn captivePortal(m: *const Message) ?[]const u8 {
+        return m.option(OptionCode.captive_portal);
     }
 
     pub fn domainList(m: *const Message) ?DomainListIterator {
@@ -1700,4 +1708,13 @@ test "corpus: the DHCPv6 seeds are non-empty and the parse split is pinned" {
     try testing.expectEqual(seeds.len - 1, nonempty); // one seed IS the empty message
     try testing.expect(parsed >= 8);
     try testing.expect(deep >= 2);
+}
+
+test "DHCPv6: captive portal URI (option 103, RFC 8910 §2.2)" {
+    const uri = "urn:ietf:params:capport:unrestricted";
+    const bytes = [_]u8{ 7, 1, 2, 3, 0, 103, 0, uri.len } ++ uri.*;
+    const m = try Message.parse(&bytes);
+    try std.testing.expectEqualStrings(uri, m.captivePortal().?);
+    const none = try Message.parse(&.{ 7, 1, 2, 3 });
+    try std.testing.expectEqual(@as(?[]const u8, null), none.captivePortal());
 }

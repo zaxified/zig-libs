@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Crc32.len`, the number of bytes passed to `update`, so two streaming states can be joined with `combine` without counting the second one outside.
 - **2026-11-16** — `combineGen(len)` / `combineOp(a, b, op)` (zlib `crc32_combine_gen` / `crc32_combine_op`): the
   `x^(8n) mod P` operator computed once for many equal-length joins. A zero operator returns `b` instead of looping.
 - **2026-10-19** — **NO CONSUMER-VISIBLE CHANGE:** the ARMv8 run-time detection reads `std.elf.AT.HWCAP` (Zig 0.17 made `std.elf.AT` a per-OS namespace; `AT_HWCAP` is gone). Cross-built and run for aarch64-linux-musl under qemu.

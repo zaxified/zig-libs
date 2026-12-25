@@ -64,7 +64,8 @@ defer path.deinit(gpa);
 `CertificatePolicies`, `require_explicit`, `inhibit_mapping`, `inhibit_any`),
 `check_anchor_validity = true`, `allow_sha1_signatures = false`,
 `ignore_critical_oids`, `max_constraint_comparisons = 250_000`,
-`max_intermediates = 8`, `revocation` (CRLs, opt-in).
+`max_intermediates = 8`, `revocation` (CRLs, opt-in), `distrusted_spki` (SHA-256
+of SubjectPublicKeyInfo values never used as intermediate or anchor).
 
 - **Model after:** RFC 5280 (X.509 v3 / PKIX Certificate and CRL Profile);
   built directly on `std.crypto.Certificate` (MIT, part of Zig std) for DER

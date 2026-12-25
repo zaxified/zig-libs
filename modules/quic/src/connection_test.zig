@@ -10,6 +10,11 @@ const real = @import("sim/real.zig");
 const rigmod = @import("sim/rig.zig");
 const profiles = @import("sim/profiles.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
+const duo = @import("sim/duo.zig");
+const packet = @import("packet.zig");
+const unit = @import("connection_unit_test.zig");
+const Duo = duo.Duo;
+const ms = duo.ms;
 const Rig = rigmod.Rig(real.Subject, real.Subject);
 const Setup = real.Setup;
 const World = real.World;
@@ -70,6 +75,195 @@ test "connection: resumption, 0-RTT accepted, 0-RTT rejected" {
         try testing.expectEqual(case.early, w.last_early);
         w.now_ms += 1000;
     }
+}
+
+/// A handshake with both windows full of data, some datagrams of one end lost.
+const Losing = struct {
+    d: Duo = undefined,
+    how: How,
+    /// These datagrams of `from` are lost, counted from its first.
+    from: u1 = 0,
+    first: usize = 0,
+    count: usize = 0,
+
+    /// The server wrote its answer before the handshake was over.
+    answered_early: bool = false,
+    /// Handshake data of this end waited for the window with nothing in flight.
+    held: [2]bool = .{ false, false },
+
+    /// How many each end sent.
+    sent: [2]usize = .{ 0, 0 },
+    /// False until a client with a token is here.
+    server: bool,
+    ids: [2]?quic.StreamId = .{ null, null },
+    left: [2]usize = @splat(data),
+    got: [2]usize = .{ 0, 0 },
+    /// When both ends had confirmed it, and what had been sent by then.
+    took: ?u64 = null,
+    sent_then: [2]usize = undefined,
+
+    const How = struct { early: bool = false, retry: bool = false, client_auth: bool = false };
+    /// More than the first congestion window, which is 12,000.
+    const data = 15_000;
+    const one_way = 10 * ms;
+    const retry_cid = "retrycid";
+    const seed = 1;
+
+    /// In place, because the ends point at the setups.
+    fn run(l: *Losing, w: *World) !void {
+        const client: Setup = .{ .world = w, .wide = true, .sessions = l.how.early, .early = l.how.early, .client_auth = l.how.client_auth, .long_chain = l.how.client_auth };
+        const server: Setup = .{ .world = w, .tickets = l.how.early, .early = l.how.early, .client_auth = l.how.client_auth };
+        w.now_ms += 1000;
+        try l.d.init(testing.allocator, .{ .seed = seed, .client = client, .server = server });
+        defer l.d.deinit();
+        const d = &l.d;
+        const start = d.now;
+        // Until all data is there, and then a little for tickets.
+        var more: usize = 10;
+        while (more != 0) {
+            if (l.got[0] == data and l.got[1] == data and l.took != null) more -= 1;
+            if (d.now - start > 30_000 * ms) return error.NotOver;
+            try l.act();
+            if (l.took == null and d.client().state == .confirmed and d.server().state == .confirmed) {
+                l.took = d.now - start;
+                l.sent_then = l.sent;
+            }
+            const end = d.now + one_way;
+            while (true) {
+                var next = end;
+                for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                    next = @min(next, @max(t, d.now));
+                };
+                d.now = next;
+                if (next == end) break;
+                for (&d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= d.now) {
+                    e.c.handleTimeout(d.now);
+                    if (e.c.nextTimeout()) |again| if (again <= d.now) return error.TimerNotInFuture;
+                };
+                try l.act();
+            }
+            const arrived = [2][]Duo.Dgram{ try d.queue[0].toOwnedSlice(d.gpa), try d.queue[1].toOwnedSlice(d.gpa) };
+            defer for (arrived) |all| {
+                for (all) |x| d.gpa.free(x.bytes);
+                d.gpa.free(all);
+            };
+            for (arrived[0]) |x| d.hit(0, x.bytes);
+            for (arrived[1]) |x| {
+                if (!l.server) try l.knock(x.bytes);
+                if (l.server) d.hit(1, x.bytes);
+            }
+        }
+        if (l.count == 0 or !l.how.early) return;
+        try testing.expectEqual(.accepted, d.client().early);
+        // Unless the ClientHello was lost, or what came with it.
+        if (l.from == 1) try testing.expect(l.answered_early);
+    }
+
+    /// What an endpoint does with an Initial of somebody new.
+    fn knock(l: *Losing, bytes: []u8) !void {
+        const d = &l.d;
+        const c = d.client();
+        const p = switch (try packet.parse(bytes, .{ .short_dcid_len = 8, .grease_bit = true })) {
+            .initial => |x| x,
+            else => return,
+        };
+        if (p.token.len == 0) {
+            var buf: [200]u8 = undefined;
+            const made = try unit.retryFor(c, &buf, retry_cid, "the token");
+            const copy = try d.gpa.dupe(u8, made);
+            errdefer d.gpa.free(copy);
+            try d.queue[0].append(d.gpa, .{ .bytes = copy, .ecn = .not_ect });
+            return l.losses(1, d.queue[0].items.len - 1);
+        }
+        // Only now the server has a connection.
+        d.setups[1].retry_scid = try .init(retry_cid);
+        const fresh: real.Subject = try .init(d.gpa, .{ .side = .server, .local = c.path.remote, .remote = c.path.local, .seed = seed, .now = d.now, .ctx = &d.setups[1] });
+        d.ends[1].deinit();
+        d.ends[1] = fresh;
+        l.server = true;
+    }
+
+    /// Those of the queue from `at` on have just left.
+    fn losses(l: *Losing, from: u1, at: usize) void {
+        const q = &l.d.queue[from ^ 1];
+        var i = at;
+        while (i < q.items.len) {
+            const lost = from == l.from and l.sent[from] >= l.first and l.sent[from] - l.first < l.count;
+            l.sent[from] += 1;
+            if (lost) l.d.gpa.free(q.orderedRemove(i).bytes) else i += 1;
+        }
+    }
+
+    /// The applications read and write what they can, and everything that may go leaves.
+    fn act(l: *Losing) !void {
+        const chunk: [data]u8 = @splat('x');
+        for (&l.d.ends, 0..) |*e, i| {
+            const c = e.c;
+            if (c.isOver()) return error.Over;
+            while (c.notice()) |_| {}
+            while (c.event()) |_| {}
+            if (l.ids[i] == null) l.ids[i] = if (i == 1) try c.acceptStream(.bidi) else c.openStream(.bidi) catch null;
+            if (l.ids[i]) |id| {
+                if (l.left[i] != 0) {
+                    if (i == 1 and c.state == .handshaking) l.answered_early = true;
+                    l.left[i] -= try c.write(id, chunk[0..l.left[i]]);
+                    if (l.left[i] == 0) try c.finish(id);
+                }
+                while (l.got[i] != data) {
+                    const n = (try c.peek(id)).bytes.len;
+                    if (n == 0) break;
+                    c.consume(id, n);
+                    l.got[i] += n;
+                }
+            }
+            const at = l.d.queue[i ^ 1].items.len;
+            _ = try l.d.send(@intCast(i));
+            l.losses(@intCast(i), at);
+            for (c.recovery.spaces[0..2]) |*s| if (s.held) {
+                l.held[i] = true;
+            };
+        }
+    }
+};
+
+test "connection: any datagram of the handshake lost, or two neighbours, and it is over within a few probe timeouts" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var runs: usize = 0;
+    var longest: u64 = 0;
+    var held: [2]usize = .{ 0, 0 };
+    const l = try testing.allocator.create(Losing);
+    defer testing.allocator.destroy(l);
+    for ([_]Losing.How{
+        .{},
+        .{ .retry = true },
+        .{ .early = true },
+        .{ .early = true, .retry = true },
+        .{ .client_auth = true },
+        .{ .client_auth = true, .retry = true },
+    }) |how| {
+        // For the ticket.
+        l.* = .{ .how = how, .server = !how.retry };
+        try l.run(w);
+        for ([_]u1{ 0, 1 }) |from| for ([_]usize{ 1, 2 }) |count| {
+            var first: usize = 0;
+            while (true) : (first += 1) {
+                l.* = .{ .how = how, .server = !how.retry, .from = from, .first = first, .count = count };
+                errdefer std.debug.print("{any}: {d} datagrams of {d} from {d} on lost\n", .{ how, count, from, first });
+                try l.run(w);
+                runs += 1;
+                for (&held, l.held) |*n, x| n.* += @intFromBool(x);
+                // Without a sample of the round trip a probe timeout is 999 ms.
+                try testing.expect(l.took.? <= 2 * 999 * ms);
+                longest = @max(longest, l.took.?);
+                // Nothing was lost before the end any more.
+                if (first >= l.sent_then[from]) break;
+            }
+        };
+    }
+    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("{d} handshakes with losses, the longest {d} ms, handshake data held back in {any}\n", .{ runs, longest / ms, held });
+    // What this is about: at the server behind answers to 0-RTT, at the client behind its certificate.
+    try testing.expect(held[0] != 0 and held[1] != 0);
 }
 
 // `QUIC_CONN_SEEDS=N` runs N seeds per profile instead of the few of an ordinary run, from

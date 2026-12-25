@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! The seekable format (libzstd 1.5.7 `contrib/seekable_format`,
+//! The seekable format (libzstd 1.6.0 `contrib/seekable_format`,
 //! `zstdseek_compress.c` / `zstdseek_decompress.c`): the data cut into
 //! independent frames, each of at most `max_frame_size` bytes, followed by
 //! a skippable frame holding a seek table -- per frame its compressed and
@@ -288,6 +288,8 @@ pub const ReadError = error{
     /// checksum (`corruption_detected`).
     CorruptionDetected,
     FrameIndexTooLarge,
+    /// A read that starts past the end of the data (`parameter_outOfBound`).
+    OffsetPastEnd,
     DstSizeTooSmall,
     OutOfMemory,
 } || dstream.Error;
@@ -409,6 +411,7 @@ pub const SeekTable = struct {
         const checksum_flag = sfd >> 7 != 0;
         if ((sfd >> 2) & 0x1f != 0) return error.CorruptionDetected;
         const num_frames = std.mem.readInt(u32, foot[0..4], .little);
+        if (num_frames > max_frames) return error.CorruptionDetected; // no writer makes this many
         const per_entry: u64 = if (checksum_flag) 12 else 8;
         const frame_size: u64 = per_entry * num_frames + footer_size + skippable_header_size;
         if (frame_size > src_size) return error.SeekableIO;
@@ -522,7 +525,8 @@ pub const Seekable = struct {
     }
 
     /// `ZSTD_seekable_decompress`: fills `dst` from decompressed `offset`
-    /// (stopping at the end of the data); returns how many bytes. Reading
+    /// (stopping at the end of the data); returns how many bytes: 0 at the
+    /// end, `error.OffsetPastEnd` beyond it. Reading
     /// on where the last call stopped continues the frame instead of
     /// decoding it again from its start.
     pub fn decompress(s: *Seekable, dst: []u8, offset: u64) ReadError!usize {
@@ -530,7 +534,8 @@ pub const Seekable = struct {
         // must start the frame afresh, never continue from there.
         errdefer s.cur_frame = std.math.maxInt(u32);
         const eos = s.table.decompressedSize();
-        if (offset >= eos) return 0;
+        if (offset > eos) return error.OffsetPastEnd;
+        if (offset == eos) return 0;
         const len: usize = @intCast(@min(dst.len, eos - offset));
         const end = offset + len;
         var target = s.table.offsetToFrameIndex(offset);

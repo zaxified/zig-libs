@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! libzstd's advanced parameters (`zstd.Advanced`) against libzstd 1.5.7.
+//! libzstd's advanced parameters (`zstd.Advanced`) against libzstd 1.6.0.
 //!
 //! Every `corpus.param_cases` entry is compressed one-shot with its
 //! parameters; the frame must have the length and SHA-256 libzstd's
@@ -136,7 +136,7 @@ test "every parameter case has a golden row, and nothing else does" {
     try std.testing.expectEqual(n, goldens.rows.len);
 }
 
-test "output with advanced parameters is byte-identical to libzstd 1.5.7, and decodes back" {
+test "output with advanced parameters is byte-identical to libzstd 1.6.0, and decodes back" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var mismatches: usize = 0;

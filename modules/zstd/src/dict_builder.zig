@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Dictionary training (port of libzstd lib/dictBuilder/cover.c and
-//! fastcover.c, v1.5.7; finalization in zdict.zig).
+//! fastcover.c, v1.6.0; finalization in zdict.zig).
 //!
 //! libzstd's trainers pick a dictionary's CONTENT -- segments of the
 //! samples, best first at the end -- and then `ZDICT_finalizeDictionary`
@@ -1678,7 +1678,7 @@ pub const SelectParams = struct {
     dict_id: u32 = 0,
     /// `shrinkDict`: try dictionaries of 256 bytes and up (doubling) and
     /// take the first whose total compresses within
-    /// `shrink_max_regression` percent of the full one's. libzstd 1.5.7's
+    /// `shrink_max_regression` percent of the full one's. libzstd 1.6.0's
     /// optimizers always pass 0, so no public libzstd trainer shrinks.
     shrink: bool = false,
     /// `shrinkDictMaxRegression`, in percent.
@@ -1690,9 +1690,8 @@ pub const SelectParams = struct {
 /// `COVER_selectDict`: finalize the content `buffer[buffer.len - content_len
 /// ..]` into a dictionary of up to `buffer.len` bytes (entropy tables from
 /// the first `nb_finalize_samples` samples), and score it by
-/// `checkTotalCompressedSize`; with `p.shrink`, try shorter ones -- the
-/// last n bytes of `buffer` for n = 256, then twice each finished size,
-/// reading before the content when n passes it, as libzstd does. Null when
+/// `checkTotalCompressedSize`; with `p.shrink`, try shorter ones first --
+/// the last 256 bytes of the content, then twice as many each time. Null when
 /// finalization or compression fails (`COVER_dictSelectionIsError`). The
 /// selection's `buffer` is allocated from `gpa`; free it with
 /// `freeSelection`.
@@ -1726,13 +1725,12 @@ pub fn selectDict(gpa: Allocator, buffer: []const u8, content_len: usize, sample
     const candidate_buf = try gpa.alloc(u8, capacity);
     var keep_candidate = false;
     defer if (!keep_candidate) gpa.free(candidate_buf);
-    // Largest dict is initially at least ZDICT_DICTSIZE_MIN
-    var size: usize = dict_size_min;
-    while (size < largest_dict) {
+    var candidate_content: usize = dict_size_min;
+    while (candidate_content < content.len) : (candidate_content *= 2) {
         // (libzstd copies the largest dictionary into the candidate buffer
         // first; finalization overwrites what it returns, so that is not
         // observable)
-        size = zdict.finalizeDictionary(gpa, candidate_buf, buffer[capacity - size ..], fs, zp) catch |e| return switch (e) {
+        const size = zdict.finalizeDictionary(gpa, candidate_buf, buffer[capacity - candidate_content ..], fs, zp) catch |e| return switch (e) {
             error.OutOfMemory, error.LevelUnsupported => finalizeError(e),
             else => null,
         };
@@ -1741,7 +1739,6 @@ pub fn selectDict(gpa: Allocator, buffer: []const u8, content_len: usize, sample
             keep_candidate = true;
             return .{ .dict = candidate_buf[0..size], .total_compressed_size = total, .buffer = candidate_buf };
         }
-        size *= 2;
     }
     keep_largest = true;
     return .{ .dict = largest_buf[0..largest_dict], .total_compressed_size = largest_compressed, .buffer = largest_buf };
@@ -1753,7 +1750,7 @@ pub fn freeSelection(gpa: Allocator, s: Selection) void {
 }
 
 /// The optimizers' scorer: `COVER_selectDict` without shrinking, as
-/// libzstd 1.5.7's optimizers call it.
+/// libzstd 1.6.0's optimizers call it.
 const SelectScorer = struct {
     gpa: Allocator,
     level: i32,

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** a URI template with a non-ASCII (or pct-encoded) literal now matches the percent-encoded URI, hex case ignored (RFC 6570 3.1).
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** the output of a tool with an `outputSchema` is held to `Server.max_object_members` before it is parsed (a tool may return text it fetched). The work budget grows with the message and the cap.
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** an inbound message with an object of more than `Server.max_object_members` (new, default 1000) members, or whose sum of members² exceeds `jsontext.default_max_probe_work`, is refused as a parse error. Before, keys chosen to collide in `std.json`'s maps made one message cost the square of its member count (220 KB: 1 s; a 16 MiB line: hours). New `jsonMembersOk`.
 - **2026-12-22** — **Fix:** `skills.Catalog.loadDir`/`reloadDir` failing inside a subdirectory (a read or open error, a file that cannot be read, out of memory) left every entered directory open, one descriptor per level on each reload.

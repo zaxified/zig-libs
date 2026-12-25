@@ -711,12 +711,13 @@ pub const Transport = struct {
     max_body: usize = 4 << 20,
     /// Serialize `handleMessage` (see `Lock`). Default `.none`.
     lock: Lock = .none,
-    /// Allowed `Origin` header values (exact match) — the MCP-mandated
+    /// Allowed `Origin` header values (ASCII case ignored) — the MCP-mandated
     /// DNS-rebinding defense for a locally-bound server (browser JS on another
     /// site cannot forge `Origin`). **Empty ⇒ every origin is accepted** (the
     /// dev default; safe only when the port is not reachable by a browser, e.g.
     /// loopback with no local web content, or auth in front). When non-empty, a
-    /// request whose `Origin` header is present but not listed gets **403**; a
+    /// request whose `Origin` header is present but not listed, or repeated,
+    /// gets **403**; a
     /// request with **no** `Origin` (a non-browser client) is allowed — the
     /// attack this blocks is browser-driven. List full origins,
     /// e.g. `"http://localhost:7717"`.
@@ -948,13 +949,16 @@ fn notFound(ctx: *router.Ctx) anyerror!void {
 }
 
 /// DNS-rebinding guard (MCP transport security): with a non-empty allowlist, a
-/// present `Origin` must match exactly; an absent `Origin` (non-browser client)
-/// is allowed. An empty allowlist accepts everything.
+/// present `Origin` must match (ASCII case ignored: scheme and host are
+/// case-insensitive, and an origin holds nothing else but a port) and be the
+/// only one; an absent `Origin` (non-browser client) is allowed. An empty allowlist accepts everything.
 fn originAllowed(t: *const Transport, req: *const http.Server.Request) bool {
     if (t.allowed_origins.len == 0) return true;
-    const origin = req.header("origin") orelse return true;
+    var values = req.headerAll("origin");
+    const origin = values.next() orelse return true;
+    if (values.next() != null) return false;
     for (t.allowed_origins) |allowed| {
-        if (std.mem.eql(u8, allowed, origin)) return true;
+        if (std.ascii.eqlIgnoreCase(allowed, origin)) return true;
     }
     return false;
 }
@@ -2130,6 +2134,20 @@ test "Origin allowlist: match → 200, mismatch → 403, absent → allowed" {
         \\{"jsonrpc":"2.0","id":2,"method":"tools/list"}
     ), &b2);
     try testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 403"));
+
+    // Scheme and host are case-insensitive (RFC 6454).
+    var b4: [4096]u8 = undefined;
+    const upper = runWire(&r, postOrigin("HTTP://LocalHost:7717",
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/list"}
+    ), &b4);
+    try testing.expect(std.mem.startsWith(u8, upper, "HTTP/1.1 200"));
+
+    // Two Origin lines are refused even when each is allowed.
+    var b5: [4096]u8 = undefined;
+    const twice = runWire(&r, postOrigin("http://localhost:7717\r\nOrigin: http://localhost:7717",
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/list"}
+    ), &b5);
+    try testing.expect(std.mem.startsWith(u8, twice, "HTTP/1.1 403"));
 
     // A client that sends no Origin (non-browser) is allowed even with an
     // allowlist — the DNS-rebinding attack is browser-driven.

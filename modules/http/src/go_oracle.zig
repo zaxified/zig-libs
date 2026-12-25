@@ -159,6 +159,7 @@ const h1_divergences = [_]H1Divergence{
     .{ .id = "version-1.2", .reject = 505, .calls = 0, .why = "RFC 9110 §2.5 SHOULD treat 1.2 as 1.1; no HTTP/1.2 exists, refused on purpose (pinned in h1.zig)" },
     .{ .id = "options-asterisk", .reject = 0, .calls = 1, .why = "Go answers OPTIONS * itself; here the handler decides" },
     // ── Go is the one off the RFC ──
+    .{ .id = "connect-then-get", .reject = 0, .calls = 1, .why = "the bytes behind a CONNECT nobody took over are tunnel bytes, no second request (hyper and llhttp agree); the recorded Go reads them on, and closes too since CVE-2026-94439" },
     .{ .id = "te-chunked-http10", .reject = 400, .calls = 0, .why = "RFC 9112 §6.1: HTTP/1.0 + Transfer-Encoding MUST be faulty framing (400 + close); Go ignores TE. We used to decode chunked: fixed 2026-10-05" },
     .{ .id = "te-chunked-http10-cl", .reject = 400, .calls = 0, .why = "as te-chunked-http10, even with a Content-Length (§6.1 says so); Go frames by CL" },
 };

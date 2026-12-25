@@ -934,15 +934,15 @@ pub fn betaFragilityHeuristic(a: std.mem.Allocator, p: []const f64, b: []const f
 /// positive losses).
 pub const GpdRisk = struct { threshold: f64, scale: f64, shape: f64, var_estimate: f64, es_estimate: f64 };
 
-/// Peaks-over-threshold VaR and expected shortfall from the GPD parameters, as
-/// empyrical computes them from its own fit: with `n_losses` the number of
-/// negative returns (NOT the sample size) and `n_exceed` those of at least
-/// `u`, VaR = u + scale/shape * ((n_losses * p / n_exceed)^(-shape) - 1) (the
+/// Peaks-over-threshold VaR and expected shortfall (McNeil and Frey) from the
+/// GPD parameters of the excesses over `u`: with `n_total` the number of ALL
+/// returns, gains and zeros included, and `n_exceed` the losses above `u`,
+/// VaR = u + scale/shape * ((n_total * p / n_exceed)^(-shape) - 1) (the
 /// logarithmic limit for shape 0) and ES = (VaR + scale - shape * u) / (1 -
 /// shape) (infinite for shape >= 1).
-pub fn gpdVarEs(u: f64, scale: f64, shape: f64, n_losses: usize, n_exceed: usize, p: f64) struct { var_estimate: f64, es_estimate: f64 } {
-    if (n_exceed == 0 or n_losses == 0) return .{ .var_estimate = nan, .es_estimate = nan };
-    const ratio = @as(f64, @floatFromInt(n_losses)) * p / @as(f64, @floatFromInt(n_exceed));
+pub fn gpdVarEs(u: f64, scale: f64, shape: f64, n_total: usize, n_exceed: usize, p: f64) struct { var_estimate: f64, es_estimate: f64 } {
+    if (n_exceed == 0 or n_total == 0) return .{ .var_estimate = nan, .es_estimate = nan };
+    const ratio = @as(f64, @floatFromInt(n_total)) * p / @as(f64, @floatFromInt(n_exceed));
     const v = if (@abs(shape) < 1e-9) u - scale * @log(ratio) else u + scale / shape * (std.math.pow(f64, ratio, -shape) - 1);
     const es = if (shape >= 1) std.math.inf(f64) else (v + scale - shape * u) / (1 - shape);
     return .{ .var_estimate = v, .es_estimate = es };
@@ -1022,25 +1022,20 @@ fn gpdFit(ys: []const f64) ?GpdFit {
 }
 
 /// GPD tail-risk estimates, empyrical `gpd_risk_estimates(returns, var_p)`.
-/// The losses are the negated negative returns; the threshold starts at 0.2 and
-/// is halved (at most 28 times, down to 1e-9) until some loss reaches it AND the
-/// resulting VaR is positive. The second test is what empyrical does, measured:
-/// the smallest exceedance count it accepts equals the count at which its VaR
-/// turns positive, to the last integer, across `var_p` and sample sizes. A GPD with shape >= 0 is fitted by
-/// maximum likelihood to those losses THEMSELVES, not to their excess over the
-/// threshold (empyrical's convention, reproduced), and `gpdVarEs` turns it into
-/// VaR and ES at the tail probability `var_p`.
+/// `var_p` is the loss probability over ALL returns. The losses are the negated
+/// negative returns; the threshold starts at 0.2 and is halved (down to 1e-9)
+/// until at least a share `var_p` of all returns loses MORE than it. A GPD with
+/// shape >= 0 is fitted by maximum likelihood to the excesses `loss - u`, and
+/// `gpdVarEs` turns it into VaR and ES. Five zeros when there is no estimate:
+/// fewer than three returns, `var_p` above the share of losses, or no threshold
+/// down to 1e-9 with enough losses above it.
 ///
-/// Fit accuracy (measured, NOT 1e-6). empyrical minimises with scipy's `fmin` at
-/// its default tolerances and its answer is not the optimum: on the eight seeded
-/// fits in `calendar_test.zig` its scale differs from the exact optimum this
-/// function finds (to about 1e-10) by up to 4.8e-3 relative, its shape (which is
-/// exactly 0 at the optimum for these thin tails) by up to 2.3e-5, and VaR / ES
-/// follow by up to 6.7e-3 / 2.6e-3 relative; the worst fits have one to seven
-/// exceedances. Against empyrical the threshold is identical, and given the
-/// same parameters `gpdVarEs` agrees with it to 1e-8. The fit is
-/// bounded and cannot hang: past `max_gpd_work` it is `error.TooLarge`. No loss at all, or a `var_p` outside (0, 1): all
-/// zeros / all NaN respectively; non-finite input: all NaN.
+/// Fit accuracy (measured, NOT 1e-6): empyrical minimises with scipy's `fmin` at
+/// its default tolerances and its answer is not the exact optimum this function
+/// finds; `calendar_test.zig` states the gap it allows. Against empyrical the
+/// threshold is identical, and given the same parameters `gpdVarEs` agrees with
+/// it to 1e-8. The fit is bounded and cannot hang: past `max_gpd_work` it is
+/// `error.TooLarge`. A `var_p` outside (0, 1) or non-finite input: all NaN.
 pub fn gpdRiskEstimates(a: std.mem.Allocator, xs: []const f64, var_p: f64) Error!GpdRisk {
     const bad: GpdRisk = .{ .threshold = nan, .scale = nan, .shape = nan, .var_estimate = nan, .es_estimate = nan };
     if (!finiteAll(xs) or !(var_p > 0 and var_p < 1)) return bad;
@@ -1048,26 +1043,27 @@ pub fn gpdRiskEstimates(a: std.mem.Allocator, xs: []const f64, var_p: f64) Error
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
     for (xs) |x| if (x < 0) try losses.append(a, -x);
-    if (losses.items.len == 0) return zero;
+    const n_loss: f64 = @floatFromInt(losses.items.len);
+    const n_total: f64 = @floatFromInt(xs.len);
+    if (xs.len < 3 or !(var_p <= n_loss / n_total)) return zero;
     const ys = try a.alloc(f64, losses.items.len);
     defer a.free(ys);
     var work: usize = 0;
     var u: f64 = 0.2;
     while (u > 1e-9) : (u /= 2) {
         var k: usize = 0;
-        for (losses.items) |l| if (l >= u) {
-            ys[k] = l;
+        for (losses.items) |l| if (l > u) {
+            ys[k] = l - u;
             k += 1;
         };
-        if (k == 0) continue;
+        if (!(var_p <= @as(f64, @floatFromInt(k)) / n_total)) continue;
         // k <= xs.len, far below usize's limit once multiplied by a few hundred
         // on a 64-bit target; checked anyway for a 32-bit one.
         const fit_work = std.math.mul(usize, k, gpd_fit_passes) catch return error.TooLarge;
         work = std.math.add(usize, work, fit_work) catch return error.TooLarge;
         if (work > max_gpd_work) return error.TooLarge;
         const fit = gpdFit(ys[0..k]) orelse continue;
-        const ve = gpdVarEs(u, fit.scale, fit.shape, losses.items.len, k, var_p);
-        if (!(ve.var_estimate > 0)) continue; // empyrical lowers the threshold until VaR is positive
+        const ve = gpdVarEs(u, fit.scale, fit.shape, xs.len, k, var_p);
         return .{ .threshold = u, .scale = fit.scale, .shape = fit.shape, .var_estimate = ve.var_estimate, .es_estimate = ve.es_estimate };
     }
     return zero;
