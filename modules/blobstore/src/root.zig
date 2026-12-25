@@ -473,6 +473,9 @@ pub const Store = struct {
             try f.sync(self.io);
         }
         try crashPoint(); // temp durable, not yet visible
+        // From the rename on a cancel waits: a change already visible is made durable.
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         try cwd.rename(tmp, cwd, path, self.io);
         try crashPoint(); // visible, directory entry not yet durable
         try syncDirPath(self.io, dir);
@@ -481,6 +484,8 @@ pub const Store = struct {
 
     /// True if the content blob already exists (the dedup-hit check).
     pub fn casHas(self: Store, hex: []const u8) bool {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         return self.casExists(hex) catch false;
     }
 
@@ -538,6 +543,8 @@ pub const Store = struct {
         try requireCasHex(hex);
         const lockf = try self.lockIngest();
         defer self.unlockIngest(lockf);
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
 
         if (try self.casExists(hex)) {
             self.discardTemp(tmp);
@@ -603,6 +610,8 @@ pub const Store = struct {
         if (!self.refcount) return error.RefcountDisabled;
         const lockf = try self.lockIngest();
         defer self.unlockIngest(lockf);
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
 
         if (!(try self.casExists(hex))) return false;
         const cur = try self.casRefRead(hex, 1);
@@ -769,6 +778,8 @@ pub const Store = struct {
 
     /// Best-effort removal of a temp file (on a failed upload).
     pub fn discardTemp(self: Store, tmp: []const u8) void {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         if (crashed()) return; // a simulated crash leaves its debris
         std.Io.Dir.cwd().deleteFile(self.io, tmp) catch {};
     }
@@ -801,7 +812,7 @@ pub const Store = struct {
         while (try it.next(self.io)) |entry| {
             if (entry.kind != .file) continue;
             if (entry.name.len > 0 and entry.name[0] == '.') continue; // temp
-            const st = dir.statFile(self.io, entry.name, .{}) catch continue;
+            const st = dir.statFile(self.io, entry.name, .{}) catch |e| if (e == error.Canceled) return error.Canceled else continue;
             try entries.append(arena, .{ .key = try arena.dupe(u8, entry.name), .bytes = st.size });
         }
         return entries.toOwnedSlice(arena);
@@ -929,7 +940,7 @@ pub const Store = struct {
             while (try self.it.next(self.io)) |entry| {
                 if (entry.kind != .file) continue;
                 if (entry.name.len > 0 and entry.name[0] == '.') continue;
-                const st = dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                const st = dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch |e| if (e == error.Canceled) return error.Canceled else continue;
                 if (st.kind != .file) continue;
                 return .{ .key = entry.name, .bytes = st.size };
             }
@@ -1012,6 +1023,8 @@ pub const Store = struct {
         var attempt: u8 = 0;
         while (attempt < lock_inode_retries) : (attempt += 1) {
             const f = try self.createLocked(cwd, path);
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
             const held = f.stat(self.io) catch {
                 f.unlock(self.io);
                 f.close(self.io);
@@ -1150,6 +1163,8 @@ pub const Store = struct {
         if (self.fanout < 1 or self.fanout > 32) return error.InvalidFanout;
         const lockf = try self.lockIngest();
         defer self.unlockIngest(lockf);
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
 
         var stats: GcStats = .{};
         stats.temps_removed = try self.reapStaleIngestTemps(options.stale_after_ns);
@@ -3282,4 +3297,144 @@ test "verify compares the whole digest: a copy stored under an id that shares th
     try putTestFile(try store.casPath(&pb, &forged_hex), data);
     try t.expect(try store.verify(d));
     try t.expect(!(try store.verify(.{ .hex = forged_hex })));
+}
+
+/// Runs `body(args)` in a task whose cancel request is pending, and checks that
+/// it is still pending when `body` returns.
+fn inCanceledTask(comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            tio.recancel();
+            try @call(.auto, body, a);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{args});
+    try task.cancel(std.testing.io);
+}
+
+/// Test aid: an `Io` on which the task's cancel request arrives at one chosen
+/// call (after `skip` earlier ones of the hooked kinds). A call made with
+/// cancelation blocked goes through and the request stays pending.
+const Arrival = struct {
+    var skip: usize = 0;
+    var armed: bool = false;
+    var vtable: std.Io.VTable = undefined;
+
+    fn hook() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.dirDeleteFile = dirDeleteFile;
+        vtable.dirRename = dirRename;
+        vtable.dirStatFile = dirStatFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn arrive(userdata: ?*anyopaque) void {
+        if (!armed) return;
+        if (skip > 0) {
+            skip -= 1;
+            return;
+        }
+        armed = false;
+        std.testing.io.vtable.recancel(userdata);
+    }
+
+    fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+        arrive(userdata);
+        return std.testing.io.vtable.dirDeleteFile(userdata, dir, path);
+    }
+
+    fn dirRename(userdata: ?*anyopaque, from: std.Io.Dir, old: []const u8, to: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+        arrive(userdata);
+        return std.testing.io.vtable.dirRename(userdata, from, old, to, new);
+    }
+
+    fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        arrive(userdata);
+        return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+    }
+};
+
+/// Runs `body(args)` in a canceled task, with the request due to arrive again
+/// at the `skip`th hooked call on `Arrival.hook()`; checks that it arrived and
+/// was not lost.
+fn cancelArrivesAt(skip: usize, comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(n: usize, a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            Arrival.skip = n;
+            Arrival.armed = true;
+            defer Arrival.armed = false;
+            try @call(.auto, body, a);
+            try std.testing.expect(!Arrival.armed);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{ skip, args });
+    try task.cancel(std.testing.io);
+}
+
+fn canceledAnswers(store: Store, digest: Digest, tmp: []const u8) !void {
+    try std.testing.expect(store.has(digest));
+    store.discardTemp(tmp);
+}
+
+fn commitContent(store: Store, content: []const u8) !void {
+    var tmp_buf: [800]u8 = undefined;
+    var temp = try store.casCreateTemp("c", &tmp_buf);
+    try temp.file.writeStreamingAll(std.testing.io, content);
+    temp.file.close(std.testing.io);
+    const hex = std.fmt.bytesToHex(sha256(content), .lower);
+    try std.testing.expect(try store.casCommit(&hex, temp.tmp));
+}
+
+fn sha256(bytes: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn listNames(store: Store) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.Canceled, store.list(arena.allocator(), "ns"));
+    // Delivered to this caller, so the check after the body needs it back.
+    std.testing.io.recancel();
+}
+
+test "a pending cancel: no wrong answer, nothing left behind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    const digest = try store.putBytes("payload");
+    var tmp_buf: [800]u8 = undefined;
+    const left = try std.mem.print(&tmp_buf, "{s}/tmp/left.part", .{store.base});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = left, .data = "x" });
+    try inCanceledTask(canceledAnswers, .{ store, digest, left });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, left, .{}));
+}
+
+test "a cancel arriving mid-operation: a commit completes, a listing does not drop entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    var store = try testStore(&tmp, &buf);
+    var tmp_buf: [800]u8 = undefined;
+    var temp = try store.createTemp("ns", "k", &tmp_buf);
+    temp.file.close(std.testing.io);
+    try store.commit("ns", "k", temp.tmp);
+    var hooked = store;
+    hooked.io = Arrival.hook();
+    // Arrives at each of the first calls inside the locked commit.
+    for ([_][]const u8{ "a", "b", "c", "d" }, 0..) |content, at| {
+        try cancelArrivesAt(at, commitContent, .{ hooked, content });
+        const hex = std.fmt.bytesToHex(sha256(content), .lower);
+        try std.testing.expectEqual(@as(?u64, 1), try store.refcountOf(try Digest.fromHex(&hex)));
+    }
+    // Arrives at the `stat` of a listed entry.
+    try cancelArrivesAt(0, listNames, .{hooked});
 }
