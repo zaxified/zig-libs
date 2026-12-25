@@ -1450,6 +1450,10 @@ pub const ElicitationRequest = union(ElicitationMode) {
 /// object is an error, and it arrives as `ClientResponse.payload.err`.
 pub const ElicitationAction = enum { accept, decline, cancel };
 
+/// Most items one list value of an accepted `content` may hold (a multi-select
+/// answer); python-sdk's `ElicitResult` has the same cap.
+pub const max_elicitation_list_items = 1000;
+
 /// A decoded `elicitation/create` result.
 pub const ElicitationResult = struct {
     action: ElicitationAction,
@@ -1477,6 +1481,9 @@ pub const ElicitationResult = struct {
         if (action != .accept) return .{ .action = action, .content = null };
         const c = present(v.object.get("content")) orelse return .{ .action = .accept };
         if (c != .object) return error.MalformedResult;
+        for (c.object.values()) |value| {
+            if (value == .array and value.array.items.len > max_elicitation_list_items) return error.MalformedResult;
+        }
         return .{ .action = .accept, .content = c };
     }
 };
@@ -9366,6 +9373,32 @@ test "elicitation: result decode — accept/decline/cancel, decline is not an er
     try testing.expectError(error.MalformedResult, P(arena, "{\"action\":\"maybe\"}"));
     try testing.expectError(error.MalformedResult, P(arena, "{}"));
     try testing.expectError(error.MalformedResult, P(arena, "{\"action\":\"accept\",\"content\":[1,2]}"));
+}
+
+test "elicitation: a list answer is bounded at 1000 items" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const P = struct {
+        // `{"action":<action>,"content":{"name":"x","colors":["r",...]}}` with `n` colors.
+        fn answer(a: std.mem.Allocator, action: []const u8, n: usize) !std.json.Value {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const w = &aw.writer;
+            try w.print("{{\"action\":\"{s}\",\"content\":{{\"name\":\"x\",\"colors\":[", .{action});
+            for (0..n) |i| try w.writeAll(if (i == 0) "\"r\"" else ",\"r\"");
+            try w.writeAll("]}}");
+            return std.json.parseFromSliceLeaky(std.json.Value, a, aw.written(), .{});
+        }
+    };
+
+    // python-sdk's `ElicitResult.content` takes at most 1000 items in a list.
+    const ok = try ElicitationResult.parse(try P.answer(arena, "accept", 1000));
+    try testing.expectEqual(@as(usize, 1000), ok.content.?.object.get("colors").?.array.items.len);
+    try testing.expectError(error.MalformedResult, ElicitationResult.parse(try P.answer(arena, "accept", 1001)));
+
+    // A refusal carries no data whatever the client put beside it.
+    const dec = try ElicitationResult.parse(try P.answer(arena, "decline", 1001));
+    try testing.expect(dec.content == null);
 }
 
 test "elicitation schema: the spec's own examples validate" {

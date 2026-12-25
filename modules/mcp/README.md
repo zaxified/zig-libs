@@ -221,6 +221,8 @@ ask on the first, act on the second. There is no third option that this
 transport can express — on the session path. Spec 2026-07-28 has one (next
 section).
 
+- **A list answer is bounded.** An accepted `content` whose list holds more than
+  `max_elicitation_list_items` (1000) items is `error.MalformedResult`.
 - **Capability-gated, per peer.** Both refuse (`error.SamplingNotSupported` /
   `error.ElicitationNotSupported`, and per-mode `Elicitation{Form,Url}NotSupported`)
   unless **that peer** declared it at `initialize` — the spec's MUST NOT, enforced

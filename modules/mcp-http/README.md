@@ -105,6 +105,14 @@ for exactly what that capture covers and the benign differences it surfaced.
 No SDK or other MCP-transport source was ported or copied; the SDK ran only as
 a black-box test oracle.
 
+## Long tool calls on an SSE response
+
+A tool that reports no progress leaves the POST's stream silent, and a proxy
+may cut the connection. `Transport.post_keepalive = .{ .io = io }` (off by
+default; `interval_ms` 30 000) writes `: keep-alive` comments while the stream
+is silent, as the Go SDK does. The first comment commits status 200 and SSE, so
+a 2026-07-28 error that has a status of its own then arrives as an event.
+
 ## Verification
 
 `scripts/modtest mcp-http` — offline tests through a real `router` +
