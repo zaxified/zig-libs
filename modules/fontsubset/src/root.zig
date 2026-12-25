@@ -27,6 +27,7 @@ const cff = @import("cff.zig");
 const woff = @import("woff.zig");
 const layout = @import("layout.zig");
 const variation = @import("var.zig");
+const kern = @import("kern.zig");
 
 pub const meta = .{
     .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts, packed as WOFF2 (Brotli, glyf/loca transform) or WOFF; typst's subsetter as the model, fontTools as the oracle",
@@ -81,6 +82,8 @@ pub const LayoutFeatures = layout.Features;
 pub const LayoutScripts = layout.Scripts;
 /// A script of `LayoutScripts.only`.
 pub const LayoutScript = layout.ScriptChoice;
+pub const Kerning = kern.Kerning;
+pub const KerningOptions = kern.Options;
 
 /// What the font's OS/2 `fsType` allows.
 pub const Embedding = struct {
@@ -1667,6 +1670,7 @@ test {
     _ = @import("woff_test.zig");
     _ = @import("layout.zig");
     _ = @import("layout_test.zig");
+    _ = @import("kern_test.zig");
     _ = @import("var.zig");
 }
 

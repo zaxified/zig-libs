@@ -1,0 +1,162 @@
+# Made by tools/make_kern_fixture.py from HarfBuzz; do not edit.
+fixture_kern.ttf|latn|||2 3|-80 0
+fixture_kern.ttf|latn|||2 3 2 3 2|-80 -70 -80 -70 0
+fixture_kern.ttf|latn|||4 6 4 5 4 7|-1119 0 -40 0 -40 0
+fixture_kern.ttf|latn|||2 2 2|-10 -20 0
+fixture_kern.ttf|latn|||2 2 2 2|-10 -20 -10 -20
+fixture_kern.ttf|latn|||2 14 3|-80 0 0
+fixture_kern.ttf|latn|||2 15 14 3|-80 0 0 0
+fixture_kern.ttf|latn|||4 14 6|-1119 0 0
+fixture_kern.ttf|latn|||8 15 9|-33 0 0
+fixture_kern.ttf|latn|||8 14 9|0 0 0
+fixture_kern.ttf|latn|||10 15 8|-17 0 0
+fixture_kern.ttf|latn|||10 14 8|0 0 0
+fixture_kern.ttf|latn|||6 14 8|0 0 0
+fixture_kern.ttf|latn|||3 12|-90 0
+fixture_kern.ttf|latn|||4 13|0 0
+fixture_kern.ttf|latn|||9 12|-44 0
+fixture_kern.ttf|latn|||5 8|0 0
+fixture_kern.ttf|latn|||8 8 8|-5 -5 0
+fixture_kern.ttf|latn|||1 2|-55 0
+fixture_kern.ttf|latn|||3 11 2|0 0 0
+fixture_kern.ttf|latn|||3 3|0 0
+fixture_kern.ttf|latn|||6 11 10 9 8 7 8|0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||5 11|0 0
+fixture_kern.ttf|latn|||15 14 14 4|0 0 0 0
+fixture_kern.ttf|latn|||6 2 4 9 2 1 13|0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||12 15 14 4 6 6 6 8 8|0 0 0 -1119 0 0 -11 -5 0
+fixture_kern.ttf|latn|||6 12|0 0
+fixture_kern.ttf|latn|||5 4 4 13|0 0 0 0
+fixture_kern.ttf|latn|||11 6 6 2 15 4 13 5 13 13|0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||6 14 2 14 4 8 3 9 3|0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||4 13 11 2 2 13 5 6 2 3|0 0 0 -10 -20 0 0 0 -80 0
+fixture_kern.ttf|latn|||8 12 6 8 9 3 10 10 4 6 4 4|0 0 -11 -33 0 0 0 0 -1119 0 0 0
+fixture_kern.ttf|latn|||8 5 15 10 7 3 4 13 11 8 3 12|0 0 0 0 0 0 0 0 0 0 -90 0
+fixture_kern.ttf|latn|||1 7 4 2 5 14 2 9 5 8 11 4 4|0 0 0 -40 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||9 8 7 2|0 0 0 0
+fixture_kern.ttf|latn|||2 2 13 13 6 8 11 1|-10 -20 0 0 -11 0 0 0
+fixture_kern.ttf|latn|||4 3 1|0 0 0
+fixture_kern.ttf|latn|||1 13|0 0
+fixture_kern.ttf|latn|||5 6 6 4 1 14|0 0 0 0 0 0
+fixture_kern.ttf|latn|||2 8 5 2 1 13 8 14 4 10 12|0 0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||1 10 2 6 8 2 9 14 8|0 0 -40 -11 0 0 0 0 0
+fixture_kern.ttf|latn|||5 3 8 3 11 11 12 4 1 2 5 4 5|0 0 0 0 0 0 0 0 -55 -40 0 -40 0
+fixture_kern.ttf|latn|||14 3 4 12 5 12 9 9 8 15 14 1 6 5|0 0 0 0 0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||2 9 2 5 6 6 4 2 14 8 4 2|0 0 -40 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||8 2 3 9 3|0 -80 0 0 0
+fixture_kern.ttf|latn|||8 8 8 13 9 11 15 9 4 1 5|-5 -5 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||15 14|0 0
+fixture_kern.ttf|latn|||4 4 3 8|0 0 0 0
+fixture_kern.ttf|latn|||4 1 6|0 0 0
+fixture_kern.ttf|latn|||8 4 7 1 4 11 2 2 10 6 14 14 7 11|0 -40 0 0 0 0 -10 -20 0 0 0 0 0 0
+fixture_kern.ttf|latn|||7 15 15 4 1 5 5 2 15 4 5 6 4 11|0 0 0 0 0 0 0 0 0 -40 0 0 0 0
+fixture_kern.ttf|latn|||3 13 1 4 4 8 13 10 13 10 1 11 15 4|0 0 0 0 0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||10 7 11|0 0 0
+fixture_kern.ttf|latn|||2 2|-10 -20
+fixture_kern.ttf|latn|||14 3 2 7 5 8 3 1|0 -70 -40 0 0 0 0 0
+fixture_kern.ttf|latn|||1 13 10 3 8 3|0 0 0 0 0 0
+fixture_kern.ttf|latn|||4 5 13 14 2|-40 0 0 0 0
+fixture_kern.ttf|latn|||13 14 4 9|0 0 0 0
+fixture_kern.ttf|latn|||4 3 8|0 0 0
+fixture_kern.ttf|latn|||14 14 7 4 1 8 11|0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||2 3 10 13 2 5 13 9 3|-80 0 0 0 -40 0 0 0 0
+fixture_kern.ttf|latn|||3 15 3 11 10 14 8 6 3 8|0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||6 15 11 3 5 5|0 0 0 -40 0 0
+fixture_kern.ttf|latn|||3 13 6|0 0 0
+fixture_kern.ttf|latn|||5 15 3 3 11 14 2 5 10 14|0 0 0 0 0 0 -40 0 0 0
+fixture_kern.ttf|latn|||11 11 12 2 6|0 0 0 -40 0
+fixture_kern.ttf|latn|||10 4 5 6 15 4 12 4 8 4|0 -40 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||6 6 2 8 14 13|0 0 0 0 0 0
+fixture_kern.ttf|latn|||5 5 2 2 1 8 14 6 14 4 2 3 9 14|0 0 -10 -20 0 0 0 0 0 0 -80 0 0 0
+fixture_kern.ttf|latn|||15 14 3 13 6 12|0 0 0 0 0 0
+fixture_kern.ttf|latn|||11 3 8 6 8 7 14 11 14 14 1 12 2|0 0 0 -11 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||2 14 6 4 1 14 7 5 8 14|-40 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||4 14 6 7 9|-1119 0 0 0 0
+fixture_kern.ttf|latn|||5 5 7 3 8 5 1 8 11 15 3 9 4|0 0 0 0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||6 2 7 3 13 1 3 6 11 11 3|0 -40 0 0 0 0 -40 0 0 0 0
+fixture_kern.ttf|latn|||5 3 11 12 2 9 4 2 1 3 8 13 6 14|0 0 0 0 0 0 0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||11 14 5 2 6 3|0 0 0 -40 0 0
+fixture_kern.ttf|latn|||2 11 10 5 1 10 6 2|0 0 0 0 0 0 0 0
+fixture_kern.ttf|latn|||13 2|0 0
+fixture_kern.ttf|latn|||14 5 2 7 11 10 3 14 5 3|0 0 -40 0 0 0 -40 0 0 0
+fixture_kern.ttf|latn|TRK ||2 3|0 0
+fixture_kern.ttf|DFLT|||2 3|0 0
+fixture_kern.ttf|grek|||2 3|0 0
+fixture_kern.ttf|latn|TRK ||2 3 2 3 2|0 0 0 0 0
+fixture_kern.ttf|DFLT|||2 3 2 3 2|0 0 0 0 0
+fixture_kern.ttf|grek|||2 3 2 3 2|0 0 0 0 0
+fixture_kern.ttf|latn|TRK ||4 6 4 5 4 7|0 0 0 0 0 0
+fixture_kern.ttf|DFLT|||4 6 4 5 4 7|0 0 0 0 0 0
+fixture_kern.ttf|grek|||4 6 4 5 4 7|0 0 0 0 0 0
+fixture_kern.ttf|latn|TRK ||2 2 2|0 0 0
+fixture_kern.ttf|DFLT|||2 2 2|0 0 0
+fixture_kern.ttf|grek|||2 2 2|0 0 0
+fixture_kern.ttf|latn|TRK ||2 2 2 2|0 0 0 0
+fixture_kern.ttf|DFLT|||2 2 2 2|0 0 0 0
+fixture_kern.ttf|grek|||2 2 2 2|0 0 0 0
+fixture_kern.ttf|latn|TRK ||2 14 3|0 0 0
+fixture_kern.ttf|DFLT|||2 14 3|0 0 0
+fixture_kern.ttf|grek|||2 14 3|0 0 0
+fixture_kern.ttf|latn|TRK ||2 15 14 3|0 0 0 0
+fixture_kern.ttf|DFLT|||2 15 14 3|0 0 0 0
+fixture_kern.ttf|grek|||2 15 14 3|0 0 0 0
+fixture_kern.ttf|latn|TRK ||4 14 6|0 0 0
+fixture_kern.ttf|DFLT|||4 14 6|0 0 0
+fixture_kern.ttf|grek|||4 14 6|0 0 0
+fixture_kern.ttf|latn|TRK ||5 8 1 5 8|-250 0 0 -250 0
+fixture_kern.ttf|DFLT|||5 8 1 5 8|0 0 0 0 0
+fixture_kern.ttf|grek|||5 8 1 5 8|0 0 0 0 0
+fixture_kern.ttf|latn|TRK ||1 2 1 8 8|0 0 0 0 0
+fixture_kern.ttf|DFLT|||1 2 1 8 8|-55 0 0 -5 0
+fixture_kern.ttf|grek|||1 2 1 8 8|-55 0 0 -5 0
+fixture_kern_old.ttf|latn|||2 3 2 4 6|-90 -60 0 -100 0
+fixture_kern_old.ttf|latn|||6 8 9 12 9 12|15 0 -70 0 -70 0
+fixture_kern_old.ttf|latn|||2 12 3|0 0 0
+fixture_layout_var.ttf|latn|||7 7 2 3 7|10 10 -80 0 10
+fixture_layout_var.ttf|latn|||8 7 1 7 1 4 3 7 2|0 10 0 10 0 -20 0 10 0
+fixture_layout_var.ttf|latn|||8 4 7 7 4|0 0 10 10 0
+fixture_layout_var.ttf|latn|||8 2 2 8 2 7 4 8|0 0 0 0 0 10 0 0
+fixture_layout_var.ttf|latn|||7 1 3 1|10 0 0 0
+fixture_layout_var.ttf|latn|||4 7 8 4 8 4|0 10 0 0 0 0
+fixture_layout_var.ttf|latn||wght=100.0|7 7 2 3 7|5 5 -40 0 5
+fixture_layout_var.ttf|latn||wght=100.0|8 7 1 7 1 4 3 7 2|0 5 0 5 0 -20 0 5 0
+fixture_layout_var.ttf|latn||wght=100.0|8 4 7 7 4|0 0 5 5 0
+fixture_layout_var.ttf|latn||wght=100.0|8 2 2 8 2 7 4 8|0 0 0 0 0 5 0 0
+fixture_layout_var.ttf|latn||wght=100.0|7 1 3 1|5 0 0 0
+fixture_layout_var.ttf|latn||wght=100.0|4 7 8 4 8 4|0 5 0 0 0 0
+fixture_layout_var.ttf|latn||wght=900.0|7 7 2 3 7|31 31 -150 0 31
+fixture_layout_var.ttf|latn||wght=900.0|8 7 1 7 1 5 3 7 2|0 31 0 31 0 -20 0 31 0
+fixture_layout_var.ttf|latn||wght=900.0|8 5 7 7 5|0 0 31 31 0
+fixture_layout_var.ttf|latn||wght=900.0|8 2 2 8 2 7 5 8|0 0 0 0 0 31 0 0
+fixture_layout_var.ttf|latn||wght=900.0|7 1 3 1|31 0 0 0
+fixture_layout_var.ttf|latn||wght=900.0|5 7 8 5 8 5|0 31 0 0 0 0
+fixture_layout_var.ttf|latn||wght=650.0|7 7 2 3 7|21 21 -115 0 21
+fixture_layout_var.ttf|latn||wght=650.0|8 7 1 7 1 5 3 7 2|0 21 0 21 0 -20 0 21 0
+fixture_layout_var.ttf|latn||wght=650.0|8 5 7 7 5|0 0 21 21 0
+fixture_layout_var.ttf|latn||wght=650.0|8 2 2 8 2 7 5 8|0 0 0 0 0 21 0 0
+fixture_layout_var.ttf|latn||wght=650.0|7 1 3 1|21 0 0 0
+fixture_layout_var.ttf|latn||wght=650.0|5 7 8 5 8 5|0 21 0 0 0 0
+fixture_layout_var.ttf|latn||wdth=75.0|7 7 2 3 7|10 10 -80 0 10
+fixture_layout_var.ttf|latn||wdth=75.0|8 7 1 7 1 4 3 7 2|0 10 0 10 0 -10 0 10 0
+fixture_layout_var.ttf|latn||wdth=75.0|8 4 7 7 4|0 0 10 10 0
+fixture_layout_var.ttf|latn||wdth=75.0|8 2 2 8 2 7 4 8|0 0 0 0 0 10 0 0
+fixture_layout_var.ttf|latn||wdth=75.0|7 1 3 1|10 0 0 0
+fixture_layout_var.ttf|latn||wdth=75.0|4 7 8 4 8 4|0 10 0 0 0 0
+fixture_layout_var.ttf|latn||wdth=125.0|7 7 2 3 7|10 10 -80 0 10
+fixture_layout_var.ttf|latn||wdth=125.0|8 7 1 7 1 4 3 7 2|0 10 0 10 0 -35 0 10 0
+fixture_layout_var.ttf|latn||wdth=125.0|8 4 7 7 4|0 0 10 10 0
+fixture_layout_var.ttf|latn||wdth=125.0|8 2 2 8 2 7 4 8|0 0 0 0 0 10 0 0
+fixture_layout_var.ttf|latn||wdth=125.0|7 1 3 1|10 0 0 0
+fixture_layout_var.ttf|latn||wdth=125.0|4 7 8 4 8 4|0 10 0 0 0 0
+fixture_layout_var.ttf|latn||wdth=112.5|7 7 2 3 7|10 10 -80 0 10
+fixture_layout_var.ttf|latn||wdth=112.5|8 7 1 7 1 4 3 7 2|0 10 0 10 0 -27 0 10 0
+fixture_layout_var.ttf|latn||wdth=112.5|8 4 7 7 4|0 0 10 10 0
+fixture_layout_var.ttf|latn||wdth=112.5|8 2 2 8 2 7 4 8|0 0 0 0 0 10 0 0
+fixture_layout_var.ttf|latn||wdth=112.5|7 1 3 1|10 0 0 0
+fixture_layout_var.ttf|latn||wdth=112.5|4 7 8 4 8 4|0 10 0 0 0 0
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|7 7 2 3 7|31 31 -150 0 31
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|8 7 1 7 1 5 3 7 2|0 31 0 31 0 -35 0 31 0
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|8 5 7 7 5|0 0 31 31 0
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|8 2 2 8 2 7 5 8|0 0 0 0 0 31 0 0
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|7 1 3 1|31 0 0 0
+fixture_layout_var.ttf|latn||wght=900.0,wdth=125.0|5 7 8 5 8 5|0 31 0 0 0 0

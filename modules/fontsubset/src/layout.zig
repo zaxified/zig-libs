@@ -83,13 +83,13 @@ pub const max_nesting = 64;
 
 // ── reading ────────────────────────────────────────────────────────────────
 
-fn at(comptime T: type, d: []const u8, off: usize) Error!T {
+pub fn at(comptime T: type, d: []const u8, off: usize) Error!T {
     const n = @divExact(@bitSizeOf(T), 8);
     if (off > d.len or d.len - off < n) return error.Malformed;
     return std.mem.readInt(T, d[off..][0..n], .big);
 }
 
-fn from(d: []const u8, off: usize) Error![]const u8 {
+pub fn from(d: []const u8, off: usize) Error![]const u8 {
     if (off > d.len) return error.Malformed;
     return d[off..];
 }
@@ -100,18 +100,18 @@ fn from32(d: []const u8, off: u32) Error![]const u8 {
     return from(d, off);
 }
 
-fn bytes(d: []const u8, off: usize, len: usize) Error![]const u8 {
+pub fn bytes(d: []const u8, off: usize, len: usize) Error![]const u8 {
     if (off > d.len or d.len - off < len) return error.Malformed;
     return d[off..][0..len];
 }
 
 /// The table a 16-bit offset at `field` of `d` points to; null for 0.
-fn link(d: []const u8, field: usize) Error!?[]const u8 {
+pub fn link(d: []const u8, field: usize) Error!?[]const u8 {
     const off = try at(u16, d, field);
     return if (off == 0) null else try from(d, off);
 }
 
-fn need(d: []const u8, field: usize) Error![]const u8 {
+pub fn need(d: []const u8, field: usize) Error![]const u8 {
     return try link(d, field) orelse error.Malformed;
 }
 
@@ -126,7 +126,7 @@ fn isDefault(t: [4]u8) bool {
 }
 
 /// What one closure or subset works with.
-const Cx = struct {
+pub const Cx = struct {
     arena: Allocator,
     /// Old glyph id → new id, `none` when not kept; empty in the closure.
     map: []const u16 = &.{},
@@ -152,14 +152,14 @@ const Cx = struct {
         return cx.new(g) != null;
     }
 
-    fn step(cx: *Cx, n: usize) Error!void {
+    pub fn step(cx: *Cx, n: usize) Error!void {
         if (cx.budget < n) return error.Malformed;
         cx.budget -= n;
     }
 };
 
 /// A coverage table: glyphs (format 1) or ranges (format 2), ascending.
-const Coverage = struct {
+pub const Coverage = struct {
     d: []const u8,
     ranges: bool,
     n: usize,
@@ -174,7 +174,7 @@ const Coverage = struct {
         if (count != c.glyphs) return error.Malformed;
     }
 
-    fn read(cx: *Cx, d: []const u8) Error!Coverage {
+    pub fn read(cx: *Cx, d: []const u8) Error!Coverage {
         const format = try at(u16, d, 0);
         const n: usize = try at(u16, d, 2);
         try cx.step(n);
@@ -202,7 +202,7 @@ const Coverage = struct {
         return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs };
     }
 
-    fn index(c: Coverage, g: u16) ?u16 {
+    pub fn index(c: Coverage, g: u16) ?u16 {
         const rec: usize = if (c.ranges) 6 else 2;
         var lo: usize = 0;
         var hi = c.n;
@@ -251,7 +251,7 @@ const Coverage = struct {
 };
 
 /// A class definition table; none at all gives every glyph class 0.
-const ClassDef = struct {
+pub const ClassDef = struct {
     d: []const u8 = &.{},
     format: u16 = 0,
     n: usize = 0,
@@ -259,7 +259,7 @@ const ClassDef = struct {
 
     const Entry = struct { glyph: u16, class: u16 };
 
-    fn read(cx: *Cx, table: ?[]const u8) Error!ClassDef {
+    pub fn read(cx: *Cx, table: ?[]const u8) Error!ClassDef {
         const d = table orelse return .{};
         const format = try at(u16, d, 0);
         switch (format) {
@@ -288,7 +288,7 @@ const ClassDef = struct {
         }
     }
 
-    fn class(c: ClassDef, g: u16) u16 {
+    pub fn class(c: ClassDef, g: u16) u16 {
         switch (c.format) {
             1 => return if (g >= c.start and g - c.start < c.n) word(c.d, 3 + (g - c.start)) else 0,
             2 => {
@@ -343,7 +343,7 @@ const ClassDef = struct {
 };
 
 /// What becomes of a device table.
-const Device = union(enum) {
+pub const Device = union(enum) {
     /// Not written: a variation index with no store to read (a static font),
     /// or, without hinting, a pixel-size table.
     none,
@@ -355,7 +355,7 @@ const Device = union(enum) {
     delta: i64,
 };
 
-fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
+pub fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
     const format = try at(u16, d, 4);
     if (format == 0x8000) {
         const store = cx.store orelse return .none;
@@ -384,11 +384,11 @@ fn f2dot14(v: u16) f64 {
     return @as(f64, @floatFromInt(@as(i16, @bitCast(v)))) / 16384;
 }
 
-fn checkValueFormat(f: u16) Error!void {
+pub fn checkValueFormat(f: u16) Error!void {
     if (f > 0xff) return error.Malformed;
 }
 
-fn valueSize(f: u16) usize {
+pub fn valueSize(f: u16) usize {
     return 2 * @as(usize, @popCount(f));
 }
 
@@ -1526,7 +1526,7 @@ fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
 
 // ── lookups ────────────────────────────────────────────────────────────────
 
-const Lookup = struct {
+pub const Lookup = struct {
     /// The type, an extension's unwrapped.
     kind: u16,
     flag: u16,
@@ -1535,7 +1535,7 @@ const Lookup = struct {
     count: usize,
     extension: bool,
 
-    fn read(list: []const u8, index: usize, gsub: bool) Error!Lookup {
+    pub fn read(list: []const u8, index: usize, gsub: bool) Error!Lookup {
         const t = try need(list, 2 + index * 2);
         var l: Lookup = .{
             .kind = try at(u16, t, 0),
@@ -1561,7 +1561,7 @@ const Lookup = struct {
         return l;
     }
 
-    fn subtable(l: Lookup, i: usize) Error![]const u8 {
+    pub fn subtable(l: Lookup, i: usize) Error![]const u8 {
         const st = try need(l.table, 6 + i * 2);
         if (!l.extension) return st;
         return from(st, try at(u32, st, 4));
@@ -1577,7 +1577,7 @@ const Lookup = struct {
     }
 };
 
-fn lookupCount(list: ?[]const u8) Error!usize {
+pub fn lookupCount(list: ?[]const u8) Error!usize {
     return if (list) |l| try at(u16, l, 0) else 0;
 }
 
@@ -1715,14 +1715,14 @@ const Feature = struct {
 
 /// A GSUB or GPOS table: its scripts and features decoded, its lookups as
 /// the source's indices in the order of the list.
-const Header = struct {
+pub const Header = struct {
     gsub: bool,
     list: ?[]const u8,
     scripts: std.ArrayList(Script) = .empty,
     features: std.ArrayList(Feature) = .empty,
     lookups: std.ArrayList(u16) = .empty,
 
-    fn read(cx: *Cx, t: []const u8, gsub: bool) Error!Header {
+    pub fn read(cx: *Cx, t: []const u8, gsub: bool) Error!Header {
         if (try at(u16, t, 0) != 1) return error.Malformed;
         var h: Header = .{ .gsub = gsub, .list = try link(t, 8) };
         const lookups = try lookupCount(h.list);
@@ -2652,7 +2652,7 @@ fn writeLangSys(w: *W, l: LangSys) Error!void {
 
 /// GDEF's item variation store (version 1.3), read for an instance; null
 /// when there is none.
-fn gdefStore(d: []const u8, axis_count: usize) Error!?variation.Ivs {
+pub fn gdefStore(d: []const u8, axis_count: usize) Error!?variation.Ivs {
     if (try at(u16, d, 0) != 1 or try at(u16, d, 2) < 3) return null;
     const off = try at(u32, d, 14);
     if (off == 0) return null;
