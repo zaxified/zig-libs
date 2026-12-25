@@ -1929,6 +1929,7 @@ pub fn Mux(comptime Session: type) type {
                 .peer = s.opts.peer,
                 .is_tls = s.opts.is_tls,
                 .conn_request_index = req_index,
+                .io = if (s.server()) |srv| srv.io else null,
                 .stream_id = id,
                 .protocol = Session.protocol,
                 .connect_protocol = rh.connect_protocol,

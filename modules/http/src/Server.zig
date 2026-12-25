@@ -3228,6 +3228,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .early_data = opts.early_data,
         .conn_request_index = req_index,
         .control = opts.control,
+        .io = if (opts.control) |c| c.server.io else null,
     };
     // Inbound gzip decoding (Task 1): route the handler's `req.reader()`
     // through the flate decoder wrapped in a decompressed-byte cap. The
@@ -3536,6 +3537,18 @@ pub const Request = struct {
     /// The connection's control (over a socket); null otherwise. See
     /// `setReadDeadline`.
     control: ?*ConnControl = null,
+    /// The `Io` of the socket server that serves this request (`Server.init`);
+    /// null without one (`serveStream`, `h2_server.serve` over a transport of
+    /// your own, HTTP/3). A handler may start a task on it
+    /// and let that task write the response, or read the body, while it works on
+    /// something else, under two conditions. One task at a time uses the
+    /// `ResponseWriter` and the body: the handler leaves them alone until the
+    /// task has ended. And the task has ended (`await`, `cancel`) before the
+    /// handler returns: what it works on is gone then. Over HTTP/2 without
+    /// `Options.h2_dispatcher` a response that waits for its window reads the
+    /// connection, as it does when the handler itself writes, so such a task is
+    /// also the only one to touch any request of that connection.
+    io: ?std.Io = null,
     /// The request's stream id, so a handler that detaches its response
     /// (`ResponseWriter.detach`) can name the stream to
     /// `h2_server.Detached.push` later. Null on HTTP/1.1. 64 bits wide because

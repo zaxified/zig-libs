@@ -4908,6 +4908,89 @@ test "h2c integration: without a dispatcher the write timeout ends a flush to a 
     try awaitFlag(io, &Pieces.failed);
 }
 
+/// A handler whose response a task writes while it does something else itself
+/// (`Request.io`): here it waits until the client has all of that.
+const ByTask = struct {
+    const n = 20_000;
+    var client_has_it: std.atomic.Value(bool) = .init(false);
+    var in_time: std.atomic.Value(bool) = .init(false);
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        if (!std.mem.eql(u8, req.path, "/task")) return rw.writeAll("other");
+        const io = req.io.?;
+        var task = try io.concurrent(write, .{rw});
+        const ok = if (awaitFlag(io, &client_has_it)) |_| true else |_| false;
+        in_time.store(ok, .release);
+        try task.await(io);
+        try rw.writeAll("end");
+    }
+
+    fn write(rw: *Server.ResponseWriter) anyerror!void {
+        try rw.writeAll(&@as([n]u8, @splat('t')));
+        try rw.flush();
+    }
+};
+
+test "h2c integration: a task on Request.io writes, and reads the connection, while the handler works" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    ByTask.client_has_it.store(false, .release);
+    ByTask.in_time.store(false, .release);
+    var server = Server.init(io, gpa, .{ .handler = ByTask.handler, .enable_h2c = true });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [16384]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = 5000 });
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/task"), true);
+    try peer.sendWire(&sw.interface);
+
+    var granted: usize = 0;
+    var second: ?u31 = null;
+    while (second == null or peer.resps.getPtr(second.?) == null or !peer.resp(second.?).end) {
+        try peer.pumpSocket(&sr.interface);
+        if (peer.resps.getPtr(sid)) |c| {
+            const got = c.body.items.len;
+            if (got > granted) {
+                // Only the task can take what comes now: another request, one
+                // given up at once, and the room it waits for.
+                if (second == null) {
+                    second = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/after"), true);
+                    const gone = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/gone"), true);
+                    try peer.conn.sendRstStream(&peer.wire, gone, .cancel);
+                }
+                const inc: u31 = @intCast(got - granted);
+                try peer.conn.sendWindowUpdate(&peer.wire, 0, inc);
+                if (!c.end) try peer.conn.sendWindowUpdate(&peer.wire, sid, inc);
+                granted = got;
+                if (got == ByTask.n) ByTask.client_has_it.store(true, .release);
+            }
+        }
+        try peer.sendWire(&sw.interface);
+    }
+    try testing.expect(ByTask.in_time.load(.acquire));
+    try testing.expectEqual(ByTask.n + "end".len, peer.resp(sid).body.items.len);
+    try testing.expect(std.mem.endsWith(u8, peer.resp(sid).body.items, "tend"));
+    try testing.expectEqualStrings("other", peer.resp(second.?).body.items);
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+}
+
 test "h2c integration: large POST body streams past the 64 KiB initial window" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
