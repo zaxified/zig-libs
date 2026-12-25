@@ -1519,6 +1519,35 @@ test "wave 3: a ticket lifetime over 7 days still holds a client certificate's p
     }
 }
 
+test "tlsclient ↔ Server: a ticket is not resumed past the client certificate's notAfter" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var ca: ClientAuthFixture = undefined;
+    ca.init(true);
+    var keys: ClientKeys = undefined;
+    try keys.init();
+    var tf: TicketFixture = undefined;
+    tf.init();
+    tf.stek.policy.lifetime_s = 1_000_000_000; // the STEK outlives 2046
+    const entries = try testing.allocator.alloc(ZlClient.ClientSession, 2);
+    defer testing.allocator.free(entries);
+    var cache: ZlClient.SessionCache = .init(entries, null);
+    defer cache.deinit();
+    // `p256_cert` is valid through 2046-01-01T00:00:00Z. The verifier's clock
+    // stays in 2030; the tickets' clock walks up to that second and past it,
+    // inside the ticket lifetime.
+    const not_after_ms: i64 = 2_398_377_600 * 1000;
+    for ([_]struct { i64, bool }{ .{ -20_000, false }, .{ -10_000, true }, .{ 999, true }, .{ 1000, false } }) |step| {
+        tf.now_ms = not_after_ms + step[0];
+        var chain: [1][]const u8 = undefined;
+        const o = try handshake(ZlClient, testing.allocator, &ck, .{ .tickets = &tf.tickets, .client_auth = &ca.auth }, .{ .session_cache = &cache, .client_auth = clientCert(&client_certs.p256_cert, &keys.p256, &chain) });
+        defer o.deinit(testing.allocator);
+        try testing.expectEqual(step[1], o.resumed);
+        try testing.expectEqualSlices(u8, &client_certs.p256_cert, o.peer.?);
+    }
+}
+
 // ── tlsclient's Encrypted Client Hello (RFC 9849) against this server's ──
 
 const ech_mod = server_mod.ech;

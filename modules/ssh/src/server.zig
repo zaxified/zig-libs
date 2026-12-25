@@ -1558,6 +1558,127 @@ fn mlkem768x25519KexServerBody(
     return res;
 }
 
+/// Server side of `mlkem768nistp256-sha256` / `mlkem1024nistp384-sha384`
+/// (RFC 10042), the mirror of `transport.mlkemNistKex`; `kex_name` names which.
+pub fn mlkemNistKexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+    kex_name: []const u8,
+) transport.TransportError!void {
+    return mlkemNistKexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa, kex_name);
+}
+
+fn mlkemNistKexServerAs(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host: HostIdentity,
+    gpa: std.mem.Allocator,
+    kex_name: []const u8,
+) transport.TransportError!void {
+    return burn.run(burn.kex_mlkem_burn, transport.TransportError!void, mlkemNistKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
+}
+
+fn mlkemNistKexServerInto(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host: HostIdentity,
+    gpa: std.mem.Allocator,
+    kex_name: []const u8,
+) transport.TransportError!void {
+    switch (transport.MlkemNist.forName(kex_name) orelse return error.UnsupportedAlgorithm) {
+        inline else => |m| try mlkemNistKexServerBody(m, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa),
+    }
+}
+
+fn mlkemNistKexServerBody(
+    comptime m: transport.MlkemNist,
+    res: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host: HostIdentity,
+    gpa: std.mem.Allocator,
+) transport.TransportError!void {
+    const Kem = m.Kem();
+    const curve = comptime m.curve();
+    const pk_len = Kem.PublicKey.encoded_length;
+    const ct_len = Kem.ciphertext_length;
+
+    var buf: [16384]u8 = undefined;
+    const pkt = try transport.readKexPacket(r, ciphers, &buf);
+    if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT)) return error.KexFailed;
+    var cur = WireCursor{ .b = pkt.payload[1..] };
+    const cinit = try cur.string();
+    // RFC 10042 §2.1: the length, then FIPS 203 §7.2's encapsulation key
+    // check (`fromBytes`), before anything is encapsulated.
+    if (cinit.len != m.cinitLen()) return error.KexFailed;
+    const kem_pk = Kem.PublicKey.fromBytes(cinit[0..pk_len]) catch return error.KexFailed;
+
+    // The client's point, by RFC 5656 §4 (refused before we spend on a reply).
+    var ec = try transport.EcdhNistKeyPair(curve).generate(entropy);
+    defer ec.zeroize();
+    var ec_shared = try transport.ecdhNistShared(curve, &ec.secret, cinit[pk_len..]);
+    defer std.crypto.secureZero(u8, &ec_shared);
+
+    var kem_seed: [Kem.encaps_seed_length]u8 = undefined;
+    entropy.fill(&kem_seed);
+    defer std.crypto.secureZero(u8, &kem_seed);
+    var enc = kem_pk.encapsDeterministic(&kem_seed);
+    defer std.crypto.secureZero(u8, &enc.shared_secret);
+
+    // S_REPLY = S_CT2 || S_PK1 (§2.1).
+    var sreply: [m.sreplyLen()]u8 = undefined;
+    sreply[0..ct_len].* = enc.ciphertext;
+    sreply[ct_len..].* = ec.public;
+
+    const k_s = try host.publicBlob(gpa);
+    defer gpa.free(k_s);
+
+    var k_raw = transport.mlkemNistSharedK(m, res, &enc.shared_secret, &ec_shared);
+    defer std.crypto.secureZero(u8, &k_raw);
+    transport.mlkemNistExchangeHash(m, res, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, cinit, &sreply, &k_raw);
+
+    const sig = try host.key.sign(gpa, res.hash());
+    defer gpa.free(sig);
+
+    const obuf = try gpa.alloc(u8, 16 + sreply.len + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
+    try ow.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
+    try messages.writeString(&ow, k_s);
+    try messages.writeString(&ow, &sreply);
+    try messages.writeString(&ow, sig);
+    try transport.writePacket(w, ciphers.w, entropy, ow.buffered());
+}
+
 /// First name on `preferred` that `available` also lists (RFC 4253 §7.1 —
 /// the *client's* list is the preference order, so the server passes the
 /// client's list first). Mirrors transport.zig's private `pickFirst`, with
@@ -1662,6 +1783,8 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
     // (responder mirror of `transport.Transport.requestService`).
     const scratch = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(scratch);
+    t.refuse_peer_rekey = true;
+    defer t.refuse_peer_rekey = false;
     while (true) {
         const pkt = try t.recvPacket(scratch);
         switch (@as(messages.MessageType, @fromBackingInt(@intCast(msgType(pkt))))) {
@@ -1862,6 +1985,8 @@ fn serverKexRoundBody(
     defer kex_result.zeroize();
     if (transport.isMlkemKex(kex_name))
         try mlkem768x25519KexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
+    else if (transport.MlkemNist.forName(kex_name) != null)
+        try mlkemNistKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name)
     else if (isCurve25519Kex(kex_name))
         try curve25519KexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
     else if (transport.isEcdhNistKex(kex_name))
@@ -2429,9 +2554,9 @@ test "ssh-mldsa44-ed25519 host key through every KEX method: the reply buffers h
     const t = std.testing;
     var hk: HostKey = .{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x42))) };
     defer std.crypto.secureZero(u8, std.mem.asBytes(&hk));
-    for (transport.kex_algorithms) |name| {
+    for (transport.kex_algorithms ++ transport.optional_kex_algorithms) |name| {
         const only = [_][]const u8{name};
-        const neg = selfConsistencyWith(&hk, .{ .kex = &only }, .{}) catch |e| {
+        const neg = selfConsistencyWith(&hk, .{ .kex = &only }, .{ .kex = &only }) catch |e| {
             std.debug.print("kex {s}: {t}\n", .{ name, e });
             return e;
         };
@@ -4080,6 +4205,64 @@ test "mlkem768x25519 server: an init under another message number, or C one byte
         var none: transport.CipherState = .plaintext;
         var kr: transport.KexResult = .{};
         try std.testing.expectError(error.KexFailed, mlkem768x25519KexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", &hk, gpa));
+    }
+}
+
+test "RFC 10042 server: the valid C_INIT is answered; a wrong length, key, point or message is KexFailed" {
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, fixture_ed25519_key, null);
+    for (transport.optional_kex_algorithms) |name| switch (transport.MlkemNist.forName(name).?) {
+        inline else => |m| try mlkemNistServerCases(m, name, &hk),
+    };
+}
+
+fn mlkemNistServerCases(comptime m: transport.MlkemNist, name: []const u8, hk: *const HostKey) !void {
+    const gpa = std.testing.allocator;
+    const Kem = m.Kem();
+    const pk_len = Kem.PublicKey.encoded_length;
+    const n = comptime m.cinitLen();
+    const kem = Kem.KeyPair.generateDeterministic(@splat(7));
+    const point = (try transport.EcdhNistKeyPair(comptime m.curve()).generate(.os)).public;
+    var good: [n + 1]u8 = @splat(0);
+    good[0..pk_len].* = kem.public_key.toBytes();
+    good[pk_len..n].* = point;
+
+    const Case = enum { valid, other_message, too_long, too_short, bad_kem_key, off_curve };
+    for (std.enums.values(Case)) |case| {
+        var c = good;
+        var len: usize = n;
+        var msg: u8 = @backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT);
+        switch (case) {
+            .valid => {},
+            .other_message => msg = @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY),
+            .too_long => len = n + 1,
+            .too_short => len = n - 1,
+            // FIPS 203 §7.2: a coefficient of q or more.
+            .bad_kem_key => @memset(c[0..3], 0xff),
+            .off_curve => c[n - 1] ^= 1,
+        }
+        var pb: [n + 64]u8 = undefined;
+        var pw: std.Io.Writer = .fixed(&pb);
+        try pw.writeByte(msg);
+        try messages.writeString(&pw, c[0..len]);
+        var none_w: transport.CipherState = .plaintext;
+        var in_buf: [n + 128]u8 = undefined;
+        var iw: std.Io.Writer = .fixed(&in_buf);
+        try transport.writePacket(&iw, &none_w, .os, pw.buffered());
+        var r: std.Io.Reader = .fixed(iw.buffered());
+        var out_scratch: [8192]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out_scratch);
+        var none: transport.CipherState = .plaintext;
+        var kr: transport.KexResult = .{};
+        const res = mlkemNistKexServer(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", hk, gpa, name);
+        if (case == .valid) {
+            try res;
+            try std.testing.expectEqual(@as(u8, m.Hash().digest_length), kr.hash_len);
+            try std.testing.expect(w.end > m.sreplyLen());
+        } else {
+            try std.testing.expectError(error.KexFailed, res);
+            try std.testing.expectEqual(@as(usize, 0), w.end);
+        }
     }
 }
 

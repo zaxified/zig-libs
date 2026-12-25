@@ -1970,6 +1970,9 @@ pub const AuthConfig = struct {
     /// default: 6). The client's first `none` probe is free, as in Go and
     /// OpenSSH; a partial success is not a rejection.
     ///
+    /// The first `max_free_pk_queries` refused `publickey` queries are not
+    /// counted here either.
+    ///
     /// This is a credential budget, not a time budget. Messages that
     /// produce no verdict — SSH_MSG_IGNORE, SSH_MSG_DEBUG, the RFC 4252 §7
     /// signature-less `publickey` query (answered PK_OK) — do not consume
@@ -1979,6 +1982,17 @@ pub const AuthConfig = struct {
     /// never owns the socket (see SPEC.md → Threat model), so the read
     /// deadline belongs to the caller that does.
     max_attempts: u32 = 6,
+    /// How many refused `publickey` queries (RFC 4252 §7, no signature; the
+    /// key is not authorized) of one connection do not count against
+    /// `max_attempts` (OpenSSH `PubkeyAuthOptions max-pk-ok`, default 6).
+    /// An agent offers its keys one after another, so with both defaults the
+    /// twelfth key it holds still gets in and the thirteenth does not (the
+    /// client's `none` probe being free as usual). Everything else counts at
+    /// once: a refused signed request, an algorithm this server does not
+    /// verify. 0 counts every refused query. A query answered PK_OK is never
+    /// counted. A free refusal is still reported to `failure`, `on_rejected`
+    /// and `on_auth`, and `max_auth_requests` bounds all requests.
+    max_free_pk_queries: u32 = 6,
     /// Optional out-pointer for why authentication failed — the same idiom
     /// `transport.HostKeyPolicy.failure` and `sntp`'s Kiss-o'-Death code use,
     /// because `error.AuthenticationFailed` cannot carry a payload. Written
@@ -2083,6 +2097,10 @@ pub fn serveUserauth(
         .local_address = config.local_address,
     });
 
+    // No re-exchange a peer nobody knows yet asks for: one of CPU each.
+    t.refuse_peer_rekey = true;
+    defer t.refuse_peer_rekey = false;
+
     const scratch = try gpa.alloc(u8, scratch_len);
     // The §8 `password` method delivers the peer's plaintext secret straight
     // into this buffer, so the server half owes the same scrub the client
@@ -2099,6 +2117,7 @@ pub fn serveUserauth(
     var failures: u32 = 0;
     var requests: u32 = 0;
     var none_requests: u32 = 0;
+    var refused_queries: u32 = 0;
     var completed: MethodSet = .empty;
     // After a partial success the user may not change (Go, OpenSSH).
     var locked_user: [max_user_len]u8 = undefined;
@@ -2216,22 +2235,28 @@ pub fn serveUserauth(
                 .pk_ok_sent => {},
                 .accepted => h.onFn(h.ctx, &req, name, .accepted),
                 .partial => h.onFn(h.ctx, &req, name, .partial),
-                .rejected => |w| h.onFn(h.ctx, &req, name, .{ .rejected = w }),
+                .rejected, .query_refused => |w| h.onFn(h.ctx, &req, name, .{ .rejected = w }),
                 .abandoned => h.onFn(h.ctx, &req, name, .{ .rejected = abandonedWhy(method) }),
             }
         }
 
         switch (step) {
             .pk_ok_sent => continue,
-            .rejected, .abandoned => {
+            .rejected, .query_refused, .abandoned => {
                 const why: AuthFailure = switch (step) {
-                    .rejected => |w| w,
+                    .rejected, .query_refused => |w| w,
                     else => abandonedWhy(method),
                 };
                 if (config.failure) |out| out.* = why;
                 if (config.on_rejected) |h| h.call(res.user(), why);
                 // Go and OpenSSH: the client's first `none` probe is free.
-                if (failures > 0 or !is_none or none_requests != 1) failures += 1;
+                // And the first few refused queries (`max_free_pk_queries`).
+                var free = false;
+                if (step == .query_refused) {
+                    free = refused_queries < config.max_free_pk_queries;
+                    refused_queries += 1;
+                }
+                if (!free and (failures > 0 or !is_none or none_requests != 1)) failures += 1;
                 switch (step) {
                     // The client moved on (RFC 4252 §5): no FAILURE for
                     // the dialogue it dropped; serve what it sent instead.
@@ -2321,6 +2346,9 @@ const Step = union(enum) {
     partial: *const AuthCallbacks,
     /// Refused, with the reason `AuthConfig.failure` records.
     rejected: AuthFailure,
+    /// A §7 query (no signature) for a key that may not log in: refused, and
+    /// free up to `AuthConfig.max_free_pk_queries`.
+    query_refused: AuthFailure,
     /// The §7 query was answered PK_OK; not an attempt.
     pk_ok_sent,
     /// A keyboard-interactive dialogue the client left for this packet.
@@ -2506,12 +2534,12 @@ fn servePublickey(
         .check => |h| if (h.check(req.user, algorithm, key_blob)) Decision.accepted else .reject,
         .callback => |h| h.decideFn(h.ctx, req, algorithm, key_blob),
     };
-    if (d == .reject) return .{ .rejected = .unauthorized_key };
+    if (d == .reject) return refusedKey(has_signature, .unauthorized_key);
     if (d == .partial and verified != null) return error.InvalidAuthConfig;
     // Go: a `source-address` the key's grant cannot meet fails the query
     // too, before the client signs.
     if (d == .accept and !sourceAddressAllowed(d.accept, req.remote_address))
-        return .{ .rejected = .source_address_denied };
+        return refusedKey(has_signature, .source_address_denied);
 
     if (!has_signature) {
         // §7 query phase: SSH_MSG_USERAUTH_PK_OK || string alg || string blob.
@@ -2557,6 +2585,10 @@ fn servePublickey(
     };
     if (verified) |h| if (d == .accept) return decided(h.decideFn(h.ctx, req, algorithm, key_blob, d.accept), .unauthorized_key);
     return decided(d, .unauthorized_key);
+}
+
+fn refusedKey(has_signature: bool, why: AuthFailure) Step {
+    return if (has_signature) .{ .rejected = why } else .{ .query_refused = why };
 }
 
 /// The `hostbased` half of `serveUserauth` (RFC 4252 §9). `c` is positioned
@@ -3715,7 +3747,7 @@ test "AuthorizedKeyCheck: the caller's context decides, and its refusal is named
         const outcome = try servePublickey(&tr, &c, &.{ .user = "alice", .completed = .empty, .session_id = "session" }, connection_service, .{
             .check = .{ .ctx = &policy, .checkFn = KeyPolicy.f },
         }, null);
-        try t.expectEqual(AuthFailure.unauthorized_key, outcome.rejected);
+        try t.expectEqual(AuthFailure.unauthorized_key, outcome.query_refused);
     }
 }
 
@@ -4010,6 +4042,109 @@ test "serveUserauth: every request counts against max_auth_requests, publickey q
     }.f } }));
     // Exactly max_auth_requests queries were answered; the rest unread.
     try t.expect(r.seek < r.end);
+}
+
+test "serveUserauth: a KEXINIT before authentication is answered UNIMPLEMENTED and no exchange runs" {
+    const t = std.testing;
+    var accepting: PasswordPolicy = .{ .accepts = "hunter2" };
+    var m: Msg = undefined;
+    const kexinit = [_]u8{@backingInt(messages.MessageType.SSH_MSG_KEXINIT)} ++ @as([16]u8, @splat(0));
+    var sink_buf: [1024]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    const res = try serveCanned(&.{ &kexinit, &kexinit, m.password("alice", "hunter2").bytes() }, &sink, .{ .password = accepting.hook() });
+    try t.expectEqualStrings("alice", res.user());
+    // UNIMPLEMENTED naming sequence 0, then 1, then SUCCESS.
+    var replies: [4][]const u8 = undefined;
+    var r: std.Io.Reader = .fixed(sink.buffered());
+    var cipher: transport.CipherState = .plaintext;
+    var buf: [3][64]u8 = undefined;
+    for (replies[0..3], 0..) |*reply, i| reply.* = (try transport.readPacket(&r, &cipher, &buf[i])).payload;
+    const unimplemented = @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 0 }, replies[0]);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 1 }, replies[1]);
+    try t.expectEqualSlices(u8, &[_]u8{@backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS)}, replies[2]);
+    try t.expectEqual(r.end, r.seek);
+}
+
+/// A login by an agent holding `wrong` keys that may not log in ahead of the
+/// one that may: `none`, a query per key, then the signed request.
+fn serveAgentKeys(wrong: usize, max_free: u32) !AuthResult {
+    const gpa = std.testing.allocator;
+    const key: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(3))) };
+    const blob = try key.publicBlob(gpa);
+    defer gpa.free(blob);
+    var other_buf: [128]u8 = undefined;
+    const other = UserauthCorpus.ed25519Blob(&other_buf);
+
+    var to_sign: [512]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&to_sign);
+    try signedBlob(&bw, "session", "alice", connection_service, "ssh-ed25519", blob);
+    const signature = try key.sign(gpa, bw.buffered());
+    defer gpa.free(signature);
+
+    var none: Msg = undefined;
+    var refused: Msg = undefined;
+    var query: Msg = undefined;
+    var signed: Msg = undefined;
+    var payloads: [32][]const u8 = undefined;
+    payloads[0] = none.request("alice", "none").bytes();
+    const no = refused.request("alice", "publickey").byte(0).str("ssh-ed25519").str(other).bytes();
+    for (payloads[1..][0..wrong]) |*p| p.* = no;
+    payloads[wrong + 1] = query.request("alice", "publickey").byte(0).str("ssh-ed25519").str(blob).bytes();
+    payloads[wrong + 2] = signed.request("alice", "publickey").byte(1).str("ssh-ed25519").str(blob).str(signature).bytes();
+
+    const Only = struct {
+        fn f(ctx: *anyopaque, _: []const u8, _: []const u8, offered: []const u8) bool {
+            const want: *const []const u8 = @ptrCast(@alignCast(ctx));
+            return std.mem.eql(u8, offered, want.*);
+        }
+    };
+    var want: []const u8 = blob;
+    var sink_buf: [8192]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    return serveCanned(payloads[0 .. wrong + 3], &sink, .{
+        .authorized_key = .{ .ctx = @ptrCast(&want), .checkFn = Only.f },
+        .max_free_pk_queries = max_free,
+    });
+}
+
+test "serveUserauth: refused publickey queries are free up to max_free_pk_queries" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 6), (AuthConfig{}).max_free_pk_queries);
+    // Defaults: the twelfth key gets in, the thirteenth does not.
+    _ = try serveAgentKeys(11, 6);
+    try t.expectError(error.AuthenticationFailed, serveAgentKeys(12, 6));
+    // 0 counts every refused query: the sixth key is the last.
+    _ = try serveAgentKeys(5, 0);
+    try t.expectError(error.AuthenticationFailed, serveAgentKeys(6, 0));
+}
+
+test "serveUserauth: a refused signed request and an unknown algorithm are never free" {
+    const t = std.testing;
+    var blob_buf: [128]u8 = undefined;
+    const blob = UserauthCorpus.ed25519Blob(&blob_buf);
+    var signed: Msg = undefined;
+    var unknown: Msg = undefined;
+    var accepting: PasswordPolicy = .{ .accepts = "hunter2" };
+    var password: Msg = undefined;
+    const right = password.password("alice", "hunter2").bytes();
+    const Refuse = struct {
+        fn f(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+            return false;
+        }
+    };
+    for ([_][]const u8{
+        signed.request("alice", "publickey").byte(1).str("ssh-ed25519").str(blob).str("sig").bytes(),
+        unknown.request("alice", "publickey").byte(0).str("ssh-dss").str(blob).bytes(),
+    }) |wrong| {
+        var sink_buf: [1024]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        try t.expectError(error.AuthenticationFailed, serveCanned(&.{ wrong, right }, &sink, .{
+            .authorized_key = .{ .checkFn = Refuse.f },
+            .password = accepting.hook(),
+            .max_attempts = 1,
+        }));
+    }
 }
 
 test "serveUserauth: a configuration that cannot work is refused before reading" {
@@ -5424,6 +5559,8 @@ test "serveUserauth publickey: a grant the peer address cannot meet fails the qu
         .remote_address = testAddr("10.0.0.2"),
         .failure = &why,
         .max_attempts = 1,
+        // A refused query is free by default; here it has to end the login.
+        .max_free_pk_queries = 0,
     }));
     try t.expectEqual(AuthFailure.source_address_denied, why);
     var store: [4][512]u8 = undefined;

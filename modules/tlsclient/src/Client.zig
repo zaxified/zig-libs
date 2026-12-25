@@ -80,6 +80,10 @@ writer: Writer,
 /// Populated when `error.TlsAlert` is returned.
 alert: ?tls.Alert = null,
 read_err: ?ReadError = null,
+/// Why `writer` or `end` returned `error.WriteFailed`, when the reason is
+/// ours and not `output`'s (null then). TLS 1.3 has no such end: the client
+/// updates its key instead (`key_update_after`).
+write_err: ?WriteError = null,
 tls_version: tls.ProtocolVersion,
 read_seq: u64,
 write_seq: u64,
@@ -132,6 +136,13 @@ pub const ReadError = error{
     TlsSequenceOverflow,
 };
 
+pub const WriteError = error{
+    /// TLS 1.2 with AES-GCM: `tls12_record_limit` was reached. Application
+    /// data stops there; what `writer` still holds was not sent. `end` sends
+    /// close_notify all the same.
+    RecordLimit,
+};
+
 pub const SslKeyLog = struct {
     client_key_seq: u64,
     server_key_seq: u64,
@@ -157,6 +168,13 @@ pub const min_buffer_len = tls.max_ciphertext_record_len;
 /// updates it on its own -- well inside RFC 8446 §5.5's AES-GCM limit of
 /// 2^24.5 records.
 pub const key_update_after: u64 = 1 << 23;
+
+/// Records under one TLS 1.2 AES-GCM key, after which no more application
+/// data is sealed (rustls 0.23 `confidentiality_limit`; RFC 8446 §5.5 puts
+/// the bound near 2^24.5 full records). TLS 1.2 has no key update, so the
+/// connection is at its end: close it and open another. ChaCha20-Poly1305
+/// has no such limit.
+pub const tls12_record_limit: u64 = 1 << 24;
 
 pub const Options = struct {
     /// How to perform host verification of server certificates.
@@ -192,6 +210,23 @@ pub const Options = struct {
     /// a record with no room left: `error.ReadFailed`, `read_err`
     /// `TlsRecordOverflow`.
     read_buffer: []u8,
+    /// Room for a Certificate or CertificateRequest message over 2^14 octets
+    /// (post-quantum chains). Empty, the default: such a message is
+    /// `error.TlsRecordOverflow` once it no longer fits the 2^14 + 1 octets
+    /// `init` joins a split message in, and so is one little shorter whose
+    /// last record goes on with the next message. Lent: a split one, its
+    /// four-octet header included, is put together here, and one of over
+    /// 2^14 octets that is longer than this buffer is
+    /// `error.TlsRecordOverflow` as soon as its header is read. No other
+    /// message uses it. Borrowed until `init`
+    /// returns: `connection_info` and the session cache copy the chain.
+    /// Those copies have their own bounds: a `ConnectionInfo.storage` too
+    /// small for the server's chain is `error.ConnectionInfoTooSmall`, over
+    /// `verify.max_chain_len` certificates is
+    /// `error.TlsCertificateNotVerified`, and a session cache entry that
+    /// cannot take the chain keeps no session. `QuicClient` has
+    /// `Buffers.in` for this instead.
+    handshake_buffer: []u8 = &.{},
     /// Cryptographically secure random bytes. The pointer is not captured; data is only
     /// read during `init`.
     entropy: *const [entropy_len]u8,
@@ -384,6 +419,9 @@ pub const ConnectionInfo = struct {
     ocsp_response: []const u8 = "",
     scts_buf: [max_scts][]const u8 = undefined,
     scts_len: usize = 0,
+    local_certificates_buf: [verify.max_chain_len][]const u8 = undefined,
+    /// Null: a chain was sent and there was no room to keep it.
+    local_certificates_len: ?usize = 0,
     /// The certificates of the session on offer (`hold`), one after the other
     /// at the end of `storage`; null when they do not fit there. For the
     /// handshake only.
@@ -428,6 +466,33 @@ pub const ConnectionInfo = struct {
     /// The SignedCertificateTimestamps, each one SCT as RFC 6962 encodes it.
     pub fn signedCertificateTimestamps(ci: *const ConnectionInfo) []const []const u8 {
         return ci.scts_buf[0..ci.scts_len];
+    }
+
+    /// The client chain sent to the server, leaf first (DER; Go
+    /// `ConnectionState.LocalCertificate`). Empty when none was sent: no
+    /// CertificateRequest, an empty Certificate, or a resumption. Null when a
+    /// chain was sent but has more than `verify.max_chain_len` entries or
+    /// does not fit what is left of `storage`; the handshake does not fail
+    /// for it. Sent after the server is verified, so still empty inside
+    /// `Options.verify_connection`.
+    pub fn localCertificates(ci: *const ConnectionInfo) ?[]const []const u8 {
+        const n = ci.local_certificates_len orelse return null;
+        return ci.local_certificates_buf[0..n];
+    }
+
+    /// Records the chain the answer to `req` sends.
+    fn keepLocal(ci: *ConnectionInfo, req: *const CertRequest) void {
+        const chain: []const []const u8 = if (req.scheme_ok) req.auth.?.certificate_chain else &.{};
+        var total: usize = 0;
+        for (chain) |der| total += der.len;
+        if (chain.len > ci.local_certificates_buf.len or total > ci.storage.len - ci.used) {
+            ci.local_certificates_len = null;
+            return;
+        }
+        for (chain, ci.local_certificates_buf[0..chain.len]) |der, *kept| {
+            kept.* = ci.keep(der) catch unreachable; // `total` fits
+        }
+        ci.local_certificates_len = chain.len;
     }
 
     fn keep(ci: *ConnectionInfo, bytes: []const u8) error{ConnectionInfoTooSmall}![]const u8 {
@@ -1304,6 +1369,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // change (RFC 8446 §5.1).
     var frag_buf: usize = 0;
     var frag_cipher: CipherState = .cleartext;
+    // A Certificate or CertificateRequest too long for that, put together
+    // in `options.handshake_buffer` instead: `long_len` of `long_total`
+    // octets are there (0: none under way).
+    var long_len: usize = 0;
+    var long_total: usize = 0;
     // zig-libs tlsclient: consecutive records that neither carry handshake
     // bytes nor change the cipher state (a TLS 1.3 CCS, an empty record).
     var useless_records: usize = 0;
@@ -1332,7 +1402,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         // in the next record: of the same content type and cipher state
         // (RFC 8446 §5.1: no interleaving, no spanning a key change). A
         // Certificate flipped the buffers meanwhile: move it over.
-        if (cleartext_fragment_end > cleartext_fragment_start) {
+        if (cleartext_fragment_end > cleartext_fragment_start or long_len != 0) {
             const continues = cipher_state == frag_cipher and switch (cipher_state) {
                 .cleartext => record_ct == .handshake,
                 .handshake => record_ct == .application_data,
@@ -1470,6 +1540,21 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 if (useless_records > max_useless_records) return error.TlsUnexpectedMessage;
             }
         }
+        // The record's octets behind a message read from `handshake_buffer`.
+        var rest: ?tls.Decoder = null;
+        if (ct == .handshake and long_len != 0) {
+            const take = @min(long_total - long_len, ctd.their_end - ctd.idx);
+            @memcpy(options.handshake_buffer[long_len..][0..take], ctd.buf[ctd.idx..][0..take]);
+            long_len += take;
+            if (long_len < long_total) {
+                cleartext_fragment_start = 0;
+                cleartext_fragment_end = 0;
+                continue :fragment;
+            }
+            if (ctd.idx + take < ctd.their_end) rest = joined(ctd.buf[0..ctd.their_end], ctd.idx + take);
+            ctd = joined(options.handshake_buffer[0..long_total], 0);
+            long_len = 0;
+        }
         switch (ct) {
             .alert => {
                 ctd.ensure(2) catch continue :fragment;
@@ -1499,6 +1584,22 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 const handshake_type = ctd.decode(tls.HandshakeType);
                 const handshake_len = ctd.decode(u24);
                 var hsd = ctd.sub(handshake_len) catch {
+                    const whole = 4 + @as(usize, handshake_len);
+                    const lent = options.handshake_buffer;
+                    if ((handshake_type == .certificate or handshake_type == .certificate_request) and
+                        lent.len != 0 and (whole <= lent.len or whole > max_plaintext_len))
+                    {
+                        // Before an octet is copied.
+                        if (whole > lent.len) return error.TlsRecordOverflow;
+                        const partial = ctd.buf[msg_at..ctd.their_end];
+                        @memcpy(lent[0..partial.len], partial);
+                        long_len = partial.len;
+                        long_total = whole;
+                        frag_cipher = record_cipher;
+                        cleartext_fragment_start = 0;
+                        cleartext_fragment_end = 0;
+                        continue :fragment;
+                    }
                     try keepPartial(&cleartext_bufs, cert_buf_index % 2, ctd.buf[msg_at..ctd.their_end], &cleartext_fragment_start, &cleartext_fragment_end, &frag_buf);
                     frag_cipher = record_cipher;
                     continue :fragment;
@@ -2144,6 +2245,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // (RFC 5246 §7.4.6, §7.4.8): Certificate before
                                 // ClientKeyExchange, CertificateVerify after it.
                                 const cert12: []const u8 = if (cert_request) |*req| try clientCertificate12(&auth_buf, req) else "";
+                                if (info) |ci| if (cert_request) |*req| ci.keepLocal(req);
                                 p.transcript_hash.update(cert12);
                                 if (cv12) |*h| h.update(cert12);
                                 p.transcript_hash.update(client_key_exchange_prefix[tls.record_header_len..]);
@@ -2334,6 +2436,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         try clientAuthMessages(&auth_buf, req, &p.transcript_hash, auth_csprng.random())
                                     else
                                         "";
+                                    if (info) |ci| if (cert_request) |*req| ci.keepLocal(req);
                                     var verify_data: [P.Hmac.mac_length]u8 = undefined;
                                     KS.computeFinishedVerifyData(P.Hmac, &verify_data, &pv.client_finished_key, &p.transcript_hash.peek());
                                     const out_cleartext = .{@backingInt(tls.HandshakeType.finished)} ++
@@ -2582,7 +2685,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     },
                     else => return error.TlsUnexpectedMessage,
                 }
-                if (ctd.eof()) break;
+                if (ctd.eof()) {
+                    ctd = rest orelse break;
+                    rest = null;
+                }
                 cleartext_fragment_start = ctd.idx;
             },
             else => return error.TlsUnexpectedMessage,
@@ -2747,6 +2853,7 @@ pub const internal = struct {
     pub const clientAuthMessages = Client.clientAuthMessages;
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
+    pub const keepLocalInInfo = ConnectionInfo.keepLocal;
     pub const holdInInfo = ConnectionInfo.hold;
     pub const fillInfo = Client.fillInfo;
     pub const alpnExtension = Client.alpnExtension;
@@ -3554,30 +3661,46 @@ fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize 
     const ciphertext_buf = try outputSlice(output);
     var ciphertext_end: usize = 0;
     var total_clear: usize = 0;
+    var short = false;
     done: {
         {
             const buf = w.buffered();
             const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
-            if (prepared.cleartext_len < buf.len) break :done;
+            if (prepared.cleartext_len < buf.len) {
+                short = true;
+                break :done;
+            }
         }
         for (data[0 .. data.len - 1]) |buf| {
             const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
-            if (prepared.cleartext_len < buf.len) break :done;
+            if (prepared.cleartext_len < buf.len) {
+                short = true;
+                break :done;
+            }
         }
         const buf = data[data.len - 1];
         for (0..splat) |_| {
             const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
-            if (prepared.cleartext_len < buf.len) break :done;
+            if (prepared.cleartext_len < buf.len) {
+                short = true;
+                break :done;
+            }
         }
     }
     output.advance(ciphertext_end);
-    return w.consume(total_clear);
+    const consumed = w.consume(total_clear);
+    if (short and recordLimitReached(c)) {
+        // What did go out has left the buffer; the rest never will.
+        c.write_err = error.RecordLimit;
+        return error.WriteFailed;
+    }
+    return consumed;
 }
 
 fn flush(w: *Writer) Writer.Error!void {
@@ -3592,11 +3715,26 @@ fn flush(w: *Writer) Writer.Error!void {
 /// distinguish between a properly finished TLS session, or a truncation
 /// attack.
 pub fn end(c: *Client) Writer.Error!void {
-    try flush(&c.writer);
+    var unsent: Writer.Error!void = {};
+    flush(&c.writer) catch |err| {
+        // At the record limit the alert still goes out, and the caller
+        // still hears that data did not.
+        if (c.write_err == null) return err;
+        unsent = err;
+    };
     const output = c.output;
     const ciphertext_buf = try outputSlice(output);
     const prepared = prepareCiphertextRecord(c, ciphertext_buf, &tls.close_notify_alert, .alert);
     output.advance(prepared.ciphertext_end);
+    return unsent;
+}
+
+/// Whether application data has stopped for good (`tls12_record_limit`).
+fn recordLimitReached(c: *const Client) bool {
+    if (c.tls_version != .tls_1_2 or c.write_seq < tls12_record_limit) return false;
+    return switch (c.application_cipher) {
+        inline else => |*p| @TypeOf(p.*).AEAD != crypto.aead.chacha_poly.ChaCha20Poly1305,
+    };
 }
 
 fn prepareCiphertextRecord(
@@ -3692,6 +3830,12 @@ fn prepareCiphertextRecord(
                         .ciphertext_end = ciphertext_end,
                         .cleartext_len = bytes_i,
                     };
+                    // zig-libs tlsclient: application data stops at the
+                    // record limit; an alert goes out whatever the count.
+                    if (inner_content_type == .application_data and recordLimitReached(c)) return .{
+                        .ciphertext_end = ciphertext_end,
+                        .cleartext_len = bytes_i,
+                    };
 
                     @memcpy(cleartext_buf[0..message_len], bytes[bytes_i..][0..message_len]);
                     bytes_i += message_len;
@@ -3717,7 +3861,7 @@ fn prepareCiphertextRecord(
                     const auth_tag = ciphertext_buf[ciphertext_end..][0..P.mac_length];
                     ciphertext_end += P.mac_length;
                     P.AEAD.encrypt(ciphertext, auth_tag, cleartext, ad, nonce, pv.client_write_key);
-                    c.write_seq += 1; // TLS 1.2 has no key update; 2^64 records are out of reach
+                    c.write_seq += 1; // TLS 1.2 has no key update: `tls12_record_limit`
                 }
             },
             else => unreachable,
@@ -5895,4 +6039,111 @@ test "mutation 2026-12-15: an ECDSA TLS 1.2 digest must be exactly the scheme's 
         try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0 .. c[2] - 1] }, prng.random()));
         _ = try signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0..c[2]] }, prng.random());
     }
+}
+
+test "ConnectionInfo.keepLocal: the chain sent is copied, or reported as not kept" {
+    var key: ClientAuth.PrivateKey = .{ .ed25519 = @splat(1) };
+    var leaf: [3]u8 = "abc".*;
+    const chain = [_][]const u8{ &leaf, "de" };
+    var req: CertRequest = .{ .auth = .{ .certificate_chain = &chain, .key = &key }, .scheme_ok = true };
+    var storage: [5]u8 = undefined;
+    var ci: ConnectionInfo = .init(&storage);
+    try std.testing.expectEqual(0, ci.localCertificates().?.len);
+    ci.keepLocal(&req);
+    leaf[0] = 'x'; // a copy, not the caller's slice
+    try std.testing.expectEqual(2, ci.localCertificates().?.len);
+    try std.testing.expectEqualStrings("abc", ci.localCertificates().?[0]);
+    try std.testing.expectEqualStrings("de", ci.localCertificates().?[1]);
+    // One octet short: not kept, nothing partly written.
+    ci = .init(storage[0..4]);
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(null, ci.localCertificates());
+    try std.testing.expectEqual(0, ci.used);
+    // An empty Certificate was sent.
+    req.scheme_ok = false;
+    ci = .init(&storage);
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(0, ci.localCertificates().?.len);
+    // More certificates than there are places.
+    const long: [verify.max_chain_len + 1][]const u8 = @splat("");
+    req = .{ .auth = .{ .certificate_chain = &long, .key = &key }, .scheme_ok = true };
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(null, ci.localCertificates());
+}
+
+test "TLS 1.2 record limit: AES-GCM application data stops, close_notify still goes out; ChaCha20 goes on" {
+    const Aes = @import("aesgcm").Aes128Gcm;
+    var in_buf: [0]u8 = undefined;
+    var input: Reader = .fixed(&in_buf);
+    var out_buf: [2 * min_buffer_len]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var write_buf: [64]u8 = undefined;
+    var c = testAppClient(&input, &out, &write_buf, &.{});
+    c.tls_version = .tls_1_2;
+    c.application_cipher = .{ .AES_128_GCM_SHA256 = .{ .tls_1_2 = .{
+        .client_write_MAC_key = .{},
+        .server_write_MAC_key = .{},
+        .client_write_key = @splat(3),
+        .server_write_key = @splat(4),
+        .client_write_IV = @splat(5),
+        .server_write_IV = @splat(6),
+        .client_salt = @splat(7),
+    } } };
+
+    // The last record: the one at sequence number limit - 1.
+    c.write_seq = tls12_record_limit - 1;
+    try c.writer.writeAll("last");
+    try c.writer.flush();
+    try std.testing.expectEqual(null, c.write_err);
+    const last_len = out.end;
+    // Accepted into the buffer, never sealed: the flush says so.
+    try c.writer.writeAll("lost");
+    try std.testing.expectError(error.WriteFailed, c.writer.flush());
+    try std.testing.expectEqual(@as(?WriteError, error.RecordLimit), c.write_err);
+    try std.testing.expectEqual(last_len, out.end);
+    try std.testing.expectEqualStrings("lost", c.writer.buffered());
+    // More than the buffer holds goes the same way.
+    try std.testing.expectError(error.WriteFailed, c.writer.writeAll(&@as([100]u8, @splat('x'))));
+    try std.testing.expectEqual(last_len, out.end);
+    // close_notify goes out, and `end` still reports the unsent data.
+    try std.testing.expectError(error.WriteFailed, c.end());
+    try std.testing.expectEqual(tls12_record_limit + 1, c.write_seq);
+
+    // The peer's side of both records (RFC 5288 §3: nonce = IV || explicit).
+    var rest: []const u8 = out.buffered();
+    for ([_]struct { u64, tls.ContentType, []const u8 }{
+        .{ tls12_record_limit - 1, .application_data, "last" },
+        .{ tls12_record_limit, .alert, &tls.close_notify_alert },
+    }) |want| {
+        const len = mem.readInt(u16, rest[3..5], .big);
+        const body = rest[5..][0..len];
+        try std.testing.expectEqual(@backingInt(want[1]), rest[0]);
+        const n = len - 8 - Aes.tag_length;
+        var clear: [16]u8 = undefined;
+        const ad = mem.toBytes(big(want[0])) ++ rest[0..3].* ++ int(u16, @intCast(n));
+        const nonce = @as([4]u8, @splat(5)) ++ body[0..8].*;
+        try Aes.decrypt(clear[0..n], body[8..][0..n], body[8 + n ..][0..Aes.tag_length].*, &ad, nonce, @splat(3));
+        try std.testing.expectEqualSlices(u8, want[2], clear[0..n]);
+        rest = rest[5 + len ..];
+    }
+    try std.testing.expectEqual(0, rest.len);
+
+    // ChaCha20-Poly1305 has no limit.
+    out = .fixed(&out_buf);
+    c.writer.end = 0;
+    c.write_err = null;
+    c.write_seq = tls12_record_limit;
+    c.application_cipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_2 = .{
+        .client_write_MAC_key = .{},
+        .server_write_MAC_key = .{},
+        .client_write_key = @splat(3),
+        .server_write_key = @splat(4),
+        .client_write_IV = @splat(5),
+        .server_write_IV = @splat(6),
+        .client_salt = .{},
+    } } };
+    try c.writer.writeAll("more");
+    try c.writer.flush();
+    try std.testing.expectEqual(tls12_record_limit + 1, c.write_seq);
+    try c.end();
 }

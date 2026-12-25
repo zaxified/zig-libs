@@ -188,7 +188,9 @@ marked `zig-libs tlsclient` in `Client.zig`:
   answered with our KeyUpdate before our next record, and the client updates
   on its own after `key_update_after` (2^23) records. std switched its write
   key on update_requested without telling the server, so the next record was
-  refused (bad_record_mac; reproduced with `s_server`'s `K`).
+  refused (bad_record_mac; reproduced with `s_server`'s `K`). TLS 1.2 has no key update: with AES-GCM, application data stops after
+  `tls12_record_limit` (2^24) records (`error.WriteFailed`, `write_err` = `RecordLimit`; alerts, close_notify
+  included, still go out; rustls closes there too, Go has no limit). ChaCha20-Poly1305 has none.
 
 - **ALPN (RFC 7301).** `Options.alpn_protocols` (default empty: no
   extension) and `Client.alpn_protocol`. The extension goes last in the
@@ -775,10 +777,10 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
   declined. No consumer asked.
 - **A CertificateVerify after a TLS 1.3 client key held elsewhere** (offloaded signing): neither client has it; `client_auth`
   takes the key itself. `tlsserver` has the shape to follow (`signature_needed`).
-- **A handshake message over 2^14 octets is refused** (`TlsRecordOverflow`), which a post-quantum Certificate can reach: an ML-DSA-87
-  certificate has over 7 KiB, so three of them do not fit, nor do long SLH-DSA chains. Read the Certificate one entry at a time, or
-  let the caller lend a larger buffer. Found 2026-12-25 while testing the record limits. Size: M.
-- **Sent client chain in `ConnectionInfo`.** Go 1.27 has `ConnectionState.LocalCertificate`; we expose nothing. Add it, or list the
-  omission among the Go differences. Size: S. (audit 2026-12-25)
-- **AES-GCM record limit on TLS 1.2 writes.** `write_seq` runs to 2^64 with no confidentiality limit; rustls 0.23.46 (2026-10-14)
-  closes the connection at the limit (about 2^24.5 records). Decide whether to close there too. Size: S. (audit 2026-12-25)
+- **A CertificateRequest names at most 64 CAs** (`CertRequest.max_cas`; `TlsCertificateRequestTooLarge`), so a server that lists
+  hundreds is refused whatever `handshake_buffer` holds. Size: S.
+- **A message just under 2^14 octets whose last record goes on with the next message** is `TlsRecordOverflow` too, when both do
+  not fit 2^14 + 1 octets; a lent `handshake_buffer` cures it for the two messages that use it. Without one it needs a join that
+  takes only the message's own octets. Size: S.
+- **No other message than Certificate and CertificateRequest may pass 2^14 octets** over TCP (`Options.handshake_buffer`). None is
+  known to in practice; CompressedCertificate is not offered.

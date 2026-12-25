@@ -534,6 +534,7 @@ fn userTokenPolicy(config: *const Config, policy_id: []const u8) ?services.UserT
 
 /// The `ApplicationDescription` matching a `Config` — handy when building the
 /// endpoint list before the `Server` exists.
+// secret-api-ok: reads the names alone; the private key in `config.security` is not touched.
 pub fn applicationDescription(config: Config, discovery_urls: ?[]const ?[]const u8) services.ApplicationDescription {
     return describe(&config, discovery_urls);
 }

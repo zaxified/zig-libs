@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+#
+# The foreign peer of `tools/interop.zig`'s russh lane: a client and a server on
+# russh (Apache-2.0, run as a black box) with one key exchange method, for the
+# hybrids no packaged OpenSSH has (`mlkem768nistp256-sha256`,
+# `mlkem1024nistp384-sha384`, RFC 10042).
+[package]
+name = "russh_kex"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+russh = "=0.67.1"
+rand = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+
+[workspace]

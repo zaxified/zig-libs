@@ -5630,6 +5630,9 @@ fn countFuzzCalls(src: []const u8) usize {
 ///    regex missed `adaptor` and `musig2`, which wrap their parameters, and
 ///    would have let both crypto modules out of the gate.
 ///
+/// A `comptime name: []const u8` is not counted either: it is known when the
+/// module is compiled, so no foreign byte can arrive through it.
+///
 /// Line comments are skipped so a `pub fn` inside a doc-comment example does not
 /// obligate a module.
 fn fileHasByteAcceptingPubFn(src: []const u8) bool {
@@ -5650,11 +5653,23 @@ fn fileHasByteAcceptingPubFn(src: []const u8) bool {
             }
         }
         const params = src[open + 1 .. if (j > 0) j - 1 else 0];
-        if (std.mem.find(u8, params, "[]const u8") != null or
-            std.mem.find(u8, params, "Reader") != null) return true;
+        if (std.mem.find(u8, params, "Reader") != null) return true;
+        var p: usize = 0;
+        while (std.mem.findPos(u8, params, p, "[]const u8")) |k| : (p = k + 1) {
+            if (!isComptimeParam(params[0..k])) return true;
+        }
         i = j;
     }
     return false;
+}
+
+/// Does `before`, the parameter list up to a type, end in `comptime <name>: `?
+fn isComptimeParam(before: []const u8) bool {
+    const colon = std.mem.trimEnd(u8, before, " \n");
+    if (!std.mem.endsWith(u8, colon, ":")) return false;
+    var name = colon.len - 1;
+    while (name > 0 and (std.ascii.isAlphanumeric(colon[name - 1]) or colon[name - 1] == '_')) name -= 1;
+    return std.mem.endsWith(u8, colon[0..name], "comptime ");
 }
 
 /// Is byte `at` preceded on its own line by a `//` that is not inside a string

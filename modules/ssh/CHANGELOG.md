@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `knownhosts.preferKnown` puts the host-key algorithms `known_hosts` can vouch for at the head of a client's list
+  (OpenSSH's ordering, Go's `KeyError.Want` use), so a server with several keys shows one the file knows.
+- **2026-12-25** — **ADDITIVE:** the key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042), client and server, not offered
+  unless `Algorithms.kex` names them (`transport.optional_kex_algorithms`, part of `supported_kex_algorithms`). New `transport.MlkemNist`,
+  `mlkemNistKex`, `mlkemNistSharedK`, `mlkemNistExchangeHash`, `server.mlkemNistKexServer`. Checked live against russh 0.67.1 in both roles
+  (`zig build interop-ssh -- --only russh`).
+- **2026-12-25** — **BEHAVIOURAL:** the server no longer counts the first six refused `publickey` queries of a connection against `max_attempts`
+  (new `userauth.AuthConfig.max_free_pk_queries`, default 6, OpenSSH 10.6's `max-pk-ok`; 0 = as before). With the defaults an agent whose right key is
+  the twelfth now gets in (before: the sixth), the thirteenth does not. A refused signed request or an unknown algorithm counts at once;
+  `max_auth_requests` still bounds all requests; a free refusal still reaches `failure`, `on_rejected` and `on_auth`.
+- **2026-12-25** — **SECURITY (denial of service), BEHAVIOURAL:** a server no longer runs a key re-exchange a client asks for before authentication is done: a
+  peer nobody knows yet bought one exchange of CPU with every KEXINIT. `serverHandshake` (while it waits for the service request) and `userauth.serveUserauth`
+  answer it SSH_MSG_UNIMPLEMENTED and go on, as OpenSSH's `sshd` does; after authentication nothing changes. New field `transport.Transport.refuse_peer_rekey`.
+  A client here whose own `rekey()` (or `rekey_limit_*`) is refused this way goes on under the current keys (`kex_count` does not move) instead of waiting
+  for a KEXINIT that never comes.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probes of the handshake look for the keys of the cipher in use, not for the whole
   cipher state, whose unused part is undefined. A new test: the client's exponent in the
   fixed-group exchanges comes from the entropy source and is never zero. Tests only.
