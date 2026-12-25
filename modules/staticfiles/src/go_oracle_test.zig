@@ -55,6 +55,7 @@ const divergences = [_]Divergence{
     .{ .id = "p37", .why = "as p34: .git/config" },
     .{ .id = "p38", .why = "as p34 and p32: .git/ listed by Go" },
     .{ .id = "p43", .why = "raw UTF-8 bytes in the request-target: RFC 9112 allows only ASCII there, http refuses the request line (400); the percent-encoded form (p41, p42) is served by both" },
+    .{ .id = "p51", .why = "a `#` in the request-target: no form of the target has a fragment (RFC 9112), http refuses the request line (400). Go looks for a file of that name (404)" },
     .{ .id = "p58", .why = "an in-root symlink: Go follows it, we refuse symlinks unless Options.follow_symlinks" },
     .{ .id = "p59", .why = "a symlink OUT of root: Go serves the file outside root, we refuse it (403)" },
     .{ .id = "p60", .why = "as p59, through a symlinked directory" },
