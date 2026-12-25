@@ -107,15 +107,36 @@ pub fn connectUnix(path: [:0]const u8) TransportError!Fd {
     return fd;
 }
 
-/// `connectUnix` as an `std.Io` call: a connect that waits for room in the backlog can be canceled.
+/// `connectUnix` for a task of an `Io`: a connect that waits for room in the backlog can be canceled.
+///
+/// Our own syscalls, not `io.vtable.netConnectUnix`: `std.Io.Threaded` takes the `EPROTOTYPE` of a datagram or
+/// seqpacket socket at the path for a programmer bug and panics in a Debug build. A send timeout cuts the wait
+/// into slices, and a cancel is looked for between them.
 fn connectUnixIo(io: std.Io, path: [:0]const u8) TransportError!Fd {
     if (!usablePath(path)) return error.ConnectFailed;
-    const address: std.Io.net.UnixAddress = .{ .path = path };
-    return io.vtable.netConnectUnix(io.userdata, &address) catch |e| switch (e) {
-        error.Canceled => error.Canceled,
-        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => error.SocketFailed,
-        else => error.ConnectFailed,
-    };
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
+    const fd: Fd = @intCast(s);
+    errdefer closeFd(fd);
+    var addr = unixAddr(path);
+    try setSendTimeout(fd, 20 * std.time.us_per_ms);
+    while (true) {
+        io.checkCancel() catch return error.Canceled;
+        switch (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
+            .SUCCESS => break,
+            .AGAIN, .INTR => {},
+            else => return error.ConnectFailed,
+        }
+    }
+    try setSendTimeout(fd, 0); // none: writes wait as on any other connection
+    return fd;
+}
+
+/// `SO_SNDTIMEO`, which also bounds the wait of a unix `connect`; 0 is no bound.
+fn setSendTimeout(fd: Fd, microseconds: u32) TransportError!void {
+    const value: linux.timeval = .{ .sec = 0, .usec = microseconds };
+    const rc = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&value).ptr, @sizeOf(linux.timeval));
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
 }
 
 /// Bind + listen a unix socket at `path`. `CLOEXEC` is critical: an owner that
@@ -334,6 +355,9 @@ pub fn readExact(fd: Fd, buf: []u8) TransportError!void {
 // syscalls — no libc, no `std.Io` runtime instance required.
 
 /// A `std.Io.Reader` whose backing store is a blocking socket fd.
+///
+/// After a failed read the adapter and its connection are finished: close the fd and drop both. `timed_out` and
+/// `canceled` are never cleared, so a later failure of the same value would read as that one.
 pub const FdReader = struct {
     fd: Fd,
     interface: std.Io.Reader,
@@ -395,6 +419,10 @@ pub const FdReader = struct {
 };
 
 /// A `std.Io.Writer` whose backing sink is a blocking socket fd.
+///
+/// After a failed write or `flush` the adapter and its connection are finished: close the fd and drop both. A cut
+/// write has sent a part that the buffer still holds, so another `flush` would send it again; `timed_out` and
+/// `canceled` are never cleared.
 pub const FdWriter = struct {
     // A write with a deadline needs a socket (`send` with DONTWAIT): on a pipe or a file it is `WriteFailed`.
     fd: Fd,
@@ -2338,6 +2366,27 @@ test "cancel: handleOne waiting for a silent peer, with and without a deadline" 
     }
 }
 
+test "cancel: a connect waiting for room in a full backlog" {
+    var path_buf: [96]u8 = undefined;
+    const path = testSocketPath(&path_buf);
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(s));
+    const listener: Fd = @intCast(s);
+    defer closeFd(listener);
+    var addr = unixAddr(path);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))));
+    defer _ = linux.unlink(path);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(listener, 0)));
+    const queued = try connectUnix(path); // the one place of a backlog of 0
+    defer closeFd(queued);
+    const Body = struct {
+        fn run(p: [:0]const u8) !Fd {
+            return connectUnixIo(testing.io, p);
+        }
+    };
+    try testing.expectError(error.Canceled, try cancelBlocked(Body.run, .{path}));
+}
+
 test "cancel: a client request no server answers" {
     var path_buf: [96]u8 = undefined;
     var srv = try Server.listen(testSocketPath(&path_buf));
@@ -2402,6 +2451,25 @@ test "cancel: Mux.step waiting with no bound, and a dispatch that was canceled" 
     try testing.expectError(error.Canceled, mux.step({}, Body.canceled, &arena, 1000));
     try testing.expectEqual(@as(u64, 1), mux.failed);
     try testing.expectEqual(@as(usize, 0), mux.open);
+}
+
+test "cancel: a socket of another type at the path is ConnectFailed, with an io too" {
+    for ([_]u32{ linux.SOCK.DGRAM, linux.SOCK.SEQPACKET }) |kind| {
+        var path_buf: [96]u8 = undefined;
+        const path = testSocketPath(&path_buf);
+        const s = linux.socket(linux.AF.UNIX, kind | linux.SOCK.CLOEXEC, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(s));
+        const other: Fd = @intCast(s);
+        defer closeFd(other);
+        var addr = unixAddr(path);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(other, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))));
+        defer _ = linux.unlink(path);
+        if (kind == linux.SOCK.SEQPACKET)
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(other, 1)));
+        var reply: [16]u8 = undefined;
+        try testing.expectError(error.ConnectFailed, connectUnix(path));
+        try testing.expectError(error.ConnectFailed, Client.requestWithOptions(path, "p", &reply, .{}, .{ .io = testing.io, .timeout_ms = 1000 }));
+    }
 }
 
 test "cancel: with an io a round trip, a timeout and a refused connect behave as without" {

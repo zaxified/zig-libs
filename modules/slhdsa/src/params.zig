@@ -84,7 +84,7 @@ pub const Params = struct {
         if (p.n != 16 and p.n != 24 and p.n != 32)
             @compileError("params: FIPS 205 defines only n = 16, 24, 32");
         if (p.hp * p.d != p.h) @compileError("params: h' * d must equal h");
-        if (p.m != p.mdLen() + p.idxTreeLen() + p.idxLeafLen())
+        if (p.m != comptime (p.mdLen() + p.idxTreeLen() + p.idxLeafLen()))
             @compileError("params: m must match its three digest slices");
         if (p.h - p.hp > 64) @compileError("params: tree index must fit u64");
         if (p.lg_w != 4) @compileError("params: FIPS 205 fixes lg_w = 4");
@@ -170,7 +170,8 @@ test "every set validates and derives the FIPS 205 Table 2 signature size" {
 }
 
 test "derived lengths for SLH-DSA-SHA2-128f match FIPS 205 Table 2" {
-    comptime sha2_128f.validate();
+    // Without `comptime`: a caller may write it so in a function body.
+    sha2_128f.validate();
     try std.testing.expectEqual(@as(usize, 16), comptime sha2_128f.w());
     try std.testing.expectEqual(@as(usize, 32), comptime sha2_128f.len1());
     try std.testing.expectEqual(@as(usize, 3), comptime sha2_128f.len2());

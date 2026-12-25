@@ -373,3 +373,10 @@ test "text: the README example" {
     defer gpa.free(out);
     try expectStr("name: \"edge\"\nlisten {\n  port: 8080\n}\ntags: \"a\"\ntags: \"b\"\n", out);
 }
+
+test "text: AnyType.of in a function body" {
+    const types = [_]text.AnyType{.of("t.Leaf", jt.Leaf)} ++ text.wkt_any_types;
+    var got = try text.decode(wkt.Any, gpa, "[x/t.Leaf] { n: 1 }", .{ .any_types = &types });
+    defer got.deinit();
+    try std.testing.expectEqualStrings("\x08\x01", got.value.value);
+}

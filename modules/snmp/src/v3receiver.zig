@@ -30,12 +30,24 @@
 //! **Security level.** A message must arrive at exactly the level its user is
 //! configured with: lower is refused as well as higher.
 //!
-//! **Replay.** RFC 3414 accepts a repeat inside the ±150 s window, and so does
-//! this receiver (an Inform is acknowledged again). The first message of an
-//! engine (after start or cache eviction) sets the clock that later ones are
-//! compared with: an old captured trap is accepted then. `Received.first_contact`
-//! marks those. Trap senders' clocks are judged by the RFC 3414 non-authoritative
-//! rule, which needs no clock of ours.
+//! **Replay.** A trap sender is judged by the RFC 3414 non-authoritative rule
+//! (§3.2 step 7b). The slot keeps the newest time received from it and OUR
+//! clock at that moment; the notion of the sender's time is that time plus the
+//! seconds elapsed here (§2.3), taken from the `LocalClock` of the calls. A
+//! message newer than the latest received one is taken and moves the notion to
+//! it (so a sender whose clock runs slow does no harm); anything else must be
+//! at most 150 s behind the notion. After a change of our boots the elapsed
+//! time is taken as at least our new `time`; our clock stepping back counts as
+//! nothing elapsed.
+//!
+//! What this still accepts, as the RFC does: a repeat inside the ±150 s window
+//! (an Inform is acknowledged again); a captured trap that was suppressed on
+//! the way and is newer than everything received, whenever it comes, and it
+//! takes the notion back to its own time, so messages at most 150 s behind it
+//! are accepted again; and any old capture as the first message of an engine
+//! (after a start, a `flush` or a cache eviction), which `Received.first_contact`
+//! marks. A trap whose effect must not be repeated needs its own check in the
+//! application.
 //!
 //! **Reports** are built only for messages that set reportableFlag; each is
 //! shorter than `max_report_len`. A receiver facing an untrusted network
@@ -211,7 +223,10 @@ pub const EngineSlot = struct {
     user: usize,
     id_buf: [max_engine_id_len]u8,
     id_len: u8,
+    /// The newest boots/time received from a trap sender.
     clock: timewin.EngineTimeState,
+    /// Our clock when `clock` was taken.
+    latched_at: LocalClock,
     auth_key: [usm.max_key_len]u8,
     auth_len: u8,
     priv_key: [usm.max_key_len]u8,
@@ -224,6 +239,7 @@ pub const EngineSlot = struct {
         .id_buf = @splat(0),
         .id_len = 0,
         .clock = .{ .engine_boots = 0, .engine_time = 0, .latest_received_engine_time = 0 },
+        .latched_at = .{ .boots = 0, .time = 0 },
         .auth_key = @splat(0),
         .auth_len = 0,
         .priv_key = @splat(0),
@@ -243,6 +259,14 @@ pub const EngineSlot = struct {
 pub const LocalClock = struct {
     boots: u32,
     time: u32,
+
+    /// Seconds from `then` to this clock, never more than what is known: after
+    /// a restart the `time` since it, and 0 when the clock stepped back.
+    fn secondsSince(now: LocalClock, then: LocalClock) u32 {
+        if (now.boots > then.boots) return now.time;
+        if (now.boots < then.boots) return 0;
+        return now.time -| then.time;
+    }
 };
 
 /// Why a message produced no notification.
@@ -442,6 +466,7 @@ pub const V3Receiver = struct {
         defer std.crypto.secureZero(u8, &auth_key);
         var auth_len: usize = 0;
         var clock_state: timewin.EngineTimeState = undefined;
+        var latched_at = clock;
         if (level.hasAuth()) {
             if (slot) |s| {
                 auth_len = s.auth_len;
@@ -458,8 +483,17 @@ pub const V3Receiver = struct {
                     return rx.reject(&ctx, .not_in_time_window, .{ .protocol = user.auth_protocol, .key = auth_key[0..auth_len] });
             } else {
                 clock_state = if (slot) |s| s.clock else .init(params.engine_boots, params.engine_time);
+                if (slot) |s| timewin.advance(&clock_state, clock.secondsSince(s.latched_at));
                 timewin.checkTimeWindow(.non_authoritative, &clock_state, params.engine_boots, params.engine_time) catch
                     return rx.reject(&ctx, .not_in_time_window, null);
+                // Not newer than what we had: the estimate is not stored, the
+                // slot keeps its time and the moment it was taken.
+                if (slot) |s| if (clock_state.engine_boots == s.clock.engine_boots and
+                    clock_state.latest_received_engine_time == s.clock.latest_received_engine_time)
+                {
+                    clock_state = s.clock;
+                    latched_at = s.latched_at;
+                };
             }
         }
 
@@ -469,6 +503,7 @@ pub const V3Receiver = struct {
             const s = slot orelse rx.evict(engine_id, user_index, auth_key[0..auth_len]);
             // Our own clock is the caller's; the slot's is for trap senders.
             s.clock = clock_state;
+            s.latched_at = latched_at;
             rx.tick += 1;
             s.stamp = rx.tick;
             cached = s;

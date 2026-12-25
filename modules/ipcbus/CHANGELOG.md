@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: with `Options.io` (or `Server.io`), a path that holds a datagram or seqpacket socket panicked in a Debug build; it is `ConnectFailed` in every build mode, as without an `io`. The connect is the module's own syscalls now; a cancel is still seen while it waits for the backlog. Documented: `FdReader` / `FdWriter` are finished after a failure.
 - **2026-12-25** — ADDED: a cancel of the calling task can interrupt a call. `Server.io` (`acceptOne`, `Mux.step`),
   `Options.io` (`handleOneWithOptions`, `requestWithOptions`), `FdReader.io`/`FdWriter.io`; all null by default, and
   then nothing changes. With an `io` the reads and the accept are `std.Io` operations (woken at once); a write into a
