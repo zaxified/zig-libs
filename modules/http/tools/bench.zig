@@ -46,6 +46,8 @@
 //!   h2-post   64 POSTs with a 1 KiB body in one DATA frame, 8 rounds of 8
 //!   h2-large  16 GETs answered with 64 KiB each, one after another
 //!   h2-push   `Detached.push` of 64 octets on 8 open streams (per push)
+//!   h2-download  our client instead: 64 GETs one after another, each answered
+//!             with 60 000 octets in four DATA frames (`h2_client.Session`)
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -323,7 +325,7 @@ const Rounds = struct {
     }
 };
 
-const H2Data = struct { gpa: std.mem.Allocator, octets: [h2_rows.len][]const u8, cuts: [h2_rows.len][]const usize, out: []u8, in: []u8 };
+const H2Data = struct { gpa: std.mem.Allocator, octets: [h2_rows.len][]const u8, cuts: [h2_rows.len][]const usize, out: []u8, in: []u8, down: []const u8 = "", down_cuts: []const usize = &.{} };
 
 fn hDetach(_: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
     try rw.writeAll("ok");
@@ -351,6 +353,71 @@ fn h2Once(d: *const H2Data, i: usize) u64 {
     var out: std.Io.Writer = .fixed(d.out);
     http.h2_server.serve(d.gpa, .{ .handler = h2_rows[i].handler, .on_detached_idle = h2Push }, &x.reader, &out);
     return total + out.end;
+}
+
+/// h2-download: our client fetches `download_count` bodies of `download_len`
+/// octets one after another, each answered in one read of the connection.
+const download_count = 64;
+const download_len = 60_000;
+
+fn h2Download(d: *const H2Data) u64 {
+    return h2DownloadAll(d) catch |err| std.debug.panic("h2-download: {t}", .{err});
+}
+
+fn h2DownloadAll(d: *const H2Data) !u64 {
+    var x: Rounds = .{
+        .octets = d.down,
+        .cuts = d.down_cuts,
+        .reader = .{ .vtable = &.{ .stream = Rounds.stream }, .buffer = d.in, .seek = 0, .end = 0 },
+    };
+    var out: std.Io.Writer = .fixed(d.out);
+    var s: http.h2_client.Session = try .init(d.gpa, &x.reader, &out, .{});
+    defer s.deinit();
+    var sum: u64 = 0;
+    var buf: [16 << 10]u8 = undefined;
+    for (0..download_count) |_| {
+        const id = try s.request(.get, "/api/export", .{ .authority = "api.example.com" });
+        sum += (try s.awaitHead(id)).status;
+        while (true) {
+            const n = try s.readBody(id, &buf);
+            if (n == 0) break;
+            sum += n;
+        }
+        s.release(id);
+    }
+    if (sum != download_count * (download_len + 200)) return error.WrongBody;
+    return sum;
+}
+
+/// What the server sends for `h2Download`.
+fn h2DownloadWire(arena: std.mem.Allocator, d: *H2Data) !void {
+    const h2 = http.h2;
+    var octets: std.ArrayList(u8) = .empty;
+    var cuts: std.ArrayList(usize) = .empty;
+    var enc: http.hpack.Encoder = .init(arena, .{});
+    const body = try arena.alloc(u8, download_len);
+    @memset(body, 'd');
+    try h2.encodeSettings(arena, &octets, .{});
+    for (0..download_count) |n| {
+        const id: u31 = @intCast(2 * n + 1);
+        var head: std.ArrayList(u8) = .empty;
+        try enc.encodeBlock(&.{
+            .{ .name = ":status", .value = "200" },
+            .{ .name = "content-type", .value = "application/octet-stream" },
+            .{ .name = "content-length", .value = std.fmt.comptimePrint("{d}", .{download_len}) },
+            .{ .name = "server", .value = "origin" },
+        }, &head);
+        try h2.encodeHeaders(arena, &octets, id, head.items, .{});
+        var at: usize = 0;
+        while (at < body.len) {
+            const len = @min(16_384, body.len - at);
+            at += len;
+            try h2.encodeData(arena, &octets, id, body[0..len], .{ .end_stream = at == body.len });
+        }
+        try cuts.append(arena, octets.items.len);
+    }
+    d.down = octets.items;
+    d.down_cuts = cuts.items;
 }
 
 fn h2Rows(init: std.process.Init) !u8 {
@@ -385,12 +452,19 @@ fn h2Rows(init: std.process.Init) !u8 {
         d.octets[i] = octets.items;
         d.cuts[i] = cuts.items;
     }
+    try h2DownloadWire(arena, &d);
     var buf: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
+    {
+        var side: bench.Side = .{};
+        for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Download, .{&d}, true));
+        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ "h2-download", side.best_ns / download_count, 100 * side.spread(false), side.count });
+        try stdout.interface.flush();
+    }
     for (h2_rows, 0..) |row, i| {
         var side: bench.Side = .{};
         for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Once, .{ &d, i }, true));
-        try stdout.interface.print("{s:<10} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
+        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
         try stdout.interface.flush();
     }
     return 0;
