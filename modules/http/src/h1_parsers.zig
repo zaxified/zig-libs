@@ -59,7 +59,7 @@ const hyper_divergences = [_]Divergence{
     .{ .id = "get-authority-form", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2.3: authority-form is for CONNECT only" },
     .{ .id = "extension-asterisk", .reject = 400, .calls = 0, .why = "as get-asterisk, for an extension method" },
     .{ .id = "target-no-slash", .reject = 400, .calls = 0, .why = "`a` is neither origin-, absolute-, authority- nor asterisk-form (RFC 9112 §3.2); hyper takes it as an authority" },
-    .{ .id = "target-with-fragment", .reject = 0, .calls = 1, .why = "a fragment is no part of a request-target (RFC 9112 §3.2); hyper's URI type cuts it off, Go, llhttp and this module pass it on in the target" },
+    .{ .id = "target-with-fragment", .reject = 400, .calls = 0, .why = "a fragment is no part of a request-target (RFC 9112 §3.2) and the layers disagree on where the path ends; hyper cuts it off" },
     .{ .id = "target-high-byte", .reject = 400, .calls = 0, .why = "a raw byte >= 0x80 is not a URI (RFC 3986 §2); hyper and Go pass it to the handler" },
     .{ .id = "te-chunked-twice-list", .reject = 400, .calls = 0, .why = "RFC 9112 §6.1: chunked MUST NOT be applied more than once; hyper decodes it" },
     .{ .id = "te-chunked-two-fields", .reject = 400, .calls = 0, .why = "as te-chunked-twice-list, in two fields" },
@@ -89,6 +89,7 @@ const hyper_divergences = [_]Divergence{
 };
 
 const llhttp_divergences = [_]Divergence{
+    .{ .id = "target-with-fragment", .reject = 400, .calls = 0, .why = "a fragment is no part of a request-target (RFC 9112 §3.2) and the layers disagree on where the path ends; llhttp passes it on" },
     .{ .id = "get-no-host-1.1", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2: a server MUST answer an HTTP/1.1 request that lacks Host, has several or an invalid one with 400; hyper leaves Host to the application" },
     .{ .id = "get-two-host", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2: a server MUST answer an HTTP/1.1 request that lacks Host, has several or an invalid one with 400; hyper leaves Host to the application" },
     .{ .id = "get-host-empty", .reject = 400, .calls = 0, .why = "an http(s) target always has an authority, so an empty Host on an origin-form request is invalid (RFC 9112 §3.2); a parser or a hyper app does not check" },

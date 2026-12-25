@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NEW (additive):** `jwt.dpop`, DPoP (RFC 9449). Client: `createProof`, `authorizationValue`, `responseNonce`, `challengeWantsNonce`, `oauthErrorWantsNonce`, `NonceJar`, `thumbprint` (RFC 7638), `generateEs256`, `generateEd25519`.
+  Server: `Verifier` (every check of §4.3 and the replay check; `Options.replay` has no default), `ReplayStore` and the bounded `MemoryReplayStore` (full refuses), `StatelessNonces`, `oauthErrorCode`, `boundThumbprint`, `writeChallenge`, and `Guard` with a `router` middleware, whose `origin` the consumer states; it answers 400 to a request-target with a `#` or a dot segment, and a `Request.url` with a `#` matches no proof.
+  In `jwt` itself: `Header.raw` and `Header.param`, `jwkFromValue` and `JwkError` public, `Guard.verifyToken`, `Protect.covers`, `AuthorizationRequest.dpop_jkt`. `Guard` and `ResourceServer` behave as before and do not look at `cnf`.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.Method.query`: with only mutations protected a `QUERY` request (RFC 10008) still needs a credential, as when it was an extension method.
 - **2026-12-25** — **BEHAVIOURAL:** a JWK whose `key_ops` (RFC 7517 §4.3) is present and does not list `verify` is no longer selected to verify a token;
   one whose `key_ops` is not an array of strings is skipped like any other unusable key. New field `Jwk.may_verify` (default true). As jwx 4.8.0.

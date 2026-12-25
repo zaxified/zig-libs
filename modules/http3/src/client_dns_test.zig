@@ -162,6 +162,68 @@ test "the DNS says where HTTP/3 is: six first requests at once go there, after o
     try testing.expectEqual(0, b.o.h3.stats().fallbacks);
 }
 
+test "names that no host has, and the DNS does: the owner of a record at another port than 443, and targets with _" {
+    for ([_][]const u8{ "", "svc_1.localhost", "x-.localhost" }) |target| {
+        errdefer std.debug.print("target '{s}'\n", .{target});
+        var b: Bench = undefined;
+        try b.init(.{});
+        defer b.deinit();
+        var s: serve.Server = undefined;
+        try h.begin(&s, gpa, h.plain(Origin.answer, null));
+        defer s.deinit();
+        b.d.port = s.address().getPort();
+        b.d.target = target;
+        Watched.open.store(false, .release);
+        var c: Caller = .{ .o = &b.o, .url = b.o.url("localhost") };
+        try c.start();
+        b.answered() catch |err| {
+            Watched.open.store(true, .release);
+            c.thread.join();
+            return err;
+        };
+        Watched.open.store(true, .release);
+        c.thread.join();
+        try testing.expectEqual(.http3, try c.got);
+        try testing.expectEqual(0, b.o.h3.stats().fallbacks);
+        // The origin's own addresses and those of that name.
+        try testing.expectEqual(2, Watched.asked.load(.acquire));
+    }
+}
+
+test "the lookup of the addresses beside a question counts as long as it runs, and has a clock" {
+    const count = struct {
+        fn f(b: *Bench) u32 {
+            const d = &b.o.h3.desk.?;
+            d.lock.lockUncancelable(io);
+            defer d.lock.unlock(io);
+            return d.count;
+        }
+    }.f;
+    for ([_]u32{ 3_600_000, 20 }) |ms| {
+        var b: Bench = undefined;
+        try b.init(.{});
+        defer b.deinit();
+        b.d.says = .nothing;
+        b.o.h3.desk.?.lookup_ms = ms;
+        Watched.open.store(false, .release);
+        // Its record is there, and the addresses are not.
+        try b.o.expect("h1  -");
+        try b.answered();
+        if (ms != 20) {
+            try ch.reached(&Watched.asked, @as(u32, 1));
+            try testing.expectEqual(1, count(&b));
+            try testing.expectEqual(0, Watched.canceled.load(.acquire));
+            continue;
+        }
+        try ch.reached(&Watched.canceled, @as(u32, 1));
+        try h.wait(&b, struct {
+            fn f(x: *Bench) bool {
+                return count(x) == 0;
+            }
+        }.f);
+    }
+}
+
 test "an answer that does not come holds no request up; when it comes it is for the next one" {
     var b: Bench = undefined;
     try b.init(.{});

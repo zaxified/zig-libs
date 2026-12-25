@@ -30,11 +30,12 @@ Surveyed 2026-12-23 against quinn-udp 0.6.3 (MIT OR Apache-2.0), source read for
 | GSO refused (EIO, EINVAL): stop using it | done: the message goes plain (also on EMSGSIZE); GSO stays off after EIO, and after EINVAL only for segments of at most 1232 octets, which no MTU explains |
 | retry without `IP_TOS` on EINVAL (old kernels) | not done: no kernel this collection targets refuses it |
 | `EMSGSIZE` swallowed on send | not done: reported as `MessageOversize` |
-| receive timestamps (`SO_TIMESTAMPNS`) | done (`timestamps`, software time only) |
+| receive timestamps (`SO_TIMESTAMPNS`) | done (`timestamps`, `tx_timestamps`, `rx_hardware_timestamps`; hardware untested) |
 | reading ICMP transport errors (`enable_transport_errors`) | done (`recv_errors`, `takeErrors`: queued with destination, type, code and MTU, not only logged) |
 | macOS, Windows, BSD | not done: Linux only |
 
-Not in quinn-udp: `SO_REUSEPORT` binding, connection-id steering, the drop counter, `sendmmsg` where GSO is missing,
+Not in quinn-udp: `SO_REUSEPORT` binding, connection-id steering, the drop counter, `sendmmsg` where GSO is missing and
+across destinations,
 control-message encode/decode for a caller's own ring.
 
 **Measured** (kernel 7.3, i7-7920HQ, loopback, 1.94 GB of 1200-octet datagrams, 54 per send, cores pinned by a bench
@@ -77,12 +78,29 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
 - **Steering and GRO:** a GSO batch, or datagrams GRO has coalesced, are steered once, by the first datagram. A peer
   that puts datagrams naming different sockets into one batch reaches one socket with all of them. A server routes
   every segment again after `receive` and hands the strays over.
+- **Many destinations** (`sendMany`, `trySendMany`). One `sendmmsg` of at most 64 messages, each with its own name
+  and control messages, a GSO run being one message; built on the stack. `sendmmsg(2)` says a failure after the first
+  message is not reported, only the count: the failed message is submitted again, first, and then says why itself.
+  The call stops there (`Sent.count`, `Sent.err`) and the caller drops that one; nothing after it is tried, so no
+  order is changed and no datagram goes twice. Pending ICMP reports are sent past as in `send`. A message that cannot
+  be one `sendmsg` (GSO off, refused, or more than 64 segments) goes through `trySend`, and may leave in part
+  (`Sent.part`). EINTR is retried; `sendMany` waits and checks cancellation exactly as `send` does. A socket without
+  system calls sends one by one. Not measured: no benchmark of this path yet.
 - **Error queue** (`recv_errors`, off by default). `IP_RECVERR` also makes the kernel report ICMP errors on an
   unconnected socket, as a pending error that fails the next send or receive. That report may be of another datagram,
   so `send`/`trySend` try again, 8 tries in all (an error of this datagram recurs; "too big" is tried only twice,
   and may then be queued twice), and `receive` takes it and goes on (at most 8 a call). `std.Io.Threaded` cannot take such errors, so the socket
   polls itself (`own_wait`). `POLLERR` stays up while the queue holds entries: `receive` answers it with an empty
   slice instead of spinning inside, and a full send buffer waits 1 ms per round.
+- **Transmit timestamps** (`Documentation/networking/timestamping`). The socket option only reports
+  (`SOFTWARE | RAW_HARDWARE | OPT_ID | OPT_TSONLY | OPT_TX_SWHW`); each message asks for its stamp with a control
+  message (`Outgoing.tx_timestamp`). So what is queued is bounded by what the caller marks: a peer cannot fill the
+  queue (and with it the receive buffer) or wake `receive`. The id is the caller's (`SCM_TS_OPT_ID`, Linux 6.13; an
+  older kernel refuses the send) or else the kernel's per-socket count, which a caller can follow only if no send
+  fails. A GSO message may yield one entry or one per segment, all with its id. Stamps and error reports share the
+  error queue and are told apart by `ee_origin`: `takeQueued` returns both, `takeErrors` discards stamps,
+  `decodeError` answers null for one. The loopback gives software stamps, which the tests read; hardware stamps have
+  not been seen.
 - A group member that closes gives its index to the last member (`socket(7)`); tested.
 - A socket wrapped with `.syscalls = false` uses `std.Io` operations only, for simulated `Io`s and fiber runtimes.
 
@@ -113,9 +131,8 @@ that is not permitted.
 
 ## Backlog / deferred
 
-- **Hardware and transmit timestamps** (`SO_TIMESTAMPING`): only the software receive time is read.
-- **Send to several destinations in one system call** (`sendmmsg` over many `Outgoing`): a server with many
-  connections pays one call per datagram run today.
+- **Hardware timestamps on real hardware** (`rx_hardware_timestamps`, `TxRequest.hardware`): written from the kernel's
+  documentation and never run on a card that stamps; turning a card's stamping on (`SIOCSHWTSTAMP`) is not offered.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.
 
 ## Anchoring

@@ -89,6 +89,8 @@ pub fn Pool(comptime E: type) type {
             addresses: [exchange.max_addresses]Address = undefined,
             count: u8 = 0,
             at: u8 = 0,
+            /// The first address is on trial: it gets no ticket.
+            trial: bool = false,
             next_dial: ?u64 = null,
             stalled: bool = false,
             /// Connections in a row that took no request, or ended without an answer to any.
@@ -103,6 +105,9 @@ pub fn Pool(comptime E: type) type {
             link: E.Link = undefined,
 
             origin: *Origin,
+            address: Address,
+            /// It neither spends a ticket nor takes one.
+            no_ticket: bool = false,
             h3: H3,
             streams: std.ArrayList(*Exchange) = .empty,
             up: bool = false,
@@ -209,28 +214,33 @@ pub fn Pool(comptime E: type) type {
             const answered = o.asked == x and x.resolved;
             const err = x.lookup_error;
             const count = x.address_count;
+            const trial = x.trial;
             if (answered) {
                 x.resolved = false;
                 @memcpy(o.addresses[0..count], x.addresses[0..count]);
             }
             x.release();
-            if (quit) remove(o, x);
+            if (quit) p.remove(o, x);
             if (o.asked == x and (answered or quit)) {
                 o.asked = null;
                 if (answered) {
                     if (err) |e| return p.giveUp(o, e);
                     o.count = count;
                     o.at = 0;
+                    o.trial = trial;
                 }
             }
             p.pump(o);
         }
 
-        fn remove(o: *Origin, x: *Exchange) void {
+        fn remove(p: *Self, o: *Origin, x: *Exchange) void {
             const i = std.mem.findScalar(*Exchange, o.waiting.items, x) orelse return;
             _ = o.waiting.orderedRemove(i);
             x.origin = null;
             x.letGo();
+            // Its attempts may be in the way of somebody who found no place before.
+            if (!p.stalled or p.needed(o)) return;
+            for (p.origins.items) |other| if (other.stalled and p.needed(other)) return p.stall(other);
         }
 
         fn tell(o: *Origin, stage: exchange.Stage) void {
@@ -287,10 +297,10 @@ pub fn Pool(comptime E: type) type {
                     if (o.dialing == 0) p.giveUp(o, o.last_error);
                     return;
                 }
-                if (p.places.items.len >= p.settings.connections) {
-                    // For nobody, nothing is taken from others.
-                    return if (p.needed(o)) p.stall(o) else p.giveUp(o, o.last_error);
-                }
+                const full = p.places.items.len >= p.settings.connections;
+                // For nobody, nothing is taken from others, nor a place for which somebody waits.
+                if ((full or p.stalled) and !p.needed(o)) return p.giveUp(o, o.last_error);
+                if (full) return p.stall(o);
                 const at = o.at;
                 p.connect(o, &o.addresses[at]) catch |err| switch (err) {
                     error.Unreachable => {
@@ -315,7 +325,7 @@ pub fn Pool(comptime E: type) type {
             try p.places.ensureUnusedCapacity(p.gpa, 1);
             const pl = try p.gpa.create(Place);
             errdefer p.gpa.destroy(pl);
-            pl.* = .{ .origin = o, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
+            pl.* = .{ .origin = o, .address = address.*, .no_ticket = o.trial and o.at == 0, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
             errdefer pl.h3.deinit();
             try p.engine.connect(pl, address.*);
             p.places.appendAssumeCapacity(pl);
@@ -336,7 +346,8 @@ pub fn Pool(comptime E: type) type {
             x.ring();
         }
 
-        /// There are as many as may be. The one that was idle for longest goes; when it has gone it is `o`'s turn.
+        /// There are as many as may be. The one that was idle for longest goes, or else the oldest attempt for which nobody
+        /// waits any more; when it has gone it is `o`'s turn.
         fn stall(p: *Self, o: *Origin) void {
             o.stalled = true;
             p.stalled = true;
@@ -348,6 +359,12 @@ pub fn Pool(comptime E: type) type {
                 if (pl.retired) return;
                 if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
             }
+            if (oldest == null) for (p.places.items) |pl| {
+                if (pl.up) continue;
+                if (pl.retired) return;
+                if (p.needed(pl.origin)) continue;
+                if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
+            };
             // Else its own attempt at an address that does not answer is in the way of the next one.
             if (oldest == null) for (p.places.items) |pl| if (pl.origin == o and !pl.up) {
                 oldest = pl;
@@ -371,7 +388,10 @@ pub fn Pool(comptime E: type) type {
             if (o.current != pl) return;
             o.current = null;
             // What became of the requests it took is not known yet: `gone` says that.
-            if (!pl.served) p.inVain(o, err);
+            if (!pl.served) {
+                if (o.waiting.items.len != 0) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
+                p.inVain(o, err);
+            }
             for (o.waiting.items) |x| {
                 x.acquire();
                 defer x.release();
@@ -436,7 +456,7 @@ pub fn Pool(comptime E: type) type {
                 x.release();
             };
             // After `tell`: who gave up before that has said by now that it does not work.
-            p.sign(p.sign_ctx, &o.route, .up);
+            p.sign(p.sign_ctx, &o.route, .{ .up = if (o.current == pl) pl.address else null });
             // It serves those who went early with it, and is no way for the others.
             if (o.current == null) p.pump(o);
         }
@@ -456,6 +476,7 @@ pub fn Pool(comptime E: type) type {
             o.places -= 1;
             if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
             if (!pl.up) {
+                if (!pl.retired) p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
                 o.dialing -= 1;
                 // Somebody who is not who he should be says more than another address where nobody is. When another one is
                 // up, neither is a reason for what comes later.
@@ -463,7 +484,10 @@ pub fn Pool(comptime E: type) type {
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
                 // Whoever waits behind another connection that is up has nothing to do with this one.
-                if (pl.served and !pl.answered and (o.current == null or o.current == pl)) p.inVain(o, err);
+                if (pl.served and !pl.answered) {
+                    p.sign(p.sign_ctx, &o.route, .{ .useless = pl.address });
+                    if (o.current == null or o.current == pl) p.inVain(o, err);
+                }
                 p.leave(pl, err);
             }
             const was_up = pl.up;
@@ -571,7 +595,7 @@ pub fn Pool(comptime E: type) type {
                 if (x.quit) {
                     x.release();
                     if (o.asked == x) o.asked = null;
-                    remove(o, x);
+                    p.remove(o, x);
                     continue;
                 }
                 if (!pl.up and !x.early_ok) {

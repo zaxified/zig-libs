@@ -43,6 +43,7 @@ modules/iec62351/src/goose.zig	1
 modules/isis/src/auth.zig	2
 modules/jwe/src/enc.zig	1
 modules/jwt/src/cache.zig	1
+modules/jwt/src/dpop.zig	1
 modules/jwt/src/pem.zig	1
 modules/jwt/src/root.zig	1
 modules/matrix-backup/src/backup.zig	1

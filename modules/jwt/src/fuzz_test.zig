@@ -12,7 +12,7 @@
 //! Driver: `JWT_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
 //! selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented
 //! there). Harness names: `jwt-parse`, `jwt-jwks`, `jwt-token-response`,
-//! `jwt-sign-verify`.
+//! `jwt-sign-verify`, `jwt-dpop` (in `dpop_test.zig`).
 
 const std = @import("std");
 const testing = std.testing;

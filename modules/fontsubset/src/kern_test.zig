@@ -258,11 +258,13 @@ test "what a run costs is bounded however the lookups are laid out" {
     }
 }
 
-test "lookups times the regions of one delta is bounded" {
+test "lookups times the regions of one delta times the axes is bounded" {
+    const variable = try root.Font.parse(dataOf("fixture_layout_var.ttf"), 0);
+    const most: u16 = kern.max_pair_cost / 1024 / variable.variation.?.axis_count;
     const Case = struct { font: Crafted, refused: bool };
     for ([_]Case{
-        .{ .font = .{ .lookups = 16, .subtables = 1, .regions = 1024 }, .refused = false },
-        .{ .font = .{ .lookups = 17, .subtables = 1, .regions = 1024 }, .refused = true },
+        .{ .font = .{ .lookups = most, .subtables = 1, .regions = 1024 }, .refused = false },
+        .{ .font = .{ .lookups = most + 1, .subtables = 1, .regions = 1024 }, .refused = true },
         .{ .font = .{ .lookups = 1, .subtables = 1, .regions = 1025 }, .refused = true },
     }) |c| {
         const data = try crafted(c.font);

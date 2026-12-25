@@ -2777,6 +2777,8 @@ test "h2c serve: pseudo-header values are held to the h1 request-line rules — 
     const sid_path_sp = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/a HTTP/1.1"), true);
     const sid_path_nul = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/a\x00b"), true);
     const sid_path_hi = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/caf\xc3\xa9"), true);
+    const sid_path_fragment = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/headers#/../admin"), true);
+    const sid_query_fragment = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/headers?q=1#f"), true);
     const sid_auth_crlf = try peer.conn.startStream(&peer.wire, &.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "http" },
@@ -2804,11 +2806,13 @@ test "h2c serve: pseudo-header values are held to the h1 request-line rules — 
     }, true);
     // Control: the innocent neighbour of every case above still serves.
     const sid_ok = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/headers?q=1"), true);
+    const sid_escaped = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/headers?q=%23"), true);
 
     var out_buf: [16384]u8 = undefined;
     try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
 
-    for ([_]u31{ sid_path_crlf, sid_path_lf, sid_path_sp, sid_path_nul, sid_path_hi, sid_auth_crlf, sid_auth_sp, sid_auth_empty, sid_method, sid_scheme }) |sid| {
+    try testing.expectEqualStrings("path=/headers query=q=%23 [host=t]", peer.resp(sid_escaped).body.items);
+    for ([_]u31{ sid_path_crlf, sid_path_lf, sid_path_sp, sid_path_nul, sid_path_hi, sid_path_fragment, sid_query_fragment, sid_auth_crlf, sid_auth_sp, sid_auth_empty, sid_method, sid_scheme }) |sid| {
         try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid).rst);
         try testing.expectEqual(@as(u16, 0), peer.resp(sid).status);
     }

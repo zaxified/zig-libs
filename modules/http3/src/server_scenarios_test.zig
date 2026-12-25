@@ -123,7 +123,7 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
         // `on_error` hears the same. What the session finds malformed never becomes a request.
         var probe_h2: scenarios.Probe = .{};
         // With a dispatcher HTTP/2 keeps no response open.
-        const leaves = sc.handler == &scenarios.handlers.leavesOpen;
+        const leaves = sc.leavesOpen();
         const other = try scenarios.overH2(arena, sc, &probe_h2, if (leaves) null else io, !leaves);
         if (sc.want_h3 == null and !malformed and cut == null) try testing.expectEqualStrings(withoutStop(sc, expected, other), withoutStop(sc, expected, got));
         if (malformed or sc.hookVaries()) continue;

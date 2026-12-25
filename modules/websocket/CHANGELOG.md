@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (client):** `ClientRequestOptions.target` with a `#` in it is refused (RFC 6455 §3: no fragment in a WebSocket
+  URI, `%23` for the character), through `http.h1.isValidRequestTarget`.
 - **2026-12-25** — Internal: the check of `Sec-WebSocket-Key` is `http.h1.isWebSocketKey`; what is accepted and refused did not change.
 - **2026-12-25** — **Added: one handler and one client call for a WebSocket over HTTP/1.1, HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220).** `accept(req, rw, options)` validates and accepts in a handler of `http` over any of them and returns the reader and writer for `conn.Conn`; `connect(client, url, options)` opens one through `http.Client` (over HTTP/2 or HTTP/3 where the server offers it, else HTTP/1.1). For who brings another HTTP: `handshake.acceptExtended`, `respondExtended`, `verifyExtended`, `Negotiated`. `acceptHandshake` / `respond` / `respondUpgraded` are unchanged, for HTTP/1.1; over the other two `acceptHandshake` says `error.MissingUpgrade`, so a handler of theirs answers with a status.
 - **2026-12-25** — **Fix:** `Conn.readMessage` answers a ping received after our close frame and before the peer's (RFC 6455 §5.5.2); it was dropped.

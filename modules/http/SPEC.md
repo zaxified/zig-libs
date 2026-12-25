@@ -98,7 +98,10 @@ unconditionally, *and* a field must have been advertised in `Trailer` first — 
 handler-chosen trailers are a request-smuggling and cache-poisoning vector because intermediaries
 treat trailers inconsistently. An h2 request whose trailer section has a pseudo-header, a field that
 breaks §8.2.1, a connection-specific one or `te` is malformed: RST_STREAM(PROTOCOL_ERROR), and a
-handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). Never-panic: malformed
+handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). **A request target has no
+fragment** (RFC 9112 §3.2, RFC 9113 §8.3.1): a `#` in it is a 400, or a reset stream, before any handler, because the
+layers disagree on where such a path ends. nginx routes on what is before the `#` and keeps the whole in `$request_uri`,
+hyper cuts it off, Go leaves it in `URL.Path`, Envoy refuses it (CVE-2021-32779). Never-panic: malformed
 requests are typed errors → 400/413/414/431/500; handler errors/panics become a clean 500.
 Foundational module: `router`, `dns` (DoH),
 `rdap`, `acme`, `mcp-http`, and the whole REST/API cluster sit on it. Original work of the zig-libs
@@ -420,7 +423,8 @@ streaming handlers, shutdown left to `RegisterOnShutdown`); hyper/axum `Sse` (a 
 **Response encoding.** `Server.EncoderProvider` (`acquire`/`release` per response, no codec linked here) in
 `Options`, `StreamOptions` and `h2_server.Options` as `encoder_provider`: `preferredBy` is the q-value choice
 against gzip (a tie goes to the provider, an absent header admits nothing); acquired only past the eligibility
-gate, released when the request is over; none free → gzip or identity. Inbound gzip on h2 uses the same
+gate, released when the request is over; none free → gzip or identity. `ResponseWriter.flush` flushes the encoder too
+(gzip and provider), but only when it got octets since the last flush: a codec may end a block for nothing. Inbound gzip on h2 uses the same
 `GunzipBody`, cap and 413 as h1 (`h2_server.Options.max_decompressed_request_bytes` / `verify_inbound_trailer`,
 forwarded by `connMain`; working memory from the stream's arena only for a gzip request).
 
@@ -891,7 +895,7 @@ under *Anchoring*.
   plus one over the fix below, 359 killed (28 of them hangs), 35 equivalent, 30 unobservable (each naming the injection
   it needs), 0 open. 62 new tests (`mutation 2026-11-28: …`); expected values from the RFCs, Go and the docs. Finding,
   fixed: `Hold.begin` left the head unsent until the first `send` (it called `flush`, a no-op with nothing buffered);
-  `ResponseWriter.commitHead` puts it out. Noted then: over h2 without a dispatcher `flush` sent nothing
+  `ResponseWriter.commitHead` puts it out, over HTTP/2 and HTTP/3 only since 2026-12-25. Noted then: over h2 without a dispatcher `flush` sent nothing
   until the handler returned; since 2026-12-25 it sends there too.
 - **Delta audit 2026-12-04** (since the 2026-11-28 run: the duplicate-code pass moved `Client`'s `runBounded` body and the two
   deadline helpers onto the `deadline` module (`runBounded` keeps the `inline_blocking` guard; `connectDeadline` /

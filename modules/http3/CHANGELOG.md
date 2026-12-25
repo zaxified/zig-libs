@@ -5,9 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-25** — **ADDED (`Client`): `http.Client.RequestOptions.addresses`.** The connection goes to the addresses the caller gives, over HTTP/3
-  and over TCP, without a lookup or a question to the DNS; an `Alt-Svc` or HTTPS record that leads elsewhere is not followed. A
-  connection made so serves only requests with the same list, and none without one.
+- **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server):** a `:path` with a `#` in it is malformed (H3_MESSAGE_ERROR), as in
+  `http`; `%23` is data.
+- **2026-12-25** — **Fix (in `http`):** `ResponseWriter.commitHead` sends the head at once, and `flush` gets through response compression; live tests for both here.
+- **2026-12-25** — **ADDED (`Client`): `http.Client.RequestOptions.addresses`**, and whether HTTP/3 works is remembered for each such list
+  apart: one without it takes it from nobody else. The connection goes to the addresses the caller gives, over HTTP/3 and over TCP, without
+  a lookup or a question to the DNS; an `Alt-Svc` or HTTPS record that leads elsewhere is not followed. A connection made so serves only
+  requests with the same list, and none without one.
 - **2026-12-25** — **BEHAVIOURAL (fix, server): `Options.http.compression` alone compresses.** It did nothing, without a word, unless
   `gzip_scratch` was set as well, which nobody used. Whoever set only the first now sends gzip to clients that accept it, as
   `http.Server` does.
@@ -15,13 +19,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   HTTP/1.1 and HTTP/2, where they were dropped without a word.
 - **2026-12-25** — **ADDED (`Client`): discovery by DNS** (HTTPS records, RFC 9460). With `Discovery.https_records`, a function
   that asks the DNS, the first request to an origin can go over HTTP/3; an answer that does not come costs it at most 50 ms and
-  a second lookup of the addresses. Off by default, and then nothing changes. New: `client.Options.HttpsRecords`,
+  a second lookup of the addresses. A place it names need not have the name of a host (`_8443._https.a.example`). Off by default, and
+  then nothing changes. New: `client.Options.HttpsRecords`,
   `client.HttpsAnswer`. `dns` is a dependency of the tests alone.
-- **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn** (RFC 8305). The addresses of a name are sorted by RFC 6724 and
-  tried with the families taking turns, where they were tried as the lookup gave them, all of one family first; the attempts
-  that lost are closed as soon as one address is up, where they went on until their time was over; and the addresses not tried yet are tried
-  also when the request has gone over TCP meanwhile. A server that has an IPv6 address and does not answer there is reached 250 ms later than
-  before, which tried IPv4 first, and without early data. New dependency: `netaddr`.
+- **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn, for ten minutes the address that answered last in front** (RFC 8305, RFC 6555
+  section 4.2). The addresses of a name are sorted by RFC 6724 and tried with the families taking turns, where they were tried as the
+  lookup gave them, all of one family first; the attempts that lost are closed as soon as one address is up, where they went on until
+  their time was over; and the addresses not tried yet are tried also when the request has gone over TCP meanwhile, unless another
+  request needs their place at the limit of connections. A server that has an IPv6 address and does not answer there is reached 250 ms
+  later than before once in ten minutes, and at once in between, with early data where that is on. New dependency: `netaddr`.
 - **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request that was canceled, or whose time was over, before
   the thread of the connections had seen it kept every later request to the same origin from getting a connection, until the
   client's end. Also: an alternative that answered 421 is left alone for `broken_ms`, where the origin's next answer over

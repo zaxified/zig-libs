@@ -120,12 +120,20 @@ pub const Route = struct {
         const at = std.mem.findScalarPos(u8, r.key, r.name_len, '>').? + 1;
         return r.key[at..std.mem.findScalarLast(u8, r.key[0 .. r.key.len - r.pin_len], ':').?];
     }
+
+    /// `client_addresses.Pin.key` of the addresses the caller gave; empty: they are looked up.
+    pub fn pin(r: *const Route) []const u8 {
+        return r.key[r.key.len - r.pin_len ..];
+    }
 };
 
 /// What a connection has shown of the place it goes to.
-pub const Sign = enum {
-    /// Who has to be there is there.
-    up,
+pub const Sign = union(enum) {
+    /// Who has to be there is there, at this address. Null: another one was there before, and serves.
+    up: ?Address,
+    /// Nobody was reached at this address, and it was not our wish to end the attempt; or a connection to it took requests and
+    /// answered none, or took none while some waited.
+    useless: Address,
     /// It has answered a request.
     answered,
 };
@@ -181,6 +189,8 @@ pub const Exchange = struct {
     up_end: bool = false,
     addresses: [max_addresses]Address = undefined,
     address_count: u8 = 0,
+    /// The first of them is on trial (`client_history.zig`).
+    trial: bool = false,
     /// `addresses` is answered, with `lookup_error` if that is set.
     resolved: bool = false,
     lookup_error: ?Error = null,

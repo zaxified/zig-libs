@@ -59,7 +59,7 @@ pub const Name = struct {
         n.len += 1;
     }
 
-    fn allowed(c: u8) bool {
+    pub fn allowed(c: u8) bool {
         return switch (c) {
             'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => true,
             else => false,
@@ -178,6 +178,8 @@ const Record = struct {
         } else |_| {}
         if (name.len != 0) out.target = name;
         out.named = good;
+        // What stands behind it there is not looked at (section 2.4.2).
+        if (out.priority == 0) return out;
 
         const params = r.rest;
         var before: ?u16 = null;
@@ -448,6 +450,11 @@ test "an origin: which name is asked for, and where the answer leads" {
     try Zone.expect(&.{ alias, .{ .of = "a.example" }, .{ .of = "b.example" } }, "a.example", 443, 2, 100, .{ "b.example", 443 });
     try Zone.expect(&.{ .{ .of = "a.example" }, alias, .{ .of = "b.example", .ttl_s = 7 } }, "a.example", 443, 2, 7, .{ "b.example", 443 });
     try Zone.expect(&.{alias}, "a.example", 443, 2, 100, null);
+    // Whatever parameters stand there are not looked at (section 2.4.2).
+    for ([_][]const u8{ "\x00\x01\x00\x00", "\x00\x00\x00\x02\x00\x03", "\x00\x03\x00\x01x", "\x00\x01\x00", port_444 ++ test_h3 }) |params| {
+        const odd: Rr = .{ .of = "a.example", .priority = 0, .target = "b.example", .params = params };
+        try Zone.expect(&.{ odd, .{ .of = "b.example" } }, "a.example", 443, 2, 600, .{ "b.example", 443 });
+    }
     // To ".": there is no such service.
     try Zone.expect(&.{ .{ .of = "a.example", .priority = 0, .params = "" }, .{ .of = "a.example" } }, "a.example", 443, 1, 600, null);
     // To what is no name of a host.

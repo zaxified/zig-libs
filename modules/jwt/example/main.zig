@@ -103,6 +103,59 @@ pub fn main(init: std.process.Init) !void {
     };
 
     try postQuantum(gpa, init.io);
+    try provePossession(gpa, init.io);
+}
+
+/// DPoP (RFC 9449): a client and a resource server over a key-bound token.
+/// `jwt.dpop.Guard` does the server's half for a `router`; this is what it runs.
+fn provePossession(gpa: std.mem.Allocator, io: std.Io) !void {
+    const dpop = jwt.dpop;
+    const now_s = std.Io.Clock.real.now(io).toSeconds();
+    const access_token = "opaque-or-jwt";
+
+    // The client: one key, a new proof for every request.
+    var key: jwt.EcdsaP256Sha256.KeyPair = undefined;
+    try dpop.generateEs256(&key, io);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key.secret_key));
+    const signer: jwt.SigningKey = .{ .es256 = &key };
+    const jkt = try dpop.thumbprint(signer); // what the token's `cnf.jkt` says
+    var nonces_seen: dpop.NonceJar = .{};
+    var nonce_buf: [dpop.max_nonce_len]u8 = undefined;
+    const url = "https://api.example.com/things/7";
+
+    // The resource server: proofs are good once, and only with our nonce.
+    var used: dpop.MemoryReplayStore = try .init(gpa, io, 10_000);
+    defer used.deinit();
+    var nonces: dpop.StatelessNonces = undefined;
+    try nonces.initRandom(io, dpop.StatelessNonces.default_step_s);
+    defer nonces.deinit();
+    const verifier: dpop.Verifier = try .init(.{ .replay = .{ .store = used.store() }, .nonces = &nonces });
+
+    for (0..2) |_| {
+        const proof = try dpop.createProof(gpa, io, signer, .{
+            .method = "GET",
+            .url = url ++ "?page=2",
+            .now_s = now_s,
+            .access_token = access_token,
+            .nonce = nonces_seen.get(url, &nonce_buf),
+        });
+        defer gpa.free(proof);
+        const request: dpop.Request = .{
+            .fields = &.{proof},
+            .method = "GET",
+            .url = url,
+            .binding = .{ .access_token = .{ .token = access_token, .jkt = &jkt } },
+        };
+        if (verifier.verify(gpa, request, now_s)) |ok| {
+            std.debug.print("dpop: accepted, key is the bound one: {}\n", .{std.mem.eql(u8, &ok.jkt, &jkt)});
+        } else |err| {
+            // 401 with `DPoP error="use_dpop_nonce"` and a `DPoP-Nonce` field.
+            std.debug.print("dpop: {t} -> {s}\n", .{ err, dpop.oauthErrorCode(err) orelse "server error" });
+            nonces_seen.put(url, &nonces.current(now_s));
+            continue;
+        }
+        _ = verifier.verify(gpa, request, now_s) catch |err| std.debug.print("dpop: the same proof again: {t}\n", .{err});
+    }
 }
 
 /// The RFC 9964 path, end to end over the published surface: mint an ML-DSA-65

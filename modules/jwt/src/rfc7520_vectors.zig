@@ -66,7 +66,7 @@ fn publicKey() !jwt.Key {
     return jwt.Key.rsaFromModExp(n, &.{ 1, 0, 1 });
 }
 
-fn keyPair(out: *jwt.rsa.KeyPair) !void {
+pub fn keyPair(out: *jwt.rsa.KeyPair) !void {
     const gpa = testing.allocator;
     const n = try decodeAlloc(gpa, n_b64);
     defer gpa.free(n);

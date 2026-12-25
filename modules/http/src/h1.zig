@@ -309,11 +309,16 @@ inline fn badValueBytes(comptime T: type, x: T) T {
 /// 3986 §2) and contains no whitespace or control byte, so a `:path` or a
 /// request-line target with a space, a CR/LF or a NUL in it is not a target
 /// at all — it is the classic vehicle for splitting the request line into a
-/// second request. Shared by the h1 request line, the h2 `:path` and the
+/// second request. A `#` is not one of them either: no form of the target has
+/// a fragment (RFC 9112 §3.2, RFC 9113 §8.3.1), and those who take one anyway
+/// disagree on where the path ends: `/public#/../admin` is `/public` to nginx
+/// and to hyper, and one path to Go, so a check in front and the server behind
+/// it judge different paths (Envoy refuses it since CVE-2021-32779). `%23` is
+/// data and stays. Shared by the h1 request line, the h2 `:path` and the
 /// outbound client, for the same reason `isToken` is.
 pub fn isValidRequestTarget(target: []const u8) bool {
     if (target.len == 0) return false;
-    for (target) |c| if (c <= ' ' or c >= 0x7f) return false;
+    for (target) |c| if (c <= ' ' or c >= 0x7f or c == '#') return false;
     return true;
 }
 
@@ -1705,6 +1710,7 @@ test "RequestHead.parse: malformed heads never panic" {
         "GET / HTTP/1.1\r\nX: va\rlue\r\n", // bare CR in a value
         "GET / HTTP/1.1\r\nX: va\x7flue\r\n", // DEL in a value
         "GET /caf\xc3\xa9 HTTP/1.1\r\n", // non-ASCII target
+        "GET /a#f HTTP/1.1\r\n", // a fragment
         "GET / HTTP/1.1\r\nHost: a/b\r\n", // Host with a path
         "GET / HTTP/1.1\r\nHost: u@h\r\n", // Host with userinfo
         "GET / HTTP/1.1\r\nHost: a, b\r\n", // two hosts in one field

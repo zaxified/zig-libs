@@ -98,15 +98,29 @@ font's glyph ids in text order.
   class, mark sets) are read as sets (`Coverage.readSet`): a glyph named twice and ranges that touch
   are taken, as real Noto fonts have them, and written once. Where the index picks a value the
   coverage is strictly ascending.
-- **Hostile input, shared records:** whatever many records may name is counted each time it is
-  walked: `VarData` region indices (at most the store's bytes over two plus 65 536, summed before
-  the walk), extension subtables, rules and rule sets, lookup records, lookup lists compared,
-  device tables copied, variation deltas (`delta_budget_steps`, 2^28 factors).
+- **Hostile input, memory:** every call (`subset`, `Kerning.init`) takes its working memory through
+  one counting allocator (`limit.zig`) capped at `max_working_memory` (default 1 GiB: the largest
+  real face measured holds about 110 MiB as a font file and 200 MiB as WOFF 2.0). Past the cap the
+  call is `Malformed`, whatever asked. This is the bound for what no step counts: sets per lookup,
+  the writers' buffers, lists.
+- **Hostile input, time:** a primitive pays for what it touches, not "one", and takes the price
+  itself. Glyph and class sets cost their words for each clear, copy, union or comparison
+  (`Closure.newSet` and its siblings); a list its items (`Coverage`, rules, records, lookup lists,
+  shared and own point numbers in `readPoints`); a copy its size (device tables); a variation delta
+  its regions times axes (`delta_budget_steps`, 2^28); a tuple its points, four a contour, and the
+  axes past 64. Where many records may name one thing, it is counted each time it is walked:
+  `VarData` region indices (summed first, at most the store's bytes over two plus 65 536) and the
+  language systems of a table (`max_lang_features`, 2^18 feature indices). A tuple's scratch and
+  shared points go with the glyph. CFF charstrings share one token budget (2^24 plus 64 a byte);
+  hint removal builds each charstring anew in one pass. Not priced: WOFF 2.0 compression, linear in
+  the output, which the cap bounds; `Kerning` over a long text, where only one pair is bounded
+  (`max_pair_cost`).
 - **Hostile input:** every offset and count checked, products of counts too (they pass 32 bits);
   at most `max_subtables` (1024) pair subtables and `kern` subtables, more is `Malformed`. A lookup
   without subtables is dropped, so there are at most 1024 lookups: a glyph costs at most 1024 lookup
   passes and 1024 subtable searches, and in a variable font each value found adds one delta of at
-  most `max_var_regions` (1024) regions times the font's axes (at most 64). A run costs linear time
+  most `max_var_regions` (1024) regions times the font's axes (at most 64), lookups times regions
+  times axes at most `max_pair_cost` (2^16). A run costs linear time
   in its length. A test counts glyphs read and subtables tried, not time.
 - **Oracle:** HarfBuzz 11.5.0 (uharfbuzz 0.51.5) with `kern` on less off, 161 recorded runs over
   two fixtures of our own and the variable layout fixture (`tools/make_kern_fixture.py`,

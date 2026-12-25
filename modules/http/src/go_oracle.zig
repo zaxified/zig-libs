@@ -148,6 +148,7 @@ const h1_divergences = [_]H1Divergence{
     .{ .id = "get-authority-form", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2.3: authority-form is for CONNECT only; Go dispatches GET x:443" },
     .{ .id = "connect-authority-path", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2.3: authority-form is uri-host \":\" port, no path; Go passes x:443/p on" },
     .{ .id = "connect-authority-userinfo", .reject = 400, .calls = 0, .why = "RFC 9112 §3.2.3: no userinfo in authority-form (h1.isValidHost, as for Host); Go passes u@x:443 on" },
+    .{ .id = "target-with-fragment", .reject = 400, .calls = 0, .why = "a fragment is no part of a request-target (RFC 9112 §3.2) and the layers disagree on where the path ends; Go has it in URL.Path" },
     .{ .id = "target-high-byte", .reject = 400, .calls = 0, .why = "a raw byte >= 0x80 is not a URI (RFC 3986 §2); Go passes it to the handler" },
     .{ .id = "get-host-empty", .reject = 400, .calls = 0, .why = "h1.isValidHost refuses an empty Host on an origin-form request: an http(s) target always has an authority (RFC 9112 §3.2)" },
     .{ .id = "leading-crlf", .reject = 0, .calls = 1, .why = "RFC 9112 §2.2: a server SHOULD ignore at least one empty line before the request-line; Go answers 400 (hyper and llhttp skip it, as here)" },

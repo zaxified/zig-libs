@@ -504,6 +504,13 @@ pub const Encoder = struct {
     /// written into, valid until `finish`. `plain_len` is the plain body's
     /// exact size when known (fully buffered, or declared), for a codec
     /// that records it in its header or sizes its state by it.
+    ///
+    /// **A flush of that writer puts all of the plain body so far into `dst`,
+    /// in a form the client can decode at once** (zlib's `Z_SYNC_FLUSH`,
+    /// `ZSTD_e_flush`, brotli's `BROTLI_OPERATION_FLUSH`; `dst` itself is not
+    /// flushed). It is what `ResponseWriter.flush` relies on: an encoder that
+    /// holds octets back holds back Server-Sent Events too. It is called only
+    /// when something was written since the last one.
     begin: *const fn (ctx: *anyopaque, dst: *Writer, plain_len: ?u64) Writer.Error!*Writer,
     /// Everything written so far, and the coding's own end, into `dst`.
     /// `dst` itself is not flushed.
@@ -3547,7 +3554,9 @@ pub const Request = struct {
     /// handler returns: what it works on is gone then. Over HTTP/2 without
     /// `Options.h2_dispatcher` a response that waits for its window reads the
     /// connection, as it does when the handler itself writes, so such a task is
-    /// also the only one to touch any request of that connection.
+    /// also the only one to touch any request of that connection. An allocator
+    /// that both the task and the handler use has to be safe for threads (an
+    /// arena of the request is not).
     io: ?std.Io = null,
     /// The request's stream id, so a handler that detaches its response
     /// (`ResponseWriter.detach`) can name the stream to
@@ -4387,6 +4396,9 @@ pub const ResponseWriter = struct {
         /// (enforced exactly like the identity sink, though the length
         /// itself never reaches the wire); null = no declared length.
         plain_remaining: ?u64,
+        /// The encoder got octets since it was last flushed. A flush without
+        /// any would add an empty block each time.
+        unflushed: bool = false,
     };
 
     /// An observer of the body bytes this writer drains out of its buffer
@@ -5229,13 +5241,24 @@ pub const ResponseWriter = struct {
     /// headers before it. A flush with nothing buffered is a no-op (the head
     /// is not forced out until there is a byte to send). Each one is a write to
     /// the socket, and the end of the response is one more, so the last piece
-    /// needs none: it leaves with the end. Does nothing useful on
+    /// needs none: it leaves with the end. A compressed response is flushed
+    /// through its encoder, which costs a few octets and some of the ratio each
+    /// time (gzip: an empty block). Does nothing useful on
     /// HTTP/1.0 peers, which get an until-close identity body.
     pub fn flush(rw: *ResponseWriter) Writer.Error!void {
         try rw.interface.flush(); // interface buffer → sink (begins streaming)
         switch (rw.body) {
             .chunked => |*cw| try cw.writer.flush(), // chunk buffer → rw.out
-            .encoded => |*g| try g.chunked.writer.flush(),
+            .encoded => |*g| {
+                if (g.unflushed) {
+                    g.unflushed = false;
+                    g.plain.flush() catch |err| {
+                        rw.failed = true; // as in `drainFn`
+                        return err;
+                    };
+                }
+                try g.chunked.writer.flush();
+            },
             else => {},
         }
         try rw.out.flush(); // connection writer → socket
@@ -5257,11 +5280,14 @@ pub const ResponseWriter = struct {
     /// `http.Flusher.Flush`): a held or streamed response (SSE, long-poll)
     /// whose client should see the status before the first event. Picks the
     /// streaming framing as the first drain would (chunked unless a length
-    /// was declared). Set the status and headers first.
+    /// was declared). Set the status and headers first. Over HTTP/1.1, HTTP/2
+    /// and HTTP/3; an error after it can no longer become a 500, it breaks the
+    /// response off.
     pub fn commitHead(rw: *ResponseWriter) Writer.Error!void {
         // `body` leaves `.buffering` exactly when the head goes out
         // (`beginStreaming`), so `sent_head` alone decides.
         if (!rw.sent_head) try rw.beginStreaming();
+        if (rw.field_sink) |sink| if (sink.commit) |f| f(sink.ctx);
         try rw.flush();
     }
 
@@ -5732,6 +5758,9 @@ pub const ResponseWriter = struct {
         /// come as the handler wrote them and a value may have blanks around it.
         /// The default drops it: a client can do without.
         interim: *const fn (ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void = dropInterim,
+        /// `commitHead`: the flush that follows sends the head, body octets or
+        /// not. Null: the head leaves with the first of them, or with the end.
+        commit: ?*const fn (ctx: *anyopaque) void = null,
         /// The head that follows accepts an extended CONNECT (`upgrade`), and
         /// `ResponseWriter.out` is the tunnel's one direction behind it. Null:
         /// this request cannot become one.
@@ -5997,6 +6026,7 @@ pub const ResponseWriter = struct {
                 return consumed;
             },
             .encoded => |*g| {
+                g.unflushed = true; // a drain always brings octets, or costs one flush
                 if (g.plain_remaining) |rem| {
                     // Same over-delivery guard as the identity sink —
                     // counted in plain bytes, pre-compression.
@@ -13415,6 +13445,30 @@ test "serveStream: absolute-form targets give path, query and Host from the auth
     for ([_][]const u8{ "GET http://t/p HTTP/1.1\r\nHost: u\r\n\r\n", "GET ftp://t/p HTTP/1.1\r\nHost: t\r\n\r\n", "GET http:///p HTTP/1.1\r\nHost: t\r\n\r\n" }) |wire| {
         var out_buf: [1024]u8 = undefined;
         try testing.expect(std.mem.startsWith(u8, runPq(wire, &out_buf), "HTTP/1.1 400 "));
+    }
+}
+
+test "serveStream: a fragment in the target is a 400 in every form, an escaped one is data" {
+    const cases = [_]struct { line: []const u8, body: ?[]const u8 = null }{
+        .{ .line = "GET /public#/../admin" },
+        .{ .line = "GET /a?q=1#f" },
+        .{ .line = "GET /#" },
+        .{ .line = "GET http://t/a#f" },
+        .{ .line = "GET http://t#/a" },
+        .{ .line = "OPTIONS *#" },
+        .{ .line = "CONNECT t:443#f" },
+        .{ .line = "GET /a%23/b?q=%23", .body = "/a%23/b|q=%23|/a%23/b?q=%23|t" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.line});
+        var wire_buf: [256]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "{s} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .{c.line});
+        var out_buf: [1024]u8 = undefined;
+        const got = runPq(wire, &out_buf);
+        if (c.body) |body| {
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
+            try testing.expect(std.mem.endsWith(u8, got, body));
+        } else try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
     }
 }
 

@@ -216,7 +216,11 @@ pub const Interceptor = struct {
     /// to an unknown method too: `c.method` is then empty), in the reverse
     /// order of `Router.interceptors`, after the handler returned and before the
     /// status is written. `c.status`, `c.status_message`, `c.service`,
-    /// `c.method`, `c.messages_received` and `c.messages_sent` are final; it
+    /// `c.method`, `c.messages_received` and `c.messages_sent` are final. Sent
+    /// means handed to the connection: the only reply of a unary or
+    /// client-streaming method leaves together with the status, so a client that
+    /// is gone by then does not show here (`c.status` is OK, as far as the server
+    /// knows). It
     /// cannot change the status (that is `before`'s job). A hook that blocks
     /// holds the connection's task, as a handler does.
     after: ?*const fn (ctx: ?*anyopaque, c: *Call) void = null,
@@ -714,7 +718,8 @@ pub const Call = struct {
     /// follows, which is the point: a handler that wants the client to see
     /// initial metadata before the first message has to say so.
     pub fn sendInitialMetadata(c: *Call) CallError!void {
-        return c.commitHead();
+        try c.commitHead();
+        c.rw.commitHead() catch return c.writeDied();
     }
 
     /// Advertise trailing-metadata field names. Must precede the first

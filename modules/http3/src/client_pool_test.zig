@@ -25,6 +25,10 @@ const Engine = struct {
     left: [4]bool = @splat(false),
     n: usize = 0,
     signs: u32 = 0,
+    /// Of `Sign.up` and `Sign.useless`.
+    serves: u16 = 0,
+    useless: [4]u16 = undefined,
+    fails: usize = 0,
 
     pub const Carrier = SocketModel;
 
@@ -49,9 +53,19 @@ const Engine = struct {
         return e.time;
     }
 
-    fn sign(ctx: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {
+    fn sign(ctx: *anyopaque, _: *const exchange.Route, what: exchange.Sign) void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
-        e.signs += 1;
+        switch (what) {
+            .up => |address| {
+                e.signs += 1;
+                if (address) |a| e.serves = a.getPort();
+            },
+            .answered => e.signs += 1,
+            .useless => |a| {
+                e.useless[e.fails] = a.getPort();
+                e.fails += 1;
+            },
+        }
     }
 
     /// The handshake of the connection `i` is over, and it has its turn.
@@ -94,6 +108,10 @@ fn deaf(_: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {}
 
 /// A GET that is in the mailbox.
 fn ask(p: *Pool, early_ok: bool) !*Exchange {
+    return askAt(p, "a:443>a:443", early_ok);
+}
+
+fn askAt(p: *Pool, key: []const u8, early_ok: bool) !*Exchange {
     const fields = try gpa.dupe(@typeInfo(@FieldType(Exchange, "fields")).pointer.child, &.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
@@ -105,7 +123,7 @@ fn ask(p: *Pool, early_ok: bool) !*Exchange {
     x.* = .{
         .gpa = gpa,
         .io = testing.io,
-        .route = .{ .key = "a:443>a:443", .name_len = 1, .name_port = 443, .port = 443 },
+        .route = .{ .key = key, .name_len = 1, .name_port = 443, .port = 443 },
         .fields = fields,
         .early_ok = early_ok,
     };
@@ -272,4 +290,124 @@ test "who asked has left: the other addresses are tried all the same, but not in
     }
     try testing.expectEqual(2, e.n);
     try testing.expectEqual(0, p.origins.items.len);
+}
+
+test "attempts nobody waits for make room for a request that waits, and take none back" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 2, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const left = try ask(&p, false);
+    p.look();
+    try located(&p, left, &.{ 1, 2, 3 });
+    e.time += 250 * std.time.ns_per_ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    left.drop();
+    p.look();
+
+    const x = try askAt(&p, "b:443>b:443", false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{9});
+    // The one that has tried for longest, and that one alone.
+    try testing.expect(e.places[0].retired and !e.places[1].retired);
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    // The place is not for the third address of the first origin.
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 9 }, e.ports[0..e.n]);
+    try testing.expectEqual(.dialing, x.stage);
+    e.up(&p, 2);
+    try testing.expectEqual(.sent, x.stage);
+}
+
+test "an attempt for nobody that fails leaves its place to a request that waits" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 1, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const left = try ask(&p, false);
+    p.look();
+    try located(&p, left, &.{ 1, 2 });
+    const x = try askAt(&p, "b:443>b:443", false);
+    defer x.drop();
+    p.look();
+    // Somebody waits for both, so nobody has to go.
+    try located(&p, x, &.{9});
+    try testing.expectEqual(.held, x.stage);
+    try testing.expect(!e.places[0].retired);
+    left.drop();
+    p.look();
+    e.places[0].cause = .unknown;
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{ 1, 9 }, e.ports[0..e.n]);
+}
+
+test "what is said of addresses: who failed, and who serves; nothing of those that were slower" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{ 1, 2, 3, 4 });
+    // The next one begins at once.
+    e.places[0].cause = .unknown;
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{1}, e.useless[0..e.fails]);
+    for (1..3) |i| {
+        e.time += 250 * std.time.ns_per_ms;
+        _ = p.drive(e.places[i], e.time);
+    }
+    try testing.expectEqual(4, e.n);
+    e.up(&p, 2);
+    try testing.expectEqual(3, e.serves);
+    // Given up, and up in the same moment; and one that never was.
+    e.up(&p, 1);
+    try testing.expectEqual(3, e.serves);
+    e.gone(&p, 3);
+    try testing.expectEqual(1, e.fails);
+}
+
+test "attempts in the way of a request that is held already go when the last one who waited for them leaves" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 2, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const left = try ask(&p, false);
+    const stays = try ask(&p, false);
+    p.look();
+    try located(&p, left, &.{ 1, 2, 3 });
+    e.time += 250 * std.time.ns_per_ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    const x = try askAt(&p, "b:443>b:443", false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{9});
+    try testing.expectEqual(.held, x.stage);
+    left.drop();
+    p.look();
+    try testing.expect(!e.places[0].retired and !e.places[1].retired);
+    stays.drop();
+    p.look();
+    try testing.expect(e.places[0].retired and !e.places[1].retired);
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 9 }, e.ports[0..e.n]);
+}
+
+test "an address on trial has no ticket, and those behind it have" {
+    for ([_]bool{ false, true }) |trial| {
+        var e: Engine = .{ .early = .none };
+        var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+        defer e.end(&p);
+        const x = try ask(&p, false);
+        defer x.drop();
+        p.look();
+        x.trial = trial;
+        try located(&p, x, &.{ 1, 2 });
+        e.time += 250 * std.time.ns_per_ms;
+        _ = p.drive(e.places[0], e.time);
+        try testing.expectEqual(2, e.n);
+        try testing.expectEqual(trial, e.places[0].no_ticket);
+        try testing.expect(!e.places[1].no_ticket);
+    }
 }

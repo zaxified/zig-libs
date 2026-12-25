@@ -813,7 +813,7 @@ pub const Events = struct {
             // Not again at once when this one fails in some way.
             st.next_check_ms = at +| self.options.check_interval_ms;
             const age: ?u64 = if (st.floor_ms) |f| std.math.lossyCast(u64, wall -| f) else null;
-            switch (try self.runCheck(arena, s.type, &s.who, st.cursor, @min(st.ask, self.options.default_poll_events), age)) {
+            switch (try self.runCheck(arena, s.type, &s.who, st.cursor, @min(st.ask, self.options.default_poll_events), self.options.default_poll_events, age)) {
                 .page => |page| try self.sendPage(arena, s, w, page, at),
                 .refused => |pe| switch (pe.code) {
                     code.forbidden, code.not_found, code.unsupported => {
@@ -904,7 +904,7 @@ pub const Events = struct {
 
         var out: std.ArrayList([]const u8) = .empty;
         if (t.def.check != null) {
-            const got = switch (try self.runCheck(arena, t, &req.who, req.cursor, max_events, req.max_age_ms)) {
+            const got = switch (try self.runCheck(arena, t, &req.who, req.cursor, max_events, max_events, req.max_age_ms)) {
                 .refused => |pe| return .{ .refused = pe },
                 .page => |p| p,
             };
@@ -973,7 +973,7 @@ pub const Events = struct {
             if (!st.write(out, try activeLine(arena, st, cursor, start.truncated), at)) return error.WriteFailed;
             _ = try self.pump(arena, s, out, at);
         } else {
-            const got = switch (try self.runCheck(arena, req.type, &req.who, req.cursor, self.options.default_poll_events, req.max_age_ms)) {
+            const got = switch (try self.runCheck(arena, req.type, &req.who, req.cursor, self.options.default_poll_events, self.options.default_poll_events, req.max_age_ms)) {
                 .refused => |pe| {
                     self.dropSub(self.subs.items.len - 1);
                     return pe;
@@ -1331,9 +1331,9 @@ pub const Events = struct {
                 return;
             }
             const cursor = if (k == page.events.len) page.cursor else st.cursor;
+            const line = try eventLine(arena, s.type.def.name, o, cursor, st.id_json);
             // Before the write: once an event is sent, that must not get lost.
             const sent_id = try self.gpa.dupe(u8, o.id);
-            const line = try eventLine(arena, s.type.def.name, o, cursor, st.id_json);
             self.work += line.len;
             if (!st.write(w, line, at)) {
                 self.gpa.free(sent_id);
@@ -1403,7 +1403,11 @@ pub const Events = struct {
         next_poll_ms: ?u32,
     };
 
-    fn runCheck(self: *Events, arena: std.mem.Allocator, t: *Type, who: *const Subscriber, cursor: ?[]const u8, max_events: usize, max_age_ms: ?u64) error{OutOfMemory}!union(enum) { page: Checked, refused: ProtocolError } {
+    /// `max_events` is what the hook is told, more than `limit` is an error. They
+    /// differ for a stream that asks for a part of a page (`Stream.ask`): a hook
+    /// with pages of one size, no larger than `Options.default_poll_events`, must
+    /// not fail only once a client is slow.
+    fn runCheck(self: *Events, arena: std.mem.Allocator, t: *Type, who: *const Subscriber, cursor: ?[]const u8, max_events: usize, limit: usize, max_age_ms: ?u64) error{OutOfMemory}!union(enum) { page: Checked, refused: ProtocolError } {
         var c: Check = .{ .arena = arena, .subscriber = who, .cursor = cursor, .max_events = max_events, .max_age_ms = max_age_ms };
         const ok = t.def.check.?(t.def.ctx, &c);
         self.work += check_work;
@@ -1414,7 +1418,7 @@ pub const Events = struct {
             return .{ .refused = internalError("Event check returned no valid cursor") };
         // "Start from now": a position and no events.
         if (cursor == null) return .{ .page = .{ .events = &.{}, .cursor = c.next, .truncated = false, .has_more = false, .next_poll_ms = c.next_poll_ms } };
-        if (c.events.items.len > max_events) return .{ .refused = internalError("Event check returned too many events") };
+        if (c.events.items.len > limit) return .{ .refused = internalError("Event check returned too many events") };
         const floor: i64 = if (max_age_ms) |age| self.timeOf(.wall) -| std.math.lossyCast(i64, age) else std.math.minInt(i64);
         var kept: std.ArrayList(Occurrence) = .empty;
         var truncated = c.truncated;

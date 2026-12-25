@@ -40,6 +40,7 @@ const Driver = struct {
             tls.host = .no_verification;
             tls.server_name = name;
         } else tls.host = .{ .explicit = name };
+        if (place.no_ticket) tls.session_cache = null;
         d.worker().connect(.{ .remote = address, .tls = &tls, .config = &e.config }, place) catch |err| return switch (err) {
             error.TooMany => error.TooMany,
             error.Closing => error.Closing,

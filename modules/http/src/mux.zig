@@ -1655,8 +1655,8 @@ pub fn Mux(comptime Session: type) type {
             // coming, and the framer's memory dies with `serveJob`'s frame.
             rw.flush() catch return false;
             if (f.dead) return false;
-            // A response that never produced a byte never produced a head
-            // either; there is nothing on the wire to keep open.
+            // A response that never produced a byte, nor was committed, has
+            // no head; there is nothing on the wire to keep open.
             if (!f.headers_sent) return false;
             s.gate.lock();
             defer s.gate.unlock();
@@ -2226,7 +2226,9 @@ pub fn Mux(comptime Session: type) type {
         /// BYTE-IDENTICALLY to the old staging path — HEADERS, then one DATA frame
         /// carrying END_STREAM — while a longer one streams:
         ///   * the response HEADERS frame is withheld until either the first body
-        ///     octet (it then goes out **without** END_STREAM) or `finish` (it then
+        ///     octet or a `commitHead` (it then goes out **without** END_STREAM,
+        ///     which gets an empty DATA frame if no body follows, after a HEAD, 204
+        ///     or 304 too) or `finish` (it then
         ///     carries END_STREAM, when there is neither body nor trailer section);
         ///   * up to `hold_cap` body octets are withheld, so END_STREAM can ride the
         ///     final DATA frame rather than needing an empty one behind it (§8.1).
@@ -2253,12 +2255,13 @@ pub fn Mux(comptime Session: type) type {
             /// Parsed response fields, waiting for `sendHead`.
             fields: std.ArrayList(hpack.Field) = .empty,
             headers_sent: bool = false,
+            /// `ResponseWriter.commitHead`: a flush sends the head without a body.
+            committed: bool = false,
             /// The staged response uses chunked framing (declared trailers, gzip, or
             /// a body that outgrew the `ResponseWriter` buffer).
             chunked: bool = false,
             /// Body octets withheld so END_STREAM can ride the last DATA frame.
             held: std.ArrayList(u8) = .empty,
-            data_sent: bool = false,
             /// The request is an extended CONNECT; `tunnel`: the handler took it.
             asks_tunnel: bool,
             tunnel: bool = false,
@@ -2301,7 +2304,12 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .tunnel = sinkTunnel, .cut = sinkCut };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .cut = sinkCut };
+            }
+
+            fn sinkCommit(ctx: *anyopaque) void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                f.committed = true;
             }
 
             /// The head that comes next opens the tunnel. The flush behind it sends it.
@@ -2420,12 +2428,17 @@ pub fn Mux(comptime Session: type) type {
             fn flushFn(w: *Writer) Writer.Error!void {
                 const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
                 try Writer.defaultFlush(w);
-                if (f.tunnel and !f.headers_sent) {
+                // Without a body octet so far. A mere flush has no head to send then:
+                // nothing is lost if the response turns into an error yet.
+                if ((f.tunnel or f.committed) and !f.headers_sent) {
                     if (f.dead) return error.WriteFailed;
+                    std.debug.assert(f.head_done);
                     try f.sendHead(false);
-                    f.s.gate.lock();
-                    defer f.s.gate.unlock();
-                    f.s.tunnelOpened(f.id);
+                    if (f.tunnel) {
+                        f.s.gate.lock();
+                        defer f.s.gate.unlock();
+                        f.s.tunnelOpened(f.id);
+                    }
                 }
                 if (f.held.items.len != 0) {
                     try f.emit(f.held.items, false);
@@ -2624,7 +2637,6 @@ pub fn Mux(comptime Session: type) type {
                     switch (taken) {
                         .some => |n| {
                             off += n;
-                            f.data_sent = true;
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
                         .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
@@ -2685,13 +2697,15 @@ pub fn Mux(comptime Session: type) type {
                     return respondError(f.s, f.id, 500);
                 }
                 const has_trailers = f.trailers.items.len != 0;
+                var ended = false;
                 if (!f.headers_sent) {
-                    f.sendHead(f.held.items.len == 0 and !has_trailers) catch return f.disp;
+                    ended = f.held.items.len == 0 and !has_trailers;
+                    f.sendHead(ended) catch return f.disp;
                 }
                 if (f.held.items.len != 0) {
                     f.emit(f.held.items, !has_trailers) catch return f.disp;
                     f.held.clearRetainingCapacity();
-                } else if (!has_trailers and (f.data_sent or f.tunnel)) {
+                } else if (!has_trailers and !ended) {
                     f.emit("", true) catch return f.disp;
                 }
                 if (has_trailers) {
