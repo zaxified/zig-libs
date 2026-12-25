@@ -700,7 +700,8 @@ bash modules/enip/tools/opener.sh >/tmp/enip-opener.log 2>&1 \
 else not_needed enip; fi
 # matrix-crypto's homeserver (tuwunel, release binary + sha256) and matrix-sdk-crypto's
 # program (cargo, committed Cargo.lock); kept between runs by its marker, like Pebble.
-if needs matrix-crypto || needs matrix-client; then  # matrix-client: tuwunel for its OAuth 2.0 run
+# matrix-client needs tuwunel too, for its OAuth 2.0 run.
+if needs matrix-crypto matrix-client; then
 bash modules/matrix-crypto/tools/peers.sh >/tmp/matrix-peers.log 2>&1 \
     && echo "tuwunel, crypto-oracle (matrix-crypto peers): OK" \
     || { echo "tuwunel, crypto-oracle (matrix-crypto peers): failed"; tail -20 /tmp/matrix-peers.log; }
