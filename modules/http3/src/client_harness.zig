@@ -26,6 +26,28 @@ const ResponseWriter = http.Server.ResponseWriter;
 /// The server's certificate signs itself.
 pub const plain: client.Options = .{ .mode = .http3_only, .tls = .{ .trust = .self_signed } };
 
+/// `testing.io` for a client, whose names have addresses of IPv4 alone. The servers of these tests listen there, and
+/// "localhost" has "::1" in front: each new connection would first wait a quarter of a second for that one, and give it its
+/// ticket. What several addresses do is in `client_pool_test`.
+pub fn v4() std.Io {
+    const S = struct {
+        var vtable: std.Io.VTable = undefined;
+        var made: std.atomic.Value(u8) = .init(0);
+
+        fn lookup(ctx: ?*anyopaque, name: std.Io.net.HostName, results: *std.Io.Queue(std.Io.net.HostName.LookupResult), o: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+            var only = o;
+            only.family = .ip4;
+            return io.vtable.netLookup(ctx, name, results, only);
+        }
+    };
+    // Tests run one after another, and it is the same each time.
+    if (S.made.swap(1, .acq_rel) == 0) {
+        S.vtable = io.vtable.*;
+        S.vtable.netLookup = S.lookup;
+    }
+    return .{ .userdata = io.userdata, .vtable = &S.vtable };
+}
+
 /// What a handler and its test tell each other.
 pub const Site = struct {
     /// Handlers that wait go on.
@@ -103,6 +125,12 @@ pub const Site = struct {
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
         }
+        if (is(path, "/hints")) {
+            try rw.sendInterim(103, &.{ .{ .name = "link", .value = "</a.css>" }, .{ .name = "link", .value = "</b.css>" } });
+            try rw.sendInterim(102, &.{});
+            s.wait();
+            return rw.writeAll("done");
+        }
         if (is(path, "/refuse")) {
             // No body before a tunnel is taken, as over HTTP/1.1, and no waiting for one.
             var buf: [8]u8 = undefined;
@@ -144,7 +172,7 @@ pub const Rig = struct {
         if (tweak) |f| f(&o);
         try h.begin(&r.server, gpa, o);
         errdefer r.server.deinit();
-        try r.h3.init(gpa, io, options);
+        try r.h3.init(gpa, v4(), options);
         r.http = .init(io, gpa, with(outer, &r.h3));
     }
 

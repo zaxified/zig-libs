@@ -37,7 +37,7 @@ test "a server's streams of a reserved type: seven beside its control stream, re
     try script.init(Greasing.on);
     defer script.deinit();
     var h3: client.Client = undefined;
-    try h3.init(gpa, io, ch.plain);
+    try h3.init(gpa, ch.v4(), ch.plain);
     defer h3.deinit();
     var c: http.Client = .init(io, gpa, Rig.with(.{}, &h3));
     defer c.deinit();

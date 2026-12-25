@@ -60,7 +60,7 @@ fn run(comptime then: Then, comptime want: ?[]const u8) !void {
     try script.init(server(then));
     defer script.deinit();
     var h3: client.Client = undefined;
-    try h3.init(gpa, io, ch.plain);
+    try h3.init(gpa, ch.v4(), ch.plain);
     defer h3.deinit();
     var c: http.Client = .init(io, gpa, Rig.with(.{}, &h3));
     defer c.deinit();

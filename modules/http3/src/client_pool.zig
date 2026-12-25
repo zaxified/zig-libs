@@ -7,8 +7,8 @@
 //! has `drive` called for that connection, `connect(*E, *Place, Address) ConnectError!void`, which fills in
 //! `Place.carrier` and `Place.link`, and `now(*E) u64`.
 //!
-//! One connection for each `Route.key`. Of several addresses the first that answers wins: the next one is tried
-//! after a quarter of a second, or at once when one has failed.
+//! One connection for each `Route.key`. Of several addresses the first that is up wins, and the attempts at the others end:
+//! the next one is tried after a quarter of a second, or at once when one has failed. In which order: `client_addresses.zig`.
 
 const std = @import("std");
 const session = @import("session.zig");
@@ -277,6 +277,8 @@ pub fn Pool(comptime E: type) type {
             for (p.places.items) |pl| if (pl.origin == o and !pl.up) pl.link.wake();
         }
 
+        /// The next address. All of them have their turn, also when who asked has left meanwhile: he is over TCP by now,
+        /// and only a connection that comes up says that HTTP/3 may be used again.
         fn dial(p: *Self, o: *Origin) void {
             o.next_dial = null;
             while (true) {
@@ -285,7 +287,10 @@ pub fn Pool(comptime E: type) type {
                     if (o.dialing == 0) p.giveUp(o, o.last_error);
                     return;
                 }
-                if (p.places.items.len >= p.settings.connections) return p.stall(o);
+                if (p.places.items.len >= p.settings.connections) {
+                    // For nobody, nothing is taken from others.
+                    return if (p.needed(o)) p.stall(o) else p.giveUp(o, o.last_error);
+                }
                 const at = o.at;
                 p.connect(o, &o.addresses[at]) catch |err| switch (err) {
                     error.Unreachable => {
@@ -411,13 +416,18 @@ pub fn Pool(comptime E: type) type {
                 o.at = 0;
                 o.next_dial = null;
                 o.last_error = error.ConnectFailed;
-                // Another one was faster than the connections they went early with.
-                for (p.places.items) |other| if (other.origin == o and !other.up and other.streams.items.len != 0) {
+                // The others were slower (RFC 8305 section 5). They end at their next turn, and nobody is told of it: that
+                // an address is slow, or that nobody is there, is no word about the server.
+                for (p.places.items) |other| if (other.origin == o and !other.up) {
                     p.takeBack(other, .cancel);
+                    other.retired = true;
                     other.link.wake();
                 };
                 tell(o, .connected);
-            } else pl.retired = true;
+            } else {
+                // Its end was decided in the moment in which it came up.
+                pl.retired = true;
+            }
             // Else they are taken back in a moment, by `early_data_rejected`.
             if (early) for (pl.streams.items) |x| {
                 x.acquire();
@@ -447,8 +457,9 @@ pub fn Pool(comptime E: type) type {
             if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
             if (!pl.up) {
                 o.dialing -= 1;
-                // Somebody who is not who he should be says more than another address where nobody is.
-                if (o.last_error != error.TlsFailed) o.last_error = err;
+                // Somebody who is not who he should be says more than another address where nobody is. When another one is
+                // up, neither is a reason for what comes later.
+                if (o.current == null and o.last_error != error.TlsFailed) o.last_error = err;
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
                 // Whoever waits behind another connection that is up has nothing to do with this one.
@@ -458,7 +469,7 @@ pub fn Pool(comptime E: type) type {
             const was_up = pl.up;
             p.gpa.destroy(pl);
             // The next address at once, whoever else is still being tried.
-            if (!was_up and o.current == null and o.waiting.items.len != 0) p.dial(o) else p.pump(o);
+            if (!was_up and o.current == null) p.dial(o) else p.pump(o);
             p.tidy(o);
             if (p.stalled) p.unstall();
         }
@@ -494,7 +505,7 @@ pub fn Pool(comptime E: type) type {
             const o = pl.origin;
             if (!pl.up) if (o.next_dial) |at| if (now >= at) {
                 o.next_dial = null;
-                if (o.current == null and p.needed(o)) p.dial(o);
+                if (o.current == null) p.dial(o);
             };
             for (0..max_rounds) |_| {
                 var any = p.listen(pl, now);
@@ -715,9 +726,18 @@ pub fn Pool(comptime E: type) type {
             // The session has checked it: three digits, in front.
             const status = std.fmt.parseInt(u16, fields.fields[0].value, 10) catch unreachable;
             if (status < 200) {
-                fields.deinit(p.gpa);
                 x.interim_heads += 1;
-                if (x.interim_heads > max_interim_heads) p.abort(pl, x, error.MalformedResponse);
+                if (x.interim_heads <= max_interim_heads and x.wants_interims) {
+                    x.acquire();
+                    defer x.release();
+                    if (x.interims.append(p.gpa, fields)) {
+                        x.ring();
+                        return;
+                    } else |_| {}
+                }
+                fields.deinit(p.gpa);
+                if (x.interim_heads > max_interim_heads) return p.abort(pl, x, error.MalformedResponse);
+                if (x.wants_interims) p.abort(pl, x, error.OutOfMemory);
                 return;
             }
             var length: u64 = x.buffer;

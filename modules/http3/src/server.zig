@@ -69,6 +69,9 @@ pub fn connectionOf(req: *const http.Server.Request) ?*anyopaque {
     return (req.h2_live orelse return null).ctx;
 }
 
+/// Stands for "yes" in `Options.gzip_scratch`. There is nothing: whoever looks ends the process, and does not share it.
+const no_scratch: *http.gzip.Scratch = @ptrFromInt(@alignOf(http.gzip.Scratch));
+
 /// The first fields are those of every protocol; what they do is written at `http.h2_server.Options`.
 pub const Options = struct {
     handler: http.Server.Handler,
@@ -84,6 +87,7 @@ pub const Options = struct {
     max_body_bytes: ?u64 = 1 << 20,
     response_buffer_size: usize = 4 * 1024,
     compression: ?http.gzip.Compression = null,
+    /// Not needed: every response that is compressed brings its own, since several run at once. `http.mux` has the field.
     gzip_scratch: ?*http.gzip.Scratch = null,
     encoder_provider: ?http.Server.EncoderProvider = null,
     max_decompressed_request_bytes: u64 = 0,
@@ -326,6 +330,9 @@ pub fn ServerConnection(comptime T: type) type {
             // The core looks at them when it takes the first request. A 431 may go out before that.
             c.opts.server_name = mux.usableValue(options.server_name);
             c.opts.alt_svc = mux.usableValue(options.alt_svc);
+            // The core compresses only when this is there, and with a dispatcher, which is always here, it never looks at what it
+            // points to: that would be shared by all handlers.
+            if (options.gzip_scratch == null) c.opts.gzip_scratch = no_scratch;
         }
 
         /// Returns when no handler runs any more; after `Turn.done` that is at once.

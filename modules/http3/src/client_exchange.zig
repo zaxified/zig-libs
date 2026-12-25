@@ -99,9 +99,12 @@ pub const Mailbox = struct {
 
 /// Where a request goes.
 pub const Route = struct {
-    /// "name:port>host:port", lower case. Requests with the same one share a connection.
+    /// "name:port>host:port", lower case, and what `client_addresses.Pin` adds. Requests with the same one share a
+    /// connection.
     key: []const u8,
     name_len: u16,
+    /// Octets at the end of `key`: the addresses the caller gave. 0: he gave none, and the name is looked up.
+    pin_len: u16 = 0,
     /// Of the origin.
     name_port: u16,
     /// To connect to.
@@ -115,7 +118,7 @@ pub const Route = struct {
     /// Whose addresses are asked for: the origin's, or an alternative's (RFC 7838).
     pub fn host(r: *const Route) []const u8 {
         const at = std.mem.findScalarPos(u8, r.key, r.name_len, '>').? + 1;
-        return r.key[at..std.mem.findScalarLast(u8, r.key, ':').?];
+        return r.key[at..std.mem.findScalarLast(u8, r.key[0 .. r.key.len - r.pin_len], ':').?];
     }
 };
 
@@ -166,6 +169,8 @@ pub const Exchange = struct {
     early_ok: bool = false,
     /// What went through its memory is zeroed.
     wipe: bool = false,
+    /// The caller wants the interim answers, too.
+    wants_interims: bool = false,
     /// The largest buffer for the body of the answer.
     buffer: u32 = 64 << 10,
 
@@ -189,6 +194,8 @@ pub const Exchange = struct {
     up_closed: bool = false,
     status: u16 = 0,
     head: ?HeaderList = null,
+    /// Those the caller has not taken yet. All of them came before `head`.
+    interims: std.ArrayList(HeaderList) = .empty,
     down: Ring = .{},
     /// What came whole together with the end of the connection, behind `down`.
     rest: std.ArrayList(u8) = .empty,
@@ -247,6 +254,8 @@ pub const Exchange = struct {
         }
         gpa.free(x.fields);
         if (x.head) |*h| h.deinit(gpa);
+        for (x.interims.items) |*h| h.deinit(gpa);
+        x.interims.deinit(gpa);
         if (x.trailers) |*t| t.deinit(gpa);
         gpa.destroy(x);
     }
@@ -562,4 +571,12 @@ test Ring {
     try testing.expectEqual(0, r.len);
     const none: Ring = .{};
     try testing.expectEqual(0, none.readable().len + none.writable().len);
+}
+
+test "interim responses nobody took go with the exchange" {
+    const gpa = std.testing.allocator;
+    const x = try gpa.create(Exchange);
+    x.* = .{ .gpa = gpa, .io = std.testing.io, .refs = .init(1) };
+    for (0..2) |_| try x.interims.append(gpa, .{ .fields = try gpa.alloc(Field, 1), .storage = try gpa.alloc(u8, 3) });
+    x.unref();
 }

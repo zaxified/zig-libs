@@ -39,7 +39,7 @@ const Pair = struct {
         p.* = .{};
         try p.script.initTls(on, tls);
         errdefer p.script.deinit();
-        try p.h3.init(gpa, io, options);
+        try p.h3.init(gpa, ch.v4(), options);
         p.http = .init(io, gpa, Rig.with(outer, &p.h3));
     }
 
@@ -379,7 +379,7 @@ test "nobody there, and somebody else there" {
     var deaf = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
     defer deaf.close(io);
     var h3: client.Client = undefined;
-    try h3.init(gpa, io, ch.plain);
+    try h3.init(gpa, ch.v4(), ch.plain);
     defer h3.deinit();
     var hc: http.Client = .init(io, gpa, Rig.with(.{ .connect_timeout_ms = 150 }, &h3));
     defer hc.deinit();
@@ -392,7 +392,7 @@ test "nobody there, and somebody else there" {
         var o = ch.plain;
         o.connections.handshake_ms = 3_600_000;
         var far: client.Client = undefined;
-        try far.init(gpa, io, o);
+        try far.init(gpa, ch.v4(), o);
         defer far.deinit();
         var c: http.Client = .init(io, gpa, Rig.with(.{ .connect_timeout_ms = 0 }, &far));
         defer c.deinit();
@@ -414,7 +414,7 @@ test "nobody there, and somebody else there" {
     for ([_]client.Options.Trust{ .insecure, .self_signed }) |trust| {
         o.tls.trust = trust;
         var other: client.Client = undefined;
-        try other.init(gpa, io, o);
+        try other.init(gpa, ch.v4(), o);
         defer other.deinit();
         var c: http.Client = .init(io, gpa, Rig.with(.{}, &other));
         defer c.deinit();
@@ -520,7 +520,7 @@ test "requests that may not wait any more are told so" {
     for ([_]*Aside{ &first, &second, &third }) |a| {
         if (a.join()) |_| return error.TestUnexpectedResult else |_| {}
     }
-    try p.h3.init(gpa, io, o);
+    try p.h3.init(gpa, ch.v4(), o);
 }
 
 test "the end of the client: requests under way fail, an open response gives what it has and may be closed later" {
@@ -705,7 +705,7 @@ test "a client that ends while a request waits behind a connection that takes no
     }.f);
     p.h3.deinit();
     try testing.expectError(error.ConnectionClosed, one.join());
-    try p.h3.init(gpa, io, ch.plain);
+    try p.h3.init(gpa, ch.v4(), ch.plain);
 }
 
 test "a ticket brings the client back without a certificate, and early if it may" {
@@ -834,9 +834,9 @@ test "what cannot be is refused at the start, and http3_only has no other way" {
         var o = ch.plain;
         o.connections.max = 0;
         break :blk o;
-    } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, io, o));
+    } }) |o| try testing.expectError(error.InvalidOptions, h3.init(gpa, ch.v4(), o));
 
-    try h3.init(gpa, io, ch.plain);
+    try h3.init(gpa, ch.v4(), ch.plain);
     defer h3.deinit();
     var hc: http.Client = .init(io, gpa, Rig.with(.{ .proxy = .{ .https = "http://127.0.0.1:1", .no_proxy = "-.invalid" } }, &h3));
     defer hc.deinit();

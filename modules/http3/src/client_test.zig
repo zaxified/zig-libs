@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const http = @import("http");
+const transport = @import("transport.zig");
 const serve = @import("serve.zig");
 const client = @import("client.zig");
 const h = @import("serve_harness.zig");
@@ -168,6 +169,84 @@ test "interim responses are passed over, the body comes as it is sent, and the t
     try testing.expectEqual(null, res.trailer("x-other"));
 }
 
+/// Writes down what it is told.
+const Told = struct {
+    buf: [600]u8 = undefined,
+    len: usize = 0,
+    calls: u32 = 0,
+    /// Opened at the second one.
+    gate: ?*std.atomic.Value(bool) = null,
+
+    fn hook(t: *Told) http.Client.Interim {
+        return .{ .ctx = t, .received = received };
+    }
+
+    fn received(ctx: ?*anyopaque, head: *const http.h1.ResponseHead) void {
+        const t: *Told = @ptrCast(@alignCast(ctx.?));
+        var w: std.Io.Writer = .fixed(t.buf[t.len..]);
+        w.print("{d} {s};", .{ head.status, head.reason }) catch unreachable;
+        var it = head.iterate();
+        while (it.next()) |f| w.print("{s}={s};", .{ f.name, f.value }) catch unreachable;
+        t.len += w.end;
+        t.calls += 1;
+        if (t.calls == 2) if (t.gate) |g| g.store(true, .release);
+    }
+};
+
+test "interim responses reach who wants them, before the answer is there" {
+    var r: Rig = undefined;
+    // The handler goes on when both are here. Without them the request would end with its time.
+    try r.init(ch.plain, .{ .total_timeout_ms = 20_000 }, null);
+    defer r.deinit();
+    for ([_]?[]const u8{ null, "body" }) |body| {
+        var told: Told = .{ .gate = &r.site.open };
+        r.site.open.store(false, .release);
+        var res = try r.http.request(if (body == null) .get else .post, r.url("/hints"), .{ .interim = told.hook(), .body = body });
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        const got = try res.readAllAlloc(gpa, 100);
+        defer gpa.free(got);
+        try testing.expectEqualStrings("done", got);
+        try testing.expectEqualStrings("103 Early Hints;link=</a.css>;link=</b.css>;102 Processing;", told.buf[0..told.len]);
+    }
+}
+
+test "a server that sends interim responses without end is refused after eight, and those are told" {
+    const S = struct {
+        var n: u32 = 0;
+        fn on(p: *ch.Script.Peer, id: transport.StreamId, _: u32) void {
+            for (0..n) |_| p.head(id, "103", false);
+            p.say(id, "200", "ok");
+        }
+    };
+    for ([_]u32{ 0, 1, 8, 9 }) |n| for ([_]bool{ true, false }) |wants| {
+        errdefer std.debug.print("{d} of them, wanted: {}\n", .{ n, wants });
+        S.n = n;
+        var s: ch.Script = undefined;
+        try s.init(S.on);
+        defer s.deinit();
+        var h3: client.Client = undefined;
+        try h3.init(gpa, ch.v4(), ch.plain);
+        defer h3.deinit();
+        var c: http.Client = .init(io, gpa, Rig.with(.{}, &h3));
+        defer c.deinit();
+        var told: Told = .{};
+        var buf: [96]u8 = undefined;
+        const got = c.request(.get, ch.urlOf(&buf, s.port(), "/"), .{ .interim = if (wants) told.hook() else null });
+        if (got) |ok| {
+            var res = ok;
+            defer res.deinit();
+            try testing.expect(n <= 8);
+            try testing.expectEqual(200, res.status);
+        } else |err| {
+            try testing.expect(n > 8);
+            try testing.expectEqual(error.MalformedResponse, err);
+        }
+        // As over TCP: the first eight are told, also when the request fails behind them.
+        try testing.expectEqual(if (wants) @min(n, 8) else 0, told.calls);
+    };
+}
+
 test "a body whose reader fails is the caller's error, and the server never takes it for whole" {
     var r: Rig = undefined;
     try r.init(narrow, .{}, null);
@@ -227,10 +306,9 @@ test "redirects and cookies are those of http.Client" {
 test "gzip is asked for and undone as over TCP" {
     var r: Rig = undefined;
     try r.init(ch.plain, .{ .decompress = .gzip(1 << 20) }, struct {
-        var scratch: http.gzip.Scratch = undefined;
         fn f(o: *serve.Options) void {
+            // Alone, as for `http.Server`.
             o.http.compression = .{};
-            o.http.gzip_scratch = &scratch;
         }
     }.f);
     defer r.deinit();
