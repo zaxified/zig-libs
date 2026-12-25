@@ -154,6 +154,14 @@ const Via = enum {
     }
 };
 
+/// The file "much": `len` octets that nobody looks at, so it has only holes and
+/// costs the disk nothing.
+pub fn holes(io: std.Io, dir: std.Io.Dir, len: u64) !void {
+    const f = try dir.createFile(io, "much", .{});
+    defer f.close(io);
+    try f.setLength(io, len);
+}
+
 test "early answer: over HTTP/1.1 it is the result, though the body could not be sent, and nothing goes out twice" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -163,7 +171,7 @@ test "early answer: over HTTP/1.1 it is the result, though the body could not be
     @memset(much, 'm');
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "much", .data = much });
+    try holes(io, tmp.dir, much.len);
     for (std.enums.values(Via)) |via| for ([_]bool{ false, true }) |warm| for ([_]http.Method{ .post, .put }) |method| {
         if (method == .post and (via == .file or via == .file_plain)) continue;
         errdefer std.debug.print("{t}, pooled {}, {t}\n", .{ via, warm, method });

@@ -80,6 +80,9 @@ const Origin = struct {
 
     fn serve(o: *Origin, s: net.Stream, act: Act) std.Io.Cancelable!void {
         defer s.close(o.io);
+        // What is small leaves at once. Held back for an ACK, the answer of
+        // `early_close` would be thrown away by the close: the body is unread.
+        Server.setTcpNoDelay(s.socket.handle);
         o.talk(s, act) catch return;
     }
 
@@ -259,7 +262,7 @@ test "h2 dialed: an early answer is the result of an upload that could not go on
     for ([_]Origin.Act{ .early, .early_close }) |act| for (std.enums.values(Via)) |via| {
         errdefer std.debug.print("{t} {t}\n", .{ act, via });
         const much = if (act == .early) all[0..300_000] else all;
-        try tmp.dir.writeFile(io, .{ .sub_path = "much", .data = much });
+        if (via == .file) try @import("early_answer_test.zig").holes(io, tmp.dir, much.len);
         var o: Origin = undefined;
         try o.start(io, &.{ act, act });
         defer o.stop();
