@@ -13,6 +13,10 @@
 //!    installed again, tainted, then a stream goes one way and its ACKs back, with a key update and a forged
 //!    packet among them: `receive`, `transmit`, `handleTimeout`, `notice` and `event` whole.
 //!
+//!  * `endpoint` — an endpoint under tainted keys of its caller for tokens and stateless resets: a reset, a
+//!    Retry, the client's answer to it, the same with a spoiled token, and both kinds of token and the
+//!    reset token by themselves, under the key in use and the one before.
+//!
 //! What a key was used on is not secret to the endpoint. `KeyRing.open` says so to memcheck for the
 //! unmasked header and the payload of a packet that authenticated, or every branch of the frame
 //! parser would count. The harness says so for a datagram: it is on the wire.
@@ -27,9 +31,13 @@ const keys = @import("keys.zig");
 const packet = @import("packet.zig");
 const duo = @import("sim/duo.zig");
 const real = @import("sim/real.zig");
+const town = @import("sim/town.zig");
+const endpoint_mod = @import("endpoint.zig");
+const token = @import("token.zig");
+const types = @import("types.zig");
 const memcheck = std.valgrind.memcheck;
 
-const Target = enum { keys, path };
+const Target = enum { keys, path, endpoint };
 var taint = false;
 
 fn hide(bytes: []u8) void {
@@ -127,6 +135,60 @@ fn path() !void {
     d.deinit();
 }
 
+var own_keys: [3]token.Key = undefined;
+
+fn endpoint() !void {
+    for (&own_keys, 0..) |*k, i| std.crypto.hash.sha2.Sha256.hash(&.{ 'k', @intCast(i) }, k, .{});
+    hide(std.mem.asBytes(&own_keys));
+    const cid: types.Cid = .{ .len = 8, .buf = @splat('c') };
+    const from: types.Address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 99 } };
+    var tag: [16]u8 = undefined;
+    token.reset(&tag, &own_keys[2], cid.slice());
+    wire(&tag);
+    for ([_]token.Keys{ .{ .now = &own_keys[0] }, .{ .now = &own_keys[1], .before = &own_keys[0] }, .{ .now = &own_keys[1] } }, 0..) |k, i| {
+        var retry: [token.retry_len]u8 = undefined;
+        token.sealRetry(&retry, &own_keys[0], &@splat(3), &from, &cid, &cid, 1000);
+        wire(&retry);
+        const a = token.verify(&retry, k, &from, &cid, 1001);
+        var new: [token.new_token_len]u8 = undefined;
+        token.sealNewToken(&new, &own_keys[0], &@splat(3), &from, 1000);
+        wire(&new);
+        const b = token.verify(&new, k, &from, &cid, 1001);
+        if ((a == .retry) != (i < 2) or (b == .new_token) != (i < 2)) return error.WrongVerdict;
+    }
+
+    var fixed: std.heap.FixedBufferAllocator = .init(&memory);
+    const gpa = fixed.allocator();
+    const w: *real.World = try .create(gpa);
+    const t = try gpa.create(town.Town);
+    try t.init(gpa, w, .{ .server = .{ .connection = undefined, .server = true, .max_connections = 4, .unix_at_zero = 0, .keys = .{ .token = &own_keys[0], .token_before = &own_keys[1], .reset = &own_keys[2] } } });
+    const e = t.server().e;
+    var reply: [endpoint_mod.max_reply]u8 = undefined;
+    var x: [1500]u8 = @splat(0x41);
+    const client = t.hosts[1].address;
+    var b: endpoint_mod.Batch = .{ .local = t.hosts[0].address, .remote = client, .bytes = x[0..100] };
+    var o = e.receive(t.now, &b, &reply).?.reply;
+    wire(reply[0..o.len]);
+    _ = try t.connect(0, .{});
+    const c = t.hosts[1].workers[0].e.get(t.hosts[1].workers[0].apps[0].handle).?;
+    var len = c.transmit(t.now, &x, 1).?.len;
+    b = .{ .local = t.hosts[0].address, .remote = client, .bytes = x[0..len] };
+    o = e.retry(t.now, e.receive(t.now, &b, &reply).?.incoming, &reply).?;
+    wire(reply[0..o.len]);
+    c.receive(t.now, .{ .local = client, .remote = t.hosts[0].address, .bytes = reply[0..o.len] });
+    len = c.transmit(t.now, &x, 1).?.len;
+    var again = x;
+    b = .{ .local = t.hosts[0].address, .remote = client, .bytes = x[0..len] };
+    const id = e.receive(t.now, &b, &reply).?.incoming;
+    if (e.incoming(id).?.validated != .retry) return error.NotValidated;
+    e.ignore(id);
+    const p = (try packet.parse(again[0..len], .{ .short_dcid_len = 8 })).initial;
+    again[@intFromPtr(p.token.ptr) - @intFromPtr(&again) + 60] ^= 1;
+    b = .{ .local = t.hosts[0].address, .remote = client, .bytes = again[0..len] };
+    if (e.receive(t.now, &b, &reply).? != .reply or e.stats().bad_tokens != 1) return error.ForgeryAccepted;
+    t.deinit();
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
     _ = it.next(); // argv[0]
@@ -139,5 +201,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             for ([_]quic_crypto.Suite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| try oneSuite(fixed.allocator(), suite);
         },
         .path => try path(),
+        .endpoint => try endpoint(),
     }
 }

@@ -5,6 +5,41 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the tests of `quic.Endpoint` compile for 32-bit targets.
+- **2026-12-24** — **Fix**, `quic.Connection` (before its first release): handshake data that waits for the congestion window
+  while nothing of its packet number space is in flight has a probe timer, and goes out as a probe. Before, a server
+  that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,
+  and the handshake ended after `handshake_timeout_ms`. The same for a client whose certificate takes two packets. New:
+  `Recovery.heldBack`, for owners of a `Recovery` to call when `mayTransmit` keeps something back.
+- **2026-12-24** — **Change**, `quic.Endpoint` (before its first release): `rearm` takes a second time, `also`, of what the
+  owner runs over the connection, or null. The earlier of the two is in the endpoint's one deadline.
+- **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release; found by review): 0-RTT packets that arrive before their
+  ClientHello is whole count against `Config.retry_from` with all they may make a handshake hold; before, the datagram
+  that completed the ClientHello had all of them read at once, past both limits. A token from NEW_TOKEN spares a client
+  the Retry and no longer lifts the limit against amplification (RFC 9000 §8.1.4). A Retry is asked before half of the
+  places in `max_connections` are taken by clients that proved nothing. A connection that ends with the client's Finished no
+  longer counts as a handshake. New: `Connection.refuse_early`, `connection.Stats.dropped_early`.
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** two more stack probes of `quic.Endpoint`: the keys it draws when it is made, and
+  the seed it gives a new connection.
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):
+  names and reset tokens whose hashes collide, seeds and nonces that differ, sizes at their limits, what a call
+  allocates while another handshake is measured, the counters. Two checks that said something twice are gone.
+- **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release): a handshake goes on when the group of workers changes in the
+  middle of it. An Initial that names another worker is tried with the keys of a new client, and handed over if they do
+  not fit; before, the worker it arrived at took it for a new client, and a handshake that had lost a packet failed after
+  ten seconds. `Outcome.other_worker` has a `batch` to pass on, with `Batch.handed` set, instead of a `datagram`; new are
+  `Config.trials_per_second` and `Stats.trials`, `untried` and `dropped_handed`.
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the constant-time harness drives an endpoint too: tokens and stateless
+  resets with both keys tainted, no branch on a key, natively and on a CPU without AES instructions.
+- **2026-12-24** — **ADDITIVE:** `quic.Endpoint`: what one UDP socket, or one worker's share of a port, needs around
+  its connections, without I/O. Routing by connection ID, first Destination Connection ID, reset token or address;
+  new clients to `accept`, `refuse`, `retry` or `ignore`; tokens for Retry and NEW_TOKEN, Version Negotiation,
+  stateless resets, each within a rate; connection IDs that name a worker; turns, one deadline, a full socket; bounds
+  for what handshakes hold in memory. The module depends on `keyedhash` and `chachapoly` now.
+- **2026-12-24** — **ADDITIVE:** `connection.Options.versions`: what a server offers, version 1 and 2 as before.
+  An endpoint that speaks only one of them and says so in a Version Negotiation packet needs it: a client that came
+  back after one found the other version in the transport parameters and closed with VERSION_NEGOTIATION_ERROR.
+  `connection.Config.check` is what `init` refuses, for a caller that wants to know before its first connection.
 - **2026-12-23** — **BREAKING** (before the first release): `Connection.finishStream` is `finish`. `init` refuses
   (`InvalidConfig`) numbers of `Config` that no connection can work with; before, `glitch_rate` above 10^9 divided by
   zero at the first useless frame, others were changed silently.

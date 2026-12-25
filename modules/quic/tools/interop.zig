@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `quic.Connection` against quic-go v0.60.0 (`tools/quicgo-peer`), over UDP on the loopback address,
-//! each side in both roles. Needs Go and quic-go in its module cache:
+//! each side in both roles, and `quic.Endpoint` as its server. Needs Go and quic-go in its module cache:
 //!
 //!     (cd modules/quic/tools/quicgo-peer && GOPROXY=off go build -o "$OLDPWD/.zig-cache/interop-quic/quicgo-peer" .)
 //!     zig build interop-quic -- [case…]
@@ -39,6 +39,8 @@ const Case = struct {
     /// We change our key when half has arrived.
     update: bool = false,
     client_cert: bool = false,
+    /// Ours is a server behind `quic.Endpoint`, which speaks these and sends every client a Retry.
+    endpoint: ?[]const quic.connection.Version = null,
     want: Want = .{},
 
     const Want = struct {
@@ -48,6 +50,8 @@ const Case = struct {
         updates: u64 = 0,
         /// The server speaks another version only.
         mismatch: ?quic.connection.Version = null,
+        /// Answers of `quic.Endpoint` that say its versions.
+        negotiations: u64 = 0,
     };
 };
 
@@ -67,6 +71,9 @@ const cases = [_]Case{
     .{ .name = "server-hello-retry", .side = .server, .args = &.{"-p256"} },
     .{ .name = "server-v2", .side = .server, .args = &.{ "-versions", "2" }, .version = .v2 },
     .{ .name = "server-early", .side = .server, .args = &.{"-early"}, .connections = 2, .early = true, .want = .{ .early = true } },
+    .{ .name = "endpoint", .side = .server, .args = &.{ "-requests", "5", "-up", "20000", "-down", "50000" }, .requests = 5, .endpoint = &.{ .v1, .v2 }, .want = .{ .retry = true } },
+    .{ .name = "endpoint-early", .side = .server, .args = &.{"-early"}, .connections = 2, .early = true, .endpoint = &.{ .v1, .v2 }, .want = .{ .retry = true, .early = true } },
+    .{ .name = "endpoint-other-version", .side = .server, .args = &.{ "-versions", "2,1" }, .endpoint = &.{.v1}, .want = .{ .retry = true, .negotiations = 1 } },
 };
 
 fn pattern(i: u64) u8 {
@@ -133,7 +140,9 @@ const Exchange = struct {
 };
 
 const One = struct {
-    c: Connection,
+    /// `own`, or one of the endpoint's.
+    c: *Connection,
+    own: Connection = undefined,
     peer: net.IpAddress,
     exchanges: [8]Exchange = undefined,
     n: usize = 0,
@@ -171,13 +180,13 @@ const One = struct {
                 o.exchanges[o.n] = .{ .id = id };
                 o.n += 1;
             },
-            .readable => |id| if (o.find(id)) |x| try x.take(&o.c),
+            .readable => |id| if (o.find(id)) |x| try x.take(o.c),
             .closed => |why| o.closed = why,
             .stream_reset, .stop_sending => return error.Aborted,
             else => {},
         };
         if (case.side == .client and !o.c.isOver()) try o.open(case);
-        for (o.exchanges[0..o.n]) |*x| if (!o.c.isOver()) try x.write(&o.c);
+        for (o.exchanges[0..o.n]) |*x| if (!o.c.isOver()) try x.write(o.c);
         if (case.update and o.c.stats.key_updates == 0 and o.n != 0 and o.exchanges[0].read > case.down / 2) o.c.updateKeys();
     }
 
@@ -198,6 +207,7 @@ const Runner = struct {
     client_tls: tlsclient.quic.Options,
     entropy: [tlsclient.Client.Options.entropy_len]u8 = undefined,
     start: Io.Timestamp,
+    endpoint: ?*quic.Endpoint = null,
 
     fn now(r: *const Runner) quic.Instant {
         return @intCast(1 + r.start.durationTo(Io.Clock.awake.now(r.io)).nanoseconds);
@@ -208,8 +218,8 @@ const Runner = struct {
         try r.io.randomSecure(&random);
         try r.io.randomSecure(&r.entropy);
         r.client_tls.realtime_now = Io.Clock.real.now(r.io);
-        o.* = .{ .c = undefined, .peer = peer };
-        try o.c.init(.{
+        o.* = .{ .c = &o.own, .peer = peer };
+        try o.own.init(.{
             .now = r.now(),
             .config = &r.config,
             .tls = if (first == null) .{ .client = &r.client_tls } else .{ .server = &r.server_tls },
@@ -224,13 +234,30 @@ const Runner = struct {
         });
     }
 
+    /// What came goes through the endpoint. Its connections stay until its `deinit`, for `judge`.
+    fn arrived(r: *Runner, e: *quic.Endpoint, all: []One, n: *usize, m: *const net.IncomingMessage) !void {
+        var batch: quic.endpoint.Batch = .{ .local = r.socket.address, .remote = m.from, .bytes = m.data };
+        var reply: [quic.endpoint.max_reply]u8 = undefined;
+        while (e.receive(r.now(), &batch, &reply)) |outcome| switch (outcome) {
+            .reply => |t| try r.socket.send(r.io, &m.from, reply[0..t.len]),
+            .incoming => |id| {
+                if (n.* == all.len) return error.TooManyConnections;
+                const h = try e.accept(r.now(), id, .{ .tls = &r.server_tls });
+                all[n.*] = .{ .c = e.get(h).?, .peer = m.from };
+                n.* += 1;
+            },
+            .other_worker => return error.Stranger,
+        };
+    }
+
     fn send(r: *Runner, o: *One) !void {
         var buf: [16 * 1200]u8 = undefined;
         while (o.c.transmit(r.now(), &buf, 16)) |t| {
             var at: usize = 0;
             while (at < t.len) : (at += t.segment_size) try r.socket.send(r.io, &o.peer, buf[at..@min(t.len, at + t.segment_size)]);
         }
-        while (o.c.cidRequest()) |q| switch (q) {
+        // An endpoint gives its connections their IDs itself.
+        if (r.endpoint == null) while (o.c.cidRequest()) |q| switch (q) {
             .wanted => |n| for (0..n) |_| {
                 var random: [24]u8 = undefined;
                 try r.io.randomSecure(&random);
@@ -242,18 +269,31 @@ const Runner = struct {
 
     /// One wait for a datagram or a timer, and what follows.
     fn turn(r: *Runner, all: []One, n: *usize, case: *const Case) !void {
-        for (all[0..n.*]) |*o| {
+        if (r.endpoint) |e| {
+            while (e.next(r.now())) |h| {
+                const c = e.get(h).?;
+                const o = for (all[0..n.*]) |*o| {
+                    if (o.c == c) break o;
+                } else return error.Stranger;
+                try o.step(case);
+                try r.send(o);
+                e.rearm(h, null);
+            }
+        } else for (all[0..n.*]) |*o| {
             try r.send(o);
             try o.step(case);
             try r.send(o);
         }
         var until = r.now() + 50 * ms;
-        for (all[0..n.*]) |*o| if (o.c.nextTimeout()) |t| {
+        if (r.endpoint) |e| {
+            until = @min(until, e.nextTimeout() orelse until);
+        } else for (all[0..n.*]) |*o| if (o.c.nextTimeout()) |t| {
             until = @min(until, t);
         };
         var buf: [2048]u8 = undefined;
         const left = until -| r.now();
         if (r.socket.receiveTimeout(r.io, &buf, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(left)), .clock = .awake } })) |m| {
+            if (r.endpoint) |e| return r.arrived(e, all, n, &m);
             const o = for (all[0..n.*]) |*o| {
                 if (o.peer.eql(&m.from)) break o;
             } else new: {
@@ -266,7 +306,7 @@ const Runner = struct {
             };
             o.c.receive(r.now(), .{ .local = r.socket.address, .remote = o.peer, .bytes = m.data });
         } else |e| if (e != error.Timeout) return e;
-        for (all[0..n.*]) |*o| if (o.c.nextTimeout()) |t| {
+        if (r.endpoint == null) for (all[0..n.*]) |*o| if (o.c.nextTimeout()) |t| {
             if (t <= r.now()) o.c.handleTimeout(r.now());
         };
     }
@@ -330,6 +370,22 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
         .client_auth = if (case.client_cert) .{ .certificate_chain = &client_chain, .key = &client_key } else null,
     };
 
+    // Every client: a limit of no handshakes. 0-RTT has its room all the same.
+    const endpoint_config: quic.endpoint.Config = .{
+        .connection = &r.config,
+        .server = true,
+        .versions = case.endpoint orelse &.{.v1},
+        .max_connections = 8,
+        .retry_from = .{ .handshakes = 0, .octets = 32 << 20 },
+        .unix_at_zero = @divTrunc(now_ms, 1000),
+    };
+    var endpoint: quic.Endpoint = undefined;
+    if (case.endpoint != null) {
+        try endpoint.init(gpa, &endpoint_config, secure[0..32]);
+        r.endpoint = &endpoint;
+    }
+    defer if (r.endpoint) |e| e.deinit();
+
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, go_peer);
     if (case.side == .client) try argv.append(arena, "-server") else try argv.appendSlice(arena, &.{ "-client", try arena.print("127.0.0.1:{d}", .{r.socket.address.getPort()}) });
@@ -341,7 +397,7 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
 
     const all = try arena.alloc(One, 4);
     var n: usize = 0;
-    defer for (all[0..n]) |*o| o.c.deinit();
+    defer if (r.endpoint == null) for (all[0..n]) |*o| o.c.deinit();
     const deadline = r.now() + 20 * std.time.ns_per_s;
     if (case.side == .client) {
         const line = try from.interface.takeDelimiterExclusive('\n');
@@ -373,6 +429,13 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
     const said = try from.interface.allocRemaining(arena, .limited(1 << 16));
     errdefer std.debug.print("{s}", .{said});
     try judge(case, all[0..n], said);
+    if (r.endpoint) |e| {
+        const st = e.stats();
+        if (st.accepted != case.connections or st.retries < case.connections or st.negotiations < case.want.negotiations) {
+            std.debug.print("     {}\n", .{st});
+            return error.WrongStats;
+        }
+    }
     const last = &all[n - 1].c.stats;
     std.debug.print("ok   {s}: {d} connections, last: {d} packets sent, {d} received, {d} lost, {d} key updates\n", .{ case.name, n, last.packets_sent, last.packets_received, last.packets_lost, last.key_updates });
 }

@@ -47,6 +47,7 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     c.stats.octets_received += d.bytes.len;
     c.path.received +|= d.bytes.len;
     if (c.state == .draining) return;
+    if (c.refuse_early) c.stats.dropped_early += dropEarly(c);
 
     // Taking protection off changes octets, so what may be a reset token is put aside first.
     const tail: ?[16]u8 = if (d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0) d.bytes[d.bytes.len - 16 ..][0..16].* else null;
@@ -89,6 +90,10 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
             return .drop_rest;
         },
     };
+    if (level == .early and c.refuse_early) {
+        c.stats.dropped_early += 1;
+        return .refused;
+    }
     // Which of our connection IDs it came to; null for the one the client made up at the start.
     var used: ?u62 = null;
     const bytes, const pn_offset = switch (p.*) {
@@ -262,22 +267,24 @@ fn replay(c: *Connection) void {
         // It may have brought the keys of one passed over.
         i = 0;
     }
-    if (c.peer_params != null) dropEarly(c);
+    // A server with the ClientHello has decided about 0-RTT: keys that are not there now do not come.
+    if (c.peer_params != null) c.stats.dropped_no_keys += dropEarly(c);
 }
 
-/// A server with the ClientHello has decided about 0-RTT: keys that are not there now do not come.
-fn dropEarly(c: *Connection) void {
+/// Drops the 0-RTT packets that wait for their keys, and says how many.
+fn dropEarly(c: *Connection) u8 {
+    const before = c.kept_count;
     var left: u8 = 0;
     for (c.kept[0..c.kept_count]) |k| {
         if (k.level == .early) {
             c.pool.put(k.chunk, k.len);
-            c.stats.dropped_no_keys += 1;
         } else {
             c.kept[left] = k;
             left += 1;
         }
     }
     c.kept_count = left;
+    return before - left;
 }
 
 // ── the two packets a client takes on trust ─────────────────────────────────

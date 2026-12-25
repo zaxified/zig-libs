@@ -90,7 +90,7 @@ test "conn: what init takes and what it refuses" {
     defer testing.allocator.destroy(c);
     const token: [connection.max_token + 1]u8 = @splat('t');
     const reset: [16]u8 = @splat(1);
-    for (0..7) |i| {
+    for (0..8) |i| {
         var o = good;
         switch (i) {
             0 => o.original_dcid = try .init("7octets"),
@@ -99,6 +99,7 @@ test "conn: what init takes and what it refuses" {
             3 => o.reset_token = &reset,
             4 => o.token = &token,
             5 => o.given_up = .v1,
+            6 => o.versions = &.{ .v1, .v2, .v1, .v2, .v1 },
             else => cfg.max_datagram = 1199,
         }
         try testing.expectError(error.InvalidConfig, c.init(o));
@@ -832,6 +833,98 @@ test "conn: a probe repeats two packets, not everything there is" {
     // The window has room for all of it.
     try testing.expect(d.client().recovery.mayTransmit(d.now) == .octets);
     try testing.expectEqual(@as(usize, 2), try d.send(0));
+}
+
+/// Until data of `side` waits in `space` for the window, with nothing of the space in flight.
+fn untilHeld(d: *Duo, side: u1, space: usize) !void {
+    const c = d.ends[side].c;
+    for (0..5) |_| {
+        const s = &c.recovery.spaces[space];
+        if (s.held) return testing.expectEqual(@as(usize, 0), s.eliciting);
+        d.now = @max(d.now, c.nextTimeout() orelse break);
+        c.handleTimeout(d.now);
+        _ = try d.send(side);
+    }
+    return error.NotHeld;
+}
+
+test "conn: half a ServerHello lost behind a full window: probes, two for each timeout and within three times what came" {
+    var setup = plain;
+    setup.wide = true;
+    setup.config.handshake_timeout_ms = 0;
+    setup.config.idle_timeout_ms = 0;
+    var b: Bench = try unit.resumed(setup, setup);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try request(d, 5000);
+    _ = try d.send(0);
+    d.now += 10 * ms;
+    try d.deliver(1);
+    // Answered before the handshake is over, with more than the window.
+    try testing.expect(s.earlyData() and s.state == .handshaking);
+    try testing.expectEqual(id, (try s.acceptStream(.bidi)).?);
+    const answer: [15_000]u8 = @splat('a');
+    try testing.expectEqual(answer.len, try s.write(id, &answer));
+    _ = try d.send(1);
+    testing.allocator.free(d.queue[0].orderedRemove(0).bytes);
+    d.now += 10 * ms;
+    try d.deliver(0);
+    // The client has half a ServerHello, says so, and is silent from then on.
+    _ = try d.send(0);
+    d.now += 10 * ms;
+    try d.deliver(1);
+    try testing.expect(d.client().state == .handshaking);
+    try untilHeld(d, 1, 0);
+    d.lose(0);
+
+    const start = d.now;
+    const timeout = s.recovery.path().rtt.probeTimeout();
+    var fired: u6 = 0;
+    while (s.nextTimeout()) |t| {
+        d.now = @max(d.now, t);
+        s.handleTimeout(d.now);
+        const n = try d.send(1);
+        errdefer std.debug.print("{d} datagrams, {d} timeouts, {d} ms of {d} ms, sent {d}, received {d}\n", .{ n, fired, (d.now - start) / ms, timeout / ms, s.path.sent, s.path.received });
+        d.lose(0);
+        try testing.expect(n <= 2 and s.path.sent <= 3 * s.path.received);
+        fired += @intFromBool(n != 0);
+        // Of three timeouts two are of one space, and each waits twice as long as the one before.
+        try testing.expect(fired < 3 or d.now - start >= timeout << (fired - 1));
+        try testing.expect(fired < 40);
+    }
+    try testing.expect(fired >= 3);
+    try testing.expect(s.path.budget() < 1200);
+    // The client speaks again, and there it is with the next timeout, which is far away by now.
+    try d.wait(2 * (timeout << fired));
+    try testing.expectEqual(.confirmed, s.state);
+    try testing.expectEqual(.confirmed, d.client().state);
+}
+
+test "conn: half a client certificate lost behind a full window" {
+    var client = plain;
+    client.wide = true;
+    client.client_auth = true;
+    client.long_chain = true;
+    var server = plain;
+    server.client_auth = true;
+    var b = try heard(client, server);
+    defer b.deinit();
+    const d = b.d;
+    _ = try request(d, 15_000);
+    _ = try d.send(0);
+    testing.allocator.free(d.queue[1].orderedRemove(0).bytes);
+    d.now += 10 * ms;
+    try d.deliver(1);
+    // The server has the end of the certificate, and none of the data can be read.
+    _ = try d.send(1);
+    d.now += 10 * ms;
+    try d.deliver(0);
+    try testing.expect(d.server().state == .handshaking);
+    try untilHeld(d, 0, 1);
+    // Nobody but the client can go on, and the server has seen its Handshake packets.
+    try testing.expect(d.client().recovery.peer_validated);
+    try d.connect();
 }
 
 test "conn: a server that may send nothing has no probe timer" {
