@@ -306,7 +306,8 @@ pub const Invert = struct {
     /// an axis that `nice` made.
     places: ?u8 = null,
     /// The position is held between `from` and `to` (d3 `clamp`; off as there).
-    /// The answer may still pass an end that has more places than asked for.
+    /// The answer of `Linear.invert` may still pass an end that has more places
+    /// than asked for; that of `Log.invert` does not.
     clamp: bool = false,
 };
 
@@ -449,12 +450,23 @@ pub const Log = struct {
     /// from zero to `opts.places` decimal places; null there means 12
     /// significant digits (no more than 12 places), about what a float holds.
     /// The two ends come back exactly. Equal ends are `lo` everywhere; a scale
-    /// of no length (`from == to`) is the geometric middle of the ends.
+    /// of no length (`from == to`) is the geometric middle of the ends. With
+    /// `opts.clamp` the answer never leaves the ends: one that rounding would
+    /// put past an end is that end, with all its places. Without it a position
+    /// far before the smaller end gives zero (below the last place of a
+    /// `Decimal`), not `error.Overflow`, and `pos` of that is null.
     ///
     /// `error.NotPositive` for an end of zero or less, `error.NotFinite` for an
     /// `x` that is not a number (or a scale with such a position), and
     /// `error.Overflow` for a value outside a `Decimal`.
     pub fn invert(l: Log, x: f64, opts: Invert) error{ NotPositive, NotFinite, Overflow }!Decimal {
+        const v = try l.unclamped(x, opts);
+        if (!opts.clamp) return v;
+        return .{ .raw = std.math.clamp(v.raw, @min(l.lo.raw, l.hi.raw), @max(l.lo.raw, l.hi.raw)) };
+    }
+
+    /// `invert` before the answer is held between the ends.
+    fn unclamped(l: Log, x: f64, opts: Invert) error{ NotPositive, NotFinite, Overflow }!Decimal {
         if (l.lo.raw <= 0 or l.hi.raw <= 0) return error.NotPositive;
         if (std.math.isNan(x)) return error.NotFinite;
         var t: f64 = 0.5;

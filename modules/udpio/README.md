@@ -66,9 +66,11 @@ workers (`zig build run-example-udpio`).
   **`tryReceive` never waits**: it returns what has arrived, possibly nothing.
 - **`recv_errors`** (off by default, `IP_RECVERR`): without it an unconnected
   socket hears of no ICMP error. With it `send` does not report an earlier
-  datagram's error as its own, `receive` returns an empty slice when errors are
-  queued, and `takeErrors` takes them; an untaken error makes `receive` return at
-  once every time. ICMP can be forged by anybody who guesses the flow: treat a
+  datagram's error as its own (8 tries; a datagram above the MTU may be queued
+  twice), `receive` returns an empty slice when errors are queued, and
+  `takeErrors` takes them; an untaken error makes `receive` return at once every
+  time, and the queue is charged to the receive buffer, so arriving datagrams are
+  lost in time. ICMP can be forged by anybody who guesses the flow: treat a
   queued error as a hint.
 - **Send errors are per datagram.** Port 0, a broadcast or multicast address as
   the source (`meta.local` is the address the request was sent to, so it may be

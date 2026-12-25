@@ -77,7 +77,8 @@ time zones (the times are the caller's own clock).
   values come out is exact. Under `want` decades the ticks are 1 to 9 of each, or the ticks of a plain axis when that
   finds fewer than half of `want`.
 - **`Log.invert`** is d3's `log.invert` rounded half away from zero to the places asked, else to 12 significant digits
-  (10 to a float power has no more). The two ends come back exactly. **`logNice`** is d3's `log.nice()` in integers:
+  (10 to a float power has no more). The two ends come back exactly, and with `clamp` no
+  answer lies outside them (rounding could put one there). **`logNice`** is d3's `log.nice()` in integers:
   D3 takes `floor`/`ceil` of a float logarithm, which calls 999999.999999999999 a sixth power of ten; here it is not.
 - **Time steps** are d3-time's below a day: 1, 5, 15, 30 s and min, 1, 3, 6, 12 h, chosen by the nearer ratio; a day
   or more is `dateStep`'s (null). Times are a clock without zone (`datefmt.DateParts`), so a change of daylight saving

@@ -56,8 +56,12 @@ pub const Options = struct {
     /// `IPV6_RECVERR`) for `takeErrors`. Off by default. While on:
     ///
     /// - an error is also reported to unconnected sockets; `send` and `trySend`
-    ///   send the datagram again rather than report an earlier one's, and
-    ///   `receive` returns an EMPTY slice when errors are queued;
+    ///   send the datagram again (8 tries in all) rather than report an earlier
+    ///   one's, and `receive` returns an EMPTY slice when errors are queued;
+    /// - "too big" may be the datagram's own, so it is sent only once more: the
+    ///   queue then holds two entries or more for one refused datagram;
+    /// - queued errors are charged to the receive buffer: a caller that never
+    ///   calls `takeErrors` in time loses datagrams that arrive;
     /// - `receive` polls (see there), and returns at once while the queue holds
     ///   anything: take the errors, or it spins.
     recv_errors: bool = false,
@@ -227,6 +231,10 @@ pub const Socket = struct {
     own_wait: bool = false,
     /// `Options.recv_errors`.
     errors: bool = false,
+    /// Test seam: the errno the next `report_faults` send calls answer, as a
+    /// pending ICMP report does.
+    report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
+    report_faults: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
     /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
     gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
     /// Test seam: how many `sendmsg` calls answer EAGAIN first.
@@ -356,7 +364,9 @@ pub const Socket = struct {
 
     /// Waits for the first datagram (through `io`: cancelable, with `timeout`),
     /// then takes whatever else has already arrived without waiting. Returns
-    /// the filled start of `batch.datagrams`; empty only for an empty batch.
+    /// the filled start of `batch.datagrams`; empty for an empty batch, and,
+    /// with `recv_errors`, also at once (whatever `timeout`) when errors are
+    /// queued and no datagram is waiting.
     ///
     /// A socket that `wrap` found non-blocking, with `SO_RCVTIMEO` (neither of
     /// which `std.Io.Threaded` can receive on) or connected is waited for here
@@ -639,22 +649,19 @@ pub const Socket = struct {
             .controllen = ancillary.len,
             .flags = 0,
         };
-        // `recv_errors`: the failure may be an earlier datagram's ICMP report,
-        // taken by this call without sending. Once more tells them apart.
-        var again = s.errors;
+        var retry: Retry = .{};
         while (true) {
             var e: linux.E = undefined;
             if (s.injectAgain()) {
                 e = .AGAIN;
+            } else if (s.injectReport()) |fault| {
+                e = fault;
             } else if (s.injectGso(segmented)) |fault| {
                 e = fault;
             } else {
                 e = linux.errno(linux.sendmsg(s.net.handle, &header, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL));
             }
-            if (again and reportedErrno(e)) {
-                again = false;
-                continue;
-            }
+            if (s.errors and retry.again(e)) continue;
             if (e != .INTR) return e;
         }
     }
@@ -672,7 +679,7 @@ pub const Socket = struct {
         var headers: [batch_max]linux.mmsghdr = undefined;
         var vectors: [batch_max]std.posix.iovec = undefined;
         var left = rest;
-        var again = s.errors;
+        var retry: Retry = .{};
         while (left.len != 0) {
             var n: usize = 0;
             var at: usize = 0;
@@ -692,22 +699,22 @@ pub const Socket = struct {
             }
             var rc: usize = 0;
             var e: linux.E = .AGAIN;
-            if (!s.injectAgain()) {
+            if (s.injectReport()) |fault| {
+                e = fault;
+            } else if (!s.injectAgain()) {
                 rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
                 e = linux.errno(rc);
             }
             switch (e) {
                 // `rc` of the `n` went; the next call reports why the rest did not.
-                .SUCCESS => for (vectors[0..rc]) |v| {
-                    left = left[v.len..];
+                .SUCCESS => {
+                    for (vectors[0..rc]) |v| left = left[v.len..];
+                    retry = .{};
                 },
                 .INTR => {},
                 else => {
                     // As in `sendOne`.
-                    if (again and reportedErrno(e)) {
-                        again = false;
-                        continue;
-                    }
+                    if (s.errors and retry.again(e)) continue;
                     if (left.len != rest.len) break;
                     return if (e == .AGAIN) error.WouldBlock else sendErrno(e);
                 },
@@ -726,6 +733,14 @@ pub const Socket = struct {
         }
         s.again_faults -= 1;
         return true;
+    }
+
+    /// Test seam: the errno of a report this send call is to answer, if any.
+    fn injectReport(s: *Socket) ?linux.E {
+        if (!builtin.is_test) return null;
+        if (s.report_faults == 0) return null;
+        s.report_faults -= 1;
+        return s.report_fault;
     }
 
     /// Test seam: the errno this GSO send is to answer, if any.
@@ -819,10 +834,37 @@ pub const Socket = struct {
     }
 };
 
-/// The errnos an ICMP message leaves pending on a socket with `recv_errors`.
+/// The retries of one send with `recv_errors`: the failure may be an earlier
+/// datagram's ICMP report, taken by a call that sent nothing. An error of the
+/// datagram itself comes back every time.
+const Retry = struct {
+    /// Retries left: 8 tries in all.
+    left: u8 = 7,
+    oversize: bool = false,
+
+    fn again(r: *Retry, e: linux.E) bool {
+        if (r.left == 0 or !reportedErrno(e)) return false;
+        // Each try of a datagram above the MTU queues one more entry.
+        if (e == .MSGSIZE) {
+            if (r.oversize) return false;
+            r.oversize = true;
+        }
+        r.left -= 1;
+        return true;
+    }
+};
+
+/// The errnos an ICMP message can leave pending on a socket with `recv_errors`:
+/// all the values of Linux's `icmp_err_convert` (destination unreachable, by
+/// code) and `icmpv6_err_convert`, with time exceeded (HOSTUNREACH), parameter
+/// problem (PROTO) and fragmentation needed / packet too big (MSGSIZE). ip(7),
+/// `IP_RECVERR`; those `nft reject` can provoke are checked in `netns_test.zig`.
 fn reportedErrno(e: linux.E) bool {
     return switch (e) {
-        .CONNREFUSED, .HOSTUNREACH, .NETUNREACH, .HOSTDOWN, .NONET, .PROTO, .OPNOTSUPP, .MSGSIZE => true,
+        .NETUNREACH, .HOSTUNREACH, .NOPROTOOPT, .CONNREFUSED, .MSGSIZE, .OPNOTSUPP => true,
+        // ICMPv6: administratively prohibited, policy failed, reject route.
+        .ACCES => true,
+        .HOSTDOWN, .NONET, .PROTO => true,
         else => false,
     };
 }

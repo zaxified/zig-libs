@@ -850,6 +850,22 @@ test "log invert: ends exact, places, clamp and refusals" {
     try testing.expectError(error.NotPositive, (cs.Log{ .lo = dec("1"), .hi = dec("-1"), .from = 0, .to = 1 }).invert(0, .{}));
 }
 
+test "log invert: a clamped value never leaves the ends" {
+    // Twelve significant digits of a position just inside round past an end of more.
+    const big: cs.Log = .{ .lo = dec("1000000000000.5"), .hi = dec("1999999999999.6"), .from = 0, .to = 1 };
+    try expectDecimal("1000000000000.5", try big.invert(1e-15, .{ .clamp = true }));
+    try expectDecimal("1999999999999.6", try big.invert(1 - 1e-15, .{ .clamp = true }));
+    try expectDecimal("1000000000000", try big.invert(1e-15, .{}));
+    try expectDecimal("2000000000000", try big.invert(1 - 1e-15, .{}));
+    const down: cs.Log = .{ .lo = big.hi, .hi = big.lo, .from = 0, .to = 1 };
+    try expectDecimal("1000000000000.5", try down.invert(1 - 1e-15, .{ .clamp = true }));
+    // And so do places asked for.
+    const fine: cs.Log = .{ .lo = dec("0.001"), .hi = dec("0.994"), .from = 0, .to = 1 };
+    try expectDecimal("0.001", try fine.invert(-3, .{ .clamp = true, .places = 2 }));
+    try expectDecimal("0.994", try fine.invert(1, .{ .clamp = true, .places = 1 }));
+    try expectDecimal("0", try fine.invert(0, .{ .places = 2 }));
+}
+
 test "log nice: whole powers of ten, exact at the ends of a Decimal" {
     var n = try cs.logNice(dec("0.0032"), dec("815"));
     try expectDecimal("0.001", n.lo);
