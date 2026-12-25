@@ -6312,6 +6312,167 @@ test "post keep-alive: comments reach the client while the tool is still running
     try testing.expect(slow_saw_cancel.load(.acquire));
 }
 
+/// Runs each h2 stream on a thread of its own; `join` after the server stopped.
+const H2Threads = struct {
+    threads: [4]std.Thread = undefined,
+    n: std.atomic.Value(usize) = .init(0),
+
+    fn iface(d: *H2Threads) http.Server.H2Dispatcher {
+        return .{ .ctx = d, .spawn = spawn };
+    }
+    fn spawn(ctx: ?*anyopaque, task: http.Server.H2Task) bool {
+        const d: *H2Threads = @ptrCast(@alignCast(ctx.?));
+        const i = d.n.load(.monotonic);
+        if (i == d.threads.len) return false;
+        d.threads[i] = std.Thread.spawn(.{}, run, .{task}) catch return false;
+        d.n.store(i + 1, .release);
+        return true;
+    }
+    fn run(task: http.Server.H2Task) void {
+        task.func(task.ctx);
+    }
+    fn join(d: *H2Threads) void {
+        for (d.threads[0..d.n.load(.acquire)]) |t| t.join();
+    }
+};
+
+test "post keep-alive over HTTP/2: comments flow while the tool runs, and a reset stream cancels it" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var threads: H2Threads = .{};
+    var srv = http.Server.init(io, gpa, .{ .handler = r.handler(), .context = &r, .enable_h2c = true, .h2_dispatcher = threads.iface() });
+    srv.bind() catch {
+        srv.deinit();
+        return error.SkipZigTest;
+    };
+    const serve_thread = try std.Thread.spawn(.{}, serveWrap, .{&srv});
+    var stopped = false;
+    const stop = struct {
+        fn f(sv: *http.Server, t: std.Thread, th: *H2Threads) void {
+            sv.close();
+            sv.shutdown();
+            t.join();
+            th.join();
+            sv.deinit();
+        }
+    }.f;
+    errdefer if (!stopped) stop(&srv, serve_thread, &threads);
+    transport.post_keepalive = .{ .io = io, .interval_ms = 10 };
+    slow_started.store(false, .release);
+    slow_saw_cancel.store(false, .release);
+
+    const stream = try srv.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var session = try http.h2_client.Session.init(gpa, &sr.interface, &sw.interface, .{});
+    defer session.deinit();
+
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"slow\",\"arguments\":{}," ++ modern_meta ++ "}}";
+    const sid = try session.request(.post, "/mcp", .{ .authority = "127.0.0.1", .body = body, .headers = &.{
+        .{ .name = "accept", .value = "application/json, text/event-stream" },
+        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "mcp-protocol-version", .value = "2026-07-28" },
+        .{ .name = "mcp-method", .value = "tools/call" },
+        .{ .name = "mcp-name", .value = "slow" },
+    } });
+    const head = try session.awaitHead(sid);
+    try testing.expectEqual(@as(u16, 200), head.status);
+    try testing.expectEqualStrings("text/event-stream", head.header("content-type").?);
+
+    // The tool reports nothing: what arrives is comments only.
+    var got: [512]u8 = undefined;
+    var len: usize = 0;
+    while (std.mem.count(u8, got[0..len], ": keep-alive\n\n") < 2) {
+        const n = try session.readBody(sid, got[len..]);
+        try testing.expect(n != 0);
+        len += n;
+    }
+    try testing.expect(std.mem.find(u8, got[0..len], "data:") == null);
+    try testing.expect(!slow_saw_cancel.load(.acquire));
+    session.cancel(sid, .cancel);
+    try sw.interface.writeAll(session.wire.items);
+    session.wire.clearRetainingCapacity();
+    try sw.interface.flush();
+    var waited: u32 = 0;
+    while (!slow_saw_cancel.load(.acquire) and waited < 1500) : (waited += 2) sleepMs(io, 2);
+    try testing.expect(slow_saw_cancel.load(.acquire));
+    stopped = true;
+    stop(&srv, serve_thread, &threads);
+}
+
+var response_timeouts: std.atomic.Value(u32) = .init(0);
+
+/// Returns when cancelled, or after 500 ms: longer than the response deadline
+/// of the test below.
+fn boundedSlowTool(_: ?*anyopaque, call: *mcp.ToolCall) bool {
+    var spins: u32 = 0;
+    while (!call.cancelled() and spins < 500) : (spins += 1) sleepMs(testing.io, 1);
+    call.write("{\"ok\":true}");
+    return false;
+}
+
+fn countResponseTimeout(_: ?*anyopaque, kind: http.Server.ErrorKind, err: ?anyerror, _: u16, _: ?std.Io.net.IpAddress) void {
+    const e = err orelse return;
+    if (kind == .timed_out and e == error.ResponseTimeout) _ = response_timeouts.fetchAdd(1, .acq_rel);
+}
+
+test "post keep-alive: the server's response deadline ends the stream while the tool still runs" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    try server.addTool(.{ .name = "slow", .description = "outlives the deadline", .input_schema = "{\"type\":\"object\"}", .handler = boundedSlowTool });
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var srv = http.Server.init(io, gpa, .{ .handler = r.handler(), .context = &r, .response_timeout_ms = 100, .on_error = countResponseTimeout });
+    srv.bind() catch {
+        srv.deinit();
+        return error.SkipZigTest;
+    };
+    defer srv.deinit();
+    const serve_thread = try std.Thread.spawn(.{}, serveWrap, .{&srv});
+    defer serve_thread.join();
+    defer srv.shutdown();
+    defer srv.close();
+    transport.post_keepalive = .{ .io = io, .interval_ms = 10 };
+    response_timeouts.store(0, .release);
+
+    var wire_buf: [1024]u8 = undefined;
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"slow\",\"arguments\":{}," ++ modern_meta ++ "}}";
+    const wire = try std.mem.print(&wire_buf, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++ sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: slow\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    const stream = try srv.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try sendAll(io, stream, wire);
+
+    // Comments before the deadline, then the connection is cut: no result.
+    var out: [4096]u8 = undefined;
+    const got = readToEnd(io, stream, &out);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+    try testing.expect(std.mem.find(u8, got, ": keep-alive") != null);
+    try testing.expect(std.mem.find(u8, got, "data:") == null);
+    var waited: u32 = 0;
+    while (response_timeouts.load(.acquire) == 0 and waited < 1500) : (waited += 2) sleepMs(io, 2);
+    try testing.expectEqual(@as(u32, 1), response_timeouts.load(.acquire));
+}
+
 test "post keep-alive: the ticker orders itself with the events and stops at once" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
