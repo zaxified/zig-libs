@@ -819,7 +819,10 @@ pub const TcpTransport = struct {
         if (n == 0) return error.NoAddressReturned;
 
         for (addrs[0..n]) |*addr| {
-            return addr.connect(io, .{ .mode = .stream }) catch continue;
+            return addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
         }
         return error.UnknownHostName;
     }
@@ -2391,4 +2394,15 @@ test "Chain.get past count is empty, not a read past the array" {
     c.lens[0] = 1;
     c.hosts[0][0] = 'a';
     try std.testing.expectEqualStrings("a", c.get(0));
+}
+
+test "a canceled connect is Canceled, not the next address" {
+    const Connect = testkit.cancel.At("netConnectIp");
+    const Body = struct {
+        fn run(io: std.Io) !void {
+            const host = try std.Io.net.HostName.init("127.0.0.1");
+            try std.testing.expectError(error.Canceled, TcpTransport.connectChecked(io, host, 1, false));
+        }
+    };
+    try Connect.arrivesAt(0, true, Body.run, .{Connect.io()});
 }
