@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+# An endpoint of the QUIC interop runner (github.com/quic-interop/quic-interop-runner) over `quicio`.
+#   zig build install-interop-quicio
+#   podman build -t quicio-interop -f modules/quicio/tools/runner/Containerfile .
+FROM docker.io/martenseemann/quic-network-simulator-endpoint@sha256:bf702dfc55dad5e568548843a8cc302dae3ea0752b96a2f4ba61eaf39313e9a0
+COPY modules/quicio/tools/runner/run_endpoint.sh /run_endpoint.sh
+COPY zig-out/interop/interop-quicio /usr/local/bin/interop-quicio
+ENTRYPOINT ["/run_endpoint.sh"]

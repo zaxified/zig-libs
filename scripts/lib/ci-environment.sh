@@ -740,6 +740,16 @@ mkdir -p .zig-cache/interop-quic
 (cd modules/quic/tools/quicgo-peer && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-quic/quicgo-peer" .) >/tmp/quicgo-peer.log 2>&1 \
     && echo "quic-go peer: OK" || { echo "quic-go peer: build failed"; tail -20 /tmp/quicgo-peer.log; }
 else not_needed quic; fi
+
+# quicio: a quic-go endpoint (tools/hqgo, versions and hashes in its go.sum) and ngtcp2's own interop
+# image, by digest: its example client and server.
+if needs quicio; then
+mkdir -p .zig-cache/interop-quicio
+(cd modules/quicio/tools/hqgo && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-quicio/hqgo" .) >/tmp/hqgo.log 2>&1 \
+    && echo "quicio's quic-go peer: OK" || { echo "quicio's quic-go peer: build failed"; tail -20 /tmp/hqgo.log; }
+podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
+    && echo "ngtcp2 image: OK" || echo "ngtcp2 image: pull failed"
+else not_needed quicio; fi
 # fontsubset: tools/oracle.py is run by the SYSTEM python3 and imports fontTools
 # (woff2 needs brotli too).
 if needs fontsubset; then

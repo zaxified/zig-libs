@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio`: 48 cases against quic-go and ngtcp2, as
+  server and as client, and the endpoint of the QUIC interop runner (`tools/runner/`).
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests of groups of several workers, of their start and of their stop,
   and two seams that exist in test builds only.
 - **2026-12-25** — New module (ADDITIVE): `Group`, workers that run `quic.Endpoint` over UDP sockets, each with a
