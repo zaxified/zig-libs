@@ -284,12 +284,15 @@ test "§4.3 check 9: htu is the URL without query and fragment, after normalizat
     try b.init(.{ .replay = .unchecked });
     defer b.deinit();
     const p = try b.proof(.{});
-    for ([_][]const u8{ url ++ "?a=1", url ++ "#f", "HTTPS://API.example.com:443/things/7", "https://api.example.com/x/../things/%37" }) |same|
+    for ([_][]const u8{ url ++ "?a=1", "HTTPS://API.example.com:443/things/7", "https://api.example.com/x/../things/%37" }) |same|
         _ = try b.verifier.verify(gpa, .{ .fields = &.{p}, .method = "GET", .url = same, .binding = .none }, now);
     for ([_][]const u8{
         "http://api.example.com/things/7",   "https://api.example.com:8443/things/7", "https://api.example.org/things/7",
         "https://api.example.com/things/8",  "https://api.example.com/things/7/",     "https://api.example.com/Things/7",
         "https://api.example.com//things/7", "/things/7",                             "",
+        // A request URL with a `#` is not one: a router reads what follows it as path.
+        url ++ "#f",                         url ++ "#",                              url ++ "?a=1#f",
+        url ++ "#/../7",
     }) |other|
         try testing.expectError(error.UrlMismatch, b.verifier.verify(gpa, .{ .fields = &.{p}, .method = "GET", .url = other, .binding = .none }, now));
 }
@@ -435,6 +438,20 @@ test "MemoryReplayStore: full refuses and keeps what it has; expiry makes room" 
     try testing.expectEqual(3, s.count());
     // The clock steps back: entry 1 (expiry 10) is gone, so what may be it is refused.
     try testing.expectEqual(.replayed, s.claim(&idOf(1), 10, 5));
+}
+
+test "MemoryReplayStore: a proof is refused again through the last second it is accepted" {
+    var store: dpop.MemoryReplayStore = try .init(gpa, testing.io, 4);
+    defer store.deinit();
+    var b: Bench = undefined;
+    try b.init(.{ .replay = .{ .store = store.store() } });
+    defer b.deinit();
+    const req: dpop.Request = .{ .fields = &.{try b.proof(.{})}, .method = "GET", .url = url, .binding = .none };
+    _ = try b.verifier.verify(gpa, req, now);
+    // `iat` is `now`, so `max_age_s` later is the last second.
+    const last = now + b.verifier.options.max_age_s;
+    try testing.expectError(error.Replayed, b.verifier.verify(gpa, req, last));
+    try testing.expectError(error.ProofExpired, b.verifier.verify(gpa, req, last + 1));
 }
 
 test "MemoryReplayStore: many ids against a plain model" {
@@ -890,6 +907,55 @@ test "Guard: scopes, protect, a full store" {
     // That one proof took the only place: the next is refused, not the old one forgotten.
     const tok = try s.boundToken();
     try Site.expect(try s.send("GET /things/7", "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, try s.proof(tok, null) }), "503", null);
+}
+
+fn echoPath(ctx: *router.Ctx) anyerror!void {
+    try ctx.res.writeAll(ctx.req.path);
+}
+
+test "Guard: a request-target with `#` or a dot segment is refused, whatever the router does with it" {
+    for ([_]bool{ false, true }) |raw_paths| {
+        var s: Site = undefined;
+        try s.init(.{});
+        defer s.deinit();
+        if (raw_paths) s.router.normalize_path = .off;
+        try s.router.get("/public", echoPath);
+        try s.router.get("/admin", echoPath);
+        try s.router.get("/files/*rest", echoPath);
+        const tok = try s.boundToken();
+        // What the proof was made for, and what is asked with it.
+        const cases = [_][2][]const u8{
+            .{ "/public", "/public#/../admin" },
+            .{ "/things/1", "/things/1#2" },
+            .{ "/admin", "/admin#" },
+            .{ "/admin", "/admin?x=1#y" },
+            .{ "/admin", "/files/../admin" },
+            .{ "/admin", "/files/%2E%2e/admin" },
+            .{ "/admin", "/admin/." },
+            .{ "/admin", "http://internal:8080/files/../admin" },
+        };
+        for (cases) |c| {
+            const proof = try dpop.createProof(s.arena.allocator(), testing.io, .{ .es256 = &s.client_kp }, .{
+                .method = "GET",
+                .url = try s.arena.allocator().print("https://api.example.com{s}", .{c[0]}),
+                .now_s = now,
+                .access_token = tok,
+            });
+            const line = try s.arena.allocator().print("GET {s}", .{c[1]});
+            try Site.expect(try s.send(line, "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, proof }), "400", "DPoP error=\"invalid_request\", " ++ site_algs);
+        }
+        // Dots that are no dot segment, and dots in the query, are not refused.
+        for ([_][2][]const u8{ .{ "/files/...", "/files/..." }, .{ "/files/.a", "/files/.a" }, .{ "/admin", "/admin?next=/a/../b" } }) |c| {
+            const proof = try dpop.createProof(s.arena.allocator(), testing.io, .{ .es256 = &s.client_kp }, .{
+                .method = "GET",
+                .url = try s.arena.allocator().print("https://api.example.com{s}", .{c[0]}),
+                .now_s = now,
+                .access_token = tok,
+            });
+            const line = try s.arena.allocator().print("GET {s}", .{c[1]});
+            try Site.expect(try s.send(line, "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, proof }), "200", null);
+        }
+    }
 }
 
 test "Guard: nonces, from the first refusal to the next one with a 200" {

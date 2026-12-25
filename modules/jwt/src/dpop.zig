@@ -652,9 +652,11 @@ pub const StatelessNonces = struct {
 /// is not, so a `jti` is good once at all, not once per URL.
 pub const ReplayId = [Sha256.digest_length]u8;
 
-/// Where used proofs are remembered. `claim` MUST be one atomic step (in Redis
-/// `SET id 1 NX EXAT expires`), and an id it has said `.fresh` for MUST be
-/// kept through second `expires_s`: until then the proof would be accepted.
+/// Where used proofs are remembered. `claim` MUST be one atomic step, and an id
+/// it has said `.fresh` for MUST be kept through second `expires_s`: until then
+/// the proof would be accepted. In Redis: `SET id 1 NX EXAT t`, where `t` is
+/// `expires_s + 1` (`EXAT expires_s` drops the id as that second BEGINS) plus
+/// the most the clocks of the servers and of Redis differ.
 pub const ReplayStore = struct {
     ctx: *anyopaque,
     claimFn: *const fn (ctx: *anyopaque, id: *const ReplayId, expires_s: i64, now_s: i64) Verdict,
@@ -682,8 +684,17 @@ pub const ReplayStore = struct {
 /// **Full means refuse.** An entry goes when its proof has expired and never
 /// before. When `capacity` proofs that are still good are remembered, the next
 /// one gets `.full` (503 from `Guard`). Size it for the proofs of one window:
-/// peak requests per second times (`max_age_s` + `max_future_s`). Who holds a
-/// valid token can fill it with enough requests; that is a rate limiter's job.
+/// peak requests per second times (`max_age_s` + `max_future_s`); with
+/// `time = .nonce` an entry lives as long as its nonce, up to 3 `step_s`.
+///
+/// **Who can fill it.** Behind `Guard`, whoever holds a valid access token. At
+/// a token endpoint (`Binding.none`), ANYONE with a key of his own: give that
+/// endpoint a store of its own and a rate limit or client authentication in
+/// front. In a store shared with `Guard`, filling it there makes the resource
+/// server answer 503.
+///
+/// A restart empties it: a proof accepted before passes once more until it
+/// expires, unless the nonces are from `StatelessNonces.initRandom`.
 pub const MemoryReplayStore = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
@@ -840,7 +851,10 @@ pub const Request = struct {
     /// The method as received.
     method: []const u8,
     /// The absolute URL as the client knows it. Behind a proxy that is not
-    /// what this server sees. Query and fragment are ignored.
+    /// what this server sees. The query is ignored. A URL with a `#` matches no
+    /// proof: a request has no fragment, and a router that cuts a target at `?`
+    /// only reads what follows `#` as path. A caller that routes on the raw
+    /// path refuses `.` and `..` segments itself: the comparison removes them.
     url: []const u8,
     binding: Binding,
 };
@@ -1063,6 +1077,8 @@ fn stringClaim(token: *const root.ParsedToken, name: []const u8) error{Malformed
 }
 
 fn sameUrl(htu: []const u8, url: []const u8) bool {
+    // Only the proof's side may carry a fragment (§4.3 says to ignore it there).
+    if (std.mem.findScalar(u8, url, '#') != null) return false;
     var a_buf: [url_buf_len]u8 = undefined;
     var b_buf: [url_buf_len]u8 = undefined;
     const a = normalizeUrl(&a_buf, htu) catch return false;
@@ -1312,6 +1328,10 @@ pub const Guard = struct {
         TokenNotBound,
         /// A bound token under the `Bearer` scheme (§7.2).
         BoundTokenAsBearer,
+        /// Under the `DPoP` scheme: a request-target with a `#`, or with a `.`
+        /// or `..` segment (`%2e` too). `htu` could not tell which resource a
+        /// router serves for it. 400, since no new proof would help.
+        InvalidTarget,
         InsufficientScope,
     };
 
@@ -1388,6 +1408,8 @@ pub const Guard = struct {
             scheme.* = .bearer;
         } else return error.MissingToken;
 
+        if (scheme.* == .dpop and !plainTarget(req.target)) return error.InvalidTarget;
+
         var ctx = g.tokens.verifyToken(gpa, credential) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidToken,
@@ -1418,10 +1440,32 @@ pub const Guard = struct {
         return access;
     }
 
+    /// False for a target whose `htu` would not be what a router serves: one
+    /// with a `#` anywhere, or with a path segment that is `.` or `..` as
+    /// written or percent-decoded.
+    fn plainTarget(target: []const u8) bool {
+        if (std.mem.findScalar(u8, target, '#') != null) return false;
+        const end = std.mem.findScalar(u8, target, '?') orelse target.len;
+        var it = std.mem.splitScalar(u8, target[0..end], '/');
+        while (it.next()) |seg| {
+            var rest = seg;
+            var dots: usize = 0;
+            while (rest.len != 0) : (dots += 1) {
+                if (rest[0] == '.') {
+                    rest = rest[1..];
+                } else if (std.ascii.startsWithIgnoreCase(rest, "%2e")) {
+                    rest = rest[3..];
+                } else break;
+            }
+            if (rest.len == 0 and (dots == 1 or dots == 2)) return false;
+        }
+        return true;
+    }
+
     /// `base` and the path of the request-target; null for one without a path
     /// (`*`, CONNECT) and one that does not fit.
     fn externalUrl(g: *const Guard, buf: *[max_url_len]u8, target: []const u8) ?[]const u8 {
-        const end = std.mem.findAny(u8, target, "?#") orelse target.len;
+        const end = std.mem.findScalar(u8, target, '?') orelse target.len;
         const path = if (std.mem.startsWith(u8, target, "/"))
             target[0..end]
         else blk: { // absolute-form: its authority is not what counts here
@@ -1435,7 +1479,7 @@ pub const Guard = struct {
     fn denial(g: *const Guard, err: Reason, scheme: Scheme, now_s: i64) Denial {
         const c: ?Challenge = switch (err) {
             error.MissingToken => .none,
-            error.MultipleAuthorization => .request,
+            error.MultipleAuthorization, error.InvalidTarget => .request,
             error.InvalidToken => if (scheme == .bearer) .bearer_token else .token,
             error.BoundTokenAsBearer => .bearer_token,
             error.TokenNotBound, error.KeyMismatch => .token, // Figure 16

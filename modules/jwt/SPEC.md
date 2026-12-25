@@ -354,11 +354,18 @@ bound token passes them; `dpop.Guard` is what enforces §7.2.
 
 The order is the RFC's but for 7 before 6: a key is looked at before it is used. Cost grows along it: length, JSON,
 `typ` and `alg` come before any key is decoded, and a `jwk` of more than 16 members is refused unread.
+The dearest refusal a stranger can ask for, where RSA is in `algs`: an 8192-bit modulus with `e` = 2^32 − 1 in a
+3.4 KiB proof, 0.85 ms (4096 bits: 0.25 ms; 2048: 0.08 ms; ReleaseSafe, x86_64, 2026-12-25). The default `algs` have
+no RSA.
 
 - **`htu`.** RFC 3986 §6.2.2 and §6.2.3 on both values: case of scheme and host, default and empty port, empty path,
   percent-encoding, dot segments; query and fragment dropped. One deviation, on the side of refusing: a segment that is
   a dot segment only once decoded (`%2e%2e`) is no URL here. A server that routes on the raw path serves `/a/%2e%2e/b`
-  and `/b` as two routes, and one proof would cover both.
+  and `/b` as two routes, and one proof would cover both. The request side is stricter still: a `Request.url` with a `#`
+  matches no `htu` (`router` cuts a target at `?` only, so what follows `#` is path to it), and `Guard` answers 400
+  `invalid_request` to a target with a `#` or with a `.` or `..` segment in any spelling, which a router with
+  `normalize_path = .off` would serve as written. 400 and not a proof challenge: no new proof would help. Left as the
+  RFC has it: `%31` and `1` are one `htu` and two values for a router that does not decode.
 - **`htu` a client writes** keeps the path byte for byte, so a server that compares strings sees what the request has.
 - **Thumbprint (RFC 7638).** Written by the same function as the `jwk` of a proof. The verifier takes the member values
   as text; `jwkFromValue` has accepted only canonical base64url of the right length, and an RSA `n` or `e` with a
@@ -375,10 +382,15 @@ The order is the RFC's but for 7 before 6: a key is looked at before it is used.
   under a random key (ids are the client's to choose), a heap by expiry, at most eight entries dropped per call.
   **Full refuses.** Forgetting the oldest entry instead would let whoever can fill the store replay a proof he saw.
   After a clock step backwards a proof no younger than the latest dropped entry is refused as replayed.
+  An entry lives up to `max_age_s + max_future_s`, or with `time = .nonce` up to 3 `step_s`; size the store by that.
+  A restart empties it: until that long after the start, an already used proof passes once more, unless the nonce key
+  is new too (`initRandom`). A shared store keeps an id until `expires_s + 1` plus the skew between the machines.
 - **`Guard` verifies the access token first,** so only holders of a valid token reach the signature check of a proof
-  and the replay store. At a token endpoint there is no such order: authenticate the client or limit the rate there.
+  and the replay store. At a token endpoint there is no such order: anyone with a key of his own can fill the store.
+  Give that endpoint a store of its own (a full shared one makes `Guard` answer 503) and authenticate the client or
+  limit the rate before `verify`.
 - **Answers.** 401 `invalid_dpop_proof`, `use_dpop_nonce` with `DPoP-Nonce`, `invalid_token` (bad token, unbound token
-  under `DPoP`, another key: Figure 16), 403 `insufficient_scope`, 400 `invalid_request` for two `Authorization` fields
+  under `DPoP`, another key: Figure 16), 403 `insufficient_scope`, 400 `invalid_request` for a refused target (above) and for two `Authorization` fields
   (Figure 19), 503 for a full or silent store. The precise reason is in `Denial.reason`, for a log.
 - **Secrets.** The client's key is only borrowed and signs through `SigningKey.sign`. New secrets are the nonce key and
   the seeds of the two generators. The nonce HMAC runs under `burn.hmac_burn`, on the primitive the ctgrind row `hmac`

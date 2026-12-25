@@ -422,21 +422,36 @@ try my_router.use(guard.middleware()); // then `jwt.identityOf(ctx)` as usual
   a proxy the server does not see it, and `Host` and `X-Forwarded-*` are the
   sender's to choose, so none of them is read. A path prefix the proxy strips
   belongs into `origin`; a server with several names needs a guard for each.
+- **Some targets get 400.** Under the `DPoP` scheme a request-target with a `#`
+  or with a `.` or `..` segment (`%2e` too) is refused: `htu` would drop it and
+  a router that does not would serve something else. A caller of
+  `Verifier.verify` that routes raw paths refuses dot segments itself; a
+  `Request.url` with `#` never matches. `/things/%31` and `/things/1` are one
+  `htu`, as §4.3 asks, but two values for a router that does not decode.
 - **`Bearer` is refused** unless `.bearer = .unbound_tokens`, and even then a
   token with `cnf.jkt` is not accepted that way. `jwt.ResourceServer` and
   `jwt.Guard` alone do NOT look at `cnf`: put `dpop.Guard` in front of any
   route that may see bound tokens.
 - **The replay store has no default.** `MemoryReplayStore` refuses with 503 when
   it is full of proofs that are still good; it never forgets one. Its capacity
-  is peak requests per second times 90 s (`max_age_s` + `max_future_s`).
-  Several processes behind one origin need a shared store: `ReplayStore` is one
-  function (in Redis, `SET id 1 NX EXAT expires`).
+  is peak requests per second times 90 s (`max_age_s` + `max_future_s`); with
+  `time = .nonce` an entry lives as long as its nonce, so take 3 `step_s`
+  (360 s by default) instead of 90 s. It is in memory: after a restart a proof
+  accepted before passes once more until it expires, unless the nonces are
+  from `initRandom`. Several processes behind one origin need a shared store:
+  `ReplayStore` is one function (in Redis, `SET id 1 NX EXAT t`, where `t` is
+  `expires_s + 1` plus the most the clocks of the machines differ).
 - **Nonces** are optional: `.nonces = &stateless` makes the client ask first and
   bounds how long a proof can be made ahead.
 - An authorization server calls `Verifier.verify` with `.binding = .none` at the
   token endpoint, puts `Proof.jkt` into the token as `cnf.jkt`, and answers a
   failure with 400 and `oauthErrorCode(err)`. For a refresh token of a public
   client and for `dpop_jkt` it passes `.binding = .{ .key = jkt }`.
+- **Give the token endpoint a replay store of its own, and a limit in front.**
+  Any key is accepted there, so anyone can fill the store with proofs of his
+  own. In a store shared with `dpop.Guard` that makes the resource server
+  answer 503 too. Call `verify` after client authentication, or behind a rate
+  limit.
 
 A client makes a new proof for each request, retries included:
 
