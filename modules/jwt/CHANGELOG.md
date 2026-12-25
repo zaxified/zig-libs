@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.Method.query`: with only mutations protected a `QUERY` request (RFC 10008) still needs a credential, as when it was an extension method.
 - **2026-12-25** — **BEHAVIOURAL:** a JWK whose `key_ops` (RFC 7517 §4.3) is present and does not list `verify` is no longer selected to verify a token;
   one whose `key_ops` is not an array of strings is skipped like any other unusable key. New field `Jwk.may_verify` (default true). As jwx 4.8.0.
 - **2026-12-23** — **SECURITY, BEHAVIOURAL:** every JSON parse of outside text (token header and claims, JWKS, discovery document, token and error responses) refuses an object of more than 1000 members, or a sum of members² over `jsontext`'s budget, before parsing: `InvalidJson` (`DiscoveryFailed` for discovery). `std.json`'s maps have a fixed hash seed; `parseJwksSource` on a large text cost the square of the member count. New dependency `jsontext`.

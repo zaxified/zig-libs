@@ -187,7 +187,7 @@ The bench is `zig build bench-router` (`tools/bench.zig` against go-chi/chi in `
 
 ## Backlog / deferred
 
-- **The QUERY method cannot be routed by name.** RFC 10008 defines it and Go 1.28 (draft) adds `MethodQuery`; `http.Server.Method` has no such member, so it is `.other`, and `add(.other)` takes every extension method. Add `Method.query` in `http` and let the router register it, list it in `Allow` and match it. `openapi`'s refusal of OpenAPI 3.2 partly rests on there being no such method, so revisit it then. Size: M. (audit 2026-12-25)
+None open.
 
 ## Anchoring
 

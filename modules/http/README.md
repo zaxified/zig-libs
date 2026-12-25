@@ -384,9 +384,9 @@ Authority-form is refused for every other method, and `CONNECT *`,
 through (recorded in the Go oracle's divergence table).
 
 On the client, `RequestOptions.method_token` names the method sent for
-`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go); `QUERY`
-keeps method and body on 301 and 302 (RFC 10008). The
-client does not send CONNECT itself (`Options.proxy` builds its tunnels).
+`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go). `.query`
+(RFC 10008: safe and idempotent as GET, with a body) keeps method and body on
+301 and 302. The client does not send CONNECT itself (`Options.proxy` builds its tunnels).
 The reverse proxy relays any extension method and answers CONNECT 501.
 A CONNECT the handler does not take over (`tunnel`, `upgrade`) closes the
 HTTP/1.1 connection, and no 2xx to CONNECT carries `Content-Length` or

@@ -407,15 +407,16 @@ test "round_tripper redirects: the method token goes with the extension method o
             return c.synthetic(.{});
         }
     };
-    for ([_][]const u8{ "PURGE", "QUERY" }) |token| {
-        const query = std.mem.eql(u8, token, "QUERY");
+    for ([_][]const u8{ "PURGE", "QUERY", "" }) |token| {
+        const query = !std.mem.eql(u8, token, "PURGE");
+        const method: http.Method = if (token.len == 0) .query else .other;
         var rt: Rt = .{};
         var c = Client.init(threaded.io(), testing.allocator, .{ .round_tripper = .{ .ctx = &rt, .round_trip = Rt.trip } });
         defer c.deinit();
-        var res = try c.request(.other, "http://example.invalid/a", .{ .method_token = token });
+        var res = try c.request(method, "http://example.invalid/a", .{ .method_token = token });
         res.deinit();
         try testing.expectEqual(@as(usize, 2), rt.calls);
-        try testing.expectEqual(@as(http.Method, if (query) .other else .get), rt.methods[1]);
+        try testing.expectEqual(@as(http.Method, if (query) method else .get), rt.methods[1]);
         try testing.expectEqual(@as(usize, if (query) token.len else 0), rt.token_lens[1]);
     }
 }

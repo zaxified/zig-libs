@@ -594,6 +594,9 @@ pub const Router = struct {
     pub fn options(r: *Router, pattern: []const u8, h: Handler) AddError!void {
         return r.add(.options, pattern, h);
     }
+    pub fn query(r: *Router, pattern: []const u8, h: Handler) AddError!void {
+        return r.add(.query, pattern, h);
+    }
 
     /// Register `h` for every standard `http.Method` at `pattern` (chi's
     /// `Handle`) — not `.other`: an extension method is a 405 there, as in
@@ -707,7 +710,7 @@ pub const Router = struct {
         // auto-OPTIONS), and neither means a genuine 404 (try the
         // trailing-slash redirect, then `not_found`).
         var matched: ?Endpoint = null;
-        var miss_allow_buf: [64]u8 = undefined;
+        var miss_allow_buf: [Allow.max_len]u8 = undefined;
         var miss_allow: ?[]const u8 = null;
         switch (r.method_precedence) {
             .first_match => if (matchRec(&r.root, req.path[1..], false, &params)) |node| {
@@ -1109,17 +1112,17 @@ pub const Router = struct {
         // `rebuildAllow`'s buffer below must fit every registered method's
         // token, comma-separated -- its `catch unreachable` would otherwise
         // be an actual runtime panic in `add()` the day `http.Method` grows
-        // past what fits today (audit finding router-F9: the 9 named
-        // methods use 62 of 64 bytes since CONNECT and TRACE joined in
-        // 2026-10; `.other` is never listed).
+        // past what fits today (audit finding router-F9: the 10 named
+        // methods use 69 of 80 bytes since QUERY joined in 2026-12; `.other`
+        // is never listed).
         var worst: usize = 0;
         for (@typeInfo(http.Method).@"enum".field_values) |fv| {
             const m: http.Method = @fromBackingInt(@intCast(fv));
             if (m != .other) worst += m.token().len + 2; // ", " separator; one spare is fine
         }
-        if (worst > 64) @compileError(std.fmt.comptimePrint(
+        if (worst > Allow.max_len) @compileError(std.fmt.comptimePrint(
             "router: http.Method has grown to {d} members ({d} bytes worst-case " ++
-                "Allow, ', '-joined) -- past rebuildAllow's 64-byte buffer, widen it",
+                "Allow, ', '-joined) -- past Allow.max_len, widen it",
             .{ @typeInfo(http.Method).@"enum".field_names.len, worst },
         ));
     }
@@ -1132,7 +1135,7 @@ pub const Router = struct {
     /// can't be merged).
     fn rebuildAllow(r: *Router, node: *Node) error{OutOfMemory}!void {
         node.allow_bits = methodBits(node);
-        var buf: [64]u8 = undefined;
+        var buf: [Allow.max_len]u8 = undefined;
         node.allow = try r.arena.allocator().dupe(u8, writeAllow(&buf, node.allow_bits));
     }
 };
@@ -1207,6 +1210,9 @@ pub const Group = struct {
     }
     pub fn options(g: *Group, pattern: []const u8, h: Handler) AddError!void {
         return g.add(.options, pattern, h);
+    }
+    pub fn query(g: *Group, pattern: []const u8, h: Handler) AddError!void {
+        return g.add(.query, pattern, h);
     }
 
     /// `Router.any` under this group.
@@ -1500,7 +1506,7 @@ pub const Allow = struct {
     bits: AllowSet = .empty,
 
     /// Longest `write` output: every method token, comma-separated.
-    pub const max_len = 64;
+    pub const max_len = 80;
 
     pub fn has(a: Allow, m: http.Method) bool {
         if (a.bits.isSet(@backingInt(m))) return true;
@@ -4272,18 +4278,39 @@ test "any: every method at one pattern; a second registration is a duplicate" {
     defer r.deinit();
     try r.any("/hook", hHello);
     var buf: [1024]u8 = undefined;
-    inline for (.{ "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE" }) |m|
+    inline for (.{ "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE", "QUERY" }) |m|
         try testing.expectEqualStrings("hello", bodyOf(runWire(&r, wire(m, "/hook"), &buf)));
     // Every standard method, not `.other`: an extension method is a 405
     // (chi), whose Allow names the standard ones.
     try testing.expectEqual(std.enums.values(http.Method).len - 1, r.routes().len);
     const purge = runWire(&r, wire("PURGE", "/hook"), &buf);
     try expectStatus(purge, "405");
-    try expectHeaderLine(purge, "Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT, TRACE");
+    try expectHeaderLine(purge, "Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT, TRACE, QUERY");
     try testing.expectError(error.DuplicateRoute, r.post("/hook", hHello));
     const g = try r.group("/g");
     try g.any("/x", hHello);
     try testing.expectEqualStrings("hello", bodyOf(runWire(&r, wire("PATCH", "/g/x"), &buf)));
+}
+
+test "query: a QUERY route by name, named in Allow, apart from .other" {
+    var r = Router.init(testing.allocator);
+    defer r.deinit();
+    try r.query("/search", hHello);
+    const g = try r.group("/g");
+    try g.query("/search", hHello);
+    try r.add(.other, "/dav", hMethodToken);
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{ "/search", "/g/search" }) |path| {
+        var line: [128]u8 = undefined;
+        const query = try std.mem.print(&line, "QUERY {s} HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nConnection: close\r\n\r\nq=1", .{path});
+        try testing.expectEqualStrings("hello", bodyOf(runWire(&r, query, &buf)));
+        const get = try std.mem.print(&line, "GET {s} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .{path});
+        const refused = runWire(&r, get, &buf);
+        try expectStatus(refused, "405");
+        try expectHeaderLine(refused, "Allow: QUERY");
+    }
+    // Until 2026-12-25 QUERY was an extension method and came here.
+    try expectStatus(runWire(&r, wire("QUERY", "/dav"), &buf), "405");
 }
 
 fn hMethodToken(ctx: *Ctx) anyerror!void {

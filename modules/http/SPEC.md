@@ -285,8 +285,10 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   (`tunnel`, `upgrade`) closes the h1 connection, a refused one included, and no 2xx to CONNECT carries
   `Content-Length` or `Transfer-Encoding` on any protocol; over h1 a body written without `tunnel` follows the head
   unframed. Client:
-  `RequestOptions.method_token` for `.other` (a 301-303 rewrites it to GET, as Go, except that `QUERY` keeps method
-  and body on 301 and 302, RFC 10008 §2.5), `.connect` refused. The
+  `RequestOptions.method_token` for `.other` (a 301-303 rewrites it to GET, as Go), `.connect` refused. `QUERY` is
+  `Method.query` (2026-12-25; also as `.other` with the token) and keeps method and body on 301 and 302 (RFC 10008
+  §2.5). Two of Go's rules that name the safe methods stay as they are and take it for an unknown one:
+  `CrossOriginProtection` checks it, and `http.conditional` answers a match of `If-None-Match` with 412. The
   reverse proxy relays the token and answers CONNECT 501. RFC 9112 §3.2.3/§3.2.4 forms Go dispatches anyway
   (`GET x:443`, `PURGE *`, `CONNECT *` …) are refused.
 - *Upgrade and tunnels:* `ResponseWriter.upgrade`; `Request.upgraded` (Go `Hijack`: the connection's

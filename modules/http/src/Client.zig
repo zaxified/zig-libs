@@ -548,9 +548,7 @@ pub const RequestOptions = struct {
     /// The token sent for `Method.other` — an extension method such as
     /// "PURGE" or "PROPFIND" (Go: any `Request.Method`). Required with
     /// `.other`, refused (`InvalidHeader`) with any other method; it must
-    /// be an RFC 9110 token. A 301/302/303 rewrites it to GET, as Go does,
-    /// except that `QUERY` keeps its method and body on 301 and 302
-    /// (RFC 10008 §2.5).
+    /// be an RFC 9110 token. A 301/302/303 rewrites it to GET, as Go does.
     method_token: []const u8 = "",
     /// This request's `Options.body_read_timeout_ms`; null = the client's,
     /// 0 = no limit for this request.
@@ -668,12 +666,18 @@ fn validateMethod(method: http.Method, method_token: []const u8) error{InvalidHe
     } else if (method_token.len != 0) return error.InvalidHeader;
 }
 
-/// `http.redirectMethodFor`, with `QUERY` kept on 301 and 302 (RFC 10008
-/// §2.5). A result of `.other` means the same method and body again.
+/// `http.redirectMethodFor`, for a `QUERY` given as an extension method too. A
+/// result of `.other` means the same method again.
 fn redirectMethod(status: u16, method: http.Method, method_token: []const u8) ?http.Method {
     if ((status == 301 or status == 302) and method == .other and std.mem.eql(u8, method_token, "QUERY"))
         return .other;
     return http.redirectMethodFor(status, method);
+}
+
+/// Whether the request a redirect leads to has the body of this one:
+/// `redirectMethod` said `next`, which is what it was or GET.
+fn redirectKeepsBody(status: u16, next: http.Method) bool {
+    return status == 307 or status == 308 or next == .other or next == .query;
 }
 
 /// The token `method` goes on the wire as.
@@ -993,7 +997,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         if (url_owned) |s| c.mem().free(s);
         url_owned = buf;
         url = next_url;
-        if (status != 307 and status != 308 and next_method != .other) current_body = null;
+        if (!redirectKeepsBody(status, next_method)) current_body = null;
         current_method = next_method;
     }
 }
@@ -1242,7 +1246,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (head.status != 307 and head.status != 308 and next_method != .other) current_body = null;
+            if (!redirectKeepsBody(head.status, next_method)) current_body = null;
             current_method = next_method;
             continue;
         }
@@ -1365,7 +1369,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (head.status != 307 and head.status != 308 and next_method != .other) current_body = null;
+            if (!redirectKeepsBody(head.status, next_method)) current_body = null;
             current_method = next_method;
             continue;
         }
@@ -11628,8 +11632,8 @@ test "redirect: QUERY keeps method and body on 301, 302, 307 and 308; 303 become
     const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
     for ([_]bool{ false, true }) |plain| {
-        for ([_]u16{ 301, 302, 303, 307, 308 }) |status| {
-            errdefer std.debug.print("plain {} status {d}\n", .{ plain, status });
+        for ([_]u16{ 301, 302, 303, 307, 308 }) |status| for ([_]http.Method{ .query, .other }) |method| {
+            errdefer std.debug.print("plain {} status {d} {t}\n", .{ plain, status, method });
             var answer_buf: [96]u8 = undefined;
             const answer = try std.mem.print(&answer_buf, "HTTP/1.1 {d} X\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n", .{status});
             var lb: GzipLoopback = undefined;
@@ -11637,13 +11641,13 @@ test "redirect: QUERY keeps method and body on 301, 302, 307 and 308; 303 become
             defer lb.finish(io);
             var client = Client.init(io, gpa, .{ .total_timeout_ms = 5000 });
             defer client.deinit();
-            const opts: RequestOptions = .{ .method_token = "QUERY", .body = "q=1" };
-            var res = if (plain) try client.requestPlain(.other, lb.url, opts) else try client.request(.other, lb.url, opts);
+            const opts: RequestOptions = .{ .method_token = if (method == .other) "QUERY" else "", .body = "q=1" };
+            var res = if (plain) try client.requestPlain(method, lb.url, opts) else try client.request(method, lb.url, opts);
             res.deinit();
             const second = lb.peer.head(1);
             const has_body = std.mem.find(u8, second, "Content-Length: 3\r\n") != null;
             try testing.expect(std.mem.startsWith(u8, second, if (status == 303) "GET /b " else "QUERY /b "));
             try testing.expectEqual(status != 303, has_body);
-        }
+        };
     }
 }

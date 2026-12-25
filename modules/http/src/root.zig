@@ -240,6 +240,9 @@ pub const Method = enum {
     options,
     connect,
     trace,
+    /// Safe and idempotent like GET, with content that says what is asked for
+    /// (RFC 10008).
+    query,
     other,
 
     /// The on-wire token, e.g. `.get` → "GET"; "" for `.other`, which has
@@ -255,6 +258,7 @@ pub const Method = enum {
             .options => "OPTIONS",
             .connect => "CONNECT",
             .trace => "TRACE",
+            .query => "QUERY",
             .other => "",
         };
     }
@@ -392,10 +396,14 @@ const parsePort = netaddr.parsePort;
 /// Which method a redirect should be retried with, or null when `status` is
 /// not an auto-followed redirect. Mirrors Go's `redirectBehavior`: 301/302/303
 /// rewrite everything except GET/HEAD to GET (dropping the body); 307/308
-/// preserve method and body.
+/// preserve method and body. So do 301 and 302 for QUERY (RFC 10008 §2.5).
 pub fn redirectMethodFor(status: u16, method: Method) ?Method {
     return switch (status) {
-        301, 302, 303 => if (method == .get or method == .head) method else .get,
+        301, 302 => switch (method) {
+            .get, .head, .query => method,
+            else => .get,
+        },
+        303 => if (method == .head) .head else .get,
         307, 308 => method,
         else => null,
     };

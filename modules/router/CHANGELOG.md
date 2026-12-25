@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BREAKING:** follows `http.Method.query`: a `QUERY` request (RFC 10008) is routed by name, with **ADDED** `Router.query` and `Group.query`, `add(.query, …)` and `any`, and named in `Allow`. A route for `.other` no longer gets it. `Allow.max_len` is 80 (was 64).
 - **2026-11-21** — **NEW (additive API):** `Ctx.setTyped(T, ?*T)` / `Ctx.getTyped(T)`: a typed per-request slot keyed by a type (Go's typed context keys), separate from the raw `data` slot, so a value is only read back as the `T` it was stored as and a pointer written to `data` can never be mistaken for it. `typed_slots` (4) keys per request, no allocation (64 bytes in `Ctx`); `setTyped` returns the previous value to restore and `error.TypedSlotsFull` when all slots hold other keys. `data` is unchanged.
 - **2026-11-20** — Behaviour change: `Router.group`, `Group.group` and `mount` (with a prefix) refuse a prefix that has a `*wildcard` segment (`/x/*`, `/*/x`) with `error.InvalidPrefix` at registration; before, such a group was accepted and its first `add` failed with `InvalidPattern`. No new error value; the dead wildcard branch of the fallback-group lookup and the unused `Node.hasEndpoint` are gone.
 

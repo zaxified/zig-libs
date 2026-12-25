@@ -2576,8 +2576,10 @@ fn resourceMethodMutating(m: http.Method) bool {
     return switch (m) {
         .post, .put, .delete, .patch => true,
         // RFC 9110 §9.2.1: TRACE is safe. CONNECT opens a tunnel and an
-        // extension method's semantics are unknown: both fail closed.
-        .connect, .other => true,
+        // extension method's semantics are unknown: both fail closed. QUERY is
+        // safe too (RFC 10008 §2), but was an extension method here and stays
+        // gated: opening it is not for an update to do unasked.
+        .connect, .query, .other => true,
         .get, .head, .options, .trace => false,
     };
 }
@@ -9650,6 +9652,7 @@ test "ResourceServer: protect=.mutations gates DELETE; only `Bearer SP token` is
 test "ResourceServer: protect=.mutations — TRACE is a read; CONNECT and extension methods fail closed" {
     try testing.expect(!resourceMethodMutating(.trace));
     try testing.expect(resourceMethodMutating(.connect));
+    try testing.expect(resourceMethodMutating(.query));
     try testing.expect(resourceMethodMutating(.other));
 }
 

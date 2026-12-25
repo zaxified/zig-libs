@@ -1186,8 +1186,10 @@ fn isMutating(m: http.Method) bool {
     return switch (m) {
         .post, .put, .delete, .patch => true,
         // RFC 9110 §9.2.1: TRACE is safe. CONNECT opens a tunnel and an
-        // extension method's semantics are unknown: both fail closed.
-        .connect, .other => true,
+        // extension method's semantics are unknown: both fail closed. QUERY is
+        // safe too (RFC 10008 §2), but was an extension method here and stays
+        // gated: opening it is not for an update to do unasked.
+        .connect, .query, .other => true,
         .get, .head, .options, .trace => false,
     };
 }
@@ -2386,7 +2388,7 @@ test "isMutating: every http.Method classified — the write verbs, CONNECT and 
     // protect=.mutations test below only exercises POST as "the" mutating
     // method, which would not notice PUT/PATCH/DELETE silently falling
     // into the read bucket.
-    inline for (.{ .post, .put, .patch, .delete, .connect, .other }) |m| {
+    inline for (.{ .post, .put, .patch, .delete, .connect, .query, .other }) |m| {
         try testing.expect(isMutating(m));
     }
     inline for (.{ .get, .head, .options, .trace }) |m| {
