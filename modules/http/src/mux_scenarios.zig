@@ -17,6 +17,7 @@ const h2_server = @import("h2_server.zig");
 const hpack = @import("hpack.zig");
 const Server = @import("Server.zig");
 const httptest = @import("httptest.zig");
+const gzip = @import("gzip.zig");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -35,6 +36,8 @@ pub const Probe = struct {
     go: std.atomic.Value(u32) = .init(0),
     /// The response a handler left open. Whoever may push to it ends it.
     left_open: std.atomic.Value(u64) = .init(0),
+    /// That response may take no octets any more: see `pushMore`.
+    nothing_more: std.atomic.Value(bool) = .init(false),
     /// Set by the test of the hooks: the gate they must be able to take.
     gate: ?*mux.Gate = null,
 
@@ -57,8 +60,14 @@ pub const Probe = struct {
     /// `on_detached_idle` over HTTP/2.
     fn onIdle(ctx: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
         const p: *Probe = @ptrCast(@alignCast(ctx.?));
+        p.pushMore(d);
         d.close(@intCast(p.left_open.load(.monotonic)));
         return .proceed;
+    }
+
+    /// What the client must not see, if the response has to have ended.
+    pub fn pushMore(p: *Probe, d: mux.Detached) void {
+        if (p.nothing_more.load(.monotonic)) d.push(@intCast(p.left_open.load(.monotonic)), "later") catch {};
     }
 
     /// Hangs if the caller holds it already.
@@ -96,7 +105,7 @@ pub const Scenario = struct {
 
     /// The handler returns before the response ends.
     pub fn leavesOpen(sc: Scenario) bool {
-        for (sc.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.eql(u8, f.value, "/open")) return true;
+        for (sc.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.endsWith(u8, f.value, "open")) return true;
         return sc.handler == &handlers.leavesOpen;
     }
 
@@ -249,8 +258,9 @@ pub const handlers = struct {
         try testing.expectError(error.HeadersSent, rw.setHeader("X-Late", "1"));
         try rw.commitHead();
         if (std.mem.eql(u8, p, "/fails")) return error.Broken;
-        if (std.mem.eql(u8, p, "/open")) {
-            Probe.of(req).left_open.store(req.stream_id.?, .monotonic);
+        if (std.mem.eql(u8, p, "/open") or std.mem.eql(u8, req.query, "open")) {
+            Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+            Probe.of(req).nothing_more.store(req.method == .head or rw.status != 200, .monotonic);
             return rw.detach();
         }
         if (std.mem.eql(u8, p, "/length") or std.mem.eql(u8, p, "/trailer-body")) try rw.writeAll("hello");
@@ -260,6 +270,55 @@ pub const handlers = struct {
             try rw.writeAll("o");
         }
         if (std.mem.startsWith(u8, p, "/trailer")) try rw.setTrailer("x-end", "1");
+    }
+
+    /// Leaves a response open before anything of it is sent.
+    pub fn leavesUnbegun(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+        Probe.of(req).nothing_more.store(true, .monotonic);
+        try rw.setHeader("X-Name", "v");
+        rw.detach();
+    }
+
+    /// An event stream left open: decided before its head, or behind it.
+    pub fn events(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const early = std.mem.eql(u8, req.path, "/early");
+        Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+        Probe.of(req).nothing_more.store(!early, .monotonic);
+        try rw.setHeader("Content-Type", "text/event-stream");
+        if (early) rw.detach();
+        try rw.writeAll("data: 1\n\n");
+        try rw.flush();
+        rw.detach();
+    }
+
+    /// Ends the response by itself; what it writes behind that is not taken.
+    pub fn writesOn(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.writeAll("x");
+        if (std.mem.eql(u8, req.path, "/pieces")) try rw.flush();
+        try rw.end();
+        try rw.end();
+        rw.writeAll("more") catch {};
+        try testing.expectError(error.WriteFailed, rw.flush());
+    }
+
+    /// Its encoder loses "b"; it goes on as if that had worked.
+    pub fn losesOctets(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.setHeader("Content-Type", "text/plain");
+        try rw.writeAll("a");
+        try rw.flush();
+        try rw.writeAll("b");
+        try testing.expectError(error.WriteFailed, rw.flush());
+        rw.writeAll("c") catch {};
+        rw.flush() catch {};
+        rw.end() catch {};
+    }
+
+    /// Goes on as if its own `end` had worked.
+    pub fn endsShort(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.setHeader("Content-Length", "9");
+        try rw.writeAll("x");
+        rw.end() catch {};
     }
 
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -361,6 +420,15 @@ pub const set = struct {
         o.alt_svc = "\th3=\":443\" ";
         o.server_name = " s\t";
     }
+    var scratch: gzip.Scratch = undefined;
+    pub fn compress(o: *mux.Options) void {
+        o.compression = .{ .min_size = 1 };
+        o.gzip_scratch = &scratch;
+    }
+    pub fn lossy(o: *mux.Options) void {
+        compress(o);
+        o.encoder_provider = Lossy.provider();
+    }
     pub fn connect(o: *mux.Options) void {
         o.allow_connect = true;
     }
@@ -369,6 +437,38 @@ pub const set = struct {
 /// "hello" as a gzip member with one stored block.
 const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" ++ "\x01\x05\x00\xfa\xffhello" ++
     "\x86\xa6\x10\x36\x05\x00\x00\x00";
+
+/// A coding that changes nothing and whose second flush fails.
+const Lossy = struct {
+    var w: Writer = undefined;
+    var dst: *Writer = undefined;
+    var flushes: u32 = 0;
+
+    fn provider() Server.EncoderProvider {
+        return .init("lossy", &w, acquire, release);
+    }
+    fn acquire(_: *anyopaque) ?Server.Encoder {
+        return .{ .name = "lossy", .ctx = &w, .begin = begin, .finish = finish };
+    }
+    fn release(_: *anyopaque, _: Server.Encoder) void {}
+    fn begin(_: *anyopaque, to: *Writer, _: ?u64) Writer.Error!*Writer {
+        dst = to;
+        flushes = 0;
+        w = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .flush = flush } };
+        return &w;
+    }
+    fn drain(_: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        if (flushes == 1) return Writer.countSplat(data, splat);
+        return dst.writeSplat(data, splat);
+    }
+    fn flush(_: *Writer) Writer.Error!void {
+        flushes += 1;
+        if (flushes == 2) return error.WriteFailed;
+    }
+    fn finish(_: *anyopaque) Writer.Error!void {}
+};
+
+const gzip_too: F = .{ .name = "accept-encoding", .value = "gzip" };
 
 const refused_h1: Scenario.OverH1 = .{ .want = ":status=400 content-type=text/plain content-length=12 | Bad Request\n | end" };
 
@@ -393,6 +493,16 @@ pub const scenarios = [_]Scenario{
     .{ .name = "a head committed behind octets of the body", .fields = get("/buffered", &.{}), .handler = handlers.commits, .want = ":status=200 | hello | end" },
     .{ .name = "a head by itself, then an error", .fields = get("/fails", &.{}), .handler = handlers.commits, .want = ":status=200 | reset internal" },
     .{ .name = "a head by itself, left open", .fields = get("/open", &.{}), .handler = handlers.commits, .want = ":status=200 | end", .h1 = .none },
+    .{ .name = "HEAD, left open", .fields = head("HEAD", "/length?open", &.{}), .handler = handlers.commits, .want = ":status=200 content-length=5 | end" },
+    .{ .name = "204, left open", .fields = get("/204?open", &.{}), .handler = handlers.commits, .want = ":status=204 | end" },
+    .{ .name = "304, left open", .fields = get("/304?open", &.{}), .handler = handlers.commits, .want = ":status=304 | end" },
+    .{ .name = "HEAD, left open before its head", .fields = head("HEAD", "/?open", &.{}), .handler = handlers.leavesUnbegun, .want = ":status=200 x-name=v | end" },
+    .{ .name = "compressed, left open", .fields = get("/?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding content-encoding=gzip | \x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03JI,I\xb4R0\xe4\xe2\x02\x08 \x80\x00\x03\x00\xce\xcdxT\x09\x00\x00\x00 | end" },
+    .{ .name = "left open before it could be compressed", .fields = get("/early?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding | data: 1\n\n | end", .h1 = .none },
+    .{ .name = "octets behind the end", .fields = get("/", &.{}), .handler = handlers.writesOn, .want = ":status=200 content-length=1 | x | end" },
+    .{ .name = "octets behind the end of one in pieces", .fields = get("/pieces", &.{}), .handler = handlers.writesOn, .want = ":status=200 | x | end" },
+    .{ .name = "an end that failed", .fields = get("/", &.{}), .handler = handlers.endsShort, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
+    .{ .name = "octets lost in the encoder", .fields = get("/", &.{.{ .name = "accept-encoding", .value = "lossy" }}), .handler = handlers.losesOctets, .set = set.lossy, .want = ":status=200 content-type=text/plain vary=Accept-Encoding content-encoding=lossy | a | reset internal", .want_h3 = ":status=200 content-type=text/plain vary=Accept-Encoding content-encoding=lossy | reset internal" },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },

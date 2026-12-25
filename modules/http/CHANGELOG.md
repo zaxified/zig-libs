@@ -17,6 +17,34 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-25** — **BEHAVIOURAL (client, HTTP/1.1): a request that the server may have is not sent a second time there either.** When a pooled connection failed before the response head, `request` and `requestPlain` sent any request once more on a new one, a POST included, so a server that had taken it and then died got it twice. Now it goes out again only when nothing of it was written or when it may be repeated; any other ends with `error.RequestLost`. The reverse proxy answers its client 502 then, and the backend has the request once. New: `Method.isRepeatable`, the one rule over HTTP/1.1 and HTTP/2: an idempotent method, or an `Idempotency-Key` or `X-Idempotency-Key` header, as in Go. A connection that the server closed while it was idle is still found before the request, which then goes out on a new one without an error. **To migrate:** a POST or PATCH that may be repeated gets an `Idempotency-Key`; otherwise handle `error.RequestLost` (ask the server what became of the request, or repeat it yourself). An `Io` without timed reads cannot look at an idle connection: there every POST after the server's idle timeout ends so; set `pool.idle_timeout_ms` below that timeout.
 - **2026-12-25** — **ADDED:** `RequestOptions.written` of `h2_client` (as in `StreamOptions`, for the body as well) and `Client.H2Session.write_canceled`, by which the session of an `h2_upstream.Dialer` tells that a write failed for its task's cancelation: `Pool.begin` and `beginStream` return `error.Canceled` then, also from their second attempt, and do not make the request again.
 - **2026-12-25** — **Fix (client, HTTP/2, shared sessions):** a call that reads the connection for all does not wait for the one that writes, which could last for ever with a server that takes nothing before its own data is read; `readBody` waits 5 ms at most. A call canceled in a wait leaves the sending to another that waits. A head that waits for its turn hears of a GOAWAY at once (`error.StreamRefused`). `Pool.complete` resets the stream of a call that was canceled. New since the last release, but for the last one.
+- **2026-12-25** — **Fix (server): a compressed or chunked response that lost octets does not end as a whole one.** When an encoder failed
+  (`EncoderProvider`, `Encoder`) and the handler ignored the error of `flush` or of a write, `end` wrote the last chunk (END_STREAM over
+  HTTP/2 and HTTP/3) all the same, and the client had a short body for a complete one. `ResponseWriter.end` fails now, and so does every
+  write in between: the connection closes without the last chunk, or the stream is reset. In every release that has `Encoder`.
+- **2026-12-25** — **Fix (server): `ResponseWriter.upgrade` that fails leaves the response as it was**, as documented, so a handler can
+  still answer. Over HTTP/1.1, in every release that has it, `Connection: Upgrade` stayed on the next answer when there was no room for
+  `Upgrade`. Over HTTP/2 and HTTP/3 (new since the last release) the fields stayed with the framer and the body was thrown away; a `flush`
+  behind it ran into an assertion, and a handler that went on answered with an empty `:status`. ADDED: `FieldSink.undo`.
+- **2026-12-25** — **Fix (server): what a handler writes behind its own `ResponseWriter.end` fails with `error.WriteFailed`.** It ran into
+  an assertion, or, over HTTP/1.1 and in a build without them or behind a chunked body, went on the wire as octets of the next response.
+  And a handler that swallows an error of its own `end` gets the 500 it was meant to be; over HTTP/2 it was a head without a status.
+  In every release so far.
+- **2026-12-25** — **BEHAVIOURAL (fix, server): a compressed response ends although its handler calls `ResponseWriter.detach`.** It stayed
+  open, and what was pushed went as plain octets behind the gzip ones, which no client can read; in every release since tag `2026-09-02`
+  where `Options.compression` is on and the client takes the coding (`text/event-stream` is among the default types). Call `detach`
+  before the first `flush` or `commitHead`: the response is not compressed then, and stays open.
+- **2026-12-25** — **BEHAVIOURAL (fix, server): a response without a body (to HEAD, 204, 304) ends although its handler calls
+  `ResponseWriter.detach`.** Over HTTP/2 and HTTP/3 its stream stayed open, `mux.Detached.push` put DATA on it, which such a response must
+  not have, and a client that waits for the end waited for ever; over HTTP/1.1 nothing was answered at all if the head was not out yet.
+  `push` answers `error.StreamGone` now, and `on_detached` of HTTP/3 is not called. New since the last release over HTTP/2 and HTTP/3, since
+  tag `2026-09-02` over HTTP/1.1. A held response (`Hold`) to such a request held it for ever, in every release that has `Hold`; `run`
+  returns `.finished` at once. ADDED: `ResponseWriter.staysOpen`.
+- **2026-12-25** — **BEHAVIOURAL (fix, client): `resolveLocation` follows RFC 3986 §5.2.2 whole**, with the table of §5.4 as its test.
+  Since `v0.1.0`: `?page=2` went to the directory and lost the last segment (`/a/b` → `/a/?page=2`, now `/a/b?page=2`), so did `#frag`; dot
+  segments of an absolute path or URL stayed in (`/public/../admin`), where Go and the browsers take them out before they ask a
+  `redirect_filter` or send; `ftp://…` and `http:x` were read as relative paths of the same host (now `Client` answers
+  `error.BadRedirect`). An empty `Location` is the URL itself, as in browsers, and no longer `error.BadRedirect`: a GET that gets nothing
+  else ends in `error.TooManyRedirects`. `out` has to hold the URL as it is before the dot segments go.
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, HTTP/2 server): `Limits.max_header_block` follows `max_header_bytes`** (four times
   as much, at least 64 KiB; the field is an optional now, null by default). It was 1 MiB whatever the head could be, so a client could make
   every connection hold 512 KiB of a header block that is never finished, before a check of anything. A block over the limit ends the

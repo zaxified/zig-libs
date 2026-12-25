@@ -456,6 +456,7 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
     }
     if (!sc.open) try c.finish(id, sc.trailers);
     try c.settle();
+    probe.pushMore(c.detachedStreams());
     c.detachedStreams().close(id);
     try c.settle();
     // Every received octet was credited once: read, or thrown away.

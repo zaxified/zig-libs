@@ -70,8 +70,9 @@ pub const Detached = struct {
 
     /// Stage `bytes` as DATA on detached stream `id` — all of it or none of
     /// it (`error.WouldBlock`). Staged, not flushed: call `flush` once the
-    /// round of pushes is done. `error.StreamGone` means the stream is dead;
-    /// call `close(id)` to retire it.
+    /// round of pushes is done. `error.StreamGone` means the stream is dead,
+    /// or was never left open (`ResponseWriter.staysOpen`); call `close(id)`
+    /// to retire it.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
         return d.vtable.push(d.ptr, id, bytes);
     }
@@ -2051,7 +2052,7 @@ pub fn Mux(comptime Session: type) type {
             // response the handler is asking to keep open. Where the framing
             // cannot keep one, the flag is ignored and the response ends
             // normally — as `ResponseWriter.detach` documents.
-            if (!failed and rw.detached and !rw.handed_over and s.canDetach()) {
+            if (!failed and rw.staysOpen() and !rw.handed_over and s.canDetach()) {
                 if (detachJob(s, &framer, rw, id, &sb)) return .keep;
             }
             if (!failed) rw.end() catch {
@@ -2315,7 +2316,7 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .cut = sinkCut };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .undo = sinkUndo, .cut = sinkCut };
             }
 
             fn sinkCommit(ctx: *anyopaque) void {
@@ -2328,6 +2329,12 @@ pub fn Mux(comptime Session: type) type {
                 const f: *Framer = @ptrCast(@alignCast(ctx));
                 std.debug.assert(f.asks_tunnel);
                 f.tunnel = true;
+            }
+
+            fn sinkUndo(ctx: *anyopaque) void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                f.fields.shrinkRetainingCapacity(1); // `:status`
+                f.tunnel = false;
             }
 
             fn sinkCut(ctx: *anyopaque) void {
@@ -2442,8 +2449,7 @@ pub fn Mux(comptime Session: type) type {
                 // Without a body octet so far. A mere flush has no head to send then:
                 // nothing is lost if the response turns into an error yet.
                 if ((f.tunnel or f.committed) and !f.headers_sent) {
-                    if (f.dead) return error.WriteFailed;
-                    std.debug.assert(f.head_done);
+                    if (f.dead or !f.head_done) return error.WriteFailed;
                     try f.sendHead(false);
                     if (f.tunnel) {
                         f.s.gate.lock();
@@ -2707,6 +2713,7 @@ pub fn Mux(comptime Session: type) type {
                     }
                     return respondError(f.s, f.id, 500);
                 }
+                if (!f.head_done) return respondError(f.s, f.id, 500);
                 const has_trailers = f.trailers.items.len != 0;
                 var ended = false;
                 if (!f.headers_sent) {

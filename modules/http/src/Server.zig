@@ -3346,12 +3346,14 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // about the detach keeps writing the body (an SSE pump, say) before it
     // closes the socket. An embedder that does not know simply closes, which
     // is the h1 behavior `ResponseWriter.detach` documents.
-    // A response whose status cannot go out has nothing to stay open: `end`
-    // below answers for it.
-    if (rw.detached and !rw.statusRefused()) {
+    // One that does not stay open (`staysOpen`), or whose status cannot go
+    // out, `end` below answers for.
+    if (rw.staysOpen() and !rw.statusRefused()) {
         rw.flush() catch return .close;
         return .close;
     }
+    // Its handler wants the connection for itself, so no next request on it.
+    if (rw.detached) rw.close_connection = true;
     rw.end() catch {
         // Framing failed. When nothing hit the wire yet (e.g. the body did
         // not match a declared Content-Length), a 500 still fits; either
@@ -4359,11 +4361,13 @@ pub const ResponseWriter = struct {
     body_tap: ?*const BodyTap = null,
 
     ended: bool = false,
+    /// `end` is through: the message is whole, and takes nothing more.
+    complete: bool = false,
     failed: bool = false,
     /// A head with a 1xx status was asked for (`refuseStatus`): this response
     /// stays failed, whatever status the handler sets afterwards.
     refused_status: bool = false,
-    /// See `detach`. Only the single-task h2 serve loop reads it.
+    /// See `detach` and `staysOpen`.
     detached: bool = false,
     /// See `upgrade`: only the h1 serving loop sets it, and only for a
     /// request that carries no body.
@@ -5307,8 +5311,28 @@ pub const ResponseWriter = struct {
     ///
     /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
     /// request may still be arriving: what is left of it is thrown away.
+    ///
+    /// A response without a body (to HEAD, 204, 304) ends all the same, on
+    /// every protocol: nothing may follow its head. So does one the handler
+    /// has ended. `staysOpen` says it, after this call. Whoever pushes to such
+    /// a stream gets `error.StreamGone` (`mux.Detached.push`), and the
+    /// `on_detached` of HTTP/3 never hears of it; on h1 the connection closes
+    /// behind the response.
+    ///
+    /// Nor does a compressed response stay open: the encoder is this writer's,
+    /// so what is pushed behind it could only be plain octets in a coded body.
+    /// Call `detach` before the head goes out (before the first `flush` or
+    /// `commitHead`) and the response is not compressed; called later, it ends
+    /// a compressed one, whole, with the coding's own end.
     pub fn detach(rw: *ResponseWriter) void {
         rw.detached = true;
+    }
+
+    /// Whether the response is one that `detach`, or `upgrade` and `tunnel`,
+    /// leave open when the handler returns.
+    pub fn staysOpen(rw: *const ResponseWriter) bool {
+        if (rw.handed_over) return true;
+        return rw.detached and !rw.ended and !rw.failed and !rw.noBody() and rw.body != .encoded;
     }
 
     pub const UpgradeError = Writer.Error || error{ HeadersSent, Unsupported, InvalidHeader, TooManyHeaders, HeaderBytesExhausted };
@@ -5338,8 +5362,10 @@ pub const ResponseWriter = struct {
     /// `error.Unsupported` where neither can be right: another request over
     /// HTTP/2 or HTTP/3 (RFC 9113 §8.6 removed Upgrade), HTTP/1.0 (no 1xx), a HEAD request, and a
     /// request that carries a body — whose unread bytes would otherwise sit
-    /// in front of the new protocol's first byte. The writer is untouched
-    /// then, so the handler can still answer normally (e.g. 400).
+    /// in front of the new protocol's first byte.
+    ///
+    /// While `headSent` is false after an error, the response is as it was
+    /// before the call, so the handler can still answer normally (e.g. 400).
     pub fn upgrade(rw: *ResponseWriter, protocol: []const u8) UpgradeError!void {
         if (rw.sent_head) return error.HeadersSent;
         if (!rw.upgradable or rw.http1_0 or rw.head_request) return error.Unsupported;
@@ -5349,11 +5375,18 @@ pub const ResponseWriter = struct {
         const name = protocol[0 .. slash orelse protocol.len];
         if (!h1.isToken(name)) return error.InvalidHeader;
         if (slash) |i| if (!h1.isToken(protocol[i + 1 ..])) return error.InvalidHeader;
+        if (rw.refused_status) return error.WriteFailed;
         if (open_tunnel == null) {
+            const len = rw.headers_len;
+            const used = rw.header_buf_len;
+            errdefer {
+                rw.headers_len = len;
+                rw.header_buf_len = used;
+            }
             try rw.putHeader("Connection", "Upgrade");
             try rw.putHeader("Upgrade", protocol);
         }
-        if (rw.refused_status) return error.WriteFailed;
+        const before = .{ rw.status, rw.close_connection, rw.serving };
         if (open_tunnel) |open| open(rw.field_sink.?.ctx);
         rw.status = if (open_tunnel == null) 101 else 200;
         // A 101 ends the HTTP exchange; `Connection: close` would contradict
@@ -5361,7 +5394,14 @@ pub const ResponseWriter = struct {
         rw.close_connection = false;
         rw.serving = null;
         rw.body = .discard;
-        try rw.emitHead(.none);
+        rw.emitHead(.none) catch |err| {
+            // As text, a part of the 101 may be with the client.
+            if (open_tunnel == null) rw.failed = true else {
+                rw.status, rw.close_connection, rw.serving = before;
+                rw.body = .buffering;
+            }
+            return err;
+        };
         rw.ended = true;
         rw.detached = true;
         rw.handed_over = true;
@@ -5409,13 +5449,25 @@ pub const ResponseWriter = struct {
     /// the whole body fit the buffer, otherwise terminates the chunked
     /// stream / validates the declared length. Idempotent; the serving loop
     /// calls it after the handler, so handlers may omit it. Does not flush
-    /// `out`.
+    /// `out`. What is written behind it fails, or goes nowhere if there is no
+    /// body.
+    ///
+    /// Fails if a write or a flush of a chunked or compressed response failed
+    /// before, whether the handler looked or not: octets are missing, and the
+    /// client has to see that. Over HTTP/1.1 the connection closes without the
+    /// last chunk, over HTTP/2 and HTTP/3 the stream is reset.
     pub fn end(rw: *ResponseWriter) Writer.Error!void {
         // Before `ended`: a handler that swallows this error and returns must
         // not leave the serving loop with a response that looks finished.
         if (rw.statusRefused()) return rw.refuseStatus();
-        if (rw.ended) return;
+        if (rw.ended) {
+            if (rw.failed) return error.WriteFailed;
+            return;
+        }
         rw.ended = true;
+        errdefer rw.failed = true;
+        defer rw.complete = true;
+        if (rw.lostOctets()) return error.WriteFailed;
         // Trailers with no trailer section to put them in. `declareTrailer`
         // and `setTrailer` reject every framing that cannot carry one, so
         // the only way to get here is to declare trailers and *then* make
@@ -5558,6 +5610,7 @@ pub const ResponseWriter = struct {
         rw.trailer_decl_len = 0;
         rw.trailers_len = 0;
         rw.ended = false;
+        rw.complete = false;
         rw.failed = false;
         rw.refused_status = false;
         rw.content_encoding = null;
@@ -5608,6 +5661,7 @@ pub const ResponseWriter = struct {
         if (!rw.accept_gzip and rw.encoder == null and !rw.provider_preferred) return false;
         if (rw.http1_0) return false;
         if (rw.noBody() or rw.connectSuccess()) return false;
+        if (rw.detached) return false; // see `detach`
         // A1 http/staticfiles F6: 206 describes a byte range of the
         // IDENTITY representation (`Content-Range: bytes a-b/total`, where
         // `total` is the plain length); re-encoding that range's bytes as
@@ -5766,6 +5820,9 @@ pub const ResponseWriter = struct {
         /// `ResponseWriter.out` is the tunnel's one direction behind it. Null:
         /// this request cannot become one.
         tunnel: ?*const fn (ctx: *anyopaque) void = null,
+        /// The head that began with the last `put`s is not coming: forget them,
+        /// and what `tunnel` said. Another may follow. Null: it fails for good.
+        undo: ?*const fn (ctx: *anyopaque) void = null,
         /// `Upgraded.shutdown` of that tunnel, from any task. Null: it does nothing.
         cut: ?*const fn (ctx: *anyopaque) void = null,
 
@@ -5796,7 +5853,14 @@ pub const ResponseWriter = struct {
     /// order), then auto Date/Server, Vary/Content-Encoding (compression),
     /// Connection, framing.
     fn emitHead(rw: *ResponseWriter, framing: Framing) Writer.Error!void {
-        if (rw.field_sink) |sink| return rw.writeHeadToSink(sink, framing);
+        if (rw.field_sink) |sink| {
+            const used = rw.header_buf_len;
+            return rw.writeHeadToSink(sink, framing) catch |err| {
+                rw.header_buf_len = used;
+                if (sink.undo) |f| f(sink.ctx);
+                return err;
+            };
+        }
         const out = rw.out;
         try out.print("HTTP/1.1 {d} {s}\r\n", .{ rw.status, reasonPhrase(rw.status) });
 
@@ -6003,6 +6067,7 @@ pub const ResponseWriter = struct {
 
     fn drainFn(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const rw: *ResponseWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (rw.body != .discard and (rw.complete or rw.lostOctets())) return error.WriteFailed;
         if (rw.body == .buffering) try rw.beginStreaming();
         if (rw.body_tap) |t| tapDrain(t, w.buffered(), data, splat);
         return drainSink(rw, w, data, splat) catch |err| {
@@ -6014,6 +6079,12 @@ pub const ResponseWriter = struct {
             rw.failed = true;
             return err;
         };
+    }
+
+    /// The client can tell by the missing last chunk, so that must not come.
+    /// The other framings count for themselves, or cannot say it.
+    fn lostOctets(rw: *const ResponseWriter) bool {
+        return rw.failed and (rw.body == .chunked or rw.body == .encoded);
     }
 
     fn drainSink(rw: *ResponseWriter, w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
@@ -12722,6 +12793,25 @@ test "upgrade: refused where a 101 cannot be right, and the handler still answer
         try testing.expect(std.mem.find(u8, got, "101") == null);
         try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 Bad Request\r\n"));
     }
+}
+
+test "upgrade: one that fails leaves the response as it was" {
+    const T = struct {
+        fn handler(_: *Request, rw: *ResponseWriter) anyerror!void {
+            for (1..max_response_headers) |_| try rw.addHeader("X-A", "1");
+            // Room for `Connection`, not for `Upgrade`.
+            try testing.expectError(error.TooManyHeaders, rw.upgrade("foo"));
+            try rw.setHeader("X-B", "2");
+            rw.setStatus(400);
+            try rw.writeAll("no");
+        }
+    };
+    var out_buf: [1024]u8 = undefined;
+    const got = maServe(T.handler, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", &out_buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 Bad Request\r\n"));
+    try testing.expect(std.mem.find(u8, got, "X-B: 2\r\n") != null);
+    try testing.expect(std.mem.find(u8, got, "Connection") == null);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nno"));
 }
 
 test "upgrade: a malformed protocol and a head already sent are refused" {

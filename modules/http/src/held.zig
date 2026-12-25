@@ -364,6 +364,9 @@ pub const Hold = struct {
     /// no peer detection. Lifts `response_timeout_ms` for this response
     /// (Go needs `ResponseController.SetWriteDeadline` for that); the
     /// per-write stall (`write_timeout_ms`) still applies to every write.
+    ///
+    /// A response without a body (to HEAD, 204, 304) is over with its head:
+    /// `send` answers `error.Closed` and `run` returns `.finished` at once.
     pub fn begin(h: *Hold, req: *const Server.Request, rw: *Server.ResponseWriter, queue: []u8, opts: Options) BeginError!void {
         h.* = .{ .rw = rw, .opts = opts, .buf = queue };
         if (queue.len == 0) return error.NoQueue;
@@ -401,6 +404,8 @@ pub const Hold = struct {
         // head unsent until the first `send` (an SSE client's `onopen` would
         // wait for the first event).
         rw.commitHead() catch return error.WriteFailed;
+        // Nothing may follow the head (HEAD, 204, 304).
+        if (rw.body == .discard) h.finish();
         h.last_send_ms.store(monoMs(), .monotonic);
     }
 
@@ -1987,5 +1992,20 @@ test "Hold.begin commits the head: it is on the wire before any send (delta muta
     try testing.expect(linux.errno(n) == .SUCCESS and n > 12);
     try testing.expect(std.mem.startsWith(u8, head[0..n], "HTTP/1.1 200"));
     h.finish();
+    try testing.expectEqual(Hold.End.finished, try probe.waitEnd());
+}
+
+test "a held response without a body is over with its head" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    var f: Fixture = undefined;
+    if (!try f.start(&probe, .{ .handler = Probe.handler })) return;
+    defer f.stop();
+    const io = probe.io;
+    const stream = try f.server.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try writeAll(io, stream, "HEAD /hold HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    // Nobody sends or finishes it.
     try testing.expectEqual(Hold.End.finished, try probe.waitEnd());
 }

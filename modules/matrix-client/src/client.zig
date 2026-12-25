@@ -780,7 +780,8 @@ pub const Client = struct {
                 if (hops == max_media_redirects) return error.TooManyRedirects;
                 hops += 1;
                 const location = res.header("location") orelse return error.BadRedirect;
-                // `resolveLocation` reads a scheme it does not know as a path.
+                // A colon in the first segment is a scheme or a mistake (RFC 3986 §4.2);
+                // `resolveLocation` reads the mistake as a path.
                 if (hasScheme(location) and !std.ascii.startsWithIgnoreCase(location, "https://") and !std.ascii.startsWithIgnoreCase(location, "http://")) return error.BadRedirect;
                 var buf: [max_location]u8 = undefined;
                 const here = http.Url.parse(url_text) catch return error.BadRedirect;
