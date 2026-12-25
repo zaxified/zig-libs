@@ -135,7 +135,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `std.json.ParseOptions` (`json`: `duplicate_field_behavior`, `ignore_unknown_fields`, `max_value_len`,
   … — the duplicate-key policy is std's, not a module one), a `diagnostic` and `max_depth`. On any
   failure but running out of memory, `diagnostic` holds line, byte column and offset in the **JSON5
-  source** (the error's name as `message`), not in the intermediate JSON. That mapping is `SourceMap`
+  source** (a line ends at LF, CR, CRLF once, U+2028 or U+2029, as in json5/json5 master since 6d21f2f86, audit
+  digest 2026-12-25; the `$err_N` messages of `preprocessAnnotated` count the same way; the recorded 2.2.3 positions of
+  `ref_oracle_test.zig` are restated by that rule), with the error's name as `message`, not in the intermediate JSON. That mapping is `SourceMap`
   (`Options.source_map`): one point per emitted token, an output offset back to a source offset —
   exact inside text copied verbatim, the token's start where the preprocessor rewrote it (a quoted
   key, a converted number), and inside a string whose escapes changed length (`\x41`, `\v`, a line

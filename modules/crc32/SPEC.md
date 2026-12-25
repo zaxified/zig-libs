@@ -82,6 +82,8 @@ conditioning; `extend(c, b) = ~reg(b, ~c)`.
 - **`combine(a, b, n)`** = `multModP(x^(8n) mod P, a) ⊕ b`, as zlib ≥ 1.2.12.
   `x^(2^k)` is tabled for k < 32 and indexed mod 32, which is valid because
   x^(2^32) ≡ x mod P for this polynomial (tested).
+- **`Crc32.len`** counts the bytes the streaming form was fed (one addition per `update`, wrapping), so two states
+  can be joined with `combine(a.final(), b.final(), b.len)`. `hash` and `extend` count nothing.
 - **`combineGen(n)`** returns that operator, x^(8n) mod P, and **`combineOp(a, b, op)`** =
   `multModP(op, a) ⊕ b` (zlib's `crc32_combine_gen` / `crc32_combine_op`): for many joins of equal-length
   blocks the length walk is paid once. `op = 0` (never a power of x, so never made by `combineGen`) returns `b`
@@ -199,4 +201,7 @@ below `pclmul_min` its fixed cost (the two reduction multiplies) loses to the ta
 
 ## Backlog / deferred
 
-None open.
+- **Re-run the CRC-32 bench against zlib develop and zlib-ng 2.4.0-rc1, 5 to 31 byte inputs included.** zlib
+  develop (65ca4a306..279160859, unreleased, commit titles read 2026-12-25) gained carry-less-multiply CRC-32 on
+  x86-64, also for short and 256-bit inputs, and on 64-bit RISC-V; the card's lead over zlib 1.3.1 is likely gone.
+  Size M.

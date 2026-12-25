@@ -68,6 +68,8 @@ without the conditioning; `extend(c, b) = ~reg(b, ~c)`.
   steps reduce it to 32 bits, and the four parts join through the 2 KiB and
   8 KiB shift tables. The two instruction kinds use different ports, so the
   block costs about what the `crc32q` chains alone cost for 6 KiB.
+- **`Crc32c.len`** counts the bytes the streaming form was fed (one addition per `update`, wrapping), so two states
+  can be joined with `combine(a.final(), b.final(), b.len)`. `hash` and `extend` count nothing.
 - **`combine(a, b, n)`** = `multModP(x^(8n) mod P, a) ⊕ b` — valid on the
   conditioned values because the conditioning of `a ‖ b` and of its parts
   cancels; `x^(8n)` by square-and-multiply over `x^(2^k)`, as zlib 1.2.12+,
@@ -165,4 +167,6 @@ self-hosted backend, and arm64 (unaffected), keep the plain loop.
 
 ## Backlog / deferred
 
-None open.
+- **Re-bench short inputs against the current zowens/crc32c crate, if short-input speed matters.** Its commit
+  9c3554ab5 (title read 2026-12-25) inlines the SSE4.2 loops; the card compares against Go and google/crc32c only.
+  Size S.

@@ -56,6 +56,9 @@ All of the following are fully implemented:
   groups of `1 << NPOSTFIX` codes) — google/brotli's limit, which the RFC allows a decoder.
   Anchored on 6 libbrotli large-window streams (WBITS 25 and 30, copies from 17 MiB back), decoded
   by `decompress` and `decompressStream` and refused without the option.
+- **Window limit** (`Options.max_window_bits`, default 62 = none; andybalholm/brotli b042b7269, audit digest
+  2026-12-25): a stream declaring a larger WBITS is `WindowTooLarge` in all decoders, from the header alone, before
+  anything is allocated.
 - **Raw prefix dictionary** (RFC 9841 §3.2; `Options.dictionary`, all three decoders):
   distances `max_distance + 1 .. max_distance + D` copy from the dictionary at
   `D + max_distance - distance`, running on into the window's oldest byte past its end; they enter
@@ -692,7 +695,9 @@ from source on the same payloads; the reference decode is the preallocated-buffe
 
 ## Backlog / deferred
 
-None open.
+- **Re-run bench-brotli against a rust-brotli build that has 103408c3d and 29a689e2c (or its next release)** and see
+  whether any row exceeds 1.1×: those commits (titles read 2026-12-25) speed up the reference's q5 to q8 match
+  search and write 8 bytes of bits at a time; the card's 0.42 to 0.91× is against 9.1.1. Size M.
 
 ## Roadmap
 
