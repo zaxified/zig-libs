@@ -197,9 +197,12 @@ before it dispatches); a PBKDF2 salt given as `otherSource` is `UnsupportedEncry
 `KdfRoundsTooLarge`), as Go's `x/crypto/ssh` does (`maxRounds = 1 << 11`; OpenSSH sets no bound); without a cap a hostile
 file with `rounds = 2^32-1` pins the KDF for minutes.
 
-**Stack burn.** Each private-key operation runs its body once under one burn of `burn.private_op_burn` (160 KiB, above the
-measured call depth at every key size); key loading burns `burn.key_burn` (384 KiB). The public wrappers call the inner
-`…Unburned` body, so nested calls do not burn at every level.
+**Stack burn.** Each private-key operation runs its body once under one burn of `burn.private_op_burn` (160 KiB, above
+the measured call depth at every key size); key loading burns `burn.key_burn` (512 KiB; 560 KiB in a build for size,
+whose frames reach further). OAEP encryption and `rsaep` burn `burn.public_op_burn` (80 KiB) behind the message, so an
+encryption needs 88 KiB of stack below the call (89 508 to 90 212 octets, 2026-12-25, x86_64 and arm64, ReleaseSmall
+and ReleaseFast; 60 KiB before the clearing): mind it on small fibre stacks. The public wrappers call the inner
+`…Unburned` body, so nested calls do not burn at every level. There is no PKCS#1 v1.5 encryption.
 
 ## Threat model / out of scope
 
