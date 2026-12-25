@@ -460,6 +460,8 @@ try rw.setTrailer("X-Rows", rows_str);
   **and** it must have been advertised (`error.TrailerNotDeclared`).
   Arbitrary handler-chosen trailers are a request-smuggling / cache-poisoning
   vector — intermediaries treat trailers inconsistently.
+- **`setUnannouncedTrailer`** is for a trailer whose name nobody knew before the
+  head went out, `grpc-status` for one: the same rules without the second gate.
 - **Nothing is dropped silently.** A response that cannot carry a trailer
   section — HTTP/1.0 peer, declared `Content-Length`, HEAD/1xx/204/304 —
   fails with `error.TrailersUnsupported` at set time (check

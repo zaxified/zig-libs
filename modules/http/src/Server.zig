@@ -4977,7 +4977,8 @@ pub const ResponseWriter = struct {
         /// The field is never legal in a trailer section — see
         /// `forbiddenTrailerName` for the list and the reasoning.
         ForbiddenTrailer,
-        /// `setTrailer` for a name that no `Trailer` header advertised.
+        /// `setTrailer` for a name that no `Trailer` header advertised
+        /// (`setUnannouncedTrailer` takes it).
         TrailerNotDeclared,
         /// The response's copied-header storage is full — see
         /// `ResponseWriter.header_buf`. Distinct from `TooManyTrailers`,
@@ -5169,6 +5170,42 @@ pub const ResponseWriter = struct {
         }
         rw.trailers[rw.trailers_len] = .{ .name = n, .value = v };
         rw.trailers_len += 1;
+    }
+
+    /// `setTrailer` for a field that the head did not announce, which Go sends
+    /// for a name with `http.TrailerPrefix`. For a relay, whose own source of
+    /// trailers may not announce them (gRPC servers do not) or names them only
+    /// at the end. What a handler decides itself is better declared.
+    ///
+    /// The deny-list and the limits of `setTrailer` hold, with one count for
+    /// announced and unannounced fields. `error.TrailersUnsupported` as there: a
+    /// response with a `Content-Length`, without a body, or to HTTP/1.0 has no
+    /// trailer section. Over HTTP/1.1 a response still in the buffer goes out
+    /// chunked because of it.
+    pub fn setUnannouncedTrailer(rw: *ResponseWriter, name: []const u8, value: []const u8) TrailerError!void {
+        const names = rw.declared_trailers_len;
+        const text = rw.trailer_decl_len;
+        // `setTrailer` refuses what may not be in a trailer section; the name is
+        // forgotten again then.
+        errdefer {
+            rw.declared_trailers_len = names;
+            rw.trailer_decl_len = text;
+        }
+        if (!rw.declaredTrailer(name)) {
+            if (names == max_response_trailers) return error.TooManyTrailers;
+            // Kept behind the announced names, as `declareTrailer` would, so that
+            // one declared later finds the list in order. The field that is in
+            // the head already ends before it.
+            const sep = if (text == 0) "" else ", ";
+            if (sep.len + name.len > rw.trailer_decl_buf.len - text) return error.TooManyTrailers;
+            @memcpy(rw.trailer_decl_buf[text..][0..sep.len], sep);
+            const at = text + sep.len;
+            @memcpy(rw.trailer_decl_buf[at..][0..name.len], name);
+            rw.trailer_decl_len = at + name.len;
+            rw.declared_trailers[names] = rw.trailer_decl_buf[at..][0..name.len];
+            rw.declared_trailers_len += 1;
+        }
+        return rw.setTrailer(name, value);
     }
 
     /// The response-body writer. First use beyond the buffer capacity (or a
@@ -15909,6 +15946,58 @@ fn maUpWriteHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
     const chunk: [64 * 1024]u8 = @splat('w');
     for (0..128) |_| try conn.writer.writeAll(&chunk);
     try conn.writer.flush();
+}
+
+fn unannouncedHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/length")) {
+        try rw.setHeader("Content-Length", "2");
+        try rw.writeAll("ok");
+        return testing.expectError(error.TrailersUnsupported, rw.setUnannouncedTrailer("X-Sum", "1"));
+    }
+    if (std.mem.eql(u8, req.path, "/announced")) try rw.declareTrailer("X-First");
+    try rw.writeAll("ok");
+    if (std.mem.eql(u8, req.path, "/late")) try rw.flush();
+    try testing.expectError(error.ForbiddenTrailer, rw.setUnannouncedTrailer("Content-Length", "3"));
+    try testing.expectError(error.InvalidHeader, rw.setUnannouncedTrailer("X-Sum", "a\nb"));
+    // What was refused is not remembered as announced.
+    try testing.expectError(error.TrailerNotDeclared, rw.setTrailer("X-Sum", "1"));
+    try rw.setUnannouncedTrailer("X-Sum", "0");
+    try rw.setUnannouncedTrailer("x-sum", "1");
+    if (std.mem.eql(u8, req.path, "/announced")) try rw.setTrailer("X-First", "f");
+    if (!std.mem.eql(u8, req.path, "/many")) return;
+    for (1..max_response_trailers) |i| {
+        var name: [2]u8 = .{ 'm', '0' + @as(u8, @intCast(i)) };
+        try rw.setUnannouncedTrailer(&name, "v");
+    }
+    try testing.expectError(error.TooManyTrailers, rw.setUnannouncedTrailer("one-more", "v"));
+}
+
+test "setUnannouncedTrailer: sent without a `Trailer` line, where there is a trailer section, under the rules of setTrailer" {
+    for ([_]struct { path: []const u8, head: []const u8, tail: []const u8 }{
+        .{ .path = "/", .head = "", .tail = "\r\nok\r\n0\r\nx-sum: 1\r\n\r\n" },
+        .{ .path = "/late", .head = "", .tail = "\r\nok\r\n0\r\nx-sum: 1\r\n\r\n" },
+        .{ .path = "/announced", .head = "Trailer: X-First\r\n", .tail = "0\r\nx-sum: 1\r\nX-First: f\r\n\r\n" },
+        .{ .path = "/many", .head = "", .tail = "m7: v\r\n\r\n" },
+        .{ .path = "/length", .head = "Content-Length: 2\r\n", .tail = "\r\n\r\nok" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.path});
+        var wire_buf: [128]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&wire_buf, "GET {s} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .{c.path});
+        var handler_failed = false;
+        const Note = struct {
+            fn failed(ctx: ?*anyopaque, _: ErrorKind, _: ?anyerror, _: u16, _: ?net.IpAddress) void {
+                @as(*bool, @ptrCast(@alignCast(ctx.?))).* = true;
+            }
+        };
+        var rec = try httptest.record(testing.allocator, .{ .handler = unannouncedHandler, .on_error = Note.failed, .on_error_ctx = &handler_failed }, wire, .{});
+        defer rec.deinit();
+        const got = rec.raw;
+        errdefer std.debug.print("{s}\n", .{got});
+        try testing.expect(!handler_failed);
+        try testing.expect(std.mem.endsWith(u8, got, c.tail));
+        try testing.expect(std.mem.find(u8, got, c.head) != null);
+        try testing.expectEqual(std.mem.startsWith(u8, c.head, "Trailer"), std.mem.find(u8, got, "\r\nTrailer:") != null);
+    }
 }
 
 test "integration: 100 Continue reaches the client before it sends the body" {
