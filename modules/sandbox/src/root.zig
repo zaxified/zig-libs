@@ -509,6 +509,8 @@ pub const Ruleset = struct {
     handled_net: u64 = 0,
     /// Scopes in force after clamping (0 below ABI 6).
     scoped: u64 = 0,
+    /// Quiet masks in force after clamping (all 0 below ABI 10).
+    quiet: Quiet = .{},
 
     /// Network access-right bits (UAPI `LANDLOCK_ACCESS_NET_*`: TCP from ABI
     /// 4, UDP from ABI 10). `port` in a rule is the local port for the `bind_*`
@@ -712,6 +714,7 @@ pub const Ruleset = struct {
             .handled = attr.handled_access_fs,
             .handled_net = attr.handled_access_net,
             .scoped = attr.scoped,
+            .quiet = .{ .fs = attr.quiet_access_fs, .net = attr.quiet_access_net, .scoped = attr.quiet_scoped },
         };
     }
 
@@ -742,9 +745,9 @@ pub const Ruleset = struct {
     }
 
     /// Mark everything beneath `path` as quiet: a denial there of a right in
-    /// `Handled.quiet.fs` is not audit-logged. Grants nothing. A no-op below
-    /// ABI 10 and when no filesystem right is handled. Same path rules as
-    /// `allowPath` (a symlink is refused).
+    /// `Handled.quiet.fs` is not audit-logged. Grants nothing. A no-op when
+    /// `quiet.fs` is empty, as it is below ABI 10 (the kernel refuses such a
+    /// rule). Same path rules as `allowPath` (a symlink is refused).
     pub fn quietPath(self: *Ruleset, path: [*:0]const u8) LandlockError!void {
         return self.addPathRule(path, 0, landlock_add_rule_quiet);
     }
@@ -768,7 +771,7 @@ pub const Ruleset = struct {
         const scope_mask: u64 = if (linux.S.ISDIR(st.mode)) std.math.maxInt(u64) else access.file;
         const allowed = allowed_access & self.handled & scope_mask;
         if (flags == 0 and allowed == 0) return;
-        if (flags != 0 and (self.abi < 10 or self.handled == 0)) return;
+        if (flags != 0 and self.quiet.fs == 0) return;
         const attr = PathBeneathAttr{
             .allowed_access = allowed,
             .parent_fd = parent_fd,
@@ -793,10 +796,10 @@ pub const Ruleset = struct {
     }
 
     /// Mark `port` as quiet: a denial on it of a right in `Handled.quiet.net`
-    /// is not audit-logged. Grants nothing. A no-op below ABI 10 and when no
-    /// network right is handled.
+    /// is not audit-logged. Grants nothing. A no-op when `quiet.net` is empty,
+    /// as it is below ABI 10.
     pub fn quietPort(self: *Ruleset, port: u16) LandlockError!void {
-        if (self.abi < 10 or self.handled_net == 0) return;
+        if (self.quiet.net == 0) return;
         const attr = NetPortAttr{ .allowed_access = 0, .port = port };
         const rc = sys_landlock_add_rule(self.fd, landlock_rule_net_port, &attr, landlock_add_rule_quiet);
         if (linux.errno(rc) != .SUCCESS) return error.RulesetFailed;
@@ -4022,6 +4025,31 @@ test "landlock (ABI 10): quiet masks and quiet rules are accepted and grant noth
     defer _ = linux.close(t);
     try testing.expectEqual(@as(u32, 0), (try runInChild(childQuietAbi10)).status);
     try testing.expectEqual(@as(u32, 0), (try runInChild(childQuietPretendAbi9)).status);
+}
+
+test "landlock (ABI 10): quiet masks are cut to what is handled; quiet rules on an unhandled kind do nothing" {
+    if ((try requireLandlock()) < 10) return error.SkipZigTest;
+    // The kernel refuses a quiet bit that is not handled, so this only works
+    // when each mask is clamped.
+    const everything_quiet: Ruleset.Quiet = .{ .fs = Ruleset.access.all, .net = Ruleset.access_net.all, .scoped = Ruleset.scope.all };
+    var narrow = try Ruleset.initWith(.{ .fs = Ruleset.access.read_file, .net = Ruleset.access_net.bind_tcp, .scoped = Ruleset.scope.signal, .quiet = everything_quiet });
+    narrow.deinit();
+
+    var files = try Ruleset.init(); // no network right
+    try files.quietPort(80);
+    files.deinit();
+    var net = try Ruleset.initWith(.{ .fs = 0, .net = Ruleset.access_net.bind_tcp }); // no filesystem right
+    try net.quietPath("/etc");
+    try net.quietPort(80); // handled, but nothing is to be quiet
+    net.deinit();
+    var loud = try Ruleset.initWith(.{ .net = Ruleset.access_net.bind_tcp }); // no quiet mask at all
+    try loud.quietPath("/etc");
+    try loud.quietPort(80);
+    loud.deinit();
+    // A rule the kernel does not take is reported.
+    var closed = try Ruleset.initWith(.{ .net = Ruleset.access_net.bind_tcp, .quiet = everything_quiet });
+    closed.deinit();
+    try testing.expectError(error.RulesetFailed, closed.quietPort(80));
 }
 
 fn hasNoNewPrivs() usize {

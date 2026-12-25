@@ -849,3 +849,107 @@ test "spawn: a signal the parent ignores stays ignored in the child (execve(2))"
     try testing.expect(linux.W.IFEXITED(st));
     try testing.expectEqual(@as(u32, 7), linux.W.EXITSTATUS(st));
 }
+
+/// An execute-only ruleset over `/`, built with raw system calls
+/// (linux/landlock.h); null when the kernel has no Landlock.
+fn bjRuleset() ?posix.fd_t {
+    const handled: u64 = 1; // execute
+    const rc = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const root = linux.open("/", .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(root) != .SUCCESS) return null;
+    defer _ = linux.close(@intCast(root));
+    const rule: extern struct { access: u64 align(1), fd: i32 align(1) } = .{ .access = 1, .fd = @intCast(root) };
+    if (linux.errno(linux.syscall4(.landlock_add_rule, rc, 1, @intFromPtr(&rule), 0)) != .SUCCESS) return null;
+    return @intCast(rc);
+}
+
+const bj_confined: Options = .{ .argv = &.{"true"}, .env = bj_env, .search_path = "/usr/bin:/bin", .no_new_privs = true };
+
+test "spawn: the parent's copy of the ruleset is closed again" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = rs;
+    const open_before = bjOpenFds();
+    for (0..4) |_| try bjSpawnErr(opts);
+    try testing.expectEqual(open_before, bjOpenFds());
+}
+
+test "spawn: the ruleset copy is not put on a free pass_fds number or a free stdio number" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = rs;
+
+    // `free` is the lowest free number: a copy made without regard to
+    // `pass_fds` would land there, have CLOEXEC cleared as a listed descriptor
+    // and reach the program.
+    const free = try dupCloexecAbove(rs, 3);
+    closeFd(free);
+    var script_buf: [96]u8 = undefined;
+    const script = try std.mem.print(&script_buf, "! readlink /proc/self/fd/{d} | grep -q landlock", .{free});
+    opts.argv = &.{ "sh", "-c", script };
+    opts.pass_fds = &.{free};
+    const passed = try spawn(testing.allocator, opts);
+    try testing.expectEqual(@as(u32, 0), bjStatus(passed));
+    opts.pass_fds = &.{};
+    opts.argv = bj_confined.argv;
+
+    // With the parent's stdin closed, fd 0 is the lowest number of all.
+    const saved = try dupCloexecAbove(0, 3);
+    defer {
+        _ = linux.dup2(saved, 0);
+        closeFd(saved);
+    }
+    closeFd(0);
+    opts.stdin = .ignore;
+    try bjSpawnErr(opts);
+}
+
+test "spawn: a stdio setting on the ruleset's own number is left as it is" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    const saved = try dupCloexecAbove(0, 3);
+    defer {
+        _ = linux.dup2(saved, 0);
+        closeFd(saved);
+    }
+    _ = linux.dup2(rs, 0);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = 0;
+    // Closed: there is nothing to mark afterwards.
+    opts.stdin = .close;
+    try bjSpawnErr(opts);
+    // Replaced: the program must get its /dev/null on fd 0, not a closed one.
+    opts.stdin = .ignore;
+    opts.argv = &.{ "sh", "-c", "exec test -e /proc/self/fd/0" };
+    const pid = try spawn(testing.allocator, opts);
+    try testing.expectEqual(@as(u32, 0), bjStatus(pid));
+}
+
+test "spawn: a seventeenth ruleset is ResourceLimitReached (landlock(7): 16 layers)" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    // The layers are stacked in a forked child, never in the test runner.
+    const rc = linux.fork();
+    try testing.expectEqual(posix.E.SUCCESS, linux.errno(rc));
+    if (rc == 0) {
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) linux.exit(2);
+        for (0..16) |_| {
+            const r = linux.syscall2(.landlock_restrict_self, @as(u32, @bitCast(rs)), 0);
+            if (linux.errno(r) != .SUCCESS) linux.exit(3);
+        }
+        var opts = bj_confined;
+        opts.landlock_ruleset_fd = rs;
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
+        if (spawn(fba.allocator(), opts)) |_| linux.exit(4) else |e| if (e != error.ResourceLimitReached) linux.exit(5);
+        linux.exit(0);
+    }
+    try testing.expectEqual(@as(u32, 0), bjStatus(@intCast(rc)));
+}
