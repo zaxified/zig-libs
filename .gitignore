@@ -69,3 +69,5 @@ tools/script-assets/
 modules/collate/tools/cldr_gen/data/
 # The CLDR files plural's generator reads (modules/plural/tools/cldr_plurals_gen.py <dir> --fetch): re-fetchable.
 modules/plural/tools/data/
+# The ICU release archive datefmt's name oracle runs against (modules/datefmt/tools/icu_names_oracle.sh): re-fetchable.
+modules/datefmt/tools/data/
