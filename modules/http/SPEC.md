@@ -286,15 +286,20 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   (2026-12-14, ReleaseFast, unshielded; again on 2026-12-25: 999 `poll` in 1000 GETs, 2.2 µs of 26.8, best of 15); ten mutants of the look and the retry, all killed.
 - *Client, a lost HTTP/1.1 request (2026-12-25):* when a pooled connection fails before the response head, `judgeRetry`
   sends the request once more on a new one if nothing of it was written or `Method.isRepeatable` allows it; else
-  `error.RequestLost`. The same rule as on HTTP/2. "Nothing written" is known, not guessed: `Conn.watchSend` puts a
+  `error.RequestLost`. The same rule as on HTTP/2. HTTP/3 is outside it: `http3.Client` does not read `Idempotency-Key` and does not repeat a request
+  because its connection broke (its SPEC lists that as missing). "Nothing written" is known, not guessed: `Conn.watchSend` puts a
   vtable on the socket writer when the pool hands the connection out, and the first write that succeeds takes it off.
   What is left between `stillIdle` and the request: a close that is on its way (up to half a round trip), and the time
   from the first write until the server sees the request. A POST that meets it ends with `RequestLost`, though the server
-  most likely dropped it: the client cannot know. curl repeats it, Go does not. On a new connection nothing is
+  most likely dropped it: the client cannot know. curl repeats it, Go does not. So does a `request` of which only a part
+  was written end (as in Go), while `requestStreaming` repeats one whose head was cut; neither lets the server act on
+  half a head. On a new connection nothing is
   repeated, and the error is the transport's. For `requestStreaming` and `putFile` the question does not come up: they
   repeat only when a write of the head failed, so its end never left and the server has no request. What fails after
   that, in the body or the wait for the answer, is not repeated whatever the method, and the caller gets the
   transport's error; a body from `body_stream` likewise once it was read.
+- *`ProxyHandler` and a key:* a `POST` without a body but with an `Idempotency-Key` is repeated to an HTTP/1.1 backend
+  until the head of the answer, to an HTTP/2 one only while it has not been sent (`h2_upstream.Pool.begin`).
 - *h2 upstream (`h2_upstream.Pool`):* every `Call` drives its connection's session the same way, so tasks collect
   their streams in parallel; `beginStream`/`sendBody`/`awaitHead`/`readBody`/`finish` stream both bodies, and the
   reverse proxy's h2 path relays them so.
