@@ -465,3 +465,235 @@ test "every allocation may fail, and nothing leaks" {
     defer gpa.free(data);
     for (0..4) |seed| try testing.checkAllAllocationFailures(gpa, readAllOf, .{ data, seed });
 }
+
+/// One remote file into another over `sftp.Server`, with a stream at one end:
+/// chunks that lie whole in the client's buffer of 4096, and larger ones;
+/// windows of one request on either side, and wide ones.
+fn copyWithStream(comptime way: enum { download, upload }) !void {
+    if (server_test.no_directory_fs) return error.SkipZigTest;
+    const data = try pattern(50_000);
+    defer gpa.free(data);
+    for ([_]u32{ 700, 2048, 8192 }) |chunk| for ([_]u16{ 1, 3, 64 }) |requests| for ([_]u16{ 1, 40 }) |other| {
+        errdefer std.debug.print("chunk {d}, requests {d} and {d}\n", .{ chunk, requests, other });
+        var b: server_test.Bench = undefined;
+        try b.init(.{}, .{});
+        defer b.deinit();
+        const c = &b.client;
+        try b.fs.root.writeFile(testing.io, .{ .sub_path = "from", .data = data });
+        const from = try c.open("from", .{ .read = true }, .{});
+        const to = try c.open("to", .{ .write = true, .create = true }, .{});
+        var buf: [3000]u8 = undefined;
+        const options: sftp.TransferOptions = .{ .chunk = chunk, .requests = requests };
+        switch (way) {
+            .download => {
+                var w: FileWriter = undefined;
+                try w.init(c, to, buf[0..1000], .{ .requests = other, .chunk = 300 });
+                defer w.deinit();
+                try testing.expectEqual(@as(u64, data.len), try c.download(from, &w.interface, options));
+                try w.interface.flush();
+            },
+            .upload => {
+                var r: FileReader = undefined;
+                try r.init(c, from, &buf, .{ .requests = other, .chunk = 700 });
+                defer r.deinit();
+                try testing.expectEqual(@as(u64, data.len), try c.upload(to, &r.interface, options));
+            },
+        }
+        const got = try b.fs.root.readFileAlloc(testing.io, "to", gpa, .unlimited);
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u8, data, got);
+        for ([_]sftp.File{ from, to }) |file| try c.close(file);
+        try testing.expectEqual(@as(usize, 0), b.openHandles());
+    };
+}
+
+test "a download into a stream of the same client" {
+    try copyWithStream(.download);
+}
+
+test "an upload out of a stream of the same client" {
+    try copyWithStream(.upload);
+}
+
+/// Sits between a transfer and a stream of the same client, and between two
+/// pieces of what it passes on uses the client for something else.
+const Meddler = struct {
+    b: *Bench,
+    random: std.Random,
+    data: []const u8,
+    in: *FileReader,
+    out: *FileWriter,
+    /// Two more streams, over files with the same octets.
+    side_in: *FileReader,
+    side_out: *FileWriter,
+    side_at: usize = 0,
+    side_done: usize = 0,
+    file: sftp.File,
+    depth: usize = 0,
+    err: ?anyerror = null,
+    sink: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    source: Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn meddle(m: *Meddler) anyerror!void {
+        const c = &m.b.client;
+        var buf: [900]u8 = undefined;
+        switch (m.random.uintLessThan(u8, 9)) {
+            0 => try testing.expectEqual(@as(?u64, m.data.len), (try c.stat("in")).size),
+            1 => {
+                const at = m.random.uintLessThan(usize, m.data.len - buf.len);
+                try testing.expectEqual(buf.len, try c.readAt(m.file, &buf, at));
+                try testing.expectEqualSlices(u8, m.data[at..][0..buf.len], &buf);
+            },
+            2 => {
+                if (m.side_at == m.data.len) {
+                    try m.side_in.seekTo(0);
+                    m.side_at = 0;
+                }
+                const n = m.side_in.interface.readSliceShort(buf[0..m.random.intRangeAtMost(usize, 1, buf.len)]) catch return m.side_in.err.?;
+                try testing.expectEqualSlices(u8, m.data[m.side_at..][0..n], buf[0..n]);
+                m.side_at += n;
+            },
+            3, 4 => {
+                const n = @min(m.random.uintLessThan(usize, 1500), m.data.len - m.side_done);
+                m.side_out.interface.writeAll(m.data[m.side_done..][0..n]) catch return m.side_out.err.?;
+                m.side_done += n;
+            },
+            5 => m.side_out.interface.flush() catch return m.side_out.err.?,
+            6 => {
+                // A transfer inside the transfer, and its own meddling.
+                if (m.depth == 2) return;
+                m.depth += 1;
+                defer m.depth -= 1;
+                var seen: Checked = .{ .m = m };
+                try testing.expectEqual(@as(u64, m.data.len), try c.download(m.file, &seen.sink, .{ .chunk = 1100, .requests = 3 }));
+                try testing.expectEqual(m.data.len, seen.at);
+            },
+            else => {},
+        }
+    }
+
+    fn drain(i: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const m: *Meddler = @alignCast(@fieldParentPtr("sink", i));
+        var n: usize = 0;
+        for (data, 0..) |part, k| for (0..if (k == data.len - 1) splat else 1) |_| {
+            var rest = part;
+            while (rest.len != 0) {
+                const some = m.random.intRangeAtMost(usize, 1, rest.len);
+                try m.out.interface.writeAll(rest[0..some]);
+                rest = rest[some..];
+                n += some;
+                m.meddle() catch |err| {
+                    m.err = m.err orelse err;
+                    return error.WriteFailed;
+                };
+            }
+        };
+        return n;
+    }
+
+    fn stream(i: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const m: *Meddler = @alignCast(@fieldParentPtr("source", i));
+        m.meddle() catch |err| {
+            m.err = m.err orelse err;
+            return error.ReadFailed;
+        };
+        return m.in.interface.stream(w, limit);
+    }
+
+    /// Compares what it gets, after some meddling.
+    const Checked = struct {
+        m: *Meddler,
+        at: usize = 0,
+        sink: Writer = .{ .vtable = &.{ .drain = check }, .buffer = &.{} },
+
+        fn check(i: *Writer, data: []const []const u8, _: usize) Writer.Error!usize {
+            const k: *Checked = @alignCast(@fieldParentPtr("sink", i));
+            k.m.meddle() catch |err| {
+                k.m.err = k.m.err orelse err;
+                return error.WriteFailed;
+            };
+            if (!std.mem.eql(u8, k.m.data[k.at..][0..data[0].len], data[0])) return error.WriteFailed;
+            k.at += data[0].len;
+            return data[0].len;
+        }
+    };
+};
+
+test "transfers, streams and calls inside one another, octet by octet" {
+    const data = try pattern(12_000);
+    defer gpa.free(data);
+    for (0..60) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var shuffle: Shuffle = .{ .prng = .init(seed) };
+        const random = shuffle.prng.random();
+        var b: Bench = undefined;
+        try b.init(.{ .max_outstanding = ([_]u16{ 1, 2, 3, 7, 64 })[seed % 5] });
+        defer b.deinit();
+        const c = &b.client;
+        b.server.choices = shuffle.choices();
+        b.server.longest_read = random.intRangeAtMost(u32, 200, 3000);
+        try b.server.put("in", data, 0o100644);
+        const in = try b.open("in");
+        const files = [_]sftp.File{ try b.open("down"), try b.open("up"), try b.open("side") };
+
+        var bufs: [4][2500]u8 = undefined;
+        var reader: FileReader = undefined;
+        try reader.init(c, in, bufs[0][0..random.intRangeAtMost(usize, 1, 2500)], .{ .chunk = 600, .requests = 4 });
+        defer reader.deinit();
+        var side_in: FileReader = undefined;
+        try side_in.init(c, in, &bufs[1], .{ .chunk = 400, .requests = 5 });
+        defer side_in.deinit();
+        var writer: FileWriter = undefined;
+        try writer.init(c, files[0], bufs[2][0..random.uintAtMost(usize, 2500)], .{ .chunk = 350, .requests = random.intRangeAtMost(u16, 1, 5) });
+        defer writer.deinit();
+        var side_out: FileWriter = undefined;
+        try side_out.init(c, files[2], &bufs[3], .{ .chunk = 500, .requests = 2 });
+        defer side_out.deinit();
+
+        var m: Meddler = .{ .b = &b, .random = random, .data = data, .in = &reader, .out = &writer, .side_in = &side_in, .side_out = &side_out, .file = in };
+        errdefer std.debug.print("meddler: {?}\n", .{m.err});
+        const options: sftp.TransferOptions = .{ .chunk = random.intRangeAtMost(u32, 300, 3500), .requests = random.intRangeAtMost(u16, 1, 9) };
+        try testing.expectEqual(@as(u64, data.len), try c.download(in, &m.sink, options));
+        try testing.expectEqual(@as(u64, data.len), try c.upload(files[1], &m.source, options));
+
+        for (files) |file| try c.close(file);
+        try testing.expectEqualSlices(u8, data, b.server.get("down").?);
+        try testing.expectEqualSlices(u8, data, b.server.get("up").?);
+        try testing.expectEqualSlices(u8, data[0..m.side_done], b.server.get("side").?);
+        try c.close(in);
+        try testing.expectEqual(@as(usize, 0), b.server.openHandles());
+        try testing.expectEqual(@as(usize, 0), b.server.writes_behind_data);
+    }
+}
+
+test "file data behind the last offset there is, and a writer that was closed" {
+    var b: Bench = undefined;
+    try b.init(.{});
+    defer b.deinit();
+    const c = &b.client;
+    const f = try b.open("f");
+    const end = std.math.maxInt(u64);
+    for ([_]u64{ end, end - 2 }) |offset| {
+        var w: FileWriter = undefined;
+        try w.init(c, f, &.{}, .{ .offset = offset });
+        defer w.deinit();
+        try testing.expectError(error.WriteFailed, w.interface.writeAll("four"));
+        try testing.expectEqual(@as(?sftp.stream.Error, error.OffsetTooLarge), w.err);
+        var buf: [8]u8 = undefined;
+        var seeks: FileWriter = undefined;
+        try seeks.init(c, f, &buf, .{});
+        defer seeks.deinit();
+        try seeks.seekTo(offset);
+        try seeks.interface.writeAll("four");
+        try testing.expect(seeks.pos() >= offset);
+        try testing.expectError(error.WriteFailed, seeks.interface.flush());
+        try testing.expectError(error.OffsetTooLarge, c.writeAt(f, "four", offset));
+    }
+    try testing.expectEqual(@as(usize, 0), b.server.served.get(.write));
+
+    var w: FileWriter = undefined;
+    try w.init(c, f, &.{}, .{});
+    defer w.deinit();
+    try c.close(f);
+    try testing.expectEqual(@as(?sftp.stream.Error, error.Closed), w.finish());
+}

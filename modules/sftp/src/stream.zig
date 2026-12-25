@@ -44,14 +44,22 @@ pub const Options = struct {
 pub const Link = struct {
     client: *Client,
     next: ?*Link = null,
-    owner: union(enum) { reader: *FileReader, writer: *FileWriter },
+    owner: union(enum) {
+        reader: *FileReader,
+        writer: *FileWriter,
+        /// Of `Client.download` and `upload`, while they run.
+        download: *transfer.Download,
+        upload: *transfer.Upload,
+    },
+    /// An answer to a `download` came in another call and could not be kept.
+    lost: bool = false,
 
-    fn attach(link: *Link) void {
+    pub fn attach(link: *Link) void {
         link.next = link.client.streams;
         link.client.streams = link;
     }
 
-    fn unlink(link: *Link) void {
+    pub fn unlink(link: *Link) void {
         var at = &link.client.streams;
         while (at.*) |other| : (at = &other.next) {
             if (other == link) {
@@ -61,11 +69,14 @@ pub const Link = struct {
         }
     }
 
-    pub fn handle(link: *const Link) []const u8 {
-        return switch (link.owner) {
-            .reader => |r| r.download.handle.slice(),
-            .writer => |w| w.upload.handle.slice(),
+    /// Whether it is a stream over this file.
+    pub fn isStreamOf(link: *const Link, file: File) bool {
+        const handle = switch (link.owner) {
+            .reader => |r| &r.download.handle,
+            .writer => |w| &w.upload.handle,
+            .download, .upload => return false,
         };
+        return std.mem.eql(u8, handle.slice(), file.handle.slice());
     }
 
     /// Lets go of the client: requests are abandoned, the stream says `Closed`.
@@ -83,6 +94,8 @@ pub const Link = struct {
                 w.err = error.Closed;
                 w.link = null;
             },
+            // Their own call sees to them.
+            .download, .upload => {},
         }
     }
 
@@ -90,6 +103,17 @@ pub const Link = struct {
         return switch (link.owner) {
             .reader => |r| r.take(answer),
             .writer => |w| w.take(answer),
+            .download => |d| {
+                d.hold(answer) catch |err| switch (err) {
+                    error.NotOurs => return false,
+                    error.OutOfMemory => link.lost = true,
+                };
+                return true;
+            },
+            .upload => |u| {
+                u.accept(answer) catch return false;
+                return true;
+            },
         };
     }
 };
@@ -355,7 +379,7 @@ pub const FileWriter = struct {
 
     /// The offset of the next octet written to `interface`.
     pub fn pos(w: *const FileWriter) u64 {
-        return w.upload.next + w.interface.end;
+        return w.upload.next +| w.interface.end;
     }
 
     /// The file is good up to here: every octet before it, from where the
@@ -372,11 +396,11 @@ pub const FileWriter = struct {
         w.start = offset;
     }
 
-    /// Flushes what can be, and tells what was lost. For `Client.close`.
-    pub fn finish(w: *FileWriter) ?Client.Error {
+    /// Flushes what can be, and tells what was lost, or `Closed`. For
+    /// `Client.close`.
+    pub fn finish(w: *FileWriter) ?Error {
         w.interface.flush() catch {};
-        const err = w.err orelse return null;
-        return @errorCast(err);
+        return w.err;
     }
 
     fn take(w: *FileWriter, answer: Session.Answer) bool {
@@ -405,6 +429,7 @@ pub const FileWriter = struct {
     fn request(w: *FileWriter, data: []const u8) Writer.Error!void {
         const u = &w.upload;
         var c = try w.live();
+        if (data.len > std.math.maxInt(u64) - u.next) return w.failed(error.OffsetTooLarge);
         while (u.full() or c.session.available() == 0) {
             _ = c.step() catch |err| return w.failed(err);
             c = try w.live();

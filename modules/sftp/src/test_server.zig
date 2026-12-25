@@ -42,6 +42,10 @@ pub const Server = struct {
     answered: usize = 0,
     served: std.EnumArray(wire.Request.Kind, usize) = .initFill(0),
     most_waiting: usize = 0,
+    /// WRITEs that came while DATA was still to be sent. A server that is
+    /// stuck with its answers does not read, so a client that does this can
+    /// end up with both sides waiting.
+    writes_behind_data: usize = 0,
 
     /// Where the server has a choice, somebody else may make it: a number
     /// from 0 to `most`.
@@ -160,6 +164,11 @@ pub const Server = struct {
         } else |_| {}
         const got = try wire.parseRequest(body);
         s.served.getPtr(got.request).* += 1;
+        if (got.request == .write) {
+            for (s.outbox.items) |packet| {
+                if (packet[4] == @backingInt(wire.PacketType.data)) s.writes_behind_data += 1;
+            }
+        }
         try s.handle(got.id, got.request);
     }
 
