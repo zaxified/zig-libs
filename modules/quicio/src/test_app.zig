@@ -43,6 +43,7 @@ pub const Job = struct {
     /// Stay open until the session has come, for the next one.
     session: ?*const tlsclient.Client.ClientSession = null,
     /// The server took 0-RTT; it refused it.
+    resumed: bool = false,
     early: bool = false,
     early_refused: bool = false,
 
@@ -123,6 +124,7 @@ pub const Peer = struct {
 
     pub fn notice(_: *Peer, s: *Conn, _: *Connection, n: quic.connection.Notice) void {
         if (n == .connected) if (s.job) |j| {
+            j.resumed = n.connected.resumed;
             j.early = n.connected.early;
         };
     }

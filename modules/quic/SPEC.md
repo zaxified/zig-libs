@@ -505,7 +505,8 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
   read by `AfterHandshake`: a server gets nothing legal, so anything new is 0x10a (unexpected_message); at a client a
   NewSessionTicket is passed over and anything else is 0x10a. What a peer repeats of its handshake below the read
   offset is acknowledged and nothing more. A client **with** a session cache keeps its TLS object to its end.
-  A ticket is dated by its arrival: `realtime_now` of the client's TLS options plus the time since `init`. A clock
+  A ticket is dated by its arrival: `realtime_now` of the client's TLS options plus the time since `Options.now`. So
+  read the wall clock first and `now` after it: a ticket dated later than the next connection is not offered. A clock
   given as `now` that stands still while the machine sleeps makes the ticket look older than it is.
 
 ### Packets and keys

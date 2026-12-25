@@ -623,7 +623,11 @@ pub fn Worker(comptime App: type) type {
             defer secureZero(u8, &entropy);
             w.shared.io.randomSecure(&entropy) catch return error.EntropyUnavailable;
             tls.entropy = &entropy;
+            // Both now, and in this order: `quic` dates tickets by the first and what has passed since the
+            // second. The start of this turn would put a ticket into the future, and a client that comes back
+            // at once could not offer it.
             tls.realtime_now = Io.Clock.real.now(w.shared.io);
+            w.now = w.shared.now();
             const h = try w.e.connect(w.now, .{
                 .local = w.socket.address(),
                 .remote = remote,

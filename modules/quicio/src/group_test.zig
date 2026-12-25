@@ -107,6 +107,7 @@ test "sessions: a client comes back to any worker, with 0-RTT and without, with 
             for (&jobs) |*j| {
                 try testing.expectEqual(Job.State.over, j.state.load(.acquire));
                 try testing.expectEqual(j.octets, j.back);
+                try testing.expectEqual(round != 0, j.resumed);
                 if (round == 0) try testing.expect(!j.early and !j.early_refused);
                 // The first time a ticket is used.
                 if (round == 1) try testing.expectEqual(early, j.early);

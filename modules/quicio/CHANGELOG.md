@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix** (before its first release): a client that comes back milliseconds after its ticket came resumes.
+  `Worker.connect` gave `quic` the time its turn had begun and the present wall clock, so the ticket was dated ahead.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio` has two cases more: our client gets its ticket three
   seconds after it began, and comes back with 0-RTT.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the key-update cases of `zig build interop-quicio` fail if we do not begin
