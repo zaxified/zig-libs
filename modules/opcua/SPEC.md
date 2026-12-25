@@ -451,6 +451,10 @@ run at once finds the port taken and skips loudly instead of failing.
   (2.9–64 KB deep, above every burn) — `server.zig` bound `config.security` by value (`const sec = …security.?`,
   `const cfg = ctx.srv.config`, `checkPeerCertificate(sec: SecurityConfig)`, `revise*(cfg: Config)`), each a copy of
   the server's RSA key in a frame `tick` leaves behind; all now pointers, 0 windows.
+  2026-12-25: two calls had been left, `endpointOffers` and `applicationDescription`, whose `Config` a build for size
+  (ReleaseSmall) does copy: the whole key, 50 KB deep, after an OPN or a FindServers. The server asks by pointer; a test
+  names the three public functions that pass a value with the key in it (these two and `Server.init`), whose copies lie
+  in the caller's frame, and fails at a fourth. The probed session asks for the servers and the endpoints as well.
 - **Mutation:** the optimised-build probes alone see the wipes of freed key material (`Allocator.free` poisons the block
   in Debug and ReleaseSafe); those mutants are argued UNOBSERVABLE, not tested.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
