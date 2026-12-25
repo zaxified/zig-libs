@@ -94,6 +94,12 @@ pub const Scenario = struct {
 
     fn nothing(_: *mux.Options) void {}
 
+    /// The handler returns before the response ends.
+    pub fn leavesOpen(sc: Scenario) bool {
+        for (sc.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.eql(u8, f.value, "/open")) return true;
+        return sc.handler == &handlers.leavesOpen;
+    }
+
     /// Whether `on_error` hears of it is a matter of timing: the request turns
     /// out malformed while its handler runs, or before that begins.
     pub fn hookVaries(sc: Scenario) bool {
@@ -229,6 +235,33 @@ pub const handlers = struct {
         rw.detach();
     }
 
+    /// The head by itself, then what the path says.
+    pub fn commits(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const p = req.path;
+        if (std.mem.eql(u8, p, "/204")) rw.setStatus(204);
+        if (std.mem.eql(u8, p, "/304")) rw.setStatus(304);
+        if (std.mem.eql(u8, p, "/empty")) try rw.setHeader("Content-Length", "0");
+        if (std.mem.eql(u8, p, "/length")) try rw.setHeader("Content-Length", "5");
+        if (std.mem.startsWith(u8, p, "/trailer")) try rw.declareTrailers(&.{"x-end"});
+        if (std.mem.eql(u8, p, "/buffered")) try rw.writeAll("he");
+        try rw.commitHead();
+        try testing.expect(rw.headSent());
+        try testing.expectError(error.HeadersSent, rw.setHeader("X-Late", "1"));
+        try rw.commitHead();
+        if (std.mem.eql(u8, p, "/fails")) return error.Broken;
+        if (std.mem.eql(u8, p, "/open")) {
+            Probe.of(req).left_open.store(req.stream_id.?, .monotonic);
+            return rw.detach();
+        }
+        if (std.mem.eql(u8, p, "/length") or std.mem.eql(u8, p, "/trailer-body")) try rw.writeAll("hello");
+        if (std.mem.eql(u8, p, "/buffered")) {
+            try rw.writeAll("ll");
+            try rw.commitHead();
+            try rw.writeAll("o");
+        }
+        if (std.mem.startsWith(u8, p, "/trailer")) try rw.setTrailer("x-end", "1");
+    }
+
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.commitHead();
         _ = try req.reader().streamRemaining(rw.writer());
@@ -349,6 +382,17 @@ pub const scenarios = [_]Scenario{
     .{ .name = "HEAD has the head only", .fields = head("HEAD", "/", &.{}), .handler = handlers.hello, .want = ":status=200 x-name=v content-length=5 | end" },
     .{ .name = "204", .fields = get("/", &.{}), .handler = handlers.noContent, .want = ":status=204 | end" },
     .{ .name = "304", .fields = get("/", &.{}), .handler = handlers.notModified, .want = ":status=304 etag=\"1\" | end" },
+    .{ .name = "a head by itself, and no body", .fields = get("/", &.{}), .handler = handlers.commits, .want = ":status=200 | end" },
+    .{ .name = "HEAD, a head by itself", .fields = head("HEAD", "/length", &.{}), .handler = handlers.commits, .want = ":status=200 content-length=5 | end" },
+    .{ .name = "204, a head by itself", .fields = get("/204", &.{}), .handler = handlers.commits, .want = ":status=204 | end" },
+    .{ .name = "304, a head by itself", .fields = get("/304", &.{}), .handler = handlers.commits, .want = ":status=304 | end" },
+    .{ .name = "a head by itself with a length of 0", .fields = get("/empty", &.{}), .handler = handlers.commits, .want = ":status=200 content-length=0 | end" },
+    .{ .name = "a head by itself, then the body it declares", .fields = get("/length", &.{}), .handler = handlers.commits, .want = ":status=200 content-length=5 | hello | end" },
+    .{ .name = "a head by itself, then trailers", .fields = get("/trailer", &.{}), .handler = handlers.commits, .want = ":status=200 trailer=x-end | x-end=1 | end" },
+    .{ .name = "a head by itself, then a body and trailers", .fields = get("/trailer-body", &.{}), .handler = handlers.commits, .want = ":status=200 trailer=x-end | hello | x-end=1 | end" },
+    .{ .name = "a head committed behind octets of the body", .fields = get("/buffered", &.{}), .handler = handlers.commits, .want = ":status=200 | hello | end" },
+    .{ .name = "a head by itself, then an error", .fields = get("/fails", &.{}), .handler = handlers.commits, .want = ":status=200 | reset internal" },
+    .{ .name = "a head by itself, left open", .fields = get("/open", &.{}), .handler = handlers.commits, .want = ":status=200 | end", .h1 = .none },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },

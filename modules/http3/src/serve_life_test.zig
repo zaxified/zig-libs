@@ -73,6 +73,10 @@ const Site = struct {
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
         }
+        if (is(req, "/head")) {
+            try rw.commitHead();
+            return s.wait();
+        }
         if (is(req, "/tunnel")) {
             try rw.upgrade("websocket");
             const up = req.upgraded(rw).?;
@@ -226,6 +230,29 @@ test "an answer in pieces: the client has each while the handler still works, an
     try testing.expect(std.mem.startsWith(u8, c.text.items, ":status: 103\nlink: </style.css>; rel=preload\n\n:status: 200\n"));
     try testing.expect(std.mem.endsWith(u8, c.text.items, "\nx-sum: 12\n\n"));
     try testing.expectEqualStrings("first,second", c.body.items);
+}
+
+test "a head by itself: the client has it while the handler still works" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    var calls = [_]Call{ .{ .fields = h.request("GET", "/head") }, .{ .fields = h.request("HEAD", "/head") } };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            for (x.calls) |*c| if (std.mem.find(u8, c.text.items, ":status: 200\n") == null) return false;
+            return true;
+        }
+    }.f);
+    try testing.expectEqual(@as(u32, 0), r.site.left.load(.acquire));
+    r.site.open.store(true, .release);
+    try r.client.join(&v);
+    for (&calls) |*c| {
+        try testing.expectEqual(Call.End.whole, c.end);
+        try testing.expectEqual(@as(usize, 0), c.body.items.len);
+    }
 }
 
 /// Event streams that no thread waits for: the handler begins the answer and leaves it open, and whoever

@@ -878,7 +878,7 @@ under *Anchoring*.
   plus one over the fix below, 359 killed (28 of them hangs), 35 equivalent, 30 unobservable (each naming the injection
   it needs), 0 open. 62 new tests (`mutation 2026-11-28: …`); expected values from the RFCs, Go and the docs. Finding,
   fixed: `Hold.begin` left the head unsent until the first `send` (it called `flush`, a no-op with nothing buffered);
-  `ResponseWriter.commitHead` puts it out. Noted then: over h2 without a dispatcher `flush` sent nothing
+  `ResponseWriter.commitHead` puts it out, over HTTP/2 and HTTP/3 only since 2026-12-25. Noted then: over h2 without a dispatcher `flush` sent nothing
   until the handler returned; since 2026-12-25 it sends there too.
 - **Delta audit 2026-12-04** (since the 2026-11-28 run: the duplicate-code pass moved `Client`'s `runBounded` body and the two
   deadline helpers onto the `deadline` module (`runBounded` keeps the `inline_blocking` guard; `connectDeadline` /

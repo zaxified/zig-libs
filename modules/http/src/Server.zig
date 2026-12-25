@@ -5220,11 +5220,14 @@ pub const ResponseWriter = struct {
     /// `http.Flusher.Flush`): a held or streamed response (SSE, long-poll)
     /// whose client should see the status before the first event. Picks the
     /// streaming framing as the first drain would (chunked unless a length
-    /// was declared). Set the status and headers first.
+    /// was declared). Set the status and headers first. Over HTTP/1.1, HTTP/2
+    /// and HTTP/3; an error after it can no longer become a 500, it breaks the
+    /// response off.
     pub fn commitHead(rw: *ResponseWriter) Writer.Error!void {
         // `body` leaves `.buffering` exactly when the head goes out
         // (`beginStreaming`), so `sent_head` alone decides.
         if (!rw.sent_head) try rw.beginStreaming();
+        if (rw.field_sink) |sink| if (sink.commit) |f| f(sink.ctx);
         try rw.flush();
     }
 
@@ -5695,6 +5698,9 @@ pub const ResponseWriter = struct {
         /// come as the handler wrote them and a value may have blanks around it.
         /// The default drops it: a client can do without.
         interim: *const fn (ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void = dropInterim,
+        /// `commitHead`: the flush that follows sends the head, body octets or
+        /// not. Null: the head leaves with the first of them, or with the end.
+        commit: ?*const fn (ctx: *anyopaque) void = null,
         /// The head that follows accepts an extended CONNECT (`upgrade`), and
         /// `ResponseWriter.out` is the tunnel's one direction behind it. Null:
         /// this request cannot become one.
