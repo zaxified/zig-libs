@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Changed: in a build for a CPU with AVX-512 the AES-GCM record clearing is 3 KiB instead of 2.5 KiB. Its frames add up to 2.1 KiB there, which left 18 % of margin; no secret is known to have been left. The size is computed from the frames, not measured. The dead-stack probes pass in ReleaseSmall as well: they look for the key fields of the suite in use, not for the whole union.
 - **2026-12-24** — Fix: on arm64 the AES-GCM record clearing (2.5 KiB) was shallower than the record body in ReleaseSmall (4.7 KiB measured) and held only a ninth of margin in ReleaseFast; it is now 7 KiB and 3 KiB there. x86_64 and ReleaseSafe are unchanged.
 - **2026-12-23** — **Fix:** `zeroize` of an allocator's empty block (`alloc(u8, 0)`) overflowed on its address in a build with safety checks. No caller in the module is known to pass one; the same code in `http` was reachable by a peer.
 - **2026-12-23** — **ADDITIVE:** `Server.setQuicFragmentRoom(octets)` and `inbound.Joiner.bufferLenFor(max_message, room)`: a QUIC server whose `quicFeed` takes its input apart into pieces of that size needs a joiner buffer of the longest message plus one piece, not plus a whole TLS record (2^14 octets). With messages up to 8 KiB and pieces of 1 KiB that is 9220 octets instead of 24580 for every half-open handshake. Without the call, and for TLS over TCP, nothing changes. `Joiner` has a new field, `fragment_room`.

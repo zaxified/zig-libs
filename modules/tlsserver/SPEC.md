@@ -675,9 +675,13 @@ with a bad tag, 0 to 16 KiB, in ReleaseFast and ReleaseSafe. The depth depends o
 compiler inlines, which differs between programs linked from the same source, so it was taken in
 several builds (whole test binary, probes alone, the CI's v3 CPU, arm64 cortex_a76 under qemu).
 Deepest, bytes below the burn's top: AES-GCM 1,744 (592 in the shallowest build), ChaCha20-Poly1305 752. The
-sizes are ~1.4x that, and the test fails above 4/5 of a size. It also covers what the plain probe cannot
+sizes are ~1.4x that, and the test fails above 4/5 of a size. Three builds need more and have it: arm64 ReleaseSmall
+7 KiB, arm64 ReleaseFast and x86_64 with AVX-512 3 KiB (the last computed from the frames, not measured). It also covers what the plain probe cannot
 see: after a ChaCha20-Poly1305 record the longest run of zeros is the AEAD's own burn, so a record
-burn that is too short went unnoticed. Software AES is out of scope (`CONVENTIONS.md` §2.1.1).
+burn that is too short went unnoticed. In a build for size the walk over the client's key shares (`Server.findShare`, public
+data, no burn) reaches 21 KiB below the handshake step's burn and leaves the length of a share there; the probe of a whole
+handshake lets fewer octets than one needle window through in that build and looks for every secret as before.
+Software AES is out of scope (`CONVENTIONS.md` §2.1.1).
 `Config.record_burn = false` (default true) skips the `seal` / `open` burn
 for a caller that scrubs the whole stack itself, e.g. at connection close; `Protection.burn_records`
 carries it, set by `installTx` / `installRx`, and `init` resets it to true. `Protection.wipe`

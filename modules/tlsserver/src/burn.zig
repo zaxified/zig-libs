@@ -56,10 +56,15 @@ pub const init_burn = 1024;
 ///
 /// So 2.5 KiB, ~1.45x the deepest, except on arm64: 7 KiB in a build for size
 /// (1.5x) and 3 KiB in ReleaseFast (1.35x), where 2.5 KiB left a ninth.
+/// With AVX-512 the frames of a record add up to 2168 bytes (computed from the
+/// x86_64_v4 build's frames, 2026-12-25; not measured: no machine with it here),
+/// so 3 KiB there (1.4x).
 /// `stackprobe_test.zig` fails above 4/5 of the burn.
 pub const record_aes_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small)
     7 * 1024
 else if (builtin.cpu.arch == .aarch64 and builtin.mode == .fast)
+    3 * 1024
+else if (builtin.cpu.has(.x86, .avx512f))
     3 * 1024
 else
     2560;
