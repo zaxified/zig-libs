@@ -29,7 +29,7 @@ Surveyed 2026-12-25 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [libssh2/libssh2](https://github.com/libssh2/libssh2) | C | BSD-3-Clause | 1.6k | 1.11.1 (2024-10-16) | An SFTP client inside an SSH library. Not read. |
 | [zig-utils/zig-sftp](https://github.com/zig-utils/zig-sftp) | Zig | none stated | 0 | pushed 2026-12-07 | A server and a command, no client (README). |
 
-**Where we are ahead:** a session and transfers without I/O, usable from any event loop; `lsetstat`, `copy-data` and `home-directory`; resume with a confirmed length after every kind of failure; repeated and unknown ids, answers of the wrong kind and answers of nothing end the session instead of being waited for. The server is given octets instead of a connection; its directory is confined against links and names swapped during a request, where pkg/sftp's `Server` serves the whole file system and leaves confinement to a handler of the caller's. **Where we are behind:** the server does one request at a time and copies no data between files; one owner for a client (→ Backlog).
+**Where we are ahead:** a session and transfers without I/O, usable from any event loop; `lsetstat`, `copy-data` and `home-directory`; resume with a confirmed length after every kind of failure; repeated and unknown ids, answers of the wrong kind and answers of nothing end the session instead of being waited for. The server is given octets instead of a connection; its directory is confined against links and names swapped during a request, where pkg/sftp's `Server` serves the whole file system and leaves confinement to a handler of the caller's. **Where we are behind:** the server copies no data between files; one owner for a client (→ Backlog).
 
 ## What this module is, and what it is not
 
@@ -152,10 +152,9 @@ ahead; its `ReadFrom` and `WriteTo` are the pipelined ones, as `upload` and
 ### The server
 
 `Server` parses a request, calls one function of the `FileSystem` and writes
-the answer before it looks at the next: one owner, answers in order. The draft
-(7) lets a server answer in any order; nobody needs it to, and requests for the
-same file must take effect in order anyway. A slow file system holds up
-everything behind it.
+the answer before it looks at the next: one owner, answers in order. A slow
+file system holds up everything behind it. `serveParallel` is the other way; see
+*Requests side by side*.
 
 - **A handle** is 8 octets, a place in a table made at the start and the count
   of its uses, so a closed handle is not mistaken for the next file in its
@@ -173,6 +172,54 @@ everything behind it.
   clients. Words follow, never those of the operating system, so no path of the
   host gets out.
 - **OPEN with neither READ nor WRITE** is taken as READ.
+
+#### Requests side by side
+
+`serveParallel` (`parallel.zig`): the calling task reads requests into a queue in
+the order they come, up to `workers` tasks take from it what may run now, and
+whoever has an answer writes it. The draft allows answers in any order (7) and
+asks (6.1) that requests for one file have the results they would have one after
+the other, where READs and WRITEs that do not overlap may run at once. What
+follows from that:
+
+| Request | waits for these that came before it |
+|---|---|
+| READ, WRITE | WRITEs, or READs and WRITEs, of the same octets of the file |
+| FSTAT, FSYNC, FSTATVFS | all WRITEs and FSETSTATs of the file |
+| WRITE to a file opened for appending, FSETSTAT, CLOSE | everything for the file |
+| READDIR | the READDIR before it in this listing |
+| anything with a path | anything with a path |
+| STAT, LSTAT also | WRITEs and FSETSTATs of the file the path leads to; and those that come later wait for it |
+| OPEN that truncates, SETSTAT, LSETSTAT also | everything for the file the path leads to; and what comes for that file later waits for them |
+| CLOSE of a file open for writing also | anything with a path, and the other way round: a rename often follows |
+| OPEN with the table of handles full also | the CLOSEs before it |
+
+- **A hole.** Whether a READ beside a WRITE further back in the file finds the
+  end or the zeros which that WRITE has put before itself is open, as the two do
+  not overlap.
+- **Which file** is asked of the file system: `fileId` for an open file (the
+  inode in `DirectoryFs`), `fileIdAt` for a path, and that only when a request
+  would have to wait otherwise. Without them every handle is a file of its own,
+  so the order between two handles of one file is not kept, and a path may be
+  any file.
+- **A path waits in line.** So a request that waits for a slow file (a SETSTAT
+  of the file that is being read) holds up later OPENs. A slow READ or WRITE
+  alone does not, and neither does the CLOSE of a file that was only read.
+- **Fairness.** A file gets one more worker only while more are free than work
+  for it already: four of eight for one file alone, and there is always one
+  left for another.
+- **Bounds.** Requests taken in and not done, and their octets; an answer that
+  waits for its turn to be written keeps its worker. So a client that does not
+  read makes the server hold `workers` answers and `requests` requests, and
+  then nobody reads from it.
+- **The end.** After the client's EOF, or a packet that is none, what came
+  before is served and answered. After a failed read or write, or a cancelation,
+  what has not begun is dropped, and what runs is canceled and waited for. Files
+  are closed by a CLOSE or by `deinit`, once.
+- pkg/sftp's server has eight workers for READs and WRITEs and one for the rest,
+  in which a CLOSE waits for all READs and WRITEs of all files; it writes the
+  answers in the order of the requests, so an answer that is ready waits for a
+  slow one before it.
 
 `DirectoryFs` walks a path as `zipstream`'s extraction walks the names of an
 archive: every directory is opened from the one before, without following
@@ -230,6 +277,8 @@ For the server:
 | open files and directories | 64 (`max_handles`); one more is a FAILURE | ours; OpenSSH takes what the process may open |
 | data in the answer to a READ | 255 KiB (`max_read`); more is a short read | OpenSSH's |
 | names in the answer to a READDIR | 100, and 32 KiB | OpenSSH's; ours |
+| served at the same time by `serveParallel` | 8 (`workers`), two buffers each | pkg/sftp's |
+| requests taken in by it and not done | 128 (`requests`), 2 MiB (`held`) | ours |
 | a path in `DirectoryFs`, links put in | 4096 octets, 40 links, 1024 directories opened | Linux; Linux; ours |
 
 What ends the client's session, because nothing after it can be believed
@@ -250,7 +299,8 @@ request the file system does not have is refused and the session goes on.
 ## Security
 
 A hostile client has the table, two buffers and one packet to fill, all of a
-size fixed at the start, and `DirectoryFs` to get out of; see *The server*.
+size fixed at the start (with `serveParallel` two buffers for each worker, and
+the requests taken in), and `DirectoryFs` to get out of; see *The server*.
 Attributes a client asks for are applied without set-id bits and owners unless
 the options say so. What it may read, write and fill within the directory is
 the caller's decision: `read_only`, permissions of the process, quotas.
@@ -295,7 +345,10 @@ waiting), `stream_test.zig` (`FileReader` and
 every allocation failing; transfers with a stream at the other end, and
 transfers, streams and calls inside one another by lot), `replay_test.zig` (OpenSSH's packets), `server_test.zig` (our client
 against `Server` over a real directory, links swapped in during a request,
-hostile clients), `tree_test.zig` (a real tree with links, and trees no file
+hostile clients), `parallel_test.zig` (`serveParallel`: scripts over a file
+system that stands still until it is told to go on; clients that go away, never
+read, or are canceled at any moment; the same requests by lot against the
+serial server), `tree_test.zig` (a real tree with links, and trees no file
 system has). Fuzz: `SFTP_FUZZ=<runs>` drives
 the codec (what parses is written again and parses to the same), the session
 against a model of what is outstanding, and transfers against the in-memory
@@ -334,8 +387,6 @@ The server, `DirectoryFs` and the trees too, the same day. Tried against OpenSSH
   would refuse the large files the extension is for.
 - **`statvfs` and `fstatvfs` in the server**: a call that `std.Io` does not
   have.
-- **Requests served side by side**: a slow READ of one file holds up all
-  others. pkg/sftp's server has workers for reads and writes.
 - **One client for several threads or tasks**: a lock around `Session` and one
   task that reads. pkg/sftp's client is shared freely.
 - **Another server in the interop run**: pkg/sftp's `server_standalone` and

@@ -127,8 +127,31 @@ try server.serve(&stream.reader, &stream.writer); // until the client closes
 ```
 
 Any other pair of `Reader` and `Writer` will do; without them, hand
-`server.feed` octets as they come. One request is served at a time, and answers
-go out in the order of the requests.
+`server.feed` octets as they come. `serve` does one request at a time, and
+answers go out in the order of the requests.
+
+**Side by side.** `serve` is held up by whatever takes long, a READ from a slow
+disk for example. `serveParallel` goes on with the other requests meanwhile:
+
+```zig
+try server.serveParallel(io, &reader, &writer, .{}); // workers 8, requests 128, held 2 MiB
+```
+
+- What must keep its order keeps it: requests for one file take effect as they
+  came, except that READs and WRITEs of different parts run at once, and of
+  requests that name something one runs at a time.
+- One file never gets all the workers while another waits.
+- The bounds: `workers` tasks with 287 KiB of buffers each, `requests` taken in
+  and not done, `held` octets of them. After that the client waits.
+- `reader` and `writer` are used at the same time by different tasks. Two ends
+  of a socket or of pipes are fine; **a `ChannelStream` is not: over it use
+  `serve`**.
+- `gpa` must be good for several threads. `DirectoryFs` can do it; a
+  `FileSystem` of your own says `.side_by_side = true` when it can (what that
+  asks of it is written there), and `serveParallel` is `serve` until it does, or
+  when `io` has no tasks to give.
+- To end it from outside, cancel the task that called it. No worker is left
+  behind; open files are closed by `server.deinit()`.
 
 **Your own file system** is a `FileSystem`: a context and a table of functions
 with paths as the client sent them. A function you leave out is an operation

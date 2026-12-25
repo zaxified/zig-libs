@@ -20,6 +20,7 @@ pub const refusal = @import("refusal.zig");
 pub const channel = @import("channel.zig");
 pub const server = @import("server.zig");
 pub const directory_fs = @import("directory_fs.zig");
+const parallel = @import("parallel.zig");
 
 pub const Client = client.Client;
 pub const File = client.File;
@@ -41,6 +42,7 @@ pub const Upload = transfer.Upload;
 pub const ChannelStream = channel.ChannelStream;
 
 pub const Server = server.Server;
+pub const ParallelOptions = parallel.Options;
 pub const FileSystem = @import("file_system.zig").FileSystem;
 pub const DirectoryFs = directory_fs.DirectoryFs;
 
@@ -78,9 +80,11 @@ test {
     _ = channel;
     _ = server;
     _ = directory_fs;
+    _ = parallel;
     _ = @import("framer.zig");
     _ = @import("file_system.zig");
     _ = @import("server_test.zig");
+    _ = @import("parallel_test.zig");
     _ = @import("test_server.zig");
     _ = @import("tree_test.zig");
     _ = @import("client_test.zig");

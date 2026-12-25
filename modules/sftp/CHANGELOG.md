@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Server.serveParallel` serves requests side by side
+  (`ParallelOptions`: workers, requests, held): a slow READ of one file no
+  longer holds up the others, and requests for one file keep their order. For a
+  `FileSystem` that says `side_by_side`, as `DirectoryFs` does; new optional
+  functions `fileId` and `fileIdAt`. `serve` and `feed` are as before.
+  Fix: `Download.accept` after `hold` keeps the order of the octets of a chunk.
 - **2026-12-25** — Fix: the sink of `Client.download` and the source of
   `Client.upload` may use the same client, as the `interface` of a `FileWriter`
   or a `FileReader` does. Before, the transfer lost its answers and waited for
