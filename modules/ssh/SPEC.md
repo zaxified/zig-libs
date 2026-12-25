@@ -507,8 +507,16 @@ so the security properties below are in effect, not aspirational.
   read.** Per RFC 4253 §7.1 the language name-lists are advisory (this module sends them empty) and
   `reserved` is "for future extension", sent as 0. Named here only because "decoded and discarded" is
   otherwise indistinguishable from an oversight.
-- **Re-exchanges are not rate-limited.** A peer may start them as often as it likes, before
-  authentication too (a CPU cost per exchange, as with OpenSSH).
+- **Re-exchanges are not rate-limited after authentication.** A peer may start them as often as it
+  likes (a CPU cost per exchange). Before authentication none is run for the peer: the server answers
+  its KEXINIT with SSH_MSG_UNIMPLEMENTED, as OpenSSH 10.6 does (`do_authentication2` resets the
+  whole dispatch table to `dispatch_protocol_error`, KEXINIT included, so strict KEX, whose
+  rule covers the initial exchange only, is not touched). A guessed key-exchange packet sent after
+  such a KEXINIT is still a protocol error here (OpenSSH answers that one UNIMPLEMENTED too). The
+  server's own re-exchange at `rekey_limit_*` is not suppressed before authentication: a client that
+  does not expect one there (OpenSSH's `ssh`) ends the connection; only a login that passes 1 GiB
+  or 2^28 packets gets there. A client here whose own re-exchange is refused goes on under the
+  current keys.
 
 ## Verification
 
@@ -846,10 +854,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-- **Bound key re-exchanges before authentication (server).** Re-exchanges are not limited, before authentication either: one
-  exchange of CPU per KEXINIT for a peer nobody knows yet. russh 0.67.1 (2026-12-22) answers a KEXINIT before
-  authentication with UNIMPLEMENTED, and states that OpenSSH does too (not checked). This is a new fact against our
-  decision under *Re-exchanges are not rate-limited*. Read OpenSSH, then refuse or bound them. Size: S, value: high. (audit 2026-12-25)
 - **Key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042).** russh 0.66.0 (2026-12-04) has
   both; the only post-quantum exchange in `transport.zig` is `mlkem768x25519-sha256`. Add them as non-default options, test
   against russh. Size: M, value: middle. (audit 2026-12-25)

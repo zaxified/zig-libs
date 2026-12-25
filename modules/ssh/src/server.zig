@@ -1662,6 +1662,8 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
     // (responder mirror of `transport.Transport.requestService`).
     const scratch = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(scratch);
+    t.refuse_peer_rekey = true;
+    defer t.refuse_peer_rekey = false;
     while (true) {
         const pkt = try t.recvPacket(scratch);
         switch (@as(messages.MessageType, @fromBackingInt(@intCast(msgType(pkt))))) {

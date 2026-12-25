@@ -3464,6 +3464,12 @@ pub const Transport = struct {
     /// (`ServerConfig.host_certificates`, same lifetime rule).
     server_host_certificates: []const srv.HostCertificate = &.{},
     in_kex: bool = false,
+    /// Server, set while userauth is running (`serverHandshake`'s service
+    /// request and `userauth.serveUserauth` set and clear it): a KEXINIT the
+    /// peer starts now is answered SSH_MSG_UNIMPLEMENTED and no exchange
+    /// runs, as OpenSSH's `sshd` does before authentication. A re-exchange
+    /// this side starts is not affected.
+    refuse_peer_rekey: bool = false,
     pending: std.ArrayList(PendingPacket) = .empty,
     /// Index of the next queued packet (popping from the front without
     /// shifting the list each time).
@@ -3569,7 +3575,8 @@ pub const Transport = struct {
     /// SSH_MSG_IGNORE / _DEBUG / _UNIMPLEMENTED are absorbed, a message number
     /// nothing in this module implements is answered SSH_MSG_UNIMPLEMENTED
     /// (RFC 4253 §11.4) and skipped, and a peer's KEXINIT runs a complete key
-    /// re-exchange (§9) before reading on. SSH_MSG_DISCONNECT is returned:
+    /// re-exchange (§9) before reading on (but see `refuse_peer_rekey`).
+    /// SSH_MSG_DISCONNECT is returned:
     /// what it means is the caller's to decide.
     pub fn recvPacket(t: *Transport, buf: []u8) TransportError!Packet {
         while (true) {
@@ -3592,6 +3599,10 @@ pub const Transport = struct {
                     continue;
                 },
                 @backingInt(messages.MessageType.SSH_MSG_KEXINIT) => {
+                    if (t.refuse_peer_rekey) {
+                        try t.sendUnimplemented(seq);
+                        continue;
+                    }
                     const gpa = t.gpa orelse return error.ProtocolError;
                     const peer = try gpa.dupe(u8, pkt.payload);
                     defer gpa.free(peer);
@@ -3625,6 +3636,11 @@ pub const Transport = struct {
     /// send our KEXINIT, buffer whatever the peer still sends before its own
     /// KEXINIT (returned later, in order, by `recvPacket`), then exchange keys
     /// under the current ones. The session id does not change.
+    ///
+    /// A peer that answers our KEXINIT with SSH_MSG_UNIMPLEMENTED (a server
+    /// before authentication is done) has refused it: the connection goes on
+    /// under the current keys, `kex_count` does not move, and the
+    /// `rekey_limit_*` counters restart.
     pub fn rekey(t: *Transport) TransportError!void {
         const gpa = t.gpa orelse return error.ProtocolError;
         if (t.in_kex) return;
@@ -3633,6 +3649,7 @@ pub const Transport = struct {
 
         const ours = try t.buildKexInit(gpa, .rekey);
         defer gpa.free(ours);
+        const ours_seq = t.write_cipher.sequenceNumber();
         try writePacket(t.writer, &t.write_cipher, t.entropy, ours);
         t.noteTraffic(ours.len);
 
@@ -3648,8 +3665,16 @@ pub const Transport = struct {
             switch (msgType(pkt)) {
                 @backingInt(messages.MessageType.SSH_MSG_IGNORE),
                 @backingInt(messages.MessageType.SSH_MSG_DEBUG),
-                @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED),
                 => continue,
+                @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED) => {
+                    var c = SliceReader{ .b = pkt.payload[1..] };
+                    const named = c.uint32() catch continue;
+                    t.peer_unimplemented = named;
+                    if (named != ours_seq) continue;
+                    t.bytes_since_kex = 0;
+                    t.packets_since_kex = 0;
+                    return;
+                },
                 @backingInt(messages.MessageType.SSH_MSG_KEXINIT) => {
                     const peer = try gpa.dupe(u8, pkt.payload);
                     defer gpa.free(peer);
@@ -7044,6 +7069,31 @@ test "rekey answers an unrecognized message with UNIMPLEMENTED instead of queuei
     try t.expectEqual(@as(u8, @backingInt(messages.MessageType.SSH_MSG_KEXINIT)), (try readPacket(&sr, &rc, &buf)).payload[0]);
     const un = try readPacket(&sr, &rc, &buf);
     try t.expectEqualSlices(u8, &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 0 }, un.payload);
+}
+
+test "rekey: a peer answering our KEXINIT with UNIMPLEMENTED keeps the current keys" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var wire: [128]u8 = undefined;
+    // One UNIMPLEMENTED about another packet (skipped), one about ours.
+    const framed = try framePlain(&wire, &.{
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 7 },
+        &[_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 0 },
+    });
+    var r: std.Io.Reader = .fixed(framed);
+    var sink_buf: [4096]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    var tr = Transport.init(&r, &sink);
+    tr.gpa = gpa;
+    defer tr.deinit();
+    tr.kex_count = 1;
+    tr.packets_since_kex = 9;
+    try tr.rekey();
+    try t.expectEqual(@as(usize, r.end), r.seek);
+    try t.expectEqual(@as(u32, 1), tr.kex_count);
+    try t.expectEqual(@as(u32, 0), tr.packets_since_kex);
+    try t.expectEqual(@as(?u32, 0), tr.peer_unimplemented);
+    try t.expect(!tr.in_kex);
 }
 
 test "msgType: an empty payload is message 0; magnitudeBits: an empty magnitude has 0 bits" {

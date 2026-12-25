@@ -23,7 +23,7 @@ as the server. No `@panic` stubs remain in this module.
   reports the negotiated KEX/host-key/cipher/MAC wire names (both roles) —
   diagnostics parity with `ssh -v`'s negotiation banner. **Key re-exchange**
   (RFC 4253 §9) runs inside `Transport.recvPacket`/`sendPacket` in either role
-  — when the peer asks, when `rekey()` is called, or every 1 GiB / 2^28 packets
+  — when the peer asks (a server: only after authentication), when `rekey()` is called, or every 1 GiB / 2^28 packets
   — with **OpenSSH strict KEX** (the Terrapin countermeasure) and
   `SSH_MSG_UNIMPLEMENTED` answered and honoured. **RFC 8308 extension
   negotiation** is here too, both roles: `ext-info-c`/`ext-info-s` and

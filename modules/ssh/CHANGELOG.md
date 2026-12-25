@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY (denial of service), BEHAVIOURAL:** a server no longer runs a key re-exchange a client asks for before authentication is done: a
+  peer nobody knows yet bought one exchange of CPU with every KEXINIT. `serverHandshake` (while it waits for the service request) and `userauth.serveUserauth`
+  answer it SSH_MSG_UNIMPLEMENTED and go on, as OpenSSH's `sshd` does; after authentication nothing changes. New field `transport.Transport.refuse_peer_rekey`.
+  A client here whose own `rekey()` (or `rekey_limit_*`) is refused this way goes on under the current keys (`kex_count` does not move) instead of waiting
+  for a KEXINIT that never comes.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probes of the handshake look for the keys of the cipher in use, not for the whole
   cipher state, whose unused part is undefined. A new test: the client's exponent in the
   fixed-group exchanges comes from the entropy source and is never zero. Tests only.

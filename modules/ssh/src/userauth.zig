@@ -2083,6 +2083,10 @@ pub fn serveUserauth(
         .local_address = config.local_address,
     });
 
+    // No re-exchange a peer nobody knows yet asks for: one of CPU each.
+    t.refuse_peer_rekey = true;
+    defer t.refuse_peer_rekey = false;
+
     const scratch = try gpa.alloc(u8, scratch_len);
     // The §8 `password` method delivers the peer's plaintext secret straight
     // into this buffer, so the server half owes the same scrub the client
@@ -4010,6 +4014,28 @@ test "serveUserauth: every request counts against max_auth_requests, publickey q
     }.f } }));
     // Exactly max_auth_requests queries were answered; the rest unread.
     try t.expect(r.seek < r.end);
+}
+
+test "serveUserauth: a KEXINIT before authentication is answered UNIMPLEMENTED and no exchange runs" {
+    const t = std.testing;
+    var accepting: PasswordPolicy = .{ .accepts = "hunter2" };
+    var m: Msg = undefined;
+    const kexinit = [_]u8{@backingInt(messages.MessageType.SSH_MSG_KEXINIT)} ++ @as([16]u8, @splat(0));
+    var sink_buf: [1024]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    const res = try serveCanned(&.{ &kexinit, &kexinit, m.password("alice", "hunter2").bytes() }, &sink, .{ .password = accepting.hook() });
+    try t.expectEqualStrings("alice", res.user());
+    // UNIMPLEMENTED naming sequence 0, then 1, then SUCCESS.
+    var replies: [4][]const u8 = undefined;
+    var r: std.Io.Reader = .fixed(sink.buffered());
+    var cipher: transport.CipherState = .plaintext;
+    var buf: [3][64]u8 = undefined;
+    for (replies[0..3], 0..) |*reply, i| reply.* = (try transport.readPacket(&r, &cipher, &buf[i])).payload;
+    const unimplemented = @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 0 }, replies[0]);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 1 }, replies[1]);
+    try t.expectEqualSlices(u8, &[_]u8{@backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS)}, replies[2]);
+    try t.expectEqual(r.end, r.seek);
 }
 
 test "serveUserauth: a configuration that cannot work is refused before reading" {
