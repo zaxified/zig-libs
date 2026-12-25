@@ -193,11 +193,17 @@ Neither side accepts the other's keys or signatures.
   validly signed by someone else's key — the point is these files are often
   passed around before verification) trusted comment could carry ANSI
   escape sequences into whatever prints it.
-- Neither comment string is length-capped by this module (the reference's
+- Neither comment string is length-capped by the parsers or writers (the reference's
   `COMMENTMAXBYTES`/`TRUSTEDCOMMENTMAXBYTES` are `fgets` buffer sizes for a
   line-oriented file reader, not format invariants); callers reading
   attacker-controlled files should cap total input size themselves before
-  calling `parse*File`.
+  calling `parse*File`. So **a comment over `reference_max_untrusted_comment_len`
+  (1002) or `reference_max_trusted_comment_len` (8172) bytes gives a file
+  minisign refuses to read** (the limits are its write limits; minisign 0.12 reads one byte more of each: 1003 and
+  8173, 1004 and 8174 are "too long", run 2026-12-25). `checkReferenceComments` is the opt-in check for
+  that, and for the two characters the reference's reader refuses outside the
+  trusted comment (read in `minisign.c`/`helpers.c` 2.0.1, 2026-12-25): a `\r`
+  inside the untrusted comment and a NUL.
 
 ## Streaming (digest-based signing/verification)
 
@@ -315,6 +321,3 @@ against the minisign 0.12 CLI; the card's Performance line carries the figures. 
 
 - **SL paths have no dead-stack probe and no ctgrind row** (size S). `stackprobe*_test.zig` and
   `ctgrind_harness.zig` cover the Ed25519 entry points only.
-- **Comment length limits and control-character checks on the whole signature file** (size S, low). minisign 2.0.0
-  caps comments at 1024 / 8192 bytes and rejects invalid characters; here only the trusted comment is validated, with
-  no cap by design (see "Comment handling").
