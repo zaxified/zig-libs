@@ -6,7 +6,7 @@ decimals as they are shown, and compact numbers ("1.2 million").
 
 - **Model after:** ICU `PluralRules`; Rust `icu_plurals`, Go `x/text/feature/plural`.
   **Platform:** any. **Role:** util. **Concurrency:** reentrant, no allocation. **Deps:** `localeid`.
-- **Status:** CLDR 46 data; cardinal, ordinal and range rules complete for it (newer CLDR: see `SPEC.md`, Backlog).
+- **Status:** CLDR 49 data; cardinal, ordinal and range rules complete for it (newer CLDR: see `SPEC.md`, Backlog).
 
 ## Use
 
@@ -34,4 +34,4 @@ th.get(en.ordinal(.fromInt(22))); // "nd"
 - `rules` gives null for a language CLDR has no plural rules of; the caller picks the fallback.
 
 Provenance: clean-room from UTS #35 part 3, "Language Plural Rules"; the table is generated from
-CLDR 46 data, whose licence is in [`NOTICE`](NOTICE).
+CLDR 49 data, whose licence is in [`NOTICE`](NOTICE).
