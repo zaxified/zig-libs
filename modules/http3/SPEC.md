@@ -490,9 +490,12 @@ over TCP, as if it had not been early ("Sent or not").
 `scripts/modtest http3`.
 
 - `session_test`: requests and answers over both transports, and the error cases of h3spec's HTTP/3 and QPACK
-  suites as tests of both sides (table below; `h3spec` itself needs a server over a real connection).
+  suites as tests of both sides (table below).
 - `serve_uni_test`: thirty streams of a reserved type one after another, ended or not, with requests before and after;
   seven that never say their type, what they make the server hold, and the eighth that waits; the option.
+- `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
+  transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
+  encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.
 - `session_bound_test`: each bound of the table above, attacked with it and with it off; a slow reader of a 4 MiB
   echo; a close with an answer on the way; GOAWAY; priorities; blocked sections; late limits and early data;
   allocation failure at every step; memory.
