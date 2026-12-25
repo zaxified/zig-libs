@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); an endpoint with its connections, each over one path, client and server, with its wire codecs, streams, loss recovery and congestion control; no migration, no path MTU search
 
-**Audit:** review 2026-12-23 · mutation 2026-12-24 (2487/2578, 91 eq) · src 33aa9cbe6500049c
+**Audit:** review 2026-12-23 · mutation 2026-12-24 (2538/2629, 91 eq) · src 614b8452e7b1eb5d
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
