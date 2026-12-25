@@ -66,6 +66,13 @@ fn skipFws(text: []const u8, i: usize) Error!usize {
 
 /// Parses `text` into `out`. A trailing `;` is allowed, an empty tag between two is not.
 pub fn parse(out: *List, text: []const u8) Error!void {
+    return parseWith(out, text, false);
+}
+
+/// `parse`, and with `utf8` a value may hold non-ASCII UTF-8, as the fields of
+/// internationalized mail do (RFC 8616 §5).
+pub fn parseWith(out: *List, text: []const u8, utf8: bool) Error!void {
+    if (utf8 and !std.unicode.utf8ValidateSlice(text)) return error.Syntax;
     out.len = 0;
     var i = try skipFws(text, 0);
     if (i == text.len) return error.Syntax;
@@ -81,7 +88,7 @@ pub fn parse(out: *List, text: []const u8) Error!void {
         // tag-value: VALCHAR (%x21-3A / %x3C-7E) words separated by folding white space
         while (i < text.len and text[i] != ';') {
             const c = text[i];
-            if (c >= 0x21 and c <= 0x7e) {
+            if ((c >= 0x21 and c <= 0x7e) or (utf8 and c >= 0x80)) {
                 i += 1;
             } else if (isWsp(c) or c == '\r') {
                 i = try skipFws(text, i);
@@ -144,7 +151,8 @@ pub fn base64Decode(text: []const u8, out: []u8) DecodeError![]u8 {
     return out[0..n];
 }
 
-/// dkim-quoted-printable (§2.11): folding white space is dropped, `=XX` is one byte.
+/// dkim-quoted-printable (§2.11): folding white space is dropped, also inside an `=XX`, which
+/// is one byte.
 pub fn qpDecode(text: []const u8, out: []u8) DecodeError![]u8 {
     var i: usize = 0;
     var n: usize = 0;
@@ -152,10 +160,13 @@ pub fn qpDecode(text: []const u8, out: []u8) DecodeError![]u8 {
         var c = text[i];
         if (isFwsByte(c)) continue;
         if (c == '=') {
-            if (i + 2 >= text.len) return error.Syntax;
-            if (!std.ascii.isHex(text[i + 1]) or !std.ascii.isHex(text[i + 2])) return error.Syntax;
-            c = std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16) catch return error.Syntax;
-            i += 2;
+            c = 0;
+            for (0..2) |_| {
+                i += 1;
+                while (i < text.len and isFwsByte(text[i])) i += 1;
+                if (i == text.len) return error.Syntax;
+                c = c << 4 | (std.fmt.charToDigit(text[i], 16) catch return error.Syntax);
+            }
         }
         if (n == out.len) return error.BufferTooSmall;
         out[n] = c;
@@ -258,7 +269,8 @@ test "base64 and quoted-printable" {
     for ([_][]const u8{ "Zm9", "Zm9vYg==Zm9v", "Zm=v", "Zm9v!A==" }) |bad|
         try testing.expectError(error.Syntax, base64Decode(bad, &out));
     try testing.expectEqualStrings("a;b c", try qpDecode("a=3Bb=20 c", &out));
-    try testing.expectError(error.Syntax, qpDecode("a=3", &out));
+    try testing.expectEqualStrings("a;b", try qpDecode("a=\r\n 3\r\n\tBb", &out));
+    for ([_][]const u8{ "a=3", "a=", "a=3 ", "a=3g" }) |bad| try testing.expectError(error.Syntax, qpDecode(bad, &out));
     try testing.expectError(error.Syntax, qpDecode("a=+1", &out));
 }
 

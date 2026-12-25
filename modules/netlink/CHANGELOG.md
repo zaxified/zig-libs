@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the plain dump request is built by one function; a byte test against `ip addrlabel list` (iproute2 6.19.0) and a live `addrLabels` dump.
 - **2026-12-25** — **ADDITIVE (source):** link alternative names (`ip link property … altname`): `Link.altNames()` / `alt_count` (new fields: `Link` grows from 304 to 440 bytes), `Socket.linkAltNameAdd` / `linkAltNameDel`, `builders.altName`. **BEHAVIOURAL:** `Socket.linkByName` and `builders.linkGet` take a name of up to 127 bytes (a name of 16 or more was `error.InvalidName`; it now goes as `IFLA_ALT_IFNAME`), and refuse a NUL inside a name.
 - **2026-12-25** — **ADDITIVE (source):** IPv6 address labels (`ip addrlabel`): `Socket.addrLabels` / `addrLabelAdd` / `addrLabelDel`, `AddrLabel`, `AddrLabelSpec`, `parseAddrLabel`, `builders.addrLabel`; request bytes equal to iproute2 6.19.0.
 - **2026-12-25** — **ADDITIVE (source):** IPv4 GRE `ignore-df` and `fwmark`: `ext.Gre.ignore_df` / `fwmark` (gre, gretap, erspan; the kernel accepts `ignore_df` only with `pmtudisc = false`) and `GreInfo.ignore_df` / `fwmark` on the read side.

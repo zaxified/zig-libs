@@ -46,6 +46,7 @@ const Zone = struct {
     }
 };
 const netaddr = @import("netaddr");
+const dkim = @import("dkim");
 
 fn expect(rows: []const [3][]const u8, ip: []const u8, status: spf.Status, reason: spf.Reason, term: []const u8) !void {
     var z: Zone = .{ .rows = rows };
@@ -196,6 +197,35 @@ test "a ptr term counts its empty answer also when %{p} asked first" {
     defer r.deinit();
     try testing.expectEqual(spf.Reason.too_many_void_lookups, r.reason);
     try testing.expectEqualStrings("ptr", r.term);
+}
+
+test "internationalized mail (RFC 8616 §4)" {
+    var z: Zone = .{ .rows = &.{
+        .{ "xn--bcher-kva.example", "txt", "v=spf1 exists:%{o}.x.example -all" },
+        .{ "xn--bcher-kva.example.x.example", "a", "127.0.0.2" },
+        .{ "l.example", "txt", "v=spf1 exists:%{l}.x.example a:%{lr}.x.example include:%{s}.x.example ?all" },
+        .{ "r.example", "txt", "v=spf1 redirect=%{l}.x.example" },
+    } };
+    var plain = try z.check("192.0.2.1", "a@b\xc3\xbccher.example", .{});
+    defer plain.deinit();
+    try testing.expectEqual(spf.Reason.malformed_domain, plain.reason);
+    var r = try z.check("192.0.2.1", "a@b\xc3\xbccher.example", .{ .idna = dkim.idnaToAscii });
+    defer r.deinit();
+    try testing.expectEqual(spf.Status.pass, r.status);
+    try testing.expectEqualStrings("xn--bcher-kva.example", r.domain);
+    // a UTF-8 local part is no label: the terms that use it match nothing and ask nothing
+    var l = try z.check("192.0.2.1", "j\xc3\xb6@l.example", .{});
+    defer l.deinit();
+    try testing.expectEqual(spf.Status.neutral, l.status);
+    try testing.expectEqualStrings("?all", l.term);
+    try testing.expectEqual(@as(usize, 1), z.questions);
+    var redirected = try z.check("192.0.2.1", "j\xc3\xb6@r.example", .{});
+    defer redirected.deinit();
+    try testing.expectEqual(spf.Reason.no_match, redirected.reason);
+    try testing.expectEqual(@as(usize, 1), z.questions);
+    var bad = try z.check("192.0.2.1", "a@\xff.example", .{ .idna = dkim.idnaToAscii });
+    defer bad.deinit();
+    try testing.expectEqual(spf.Reason.malformed_domain, bad.reason);
 }
 
 test "an IPv4-mapped client is an IPv4 client" {

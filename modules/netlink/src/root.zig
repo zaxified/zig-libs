@@ -3535,18 +3535,8 @@ pub const Socket = struct {
     /// remaining compatible with old ones (iproute2 does the same).
     fn sendDumpRequest(self: *Socket, msg_type: u16, fixed_len: usize, family: u8) DumpError!u32 {
         const seq = self.nextSeq();
-        var req: [codec.header_len + ifinfomsg_len]u8 = @splat(0);
-        const total = codec.header_len + fixed_len; // fixed headers are 4-aligned
-        std.debug.assert(total <= req.len);
-        std.mem.writeInt(u32, req[0..4], @intCast(total), native_endian);
-        std.mem.writeInt(u16, req[4..6], msg_type, native_endian);
-        std.mem.writeInt(u16, req[6..8], codec.NLM_F_REQUEST | codec.NLM_F_DUMP, native_endian);
-        std.mem.writeInt(u32, req[8..12], seq, native_endian);
-        // nlmsg_pid stays 0: the kernel routes replies by socket, and fills
-        // the reply pid with our bound portid (libmnl requests do the same).
-        req[codec.header_len] = family;
-
-        try self.send(req[0..total]);
+        var req: [codec.header_len + ifinfomsg_len]u8 = undefined;
+        try self.send(dumpRequest(&req, seq, msg_type, fixed_len, family));
         return seq;
     }
 
@@ -3867,6 +3857,22 @@ fn collectDumpPass(
             }
         }
     }
+}
+
+/// The bytes of a plain dump request: nlmsghdr plus a fixed header of
+/// `fixed_len` bytes, all zero but the family.
+fn dumpRequest(req: *[codec.header_len + ifinfomsg_len]u8, seq: u32, msg_type: u16, fixed_len: usize, family: u8) []const u8 {
+    req.* = @splat(0);
+    const total = codec.header_len + fixed_len; // fixed headers are 4-aligned
+    std.debug.assert(total <= req.len);
+    std.mem.writeInt(u32, req[0..4], @intCast(total), native_endian);
+    std.mem.writeInt(u16, req[4..6], msg_type, native_endian);
+    std.mem.writeInt(u16, req[6..8], codec.NLM_F_REQUEST | codec.NLM_F_DUMP, native_endian);
+    std.mem.writeInt(u32, req[8..12], seq, native_endian);
+    // nlmsg_pid stays 0: the kernel routes replies by socket, and fills
+    // the reply pid with our bound portid (libmnl requests do the same).
+    req[codec.header_len] = family;
+    return req[0..total];
 }
 
 /// The engine behind `Socket.dump`. `transport` must additionally offer
@@ -5564,6 +5570,27 @@ fn cannedMessage(msg_type: u16, flags: u16, seq: u32, pid: u32) [codec.header_le
     std.mem.writeInt(u32, m[8..12], seq, native_endian);
     std.mem.writeInt(u32, m[12..16], pid, native_endian);
     return m;
+}
+
+test "addrlabel: the dump request is byte-equal to ip addrlabel list" {
+    if (native_endian != .little) return error.SkipZigTest; // golden bytes are LE
+    var req: [codec.header_len + ifinfomsg_len]u8 = @splat(0xaa);
+    try testing.expectEqualSlices(u8, "\x1c\x00\x00\x00\x4a\x00\x01\x03\x01\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", dumpRequest(&req, 1, RTM_GETADDRLABEL, ifaddrlblmsg_len, AF.INET6));
+}
+
+test "addrLabels: the kernel answers the dump with its table" {
+    var nl = Socket.open(testing.allocator) catch |err| switch (err) {
+        error.AccessDenied, error.ProtocolNotSupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer nl.close();
+    try nl.setRecvTimeout(1000);
+    const labels = try nl.addrLabels();
+    defer testing.allocator.free(labels);
+    // A namespace without the default rows would have none; the request is
+    // what is under test, so an empty table passes.
+    for (labels) |l| try testing.expectEqual(@as(u8, AF.INET6), l.family);
 }
 
 /// A transport that satisfies the shapes `awaitAckOver`, `dumpOver` and

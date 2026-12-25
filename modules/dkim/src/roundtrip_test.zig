@@ -82,6 +82,8 @@ fn verifyOne(msg: []const u8, record: []const u8, options: dkim.VerifyOptions) !
     r.domain = "";
     r.selector = "";
     r.identity = "";
+    r.domain_ascii = "";
+    r.signature = "";
     r.signed_headers = &.{};
     return r;
 }
@@ -647,4 +649,130 @@ test "ARC-Message-Signature: what is checked, what is not" {
         defer v.deinit();
         try testing.expectEqual(want, v.results[0].reason);
     }
+}
+
+test "Result.signature is the b= value without its folds" {
+    const pair = try edPair();
+    var buf: [256]u8 = undefined;
+    const full = try signed(message, edOptions(&pair));
+    defer gpa.free(full);
+    var zone: Zone = .{ .record = try edRecord(&buf, "") };
+    var v = try dkim.verify(gpa, full, zone.lookup(), now, .{});
+    defer v.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    const at = std.mem.find(u8, full, "b=").? + 2;
+    for (full[at..std.mem.find(u8, full, "Received:").?]) |c| {
+        if (c != ' ' and c != '\r' and c != '\n') try b.append(gpa, c);
+    }
+    try testing.expectEqualStrings(b.items, v.results[0].signature);
+    try testing.expectEqualStrings("example.com", v.results[0].domain_ascii);
+}
+
+test "internationalized names: written as U-labels, asked for as A-labels" {
+    const pair = try edPair();
+    var options: dkim.SignOptions = .{ .domain = "b\xc3\xbccher.example", .selector = "s\xc3\xa9l", .key = .{ .ed25519 = &pair }, .identity = "j\xc3\xb6@post.b\xc3\xbccher.example" };
+    try testing.expectError(error.InvalidDomain, dkim.sign(gpa, message, options, now));
+    options.idna = dkim.idnaToAscii;
+    const full = try signed(message, options);
+    defer gpa.free(full);
+    try testing.expect(std.mem.find(u8, full, "d=b\xc3\xbccher.example;") != null);
+
+    var buf: [256]u8 = undefined;
+    var zone: Zone = .{ .record = try edRecord(&buf, "") };
+    var v = try dkim.verify(gpa, full, zone.lookup(), now, .{ .idna = dkim.idnaToAscii });
+    defer v.deinit();
+    const r = v.results[0];
+    try testing.expectEqual(dkim.Reason.none, r.reason);
+    try testing.expectEqualStrings("b\xc3\xbccher.example", r.domain);
+    try testing.expectEqualStrings("xn--bcher-kva.example", r.domain_ascii);
+    try testing.expectEqualStrings("xn--sl-bja._domainkey.xn--bcher-kva.example", zone.asked[0..zone.asked_len]);
+    try testing.expectEqualStrings("j\xc3\xb6@post.b\xc3\xbccher.example", r.identity);
+    // the default: refused as before, and nothing is asked
+    zone.asked_len = 0;
+    try expectReason(.syntax_error, full, zone.record);
+    // `i=` may still be in A-labels (RFC 8616 §5), `t=s` then holds it against `d=`
+    var mixed = options;
+    mixed.identity = "a@xn--bcher-kva.example";
+    const other = try signed(message, mixed);
+    defer gpa.free(other);
+    var strict_buf: [256]u8 = undefined;
+    const got = try verifyOne(other, try edRecord(&strict_buf, " t=s;"), .{ .idna = dkim.idnaToAscii });
+    try testing.expectEqual(dkim.Reason.none, got.reason);
+    mixed.identity = "a@b\xc3\xbccher.test";
+    try testing.expectError(error.InvalidIdentity, dkim.sign(gpa, message, mixed, now));
+
+    // hostile names: never a question
+    for ([_][]const u8{ "\xff.example", "\xc3\xbc..example", "\xc3\xbc/x.example", "\xc3\xbc" ++ @as([300]u8, @splat('a')) ++ ".example" }) |name| {
+        const msg = try std.mem.concat(gpa, u8, &.{ "DKIM-Signature: v=1; a=ed25519-sha256; d=", name, "; s=sel; h=from; bh=AAAA; b=AAAA\r\n", message });
+        defer gpa.free(msg);
+        var none = try dkim.verify(gpa, msg, zone.lookup(), now, .{ .idna = dkim.idnaToAscii });
+        defer none.deinit();
+        try testing.expectEqual(dkim.Reason.syntax_error, none.results[0].reason);
+        try testing.expectEqual(@as(usize, 0), zone.asked_len);
+    }
+}
+
+test "z=: a fold inside an escape is read back" {
+    const pair = try edPair();
+    var options = edOptions(&pair);
+    options.copied_headers = &.{"X-Odd"};
+    const odd: [300]u8 = @splat(';');
+    const full = try signed("X-Odd: " ++ odd ++ "\r\n" ++ message, options);
+    defer gpa.free(full);
+    var list: @import("tags.zig").List = .{};
+    const end = std.mem.find(u8, full, "\r\nX-Odd: ").?;
+    try @import("tags.zig").parse(&list, full["DKIM-Signature:".len..end]);
+    const copy = list.get("z").?.value;
+    try testing.expect(std.mem.find(u8, copy, "=\r\n") != null or std.mem.find(u8, copy, "=3\r\n") != null);
+    var out: [512]u8 = undefined;
+    try testing.expectEqualStrings("X-Odd: " ++ odd, try @import("tags.zig").qpDecode(copy, &out));
+}
+
+test "Signer.init: out of memory is not a bad name" {
+    const pair = try edPair();
+    var o = edOptions(&pair);
+    o.idna = dkim.idnaToAscii;
+    o.domain = "b\xc3\xbccher.example";
+    o.identity = null;
+    var s = try dkim.Signer.init(gpa, o);
+    s.deinit();
+    try testing.expectError(error.OutOfMemory, dkim.Signer.init(testing.failing_allocator, o));
+}
+
+test "z=: the copied fields are encoded, bounded and not used in verification" {
+    const pair = try edPair();
+    var options = edOptions(&pair);
+    options.copied_headers = &.{ "Subject", "received", "Missing" };
+    const full = try signed(message, options);
+    defer gpa.free(full);
+    var lines = std.mem.splitSequence(u8, full, "\r\n");
+    while (lines.next()) |line| try testing.expect(line.len <= 78);
+    var it = std.mem.splitSequence(u8, full, "Received: by one");
+    var list: @import("tags.zig").List = .{};
+    const field = it.first();
+    try @import("tags.zig").parse(&list, field["DKIM-Signature:".len .. field.len - 2]);
+    var out: [512]u8 = undefined;
+    var items = std.mem.splitScalar(u8, list.get("z").?.value, '|');
+    var copies: [3][]const u8 = undefined;
+    var n: usize = 0;
+    var used: usize = 0;
+    while (items.next()) |item| : (n += 1) {
+        copies[n] = try @import("tags.zig").qpDecode(item, out[used..]);
+        used += copies[n].len;
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualStrings("Received: by one", copies[0]);
+    try testing.expectEqualStrings("Received: by two", copies[1]);
+    try testing.expectEqualStrings("Subject:  Is \t dinner\r\n\tready?  ", copies[2]);
+    // a copy of a field that is not signed: the field may change, the signature holds
+    var buf: [256]u8 = undefined;
+    const record = try edRecord(&buf, "");
+    const changed = try std.mem.replaceOwned(u8, gpa, full, "Received: by two\r\n", "Received: by nobody\r\n");
+    defer gpa.free(changed);
+    try expectReason(.none, changed, record);
+    options.max_copied_bytes = 16;
+    try testing.expectError(error.CopiedHeadersTooLarge, dkim.sign(gpa, message, options, now));
+    options.copied_headers = &.{"a b"};
+    try testing.expectError(error.InvalidHeaderName, dkim.sign(gpa, message, options, now));
 }

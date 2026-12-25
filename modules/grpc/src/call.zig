@@ -386,8 +386,8 @@ pub fn startAttempt(ch: *Channel, path: []const u8, opts: CallOptions, attempt: 
         .scheme = ch.options.scheme,
         .authority = ch.authority,
         .headers = fields.items,
+        .deadline = attempt.deadline,
     }, attempt);
-    ch.session.setDeadline(sid, attempt.deadline);
     return .{
         .ch = ch,
         .sid = sid,
@@ -413,34 +413,27 @@ fn openStream(session: *h2c.Session, path: []const u8, head: h2c.StreamOptions, 
     };
 }
 
-/// Send `framed` (whole length-prefixed messages, or nothing) for `Client`,
-/// whose sessions have a reader of their own: a shut window is waited out
-/// only while an open one still helps. `error.SendClosed`: the call is over
-/// on the other side, or this one gave it up. Not exported from the module.
+/// Send `framed` (whole length-prefixed messages, or nothing) for `Client`: as
+/// `Session.sendData`, but it looks at the stream between the pieces, for a
+/// response that has ended needs no more of the request. `error.SendClosed`:
+/// the call is over on the other side, or this one gave it up. After
+/// `error.Canceled`, `error.OutOfMemory` and `error.Timeout` the stream has been
+/// reset. Not exported from the module.
 pub fn sendFramed(c: *Call, framed: []const u8, end: bool) Error!void {
     const s = c.ch.session;
     const sy = c.ch.sync.?;
     sy.lock();
     defer sy.unlock();
     var rest = framed;
-    while (true) {
+    while (rest.len != 0 or end) {
         const p = s.streams.getPtr(c.sid) orelse return error.SendClosed;
         if (p.end or p.send_end) return error.SendClosed;
-        const window = if (s.conn.stream(c.sid)) |st| @min(s.conn.conn_send_window, st.send_window) else 0;
-        // Room for all of it: END_STREAM can ride on the last DATA frame.
-        if (rest.len <= window) return s.sendData(c.sid, rest, end) catch |err| c.noteReset(err);
-        const n = s.sendDataPartial(c.sid, rest) catch |err| return c.noteReset(err);
+        const n = s.sendPiece(c.sid, rest, end) catch |err| return switch (err) {
+            error.UnknownStream => error.SendClosed,
+            else => c.noteReset(err),
+        };
         rest = rest[n..];
-        if (n != 0) continue;
-        const at = p.deadline orelse {
-            try sy.progress.wait(sy.io, &sy.mutex);
-            continue;
-        };
-        if (at.durationFromNow(sy.io).raw.nanoseconds <= 0) return error.Timeout;
-        sy.progress.waitTimeout(sy.io, &sy.mutex, .{ .deadline = at }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => return error.Canceled,
-        };
+        if (rest.len == 0 and (!end or s.sendEnded(c.sid))) return;
     }
 }
 
@@ -500,6 +493,9 @@ pub const Call = struct {
     status_message_owned: bool = false,
     /// The code of the RST_STREAM behind an `error.StreamReset`.
     reset_code: ?http.h2.ErrorCode = null,
+    /// A send ended with a part of a message out: nothing can follow it, and
+    /// the call is over (`status`).
+    send_cut: bool = false,
 
     /// Release the call. The underlying HTTP/2 stream is released **here**,
     /// not in `finish` — the response header and trailer lists are borrowed
@@ -523,11 +519,15 @@ pub const Call = struct {
         c.de.deinit(gpa);
         gpa.free(c.read_buf);
         // A call abandoned before its stream ended is a cancellation — the
-        // peer is told, rather than left producing into a void.
+        // peer is told, rather than left producing into a void. One whose
+        // response has ended before the request did is over too: the stream
+        // would stay open at both ends for as long as the connection lives
+        // (NO_ERROR, RFC 9113 §8.1).
         const ch = c.ch;
         ch.lock();
         defer ch.unlock();
-        if (ch.session.ended(c.sid)) ch.session.release(c.sid) else ch.session.cancel(c.sid, .cancel);
+        const ended = ch.session.ended(c.sid);
+        if (ended and ch.session.sendEnded(c.sid)) ch.session.release(c.sid) else ch.session.cancel(c.sid, if (ended) .no_error else .cancel);
         c.* = undefined;
     }
 
@@ -542,7 +542,14 @@ pub const Call = struct {
     /// transport. The two writes land as separate HTTP/2 DATA frames on the
     /// wire, which is immaterial to the receiver: the deframer reassembles
     /// by the declared length prefix, not by DATA-frame boundaries.
+    ///
+    /// After `error.Canceled`, `error.Timeout` or `error.OutOfMemory` from the
+    /// sending the call is over: the server may have a part of the message, and
+    /// would read the next one as its rest. The stream is reset, later sends are
+    /// `error.SendClosed`, and `finish` has CANCELLED, DEADLINE_EXCEEDED or
+    /// INTERNAL.
     pub fn sendMessage(c: *Call, message: []const u8, end: bool) Error!void {
+        if (c.send_cut) return error.SendClosed;
         if (c.ch.options.max_send_message_size) |limit| {
             if (message.len > limit) return error.SendMessageTooLarge;
         }
@@ -558,16 +565,36 @@ pub const Call = struct {
         frame.writeHeader(&hdr, packed_msg != null, @intCast(wire.len));
         c.ch.lock();
         defer c.ch.unlock();
-        c.ch.session.sendData(c.sid, &hdr, false) catch |err| return c.noteReset(err);
-        c.ch.session.sendData(c.sid, wire, end) catch |err| return c.noteReset(err);
+        c.ch.session.sendData(c.sid, &hdr, false) catch |err| return c.sendFailed(err);
+        c.ch.session.sendData(c.sid, wire, end) catch |err| return c.sendFailed(err);
+    }
+
+    /// Under the session's lock.
+    fn sendFailed(c: *Call, err: h2c.Error) h2c.Error {
+        const status: Status, const message: []const u8 = switch (err) {
+            error.Canceled => .{ .cancelled, "a send was canceled" },
+            error.Timeout => .{ .deadline_exceeded, "the deadline passed" },
+            error.OutOfMemory => .{ .internal, "out of memory in a send" },
+            else => return c.noteReset(err),
+        };
+        c.send_cut = true;
+        c.recv_done = true;
+        c.head = null; // goes with the stream
+        c.ch.session.cancel(c.sid, .cancel);
+        if (c.status == null) {
+            c.status = status;
+            c.status_message = message;
+        }
+        return err;
     }
 
     /// Half-close the request side with no further message.
     pub fn closeSend(c: *Call) Error!void {
+        if (c.send_cut) return error.SendClosed;
         c.ch.lock();
         defer c.ch.unlock();
         if (c.ch.session.sendEnded(c.sid)) return;
-        c.ch.session.closeSend(c.sid) catch |err| return c.noteReset(err);
+        c.ch.session.closeSend(c.sid) catch |err| return c.sendFailed(err);
     }
 
     // ── receive ─────────────────────────────────────────────────────────────
@@ -577,6 +604,7 @@ pub const Call = struct {
     /// call is already over.
     pub fn readHead(c: *Call) Error!void {
         if (c.head != null) return;
+        if (c.send_cut) return status_mod.toError(c.status.?);
         const head = head: {
             c.ch.lock();
             defer c.ch.unlock();
@@ -620,7 +648,7 @@ pub const Call = struct {
     /// The returned slice is **borrowed** from the call's reassembly buffer
     /// and is valid until the next `receive`. Decode or copy it first.
     pub fn receive(c: *Call) Error!?[]const u8 {
-        try c.readHead();
+        if (!c.recv_done) try c.readHead();
         if (c.recv_done) return null;
         if (c.inflated) |b| {
             c.ch.gpa.free(b);

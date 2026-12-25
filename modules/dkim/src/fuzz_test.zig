@@ -84,11 +84,12 @@ const header_pieces = [_][]const u8{
 };
 
 const sig_pieces = [_][]const u8{
-    " v=1;",                                             " a=ed25519-sha256;", " a=rsa-sha256;", " a=rsa-sha1;",     " c=relaxed/relaxed;",
-    " c=simple/simple;",                                 " d=example.com;",    " s=sel;",        " h=from:subject;", " h=From : To : From;",
-    " i=@a.example.com;",                                " i=@example.org;",   " l=0;",          " l=3;",            " l=99999999999999999999999;",
-    " x=1;",                                             " t=1;",              " q=dns/txt;",    " q=x;",            "\r\n ",
-    " bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;", " b=AAAA",            " b=;",           ";",                " zz=q;",
+    "d=b\xc3\xbccher.example;",                          "s=\xc3\xa9;",        "i=@b\xc3\xbccher.example;", "\xc3",             "z=From:a|b;",
+    " v=1;",                                             " a=ed25519-sha256;", " a=rsa-sha256;",            " a=rsa-sha1;",     " c=relaxed/relaxed;",
+    " c=simple/simple;",                                 " d=example.com;",    " s=sel;",                   " h=from:subject;", " h=From : To : From;",
+    " i=@a.example.com;",                                " i=@example.org;",   " l=0;",                     " l=3;",            " l=99999999999999999999999;",
+    " x=1;",                                             " t=1;",              " q=dns/txt;",               " q=x;",            "\r\n ",
+    " bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;", " b=AAAA",            " b=;",                      ";",                " zz=q;",
     " d=a b;",
 };
 
@@ -103,7 +104,7 @@ fn lookup(context: ?*anyopaque, _: []const u8, buf: []u8) dkim.Answer {
 }
 
 fn verifyCut(comptime S: type, src: *S, gpa: std.mem.Allocator, msg: []const u8, look: dkim.Lookup) !dkim.Verification {
-    var v: dkim.Verifier = .init(gpa, .{ .max_header_bytes = 2048, .max_header_fields = 32, .max_signatures = 3 });
+    var v: dkim.Verifier = .init(gpa, .{ .max_header_bytes = 2048, .max_header_fields = 32, .max_signatures = 3, .idna = dkim.idnaToAscii });
     defer v.deinit();
     var rest = msg;
     while (rest.len > 0) {
@@ -170,7 +171,7 @@ pub fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         return mark(.signed);
     }
 
-    var one = dkim.verify(gpa, msg, look, now, .{ .max_header_bytes = 2048, .max_header_fields = 32, .max_signatures = 3 }) catch |err| switch (err) {
+    var one = dkim.verify(gpa, msg, look, now, .{ .max_header_bytes = 2048, .max_header_fields = 32, .max_signatures = 3, .idna = dkim.idnaToAscii }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             if (verifyCut(S, src, gpa, msg, look)) |v| {

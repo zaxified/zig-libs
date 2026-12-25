@@ -58,7 +58,8 @@ pub fn ChannelStream(comptime Channel: type) type {
             };
         }
 
-        const serves = @hasDecl(Channel, "read");
+        /// `Client`'s channel collects what came in `stdout`; `Server`'s hands it over.
+        const serves = !@hasField(Channel, "stdout");
 
         fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
             const self: *Self = @alignCast(@fieldParentPtr("reader", r));

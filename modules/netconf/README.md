@@ -302,6 +302,19 @@ enforcing it is the server's part.
 A `HostKeyPin` keeps the answer in `matched`, so use **one pin for each connection**; handshakes that run at the same
 time must not share one.
 
+## Interop
+
+| Peer | What ran | How |
+|---|---|---|
+| netopeer2 2.1.49 (libnetconf2) | NETCONF over TLS with a client certificate in both framings; TLS call home; SSH call home with a pinned `ecdsa-sha2-nistp256` host key; SSH with a password | `tools/netopeer2_interop.py` |
+| OpenSSL 3.5.5 `s_server` | the TLS half: TLS 1.3, TLS 1.2 call home, an unlisted device | `tools/openssl_interop.py` |
+| Python `netconf` 2.1.0 | NETCONF over SSH in both framings | the `NETCONF_TEST_*` variables below |
+
+Against netopeer2: `get` with a subtree filter, `lock` / `unlock`, `edit-config` and `get-config`, a refused value
+decoded from its `<rpc-error>`, `lock-denied` naming the holder's session, `create-subscription` and the
+`netconf-config-change` notification, `close-session`. One thing to know: netopeer2 answers a second `lock` by the
+session that already holds it with `operation-failed`, not `lock-denied`.
+
 ## Verify
 
 ```sh
@@ -317,6 +330,10 @@ NETCONF_TEST_USER=admin NETCONF_TEST_PASSWORD=admin \
 
 NETCONF over TLS and Call Home against OpenSSL's TLS stack (needs `openssl`, from the
 repository root): `python3 -I modules/netconf/tools/openssl_interop.py`.
+
+Against netopeer2 (needs `podman`, the image `docker.io/sysrepo/sysrepo-netopeer2` and `openssl`; prints `SKIP`
+without them): `python3 -I modules/netconf/tools/netopeer2_interop.py`. It makes its keys at run time, publishes on
+127.0.0.1 only and removes its container.
 
 Note that OpenSSH alone does **not** provide a `netconf` subsystem — a NETCONF server
 (netopeer2, sysrepo, yuma123 `netconfd`, or a Python `netconf`/paramiko server) has to be

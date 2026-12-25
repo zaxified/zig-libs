@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: the sink of `Client.download` and the source of
+  `Client.upload` may use the same client, as the `interface` of a `FileWriter`
+  or a `FileReader` does. Before, the transfer lost its answers and waited for
+  ever, or the sink got octets that a later answer had overwritten and the copy
+  was wrong without an error. `Download.hold`, `settle` and `ready`;
+  `Upload.stage`, `sendStaged`, `sending` and `settle`. `OffsetTooLarge` for file data behind the
+  last offset (a panic before, or a write of nothing); `FileWriter.finish`
+  returns `stream.Error` (a panic after `Client.close`).
 - **2026-12-25** — `FileReader` and `FileWriter`: a `std.Io.Reader` that reads
   ahead and a `std.Io.Writer` that writes behind over an open remote file, in
   the caller's buffer, with `seekTo`, `pos` and `confirmed`. Other calls of the

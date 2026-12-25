@@ -922,3 +922,28 @@ fn clockOf(s: i64) cs.Date {
     d.second = rest % 60;
     return d;
 }
+
+test "logTicks: ends exactly n decades apart are never left without a tick" {
+    const mantissas = [_]i128{ 1, 101, 149, 223, 387, 421, 473, 486, 730, 821, 841, 999 };
+    for (1..13) |n| for (mantissas) |mantissa| for (0..13) |shift| {
+        var scale: i128 = 1;
+        for (0..shift) |_| scale *= 10;
+        var span: i128 = 1;
+        for (0..n) |_| span *= 10;
+        const lo: Decimal = .{ .raw = mantissa * scale * 1_000_000_000 };
+        const hi: Decimal = .{ .raw = lo.raw * span };
+        for (1..11) |want| {
+            const got = try cs.logTicks(lo, hi, @intCast(want));
+            errdefer std.debug.print("lo {d} decades {d} want {d}: {d} ticks\n", .{ lo.raw, n, want, got.count() });
+            try std.testing.expect(got.count() > 0);
+            // under `want` decades each power has its 2..9; else at most
+            // one power of ten a decade
+            try std.testing.expect(got.count() <= if (n < want) 9 * n + 1 else n + 1);
+            var i: u32 = 0;
+            while (i < got.count()) : (i += 1) {
+                const v = got.at(i).raw;
+                try std.testing.expect(v >= lo.raw and v <= hi.raw);
+            }
+        }
+    };
+}

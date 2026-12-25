@@ -302,6 +302,33 @@ test "the From field decides whose policy it is" {
     try testing.expectEqualStrings("Example.com", r.author_domain);
 }
 
+test "internationalized From domain (RFC 8616 §6)" {
+    var z: Zone = .{ .txt = &.{.{ "_dmarc.xn--bcher-kva.example", "v=DMARC1;p=reject" }} };
+    defer z.deinit();
+    const from = "J\xc3\xb6 <j\xc3\xb6@B\xc3\xbccher.example>";
+    var plain = try z.check(.{ .from = from });
+    defer plain.deinit();
+    try testing.expectEqual(dmarc.Reason.from_non_ascii_domain, plain.reason);
+    var by = signed("b\xc3\xbccher.example");
+    by.domain_ascii = "xn--bcher-kva.example";
+    for ([_]dmarc.Input{ .{ .from = from, .dkim = &.{by} }, .{ .author_domain = "b\xc3\xbccher.example", .dkim = &.{by} } }) |input| {
+        var r = try dmarc.check(testing.allocator, .{ .context = &z, .lookupFn = Zone.lookup }, input, .{ .idna = dkim.idnaToAscii });
+        defer r.deinit();
+        try testing.expectEqual(dmarc.Status.pass, r.status);
+        try testing.expectEqualStrings("xn--bcher-kva.example", r.author_domain);
+    }
+    // two spellings of one domain are one domain; hostile text is no domain
+    for ([_]struct { []const u8, dmarc.Reason }{
+        .{ "a@b\xc3\xbccher.example, b@xn--bcher-kva.example", .not_aligned },
+        .{ "a@\xff.example", .from_invalid_domain },
+        .{ "a@" ++ @as([600]u8, @splat('\xc3')) ++ ".example", .from_invalid_domain },
+    }) |c| {
+        var r = try dmarc.check(testing.allocator, .{ .context = &z, .lookupFn = Zone.lookup }, .{ .from = c[0] }, .{ .idna = dkim.idnaToAscii });
+        defer r.deinit();
+        try testing.expectEqual(c[1], r.reason);
+    }
+}
+
 test "record grammar" {
     for ([_][]const u8{ "", "v", "v=", "v=DMARC2", "v=dmarc1", "v=DMARC1x; p=none", " v=DMARC1", "p=none; v=DMARC1", "x=DMARC1", "v=DMARC1 p=none" }) |bad|
         try testing.expect(dmarc.Record.parse(bad) == null);

@@ -15,8 +15,8 @@
 //!   typed helpers for the common options; `finish` appends End and can
 //!   pad to the classic BOOTP 300-byte minimum.
 //!
-//! Option overload (option 52, read from the options field only) makes the
-//! `file` and then the `sname` region carry options too (RFC 2131 §4.1): a
+//! Option overload (option 52, read from the options field only; 1, 2 or 3)
+//! makes the `file` and then the `sname` region carry options too (RFC 2131 §4.1): a
 //! typed field the options field left null is filled from `file`, then
 //! `sname`. A damaged option there ends that region, or is skipped, without
 //! failing the message (`concatOption` reports it). The regions are also
@@ -370,7 +370,11 @@ pub const Message = struct {
     /// then `file` and `sname` when option overload says they do
     /// (RFC 2132 §9.3).
     fn optionRegions(m: *const Message) [3][]const u8 {
-        const ov: u8 = if (m.overload) |o| @backingInt(o) else 0;
+        // Any other value of the option names no region (RFC 2132 §9.3).
+        const ov: u8 = if (m.overload) |o| switch (o) {
+            .file, .sname, .both => @backingInt(o),
+            _ => 0,
+        } else 0;
         return .{
             m.options_raw,
             if (ov & 1 != 0) m.file else &.{},
@@ -1599,6 +1603,18 @@ test "DHCP: overloaded file and sname fill the typed fields the options field le
     buf[112..115].* = .{ 53, 200, 0 };
     const damaged = try Message.parse(buf[0..len]);
     try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 99 }, &damaged.server_id.?);
+    // Only 1, 2 and 3 are values of the option (RFC 2132 §9.3).
+    for ([_]u8{ 0, 4, 5, 255 }) |illegal| {
+        var odd: [400]u8 = undefined;
+        var o = try Builder.init(&odd, .{ .op = .boot_reply, .xid = 6 });
+        try o.addOption(@backingInt(OptionCode.option_overload), &.{illegal});
+        const odd_len = (try o.finish(.{})).len;
+        odd[108..][0..file.len].* = file;
+        odd[44..][0..sname.len].* = sname;
+        const parsed = try Message.parse(odd[0..odd_len]);
+        try testing.expectEqual(@as(?MessageType, null), parsed.message_type);
+        try testing.expectEqual(@as(?[4]u8, null), parsed.server_id);
+    }
     // Without option 52 the regions are not read.
     var plain: [400]u8 = undefined;
     var p = try Builder.init(&plain, .{ .op = .boot_reply, .xid = 5 });

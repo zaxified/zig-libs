@@ -270,7 +270,11 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   call reads on; `rekey()` and the `rekey_limit_bytes`/`_packets` thresholds start one. Packets the
   peer sends before answering OUR KEXINIT are queued (bounded by `max_pending_bytes`) and returned
   in order. A client re-exchange requires the first exchange's host key (SHA-256 of `K_S`); the
-  caller's policy is not asked again. Userauth and channels see none of it.
+  caller's policy is not asked again. Userauth and channels see none of it. UNIMPLEMENTED
+  in answer to our KEXINIT is a refusal the connection survives only for a client before
+  USERAUTH_SUCCESS (`userauth_done`), where `sshd` refuses a re-exchange; elsewhere `error.KexFailed`.
+  OpenSSH (`packet.c`, 2026-12-25) logs the message and goes on waiting for the KEXINIT, queueing
+  what it has to send; our exchange is synchronous, so waiting would block the call.
 - **Channel flow control is real, not decorative** (RFC 4254 §5.2). Each side tracks the peer's
   remaining window and its own; a sender never emits more than `min(peer window, peer maximum
   packet size, max_send_chunk)` in one packet and blocks for SSH_MSG_CHANNEL_WINDOW_ADJUST when the
@@ -298,6 +302,10 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   their bodies (std's X25519, the `mlkem` module's ML-KEM and the modexp frames included); the KEX rounds, `installCipher`,
   `deriveKeys` and `writePacket`/`readPacket` burn theirs (`burn.zig`). `stackprobe_test.zig` and
   `stackprobe2_test.zig` probe each method and role and a whole handshake per role for residue.
+  The RFC 10042 hybrids joined the probe on 2026-12-25 (they run under `burn.kex_mlkem_burn`,
+  192 KiB, and dirty about half of it in ReleaseFast; ReleaseSmall and arm64 not measured). The depth
+  of a method is measured with its burn cut to 64 B (the deepest octet the call changed on a painted
+  stack); with the real burn in place the same reading is the burn itself.
   `installCipher` builds the new state in a zeroed local (`buildCipherInto`), so an installed
   `CipherState` has no undefined byte: a union literal defines only its arm, and the bytes past the
   72-byte chacha20-poly1305 arm of the 448-byte union carried whatever the install frame last held
@@ -372,7 +380,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   type here). **Stack:** signing zeroes 256 KiB and loading 320 KiB of stack (a local array each; std's
   ML-DSA frames reach about as deep), so a thread, fiber or `std.Io` task that serves or loads a hybrid
   host key (every KEX reply, every client `publickey` signature, `HostKey.fromOpenSSH`) needs at least
-  512 KiB of free stack; the other key types stay under 130 KiB.
+  512 KiB of free stack. An RSA key needs more to load (the `rsa` module's clearing): `HostKey.fromOpenSSH`
+  reaches 627 KiB, signing 164 KiB (x86_64 ReleaseFast, 2026-12-25, unencrypted key). Ed25519 and ECDSA keys load in
+  about 128 KiB and sign in under 30 KiB.
 - **OpenSSH certificates (`certs.zig`).** `PROTOCOL.certkeys` v01 for every key type above (the
   `ssh-mldsa44-ed25519` certificate type is `ssh-mldsa44-ed25519-cert`, without the `-v01@openssh.com`
   suffix of the older types: that is what OpenSSH 10.6p2's `ssh -Q key` lists and `ssh-keygen -s` writes,

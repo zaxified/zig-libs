@@ -80,6 +80,27 @@ the folding writer). A verifier or a signer of one format never sees a field of 
 
 A signer demands `From` in both formats.
 
+## Internationalized mail (RFC 8616 §5)
+
+| RFC 8616 | Here |
+|---|---|
+| U-labels in `d=`, `s=`, `i=` of a message with internationalized header fields (SHOULD); A-labels stay valid | both, with `VerifyOptions.idna` / `SignOptions.idna`; without it a U-label is `syntax_error` / `InvalidDomain` |
+| the hash uses the name as it stands in the field | yes: nothing is rewritten |
+| before a DNS lookup U-labels become A-labels (§3, RFC 5891) | `<selector>._domainkey.<domain>` in A-labels, through UTS #46 (`unitext.idna`, non-transitional, DNS lengths) |
+| non-ASCII needs no quoting in dkim-quoted-printable | read; the signer still writes `=XX` for `i=`, which every reader takes |
+| `i=` local part may be UTF-8 | yes |
+| key records hold no names | unchanged |
+
+The message is not asked whether it is internationalized: the option says that the caller takes
+such mail. UTF-8 in a tag value must be well formed. `ARC-Message-Signature` and `ARC-Seal` with
+U-labels are not read (`mailauth` does not pass the option); RFC 8616 does not speak of ARC.
+
+## `z=` (RFC 6376 §3.5)
+
+Written when `SignOptions.copied_headers` names fields: every field of those names, in message
+order, all white space, `;`, `=`, `|` and non-ASCII as `=XX`, at most `max_copied_bytes`. A verifier
+ignores it, as the RFC says it is for diagnosis; it is covered by the signature like any tag.
+
 ## Limits and refusals
 
 Header section 256 KiB and 1000 fields, 8 signatures evaluated (the rest counted), 512 names in
@@ -122,6 +143,5 @@ own; reach is measured by the driver's labels (`fuzz harness: 1500 seeds reach e
 
 ## Backlog / deferred
 
-- **`z=`** copied header fields, **EAI** (RFC 8616, UTF-8 in `d=`/`s=`/`i=`).
 - **Hardening for the next grade**: mutation run, long fuzz runs, no-panic sweep, stack probe of
   the signing path, a benchmark against go-msgauth and dkimpy.

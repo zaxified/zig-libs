@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, fix:** where `usize` has 32 bits (`linux32`, `wasm32`), products of counts read from the font overflowed: a panic in safe builds on a hostile font, in pair positioning by class and ligature attachment (`subset`), the variation store, and `Kerning.init`. They are `error.Malformed` now.
+- **2026-12-25** — Fix (`Kerning`, not released before): a lookup without subtables was not counted and still walked, so 30000 of them made each glyph cost 30000 passes. They are dropped; reading long lookups is charged to the work budget; a variable font whose deltas read more than `max_var_regions` (1024) regions is `Malformed`.
 - **2026-12-25** — New: `Kerning`, pair kerning of a run of glyphs from the `GPOS` `kern` feature (pair formats 1 and 2, extension lookups, lookup flags, variable-font instances), else the old `kern` table; checked against HarfBuzz. Additive: nothing else changes.
 - **2026-12-23** — **SECURITY:** packing the layout tables finds equal ones in a table hashed
   under a secret key (`keyedhash`). Before, a font file whose GSUB/GPOS/GDEF tables were chosen

@@ -17,8 +17,8 @@
 //!
 //! Two kinds of locks: the client's `mutex` (addresses, connections, who
 //! waits), and one for each HTTP/2 session (`Session.Sync`), held while a
-//! frame is written. The order is session, then client; what holds the
-//! client's lock never writes to a socket.
+//! frame is made, not while it is written. The order is session, then client;
+//! what holds the client's lock never writes to a socket.
 //!
 //! Everything that waits does so on `changed` with the client's lock, in a
 //! loop that looks again; what it had taken it gives back by `defer`, so that a
@@ -31,6 +31,7 @@
 //! behaviour was looked up; no code was ported.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http");
 const deadline = @import("deadline");
 const protobuf = @import("protobuf");
@@ -92,9 +93,9 @@ pub const ClientOptions = struct {
     /// null, the default: no PINGs. A server that is gone without a word is then
     /// found by a call's deadline, or by TCP when something is sent.
     keepalive: ?retry.Keepalive = null,
-    /// How long the server may take none of what is being written (64 KiB at a
-    /// time) before the connection is ended. A write holds up every other call
-    /// of its connection.
+    /// How long one turn of writing to the server may last (some 200 KiB at the
+    /// most, 64 KiB of one call) before the connection is ended. What other calls
+    /// of the connection send waits behind it; their deadlines hold meanwhile.
     write_timeout_ms: u64 = 20_000,
     /// Addresses `round_robin` connects to at the most; more are left out.
     max_connections: u32 = 64,
@@ -113,8 +114,11 @@ pub const ClientOptions = struct {
 };
 
 pub const ClientCallOptions = struct {
-    /// For the whole call: the wait for a connection, every attempt and the
-    /// pauses between them. null: no deadline but the service config's.
+    /// For the whole call: the wait for a connection, every attempt, what it
+    /// sends and the pauses between. null: no deadline but the service config's.
+    /// One thing may outlast it: a piece of a message that is being written when
+    /// it passes is not cut, for the connection is other calls' too. That is
+    /// over within `ClientOptions.write_timeout_ms`, whatever the message's size.
     timeout: ?call_mod.Timeout = null,
     metadata: []const metadata.Entry = &.{},
     failure: ?*call_mod.Failure = null,
@@ -173,6 +177,10 @@ pub const Client = struct {
     resolve_failed: bool = false,
     resolve_failures: u32 = 0,
     resolve_not_before: i64 = 0,
+    /// The `Io` had no task to give: the next try, and how many failed in a row.
+    /// 0: it gives.
+    no_task_until: i64 = 0,
+    no_task_failures: u32 = 0,
     /// Why the last dial or lookup failed.
     reason_buf: [256]u8 = undefined,
     reason_len: usize = 0,
@@ -361,6 +369,8 @@ pub const Client = struct {
         /// Dials failed in a row.
         failures: u32 = 0,
         not_before: i64 = 0,
+        /// `addresses` got one it had not: a dial begun before is broken off.
+        renewals: u32 = 0,
     };
 
     fn lock(c: *Client) void {
@@ -431,18 +441,28 @@ pub const Client = struct {
     }
 
     fn ensure(c: *Client, sub: *Sub) void {
-        if (sub.running or sub.removed or c.closing) return;
+        if (sub.running or sub.removed or c.closing or nowMs(c.io) < c.no_task_until) return;
         sub.running = true;
         c.group.concurrent(c.io, runSub, .{ c, sub }) catch {
             sub.running = false;
-            c.fail(sub, nowMs(c.io));
+            c.noTask();
             c.giveReason("the Io has no task to give to a connection", .{});
+            c.fail(sub, c.no_task_until);
             return;
         };
+        c.no_task_until = 0;
+        c.no_task_failures = 0;
         if (sub.state == .idle) sub.state = .connecting;
         c.changed.broadcast(c.io);
     }
 
+    /// Not again at once: who waits would do nothing else (`pick`).
+    fn noTask(c: *Client) void {
+        c.no_task_until = nowMs(c.io) +| @as(i64, @intCast(@max(1, c.options.backoff.delayMs(c.no_task_failures, randomBits(c.io)))));
+        c.no_task_failures +|= 1;
+    }
+
+    /// `giveReason` goes ahead of it.
     fn fail(c: *Client, sub: *Sub, retry_at: i64) void {
         sub.failures +|= 1;
         sub.not_before = retry_at;
@@ -467,9 +487,14 @@ pub const Client = struct {
                     _ = try c.addSub(own);
                 } else {
                     const sub = c.subs.items[0];
+                    const renewed = for (own) |*a| {
+                        if (!has(sub.addresses, a)) break true;
+                    } else false;
                     gpa.free(sub.addresses);
                     sub.addresses = own;
-                    if (sub.conn) |conn| if (!has(own, &conn.address)) c.drop(conn);
+                    // What the old ones came to says nothing of a new one.
+                    if (renewed) c.renew(sub);
+                    if (sub.conn) |conn| if (!has(own, &conn.address)) c.drop(conn, .unwanted);
                 }
             },
             .round_robin => {
@@ -495,13 +520,22 @@ pub const Client = struct {
                     }
                     _ = c.subs.orderedRemove(i);
                     sub.removed = true;
-                    if (sub.conn) |conn| c.drop(conn);
+                    if (sub.conn) |conn| c.drop(conn, .unwanted);
                     // Its task frees it, if it has one.
                     if (!sub.running) c.freeSub(sub);
                 }
             },
         }
         c.changed.broadcast(c.io);
+    }
+
+    fn renew(c: *Client, sub: *Sub) void {
+        sub.renewals +%= 1;
+        sub.failures = 0;
+        sub.not_before = 0;
+        if (sub.state != .transient_failure) return;
+        sub.state = if (sub.running) .connecting else .idle;
+        if (c.wants(sub)) c.ensure(sub);
     }
 
     fn has(list: []const Address, a: *const Address) bool {
@@ -519,18 +553,29 @@ pub const Client = struct {
 
     /// The connection takes no new call: its address gets another one, and it
     /// ends with its last call (`reap`, `release`).
-    fn drop(c: *Client, conn: *Conn) void {
-        const sub = c.detach(conn) orelse return;
+    fn drop(c: *Client, conn: *Conn, why: Why) void {
+        const sub = c.detach(conn, why) orelse return;
         sub.running = false; // `serve` goes on for the connection alone
         if (c.wants(sub)) c.ensure(sub);
     }
 
-    fn detach(c: *Client, conn: *Conn) ?*Sub {
+    const Why = enum {
+        /// The server ended the connection, or the network did.
+        lost,
+        /// Its address left the list, which says nothing about the server.
+        unwanted,
+    };
+
+    fn detach(c: *Client, conn: *Conn, why: Why) ?*Sub {
         const sub: *Sub = @ptrCast(@alignCast(conn.owner orelse return null));
         conn.owner = null;
         sub.conn = null;
         sub.state = .idle;
         sub.wanted = c.waiting != 0;
+        if (why == .unwanted) {
+            c.changed.broadcast(c.io);
+            return sub;
+        }
         const now = nowMs(c.io);
         if (!conn.answered.load(.acquire) and now < conn.proven_at) {
             // A server that takes connections and answers nothing would be
@@ -563,12 +608,18 @@ pub const Client = struct {
                 continue;
             }
             conn.refs += 1;
-            c.unlock();
-            conn.sayGoodbye();
-            c.lock();
+            c.goodbye(conn);
             c.unrefConn(conn);
             i = 0; // the list may be another one
         }
+    }
+
+    /// Gives the lock up. Without `watch` nobody ends a write that stands still.
+    fn goodbye(c: *Client, conn: *Conn) void {
+        const watched = c.watching;
+        c.unlock();
+        if (watched) conn.sayGoodbye() else conn.kill();
+        c.lock();
     }
 
     fn unrefConn(c: *Client, conn: *Conn) void {
@@ -595,25 +646,29 @@ pub const Client = struct {
             const delay = c.options.backoff.delayMs(sub.failures, randomBits(c.io));
             const retry_at = now +| @as(i64, @intCast(delay));
             const list = c.gpa.dupe(Address, sub.addresses) catch {
+                c.giveReason("out of memory", .{});
                 c.fail(sub, retry_at);
                 continue;
             };
-            c.unlock();
-            const dialed = c.dial(list, @max(delay, c.options.backoff.min_connect_timeout_ms));
+            const renewals = sub.renewals;
+            const dialed = c.dial(sub, list, @max(delay, c.options.backoff.min_connect_timeout_ms));
             c.gpa.free(list);
-            c.lock();
             const conn = dialed catch break orelse {
+                if (sub.renewals != renewals) continue; // the new ones, at once
                 c.fail(sub, retry_at);
                 c.requestResolve();
                 continue;
             };
             conn.proven_at = retry_at;
-            if (c.closing or sub.removed or c.conns.append(c.gpa, conn) == error.OutOfMemory) {
+            const wanted = !c.closing and !sub.removed and has(sub.addresses, &conn.address);
+            if (!wanted or c.conns.append(c.gpa, conn) == error.OutOfMemory) {
+                // No call has seen it, so there is nothing to say goodbye to.
                 c.unlock();
-                conn.sayGoodbye();
+                conn.kill();
                 conn.destroy();
                 c.lock();
-                if (c.closing or sub.removed) break;
+                if (!wanted) continue;
+                c.giveReason("out of memory", .{});
                 c.fail(sub, retry_at);
                 continue;
             }
@@ -627,9 +682,10 @@ pub const Client = struct {
             sub.wanted = false;
             c.changed.broadcast(c.io);
             c.unlock();
+            if (builtin.is_test) if (late_reader_ms != 0) c.io.sleep(.fromMilliseconds(late_reader_ms), .awake) catch {};
             c.serve(conn);
             c.lock();
-            const attached = c.detach(conn) != null;
+            const attached = c.detach(conn, .lost) != null;
             _ = c.conns.swapRemove(std.mem.findScalar(*Conn, c.conns.items, conn).?);
             c.unrefConn(conn);
             if (!attached) return; // `sub` has another task, or is gone
@@ -640,17 +696,54 @@ pub const Client = struct {
         if (sub.removed) c.freeSub(sub);
     }
 
-    /// The first address that takes a connection; null: none did.
-    fn dial(c: *Client, list: []const Address, timeout_ms: u64) Io.Cancelable!?*Conn {
+    /// A try to connect, on a task of its own, so that it can be broken off.
+    const Dial = struct {
+        c: *Client,
+        address: Address,
+        done: bool = false,
+
+        fn run(d: *Dial) conn_mod.DialError!*Conn {
+            defer {
+                d.c.lock();
+                d.done = true;
+                d.c.changed.broadcast(d.c.io);
+                d.c.unlock();
+            }
+            return Conn.open(&d.c.cfg, d.address);
+        }
+    };
+
+    /// The first address that takes a connection; null: none did, or `sub` got
+    /// others meanwhile. Locked; gives the lock up while it waits.
+    fn dial(c: *Client, sub: *const Sub, list: []const Address, timeout_ms: u64) Io.Cancelable!?*Conn {
+        const renewals = sub.renewals;
         for (list) |a| {
-            const at = deadline.fromMillis(c.io, timeout_ms);
-            return deadline.run(c.io, at, Conn.open, .{ &c.cfg, a }) catch |err| {
-                if (err == error.Canceled) return error.Canceled;
-                c.lock();
-                defer c.unlock();
+            const until: Io.Timeout = if (deadline.fromMillis(c.io, timeout_ms)) |at| .{ .deadline = at } else .none;
+            var d: Dial = .{ .c = c, .address = a };
+            var future = c.io.concurrent(Dial.run, .{&d}) catch |err| {
                 c.giveReason("{f}: {t}", .{ a, err });
                 continue;
             };
+            var why: ?error{ Timeout, Canceled } = null;
+            while (!d.done and why == null and sub.renewals == renewals) {
+                c.changed.waitTimeout(c.io, &c.mutex, until) catch |err| {
+                    why = err;
+                };
+            }
+            c.unlock();
+            const result = future.cancel(c.io);
+            const canceled = if (why) |w| w == error.Canceled else false;
+            c.lock();
+            // One that came through all the same is taken; the cancelation of
+            // this task is found again at its next wait.
+            if (result) |conn| {
+                if (canceled) c.io.recancel();
+                return conn;
+            } else |err| {
+                if (canceled) return error.Canceled;
+                if (sub.renewals != renewals) return null;
+                c.giveReason("{f}: {t}", .{ a, if (why) |w| w else err });
+            }
         }
         return null;
     }
@@ -668,9 +761,10 @@ pub const Client = struct {
             if (s.goaway == null and conn.limit.load(.monotonic) <= limit) continue;
             c.lock();
             if (s.goaway) |g| {
-                // "Too many pings" (A8); dropped once, so doubled once.
-                if (conn.owner != null and g.code == .enhance_your_calm) c.keepalive_ms *|= 2;
-                c.drop(conn);
+                // A8; dropped once, so doubled once.
+                const pings = g.code == .enhance_your_calm and std.mem.eql(u8, g.debug(), "too_many_pings");
+                if (conn.owner != null and pings) c.keepalive_ms *|= 2;
+                c.drop(conn, .lost);
             } else c.changed.broadcast(c.io);
             const idle = conn.owner == null and conn.active == 0;
             c.unlock();
@@ -682,18 +776,19 @@ pub const Client = struct {
         conn.kill();
     }
 
-    /// Look at every connection from time to time, while there is one.
+    /// Look at every connection from time to time, while there is one: also
+    /// while `close` says goodbye to them.
     fn watch(c: *Client) Io.Cancelable!void {
         c.lock();
         defer c.unlock();
         defer c.watching = false;
         const timeout_ms = if (c.options.keepalive) |k| k.timeout_ms else none_ms;
         const write_ms = c.options.write_timeout_ms;
-        while (!c.closing and c.conns.items.len != 0) {
+        while (c.conns.items.len != 0) {
             const now = nowMs(c.io);
             for (c.conns.items) |conn| {
                 if (conn.killed.load(.acquire)) continue;
-                const since = conn.write_since.load(.acquire);
+                const since = conn.sync.sending_since.load(.acquire);
                 if (since != 0 and passed(now, since, write_ms)) {
                     conn.why = "the server took nothing of what was sent to it";
                     conn.kill();
@@ -739,12 +834,19 @@ pub const Client = struct {
 
     fn requestResolve(c: *Client) void {
         if (c.resolving or c.closing or c.told or c.options.addresses != null or c.target.literals != 0) return;
+        if (nowMs(c.io) < c.no_task_until) return;
         c.resolving = true;
         c.group.concurrent(c.io, runResolve, .{c}) catch {
             c.resolving = false;
-            c.resolve_failed = true;
+            c.noTask();
             c.giveReason("the Io has no task to give to a name lookup", .{});
+            if (c.subs.items.len != 0) return;
+            c.resolve_failed = true;
+            c.resolve_not_before = c.no_task_until;
+            return;
         };
+        c.no_task_until = 0;
+        c.no_task_failures = 0;
     }
 
     fn runResolve(c: *Client) Io.Cancelable!void {
@@ -823,13 +925,18 @@ pub const Client = struct {
             }
             c.kick();
             if (!wait_for_ready and c.stateNow() == .transient_failure) return error.NotConnected;
-            if (at) |t| {
-                if (t.durationFromNow(c.io).raw.nanoseconds <= 0) return error.Timeout;
-                c.changed.waitTimeout(c.io, &c.mutex, .{ .deadline = t }) catch |err| switch (err) {
-                    error.Timeout => {}, // looks once more
-                    error.Canceled => return error.Canceled,
-                };
-            } else try c.changed.wait(c.io, &c.mutex);
+            if (at) |t| if (t.durationFromNow(c.io).raw.nanoseconds <= 0) return error.Timeout;
+            var until: Io.Timeout = if (at) |t| .{ .deadline = t } else .none;
+            if (c.no_task_until != 0) {
+                // No task of the client runs that could wake this one for the
+                // next try.
+                const next_try: Timestamp = .fromNow(c.io, .{ .raw = .fromMilliseconds(@max(1, c.no_task_until - nowMs(c.io))), .clock = .awake });
+                if (at == null or next_try.compare(.lt, at.?)) until = .{ .deadline = next_try };
+            }
+            c.changed.waitTimeout(c.io, &c.mutex, until) catch |err| switch (err) {
+                error.Timeout => {}, // looks once more
+                error.Canceled => return error.Canceled,
+            };
         }
     }
 
@@ -851,16 +958,16 @@ pub const Client = struct {
         c.lock();
         defer c.unlock();
         conn.active -= 1;
-        if (left != .usable) c.drop(conn);
+        if (left != .usable) c.drop(conn, .lost);
         if (c.waiting != 0) c.changed.broadcast(c.io);
-        if (left == .dead or conn.owner == null and conn.active == 0) {
-            c.unlock();
-            if (left == .dead) conn.kill() else conn.sayGoodbye();
-            c.lock();
-        }
+        if (left == .dead) conn.kill() else if (conn.owner == null and conn.active == 0) c.goodbye(conn);
         c.unrefConn(conn);
     }
 };
+
+/// Tests: how long a connection's task takes between handing it out and its
+/// first read.
+pub var late_reader_ms: u32 = 0;
 
 fn randomBits(io: Io) u64 {
     var b: [8]u8 = undefined;
@@ -885,6 +992,10 @@ pub const ClientCall = struct {
     /// Send one message; `end` closes the request side with it. Waits while
     /// the server's flow control says so. `error.CallEnded`: the call is over,
     /// `finish` says how. Success does not mean that the server has it.
+    ///
+    /// A send that is canceled ends the call as CANCELLED, unless it was still
+    /// waiting for another send to end: the server may have a part of the
+    /// message, and would read the next one as its rest.
     pub fn sendMessage(c: *ClientCall, message: []const u8, end: bool) ClientError!void {
         return c.x.send(message, end);
     }
@@ -913,7 +1024,7 @@ pub const ClientCall = struct {
     }
 
     /// The response's metadata; null before `readHead`, and when the call
-    /// ended without a response. A copy, valid until `deinit` whatever becomes
+    /// ended without a response, also if an attempt before had one. A copy, valid until `deinit` whatever becomes
     /// of the stream and the connection.
     pub fn initialMetadata(c: *const ClientCall) ?hpack.HeaderList {
         return c.x.head;
@@ -988,6 +1099,8 @@ const Exchange = struct {
     /// It stays also without: more was sent than is kept.
     committed: bool = false,
     send_closed: bool = false,
+    /// A send ended in the middle, and the call with it: how.
+    cut: ?Status = null,
 
     /// The attempt; `channel` and `call` only with a `conn`.
     conn: ?*Conn = null,
@@ -1012,6 +1125,8 @@ const Exchange = struct {
         local: bool = true,
         /// What is left of the connection for other calls.
         conn: enum { usable, draining, dead } = .usable,
+        /// The attempt's response, the call's if there is no other attempt.
+        head: ?hpack.HeaderList = null,
     };
 
     fn start(c: *Client, path: []const u8, opts: ClientCallOptions) ClientError!*Exchange {
@@ -1101,6 +1216,7 @@ const Exchange = struct {
         x.lock();
         defer x.unlock();
         while (x.sending or x.moving) try x.changed.wait(c.io, &x.mutex);
+        if (x.cut != null) return error.CallEnded;
         if (x.send_closed) return if (message == null) {} else error.SendClosed;
         if (x.status != null) return if (message == null) {} else error.CallEnded;
         if (message != null) mine = !x.keep(framed);
@@ -1114,19 +1230,37 @@ const Exchange = struct {
         if (x.settled or x.committed) x.forget();
         x.changed.broadcast(c.io);
         sent catch |err| switch (err) {
-            // The server may have half of the message: no other attempt can
-            // go on from here.
+            // The server may have half of the message.
             error.Canceled, error.OutOfMemory => {
-                x.committed = true;
-                x.forget();
+                x.cutShort(err);
                 return err;
             },
             // The attempt is dead. Another one gets the message with the rest.
             else => while (x.generation == generation) {
-                if (x.settled or x.status != null) return error.CallEnded;
-                if (x.role) try x.changed.wait(c.io, &x.mutex) else try x.waitHead(true);
+                if (x.settled or x.status != null or x.cut != null) return error.CallEnded;
+                if (x.role) x.changed.wait(c.io, &x.mutex) catch |e| {
+                    // Whether the message goes out is no longer this task's to say.
+                    x.cutShort(e);
+                    return e;
+                } else x.waitHead(true) catch |e| {
+                    x.cutShort(e);
+                    return e;
+                };
             },
         };
+    }
+
+    /// A send that did not end: nothing can follow it, on this attempt or
+    /// another one. Locked.
+    fn cutShort(x: *Exchange, err: ClientError) void {
+        if (x.status != null or x.cut != null) return;
+        x.cut = if (err == error.Canceled) .cancelled else .internal;
+        x.committed = true;
+        // Another task is about to give it a new attempt, from what is kept: it
+        // looks here when it has.
+        if (x.moving or x.conn == null) return;
+        x.forget();
+        call_mod.abandon(&x.call);
     }
 
     /// Keep a message for the next attempt; false: it stays the caller's.
@@ -1178,8 +1312,8 @@ const Exchange = struct {
             x.lock();
             defer x.unlock();
             x.trailers = try call_mod.copyMetadata(&x.call, x.arena.allocator(), .trailers);
-            x.close();
             const message = try x.arena.allocator().dupe(u8, x.call.status_message);
+            x.close();
             const status = x.call.status.?;
             x.leave(.usable);
             x.end(status, message, false);
@@ -1187,10 +1321,11 @@ const Exchange = struct {
             x.changed.broadcast(x.client.io);
             return null;
         } else |err| {
-            const failed = try x.failureOf(err);
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
             x.lock();
             defer x.unlock();
             x.close();
+            const failed = x.failureOf(err);
             x.leave(failed.conn);
             x.end(failed.outcome.status, failed.message, true);
             x.moving = false;
@@ -1213,9 +1348,9 @@ const Exchange = struct {
             x.unlock();
             const r = x.call.readHead();
             x.lock();
-            const failed: Failed = if (r) |_| failed: {
+            const answer: ?Failed = if (r) |_| answer: {
                 x.conn.?.answered.store(true, .release);
-                const list = try call_mod.copyMetadata(&x.call, x.arena.allocator(), .head) orelse break :failed .{
+                const list = try call_mod.copyMetadata(&x.call, x.arena.allocator(), .head) orelse break :answer .{
                     .outcome = .{ .reached = .server, .status = .unavailable },
                     .message = "the stream was reset right behind the response's head",
                 };
@@ -1225,14 +1360,16 @@ const Exchange = struct {
                     if (!x.sending) x.forget();
                     return;
                 }
-                x.head = list;
-                break :failed .{
+                break :answer .{
                     .outcome = .{ .reached = .server, .status = x.call.status.?, .pushback = pushbackOf(list) },
                     .message = try x.arena.allocator().dupe(u8, x.call.status_message),
                     .local = false,
+                    .head = list,
                 };
-            } else |err| try x.failureOf(err);
+            } else |err| if (err == error.Canceled or err == error.OutOfMemory) return err else null;
             x.close();
+            // A send writes down what it saw of the stream: `close` has seen it out.
+            const failed = answer orelse x.failureOf(if (r) |_| unreachable else |err| err);
             defer x.moving = false;
             x.leave(failed.conn);
             x.unlock();
@@ -1240,6 +1377,7 @@ const Exchange = struct {
             x.lock();
             try placed;
             if (x.status != null) return;
+            if (x.cut != null) call_mod.abandon(&x.call); // the next turn ends it
             x.generation += 1;
             x.changed.broadcast(x.client.io);
             if (once) return;
@@ -1262,11 +1400,16 @@ const Exchange = struct {
 
     /// Find the call a new attempt, or its end (`status`). `before`: what the
     /// last attempt came to; null for the first. Nobody else is in the call.
+    /// Whatever it returns, one of the two is there.
     fn place(x: *Exchange, before: ?Failed) ClientError!void {
+        defer std.debug.assert(x.conn != null or x.status != null);
         const c = x.client;
         var failed = before;
         while (true) {
-            if (failed) |f| if (!try x.again(f)) return x.end(f.outcome.status, f.message, f.local);
+            if (failed) |f| if (!try x.again(f)) {
+                x.head = f.head;
+                return x.end(f.outcome.status, f.message, f.local);
+            };
             if (x.status != null) return;
             failed = null;
             if (x.deadline) |d| if (d.durationFromNow(c.io).raw.nanoseconds <= 0)
@@ -1279,7 +1422,7 @@ const Exchange = struct {
                 error.NotConnected => {
                     c.lock();
                     defer c.unlock();
-                    const reason = try x.arena.allocator().dupe(u8, c.reason_buf[0..c.reason_len]);
+                    const reason = x.arena.allocator().dupe(u8, c.reason_buf[0..c.reason_len]) catch "";
                     x.endLocked(.unavailable, reason, true);
                 },
             };
@@ -1296,6 +1439,8 @@ const Exchange = struct {
                         x.end(.internal, "the request could not be made", true);
                         return err;
                     },
+                    error.Canceled => return x.canceled(),
+                    error.Timeout => return x.end(.deadline_exceeded, "the deadline passed before the call could be sent", true),
                     else => {},
                 }
                 // Without an octet written nobody can have seen the call.
@@ -1383,14 +1528,20 @@ const Exchange = struct {
     }
 
     /// What an error of the attempt says about the call and the connection.
-    fn failureOf(x: *Exchange, err: call_mod.Error) error{ Canceled, OutOfMemory }!Failed {
+    /// Neither `error.Canceled` nor `error.OutOfMemory`, which say nothing.
+    /// Locked, and no send runs.
+    fn failureOf(x: *Exchange, err: call_mod.Error) Failed {
         const c = x.client;
+        if (x.cut) |status| return .{
+            .outcome = .{ .reached = .server, .status = status },
+            .message = if (status == .cancelled) "a send was canceled" else "out of memory in a send",
+            .conn = connAfter(err),
+        };
         const late = if (x.deadline) |d| d.durationFromNow(c.io).raw.nanoseconds <= 0 else false;
         var f: Failed = .{ .outcome = .{ .reached = .server, .status = .internal }, .message = "", .conn = connAfter(err) };
         const o = &f.outcome;
         switch (err) {
-            error.Canceled => return error.Canceled,
-            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.OutOfMemory => unreachable,
             error.Timeout => o.status = .deadline_exceeded,
             error.StreamRefused => {
                 o.* = .{ .reached = .refused, .status = .unavailable };
@@ -1408,14 +1559,14 @@ const Exchange = struct {
                 const code = x.call.reset_code orelse .internal_error;
                 o.status = fromReset(code);
                 if (code == .refused_stream) o.reached = .refused;
-                f.message = try x.arena.allocator().print("the server reset the stream: {s}", .{std.enums.tagName(http.h2.ErrorCode, code) orelse "unknown code"});
+                f.message = x.arena.allocator().print("the server reset the stream: {s}", .{std.enums.tagName(http.h2.ErrorCode, code) orelse "unknown code"}) catch "the server reset the stream";
             },
             error.MissingStatus => f.message = "the response ended without a grpc-status",
             error.MalformedStatus => f.message = "grpc-status is not a number",
             error.MalformedResponse => f.message = "the response's header section is malformed",
             else => if (x.call.status) |s| { // `failLocal`
                 o.status = s;
-                f.message = try x.arena.allocator().dupe(u8, x.call.status_message);
+                f.message = x.arena.allocator().dupe(u8, x.call.status_message) catch "";
             } else {
                 f.message = @errorName(err);
             },

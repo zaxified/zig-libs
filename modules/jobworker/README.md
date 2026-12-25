@@ -50,7 +50,7 @@ two, a time limit and a shutdown run the handler again. So:
 | The handler returns | The job |
 |---|---|
 | nothing | is done and gone |
-| any error | has failed: again after the queue's backoff, or a dead letter after `max_attempts` |
+| any error | has failed: again after the queue's backoff, or a dead letter after `max_attempts`; its name (`Timeout` after the time limit) is stored, `DeadLetter.last_error`, in a record that a `jobqueue` from before 2026-12-25 cannot read: from the first failed job on it refuses the store |
 | `error.SkipRetry` | is a dead letter at once |
 | `job.snooze(ns)` | comes again after that time, no attempt counted |
 | an error, after `Worker.cancel(id)` | is gone (a success still counts as done) |
@@ -62,6 +62,12 @@ two, a time limit and a shutdown run the handler again. So:
 
 - **How many:** `concurrency` in all, `Handler.max_running` of one type, `partition_max_running` /
   `partition_limits` in one partition. With a partition cap of 1 the jobs of a partition run strictly one after another.
+- **How often:** `Handler.rate`, e.g. `.{ .starts = 10, .period_ns = std.time.ns_per_s, .burst = 5 }`: ten starts a
+  second, evenly spaced, five at once after a quiet time. A job over the limit stays in the queue: not leased, no
+  attempt used, and the worker sleeps until the next one may start. **One exception to the order of a partition:** while
+  a type waits for its rate (or, being rate limited, sits at its `max_running`), a later job of another type in the
+  same partition runs before it. Counted in memory, so a restart starts with a full burst; `count_crashes` and retries
+  are starts like any other. Not for `fallback`.
 - **In which order:** the queue's (strict priority, then oldest), or `.order = .{ .weighted = ... }` over partitions.
 - **How long:** `Handler.timeout_ns`, else `Options.timeout_ns` (30 min). After it the handler is canceled and the
   attempt has failed; what the handler returns still counts, a success too.
@@ -172,9 +178,8 @@ another.
 
 - Catching a panic, ending a handler by force, handlers in other processes.
 - Several processes on one store: `jobqueue`'s leases live in memory.
-- Seconds in a cron expression, `CRON_TZ=` inside the text (the zone is a field), per-type rate limits (see below).
-- A web page, a command line, middleware (wrap the function), rate limits (`ratelimit` in the handler and `job.snooze`).
-- The text of the last error in the store: `Event.finished.err` has it once.
+- Seconds in a cron expression, `CRON_TZ=` inside the text (the zone is a field); one rate over several types.
+- A web page, a command line, middleware (wrap the function), a rate per customer or other key (`ratelimit` in the handler and `job.snooze`).
 
 ## Verification
 

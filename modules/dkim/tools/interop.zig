@@ -201,6 +201,7 @@ fn exchange(peer: Peer, now: u64, sk: *const rsa.SecretKey, pair: *const Ed25519
                         .key = key,
                         .header_canonicalization = h,
                         .body_canonicalization = b,
+                        .copied_headers = &.{ "From", "Subject" },
                     }, now);
                     defer sig.deinit();
                     const signed = try std.mem.concat(gpa, u8, &.{ sig.field, message });

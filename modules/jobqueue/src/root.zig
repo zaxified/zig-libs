@@ -189,6 +189,9 @@ pub const DeadLetter = struct {
     payload: []const u8,
     partition: []const u8,
     attempts: u32,
+    /// What the last failure said (`NackOptions.last_error`), "" when it said
+    /// nothing. At most `max_error_len` bytes.
+    last_error: []const u8 = "",
 };
 
 pub const EnqueueOptions = struct {
@@ -243,6 +246,14 @@ pub const DequeueOptions = struct {
     /// O(partitions × excluded) on top of the dequeue; meant for a handful
     /// of keys (e.g. those waiting out a caller-side backoff).
     exclude: []const []const u8 = &.{},
+    /// Job types to pass over: their jobs stay where they are (not leased, not
+    /// changed), and the best job of another type is returned, also from the
+    /// same partition. So a job may be served before an older one of its
+    /// partition whose type is excluded. Empty (the default) = no exclusion.
+    /// Borrowed for this call only. Cost: one hash lookup for each name here,
+    /// then one look at each (partition, job type) group that has visible
+    /// jobs; how many jobs wait in a group does not matter.
+    exclude_types: []const []const u8 = &.{},
     /// Weighted dispatch across partitions (Asynq weighted queues, Sidekiq
     /// weighted queues): when non-empty and no `partition` filter is set, the
     /// partition to serve is chosen by these weights instead of by global
@@ -272,6 +283,12 @@ pub const NackOptions = struct {
     /// is counted as for any `nack`, so `DeadLetter.attempts` says how many
     /// there really were.
     dead_letter: bool = false,
+    /// What went wrong, kept with the job and shown in `DeadLetter`. Cut to
+    /// `max_error_len` bytes at a UTF-8 character boundary. Each `nack`
+    /// replaces it (empty clears it); a reaped lease and `release` leave it.
+    /// A job that carries a text is stored as a version-4 record, which builds
+    /// before this field cannot read.
+    last_error: []const u8 = "",
 };
 
 /// `Queue.release` options.
@@ -312,6 +329,16 @@ pub const Options = struct {
 
 /// Largest `job_type` / `partition` accepted.
 pub const max_field_len: usize = 4096;
+/// The longest stored `NackOptions.last_error`, in bytes.
+pub const max_error_len: usize = 512;
+
+/// `text` cut to `max_error_len` bytes, not in the middle of a UTF-8 character.
+fn cutError(text: []const u8) []const u8 {
+    if (text.len <= max_error_len) return text;
+    var n: usize = max_error_len;
+    while (n > max_error_len - 3 and text[n] & 0xC0 == 0x80) n -= 1;
+    return text[0..n];
+}
 
 // ── on-`kv` record format ────────────────────────────────────────────────────
 //
@@ -340,13 +367,23 @@ pub const max_field_len: usize = 4096;
 //   [31..35) unique_len    u32 LE
 //   [35..43) unique_until_ns i64 LE (wall ns; > 0)
 //   [43..]   job_type ++ partition ++ payload ++ unique_key
+//
+// Version 4 (a job that carries the text of its last error): the same 31 bytes
+// with version = 4, then
+//
+//   [31..35) unique_len      u32 LE (may be 0)
+//   [35..43) unique_until_ns i64 LE (0 = none; only with a unique key)
+//   [43..45) error_len       u16 LE (1..max_error_len)
+//   [45..]   job_type ++ partition ++ payload ++ unique_key ++ error
 
 const rec_version: u8 = 1;
 const rec_version_unique: u8 = 2;
 const rec_version_unique_ttl: u8 = 3;
+const rec_version_error: u8 = 4;
 const rec_fixed = 31;
 const rec_fixed_v2 = 35;
 const rec_fixed_v3 = 43;
+const rec_fixed_v4 = 45;
 
 const JobState = enum(u8) { ready = 0, dead = 1 };
 
@@ -369,6 +406,8 @@ const Job = struct {
     /// The stored record is ahead of `attempts` and `state`: it already says
     /// that the attempt in progress failed (`Queue.chargeAttempt`).
     charged: bool = false,
+    /// "" = none. Owned.
+    last_error: []u8 = &.{},
 };
 
 const meta_key = "m/next_id";
@@ -392,11 +431,14 @@ fn addNs(wall: i64, ns: u64) i64 {
 //     (with `run_at_ns` already in the past for the common no-delay case) so
 //     that `enqueue` needs to reserve capacity in exactly one structure.
 //
-//   `parts[partition]` — one max-heap per partition keyed by (priority desc,
-//     id asc): the jobs that are visible *now*.
+//   `parts[partition]` — the jobs that are visible *now*: one group for each
+//     job type that has some, a max-heap keyed by (priority desc, id asc). The
+//     partition's best job is the best of its group tops, so the order is that
+//     of one heap per partition; a type can be passed over without touching
+//     its jobs.
 //
 // `dequeue` first drains every due entry out of `pending` into its partition
-// heap, then picks a winner among the partition heap tops. That is the whole
+// heap, then picks a winner among the group tops. That is the whole
 // reason two structures are needed: a single heap ordered by priority would
 // surface a job whose `run_at_ns` has not arrived, and popping past it to look
 // for a visible one destroys the ordering.
@@ -425,9 +467,6 @@ fn readyBefore(a: ReadyEntry, b: ReadyEntry) bool {
 fn Heap(comptime T: type, comptime before: fn (T, T) bool) type {
     return struct {
         items: std.ArrayListUnmanaged(T) = .empty,
-        /// Smooth-weighted-round-robin credit of a partition heap (only the
-        /// weighted `dequeue` touches it; in memory, gone with the heap).
-        credit: i64 = 0,
 
         const Self = @This();
 
@@ -483,6 +522,27 @@ fn Heap(comptime T: type, comptime before: fn (T, T) bool) type {
 const PendingHeap = Heap(PendingEntry, pendingBefore);
 const PartitionHeap = Heap(ReadyEntry, readyBefore);
 
+/// A job type that has visible jobs; freed with its last group.
+const Type = struct {
+    /// Owned; the `types` map borrows it as its key.
+    name: []u8,
+    /// Groups of this type, over all partitions.
+    groups: usize = 0,
+    /// Equal to `Queue.mark` = excluded by the running `dequeue`.
+    mark: u64 = 0,
+};
+
+/// The visible jobs of one type in one partition. Never empty.
+const Group = struct { type: *Type, heap: PartitionHeap = .{} };
+
+/// The visible jobs of one partition. Never without a group.
+const Part = struct {
+    groups: std.ArrayListUnmanaged(Group) = .empty,
+    /// Smooth-weighted-round-robin credit (only the weighted `dequeue` touches
+    /// it; in memory, gone with the partition's last job).
+    credit: i64 = 0,
+};
+
 // ── Queue ────────────────────────────────────────────────────────────────────
 
 pub const Queue = struct {
@@ -497,11 +557,16 @@ pub const Queue = struct {
     /// Ready jobs whose schedule has not been observed to arrive: min-heap on
     /// (`run_at_ns`, id). Drained into `parts` by `dequeue`.
     pending: PendingHeap,
-    /// Ready and visible now, one max-heap per partition on (priority, id).
+    /// Ready and visible now: per partition, a max-heap on (priority, id) for
+    /// each job type.
     /// Keys are owned dupes; an entry is dropped once its heap empties, so a
     /// workload with unbounded distinct partitions does not accumulate them.
-    parts: keyedhash.StringMap(PartitionHeap),
-    /// Ready-set size = `pending` + every partition heap. Kept incrementally so
+    parts: keyedhash.StringMap(Part),
+    /// The job types that have a group in some partition.
+    types: keyedhash.StringMap(*Type) = .empty,
+    /// Counts the `dequeue` calls that excluded types.
+    mark: u64 = 0,
+    /// Ready-set size = `pending` + every group. Kept incrementally so
     /// `readyCount` stays O(1) (it used to be one hash map's `count`).
     ready_n: usize,
     /// Leased ids → monotonic expiry deadline.
@@ -650,6 +715,10 @@ pub const Queue = struct {
     pub fn dequeue(self: *Queue, opts: DequeueOptions) !?Lease {
         const wall_now = self.wall.now();
         try self.migrateDue(wall_now);
+        self.mark +%= 1;
+        for (opts.exclude_types) |name| {
+            if (self.types.get(name)) |t| t.mark = self.mark;
+        }
 
         const id = id: while (true) {
             const found = self.bestReady(opts.partition, opts.exclude, opts.weights) orelse return null;
@@ -703,6 +772,14 @@ pub const Queue = struct {
         return null;
     }
 
+    /// True when a job of this type is visible, as the last `dequeue` left it:
+    /// whether a caller that excluded the type has something waiting. May also
+    /// be true for one cancelled since. Jobs still scheduled are in
+    /// `nextRunAt`.
+    pub fn hasReady(self: *const Queue, job_type: []const u8) bool {
+        return self.types.contains(job_type);
+    }
+
     // ── ack / nack ────────────────────────────────────────────────────────────
 
     /// Count the attempt in progress before it runs: the stored record says
@@ -751,7 +828,7 @@ pub const Queue = struct {
         const id = try self.validate(lease);
         const job = self.jobs.get(id).?;
         const backoff = opts.backoff_ns orelse self.computeBackoff(job.attempts + 1);
-        try self.expireLease(id, backoff, opts.dead_letter);
+        try self.expireLease(id, backoff, opts.dead_letter, cutError(opts.last_error));
     }
 
     /// Hand the lease back without counting an attempt: the job returns to
@@ -878,7 +955,7 @@ pub const Queue = struct {
         while (it.next()) |e| {
             if (e.value_ptr.* <= now) try expired.append(self.gpa, e.key_ptr.*);
         }
-        for (expired.items) |id| try self.expireLease(id, 0, false);
+        for (expired.items) |id| try self.expireLease(id, 0, false, null);
         return expired.items.len;
     }
 
@@ -905,12 +982,15 @@ pub const Queue = struct {
             const payload = try gpa.dupe(u8, job.payload);
             errdefer gpa.free(payload);
             const partition = try gpa.dupe(u8, job.partition);
+            errdefer gpa.free(partition);
+            const last_error = try gpa.dupe(u8, job.last_error);
             list[n] = .{
                 .id = @fromBackingInt(@intCast(job.id)),
                 .job_type = job_type,
                 .payload = payload,
                 .partition = partition,
                 .attempts = job.attempts,
+                .last_error = last_error,
             };
             n += 1;
         }
@@ -941,13 +1021,30 @@ pub const Queue = struct {
 
     // ── dispatch index (`pending` ⇄ `parts`) ──────────────────────────────────
 
-    /// A partition-heap top, plus what is needed to pop it.
+    /// A group top, plus what is needed to pop it.
     const Found = struct {
-        /// The map-owned partition key (freed when the heap empties).
+        /// The map-owned partition key (freed with the partition).
         key: []const u8,
-        heap: *PartitionHeap,
+        part: *Part,
+        group: usize,
         id: u64,
     };
+
+    /// The group whose top is the partition's best job among the types this
+    /// call serves.
+    fn bestGroup(self: *const Queue, part: *const Part) ?struct { index: usize, top: ReadyEntry } {
+        var best: ?usize = null;
+        var best_top: ReadyEntry = undefined;
+        for (part.groups.items, 0..) |g, i| {
+            if (g.type.mark == self.mark) continue;
+            const top = g.heap.peek().?;
+            if (best == null or readyBefore(top, best_top)) {
+                best = i;
+                best_top = top;
+            }
+        }
+        return .{ .index = best orelse return null, .top = best_top };
+    }
 
     /// Move every `pending` entry whose schedule has arrived into its partition
     /// heap. Capacity for the destination is reserved *before* the source pop,
@@ -966,36 +1063,66 @@ pub const Queue = struct {
                 _ = self.pending.pop(); // cancelled while scheduled: a tombstone
                 continue;
             };
-            const heap = try self.reservePartition(job.partition);
+            const heap = try self.reserveGroup(job.partition, job.job_type);
             _ = self.pending.pop();
             heap.pushAssumeCapacity(.{ .priority = @backingInt(job.priority), .id = top.id });
         }
     }
 
-    /// The partition's ready heap (created on demand) with room for one more
-    /// entry. Leaves nothing behind on failure.
-    fn reservePartition(self: *Queue, partition: []const u8) Allocator.Error!*PartitionHeap {
-        if (self.parts.getPtr(partition)) |heap| {
-            try heap.ensureUnusedCapacity(self.gpa, 1);
-            return heap;
-        }
-        const key = try self.gpa.dupe(u8, partition);
-        errdefer self.gpa.free(key);
-        var heap: PartitionHeap = .{};
-        errdefer heap.deinit(self.gpa);
-        try heap.ensureUnusedCapacity(self.gpa, 1);
-        try self.parts.put(self.gpa, key, heap);
-        return self.parts.getPtr(key).?;
+    /// The heap of (partition, type) with room for one more entry, created on
+    /// demand. Leaves nothing behind on failure; on success the caller pushes.
+    fn reserveGroup(self: *Queue, partition: []const u8, job_type: []const u8) Allocator.Error!*PartitionHeap {
+        const t = self.types.get(job_type) orelse t: {
+            const name = try self.gpa.dupe(u8, job_type);
+            errdefer self.gpa.free(name);
+            const new = try self.gpa.create(Type);
+            errdefer self.gpa.destroy(new);
+            new.* = .{ .name = name };
+            try self.types.put(self.gpa, name, new);
+            break :t new;
+        };
+        errdefer self.dropUnused(t);
+        const part = self.parts.getPtr(partition) orelse part: {
+            const key = try self.gpa.dupe(u8, partition);
+            errdefer self.gpa.free(key);
+            try self.parts.put(self.gpa, key, .{});
+            break :part self.parts.getPtr(key).?;
+        };
+        errdefer if (part.groups.items.len == 0) self.dropPart(partition);
+        for (part.groups.items) |*g| if (g.type == t) {
+            try g.heap.ensureUnusedCapacity(self.gpa, 1);
+            return &g.heap;
+        };
+        var group: Group = .{ .type = t };
+        errdefer group.heap.deinit(self.gpa);
+        try group.heap.ensureUnusedCapacity(self.gpa, 1);
+        try part.groups.append(self.gpa, group);
+        t.groups += 1;
+        return &part.groups.items[part.groups.items.len - 1].heap;
     }
 
-    /// Best visible job: the partition's heap top under a filter, else the best
-    /// top across all partitions (same (priority, id) order as within one).
+    fn dropUnused(self: *Queue, t: *Type) void {
+        if (t.groups != 0) return;
+        _ = self.types.remove(t.name);
+        self.gpa.free(t.name);
+        self.gpa.destroy(t);
+    }
+
+    fn dropPart(self: *Queue, partition: []const u8) void {
+        const kve = self.parts.fetchRemove(partition).?;
+        var part = kve.value;
+        part.groups.deinit(self.gpa);
+        self.gpa.free(kve.key);
+    }
+
+    /// Best visible job: the partition's under a filter, else the best over all
+    /// partitions (same (priority, id) order as within one).
     fn bestReady(self: *Queue, filter: ?[]const u8, exclude: []const []const u8, weights: []const PartitionWeight) ?Found {
         if (filter) |p| {
             if (excluded(exclude, p)) return null;
             const e = self.parts.getEntry(p) orelse return null;
-            const top = e.value_ptr.peek() orelse return null;
-            return .{ .key = e.key_ptr.*, .heap = e.value_ptr, .id = top.id };
+            const best = self.bestGroup(e.value_ptr) orelse return null;
+            return .{ .key = e.key_ptr.*, .part = e.value_ptr, .group = best.index, .id = best.top.id };
         }
         if (weights.len != 0) return self.bestWeighted(exclude, weights);
         var best: ?Found = null;
@@ -1003,10 +1130,10 @@ pub const Queue = struct {
         var it = self.parts.iterator();
         while (it.next()) |e| {
             if (excluded(exclude, e.key_ptr.*)) continue;
-            const top = e.value_ptr.peek() orelse continue;
-            if (best == null or readyBefore(top, best_entry)) {
-                best_entry = top;
-                best = .{ .key = e.key_ptr.*, .heap = e.value_ptr, .id = top.id };
+            const g = self.bestGroup(e.value_ptr) orelse continue;
+            if (best == null or readyBefore(g.top, best_entry)) {
+                best_entry = g.top;
+                best = .{ .key = e.key_ptr.*, .part = e.value_ptr, .group = g.index, .id = g.top.id };
             }
         }
         return best;
@@ -1023,7 +1150,7 @@ pub const Queue = struct {
         var it = self.parts.iterator();
         while (it.next()) |e| {
             if (excluded(exclude, e.key_ptr.*)) continue;
-            const top = e.value_ptr.peek() orelse continue;
+            const g = self.bestGroup(e.value_ptr) orelse continue;
             var w: i64 = 1;
             for (weights) |pw| {
                 if (std.mem.eql(u8, pw.partition, e.key_ptr.*)) {
@@ -1034,14 +1161,14 @@ pub const Queue = struct {
             if (w == 0) continue;
             total += w;
             e.value_ptr.credit += w;
-            if (best == null or e.value_ptr.credit > best.?.heap.credit or
-                (e.value_ptr.credit == best.?.heap.credit and readyBefore(top, best_entry)))
+            if (best == null or e.value_ptr.credit > best.?.part.credit or
+                (e.value_ptr.credit == best.?.part.credit and readyBefore(g.top, best_entry)))
             {
-                best_entry = top;
-                best = .{ .key = e.key_ptr.*, .heap = e.value_ptr, .id = top.id };
+                best_entry = g.top;
+                best = .{ .key = e.key_ptr.*, .part = e.value_ptr, .group = g.index, .id = g.top.id };
             }
         }
-        if (best) |b| b.heap.credit -= total;
+        if (best) |b| b.part.credit -= total;
         return best;
     }
 
@@ -1052,15 +1179,18 @@ pub const Queue = struct {
         return false;
     }
 
-    /// Pop `found`'s top, reclaiming the partition entry once it runs dry.
-    /// `found.heap` is dangling afterwards. Does not touch `ready_n`.
+    /// Pop `found`'s top, freeing its group, type and partition once they run
+    /// dry. `found.part` is dangling afterwards. Does not touch `ready_n`.
     fn takeTop(self: *Queue, found: Found) void {
-        _ = found.heap.pop();
-        if (found.heap.len() != 0) return;
-        const kve = self.parts.fetchRemove(found.key).?;
-        var heap = kve.value;
-        heap.deinit(self.gpa);
-        self.gpa.free(kve.key);
+        const g = &found.part.groups.items[found.group];
+        _ = g.heap.pop();
+        if (g.heap.len() != 0) return;
+        const t = g.type;
+        g.heap.deinit(self.gpa);
+        _ = found.part.groups.swapRemove(found.group);
+        t.groups -= 1;
+        self.dropUnused(t);
+        if (found.part.groups.items.len == 0) self.dropPart(found.key);
     }
 
     /// Return a no-longer-visible top to `pending`. Reserves first, so a
@@ -1096,7 +1226,7 @@ pub const Queue = struct {
     /// bumping the attempt count and either requeuing (with `backoff_ns`
     /// wall-visibility delay) or dead-lettering. Persists before mutating the
     /// index; a storage error leaves the job leased and unchanged.
-    fn expireLease(self: *Queue, id: u64, backoff_ns: u64, dead_letter: bool) !void {
+    fn expireLease(self: *Queue, id: u64, backoff_ns: u64, dead_letter: bool, text: ?[]const u8) !void {
         const job = self.jobs.get(id).?;
         // Reserve index slots up front so the post-persist commit cannot fail.
         // A requeued job re-enters through `pending` exactly like a fresh one,
@@ -1108,6 +1238,9 @@ pub const Queue = struct {
         const saved_attempts = job.attempts;
         const saved_state = job.state;
         const saved_run_at = job.run_at_ns;
+        const saved_error = job.last_error;
+        // Null = a reaped lease: what the last failure said stays.
+        if (text) |new| job.last_error = try self.gpa.dupe(u8, new);
 
         job.attempts += 1;
         if (dead_letter or job.attempts >= job.max_attempts) {
@@ -1119,8 +1252,13 @@ pub const Queue = struct {
             job.attempts = saved_attempts;
             job.state = saved_state;
             job.run_at_ns = saved_run_at;
+            if (text != null) {
+                self.gpa.free(job.last_error);
+                job.last_error = saved_error;
+            }
             return e;
         };
+        if (text != null) self.gpa.free(saved_error);
 
         _ = self.leased.remove(id);
         job.charged = false;
@@ -1159,13 +1297,14 @@ pub const Queue = struct {
     }
 
     fn encodeJob(self: *Queue, job: *const Job) ![]u8 {
+        const v4 = job.last_error.len != 0;
         const v2 = job.unique_key.len != 0;
         const v3 = v2 and job.unique_until_ns != 0;
-        const fixed: usize = if (v3) rec_fixed_v3 else if (v2) rec_fixed_v2 else rec_fixed;
-        const total = fixed + job.job_type.len + job.partition.len + job.payload.len + job.unique_key.len;
+        const fixed: usize = if (v4) rec_fixed_v4 else if (v3) rec_fixed_v3 else if (v2) rec_fixed_v2 else rec_fixed;
+        const total = fixed + job.job_type.len + job.partition.len + job.payload.len + job.unique_key.len + job.last_error.len;
         const buf = try self.gpa.alloc(u8, total);
         errdefer self.gpa.free(buf);
-        buf[0] = if (v3) rec_version_unique_ttl else if (v2) rec_version_unique else rec_version;
+        buf[0] = if (v4) rec_version_error else if (v3) rec_version_unique_ttl else if (v2) rec_version_unique else rec_version;
         buf[1] = @backingInt(job.state);
         buf[2] = @backingInt(job.priority);
         std.mem.writeInt(u32, buf[3..7], job.attempts, .little);
@@ -1174,8 +1313,9 @@ pub const Queue = struct {
         std.mem.writeInt(u32, buf[19..23], @intCast(job.job_type.len), .little);
         std.mem.writeInt(u32, buf[23..27], @intCast(job.partition.len), .little);
         std.mem.writeInt(u32, buf[27..31], @intCast(job.payload.len), .little);
-        if (v2) std.mem.writeInt(u32, buf[31..35], @intCast(job.unique_key.len), .little);
-        if (v3) std.mem.writeInt(i64, buf[35..43], job.unique_until_ns, .little);
+        if (v2 or v4) std.mem.writeInt(u32, buf[31..35], @intCast(job.unique_key.len), .little);
+        if (v3 or v4) std.mem.writeInt(i64, buf[35..43], job.unique_until_ns, .little);
+        if (v4) std.mem.writeInt(u16, buf[43..45], @intCast(job.last_error.len), .little);
         var o: usize = fixed;
         @memcpy(buf[o..][0..job.job_type.len], job.job_type);
         o += job.job_type.len;
@@ -1184,19 +1324,24 @@ pub const Queue = struct {
         @memcpy(buf[o..][0..job.payload.len], job.payload);
         o += job.payload.len;
         @memcpy(buf[o..][0..job.unique_key.len], job.unique_key);
+        o += job.unique_key.len;
+        @memcpy(buf[o..][0..job.last_error.len], job.last_error);
         return buf;
     }
 
     /// Decode a stored record into a freshly allocated, fully owned `*Job`.
     fn decodeJob(self: *Queue, id: u64, buf: []const u8) !*Job {
         if (buf.len < rec_fixed) return Error.CorruptRecord;
-        const v2 = switch (buf[0]) {
-            rec_version => false,
-            rec_version_unique, rec_version_unique_ttl => true,
+        const fixed: usize = switch (buf[0]) {
+            rec_version => rec_fixed,
+            rec_version_unique => rec_fixed_v2,
+            rec_version_unique_ttl => rec_fixed_v3,
+            rec_version_error => rec_fixed_v4,
             else => return Error.CorruptRecord,
         };
+        const v2 = buf[0] == rec_version_unique or buf[0] == rec_version_unique_ttl;
         const v3 = buf[0] == rec_version_unique_ttl;
-        const fixed: usize = if (v3) rec_fixed_v3 else if (v2) rec_fixed_v2 else rec_fixed;
+        const v4 = buf[0] == rec_version_error;
         if (buf.len < fixed) return Error.CorruptRecord;
         const state_raw = buf[1];
         const pri_raw = buf[2];
@@ -1204,14 +1349,18 @@ pub const Queue = struct {
         const jt_len = std.mem.readInt(u32, buf[19..23], .little);
         const part_len = std.mem.readInt(u32, buf[23..27], .little);
         const pay_len = std.mem.readInt(u32, buf[27..31], .little);
-        const uq_len: u32 = if (v2) std.mem.readInt(u32, buf[31..35], .little) else 0;
+        const uq_len: u32 = if (v2 or v4) std.mem.readInt(u32, buf[31..35], .little) else 0;
+        const err_len: u16 = if (v4) std.mem.readInt(u16, buf[43..45], .little) else 0;
+        // A version-4 record exists only for a non-empty error text.
+        if (v4 and (err_len == 0 or err_len > max_error_len)) return Error.CorruptRecord;
         // A version-2 record exists only for a non-empty key.
         if (v2 and uq_len == 0) return Error.CorruptRecord;
         // `enqueue` caps the three names, and a caller copies `Lease.partition`
         // into a buffer of that size.
         if (@max(jt_len, part_len, uq_len) > max_field_len) return Error.CorruptRecord;
-        const until: i64 = if (v3) std.mem.readInt(i64, buf[35..43], .little) else 0;
+        const until: i64 = if (v3 or v4) std.mem.readInt(i64, buf[35..43], .little) else 0;
         if (v3 and until <= 0) return Error.CorruptRecord;
+        if (v4 and (until < 0 or (until != 0 and uq_len == 0))) return Error.CorruptRecord;
         // What this module writes: max_attempts ≥ 1 (asserted at enqueue), a
         // ready job below its limit, a dead one at it. Anything else would
         // overflow the attempt arithmetic later, so it is refused here.
@@ -1219,7 +1368,7 @@ pub const Queue = struct {
         const max_attempts = std.mem.readInt(u32, buf[7..11], .little);
         if (max_attempts == 0 or attempts > max_attempts) return Error.CorruptRecord;
         if (state_raw == 0 and attempts == max_attempts) return Error.CorruptRecord;
-        if (@as(u64, fixed) + jt_len + part_len + pay_len + uq_len != buf.len) return Error.CorruptRecord;
+        if (@as(u64, fixed) + jt_len + part_len + pay_len + uq_len + err_len != buf.len) return Error.CorruptRecord;
 
         var o: usize = fixed;
         const jt = buf[o..][0..jt_len];
@@ -1229,6 +1378,8 @@ pub const Queue = struct {
         const pay = buf[o..][0..pay_len];
         o += pay_len;
         const uq = buf[o..][0..uq_len];
+        o += uq_len;
+        const text = buf[o..][0..err_len];
 
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
@@ -1250,6 +1401,8 @@ pub const Queue = struct {
         job.partition = try self.gpa.dupe(u8, part);
         errdefer self.gpa.free(job.partition);
         job.unique_key = try self.gpa.dupe(u8, uq);
+        errdefer self.gpa.free(job.unique_key);
+        job.last_error = try self.gpa.dupe(u8, text);
         job.unique_until_ns = until;
         return job;
     }
@@ -1340,6 +1493,7 @@ pub const Queue = struct {
         self.gpa.free(job.payload);
         self.gpa.free(job.partition);
         self.gpa.free(job.unique_key);
+        self.gpa.free(job.last_error);
         self.gpa.destroy(job);
     }
 
@@ -1350,10 +1504,17 @@ pub const Queue = struct {
         self.pending.deinit(self.gpa);
         var pit = self.parts.iterator();
         while (pit.next()) |e| {
-            e.value_ptr.deinit(self.gpa);
+            for (e.value_ptr.groups.items) |*g| g.heap.deinit(self.gpa);
+            e.value_ptr.groups.deinit(self.gpa);
             self.gpa.free(e.key_ptr.*);
         }
         self.parts.deinit(self.gpa);
+        var tit = self.types.valueIterator();
+        while (tit.next()) |t| {
+            self.gpa.free(t.*.name);
+            self.gpa.destroy(t.*);
+        }
+        self.types.deinit(self.gpa);
         self.leased.deinit(self.gpa);
         self.dlq.deinit(self.gpa);
         self.unique.deinit(self.gpa);
@@ -1364,6 +1525,7 @@ fn freeDeadLetter(gpa: Allocator, dl: DeadLetter) void {
     gpa.free(dl.job_type);
     gpa.free(dl.payload);
     gpa.free(dl.partition);
+    gpa.free(dl.last_error);
 }
 
 // ── tests (deterministic: fake clocks + kv.SimStorage, no real time/disk) ────
@@ -3530,4 +3692,332 @@ test "keys outside j/ and m/ are the caller's: a reopen keeps them and ignores t
     const v = (try q.db.get(testing.allocator, "w/cron/nightly")).?;
     defer testing.allocator.free(v);
     try testing.expectEqualStrings("state", v);
+}
+
+// ── excluded job types ───────────────────────────────────────────────────────
+
+test "dequeue exclude_types: the best of the other types, also from the same partition" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    var slow: [1000]JobId = undefined;
+    for (&slow) |*id| id.* = try q.enqueue("slow", "s", .{ .partition = "p", .priority = .high });
+    const f1 = try q.enqueue("fast", "f", .{ .partition = "p" });
+    const f2 = try q.enqueue("fast", "f", .{ .partition = "o", .priority = .low });
+    const vt = one_ms;
+    try testing.expectEqual(f1, (try q.dequeue(.{ .visibility_timeout_ns = vt, .exclude_types = &.{ "slow", "none" } })).?.id);
+    try testing.expectEqual(f2, (try q.dequeue(.{ .visibility_timeout_ns = vt, .exclude_types = &.{"slow"} })).?.id);
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = vt, .exclude_types = &.{ "slow", "fast" } })) == null);
+    // The excluded jobs were not touched: all of them still in their heap.
+    try testing.expectEqual(@as(usize, 1000), q.parts.getPtr("p").?.groups.items[0].heap.len());
+    try testing.expect(q.hasReady("slow"));
+    try testing.expect(!q.hasReady("fast"));
+    try testing.expectEqual(slow[0], (try q.dequeue(.{ .visibility_timeout_ns = vt })).?.id);
+    // A partition filter and an excluded partition together with a type.
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = vt, .partition = "p", .exclude_types = &.{"slow"} })) == null);
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = vt, .exclude = &.{"p"} })) == null);
+}
+
+test "names of types and partitions that come and go leave nothing behind" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    for (0..200) |i| {
+        var nb: [16]u8 = undefined;
+        var pb: [16]u8 = undefined;
+        const name = try std.mem.print(&nb, "type-{d}", .{i});
+        const part = try std.mem.print(&pb, "part-{d}", .{i % 7});
+        const a = try q.enqueue(name, "", .{ .partition = part });
+        _ = try q.enqueue(name, "", .{ .partition = "fixed", .run_at = h.wall.ns });
+        // One is cancelled while visible: its entry goes when it is reached.
+        _ = try q.dequeue(.{ .visibility_timeout_ns = one_ms, .exclude_types = &.{name} });
+        _ = try q.cancel(a);
+        try q.ack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?);
+        while (try q.dequeue(.{ .visibility_timeout_ns = one_ms })) |l| try q.ack(l);
+        try testing.expectEqual(@as(usize, 0), q.types.count());
+        try testing.expectEqual(@as(usize, 0), q.parts.count());
+    }
+}
+
+/// The order of one heap for each partition, kept as plain lists: what the
+/// queue did before types had groups of their own.
+const OrderModel = struct {
+    const Item = struct { id: JobId, part: u8, ty: u8, pri: u8, run_at: i64, visible: bool = false, leased: bool = false };
+    items: std.ArrayListUnmanaged(Item) = .empty,
+    credit: [part_names.len]i64 = @splat(0),
+
+    const part_names = [_][]const u8{ "", "a", "b", "c" };
+    const type_names = [_][]const u8{ "t0", "t1", "t2", "t3" };
+
+    fn better(a: Item, b: Item) bool {
+        return if (a.pri != b.pri) a.pri > b.pri else @backingInt(a.id) < @backingInt(b.id);
+    }
+
+    fn take(m: *OrderModel, wall: i64, part_filter: ?u8, ex_parts: u4, ex_types: u4, weights: ?[part_names.len]u32) ?JobId {
+        for (m.items.items) |*i| {
+            if (!i.leased and i.run_at <= wall) i.visible = true;
+        }
+        var head: [part_names.len]?usize = @splat(null);
+        for (m.items.items, 0..) |i, n| {
+            if (!i.visible or ex_parts >> @intCast(i.part) & 1 != 0 or ex_types >> @intCast(i.ty) & 1 != 0) continue;
+            if (part_filter) |p| if (p != i.part) continue;
+            if (head[i.part] == null or better(i, m.items.items[head[i.part].?])) head[i.part] = n;
+        }
+        var win: ?usize = null;
+        var total: i64 = 0;
+        for (head, 0..) |h, p| {
+            const n = h orelse continue;
+            if (weights == null or part_filter != null) {
+                if (win == null or better(m.items.items[n], m.items.items[win.?])) win = n;
+                continue;
+            }
+            const w = weights.?[p];
+            if (w == 0) continue;
+            total += w;
+            m.credit[p] += w;
+            const cur = if (win) |x| m.credit[m.items.items[x].part] else std.math.minInt(i64);
+            if (win == null or m.credit[p] > cur or (m.credit[p] == cur and better(m.items.items[n], m.items.items[win.?]))) win = n;
+        }
+        const n = win orelse return null;
+        const got = &m.items.items[n];
+        const p = got.part;
+        m.credit[p] -= total;
+        got.leased = true;
+        got.visible = false;
+        for (m.items.items) |i| {
+            if (i.visible and i.part == p) break;
+        } else m.credit[p] = 0; // the partition ran dry
+        return got.id;
+    }
+};
+
+test "model: the order of leases is that of one heap per partition, with and without exclusion" {
+    const gpa = testing.allocator;
+    const M = OrderModel;
+    var differs: usize = 0;
+    var taken: usize = 0;
+    for (0..40) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        const weighted = seed % 2 == 0;
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        var m: M = .{};
+        defer m.items.deinit(gpa);
+        var leases: std.ArrayListUnmanaged(Lease) = .empty;
+        defer leases.deinit(gpa);
+        for (0..400) |_| switch (r.uintLessThan(u8, 10)) {
+            0...3 => {
+                const part = r.uintLessThan(u8, M.part_names.len);
+                const ty = r.uintLessThan(u8, M.type_names.len);
+                const pri = r.uintLessThan(u8, 4);
+                const run_at = h.wall.ns + if (r.boolean()) 0 else r.intRangeLessThan(i64, 0, 3 * one_ms);
+                const id = try q.enqueue(M.type_names[ty], "", .{ .partition = M.part_names[part], .priority = @fromBackingInt(@intCast(pri)), .run_at = run_at });
+                try m.items.append(gpa, .{ .id = id, .part = part, .ty = ty, .pri = pri, .run_at = run_at });
+            },
+            4...6 => {
+                const ex_parts: u4 = if (r.uintLessThan(u8, 4) == 0) r.int(u4) else 0;
+                const ex_types: u4 = if (r.uintLessThan(u8, 3) == 0) r.int(u4) else 0;
+                const filter: ?u8 = if (r.uintLessThan(u8, 8) == 0) r.uintLessThan(u8, M.part_names.len) else null;
+                var w: [M.part_names.len]u32 = undefined;
+                var pw: [M.part_names.len]PartitionWeight = undefined;
+                for (&w, &pw, M.part_names, 0..) |*x, *y, name, i| {
+                    x.* = @intCast(i); // "" 0, a 1, b 2, c 3
+                    y.* = .{ .partition = name, .weight = x.* };
+                }
+                var ex_p: [M.part_names.len][]const u8 = undefined;
+                var ex_t: [M.type_names.len][]const u8 = undefined;
+                var np: usize = 0;
+                var nt: usize = 0;
+                for (M.part_names, 0..) |name, i| if (ex_parts >> @intCast(i) & 1 != 0) {
+                    ex_p[np] = name;
+                    np += 1;
+                };
+                for (M.type_names, 0..) |name, i| if (ex_types >> @intCast(i) & 1 != 0) {
+                    ex_t[nt] = name;
+                    nt += 1;
+                };
+                if (ex_types != 0) {
+                    var other: M = .{ .items = try m.items.clone(gpa), .credit = m.credit };
+                    defer other.items.deinit(gpa);
+                    var same: M = .{ .items = try m.items.clone(gpa), .credit = m.credit };
+                    defer same.items.deinit(gpa);
+                    const a = other.take(h.wall.ns, filter, ex_parts, 0, if (weighted) w else null);
+                    const b = same.take(h.wall.ns, filter, ex_parts, ex_types, if (weighted) w else null);
+                    differs += @intFromBool(!std.meta.eql(a, b));
+                }
+                const want = m.take(h.wall.ns, filter, ex_parts, ex_types, if (weighted) w else null);
+                const got = try q.dequeue(.{
+                    .visibility_timeout_ns = 1 << 62,
+                    .partition = if (filter) |f| M.part_names[f] else null,
+                    .exclude = ex_p[0..np],
+                    .exclude_types = ex_t[0..nt],
+                    .weights = if (weighted) &pw else &.{},
+                });
+                try testing.expectEqual(want, if (got) |l| l.id else null);
+                if (got) |l| {
+                    try leases.append(gpa, l);
+                    taken += 1;
+                }
+            },
+            7 => if (leases.items.len != 0) {
+                const l = leases.swapRemove(r.uintLessThan(usize, leases.items.len));
+                const n = for (m.items.items, 0..) |i, n| {
+                    if (i.id == l.id) break n;
+                } else return error.TestUnexpectedResult;
+                if (r.boolean()) {
+                    try q.ack(l);
+                    _ = m.items.swapRemove(n);
+                } else {
+                    try q.release(l, .{});
+                    m.items.items[n].leased = false;
+                }
+            },
+            // A cancelled entry stays in its heap until reached, which would
+            // show in the credits: only without weights.
+            8 => if (!weighted and m.items.items.len != 0) {
+                const n = r.uintLessThan(usize, m.items.items.len);
+                if (!m.items.items[n].leased) {
+                    try testing.expect(try q.cancel(m.items.items[n].id));
+                    _ = m.items.swapRemove(n);
+                }
+            },
+            else => h.wall.advance(r.uintLessThan(u64, one_ms)),
+        };
+    }
+    // The exclusion changed what was served often enough to matter.
+    try testing.expect(taken > 2000);
+    try testing.expect(differs > 100);
+}
+
+// ── the text of the last error ───────────────────────────────────────────────
+
+fn expectDeadError(q: *Queue, want: []const u8) !void {
+    const dl = try q.deadLetterList(testing.allocator);
+    defer Queue.freeDeadLetterList(testing.allocator, dl);
+    try testing.expectEqual(@as(usize, 1), dl.len);
+    try testing.expectEqualStrings(want, dl[0].last_error);
+}
+
+test "last error: kept with the job, replaced by each nack, shown in the dead letter after a reopen" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var id: JobId = undefined;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        id = try q.enqueue("t", "body", .{ .max_attempts = 3, .unique_key = "k", .unique_ttl_ns = 1000 * one_ms });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0, .last_error = "first" });
+        // A lease that runs out and a release leave the text.
+        _ = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        h.mono.advance(2 * one_ms);
+        try testing.expectEqual(@as(usize, 1), try q.reapExpiredLeases());
+        const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try q.release(l, .{ .delay_ns = 1 });
+        h.wall.advance(1);
+    }
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        try testing.expectEqualStrings("first", q.jobs.get(@backingInt(id)).?.last_error);
+        const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try testing.expectEqualStrings("body", l.payload);
+        // A storage failure keeps the old text and the lease.
+        h.sim.ops_until_crash = 0;
+        if (q.nack(l, .{ .last_error = "not written" })) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqualStrings("first", q.jobs.get(@backingInt(id)).?.last_error);
+    }
+    h.sim.reboot();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .dead_letter = true, .last_error = "second" });
+        try expectDeadError(&q, "second");
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try expectDeadError(&q, "second");
+    try testing.expect(try q.requeueDead(id, .{}));
+    try testing.expectEqualStrings("second", q.jobs.get(@backingInt(id)).?.last_error);
+    try testing.expectEqual(@as(?JobId, id), q.findUnique("k"));
+    // A failure that says nothing clears it, and the record is version 3 again.
+    try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0 });
+    var kb: [24]u8 = undefined;
+    const rec = (try q.db.get(testing.allocator, jobKey(&kb, @backingInt(id)))).?;
+    defer testing.allocator.free(rec);
+    try testing.expectEqual(rec_version_unique_ttl, rec[0]);
+}
+
+test "last error: cut to 512 bytes at a character boundary" {
+    const a: [max_error_len]u8 = @splat('a');
+    try testing.expectEqualStrings(&a, cutError(&a));
+    try testing.expectEqualStrings(&a, cutError(a ++ "b"));
+    // A two-byte and a four-byte character across the limit are left out whole.
+    try testing.expectEqualStrings(a[0..511], cutError(a[0..511] ++ "é"));
+    try testing.expectEqualStrings(a[0..509], cutError(a[0..509] ++ "\u{1F600}"));
+    try testing.expectEqual(@as(usize, 512), cutError(a[0..508] ++ "\u{1F600}xyz").len);
+    // Not UTF-8 at all: no more than three bytes are given up.
+    const junk: [600]u8 = @splat(0x80);
+    try testing.expectEqual(@as(usize, 509), cutError(&junk).len);
+
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    _ = try q.enqueue("t", "x", .{ .max_attempts = 1 });
+    try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .last_error = a[0..511] ++ "é and more" });
+    try expectDeadError(&q, a[0..511]);
+}
+
+test "last error: records of the older versions open, a damaged version-4 record is refused" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var good: [128]u8 = undefined;
+    var len: usize = 0;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "x", .{ .max_attempts = 2 });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0, .last_error = "boom" });
+        const rec = (try q.db.get(testing.allocator, "j/1")).?;
+        defer testing.allocator.free(rec);
+        try testing.expectEqual(rec_version_error, rec[0]);
+        len = rec.len;
+        @memcpy(good[0..len], rec);
+    }
+    const Damage = struct { at: usize, bytes: []const u8, cut: usize = 0 };
+    for ([_]Damage{
+        .{ .at = 43, .bytes = &.{ 0, 0 } }, // no text in a version-4 record
+        .{ .at = 43, .bytes = &.{ 1, 2 } }, // 513
+        .{ .at = 43, .bytes = &.{ 5, 0 } }, // longer than the record
+        .{ .at = 35, .bytes = &.{1} }, // a deadline without a key
+        .{ .at = 42, .bytes = &.{0x80} }, // a negative deadline
+        .{ .at = 0, .bytes = &.{5} }, // no such version
+        .{ .at = 0, .bytes = &.{4}, .cut = 1 },
+    }) |d| {
+        var bad = good;
+        @memcpy(bad[d.at..][0..d.bytes.len], d.bytes);
+        {
+            var db = try kv.Db.open(testing.allocator, h.sim.storage(), "jq", .{});
+            defer db.close();
+            try db.put("j/1", bad[0 .. len - d.cut]);
+        }
+        try testing.expectError(Error.CorruptRecord, h.openQueue());
+    }
+    var db = try kv.Db.open(testing.allocator, h.sim.storage(), "jq", .{});
+    try db.put("j/1", good[0..len]);
+    db.close();
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqualStrings("boom", q.jobs.get(1).?.last_error);
 }

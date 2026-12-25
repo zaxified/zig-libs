@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** an option overload value other than 1, 2 or 3 (RFC 2132 §9.3) names no region; it was taken by its low bits, so `parse`, `concatOption` and `isFragmented` read `file`/`sname` on such a message.
 - **2026-12-25** — **ADDITIVE:** `nd.RouterAdvertisement.snac_router`, the SNAC Router flag of an RA (RFC 10075): 0x02 of the flags octet (bit 6 of the IANA registry). The RFC's text places it in the RA Flags Extension option, whose bits RFC 5175 numbers from 8; the registry and OpenThread put it in the header.
 - **2026-12-25** — **BEHAVIOURAL:** with option overload, `dhcp.Message.parse` also fills the typed fields from `file`, then `sname`, where the options field left them null (RFC 2131 §4.1); it used to show only the options field, unlike what a receiving host acts on.
 - **2026-12-25** — **ADDITIVE:** captive portal (RFC 8910): `dhcp.Message.captive_portal` and `OptionCode.captive_portal` (114), `dhcp6.Message.captivePortal` (103), `nd.Message.captivePortal` (option 37).

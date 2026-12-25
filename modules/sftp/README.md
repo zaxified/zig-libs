@@ -100,7 +100,9 @@ try writer.interface.flush(); // returns when the server has said yes to all
   the buffer. `fsync` covers only what was flushed.
 - **Other calls** of the same client (another file, `stat`, a transfer, more
   streams) may come between any two calls of a stream; answers go to whom they
-  belong. Sending file data (a writer, `upload`, `writeAt`) first waits for the
+  belong. A stream may be the other end of a transfer: `client.download(from,
+  &writer.interface, .{})` and `client.upload(to, &reader.interface, .{})` copy
+  one remote file into another. Sending file data (a writer, `upload`, `writeAt`) first waits for the
   READs that are on the way (read-ahead, and what a seek or a stop left
   behind): without that, both ends of a narrow pipe
   could wait for each other.
@@ -172,7 +174,9 @@ server does not send the lost names twice. Open the directory anew.
 
 **Waiting.** The client has no clock. A server that never answers is a read
 timeout of your reader (`error.ReadFailed`), or a wait without end if it has
-none.
+none. That goes for one READ without an answer too, even one that nobody wants
+any more (after a seek, or a download that was stopped): sending file data
+waits for all of them.
 
 **Several transfers at once**: `Session` with several `Download` and `Upload`
 values, each with its own `context`; `bothWays` in
