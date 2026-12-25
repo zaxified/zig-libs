@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Digested dictionaries for the decoder: a dictionary's entropy tables
 //! read once (`ZSTD_loadDEntropy`) and reused across frames.
 //!
 //! Port of lib/decompress/zstd_ddict.c and the `ZSTD_loadDEntropy` /
 //! `ZSTD_getDictID_from*` parts of lib/decompress/zstd_decompress.c
-//! (v1.5.7).
+//! (v1.6.0).
 //!
 //! Match history is a dictionary's content *after* its header (magic
 //! number, dictionary ID, entropy tables, repeat offsets), digested or not:

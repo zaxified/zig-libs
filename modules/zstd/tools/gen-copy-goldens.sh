@@ -9,13 +9,14 @@
 #
 # Needs: git, a C compiler, sha256sum, zig. Writes only copy_goldens.zig; the
 # libzstd checkout and the corpus files go to a disposable directory
-# ($ZSTD_REF, default .zig-cache/zstd-ref under the repository root).
+# ($ZSTD_REF, default .zig-cache/zstd-ref-1.5.7 under the repository root):
+# 1.6.0 removed ZSTD_copyCCtx, so this one recipe stays on the release before it.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 mod=$(dirname "$here")
 root=$(cd "$mod/../.." && pwd)
-R=${ZSTD_REF:-$root/.zig-cache/zstd-ref}
+R=${ZSTD_REF:-$root/.zig-cache/zstd-ref-1.5.7}
 pin=f8745da6ff1ad1e7bab384bd1f9d742439278e99 # tag v1.5.7
 
 if [ ! -d "$R/lib" ]; then

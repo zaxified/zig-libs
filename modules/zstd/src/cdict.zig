@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Compression dictionaries (port of libzstd lib/compress/zstd_compress.c,
-//! v1.5.7): loading a dictionary into a match state and a block state
+//! v1.6.0): loading a dictionary into a match state and a block state
 //! (`ZSTD_compress_insertDictionary`, `ZSTD_loadZstdDictionary`,
 //! `ZSTD_loadCEntropy`, `ZSTD_loadDictionaryContent`), and `CDict`, a
 //! dictionary digested once for many frames (`ZSTD_createCDict_advanced2`,
@@ -151,7 +151,9 @@ pub fn loadCEntropy(bs: *frame.BlockState, dict: []const u8) Error!usize {
         const header_size = dbits.readNCount(&ml_ncount, &ml_max_value, &ml_log, dict[p..]) catch return error.DictionaryCorrupted;
         if (ml_log > sequences.ml_fse_log) return error.DictionaryCorrupted;
         bs.fse.ml = zeroedCTable();
-        bs.fse.ml.build(&ml_ncount, ml_max_value, ml_log) catch return error.DictionaryCorrupted;
+        // every symbol: the optimal parser reads the absent ones' costs too
+        // (`readNCount` zero-fills the counts past `ml_max_value`)
+        bs.fse.ml.build(&ml_ncount, sequences.max_ml, ml_log) catch return error.DictionaryCorrupted;
         bs.fse.ml_repeat = dictNCountRepeat(&ml_ncount, ml_max_value, sequences.max_ml);
         p += header_size;
     }
@@ -162,7 +164,7 @@ pub fn loadCEntropy(bs: *frame.BlockState, dict: []const u8) Error!usize {
         const header_size = dbits.readNCount(&ll_ncount, &ll_max_value, &ll_log, dict[p..]) catch return error.DictionaryCorrupted;
         if (ll_log > sequences.ll_fse_log) return error.DictionaryCorrupted;
         bs.fse.ll = zeroedCTable();
-        bs.fse.ll.build(&ll_ncount, ll_max_value, ll_log) catch return error.DictionaryCorrupted;
+        bs.fse.ll.build(&ll_ncount, sequences.max_ll, ll_log) catch return error.DictionaryCorrupted; // as above
         bs.fse.ll_repeat = dictNCountRepeat(&ll_ncount, ll_max_value, sequences.max_ll);
         p += header_size;
     }

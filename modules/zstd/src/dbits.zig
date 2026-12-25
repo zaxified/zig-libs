@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Backward bit reader, FSE table headers and the FSE decoder of Huffman
 //! weights — the decoder's shared entropy plumbing.
 //!
 //! Port of libzstd's `BIT_DStream_t` (lib/common/bitstream.h),
 //! `FSE_readNCount` (lib/common/entropy_common.c) and
-//! lib/common/fse_decompress.c (v1.5.7). The reader keeps libzstd's exact
+//! lib/common/fse_decompress.c (v1.6.0). The reader keeps libzstd's exact
 //! behaviour past the end of a corrupt stream — it goes on handing out bits
 //! (from the stale container) and lets the caller's final "stream fully
 //! consumed" check reject the block — because what a corrupt stream yields

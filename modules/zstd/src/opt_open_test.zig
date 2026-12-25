@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The optimal parser's rare branches, byte-exact against libzstd 1.5.7
+//! The optimal parser's rare branches, byte-exact against libzstd 1.6.0
 //! (`testdata/opt_inputs.zig`; goldens from `tools/gen-opt-goldens.sh`).
 
 const std = @import("std");

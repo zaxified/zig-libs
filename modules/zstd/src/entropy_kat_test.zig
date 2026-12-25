@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The entropy-table builders against libzstd 1.5.7 on fixed counts
+//! The entropy-table builders against libzstd 1.6.0 on fixed counts
 //! (`testdata/entropy_kats.zig`, from `tools/gen-entropy-kats.sh` through
 //! `tools/zentropy.c`): `fse.normalizeCount` (every branch of
 //! `FSE_normalizeM2` included), `fse.writeNCount` at every room up to the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of zstd-native's enc/block_asm.rs and libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of zstd-native's enc/block_asm.rs and libzstd 1.6.0 -- see ../NOTICE)
 //! The whole no-dictionary block loops of the `fast` and `dfast` match
 //! finders (`ZSTD_compressBlock_fast_noDict_generic`, levels 1-2, and
 //! `ZSTD_compressBlock_doubleFast_noDict_generic`, levels 3-4) in x86-64

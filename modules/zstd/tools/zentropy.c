@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* zentropy -- libzstd 1.5.7's entropy-table builders on given counts, the
+/* zentropy -- libzstd 1.6.0's entropy-table builders on given counts, the
  * reference for src/entropy_kat_test.zig (testdata/entropy_kats.zig): the
  * branches of FSE_normalizeCount (FSE_normalizeM2 among them) and
  * FSE_writeNCount, HUF_optimalTableLog with and without the optimal-depth

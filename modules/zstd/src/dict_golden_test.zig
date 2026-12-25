@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Dictionary-training content against libzstd 1.5.7.
+//! Dictionary-training content against libzstd 1.6.0.
 //!
 //! For every run in `testdata/dict_samples.runs`, the content the cover or
 //! fastCover trainer here places in the dictionary buffer must have the
@@ -91,7 +91,7 @@ test "every golden run has a row, and nothing else does" {
     try std.testing.expectEqual(samples.runs.len, goldens.rows.len);
 }
 
-test "trained content is byte-identical to libzstd 1.5.7's, refusals too" {
+test "trained content is byte-identical to libzstd 1.6.0's, refusals too" {
     const gpa = std.testing.allocator;
     var mismatches: usize = 0;
     for (samples.runs, goldens.rows) |r, g| {
@@ -188,7 +188,7 @@ test "every finished-dictionary run has a row, and nothing else does" {
     try std.testing.expectEqual(samples.final_runs.len, final_goldens.rows.len);
 }
 
-test "finished dictionaries are byte-identical to libzstd 1.5.7's" {
+test "finished dictionaries are byte-identical to libzstd 1.6.0's" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     try finished(&.{1});
 }

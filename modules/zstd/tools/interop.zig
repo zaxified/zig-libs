@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Live interop against the **reference**, libzstd 1.5.7 itself, built from
+//! Live interop against the **reference**, libzstd 1.6.0 itself, built from
 //! the pinned checkout (`f8745da6`) and driven in-process by
 //! `tools/c_oracle/zoracle.c` over a pipe.
 //!
@@ -43,7 +43,7 @@
 //!
 //!   zig build interop-zstd                       # seed 1, default sizes
 //!   zig build interop-zstd -- --seed 7 --scale 4 # another seed, 4× the cases
-//!   zig build interop-zstd -- --zstd-src DIR     # another checkout of v1.5.7
+//!   zig build interop-zstd -- --zstd-src DIR     # another checkout of v1.6.0
 //!
 //! The checkout (default `.zig-cache/zstd-ref`, the one `tools/README.md`
 //! clones) must be at `f8745da6`; its `lib/` is compiled with `zig cc`
@@ -57,7 +57,7 @@ const zstd = @import("zstd");
 const default_src = ".zig-cache/zstd-ref";
 const scratch = ".zig-cache/interop-zstd";
 const oracle_c = "modules/zstd/tools/c_oracle/zoracle.c";
-const pinned_commit = "f8745da6ff1ad1e7bab384bd1f9d742439278e99";
+const pinned_commit = "916e8e70b33317d469a41ee837e47317807815c8";
 
 /// Memory cap on one decoded output, both sides (zoracle.c's, too).
 const max_output: u64 = 1 << 30;
@@ -172,7 +172,7 @@ fn buildOracle(gpa: std.mem.Allocator, io: std.Io, src_dir: []const u8) ![]const
     defer gpa.free(head.stdout);
     defer gpa.free(head.stderr);
     if (head.term != .exited or head.term.exited != 0 or !std.mem.startsWith(u8, head.stdout, pinned_commit)) {
-        std.debug.print("interop-zstd: {s} is not a libzstd checkout at v1.5.7 ({s}); clone it as tools/README.md says\n", .{ src_dir, pinned_commit });
+        std.debug.print("interop-zstd: {s} is not a libzstd checkout at v1.6.0 ({s}); clone it as tools/README.md says\n", .{ src_dir, pinned_commit });
         return error.NoReference;
     }
     const cwd = std.Io.Dir.cwd();

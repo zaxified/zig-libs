@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Streaming decompression: `ZSTD_decompressStream` over buffered input and
 //! output, and a `std.Io.Reader` on top of it.
 //!
 //! Port of the streaming half of lib/decompress/zstd_decompress.c
-//! (v1.5.7). Input is taken in whatever pieces the caller has; a frame
+//! (v1.6.0). Input is taken in whatever pieces the caller has; a frame
 //! header or block that arrives split is gathered in an input buffer of one
 //! block. Output goes through a window-sized ring (`ZSTD_decodingBufferSize`:
 //! the window plus two blocks) unless the caller promises a stable output
@@ -71,8 +71,8 @@ pub const Options = struct {
     /// to the first frame decoded by this stream only.
     prefix: ?[]const u8 = null,
     /// `ZSTD_d_refMultipleDDicts`: pick the dictionary by each frame's
-    /// dictionary ID from this set (falling back to `ddict`, then to no
-    /// dictionary). Must outlive the `DecompressStream`.
+    /// dictionary ID from this set, as `DecompressOptions.ddicts`: an ID it
+    /// does not have is `error.DictionaryWrong`. Must outlive the `DecompressStream`.
     ddicts: []const *const ddict_mod.DDict = &.{},
     /// `ZSTD_d_maxBlockSize`, as `DecompressOptions.max_block_size`: a
     /// frame with a larger block is refused, and the input buffer and the

@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Compression parameters per level (port of libzstd lib/compress/clevels.h and
-//! the parameter selection in lib/compress/zstd_compress.c, v1.5.7).
+//! the parameter selection in lib/compress/zstd_compress.c, v1.6.0).
 //!
 //! The tables are libzstd's in full; `max_level` says how far this module
 //! implements them. Selection is libzstd's exactly — table by source size,
@@ -496,7 +496,7 @@ pub const Advanced = struct {
     /// attached `CDict`'s hash tables into the cache (`fast` and `dfast`,
     /// the strategies that search them in place without a chain) -- for a
     /// cold dictionary on inputs too small for a copy to pay. Speed only,
-    /// the bytes are the same. `.auto` is `.disable`, as in libzstd 1.5.7.
+    /// the bytes are the same. `.auto` is `.disable`, as in libzstd 1.6.0.
     prefetch_cdict_tables: Switch = .auto,
     /// `ZSTD_c_nbWorkers`, 0..256: 0 compresses on the calling thread; from
     /// 1, a frame of more than 512 KB (or of unknown size, as a stream) is
@@ -595,10 +595,10 @@ pub const Advanced = struct {
     }
 };
 
-/// `ZSTDMT_NBWORKERS_MAX` (64-bit), `ZSTDMT_JOBSIZE_MAX` (64-bit),
+/// `ZSTDMT_NBWORKERS_MAX` (64-bit), `ZSTDMT_JOBSIZE_MAX`,
 /// `ZSTD_OVERLAPLOG_MAX`.
 pub const nb_workers_max = 256;
-pub const job_size_max = 1024 << 20;
+pub const job_size_max = if (@sizeOf(usize) == 4) 256 << 20 else 1024 << 20;
 pub const overlap_log_max = 9;
 
 /// `ZSTD_SequenceFormat_e` (`ZSTD_c_blockDelimiters`).

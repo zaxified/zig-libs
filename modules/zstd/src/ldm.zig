@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Long-distance matching (port of the no-dictionary paths of libzstd
-//! lib/compress/zstd_ldm.c and zstd_ldm_geartab.h, v1.5.7).
+//! lib/compress/zstd_ldm.c and zstd_ldm_geartab.h, v1.6.0).
 //!
 //! A gear rolling hash picks split points about every 2^hashRateLog bytes;
 //! each split's `minMatchLength` preceding bytes are hashed with XXH64 into a
@@ -590,13 +590,13 @@ const GearState = struct {
         return .{ .rolling = ~@as(u32, 0), .stop_mask = stop_mask };
     }
 
-    /// `ZSTD_ldm_gear_reset` is meant to feed `data` into the hash without
-    /// registering splits, but in 1.5.7 it rolls a local copy and never
-    /// stores it: the state is left as it was. Output depends on that, so it
-    /// is a no-op here too.
+    /// `ZSTD_ldm_gear_reset`: feeds `data` into the hash without registering
+    /// splits, when data is skipped over. (libzstd 1.5.7 never stored the
+    /// result, so its long-distance matches differ from 1.6.0's.)
     fn reset(g: *GearState, data: []const u8) void {
-        _ = g;
-        _ = data;
+        var hash = g.rolling;
+        for (data) |b| hash = (hash << 1) +% gear_tab[b];
+        g.rolling = hash;
     }
 
     /// Registers the split points in `data` (offsets just past each split)

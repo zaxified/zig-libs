@@ -1,16 +1,13 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Frame decoder and frame utilities: frame header, block loop, content
 //! checksum, concatenated and skippable frames, and the size queries
 //! (`ZSTD_getFrameContentSize`, `ZSTD_findFrameCompressedSize`,
 //! `ZSTD_decompressBound`, ...).
 //!
-//! Port of lib/decompress/zstd_decompress.c (v1.5.7): the one-shot decoder
+//! Port of lib/decompress/zstd_decompress.c (v1.6.0): the one-shot decoder
 //! and `ZSTD_decompressContinue`, the piecewise one the stream is built on.
-//! As in libzstd, the one-shot decoder does not hold a block to the frame's
-//! `Block_Maximum_Size` (malformed frames only): raw and RLE blocks are not
-//! bounded at all, and a compressed block only by where libzstd would have
-//! put its literals (see `dblock.decompressBlock`); the piecewise decoder
-//! refuses any block over the maximum.
+//! Both refuse a block over the frame's `Block_Maximum_Size` (the one-shot
+//! decoder since libzstd 1.6.0).
 
 const std = @import("std");
 const fill = @import("fill.zig");
@@ -422,18 +419,11 @@ pub const Options = struct {
     /// frame that uses it is decoded.
     ddict: ?*const ddict_mod.DDict = null,
     /// `ZSTD_d_refMultipleDDicts`: pick the dictionary by each frame's
-    /// dictionary ID from this set (falling back to `ddict` when no
-    /// entry matches, or to no dictionary at all if `ddict` is null too).
-    /// A duplicate dictionary ID is resolved to the last matching entry.
-    /// **Streaming** (`DecompressStream`) selects fresh for every frame,
-    /// matching libzstd's own `ZSTD_decompressStream`. **One-shot**
-    /// (`Decompressor.decompress`) instead fixes ONE dictionary --
-    /// `ddict` if set, else this list's *last* entry -- for content and
-    /// entropy across the whole call, re-selecting only for each frame's
-    /// dictID validation: this is libzstd's own one-shot behaviour too
-    /// (`ZSTD_decompress_usingDDict`/`ZSTD_decompressDCtx`, confirmed
-    /// empirically -- see SPEC.md, *Decoder*, and `decompress`'s doc
-    /// comment), not a simplification.
+    /// dictionary ID from this set, in the one-shot decoder and in
+    /// streams alike. An ID the set does not have is
+    /// `error.DictionaryWrong`; a frame without an ID uses the set's
+    /// raw-content dictionary (ID 0) if there is one, else `ddict`, else
+    /// none. A duplicate ID is resolved to the last matching entry.
     ddicts: []const *const ddict_mod.DDict = &.{},
     /// `ZSTD_DCtx_refPrefix`: forced raw content (never auto-detected as
     /// zstd-format), applied to exactly one frame, then cleared by the
@@ -447,10 +437,8 @@ pub const Options = struct {
     /// (null: `block_size_max`): the largest block a frame may have. The
     /// frame's own maximum (its window, at most 128 KB) is lowered to it
     /// after the header is read, so a larger block is refused as libzstd
-    /// refuses it -- by the one-shot decoder (`decompress`, where libzstd
-    /// does not bound raw and RLE blocks at all, only compressed ones and
-    /// their literals) and by `DecompressStream`, whose buffers shrink with
-    /// it. The piecewise `decompressContinue` ignores it, as libzstd's
+    /// refuses it -- by the one-shot decoder (`decompress`) and by
+    /// `DecompressStream`, whose buffers shrink with it. The piecewise `decompressContinue` ignores it, as libzstd's
     /// `ZSTD_decompressContinue` does. Out of range:
     /// `error.ParameterOutOfBound`.
     max_block_size: ?u32 = null,
@@ -686,25 +674,17 @@ pub const Decompressor = struct {
     /// entry is observable, not how it was found) -- last match wins on a
     /// duplicate dictionary ID, as libzstd's hash-set insertion does
     /// (`ZSTD_DDictHashSet_emplaceDDict` replaces rather than adds a
-    /// second entry with the same ID). Falls back to `options.ddict`
-    /// (libzstd's `ZSTD_DCtx_selectFrameDDict` falls back to whichever
-    /// `ZSTD_DCtx_refDDict` last set, which this port has no equivalent
-    /// of; see `Options.ddicts`).
-    ///
-    /// `frame_dict_id == 0` (the common case: no dictionary named) is
-    /// searched too, not special-cased -- confirmed against libzstd, not
-    /// assumed: its hash set uses `currDictID == 0` as BOTH its
-    /// empty-slot sentinel and a real raw-content dictionary's ID (always
-    /// 0), so a `dictID`-0 frame genuinely does match whichever
-    /// raw-content `DDict` last landed at that hash bucket -- e.g. every
-    /// dictionary here, all with ID 0, collide on one bucket, and the
-    /// last-registered one wins on lookup, same as this scan gives.
-    fn selectDDict(d: *const Decompressor, frame_dict_id: u32) ?*const ddict_mod.DDict {
+    /// second entry with the same ID). ID 0 is searched too: it is what a
+    /// raw-content dictionary has.
+    fn selectDDict(d: *const Decompressor, frame_dict_id: u32) error{DictionaryWrong}!?*const ddict_mod.DDict {
         var i = d.options.ddicts.len;
         while (i > 0) {
             i -= 1;
             if (d.options.ddicts[i].dictId() == frame_dict_id) return d.options.ddicts[i];
         }
+        // An ID the set does not have is an error, never a guess; without an
+        // ID in the frame there is nothing to look up.
+        if (d.options.ddicts.len != 0 and frame_dict_id != 0) return error.DictionaryWrong;
         return d.options.ddict;
     }
 
@@ -718,20 +698,9 @@ pub const Decompressor = struct {
     /// `frame_dict_id` -- and hence `ddicts` selection -- is known), and
     /// always before this frame's first real `checkContinuity`.
     ///
-    /// `apply_content = false` (one-shot `decompress` only, see its doc
-    /// comment): `dictionary`/`prefix_once` were already applied once for
-    /// this whole call by `applyFixedDictionary` and need no repeating
-    /// here; a `ddict`/`ddicts` frame still gets `d.dict_id` refreshed
-    /// from a fresh per-frame selection -- matching libzstd's
-    /// `ZSTD_DCtx_selectFrameDDict`, which re-validates every frame's
-    /// dictID even though it does not re-apply that dictionary's content.
-    fn applyDictionary(d: *Decompressor, frame_dict_id: u32, apply_content: bool) Error!void {
-        if (!apply_content) {
-            if (d.options.dictionary == null and d.options.prefix_once == null) {
-                if (d.selectDDict(frame_dict_id)) |dd| d.dict_id = dd.dict_id;
-            }
-            return;
-        }
+    /// The one-shot decoder calls it before the header is read
+    /// (`frame_dict_id` 0) when there is no set to select from.
+    fn applyDictionary(d: *Decompressor, frame_dict_id: u32) Error!void {
         if (d.options.prefix_once) |p| {
             // forced raw content: never parsed for entropy or a
             // dictionary ID, whatever its first bytes look like
@@ -739,27 +708,7 @@ pub const Decompressor = struct {
             return;
         }
         if (d.options.dictionary) |raw| return d.applyRawDictionary(raw);
-        if (d.selectDDict(frame_dict_id)) |dd| {
-            d.dict_id = dd.dict_id;
-            if (dd.entropy_present) d.applyDDictEntropy(&dd.entropy);
-            d.setHistoryFrom(dd.history());
-        }
-    }
-
-    /// Applies a *fixed* dictionary once per frame, for one-shot
-    /// `decompress`'s multi-frame loop: unlike `applyDictionary`'s
-    /// `ddict`/`ddicts` branch, `fixed_ddict` is resolved once before the
-    /// loop starts (see `decompress`) and reused for every frame,
-    /// regardless of what each frame's own dictID would select. Identical
-    /// to `applyDictionary(..., true)` for `dictionary`/`prefix_once`,
-    /// which have no per-frame ambiguity to begin with.
-    fn applyFixedDictionary(d: *Decompressor, fixed_ddict: ?*const ddict_mod.DDict) Error!void {
-        if (d.options.prefix_once) |p| {
-            d.setHistoryFrom(p);
-            return;
-        }
-        if (d.options.dictionary) |raw| return d.applyRawDictionary(raw);
-        if (fixed_ddict) |dd| {
+        if (try d.selectDDict(frame_dict_id)) |dd| {
             d.dict_id = dd.dict_id;
             if (dd.entropy_present) d.applyDDictEntropy(&dd.entropy);
             d.setHistoryFrom(dd.history());
@@ -768,18 +717,17 @@ pub const Decompressor = struct {
 
     /// `ZSTD_decodeFrameHeader`: also applies the frame's dictionary (see
     /// `applyDictionary`) once its dictionary ID is known, before the
-    /// dictID-mismatch check -- as libzstd's does with
-    /// `ZSTD_DCtx_selectFrameDDict`.
+    /// dictID-mismatch check.
     pub fn decodeFrameHeader(d: *Decompressor, header: []const u8) Error!void {
         return d.decodeFrameHeaderImpl(header, true);
     }
 
-    fn decodeFrameHeaderImpl(d: *Decompressor, header: []const u8, apply_content: bool) Error!void {
+    fn decodeFrameHeaderImpl(d: *Decompressor, header: []const u8, apply_dict: bool) Error!void {
         d.fparams = switch (try getFrameHeaderAdvanced(header, d.options.format)) {
             .need => return error.SrcSizeWrong,
             .header => |h| h,
         };
-        try d.applyDictionary(d.fparams.dict_id, apply_content);
+        if (apply_dict) try d.applyDictionary(d.fparams.dict_id);
         if (d.fparams.dict_id != 0 and d.dict_id != d.fparams.dict_id) return error.DictionaryWrong;
         d.validate = d.fparams.checksum and !d.options.ignore_checksum;
         if (d.validate) d.xxh = .init(0);
@@ -798,10 +746,9 @@ pub const Decompressor = struct {
     }
 
     /// `ZSTD_decompressFrame`: decodes the frame at `src[ip.*..]` into
-    /// `dst[op0..]`, advancing `ip`. Returns the decoded size. `apply_content`
-    /// is `decodeFrameHeaderImpl`'s (one-shot `decompress` passes `false`:
-    /// it has already applied a fixed dictionary itself).
-    fn decompressFrame(d: *Decompressor, dst: []u8, op0: usize, src: []const u8, ip: *usize, apply_content: bool) Error!usize {
+    /// `dst[op0..]`, advancing `ip`. Returns the decoded size. `apply_dict`:
+    /// select and apply the frame's dictionary (else the caller has).
+    fn decompressFrame(d: *Decompressor, dst: []u8, op0: usize, src: []const u8, ip: *usize, apply_dict: bool) Error!usize {
         const st = d.st;
         const format = d.options.format;
         var remaining = src.len - ip.*;
@@ -810,7 +757,7 @@ pub const Decompressor = struct {
         {
             const fhs = try frameHeaderSizeFormat(src[ip.*..][0..headerPrefixSize(format)], format);
             if (remaining < fhs + block_header_size) return error.SrcSizeWrong;
-            try d.decodeFrameHeaderImpl(src[ip.*..][0..fhs], apply_content);
+            try d.decodeFrameHeaderImpl(src[ip.*..][0..fhs], apply_dict);
             ip.* += fhs;
             remaining -= fhs;
         }
@@ -890,21 +837,8 @@ pub const Decompressor = struct {
     /// `dst` has no valid use (the output would pass over input not yet
     /// read) and is a checked panic.
     ///
-    /// With `Options.ddicts` set, libzstd's own one-shot
-    /// `ZSTD_decompress_usingDDict`/`ZSTD_decompressDCtx` resolves ONE
-    /// dictionary before this loop even starts -- `ZSTD_getDDict(dctx)`,
-    /// "whichever `ZSTD_DCtx_refDDict` call was last" -- and applies its
-    /// content and entropy to *every* frame; `ZSTD_d_refMultipleDDicts`
-    /// only re-validates each frame's dictID against the right `DDict` in
-    /// the set (`ZSTD_DCtx_selectFrameDDict`), it does not re-apply it.
-    /// Confirmed empirically, not just read from the source (SPEC.md,
-    /// *Decoder*): concatenated frames naming different dictionary IDs
-    /// either decode correctly (when the "wrong" fixed dictionary's
-    /// content happens not to be needed by that frame) or refuse cleanly
-    /// with `error.CorruptionDetected` -- never silently wrong output --
-    /// across every combination tried, so this port matches exactly:
-    /// `Options.ddict` if set, else the *last* entry of `Options.ddicts`
-    /// (mirroring "last ref'd"), else none, fixed for the whole call.
+    /// One dictionary is applied to every frame, or, with `Options.ddicts`,
+    /// each frame gets the one its header names.
     pub fn decompress(d: *Decompressor, dst: []u8, src: []const u8) Error!usize {
         if (dst.len != 0 and src.len != 0 and
             @intFromPtr(src.ptr) < @intFromPtr(dst.ptr) and
@@ -914,16 +848,15 @@ pub const Decompressor = struct {
         var ip: usize = 0;
         var op: usize = 0;
         var more_than_1_frame = false;
-        const fixed_ddict: ?*const ddict_mod.DDict = d.options.ddict orelse
-            if (d.options.ddicts.len > 0) d.options.ddicts[d.options.ddicts.len - 1] else null;
+        const select = d.options.ddicts.len != 0;
         while (src.len - ip >= headerPrefixSize(d.options.format)) {
             if (d.options.format == .zstd1 and isSkippableMagic(readLE32(src, ip))) {
                 ip += try readSkippableFrameSize(src[ip..]);
                 continue;
             }
             d.begin();
-            try d.applyFixedDictionary(fixed_ddict);
-            const res = d.decompressFrame(dst, op, src, &ip, false) catch |e| {
+            if (!select) try d.applyDictionary(0);
+            const res = d.decompressFrame(dst, op, src, &ip, select) catch |e| {
                 // garbage after complete frames is more likely a size error
                 if (e == error.PrefixUnknown and more_than_1_frame) return error.SrcSizeWrong;
                 return e;

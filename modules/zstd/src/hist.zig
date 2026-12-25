@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! Byte histograms (port of libzstd lib/compress/hist.c, v1.5.7).
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! Byte histograms (port of libzstd lib/compress/hist.c, v1.6.0).
 //!
 //! libzstd has a "simple" and a 4-way "parallel" counter and picks one by input
 //! size; both return the same counts, the same trimmed `max_symbol` and the

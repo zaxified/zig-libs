@@ -1,11 +1,11 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Match finders for the `fast` and `dfast` strategies, and the match state
 //! every strategy shares (the lazy and binary-tree ones live in `lazy.zig`,
 //! the optimal parser in `opt.zig`).
 //!
 //! Port of the no-dictionary paths of libzstd lib/compress/zstd_fast.c and
 //! lib/compress/zstd_double_fast.c, with the window helpers and hashes of
-//! lib/compress/zstd_compress_internal.h (v1.5.7).
+//! lib/compress/zstd_compress_internal.h (v1.6.0).
 //!
 //! Positions are libzstd *indices*: the whole input is one contiguous prefix
 //! and index `i` names `src[i - window_start]`. libzstd starts indexing at 2 so

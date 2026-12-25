@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Block decoder: literals section, sequences section (FSE tables, the
 //! sequence bitstream, repeat offsets) and sequence execution against the
 //! history.
 //!
-//! Port of lib/decompress/zstd_decompress_block.c (v1.5.7), 64-bit paths.
+//! Port of lib/decompress/zstd_decompress_block.c (v1.6.0), 64-bit paths.
 //! Deliberate simplifications, none of which changes a decoded byte:
 //! - literals always live in the context's own buffer (or in the source,
 //!   for raw literals with room behind them), never inside `dst` — libzstd

@@ -158,11 +158,8 @@ test "streaming: refPrefix applies to exactly one frame" {
 
 test "mutation-sweep KAT: .dictionary takes priority over .ddict for the one-shot dictID check" {
     // Options says at most one of dictionary/ddict/ddicts should be set,
-    // but the one-shot check-only path (decodeFrameHeaderImpl's
-    // apply_content=false branch) must still skip the ddicts/ddict
-    // selection when `.dictionary` is what actually got applied
-    // (applyFixedDictionary), or an unrelated `.ddict` sitting alongside
-    // it could overwrite `d.dict_id` with the wrong value for the check.
+    // but an unrelated `.ddict` beside the `.dictionary` that was applied
+    // must not reach `d.dict_id`, which the frame's ID is checked against.
     var wrong = try zstd.DDict.init(gpa, kats.full_dict2, .auto);
     defer wrong.deinit(gpa);
     var out: [512]u8 = undefined;
@@ -430,22 +427,35 @@ test "refMultipleDDicts: a dictID-0 frame matches a raw-content dictionary too, 
     );
 }
 
-test "one-shot ddicts: concatenated frames naming different dictionary IDs refuse like libzstd's own one-shot API" {
-    // frame_full_l3 needs full_dict; frame2_full_l3 (appended) needs
-    // full_dict2. One-shot with both in `ddicts` fixes ONE dictionary
-    // (the last entry, full_dict here) for the whole call, so the SECOND
-    // frame gets the wrong content applied -- confirmed against libzstd
-    // itself (tools/zdec.c, five adversarial cases, SPEC.md Decoder):
-    // it never silently returns wrong output for this, only ever a clean
-    // CorruptionDetected or (when the wrong dictionary's content happens
-    // not to be needed) the correct result, so this port matches exactly.
+test "one-shot ddicts: concatenated frames each get the dictionary they name" {
+    // libzstd 1.5.7 used the last DDict for every frame and refused this
+    // input; 1.6.0 selects per frame, as its streaming decoder always did.
     var d1 = try zstd.DDict.init(gpa, kats.full_dict, .auto);
     defer d1.deinit(gpa);
     var d2 = try zstd.DDict.init(gpa, kats.full_dict2, .auto);
     defer d2.deinit(gpa);
-    const set = [_]*const zstd.DDict{ &d2, &d1 }; // last = d1 (full_dict)
     var out: [2048]u8 = undefined; // generous: >= decompressBound(concat_full_l3_then_frame2)
-    try std.testing.expectError(error.CorruptionDetected, decodeOpts(&out, kats.concat_full_l3_then_frame2, .{ .ddicts = &set }));
+    for ([_][2]*const zstd.DDict{ .{ &d2, &d1 }, .{ &d1, &d2 } }) |set| {
+        const n = try decodeOpts(&out, kats.concat_full_l3_then_frame2, .{ .ddicts = &set });
+        try std.testing.expectEqualStrings(kats.in1_content ++ kats.in2b_content, out[0..n]);
+    }
+}
+
+test "ddicts: an ID the set does not have is refused, one-shot and streaming" {
+    var d2 = try zstd.DDict.init(gpa, kats.full_dict2, .auto);
+    defer d2.deinit(gpa);
+    var raw = try zstd.DDict.init(gpa, kats.raw_dict, .raw_content);
+    defer raw.deinit(gpa);
+    const set = [_]*const zstd.DDict{ &d2, &raw };
+    var out: [2048]u8 = undefined;
+    try std.testing.expectError(error.DictionaryWrong, decodeOpts(&out, kats.frame_full_l3, .{ .ddicts = &set }));
+    try std.testing.expectError(error.DictionaryWrong, decodeOpts(&out, kats.concat_full_l3_then_frame2, .{ .ddicts = &set }));
+    var stream = try zstd.DecompressStream.init(gpa, .{ .ddicts = &set });
+    defer stream.deinit();
+    var in: zstd.InBuffer = .{ .src = kats.frame_full_l3 };
+    var ob: zstd.OutBuffer = .{ .dst = out[0..8] };
+    try std.testing.expectError(error.DictionaryWrong, stream.decompressStream(&ob, &in));
+    try std.testing.expectEqual(@as(usize, 0), ob.pos);
 }
 
 test "getDictId / getFrameDictId" {

@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Multithreaded compression (port of lib/compress/zstdmt_compress.c,
-//! v1.5.7): `ZSTD_compressStream2` with `ZSTD_c_nbWorkers` of 1 or more.
+//! v1.6.0): `ZSTD_compressStream2` with `ZSTD_c_nbWorkers` of 1 or more.
 //!
 //! The input is copied into a round buffer and cut into jobs of
 //! `targetSectionSize` bytes (a flush or the end cuts a shorter one). Each
@@ -921,8 +921,9 @@ pub const MtCtx = struct {
         // current frame being ended. Only flush/end are allowed
         if (mt.frame_ended and end_op == .@"continue") return error.StageWrong;
 
-        // fill input buffer
-        if (!mt.job_ready and input.src.len > input.pos) {
+        // fill input buffer. Once the frame's last job exists, what is left
+        // of the input belongs to the next frame.
+        if (!mt.job_ready and !mt.frame_ended and input.src.len > input.pos) {
             if (mt.in_buffer == null) {
                 // It is only possible for this operation to fail if there
                 // are still compression jobs ongoing.
@@ -957,7 +958,7 @@ pub const MtCtx = struct {
         // check for potential compressed data ready to be flushed; block if
         // there was no forward input progress
         const remaining = try mt.flushProduced(output, !forward_input_progress, end_op);
-        if (input.pos < input.src.len) return @max(remaining, 1); // input not consumed : do not end flush yet
+        if (input.pos < input.src.len and !mt.frame_ended) return @max(remaining, 1); // input not consumed : do not end flush yet
         return remaining;
     }
 

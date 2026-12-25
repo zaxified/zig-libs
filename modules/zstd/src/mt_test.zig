@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Multithreaded compression against libzstd 1.5.7 (Z9a).
+//! Multithreaded compression against libzstd 1.6.0 (Z9a).
 //!
 //! Every `corpus.mt_cases` entry is compressed with each worker count of
 //! `corpus.mt_test_workers` (1, 2, 4, 8 real threads) -- one-shot through

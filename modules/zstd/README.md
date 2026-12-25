@@ -1,7 +1,7 @@
 # zstd
 
 **Zstandard (RFC 8878) compressor** for every level — 1–22 and the negative
-("fast") levels — emitting **exactly the bytes libzstd 1.5.7 emits** for the same input
+("fast") levels — emitting **exactly the bytes libzstd 1.6.0 emits** for the same input
 and level, and a **decoder** ported from libzstd's, one-shot and streaming (also as a
 `std.Io.Reader`): about its speed, 0.92–1.06× its CPU cycles on the Silesia
 corpus (`zig build bench-zstd`; SPEC.md's card has the current figure),
@@ -86,7 +86,7 @@ A whole program on it: [`example-apps/zstd-cli`](../../example-apps/zstd-cli/),
 the `zstd` command ported from libzstd's `programs/`, whose frames and
 messages match the C command's.
 
-Provenance: a translation of libzstd v1.5.7 C source (BSD licence), so this
+Provenance: a translation of libzstd v1.6.0 C source (BSD licence), so this
 module carries the required attribution in [`NOTICE`](NOTICE). The byte-exactness
 claim rests on libzstd itself, run by the recipe in [`tools/`](tools/README.md).
 
@@ -370,7 +370,7 @@ resolves to (`ZSTD_getCParams`) and `zstd.adjustCParams(cp, src_size,
 dict_size)` clamps and shrinks explicit ones for an input and dictionary
 size (`ZSTD_adjustCParams`), both answering as libzstd does; `zstd.limits`
 holds the parameter bounds (`ZSTD_WINDOWLOG_MAX` ...), and
-`zstd.version_number` (10507) / `zstd.version_string` ("1.5.7") the libzstd
+`zstd.version_number` (10600) / `zstd.version_string` ("1.6.0") the libzstd
 release reproduced (`ZSTD_versionNumber`, `ZSTD_versionString`).
 
 Compressing with a dictionary — the same bytes as libzstd with the
@@ -405,7 +405,7 @@ attached; also on a context for its own `.raw` CDict); see SPEC.md,
 
 libzstd's sequence-level API: compress the caller's own parse, see the
 parse libzstd finds, or plug in a match finder of one's own — the same
-bytes (and the same errors) as libzstd 1.5.7 for the same sequences and
+bytes (and the same errors) as libzstd 1.6.0 for the same sequences and
 parameters.
 
 ```zig
@@ -547,7 +547,7 @@ and *Backlog / deferred* what is open.
 `src/golden_test.zig`: every corpus input (`src/testdata/corpus.zig`,
 generated, so the repository stores none) is compressed at levels -5, -1 and
 1–10 with and without checksum, and — up to 600 KB, without checksum — at
-11–22; each frame's length and SHA-256 must equal what libzstd 1.5.7 produced
+11–22; each frame's length and SHA-256 must equal what libzstd 1.6.0 produced
 (`src/testdata/goldens.zig`, written by `tools/gen-goldens.sh`). The corpus
 is built for coverage: each size tier of the level table, RLE blocks, literal
 and match lengths past 0xFFFF, both pre-splitters, the post-splitter, offsets
