@@ -27,12 +27,16 @@ pub const meta = .{
     .role = .both,
     .concurrency = .reentrant,
     .model_after = "go-msgauth dkim, mail-auth, dkimpy",
-    .deps = .{ "rsa", "ct25519" },
+    .deps = .{ "rsa", "ct25519", "unitext" },
 };
 
 const verify_impl = @import("verify.zig");
 const sign_impl = @import("sign.zig");
 const record = @import("record.zig");
+const idna_impl = @import("idna.zig");
+
+pub const ToAscii = idna_impl.ToAscii;
+pub const idnaToAscii = idna_impl.idnaToAscii;
 
 pub const Canonicalization = @import("canon.zig").Canonicalization;
 pub const Algorithm = verify_impl.Algorithm;
@@ -87,6 +91,7 @@ test {
     _ = @import("canon.zig");
     _ = @import("header.zig");
     _ = @import("record.zig");
+    _ = @import("idna.zig");
     _ = @import("verify.zig");
     _ = @import("sign.zig");
     _ = @import("vectors_test.zig");

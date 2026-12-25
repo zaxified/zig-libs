@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: internationalized mail (RFC 8616) with `VerifyOptions.idna` /
+  `SignOptions.idna` and `idnaToAscii`; `Result.domain_ascii` and `Result.signature` (`b=`);
+  `z=` written from `SignOptions.copied_headers`. BREAKING: `FinishError` has
+  `CopiedHeadersTooLarge`. New dependency `unitext`.
 - **2026-12-25** — For the ARC of `mailauth`: `parts.tags.instanceAt`, and an
   `ARC-Message-Signature` whose `i=` has a comment is now found. Doc comments: `checkDigest` and
   `signData` are for modules of this repository. DKIM itself is unchanged.

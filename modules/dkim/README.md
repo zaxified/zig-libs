@@ -5,7 +5,8 @@
 of any size and never stored.
 
 - **Model after:** `github.com/emersion/go-msgauth/dkim`; `mail-auth`; `dkimpy`.
-  **Platform:** any. **Role:** both. **Concurrency:** reentrant. **Deps:** `rsa`, `ct25519`.
+  **Platform:** any. **Role:** both. **Concurrency:** reentrant. **Deps:** `rsa`, `ct25519`, `unitext` (IDNA, linked only for a
+  caller that names `idnaToAscii`).
 - **No I/O inside:** the caller gives the key record for a name, the time, and the private key.
 - **Status: in development** (a new module).
 
@@ -60,6 +61,13 @@ Two or more TXT records at a name are answered `none`. With the
 [`mailauth`](../mailauth/README.md) module one lookup serves SPF, DMARC and this module:
 `mailauth.Lookup.forDkim`.
 
+### Internationalized mail (RFC 8616)
+
+In such a message `d=`, `s=` and `i=` may hold U-labels. That needs the IDNA tables, so it is
+asked for: `.{ .idna = dkim.idnaToAscii }` in `VerifyOptions` and in `SignOptions`. The key is
+asked for under the A-labels; `Result.domain` is as written, `Result.domain_ascii` is the form to
+compare with another domain. Without the option such a signature is a `syntax_error`.
+
 ### What the caller still has to judge
 
 - **`domain` is not the sender.** A pass says that `d=` signed the message. Comparing it with
@@ -68,6 +76,7 @@ Two or more TXT records at a name are answered `none`. With the
   `Verification.from` is the value of the `From` field when there is exactly one.
 - **`testing`** (the record has `t=y`): RFC 6376 asks that such a message be treated as unsigned,
   whatever `status` says.
+- `Result.signature` is the `b=` value, to tell two signatures of one domain apart.
 - Which signed headers you require (`Result.signed_headers`), and how old a signature may be
   (`timestamp`).
 
@@ -95,6 +104,10 @@ With the `smtp` module, pass it as a header that must not change:
 `.{ .name = dkim.Signature.name, .value = signature.value(), .verbatim = true }` — but sign the
 bytes that will be sent: a message rendered without the signature and then rendered again with it
 must otherwise be the same (same date, `Message-ID` and MIME boundaries).
+
+`.copied_headers = &.{ "From", "Subject" }` writes `z=`, a copy of those fields for diagnosis
+(at most `max_copied_bytes`, 4096). Verifiers do not use it, and it repeats whatever is in the
+named fields.
 
 Defaults: `relaxed/relaxed`; the fields of RFC 6376 §5.4.1 that the message has
 (`default_signed_headers`); `From` oversigned, so that a second one added later breaks the

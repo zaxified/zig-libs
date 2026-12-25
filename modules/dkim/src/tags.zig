@@ -66,6 +66,13 @@ fn skipFws(text: []const u8, i: usize) Error!usize {
 
 /// Parses `text` into `out`. A trailing `;` is allowed, an empty tag between two is not.
 pub fn parse(out: *List, text: []const u8) Error!void {
+    return parseWith(out, text, false);
+}
+
+/// `parse`, and with `utf8` a value may hold non-ASCII UTF-8, as the fields of
+/// internationalized mail do (RFC 8616 §5).
+pub fn parseWith(out: *List, text: []const u8, utf8: bool) Error!void {
+    if (utf8 and !std.unicode.utf8ValidateSlice(text)) return error.Syntax;
     out.len = 0;
     var i = try skipFws(text, 0);
     if (i == text.len) return error.Syntax;
@@ -81,7 +88,7 @@ pub fn parse(out: *List, text: []const u8) Error!void {
         // tag-value: VALCHAR (%x21-3A / %x3C-7E) words separated by folding white space
         while (i < text.len and text[i] != ';') {
             const c = text[i];
-            if (c >= 0x21 and c <= 0x7e) {
+            if ((c >= 0x21 and c <= 0x7e) or (utf8 and c >= 0x80)) {
                 i += 1;
             } else if (isWsp(c) or c == '\r') {
                 i = try skipFws(text, i);
