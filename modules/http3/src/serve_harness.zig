@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT
+
+//! Test only: a `Server` over loopback, and clients for it: `Session` over `quic`, on a worker of its own.
+
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http");
+const quic = @import("quic");
+const quicio = @import("quicio");
+const qpack = @import("qpack");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
+const testkit = @import("testkit");
+const serve = @import("serve.zig");
+const server = @import("server.zig");
+const session = @import("session.zig");
+const transport = @import("transport.zig");
+const code = @import("error_code.zig");
+const Carrier = @import("user_engine.zig").Carrier;
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+pub const io = testing.io;
+pub const ms = std.time.ns_per_ms;
+pub const StreamId = transport.StreamId;
+pub const Field = qpack.Field;
+
+const chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
+const key: std.crypto.sign.Ed25519.SecretKey = std.crypto.sign.Ed25519.SecretKey.fromBytes(tlsserver.test_fixtures.ed25519_secret) catch unreachable;
+const certificate: tlsserver.CertifiedKey = .{ .chain = &chain, .key = .{ .ed25519 = &key } };
+
+/// Never asked: the server brings its own for each worker.
+const no_random: std.Random = .{ .ptr = undefined, .fillFn = struct {
+    fn fill(_: *anyopaque, _: []u8) void {
+        unreachable;
+    }
+}.fill };
+
+pub const server_tls: tlsserver.Config = .{ .certificate = .{ .fixed = &certificate }, .random = no_random };
+
+pub const client_tls: tlsclient.quic.Options = .{
+    .host = .{ .explicit = "localhost" },
+    .ca = .self_signed,
+    .alpn_protocols = &.{"h3"},
+    .transport_parameters = "",
+    // The driver fills them in.
+    .realtime_now = undefined,
+    .entropy = undefined,
+};
+
+/// `init`, `start` and the address; a skip where there is no loopback.
+pub fn begin(s: *serve.Server, gpa: Allocator, options: serve.Options) !void {
+    s.init(gpa, io, options) catch |err| return switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
+        else => err,
+    };
+    errdefer s.deinit();
+    try s.start();
+}
+
+/// The options most tests change something of. A drain does not take two seconds here.
+pub fn plain(handler: http.Server.Handler, context: ?*anyopaque) serve.Options {
+    return .{
+        .http = .{ .handler = handler, .context = context, .goaway_grace = 20 * ms },
+        .tls = &server_tls,
+        .address = .{ .ip4 = .loopback(0) },
+        .handlers = .{ .threads = 8 },
+        .connections = .{ .max = 256 },
+    };
+}
+
+pub fn request(comptime method: []const u8, comptime path: []const u8) []const Field {
+    const fields = [_]Field{
+        .{ .name = ":method", .value = method },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = path },
+    };
+    return &fields;
+}
+
+/// The octet at `i` of a body: none looks like its neighbours or like one packet further.
+pub fn octet(i: usize) u8 {
+    const x = @as(u32, @truncate(i)) *% 2654435761;
+    return @truncate(x >> 13);
+}
+
+/// One request. What a test reads or changes after the visit began it does under `Client.lock`.
+pub const Call = struct {
+    fields: []const Field,
+    /// Octets of body, as `octet` has them.
+    upload: usize = 0,
+    trailers: []const Field = &.{},
+    /// Not sent before this is true.
+    go: bool = true,
+    /// The end of the request is held back.
+    hold_end: bool = false,
+    /// How many octets of the answer it takes; the rest stays where it is.
+    appetite: usize = std.math.maxInt(usize),
+    /// Gives the request up when so many have come.
+    reset_at: usize = std.math.maxInt(usize),
+
+    id: ?StreamId = null,
+    sent: usize = 0,
+    sent_end: bool = false,
+    /// "name: value\n" of every head, "\n" behind each, and of the trailers.
+    text: std.ArrayList(u8) = .empty,
+    body: std.ArrayList(u8) = .empty,
+    readable: bool = false,
+    early: bool = false,
+    end: End = .open,
+    code: u62 = 0,
+
+    pub const End = enum { open, whole, reset, failed, dropped };
+
+    pub fn has(c: *const Call, text: []const u8) bool {
+        return std.mem.find(u8, c.text.items, text) != null;
+    }
+
+    pub fn status(c: *const Call, comptime n: []const u8) !void {
+        if (!c.has(":status: " ++ n ++ "\n")) {
+            std.debug.print("not {s}: {t} {x}\n{s}\n", .{ n, c.end, c.code, c.text.items });
+            return error.WrongStatus;
+        }
+    }
+};
+
+/// One connection of a client.
+pub const Visit = struct {
+    task: Group.Task = .{ .func = start },
+    client: *Client,
+    remote: quic.Address,
+    calls: []Call,
+    tls: *const tlsclient.quic.Options = &client_tls,
+    config: ?*const quic.connection.Config = null,
+    limits: session.Limits = .{},
+    /// Stays when all calls are over, until `Client.leave`.
+    stay: bool = false,
+    /// Stays until the ticket for the next visit has come.
+    kept: ?*const tlsclient.Client.ClientSession = null,
+
+    // Under the lock, too.
+    link: ?quicio.Link = null,
+    go_away: ?u62 = null,
+    resumed: bool = false,
+    early: bool = false,
+    closed: ?transport.Closed = null,
+
+    state: std.atomic.Value(State) = .init(.waiting),
+
+    pub const State = enum(u8) { waiting, open, over, refused };
+
+    fn start(t: *Group.Task, w: *Group.Worker) void {
+        const v: *Visit = @fieldParentPtr("task", t);
+        w.connect(.{ .remote = v.remote, .tls = v.tls, .config = v.config }, v) catch v.state.store(.refused, .release);
+    }
+
+    pub fn over(v: *const Visit) bool {
+        return switch (v.state.load(.acquire)) {
+            .over, .refused => true,
+            else => false,
+        };
+    }
+
+    pub fn deinit(v: *Visit) void {
+        for (v.calls) |*c| {
+            c.text.deinit(testing.allocator);
+            c.body.deinit(testing.allocator);
+        }
+    }
+};
+
+pub const Group = quicio.Group(App);
+
+const App = struct {
+    client: *Client,
+
+    pub const Conn = struct {
+        v: *Visit,
+        carrier: Carrier,
+        h3: session.Session(Carrier),
+    };
+
+    pub fn incoming(_: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
+        return .refuse;
+    }
+
+    pub fn notice(a: *App, s: *Conn, _: *quic.Connection, n: quic.connection.Notice) void {
+        if (n != .connected) return;
+        a.client.lock.lockUncancelable(io);
+        defer a.client.lock.unlock(io);
+        s.v.resumed = n.connected.resumed;
+        s.v.early = n.connected.early;
+    }
+
+    pub fn open(a: *App, s: *Conn, c: *quic.Connection, l: *quicio.Link, arg: ?*anyopaque) void {
+        const v: *Visit = @ptrCast(@alignCast(arg.?));
+        s.* = .{ .v = v, .carrier = .{ .c = c }, .h3 = .init(testing.allocator, .client, v.limits) };
+        a.client.lock.lockUncancelable(io);
+        v.link = l.*;
+        a.client.lock.unlock(io);
+        v.state.store(.open, .release);
+    }
+
+    pub fn drive(a: *App, s: *Conn, _: *quic.Connection, now: quic.Instant) quicio.Turn {
+        while (a.client.frozen.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        a.client.lock.lockUncancelable(io);
+        defer a.client.lock.unlock(io);
+        const v = s.v;
+        while (true) {
+            var any = false;
+            while (s.carrier.event()) |e| {
+                any = true;
+                s.h3.handle(&s.carrier, e, now);
+            }
+            while (s.h3.next(&s.carrier, now)) |e| {
+                any = true;
+                took(s, e, now);
+            }
+            if (v.closed != null) return .done;
+            for (v.calls) |*c| any = step(s, c, now) catch |err| std.debug.panic("client: {t}", .{err}) or any;
+            if (!any) break;
+        }
+        const done = for (v.calls) |*c| {
+            if (c.end == .open) break false;
+        } else true;
+        if (done and !v.stay) if (v.kept == null or v.kept.?.ticket_len != 0) {
+            s.h3.close(&s.carrier, code.no_error);
+            return .again;
+        };
+        return .{ .wait = s.h3.nextDeadline(now) };
+    }
+
+    pub fn gone(a: *App, s: *Conn) void {
+        s.h3.deinit();
+        a.client.lock.lockUncancelable(io);
+        s.v.link = null;
+        for (s.v.calls) |*c| if (c.end == .open) {
+            c.end = .dropped;
+        };
+        a.client.lock.unlock(io);
+        s.v.state.store(.over, .release);
+    }
+
+    fn find(v: *Visit, id: StreamId) ?*Call {
+        for (v.calls) |*c| if (c.id == id) return c;
+        return null;
+    }
+
+    fn took(s: *Conn, event: session.Session(Carrier).Event, now: u64) void {
+        _ = now;
+        const v = s.v;
+        switch (event) {
+            .head => |h| note(v, h.id, h.fields),
+            .trailers => |t| note(v, t.id, t.fields),
+            .body => |id| if (find(v, id)) |c| {
+                c.readable = true;
+            },
+            .end => |id| finish(v, id, .whole, 0),
+            .reset => |x| finish(v, x.id, .reset, x.code),
+            .failed => |x| finish(v, x.id, .failed, x.code),
+            .early_data_rejected => for (v.calls) |*c| {
+                c.id = null;
+                c.sent = 0;
+                c.sent_end = false;
+            },
+            .goaway => |id| v.go_away = id,
+            .closed => |x| v.closed = x.cause,
+            else => {},
+        }
+    }
+
+    fn note(v: *Visit, id: StreamId, fields: qpack.HeaderList) void {
+        var list = fields;
+        defer list.deinit(testing.allocator);
+        const c = find(v, id) orelse return;
+        for (list.fields) |f| {
+            for ([_][]const u8{ f.name, ": ", f.value, "\n" }) |x| c.text.appendSlice(testing.allocator, x) catch @panic("OOM");
+        }
+        c.text.append(testing.allocator, '\n') catch @panic("OOM");
+    }
+
+    fn finish(v: *Visit, id: StreamId, end: Call.End, why: u62) void {
+        const c = find(v, id) orelse return;
+        if (c.end != .open) return;
+        c.end = end;
+        c.code = why;
+    }
+
+    /// True: something moved.
+    fn step(s: *Conn, c: *Call, now: u64) !bool {
+        if (c.end != .open and c.sent_end) return false;
+        const q = &s.carrier;
+        const bare = c.upload == 0 and c.trailers.len == 0 and !c.hold_end;
+        var any = false;
+        const id = c.id orelse blk: {
+            if (!c.go or c.end != .open) return false;
+            c.early = q.earlyData();
+            c.id = s.h3.request(q, c.fields, bare, now) catch |err| switch (err) {
+                error.StreamLimit => return false,
+                error.GoingAway, error.Closed => {
+                    c.end = .dropped;
+                    return false;
+                },
+                else => return err,
+            };
+            c.sent_end = bare;
+            any = true;
+            break :blk c.id.?;
+        };
+        while (c.readable and c.body.items.len < c.appetite) {
+            var buf: [8192]u8 = undefined;
+            const n = s.h3.readBody(q, id, buf[0..@min(buf.len, c.appetite - c.body.items.len)], now) catch 0;
+            any = true;
+            if (n == 0) {
+                c.readable = false;
+                break;
+            }
+            try c.body.appendSlice(testing.allocator, buf[0..n]);
+            if (c.body.items.len < c.reset_at) continue;
+            s.h3.abort(q, id, code.request_cancelled);
+            c.end = .reset;
+            c.sent_end = true;
+            return true;
+        }
+        while (!c.sent_end) {
+            var buf: [8192]u8 = undefined;
+            const part = buf[0..@min(buf.len, c.upload - c.sent)];
+            for (part, c.sent..) |*b, i| b.* = octet(i);
+            const last = c.sent + part.len == c.upload and c.trailers.len == 0 and !c.hold_end;
+            if (part.len == 0 and !last) {
+                if (c.hold_end) break;
+                s.h3.sendTrailers(q, id, c.trailers, now) catch |err| if (err == error.OutOfMemory) return err;
+                c.sent_end = true;
+                return true;
+            }
+            const n = s.h3.sendData(q, id, part, last, now) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // The server has heard enough.
+                else => {
+                    c.sent_end = true;
+                    return true;
+                },
+            };
+            c.sent += n;
+            any = any or n != 0;
+            if (n < part.len) break;
+            c.sent_end = last;
+            if (last) any = true;
+        }
+        return any;
+    }
+};
+
+pub const Client = struct {
+    lock: Io.Mutex = .init,
+    /// Its worker stands still: nothing is sent and nothing read.
+    frozen: std.atomic.Value(bool) = .init(false),
+    apps: [1]App = undefined,
+    group: Group = undefined,
+
+    const config: quic.connection.Config = .{};
+
+    /// In place.
+    pub fn init(c: *Client, address: quic.Address) !void {
+        c.* = .{};
+        c.apps[0] = .{ .client = c };
+        var local = address;
+        local.setPort(0);
+        try c.group.init(testing.allocator, io, &c.apps, .{
+            .address = local,
+            .endpoint = .{ .connection = &config, .server = false, .max_connections = 256, .unix_at_zero = 0 },
+            .close_code = code.no_error,
+        });
+        errdefer c.group.deinit();
+        try c.group.start();
+    }
+
+    pub fn deinit(c: *Client) void {
+        c.frozen.store(false, .release);
+        c.group.deinit();
+    }
+
+    pub fn send(c: *Client, v: *Visit) !void {
+        try testing.expect(c.group.post(0, &v.task));
+    }
+
+    /// Changes something of a visit under the lock, and gives it a turn.
+    pub fn change(c: *Client, v: *Visit, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Visit) void) void {
+        c.lock.lockUncancelable(io);
+        defer c.lock.unlock(io);
+        f(ctx, v);
+        if (v.link) |*l| l.wake();
+    }
+
+    /// Lets it close.
+    pub fn leave(c: *Client, v: *Visit) void {
+        c.change(v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.stay = false;
+            }
+        }.f);
+    }
+
+    /// Whether `done(ctx, v)`, asked under the lock, in 20 seconds (`HTTP3_PATIENCE`).
+    pub fn until(c: *Client, v: *Visit, ctx: anytype, comptime done: fn (@TypeOf(ctx), *Visit) bool) !void {
+        const Both = struct { c: *Client, v: *Visit, ctx: @TypeOf(ctx) };
+        try wait(Both{ .c = c, .v = v, .ctx = ctx }, struct {
+            fn f(b: Both) bool {
+                b.c.lock.lockUncancelable(io);
+                defer b.c.lock.unlock(io);
+                return done(b.ctx, b.v);
+            }
+        }.f);
+    }
+
+    /// To its end.
+    pub fn join(_: *Client, v: *Visit) !void {
+        try wait(v, struct {
+            fn f(x: *Visit) bool {
+                return x.over();
+            }
+        }.f);
+        try testing.expectEqual(Visit.State.over, v.state.load(.acquire));
+    }
+
+    /// A visit from its beginning to its end.
+    pub fn run(c: *Client, v: *Visit) !void {
+        try c.send(v);
+        try c.join(v);
+    }
+};
+
+pub fn wait(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    const began = Io.Clock.awake.now(io);
+    const patience = try std.fmt.parseInt(i64, testkit.getEnv("HTTP3_PATIENCE") orelse "20", 10);
+    while (!done(ctx)) {
+        if (began.durationTo(Io.Clock.awake.now(io)).toSeconds() >= patience) return error.Stuck;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}

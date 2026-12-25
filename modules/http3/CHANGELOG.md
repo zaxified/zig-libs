@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,
+  a graceful stop and counts (Linux). `altSvc`, the header by which the other two protocols name it. `connectionOf`, by which
+  a handler that leaves its answer open finds it again in `on_detached`. The module now depends on `quicio`,
+  `workerpool`, `tlsserver` and `tlsresume` too; who uses only a session compiles none of them.
 - **2026-12-25** — **BEHAVIOURAL:** `ServerConnection` answers a request that came in early data (0-RTT) with 425 when
   its method is not safe (GET, HEAD, OPTIONS, TRACE and QUERY are), and no handler sees it: whoever recorded it could
   send it again. **ADDED:** `server.Options.early_unsafe`; `.serve` is what was before.
