@@ -137,6 +137,11 @@ pub const Result = struct {
     /// the one that refused for `.refused`; null otherwise, and when the
     /// connector cannot tell (see `ConnectOutcome.addr`).
     addr: ?netaddr.Ip = null,
+    /// How long the name lookup of this attempt took, apart from the connect
+    /// (tcping's DNS time): tells a slow resolver from a slow connect. Null
+    /// when no lookup ran (an IP literal) or the connector cannot separate
+    /// the two (see `ConnectOutcome.resolve_ns`).
+    resolve_ns: ?u64 = null,
 };
 
 /// What a `Connector` reports for one connect attempt. Same shape as `Result`;
@@ -163,6 +168,10 @@ pub const ConnectOutcome = struct {
     /// it only for an IP-literal target: std's `HostName.connect` does not
     /// report which resolved address won.
     addr: ?netaddr.Ip = null,
+    /// Time spent in the name lookup, whatever the verdict. `PosixConnector`
+    /// with `resolve == .system` sets it for a name; `LiveConnector` never
+    /// does (`HostName.connect` resolves and connects in one call).
+    resolve_ns: ?u64 = null,
 };
 
 /// A `host:port` target. `host` is borrowed (a name or an IP/`[v6]` literal);
@@ -384,12 +393,12 @@ pub fn probeTcp(target: Target, opts: Options) Result {
             // Nothing at the OS level failed here — the handshake completed
             // and the app-level check is what rejected it — so there is no
             // underlying errno/err_name to carry.
-            if (!ac.check(target)) return .{ .kind = .@"error", .rtt_ns = null };
+            if (!ac.check(target)) return .{ .kind = .@"error", .rtt_ns = null, .resolve_ns = out.resolve_ns };
         }
-        return .{ .kind = .up, .rtt_ns = out.rtt_ns, .addr = out.addr };
+        return .{ .kind = .up, .rtt_ns = out.rtt_ns, .addr = out.addr, .resolve_ns = out.resolve_ns };
     }
     const addr = if (out.status == .refused) out.addr else null;
-    return .{ .kind = out.status, .rtt_ns = null, .errno = out.errno, .err_name = out.err_name, .addr = addr };
+    return .{ .kind = out.status, .rtt_ns = null, .errno = out.errno, .err_name = out.err_name, .addr = addr, .resolve_ns = out.resolve_ns };
 }
 
 /// Run `effectiveCount(opts)` repetitions of one target and aggregate. The
@@ -856,6 +865,14 @@ pub const PosixConnector = struct {
 
     fn connectImpl(ctx: *anyopaque, target: Target, timeout_ns: u64) ConnectOutcome {
         const self: *PosixConnector = @ptrCast(@alignCast(ctx));
+        var resolve_ns: ?u64 = null;
+        var out = self.lookupAndRace(target, timeout_ns, &resolve_ns);
+        out.resolve_ns = resolve_ns;
+        return out;
+    }
+
+    /// One attempt; `resolve_ns` receives the lookup time when one ran.
+    fn lookupAndRace(self: *PosixConnector, target: Target, timeout_ns: u64, resolve_ns: *?u64) ConnectOutcome {
         const start = monoNs();
 
         // An IP literal never reaches a resolver, in either mode.
@@ -869,6 +886,7 @@ pub const PosixConnector = struct {
                 const io = self.io orelse return .{ .status = .@"error" };
                 n = resolveAll(io, target.host, target.port, &addrs) catch
                     return .{ .status = .canceled };
+                resolve_ns.* = monoNs() -| start;
                 if (n == 0) return .{ .status = .@"error" };
             },
         }
@@ -1437,6 +1455,49 @@ test "LiveConnector.classifyErr carries the Zig error name, not just the Status"
         .status = .refused,
         .errno = 111,
     }).err_name);
+}
+
+test "probeTcp carries the lookup time into the Result, up, down and app-rejected" {
+    var scripts = [_]FakeConnector.Script{
+        .{ .host = "up", .outcomes = &.{.{ .status = .up, .rtt_ns = 1, .resolve_ns = 700 }} },
+        .{ .host = "refused", .outcomes = &.{.{ .status = .refused, .resolve_ns = 800 }} },
+        .{ .host = "literal", .outcomes = &.{.{ .status = .up, .rtt_ns = 1 }} },
+    };
+    var fake: FakeConnector = .{ .scripts = &scripts, .spins = 0 };
+    var opts: Options = .{ .connector = fake.connector() };
+    try testing.expectEqual(@as(?u64, 700), probeTcp(.{ .host = "up", .port = 1 }, opts).resolve_ns);
+    try testing.expectEqual(@as(?u64, 800), probeTcp(.{ .host = "refused", .port = 1 }, opts).resolve_ns);
+    try testing.expectEqual(@as(?u64, null), probeTcp(.{ .host = "literal", .port = 1 }, opts).resolve_ns);
+    const Reject = struct {
+        fn check(_: *anyopaque, _: Target) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    opts.app_check = .{ .ctx = &dummy, .checkFn = Reject.check };
+    scripts[0].idx = 0;
+    const rejected = probeTcp(.{ .host = "up", .port = 1 }, opts);
+    try testing.expectEqual(Status.@"error", rejected.kind);
+    try testing.expectEqual(@as(?u64, 700), rejected.resolve_ns);
+}
+
+test "live: PosixConnector times the lookup of a name, and reports none for a literal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const server = try listenLoopback(false, 8);
+    defer _ = tl.close(server.fd);
+
+    var pc: PosixConnector = .{ .io = threaded.io(), .ip_protocol = .ip4 };
+    // `localhost` comes from /etc/hosts or RFC 6761: no resolver traffic.
+    const named = pc.connector().connect(.{ .host = "localhost", .port = server.port }, 5 * std.time.ns_per_s);
+    try testing.expectEqual(Status.up, named.status);
+    // The lookup is not part of the connect time, and neither swallows the other.
+    try testing.expect(named.resolve_ns.? > 0);
+    try testing.expect(named.resolve_ns.? < 5 * std.time.ns_per_s);
+    const literal = pc.connector().connect(.{ .host = "127.0.0.1", .port = server.port }, 5 * std.time.ns_per_s);
+    try testing.expectEqual(Status.up, literal.status);
+    try testing.expectEqual(@as(?u64, null), literal.resolve_ns);
 }
 
 test "Target.parse KATs" {
