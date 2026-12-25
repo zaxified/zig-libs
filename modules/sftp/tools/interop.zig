@@ -242,7 +242,118 @@ fn overPipes(gpa: Allocator, io: Io, dir: Io.Dir, scratch: []const u8, server: [
     std.debug.print("ok   8 MiB in 10 000 octet chunks\n", .{});
     try resume_(io, &c, dir);
     std.debug.print("ok   stop and resume\n", .{});
+    try streams(gpa, io, &c, dir);
     try p.stop(gpa, io);
+}
+
+/// `FileWriter` and `FileReader`. The pipes to the server hold less than the
+/// read-ahead and the writes of the copy.
+fn streams(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir) !void {
+    const len = 8 * 1024 * 1024;
+    const data = try gpa.alloc(u8, len);
+    defer gpa.free(data);
+    var prng: std.Random.DefaultPrng = .init(20261225);
+    const random = prng.random();
+    random.bytes(data);
+    var want: [32]u8 = undefined;
+    Sha256.hash(data, &want, .{});
+    const buffer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(buffer);
+
+    {
+        const f = try c.open("streamed", .{ .write = true, .create = true, .truncate = true }, .{});
+        var write_buffer: [40_000]u8 = undefined;
+        var w: sftp.FileWriter = undefined;
+        try w.init(c, f, &write_buffer, .{});
+        defer w.deinit();
+        var at: usize = 0;
+        while (at < len) {
+            const most: usize = if (random.boolean()) 100 else 100_000;
+            const n = @min(len - at, random.intRangeAtMost(usize, 1, most));
+            try w.interface.writeAll(data[at..][0..n]);
+            at += n;
+        }
+        try w.interface.flush();
+        try expect(w.confirmed() == len, "flush confirms every octet");
+        try c.close(f);
+        try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "streamed")), "what FileWriter wrote");
+    }
+    std.debug.print("ok   FileWriter, 8 MiB in uneven writes\n", .{});
+
+    {
+        const f = try c.open("streamed", .{ .read = true }, .{});
+        var r: sftp.FileReader = undefined;
+        try r.init(c, f, buffer, .{});
+        defer r.deinit();
+        var hash: Sha256 = .init(.{});
+        var at: usize = 0;
+        var part: [70_000]u8 = undefined;
+        var detours: usize = 0;
+        while (true) {
+            const n = try r.interface.readSliceShort(part[0..random.intRangeAtMost(usize, 1, part.len)]);
+            if (n == 0) break;
+            hash.update(part[0..n]);
+            at += n;
+            if (detours < 3 and at >= (detours + 1) * 2 * 1024 * 1024) {
+                detours += 1;
+                try expect((try c.stat("streamed")).size == len, "stat while the reader has requests out");
+                // Forward within what is buffered.
+                _ = try r.interface.peek(1);
+                const skip = r.interface.bufferedLen() / 2 + 1;
+                hash.update(r.interface.buffered()[0..skip]);
+                try r.seekTo(r.pos() + skip);
+                at += skip;
+                // Far away and back.
+                try r.seekTo(detours * 1000);
+                try expect(std.mem.eql(u8, try r.interface.take(5000), data[detours * 1000 ..][0..5000]), "after a seek back");
+                try r.seekTo(at);
+            }
+        }
+        try expect(detours == 3 and at == len, "all octets are read");
+        try expect(std.mem.eql(u8, &want, &hash.finalResult()), "what FileReader read");
+        try c.close(f);
+    }
+    std.debug.print("ok   FileReader, with stat and seeks between\n", .{});
+
+    {
+        const from = try c.open("streamed", .{ .read = true }, .{});
+        const to = try c.open("copied", .{ .write = true, .create = true, .truncate = true }, .{});
+        const read_buffer = try gpa.alloc(u8, 1024 * 1024);
+        defer gpa.free(read_buffer);
+        var r: sftp.FileReader = undefined;
+        try r.init(c, from, read_buffer, .{});
+        defer r.deinit();
+        var w: sftp.FileWriter = undefined;
+        try w.init(c, to, buffer, .{});
+        defer w.deinit();
+        try expect(try r.interface.streamRemaining(&w.interface) == len, "all octets are copied");
+        try c.close(to);
+        try c.close(from);
+        try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "copied")), "the copy has the hash");
+    }
+    std.debug.print("ok   one remote file into another on one client\n", .{});
+
+    for ([_]bool{ true, false }) |flushed| {
+        const f = try c.open("streamed", .{ .read = true }, .{});
+        var write_buffer: [100]u8 = undefined;
+        var w: sftp.FileWriter = undefined;
+        try w.init(c, f, &write_buffer, .{});
+        defer w.deinit();
+        try w.interface.writeAll("refused");
+        if (flushed) {
+            try expectError(error.WriteFailed, w.interface.flush(), "flush tells of a refused write");
+            const why = w.err orelse return error.InteropFailed;
+            std.debug.print("a write to a file opened for reading: {t}, {f}\n", .{ why, &w.refusal });
+            try expect(w.confirmed() == 0, "nothing is confirmed");
+            try expectError(why, c.close(f), "close tells of it too");
+        } else {
+            if (c.close(f)) |_| {
+                try expect(false, "close alone tells of a refused write");
+            } else |err| std.debug.print("close alone: {t}\n", .{err});
+        }
+        try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "streamed")), "the file is untouched");
+    }
+    std.debug.print("ok   a refused write is told\n", .{});
 }
 
 fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []const u8, whose: enum { openssh, ours }) !void {

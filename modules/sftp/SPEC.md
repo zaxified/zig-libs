@@ -263,7 +263,9 @@ listing does. Both are streamed and cost no memory.
   octet and drives a `Session` with it.
 - **External anchor:** `zig build interop-sftp` (`tools/interop.zig`): every
   call of `Client` against `sftp-server` with a look at the file system from the
-  other side; 64 MiB both ways compared by hash; stop and resume; and over a
+  other side; 64 MiB both ways compared by hash; stop and resume;
+  `FileWriter` and `FileReader` (with seeks and a `stat` between), a copy from
+  one remote file to another on one client, a refused write; and over a
   real `sshd` with `ssh`, more under way than the channel's window.
   `--server PATH` puts another server in its place.
 - **External anchor:** the same program with OpenSSH's `sftp` as the client of
