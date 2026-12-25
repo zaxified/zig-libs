@@ -290,6 +290,7 @@ pub const module_list = [_]Module{
     .{ .name = "modbus", .libs = &.{"net"}, .deps = &.{"deadline"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "dkim", .libs = &.{"net"}, .deps = &.{ "rsa", "ct25519" }, .test_deps = &.{"testkit"} }, // DKIM mail signatures (RFC 6376/8301/8463): sign and verify, DNS and time from the caller
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt", "sasl" }, .test_deps = &.{"testkit"}, .timing = true },
     .{ .name = "deadline", .libs = &.{"net"} }, // a call given a deadline: run on a concurrent std.Io task, canceled at the deadline (http, dns, llmclient, modbus, whois, pg)
     .{ .name = "sasl", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "unitext", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"} }, // SASL mechanisms (SCRAM, PLAIN, OAUTHBEARER, ...); x509: RSASSA-PSS parameters for tls-server-end-point; unitext: SASLprep; b64ct: the SCRAM proof without a secret-indexed table; wipealloc: unitext's intermediate copies of a password wiped

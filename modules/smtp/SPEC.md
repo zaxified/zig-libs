@@ -31,7 +31,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [stalwartlabs/mail-send](https://github.com/stalwartlabs/mail-send) | Rust | none stated by the API (crate is Apache-2.0 OR MIT *(inferred)*) | 275 | v0.6.0 (2026-04-13) | Rust client with DKIM signing built in *(inferred)*; source not read. |
 | [curl/curl](https://github.com/curl/curl) (`smtp://`) | C | curl licence (MIT-style; API says NOASSERTION) | 43.0k | curl-8_22_0 (2026-09-02) | The ubiquitous C client: STARTTLS/SMTPS, many SASL mechanisms incl. OAuth2 and SCRAM *(inferred)*. Not read; listed as the C yardstick. |
 
-**Where we are ahead:** among Zig SMTP clients, the only one with a MIME composer (multipart, attachments, RFC 2047/2231), PIPELINING with full reply drain, the STARTTLS downgrade/injection guards, and a transport-agnostic design; verified against a live third-party server, real captures and independent MIME parsers (SPEC "Verification"); also the only one with SCRAM-SHA-256, XOAUTH2/OAUTHBEARER, DSN parameters and BDAT among them · **Where we are behind:** SASL beyond PLAIN/LOGIN/XOAUTH2/OAUTHBEARER/SCRAM-SHA-256 (no `-PLUS`, no GSSAPI), no `multipart/report` composer, DKIM signing (→ Backlog), server side (go-smtp), no TLS of its own by repo policy (→ *What is deliberately not done*).
+**Where we are ahead:** among Zig SMTP clients, the only one with a MIME composer (multipart, attachments, RFC 2047/2231), PIPELINING with full reply drain, the STARTTLS downgrade/injection guards, and a transport-agnostic design; verified against a live third-party server, real captures and independent MIME parsers (SPEC "Verification"); also the only one with SCRAM-SHA-256, XOAUTH2/OAUTHBEARER, DSN parameters and BDAT among them · **Where we are behind:** SASL beyond PLAIN/LOGIN/XOAUTH2/OAUTHBEARER/SCRAM-SHA-256 (no `-PLUS`, no GSSAPI), no `multipart/report` composer, DKIM signing (→ the `dkim` module), server side (go-smtp), no TLS of its own by repo policy (→ *What is deliberately not done*).
 
 ## Design & invariants
 
@@ -410,9 +410,9 @@ CONVENTIONS.md §5 also puts outside NOTICE's scope.
 
 ## What is deliberately not done
 
-* **DKIM signing / verification (RFC 6376), ARC, SPF, DMARC.** A `verbatim` header (`Header.verbatim`; `raw` folds and would break DKIM `simple`) lets a caller
-  attach a signature produced elsewhere; nothing here canonicalises or signs. DKIM's
-  relaxed/simple body canonicalisation plus key management is a module of its own (→ Backlog).
+* **DKIM signing / verification (RFC 6376), ARC, SPF, DMARC.** DKIM is the `dkim` module; a
+  `verbatim` header (`Header.verbatim`; `raw` folds and would break DKIM `simple`) attaches its
+  signature. Nothing here canonicalises or signs; ARC, SPF and DMARC are nowhere yet.
 * **A DSN report composer and RFC 6533 `utf-8` ORCPT address types.** The RFC 3461 parameters are
   sent and the null reverse-path `<>` is supported; a `multipart/report` composer is not built, and
   `utf-8` ORCPT address types are refused, since their encoding is not xtext.
@@ -470,8 +470,3 @@ CONVENTIONS.md §5 also puts outside NOTICE's scope.
 ## Backlog / deferred
 
 - *BOUNCED (tool):* **Differential oracle against karlseguin's library** — IDEA (not scheduled). `karlseguin/smtp_client.zig`. Point both clients at one recording SMTP server with the same message and compare the command/DATA transcripts: dot-stuffing, line endings, EHLO parameters and AUTH. It would live in `tools/` as a differential oracle (CONVENTIONS §9); the library is MIT, but its last commit predates Zig 0.16, so it needs a port or a 0.15 toolchain first. *The library's last commit predates Zig 0.16: it needs a port or an old toolchain first, and the oracle is only worth the port if a second client's transcript is wanted.*
-
-
-## Roadmap
-
-- **DKIM signing (RFC 6376)** *(survey 2026-09-30)*. Bulk senders need it; mail-send bundles it *(inferred)*. Effort: medium, best as its own module (see *What is deliberately not done*). Fits §2 (RSA/Ed25519 exist in the repo). Size: its own module (RFC 6376 canonicalisation, header selection, signature fold and verify counterpart, RSA-SHA256 and Ed25519 keys), weeks; needs the `rsa` and `ct25519` siblings and a DKIM verifier as oracle.

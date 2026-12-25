@@ -1,0 +1,22 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;
+ i=@example.com; q=dns/txt; s=sel; t=1798194487; h=from : to : subject
+ : date : from; bh=LQ/wryB5PnAGfuf+Rv/MH99hniX89RtK4xBbkOf4chs=;
+ b=RzRJEoczCYIwK1T2vUohybNzdan2kQdM73jggg8W39zkVajCCQ7ZeR3Y/jbpfKVLgGDr1
+ FHmCDMR3zO4XtzHkA7vzu+EJnbOpqL/nxtfwJJtUhYu/MJe9oX10omeIdQbjW7+wH2h32Sy
+ yX36iZzxUPzxgm5n38IZAmcR/NEBo/pUFvV4Y2bNyvWlU/K+vBnN1dKqIZrsAiZ82q0fqsR
+ sPmwTlxiYGENxtYTWA7pyWOX1dWX/wNkP9+sz5+P35rlgodjII2J4v4SXzHieIjYp+ftGcE
+ apZevGOKpGYWMuB9eM3Lvof3F6Cl7EZKoqoaxcMfN5Vql8B1kEzHqv8xXVjA==
+Received: by one
+Received: by two
+From: Joe <joe@example.com>
+To: Suzie <suzie@example.net>
+Subject:  Is 	 dinner
+	ready?  
+Date: Fri, 11 Jul 2003 21:00:37 -0700
+
+Hi.  
+
+We lost 	 the game.
+8bit: č
+
+

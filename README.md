@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 314 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 316 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -303,9 +303,9 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 314 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 314 modules — a linux64-only module has nothing further to show here.
+Every one of the 316 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 314 modules — a linux64-only module has nothing further to show here.
 
-72 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 119 declared pairs, 118 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+74 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 119 declared pairs, 118 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -328,6 +328,7 @@ Every one of the 314 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `diagnostics` | — | compiles | — |
 | `diskfree` | compiles | — | — |
 | `diskusage` | compiles | — | — |
+| `dkim` | compiles | compiles | compiles |
 | `dns` | compiles | — | — |
 | `encoding` | — | compiles | — |
 | `fontsubset` | compiles | compiles | compiles |
@@ -459,6 +460,7 @@ Every one of the 314 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`deadline`](modules/deadline/README.md) | 3 (E) | A call given a deadline: run on a concurrent std.Io task, canceled when the deadline passes — the connect/read timeout std.Io.Threaded cannot give (Go context.WithDeadline, tokio::time::timeout) | any (a bound needs an Io that grants concurrency; without one the caller gets ConcurrencyUnavailable) | — |
 | [`devlink`](modules/devlink/README.md) | 4 (S) | Linux devlink over genetlink — device/port enumeration, port split/unsplit, parameter/resource inspection, region snapshots, health reporters, eswitch mode | **linux** | genetlink, netlink |
 | [`df-elect`](modules/df-elect/README.md) | 4 (S) | EVPN-style Designated-Forwarder election for N-member segments (RFC 7432 mod-N, RFC 8584 HRW) with DF-wait failover + split-horizon, from a link-state flood; model-checked in netsim | any | netsim |
+| [`dkim`](modules/dkim/README.md) | 5 (H) | DKIM mail signatures (RFC 6376, 8301, 8463): sign and verify rsa-sha256 and ed25519-sha256, both canonicalizations, body streamed, DNS and time from the caller. | any | rsa, ct25519 |
 | [`dnp3`](modules/dnp3/README.md) | 4 (S) | DNP3 (IEEE 1815) base protocol — data-link framing + CRC-16/DNP, application layer, core object library; master + outstation; Secure Authentication symmetric (g120 codecs + opt-in outstation challenge/aggressive mode/session-key change), no SAv5/6 asymmetric key change | any | aeskw, aesgcm |
 | [`dns`](modules/dns/README.md) | 2 (S,A,P) | RFC 1035 resolver — A/AAAA/PTR/CNAME/NS/MX/TXT/SOA/SRV/CAA over UDP/TCP + DoT + DoH; RFC 2136 update + TSIG | any | netaddr, http, tlsclient, b64ct, unitext, deadline |
 | [`dnssec`](modules/dnssec/README.md) | 3 (S,P) | Resolver-side DNSSEC validation (RFC 4033/4034/4035 + NSEC3) — DNSKEY/RRSIG/DS parsing, signature verify (ECDSA/Ed25519/RSA), NSEC/NSEC3 denial-of-existence | any | dns, rsa, p256, p384, base32, ed448 |
