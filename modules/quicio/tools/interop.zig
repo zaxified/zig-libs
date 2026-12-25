@@ -46,9 +46,17 @@ const Case = struct {
     chacha20: bool = false,
     v2: bool = false,
     lossy: bool = false,
+    /// The port of the client changes again and again.
+    moves: bool = false,
     /// Our first Initials reach nobody, so the ticket comes seconds after the connection began.
     late: bool = false,
 };
+
+/// quic-go v0.60.0 takes one of the client's connection IDs for each new address, and neither uses nor retires it when it has
+/// moved there: after the third it cannot ask at a fourth ("no connection ID is available"), and goes on to the old one until it gives up.
+fn moves(server: @FieldType(Case, "peer")) u32 {
+    return if (server == .quicgo) 3 else 20;
+}
 
 const five = [_][]const u8{ "1", "1000", "20000", "300000", "50000" };
 const many = blk: {
@@ -74,6 +82,7 @@ const cases = blk: {
             .{ .peer = peer, .ours = ours, .what = "multiconnect", .files = &many, .connections = 30 },
             .{ .peer = peer, .ours = ours, .what = "v2", .v2 = true },
             .{ .peer = peer, .ours = ours, .what = "loss", .files = &.{ "300000-1", "300000-2" }, .lossy = true },
+            .{ .peer = peer, .ours = ours, .what = "rebinding", .files = &.{ "300000-1", "300000-2" }, .moves = true },
         };
         // What a client does with the time a ticket comes at; wolfSSL allows its age little, Go nothing asks.
         if (ours == .client) all = all ++ [_]Case{.{ .peer = peer, .ours = ours, .what = "late-ticket", .files = &two, .resume_ = true, .early = true, .connections = 2, .late = true }};
@@ -156,9 +165,10 @@ const Lab = struct {
         defer g.deinit();
         try g.start();
         var relay: Relay = undefined;
-        if (c.lossy) try relay.start(l.io, g.address(), .lossy, 1);
-        defer if (c.lossy) relay.deinit();
-        const port = if (c.lossy) relay.front.address().getPort() else g.address().getPort();
+        const relayed = c.lossy or c.moves;
+        if (relayed) try relay.start(l.io, g.address(), if (c.lossy) .lossy else .{ .moving = 20 }, 1);
+        defer if (relayed) relay.deinit();
+        const port = if (relayed) relay.front.address().getPort() else g.address().getPort();
 
         var said: []const u8 = "";
         switch (c.peer) {
@@ -197,7 +207,10 @@ const Lab = struct {
         for (files) |f| {
             const path = try l.arena.print("{s}/{s}", .{ l.out, f.name });
             const got = Io.Dir.cwd().readFileAlloc(l.io, path, l.arena, .limited(1 << 28)) catch return error.FileMissing;
-            if (!std.mem.eql(u8, got, f.bytes)) return error.FileDiffers;
+            if (!std.mem.eql(u8, got, f.bytes)) {
+                std.debug.print("     {s}: {d} octets of {d}, equal up to {?d}, moved {d} times; {f}\n{s}\n", .{ f.name, got.len, f.bytes.len, std.mem.findDiff(u8, got, f.bytes), if (relayed) relay.moved else 0, std.json.fmt(g.stats(0), .{}), said });
+                return error.FileDiffers;
+            }
         }
         g.stop(.{ .grace_ns = 2 * std.time.ns_per_s });
         try g.wait();
@@ -216,6 +229,7 @@ const Lab = struct {
             return error.WrongFacts;
         }
         if (c.lossy and (relay.lost == 0 or relay.damaged == 0 or relay.swapped == 0)) return error.NetworkTooGood;
+        if (c.moves and relay.moved < 2) return error.NetworkTooGood;
     }
 
     /// Runs a client of theirs to its end.
@@ -274,9 +288,9 @@ const Lab = struct {
         };
         var to = loopback(c.ip6, port);
         var relay: Relay = undefined;
-        const relayed = c.lossy or c.late;
+        const relayed = c.lossy or c.late or c.moves;
         if (relayed) {
-            try relay.start(l.io, to, if (c.lossy) .lossy else .deaf, 2);
+            try relay.start(l.io, to, if (c.lossy) .lossy else if (c.late) .deaf else .{ .moving = moves(c.peer) }, 2);
             to = relay.front.address();
         }
         defer if (relayed) relay.deinit();
@@ -323,7 +337,7 @@ const Lab = struct {
             }
             try l.wait(&f, .fetched);
             if (f.state.load(.acquire) != .fetched) {
-                std.debug.print("     closed: {any}\n", .{f.closed});
+                std.debug.print("     closed: {?any}, moved {d} times\n", .{ f.closed, if (relayed) relay.moved else 0 });
                 return error.Closed;
             }
             // The ticket may still be on its way.
@@ -343,6 +357,7 @@ const Lab = struct {
         }
         if (c.lossy and (relay.lost == 0 or relay.damaged == 0 or relay.swapped == 0)) return error.NetworkTooGood;
         if (c.late and relay.lost < 2) return error.NetworkTooGood;
+        if (c.moves and relay.moved < 2) return error.NetworkTooGood;
     }
 };
 

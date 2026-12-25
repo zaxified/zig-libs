@@ -12,6 +12,7 @@ const frame = @import("frame.zig");
 const packet = @import("packet.zig");
 const varint = @import("varint.zig");
 const transport_params = @import("transport_params.zig");
+const mtu = @import("connection_mtu.zig");
 const connection = @import("connection.zig");
 const inbound = @import("connection_receive.zig");
 const unit = @import("connection_unit_test.zig");
@@ -155,7 +156,11 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const h = e.c.tls.?;
             const bytes = h.params[0..h.params_len];
             try testing.expectEqual(grease, try hasReserved(bytes));
-            const v = (try transport_params.parse(bytes, side)).version_information.?;
+            const p = try transport_params.parse(bytes, side);
+            // The client may move, and its server follows. A client follows nobody.
+            try testing.expectEqual(side == .client, p.disable_active_migration);
+            try testing.expectEqual(@as(u62, 2048), p.max_udp_payload_size);
+            const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);
             var seen: [3]u32 = @splat(0);
             var n: usize = 0;
@@ -458,7 +463,7 @@ test "conn: after the end nothing is read, while draining nothing is processed" 
     try d.attack(0, &.{.{ .path_challenge = @splat(1) }}, .{ .pad_to = 60 });
     try testing.expectEqual(got.packets_received, s.stats.packets_received);
     try testing.expectEqual(got.datagrams_received + 1, s.stats.datagrams_received);
-    try testing.expect(s.path_response == null);
+    try testing.expect(s.path.answer == null);
     // A reset while we close ourselves: our own word stays.
     var reset: [40]u8 = @splat(0x47);
     reset[24..40].* = real.Subject.tokenOf(&s.local_cid);
@@ -482,7 +487,7 @@ test "conn: nothing behind a close is processed, in its packet or in its datagra
     const challenge: frame.Frame = .{ .path_challenge = @splat(3) };
     const close: frame.Frame = .{ .connection_close = .{ .code = .no_error } };
     try b.d.attack(0, &.{ close, challenge }, .{});
-    try testing.expect(b.d.server().state == .draining and b.d.server().path_response == null);
+    try testing.expect(b.d.server().state == .draining and b.d.server().path.answer == null);
 
     var x = try heard(plain, null);
     defer x.deinit();
@@ -497,7 +502,7 @@ test "conn: nothing behind a close is processed, in its packet or in its datagra
     const got = c.stats.packets_received;
     d.hit(0, both[0 .. n + second.len]);
     try testing.expectEqual(got + 1, c.stats.packets_received);
-    try testing.expect(c.state == .draining and c.path_response == null);
+    try testing.expect(c.state == .draining and c.path.answer == null);
 }
 
 // ── the handshake's keys and data go ────────────────────────────────────────
@@ -776,6 +781,7 @@ test "conn: no packet is begun where little is left" {
         var b: Bench = try .init(x, null);
         defer b.deinit();
         const d = b.d;
+        mtu.use(d.server(), size);
         _ = try d.send(0);
         try d.deliver(1);
         const s = d.server();
@@ -984,7 +990,7 @@ test "conn: what the peer's parameters say about ACKs, the fixed bit and the siz
     };
     try testing.expect(clear > 5 and clear < 35);
 
-    // Recovery counts in the smaller size.
+    // The search ends there.
     var x: Bench = try .init(large, null);
     defer x.deinit();
     const e = x.d.client();
@@ -994,7 +1000,7 @@ test "conn: what the peer's parameters say about ACKs, the fixed bit and the siz
     const n = try transport_params.write(&buf, &p, .server, null);
     const sink: inbound.Sink = .{ .c = e };
     sink.peerParameters(buf[0..n]);
-    try testing.expect(e.max_datagram == 1300 and e.recovery.path().max_datagram == 1300);
+    try testing.expect(e.largest == 1300 and e.max_datagram == 1200 and e.recovery.path().max_datagram == 1200);
 }
 
 test "conn: a stateless reset has 21 octets at least" {
@@ -1207,6 +1213,7 @@ test "conn: a datagram is not filled up beyond what an unproved address may get"
     try d.wait(100 * ms);
     const data: [8000]u8 = @splat('d');
     _ = try s.write(id, &data);
+    mtu.use(s, 1400);
     s.path.validated = false;
     s.path.received = 1000;
     s.path.sent = 3000 - 1350;
@@ -1226,6 +1233,7 @@ test "conn: a NEW_TOKEN that does not fit waits, and is no token of an Initial" 
         defer b.deinit();
         const d = b.d;
         const s = d.server();
+        mtu.use(s, size);
         try testing.expectError(error.InvalidToken, s.sendNewToken(""));
         _ = try d.send(0);
         try d.deliver(1);
@@ -1595,5 +1603,21 @@ test "conn: no Retry once the server has spoken, no Version Negotiation after a 
         const n = try packet.writeVersionNegotiation(&buf, to, e.original_dcid.slice(), &wire, 3);
         x.d.hit(0, buf[0..n]);
         try testing.expect(!e.isOver() and e.stats.dropped_foreign == 1);
+    }
+}
+
+test "conn: whoever has seen the first Initial can end a handshake, at either end" {
+    // Why a copier who is always faster gets nothing new out of it that a server follows him: the keys
+    // of Initial packets are made of a connection ID that everybody on the way can read (RFC 9001 §5.2).
+    for ([_]u1{ 0, 1 }) |victim| {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        _ = try d.send(0);
+        try d.deliver(1);
+        const c = d.ends[victim].c;
+        try testing.expect(c.state == .handshaking);
+        try d.attack(victim ^ 1, &.{.{ .connection_close = .{ .code = .no_error } }}, .{ .level = .initial, .pad_to = 1200 });
+        try testing.expect(c.isOver());
     }
 }

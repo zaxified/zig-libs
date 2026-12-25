@@ -11,6 +11,7 @@ const tlsresume = @import("tlsresume");
 const quic = @import("../root.zig");
 const pool_mod = @import("../pool.zig");
 const api = @import("api.zig");
+const proof = @import("proof.zig");
 const certs = tlsserver.test_fixtures;
 const client_certs = tlsserver.test_client_fixtures;
 const Connection = quic.Connection;
@@ -33,6 +34,9 @@ pub const World = struct {
     /// The same leaf with 4.5 KB of certificates behind it, which nobody reads.
     long_chain: [7][]const u8,
     ck_long: tlsserver.CertifiedKey,
+    /// And with 7 KB, as many certificates as `tlsclient` reads.
+    huge_chain: [10][]const u8,
+    ck_huge: tlsserver.CertifiedKey,
     csprng: std.Random.DefaultCsprng,
     ring: tlsresume.stek.DefaultRing,
     stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
@@ -49,6 +53,10 @@ pub const World = struct {
     client_key: tlsclient.Client.ClientAuth.PrivateKey,
     /// What became of 0-RTT in the last client that ended.
     last_early: @FieldType(Connection, "early") = .none,
+    /// What the servers that ended had to do with new addresses of their clients.
+    paths: struct { followed: u64 = 0, validated: u64 = 0, failed: u64 = 0, refused: u64 = 0 } = .{},
+    /// What the last connection knew of the size of datagrams, by side.
+    sizes: [2]struct { size: u16 = 0, probes: u64 = 0, lost: u64 = 0, black_holes: u64 = 0 } = @splat(.{}),
 
     pub fn create(gpa: std.mem.Allocator) !*World {
         const w = try gpa.create(World);
@@ -60,7 +68,9 @@ pub const World = struct {
             .ck = undefined,
             .ck_away = undefined,
             .long_chain = @splat(&certs.rsa2048_cert),
+            .huge_chain = @splat(&certs.rsa2048_cert),
             .ck_long = undefined,
+            .ck_huge = undefined,
             .csprng = .init(@splat(0x51)),
             .ring = .init(),
             .stek = undefined,
@@ -77,8 +87,10 @@ pub const World = struct {
         };
         w.ck = .{ .chain = &w.chain, .key = .{ .ed25519 = &w.ed } };
         w.long_chain[0] = &certs.ed25519_cert;
+        w.huge_chain[0] = &certs.ed25519_cert;
         w.long_client_chain[0] = &client_certs.p256_cert;
         w.ck_long = .{ .chain = &w.long_chain, .key = .{ .ed25519 = &w.ed } };
+        w.ck_huge = .{ .chain = &w.huge_chain, .key = .{ .ed25519 = &w.ed } };
         w.ck_away = .{ .chain = &w.chain, .key = null, .offload = .{ .schemes = &.{0x0807}, .verify = true } };
         w.ring.rotate(1, &@as([32]u8, @splat(0x33)), @divTrunc(base_ms, 1000));
         w.stek = .{ .ring = &w.ring };
@@ -112,7 +124,10 @@ pub const World = struct {
 
 pub const Setup = struct {
     world: *World,
-    config: quic.connection.Config = .{},
+    /// Without a search for a larger size of datagrams, unless a test wants one.
+    config: quic.connection.Config = .{ .max_datagram = 1200 },
+    /// Of the pool; the peer is told that so much is taken.
+    chunk_size: u32 = 2048,
     version: quic.connection.Version = .v1,
     /// Client: `World.cache` is used, for tickets and for resumption.
     sessions: bool = false,
@@ -134,9 +149,15 @@ pub const Setup = struct {
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
     /// Client: `World.long_client_chain`.
     long_chain: bool = false,
+    /// Server: `World.ck_huge`.
+    huge_chain: bool = false,
     client_cid_len: u8 = 8,
+    /// Client: stops the timer of RFC 9002 §6.2.2.1 as early as the RFC lets it, as others do.
+    impatient: bool = false,
     /// Server: the client comes back from our Retry.
     retry_scid: ?Cid = null,
+    /// Server: a token has proved the address, as after a Retry.
+    proved: bool = false,
     /// The Destination Connection ID of the first Initial; null: from the seed.
     original: ?Cid = null,
 };
@@ -189,7 +210,7 @@ pub const Subject = struct {
         const server_cid = cidOf(s.seed, 2, 8);
         const pool = try gpa.create(pool_mod.Pool);
         errdefer gpa.destroy(pool);
-        pool.* = .init(gpa, .{});
+        pool.* = .init(gpa, .{ .chunk_size = setup.chunk_size });
         errdefer pool.deinit();
         const c = try gpa.create(Connection);
         errdefer gpa.destroy(c);
@@ -215,7 +236,7 @@ pub const Subject = struct {
             held.quic_cfg = .{ .transport_parameters = "", .accept_early = held.setup.config.acceptEarly() };
             held.client_auth = .{ .verifier = w.verifier.verifier(), .clock = .{ .ctx = w, .now_ms = World.clock } };
             held.tls = .{
-                .certificate = .{ .fixed = if (setup.key_away) &w.ck_away else if (setup.long_chain) &w.ck_long else &w.ck },
+                .certificate = .{ .fixed = if (setup.key_away) &w.ck_away else if (setup.huge_chain) &w.ck_huge else if (setup.long_chain) &w.ck_long else &w.ck },
                 .alpn_protocols = &.{"sim"},
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,
@@ -239,9 +260,10 @@ pub const Subject = struct {
             .remote_cid = if (s.side == .client) .{} else client_cid,
             .original_dcid = original,
             .retry_scid = setup.retry_scid,
-            .address_validated = setup.retry_scid != null,
+            .address_validated = setup.retry_scid != null or setup.proved,
             .reset_token = if (s.side == .server) &token else null,
         });
+        if (setup.impatient) c.recovery.patient = false;
         return .{ .gpa = gpa, .c = c, .pool = pool, .held = held, .seed = s.seed, .begin = c.early == .offered };
     }
 
@@ -254,7 +276,11 @@ pub const Subject = struct {
 
     pub fn deinit(s: *Subject) void {
         const w = s.held.setup.world;
-        if (s.c.side == .client) w.last_early = s.c.early;
+        if (s.c.side == .client) w.last_early = s.c.early else inline for (@typeInfo(@TypeOf(w.paths)).@"struct".field_names) |name| {
+            @field(w.paths, name) += @field(s.c.stats, "paths_" ++ name);
+        }
+        const x = &s.c.stats;
+        w.sizes[@backingInt(s.c.side)] = .{ .size = s.c.max_datagram, .probes = x.mtu_probes, .lost = x.mtu_probes_lost, .black_holes = x.mtu_black_holes };
         // The next connection of this world is a later one.
         w.now_ms = @max(w.now_ms, s.held.began_ms + @as(i64, @intCast((s.c.now - s.c.created) / std.time.ns_per_ms)));
         s.c.deinit();
@@ -282,7 +308,7 @@ pub const Subject = struct {
     }
 
     pub fn transmit(s: *Subject, now: api.Instant, out: []u8, max: u16) ?quic.connection.Transmit {
-        return s.c.transmit(now, out, max);
+        return proof.transmit(s.c, now, out, max) catch |err| std.debug.panic("{t}", .{err});
     }
 
     pub fn nextTimeout(s: *const Subject) ?api.Instant {
@@ -302,6 +328,7 @@ pub const Subject = struct {
             .handshake_confirmed => return .handshake_confirmed,
             .signature_needed => return .signature_needed,
             .new_token => |t| return .{ .new_token = t },
+            .path_changed => |a| return .{ .path_changed = a },
         };
         return switch (s.c.event() orelse return null) {
             .early_data_rejected => .early_data_rejected,
@@ -315,6 +342,7 @@ pub const Subject = struct {
             .closed => |x| .{ .closed = switch (x) {
                 .idle_timeout => .idle_timeout,
                 .handshake_timeout => .handshake_timeout,
+                .path_lost => .path_lost,
                 .stateless_reset => .stateless_reset,
                 .version_mismatch => .version_mismatch,
                 .local => |y| .{ .local = closeOf(y) },

@@ -443,10 +443,10 @@ test "endpoint: every connection has a seed of its own" {
 }
 
 test "endpoint: the tables have room for the rows a connection may have" {
-    // At a server four connection IDs, how it began and the peer's reset token; a client did not begin
-    // at anybody; and without connection IDs there is the address in their place.
+    // At a server four connection IDs, how it began and the peer's reset token, from the address before
+    // as well; a client did not begin at anybody and its server stays where it is; and without connection IDs there is the address in their place.
     const cfg: connection.Config = .{};
-    for ([_]struct { bool, u8, usize }{ .{ true, 8, 6 * 70 + 1 }, .{ false, 8, 5 * 70 }, .{ false, 0, 2 * 70 } }) |x| {
+    for ([_]struct { bool, u8, usize }{ .{ true, 8, 7 * 70 + 1 }, .{ false, 8, 5 * 70 }, .{ false, 0, 2 * 70 } }) |x| {
         const c: endpoint.Config = .{ .connection = &cfg, .server = x[0], .cid_len = x[1], .max_connections = 70, .max_waiting = 1, .unix_at_zero = 0 };
         var e: Endpoint = undefined;
         try e.init(testing.allocator, &c, &@splat(1));
@@ -743,7 +743,8 @@ test "endpoint: what a connection costs its endpoint, and how often the allocato
     c.wake(h);
     try r.t.run(10 * second);
     const packets = [2]u64{ s.get(handles(s, &buf)[0]).?.stats.packets_sent - before[0], c.get(h).?.stats.packets_received - before[1] };
-    try testing.expect(packets[0] > 800 and packets[1] > 800);
+    // Datagrams of 1200 octets first, and up to 1452 after the search.
+    try testing.expect(packets[0] > 680 and packets[1] > 680);
     const moved = [2]u64{ s.count.calls - calls[0], c.count.calls - calls[1] };
     const row = @sizeOf(@typeInfo(@TypeOf(s.routes.places)).pointer.child);
     const table = (s.slots.len * @sizeOf(@typeInfo(@TypeOf(s.slots)).pointer.child) + s.cids.len + s.routes.places.len * row + s.timers.places.len * (@sizeOf(@typeInfo(@TypeOf(s.timers.items)).pointer.child) + 4)) / s.slots.len;

@@ -13,6 +13,7 @@ const token = @import("token.zig");
 const burn = @import("burn.zig");
 const connection = @import("connection.zig");
 const packet = @import("packet.zig");
+const connection_paths = @import("connection_paths.zig");
 const api = @import("sim/api.zig");
 const Watching = @import("connection_memory_test.zig").Watching;
 const Rig = @import("endpoint_rules_test.zig").Rig;
@@ -155,6 +156,34 @@ test "STACKPROBE: a new connection leaves nothing of its seed" {
         if (state == c.random_state) break;
         state +%= 0x9e3779b97f4a7c15;
     } else return error.AnotherSeed;
+}
+
+var asking: *connection.Connection = undefined;
+
+fn callMakeKey(out: *[16]u8, seed: *const [32]u8) void {
+    connection_paths.makeKey(out, seed);
+}
+
+fn callChallenge(out: *[8]u8, number: u32) void {
+    out.* = connection_paths.challenge(asking, number);
+}
+
+test "STACKPROBE: the key of the challenges and what it is made of stay where they are" {
+    try sp.skipUnlessOptimized();
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(std.time.ns_per_s);
+    asking = for (r.server().slots) |*s| {
+        if (s.c) |c| break c;
+    } else return error.NoConnection;
+    var out: [8]u8 = undefined;
+    _ = try Pcall.run("paths.challenge", callChallenge, .{ &out, @as(u32, 7) }, &.{&asking.challenge_key}, .{ .burn = false, .residue = false });
+    try testing.expectEqual(connection_paths.challenge(asking, 7), out);
+    var seed: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("quic challenge probe seed", &seed, .{});
+    var fresh: [16]u8 = undefined;
+    _ = try Pcall.run("paths.makeKey", callMakeKey, .{ &fresh, &seed }, &.{ &seed, &fresh }, .{ .burn = false, .residue = false });
 }
 
 test "endpoint: its own keys are drawn from the seed, each for itself" {

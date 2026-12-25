@@ -47,6 +47,8 @@ pub const Link = struct {
     trunc_pm: u16 = 0,
     /// Larger datagrams vanish without a word (a PMTU black hole).
     mtu: usize = 65535,
+    /// The same from a moment on.
+    narrow: ?struct { at_us: u64, mtu: usize } = null,
     ecn: EcnPath = .keep,
 };
 
@@ -61,6 +63,20 @@ pub const Profile = struct {
     blackouts: []const Window = &.{},
     /// The NAT in front of the client gets a new port or address.
     rebinds: []const Rebind = &.{},
+    copier: ?Copier = null,
+};
+
+/// Somebody on the way who sends copies of the client's datagrams from addresses of others, and is faster
+/// than the client (RFC 9000 §9.3.3).
+pub const Copier = struct {
+    /// Every so many of the client's datagrams.
+    every: u32,
+    /// Not before that, and not after this.
+    from_us: u64 = 0,
+    until_us: u64 = std.math.maxInt(u64),
+    ahead_us: u64 = 2000,
+    /// So many addresses in turn; 0: another port of the client's.
+    victims: u8 = 1,
 };
 
 pub const Kind = enum(u4) { loss, dup, reorder, flip, trunc, blackout, rebind };
@@ -100,6 +116,8 @@ const Flight = struct {
     ecn: Ecn,
     /// Client to server: the client had received something at this address when it sent it.
     after_rx: bool,
+    /// The same of the host, whatever the port.
+    host_rx: bool,
     bytes: []u8,
 };
 
@@ -125,6 +143,7 @@ pub const Arrival = struct {
     remote: Address,
     ecn: Ecn,
     after_rx: bool,
+    host_rx: bool,
 };
 
 pub const Net = struct {
@@ -141,6 +160,8 @@ pub const Net = struct {
     public: [2]Address = .{ api.address(200, 40000), api.address(201, 40001) },
     /// Has the client received anything since `public[i]` last changed?
     seen_rx: [2]bool = .{ false, false },
+    /// Has it since the host of `public[i]` last changed?
+    seen_host: [2]bool = .{ false, false },
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, profile: *const Profile, seed: u64, allow: ?[]const u64) Net {
@@ -186,6 +207,7 @@ pub const Net = struct {
         }
         n.public[0] = a;
         n.seen_rx[0] = false;
+        if (r.kind == .address) n.seen_host[0] = false;
     }
 
     fn localIndex(local: Address) ?usize {
@@ -210,12 +232,14 @@ pub const Net = struct {
         // The addresses as they are on the wire, and which client address it is.
         var src = local;
         var after_rx = false;
+        var host_rx = false;
         var path: usize = 0;
         if (node == client_node) {
             path = localIndex(local) orelse return n.stats.drop(.nobody);
             if (!api.sameAddress(remote, server_addr)) return n.stats.drop(.nobody);
             src = n.public[path];
             after_rx = n.seen_rx[path];
+            host_rx = n.seen_host[path];
         } else {
             // A server datagram goes to a public address; nobody may be behind it any more.
             path = n.publicIndex(remote) orelse return n.stats.drop(.nobody);
@@ -238,6 +262,7 @@ pub const Net = struct {
 
         const now = sim.timeNow();
         if (payload.len > link.mtu) return n.stats.drop(.mtu);
+        if (link.narrow) |x| if (now >= x.at_us and payload.len > x.mtu) return n.stats.drop(.mtu);
         for (n.profile.blackouts) |w| {
             if (now >= w.from_us and now < w.to_us and try n.apply(dir, ordinal, .blackout))
                 return n.stats.drop(.blackout);
@@ -274,7 +299,15 @@ pub const Net = struct {
         if (flip and len > 0 and try n.apply(dir, ordinal, .flip)) copy[@intCast(flip_at / 8 % len)] ^= @as(u8, 1) << @intCast(flip_at % 8);
         if (late and try n.apply(dir, ordinal, .reorder)) delay += late_by;
 
-        const flight: Flight = .{ .src = src, .dst = remote, .ecn = mark, .after_rx = after_rx, .bytes = copy };
+        const flight: Flight = .{ .src = src, .dst = remote, .ecn = mark, .after_rx = after_rx, .host_rx = host_rx, .bytes = copy };
+        if (n.profile.copier) |c| if (dir == 0 and now >= c.from_us and now <= c.until_us and ordinal % c.every == c.every - 1) {
+            var f = flight;
+            if (c.victims == 0) f.src.setPort(4444) else f.src = api.address(230 + @as(u8, @intCast(ordinal / c.every % c.victims)), 4444);
+            f.after_rx = false;
+            f.host_rx = false;
+            f.bytes = try a.dupe(u8, copy);
+            try n.launch(sim, node, f, (departure - now + delay) -| c.ahead_us);
+        };
         try n.launch(sim, node, flight, departure - now + delay);
         if (dup and try n.apply(dir, ordinal, .dup)) {
             var second = flight;
@@ -301,14 +334,15 @@ pub const Net = struct {
         const f = n.flights.items[@intCast(std.mem.readInt(u64, payload[0..8], .little))];
         if (node == server_node) {
             n.stats.delivered[0] += 1;
-            return .{ .bytes = f.bytes, .local = server_addr, .remote = f.src, .ecn = f.ecn, .after_rx = f.after_rx };
+            return .{ .bytes = f.bytes, .local = server_addr, .remote = f.src, .ecn = f.ecn, .after_rx = f.after_rx, .host_rx = f.host_rx };
         }
         const path = n.publicIndex(f.dst) orelse {
             n.stats.drop(.nobody);
             return null;
         };
         n.seen_rx[path] = true;
+        n.seen_host[path] = true;
         n.stats.delivered[1] += 1;
-        return .{ .bytes = f.bytes, .local = client_local[path], .remote = f.src, .ecn = f.ecn, .after_rx = false };
+        return .{ .bytes = f.bytes, .local = client_local[path], .remote = f.src, .ecn = f.ecn, .after_rx = false, .host_rx = false };
     }
 };

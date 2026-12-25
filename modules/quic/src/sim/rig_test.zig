@@ -426,9 +426,14 @@ test "rig: the 3x limit is exact, per client address, over what arrived there" {
     const nothing_up: net.Profile = .{ .name = "nothing up", .up = .{ .loss_pm = 1000 }, .down = .{} };
     try talk(null, .{ .answers = .{ 301, 0 } }, &nothing_up);
     // After a rebinding the new address starts from nothing.
-    const moved: net.Profile = .{ .name = "moved", .up = .{}, .down = .{}, .rebinds = &.{.{ .at_us = 50_000, .kind = .port }} };
+    const moved: net.Profile = .{ .name = "moved", .up = .{}, .down = .{}, .rebinds = &.{.{ .at_us = 50_000, .kind = .address }} };
     try talk(null, .{ .second = 100, .second_us = 60_000, .answers = .{ 300, 300 } }, &moved);
     try talk(error.Amplification, .{ .second = 100, .second_us = 60_000, .answers = .{ 200, 301 } }, &moved);
+    // Another port of a host that has heard the server is no new address before the handshake is over, one
+    // of a host that has not is.
+    const port: net.Profile = .{ .name = "port", .up = .{}, .down = .{}, .rebinds = &.{.{ .at_us = 50_000, .kind = .port }} };
+    try talk(null, .{ .second = 100, .second_us = 60_000, .answers = .{ 200, 9000 } }, &port);
+    try talk(error.Amplification, .{ .second = 100, .second_us = 60_000, .answers = .{ 0, 301 } }, &port);
 }
 
 test "rig: the calls after one input are counted exactly, and nonsense from transmit is refused" {

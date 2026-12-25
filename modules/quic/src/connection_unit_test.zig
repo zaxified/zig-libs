@@ -438,27 +438,25 @@ test "conn: a packet that does not authenticate changes counters and nothing els
     }
 }
 
-test "conn: a datagram from another address is dropped before any work" {
+test "conn: a client drops a datagram from another address before any work" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
     const d = b.d;
-    for ([_]u1{ 0, 1 }) |to| {
-        const c = d.ends[to].c;
-        const bytes = try d.forge(to ^ 1, &.{.ping}, .{ .pad_to = 60 });
-        const copy = try testing.allocator.dupe(u8, bytes);
-        defer testing.allocator.free(copy);
-        var other = c.path.remote;
-        other.ip4.port += 1;
-        const before: State = .of(c);
-        const credit = c.path.received;
-        c.receive(d.now, .{ .local = c.path.local, .remote = other, .bytes = bytes });
-        try testing.expectEqual(before, State.of(c));
-        try testing.expectEqual(credit, c.path.received);
-        try testing.expectEqual(@as(u64, 1), c.stats.dropped_address);
-        try testing.expect(c.transmit(d.now, &d.out, 1) == null);
-        // Not even decrypted.
-        try testing.expectEqualSlices(u8, copy, bytes);
-    }
+    const c = d.client();
+    const bytes = try d.forge(1, &.{.ping}, .{ .pad_to = 60 });
+    const copy = try testing.allocator.dupe(u8, bytes);
+    defer testing.allocator.free(copy);
+    var other = c.path.remote;
+    other.ip4.port += 1;
+    const before: State = .of(c);
+    const credit = c.path.received;
+    c.receive(d.now, .{ .local = c.path.local, .remote = other, .bytes = bytes });
+    try testing.expectEqual(before, State.of(c));
+    try testing.expectEqual(credit, c.path.received);
+    try testing.expectEqual(@as(u64, 1), c.stats.dropped_address);
+    try testing.expect(c.transmit(d.now, &d.out, 1) == null);
+    // Not even decrypted.
+    try testing.expectEqualSlices(u8, copy, bytes);
 }
 
 // ── faults ──────────────────────────────────────────────────────────────────
@@ -702,7 +700,7 @@ test "conn: transport parameters that do not match the packets" {
         try testing.expectEqual(case.code, b.d.fault(side));
         if (case.code != null) continue;
         try testing.expectEqual(@as(u64, 5000 * ms), c.idle_timeout);
-        try testing.expectEqual(@as(u16, if (case.side == .client) 1300 else 1200), c.max_datagram);
+        try testing.expectEqual(@as(u16, if (case.side == .client) 1300 else 1200), c.largest);
         try testing.expectEqual(@as(u62, 3), c.peer_active_cids);
         if (case.side == .client) try testing.expect(c.remote_ids.isResetToken(&@splat(8)));
         try testing.expectEqual(i == 7, c.remote_ids.slots[1].used);
@@ -720,7 +718,7 @@ test "conn: one PATH_RESPONSE, for the newest PATH_CHALLENGE, in a full datagram
     try d.attack(0, &many, .{});
     try testing.expectEqual(@as(usize, 1), try d.send(1));
     try testing.expectEqual(@as(usize, 1200), d.queue[0].items[0].bytes.len);
-    try testing.expect(d.server().path_response == null);
+    try testing.expect(d.server().path.answer == null);
     const c = d.client();
     try d.deliver(0);
     // A client that challenged nobody: the answer is a glitch there.

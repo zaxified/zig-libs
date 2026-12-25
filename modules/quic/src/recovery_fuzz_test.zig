@@ -59,6 +59,8 @@ fn number(src: anytype, comptime T: type) T {
 
 const World = struct {
     r: check.Recovery,
+    /// What a path that was left has.
+    kept: @import("recovery_path.zig").Path = undefined,
     l: check.Ledger,
     failing: std.testing.FailingAllocator,
     now: u64 = 1000 * ms,
@@ -292,11 +294,11 @@ const World = struct {
             3 => w.r.setAmplificationBlocked(w.now, src.index(3) == 0),
             4 => w.r.setMaxDatagram(w.now, src.value(u16)),
             5 => {
-                const i = w.r.openPath();
-                if (w.r.paths[i].in_flight != 0) return error.NewPathInUse;
+                if (w.r.other == null) w.r.leavePath(w.now, &w.kept) else w.r.replacePath(w.now);
+                if (w.r.current.in_flight != 0) return error.NewPathInUse;
                 mark(.path_given_up);
             },
-            6 => w.r.usePath(w.now, src.valueRangeAtMost(u1, 0, 1)),
+            6 => if (src.index(2) == 0) w.r.forgetPath() else if (w.r.other != null) w.r.returnToPath(w.now),
             7 => if (src.index(2) == 0) w.r.handshakeKeysInstalled(w.now) else w.r.handshakeConfirmed(w.now),
             // They come with the handshake.
             else => if (!w.r.confirmed) w.r.setPeerParameters(number(src, u64), src.valueRangeAtMost(u5, 0, 20)),
@@ -361,7 +363,7 @@ fn fuzzRecovery(comptime Source: type, src: *Source, gpa: std.mem.Allocator) !vo
     }
     for ([_]Space{ .initial, .handshake, .application }) |s| try w.r.discardSpace(w.failing.allocator(), w.now, s, &w.l);
     try check.invariants(&w.r, &w.l);
-    for (&w.r.paths) |*p| if (p.in_flight != 0) return error.SomethingLeft;
+    if (w.r.current.in_flight != 0 or (w.r.other != null and w.kept.in_flight != 0)) return error.SomethingLeft;
 }
 
 fn smithRecovery(_: void, smith: *std.testing.Smith) !void {

@@ -172,6 +172,88 @@ fn underWay(r: *const ids.Remote) usize {
     return n;
 }
 
+test "remote connection IDs: one given up out of order stays given up" {
+    var r: ids.Remote = .init(&cid8(0));
+    var buf: [ids.max_retiring]u62 = undefined;
+    for (1..4) |i| try testing.expectEqual(@as(?TransportError, null), new(&r, @intCast(i), 0, @intCast(i), @intCast(i)));
+    // Path by path, and number 0 is kept for the first one.
+    try testing.expectEqual(@as(?u62, 1), r.spare());
+    try testing.expect(r.use(1) and !r.use(9));
+    try testing.expectEqualStrings(cid8(1).slice(), r.cid().slice());
+    try testing.expect(r.isResetToken(&token(1)));
+    try testing.expectEqual(@as(?u62, 2), r.spare());
+    try testing.expect(r.use(2) and r.giveUp(1));
+    try testing.expect(!r.isResetToken(&token(1)) and r.isResetToken(&token(2)));
+    try testing.expectEqualSlices(u62, &.{1}, owedNow(&r, &buf));
+    r.acked(1);
+    // The peer took the frame for lost and sends it again: no fifth one, no second retirement.
+    const before = r;
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 1, 0, 1, 1));
+    try testing.expectEqualDeep(before, r);
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 4, 0, 4, 4));
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 1, 0, 1, 1));
+    // 0 goes too: now one number says it all.
+    try testing.expect(r.retired_below == 0 and r.gone_count == 1);
+    try testing.expect(r.giveUp(0));
+    try testing.expect(r.retired_below == 2 and r.gone_count == 0);
+    // Given up twice is given up.
+    try testing.expect(r.giveUp(0));
+    // Retire Prior To goes over what was remembered.
+    try testing.expect(r.use(4) and r.giveUp(2) and r.retired_below == 3);
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 5, 0, 5, 5));
+    try testing.expect(r.use(5) and r.giveUp(4));
+    try testing.expect(r.retired_below == 3 and r.gone_count == 1);
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 6, 4, 6, 6));
+    try testing.expect(r.retired_below == 5 and r.gone_count == 0);
+    try testing.expectEqualStrings(cid8(5).slice(), r.cid().slice());
+}
+
+test "remote connection IDs: none for a new path while there is no room to give up those in use" {
+    // A peer that never acknowledges a retirement.
+    var r: ids.Remote = .init(&cid8(0));
+    var seq: u62 = 0;
+    var paths: usize = 0;
+    while (true) : (paths += 1) {
+        try testing.expectEqual(@as(?TransportError, null), new(&r, seq + 1, 0, @intCast(seq + 1), 1));
+        const next = r.spare() orelse break;
+        try testing.expect(r.use(next) and r.giveUp(seq));
+        seq = next;
+    }
+    // One more path would have two in use.
+    try testing.expectEqual(ids.max_retiring - 1, paths);
+    r.acked(0);
+    try testing.expectEqual(@as(?u62, seq + 1), r.spare());
+
+    // One that keeps number 0 with its first path and has others retired: they are remembered one by one.
+    var q: ids.Remote = .init(&cid8(0));
+    paths = 0;
+    while (true) : (paths += 1) {
+        const n: u62 = @intCast(paths + 1);
+        try testing.expectEqual(@as(?TransportError, null), new(&q, n, 0, @intCast(n), 1));
+        const next = q.spare() orelse break;
+        try testing.expect(q.use(next) and q.use(0) and q.giveUp(next));
+        q.acked(next);
+    }
+    try testing.expect(paths == ids.max_gone - 1 and q.gone_count == ids.max_gone - 1);
+    for (1..ids.max_gone) |n| try testing.expectEqual(@as(?TransportError, null), new(&q, @intCast(n), 0, @intCast(n), 1));
+}
+
+test "remote connection IDs: when the one in use is retired, not the one of another path takes its place" {
+    var r: ids.Remote = .init(&cid8(0));
+    for (1..4) |i| try testing.expectEqual(@as(?TransportError, null), new(&r, @intCast(i), 0, @intCast(i), @intCast(i)));
+    // 2 is kept by a path that was left, 1 is in use.
+    try testing.expect(r.use(2) and r.use(1));
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 4, 2, 4, 4));
+    try testing.expectEqualStrings(cid8(3).slice(), r.cid().slice());
+    // A number that was retired already brings nothing, and only the other path's is left.
+    try testing.expect(r.use(4) and r.use(3));
+    try testing.expectEqual(@as(?TransportError, null), new(&r, 1, 0, 1, 1));
+    try testing.expectEqual(@as(?TransportError, null), r.onNew(&.{ .sequence = 1, .retire_prior_to = 1, .cid = cid8(1).slice(), .reset_token = token(1) }));
+    try testing.expectEqualStrings(cid8(3).slice(), r.cid().slice());
+    try testing.expectEqual(@as(?TransportError, null), r.onNew(&.{ .sequence = 4, .retire_prior_to = 4, .cid = cid8(4).slice(), .reset_token = token(4) }));
+    try testing.expectEqualStrings(cid8(4).slice(), r.cid().slice());
+}
+
 test "remote connection IDs: eight retirements under way, and four kept" {
     var r: ids.Remote = .init(&cid8(0));
     // Number 100 makes everything below late.

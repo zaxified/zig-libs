@@ -241,14 +241,17 @@ dropped.
   without a wait; tasks that post tasks while `deinit` runs them; a socket that breaks, also of a worker that waits for the
   others already; a worker that may not wait any more, with a full socket and without; what clients sent is searched in every block given back.
 - **A private network namespace**: a full socket (a slow `tbf` queue: loopback itself never fills a send buffer), loss and
-  reordering by `netem`. These skip by name where namespaces are not permitted.
-- **Foreign implementations** (`zig build interop-quicio`): 50 cases against quic-go v0.60.0 and ngtcp2 (wolfSSL, its
+  reordering by `netem`, a `Config.max_datagram` above the MTU (its probes are lost, the connection works), an MTU of
+  exactly the 1228 octets that QUIC needs, and one below it. These skip by name where namespaces are not permitted.
+- **Foreign implementations** (`zig build interop-quicio`): 54 cases against quic-go v0.60.0 and ngtcp2 (wolfSSL, its
   interop image by digest), our side as server and as client: handshake, transfer over IPv4 and IPv6, 10 MB, Retry,
   resumption, 0-RTT, a key update that we begin (before the hundredth packet, where quic-go would) and one that the peer
   begins, a ticket that comes three seconds after our client began, and 0-RTT with it (wolfSSL refuses the session if the
-  age is wrong by that much; Go does not look), 30 connections, QUIC v2, ChaCha20-Poly1305, and a relay that loses,
-  doubles, swaps and damages datagrams. Not covered: ChaCha20 with a quic-go server (Go gives its user no choice), the change of
-  version inside a handshake (RFC 9368, not in `quic`), migration and rebinding (not in `quic` yet).
+  age is wrong by that much; Go does not look), 30 connections, QUIC v2, ChaCha20-Poly1305, a relay that loses,
+  doubles, swaps and damages datagrams, and one that gives the client another port about every
+  fifty (three times with a quic-go server: v0.60.0 spends one of our connection IDs on each move and does not retire it,
+  so it cannot follow a fourth). Not covered: ChaCha20 with a quic-go server (Go gives its user no choice), the change of
+  version inside a handshake (RFC 9368, not in `quic`), a client that moves to another address by itself.
 - **The QUIC interop runner**: `tools/runner/` builds an endpoint for it, whose program ran as both ends in one
   container. The runner itself, with its simulator, has not been run: it wants `docker compose` and `NET_ADMIN`.
 

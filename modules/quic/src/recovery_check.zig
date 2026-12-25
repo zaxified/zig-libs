@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const recovery = @import("recovery.zig");
+const recovery_path = @import("recovery_path.zig");
 const Instant = @import("types.zig").Instant;
 
 /// The record is the ordinal of the packet in `Ledger.fates`.
@@ -79,6 +80,8 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
                 // What bounds the work of an ACK: nothing old stays.
                 if (!e.flags.settled and e.pn < l and l - e.pn > recovery.packet_threshold + 4) return error.OldEntryKept;
             }
+            // Nobody has the path it names.
+            if (e.flags.path != r.active and r.other == null) return error.PathOfNobody;
             if (e.flags.settled) continue;
             flying += 1;
             if (ledger.fates.items[@intCast(e.record.id)] != .flying) return error.SettledPacketInTable;
@@ -93,24 +96,30 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
         eliciting_total += eliciting + @intFromBool(s.held);
     }
     if (flying != ledger.fates.items.len - ledger.count(.acked) - ledger.count(.lost) - ledger.count(.dropped)) return error.PacketMissing;
-    for (&r.paths, in_flight) |*p, n| {
+    const both: [2]?*const recovery_path.Path = if (r.active == 0) .{ &r.current, r.other } else .{ r.other, &r.current };
+    for (both, in_flight) |maybe, n| {
+        const p = maybe orelse {
+            if (n != 0) return error.InFlightNowhere;
+            continue;
+        };
         if (p.in_flight != n) return error.BytesInFlight;
         const window = p.congestion.window();
         if (window < 2 * @as(u64, p.max_datagram) or window > @import("congestion.zig").max_window) return error.WindowOutOfRange;
         if (p.pacer.tokens > p.pacer.capacity) return error.PacerOverfull;
     }
     // Nothing in flight: no acknowledgment will come, so the sender must not wait for one.
-    for (0..2) |i| {
-        if (r.paths[i].in_flight != 0) continue;
+    for (both) |maybe| {
+        const p = maybe orelse continue;
+        if (p.in_flight != 0) continue;
         var copy = r.*;
-        copy.active = @intCast(i);
-        if (copy.mayTransmit(r.paths[i].last_sent) == .congested) return error.CongestedWithNothingInFlight;
+        copy.current = p.*;
+        if (copy.mayTransmit(p.last_sent) == .congested) return error.CongestedWithNothingInFlight;
     }
     if (r.timer) |t| {
         const nothing = switch (t.kind) {
             .loss => flying == 0,
             .probe => eliciting_total == 0,
-            .unblock => r.peer_validated,
+            .unblock => r.peer_validated and !r.patient,
         };
         if (nothing) return error.TimerForNothing;
         if (t.kind != .loss and r.amplification_blocked) return error.TimerWhileBlocked;
@@ -140,7 +149,7 @@ pub const Subject = struct {
     pub fn plain(gpa: std.mem.Allocator) Subject {
         var s: Subject = .init(gpa, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
         s.r.spaces[2].skips = null;
-        s.r.paths[0].ecn.state = .failed;
+        s.r.current.ecn.state = .failed;
         s.r.handshakeConfirmed(s.now);
         return s;
     }
@@ -150,7 +159,7 @@ pub const Subject = struct {
         s.l.deinit();
     }
 
-    pub const Kind = struct { size: u16 = 1200, eliciting: bool = true, in_flight: bool = true, acked: ?u62 = null, zero_rtt: bool = false, mtu_probe: bool = false, path: ?u1 = null, ecn: ?@import("types.zig").Ecn = null };
+    pub const Kind = struct { size: u16 = 1200, eliciting: bool = true, in_flight: bool = true, acked: ?u62 = null, zero_rtt: bool = false, mtu_probe: bool = false, ecn: ?@import("types.zig").Ecn = null };
 
     pub fn send(s: *Subject, space: recovery.Space, k: Kind) !u62 {
         const pn = try s.r.nextPacketNumber(space);
@@ -165,7 +174,6 @@ pub const Subject = struct {
             .zero_rtt = k.zero_rtt,
             .mtu_probe = k.mtu_probe,
             .record = if (tracked) try s.l.add() else .{ .id = std.math.maxInt(u64) },
-            .path = k.path,
         });
         try invariants(&s.r, &s.l);
         return pn;

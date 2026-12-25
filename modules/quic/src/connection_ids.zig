@@ -15,6 +15,8 @@ pub const max_local = 4;
 pub const max_remote = 4;
 /// RETIRE_CONNECTION_ID frames not yet acknowledged.
 pub const max_retiring = 8;
+/// Numbers of the peer retired before a lower one was.
+pub const max_gone = 8;
 
 pub const Local = struct {
     slots: [max_local]Slot = @splat(.{}),
@@ -113,8 +115,12 @@ pub const Remote = struct {
     slots: [max_remote]Slot = @splat(.{}),
     /// The one in use.
     current: u8 = 0,
-    /// Everything below was retired.
+    /// Everything below was retired, or is as soon as it comes.
     retired_below: u62 = 0,
+    /// What was retired above that: a path gives its own up whatever its number. A NEW_CONNECTION_ID
+    /// that comes again for one of these is nothing new (RFC 9000 §19.15).
+    gone: [max_gone]u62 = undefined,
+    gone_count: u8 = 0,
     retiring: [max_retiring]Retiring = @splat(.{}),
 
     const Slot = struct {
@@ -138,6 +144,11 @@ pub const Remote = struct {
         return &r.slots[r.current].cid;
     }
 
+    pub fn cidOf(r: *const Remote, seq: u62) ?*const Cid {
+        for (&r.slots) |*s| if (s.used and s.seq == seq) return &s.cid;
+        return null;
+    }
+
     /// The one with sequence number 0 while it is there: the Source Connection ID of the handshake.
     pub fn first(r: *Remote) ?*Slot {
         for (&r.slots) |*s| if (s.used and s.seq == 0) return s;
@@ -158,7 +169,7 @@ pub const Remote = struct {
                 } else s.token = f.reset_token;
             }
         };
-        r.retired_below = @max(r.retired_below, f.retire_prior_to);
+        r.raise(f.retire_prior_to);
         const moves = r.slots[r.current].seq < r.retired_below;
         for (&r.slots) |*s| if (s.used and s.seq < r.retired_below) {
             s.used = false;
@@ -167,8 +178,8 @@ pub const Remote = struct {
         if (f.sequence < r.retired_below) {
             if (!r.retire(f.sequence)) return .connection_id_limit_error;
         } else known: {
-            // A slot not in use has a number below, or 0.
-            for (&r.slots) |*s| if (s.seq == f.sequence) break :known;
+            for (&r.slots) |*s| if (s.used and s.seq == f.sequence) break :known;
+            for (r.gone[0..r.gone_count]) |seq| if (seq == f.sequence) break :known;
             for (&r.slots) |*s| if (!s.used) {
                 s.* = .{ .used = true, .seq = f.sequence, .cid = new, .token = f.reset_token };
                 break :known;
@@ -176,15 +187,91 @@ pub const Remote = struct {
             return .connection_id_limit_error;
         }
         if (moves) {
-            var best: ?u8 = null;
-            for (&r.slots, 0..) |*s, i| {
-                if (s.used and (best == null or s.seq < r.slots[best.?].seq)) best = @intCast(i);
-            }
-            // Everything was retired and nothing given for it.
-            r.current = best orelse return .protocol_violation;
+            // One in use belongs to another path; it is better than none.
+            r.current = r.lowest(false) orelse r.lowest(true) orelse
+                // Everything was retired and nothing given for it.
+                return .protocol_violation;
             r.slots[r.current].addressed = true;
         }
         return null;
+    }
+
+    /// The lowest one, among those that packets went to already or among the others.
+    fn lowest(r: *const Remote, addressed: bool) ?u8 {
+        var best: ?u8 = null;
+        for (&r.slots, 0..) |*s, i| {
+            if (s.used and s.addressed == addressed and (best == null or s.seq < r.slots[best.?].seq)) best = @intCast(i);
+        }
+        return best;
+    }
+
+    /// One that no packet went to yet, for another path (RFC 9000 §9.5): its number, null if the peer
+    /// has given none. Null as well while so many are being retired that there would be no room to
+    /// give up all those in use. It is `use` that takes it.
+    pub fn spare(r: *const Remote) ?u62 {
+        var in_use: usize = 1;
+        for (&r.slots) |*s| in_use += @intFromBool(s.used and s.addressed);
+        var under_way: usize = 0;
+        for (&r.retiring) |*x| under_way += @intFromBool(x.state != .free);
+        if (r.gone_count + in_use > max_gone or under_way + in_use > max_retiring) return null;
+        return r.slots[r.lowest(false) orelse return null].seq;
+    }
+
+    /// The number the path in use should go on with, so that what was given up can be forgotten: those numbers are
+    /// remembered until every lower one has gone too, and the lowest is often the one in use, which nothing else ever
+    /// retires. Null while there is room for all in use, and while it cannot be: the peer has given no unused one, or
+    /// has not acknowledged so many retirements that a `retire_prior_to` of its might find no place for its own.
+    pub fn renewal(r: *const Remote) ?u62 {
+        if (r.gone_count + max_remote < max_gone or r.gone_count == max_gone) return null;
+        var under_way: usize = 0;
+        for (&r.retiring) |*x| under_way += @intFromBool(x.state != .free);
+        if (under_way + max_remote >= max_retiring) return null;
+        return r.slots[r.lowest(false) orelse return null].seq;
+    }
+
+    /// Packets go to the one with this number from now on. False: it is not there (any more).
+    pub fn use(r: *Remote, seq: u62) bool {
+        for (&r.slots, 0..) |*s, i| if (s.used and s.seq == seq) {
+            r.current = @intCast(i);
+            s.addressed = true;
+            return true;
+        };
+        return false;
+    }
+
+    /// The path that used `seq` is over. Not for the one in use now. False: there is no room to
+    /// remember it, because the peer acknowledges nothing.
+    pub fn giveUp(r: *Remote, seq: u62) bool {
+        for (&r.slots) |*s| if (s.used and s.seq == seq) {
+            std.debug.assert(s != &r.slots[r.current]);
+            // The lowest one needs no place.
+            const lowest_of_all = seq == r.retired_below;
+            if ((!lowest_of_all and r.gone_count == max_gone) or !r.retire(seq)) return false;
+            s.used = false;
+            if (!lowest_of_all) {
+                r.gone[r.gone_count] = seq;
+                r.gone_count += 1;
+            }
+            r.raise(if (lowest_of_all) seq +| 1 else r.retired_below);
+            return true;
+        };
+        return true;
+    }
+
+    /// `retired_below` is at least `to`, and past every number in `gone` that follows it.
+    fn raise(r: *Remote, to: u62) void {
+        r.retired_below = @max(r.retired_below, to);
+        var i: usize = 0;
+        while (i < r.gone_count) {
+            if (r.gone[i] > r.retired_below) {
+                i += 1;
+                continue;
+            }
+            if (r.gone[i] == r.retired_below) r.retired_below +|= 1;
+            r.gone_count -= 1;
+            r.gone[i] = r.gone[r.gone_count];
+            i = 0;
+        }
     }
 
     /// RETIRE_CONNECTION_ID is owed for `seq`, once. False: more are under way than a ring holds.

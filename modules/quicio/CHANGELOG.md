@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — BEHAVIOURAL, by `quic`: a `Config.max_datagram` above the MTU does not fail the connection any more, the
+  probes of that size are lost and it goes on with smaller ones. Tests with an MTU of 1500, 1228 and 1227 octets;
+  `zig build interop-quicio` has a case in which the port of the client changes again and again.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests for what the second set of mutants survived: wakes and the turn at
   a stop of connections that rest, a worker that breaks with connections held and one peer out of reach, buffer sizes; the keys in memory after the end.
 - **2026-12-25** — **Fix** (before its first release): a group on port 0 with several workers could get the port of another

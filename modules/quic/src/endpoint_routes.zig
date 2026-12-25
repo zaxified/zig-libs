@@ -17,7 +17,7 @@ const types = @import("types.zig");
 const Address = types.Address;
 
 /// What a row of a slot is.
-pub const Row = enum(u3) {
+pub const Row = enum(u4) {
     /// A connection ID of ours.
     own0,
     own1,
@@ -29,13 +29,15 @@ pub const Row = enum(u3) {
     reset,
     /// Client without connection IDs: the server's address.
     address,
+    /// As `reset`, of the address the peer had before, while the new one is not proved.
+    reset_before,
     /// As `first`, of a client nobody has decided about yet. `slot` counts those.
     waiting,
 };
 
 pub const Ref = packed struct(u32) {
     row: Row,
-    slot: u29,
+    slot: u28,
 
     fn eql(a: Ref, b: Ref) bool {
         return @as(u32, @bitCast(a)) == @as(u32, @bitCast(b));
@@ -63,7 +65,7 @@ pub const Routes = struct {
     key: keyedhash.Key,
 
     const Place = struct { hash: u32, ref: Ref };
-    const empty: Place = .{ .hash = 0, .ref = .{ .row = .waiting, .slot = std.math.maxInt(u29) } };
+    const empty: Place = .{ .hash = 0, .ref = .{ .row = .waiting, .slot = std.math.maxInt(u28) } };
 
     /// Room for `rows`, with a quarter of the places left free at least.
     pub fn init(gpa: Allocator, rows: usize, key: keyedhash.Key) error{OutOfMemory}!Routes {

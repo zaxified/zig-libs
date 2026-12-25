@@ -17,7 +17,9 @@ const transport_params = @import("transport_params.zig");
 const keys_mod = @import("keys.zig");
 const handshake = @import("handshake.zig");
 const connection = @import("connection.zig");
+const paths = @import("connection_paths.zig");
 const TransportError = @import("error_code.zig").TransportError;
+const mtu = @import("connection_mtu.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 const Space = @import("recovery.zig").Space;
@@ -30,33 +32,36 @@ const crypto_frame = 0x06;
 /// A stateless reset is at least that long (RFC 9000 §10.3).
 const min_reset_len = 21;
 
-/// Is this datagram from the peer? Until there is path validation, only the address the connection
-/// began with is: a datagram from another one is dropped before any work, so a NAT that gives the
-/// peer a new address ends the connection. Migration changes it here.
-fn fromPeer(c: *const Connection, d: *const connection.Datagram) bool {
-    return c.path.remote.eql(&d.remote);
-}
-
 pub fn receive(c: *Connection, d: *const connection.Datagram) void {
-    if (!fromPeer(c, d)) {
-        c.stats.dropped_address += 1;
-        return;
+    // Null: it comes from the address in use.
+    var from: ?*const connection.Datagram = null;
+    if (!c.path.remote.eql(&d.remote)) {
+        @branchHint(.unlikely);
+        if (!paths.admit(c, d)) {
+            c.stats.dropped_address += 1;
+            return;
+        }
+        from = d;
     }
     if (c.state == .finished) return;
     c.stats.datagrams_received += 1;
     c.stats.octets_received += d.bytes.len;
-    c.path.received +|= d.bytes.len;
+    if (from == null) c.path.received +|= d.bytes.len;
     if (c.state == .draining) return;
-    if (c.refuse_early) c.stats.dropped_early += dropEarly(c);
+    if (c.refuse_early and from == null) c.stats.dropped_early += dropEarly(c);
 
     // Taking protection off changes octets, so what may be a reset token is put aside first.
-    const tail: ?[16]u8 = if (d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0) d.bytes[d.bytes.len - 16 ..][0..16].* else null;
+    const tail: ?[16]u8 = if (d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0 and (from == null or paths.isFallback(c, &d.remote))) d.bytes[d.bytes.len - 16 ..][0..16].* else null;
 
     var authentic = false;
     var w: packet.Walker = .init(d.bytes, .{ .short_dcid_len = c.local_ids.len, .grease_bit = c.config.grease });
     while (w.next()) |p| {
-        switch (onPacket(c, &p, d.ecn, d.bytes.len)) {
-            .authentic => authentic = true,
+        switch (onPacketFrom(c, &p, d.ecn, d.bytes.len, from)) {
+            .authentic => {
+                authentic = true;
+                // The connection may have followed it.
+                if (from != null and c.path.remote.eql(&d.remote)) from = null;
+            },
             .refused => {},
             .drop_rest => break,
         }
@@ -65,13 +70,22 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     if (!authentic) if (tail) |*token| if (c.remote_ids.isResetToken(token)) {
         return c.drain(if (c.state == .closing) null else .stateless_reset);
     };
+    if (from != null and !authentic) c.stats.dropped_address += 1;
+    // From elsewhere it had to be authentic first: anybody can send there.
+    if (c.refuse_early and authentic) c.stats.dropped_early += dropEarly(c);
     replay(c);
-    if (!c.isOver()) c.recovery.setAmplificationBlocked(c.now, false);
+    if (from == null and !c.isOver()) c.recovery.setAmplificationBlocked(c.now, false);
 }
 
 const Verdict = enum { authentic, refused, drop_rest };
 
+/// One that was kept: where it came from is not known any more, and moves nothing.
 fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize) Verdict {
+    return onPacketFrom(c, p, ecn, datagram_len, null);
+}
+
+/// `from`: the datagram, if it does not come from the address in use.
+fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize, from: ?*const connection.Datagram) Verdict {
     const level: Level, const space: Space, const kind: rules.PacketType = switch (p.*) {
         .initial => .{ .initial, .initial, .initial },
         .handshake => .{ .handshake, .handshake, .handshake },
@@ -122,9 +136,12 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
         .retry, .version_negotiation, .unknown_version => unreachable, // unreachable: returned above
     };
 
-    const o = c.keys.open(level, bytes, pn_offset, c.recovery.largestReceived(space)) catch |err| switch (err) {
+    const largest = c.recovery.largestReceived(space);
+    const o = c.keys.open(level, bytes, pn_offset, largest) catch |err| switch (err) {
         error.NoKeys => {
-            if (!keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
+            // Anybody can send that from any address, and the places are few: only for the address in use.
+            // Another one is counted in `receive`.
+            if (from == null and !keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
             return .refused;
         },
         error.Refused => {
@@ -170,8 +187,8 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
             if (c.early_until == null and c.keys.has(.read, .early)) c.early_until = c.now +| 3 * c.recovery.probeTimeout();
         },
         .handshake => if (c.side == .server) {
-            // §8.1: only who received our Initial can protect this one. RFC 9001 §4.9.1.
-            c.path.validated = true;
+            paths.onHandshakePacket(c, from);
+            // RFC 9001 §4.9.1.
             c.discard(.initial);
         },
         .initial => if (!c.remote_known) {
@@ -184,6 +201,9 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
     }
 
     var eliciting = false;
+    // Of a packet from another address: only frames that move nobody, and what it asks there.
+    var probing = true;
+    var question: ?[8]u8 = null;
     var it: frame.Iterator = .init(o.payload);
     while (it.next() catch |err| {
         c.fail(frame.code(err), it.frameType());
@@ -194,12 +214,28 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
             return .authentic;
         }
         eliciting = eliciting or rules.ackEliciting(f);
+        if (from != null) {
+            @branchHint(.unlikely);
+            probing = probing and rules.probing(f);
+            if (f == .path_challenge) {
+                question = f.path_challenge;
+                continue;
+            }
+        }
         onFrame(c, &f, it.frameType(), level, used);
         if (c.isOver()) return .authentic;
     }
     // Recorded after its frames, so that nothing is acknowledged that was not processed. This cannot
     // fail; `.discarded` when a frame ended the space.
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);
+    if (from) |d| {
+        @branchHint(.unlikely);
+        // RFC 9000 §9.3. Not a 0-RTT packet: another one follows, with something newer.
+        const moves = !probing and level != .early and (largest == null or o.pn > largest.?);
+        paths.elsewhere(c, d, moves, used, question);
+    } else if (used) |seq| if (largest == null or o.pn > largest.?) {
+        c.path.ours = seq;
+    };
     c.glitches(c.streams.takeTinyFragments());
     // RFC 9001 §4.1.2: for a server the end of the handshake is the confirmation as well.
     if (c.side == .server) c.confirm();
@@ -344,6 +380,7 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
                 error.ProtocolViolation => .protocol_violation,
                 error.OutOfMemory => .internal_error,
             }, frame_type);
+            mtu.settle(c, 0);
         },
         .crypto => |x| onCrypto(c, level, x.offset, x.data),
         .stream, .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {
@@ -358,14 +395,18 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
             c.received_token = copy;
             c.notices.new_token = true;
         },
-        .new_connection_id => |*x| if (c.remote_ids.onNew(x)) |code| c.fail(code, frame_type),
+        .new_connection_id => |*x| {
+            const before = c.remote_ids.slots[c.remote_ids.current].seq;
+            if (c.remote_ids.onNew(x)) |code| return c.fail(code, frame_type);
+            if (x.retire_prior_to != 0) paths.idsChanged(c, before);
+            paths.renew(c);
+        },
         .retire_connection_id => |seq| {
             if (c.local_ids.retire(seq, used) catch return c.fail(.protocol_violation, frame_type)) countRetirement(c);
         },
         // The newest one only: a peer that sends more than we answer gets fewer answers.
-        .path_challenge => |data| c.path_response = data,
-        // We challenge nobody yet.
-        .path_response => c.glitches(1),
+        .path_challenge => |data| c.path.answer = data,
+        .path_response => |*data| if (!paths.onResponse(c, data)) c.glitches(1),
         .connection_close => |x| c.drain(.{ .peer = .{
             .space = .transport,
             .code = @backingInt(x.code),
@@ -477,10 +518,7 @@ pub const Sink = struct {
         }
         // `parse` holds both to what recovery takes.
         c.recovery.setPeerParameters(@as(u64, p.max_ack_delay_ms) * ms, @intCast(p.ack_delay_exponent));
-        if (p.max_udp_payload_size < c.max_datagram) {
-            c.max_datagram = @intCast(p.max_udp_payload_size);
-            c.recovery.setMaxDatagram(c.now, c.max_datagram);
-        }
+        mtu.limit(c, p.max_udp_payload_size);
         if (p.stateless_reset_token) |t| if (c.remote_ids.first()) |slot| {
             slot.token = t;
         };

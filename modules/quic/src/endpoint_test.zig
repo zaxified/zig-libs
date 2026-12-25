@@ -70,6 +70,9 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     const n: u32 = if (random.uintLessThan(u8, 40) == 0) 100 + random.uintLessThan(u32, 200) else 1 + random.uintLessThan(u32, 24);
     const streams: @FieldType(quic.connection.Config, "streams") = .{ .max_data = 60_000, .max_data_window = 120_000, .stream_data_bidi_local = 30_000, .stream_data_bidi_remote = 30_000, .send_stream_cap = 30_000, .send_conn_cap = 60_000 };
     const tight = random.uintLessThan(u8, 3) == 0;
+    // Its own dice, so that the towns stay what they were.
+    var more: std.Random.DefaultPrng = .init(~seed);
+    const rebind = Pick.of(more.random(), u64, &.{ 0, 0, 100 * ms, 700 * ms, 4000 * ms });
     try t.init(testing.allocator, w, .{
         .seed = seed,
         .workers = Pick.of(random, u8, &.{ 1, 1, 2, 3, 8 }),
@@ -87,7 +90,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         },
         .client = .{ .connection = undefined, .server = false, .max_connections = 400, .cid_len = Pick.of(random, u8, &.{ 8, 8, 9, 20 }), .unix_at_zero = 0 },
         .server_connection = .{ .streams = streams, .idle_timeout_ms = 20_000 },
-        .client_connection = .{ .streams = streams, .idle_timeout_ms = 20_000 },
+        .client_connection = .{ .streams = streams, .idle_timeout_ms = 20_000, .keep_alive_ms = if (rebind == 0) 0 else 1000 },
         .jitter = Pick.of(random, u64, &.{ 0, 0, 100_000, 5 * ms }),
         .loss = Pick.of(random, u16, &.{ 0, 0, 20, 100 }),
         .dup = Pick.of(random, u16, &.{ 0, 30 }),
@@ -95,6 +98,8 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         .full = Pick.of(random, u16, &.{ 0, 0, 50 }),
         .early = random.uintLessThan(u8, 3) == 0,
         .steered = random.uintLessThan(u8, 4) != 0,
+        .rebind = rebind,
+        .mtu = Pick.of(more.random(), usize, &.{ 65535, 1452, 1400, 1200 }),
         .wide = Pick.of(random, u16, &.{ 0, 500, 1000 }),
         .keeps_batch = random.boolean(),
         .minds_timers = random.boolean(),
@@ -120,20 +125,31 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     sums.connections += n;
     for (std.enums.values(town.End)) |end| sums.ends[@backingInt(end)] += t.count(end);
     errdefer {
-        std.debug.print("{d} connections, tight {}, options {any}\n", .{ n, tight, .{ t.o.workers, t.o.clients, t.o.steered, t.o.loss, t.o.jitter, t.o.late, t.o.full, t.o.early } });
+        std.debug.print("{d} connections, tight {}, options {any}\n", .{ n, tight, .{ t.o.workers, t.o.clients, t.o.steered, t.o.loss, t.o.jitter, t.o.late, t.o.full, t.o.early, t.o.rebind } });
         for (std.enums.values(town.End)) |end| std.debug.print("{t} {d}  ", .{ end, t.count(end) });
+        for (t.ends.items, 0..) |end, k| if (end != .done and n < 30) std.debug.print("\nclient {d}: {t}", .{ k, end });
         for (t.workers) |*x| std.debug.print("\n{any}", .{x.e.stats()});
         std.debug.print("\n", .{});
     }
-    if (t.count(.running) + t.count(.bad_token) + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
-    if (!tight and t.count(.done) != n and t.o.loss != 100) return error.NotAllDone;
+    // The token of a Retry names the port, and nobody follows a second Retry.
+    const moved = if (rebind == 0) 0 else t.count(.bad_token);
+    if (t.count(.running) + t.count(.bad_token) - moved + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
+    // Too many changes in a row are looked at below, like losses.
+    const late = if (rebind == 0) 0 else t.count(.no_handshake);
+    const lost_touch = if (rebind == 0) 0 else t.count(.idle);
+    if (!tight and t.count(.done) + moved + late + lost_touch != n and t.o.loss != 100) return error.NotAllDone;
+    // Its NAT forgot it in the round trip of each of its last words: it probes ever more rarely, and heard nothing for 20 s.
+    if (!tight and t.o.loss != 100) for (t.ends.items, t.stories.items) |end, *s| {
+        if (end == .idle and s.nowhere < 4) return error.IdleWithoutReason;
+    };
     for (t.ends.items, t.stories.items, 0..) |end, *s, k| if (end == .no_handshake) {
         const lost = s.lost[0] + s.lost[1];
         const by_limit = s.limited > lost;
         sums.silent[@intFromBool(by_limit)][@intFromBool(s.wide)][if (t.o.loss == 0) 0 else if (t.o.loss < 100) 1 else 2] += 1;
-        if (count_all) std.debug.print("silent: seed {d} client {d}, {s}, loss {d}, wide {}, lost {any}, limited {d}, accepted {}\n", .{ seed, k, if (by_limit) "limit" else "loss", t.o.loss, s.wide, s.lost, s.limited, s.accepted });
+        if (count_all) std.debug.print("silent: seed {d} client {d}, {s}, loss {d}, wide {}, lost {any}, limited {d}, accepted {}\n", .{ seed, k, if (by_limit) "limit" else "loss", t.o.loss, s.wide, s.lost, s.limited, s.accepted != null });
         // It has asked at 0, 1, 3 and 7 seconds, and each time the network or a limit was in the way. Limits
-        // are in the way in tight towns only.
+        // are in the way in tight towns only. An answer to an address the client had before is a loss too.
+        // So is a limit for whoever moved before it heard anything: there it is a new client.
         if (lost + (if (tight) s.limited else 0) < 4) return error.SilenceWithoutReason;
     };
     for (t.workers) |*x| {
@@ -145,6 +161,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     }
     sums.mixed += t.mixed_batches;
     sums.full += t.sockets_full;
+    sums.rebinds += t.rebinds;
     sums.batches_kept += t.batches_kept;
     sums.wide += t.wide;
 }
@@ -162,6 +179,7 @@ const Sums = struct {
     junk: u64 = 0,
     mixed: u64 = 0,
     full: u64 = 0,
+    rebinds: u64 = 0,
     batches_kept: u64 = 0,
     wide: u64 = 0,
     /// Handshakes that ran out of time: for losses or limits, X25519 or post-quantum, no loss, 2 %, 10 %.
