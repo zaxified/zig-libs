@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by the fuzz test): a Handshake packet proved the address
+  where a connection began though its Initial packets had gone to another port of the host too and may have been read only there. The limit of three times what came is
+  now lifted for that host until the handshake is over, and the address is asked after it.
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after 7 moves of a peer that failed, each with a
   connection ID of its own, no other was followed; the path in use now changes its connection ID before the list of those given up is full.
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): a late answer

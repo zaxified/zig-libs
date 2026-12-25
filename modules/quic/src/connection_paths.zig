@@ -150,8 +150,8 @@ pub fn resetSource(c: *Connection, before: bool) ?Source {
 }
 
 /// Server: a Handshake packet came, from the path in use or from `from`. Only who read our Initial can
-/// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and the address if it is
-/// the one they went to. A packet that somebody on the way copied proves nothing of the host it is sent
+/// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and while they went to one
+/// address, that address. A packet that somebody on the way copied proves nothing of the host it is sent
 /// from.
 ///
 /// For the rest of the handshake a proved host is free of the limit at every port. The limit protects
@@ -163,7 +163,8 @@ pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void
     const first = origin(c) orelse return;
     const remote = if (from) |d| d.remote else c.path.remote;
     if (!sameHost(&first.remote, &remote)) return;
-    if (first.remote.eql(&remote)) first.validated = true;
+    // It may have been read at another port, and what comes from the first one now be a copy.
+    if (!c.hello_moved and first.remote.eql(&remote)) first.validated = true;
     first.trusted = true;
     if (sameHost(&c.path.remote, &remote)) c.path.trusted = true;
 }
@@ -176,8 +177,10 @@ pub fn origin(c: *Connection) ?*Path {
     return if (p.began) p else null;
 }
 
-/// An Initial packet that wants an answer went out. Is there more than one host now that has our keys?
+/// An Initial packet that wants an answer went to another address than the first ones. Is there more than one
+/// host now that has our keys?
 pub fn helloSent(c: *Connection) void {
+    c.hello_moved = true;
     const first = origin(c) orelse return;
     if (!sameHost(&first.remote, &c.path.remote)) c.hello_spread = true;
 }

@@ -1135,6 +1135,66 @@ test "paths: another port of a host that has proved itself is free of the limit 
     }
 }
 
+/// The ClientHello comes from the first port, and before the server has said a word the client is at `port(1)`: everything the
+/// server says of the handshake goes there, and is on its way.
+fn movedInHello(d: *Duo) !void {
+    const s = d.server();
+    _ = try d.send(0);
+    try d.deliver(1);
+    try early(d, port(1), .initial);
+    d.outside = port(1);
+    _ = try d.send(1);
+    try testing.expect(at(s, port(1)) and s.state == .handshaking);
+    for (d.queue[0].items) |x| try testing.expect(x.outside.eql(&port(1)));
+}
+
+// Found by the fuzz test (seed 1035055), when its account of the limit no longer asked the server what is proved.
+test "paths: a Handshake packet does not prove the first port when Initial packets went to another one too" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try movedInHello(d);
+    // Only there the client reads them. What it says next comes from the first port: somebody sends it on from there.
+    try d.deliver(0);
+    try testing.expect(d.client().state == .connected);
+    _ = try d.send(0);
+    for (d.queue[1].items) |*x| x.outside = home;
+    try d.deliver(1);
+    try testing.expect(s.state == .confirmed and at(s, home) and !s.path.validated and !s.path.trusted);
+    const id = try s.openStream(.uni);
+    const chunk: [8000]u8 = @splat('a');
+    for (0..4) |_| _ = try s.write(id, &chunk);
+    const sent = s.path.sent;
+    try testing.expect(sent <= 3 * s.path.received);
+    // Whatever timers do, and nobody there answers.
+    _ = try silence(d);
+    try testing.expect(s.stats.octets_sent <= 3 * s.stats.octets_received);
+    try testing.expect(s.isOver() and s.stats.paths_validated == 0);
+}
+
+test "paths: a client whose port changes in the handshake, and changes back, is asked once and waits for nothing" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try movedInHello(d);
+    try d.deliver(0);
+    d.outside = home;
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.state == .confirmed and at(s, home) and !s.path.validated);
+    unit.drain(s);
+    const id = try s.openStream(.uni);
+    const chunk: [8000]u8 = @splat('a');
+    _ = try s.write(id, &chunk);
+    // At this very moment: the question is in the first datagram, and its answer frees the rest. No timer is needed.
+    const now = d.now;
+    try d.settle();
+    try testing.expect(d.now == now and s.path.validated and s.stats.paths_validated == 1 and s.notice() == null);
+    try testing.expectEqual(chunk.len, try read(d.client(), (try d.client().acceptStream(.uni)).?));
+}
+
 test "paths: when Initial packets went to two hosts, a Handshake packet proves none" {
     var b = try heard(null);
     defer b.deinit();

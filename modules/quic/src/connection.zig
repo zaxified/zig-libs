@@ -382,6 +382,8 @@ pub const Connection = struct {
     /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
     /// may have read them there.
     hello_spread: bool = false,
+    /// Server: they went to another address than the first, if only to another port of its host.
+    hello_moved: bool = false,
     /// The peer has proved that it is at another host now. The endpoint takes it back.
     host_changed: bool = false,
     /// Counts with every change of an address, or of the connection ID that goes with it.
