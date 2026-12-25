@@ -178,6 +178,8 @@ pub const Visit = struct {
     grease_kind: enum { ends, goes_on, no_type } = .ends,
     /// How many are open or were. Under the lock.
     greased: u32 = 0,
+    /// Octets of all streams that are out, at its last turn. Under the lock.
+    on_wire: u64 = 0,
     /// Stays until the ticket for the next visit has come.
     kept: ?*const tlsclient.Client.ClientSession = null,
 
@@ -264,6 +266,7 @@ const App = struct {
             any = grease(s) or any;
             if (!any) break;
         }
+        v.on_wire = s.carrier.c.streams.send_sent;
         const done = for (v.calls) |*c| {
             if (c.end == .open) break false;
         } else true;

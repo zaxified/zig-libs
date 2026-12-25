@@ -7,8 +7,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 - **2026-12-25** — **BEHAVIOURAL (fix, server): uploads that wait for a handler no longer stop the ones that have one.** Their
   octets could fill the connection's window, which began with 1 MiB for up to 100 streams of 256 KiB, and then nothing
-  moved until `unread_timeout` (60 s) rejected them. A stream begins with its share now, `connections.max_connection_window`
-  / `limits.max_streams_bidi` (167 KiB at the defaults, at most 256 KiB), and the connection with the sum of all shares.
+  moved until `unread_timeout` (60 s) rejected them. A stream begins with its share now, seven eighths of
+  `connections.max_connection_window` / `limits.max_streams_bidi` (143 KiB at the defaults, at most 256 KiB), and the
+  connection with 8/7 of the sum of all shares, so that nothing depends on a client that says it is blocked. A
+  `max_connection_window` with less than an octet for each stream is `InvalidOptions`.
   **Memory:** a client can have `max_connection_window` (16 MiB) of octets nobody reads lie at the server at once; before,
   that window had to be read open first. 0-RTT with a ticket of before the update is refused once, since the first window
   of a stream is smaller.
