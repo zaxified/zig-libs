@@ -34,7 +34,7 @@ keeps them (`az_Arab` stops), as CLDR and ICU do.
 
 ## What this module is, and what it is not
 
-One reading of locale names for the collection, and CLDR 46's `parentLocales`. A module with
+One reading of locale names for the collection, and CLDR 49's `parentLocales`. A module with
 locale data (`collate`, `datefmt`, `numparse`, `plural`) walks `Fallback` against its own table.
 
 **Not here:** locale data, likely-subtag resolution (`und_CZ` → `cs_Latn_CZ`), alias
@@ -58,7 +58,7 @@ empty chain.
 
 ## Anchoring
 
-`tools/cldr_parents_gen.py` generates `src/cldr_parents.zig` from CLDR 46 `supplementalData.xml`
+`tools/cldr_parents_gen.py` generates `src/cldr_parents.zig` from CLDR 49 `supplementalData.xml`
 (`--check` holds it). Tests: the chains of UTS #35 examples (`es_MX`, `en_IN`, `pt_AO`, `az_Arab`,
 `nb`, `yue`).
 
@@ -83,6 +83,4 @@ None.
 
 ## Backlog / deferred
 
-- **parentLocales of CLDR 49** (2026-12-25; the table here is CLDR 46's, while `datefmt` and `numparse` are on 49). CLDR 49 adds
-  17 (`suz_Sunu` and `en_` with GS, CZ, EE, ES, FR, GE, HU, IT, LT, LV, NO, PL, PT, RO, SK, UA) and drops `ht` to `fr_HT`. Each added name
-  has rows of its own in those two tables, so nothing reads wrong there today. Size S.
+Nothing open.
