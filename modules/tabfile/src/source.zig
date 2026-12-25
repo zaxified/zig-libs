@@ -95,6 +95,15 @@ pub const Source = struct {
         return if (s.book) |b| b.index else 0;
     }
 
+    /// Is column `column` of the table hidden, `row.cells[column]` of every row?
+    /// Workbooks only: a hidden column's cells are read like others, as a hidden
+    /// row's are.
+    pub fn columnHidden(s: *const Source, column: usize) bool {
+        const b = s.book orelse return false;
+        const sh = b.sheet orelse return false;
+        return sh.columnHidden(std.math.cast(u32, column +| s.layout.first_column) orelse return false);
+    }
+
     /// The next row that has anything in it, valid until the next call. An
     /// error is final until `rewind`. A damaged workbook may show only at its
     /// end: commit nothing before this has given null.
@@ -160,7 +169,7 @@ pub const Source = struct {
         s.layout.delimiter = if (d == 0) null else d;
         s.layout.delimiter_sure = chosen.sure;
 
-        const list = try detect.records(scratch, sample, cut, d, o.quote, o.max_quoted_lines);
+        var list = try detect.records(scratch, sample, cut, d, o.quote, o.max_quoted_lines);
         const u = detect.usual(list, if (d == 0) 1 else 2);
         const columns: u32 = if (u.count == 0) @intFromBool(list.len != 0) else u.count;
         // Where a header is looked for.
@@ -171,7 +180,17 @@ pub const Source = struct {
             .row => |at| {
                 header = for (list, 0..) |r, i| {
                     if (r.at + lines_before == at) break i;
-                } else return error.NoSuchRow;
+                } else null;
+                if (header == null) {
+                    const reached = if (list.len == 0) lines_before else list[list.len - 1].at + lines_before;
+                    if (at <= reached or at > o.max_header_row) return error.NoSuchRow;
+                    const bytes = try s.readOnTo(scratch, at) orelse return error.NoSuchRow;
+                    const more = try scratch.alloc(detect.Record, list.len + 1);
+                    @memcpy(more[0..list.len], list);
+                    more[list.len] = .{ .at = at - lines_before, .count = 0, .bytes = bytes };
+                    list = more;
+                    header = list.len - 1;
+                }
                 s.layout.header_sure = .given;
             },
             .auto => {
@@ -181,6 +200,10 @@ pub const Source = struct {
                 } else null;
                 if (header != null) {
                     s.layout.header_sure = .certain;
+                } else if (u.count != 0 and u.start != 0 and try s.headsShort(scratch, list, u.start - 1, columns, d)) {
+                    // As a choice between a header and a title of one cell less.
+                    header = u.start - 1;
+                    s.layout.header_sure = .guess;
                 } else if (start < list.len) {
                     const table = start;
                     start = try s.pastTitles(scratch, list, table, columns, d);
@@ -229,15 +252,48 @@ pub const Source = struct {
         if (start < list.len) s.layout.table_row = list[start].at + lines_before;
         if (header) |h| {
             const names = try s.split(scratch, list[h].bytes, d);
-            const own = try s.arena.allocator().alloc([]const u8, names.len);
-            for (names, own) |name, *to| to.* = try s.arena.allocator().dupe(u8, name);
+            // A header a caption short of the records under it: of a column of
+            // row names in front, or of the empty field a delimiter at the end
+            // of every record leaves behind. Over `max_columns` the header stays
+            // as it is, and the records say what is wrong.
+            const short = names.len >= 2 and names.len + 1 == columns and columns <= o.max_columns and
+                h + 1 < list.len and list[h + 1].count == columns;
+            const width = names.len + @intFromBool(short);
+            const own = try s.arena.allocator().alloc([]const u8, width);
+            @memset(own, "");
+            const front = short and !try s.endsEmpty(scratch, list[h + 1 ..], columns, d);
+            for (names, own[@intFromBool(front)..][0..names.len]) |name, *to| to.* = try s.arena.allocator().dupe(u8, name);
             s.layout.names = own;
-            s.layout.columns = @intCast(names.len);
+            s.layout.columns = @intCast(width);
             s.layout.header_row = s.layout.table_row;
         }
         // The limit may be far more than any record has: `splitRecord` grows it.
         s.fields = try s.gpa.alloc([]const u8, @min(o.max_columns, 64));
         try s.restartText();
+    }
+
+    /// Is record `h`, one field less than the table, its header? Every field of
+    /// it a text, and a value in the full record under it: else that one may
+    /// well be the header, under a title of two cells.
+    fn headsShort(s: *Source, arena: Allocator, list: []const detect.Record, h: usize, columns: u32, d: u8) Error!bool {
+        if (list[h].count < 2 or list[h].count + 1 != columns) return false;
+        for (try s.split(arena, list[h].bytes, d)) |f| {
+            if (f.len == 0 or detect.looksLikeValue(f)) return false;
+        }
+        for (try s.split(arena, list[h + 1].bytes, d)) |f| {
+            if (detect.looksLikeValue(f)) return true;
+        }
+        return false;
+    }
+
+    /// Is the last field of every full record empty?
+    fn endsEmpty(s: *Source, arena: Allocator, list: []const detect.Record, columns: u32, d: u8) Error!bool {
+        for (list) |r| {
+            if (r.count != columns) continue;
+            const fields = try s.split(arena, r.bytes, d);
+            if (fields[fields.len - 1].len != 0) return false;
+        }
+        return true;
     }
 
     /// The header's place under titles: lines with no text past their first
@@ -269,10 +325,43 @@ pub const Source = struct {
         };
     }
 
+    /// The record that starts on line `at`, which is beyond the sample; null
+    /// when the file has none there.
+    fn readOnTo(s: *Source, arena: Allocator, at: u32) Error!?[]const u8 {
+        var reader = try s.textReader();
+        defer reader.deinit();
+        const d = s.layout.delimiter orelse 0;
+        while (try s.record(&reader)) |rec| {
+            if (rec.line_number < at) continue;
+            if (rec.line_number > at or detect.isBlank(rec.bytes, d)) return null;
+            if (rec.bytes.len > s.options.max_record_bytes) {
+                s.diagnostics.row = at;
+                return s.over(.record_size);
+            }
+            return try arena.dupe(u8, rec.bytes);
+        }
+        return null;
+    }
+
+    fn record(s: *Source, reader: *csvstream.StreamReader) Error!?csvstream.LineSlice {
+        return reader.next() catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.RecordTooLong => {
+                s.diagnostics.row = std.math.cast(u32, reader.lines.line);
+                return s.over(.record_size);
+            },
+            else => error.ReadFailed,
+        };
+    }
+
     fn restartText(s: *Source) Error!void {
         if (s.csv) |*r| r.deinit();
         s.csv = null;
-        s.csv = csvstream.StreamReader.init(s.io, s.gpa, s.file, .{
+        s.csv = try s.textReader();
+    }
+
+    fn textReader(s: *Source) Error!csvstream.StreamReader {
+        return csvstream.StreamReader.init(s.io, s.gpa, s.file, .{
             .delimiter = s.layout.delimiter orelse 0,
             .quote = s.options.quote,
             .chunk_size = s.options.max_record_bytes,
@@ -292,15 +381,7 @@ pub const Source = struct {
         const reader = &s.csv.?;
         const d = s.layout.delimiter orelse 0;
         while (true) {
-            const maybe = reader.next() catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.RecordTooLong => {
-                    s.diagnostics.row = std.math.cast(u32, reader.lines.line);
-                    return s.over(.record_size);
-                },
-                else => error.ReadFailed,
-            };
-            const rec = maybe orelse return null;
+            const rec = try s.record(reader) orelse return null;
             const at: u32 = @intCast(@min(rec.line_number, std.math.maxInt(u32)));
             if (s.layout.sep_line and at == 1) continue;
             if (detect.isBlank(rec.bytes, d)) {
@@ -320,8 +401,12 @@ pub const Source = struct {
                 s.cells.items[fields.len - 1] = .{ .bad = .{ .why = .unclosed_quote, .raw = fields[fields.len - 1] } };
             }
             // One that closed lines further down has swallowed rows: the record
-            // is short and a field holds what separates fields and records.
-            if (rec.spanned and fields.len < s.layout.columns) for (fields, 0..) |f, i| {
+            // is not the table's width and a field holds what separates fields
+            // and records. Empty fields at the end are not width: a delimiter
+            // at the end of a line is common.
+            var filled = fields.len;
+            while (filled != 0 and fields[filled - 1].len == 0) filled -= 1;
+            if (rec.spanned and (fields.len < s.layout.columns or filled > s.layout.columns)) for (fields, 0..) |f, i| {
                 if (std.mem.findScalar(u8, f, '\n') != null and std.mem.findScalar(u8, f, d) != null) {
                     s.cells.items[i] = .{ .bad = .{ .why = .unclosed_quote, .raw = f } };
                 }

@@ -18,7 +18,9 @@ module.
 `src/testdata/books/openpyxl.xlsx` and `xlsxwriter.xlsx` were made by
 `tools/compare.py` with openpyxl 3.1.5 (MIT) and XlsxWriter 3.3.7
 (BSD-2-Clause), and the two `-libreoffice.xlsx` by LibreOffice from them; their
-content is this repository's.
+content is this repository's. `src/testdata/hidden_columns*.xlsx`, and their
+copies in `tabfile`, come from `tools/hidden_columns.py` (openpyxl 3.1.5, then
+LibreOffice 26.2.7.3).
 
 Read for the design only, nothing copied: excelize (commit
 30314067d6e36ecda003ab992557e300bc5d0f91, BSD-3-Clause; the stream writer,

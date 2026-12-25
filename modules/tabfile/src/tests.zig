@@ -277,7 +277,12 @@ pub fn workbook(comptime properties: []const u8, comptime rows: []const u8) ![]u
 
 /// `workbook` of rows made at run time.
 pub fn workbookOf(comptime properties: []const u8, rows: []const u8) ![]u8 {
-    const sheet = try std.mem.concat(gpa, u8, &.{ "<worksheet xmlns=\"" ++ main_ns ++ "\"><sheetData>", rows, "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" });
+    return workbookCols(properties, "", rows);
+}
+
+/// `workbookOf` with `before`, what stands in front of the rows (`<cols>`).
+fn workbookCols(comptime properties: []const u8, comptime before: []const u8, rows: []const u8) ![]u8 {
+    const sheet = try std.mem.concat(gpa, u8, &.{ "<worksheet xmlns=\"" ++ main_ns ++ "\">" ++ before ++ "<sheetData>", rows, "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" });
     defer gpa.free(sheet);
     const files = [_][2][]const u8{
         .{ "_rels/.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\">" ++ rel("r1", "officeDocument", "xl/workbook.xml") ++ "</Relationships>" },
@@ -331,6 +336,162 @@ test "workbook: table at C5, titles, hidden row, errors, formats, totals" {
     try testing.expectEqual(@as(u64, 1), s.blank_rows);
     try s.rewind();
     try expectRows(s, want);
+}
+
+test "text: a header row beyond the sample is read on to, as far as the caller says" {
+    // 250 records above the header: more than the sample takes.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendNTimes(gpa, 'x', 250 * 2);
+    for (0..250) |i| text.items[i * 2 + 1] = '\n';
+    try text.appendSlice(gpa, "Code;Qty\nbolt;2\nnut;3\n\nx\n");
+    var f: Files = try .init();
+    defer f.deinit();
+    const base: tabfile.Options = .{ .header = .{ .row = 251 }, .delimiter = ';' };
+    try testing.expectError(error.NoSuchRow, f.open(text.items, base));
+    var options = base;
+    options.max_header_row = 250;
+    try testing.expectError(error.NoSuchRow, f.open(text.items, options));
+    options.max_header_row = 251;
+    const s = try f.open(text.items, options);
+    defer s.deinit();
+    try testing.expectEqual(@as(?u32, 251), s.layout.header_row);
+    try testing.expectEqual(tabfile.Confidence.given, s.layout.header_sure);
+    try testing.expectEqual(@as(u32, 2), s.layout.columns);
+    try testing.expectEqualStrings("Qty", s.layout.names[1]);
+    var above: usize = 0;
+    var row = (try s.next()).?;
+    while (row.place == .above) : (row = (try s.next()).?) above += 1;
+    try testing.expectEqual(@as(usize, 250), above);
+    try testing.expectEqual(tabfile.Row.Place.header, row.place);
+    try expectRows(s, "252:bolt|2\n253:nut|3\n255:x|\n");
+    // A blank line, and one the file does not have, are no header.
+    options.max_header_row = 1000;
+    for ([_]u32{ 254, 300 }) |at| {
+        options.header = .{ .row = at };
+        try testing.expectError(error.NoSuchRow, f.open(text.items, options));
+    }
+}
+
+test "text: a header read on to past the first 64 KiB, after `sep=`" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "sep=|\n");
+    for (0..40) |_| {
+        try text.appendNTimes(gpa, 'x', 2000);
+        try text.append(gpa, '\n');
+    }
+    try text.appendSlice(gpa, "a|b\n1|2\n");
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open(text.items, .{ .header = .{ .row = 42 }, .max_header_row = 42 });
+    defer s.deinit();
+    try testing.expectEqualStrings("b", s.layout.names[1]);
+    try testing.expectEqual(@as(?u32, 42), s.layout.table_row);
+    // A record on the way that is over the limit says so.
+    try testing.expectError(error.LimitExceeded, f.open(text.items, .{ .header = .{ .row = 42 }, .max_header_row = 42, .max_record_bytes = 1000 }));
+}
+
+test "text: a header with a caption less than its records" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const cases = [_]struct { text: []const u8, header: ?u32, names: []const []const u8, rows: []const u8 }{
+        // row names in front, as R and pandas read such a file
+        .{ .text = "Name;Qty\n1;bolt;2\n2;nut;3\n", .header = 1, .names = &.{ "", "Name", "Qty" }, .rows = "1 header:Name|Qty|\n2:1|bolt|2\n3:2|nut|3\n" },
+        // a delimiter at the end of every record
+        .{ .text = "Name;Qty\nbolt;2;\nnut;3;\n", .header = 1, .names = &.{ "Name", "Qty", "" }, .rows = "1 header:Name|Qty|\n2:bolt|2|\n3:nut|3|\n" },
+        // the last field is filled once: it belongs to the front
+        .{ .text = "Name;Qty\nbolt;2;\nnut;3;x\n", .header = 1, .names = &.{ "", "Name", "Qty" }, .rows = "1 header:Name|Qty|\n2:bolt|2|\n3:nut|3|x\n" },
+        // under a title, and after `sep=`
+        .{ .text = "sep=;\nList\nName;Qty\n1;bolt;2\n2;nut;3\n", .header = 3, .names = &.{ "", "Name", "Qty" }, .rows = "2 above:List||\n3 header:Name|Qty|\n4:1|bolt|2\n5:2|nut|3\n" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.text});
+        const s = try f.open(c.text, .{ .delimiter = ';' });
+        defer s.deinit();
+        try testing.expectEqual(c.header, s.layout.header_row);
+        try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+        try testing.expectEqual(c.names.len, s.layout.columns);
+        for (c.names, s.layout.names) |want, got| try testing.expectEqualStrings(want, got);
+        try expectRows(s, c.rows);
+    }
+    // Found by the caller's names, or given: the columns line up all the same.
+    for ([_]tabfile.Options{
+        .{ .known_names = &.{ "name", "qty" } },
+        .{ .header = .{ .row = 1 } },
+    }) |how| {
+        const s = try f.open("Name;Qty\n1;bolt;2\n2;nut;3\n", how);
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 3), s.layout.columns);
+        try testing.expectEqualStrings("Qty", s.layout.names[2]);
+    }
+    // Over the limit no caption is added: a row says so, as without one.
+    const s = try f.open("Name;Qty\n1;bolt;2\n2;nut;3\n", .{ .header = .{ .row = 1 }, .max_columns = 2 });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), s.layout.columns);
+    _ = (try s.next()).?;
+    try testing.expectError(error.LimitExceeded, s.next());
+}
+
+test "text: a line a field short of the table that is no header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // a value in it, an empty field in it, a header in the full line under it,
+    // two fields less, and no value under it
+    for ([_][]const u8{
+        "Total;2\n1;bolt;2\n2;nut;3\n",
+        "Name;\n1;bolt;2\n2;nut;3\n",
+        "Owner;Jana\nId;Name;Qty\n1;bolt;2\n2;nut;3\n",
+        "Name;Qty\n1;bolt;2;x\n2;nut;3;y\n",
+        "City;Country\nr;Brno;CZ\ns;Praha;CZ\n",
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        const s = try f.open(text, .{ .delimiter = ';' });
+        defer s.deinit();
+        try testing.expect(s.layout.header_row == null or s.layout.header_row.? != 1);
+    }
+}
+
+test "workbook: hidden columns are read and said to be hidden" {
+    const bytes = try workbookCols("", "<cols><col min=\"4\" max=\"4\" hidden=\"1\"/></cols>", "<row r=\"1\">" ++
+        str("C1", "Code") ++ str("D1", "Cost") ++ str("E1", "Price") ++ "</row>" ++
+        "<row r=\"2\">" ++ str("C2", "a") ++ str("D2", "b") ++ str("E2", "c") ++ "</row>");
+    defer gpa.free(bytes);
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open(bytes, .{});
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), s.layout.first_column);
+    for ([_]bool{ false, true, false, false }, 0..) |want, i| try testing.expectEqual(want, s.columnHidden(i));
+    try testing.expect(!s.columnHidden(std.math.maxInt(usize)));
+    try expectRows(s, "1 header:Code|Cost|Price\n2:a|b|c\n");
+    try testing.expect(s.columnHidden(1));
+    try s.rewind();
+    try testing.expect(s.columnHidden(1));
+}
+
+test "workbook: hidden columns of openpyxl and LibreOffice" {
+    for ([_][]const u8{
+        @embedFile("testdata/hidden_columns.xlsx"),
+        @embedFile("testdata/hidden_columns-libreoffice.xlsx"),
+    }) |file| {
+        var f: Files = try .init();
+        defer f.deinit();
+        const s = try f.open(file, .{});
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 7), s.layout.columns);
+        for ([_]bool{ false, false, true, false, true, true, false }, 0..) |want, i| try testing.expectEqual(want, s.columnHidden(i));
+        const header = (try s.next()).?;
+        try testing.expectEqualStrings("Cost", header.cells[2].text);
+    }
+}
+
+test "text: no column is hidden" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open("a;b\n1;2\n", .{});
+    defer s.deinit();
+    try testing.expect(!s.columnHidden(0) and !s.columnHidden(1));
 }
 
 test "workbook: 1904 days, header by names, no header, header given" {
@@ -462,6 +623,10 @@ test "text: a quoted line break in a record that is not as wide as the table" {
     try expectFile(&f, "a;b;c\n1;\"x\ny\"\n2;p;q\n", o, "1 header:a|b|c\n2:1|x\ny|\n4:2|p|q\n");
     // a trailing delimiter in the data row only
     try expectFile(&f, "a;b;c\n1;\"x\ny\";2;\n3;4;5\n", o, "1 header:a|b|c\n2:1|x\ny|2|\n4:3|4|5\n");
+    // wider than the table by filled fields: a stray quote too
+    try expectFile(&f, "a;b;c\n1;2;\"x\n3;4\";5\n6;7;8\n", o, "1 header:a|b|c\n2:1|2|!unclosed_quote x\n3;4|5\n4:6|7|8\n");
+    // as wide as the table: not told apart from a text of two lines
+    try expectFile(&f, "a;b;c\n1;\"x;2\n3;y\";4\n5;6;7\n", o, "1 header:a|b|c\n2:1|x;2\n3;y|4\n4:5|6|7\n");
     // a stray quote that closed two lines down took rows with it
     try expectFile(&f, "a;b;c\n1;\"2\n3;4;5\n6\"\n8;9;10\n", o, "1 header:a|b|c\n2:1|!unclosed_quote 2\n3;4;5\n6|\n5:8|9|10\n");
 }
