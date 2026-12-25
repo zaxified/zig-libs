@@ -160,6 +160,26 @@ pub const Throttle = struct {
     }
 };
 
+// ── keepalive ───────────────────────────────────────────────────────────────
+
+/// PINGs on a connection from which nothing comes (gRFC A8, `keepalive.md`):
+/// they find a server that is gone while a call waits for it, and keep a NAT or
+/// proxy from forgetting the connection. A server may not like many: grpc-go
+/// answers more than one in five minutes, by default, with GOAWAY
+/// (ENHANCE_YOUR_CALM), after which the client doubles `time_ms`.
+pub const Keepalive = struct {
+    /// Silence before a PING; less than `min_time_ms` counts as that.
+    time_ms: u64,
+    /// Silence after it that ends the connection. Its calls fail with
+    /// UNAVAILABLE.
+    timeout_ms: u64 = 20_000,
+    /// PING also while no call runs.
+    permit_without_calls: bool = false,
+
+    /// A8's floor.
+    pub const min_time_ms = 10_000;
+};
+
 // ── the decision ────────────────────────────────────────────────────────────
 
 /// `grpc-retry-pushback-ms` of a response.

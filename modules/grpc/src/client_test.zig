@@ -68,6 +68,10 @@ const Fake = struct {
     settings: h2.Settings = .{},
     /// Connections closed right behind the server's SETTINGS.
     turn_away: u32 = 0,
+    /// Reads nothing after a request has begun, and lets the client send much.
+    /// Never answers: the whole request can be in the read that brings its head.
+    deaf: bool = false,
+    pings: std.atomic.Value(u32) = .init(0),
     mutex: Io.Mutex = .init,
     seen: std.ArrayList(Seen) = .empty,
     conns: std.ArrayList(*Link) = .empty,
@@ -151,6 +155,7 @@ const Fake = struct {
             l.* = .{ .f = f, .index = f.conns.items.len, .stream = stream, .conn = .init(gpa, .server, .{ .settings = f.settings }) };
             f.conns.append(gpa, l) catch return;
             l.conn.sendPreface(&l.wire) catch return;
+            if (f.deaf) l.conn.sendWindowUpdate(&l.wire, 0, 1 << 30) catch return;
             f.flush(l);
             if (l.index < f.turn_away) {
                 // Read the client's first octets, or closing would be a reset
@@ -179,6 +184,10 @@ const Fake = struct {
         var events: std.ArrayList(h2.Event) = .empty;
         defer events.deinit(gpa);
         while (true) {
+            while (f.deaf and f.requests() != 0) {
+                if (f.stopping.load(.acquire)) return;
+                sleepMs(f.io(), 2);
+            }
             const got = r.interface.peekGreedy(1) catch break;
             f.lock();
             defer f.unlock();
@@ -212,7 +221,7 @@ const Fake = struct {
                     .sid = hd.stream_id,
                     .previous = null,
                     .ended = hd.end_stream,
-                    .action = if (n < f.script.len) f.script[n] else .ok,
+                    .action = if (n < f.script.len) f.script[n] else if (f.deaf) .hold else .ok,
                 });
                 const s = &f.seen.items[n];
                 for (hd.headers.fields) |fl| {
@@ -230,6 +239,7 @@ const Fake = struct {
                 if (d.end_stream) s.ended = true;
                 try f.act(s);
             },
+            .ping => _ = f.pings.fetchAdd(1, .acq_rel),
             .stream_reset => |r| if (f.find(l, r.stream_id)) |s| {
                 s.reset = true;
             },
@@ -298,11 +308,11 @@ const Fake = struct {
         f.flush(f.conns.items[s.link]);
     }
 
-    fn goaway(f: *Fake, link: usize, last: u31) void {
+    fn goaway(f: *Fake, link: usize, last: u31, code: h2.ErrorCode) void {
         f.lock();
         defer f.unlock();
         const l = f.conns.items[link];
-        h2.encodeGoaway(gpa, &l.wire, last, .no_error, "") catch {};
+        h2.encodeGoaway(gpa, &l.wire, last, code, "") catch {};
         f.flush(l);
     }
 
@@ -324,6 +334,10 @@ const Fake = struct {
 
     fn sawTwo(f: *Fake) bool {
         return f.requests() >= 2;
+    }
+
+    fn pinged(f: *Fake) bool {
+        return f.pings.load(.acquire) >= 3;
     }
 
     fn firstClosed(f: *Fake) bool {
@@ -591,7 +605,7 @@ test "client: GOAWAY sends new calls to a new connection and lets the old one fi
         var open = true;
         errdefer if (open) first.cancel() catch {};
         try eventually(s.io(), &f, Fake.sawOne);
-        f.goaway(0, 1);
+        f.goaway(0, 1, .no_error);
         try eventually(s.io(), &s, leftReady);
         try s.echo("second", .{});
         try testing.expectEqual(2, f.accepted());
@@ -1079,6 +1093,114 @@ test "client: the hooks run once for a call, however many attempts" {
         try testing.expectEqual(Hook{ .started = 2, .finished = 2, .last = .cancelled }, hook);
         try testing.expectError(error.ReservedMetadata, s.client.start("/s.S/M", .{ .metadata = &.{.{ .name = "te", .value = "x" }} }));
         try testing.expectEqual(2, hook.finished);
+    }
+    try s.stop();
+}
+
+// ── keepalive ───────────────────────────────────────────────────────────────
+
+/// Below the floor that callers have.
+fn hurry(s: *Side, ms: u64) void {
+    s.client.keepalive_ms = ms;
+}
+
+test "client: keepalive finds a server that is gone, and leaves a quiet one alone" {
+    var gone: Fake = .{ .deaf = true };
+    try gone.start();
+    defer gone.stop();
+    var s: Side = undefined;
+    try s.to(&.{gone.address}, .{ .keepalive = .{ .time_ms = 1, .timeout_ms = 60 } });
+    {
+        errdefer s.stop() catch {};
+        try testing.expectEqual(grpc.Keepalive.min_time_ms, s.client.keepalive_ms);
+        hurry(&s, 20);
+        try expectFailure(.unavailable, "keepalive", &s, .{});
+    }
+    try s.stop();
+
+    var quiet: Fake = .{ .script = &.{.hold} };
+    try quiet.start();
+    defer quiet.stop();
+    try s.to(&.{quiet.address}, .{ .keepalive = .{ .time_ms = 1, .timeout_ms = patience_ms } });
+    {
+        errdefer s.stop() catch {};
+        hurry(&s, 5);
+        var call: Task = .{ .side = &s };
+        try call.begin();
+        var open = true;
+        errdefer if (open) call.cancel() catch {};
+        try eventually(s.io(), &quiet, Fake.pinged);
+        quiet.answer(0, .ok);
+        open = false;
+        try call.end();
+        try testing.expectEqual(1, quiet.accepted());
+    }
+    try s.stop();
+}
+
+test "client: without a call there is no PING, unless it is permitted" {
+    for ([_]bool{ false, true }) |permitted| {
+        var f: Fake = .{};
+        try f.start();
+        defer f.stop();
+        var s: Side = undefined;
+        try s.to(&.{f.address}, .{ .keepalive = .{ .time_ms = 1, .timeout_ms = patience_ms, .permit_without_calls = permitted } });
+        {
+            errdefer s.stop() catch {};
+            // The call is over long before a PING is due.
+            hurry(&s, 60_000);
+            try s.echo("x", .{});
+            s.client.mutex.lockUncancelable(s.io());
+            hurry(&s, 5);
+            s.client.changed.broadcast(s.io());
+            s.client.mutex.unlock(s.io());
+            if (permitted) try eventually(s.io(), &f, Fake.pinged) else {
+                sleepMs(s.io(), 100);
+                try testing.expectEqual(0, f.pings.load(.acquire));
+            }
+        }
+        try s.stop();
+    }
+}
+
+test "client: a server that calls the PINGs too many gets half of them" {
+    var f: Fake = .{};
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{ .keepalive = .{ .time_ms = 15_000 } });
+    {
+        errdefer s.stop() catch {};
+        try s.echo("x", .{});
+        f.goaway(0, 1, .enhance_your_calm);
+        try eventually(s.io(), &s, leftReady);
+        try testing.expectEqual(30_000, s.client.keepalive_ms);
+        try s.echo("x", .{});
+        try testing.expectEqual(2, f.accepted());
+    }
+    try s.stop();
+}
+
+test "client: a server that takes nothing does not hold up the calls for ever" {
+    var f: Fake = .{ .deaf = true, .settings = .{ .initial_window_size = 1 << 30 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{ .write_timeout_ms = 150 });
+    {
+        errdefer s.stop() catch {};
+        // More than the sockets' buffers hold.
+        const much = try gpa.alloc(u8, 32 << 20);
+        defer gpa.free(much);
+        @memset(much, 'm');
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        var other = try s.client.start("/s.S/M", .{});
+        defer other.deinit();
+        try testing.expectError(error.CallEnded, call.sendMessage(much, true));
+        try testing.expectError(error.Unavailable, call.finish());
+        try testing.expect(std.mem.find(u8, call.statusMessage(), "took nothing") != null);
+        try testing.expectError(error.Unavailable, other.finish());
     }
     try s.stop();
 }

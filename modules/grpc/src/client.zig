@@ -10,6 +10,8 @@
 //! | task | how many | does |
 //! |---|---|---|
 //! | `runSub` | one for each connection | waits out the backoff, dials, and then stays the connection's reader |
+//! | `watch` | one, while there is a connection | ends a connection whose server is silent or takes nothing |
+//! | `ping` | one for each PING, short | writes it, for `watch` must not wait |
 //! | `runResolve` | at most one, for a target that is a name | asks the `Resolver` |
 //! | the callers' own | any number | `ClientCall`, one or two for each |
 //!
@@ -87,6 +89,13 @@ pub const ClientOptions = struct {
     authority: ?[]const u8 = null,
     service_config: retry.ServiceConfig = .{},
     backoff: retry.Backoff = .{},
+    /// null, the default: no PINGs. A server that is gone without a word is then
+    /// found by a call's deadline, or by TCP when something is sent.
+    keepalive: ?retry.Keepalive = null,
+    /// How long the server may take none of what is being written (64 KiB at a
+    /// time) before the connection is ended. A write holds up every other call
+    /// of its connection.
+    write_timeout_ms: u64 = 20_000,
     /// Addresses `round_robin` connects to at the most; more are left out.
     max_connections: u32 = 64,
     /// Calls that wait for a connection, or for a place on one whose server
@@ -156,6 +165,10 @@ pub const Client = struct {
     closed: bool = false,
     /// `updateAddresses` was called: the resolver is not asked any more.
     told: bool = false,
+    /// `watch` runs.
+    watching: bool = false,
+    /// `Keepalive.time_ms` as it is now; a server's GOAWAY can double it.
+    keepalive_ms: u64,
     resolving: bool = false,
     resolve_failed: bool = false,
     resolve_failures: u32 = 0,
@@ -168,7 +181,8 @@ pub const Client = struct {
     pub fn init(gpa: Allocator, io: Io, target: []const u8, options: ClientOptions) InitError!*Client {
         try options.service_config.check();
         try options.backoff.check();
-        if (options.max_connections == 0 or options.read_buffer_size == 0) return error.InvalidOptions;
+        if (options.max_connections == 0 or options.read_buffer_size == 0 or options.write_timeout_ms == 0) return error.InvalidOptions;
+        if (options.keepalive) |k| if (k.timeout_ms == 0) return error.InvalidOptions;
         const c = try gpa.create(Client);
         errdefer gpa.destroy(c);
         var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -196,6 +210,7 @@ pub const Client = struct {
                 .read_buffer_size = options.read_buffer_size,
                 .write_buffer_size = options.write_buffer_size,
             },
+            .keepalive_ms = if (options.keepalive) |k| @max(k.time_ms, retry.Keepalive.min_time_ms) else 0,
             .throttle = if (options.service_config.retry_throttling) |rt| .init(rt) else null,
         };
         c.cfg.system_ca = &c.system_ca;
@@ -602,6 +617,10 @@ pub const Client = struct {
                 c.fail(sub, retry_at);
                 continue;
             }
+            if (!c.watching) {
+                // Without one the calls' deadlines are the only limit.
+                c.watching = if (c.group.concurrent(c.io, watch, .{c})) |_| true else |_| false;
+            }
             conn.owner = sub;
             sub.conn = conn;
             sub.state = .ready;
@@ -648,7 +667,11 @@ pub const Client = struct {
             conn.note();
             if (s.goaway == null and conn.limit.load(.monotonic) <= limit) continue;
             c.lock();
-            if (s.goaway != null) c.drop(conn) else c.changed.broadcast(c.io);
+            if (s.goaway) |g| {
+                // "Too many pings" (A8); dropped once, so doubled once.
+                if (conn.owner != null and g.code == .enhance_your_calm) c.keepalive_ms *|= 2;
+                c.drop(conn);
+            } else c.changed.broadcast(c.io);
             const idle = conn.owner == null and conn.active == 0;
             c.unlock();
             if (idle) { // no other call comes, and this task holds the session
@@ -657,6 +680,61 @@ pub const Client = struct {
             }
         }
         conn.kill();
+    }
+
+    /// Look at every connection from time to time, while there is one.
+    fn watch(c: *Client) Io.Cancelable!void {
+        c.lock();
+        defer c.unlock();
+        defer c.watching = false;
+        const timeout_ms = if (c.options.keepalive) |k| k.timeout_ms else none_ms;
+        const write_ms = c.options.write_timeout_ms;
+        while (!c.closing and c.conns.items.len != 0) {
+            const now = nowMs(c.io);
+            for (c.conns.items) |conn| {
+                if (conn.killed.load(.acquire)) continue;
+                const since = conn.write_since.load(.acquire);
+                if (since != 0 and passed(now, since, write_ms)) {
+                    conn.why = "the server took nothing of what was sent to it";
+                    conn.kill();
+                    continue;
+                }
+                const k = c.options.keepalive orelse continue;
+                const heard = conn.last_read.load(.acquire);
+                const wanted = conn.active != 0 or k.permit_without_calls;
+                if (conn.ping_at) |at| {
+                    if (heard < at and wanted) {
+                        if (!passed(now, at, timeout_ms)) continue;
+                        conn.why = "the server did not answer a keepalive PING";
+                        conn.kill();
+                        continue;
+                    }
+                    conn.ping_at = null;
+                }
+                if (!wanted or !passed(now, heard, c.keepalive_ms)) continue;
+                conn.refs += 1;
+                c.group.concurrent(c.io, ping, .{ c, conn }) catch {
+                    conn.refs -= 1; // the list has another one
+                    continue;
+                };
+                conn.ping_at = now;
+            }
+            const shortest = @min(write_ms, timeout_ms, if (c.options.keepalive != null) c.keepalive_ms else none_ms);
+            try c.waitMs(@intCast(std.math.clamp(shortest / 4, 1, 5_000)));
+        }
+    }
+
+    const none_ms = std.math.maxInt(u64);
+
+    fn passed(now: i64, since: i64, ms: u64) bool {
+        return now - since >= std.math.lossyCast(i64, ms);
+    }
+
+    fn ping(c: *Client, conn: *Conn) Io.Cancelable!void {
+        conn.ping();
+        c.lock();
+        defer c.unlock();
+        c.unrefConn(conn);
     }
 
     fn requestResolve(c: *Client) void {
@@ -1357,7 +1435,7 @@ const Exchange = struct {
         defer c.unlock();
         return .{
             .outcome = .{ .reached = reached, .status = if (c.closing) .cancelled else .unavailable },
-            .message = if (c.closing) "the client was closed" else message,
+            .message = if (c.closing) "the client was closed" else if (x.conn) |conn| conn.why orelse message else message,
         };
     }
 

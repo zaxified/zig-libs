@@ -309,6 +309,8 @@ pub const RetryPolicy = retry_mod.RetryPolicy;
 pub const RetryThrottling = retry_mod.RetryThrottling;
 /// The pauses between dials (`doc/connection-backoff.md`).
 pub const Backoff = retry_mod.Backoff;
+/// When a `Client` asks a silent server for a sign of life (gRFC A8).
+pub const Keepalive = retry_mod.Keepalive;
 
 // ── server ──────────────────────────────────────────────────────────────────
 

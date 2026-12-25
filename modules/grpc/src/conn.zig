@@ -75,7 +75,7 @@ pub const Config = struct {
 
 /// The longest piece handed to the socket at once: a peer that has taken none
 /// of it within `write_timeout_ms` is stuck, however large the message is.
-const write_piece = 256 * 1024;
+const write_piece = 64 * 1024;
 
 pub const Conn = struct {
     gpa: Allocator,
@@ -119,8 +119,11 @@ pub const Conn = struct {
     write_since: std.atomic.Value(i64) = .init(0),
 
     // ── the watch task's ──
-    /// When the PING that waits for a sign of life was due.
+    /// When the PING that waits for a sign of life was due; with the client's
+    /// lock, as the next one.
     ping_at: ?i64 = null,
+    /// Why the watch task ended it: a string constant.
+    why: ?[]const u8 = null,
 
     /// Connect, TLS with ALPN `h2`, HTTP/2 preface, and the server's SETTINGS:
     /// what comes back is READY. Blocks; bound it from outside by canceling.
