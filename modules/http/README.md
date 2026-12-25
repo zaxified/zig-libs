@@ -159,7 +159,7 @@ round tripper is set.**
 
 A download need not sit in memory: give `synthetic` a `stream` instead of
 `body`. The body is read as the caller reads the `Response`; `length` (null =
-until the reader ends), `trailer`, `failure` (why the reader failed, e.g.
+until the reader ends), `trailer_at`, `failure` (why the reader failed, e.g.
 `error.Canceled`) and `close` are optional, and `close` runs exactly once, also
 when the body is abandoned or `synthetic` fails.
 
@@ -1088,7 +1088,7 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   where the server picks h2 the request runs as a stream on that connection,
   with the same headers, cookies, redirects, `decompress`, pool and
   timeouts as over HTTP/1.1. `Response.proto()` says which (`.text()` is
-  Go's `HTTP/2.0`); `Response.trailer(name)` reads the h2 trailer section
+  Go's `HTTP/2.0`); `Response.trailer(name)` reads the h2 trailer section, `trailersAlloc` all of it,
   once the body has been read to its end. A body left unread resets the
   stream and the connection goes back to the pool. One request at a time
   per connection: concurrent requests to one origin use several

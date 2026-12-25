@@ -3722,6 +3722,39 @@ test "h2: trailers on an empty body send no DATA frame at all" {
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
+/// A trailer line of 64 KiB and over, by a relay, or an ordinary answer.
+fn longTrailerHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("ok");
+    if (std.mem.eql(u8, req.path, "/body")) try rw.flush();
+    if (std.mem.eql(u8, req.path, "/")) return;
+    const value: [64 * 1024]u8 = @splat('v');
+    try rw.endWithTrailers(&.{.{ .name = "x-long", .value = &value }});
+}
+
+test "h2: a trailer too long for the framing ends its stream, not the connection" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    // With a part of the body on the wire before, and with nothing.
+    const paths = [_][]const u8{ "/", "/body", "/", "/head", "/" };
+    var ids: [paths.len]u31 = undefined;
+    for (&ids, paths) |*id, path| id.* = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", path), true);
+
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = longTrailerHandler }, &out_buf);
+
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+    for ([_]u31{ ids[1], ids[3] }) |id| {
+        try testing.expectEqual(h2.ErrorCode.internal_error, peer.resp(id).rst.?);
+        try testing.expect(peer.resp(id).trailers == null);
+    }
+    for ([_]u31{ ids[0], ids[2], ids[4] }) |id| {
+        try testing.expectEqualStrings("ok", peer.resp(id).body.items);
+        try testing.expect(peer.resp(id).end);
+    }
+}
+
 test "h2: a response without trailers is byte-framed exactly as before" {
     // Regression guard for the END_STREAM plumbing: the no-trailer path must
     // still put END_STREAM on the last DATA frame.

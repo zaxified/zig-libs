@@ -439,6 +439,7 @@ pub const Http2 = struct {
         /// task fails at the server's next octet, which this asks for.
         reset_tunnel: *const fn (conn: *Conn) void,
         trailer: *const fn (conn: *const Conn, name: []const u8) ?[]const u8,
+        trailers: *const fn (conn: *const Conn, arena: std.mem.Allocator) Error![]const http.Header,
         release: *const fn (conn: *Conn) bool,
         destroy: *const fn (conn: *Conn) bool,
         destroy_stream: *const fn (conn: *Conn) bool,
@@ -1048,8 +1049,10 @@ pub const SyntheticBody = struct {
     /// no function: `error.ReadFailed`. Not asked for a body that only ended
     /// before its length.
     failure: ?*const fn (ctx: ?*anyopaque) ?Error = null,
-    /// `Response.trailer`, asked only once the body has been read to its end.
-    trailer: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+    /// The trailer fields in the order they came, for `Response.trailer` and
+    /// `trailersAlloc`: the one at `index`, null past the last. Asked only once
+    /// the body has been read to its end.
+    trailer_at: ?*const fn (ctx: ?*anyopaque, index: usize) ?http.Header = null,
 };
 
 /// The framing over a `SyntheticBody`, with the client's buffer in front.
@@ -1813,14 +1816,50 @@ pub const Response = struct {
     /// stream, at most as long as one read of the body may.
     pub fn trailer(res: *const Response, name: []const u8) ?[]const u8 {
         if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailer(res.conn, name);
-        if (res.conn.synthetic_body) |s| return switch (res.conn.body) {
-            .streamed => |*b| if (b.drained()) if (s.trailer) |t| t(s.ctx, name) else null else null,
-            else => null,
-        };
+        if (res.conn.synthetic_body) |s| {
+            var i: usize = 0;
+            while (res.syntheticTrailer(s, i)) |f| : (i += 1) if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
+            return null;
+        }
         return switch (res.conn.body) {
             .chunked => |*cr| if (cr.state == .done) cr.trailer(name) else null,
             else => null,
         };
+    }
+
+    fn syntheticTrailer(res: *const Response, s: SyntheticBody, index: usize) ?http.Header {
+        const at = s.trailer_at orelse return null;
+        return switch (res.conn.body) {
+            .streamed => |*b| if (b.drained()) at(s.ctx, index) else null,
+            else => null,
+        };
+    }
+
+    /// Every trailer field, in the order they came and a repeated name as often
+    /// as it came, for a relay that knows none of the names; under the same
+    /// conditions as `trailer`, empty when that would answer null for all. A copy
+    /// in `arena`: names and values live as long as that, and nothing else frees
+    /// them. Fails when the server's trailers are lost, which `trailer` cannot
+    /// say: over HTTP/2 a body still on its way (`Upload.beside`) may have ended
+    /// the stream.
+    pub fn trailersAlloc(res: *const Response, arena: std.mem.Allocator) Error![]const http.Header {
+        if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailers(res.conn, arena);
+        var list: std.ArrayList(http.Header) = .empty;
+        if (res.conn.synthetic_body) |s| {
+            var i: usize = 0;
+            while (res.syntheticTrailer(s, i)) |f| : (i += 1) try list.append(arena, try dupeHeader(arena, f));
+        } else switch (res.conn.body) {
+            .chunked => |*cr| if (cr.state == .done) {
+                var it = cr.iterateTrailers();
+                while (it.next()) |f| try list.append(arena, try dupeHeader(arena, .{ .name = f.name, .value = f.value }));
+            },
+            else => {},
+        }
+        return list.items;
+    }
+
+    fn dupeHeader(arena: std.mem.Allocator, f: http.Header) error{OutOfMemory}!http.Header {
+        return .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
     }
 
     /// The HTTP/1.1 trailer section did not fit what `max_head_bytes` left
@@ -3505,6 +3544,7 @@ const h2glue = struct {
         .end_tunnel = endTunnel,
         .reset_tunnel = resetTunnel,
         .trailer = trailer,
+        .trailers = trailers,
         .release = release,
         .destroy = destroy,
         .destroy_stream = destroyStream,
@@ -3867,6 +3907,20 @@ const h2glue = struct {
             if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
         }
         return null;
+    }
+
+    fn trailers(conn: *const Conn, arena: std.mem.Allocator) Error![]const http.Header {
+        const st = conn.h2_stream.?;
+        if (!st.done) return &.{};
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        const s = &st.shared.session;
+        const sid = st.sid orelse return error.ConnectionClosed;
+        if (!s.streams.contains(sid)) return error.ConnectionClosed;
+        const hl = s.trailers(sid) orelse return &.{};
+        const list = try arena.alloc(http.Header, hl.fields.len);
+        for (list, hl.fields) |*to, f| to.* = try Response.dupeHeader(arena, .{ .name = f.name, .value = f.value });
+        return list;
     }
 
     /// End the exchange: a stream finished both ways is released, any other
@@ -9831,6 +9885,14 @@ fn primeH2c(client: *Client, url_text: []const u8) !void {
     errdefer conn.destroy();
     try h2glue.start(conn);
     client.pool.release(conn, client.nowMs());
+}
+
+test "http2: a proxied upload that is answered while a write of it stands still leaves the shared connection to the others" {
+    try @import("shared_upload_test.zig").run(struct {
+        fn prime(client: *Client, url: []const u8) anyerror!void {
+            try primeH2c(client, url);
+        }
+    }.prime);
 }
 
 /// The gzip body `/gz` answers with (set by the test before serving).

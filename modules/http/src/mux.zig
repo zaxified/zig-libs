@@ -2559,7 +2559,12 @@ pub fn Mux(comptime Session: type) type {
 
             fn appendLine(f: *Framer, bytes: []const u8) Writer.Error!void {
                 f.line.appendSlice(f.arena, bytes) catch return f.die(.close);
-                if (f.line.items.len > (if (f.cstate == .trailer) max_trailer_line else max_staged_line)) return f.die(.close);
+                if (f.cstate != .trailer) return if (f.line.items.len > max_staged_line) f.die(.close);
+                if (f.line.items.len <= max_trailer_line) return;
+                // The handler's affair: the other streams of the connection go on.
+                f.s.gate.lock();
+                defer f.s.gate.unlock();
+                return f.die(f.s.abort(f.id, .internal));
             }
 
             /// Body octets, framing already stripped: everything above `hold_cap`
