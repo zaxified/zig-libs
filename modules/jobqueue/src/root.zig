@@ -557,7 +557,8 @@ pub const Queue = struct {
     /// Ready jobs whose schedule has not been observed to arrive: min-heap on
     /// (`run_at_ns`, id). Drained into `parts` by `dequeue`.
     pending: PendingHeap,
-    /// Ready and visible now, one max-heap per partition on (priority, id).
+    /// Ready and visible now: per partition, a max-heap on (priority, id) for
+    /// each job type.
     /// Keys are owned dupes; an entry is dropped once its heap empties, so a
     /// workload with unbounded distinct partitions does not accumulate them.
     parts: keyedhash.StringMap(Part),
@@ -565,7 +566,7 @@ pub const Queue = struct {
     types: keyedhash.StringMap(*Type) = .empty,
     /// Counts the `dequeue` calls that excluded types.
     mark: u64 = 0,
-    /// Ready-set size = `pending` + every partition heap. Kept incrementally so
+    /// Ready-set size = `pending` + every group. Kept incrementally so
     /// `readyCount` stays O(1) (it used to be one hash map's `count`).
     ready_n: usize,
     /// Leased ids → monotonic expiry deadline.

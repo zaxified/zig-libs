@@ -77,6 +77,11 @@ pub const Handler = struct {
     timeout_ns: ?u64 = null,
     /// At most this many of the type at once (at least 1).
     max_running: u32 = unlimited,
+    /// How often jobs of this type may start; null = as often as there is
+    /// room. A job over the limit is not leased: it stays in the queue, loses
+    /// no attempt and holds neither its partition nor other types, so a later
+    /// job of its partition may run before it. Not for `Options.fallback`.
+    rate: ?Rate = null,
 
     /// `f` with a typed context: `ctx` is a pointer, `f` is a
     /// `fn (@TypeOf(ctx), *Job) !void` of any error set.
@@ -89,6 +94,16 @@ pub const Handler = struct {
         };
         return .{ .job_type = job_type, .ctx = @ptrCast(@constCast(ctx)), .func = thunk.call };
     }
+};
+
+/// `starts` starts in each `period_ns` of the queue's monotonic clock, evenly
+/// spaced, of which up to `burst` may follow each other at once after a quiet
+/// time. The space between two starts is rounded up to whole ns. Kept in
+/// memory: a restart starts with a full burst.
+pub const Rate = struct {
+    starts: u32,
+    period_ns: u64,
+    burst: u32 = 1,
 };
 
 /// A job whose type has no handler (and there is no `Options.fallback`).
@@ -169,7 +184,7 @@ pub const Options = struct {
 
 pub const InitError = error{
     OutOfMemory,
-    /// A 0 where at least 1 is asked for.
+    /// A 0 where at least 1 is asked for, or a `rate` on the `fallback`.
     InvalidOptions,
     /// Two handlers for one job type.
     DuplicateHandler,
@@ -326,7 +341,38 @@ pub const Slot = struct {
     left: bool = false,
 };
 
-const HandlerState = struct { handler: Handler, running: u32 = 0 };
+const HandlerState = struct {
+    handler: Handler,
+    running: u32 = 0,
+    /// The rate as a single point in time (GCRA): when the next start is due
+    /// at the even pace. A start may come `ahead` before it.
+    due: u64 = 0,
+    interval: u64 = 0,
+    ahead: u64 = 0,
+
+    fn init(handler: Handler) HandlerState {
+        var s: HandlerState = .{ .handler = handler };
+        if (handler.rate) |r| {
+            s.interval = (r.period_ns - 1) / r.starts + 1;
+            s.ahead = s.interval *| (r.burst - 1);
+        }
+        return s;
+    }
+
+    /// The monotonic time from which the next start is allowed.
+    fn allowedAt(s: *const HandlerState) u64 {
+        return s.due -| s.ahead;
+    }
+
+    fn started(s: *HandlerState, now: u64) void {
+        if (s.handler.rate != null) s.due = @max(s.due, now) +| s.interval;
+    }
+
+    /// A start that did not happen.
+    fn giveBack(s: *HandlerState) void {
+        s.due -|= s.interval;
+    }
+};
 const Parked = struct { lease: Lease, type_index: usize };
 const Busy = struct { name: []u8, n: u32 };
 
@@ -342,6 +388,7 @@ pub const Engine = struct {
     busy: std.ArrayList(Busy) = .empty,
     paused_parts: std.ArrayList([]u8) = .empty,
     exclude: std.ArrayList([]const u8) = .empty,
+    exclude_types: std.ArrayList([]const u8) = .empty,
 
     phase: enum { running, draining, canceling, closing, stopped } = .running,
     paused: bool = false,
@@ -377,13 +424,16 @@ pub const Engine = struct {
                 if (std.mem.eql(u8, h.job_type, other.job_type)) return error.DuplicateHandler;
             }
         }
-        if (options.fallback) |h| if (h.max_running == 0) return error.InvalidOptions;
+        if (options.fallback) |h| if (h.max_running == 0 or h.rate != null) return error.InvalidOptions;
+        for (options.handlers) |h| if (h.rate) |r| {
+            if (r.starts == 0 or r.period_ns == 0 or r.burst == 0) return error.InvalidOptions;
+        };
 
         const n = options.handlers.len + @intFromBool(options.fallback != null);
         const handlers = try gpa.alloc(HandlerState, n);
         errdefer gpa.free(handlers);
-        for (options.handlers, handlers[0..options.handlers.len]) |h, *s| s.* = .{ .handler = h };
-        if (options.fallback) |h| handlers[n - 1] = .{ .handler = h };
+        for (options.handlers, handlers[0..options.handlers.len]) |h, *s| s.* = .init(h);
+        if (options.fallback) |h| handlers[n - 1] = .init(h);
         const slots = try gpa.alloc(Slot, options.concurrency);
         errdefer gpa.free(slots);
         for (slots, 0..) |*s, i| s.* = .{ .index = i, .arena = .init(gpa) };
@@ -407,6 +457,7 @@ pub const Engine = struct {
         e.busy.deinit(e.gpa);
         e.paused_parts.deinit(e.gpa);
         e.exclude.deinit(e.gpa);
+        e.exclude_types.deinit(e.gpa);
         e.parked.deinit(e.gpa);
         e.schedule.deinit(e.gpa);
         e.gpa.free(e.slots);
@@ -516,6 +567,7 @@ pub const Engine = struct {
     /// The slot of a `Step.start` got no task: the job goes back, uncounted.
     pub fn startFailed(e: *Engine, s: *Slot) void {
         e.counters.started -= 1;
+        if (s.type_index) |t| e.handlers[t].giveBack();
         e.complete(s, {});
         s.never_started = true;
         e.blocked_until = e.q.mono.now() +| cancel_retry_ns;
@@ -711,7 +763,7 @@ pub const Engine = struct {
             return try e.begin(free, p.lease, p.type_index, true, now);
         }
         while (e.parked.items.len < e.opts.max_parked) {
-            const lease = (try e.take()) orelse {
+            const lease = (try e.take(now)) orelse {
                 e.looked = true;
                 return null;
             };
@@ -729,7 +781,16 @@ pub const Engine = struct {
         return null;
     }
 
-    fn take(e: *Engine) !?Lease {
+    fn take(e: *Engine, now: u64) !?Lease {
+        // Types over their rate stay in the queue. One that is rate limited is
+        // not taken at its `max_running` either: parking it would lease it.
+        e.exclude_types.clearRetainingCapacity();
+        try e.exclude_types.ensureTotalCapacity(e.gpa, e.handlers.len);
+        for (e.handlers) |*h| {
+            if (h.handler.rate == null) continue;
+            if (now < h.allowedAt() or h.running >= h.handler.max_running)
+                e.exclude_types.appendAssumeCapacity(h.handler.job_type);
+        }
         e.exclude.clearRetainingCapacity();
         try e.exclude.ensureTotalCapacity(e.gpa, e.busy.items.len + e.paused_parts.items.len + e.opts.partition_limits.len);
         for (e.busy.items) |b| {
@@ -740,6 +801,7 @@ pub const Engine = struct {
         return e.q.dequeue(.{
             .visibility_timeout_ns = lease_forever,
             .exclude = e.exclude.items,
+            .exclude_types = e.exclude_types.items,
             .weights = switch (e.opts.order) {
                 .priority => &.{},
                 .weighted => |w| w,
@@ -788,6 +850,7 @@ pub const Engine = struct {
         e.ended_n -= 1;
         e.running_n += 1;
         e.counters.started += 1;
+        e.handlers[t].started(now);
         return .{ .start = s };
     }
 
@@ -850,19 +913,21 @@ pub const Engine = struct {
             try q.ack(s.lease);
             return .done;
         };
+        // What the dead letter will say.
+        const text = if (s.cancel == .timeout) "Timeout" else @errorName(failure);
         switch (failure) {
             error.Snoozed => if (s.job.snooze_ns) |d| {
                 try q.release(s.lease, .{ .delay_ns = d });
                 return .snoozed;
             },
             error.SkipRetry => {
-                try q.nack(s.lease, .{ .dead_letter = true });
+                try q.nack(s.lease, .{ .dead_letter = true, .last_error = text });
                 return .dead;
             },
             error.UnknownJobType => if (s.type_index == null) switch (e.opts.unknown) {
                 .retry => {},
                 .dead => {
-                    try q.nack(s.lease, .{ .dead_letter = true });
+                    try q.nack(s.lease, .{ .dead_letter = true, .last_error = text });
                     return .dead;
                 },
                 .snooze => |d| {
@@ -876,7 +941,7 @@ pub const Engine = struct {
             try q.release(s.lease, .{});
             return .returned;
         }
-        try q.nack(s.lease, .{});
+        try q.nack(s.lease, .{ .last_error = text });
         return if (q.status(s.lease.id) == .dead) .dead else .retry;
     }
 
@@ -955,9 +1020,15 @@ pub const Engine = struct {
             if (e.opts.compaction != null and !e.compacting) w = @min(w, e.compact_at -| now);
             const wall = e.q.wall.now();
             if (e.cron_due) |d| w = @min(w, until(wall, d));
-            if (e.looked) if (e.q.nextRunAt()) |d| {
-                w = @min(w, until(wall, d));
-            };
+            if (e.looked) {
+                if (e.q.nextRunAt()) |d| w = @min(w, until(wall, d));
+                // A type whose jobs wait for its rate: until it may start.
+                // Nothing to wake for when none waits (an enqueue wakes).
+                for (e.handlers) |*h| {
+                    if (h.handler.rate == null or now >= h.allowedAt()) continue;
+                    if (e.q.hasReady(h.handler.job_type)) w = @min(w, h.allowedAt() - now);
+                }
+            }
         }
         return @max(w, 1);
     }

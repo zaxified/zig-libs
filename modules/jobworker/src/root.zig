@@ -42,6 +42,7 @@ pub const RunError = worker.RunError;
 
 pub const Job = engine.Job;
 pub const Handler = engine.Handler;
+pub const Rate = engine.Rate;
 pub const HandlerFn = engine.HandlerFn;
 pub const Options = engine.Options;
 pub const InitError = engine.InitError;
