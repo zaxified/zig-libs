@@ -11,6 +11,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-25** — Fix: a `HostKey.ed25519` assembled by hand from the public and secret halves of two pairs panicked at the server's first signature. `serverHandshake` (and `accept`) now refuses the configuration with `error.UnsupportedAlgorithm` before any byte is sent, the same for an `rsa` key whose `public_key` is not the secret key's. Keys loaded with `fromOpenSSH` were never affected. No signature changes. Since tag 2026-08-14.
 - **2026-12-25** — **ADDITIVE:** `knownhosts.preferKnown` puts the host-key algorithms `known_hosts` can vouch for at the head of a client's list
   (OpenSSH's ordering, Go's `KeyError.Want` use), so a server with several keys shows one the file knows.
+- **2026-12-25** — **BEHAVIOURAL:** a peer that answers our key re-exchange with SSH_MSG_UNIMPLEMENTED is accepted only by a client before
+  authentication is done (that is when a server refuses one). Elsewhere `rekey`, and the `sendPacket`/`recvPacket` that started the
+  exchange, return `error.KexFailed`; before, the connection went on under the old keys and only `kex_count` showed it. New field
+  `transport.Transport.userauth_done`.
 - **2026-12-25** — **ADDITIVE:** the key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042), client and server, not offered
   unless `Algorithms.kex` names them (`transport.optional_kex_algorithms`, part of `supported_kex_algorithms`). New `transport.MlkemNist`,
   `mlkemNistKex`, `mlkemNistSharedK`, `mlkemNistExchangeHash`, `server.mlkemNistKexServer`. Checked live against russh 0.67.1 in both roles
