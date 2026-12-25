@@ -141,10 +141,20 @@ _ = q.enqueue("welcome_email", payload, .{ .unique_key = "welcome:42" }) catch |
     else => return e,
 };
 const where = q.status(id); // ?Status: .ready / .scheduled / .leased / .dead, null = gone
+
+// A failure that no retry can mend: dead letter now, whatever attempts are left.
+try q.nack(lease, .{ .dead_letter = true });
+
+// Count the attempt BEFORE the work, so that a job which crashes the process
+// is not handed out for ever as attempt 1 (one more durable write a job):
+try q.chargeAttempt(lease);
+
+// Nothing to do: how long may a worker sleep?
+const wake_at = q.nextRunAt(); // ?i64, wall ns of the next scheduled job
 ```
 
-`Options` carries the injectable `wall_clock` / `mono_clock`, the `max_payload`
-cap (default 1 MiB — reference large blobs out of band, e.g. via `blobstore`),
+`Options` carries the injectable `wall_clock` / `mono_clock`, the store's own
+options (`store`, a `kv.Options`), the `max_payload` cap (default 1 MiB — reference large blobs out of band, e.g. via `blobstore`),
 and the exponential-backoff policy (`backoff_base_ns` / `factor` / `max`, with
 optional full jitter from an injected `random`).
 
@@ -152,15 +162,22 @@ optional full jitter from an injected `random`).
 
 **At-least-once.** A lease is an *in-memory, single-process* reservation
 (`kv` has no cross-process lock); a crash re-exposes every un-acked job as
-ready on the next `open`. A stale lease (its timeout lapsed and the job was
+ready on the next `open`, with its attempt count unchanged unless
+`chargeAttempt` was called. A stale lease (its timeout lapsed and the job was
 reaped/re-leased, or it was released) cannot `ack`/`nack`/`release` — it gets
 `error.StaleLease`. Make your
 consumer **idempotent**.
+
+## The store
+
+`q.db` is the `kv.Db` underneath. The keys under `j/` and `m/` are the queue's;
+every other key is yours, and `open` ignores it. `compact` / `merge` on it are
+yours to call.
 
 ## Not provided
 
 Exactly-once delivery, rate-limited dispatch (compose `ratelimit`) and a
 cron scheduler (`Cron` only computes times) are refused (SPEC *What is
-deliberately not done*). Cross-process leases and a worker runtime (with a
-background maintenance thread) are open work (SPEC *Backlog / deferred*);
-dispatch is strict priority unless `DequeueOptions.weights` is set.
+deliberately not done*). The worker runtime (handlers, concurrency, cron, graceful
+shutdown, maintenance) is the sibling module [`jobworker`](../jobworker).
+Cross-process leases are open work (SPEC *Roadmap*); dispatch is strict priority unless `DequeueOptions.weights` is set.

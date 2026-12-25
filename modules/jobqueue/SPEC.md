@@ -28,7 +28,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [sidekiq/sidekiq](https://github.com/sidekiq/sidekiq) — **reference** | Ruby | LGPL-3.0 or commercial (LICENSE.txt + COMM-LICENSE.txt; API says NOASSERTION) | 13.6k | pushed 2026-09-29 (no GitHub releases) | The yardstick for background jobs: threaded worker process, Redis-backed, retries, scheduled jobs, a Web UI (README). Cron, unique jobs, batches are in its paid tiers *(inferred, not verified)*. This module is a queue library only: no worker runtime, no UI. |
+| [sidekiq/sidekiq](https://github.com/sidekiq/sidekiq) — **reference** | Ruby | LGPL-3.0 or commercial (LICENSE.txt + COMM-LICENSE.txt; API says NOASSERTION) | 13.6k | pushed 2026-09-29 (no GitHub releases) | The yardstick for background jobs: threaded worker process, Redis-backed, retries, scheduled jobs, a Web UI (README). Cron, unique jobs, batches are in its paid tiers *(inferred, not verified)*. This module is a queue library only: the worker runtime is `jobworker`, there is no UI. |
 | [hibiken/asynq](https://github.com/hibiken/asynq) | Go | MIT | 13.7k | v0.26.0 (2026-02-03) | README: concurrent workers, scheduling, retries, weighted and strict priority queues, unique-task de-duplication, graceful shutdown *(inferred)*, Redis-backed. The closest embeddable library. |
 | [riverqueue/river](https://github.com/riverqueue/river) | Go | MPL-2.0 | 5.7k | v0.47.0 (2026-08-31) | Postgres-backed queue with transactional enqueue *(inferred; README not read)*. |
 | [contribsys/faktory](https://github.com/contribsys/faktory) | Go | AGPL-3.0 or commercial (API says NOASSERTION) | 6.1k | v1.10.0 (2026-08-10) | Language-neutral job server; README: failed jobs retry with exponential backoff. Cited as this module's lease+retry+DLQ model. |
@@ -36,7 +36,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [taskforcesh/bullmq](https://github.com/taskforcesh/bullmq) | TypeScript | MIT | 9.5k | v6.3.10 (2026-09-29) | Redis queue with delays, priorities, rate limits, repeatable/cron jobs, flows *(inferred)*. |
 | Zig ecosystem | Zig | MIT | 0-17 | 2022-2026 | `zig-gamedev/zjobs` (MIT, 17 stars) is an in-memory thread-pool job queue, not durable; `seemsindie/pidgn_jobs` (MIT, 1 star; "job queues with flexible storage backends, retry strategies, cron scheduling, and telemetry", per README) is the only durable-style peer. Neither has partitions. Zig `std` has no job queue. |
 
-**Where we are ahead:** the only durable, single-file (no server, no Redis, no Postgres) background queue in pure Zig with lease/retry/DLQ, a durable id counter with crash-safe enqueue, per-partition FIFO under a priority override, scheduled visibility and injected wall and monotonic clocks so retries, backoff and lease expiry are testable under `kv.SimStorage`; `enqueue` returns only after fsync. **Where we are behind:** single process only (leases are in memory), no worker runtime (concurrency, graceful shutdown, handler registry) or web UI, no scheduler (a cron expression parser is here, the caller enqueues each next run); each is in *Backlog / deferred*. Also built: unique-key TTL (`unique_ttl_ns`, as Asynq's `Unique(ttl)`), weighted dispatch across partitions (`DequeueOptions.weights`, as Asynq's and Sidekiq's weighted queues), a cron expression parser (`Cron`), job cancel, dead-letter requeue, lease heartbeat (`extendLease`), unique jobs, `status`, lease `release`, `dequeue` partition exclusion.
+**Where we are ahead:** the only durable, single-file (no server, no Redis, no Postgres) background queue in pure Zig with lease/retry/DLQ, a durable id counter with crash-safe enqueue, per-partition FIFO under a priority override, scheduled visibility and injected wall and monotonic clocks so retries, backoff and lease expiry are testable under `kv.SimStorage`; `enqueue` returns only after fsync. **Where we are behind:** single process only (leases are in memory; Roadmap), no web UI. The worker runtime with its scheduler is the sibling module `jobworker`. Also built: unique-key TTL (`unique_ttl_ns`, as Asynq's `Unique(ttl)`), weighted dispatch across partitions (`DequeueOptions.weights`, as Asynq's and Sidekiq's weighted queues), a cron expression parser (`Cron`), job cancel, dead-letter requeue, lease heartbeat (`extendLease`), unique jobs, `status`, lease `release`, `dequeue` partition exclusion.
 
 ## Design & invariants
 
@@ -97,7 +97,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   same partition can be dispatched before it (when it is due it sorts by its old id again). With `delay_ns > 0` the new `run_at` is persisted before the index changes (a
   storage error leaves the job leased and unchanged, as `expireLease` does); with 0 nothing is
   written, because the stored record already says what a reopen must see (ready, same attempts)
-  and its `run_at` was due when it was dequeued. The lease epoch is bumped, so the released lease
+  and its `run_at` was due when it was dequeued (a charged attempt is the exception, below). The lease epoch is bumped, so the released lease
   is `StaleLease` for `ack`/`nack`/`extendLease`/`release`; `validate` is shared, so a stale,
   reaped or forged lease gets the same error as everywhere else. *Reference survey (owner rule):*
   beanstalkd `release <id> <pri> <delay>` ("puts a reserved job back into the ready queue … when
@@ -107,6 +107,20 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `ChangeMessageVisibility` to 0 (SQS is the outlier: its receive count still grows). Majority:
   a (lease, delay) call that consumes no attempt; the name follows beanstalkd (and Laravel's
   `release($delay)`). Sidekiq/Asynq have no worker-side equivalent (a job re-enqueues itself).
+- **Charged attempts.** A lease leaves no trace on disk, so a job whose handler kills the process came
+  back at every start as attempt 1, without end. `chargeAttempt(lease)` writes, before the work, the
+  record a failure of this attempt would leave (`attempts + 1`, and dead when that is the limit): a
+  record `decodeJob` already accepts, no new version. In memory only the flag `Job.charged` changes.
+  `nack` and a reaped lease write the same count again, not one more; `release` puts the old count back
+  and therefore writes also without a delay; `ack` deletes. A storage error leaves the lease uncharged.
+  Opt-in per lease (one more durable write). Peers: Asynq's recoverer counts an expired lease as a
+  failure; Sidekiq Pro calls such a job a poison pill and kills it at the third recovery.
+- **Dead letter at once.** `NackOptions.dead_letter` (Asynq `SkipRetry`). A dead record may hold fewer
+  attempts than `max_attempts`; `requeueDead` treats it like any other.
+- **`nextRunAt`.** The top of `pending` after dropping tombstones. `dequeue` moves every due entry out of
+  `pending` before it looks for a job, so after an empty `dequeue` the value lies in the future.
+- **Foreign keys.** `recover` lists `j/` and reads `m/next_id`; anything else in the store is the
+  caller's (`jobworker` keeps its cron state there).
 - **Dequeue with exclusions.** `DequeueOptions.exclude` lists partitions to pass
   over: `bestReady` skips their heaps, so nothing of an excluded partition is leased, popped or
   changed (a tombstone at its top stays until a dequeue that does not exclude it). A `partition`
@@ -171,7 +185,7 @@ Not a security boundary — durability/correctness, not adversarial hardening:
 - **Damaged stored records** are refused with `error.CorruptRecord` (or decode to a job that keeps
   every invariant), never a panic; `open` refuses a store that holds two live jobs with one
   `unique_key`.
-- **Not provided:** cross-process leases and a scheduler thread (see *Backlog / deferred*),
+- **Not provided:** cross-process leases (see *Roadmap*), a scheduler (`jobworker`),
   exactly-once and rate-limited dispatch (see *What is deliberately not done*).
 
 ## What is deliberately not done
@@ -180,8 +194,8 @@ Not a security boundary — durability/correctness, not adversarial hardening:
   application's job (see *Threat model*).
 - **Rate-limited dispatch inside the queue.** Compose the `ratelimit` module around `dequeue`.
 - **A scheduler that fires cron entries.** `Cron` computes times; persisting a schedule and
-  re-enqueueing from it is the worker runtime's part (Backlog), because it needs a thread and a
-  handler registry. A caller enqueues the next run with `run_at = cron.next(now)` after each run.
+  re-enqueueing from it is the worker runtime's part (`jobworker`), because it needs something that
+  runs. A caller enqueues the next run with `run_at = cron.next(now)` after each run.
 
 ## Verification
 
@@ -214,6 +228,9 @@ deterministic.
   an excluded tombstone stays put), and records: keyless jobs are still version-1, `decodeJob`
   refuses what the module never writes (a keyless v2 record, a dead job with `max_attempts` 0),
   `open` refuses two live jobs with one key.
+- **Charged attempts, dead letter at once, `nextRunAt`, store options:** a crash after each charge down to
+  the dead letter, every way a charged lease can end (count once, durable across a reopen), a failed
+  charge, tombstones, no value in the past after an empty dequeue.
 - **TTL, weights, cron:** unique-key TTL (lapse at exactly the deadline, across a reopen, an old lapsed holder cancelled without freeing the new holder's key, v3 record only with a key), weighted dispatch (3:1 over a run, priority ignored across partitions, unlisted = 1, weight 0 passed over), and `Cron` (common expressions, the dom/dow OR rule, leap day and impossible dates, a leap day on a star-step weekday 16 years out, month skips into 28/29/30-day months, lists/ranges/steps, the aliases, `?`, refusals, the epoch minute).
 - **Seeded sweeps:** a damaged-record sweep over `decodeJob` (v1 and v2 encodings with length
   fields, version, state/priority, attempt counts, truncation and random bytes damaged: always
@@ -227,7 +244,7 @@ deterministic.
 - **Mutation 2026-12-15 (whole module, 255 mutants over root.zig and cron.zig):** heap order and sifting (against a sorted oracle), saturation of huge delays and timeouts, field caps at exactly `max_field_len`, the default backoff progression, jitter bounds, forged leases, `requeueDead` after a reopen and under a storage failure, rollback of a failed `nack`, every field of a record across a reopen (empty strings, priority, TTL deadline), v3 deadline and trailing-byte refusals, unique-key recovery (newer wins over an older TTL holder, lapsed at exactly the deadline, an orphan record at the counter), weighted dispatch with exclusion, a dry partition and not-yet-due partitions, whole-name exclusion, and cron aliases/`?`/month skips. The 13 equivalent mutants are redundant epoch bumps (defence in depth), invariants (`unique_until_ns` only with a key, dead jobs at `max_attempts`) and constants that only move where `null` is returned.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
-- **Dependents:** `writebehind` builds on this module; run its modtest after a change here.
+- **Dependents:** `writebehind` and `jobworker` build on this module; run their modtest after a change here.
 
 **Kept copy (duplicate-code #26):** `computeBackoff` stays beside `resilience.Retry.nextDelay`: it works in nanoseconds (tests and SimStorage runs use sub-millisecond bases) where `Retry` is millisecond-granular, and its full-jitter draw is `uintAtMost(0..capped)` while `Retry` scales 64 random bits, so sharing would change the delay values.
 
@@ -254,17 +271,14 @@ ends of `i64`.
 
 ## Backlog / deferred
 
-Nothing open.
+- **The error of the last failure is not stored.** A dead letter says how often a job failed, not why
+  (Asynq keeps `last_err` and its time, River every attempt's error). Needs a record version 4 with a
+  bounded text and an argument on `nack`. Size: S-M.
 
 ## Roadmap
 
 - **Durable, cross-process leases.** Leases live in memory (single-process worker model); several
   worker processes would need a shared queue and a cross-process lock in `kv`. Effort: large. Size: a shared queue with a cross-process lock in `kv`, weeks.
-- **Worker runtime** (concurrency, graceful shutdown, handler dispatch by job type, a scheduler that
-  fires `Cron` entries, a background lease-sweep / `kv.compact` thread with a trigger policy):
-  Sidekiq and Asynq ship it; here the caller writes the loop and drives `reapExpiredLeases` and
-  `kv.compact` (`workerpool` exists as a sibling). A separate module composing `jobqueue` +
-  `workerpool`. Effort: large. Size: a separate module composing `jobqueue` and `workerpool` (scheduler, graceful shutdown, handler dispatch), weeks.
 
 ## Anchoring
 
