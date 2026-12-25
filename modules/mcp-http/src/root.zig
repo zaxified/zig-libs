@@ -2225,7 +2225,9 @@ const Feeder = struct {
             const left: std.Io.Duration = .fromNanoseconds(interval.nanoseconds - silent.nanoseconds);
             f.news.waitTimeout(io, .{ .duration = .{ .raw = left, .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
-                error.Canceled => return,
+                // Handed on by the `await` of `stop`, which takes it for
+                // settled then: it is the request's, so give it back.
+                error.Canceled => return io.recancel(),
             };
         }
     }
@@ -6858,6 +6860,33 @@ test "2026-07-28: a stream whose response finds no memory does not end as if it 
     }
     try testing.expect(whole);
     try testing.expect(cut != 0); // the case itself was met
+}
+
+/// Waits for a feeder as `Feeder.stop` does, and tells whether a cancel that
+/// came meanwhile is still this task's.
+fn cancelledWhileStopping(io: std.Io) bool {
+    const gpa = testing.allocator;
+    var server = buildServer(gpa) catch return false;
+    defer server.deinit();
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = io, .interval_ms = 3_600_000 } };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, undefined, &buf); // nothing is written within an hour
+    defer adapter.deinit();
+    var feeder: Feeder = .{ .adapter = &adapter, .io = null };
+    feeder.startKeepAlive(&transport, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    // Without `done`: the feeder is in its wait when the cancel reaches it.
+    if (feeder.task) |*task| task.await(io) else return false;
+    feeder.task = null;
+    io.checkCancel() catch return true;
+    return false;
+}
+
+test "post keep-alive: a cancel that comes while the feeder is waited for stays the request's" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var task = try io.concurrent(cancelledWhileStopping, .{io});
+    try testing.expect(task.cancel(io));
 }
 
 test "a stream's queue: progress past the bound is left out, everything else is kept, in order" {
