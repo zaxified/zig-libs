@@ -636,9 +636,6 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
   Size M.
 - **Events extension** (SEP-3415, final; typescript-sdk 2.6.0 experimental `ext/events`: `events/list`, `poll`,
   `stream`, webhook `subscribe`; 2026-07-28 only). A server cannot offer event triggers without it. Size L.
-- **No item bound on elicitation multi-select answers.** python-sdk v2.4.1 caps a list value at 1000 items;
-  `ElicitationResult.parse` passes `content` through unchecked, so only the line length bounds it. The check belongs
-  there, on each array value of `content`. Size S.
 
 - *Decided 2026-12-16 (owner): goes with the mutation campaign, not a backlog item.* **Re-check two equivalence arguments** at the next whole-module mutation run: `compileText`'s `literalDepthOk` and
   `cancelInflight`'s `conformingId` guard are judged equivalent because `std.json` and `Stringify` are bounded by a
