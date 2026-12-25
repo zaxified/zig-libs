@@ -55,18 +55,24 @@ connections (`src/conn.zig`); its decisions are pure and tested as tables withou
 (service config, A6, both backoffs) and `src/target.zig`.
 
 - **One task for each connection** dials and then stays the session's only reader
-  (`h2_client.Session.poll`), so GOAWAY, a PING of the server and the end of the connection are seen without a call.
+  (`h2_client.Session.poll`; `Sync.own_reader` keeps the calls out even before its first turn), so GOAWAY, a PING of the server and the end of the connection are seen without a call.
   READY means that the server's SETTINGS came, over TLS that ALPN `h2` was chosen before.
-- **Locks:** a session's (`Session.Sync`), held while a frame is written, before the client's. Nobody writes to a
-  socket holding the client's.
-- **Writes are not canceled** in the middle: the writer is one call's task, the connection everybody's. Their bound
-  is `write_timeout_ms`: the watch task shuts down a socket that took nothing for so long, which needs no lock.
+- **Locks:** a session's (`Session.Sync`), held while frames are made, not while they are written, before the
+  client's. Nobody writes to a socket holding the client's.
+- **Writes are not canceled** in the middle: the writer is one call's task, the connection everybody's
+  (`Sync.timed_writes`). Their bound is `write_timeout_ms` for one turn of sending, whatever its size (`Sync.sending_since`):
+  the watch task shuts down the socket of one that lasts longer, which needs no lock. It runs until the last connection
+  is gone, so that the goodbye of `close` has the same bound.
+- **A send that is cut ends the call** (`Exchange.cut`, `Call.send_cut`): the stream is reset, the call is not
+  repeated, and later sends are errors. Nothing may follow a part of a message.
 - **What left the client** is judged by whether the session was asked to write the HEADERS
   (`Attempt.wrote`), not by whether the write succeeded: a call lost with its connection after that needs a policy to
   be repeated. Before it, nobody can have seen the call and it moves on its own.
 - **A connection that ended before it answered a call** counts as a failed dial, as long as its backoff has not
-  passed: a server that accepts, says hello and hangs up is not dialed in a loop.
-- **Metadata of a `ClientCall` are copies** made under the session's lock, so they outlive a reset of the stream and
+  passed: a server that accepts, says hello and hangs up is not dialed in a loop. One the client gave up itself,
+  because its address left the list, counts nothing. New addresses are dialed at once: what the old ones came to is
+  forgotten, and a dial under way is broken off (each runs on a task of its own).
+- **Metadata of a `ClientCall` are copies** of the last attempt's, made under the session's lock, so they outlive a reset of the stream and
   the connection.
 - **The resolver says where, never who:** addresses never reach `:authority` or the certificate check.
 - **Moving a call:** the messages sent are kept until the response's head arrives. The task that finds the attempt
@@ -478,6 +484,10 @@ Each item is refused with its reason here; the ones that are open work are also 
   and a Zig client speaks gRPC proper.
 - **Reflection and channelz services.** Ordinary services, expressible with what is
   here; not protocol. (`grpc.health.v1` is provided: `health.zig`.)
+- **A retry that resends beside reading.** The messages kept for a retry are sent to the new attempt before anybody
+  reads it. A bidirectional server that answers while it reads fills the client's window (64 KiB) with up to 256 KiB
+  still to come, and both wait: until the call's deadline, or for ever without one. Bounded by what is kept
+  (`max_retry_buffer_per_call`); give such a method a deadline, or no retry policy. (Found by reading, 2026-12-25, not run.)
 - **Preemptive deadline cancellation.** A property of `h2_server`'s scheduling, not of this module;
   see "What the server does not do" above.
 
