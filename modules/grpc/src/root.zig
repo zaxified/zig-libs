@@ -21,6 +21,14 @@
 //! ```
 //!
 //! ```zig
+//! // a client that connects itself, for any number of tasks
+//! const c: *grpc.Client = try .init(gpa, io, "dns:///echo.example:443", .{ .tls = .{} });
+//! defer c.deinit();
+//! var reply = try c.unary(EchoRequest, EchoReply, "/echo.Echo/Unary", .{ .text = "hi" }, .{});
+//! defer reply.deinit();
+//! ```
+//!
+//! ```zig
 //! // server
 //! const M = grpc.Methods(EchoRequest, EchoReply);
 //! var router: grpc.Router = .{ .gpa = gpa, .services = &.{.{
@@ -68,9 +76,9 @@ pub const meta = .{
     .targets = .{.linux64},
     .platform = .any,
     .role = .both,
-    .concurrency = .single_owner, // one task drives a Channel's session
+    .concurrency = .single_owner, // one task drives a Channel's session; a `Client` takes calls of any number
     .model_after = "the grpc-over-http2 protocol specification; verified live against Python grpcio (the reference implementation), in both directions",
-    .deps = .{ "http", "protobuf", "b64ct", "clock", "workerpool" },
+    .deps = .{ "http", "protobuf", "b64ct", "clock", "workerpool", "deadline", "tlsclient" },
 };
 
 const call_mod = @import("call.zig");
@@ -82,6 +90,10 @@ const status_mod = @import("status.zig");
 const metadata_mod = @import("metadata.zig");
 const server_mod = @import("server.zig");
 const health_mod = @import("health.zig");
+const retry_mod = @import("retry.zig");
+const target_mod = @import("target.zig");
+const conn_mod = @import("conn.zig");
+const client_mod = @import("client.zig");
 
 // ── status ──────────────────────────────────────────────────────────────────
 
@@ -270,6 +282,34 @@ pub fn unary(
     return reply;
 }
 
+// ── the client that connects itself ─────────────────────────────────────────
+
+/// A client of a target instead of one connection: it finds the addresses,
+/// connects and reconnects, balances, repeats what a policy lets it repeat, and
+/// takes calls of any number of tasks. See `client.zig`.
+pub const Client = client_mod.Client;
+pub const ClientOptions = client_mod.ClientOptions;
+pub const ClientCallOptions = client_mod.ClientCallOptions;
+/// The untyped call of a `Client`.
+pub const ClientCall = client_mod.ClientCall;
+pub const ClientStream = client_mod.ClientStream;
+pub const ClientError = client_mod.ClientError;
+pub const ClientInitError = client_mod.InitError;
+pub const ClientTls = conn_mod.Tls;
+pub const Balancing = client_mod.Balancing;
+pub const ConnectivityState = client_mod.State;
+/// Where a `Client` gets the addresses of a name from.
+pub const Resolver = target_mod.Resolver;
+pub const ResolveError = target_mod.ResolveError;
+pub const Address = target_mod.Address;
+/// Per-method defaults and retry policy (gRFC A6), as Zig values.
+pub const ServiceConfig = retry_mod.ServiceConfig;
+pub const MethodConfig = retry_mod.MethodConfig;
+pub const RetryPolicy = retry_mod.RetryPolicy;
+pub const RetryThrottling = retry_mod.RetryThrottling;
+/// The pauses between dials (`doc/connection-backoff.md`).
+pub const Backoff = retry_mod.Backoff;
+
 // ── server ──────────────────────────────────────────────────────────────────
 
 /// Everything server-side, one namespace deep, for callers who prefer
@@ -321,5 +361,8 @@ test {
     _ = @import("adversarial.zig");
     _ = server_mod;
     _ = health_mod;
+    _ = retry_mod;
+    _ = target_mod;
+    _ = @import("client_test.zig");
     _ = @import("reference_replay.zig");
 }
