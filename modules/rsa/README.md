@@ -119,6 +119,10 @@ with its RFC 8017 section reference.
   the `…With` constructors); larger ones are refused, never truncated.
 - **Blinding is off by default** in the deterministic entry points (`signPkcs1v15`, `decryptOaep*`, `rsadpCrt`); use the
   `…Blinded` twins when the input is attacker-chosen. The constant-time modexp and the CRT fault check run either way.
+- **An attacker with physical access is not defended against.** The private operations are constant-time against software
+  that measures time or shares the machine's caches. Somebody who measures the device's power consumption or electromagnetic
+  emission, or reads them through the CPU's own power meter or clock frequency, is outside what this module promises, also with
+  blinding on; see `SPEC.md` *Threat model / out of scope*.
 - **`SecretKey.fromPrimes` trusts `p` and `q` to be prime** (it checks structure, not primality); a composite fails late,
   at the first signature.
 - **Encrypted keys:** PBES2 with PBKDF2 and AES-CBC only (PBKDF2 iterations capped at 2^20), and OpenSSH containers
@@ -127,7 +131,7 @@ with its RFC 8017 section reference.
 ## Not provided
 
 RSAES-PKCS1-v1_5 encryption and decryption, multi-prime keys, scrypt/PBES1/legacy `DEK-Info` PEM encryption and moduli above
-8192 bits; see `SPEC.md` *What is deliberately not done* (reasons) and *Backlog / deferred* (scrypt).
+8192 bits, exponent blinding; see `SPEC.md` *What is deliberately not done* for the reasons.
 
 ## Verification
 
