@@ -1544,3 +1544,12 @@ test "RFC 7638 §3.1: the published RSA key's thumbprint, other members ignored"
     for ([_][]const u8{ "AAEAAQ", "AQAB", "", "AP8", "AQ" }, [_]bool{ true, false, true, true, false }) |s, want|
         try std.testing.expectEqual(want, leadingZeroOctet(s));
 }
+
+test "Guard.plainTarget: a `#` or a dot segment, as written or percent-decoded, is no plain target" {
+    for ([_][]const u8{
+        "/public#/../admin", "/things/1#2", "/admin#",             "/admin?x=1#y",
+        "/files/../admin",   "/admin/.",    "/files/%2E%2e/admin", "http://internal:8080/files/../admin",
+    }) |t| try std.testing.expect(!Guard.plainTarget(t));
+    for ([_][]const u8{ "/", "/files/...", "/files/.a", "/admin?next=/a/../b", "/a%23b" }) |t|
+        try std.testing.expect(Guard.plainTarget(t));
+}

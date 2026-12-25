@@ -942,7 +942,10 @@ test "Guard: a request-target with `#` or a dot segment is refused, whatever the
                 .access_token = tok,
             });
             const line = try s.arena.allocator().print("GET {s}", .{c[1]});
-            try Site.expect(try s.send(line, "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, proof }), "400", "DPoP error=\"invalid_request\", " ++ site_algs);
+            // A `#` does not reach the guard: `http.Server` answers it. The guard's
+            // own rule for another front is tested beside `Guard.plainTarget`.
+            const challenge: ?[]const u8 = if (std.mem.findScalar(u8, c[1], '#') != null) null else "DPoP error=\"invalid_request\", " ++ site_algs;
+            try Site.expect(try s.send(line, "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, proof }), "400", challenge);
         }
         // Dots that are no dot segment, and dots in the query, are not refused.
         for ([_][2][]const u8{ .{ "/files/...", "/files/..." }, .{ "/files/.a", "/files/.a" }, .{ "/admin", "/admin?next=/a/../b" } }) |c| {
