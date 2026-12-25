@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `SharedChannelStream`, a `ChannelStream` that one
+  task may read while others write, for `Connection` and `serveParallel` on a
+  channel of `ssh`. `gate`, `finish`.
+- **2026-12-25** — ADDITIVE: `Connection`: several tasks with a `Client` each
+  over one stream (`acquire`, `release`), one task that reads all answers.
+  Canceling one leaves the others alone; an error of the stream reaches all.
+  `Client` itself is as before. `Session.likewise`.
 - **2026-12-25** — ADDITIVE: `Server.serveParallel` serves requests side by side
   (`ParallelOptions`: workers, requests, held): a slow READ of one file no
   longer holds up the others, and requests for one file keep their order. For a

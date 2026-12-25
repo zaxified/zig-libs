@@ -8,21 +8,25 @@
 //! `Download` and `Upload` for whole files; `Client`, blocking calls over a
 //! `std.Io.Reader` and a `std.Io.Writer`. The server: `Server` over a
 //! `FileSystem` of the caller's, or over `DirectoryFs`, one confined
-//! directory. `ChannelStream` makes reader and writer of an SSH channel. See
-//! ../README.md.
+//! directory. `ChannelStream` makes reader and writer of an SSH channel.
+//! For several tasks: `Connection`, `Server.serveParallel`, and
+//! `SharedChannelStream` for the channel below them. See ../README.md.
 
 pub const wire = @import("wire.zig");
 pub const session = @import("session.zig");
 pub const transfer = @import("transfer.zig");
 pub const client = @import("client.zig");
+pub const connection = @import("connection.zig");
 pub const stream = @import("stream.zig");
 pub const refusal = @import("refusal.zig");
 pub const channel = @import("channel.zig");
+const shared_channel = @import("shared_channel.zig");
 pub const server = @import("server.zig");
 pub const directory_fs = @import("directory_fs.zig");
 const parallel = @import("parallel.zig");
 
 pub const Client = client.Client;
+pub const Connection = connection.Connection;
 pub const File = client.File;
 pub const Dir = client.Dir;
 pub const Progress = client.Progress;
@@ -40,6 +44,7 @@ pub const RequestId = session.RequestId;
 pub const Download = transfer.Download;
 pub const Upload = transfer.Upload;
 pub const ChannelStream = channel.ChannelStream;
+pub const SharedChannelStream = shared_channel.SharedChannelStream;
 
 pub const Server = server.Server;
 pub const ParallelOptions = parallel.Options;
@@ -75,9 +80,13 @@ test {
     _ = session;
     _ = transfer;
     _ = client;
+    _ = connection;
+    _ = @import("connection_test.zig");
     _ = stream;
     _ = refusal;
     _ = channel;
+    _ = shared_channel;
+    _ = @import("shared_channel_test.zig");
     _ = server;
     _ = directory_fs;
     _ = parallel;

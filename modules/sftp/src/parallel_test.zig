@@ -33,6 +33,8 @@ pub const Tube = struct {
     /// Every write fails.
     broken: bool = false,
     blocked_writers: usize = 0,
+    /// Times a reader has found nothing and began to wait.
+    waits: usize = 0,
     reader: Reader,
     writer: Writer,
 
@@ -61,10 +63,21 @@ pub const Tube = struct {
         while (t.blocked_writers == 0) t.changed.waitUncancelable(io, &t.mutex);
     }
 
+    /// Until a reader has begun to wait for the `n`th time.
+    pub fn waitForWait(t: *Tube, n: usize) void {
+        t.mutex.lockUncancelable(io);
+        defer t.mutex.unlock(io);
+        while (t.waits < n) t.changed.waitUncancelable(io, &t.mutex);
+    }
+
     fn stream(r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
         const t: *Tube = @alignCast(@fieldParentPtr("reader", r));
         t.mutex.lock(io) catch return error.ReadFailed;
         defer t.mutex.unlock(io);
+        if (t.taken == t.data.items.len and !t.closed) {
+            t.waits += 1;
+            t.changed.broadcast(io);
+        }
         while (t.taken == t.data.items.len) {
             if (t.closed) return error.EndOfStream;
             t.changed.wait(io, &t.mutex) catch return error.ReadFailed;
@@ -115,7 +128,7 @@ pub const Tube = struct {
 
 /// Files in memory. It checks what `side_by_side` promises, can be made to
 /// stand still, and gives its threads a reason to change places.
-const MemoryFs = struct {
+pub const MemoryFs = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     files: std.ArrayList(*File) = .empty,
@@ -130,6 +143,7 @@ const MemoryFs = struct {
     /// Those of this file wait while it says so.
     held_file: ?u8 = null,
     held_writes_only: bool = false,
+    held_paths: bool = false,
     waiting: usize = 0,
     in_path: usize = 0,
     broke_promise: bool = false,
@@ -147,7 +161,7 @@ const MemoryFs = struct {
     };
     const Range = struct { from: u64, to: u64, writes: bool };
 
-    fn deinit(m: *MemoryFs) void {
+    pub fn deinit(m: *MemoryFs) void {
         for (m.files.items) |f| {
             f.data.deinit(gpa);
             gpa.destroy(f);
@@ -156,7 +170,7 @@ const MemoryFs = struct {
         m.nodes.deinit(gpa);
     }
 
-    fn put(m: *MemoryFs, name: u8, data: []const u8) !void {
+    pub fn put(m: *MemoryFs, name: u8, data: []const u8) !void {
         const f = try gpa.create(File);
         f.* = .{ .data = .empty, .mode = 0o100644, .id = m.files.items.len + 1 };
         try m.files.append(gpa, f);
@@ -164,7 +178,7 @@ const MemoryFs = struct {
         m.names[name - 'a'] = f;
     }
 
-    fn fileSystem(m: *MemoryFs) FileSystem {
+    pub fn fileSystem(m: *MemoryFs) FileSystem {
         return .{ .context = m, .vtable = if (m.ids) &with_ids else &without_ids, .side_by_side = m.side_by_side };
     }
 
@@ -200,6 +214,12 @@ const MemoryFs = struct {
             m.changed.broadcast(io);
             while (m.held_file == name) try m.changed.wait(io, &m.mutex);
         }
+        if (name == null and m.held_paths and m.in_path != 0) {
+            m.waiting += 1;
+            defer m.waiting -= 1;
+            m.changed.broadcast(io);
+            while (m.held_paths) try m.changed.wait(io, &m.mutex);
+        }
         const yields = if (m.lot) |*lot| lot.random().uintLessThan(u8, 12) else 0;
         for (0..yields) |_| {
             m.mutex.unlock(io);
@@ -208,14 +228,15 @@ const MemoryFs = struct {
         }
     }
 
-    fn release(m: *MemoryFs) void {
+    pub fn release(m: *MemoryFs) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.held_file = null;
+        m.held_paths = false;
         m.changed.broadcast(io);
     }
 
-    fn waitForWaiting(m: *MemoryFs, n: usize) void {
+    pub fn waitForWaiting(m: *MemoryFs, n: usize) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         while (m.waiting < n) m.changed.waitUncancelable(io, &m.mutex);

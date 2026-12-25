@@ -82,6 +82,24 @@ pub const Session = struct {
         };
     }
 
+    /// One more session for the same server, past its greeting like `other`.
+    /// Their octets have to be kept apart by somebody: see `Connection`.
+    pub fn likewise(gpa: Allocator, other: *const Session, max_outstanding: u16) Allocator.Error!Session {
+        std.debug.assert(other.state == .ready);
+        var s = init(gpa, .{ .max_packet = other.framer.max_packet, .max_outstanding = max_outstanding }) catch |err| switch (err) {
+            error.InvalidOptions => unreachable, // they were good for `other`
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        errdefer s.deinit();
+        s.extension_bytes = try gpa.dupe(u8, other.extension_bytes);
+        s.extensions = .{ .count = other.extensions.count, .bytes = s.extension_bytes };
+        s.known = other.known;
+        s.limits = other.limits;
+        s.peer_max_packet = other.peer_max_packet;
+        s.state = .ready;
+        return s;
+    }
+
     pub fn deinit(s: *Session) void {
         s.gpa.free(s.slots);
         s.framer.deinit(s.gpa);
