@@ -105,6 +105,10 @@ pub const Field = struct {
     /// the proto3 default (packed). Set `false` to emit the legacy
     /// one-tag-per-element form; the decoder accepts both regardless.
     packed_encoding: ?bool = null,
+    /// The field's name in JSON (`protobuf.json`), the `json_name` option of a
+    /// `.proto` file. `null` = lowerCamelCase of the Zig field name, as protoc
+    /// derives it. The wire format does not use it.
+    json_name: ?[]const u8 = null,
 };
 
 /// `oneof`: one member of a `oneof` group — the Zig field is `?U` with `U`
@@ -191,6 +195,8 @@ pub const Info = struct {
     /// For a `.oneof` member: the message struct's field (`?U`) it lives in;
     /// `name` is then the union variant.
     oneof_field: []const u8 = "",
+    /// `Field.json_name` as declared; `null` when the default name applies.
+    json_name: ?[]const u8 = null,
 };
 
 /// Carrier for fields the decoder did not recognise.
@@ -307,6 +313,7 @@ fn infosImpl(comptime T: type) []const Info {
                         .Elem = uf.type,
                         .boxed = false,
                         .oneof_field = sf.name,
+                        .json_name = md.json_name,
                     };
                     n += 1;
                 }
@@ -326,6 +333,7 @@ fn infosImpl(comptime T: type) []const Info {
                     (desc.packed_encoding orelse true),
                 .Elem = shape.Elem,
                 .boxed = shape.boxed,
+                .json_name = desc.json_name,
             };
             if (desc.packed_encoding != null and !desc.kind.packable())
                 @compileError("protobuf: " ++ typeName(T) ++ "." ++ sf.name ++
