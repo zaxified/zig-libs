@@ -108,8 +108,8 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   aes256-gcm@openssh.com, aes128-gcm@openssh.com, aes128-ctr, aes192-ctr), `mac_algorithms`
   (hmac-sha2-256-etm@openssh.com, hmac-sha2-512-etm@openssh.com, hmac-sha2-256, hmac-sha2-512 —
   Go's order); the ceiling is
-  the `supported_*` lists: the defaults plus the legacy `insecure_*` lists (below), which only an
-  explicit `Algorithms` list enables. `Algorithms.validate`
+  the `supported_*` lists: the defaults plus `optional_kex_algorithms` and the legacy `insecure_*` lists
+  (below), which only an explicit `Algorithms` list enables. `Algorithms.validate`
   refuses an empty list, a duplicate, or a name outside `supported_*` with
   `error.UnsupportedAlgorithm` before anything is sent — the RFC 8308 and strict-KEX indicators are
   outside `supported_kex_algorithms`, so they cannot be configured as methods either. Negotiated
@@ -488,6 +488,11 @@ so the security properties below are in effect, not aspirational.
   OpenSSH-style `LoginGraceTime`: this module never owns the socket (see the transport-agnostic
   invariant above), so a read deadline can only be imposed by the caller that created the
   `std.Io.Reader`/`Writer`. **A server exposed to the internet must set one.**
+- **Refused queries are free up to `max_free_pk_queries` (6), as in OpenSSH 10.6** (`max-pk-ok`,
+  `auth2-pubkey.c`): the count is of refused queries that do not cost a `MaxAuthTries` slot, not of
+  accepted ones (those were never counted, here or there). With the defaults a connection can ask
+  about twelve keys, six more than before 2026-12-25; a query tries no secret, and every one is
+  still reported to the rejection hooks. This module puts no delay after a failure.
 - **The §7 query phase is a public-key-authorization oracle, by RFC design.** PK_OK-versus-FAILURE
   tells an unauthenticated peer whether a given public key blob is authorized for a given user
   name; OpenSSH answers the same question the same way. Relatedly, a *signed* request naming an
@@ -507,8 +512,16 @@ so the security properties below are in effect, not aspirational.
   read.** Per RFC 4253 §7.1 the language name-lists are advisory (this module sends them empty) and
   `reserved` is "for future extension", sent as 0. Named here only because "decoded and discarded" is
   otherwise indistinguishable from an oversight.
-- **Re-exchanges are not rate-limited.** A peer may start them as often as it likes, before
-  authentication too (a CPU cost per exchange, as with OpenSSH).
+- **Re-exchanges are not rate-limited after authentication.** A peer may start them as often as it
+  likes (a CPU cost per exchange). Before authentication none is run for the peer: the server answers
+  its KEXINIT with SSH_MSG_UNIMPLEMENTED, as OpenSSH 10.6 does (`do_authentication2` resets the
+  whole dispatch table to `dispatch_protocol_error`, KEXINIT included, so strict KEX, whose
+  rule covers the initial exchange only, is not touched). A guessed key-exchange packet sent after
+  such a KEXINIT is still a protocol error here (OpenSSH answers that one UNIMPLEMENTED too). The
+  server's own re-exchange at `rekey_limit_*` is not suppressed before authentication: a client that
+  does not expect one there (OpenSSH's `ssh`) ends the connection; only a login that passes 1 GiB
+  or 2^28 packets gets there. A client here whose own re-exchange is refused goes on under the
+  current keys.
 
 ## Verification
 
@@ -578,6 +591,15 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   through `SSH_ASKPASS_REQUIRE=force`; a real `ssh` shown our pre-auth and per-connection banners and
   logging in under a `source-address` grant it meets, and refused by one it does not; the Go oracle for keyboard-interactive and for
   `PartialSuccessError`, with a wrong second answer refused.
+- **RFC 10042 hybrids (`mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`):** the RFC has no test
+  vectors and this machine's OpenSSH 10.2 does not list them, so the anchor is russh 0.67.1
+  (`zig build interop-ssh -- --only russh`, `tools/russh_kex`): our client against its server and its
+  client against our server, strict KEX on. Fixed by the RFC: `C_INIT = C_PK2 || C_PK1` and
+  `S_REPLY = S_CT2 || S_PK1` (ML-KEM first, §2.1), `K = HASH(K_PQ || K_CL)` with `K_CL` the
+  fixed-width x-coordinate (§2.4), `K` a `string` in `H` and the KDF (§2.5), SHA-256 / SHA-384
+  (§2.3). Only uncompressed points are accepted, as for `ecdh-sha2-nist*` (the RFC allows a sender to
+  compress; russh and this module do not). A failed exchange is `error.KexFailed` without the
+  `SSH_DISCONNECT_KEY_EXCHANGE_FAILED` §2.1 asks for, as for every other method here.
 - **Live interop, ssh-mldsa44-ed25519 (`zig build interop-ssh -- --only openssh`):** no packaged OpenSSH
   has the hybrid, so `tools/interop.zig` runs OpenSSH portable 7eb0ba1cb (`OpenSSH_10.6p2`, checked)
   built by `tools/openssh.Containerfile` (pinned Debian base and snapshot, source archive SHA-256
@@ -842,22 +864,13 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   SSH_MSG_USERAUTH_PASSWD_CHANGEREQ and refuses a change request as a wrong password: `sshd` does the
   same (`auth2-passwd.c` logs "password change not supported" and fails the attempt) and Go's server
   refuses one outright. The client half is implemented.
-- Go's `KeyError.Want` host-key-algorithm preference and the `CheckHostIP` second lookup by address.
+- The `CheckHostIP` second lookup by address (OpenSSH's default has been `no` since 8.5).
 
 ## Backlog / deferred
 
-- **Bound key re-exchanges before authentication (server).** Re-exchanges are not limited, before authentication either: one
-  exchange of CPU per KEXINIT for a peer nobody knows yet. russh 0.67.1 (2026-12-22) answers a KEXINIT before
-  authentication with UNIMPLEMENTED, and states that OpenSSH does too (not checked). This is a new fact against our
-  decision under *Re-exchanges are not rate-limited*. Read OpenSSH, then refuse or bound them. Size: S, value: high. (audit 2026-12-25)
-- **Key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042).** russh 0.66.0 (2026-12-04) has
-  both; the only post-quantum exchange in `transport.zig` is `mlkem768x25519-sha256`. Add them as non-default options, test
-  against russh. Size: M, value: middle. (audit 2026-12-25)
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
   `ssh-mldsa44-ed25519` only. Add it beside `mldsa_ed25519.zig` once the draft's encoding is fixed; test against OpenSSH.
   Size: L, value: middle. (audit 2026-12-25)
-- **Public-key queries (`PK_OK`) that count as attempts.** OpenSSH 10.6 counts them after 6 (`max-pk-ok`); in `userauth.zig`
-  they are free up to `max_auth_requests` (128). Consider an option with a default near OpenSSH's. Size: S, value: low. (audit 2026-12-25)
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 
@@ -893,6 +906,7 @@ can reach is named below it.
 | Path | Foreign anchor | Where |
 |---|---|---|
 | Version exchange, KEXINIT, every KEX (mlkem768x25519, curve25519, ecdh-nistp256/384/521, DH group14/16, group exchange) x every cipher and MAC, strict KEX on and off, UNIMPLEMENTED, re-exchanges by either side | OpenSSH 10.2 live, both roles | `src/interop_test.zig` |
+| `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` | russh 0.67.1 live, both roles (OpenSSH 10.2 has neither) | `tools/interop.zig` |
 | Host keys ed25519, rsa-sha2-256/512, ecdsa nistp256/384/521 (sign and verify) | OpenSSH live both roles; `ssh-keygen` fixtures (`K_S` byte-equal to `.pub`) | `src/interop_test.zig`, `src/hostkey_vectors.zig` |
 | `ssh-mldsa44-ed25519` keys | draft KAT as OpenSSH ships it, `ssh-keygen` keys and an `ssh-keygen -Y sign` signature; OpenSSH portable 7eb0ba1cb live, both roles | `src/mldsa_ed25519_vectors.zig`, `src/hostkey_vectors.zig`, `tools/interop.zig` |
 | RFC 8308 `server-sig-algs` | OpenSSH live, both roles (RSA user key each way) | `src/interop_test.zig` |

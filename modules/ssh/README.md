@@ -12,7 +12,9 @@ as the server. No `@panic` stubs remain in this module.
   (RFC 8731) / `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` (RFC 5656) /
   `diffie-hellman-group-exchange-sha256` (RFC 4419) /
   `diffie-hellman-group14-sha256` / `-group16-sha512` key
-  exchange, the RFC 4253 §6 Binary Packet Protocol,
+  exchange (and, only when named in `Algorithms`, the RFC 10042 hybrids
+  `mlkem768nistp256-sha256` / `mlkem1024nistp384-sha384`,
+  `transport.optional_kex_algorithms`), the RFC 4253 §6 Binary Packet Protocol,
   `chacha20-poly1305@openssh.com` / `aes{128,192,256}-ctr` with `hmac-sha2-256`/`-512` (plain and `-etm`) /
   `aes{128,256}-gcm@openssh.com` ciphers, and host-key *verification* (client)
   / *signing* (server) for ssh-ed25519, the post-quantum hybrid
@@ -23,7 +25,7 @@ as the server. No `@panic` stubs remain in this module.
   reports the negotiated KEX/host-key/cipher/MAC wire names (both roles) —
   diagnostics parity with `ssh -v`'s negotiation banner. **Key re-exchange**
   (RFC 4253 §9) runs inside `Transport.recvPacket`/`sendPacket` in either role
-  — when the peer asks, when `rekey()` is called, or every 1 GiB / 2^28 packets
+  — when the peer asks (a server: only after authentication), when `rekey()` is called, or every 1 GiB / 2^28 packets
   — with **OpenSSH strict KEX** (the Terrapin countermeasure) and
   `SSH_MSG_UNIMPLEMENTED` answered and honoured. **RFC 8308 extension
   negotiation** is here too, both roles: `ext-info-c`/`ext-info-s` and
@@ -121,6 +123,10 @@ const ssh = @import("ssh");
 // `@revoked`); `knownhosts.FixedHostKey` pins one key; or write your own
 // `{ ctx, verifyFn }` (`HostKeyInfo.key_blob` does NOT outlive the call).
 var policy: ssh.knownhosts.KnownHosts = .{ .text = known_hosts_text };
+// A server with several host keys: ask first for the types the file has, with
+// `knownhosts.preferKnown(&buf, known_hosts_text, host, port, names)` as
+// `Transport.algorithms.host_keys` (`Transport.init` + `clientHandshake`;
+// `connect` offers the default order).
 var failure: ssh.transport.HostKeyFailure = undefined;
 var t = ssh.transport.connect(&reader, &writer, gpa, .{
     .verifier = policy.verifier(),
@@ -284,6 +290,8 @@ var policy: Policy = .{ .second = .{ .keyboard_interactive = .{ .ctx = &policy, 
 const auth2 = try ssh.userauth.serveUserauth(&st, gpa, .{
     .callbacks = .{ .publickey = .{ .ctx = &policy, .decideFn = Policy.key } },
     .max_attempts = 6, // the default (OpenSSH MaxAuthTries); the first `none` probe is free
+    // .max_free_pk_queries = 6, the default: six refused publickey queries (an agent
+    // trying its keys) cost no attempt (OpenSSH `max-pk-ok`).
 });
 // auth2.completed = {publickey}, auth2.method = .keyboard_interactive.
 // `ServeConfig.fromAuth` fills in BOTH the user and the permissions (setting

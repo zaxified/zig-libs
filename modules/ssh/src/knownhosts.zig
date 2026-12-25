@@ -205,6 +205,52 @@ pub fn check(text: []const u8, host: []const u8, port: u16, key_blob: []const u8
     return .{ .reject = if (mismatch) .key_mismatch else .unknown_host };
 }
 
+/// `algorithms` (a client's `transport.Algorithms.host_keys`) reordered for
+/// `host`:`port`: first those a `known_hosts` line can already vouch for (a
+/// plain line holding a key of that type, for a certificate algorithm a
+/// `@cert-authority` line), then the rest, each group in the order given.
+/// What OpenSSH does with its defaults and Go callers do with
+/// `KeyError.Want`: without it a server that holds several keys may show one
+/// the file has never seen, and the connection is refused as an unknown host.
+/// `@revoked` lines promise nothing. Nothing is added or dropped. The result
+/// is `out[0..algorithms.len]`; `out` must hold that many
+/// (`transport.supported_host_key_algorithms.len` always does).
+pub fn preferKnown(
+    out: [][]const u8,
+    text: []const u8,
+    host: []const u8,
+    port: u16,
+    algorithms: []const []const u8,
+) []const []const u8 {
+    var n: usize = 0;
+    for ([_]bool{ true, false }) |want| {
+        for (algorithms) |alg| {
+            if (knows(text, host, port, alg) != want) continue;
+            out[n] = alg;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+fn knows(text: []const u8, host: []const u8, port: u16, algorithm: []const u8) bool {
+    var name_buf: [max_name_len]u8 = undefined;
+    const name = lookupName(&name_buf, host, port) orelse return false;
+    const cert = certs.algorithmFor(algorithm);
+    const blob_type = if (cert == null) transport.keyBlobTypeFor(algorithm) orelse algorithm else "";
+    var buf: [keys.max_blob_len]u8 = undefined;
+    var it = Iterator.init(text);
+    while (it.next(&buf)) |e| {
+        if (!matchPatterns(e.patterns, name)) continue;
+        const usable = if (cert != null)
+            e.marker == .cert_authority
+        else
+            e.marker == .none and std.mem.eql(u8, e.key.kind.name(), blob_type);
+        if (usable) return true;
+    }
+    return false;
+}
+
 /// A `transport.HostKeyVerifier` over `known_hosts` text the caller loaded.
 /// `text` must outlive every handshake that uses the verifier.
 pub const KnownHosts = struct {
@@ -384,6 +430,30 @@ test "check: accept, mismatch, unknown type, revoked, port form" {
     while (it.next(&b4)) |_| n += 1;
     try tt.expectEqual(@as(usize, 4), n);
     try tt.expectEqual(@as(usize, 1), it.skipped);
+}
+
+test "preferKnown: the types on file for this host lead, the rest keep their order" {
+    const text =
+        "box.lan ssh-rsa " ++ hv.rsa_pub_b64 ++ "\n" ++
+        "other.lan ecdsa-sha2-nistp256 " ++ hv.ecdsa_p256_pub_b64 ++ "\n" ++
+        "@cert-authority *.ca.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
+        "@revoked box.lan ssh-ed25519 " ++ hv.ed25519_pub_b64 ++ "\n";
+    const given = [_][]const u8{ "ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-ed25519-cert-v01@openssh.com", "rsa-sha2-512", "rsa-sha2-256" };
+    var out: [given.len][]const u8 = undefined;
+    const Case = struct { host: []const u8, port: u16, want: [given.len][]const u8 };
+    for ([_]Case{
+        // One ssh-rsa line stands for both RSA signature names; the revoked
+        // ed25519 line stands for nothing.
+        .{ .host = "BOX.lan", .port = 22, .want = .{ "rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-ed25519-cert-v01@openssh.com" } },
+        .{ .host = "a.ca.lan", .port = 22, .want = .{ "ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "rsa-sha2-256" } },
+        // Another port is another name, and so is a host not on file.
+        .{ .host = "box.lan", .port = 2222, .want = given },
+        .{ .host = "new.lan", .port = 22, .want = given },
+    }) |c| {
+        const got = preferKnown(&out, text, c.host, c.port, &given);
+        try tt.expectEqual(given.len, got.len);
+        for (c.want, got) |w, g| try tt.expectEqualStrings(w, g);
+    }
 }
 
 test "HostAuthorities: @cert-authority lines answer is_host_authority" {
