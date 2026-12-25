@@ -127,6 +127,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     errdefer {
         std.debug.print("{d} connections, tight {}, options {any}\n", .{ n, tight, .{ t.o.workers, t.o.clients, t.o.steered, t.o.loss, t.o.jitter, t.o.late, t.o.full, t.o.early, t.o.rebind } });
         for (std.enums.values(town.End)) |end| std.debug.print("{t} {d}  ", .{ end, t.count(end) });
+        for (t.ends.items, 0..) |end, k| if (end != .done and n < 30) std.debug.print("\nclient {d}: {t}", .{ k, end });
         for (t.workers) |*x| std.debug.print("\n{any}", .{x.e.stats()});
         std.debug.print("\n", .{});
     }
@@ -135,7 +136,12 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     if (t.count(.running) + t.count(.bad_token) - moved + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
     // Too many changes in a row are looked at below, like losses.
     const late = if (rebind == 0) 0 else t.count(.no_handshake);
-    if (!tight and t.count(.done) + moved + late != n and t.o.loss != 100) return error.NotAllDone;
+    const lost_touch = if (rebind == 0) 0 else t.count(.idle);
+    if (!tight and t.count(.done) + moved + late + lost_touch != n and t.o.loss != 100) return error.NotAllDone;
+    // Its NAT forgot it in the round trip of each of its last words: it probes ever more rarely, and heard nothing for 20 s.
+    if (!tight and t.o.loss != 100) for (t.ends.items, t.stories.items) |end, *s| {
+        if (end == .idle and s.nowhere < 4) return error.IdleWithoutReason;
+    };
     for (t.ends.items, t.stories.items, 0..) |end, *s, k| if (end == .no_handshake) {
         const lost = s.lost[0] + s.lost[1];
         const by_limit = s.limited > lost;

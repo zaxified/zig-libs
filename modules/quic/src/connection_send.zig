@@ -28,7 +28,7 @@ const min_room = 128;
 /// The smallest datagrams for an address that is not proved and has not paid for a full one: three
 /// times the smallest packet of a client pays for the first, a PATH_CHALLENGE fits into the second.
 const min_handshake = 100;
-const min_one_rtt = 72;
+const min_one_rtt = paths.challenge_size;
 /// So little missing from a full datagram is filled up when more is to come: the batch can go on.
 const small_rest = 64;
 /// So many packets with nothing but an ACK, then one with a PING: a pure receiver would never learn
@@ -154,16 +154,26 @@ const Builder = struct {
 /// Fills one datagram and returns its length, 0 when nothing goes out.
 fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
     const all = c.path.budget();
-    const least_budget: u64 = if (c.path.began) min_padded else if (c.state == .handshaking) min_handshake else min_one_rtt;
+    // Where the connection began, a server's Initial packets have to be padded; after the handshake it is an address like any.
+    const least_budget: u64 = if (c.state != .handshaking) min_one_rtt else if (c.path.began) min_padded else min_handshake;
+    // Too much is under way for the challenge that is due (`paths.urge`): it goes with the next probe.
+    const permit: ?bool = if (c.path.ask and c.probes[@backingInt(recovery_mod.Space.application)] == 0) c.recovery.mayTransmit(c.now) == .octets else null;
+    const withheld = permit != null and !permit.?;
     // What the next challenges need stays, or one lost datagram is the end of an address whose peer waits in silence.
-    const kept = if (c.path.began) 0 else min_one_rtt * @as(u64, paths.challengesLeft(c));
-    const budget = if (c.path.ask) @max(@min(all, least_budget), all -| kept) else all -| kept;
+    // So would an ACK be, sent before the first one: three times the smallest packet pays for little more than that.
+    const kept = min_one_rtt * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
+    const budget = if (c.path.ask and !withheld) @max(@min(all, least_budget), all -| kept) else all -| kept;
     if (budget < least_budget) {
-        // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it.
-        c.recovery.setAmplificationBlocked(c.now, true);
+        // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it. While there is enough for
+        // a challenge the probe timeout has to come.
+        const blocked = !withheld or all < least_budget;
+        c.recovery.setAmplificationBlocked(c.now, blocked);
+        if (!blocked) c.recovery.heldBack(c.now, .application);
         return 0;
     }
-    var b: Builder = .{ .c = c, .buf = whole[0..@intCast(@min(whole.len, budget))], .ecn = ecn };
+    // The proof may have come by another address, and not with a datagram from this one.
+    c.recovery.setAmplificationBlocked(c.now, false);
+    var b: Builder = .{ .c = c, .buf = whole[0..@intCast(@min(whole.len, budget))], .ecn = ecn, .permit = permit };
     var handshake_sent = false;
     const asked = c.path.asked;
     for ([_]Level{ .initial, .handshake, .application }) |l| {
@@ -238,6 +248,8 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         }
     }
     if (data) {
+        // First of all: the octets a small datagram has are those that were kept for this, and session tickets would take them.
+        if (level == .application and c.path.ask and payload.len - o.payload >= 9 and put(&o, payload, .{ .path_challenge = paths.nextChallenge(c, &c.path) })) b.pad = true;
         if (level != .early) crypto(c, &o, payload, space);
         if (level == .application) ownFrames(b, &o, payload);
         if (level == .application or level == .early) {
@@ -345,7 +357,6 @@ fn ownFrames(b: *Builder, o: *Open, payload: []u8) void {
         c.handshake_done_owed = false;
         o.own.handshake_done = true;
     }
-    if (c.path.ask and payload.len - o.payload >= 9 and put(o, payload, .{ .path_challenge = paths.nextChallenge(c, &c.path) })) b.pad = true;
     if (c.path.answer) |data| if (put(o, payload, .{ .path_response = data })) {
         c.path.answer = null;
         b.pad = true;

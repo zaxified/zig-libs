@@ -11,6 +11,7 @@ const tlsresume = @import("tlsresume");
 const quic = @import("../root.zig");
 const pool_mod = @import("../pool.zig");
 const api = @import("api.zig");
+const proof = @import("proof.zig");
 const certs = tlsserver.test_fixtures;
 const client_certs = tlsserver.test_client_fixtures;
 const Connection = quic.Connection;
@@ -286,7 +287,7 @@ pub const Subject = struct {
     }
 
     pub fn transmit(s: *Subject, now: api.Instant, out: []u8, max: u16) ?quic.connection.Transmit {
-        return s.c.transmit(now, out, max);
+        return proof.transmit(s.c, now, out, max) catch |err| std.debug.panic("{t}", .{err});
     }
 
     pub fn nextTimeout(s: *const Subject) ?api.Instant {

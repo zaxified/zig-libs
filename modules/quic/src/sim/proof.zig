@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+
+//! `Connection.transmit` for the simulations, which holds every call to what `connection_paths.zig` promises
+//! of an address that is not proved yet ("While an address is unproved").
+
+const std = @import("std");
+const types = @import("../types.zig");
+const connection = @import("../connection.zig");
+const paths = @import("../connection_paths.zig");
+const Connection = connection.Connection;
+
+pub const Error = error{
+    /// Octets are left at an unproved address, and no timer that would use them.
+    UnprovedWithoutTimer,
+    /// What is left of three times what came pays for a challenge no more, and none was sent.
+    ChallengeNotPaid,
+    /// Only the limit of three times may stop the probe timeout.
+    BlockedWithoutLimit,
+};
+
+pub fn transmit(c: *Connection, now: types.Instant, out: []u8, max: u16) Error!?connection.Transmit {
+    const asks = c.path.ask;
+    const paid = c.path.budget() >= paths.challenge_size;
+    const t = c.transmit(now, out, max);
+    if (c.isOver() or out.len < 1200 or max == 0) return t;
+    errdefer std.debug.print("{t} {t}, asked {d}, ask {}, {d} received, {d} sent, ends {any}, again {any}, timer {any}\n", .{ c.side, c.state, c.path.asked, c.path.ask, c.path.received, c.path.sent, c.validation.ends_at, c.validation.again_at, c.recovery.timer });
+    const left = c.path.budget() >= paths.challenge_size;
+    if (asks and c.path.ask and paid and !left) return error.ChallengeNotPaid;
+    if (t != null) return t;
+    if (c.recovery.amplification_blocked and c.path.budget() == std.math.maxInt(u64)) return error.BlockedWithoutLimit;
+    if (left and !timed(c)) return error.UnprovedWithoutTimer;
+    return null;
+}
+
+/// Is there a timer for the next challenge? The end of the validation is none: it gives the address up.
+fn timed(c: *const Connection) bool {
+    // Before that the peer could not answer, and the handshake has timers of its own.
+    if (c.side == .client or c.state != .confirmed) return true;
+    if (c.validation.ends_at == null) return c.path.validated;
+    // With room in the window it would have gone at once.
+    if (c.path.ask) return c.recovery.timer != null or c.recovery.pacer_wake != null;
+    return c.path.asked == paths.max_challenges or c.validation.again_at != null;
+}

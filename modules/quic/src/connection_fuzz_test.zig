@@ -19,6 +19,7 @@ const quic = @import("root.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const real = @import("sim/real.zig");
 const duo = @import("sim/duo.zig");
+const proof = @import("sim/proof.zig");
 const Counting = @import("sim/rig.zig").Counting;
 const connection = @import("connection.zig");
 const frame = @import("frame.zig");
@@ -161,7 +162,7 @@ const Run = struct {
         const d = r.d;
         const c = r.end(from);
         var rounds: usize = 0;
-        while (c.transmit(d.now, d.out[0 .. 1200 * (1 + src.index(12))], @intCast(1 + src.index(12)))) |t| {
+        while (try proof.transmit(c, d.now, d.out[0 .. 1200 * (1 + src.index(12))], @intCast(1 + src.index(12)))) |t| {
             if (t.len == 0 or t.segment_size > c.config.max_datagram or t.len > d.out.len) return error.BadTransmit;
             var at: usize = 0;
             while (at < t.len) : (at += t.segment_size) {

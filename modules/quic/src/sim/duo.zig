@@ -6,6 +6,7 @@
 const std = @import("std");
 const quic = @import("../root.zig");
 const real = @import("real.zig");
+const proof = @import("proof.zig");
 const netmod = @import("net.zig");
 const packet = @import("../packet.zig");
 const frame = @import("../frame.zig");
@@ -70,7 +71,7 @@ pub const Duo = struct {
     /// Everything `from` has to send goes on its way; returns how many datagrams.
     pub fn send(d: *Duo, from: u1) !usize {
         var n: usize = 0;
-        while (d.ends[from].c.transmit(d.now, &d.out, d.segments)) |t| {
+        while (try proof.transmit(d.ends[from].c, d.now, &d.out, d.segments)) |t| {
             var at: usize = 0;
             while (at < t.len) : (at += t.segment_size) {
                 const part = d.out[at..@min(t.len, at + t.segment_size)];

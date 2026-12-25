@@ -10,6 +10,7 @@
 const std = @import("std");
 const quic = @import("../root.zig");
 const real = @import("real.zig");
+const proof = @import("proof.zig");
 const api = @import("api.zig");
 const connection = @import("../connection.zig");
 const endpoint = @import("../endpoint.zig");
@@ -95,6 +96,9 @@ pub const Story = struct {
     wide: bool,
     /// Handshake datagrams the network lost, on the way from the client and to it.
     lost: [2]u16 = .{ 0, 0 },
+    /// So many times, at moments of their own, all that the server said in 1-RTT went to an address the client had before.
+    nowhere: u16 = 0,
+    nowhere_at: u64 = 0,
     /// Datagrams the server gave no answer to because of a limit or a rate.
     limited: u16 = 0,
     /// Where it was when a worker made its connection. Its first connection ID counts only with that address, so
@@ -226,13 +230,14 @@ pub const Worker = struct {
         if (!c.isOver()) if (a.server) try serve(a, c) else try w.ask(a, c);
         const known = w.e.blocked;
         if (w.full()) {
-            if (t.o.keeps_batch and !known and w.unsent == null) if (c.transmit(t.now, &w.unsent_octets, 12)) |x| {
+            if (t.o.keeps_batch and !known and w.unsent == null) if (try proof.transmit(c, t.now, &w.unsent_octets, 12)) |x| {
                 w.unsent = x;
                 t.batches_kept += 1;
             };
             return w.e.hold(h);
         }
-        if (c.transmit(t.now, &w.out, 12)) |x| {
+        if (try proof.transmit(c, t.now, &w.out, 12)) |x| {
+            if (t.follow == a.number) std.debug.print("{d:>7} us {s} says {d} of {d} to port {d} of {d}: {t}, address proved {}\n", .{ t.now / 1000 - 1_000_000, if (a.server) "server" else "client", x.len, x.segment_size, x.remote.getPort(), x.remote.ip4.bytes[2], c.state, c.path.validated });
             try t.send(&x, w.out[0..x.len]);
             w.e.wake(h);
         }
@@ -267,6 +272,7 @@ pub const Worker = struct {
             }
             return;
         }
+        if (t.follow == a.number) std.debug.print("{d:>7} us client ended: {any}, {}\n", .{ t.now / 1000 - 1_000_000, why, w.e.get(a.handle).?.stats });
         const end: End = switch (why) {
             .idle_timeout => .idle,
             .handshake_timeout => .no_handshake,
@@ -568,6 +574,15 @@ pub const Town = struct {
         std.debug.print("\n", .{});
     }
 
+    /// Which client a packet with a short header was for, by the connection ID in it.
+    fn whoseShort(t: *Town, to: Address, bytes: []const u8) ?u32 {
+        const w = &(t.hostOnce(to) orelse return null).workers[0];
+        const n = w.cfg.cid_len;
+        if (w.cfg.server or bytes.len <= n or bytes[0] & 0x80 != 0) return null;
+        const a = &w.apps[w.e.findCid(bytes[1..][0..n]) orelse return null];
+        return if (a.used and !a.server) a.number else null;
+    }
+
     fn silent(w: *const Worker) u64 {
         const s = &w.e.counters;
         return s.dropped_full + s.dropped_waiting + s.unsaid;
@@ -609,6 +624,7 @@ pub const Town = struct {
             .host => a.ip4.bytes[2] +%= 1,
         }
         t.rebinds += 1;
+        if (t.follow) |n| if (n < t.stories.items.len) std.debug.print("{d:>7} us the NAT of host {d}: port {d} of {d}\n", .{ t.now / 1000 - 1_000_000, k, a.getPort(), a.ip4.bytes[2] });
     }
 
     /// As the kernel chooses among sockets that share a port: by the first octet of the connection ID,
@@ -638,6 +654,10 @@ pub const Town = struct {
                 if (t.clientOf(first.from, first.to, first.bytes)) |k| {
                     t.stories.items[k].lost[1] += 1;
                     if (t.follow == k) t.tell("server", "sent to nobody", first.bytes);
+                } else if (t.whoseShort(first.to, first.bytes)) |k| {
+                    const s = &t.stories.items[k];
+                    if (s.nowhere_at != t.now) s.nowhere +|= 1;
+                    s.nowhere_at = t.now;
                 }
                 continue;
             };

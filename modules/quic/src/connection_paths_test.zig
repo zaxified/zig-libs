@@ -436,6 +436,73 @@ test "paths: a challenge to the address before, sent late, does not take a numbe
     try expectOnePath(s);
 }
 
+test "paths: session tickets do not take the place of the challenge" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    // New tickets, or old ones that were lost: more than an address that is not proved may get.
+    const tickets: [900]u8 = @splat(4);
+    _ = try s.crypto.out.write(s.pool, &tickets, tickets.len);
+    try say(d, port(1), &.{.ping}, 60);
+    _ = try d.send(1);
+    try testing.expect(s.path.asked == 1 and s.path.sent <= 180);
+    // And there is enough for a second one.
+    d.lose(0);
+    while (s.path.asked != 2) {
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+        try testing.expect(s.validation.ends_at != null);
+        d.lose(0);
+        if (s.path.budget() < paths.challenge_size) break;
+    }
+    try testing.expectEqual(@as(u8, 2), s.path.asked);
+}
+
+test "paths: a proof that comes by a third address lets the probe timeout run again" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const id = try request(d, 10);
+    try d.settle();
+    const chunk: [4096]u8 = @splat('a');
+    for (0..4) |_| _ = try s.write(id, &chunk);
+    try say(d, host(1), &.{.ping}, 460);
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(s.path.asked == 1 and s.recovery.current.in_flight != 0);
+    // Older than what comes after it, so it moves nobody.
+    const answer = try testing.allocator.dupe(u8, try d.forge(0, &.{.{ .path_response = paths.challenge(s, s.path.first_asked) }}, .{}));
+    defer testing.allocator.free(answer);
+    try say(d, host(1), &.{.ping}, 0);
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(s.recovery.amplification_blocked);
+    d.arrive(host(2), answer);
+    try testing.expect(at(s, host(1)) and s.path.validated);
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(!s.recovery.amplification_blocked and s.recovery.timer != null);
+}
+
+test "paths: where the connection began a challenge needs no room for a full datagram" {
+    var b = try heard(null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try begunUnproved(d);
+    try testing.expect(s.path.began and s.path.ask);
+    s.path.sent = 3 * s.path.received - 500;
+    _ = try d.send(1);
+    try testing.expect(s.path.asked == 1 and s.path.budget() < 500);
+    // And its client, who waits in silence, answers.
+    try d.deliver(0);
+    try d.settle();
+    try testing.expect(at(s, home) and s.path.validated);
+}
+
 test "paths: a probe is answered where it came from, and moves nobody" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
@@ -593,8 +660,23 @@ test "paths: thousands of ports, in one round trip and in many: what is kept for
     // The last one has not been asked: too much is under way. Its client is there and says nothing. What is under way
     // is given up for lost, the challenge goes out, and the address is proved.
     try testing.expect(s.path.ask and s.path.asked == 0 and in_flight > 2 * window);
+    // And one more, whose packet is the smallest there is: it pays for a challenge and not for an ACK before it.
+    d.now += ms;
+    a.setPort(9000);
+    try say(d, a, &.{.ping}, 0);
+    _ = try d.send(1);
+    try testing.expect(at(s, a) and s.path.received < 34 and s.path.sent == 0 and s.path.ask);
     d.outside = a;
-    try d.wait(1000 * ms);
+    const began = d.now;
+    while (s.path.asked == 0) {
+        d.lose(0);
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+    }
+    try testing.expect(s.path.sent <= 3 * s.path.received and d.now - began < 1000 * ms);
+    try d.deliver(0);
+    try d.settle();
     try testing.expect(at(s, a) and s.path.validated and s.stats.paths_failed == 0);
     try expectOnePath(s);
 }
@@ -878,24 +960,29 @@ test "paths: when Initial packets went to two hosts, a Handshake packet proves n
     try testing.expect(s.path.validated);
 }
 
+/// The handshake is over, at the address where it began, and has proved none: two hosts have read our Initial packets.
+fn begunUnproved(d: *Duo) !void {
+    const s = d.server();
+    try early(d, host(0), .initial);
+    for (0..6) |_| {
+        if (s.hello_spread) break;
+        d.now = @max(d.now, s.nextTimeout().?);
+        s.handleTimeout(d.now);
+        _ = try d.send(1);
+        d.lose(0);
+    }
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
+}
+
 test "paths: without any address that was proved it is over when the last one does not answer" {
     for ([_]bool{ false, true }) |moves| {
         var b = try heard(null);
         defer b.deinit();
         const d = b.d;
         const s = d.server();
-        // Two hosts have read our Initial packets, so the handshake proves no address.
-        try early(d, host(0), .initial);
-        for (0..6) |_| {
-            if (s.hello_spread) break;
-            d.now = @max(d.now, s.nextTimeout().?);
-            s.handleTimeout(d.now);
-            _ = try d.send(1);
-            d.lose(0);
-        }
-        _ = try d.send(0);
-        try d.deliver(1);
-        try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
+        try begunUnproved(d);
         if (moves) {
             try say(d, port(1), &.{.ping}, 0);
             try testing.expect(at(s, port(1)));

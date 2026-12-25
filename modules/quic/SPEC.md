@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-24 (2487/2578, 91 eq) · src 33aa9cbe6500049c
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached; 2026-12-25 both with addresses that change, 44,000 and 12,000 seeds in 60 s each) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
 **Performance:** not measured
 
@@ -591,10 +591,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 7,803 | the object 7,248; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 7,652 | the same without a certificate |
+| idle, client | 7,867 | the object 7,312; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 7,716 | the same without a certificate |
 | **bound held by a test** | **8,192** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 33,274 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,248; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 688; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
+| server, half open | 33,340 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,312; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 688; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
@@ -652,8 +652,12 @@ the same host included.
 that waits in silence would then be asked only after the probe timeout. But whoever goes on moving need not acknowledge any of them, and with each
 the packets under way, 32 octets of record each, would grow. So one goes beside the window only while less than twice the window and
 8 datagrams are under way: twice, because the window may just have been cut to 0.7 or a half of what is legitimately under way; 8 datagrams, because so many
-moves may come in the round trip in which nothing can be acknowledged. Above that it waits until there is room or a probe timeout comes, and then goes
-as the probe.
+moves may come in the round trip in which nothing can be acknowledged. Above that, as after several cuts in a row, it waits until there is room or a probe timeout comes, and then goes
+as the probe. Its 72 octets are kept until then, before an ACK too: three times the smallest packet, a client's last word, pays for
+one challenge and not for an ACK of 28 octets before it. The rule behind it: while an address is unproved and has octets left for a
+challenge, a timer runs that sends one, and only the limit of three times may stop it, not the window, the pacer or what is kept back.
+In the datagram that asks the challenge is the first frame after the ACK: session tickets, which are due at the same moment, would fill it.
+Every step of the simulations is held to it (`sim/proof.zig`).
 
 **The peer at its old address wins** against somebody who copies its packets and sends them from elsewhere, faster: the
 next packet from the old address, if it is not copied too, brings the path back at once, without a proof and without the
@@ -784,7 +788,7 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   it these cases are left out, and said to be): in the middle of a ClientHello of two datagrams, also behind a Retry, during the
   handshake, every 40 to 300 datagrams of 3 MB, and with each datagram. Then both move by their own will: quic-go probes a
   second socket and goes there, ngtcp2 does that and also changes its port without a word. Every transfer is whole.
-- **Addresses that change** (`connection_paths_test.zig`: 25 tests by hand; `connection_test.zig`: the network): a NAT that takes
+- **Addresses that change** (`connection_paths_test.zig`: 32 tests by hand; `connection_test.zig`: the network): a NAT that takes
   another port, another host, or first one and then the other, at every 5 ms from the first Initial until after the end of a transfer, over a clean path,
   with 8 % loss, and with loss and reordering; one that changes every 7 to 900 ms; on paths that take ECN away or mark each packet;
   somebody who copies the client's datagrams and is faster, with every second to fifth of them, with and without a Retry, and with each one once the handshake is over. Everything arrives, and no address
@@ -1004,13 +1008,13 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
 
 | | |
 |---|---|
-| tables, allocated at the start | 205 octets for each of `max_connections`, 190 to 250 as the table of names is a power of two |
-| an idle connection, with everything in the numbers | 7,957 octets at the server, 7,948 at the client, and the tables |
+| tables, allocated at the start | 213 octets for each of `max_connections`, 190 to 250 as the table of names is a power of two |
+| an idle connection, with everything in the numbers | 7,925 octets at the server, 7,916 at the client, and the tables; 752 more while an address is proved |
 | a handshake at the server, from `accept` to the client's Finished | 28,060 octets with half a ClientHello, 33,400 once it is answered (33,800 if the ClientHello took two datagrams), 49,100 at most. **Without AES instructions**, where the schedules of the keys are bitsliced: 95,948, 101,300 (101,700) and 116,988 |
 | **handshakes at the worst moment, all together** (`drop_from` full, and each of them then takes all it can get) | **196 MB (187 MiB)**: 4,000 times 49,100 octets. **Without AES instructions 164 MB (156 MiB)**: `drop_from.octets` is full with 1,400, and they grow to 116,988 octets. In general no more than `drop_from.octets` and 21,040 for each. Clients that wait are 0.5 MiB more |
 | **100,000 connections** | **0.8 GB idle**, their tables included; 1.1 GB in the benchmark below, probably because its clients went away before they acknowledged the last packets |
 | allocator calls of a handshake, once the pool and the spare connections are warm | 16 at the server, 16 at the client |
-| allocator calls for a packet | 0.17 sent, 0.03 received (a megabyte of 869 packets: 151 and 26, most of them for tables that grow and shrink) |
+| allocator calls for a packet | 0.20 sent, 0.03 received (a megabyte of 727 packets: 149 and 21, most of them for tables that grow and shrink) |
 
 Time (`zig build bench-quic`, `BENCH_ENDPOINT=100,100000`; ReleaseFast, i7-7920HQ, three cores set apart, 2026-12-24, best of 3; connections drawn at random):
 
@@ -1030,13 +1034,16 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 
 - **Towns** (`endpoint_test.zig`, `sim/town.zig`): one server host with up to 8 workers and up to 4 client hosts, real TLS, up to 300 connections at once, loss of up to 10 %, reordering, duplicates, batches with
   datagrams of several connections, sockets that are full (with a driver that has a batch in its hands then, or not), Retry, tokens of an earlier connection, 0-RTT, clients with a post-quantum key share, whose ClientHello takes two datagrams, connection IDs retired between rounds, and a kernel whose choice of a worker changes in the middle. After each: every connection at an end it may have, no row, no
-  timer and no octet left. 10,000 seeds, 172,828 connections, 84,392 of them post-quantum, 38,847 hand-overs and 56,711 Retries, 233 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
+  timer and no octet left. 10,000 seeds, 172,828 connections, 84,223 of them post-quantum, 86,713 hand-overs, 62,215 Retries and 155,869 changes of address by a NAT, 280 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
   10,000 failed for 14 seeds, and 400 had shown nothing: twelve were handshakes stuck when the group of workers changed (→ *Initials that name another worker*), two the retired connection IDs of the *Backlog*. As long as
   every client offered X25519 alone they were clean and proved less than it seemed: with the post-quantum share 9 of 10,000 failed, all by one fault of the connection (→ *Loss recovery*, what is held back by the window).
   A handshake may end in silence only for a reason the town knows, or the test is red: a client asks at 0, 1, 3 and 7 seconds, so four times at least the network lost something of it, an answer went to the address it had before its NAT gave it another,
   or a limit of a town made tight on purpose was in the way,
-  also of a client that had been taken in and then moved before it heard anything. In the 10,000 that were 558: 555 never came in because of `drop_from`, `max_waiting` or a rate, with 0, 2 and 10 % loss alike and both key shares; three of towns with 10 % loss were followed datagram by
+  also of a client that had been taken in and then moved before it heard anything. In 10,000 whose clients kept their addresses that were 558: 555 never came in because of `drop_from`, `max_waiting` or a rate, with 0, 2 and 10 % loss alike and both key shares; three of towns with 10 % loss were followed datagram by
   datagram (`QUIC_ENDPOINT_FOLLOW=<seed>,<client>`), and what they lacked was lost.
+  In a town whose NATs forget their clients a connection may also end by its idle timeout, but only if at four
+  moments at least an answer in 1-RTT went to an address it no longer had: a NAT that forgets every 100 ms can do that, because the client asks ever more rarely.
+  In the 10,000 with NATs 1,299 handshakes ended in silence, 1,181 for a limit and 118 for what was lost, and 13 connections by the idle timeout.
 - **Rules** one by one with datagrams moved by hand (`endpoint_rules_test.zig`, `endpoint_load_test.zig`), parts against a model or a second implementation (`endpoint_parts_test.zig`), and an allocator that fails at each step of `init`, admission and
   `connect`.
 - **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.

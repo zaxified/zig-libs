@@ -32,6 +32,8 @@ pub const free_moves = 8;
 const initial_timeout = 999 * std.time.ns_per_ms;
 /// Datagrams that prove that the path carries QUIC (RFC 9000 §8.2.1).
 pub const full_size = 1200;
+/// The smallest datagram that asks: three times the smallest packet of a client pays for it.
+pub const challenge_size = 72;
 
 pub const Path = struct {
     /// Where its first datagram came to.
@@ -463,6 +465,12 @@ fn sameHost(a: *const Address, b: *const Address) bool {
 }
 
 // ── the proof ───────────────────────────────────────────────────────────────
+
+// While an address is unproved, and the limit of three times leaves enough for a challenge, a timer runs that sends one:
+// the pause after the challenge before, or, for one that window or pacer hold back, the probe timeout. Its peer may wait
+// in silence, and then nothing else ever would. So the octets of the challenges to come are spent on nothing else, and
+// only the limit itself may stop the probe timeout, never what is kept back or a full window. `sim/proof.zig` holds
+// every step of the simulations to it.
 
 /// Asks the peer at the path in use, once the handshake is over: before, it could not answer.
 pub fn begin(c: *Connection) void {
