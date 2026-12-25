@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — `Client.walk` and `Client.removeAll`, with a bound on the
+  depth (`TreeOptions`) and never through a link; errors `TooDeep` and
+  `UnsafeName`.
 - **2026-12-25** — A server: `Server` (`feed` without I/O, `serve` over a
   reader and a writer) over a `FileSystem`, a table of functions of the
   caller's; `DirectoryFs`, one local directory and nothing outside of it,

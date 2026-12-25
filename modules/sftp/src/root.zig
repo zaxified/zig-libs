@@ -25,6 +25,8 @@ pub const File = client.File;
 pub const Dir = client.Dir;
 pub const Progress = client.Progress;
 pub const TransferOptions = client.TransferOptions;
+pub const TreeOptions = client.TreeOptions;
+pub const Walker = client.Walker;
 pub const Refusal = refusal.Refusal;
 pub const RemoteError = refusal.RemoteError;
 
@@ -74,6 +76,7 @@ test {
     _ = @import("file_system.zig");
     _ = @import("server_test.zig");
     _ = @import("test_server.zig");
+    _ = @import("tree_test.zig");
     _ = @import("client_test.zig");
     _ = @import("replay_test.zig");
     _ = @import("fuzz_test.zig");

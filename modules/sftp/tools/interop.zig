@@ -335,6 +335,26 @@ fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []co
     try c.closeDir(&listing);
     try expect(seen.count() == 250, "all 250 names");
 
+    // Trees, with a way out and a way round in it.
+    try c.makePath("tree/deep");
+    try dir.writeFile(io, .{ .sub_path = "tree/deep/file", .data = "x" });
+    try dir.symLink(io, "../many", "tree/out", .{});
+    try dir.symLink(io, ".", "tree/round", .{});
+    var walk = try c.walk("tree", .{});
+    var steps: usize = 0;
+    var links: usize = 0;
+    while (try walk.next()) |step| {
+        steps += 1;
+        if (step.attributes.kind() == .symlink) links += 1;
+    }
+    walk.deinit();
+    try expect(steps == 5 and links == 2, "walk sees all once and goes through no link");
+    try c.removeAll("tree", .{});
+    try expectError(error.NoSuchFile, c.lstat("tree"), "removeAll");
+    try expect((try c.stat("many/file 0")).size == 1, "removeAll leaves what a link leads to");
+    try c.removeAll("many", .{});
+    try expectError(error.FileNotFound, dir.access(io, "many", .{}), "removeAll of 250 files");
+
     // The rest of OpenSSH's extensions.
     if (c.supports(.statvfs)) {
         const v = try c.statvfs(".");

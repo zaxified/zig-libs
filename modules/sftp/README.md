@@ -9,6 +9,8 @@ dependencies.
   and stop from a callback.
 - **Everything else** of version 3: open, read and write anywhere, attributes,
   directories (streamed, however long), links, rename, canonical paths.
+- **Trees**: `walk` and `removeAll`, which never go through a link and stop at
+  a depth you set.
 - **Extensions**, used only when the server announces them in the version we
   know: `posix-rename`, `statvfs`, `fstatvfs`, `hardlink`, `fsync`, `lsetstat`,
   `limits`, `expand-path` (all `@openssh.com`), `copy-data`, `home-directory`;
@@ -123,6 +125,10 @@ send. Set `length` when that matters.
 - **`symlink(target, link)`** sends the target first. The draft says the other
   way round; OpenSSH reads them like this, and with it everybody else.
 - **`rename`** does not replace a file that is there; `posixRename` does.
+- **`removeAll`** looks at each directory before it goes into it, but the
+  protocol knows only paths: somebody at the server who swaps a directory for a
+  link in that moment can lead it astray. An empty path, `/` and one that ends
+  in `.` or `..` are refused.
 - **Times** are seconds in 32 bits, and access and modification time are set
   together: that is version 3.
 - **Paths with a NUL** are refused here (`InvalidPath`): OpenSSH's server hangs
@@ -133,7 +139,7 @@ send. Set `length` when that matters.
 ## Not provided
 
 Sharing one client between threads, `Reader`/`Writer` over an open remote file,
-walking or deleting trees, `copy-data` and `statvfs` of a served directory,
+`copy-data` and `statvfs` of a served directory,
 later drafts of the protocol. SPEC.md has the reasons and the plans.
 
 Provenance: clean-room from draft-ietf-secsh-filexfer-02 and section 4 of

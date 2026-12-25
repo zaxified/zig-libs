@@ -4,7 +4,7 @@
 
 **Grade:** *(written by `zig build gen-catalog` — never by hand)*
 
-**Scope:** core — pkg/sftp v1.13.13 (surveyed 2026-12-25; the client's calls, pipelined transfers, more of OpenSSH's extensions, a server over the caller's file system or a confined directory; gaps: one client shared between threads, a Reader and Writer over an open remote file, walking and deleting trees — Backlog)
+**Scope:** core — pkg/sftp v1.13.13 (surveyed 2026-12-25; the client's calls, pipelined transfers, more of OpenSSH's extensions, a server over the caller's file system or a confined directory; gaps: one client shared between threads, a Reader and Writer over an open remote file — Backlog)
 
 **Audit:** review 2026-12-25 · mutation none · src ?
 
@@ -29,7 +29,7 @@ Surveyed 2026-12-25 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [libssh2/libssh2](https://github.com/libssh2/libssh2) | C | BSD-3-Clause | 1.6k | 1.11.1 (2024-10-16) | An SFTP client inside an SSH library. Not read. |
 | [zig-utils/zig-sftp](https://github.com/zig-utils/zig-sftp) | Zig | none stated | 0 | pushed 2026-12-07 | A server and a command, no client (README). |
 
-**Where we are ahead:** a session and transfers without I/O, usable from any event loop; `lsetstat`, `copy-data` and `home-directory`; resume with a confirmed length after every kind of failure; repeated and unknown ids, answers of the wrong kind and answers of nothing end the session instead of being waited for. The server is given octets instead of a connection; its directory is confined against links and names swapped during a request, where pkg/sftp's `Server` serves the whole file system and leaves confinement to a handler of the caller's. **Where we are behind:** the server does one request at a time and copies no data between files; one owner for a client; no stream over an open remote file; no walking or deleting of trees (→ Backlog).
+**Where we are ahead:** a session and transfers without I/O, usable from any event loop; `lsetstat`, `copy-data` and `home-directory`; resume with a confirmed length after every kind of failure; repeated and unknown ids, answers of the wrong kind and answers of nothing end the session instead of being waited for. The server is given octets instead of a connection; its directory is confined against links and names swapped during a request, where pkg/sftp's `Server` serves the whole file system and leaves confinement to a handler of the caller's. **Where we are behind:** the server does one request at a time and copies no data between files; one owner for a client; no stream over an open remote file (→ Backlog).
 
 ## What this module is, and what it is not
 
@@ -79,6 +79,20 @@ otherwise than practice:
   three requests and not sixty-four.
 - An `Upload` keeps the length of each chunk and no data: what has to be sent
   again comes from the caller's source, from `confirmed` on.
+
+### Trees
+
+`walk` and `removeAll` keep one open directory for each level, so their memory
+is bounded by `TreeOptions.max_depth` (40) and not by the number of names, and
+a server with endless depths ends in `TooDeep`. Before a directory is opened it
+is asked for with `lstat`, one request more each, because some servers look
+through links in a listing. A name that is not plain is `UnsafeName` and
+becomes no part of a path. `removeAll` removes while it lists; a server may
+leave out names then, so when the directory is not empty in the end it is
+listed again, as long as the last time removed something.
+
+pkg/sftp's `RemoveAll` also asks with LSTAT; it reads each directory whole and
+has no bound on the depth.
 
 ### Who waits for whom
 
@@ -141,6 +155,7 @@ served directory, since a directory's own `..` may have moved.
 | requests at one time | 64 (`max_outstanding`), at most 4096 | OpenSSH's client uses 64; the ceiling is ours |
 | a handle | 256 octets | draft 4 |
 | file data under way in a transfer | 2 MiB (`window`), 64 requests | OpenSSH's channel window |
+| directories inside one another in `walk` and `removeAll` | 40 (`max_depth`) | ours; a handle each |
 | chunk | the server's limit, else 32 KiB | `limits@openssh.com`; draft 3 |
 | text kept of a refusal | 256 octets | ours |
 
@@ -209,7 +224,8 @@ listing does. Both are streamed and cost no memory.
 `refusal`, `channel`), `client_test.zig` (calls, transfers, hostile servers,
 waiting), `replay_test.zig` (OpenSSH's packets), `server_test.zig` (our client
 against `Server` over a real directory, links swapped in during a request,
-hostile clients). Fuzz: `SFTP_FUZZ=<runs>` drives
+hostile clients), `tree_test.zig` (a real tree with links, and trees no file
+system has). Fuzz: `SFTP_FUZZ=<runs>` drives
 the codec (what parses is written again and parses to the same), the session
 against a model of what is outstanding, and transfers against the in-memory
 server with refusals, stops and short answers, and the server against a file
@@ -249,8 +265,6 @@ The server has not been read by a second reader. Tried against OpenSSH only.
 - **`std.Io.Reader` and `std.Io.Writer` over an open remote file**, reading
   ahead and writing behind. `readAt`, `writeAt` and the transfers need whole
   buffers or a source.
-- **Walking and deleting trees** (`Walk`, `RemoveAll` of pkg/sftp). Bound the
-  depth, and never follow a link that is a directory.
 - **`users-groups-by-id@openssh.com`**: names for the numbers in attributes,
   what `ls -l` needs without parsing `long_name`.
 - **Another server in the interop run**: pkg/sftp's `server_standalone` and

@@ -20,7 +20,7 @@ const io = testing.io;
 
 /// Joins a client to a server in one thread: what the client has written is
 /// served when it reads.
-const Pipe = struct {
+pub const Pipe = struct {
     server: *Server,
     to_server: Writer.Allocating = .init(gpa),
     to_client: Writer.Allocating = .init(gpa),
@@ -28,11 +28,11 @@ const Pipe = struct {
     err: ?Server.FeedError = null,
     reader: Reader,
 
-    fn init(server: *Server, buffer: []u8) Pipe {
+    pub fn init(server: *Server, buffer: []u8) Pipe {
         return .{ .server = server, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
     }
 
-    fn deinit(p: *Pipe) void {
+    pub fn deinit(p: *Pipe) void {
         p.to_server.deinit();
         p.to_client.deinit();
     }
@@ -57,7 +57,7 @@ const Pipe = struct {
 };
 
 /// A client, a server and a directory between them.
-const Bench = struct {
+pub const Bench = struct {
     tmp: testing.TmpDir,
     fs: DirectoryFs,
     server: Server,
@@ -66,7 +66,7 @@ const Bench = struct {
     buffer: [4096]u8,
 
     /// `outer/inner` is served: there is something outside to reach for.
-    fn init(b: *Bench, options: DirectoryFs.Options, server_options: Server.Options) !void {
+    pub fn init(b: *Bench, options: DirectoryFs.Options, server_options: Server.Options) !void {
         b.tmp = testing.tmpDir(.{});
         errdefer b.tmp.cleanup();
         try b.tmp.dir.createDir(io, "served", .default_dir);
@@ -83,7 +83,7 @@ const Bench = struct {
         b.client = try .init(gpa, &b.pipe.reader, &b.pipe.to_server.writer, .{});
     }
 
-    fn deinit(b: *Bench) void {
+    pub fn deinit(b: *Bench) void {
         b.client.deinit();
         b.pipe.deinit();
         b.server.deinit();
@@ -91,7 +91,7 @@ const Bench = struct {
         b.tmp.cleanup();
     }
 
-    fn openHandles(b: *const Bench) usize {
+    pub fn openHandles(b: *const Bench) usize {
         var n: usize = 0;
         for (b.server.handles) |slot| n += @intFromBool(slot.what != .nothing);
         return n;
@@ -111,7 +111,7 @@ const Bench = struct {
     }
 };
 
-const no_directory_fs = switch (builtin.os.tag) {
+pub const no_directory_fs = switch (builtin.os.tag) {
     .windows, .wasi => true,
     else => false,
 };

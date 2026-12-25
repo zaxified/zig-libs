@@ -537,6 +537,58 @@ pub const Client = struct {
         _ = try c.call(.{ .close = dir.handle.slice() });
     }
 
+    // ── trees ───────────────────────────────────────────────────────────────
+
+    /// Everything under `path`, itself first and a directory before what is in
+    /// it. `deinit` it in the end. **A link is told of and never walked
+    /// through**, `path` itself included. The tree may change meanwhile; what
+    /// comes and goes is seen or not.
+    pub fn walk(c: *Client, path: []const u8, options: TreeOptions) Allocator.Error!Walker {
+        return .{ .tree = try .init(c, path, options) };
+    }
+
+    /// Removes `path` and everything under it: files, links and not what they
+    /// lead to, directories. Something that is gone already is no error, but
+    /// for `path` itself. After an error a part of it is gone.
+    ///
+    /// `path` must not end in `.` or `..` or be `/` or empty (`UnsafeName`):
+    /// all in it would be removed, and then it could not be itself.
+    ///
+    /// Version 3 knows paths only. Each directory is looked at (`lstat`) before
+    /// it is entered; who can put a link in its place at the server between the
+    /// two requests can turn the way elsewhere. Where such people have access,
+    /// remove at the server.
+    pub fn removeAll(c: *Client, path: []const u8, options: TreeOptions) TreeError!void {
+        var t: Tree = try .init(c, path, options);
+        defer t.deinit();
+        const name = t.path.items[if (std.mem.findScalarLast(u8, t.path.items, '/')) |i| i + 1 else 0..];
+        for ([_][]const u8{ "", ".", ".." }) |bad| if (std.mem.eql(u8, name, bad)) return error.UnsafeName;
+        if (!try t.enter()) return c.remove(t.path.items);
+        while (t.top()) |level| {
+            if (try t.next()) |entry| {
+                if (entry.attributes.kind() == .directory) {
+                    const entered = t.enter() catch |err| if (err == error.NoSuchFile) continue else return err;
+                    if (entered) continue;
+                }
+                if (c.remove(t.path.items)) |_| {
+                    level.removed = true;
+                } else |err| if (err != error.NoSuchFile) return err;
+                continue;
+            }
+            const removed = level.removed;
+            t.leave();
+            if (c.rmdir(t.path.items)) |_| {
+                if (t.top()) |parent| parent.removed = true;
+            } else |err| switch (err) {
+                error.NoSuchFile => {},
+                // A listing may leave out names when others are removed under
+                // it. Once more, as long as that gets something done.
+                error.RemoteFailure => if (!removed or !try t.enter()) return err,
+                else => return err,
+            }
+        }
+    }
+
     // ── extensions ──────────────────────────────────────────────────────────
 
     /// Waits until the file is on the disk (`fsync@openssh.com`).
@@ -571,5 +623,144 @@ pub const Client = struct {
     pub fn extended(c: *Client, gpa: Allocator, name: []const u8, payload: []const u8) Error![]u8 {
         const response = try c.call(.{ .extended = .{ .name = name, .payload = payload } });
         return gpa.dupe(u8, if (response == .extended) response.extended else "");
+    }
+};
+
+pub const TreeOptions = struct {
+    /// Directories one inside the other, the first included. Each is open at
+    /// the server while the walk is under it, and a server has only so many
+    /// handles; below it is `error.TooDeep`.
+    max_depth: u16 = 40,
+};
+
+pub const TreeError = Client.Error || error{
+    TooDeep,
+    /// The server names something that is no name (`Entry.isPlain`): it would
+    /// lead out of the tree.
+    UnsafeName,
+};
+
+/// The open directories of a walk and the path to where it is.
+const Tree = struct {
+    client: *Client,
+    max_depth: u16,
+    path: std.ArrayList(u8) = .empty,
+    levels: std.ArrayList(Level) = .empty,
+
+    const Level = struct { dir: Dir, path_len: usize, removed: bool = false };
+
+    fn init(c: *Client, path: []const u8, options: TreeOptions) Allocator.Error!Tree {
+        // With a `/` behind it a link is followed, by `lstat` too.
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        var t: Tree = .{ .client = c, .max_depth = options.max_depth };
+        try t.path.appendSlice(c.gpa, if (trimmed.len == 0 and path.len != 0) "/" else trimmed);
+        return t;
+    }
+
+    fn deinit(t: *Tree) void {
+        while (t.levels.items.len != 0) t.leave();
+        t.levels.deinit(t.client.gpa);
+        t.path.deinit(t.client.gpa);
+    }
+
+    fn top(t: *Tree) ?*Level {
+        return if (t.levels.items.len == 0) null else &t.levels.items[t.levels.items.len - 1];
+    }
+
+    /// Opens the directory `path`. False: it is something else, a link for one.
+    fn enter(t: *Tree) TreeError!bool {
+        const c = t.client;
+        // What a listing says does not do: a server may look through links there.
+        if ((try c.lstat(t.path.items)).kind() != .directory) return false;
+        if (t.levels.items.len >= t.max_depth) return error.TooDeep;
+        try t.levels.ensureUnusedCapacity(c.gpa, 1);
+        t.levels.appendAssumeCapacity(.{ .dir = try c.openDir(t.path.items), .path_len = t.path.items.len });
+        return true;
+    }
+
+    /// The next name in the directory that was entered last; `path` leads to it.
+    fn next(t: *Tree) TreeError!?wire.Entry {
+        const c = t.client;
+        const level = t.top().?;
+        while (true) {
+            t.path.shrinkRetainingCapacity(level.path_len);
+            var entry = try c.readDir(&level.dir) orelse return null;
+            if (!entry.isPlain()) return error.UnsafeName;
+            if (level.path_len != 0 and t.path.items[level.path_len - 1] != '/') try t.path.append(c.gpa, '/');
+            try t.path.appendSlice(c.gpa, entry.name);
+            if (entry.attributes.kind() == .unknown) {
+                entry.attributes = c.lstat(t.path.items) catch |err| if (err == error.NoSuchFile) continue else return err;
+            }
+            return entry;
+        }
+    }
+
+    /// Does not wait for the answer.
+    fn leave(t: *Tree) void {
+        const level = t.levels.pop().?;
+        t.path.shrinkRetainingCapacity(level.path_len);
+        t.client.gpa.free(level.dir.batch);
+        t.client.closeQuietly(.{ .handle = level.dir.handle });
+    }
+};
+
+/// See `Client.walk`. Other calls of the client may come between two `next`.
+pub const Walker = struct {
+    tree: Tree,
+    begun: bool = false,
+    /// What `next` gave last is a directory, and the next call goes into it.
+    pending: bool = false,
+
+    pub const Step = struct {
+        /// From the `path` of `walk` on. Borrows, as the rest does, until the next `next`.
+        path: []const u8,
+        /// Of a link its own. Without a type if the server has not even one for `lstat`.
+        attributes: Attributes,
+        /// 0 is what the walk began with.
+        depth: usize,
+    };
+
+    pub fn deinit(w: *Walker) void {
+        w.tree.deinit();
+        w.* = undefined;
+    }
+
+    /// `null` is the end. After an error of the server's, `TooDeep` and
+    /// `UnsafeName` the walk may go on: the next call leaves out what it was
+    /// about, a directory that cannot be opened or read (further), or a name.
+    pub fn next(w: *Walker) TreeError!?Step {
+        const t = &w.tree;
+        if (!w.begun) {
+            const attributes = try t.client.lstat(t.path.items);
+            w.begun = true;
+            w.pending = attributes.kind() == .directory;
+            return .{ .path = t.path.items, .attributes = attributes, .depth = 0 };
+        }
+        if (w.pending) {
+            w.pending = false;
+            _ = try t.enter();
+        }
+        while (t.levels.items.len != 0) {
+            const entry = t.next() catch |err| {
+                switch (err) {
+                    error.UnsafeName => {},
+                    // The entry behind the one that failed is as good as any;
+                    // a listing that failed is over.
+                    else => if (t.path.items.len == t.top().?.path_len) t.leave(),
+                }
+                return err;
+            } orelse {
+                t.leave();
+                continue;
+            };
+            w.pending = entry.attributes.kind() == .directory;
+            return .{ .path = t.path.items, .attributes = entry.attributes, .depth = t.levels.items.len };
+        }
+        return null;
+    }
+
+    /// Does not go into the directory that `next` gave last.
+    pub fn skip(w: *Walker) void {
+        w.pending = false;
     }
 };
