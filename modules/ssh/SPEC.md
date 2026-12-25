@@ -488,6 +488,11 @@ so the security properties below are in effect, not aspirational.
   OpenSSH-style `LoginGraceTime`: this module never owns the socket (see the transport-agnostic
   invariant above), so a read deadline can only be imposed by the caller that created the
   `std.Io.Reader`/`Writer`. **A server exposed to the internet must set one.**
+- **Refused queries are free up to `max_free_pk_queries` (6), as in OpenSSH 10.6** (`max-pk-ok`,
+  `auth2-pubkey.c`): the count is of refused queries that do not cost a `MaxAuthTries` slot, not of
+  accepted ones (those were never counted, here or there). With the defaults a connection can ask
+  about twelve keys, six more than before 2026-12-25; a query tries no secret, and every one is
+  still reported to the rejection hooks. This module puts no delay after a failure.
 - **The §7 query phase is a public-key-authorization oracle, by RFC design.** PK_OK-versus-FAILURE
   tells an unauthenticated peer whether a given public key blob is authorized for a given user
   name; OpenSSH answers the same question the same way. Relatedly, a *signed* request naming an
@@ -860,8 +865,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
   `ssh-mldsa44-ed25519` only. Add it beside `mldsa_ed25519.zig` once the draft's encoding is fixed; test against OpenSSH.
   Size: L, value: middle. (audit 2026-12-25)
-- **Public-key queries (`PK_OK`) that count as attempts.** OpenSSH 10.6 counts them after 6 (`max-pk-ok`); in `userauth.zig`
-  they are free up to `max_auth_requests` (128). Consider an option with a default near OpenSSH's. Size: S, value: low. (audit 2026-12-25)
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

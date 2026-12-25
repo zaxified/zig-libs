@@ -284,6 +284,8 @@ var policy: Policy = .{ .second = .{ .keyboard_interactive = .{ .ctx = &policy, 
 const auth2 = try ssh.userauth.serveUserauth(&st, gpa, .{
     .callbacks = .{ .publickey = .{ .ctx = &policy, .decideFn = Policy.key } },
     .max_attempts = 6, // the default (OpenSSH MaxAuthTries); the first `none` probe is free
+    // .max_free_pk_queries = 6, the default: six refused publickey queries (an agent
+    // trying its keys) cost no attempt (OpenSSH `max-pk-ok`).
 });
 // auth2.completed = {publickey}, auth2.method = .keyboard_interactive.
 // `ServeConfig.fromAuth` fills in BOTH the user and the permissions (setting

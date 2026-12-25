@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** the server no longer counts the first six refused `publickey` queries of a connection against `max_attempts`
+  (new `userauth.AuthConfig.max_free_pk_queries`, default 6, OpenSSH 10.6's `max-pk-ok`; 0 = as before). With the defaults an agent whose right key is
+  the twelfth now gets in (before: the sixth), the thirteenth does not. A refused signed request or an unknown algorithm counts at once;
+  `max_auth_requests` still bounds all requests; a free refusal still reaches `failure`, `on_rejected` and `on_auth`.
 - **2026-12-25** — **SECURITY (denial of service), BEHAVIOURAL:** a server no longer runs a key re-exchange a client asks for before authentication is done: a
   peer nobody knows yet bought one exchange of CPU with every KEXINIT. `serverHandshake` (while it waits for the service request) and `userauth.serveUserauth`
   answer it SSH_MSG_UNIMPLEMENTED and go on, as OpenSSH's `sshd` does; after authentication nothing changes. New field `transport.Transport.refuse_peer_rekey`.
