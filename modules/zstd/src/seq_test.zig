@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The sequence-level API against libzstd 1.5.7.
+//! The sequence-level API against libzstd 1.6.0.
 //!
 //! Every `corpus.seq_cases` entry runs here as `tools/zseq.c` runs it in
 //! libzstd -- `generateSequences`, `mergeBlockDelimiters`,
@@ -278,7 +278,7 @@ test "every sequence case has a golden row, and nothing else does" {
     try std.testing.expectEqual(n, goldens.rows.len);
 }
 
-test "the sequence-level API is byte-identical to libzstd 1.5.7, errors included" {
+test "the sequence-level API is byte-identical to libzstd 1.6.0, errors included" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var comp: zstd.Compressor = .init(gpa);
@@ -398,10 +398,14 @@ test "what libzstd leaves undefined is refused" {
     // an offset whose code would be highbit32(0)
     const wrap = [_]zstd.Sequence{ .{ .offset = 0xFFFFFFFD, .lit_length = 8, .match_length = 88 }, .{ .offset = 0, .lit_length = 0, .match_length = 0 } };
     try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequences(&dst, &wrap, src, explicit));
-    // lengths that wrap 32 bits (libzstd copies 4 GB of literals)
+    // lengths that sum past 2^32: over the block with explicit delimiters,
+    // cut to the input without them (libzstd before 1.6.0 wrapped the sum)
     const long = [_]zstd.Sequence{ .{ .offset = 8, .lit_length = 0xFFFFFFFF, .match_length = 97 }, .{ .offset = 0, .lit_length = 0, .match_length = 0 } };
     try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequences(&dst, &long, src, explicit));
-    try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequences(&dst, long[0..1], src, .{}));
+    const z = try comp.compressSequences(&dst, long[0..1], src, .{});
+    var back: [96]u8 = undefined;
+    try std.testing.expectEqual(src.len, try zstd.decompress(gpa, &back, dst[0..z]));
+    try std.testing.expectEqualSlices(u8, src, &back);
     // workers: libzstd hands a large frame to its multithreaded context,
     // which the sequence API bypasses
     const big = try gpa.alloc(u8, 600_000);

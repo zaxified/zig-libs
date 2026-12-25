@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Corners of the compression-parameter selection, the block splitter and the
 //! superblock encoder that the byte goldens do not reach. Expectations are
-//! libzstd 1.5.7's: the values in the unit tests come from running its static
+//! libzstd 1.6.0's: the values in the unit tests come from running its static
 //! functions (`ZSTD_adjustCParams_internal`, `ZSTD_deriveSeqStoreChunk`,
 //! `ZSTD_seqStore_resolveOffCodes`, `ZSTD_updateRep`,
 //! `ZSTD_buildBlockEntropyStats_literals`, ...) through `tools/zcodec.c`; the
@@ -290,16 +290,17 @@ const chunk_seqs = [6]SeqDef{
     .{ .off_base = 3, .lit_length = 5, .ml_base = 3 },
 };
 
-test "a chunk of a store keeps a long length only inside its range, the end included (ZSTD_deriveSeqStoreChunk)" {
+test "a chunk of a store keeps a long length only inside its range, the end excluded (ZSTD_deriveSeqStoreChunk)" {
     var seqs = chunk_seqs;
     var lits: [64]u8 = undefined;
     var codes: [24]u8 = undefined;
     const Case = struct { start: usize, end: usize, t: sequences.LongLengthType, pos: u32, n_seq: usize, n_lit: usize, want_t: sequences.LongLengthType, want_pos: u32 };
-    // rows from libzstd 1.5.7 (tools/zcodec.c unit)
+    // rows from libzstd 1.6.0 (tools/zcodec.c unit); 1.5.7 included the end
     const cases = [_]Case{
         .{ .start = 0, .end = 2, .t = .match_length, .pos = 5, .n_seq = 2, .n_lit = 5, .want_t = .none, .want_pos = 5 },
-        .{ .start = 1, .end = 3, .t = .match_length, .pos = 3, .n_seq = 2, .n_lit = 4, .want_t = .match_length, .want_pos = 2 },
-        .{ .start = 0, .end = 3, .t = .match_length, .pos = 3, .n_seq = 3, .n_lit = 6, .want_t = .match_length, .want_pos = 3 },
+        .{ .start = 1, .end = 3, .t = .match_length, .pos = 3, .n_seq = 2, .n_lit = 4, .want_t = .none, .want_pos = 3 },
+        .{ .start = 0, .end = 3, .t = .match_length, .pos = 2, .n_seq = 3, .n_lit = 6, .want_t = .match_length, .want_pos = 2 },
+        .{ .start = 0, .end = 3, .t = .match_length, .pos = 3, .n_seq = 3, .n_lit = 6, .want_t = .none, .want_pos = 3 },
         .{ .start = 3, .end = 5, .t = .match_length, .pos = 3, .n_seq = 2, .n_lit = 4, .want_t = .match_length, .want_pos = 0 },
         .{ .start = 0, .end = 3, .t = .match_length, .pos = 4, .n_seq = 3, .n_lit = 6, .want_t = .none, .want_pos = 4 },
         .{ .start = 1, .end = 3, .t = .none, .pos = 0, .n_seq = 2, .n_lit = 4, .want_t = .none, .want_pos = 0 },

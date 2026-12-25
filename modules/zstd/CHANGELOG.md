@@ -5,6 +5,25 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BREAKING (bytes and refusals):** the reference is libzstd **1.6.0** (was 1.5.7; `version_number` 10600). Other bytes for the
+  same input, still valid frames: long-distance matching (`Advanced.long_distance_matching`, and level 22 above 64 MB), `btopt` and up with a
+  zstd-format dictionary whose tables omit symbols, and blocks that reach the splitter's limit of 196. Refused now: with `ddicts`, a frame that
+  names an ID the set does not have (`error.DictionaryWrong`; it fell back to `ddict`); a seekable read that starts past the end
+  (`error.OffsetPastEnd`, new in `seekable.ReadError`; it returned 0); a seek table of more than 2^27 frames; with workers, input over or, at the
+  end, under the pledged size before any of it is compressed. `job_size` stops at 256 MiB where `usize` has 32 bits.
+- **2026-12-25** — **BEHAVIOURAL (accepts more):** the one-shot decoder with `ddicts` applies to each frame the dictionary its header names, as
+  streams did; concatenated frames with different dictionaries decode instead of `error.CorruptionDetected`. With workers, input after the end of
+  a frame is left for the next one. `selectDict` with `shrink` doubles the content tried, not the finished size.
+- **2026-12-25** — **SECURITY, Fix:** the defects libzstd 1.6.0 fixes and this port had inherited from 1.5.7. Compressing: a multithreaded frame with a
+  `prefix` could overwrite the input of its first job while that job was still reading it, and so encode other data without an error; a dictionary
+  over the retained size (16 MB) could leave repeat offsets that point before what was kept (now `error.DictionaryCorrupted`); `stable_input` did not
+  notice another buffer in the call that starts the frame; long-distance matching with a hash rate at or over the window log took the largest hash
+  table instead of the smallest. Decompressing: a corrupt offset past the window could reach stale or uninitialised bytes of a stream's ring buffer; a
+  prefix survived the reset of a refused frame, so memory the caller had freed could be read by the next one; input that began inside a frame's header
+  could be taken for a whole frame.
+- **2026-12-25** — **BEHAVIOURAL (decoder, refuses more, as libzstd 1.6.0):** `error.CorruptionDetected` for a match into the header of a digested
+  dictionary, for an empty block that is not a raw one, for a stream that ends before its declared content size in an empty block, and in the
+  one-shot decoder for a raw or RLE block over the block maximum (the stream refused it already). No encoder writes such frames.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only: searched attached and dedicated dictionary cases and longer long-distance inputs for the optimal parser, recorded from libzstd 1.5.7.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`opt_open_test.zig`, `open12_test.zig`, a recipe in `tools/`): inputs built to reach single branches of the optimal parser, compared with libzstd 1.5.7; destinations too small for a block header, raw and RLE blocks of caller sequences, a stable input ended with little room, progress after a multithreaded frame.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only; more byte-exactness cases against libzstd for the `fast`, `dfast` and lazy-family parsers (two window segments, attached dictionaries) and for long-distance matching.

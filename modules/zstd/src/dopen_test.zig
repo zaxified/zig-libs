@@ -317,7 +317,7 @@ test "a raw dictionary's tables are the context's own, and its literals can be r
     try std.testing.expect(d.st.lit_entropy);
 }
 
-test "dictionary identity: a prefix names none, and a set of DDicts leaves the last one's ID" {
+test "dictionary identity: a prefix names none, nor does a frame without an ID that a set of DDicts has nothing for" {
     var a = try ddict_mod.DDict.init(gpa, kats.full_dict, .auto);
     defer a.deinit(gpa);
     var b = try ddict_mod.DDict.init(gpa, kats.full_dict2, .auto);
@@ -327,12 +327,12 @@ test "dictionary identity: a prefix names none, and a set of DDicts leaves the l
     // a prefix is applied to the frame: it has no ID, so a frame that names one is refused even with DDicts around
     const set = [_]*const ddict_mod.DDict{&a};
     try std.testing.expectError(error.DictionaryWrong, decodeWith(.{ .prefix_once = "some content", .ddicts = &set }, kats.frame_full_l3, &out));
-    // one-shot: the last DDict of the set is the dictionary, and its ID is the context's, for a frame that names none
+    // a frame that names no dictionary gets none from a set without an ID-0 one
     const both = [_]*const ddict_mod.DDict{ &a, &b };
     var d = try dec.Decompressor.init(gpa, .{ .ddicts = &both });
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 5), try d.decompress(&out, &raw5));
-    try std.testing.expectEqual(b.dictId(), d.dict_id);
+    try std.testing.expectEqual(@as(u32, 0), d.dict_id);
 }
 
 // ------------------------------------------------------------ literals through a DDict

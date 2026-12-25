@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Byte exactness against libzstd 1.5.7 over chosen chunk layouts and
+//! Byte exactness against libzstd 1.6.0 over chosen chunk layouts and
 //! schedules (`testdata/chunk_cases.zig`): abandoned segments of a few
 //! bytes, chunks that overwrite or continue a dictionary, a dictionary in the
 //! window in block mode, offsets exactly at a boundary of the repcode tests.

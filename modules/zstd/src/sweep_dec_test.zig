@@ -14,65 +14,61 @@ fn feed(d: *zstd.Decompressor, dst: []u8, src: []const u8) !usize {
     return d.decompressContinue(dst, src);
 }
 
-test "stream: an offset into the wrapped output ring does not copy over itself (sweep ZD-1)" {
+test "stream: an offset past the window into the wrapped output ring is refused (sweep ZD-1)" {
     // A window of 1 KiB: blocks of 1 KiB, a ring of window + 2 blocks + 64 =
     // 3136 bytes. Three raw blocks fill 3072 of it; the next block starts at
     // the front again, and the 3072 bytes behind it are the older segment
     // (`ext`) -- which is the ring itself. A conforming encoder never reaches
     // further back than the window; a corrupt offset of exactly 3072 names
     // the bytes this very match writes over (`ext[0..3]` onto `out[0..3]`).
+    // Since libzstd 1.6.0 the older segment ends at the window, so it is
+    // refused, and the window itself is the last offset that is not.
     const block = 1024;
-    var frame: std.ArrayList(u8) = .empty;
-    defer frame.deinit(gpa);
-    try frame.appendSlice(gpa, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00 });
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    try raw.appendSlice(gpa, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00 });
     var plain: std.ArrayList(u8) = .empty;
     defer plain.deinit(gpa);
     for (0..3) |i| {
-        try frame.appendSlice(gpa, &.{ 0x00, 0x20, 0x00 }); // raw, 1024 bytes, not last
+        try raw.appendSlice(gpa, &.{ 0x00, 0x20, 0x00 }); // raw, 1024 bytes, not last
         for (0..block) |k| {
             const b: u8 = @truncate(k *% 7 +% i);
-            try frame.append(gpa, b);
+            try raw.append(gpa, b);
             try plain.append(gpa, b);
         }
     }
-    // The offset code with 11 extra bits (default table) and the offset 3072.
-    var of_state: u32 = 0;
-    var of_base: u32 = 0;
-    for (dblock.of_default.cells[0..32], 0..) |c, i| {
-        if (c.nb_additional_bits == 11) {
-            of_state = @intCast(i);
-            of_base = c.base_value;
-        }
-    }
-    try std.testing.expect(of_base != 0);
-    const extra: u32 = 3072 - of_base;
-    // Backward bit stream, read top down after the end mark: the LL, OF and ML
-    // states (6, 5, 6 bits; state 0 of LL and ML is literal length 0 and match
-    // length 3 without extra bits), then the 11 offset bits.
-    const bits: u32 = (1 << 28) | (of_state << 17) | extra;
-    try frame.appendSlice(gpa, &.{ 0x3d, 0x00, 0x00 }); // compressed, 7 bytes, last
-    try frame.appendSlice(gpa, &.{ 0x00, 0x01, 0x00 }); // no literals, 1 sequence, default tables
-    var w: [4]u8 = undefined;
-    std.mem.writeInt(u32, &w, bits, .little);
-    try frame.appendSlice(gpa, &w);
+    for ([_]u32{ 1024, 3072 }) |offset| {
+        var blk: [7]u8 = undefined;
+        const seq = oneSequenceBlock(offset, &blk);
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(gpa);
+        try frame.appendSlice(gpa, raw.items);
+        try frame.appendSlice(gpa, &.{ @intCast(seq.len << 3 | 0b101), 0x00, 0x00 }); // compressed, last
+        try frame.appendSlice(gpa, seq);
 
-    var s = try zstd.DecompressStream.init(gpa, .{});
-    defer s.deinit();
-    var out_buf: [8192]u8 = undefined;
-    var in: zstd.InBuffer = .{ .src = frame.items };
-    var out: zstd.OutBuffer = .{ .dst = &out_buf };
-    var calls: usize = 0;
-    while ((try s.decompressStream(&out, &in)) != 0) {
-        calls += 1;
-        try std.testing.expect(calls < 64);
+        var s = try zstd.DecompressStream.init(gpa, .{});
+        defer s.deinit();
+        var out_buf: [8192]u8 = undefined;
+        var in: zstd.InBuffer = .{ .src = frame.items };
+        var out: zstd.OutBuffer = .{ .dst = &out_buf };
+        const res: anyerror!void = for (0..64) |_| {
+            const left = s.decompressStream(&out, &in) catch |e| break e;
+            if (left == 0) break {};
+        } else error.TooManyCalls;
+        if (offset == 3072) {
+            try std.testing.expectError(error.CorruptionDetected, res);
+            continue;
+        }
+        try res;
+        try std.testing.expectEqual(plain.items.len + 3, out.pos);
+        try std.testing.expectEqualSlices(u8, plain.items, out_buf[0..plain.items.len]);
+        try std.testing.expectEqualSlices(u8, plain.items[2 * block ..][0..3], out_buf[plain.items.len..][0..3]);
     }
-    try std.testing.expectEqual(plain.items.len + 3, out.pos);
-    try std.testing.expectEqualSlices(u8, plain.items, out_buf[0..plain.items.len]);
 }
 
-/// A decoding state ready for `decompressBlock`, its literal buffer's first
-/// 16 bytes holding 100..115 (the 16-byte literal copy of every sequence
-/// writes them to `out`, empty literals or not).
+/// A decoding state ready for `decompressBlock`. The 16-byte literal copy of
+/// every sequence writes zeros to `out` for empty literals: the padding behind
+/// them is cleared (libzstd 1.6.0), whatever the buffer held (100..115 here).
 fn newState() !*dblock.State {
     const st = try gpa.create(dblock.State);
     st.* = .{};
@@ -118,8 +114,8 @@ test "dblock: a match that starts in the older segment, which lies on the output
     const h: dblock.History = .{ .out = &buf, .prefix = 0, .ext = buf[2..34] };
     const n = try dblock.decompressBlock(st, &h, 0, buf.len, oneSequenceBlock(32, &blk), true);
     try std.testing.expectEqual(@as(usize, 3), n);
-    // buf[2..5) was 2, 3, 4 before the literal copy wrote 100.. over buf[0..16)
-    try std.testing.expectEqualSlices(u8, &.{ 102, 103, 104 }, buf[0..3]);
+    // buf[2..5) was 2, 3, 4 before the literal copy wrote zeros over buf[0..16)
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, buf[0..3]);
 }
 
 test "dblock: a match that starts in the older segment and runs on into the output (sweep ZD-1)" {
@@ -134,9 +130,9 @@ test "dblock: a match that starts in the older segment and runs on into the outp
     const h: dblock.History = .{ .out = &buf, .prefix = 31, .ext = buf[0..32] };
     const n = try dblock.decompressBlock(st, &h, 31, buf.len - 31, oneSequenceBlock(2, &blk), true);
     try std.testing.expectEqual(@as(usize, 3), n);
-    // buf[31] was 100 after the literal copy: a memmove reads it before it
-    // is overwritten, a forward byte copy would give 30, 30 instead of 30, 100
-    try std.testing.expectEqualSlices(u8, &.{ 30, 100, 30 }, buf[31..34]);
+    // buf[31] was 0 after the literal copy: a memmove reads it before it
+    // is overwritten, a forward byte copy would give 30, 30 instead of 30, 0
+    try std.testing.expectEqualSlices(u8, &.{ 30, 0, 30 }, buf[31..34]);
 }
 
 test "decompressContinue: an empty src once the frame is over is an error (sweep ZD-2)" {

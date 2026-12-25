@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Multithreaded compression (port of lib/compress/zstdmt_compress.c,
-//! v1.5.7): `ZSTD_compressStream2` with `ZSTD_c_nbWorkers` of 1 or more.
+//! v1.6.0): `ZSTD_compressStream2` with `ZSTD_c_nbWorkers` of 1 or more.
 //!
 //! The input is copied into a round buffer and cut into jobs of
 //! `targetSectionSize` bytes (a flush or the end cuts a shorter one). Each
@@ -122,8 +122,9 @@ const RawBuf = struct {
 
 /// `ZSTDMT_jobDescription`. The main thread sets the first group and posts
 /// the job; the worker publishes its progress through `c_size` and
-/// `consumed` (a job is complete when `consumed == src.len`), bumping
-/// `progress` (the futex word) each time.
+/// `consumed`, bumping `progress` (the futex word) each time; a job is
+/// complete when `completed` is set, never by `consumed == src.len` alone,
+/// which an empty first job answers before it has run.
 const Job = struct {
     src: []const u8 = &.{},
     prefix: []const u8 = &.{},
@@ -146,7 +147,12 @@ const Job = struct {
     c_size: std.atomic.Value(usize) = .init(0),
     consumed: std.atomic.Value(usize) = .init(0),
     progress: std.atomic.Value(u32) = .init(0),
-    /// Set before `consumed` reaches `src.len`.
+    /// The job has run: all of its output, `consumed` and `err` are there.
+    completed: std.atomic.Value(bool) = .init(false),
+    /// The worker's last access to the job, after the wake-up that follows
+    /// `completed`: until then its memory may be neither reused nor freed.
+    left: std.atomic.Value(bool) = .init(false),
+    /// Set before `completed`.
     err: ?JobError = null,
 
     // main thread only
@@ -171,8 +177,18 @@ const Job = struct {
             last_c = 0;
         };
         if (finished) |f| _ = f.fetchAdd(1, .release);
-        // when consumed == src.len, the compression job is presumed completed
-        job.publish(pool, last_c, job.src.len);
+        _ = job.c_size.fetchAdd(last_c, .release);
+        job.consumed.store(job.src.len, .release);
+        job.completed.store(true, .release);
+        _ = job.progress.fetchAdd(1, .release);
+        pool.wake(&job.progress, 1);
+        job.left.store(true, .release);
+    }
+
+    /// Main thread, once the job is `completed`: wait out the worker's few
+    /// remaining instructions on it (the wake-up).
+    fn awaitLeft(job: *const Job) void {
+        while (!job.left.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
     }
 
     fn compress(job: *Job, pool: *const ThreadPool, cctx: *frame.Compressor, last_c: *usize) JobError!void {
@@ -849,9 +865,10 @@ pub const MtCtx = struct {
             const job = &mt.jobs[mt.done_job_id & mt.job_mask];
             while (true) {
                 const seq = job.progress.load(.acquire);
-                if (job.consumed.load(.acquire) >= job.src.len) break;
+                if (job.completed.load(.acquire)) break;
                 mt.pool.wait(&job.progress, seq);
             }
+            job.awaitLeft();
         }
     }
 
@@ -904,8 +921,9 @@ pub const MtCtx = struct {
         // current frame being ended. Only flush/end are allowed
         if (mt.frame_ended and end_op == .@"continue") return error.StageWrong;
 
-        // fill input buffer
-        if (!mt.job_ready and input.src.len > input.pos) {
+        // fill input buffer. Once the frame's last job exists, what is left
+        // of the input belongs to the next frame.
+        if (!mt.job_ready and !mt.frame_ended and input.src.len > input.pos) {
             if (mt.in_buffer == null) {
                 // It is only possible for this operation to fail if there
                 // are still compression jobs ongoing.
@@ -940,7 +958,7 @@ pub const MtCtx = struct {
         // check for potential compressed data ready to be flushed; block if
         // there was no forward input progress
         const remaining = try mt.flushProduced(output, !forward_input_progress, end_op);
-        if (input.pos < input.src.len) return @max(remaining, 1); // input not consumed : do not end flush yet
+        if (input.pos < input.src.len and !mt.frame_ended) return @max(remaining, 1); // input not consumed : do not end flush yet
         return remaining;
     }
 
@@ -1034,8 +1052,19 @@ pub const MtCtx = struct {
         }
     };
 
-    /// `ZSTDMT_getInputDataInUse`: the prefix (or, without one, the input)
-    /// of the earliest job not complete.
+    /// `ZSTDMT_getJobInputRange` (libzstd 1.6.0): the part of the round
+    /// buffer an unfinished job reads. A later job's prefix sits directly
+    /// before its input, so nothing gets past it to the input. The first
+    /// job's prefix may be the caller's own (`Dictionary.prefix`), outside
+    /// the round buffer: it says nothing about the input, which later input
+    /// would then overwrite while the job still reads it (1.5.7's defect:
+    /// a valid frame of other data).
+    fn jobInputRange(prefix: []const u8, src: []const u8, first: bool) Range {
+        return if (first or prefix.len == 0) .of(src) else .of(prefix);
+    }
+
+    /// `ZSTDMT_getInputDataInUse`: `jobInputRange` of the earliest job not
+    /// complete.
     fn getInputDataInUse(mt: *MtCtx) Range {
         // no need to check during first round
         const nb_jobs_1st_round_min = mt.round.len / mt.target_section_size;
@@ -1045,7 +1074,7 @@ pub const MtCtx = struct {
             const job = &mt.jobs[id & mt.job_mask];
             if (job.consumed.load(.acquire) < job.src.len) {
                 // (job source in multiple segments not supported yet)
-                return if (job.prefix.len == 0) .of(job.src) else .of(job.prefix);
+                return jobInputRange(job.prefix, job.src, job.first);
             }
         }
         return .{};
@@ -1119,6 +1148,8 @@ pub const MtCtx = struct {
             job.prefix = mt.in_prefix;
             job.consumed.store(0, .monotonic);
             job.c_size.store(0, .monotonic);
+            job.completed.store(false, .monotonic);
+            job.left.store(false, .monotonic);
             job.err = null;
             job.cp = mt.cp;
             job.opts = mt.opts;
@@ -1206,6 +1237,8 @@ pub const MtCtx = struct {
         job.dst[1] = 0;
         job.dst[2] = 0;
         job.c_size.store(block_header_size, .monotonic);
+        job.completed.store(true, .monotonic);
+        job.left.store(true, .monotonic);
         std.debug.assert(job.consumed.load(.monotonic) == 0);
     }
 
@@ -1223,26 +1256,26 @@ pub const MtCtx = struct {
             if (block) {
                 while (true) { // nothing to flush
                     const seq = job.progress.load(.acquire);
-                    const consumed = job.consumed.load(.acquire);
+                    const completed = job.completed.load(.acquire);
                     if (job.dst_flushed != job.c_size.load(.acquire)) break;
-                    // job is completely consumed: there will be no signal
-                    if (consumed == job.src.len) break;
+                    // the job is over: there will be no signal
+                    if (completed) break;
                     mt.pool.wait(&job.progress, seq);
                 }
             }
 
             // try to flush something
-            const src_consumed = job.consumed.load(.acquire);
+            const completed = job.completed.load(.acquire);
             var c_size = job.c_size.load(.acquire);
             const src_size = job.src.len;
-            if (src_consumed == src_size) if (job.err) |e| {
+            if (completed) if (job.err) |e| {
                 // compression error detected
                 mt.waitForAllJobsCompleted();
                 mt.releaseAllJobResources();
                 return e;
             };
             // add frame checksum if necessary (can only happen once)
-            if (src_consumed == src_size and job.frame_checksum_needed) {
+            if (completed and job.frame_checksum_needed) {
                 const checksum: u32 = @truncate(mt.xxh.final());
                 std.mem.writeInt(u32, job.dst_buf[c_size..][0..4], checksum, .little);
                 c_size += 4;
@@ -1255,7 +1288,8 @@ pub const MtCtx = struct {
                 @memcpy(output.dst[output.pos..][0..to_flush], job.dst_buf[job.dst_flushed..][0..to_flush]);
                 output.pos += to_flush;
                 job.dst_flushed += to_flush;
-                if (src_consumed == src_size and job.dst_flushed == c_size) {
+                if (completed and job.dst_flushed == c_size) {
+                    job.awaitLeft(); // the slot is free for another job from here on
                     // output buffer fully flushed => free this job position
                     job.c_size.store(0, .monotonic); // considered "not started" in future check
                     mt.consumed += src_size;
@@ -1266,7 +1300,7 @@ pub const MtCtx = struct {
 
             // how many bytes left in buffer ; fake it to 1 when unknown but >0
             if (c_size > job.dst_flushed) return c_size - job.dst_flushed;
-            if (src_size > src_consumed) return 1; // current job not completely compressed
+            if (!completed) return 1; // current job not completely compressed
         }
         if (mt.done_job_id < mt.next_job_id) return 1; // some more jobs ongoing
         if (mt.job_ready) return 1; // one job is ready to push, just not yet in the list
@@ -1374,4 +1408,19 @@ test "job and overlap sizes follow libzstd's formulas" {
     var small = cp;
     small.window_log = 10;
     try std.testing.expectEqual(@as(u32, 20), computeTargetJobLog(small, false));
+}
+
+test "the input of a first job with a prefix of its own is in use, not only the prefix" {
+    var round: [64]u8 = undefined;
+    const outside: [16]u8 = undefined;
+    const is = struct {
+        fn range(want: []const u8, got: MtCtx.Range) !void {
+            try std.testing.expectEqual(MtCtx.Range.of(want), got);
+        }
+    }.range;
+    try is(round[0..32], MtCtx.jobInputRange(&outside, round[0..32], true));
+    try is(round[0..32], MtCtx.jobInputRange(&.{}, round[0..32], true));
+    // a later job: from its prefix, which its input follows
+    try is(round[24..32], MtCtx.jobInputRange(round[24..32], round[32..64], false));
+    try is(round[32..64], MtCtx.jobInputRange(&.{}, round[32..64], false));
 }

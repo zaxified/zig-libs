@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Block decoder: literals section, sequences section (FSE tables, the
 //! sequence bitstream, repeat offsets) and sequence execution against the
 //! history.
 //!
-//! Port of lib/decompress/zstd_decompress_block.c (v1.5.7), 64-bit paths.
+//! Port of lib/decompress/zstd_decompress_block.c (v1.6.0), 64-bit paths.
 //! Deliberate simplifications, none of which changes a decoded byte:
 //! - literals always live in the context's own buffer (or in the source,
 //!   for raw literals with room behind them), never inside `dst` — libzstd
@@ -223,6 +223,13 @@ pub const State = struct {
         st.ml_ptr = &st.ml;
         st.huf_ptr = &st.huf;
     }
+
+    /// The wildcopy may read this far behind the literals just put in
+    /// `lit_buf`: zeros (libzstd 1.6.0), not an earlier block's bytes, so
+    /// that no corrupt frame's output depends on what was decoded before.
+    fn zeroLiteralPadding(st: *State, lit_size: usize) void {
+        st.lit_buf[lit_size..][0..wildcopy_overlength].* = @splat(0);
+    }
 };
 
 // ---------------------------------------------------------------- literals
@@ -277,6 +284,7 @@ fn decodeLiterals(st: *State, src: []const u8, dst_capacity: usize) Error!usize 
                 huf.decompress4XTable(&st.huf, out, in);
             r catch return error.CorruptionDetected;
 
+            st.zeroLiteralPadding(lit_size);
             st.lit_src = &st.lit_buf;
             st.lit_pos = 0;
             st.lit_end = lit_size;
@@ -309,6 +317,7 @@ fn decodeLiterals(st: *State, src: []const u8, dst_capacity: usize) Error!usize 
                 // risk reading beyond src buffer with wildcopy
                 if (lit_size + lh_size > src.len) return error.CorruptionDetected;
                 @memcpy(st.lit_buf[0..lit_size], src[lh_size..][0..lit_size]);
+                st.zeroLiteralPadding(lit_size);
                 st.lit_src = &st.lit_buf;
                 st.lit_pos = 0;
                 st.lit_end = lit_size;
@@ -343,6 +352,7 @@ fn decodeLiterals(st: *State, src: []const u8, dst_capacity: usize) Error!usize 
             if (lit_size > bsm) return error.CorruptionDetected;
             if (expected_write_size < lit_size) return error.DstSizeTooSmall;
             fill.bytes(st.lit_buf[0..lit_size], src[lh_size]);
+            st.zeroLiteralPadding(lit_size);
             st.lit_src = &st.lit_buf;
             st.lit_pos = 0;
             st.lit_end = lit_size;

@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Optimal parser for the `btopt`, `btultra` and `btultra2` strategies.
 //!
-//! Port of libzstd lib/compress/zstd_opt.c (v1.5.7): the binary tree that
+//! Port of libzstd lib/compress/zstd_opt.c (v1.6.0): the binary tree that
 //! collects every match length at a position (`ZSTD_insertBtAndGetAllMatches`,
 //! plus the 3-byte hash of `minMatch` 3) in its three dictionary modes --
 //! one prefix, a window in two segments (extDict), and an attached `CDict`

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The seekable format against libzstd 1.5.7's `contrib/seekable_format`.
+//! The seekable format against libzstd 1.6.0's `contrib/seekable_format`.
 //!
 //! Every `testdata/seekable_goldens.zig` row is compressed through
 //! `SeekableStream` by the same call schedule `tools/zseekable.c` gave
@@ -79,9 +79,10 @@ fn readBack(z: []const u8, src: []const u8, g: goldens.Golden) !void {
     // whole
     try std.testing.expectEqual(src.len, try r.decompress(back, 0));
     try std.testing.expectEqualSlices(u8, src, back[0..src.len]);
-    // at and past the end: nothing
+    // at the end: nothing; past it: refused, and the reader stays usable
     try std.testing.expectEqual(@as(usize, 0), try r.decompress(back, src.len));
-    try std.testing.expectEqual(@as(usize, 0), try r.decompress(back, src.len + 10));
+    try std.testing.expectError(error.OffsetPastEnd, r.decompress(back, src.len + 1));
+    try std.testing.expectError(error.OffsetPastEnd, r.decompress(back, std.math.maxInt(u64)));
     // the frame holding a position, and the frame count past the end
     try std.testing.expectEqual(t.numFrames(), t.offsetToFrameIndex(src.len));
     try std.testing.expectEqual(t.numFrames(), t.offsetToFrameIndex(src.len + 10));
@@ -120,7 +121,7 @@ fn readBack(z: []const u8, src: []const u8, g: goldens.Golden) !void {
     try std.testing.expectEqualSlices(u8, src, plain);
 }
 
-test "seekable streams are byte-identical to libzstd 1.5.7's ZSTD_seekable_CStream, and read back" {
+test "seekable streams are byte-identical to libzstd 1.6.0's ZSTD_seekable_CStream, and read back" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     var mismatches: usize = 0;
     for (goldens.rows) |g| {
@@ -271,8 +272,11 @@ test "damaged streams are refused as libzstd refuses them" {
     try std.testing.expectError(error.PrefixUnknown, seekable.Seekable.init(gpa, .{ .bytes = bad }));
     @memcpy(bad, z);
     // a frame count whose table is larger than the file
-    bad[bad.len - 6] = 0x7f;
+    bad[bad.len - 6] = 0x07;
     try std.testing.expectError(error.SeekableIO, seekable.Seekable.init(gpa, .{ .bytes = bad }));
+    // a frame count over the format's limit of 2^27
+    bad[bad.len - 6] = 0x08;
+    try std.testing.expectError(error.CorruptionDetected, seekable.Seekable.init(gpa, .{ .bytes = bad }));
     @memcpy(bad, z);
     // a frame checksum: the frame reads, and is refused when it completes
     bad[table_start + 8 + 12 * 2 + 8] ^= 0x80;
