@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL** (`Client`, not in a release yet): a server may have 8 unidirectional streams open
+  at once instead of 3, room for streams of reserved and extension types (RFC 9114 section 6.2).
 - **2026-12-25** — **Fix** (`Client`, not in a release yet): `Response.trailer` could answer null for a trailer that
   was on its way, when the answer declared its length: the body ends with the last octet of that length, the
   trailers come behind it. It now waits for the end of the stream, at most `body_read_timeout_ms` and once for a

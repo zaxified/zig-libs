@@ -421,6 +421,7 @@ lies in memory then, at most what the windows let in. Everything else fails with
 
 | What it does | Bound (default) | At the bound |
 |---|---|---|
+| a server's unidirectional streams | 8 at once, not an option (the server's own limit and its reasons: "The whole server"); a stream of an unknown type is refused, a glitch each | it waits |
 | sends faster than is read | `buffer`, then `max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | it waits |
 | sends nothing | `silence_ms` 30 s, with a PING each `keep_alive_ms` 10 s | the connection counts as lost |
 | lives, and does not answer | the caller's `total_timeout_ms`, `body_read_timeout_ms` | the request is cancelled, the connection stays |
@@ -493,6 +494,7 @@ over TCP, as if it had not been early ("Sent or not").
   suites as tests of both sides (table below).
 - `serve_uni_test`: thirty streams of a reserved type one after another, ended or not, with requests before and after;
   seven that never say their type, what they make the server hold, and the eighth that waits; the option.
+- `client_uni_test`: the client's side of it, against a server that opens all it may before each answer.
 - `client_trailer_test`: a trailer behind a body of a declared length, a reset or a late end in its place, and the one
   wait of a stream that does not end (a simulated clock).
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over

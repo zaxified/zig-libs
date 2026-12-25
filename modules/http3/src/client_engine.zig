@@ -155,6 +155,9 @@ pub const Engine = struct {
         };
         errdefer gpa.free(e.apps);
         const s = &e.config.streams;
+        // As the server side allows a client by default: HTTP/3 takes three, and RFC 9114 section 6.2 asks for room
+        // beside them for streams of types we do not know, which are refused.
+        s.max_streams_uni = 8;
         s.max_stream_window = n.max_stream_window;
         s.stream_data_bidi_local = @min(s.stream_data_bidi_local, n.max_stream_window);
         s.max_data_window = n.max_connection_window;
