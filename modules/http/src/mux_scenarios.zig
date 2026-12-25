@@ -17,6 +17,7 @@ const h2_server = @import("h2_server.zig");
 const hpack = @import("hpack.zig");
 const Server = @import("Server.zig");
 const httptest = @import("httptest.zig");
+const gzip = @import("gzip.zig");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -279,6 +280,18 @@ pub const handlers = struct {
         rw.detach();
     }
 
+    /// An event stream left open: decided before its head, or behind it.
+    pub fn events(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const early = std.mem.eql(u8, req.path, "/early");
+        Probe.of(req).left_open.store(req.stream_id orelse 0, .monotonic);
+        Probe.of(req).nothing_more.store(!early, .monotonic);
+        try rw.setHeader("Content-Type", "text/event-stream");
+        if (early) rw.detach();
+        try rw.writeAll("data: 1\n\n");
+        try rw.flush();
+        rw.detach();
+    }
+
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.commitHead();
         _ = try req.reader().streamRemaining(rw.writer());
@@ -378,6 +391,11 @@ pub const set = struct {
         o.alt_svc = "\th3=\":443\" ";
         o.server_name = " s\t";
     }
+    var scratch: gzip.Scratch = undefined;
+    pub fn compress(o: *mux.Options) void {
+        o.compression = .{ .min_size = 1 };
+        o.gzip_scratch = &scratch;
+    }
     pub fn connect(o: *mux.Options) void {
         o.allow_connect = true;
     }
@@ -386,6 +404,8 @@ pub const set = struct {
 /// "hello" as a gzip member with one stored block.
 const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" ++ "\x01\x05\x00\xfa\xffhello" ++
     "\x86\xa6\x10\x36\x05\x00\x00\x00";
+
+const gzip_too: F = .{ .name = "accept-encoding", .value = "gzip" };
 
 const refused_h1: Scenario.OverH1 = .{ .want = ":status=400 content-type=text/plain content-length=12 | Bad Request\n | end" };
 
@@ -414,6 +434,8 @@ pub const scenarios = [_]Scenario{
     .{ .name = "204, left open", .fields = get("/204?open", &.{}), .handler = handlers.commits, .want = ":status=204 | end" },
     .{ .name = "304, left open", .fields = get("/304?open", &.{}), .handler = handlers.commits, .want = ":status=304 | end" },
     .{ .name = "HEAD, left open before its head", .fields = head("HEAD", "/?open", &.{}), .handler = handlers.leavesUnbegun, .want = ":status=200 x-name=v | end" },
+    .{ .name = "compressed, left open", .fields = get("/?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding content-encoding=gzip | \x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03JI,I\xb4R0\xe4\xe2\x02\x08 \x80\x00\x03\x00\xce\xcdxT\x09\x00\x00\x00 | end" },
+    .{ .name = "left open before it could be compressed", .fields = get("/early?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding | data: 1\n\n | end", .h1 = .none },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },

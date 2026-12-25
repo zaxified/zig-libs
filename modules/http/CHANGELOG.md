@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix, server): a compressed response ends although its handler calls `ResponseWriter.detach`.** It stayed
+  open, and what was pushed went as plain octets behind the gzip ones, which no client can read; in every release since tag `2026-09-02`
+  where `Options.compression` is on and the client takes the coding (`text/event-stream` is among the default types). Call `detach`
+  before the first `flush` or `commitHead`: the response is not compressed then, and stays open.
 - **2026-12-25** — **BEHAVIOURAL (fix, server): a response without a body (to HEAD, 204, 304) ends although its handler calls
   `ResponseWriter.detach`.** Over HTTP/2 and HTTP/3 its stream stayed open, `mux.Detached.push` put DATA on it, which such a response must
   not have, and a client that waits for the end waited for ever; over HTTP/1.1 nothing was answered at all if the head was not out yet.

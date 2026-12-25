@@ -1105,7 +1105,10 @@ and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these
 
 **A response left open** (`ResponseWriter.detach`) needs one that has begun, and somebody who goes on with it: without
 `h2_server.Options.on_detached_idle` it ends. So does one without a body (to HEAD, 204, 304; `ResponseWriter.staysOpen`):
-nothing may follow its head. The request may still arrive, because
+nothing may follow its head. So does a compressed one: the encoder belongs to the writer, which is gone with the handler,
+and `push` sends octets as they are. To let `push` go through the encoder would keep a gzip state (about 290 KiB) or one of
+the encoders of `encoder_provider` for every open stream; an event stream that wants compression stays in its handler
+(`Hold`). A handler that calls `detach` before the head goes out is not compressed at all. The request may still arrive, because
 whether its end comes with its head is up to the network. Nobody reads the rest, but over HTTP/2 it is still held to its
 `content-length` (RFC 9113 section 8.1.1). HTTP/3 asks the peer to stop
 (H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops

@@ -5279,6 +5279,12 @@ pub const ResponseWriter = struct {
     /// a stream gets `error.StreamGone` (`mux.Detached.push`), and the
     /// `on_detached` of HTTP/3 never hears of it; on h1 the connection closes
     /// behind the response.
+    ///
+    /// Nor does a compressed response stay open: the encoder is this writer's,
+    /// so what is pushed behind it could only be plain octets in a coded body.
+    /// Call `detach` before the head goes out (before the first `flush` or
+    /// `commitHead`) and the response is not compressed; called later, it ends
+    /// a compressed one, whole, with the coding's own end.
     pub fn detach(rw: *ResponseWriter) void {
         rw.detached = true;
     }
@@ -5287,7 +5293,7 @@ pub const ResponseWriter = struct {
     /// leave open when the handler returns.
     pub fn staysOpen(rw: *const ResponseWriter) bool {
         if (rw.handed_over) return true;
-        return rw.detached and !rw.ended and !rw.failed and !rw.noBody();
+        return rw.detached and !rw.ended and !rw.failed and !rw.noBody() and rw.body != .encoded;
     }
 
     pub const UpgradeError = Writer.Error || error{ HeadersSent, Unsupported, InvalidHeader, TooManyHeaders, HeaderBytesExhausted };
@@ -5586,6 +5592,7 @@ pub const ResponseWriter = struct {
         if (!rw.accept_gzip and rw.encoder == null and !rw.provider_preferred) return false;
         if (rw.http1_0) return false;
         if (rw.noBody() or rw.connectSuccess()) return false;
+        if (rw.detached) return false; // see `detach`
         // A1 http/staticfiles F6: 206 describes a byte range of the
         // IDENTITY representation (`Content-Range: bytes a-b/total`, where
         // `total` is the plain length); re-encoding that range's bytes as
