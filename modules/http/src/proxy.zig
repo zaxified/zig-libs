@@ -202,6 +202,10 @@ pub const Config = struct {
     /// while streaming ends the response early (502 while none of it is on
     /// the wire). Ignored by the `.http1` path.
     h2_max_body_bytes: usize = 8 * 1024 * 1024,
+    /// A client that ends its side of a WebSocket in order ends the stream to an
+    /// HTTP/2 backend in order too. The backend may still send for this long;
+    /// then the stream is reset.
+    h2_tunnel_grace_ms: u32 = 5_000,
     /// When the relayed response body is pushed to the client (Go's
     /// `FlushInterval`). See `Flush`.
     flush: Flush = .auto,
@@ -506,11 +510,14 @@ pub const ProxyHandler = struct {
         const c = self.config.client;
         // An extension method travels as its token (Go relays any method).
         const method_token = if (req.method == .other) req.methodName() else "";
-        const has_body = req.head.chunked or (req.head.content_length orelse 0) != 0;
+        const body = bodyOf(req) catch return self.fail(rw, req, error.RequestBodyFailed, 502);
 
-        var res: Client.Response = if (has_body) blk: {
+        var res: Client.Response = if (body != .none) blk: {
             // Stream the request body through with the same framing shape.
-            const content_length: ?u64 = if (req.head.chunked) null else req.head.content_length;
+            const content_length: ?u64 = switch (body) {
+                .known => |n| n,
+                else => null,
+            };
             var up = c.requestStreaming(req.method, url, .{
                 .headers = pr.headers.slice(),
                 .method_token = method_token,
@@ -690,7 +697,7 @@ pub const ProxyHandler = struct {
         // The request body streams through, piece by piece under §5.2 flow
         // control, as on the h1 path (Go's `ReverseProxy` over its h2
         // `Transport`); none: END_STREAM on HEADERS.
-        const has_body = req.head.chunked or (req.head.content_length orelse 0) != 0;
+        const has_body = (bodyOf(req) catch return self.fail(rw, req, error.RequestBodyFailed, 502)) != .none;
         const call = (if (has_body or websocket) pool.beginStream(be, parts) else pool.begin(be, parts)) catch |err|
             return self.onH2Error(rw, req, err);
         defer pool.finish(call);
@@ -781,7 +788,7 @@ pub const ProxyHandler = struct {
             hook.func(hook.ctx, &presp) catch |e| return self.fail(rw, req, e, 502);
         }
         rw.upgrade("websocket") catch |e| return self.fail(rw, req, e, 502);
-        var back: H2Tunnel = .{ .pool = pool, .call = call };
+        var back: H2Tunnel = .{ .pool = pool, .call = call, .grace_ms = self.config.h2_tunnel_grace_ms };
         back.in = .{ .vtable = &.{ .stream = H2Tunnel.stream }, .buffer = &back.in_buf, .seek = 0, .end = 0 };
         back.out = .{ .vtable = &.{ .drain = H2Tunnel.drain }, .buffer = &back.out_buf };
         splice(self.config.client.io, req.upgraded(rw).?, &back);
@@ -791,6 +798,7 @@ pub const ProxyHandler = struct {
     const H2Tunnel = struct {
         pool: *h2_upstream.Pool,
         call: *const h2_upstream.Call,
+        grace_ms: u32,
         in_buf: [8 * 1024]u8 = undefined,
         out_buf: [8 * 1024]u8 = undefined,
         in: std.Io.Reader = undefined,
@@ -808,9 +816,12 @@ pub const ProxyHandler = struct {
             return t.out.flush();
         }
 
-        /// The client ended its side in order: so do we.
-        fn end(t: *H2Tunnel) void {
-            t.pool.sendBody(t.call, "", true) catch {};
+        /// The client ended its side in order: so do we. The backend has a while
+        /// to say its last words. False: it is gone.
+        fn end(t: *H2Tunnel) bool {
+            t.pool.sendBody(t.call, "", true) catch return false;
+            t.pool.setDeadline(t.call, .fromNow(t.pool.options.client.io, .{ .raw = .fromMilliseconds(t.grace_ms), .clock = .awake }));
+            return true;
         }
 
         fn shutdown(t: *H2Tunnel) void {
@@ -1070,6 +1081,25 @@ fn peerText(req: *Server.Request, buf: *[netaddr.max_ip_text_len]u8) ?[]const u8
     return netaddr.formatIp(ip.unmap(), buf);
 }
 
+/// The body to forward: what the head says of it, but a request that is not
+/// expected to have one is waited for if its head leaves that open. Over HTTP/2
+/// and HTTP/3 the end of a stream may come behind the head, and a GET has to
+/// arrive as one without a body (which the client may repeat on another
+/// connection, too).
+fn bodyOf(req: *Server.Request) error{ReadFailed}!h1.RequestHead.BodyLength {
+    const said = req.head.bodyLength();
+    if (!req.head.undeclared_body) return said;
+    switch (req.method) {
+        .get, .head, .options, .trace, .delete => {},
+        else => return said,
+    }
+    _ = req.reader().peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => return .none,
+        error.ReadFailed => |e| return e,
+    };
+    return said;
+}
+
 /// The protocol `req` asks to switch to, when this proxy can carry the
 /// switch: `Connection` lists `upgrade`, `Upgrade` names one protocol
 /// (`name[/version]`, both tokens — a list could never match the backend's
@@ -1100,8 +1130,9 @@ fn acceptKey(key: *const [24]u8) [28]u8 {
 
 /// Copy bytes both ways between an upgraded client connection and an
 /// upgraded backend connection until either direction ends, then shut both
-/// down (Go: the first copier to finish ends the exchange). The client to
-/// backend direction runs in a task of its own.
+/// down (Go: the first copier to finish ends the exchange), but for the orderly
+/// end of the client in front of an HTTP/2 backend (`H2Tunnel.end`). The client
+/// to backend direction runs in a task of its own.
 fn splice(io: std.Io, front: Server.Upgraded, back: anytype) void {
     const B = Splice(@TypeOf(back));
     var group: std.Io.Group = .init;
@@ -1118,14 +1149,16 @@ fn splice(io: std.Io, front: Server.Upgraded, back: anytype) void {
 fn Splice(comptime Back: type) type {
     return struct {
         fn toBackend(front: Server.Upgraded, back: Back) void {
-            defer both(front, back);
             while (true) {
                 _ = front.reader.stream(back.writer(), .unlimited) catch |err| {
-                    if (Back == *ProxyHandler.H2Tunnel and err == error.EndOfStream) back.end();
-                    return;
+                    // A reset at once would overtake what the backend says to the
+                    // end: `toClient` waits for that and shuts both down.
+                    if (Back == *ProxyHandler.H2Tunnel and err == error.EndOfStream and back.end()) return;
+                    break;
                 };
-                back.flush() catch return;
+                back.flush() catch break;
             }
+            both(front, back);
         }
 
         fn toClient(front: Server.Upgraded, back: Back) void {
@@ -1143,13 +1176,9 @@ fn Splice(comptime Back: type) type {
     };
 }
 
-/// A `Sec-WebSocket-Key` as RFC 6455 §4.1 has it: 16 octets in base64.
 fn validKey(value: ?[]const u8) ?*const [24]u8 {
     const key = value orelse return null;
-    if (key.len != 24) return null;
-    var out: [16]u8 = undefined;
-    std.base64.standard.Decoder.decode(&out, key) catch return null;
-    return key[0..24];
+    return if (h1.isWebSocketKey(key)) key[0..24] else null;
 }
 
 /// Whether the outbound request asks for the server as a whole.
@@ -2842,7 +2871,7 @@ fn freeHop(out: *HopOut, h: FreeHop) !void {
     const bt = try std.Thread.spawn(.{}, ScriptBackend.run, .{&backend});
     var proxy_client = Client.init(io, h.client_gpa orelse gpa, .{ .pool = .{ .enabled = false } });
     defer proxy_client.deinit();
-    var ph = ProxyHandler.init(.{
+    var ph = try ProxyHandler.init(.{
         .client = &proxy_client,
         .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
         .rewrite = h.rewrite,
@@ -2879,7 +2908,7 @@ fn socketHop(out: *HopOut, wire: []const u8) !void {
     var backend: ScriptBackend = .{ .io = io, .listener = &listener, .reply = hop_ok_reply };
     var proxy_client = Client.init(io, gpa, .{ .pool = .{ .enabled = false } });
     defer proxy_client.deinit();
-    var ph = ProxyHandler.init(.{
+    var ph = try ProxyHandler.init(.{
         .client = &proxy_client,
         .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
     });
@@ -3459,7 +3488,7 @@ fn h2Hop(out: *HopOut, h: H2Hop) !void {
     defer proxy_client.deinit();
     const dialer: ?h2_upstream.Dialer = if (h.protocol == .h2) .{ .ctx = &proxy_client, .dialFn = plainH2Dial } else null;
     var pool = h2_upstream.Pool.init(h.pool_gpa orelse gpa, .{ .client = &proxy_client, .dialer = dialer });
-    var ph = ProxyHandler.init(.{
+    var ph = try ProxyHandler.init(.{
         .client = &proxy_client,
         .h2_upstream = &pool,
         .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort(), .protocol = h.protocol },
@@ -3760,7 +3789,7 @@ test "relayHead: the Content-Length of a chunked response stays behind, identica
 test "proxy: a target with an encoded dot segment is 400 before anything is dialed" {
     var client = Client.init(testing.io, testing.allocator, .{ .pool = .{ .enabled = false } });
     defer client.deinit();
-    var ph = ProxyHandler.init(.{ .client = &client, .backend = .{ .host = "127.0.0.1", .port = 1 } });
+    var ph = try ProxyHandler.init(.{ .client = &client, .backend = .{ .host = "127.0.0.1", .port = 1 } });
     const cases = [_]struct { target: []const u8, refused: bool }{
         .{ .target = "/api/%2e%2e/admin", .refused = true },
         .{ .target = "/api/%2E%2E/admin", .refused = true },
@@ -3924,6 +3953,9 @@ test "proxy h2: a WebSocket to a backend that does not offer the extended CONNEC
         .{ .key = "", .status = 400 },
         .{ .key = "Sec-WebSocket-Key: short\r\n", .status = 400 },
         .{ .key = "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n", .status = 400 },
+        // 24 characters too, but of 18 and of 17 octets.
+        .{ .key = "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAAA\r\n", .status = 400 },
+        .{ .key = "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAA=\r\n", .status = 400 },
     }) |c| {
         const gpa = testing.allocator;
         var threaded = std.Io.Threaded.init(gpa, .{});
@@ -3940,7 +3972,7 @@ test "proxy h2: a WebSocket to a backend that does not offer the extended CONNEC
         defer proxy_client.deinit();
         var pool = h2_upstream.Pool.init(gpa, .{ .client = &proxy_client });
         defer pool.deinit();
-        var ph = ProxyHandler.init(.{
+        var ph = try ProxyHandler.init(.{
             .client = &proxy_client,
             .h2_upstream = &pool,
             .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort(), .protocol = .h2c },
@@ -3964,5 +3996,104 @@ test "proxy h2: a WebSocket to a backend that does not offer the extended CONNEC
         try testing.expectEqual(c.status, head.status);
         // Nothing of it was a request to the backend.
         try testing.expectEqual(@as(usize, 0), backend.seen_len);
+    }
+}
+
+/// Notes the last request: its method, what its head said of the body, the body.
+const BodyNote = struct {
+    text: [64]u8 = undefined,
+    len: usize = 0,
+    calls: usize = 0,
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const n: *BodyNote = @ptrCast(@alignCast(req.context.?));
+        var w: std.Io.Writer = .fixed(&n.text);
+        try w.print("{s} {t} ", .{ req.methodName(), req.head.bodyLength() });
+        _ = try req.reader().streamRemaining(&w);
+        n.len = w.end;
+        n.calls += 1;
+        try rw.writeAll("ok");
+    }
+};
+
+/// Gives one piece for each read: what comes later comes later.
+const Pieces = struct {
+    pieces: [][]const u8,
+    reader: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const p: *Pieces = @alignCast(@fieldParentPtr("reader", r));
+        if (p.pieces.len == 0) return error.EndOfStream;
+        const n = try w.write(limit.sliceConst(p.pieces[0]));
+        p.pieces[0] = p.pieces[0][n..];
+        if (p.pieces[0].len == 0) p.pieces = p.pieces[1..];
+        return n;
+    }
+};
+
+test "proxy: the body of a request streamed over HTTP/2 arrives, its length declared or not, at a backend of either version" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const all = struct {
+        fn all(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+            return true;
+        }
+    }.all;
+    var note: BodyNote = .{};
+    var backend = Server.init(io, gpa, .{ .handler = BodyNote.handler, .context = &note, .enable_h2c = true, .h2_stream_request = all });
+    defer backend.deinit();
+    backend.bind() catch |err| return testkit.loopbackSkip("backend bind failed ({t})", .{err});
+    const bt = try std.Thread.spawn(.{}, serveWrap, .{&backend});
+    defer bt.join();
+    defer backend.shutdown();
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var pool = h2_upstream.Pool.init(gpa, .{ .client = &client });
+    defer pool.deinit();
+    var calls: usize = 0;
+    for ([_]UpstreamProtocol{ .http1, .h2c }) |protocol| {
+        var ph = try ProxyHandler.init(.{
+            .client = &client,
+            .h2_upstream = &pool,
+            .backend = .{ .host = "127.0.0.1", .port = backend.boundAddress().getPort(), .protocol = protocol },
+        });
+        for ([_]struct { method: []const u8, length: ?[]const u8 = null, body: ?[]const []const u8, want: []const u8 }{
+            .{ .method = "POST", .body = &.{ "01234", "56789" }, .want = "POST unknown 0123456789" },
+            .{ .method = "POST", .length = "10", .body = &.{ "01234", "56789" }, .want = if (protocol == .http1) "POST known 0123456789" else "POST unknown 0123456789" }, // SPEC, Backlog
+            .{ .method = "POST", .body = null, .want = "POST none " },
+            .{ .method = "GET", .body = null, .want = "GET none " },
+            // Its end comes behind its head.
+            .{ .method = "GET", .body = &.{""}, .want = "GET none " },
+            .{ .method = "GET", .body = &.{ "que", "ry" }, .want = "GET unknown query" },
+        }) |c| {
+            errdefer std.debug.print("{t}: {s}, length {?s}, {any}\n", .{ protocol, c.method, c.length, c.body });
+            var peer: h2.Connection = .init(gpa, .client, .{});
+            defer peer.deinit();
+            var wires: [3]std.ArrayList(u8) = @splat(.empty);
+            defer for (&wires) |*w| w.deinit(gpa);
+            try peer.sendPreface(&wires[0]);
+            const fields = [_]hpack.Field{
+                .{ .name = ":method", .value = c.method },
+                .{ .name = ":scheme", .value = "http" },
+                .{ .name = ":path", .value = "/up" },
+                .{ .name = ":authority", .value = "t" },
+                .{ .name = "content-length", .value = c.length orelse "" },
+            };
+            const id = try peer.startStream(&wires[0], fields[0 .. fields.len - @intFromBool(c.length == null)], c.body == null);
+            const parts = c.body orelse &.{};
+            for (parts, 1..) |part, i| try peer.sendData(&wires[i], id, part, i == parts.len);
+            var slices: [3][]const u8 = undefined;
+            for (&slices, &wires) |*s, w| s.* = w.items;
+            var in_buf: [1024]u8 = undefined;
+            var in: Pieces = .{ .pieces = slices[0 .. 1 + parts.len], .reader = .{ .vtable = &.{ .stream = Pieces.stream }, .buffer = &in_buf, .seek = 0, .end = 0 } };
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            http.h2_server.serveStream(gpa, &in.reader, &out.writer, null, .{ .handler = ProxyHandler.handler, .context = &ph, .stream_request = all });
+            calls += 1;
+            try testing.expectEqual(calls, note.calls);
+            try testing.expectEqualStrings(c.want, note.text[0..note.len]);
+        }
     }
 }

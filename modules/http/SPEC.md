@@ -288,7 +288,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   A WebSocket goes between any two versions. To an `.h2c`/`.h2` backend it is an extended CONNECT (RFC 8441) on the
   shared connection: the client's `Sec-WebSocket-Key` stays here and is answered here, for a 2xx; one that is missing or
   malformed is a 400, a backend that does not offer the extended CONNECT a 502, a refusal goes on as the answer it is. No
-  limit of the backend's client counts for the tunnel. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
+  limit of the backend's client counts for the tunnel. A client that ends its side in order ends the stream to the backend in
+  order, and the backend has `h2_tunnel_grace_ms` for its last words before the stream is reset; to an HTTP/1.1 backend both
+  directions end at once. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
   §8.6) and goes on as a plain request.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
@@ -416,7 +418,9 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   reads at once (Go: `BreakWithError`). The h2 client gives the head of a response that was reset behind it, too.
 - *Sending beside the reading (dispatcher only):* frames are staged under the session lock and sent outside it. Whoever leaves
   the lock with frames staged sends them (`Gate.leave` → `Session.leaveHandler`), one task at a time: it swaps `wire` for an
-  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. The order on the wire is so the
+  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. *Nobody goes while frames are
+  staged and no other task is here to send them:* `Session.awaitStaged`, the one way in to a send and to the wait for one,
+  looks again at its end, so a task that finds one there may leave its frames to it. The order on the wire is so the
   order the frames were made in, which HPACK and the stream states need. A handler waits until its own frames are sent, so it
   leaves at most 16 KiB behind. Its large DATA is not copied when nobody else is sending: up to four frames, 64 KiB, are
   *lent* (`h2.LentData`), and it does not return before the send of them has, whether the stream was reset, the write failed
@@ -1084,6 +1088,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
   that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
+- **`ProxyHandler` does not tell an HTTP/2 backend the length of a request body it knows.** The body is whole and its end is
+  told, but a backend that wants a `content-length` (411, or a limit checked before the body) does not see one. Go's
+  transport sends it. Add it to the outbound fields when `bodyLength()` is `.known`. Size: S. (2026-12-25)
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)

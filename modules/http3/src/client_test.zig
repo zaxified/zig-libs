@@ -247,3 +247,47 @@ test "gzip is asked for and undone as over TCP" {
         try testing.expectEqual(!own, std.mem.find(u8, got, &long) != null);
     }
 }
+
+/// A proxy behind HTTP/3 and its backend, which answers with what it got.
+const Behind = struct {
+    var ph: http.proxy.ProxyHandler = undefined;
+
+    fn tweak(o: *serve.Options) void {
+        o.http.handler = http.proxy.ProxyHandler.handler;
+        o.http.context = &ph;
+    }
+
+    fn backend(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+        var body: [64]u8 = undefined;
+        const n = try req.reader().readSliceShort(&body);
+        try rw.writer().print("{s} {t} {s}", .{ req.methodName(), req.head.bodyLength(), body[0..n] });
+    }
+
+    fn run(s: *http.Server) void {
+        s.serve() catch {};
+    }
+};
+
+test "a request body streamed over HTTP/3 goes through ProxyHandler, its length declared or not" {
+    var backend: http.Server = .init(io, gpa, .{ .handler = Behind.backend });
+    defer backend.deinit();
+    try backend.bind();
+    const t = try std.Thread.spawn(.{}, Behind.run, .{&backend});
+    defer t.join();
+    defer backend.shutdown();
+    var out: http.Client = .init(io, gpa, .{});
+    defer out.deinit();
+    Behind.ph = try .init(.{ .client = &out, .backend = .{ .host = "127.0.0.1", .port = backend.boundAddress().getPort() } });
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, Behind.tweak);
+    defer r.deinit();
+    for ([_]?u64{ null, 10 }) |length| {
+        var source: std.Io.Reader = .fixed("0123456789");
+        var res = try r.http.request(.post, r.url("/"), .{ .body_stream = .{ .reader = &source, .length = length } });
+        defer res.deinit();
+        const body = try res.readAllAlloc(gpa, 100);
+        defer gpa.free(body);
+        try testing.expectEqualStrings(if (length == null) "POST unknown 0123456789" else "POST known 0123456789", body);
+    }
+    try r.expect("/", "GET none ");
+}

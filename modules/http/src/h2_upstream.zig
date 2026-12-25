@@ -387,6 +387,21 @@ pub const Pool = struct {
         shared.sync.progress.broadcast(shared.sync.io);
     }
 
+    /// From `at` on a wait for `call` fails with `error.Timeout` and its stream
+    /// is canceled; what arrived is still read. From any task, also while
+    /// another one waits in `readBody`.
+    pub fn setDeadline(p: *Pool, call: *const Call, at: std.Io.Clock.Timestamp) void {
+        _ = p;
+        const shared = call.shared;
+        const s = &shared.hs.session;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        s.setDeadline(call.sid, at);
+        // As above: the wait that is under way has to see it.
+        s.ping();
+        shared.sync.progress.broadcast(shared.sync.io);
+    }
+
     /// Block until the response head of `call` arrives. Borrowed from the
     /// session until `finish`.
     pub fn awaitHead(p: *Pool, call: *const Call) Error!h2_client.Head {
