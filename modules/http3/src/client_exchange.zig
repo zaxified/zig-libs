@@ -131,8 +131,9 @@ pub const Route = struct {
 pub const Sign = union(enum) {
     /// Who has to be there is there, at this address. Null: another one was there before, and serves.
     up: ?Address,
-    /// Nobody was reached at this address, and it was not our wish to end the attempt.
-    unreached: Address,
+    /// Nobody was reached at this address, and it was not our wish to end the attempt; or a connection to it took requests and
+    /// answered none, or took none while some waited.
+    useless: Address,
     /// It has answered a request.
     answered,
 };
@@ -188,6 +189,8 @@ pub const Exchange = struct {
     up_end: bool = false,
     addresses: [max_addresses]Address = undefined,
     address_count: u8 = 0,
+    /// The first of them is on trial (`client_history.zig`).
+    trial: bool = false,
     /// `addresses` is answered, with `lookup_error` if that is set.
     resolved: bool = false,
     lookup_error: ?Error = null,

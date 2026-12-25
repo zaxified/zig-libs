@@ -79,9 +79,9 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
   methods without a body go early, to servers visited before.
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
-- The addresses of a name are tried 250 ms apart, IPv6 and IPv4 in turn. The one that answered last goes first at the next connection, until it
-  fails or the machine sends from another address (it is in another network). So a server whose IPv6 address is dead costs those 250 ms
-  once, and 0-RTT works there, too.
+- The addresses of a name are tried 250 ms apart, IPv6 and IPv4 in turn. The one that answered last goes first at the next connections, for ten
+  minutes, unless it fails, turns out to be of no use, or the machine sends from another address (it is in another network). So a server whose
+  IPv6 address is dead costs those 250 ms once in ten minutes, and 0-RTT works there, too.
 - `RequestOptions.addresses` holds over HTTP/3 and over TCP, and an offer of the server that leads elsewhere is not followed. Requests with the same
   list share a connection; give the same one again rather than a new one each time. Whether HTTP/3 works is remembered for each list
   apart: one where nobody answers over UDP costs its first request `fallback_ms`, goes over TCP for `broken_ms`, and takes HTTP/3
