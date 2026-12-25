@@ -235,6 +235,7 @@ const Job = struct {
     len: usize = long,
     rig: *Rig = undefined,
     future: ?std.Io.Future(void) = null,
+    canceling: ?std.Io.Future(void) = null,
     err: ?Error = null,
     done: std.atomic.Value(bool) = .init(false),
 
@@ -272,12 +273,11 @@ const Job = struct {
 
     /// Cancel it on another task: it may need the server to come out.
     fn cancel(j: *Job) !void {
-        try j.rig.tasks.concurrent(j.rig.io, cancelNow, .{j});
+        j.canceling = try j.rig.io.concurrent(cancelNow, .{j});
     }
 
-    fn cancelNow(j: *Job) std.Io.Cancelable!void {
+    fn cancelNow(j: *Job) void {
         j.future.?.cancel(j.rig.io);
-        j.future = null;
     }
 
     fn wait(j: *Job) !void {
@@ -289,6 +289,9 @@ const Job = struct {
     }
 
     fn deinit(j: *Job) void {
+        // One task at a time may wait for `future`, and `done` comes before
+        // the canceling one is through with it.
+        if (j.canceling) |*c| return c.await(j.rig.io);
         if (j.future) |*f| f.await(j.rig.io);
     }
 };
@@ -478,10 +481,11 @@ test "turns: a server that asks and takes nothing is told to calm down" {
         try r.server.sendPing(&r.wire, @splat('p'));
         if (i % 500 == 0) try r.server.sendData(&r.wire, talks, "x", false);
     }
-    try r.tell();
+    // Before the client hears of it: after that nothing opens any more.
     var head: Job = .{ .id = try r.open(null), .does = .head };
     defer head.deinit();
-    head.begin(&r) catch {};
+    try r.tell();
+    try head.begin(&r);
     try head.wait();
     try testing.expectEqual(@as(?Error, error.ProtocolError), head.err);
     r.sync.lock();
