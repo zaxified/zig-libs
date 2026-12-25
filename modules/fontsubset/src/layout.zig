@@ -140,6 +140,8 @@ pub const Cx = struct {
     /// How many glyphs `map` keeps.
     kept_count: usize = 0,
     budget: usize = budget_steps,
+    /// Left for the variation deltas of device tables (`Ivs.cost`).
+    delta_budget: u64 = variation.delta_budget_steps,
     opts: Options = .{},
     /// GDEF's item variation store, read for an instance.
     store: ?variation.Ivs = null,
@@ -172,6 +174,8 @@ pub const Coverage = struct {
     n: usize,
     /// How many glyphs it lists.
     glyphs: usize,
+    /// Read by `readSet`: it may list a glyph twice and pairs no value with one.
+    set: bool,
 
     const Entry = struct { glyph: u16, index: u16 };
 
@@ -181,16 +185,31 @@ pub const Coverage = struct {
         if (count != c.glyphs) return error.Malformed;
     }
 
+    /// A coverage whose index picks a value: strictly ascending.
     pub fn read(cx: *Cx, d: []const u8) Error!Coverage {
+        return readAs(cx, d, false);
+    }
+
+    /// A coverage that only says which glyphs: one may be named twice (ranges
+    /// that touch), as fontTools and HarfBuzz take it. Real fonts have such
+    /// coverages in their context rules. `iter` names each glyph once; what
+    /// `index` answers says only that the glyph is in it.
+    pub fn readSet(cx: *Cx, d: []const u8) Error!Coverage {
+        return readAs(cx, d, true);
+    }
+
+    /// `readSet` when `set`, else `read`: for a subtable whose format decides.
+    pub fn readAs(cx: *Cx, d: []const u8, set: bool) Error!Coverage {
         const format = try at(u16, d, 0);
         const n: usize = try at(u16, d, 2);
         try cx.step(n);
         var prev: i32 = -1;
+        var prev_first: i32 = -1;
         var glyphs = n;
         switch (format) {
             1 => for (0..n) |i| {
                 const g = try at(u16, d, 4 + i * 2);
-                if (g <= prev) return error.Malformed;
+                if (g < prev or (g == prev and !set)) return error.Malformed;
                 prev = g;
             },
             2 => {
@@ -198,7 +217,13 @@ pub const Coverage = struct {
                 for (0..n) |i| {
                     const first = try at(u16, d, 4 + i * 6);
                     const last = try at(u16, d, 6 + i * 6);
-                    if (first <= prev or last < first or try at(u16, d, 8 + i * 6) != next_index) return error.Malformed;
+                    const start = try at(u16, d, 8 + i * 6);
+                    if (last < first) return error.Malformed;
+                    if (set) {
+                        // fontTools ignores the start indices and takes the ranges as they are
+                        if (first < prev_first or last < prev) return error.Malformed;
+                    } else if (first <= prev or start != next_index) return error.Malformed;
+                    prev_first = first;
                     next_index += @as(usize, last) - first + 1;
                     prev = last;
                 }
@@ -206,7 +231,7 @@ pub const Coverage = struct {
             },
             else => return error.Malformed,
         }
-        return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs };
+        return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs, .set = set };
     }
 
     pub fn index(c: Coverage, g: u16) ?u16 {
@@ -222,6 +247,7 @@ pub const Coverage = struct {
         const first = word(c.d, (4 + lo * rec) / 2);
         if (!c.ranges) return if (first == g) @intCast(lo) else null;
         if (g < first) return null;
+        if (c.set) return 0; // no index of its own, and the start indices are not checked
         return @intCast(word(c.d, (8 + lo * 6) / 2) + (g - first));
     }
 
@@ -231,17 +257,25 @@ pub const Coverage = struct {
         next_glyph: u32 = 1,
         last: u32 = 0,
         index: usize = 0,
+        /// The lowest glyph not named yet: a set may name one twice.
+        floor: u32 = 0,
 
         fn next(it: *Iter) ?Entry {
             if (!it.c.ranges) {
-                if (it.rec == it.c.n) return null;
-                defer it.rec += 1;
-                return .{ .glyph = word(it.c.d, 2 + it.rec), .index = @intCast(it.rec) };
+                while (it.rec < it.c.n) {
+                    const g = word(it.c.d, 2 + it.rec);
+                    it.rec += 1;
+                    if (g < it.floor) continue;
+                    it.floor = @as(u32, g) + 1;
+                    return .{ .glyph = g, .index = @intCast(it.rec - 1) };
+                }
+                return null;
             }
             while (it.next_glyph > it.last) {
                 if (it.rec == it.c.n) return null;
-                it.next_glyph = word(it.c.d, 2 + it.rec * 3);
+                it.next_glyph = @max(word(it.c.d, 2 + it.rec * 3), it.floor);
                 it.last = word(it.c.d, 3 + it.rec * 3);
+                it.floor = it.last + 1;
                 it.rec += 1;
             }
             defer {
@@ -366,6 +400,9 @@ pub fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
     const format = try at(u16, d, 4);
     if (format == 0x8000) {
         const store = cx.store orelse return .none;
+        // many value records may name one large item
+        const cost = store.cost(try at(u16, d, 0)) catch return error.Malformed;
+        variation.spend(&cx.delta_budget, cost) catch return error.Malformed;
         const v = store.delta(try at(u16, d, 0), try at(u16, d, 2), cx.opts.location.?, cx.scratch) catch return error.Malformed;
         return .{ .delta = variation.roundInt(v) catch return error.Malformed };
     }
@@ -376,6 +413,8 @@ pub fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
     const bits = @as(usize, 1) << @intCast(format); // 2, 4 or 8 a size
     const len = 6 + ((@as(usize, last) - first + 1) * bits + 15) / 16 * 2;
     const all = try bytes(d, 0, len);
+    // copied behind every record that names it, up to 64 KiB each time
+    if (hinting) try cx.step(len);
     return if (hinting) .{ .keep = all } else .none;
 }
 
@@ -901,7 +940,7 @@ const ClassMap = struct {
 fn singleSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 1);
     const field4 = try at(u16, d, 4);
     if (format == 2) try cov.sameCount(field4);
     var ents: std.ArrayList(Ent) = .empty;
@@ -1050,7 +1089,7 @@ fn reverseSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     var around: std.ArrayList([]u16) = .empty;
     for (0..back + ahead) |k| {
         const field = if (k < back) 6 + k * 2 else ahead_at + 2 + (k - back) * 2;
-        const kept = try keptOf(cx, try Coverage.read(cx, try need(d, field)), std.math.maxInt(usize));
+        const kept = try keptOf(cx, try Coverage.readSet(cx, try need(d, field)), std.math.maxInt(usize));
         if (kept.len == 0) return false;
         try around.append(cx.arena, try glyphsOf(cx, kept));
     }
@@ -1104,6 +1143,12 @@ const Rule = struct {
             rule.records = try bytes(r, p + 4 + rule.seqs[1].len, records * 4);
         }
         return rule;
+    }
+
+    /// What checking or writing the rule costs. Many rules of a set, and many
+    /// sets, may name one long rule.
+    fn steps(r: Rule) usize {
+        return 1 + r.records.len / 4 + (r.seqs[0].len + r.seqs[1].len + r.seqs[2].len) / 2;
     }
 
     /// How many glyphs the input has, its first included.
@@ -1178,9 +1223,10 @@ fn writeRuleSets(cx: *Cx, w: *W, base: usize, offs: usize, sets: []const ?[]cons
 fn keptRules(cx: *Cx, set: []const u8, chain: bool, maps: ?*const [3]ClassMap) Error!?[]const Rule {
     const n: usize = try at(u16, set, 0);
     var rules: std.ArrayList(Rule) = .empty;
+    try cx.step(n); // null offsets cost too, and many may name one set
     for (0..n) |k| {
         const r = try Rule.read(try link(set, 2 + k * 2) orelse continue, chain);
-        try cx.step(1 + r.records.len / 4);
+        try cx.step(r.steps());
         const all = all: for (r.seqs, 0..) |s, j| {
             for (0..s.len / 2) |i| {
                 const v = word(s, i);
@@ -1215,7 +1261,7 @@ fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
 }
 
 fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readSet(cx, try need(d, 2));
     const covered = try keptOf(cx, cov, std.math.maxInt(usize));
     if (covered.len == 0) return false;
     // backtrack, input, lookahead; a plain context has only the input's
@@ -1280,13 +1326,13 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
         records = try bytes(d, 6 + counts[1] * 2, @as(usize, try at(u16, d, 4)) * 4);
     }
     if (counts[1] == 0) return error.Malformed;
-    try cx.step(records.len / 4);
+    try cx.step(records.len / 4 + counts[0] + counts[1] + counts[2]);
     var kept: [3][][]u16 = undefined;
     for (0..3) |k| {
         kept[k] = try cx.arena.alloc([]u16, counts[k]);
         for (kept[k], 0..) |*g, i| {
             const t = try link(d, fields[k] + i * 2) orelse return false;
-            g.* = try glyphsOf(cx, try keptOf(cx, try Coverage.read(cx, t), std.math.maxInt(usize)));
+            g.* = try glyphsOf(cx, try keptOf(cx, try Coverage.readSet(cx, t), std.math.maxInt(usize)));
             if (g.len == 0) return false;
         }
     }
@@ -1318,7 +1364,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
 fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 1);
     const vf = try at(u16, d, 4);
     try checkValueFormat(vf);
     const size = valueSize(vf);
@@ -1343,7 +1389,7 @@ fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
 
 fn pairPos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
-    const cov = try Coverage.read(cx, try need(d, 2));
+    const cov = try Coverage.readAs(cx, try need(d, 2), format == 2);
     const vf1 = try at(u16, d, 4);
     const vf2 = try at(u16, d, 6);
     try checkValueFormat(vf1);
@@ -1464,9 +1510,9 @@ fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
     for (mark_ents) |e| {
         const c = try at(u16, marks, 2 + e.i * 4);
         if (c >= classes) return error.Malformed;
-        if (std.mem.findScalar(u16, used.items, c) == null) try used.append(cx.arena, c);
+        try used.append(cx.arena, c);
     }
-    std.sort.pdq(u16, used.items, {}, std.sort.asc(u16));
+    used.items = uniq(used.items); // a search of the list for each mark would be n^2
     // a base, or a ligature's components, each a row of anchor offsets
     var ents: std.ArrayList(Ent) = .empty;
     for (try keptOf(cx, base_cov, try at(u16, bases, 0))) |e| {
@@ -1476,7 +1522,8 @@ fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
         } else .{ @as(usize, 1), bases };
         const first = if (kind == .ligature) 2 else 2 +| try product(e.i, classes, 2);
         _ = try bytes(table, first, try product(rows, classes, 2));
-        try cx.step(rows * used.items.len);
+        // rows are walked even when no mark is kept
+        try cx.step(rows * @max(1, used.items.len));
         const any = for (0..rows) |r| {
             if (for (used.items) |c| {
                 if (word(table, first / 2 + r * classes + c) != 0) break true;
@@ -1497,7 +1544,7 @@ fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
     try w.int(u16, @intCast(mark_ents.len));
     for (mark_ents) |e| {
         const c = try at(u16, marks, 2 + e.i * 4);
-        try w.int(u16, @intCast(std.mem.findScalar(u16, used.items, c).?));
+        try w.int(u16, @intCast(place(used.items, c).?));
         try laterAnchor(cx, &later, try w.hole(2), marks, try at(u16, marks, 4 + e.i * 4));
     }
     try flush(cx, w, ma, &later);
@@ -1542,7 +1589,9 @@ pub const Lookup = struct {
     count: usize,
     extension: bool,
 
-    pub fn read(list: []const u8, index: usize, gsub: bool) Error!Lookup {
+    /// Takes a step a subtable: an extension lookup reads all of them, and
+    /// many lookups (or rules) may name one long list.
+    pub fn read(cx: *Cx, list: []const u8, index: usize, gsub: bool) Error!Lookup {
         const t = try need(list, 2 + index * 2);
         var l: Lookup = .{
             .kind = try at(u16, t, 0),
@@ -1552,6 +1601,7 @@ pub const Lookup = struct {
             .count = try at(u16, t, 4),
             .extension = false,
         };
+        try cx.step(1 + l.count);
         if (l.flag & 0x10 != 0) l.mark_set = try at(u16, t, 6 + l.count * 2);
         const ext: u16 = if (gsub) 7 else 9;
         if (l.kind == ext) {
@@ -1625,12 +1675,14 @@ fn rawRefs(cx: *Cx, d: []const u8, chain: bool, out: *std.ArrayList(u16)) Error!
         1, 2 => {
             const count_at: usize = if (format == 2 and chain) 10 else if (format == 2) 6 else 4;
             const sets: usize = try at(u16, d, count_at);
+            try cx.step(sets);
             for (0..sets) |k| {
                 const set = try link(d, count_at + 2 + k * 2) orelse continue;
                 const n: usize = try at(u16, set, 0);
                 try cx.step(n);
                 for (0..n) |j| {
                     const r = try Rule.read(try link(set, 2 + j * 2) orelse continue, chain);
+                    try cx.step(r.records.len / 4);
                     for (0..r.records.len / 4) |i| try out.append(cx.arena, word(r.records, i * 2 + 1));
                 }
             }
@@ -1645,6 +1697,7 @@ fn rawRefs(cx: *Cx, d: []const u8, chain: bool, out: *std.ArrayList(u16)) Error!
         },
         else => return error.Malformed,
     }
+    try cx.step(records.len / 4);
     for (0..records.len / 4) |i| try out.append(cx.arena, word(records, i * 2 + 1));
 }
 
@@ -1661,7 +1714,9 @@ const LangSys = struct {
         var l: LangSys = .{ .req = try at(u16, t, 2), .features = .empty };
         if (l.req != no_feature and l.req >= feature_count) return error.Malformed;
         const n: usize = try at(u16, t, 4);
-        try cx.step(n);
+        // a language system takes memory of its own, and many scripts may name
+        // the same ones
+        try cx.step(16 + n);
         for (0..n) |i| {
             const f = try at(u16, t, 6 + i * 2);
             if (f >= feature_count) return error.Malformed;
@@ -1715,8 +1770,13 @@ const Feature = struct {
     tag: [4]u8,
     lookups: std.ArrayList(u16),
 
-    fn eql(a: Feature, b: Feature) bool {
-        return std.mem.eql(u8, &a.tag, &b.tag) and std.mem.eql(u16, a.lookups.items, b.lookups.items);
+    /// Equal tag and lookups; a step, and one for each lookup compared: many
+    /// features may name one long lookup list.
+    fn same(a: Feature, cx: *Cx, b: Feature) Error!bool {
+        try cx.step(1);
+        if (!std.mem.eql(u8, &a.tag, &b.tag) or a.lookups.items.len != b.lookups.items.len) return false;
+        try cx.step(a.lookups.items.len);
+        return std.mem.eql(u16, a.lookups.items, b.lookups.items);
     }
 };
 
@@ -1944,16 +2004,16 @@ pub const Header = struct {
 
     /// fontTools' `remove_redundant_langsys`: a language system equal to
     /// its script's default goes.
-    fn dropRedundantLangSys(h: *Header) void {
+    fn dropRedundantLangSys(h: *Header, cx: *Cx) Error!void {
         const fs = h.features.items;
         for (h.scripts.items) |*s| {
             const d = s.default orelse continue;
             var k: usize = 0;
             for (s.langs.items) |l| {
                 const same = l.features.items.len == d.features.items.len and (l.req == no_feature) == (d.req == no_feature) and
-                    (d.req == no_feature or fs[d.req].eql(fs[l.req])) and for (l.features.items, d.features.items) |a, b|
+                    (d.req == no_feature or try fs[d.req].same(cx, fs[l.req])) and for (l.features.items, d.features.items) |a, b|
                 {
-                    if (!fs[a].eql(fs[b])) break false;
+                    if (!try fs[a].same(cx, fs[b])) break false;
                 } else true;
                 if (same) continue;
                 s.langs.items[k] = l;
@@ -1972,7 +2032,7 @@ pub const Header = struct {
         var keep: std.ArrayList(u16) = .empty;
         for (used) |i| {
             const same = for (keep.items) |j| {
-                if (h.features.items[j].eql(h.features.items[i])) break j;
+                if (try h.features.items[j].same(cx, h.features.items[i])) break j;
             } else null;
             if (same) |j| map[i] = map[j] else {
                 map[i] = @intCast(keep.items.len);
@@ -2125,7 +2185,7 @@ const Closure = struct {
         if (cl.depth == max_nesting) return error.Malformed;
         cl.depth += 1;
         defer cl.depth -= 1;
-        const l = try Lookup.read(cl.list.?, li, true);
+        const l = try Lookup.read(&cl.cx, cl.list.?, li, true);
         for (0..l.count) |i| try cl.subtable(l.kind, try l.subtable(i), c);
     }
 
@@ -2152,7 +2212,7 @@ const Closure = struct {
                 const format = try at(u16, d, 0);
                 if (format != 1 and format != 2) return error.Malformed;
                 const field4 = try at(u16, d, 4);
-                const cov: Coverage = try .read(cx, try need(d, 2));
+                const cov: Coverage = try .readAs(cx, try need(d, 2), format == 1);
                 if (format == 2) try cov.sameCount(field4);
                 for (try cl.meet(cov, cur)) |e| {
                     cl.add(if (format == 1) e.glyph +% field4 else try at(u16, d, 6 + @as(usize, e.index) * 2));
@@ -2203,7 +2263,7 @@ const Closure = struct {
                 const ahead: usize = try at(u16, d, ahead_at);
                 for (0..back + ahead) |k| {
                     const field = if (k < back) 6 + k * 2 else ahead_at + 2 + (k - back) * 2;
-                    if (!try cl.meetsGlyphs(try .read(cx, try need(d, field)))) return;
+                    if (!try cl.meetsGlyphs(try .readSet(cx, try need(d, field)))) return;
                 }
                 for (hits) |e| cl.add(try at(u16, d, subst_at + 2 + @as(usize, e.index) * 2));
             },
@@ -2268,7 +2328,7 @@ const Closure = struct {
             },
             else => return error.Malformed,
         };
-        const hits = try cl.meet(try .read(cx, first_cov), cur);
+        const hits = try cl.meet(try .readAs(cx, first_cov, format != 1), cur);
         if (hits.len == 0) return;
         var hit_set = try cl.emptySet();
         defer hit_set.deinit(cl.gpa);
@@ -2280,9 +2340,10 @@ const Closure = struct {
                     if (e.index >= sets) continue;
                     const set = try link(d, 6 + @as(usize, e.index) * 2) orelse continue;
                     const n: usize = try at(u16, set, 0);
+                    try cx.step(n);
                     for (0..n) |k| {
                         const r = try Rule.read(try link(set, 2 + k * 2) orelse continue, chain);
-                        try cx.step(1 + r.records.len / 4);
+                        try cx.step(r.steps());
                         const all = for (r.seqs) |s| {
                             if (for (0..s.len / 2) |i| {
                                 if (!cl.has(word(s, i))) break true;
@@ -2313,9 +2374,10 @@ const Closure = struct {
                     if (class >= sets) continue;
                     const set = try link(d, count_at + 2 + @as(usize, class) * 2) orelse continue;
                     const n: usize = try at(u16, set, 0);
+                    try cx.step(n);
                     for (0..n) |k| {
                         const r = try Rule.read(try link(set, 2 + k * 2) orelse continue, chain);
-                        try cx.step(1 + r.records.len / 4);
+                        try cx.step(r.steps());
                         const all = for (r.seqs, 0..) |s, j| {
                             if (for (0..s.len / 2) |i| {
                                 if (!present[j].isSet(word(s, i))) break true;
@@ -2343,9 +2405,10 @@ const Closure = struct {
                     fields[1] = 6;
                     records = try bytes(d, 6 + counts[1] * 2, @as(usize, try at(u16, d, 4)) * 4);
                 }
+                try cx.step(counts[0] + counts[1] + counts[2]);
                 var inputs = try cx.arena.alloc(Coverage, counts[1]);
                 for (0..3) |k| for (0..counts[k]) |i| {
-                    const cov: Coverage = try .read(cx, try link(d, fields[k] + i * 2) orelse return);
+                    const cov: Coverage = try .readSet(cx, try link(d, fields[k] + i * 2) orelse return);
                     if (!try cl.meetsGlyphs(cov)) return;
                     if (k == 1) inputs[i] = cov;
                 };
@@ -2366,15 +2429,19 @@ const Closure = struct {
     /// to every glyph once a lookup before may have moved the places
     /// (fontTools' "chaos").
     fn nested(cl: *Closure, records: []const u8, input_len: usize, places: Places) Error!void {
-        var chaos: std.ArrayList(u16) = .empty;
+        // a record may apply a lookup to a set of glyphs, work that grows with
+        // the font; many rules and subtables may name the same records
+        try cl.cx.step((records.len / 4) * (1 + cl.glyphs.bit_length / 1024));
+        var chaos = try Bits.initEmpty(cl.gpa, input_len);
+        defer chaos.deinit(cl.gpa);
         var chaos_from: usize = std.math.maxInt(usize);
         for (0..records.len / 4) |k| {
             const seq = word(records, k * 2);
             const li = word(records, k * 2 + 1);
             if (seq >= input_len) return error.Malformed; // fontTools: IndexError
             if (li >= cl.memo.len) continue;
-            const l = try Lookup.read(cl.list.?, li, true);
-            const in_chaos = seq >= chaos_from or std.mem.findScalar(u16, chaos.items, seq) != null;
+            const l = try Lookup.read(&cl.cx, cl.list.?, li, true);
+            const in_chaos = seq >= chaos_from or chaos.isSet(seq);
             var made: ?Bits = null;
             defer if (made) |*m| m.deinit(cl.gpa);
             var cur: ?Cur = null;
@@ -2393,6 +2460,8 @@ const Closure = struct {
                         cur = .{ .set = p.hits };
                     } else {
                         made = try cl.emptySet();
+                        // the records of a set passed over, and the glyphs below
+                        try cl.cx.step(p.inputs[seq].n);
                         var it = p.inputs[seq].iter();
                         while (it.next()) |e| {
                             try cl.cx.step(1);
@@ -2402,7 +2471,7 @@ const Closure = struct {
                     }
                 },
             };
-            try chaos.append(cl.cx.arena, seq);
+            chaos.set(seq);
             if (l.changesLength()) chaos_from = @min(chaos_from, seq);
             try cl.lookup(li, cur);
         }
@@ -2512,7 +2581,7 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
     const raw = try cx.arena.alloc([]const u16, count);
     for (raw, 0..) |*r, li| {
         var refs: std.ArrayList(u16) = .empty;
-        const l = try Lookup.read(h.list.?, li, gsub);
+        const l = try Lookup.read(cx, h.list.?, li, gsub);
         const contextual: [2]u16 = if (gsub) .{ 5, 6 } else .{ 7, 8 };
         if (l.kind == contextual[0] or l.kind == contextual[1]) {
             for (0..l.count) |i| try rawRefs(cx, try l.subtable(i), l.kind == contextual[1], &refs);
@@ -2529,7 +2598,7 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
     const kept_subtables = try cx.arena.alloc([]u16, count);
     var nonempty: std.ArrayList(u16) = .empty;
     for (alive) |li| {
-        const l = try Lookup.read(h.list.?, li, gsub);
+        const l = try Lookup.read(cx, h.list.?, li, gsub);
         var kept: std.ArrayList(u16) = .empty;
         for (0..l.count) |i| {
             scratch.clear();
@@ -2551,7 +2620,7 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         var list: std.ArrayList(u16) = .empty;
         cx.refs = &list;
         defer cx.refs = null;
-        const l = try Lookup.read(h.list.?, li, gsub);
+        const l = try Lookup.read(cx, h.list.?, li, gsub);
         for (kept_subtables[li]) |i| {
             scratch.clear();
             _ = try subtable(cx, gsub, l.kind, try l.subtable(i), &scratch);
@@ -2559,7 +2628,7 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         r.* = list.items;
     }
     try h.keepLookups(cx, try h.reachable(cx, refs));
-    h.dropRedundantLangSys();
+    try h.dropRedundantLangSys(cx);
     try h.pruneFeatures(cx);
 
     @memset(by_source, none);
@@ -2617,10 +2686,10 @@ fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const 
     const ll = w.pos();
     try w.int(u16, @intCast(h.lookups.items.len));
     const lookup_offs = try w.hole(h.lookups.items.len * 2);
-    const Stub = struct { at: usize, li: u16, i: u16 };
+    const Stub = struct { at: usize, kind: u16, table: []const u8 };
     var stubs: std.ArrayList(Stub) = .empty;
     for (h.lookups.items, 0..) |li, p| {
-        const l = try Lookup.read(h.list.?, li, h.gsub);
+        const l = try Lookup.read(cx, h.list.?, li, h.gsub);
         const kept = kept_subtables[li];
         try w.link(lookup_offs + p * 2, ll);
         const lb = w.pos();
@@ -2637,16 +2706,15 @@ fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const 
         for (kept, 0..) |i, k| {
             try w.link(sub_offs + k * 2, lb);
             if (extension) {
-                try stubs.append(cx.arena, .{ .at = w.pos(), .li = li, .i = i });
+                try stubs.append(cx.arena, .{ .at = w.pos(), .kind = l.kind, .table = try l.subtable(i) });
                 try w.many(&.{ 1, l.kind });
                 _ = try w.hole(4);
             } else if (!try subtable(cx, h.gsub, l.kind, try l.subtable(i), w)) return error.Malformed;
         }
     }
     for (stubs.items) |s| {
-        const l = try Lookup.read(h.list.?, s.li, h.gsub);
         try w.extension(s.at + 4, s.at);
-        if (!try subtable(cx, h.gsub, l.kind, try l.subtable(s.i), w)) return error.Malformed;
+        if (!try subtable(cx, h.gsub, s.kind, s.table, w)) return error.Malformed;
     }
 }
 
@@ -2694,7 +2762,7 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
         if (try at(u16, m, 0) != 1) return error.Malformed;
         const n: usize = try at(u16, m, 2);
         for (0..n) |i| {
-            const glyphs = try glyphsOf(cx, try keptOf(cx, try Coverage.read(cx, try from(m, try at(u32, m, 4 + i * 4))), std.math.maxInt(usize)));
+            const glyphs = try glyphsOf(cx, try keptOf(cx, try Coverage.readSet(cx, try from(m, try at(u32, m, 4 + i * 4))), std.math.maxInt(usize)));
             if (glyphs.len == 0) continue;
             try used_sets.append(cx.arena, @intCast(i));
             try sets.append(cx.arena, glyphs);
@@ -2806,7 +2874,7 @@ test "a coverage answers each glyph's index, of a list and of ranges" {
     // glyphs 3, 7..9, 20..21, 30: as a list and as four ranges
     const list = [_]u8{ 0, 1, 0, 7, 0, 3, 0, 7, 0, 8, 0, 9, 0, 20, 0, 21, 0, 30 };
     const ranges = [_]u8{ 0, 2, 0, 4, 0, 3, 0, 3, 0, 0, 0, 7, 0, 9, 0, 1, 0, 20, 0, 21, 0, 4, 0, 30, 0, 30, 0, 6 };
-    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7, .glyphs = 7 }, .{ .d = &ranges, .ranges = true, .n = 4, .glyphs = 7 } }) |c| {
+    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7, .glyphs = 7, .set = false }, .{ .d = &ranges, .ranges = true, .n = 4, .glyphs = 7, .set = false } }) |c| {
         var it = c.iter();
         var want: [32]?u16 = @splat(null);
         var n: u16 = 0;
@@ -2844,4 +2912,127 @@ test "hash flooding: layout tables that collide do not make packing quadratic" {
     try std.testing.expectEqual(4 * n + 32 * n, out.len);
     // Next to none with a keyed table; n^2 / 2 = 2 000 000 in one chain.
     try std.testing.expect(keyedhash.test_compares < 4 * n);
+}
+
+test "rules and offsets that many name are steps each time" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const gpa = std.testing.allocator;
+    const n = 2000;
+    // a rule set whose offsets all name one rule of `n` input glyphs
+    const rule = 2 + n * 2;
+    const set = try gpa.alloc(u8, rule + 4 + (n - 1) * 2);
+    defer gpa.free(set);
+    @memset(set, 0);
+    std.mem.writeInt(u16, set[0..2], n, .big);
+    for (0..n) |k| std.mem.writeInt(u16, set[2 + k * 2 ..][0..2], rule, .big);
+    std.mem.writeInt(u16, set[rule..][0..2], n, .big);
+    var cx: Cx = .{ .arena = arena_state.allocator(), .map = &.{0}, .budget = 1 << 20 };
+    try std.testing.expectError(error.Malformed, keptRules(&cx, set, false, null));
+    // null offsets: nothing to read, and still a step each
+    @memset(set[2..], 0);
+    cx.budget = 1 << 20;
+    try std.testing.expectEqual(null, try keptRules(&cx, set, false, null));
+    try std.testing.expectEqual(@as(usize, (1 << 20) - n), cx.budget);
+}
+
+test "an extension lookup takes a step a subtable each time it is read" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const n = 100;
+    // a list of one lookup of type 7 whose offsets all name one subtable
+    const ext = 6 + n * 2;
+    var list: [4 + ext + 8]u8 = @splat(0);
+    std.mem.writeInt(u16, list[0..2], 1, .big);
+    std.mem.writeInt(u16, list[2..4], 4, .big);
+    std.mem.writeInt(u16, list[4..6], 7, .big);
+    std.mem.writeInt(u16, list[8..10], n, .big);
+    for (0..n) |k| std.mem.writeInt(u16, list[10 + k * 2 ..][0..2], ext, .big);
+    std.mem.writeInt(u16, list[4 + ext ..][0..2], 1, .big);
+    std.mem.writeInt(u16, list[4 + ext + 2 ..][0..2], 1, .big);
+    var cx: Cx = .{ .arena = arena_state.allocator(), .budget = 1000 };
+    for (0..9) |_| _ = try Lookup.read(&cx, &list, 0, true);
+    try std.testing.expectError(error.Malformed, Lookup.read(&cx, &list, 0, true));
+}
+
+test "features that name long equal lookup lists take a step a lookup compared" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var a: [500]u16 = @splat(0);
+    var b: [500]u16 = @splat(0);
+    const x: Feature = .{ .tag = "kern".*, .lookups = .fromOwnedSlice(&a) };
+    const y: Feature = .{ .tag = "kern".*, .lookups = .fromOwnedSlice(&b) };
+    var cx: Cx = .{ .arena = arena_state.allocator(), .budget = 1000 };
+    try std.testing.expect(try x.same(&cx, y));
+    try std.testing.expectError(error.Malformed, x.same(&cx, y));
+}
+
+test "the deltas and the device tables of value records come from budgets" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    // a pixel-size table of 65 536 sizes of 8 bits
+    var dev: [6 + 65536]u8 = @splat(0);
+    std.mem.writeInt(u16, dev[2..4], 0xffff, .big);
+    std.mem.writeInt(u16, dev[4..6], 3, .big);
+    var cx: Cx = .{ .arena = arena_state.allocator(), .budget = 100_000 };
+    _ = try device(&cx, &dev, true);
+    try std.testing.expectError(error.Malformed, device(&cx, &dev, true));
+    // a variation index under an item of 1000 region indices
+    var store: [28 + 2000]u8 = @splat(0);
+    store[1] = 1; // format
+    store[5] = 12; // the region list
+    store[7] = 1; // one VarData
+    store[11] = 22;
+    store[13] = 1; // one axis
+    store[15] = 1; // one region
+    store[23] = 1; // one item of no words
+    std.mem.writeInt(u16, store[26..28], 1000, .big);
+    var items: [28 + 2000 + 1000]u8 = @splat(0);
+    @memcpy(items[0..store.len], &store);
+    const index = [_]u8{ 0, 0, 0, 0, 0x80, 0 };
+    var coords = [_]f64{0};
+    var order = [_]u16{0};
+    var scratch: [1]f64 = undefined;
+    cx.store = try variation.Ivs.read(&items, 1);
+    cx.scratch = &scratch;
+    const loc: variation.Location = .{ .coords = &coords, .order = &order, .user = &coords };
+    cx.opts.location = &loc;
+    cx.delta_budget = 1999;
+    _ = try device(&cx, &index, true);
+    try std.testing.expectError(error.Malformed, device(&cx, &index, true));
+}
+
+test "a set coverage may name a glyph twice; one with a value a glyph may not" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var cx: Cx = .{ .arena = arena_state.allocator() };
+    const list = [_]u8{ 0, 1, 0, 4, 0, 0, 0, 3, 0, 3, 0, 9 }; // 0, 3, 3, 9
+    // 0..2, 2..6 and 4..4 would descend at its end: 0..2, 2..6, with start indices of no use
+    const ranges = [_]u8{ 0, 2, 0, 3, 0, 0, 0, 2, 0, 0, 0, 2, 0, 6, 0, 0, 0, 6, 0, 6, 0xff, 0xff };
+    for ([_][]const u8{ &list, &ranges }, [_][]const u16{ &.{ 0, 3, 9 }, &.{ 0, 1, 2, 3, 4, 5, 6 } }) |d, want| {
+        try std.testing.expectError(error.Malformed, Coverage.read(&cx, d));
+        const c = try Coverage.readSet(&cx, d);
+        var it = c.iter();
+        for (want) |g| try std.testing.expectEqual(g, it.next().?.glyph);
+        try std.testing.expectEqual(null, it.next());
+        for (0..12) |g| try std.testing.expectEqual(
+            std.mem.findScalar(u16, want, @intCast(g)) != null,
+            c.index(@intCast(g)) != null,
+        );
+    }
+    // a range whose end or start goes back is refused all the same
+    const back = [_]u8{ 0, 2, 0, 2, 0, 0, 0, 9, 0, 0, 0, 1, 0, 2, 0, 0 };
+    try std.testing.expectError(error.Malformed, Coverage.readSet(&cx, &back));
+}
+
+test "a context rule whose input coverage names a glyph twice is subset" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    // chaining context format 3: one input coverage of 1, 2, 2, nothing else
+    const d = [_]u8{ 0, 3, 0, 0, 0, 1, 0, 12, 0, 0, 0, 0 } ++ [_]u8{ 0, 1, 0, 3, 0, 1, 0, 2, 0, 2 };
+    var cx: Cx = .{ .arena = arena_state.allocator(), .map = &.{ 0, 1, 2 } };
+    var w: W = .{ .gpa = cx.arena };
+    try std.testing.expect(try subtable(&cx, true, 6, &d, &w));
+    // the coverage written names each once
+    try std.testing.expect(std.mem.endsWith(u8, w.buf.items, &.{ 0, 1, 0, 2, 0, 1, 0, 2 }));
 }

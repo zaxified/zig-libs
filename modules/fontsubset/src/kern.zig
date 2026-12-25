@@ -33,6 +33,9 @@ pub const max_subtables = 1024;
 /// Regions one variation delta of a kerning value may read; more is
 /// `Malformed`. Real fonts have some tens.
 pub const max_var_regions = 1024;
+/// Lookups times the regions of the largest item: what one pair of glyphs may
+/// cost in variation deltas (each lookup applies one pair). More is `Malformed`.
+pub const max_pair_regions = 1 << 14;
 
 /// Glyphs read and subtables tried by this thread's walks. Counted by test
 /// builds only.
@@ -166,7 +169,7 @@ pub const Kerning = struct {
             if (minor >= 2) mark_sets = try link(d, 12);
             if (k.variable) {
                 k.store = try layout.gdefStore(d, k.location.coords.len);
-                if (k.store) |*s| if (try s.maxRegionIndices() > max_var_regions) return error.Malformed;
+                if (k.store) |s| if (s.most_region_indices > max_var_regions) return error.Malformed;
             }
         }
 
@@ -174,10 +177,7 @@ pub const Kerning = struct {
         var held: usize = 0;
         var it = wanted.iterator(.{});
         while (it.next()) |li| {
-            const src = try layout.Lookup.read(header.list.?, li, false);
-            // Reading an extension lookup reads all its subtables, of any
-            // type, and many lookups may name one long list.
-            try cx.step(src.count);
+            const src = try layout.Lookup.read(&cx, header.list.?, li, false);
             // A lookup without subtables adjusts nothing and `held` would
             // not count it, yet every run would be walked for it.
             if (src.count == 0) continue;
@@ -189,7 +189,7 @@ pub const Kerning = struct {
                 const sets = mark_sets orelse return error.Malformed;
                 if (set >= try at(u16, sets, 2)) return error.Malformed;
                 const off = try at(u32, sets, 4 + @as(usize, set) * 4);
-                l.marks = try layout.Coverage.read(&cx, try from(sets, off));
+                l.marks = try layout.Coverage.readSet(&cx, try from(sets, off));
             }
             const subtables = try arena.alloc(Pairs, src.count);
             for (subtables, 0..) |*p, i| {
@@ -199,19 +199,21 @@ pub const Kerning = struct {
             l.subtables = subtables;
             try lookups.append(arena, l);
         }
+        if (k.store) |s| if (lookups.items.len * @as(usize, s.most_region_indices) > max_pair_regions) return error.Malformed;
         k.lookups = lookups.items;
         return true;
     }
 
     /// A type 1 subtable, in the fields of a pair one.
     fn readSingle(cx: *layout.Cx, d: []const u8) layout.Error!Pairs {
-        const p: Pairs = .{
+        var p: Pairs = .{
             .d = d,
             .format = try at(u16, d, 0),
-            .cov = try layout.Coverage.read(cx, try need(d, 2)),
+            .cov = undefined,
             .vf1 = try at(u16, d, 4),
             .vf2 = 0,
         };
+        p.cov = try layout.Coverage.readAs(cx, try need(d, 2), p.format == 1);
         try layout.checkValueFormat(p.vf1);
         if (p.format != 1 and p.format != 2) return error.Malformed;
         return p;
@@ -221,10 +223,11 @@ pub const Kerning = struct {
         var p: Pairs = .{
             .d = d,
             .format = try at(u16, d, 0),
-            .cov = try layout.Coverage.read(cx, try need(d, 2)),
+            .cov = undefined,
             .vf1 = try at(u16, d, 4),
             .vf2 = try at(u16, d, 6),
         };
+        p.cov = try layout.Coverage.readAs(cx, try need(d, 2), p.format == 2);
         try layout.checkValueFormat(p.vf1);
         try layout.checkValueFormat(p.vf2);
         switch (p.format) {

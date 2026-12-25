@@ -1169,6 +1169,7 @@ fn instanceMetrics(arena: Allocator, font: *const Font, loc: *const variation.Lo
     const synced = if (os2) |t| t.len >= 74 and std.mem.eql(u8, t[68..74], hhea[4..10]) else false;
     if (v.mvar) |*m| {
         const scratch = try arena.alloc(f64, v.axis_count);
+        var left: u64 = variation.delta_budget_steps;
         for (0..m.count) |i| {
             const field = variation.mvarField(m.tag(@intCast(i))) orelse continue;
             const t: []u8 = switch (field.table) {
@@ -1177,6 +1178,7 @@ fn instanceMetrics(arena: Allocator, font: *const Font, loc: *const variation.Lo
                 .hhea => hhea,
             };
             if (t.len < @as(usize, field.offset) + 2) continue; // an OS/2 too old to have the field
+            try variation.spend(&left, try m.cost(@intCast(i)));
             const d = try m.delta(@intCast(i), loc, scratch);
             if (d == 0) continue;
             if (field.unsigned) {

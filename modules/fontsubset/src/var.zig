@@ -17,6 +17,7 @@
 //! pinned).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
@@ -196,6 +197,14 @@ pub fn quantize(v: f64) f64 {
 pub fn otRound(v: f64) f64 {
     return @floor(v + 0.5);
 }
+
+/// How many region indices the `VarData` of a store may share between them,
+/// over what fits its bytes when none is shared.
+pub const max_shared_region_indices = 1 << 16;
+/// What the deltas of one table's records may cost (`Ivs.cost`).
+pub const delta_budget_steps: u64 = 1 << 28;
+/// Region indices `Ivs.read` walked (tests).
+pub threadlocal var test_steps: usize = 0;
 
 // ── avar ────────────────────────────────────────────────────────────────────
 
@@ -377,6 +386,9 @@ pub const Target = struct {
     ends: []const usize = &.{},
 };
 
+/// The axes whose factors a tuple of `apply` gets without paying.
+pub const free_axes = 64;
+
 /// Adds every tuple's deltas at `loc` to `acc` (`point_count` × `width`
 /// values), in the tuples' order. `budget` is what is left of the points the
 /// caller lets it work on; a store that needs more is `Malformed` (a few
@@ -431,7 +443,9 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
         const listed = if (all) n else points.len;
         // reading costs as much as applying, whether the tuple counts here or not: zeros
         // take a byte for 64 of them, and 4095 tuples a glyph can name one run of them
-        try spend(budget, @as(u64, listed) * w);
+        // and its factors are one an axis, a tuple of a shared peak taking four bytes:
+        // the axes past what any real font has are paid for too
+        try spend(budget, @as(u64, listed) * w + (axis_count -| free_axes));
         raw.clearRetainingCapacity();
         for (0..w) |_| try readDeltas(arena, tuple, &tp, listed, &raw);
 
@@ -583,6 +597,8 @@ pub const Ivs = struct {
     region_count: u16,
     axis_count: u16,
     var_data_count: u16,
+    /// The most regions one delta of the store reads.
+    most_region_indices: u16 = 0,
 
     pub fn read(d: []const u8, axis_count: u16) Error!Ivs {
         if (try at(u16, d, 0) != 1) return error.Malformed;
@@ -593,16 +609,32 @@ pub const Ivs = struct {
         if (regions_len > list.len) return error.Malformed;
         const regions = try bytes(list, 4, @intCast(regions_len));
         const s: Ivs = .{ .data = d, .regions = regions, .region_count = region_count, .axis_count = axis_count, .var_data_count = try at(u16, d, 6) };
-        // every VarData is read, as fontTools reads them
-        for (0..s.var_data_count) |i| _ = try s.varData(@intCast(i));
-        return s;
+        // Every VarData is read, as fontTools reads them. Many offsets may
+        // name one large VarData, so the region indices are summed up before
+        // they are walked: without sharing each takes two bytes of the table.
+        var out = s;
+        var sum: u64 = 0;
+        const limit = d.len / 2 + max_shared_region_indices;
+        for (0..s.var_data_count) |i| {
+            const v = try s.varData(@intCast(i));
+            sum += v.region_indices;
+            if (sum > limit) return error.Malformed;
+            for (0..v.region_indices) |k| {
+                if (builtin.is_test) test_steps += 1;
+                if (try at(u16, v.d, 6 + k * 2) >= s.region_count) return error.Malformed;
+            }
+            out.most_region_indices = @max(out.most_region_indices, v.region_indices);
+        }
+        return out;
     }
 
-    /// The most regions one delta of the store reads: what a delta costs.
-    pub fn maxRegionIndices(s: *const Ivs) Error!usize {
-        var most: usize = 0;
-        for (0..s.var_data_count) |i| most = @max(most, (try s.varData(@intCast(i))).region_indices);
-        return most;
+    /// What `delta` of an item under `outer` costs: a factor for each axis of
+    /// each region it reads. The caller takes it from a budget, as many
+    /// records of a font may ask for the same large item.
+    pub fn cost(s: *const Ivs, outer: u16) Error!u64 {
+        if (outer >= s.var_data_count) return 1;
+        const n = @max(1, (try s.varData(outer)).region_indices);
+        return @as(u64, n) * @max(1, s.axis_count);
     }
 
     const VarData = struct {
@@ -610,7 +642,7 @@ pub const Ivs = struct {
         items: u16,
         words: usize,
         long: bool,
-        region_indices: usize,
+        region_indices: u16,
         row: usize,
     };
 
@@ -626,11 +658,10 @@ pub const Ivs = struct {
             .row = 0,
         };
         if (v.words > v.region_indices) return error.Malformed;
-        for (0..v.region_indices) |k| if (try at(u16, d, 6 + k * 2) >= s.region_count) return error.Malformed;
         var out = v;
-        out.row = if (v.long) v.words * 4 + (v.region_indices - v.words) * 2 else v.words * 2 + (v.region_indices - v.words);
+        out.row = if (v.long) v.words * 4 + (@as(usize, v.region_indices) - v.words) * 2 else v.words * 2 + (v.region_indices - v.words);
         const rows = std.math.mul(usize, out.row, v.items) catch return error.Malformed; // 32-bit: overflows
-        _ = try bytes(d, 6 + v.region_indices * 2, rows);
+        _ = try bytes(d, 6 + @as(usize, v.region_indices) * 2, rows);
         return out;
     }
 
@@ -648,7 +679,7 @@ pub const Ivs = struct {
         if (outer >= s.var_data_count) return error.Malformed;
         const v = try s.varData(outer);
         if (inner >= v.items) return error.Malformed;
-        const row = 6 + v.region_indices * 2 + @as(usize, inner) * v.row;
+        const row = 6 + @as(usize, v.region_indices) * 2 + @as(usize, inner) * v.row;
         var sum: f64 = 0;
         var pos = row;
         for (0..v.region_indices) |k| {
@@ -691,6 +722,11 @@ pub const Mvar = struct {
     /// The tag of record `i`.
     pub fn tag(m: *const Mvar, i: u16) [4]u8 {
         return m.data[12 + @as(usize, i) * m.record_size ..][0..4].*;
+    }
+
+    /// What `delta` of record `i` costs (`Ivs.cost`).
+    pub fn cost(m: *const Mvar, i: u16) Error!u64 {
+        return m.store.?.cost(word(m.data, 12 + @as(usize, i) * m.record_size + 4));
     }
 
     /// The delta of record `i` at `loc`, rounded (fontTools: `otRound`).
@@ -1258,4 +1294,64 @@ test "sweep: an fvar whose axes and instances sum past 32 bits is refused" {
     std.mem.writeInt(u16, fvar[12..14], 0xffff, .big); // instances
     std.mem.writeInt(u16, fvar[14..16], 0xffff, .big); // instance size
     try testing.expectError(error.Malformed, Tables.read(&fvar, null, null, null, null, 1));
+}
+
+/// A store of `count` offsets that all name one `VarData` of `indices` region
+/// indices.
+fn sharedStore(count: u16, indices: u16) ![]u8 {
+    const list = 8 + @as(usize, count) * 4;
+    const data = list + 10;
+    const d = try std.testing.allocator.alloc(u8, data + 6 + @as(usize, indices) * 2);
+    @memset(d, 0);
+    std.mem.writeInt(u16, d[0..2], 1, .big);
+    std.mem.writeInt(u32, d[2..6], @intCast(list), .big);
+    std.mem.writeInt(u16, d[6..8], count, .big);
+    for (0..count) |i| std.mem.writeInt(u32, d[8 + i * 4 ..][0..4], @intCast(data), .big);
+    std.mem.writeInt(u16, d[list..][0..2], 1, .big); // axes
+    std.mem.writeInt(u16, d[list + 2 ..][0..2], 1, .big); // regions
+    std.mem.writeInt(u16, d[data + 4 ..][0..2], indices, .big);
+    return d;
+}
+
+test "a store whose VarData all name one large list is refused before it is walked" {
+    // 4.3e9 region indices to walk from a table of 400 KiB
+    const d = try sharedStore(0xffff, 0xffff);
+    defer std.testing.allocator.free(d);
+    const before = test_steps;
+    try std.testing.expectError(error.Malformed, Ivs.read(d, 1));
+    try std.testing.expect(test_steps - before <= d.len / 2 + max_shared_region_indices);
+}
+
+test "a store may share a VarData, and says what a delta costs" {
+    const d = try sharedStore(64, 1000);
+    defer std.testing.allocator.free(d);
+    const before = test_steps;
+    const s = try Ivs.read(d, 1);
+    try std.testing.expectEqual(@as(usize, 64 * 1000), test_steps - before);
+    try std.testing.expectEqual(@as(u16, 1000), s.most_region_indices);
+    try std.testing.expectEqual(@as(u64, 1000), try s.cost(63));
+    try std.testing.expectEqual(@as(u64, 1), try s.cost(0xffff));
+}
+
+test "a tuple takes a step for each axis past the free ones, one that moves nothing too" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const axes = 200;
+    const tuples = 100;
+    // no points, no data: tuples of a shared peak, four bytes each
+    var d: [4 + tuples * 4]u8 = @splat(0);
+    std.mem.writeInt(u16, d[0..2], tuples, .big);
+    std.mem.writeInt(u16, d[2..4], d.len, .big);
+    const shared: [axes * 2]u8 = @splat(0);
+    var coords: [axes]f64 = @splat(0);
+    var order: [axes]u16 = undefined;
+    for (&order, 0..) |*o, i| o.* = @intCast(i);
+    const loc: Location = .{ .coords = &coords, .order = &order, .user = &coords };
+    var acc: [8]f64 = @splat(0);
+    var budget: u64 = 1 << 20;
+    const store = (try Store.ofGlyph(&d)).?;
+    try apply(arena_state.allocator(), store, &shared, axes, &loc, .{ .point_count = 4, .width = 2 }, &acc, &budget);
+    try std.testing.expect((1 << 20) - budget >= (axes - free_axes) * tuples);
+    budget = (axes - free_axes) * tuples - 1;
+    try std.testing.expectError(error.Malformed, apply(arena_state.allocator(), store, &shared, axes, &loc, .{ .point_count = 4, .width = 2 }, &acc, &budget));
 }
