@@ -237,10 +237,10 @@ chachapoly	ReleaseSafe	poly1305	1	>=1	c9e4962406cd23b5	ff3ba8f00b851bdf
 # is consumed in Debug, and CONVENTIONS §7.1 narrowed the Debug CI lane to
 # compile-only in 2026-08-15 on the same kind of measurement. See
 # `scripts/checks/ctgrind.sh` § MODES.
-chachapoly	ReleaseFast	aead	1	6	268f4911e96c8907	835447835c45afe8
-chachapoly	ReleaseFast	xaead	1	6	268f4911e96c8907	b8e31007e13e23b8
-chachapoly	ReleaseSafe	aead	1	>=1	268f4911e96c8907	835447835c45afe8
-chachapoly	ReleaseSafe	xaead	1	>=1	268f4911e96c8907	b8e31007e13e23b8
+chachapoly	ReleaseFast	aead	1	6	faf3ea797364c22a	835447835c45afe8
+chachapoly	ReleaseFast	xaead	1	6	faf3ea797364c22a	b8e31007e13e23b8
+chachapoly	ReleaseSafe	aead	1	>=1	faf3ea797364c22a	835447835c45afe8
+chachapoly	ReleaseSafe	xaead	1	>=1	faf3ea797364c22a	b8e31007e13e23b8
 # oscore — added 2026-09-08. SPEC.md § "Threat model / limits" claims the key
 # material is routed ONLY through std's constant-time HMAC/AES-CCM, with no
 # comparison or branch on key bytes in this module's own code; until today that
@@ -1708,13 +1708,13 @@ tlsserver	ReleaseFast	load	1	13	c60b1f17f7525bd9	357920a5a2e4d550
 # AEAD tag-verify outcome in open. The harness marks the unmasked header
 # defined before open; without that the AEAD's length handling on it adds ~50
 # artefacts.
-quic-crypto	ReleaseFast	aes	1	4	5a275c0cb3211b4e	4d96b4e7d3af1ed7
-quic-crypto	ReleaseFast	chacha	1	4	5a275c0cb3211b4e	d1cf9a5cadb2a284
+quic-crypto	ReleaseFast	aes	1	4	39ca41465405ea4d	4d96b4e7d3af1ed7
+quic-crypto	ReleaseFast	chacha	1	4	39ca41465405ea4d	d1cf9a5cadb2a284
 # suite (2026-12-23): the run-time `Suite` API (`Keys.initInto`, `PacketKey.seal` / `open` / `initNext`,
 # `HeaderKey.mask`) for all three suites, each with a genuine and a forged packet. In-file 14, none a branch on a
 # key: 3 per suite in headerprot.remove (the unmasked packet-number length, as in the rows above) = 9, and the AEAD
 # verdict in open: AES-128-GCM 2, AES-256-GCM 2, ChaCha20-Poly1305 1.
-quic-crypto	ReleaseFast	suite	1	14	ca56641558af0cd6	04006e4878eac596
+quic-crypto	ReleaseFast	suite	1	14	0d245992551818ef	04006e4878eac596
 # quic (2026-12-23) — keys: `KeyRing` with both 1-RTT traffic secrets tainted, for all three suites: install, seal,
 # open of a genuine packet, a forged one and one across a key update. In-file 11, none a branch on a key: 2 per suite in
 # headerprot.remove (the packet-number length it has just unmasked, as in the rows above) = 6, and the AEAD verdict in
@@ -2516,8 +2516,8 @@ dtls	ReleaseFast	hs12	1	48	866d5a91d5300cec	d87712f4d6e60179	cpu=x86_64
 # quic-crypto aes portable trap 45 -> 37 (2026-11-26): Protection now keeps one expanded AEAD context per
 # direction instead of expanding the key per packet, so std's soft AES runs its key schedule fewer times and
 # its undefined-lane padding reports fewer untainted contexts. Tainted in-file (84) and control (3) unchanged.
-quic-crypto	ReleaseFast	aes	1	4	5a275c0cb3211b4e	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
-quic-crypto	ReleaseFast	suite	1	14	ca56641558af0cd6	04006e4878eac596	cpu=x86_64 control=6 trap=104
+quic-crypto	ReleaseFast	aes	1	4	39ca41465405ea4d	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
+quic-crypto	ReleaseFast	suite	1	14	0d245992551818ef	04006e4878eac596	cpu=x86_64 control=6 trap=104
 # quic (2026-12-23), portable: A2 in both. path: +1 against native, the AEAD verdict of ChaCha20-Poly1305, which this
 # CPU offers first, at two sites. Its trap run is at memcheck's limit of 1000 contexts: the Initial packets are always
 # AES, so A2's undefined lanes reach every octet of the handshake when the build has no client requests.
