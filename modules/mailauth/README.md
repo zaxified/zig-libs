@@ -46,7 +46,7 @@ defer builder.deinit();
 try builder.addSpf(&spf);
 try builder.addDkim(signatures.results);
 try builder.addDmarc(&dmarc);
-try builder.addArc(&arc);
+try builder.addArc(&arc, client_ip);
 var field = try builder.finish();
 defer field.deinit();
 ```
@@ -108,6 +108,8 @@ least) and answer `.temporary_failure` once it is used up. A cache belongs there
 `permerror`), a `reason` with one name for each limit, the `term` that decided and where it
 stands, and for a `fail` the `explanation` the domain publishes.
 
+- Only the domain decides `none`. The HELO name and the local part are the client's: a long one
+  is evaluated, and the macros see its first 512 bytes.
 - With an empty `mail_from` (a bounce) the HELO name is checked. To check HELO on its own as
   well, call `check` a second time; do not give that result to DMARC.
 - An `explanation` is a stranger's text (printable ASCII, at most 512 bytes): say so when you put
@@ -118,8 +120,14 @@ stands, and for a `fail` the `explanation` the domain publishes.
 
 `dmarc.check` takes the value of the `From` field and the two results. `disposition` is what the
 owner of the domain asks for this message: `none`, `quarantine` or `reject`, one level lower with
-`t=y`. It is a request; RFC 9989 §7.4 warns against rejecting for it alone, because of mailing
-lists.
+`t=y`. It is a request: by RFC 9989 §7.4 a receiver **MUST NOT reject** a message solely because
+of `p=reject` and, with no other knowledge and analysis, **MUST treat** such failing mail as if the
+policy were `quarantine` (mailing lists break signatures).
+
+**A `permerror` with a `from_*` reason (or `no_single_from`) is chosen by the sender.** Do not
+deliver it as if DMARC had no opinion: `From: [x] <a@bank.example>` is not a valid field, and mail
+programs show `bank.example` all the same (RFC 9989 §11.5). Reject or quarantine it by your own
+rule.
 
 - The organizational domain comes from the tree walk of RFC 9989. There is no public suffix list.
 - `dkim_testing`: the pass rests on a signature whose key is in test mode (`t=y`).
@@ -136,6 +144,10 @@ lists.
 - **A pass is no reason to trust anybody.** Everyone can seal a made-up story with their own key.
   It says that `domain` said so; whether you believe that domain is a list you keep. The usual use:
   DMARC failed, and a mailing list you trust saw it pass.
+- **Never override DMARC with a chain whose `from_signed` is false.** A chain can pass although the
+  newest message signature does not cover `From` (the test suite wants it so), and then anybody may
+  have replaced or added the author since:
+  `if (arc.status == .pass and arc.from_signed and trusted(arc.sets[arc.sets.len - 1].domain))`.
 - A `fail` counts like no chain at all. A DNS failure is a `fail` too (RFC 8617 §5.2.1);
   `key_reason == .key_unavailable` tells you, if you would rather answer 4xx.
 
@@ -159,8 +171,9 @@ A chain that came broken gets one last set with `cv=fail`; after that `seal` ans
 ## `Authentication-Results`
 
 - `strip` removes the fields that carry one of your names, and those that cannot be read far
-  enough to tell. Do it after the DKIM check, since a signature may cover such a field.
-- `Builder` quotes every value that is not a plain word and refuses what quoting cannot carry.
+  enough to tell; control octets in the field name do not hide it. Do it after the DKIM check, since a signature may cover such a field.
+- `Builder` quotes every value that is not a plain word and refuses what quoting cannot carry,
+  or what would make a line longer than 998 octets.
   Other methods go in with `add`.
 - `parse` reads a field. Trust it only if your own server wrote it.
 

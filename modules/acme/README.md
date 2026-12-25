@@ -302,7 +302,8 @@ client keeps its key; changing it is the caller's decision. Every request signed
 and waits for it (its stack is 2.4 to 3.3 MiB of address space; the caller's own need stays that of an EC key), so
 `error.ThreadUnavailable` can come out of every signed request, `rolloverKey`, `jws.generateAnyKeyPair` and
 the PEM reader. An ML-DSA certificate key works the same way in `obtain`, `x509.csrDer` and
-`Manager.checkPair` (which needs 1 MiB of the caller's stack with any kind of key: it verifies the chain there).
+`Manager.checkPair` (which verifies the chain on the caller's stack: give it 512 KiB if an issuer may sign with ML-DSA;
+with EC issuers it reached 51 KiB, ReleaseFast, x86_64).
 In a single-threaded build the work runs on the caller's stack: give it 3 MiB.
 
 `ES512` (P-521, via `p521`) is the third key type next to ES256 and ES384:

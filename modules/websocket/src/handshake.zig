@@ -118,21 +118,8 @@ pub fn computeAcceptKey(key: []const u8) [28]u8 {
 }
 
 /// §4.2.1 point 5: the key, base64-decoded, MUST be exactly 16 bytes.
-/// Standard padded base64 of exactly 16 bytes is always exactly 24
-/// characters (no other length can decode to 16 bytes under the padded
-/// alphabet), so the length check alone is a correct and cheap first gate;
-/// the decode call then rejects anything that merely *looks* like 24
-/// base64-alphabet characters without actually being valid.
 fn validateKey(key: []const u8) HandshakeError!void {
-    if (key.len != 24) return error.InvalidKey;
-    // 24 base64 characters WITHOUT `==` padding decode to 18 octets, not 16:
-    // check the decoded size before decoding into the fixed buffer (found by
-    // WEBSOCKET_FUZZ: a client's key panicked the server in safe
-    // builds and wrote 2 octets past `decoded` in ReleaseFast).
-    const n = std.base64.standard.Decoder.calcSizeForSlice(key) catch return error.InvalidKey;
-    if (n != 16) return error.InvalidKey;
-    var decoded: [16]u8 = undefined;
-    std.base64.standard.Decoder.decode(&decoded, key) catch return error.InvalidKey;
+    if (!http.h1.isWebSocketKey(key)) return error.InvalidKey;
 }
 
 // ── server side ─────────────────────────────────────────────────────────

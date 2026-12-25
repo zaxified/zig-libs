@@ -12,6 +12,7 @@ const pb = @import("root.zig");
 const schema = @import("schema.zig");
 const wkt = @import("wkt.zig");
 const json = @import("json.zig");
+const text_format = @import("text_format.zig");
 const Field = schema.Field;
 const MapEntry = schema.MapEntry;
 
@@ -20,8 +21,12 @@ pub const full_name = "protobuf_test_messages.proto3.TestAllTypesProto3";
 /// What an `Any` of the suite may hold.
 pub const any_types = [_]json.AnyType{.of(full_name, TestAllTypesProto3)} ++ json.wkt_any_types;
 
-pub const Input = union(enum) { wire: []const u8, json: []const u8 };
-pub const Output = enum { wire, json };
+/// What an `Any` of the suite may hold, in the text format.
+pub const text_any_types = [_]text_format.AnyType{.of(full_name, TestAllTypesProto3)} ++ text_format.wkt_any_types;
+
+pub const Input = union(enum) { wire: []const u8, json: []const u8, text: []const u8 };
+/// `text_unknown`: the text format with unknown fields written by number.
+pub const Output = enum { wire, json, text, text_unknown };
 pub const Answer = union(enum) {
     ok: []const u8,
     parse_error: anyerror,
@@ -35,11 +40,17 @@ pub fn answer(arena: std.mem.Allocator, input: Input, ignore_unknown: bool, outp
     const value: T = switch (input) {
         // The suite nests as deep as protoc's own limit of 100.
         .wire => |bytes| (pb.decode(T, arena, bytes, .{ .max_depth = 100 }) catch |err| return .{ .parse_error = err }).value,
-        .json => |text| (json.decode(T, arena, text, .{ .ignore_unknown = ignore_unknown, .any_types = &any_types }) catch |err| return .{ .parse_error = err }).value,
+        .json => |doc| (json.decode(T, arena, doc, .{ .ignore_unknown = ignore_unknown, .any_types = &any_types }) catch |err| return .{ .parse_error = err }).value,
+        .text => |doc| (text_format.decode(T, arena, doc, .{ .max_depth = 100, .any_types = &text_any_types }) catch |err| return .{ .parse_error = err }).value,
     };
     return switch (output) {
         .wire => .{ .ok = pb.encodeAlloc(arena, value, .{ .max_depth = 255 }) catch |err| return .{ .serialize_error = err } },
         .json => .{ .ok = json.encodeAlloc(arena, value, .{ .any_types = &any_types }) catch |err| return .{ .serialize_error = err } },
+        .text, .text_unknown => .{ .ok = text_format.encodeAlloc(arena, value, .{
+            .any_types = &text_any_types,
+            .print_unknown_fields = output == .text_unknown,
+            .max_depth = 100,
+        }) catch |err| return .{ .serialize_error = err } },
     };
 }
 
@@ -216,6 +227,8 @@ pub const TestAllTypesProto3 = struct {
     Field_name18__: i32 = 0,
     /// Not in the `.proto`: the suite wants unknown fields kept on the wire.
     unknown: schema.Unknown = .empty,
+
+    pub const pb_reserved_names = .{"reserved_field"};
 
     pub const pb_fields = .{
         .optional_int32 = Field{ .number = 1, .kind = .int32 },

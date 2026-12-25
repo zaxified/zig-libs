@@ -1745,6 +1745,7 @@ pub fn Mux(comptime Session: type) type {
             // appends to a dispatched buffered job (`onData` guards on it), so
             // this slice is stable for the handler's lifetime.
             const buffered_body: []const u8 = if (streaming) "" else job.body.items;
+            const may_bring_more = streaming and !(job.complete and job.unread().len == 0);
             s.gate.unlock();
 
             if (over_cap) {
@@ -1822,6 +1823,7 @@ pub fn Mux(comptime Session: type) type {
                 .content_length = if (streaming)
                     content_length
                 else if (buffered_body.len != 0) buffered_body.len else null,
+                .undeclared_body = may_bring_more and content_length == null and !tunnel,
             };
             // The body reader mirrors the h1 shape exactly: a ContentLength
             // decoder (write-through, empty interface buffer) over the collected

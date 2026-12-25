@@ -358,3 +358,185 @@ test "a crash at every write of a firing: each due time gets exactly one job" {
     }
     try testing.expect(writes > 9); // three firings of three durable writes at least
 }
+
+test "a last due time far ahead is noticed after a restart and by addCron, with nothing else due" {
+    for ([_]bool{ false, true }) |late| {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight + 730 * day);
+        const one = entry("0 * * * *");
+        {
+            var q = try w.open();
+            defer q.close();
+            var e = try openEngine(&q, &.{one});
+            defer e.deinit();
+            _ = try expectWait(&e);
+        }
+        w.wall.set(midnight);
+        var q = try w.open();
+        defer q.close();
+        var e = try openEngine(&q, if (late) &.{} else &.{one});
+        defer e.deinit();
+        if (late) {
+            _ = try expectWait(&e);
+            try e.addCron(one);
+        }
+        _ = try expectFired(&e, midnight, .clock_reset);
+        _ = try expectWait(&e);
+        w.wall.set(midnight + hour);
+        _ = try expectFired(&e, midnight + hour, .enqueued);
+    }
+}
+
+fn failingPayload(_: ?*anyopaque, _: i64, _: *std.Io.Writer) std.Io.Writer.Error!void {
+    return error.WriteFailed;
+}
+
+fn longPayload(_: ?*anyopaque, _: i64, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.splatByteAll('x', 17);
+}
+
+test "an entry that cannot make its job is passed over once per due time; everything else goes on" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var opts = w.options();
+    opts.max_payload = 16;
+    var q = try Queue.open(testing.allocator, w.sim.storage(), "jobs", opts);
+    defer q.close();
+    var broken = entry("0 * * * *");
+    broken.name = "broken";
+    broken.payload_fn = failingPayload;
+    var long = broken;
+    long.name = "long";
+    long.payload_fn = longPayload;
+    var good = broken;
+    good.name = "good";
+    good.payload_fn = null;
+    good.payload = "0123456789abcdef";
+    var e = try openEngine(&q, &.{ broken, long, good });
+    defer e.deinit();
+    var static = good;
+    static.name = "static";
+    static.payload = "0123456789abcdefg";
+    try testing.expectError(error.PayloadTooLarge, e.addCron(static));
+    for (1..3) |i| {
+        const due = midnight + @as(i64, @intCast(i)) * hour;
+        w.wall.set(due);
+        const a = try expectFired(&e, due, .failed);
+        try testing.expectEqual(error.PayloadFailed, a.what.failed);
+        try testing.expectEqual(@as(?i64, due), a.dropped_from_ns);
+        const b = try expectFired(&e, due, .failed);
+        try testing.expectEqual(error.PayloadTooLarge, b.what.failed);
+        _ = try expectFired(&e, due, .enqueued);
+        w.advance(support.s_ns);
+        _ = try expectWait(&e);
+        try testing.expectEqual(i, q.totalCount());
+    }
+    e.setPaused(false);
+    try testing.expect(e.next() == .start);
+}
+
+test "no memory for a payload is trouble to try again, not the entry's failure" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight);
+    var q = try w.open();
+    defer q.close();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var e: Engine = try .init(failing.allocator(), &q, .{ .handlers = &.{support.h("t")}, .cron = &.{entry("0 * * * *")}, .compaction = null });
+    defer e.deinit();
+    e.setPaused(true);
+    _ = try expectWait(&e);
+    w.advance(@intCast(hour));
+    failing.fail_index = failing.alloc_index;
+    const ev = e.next().event;
+    try testing.expectEqual(error.OutOfMemory, ev.trouble.err);
+    failing.fail_index = std.math.maxInt(usize);
+    w.advance(support.s_ns);
+    _ = try expectFired(&e, midnight + hour, .enqueued);
+}
+
+test "a clock set back over a day and put right again runs no due time twice, also across a restart" {
+    for ([_]bool{ false, true }) |restart| {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight);
+        var q = try w.open();
+        defer q.close();
+        const daily = entry("0 3 * * *");
+        var e = try openEngine(&q, &.{daily});
+        defer e.deinit();
+        _ = try expectWait(&e);
+        w.wall.set(midnight + 3 * hour);
+        _ = try expectFired(&e, midnight + 3 * hour, .enqueued);
+        try q.ack((try q.dequeue(.{ .visibility_timeout_ns = 1 << 62 })).?);
+        w.wall.set(midnight + 10 * hour - 3 * day);
+        _ = try expectFired(&e, midnight + 10 * hour - 3 * day, .clock_reset);
+        if (restart) {
+            e.deinit();
+            e = try openEngine(&q, &.{daily});
+            _ = try expectWait(&e);
+        }
+        w.wall.set(midnight + 10 * hour);
+        _ = try expectWait(&e);
+        try testing.expectEqual(@as(usize, 0), q.totalCount());
+        try testing.expectEqual(@as(?[]u8, null), try q.db.get(testing.allocator, "w/cron-floor/c"));
+        w.wall.set(midnight + day + 3 * hour);
+        _ = try expectFired(&e, midnight + day + 3 * hour, .enqueued);
+    }
+}
+
+test "after a clock that was days ahead every due time runs, but the one that already did" {
+    var w: World = .init();
+    defer w.deinit();
+    w.wall.set(midnight + 5 * day);
+    var q = try w.open();
+    defer q.close();
+    const daily = entry("0 0 * * *");
+    var e = try openEngine(&q, &.{daily});
+    defer e.deinit();
+    w.wall.set(midnight + 6 * day); // runs under the wrong clock
+    _ = try expectFired(&e, midnight + 6 * day, .enqueued);
+    w.wall.set(midnight + hour);
+    _ = try expectFired(&e, midnight + hour, .clock_reset);
+    for (1..9) |i| {
+        const due = midnight + @as(i64, @intCast(i)) * day;
+        w.wall.set(due);
+        if (i == 6) _ = try expectWait(&e) else _ = try expectFired(&e, due, .enqueued);
+    }
+    _ = try e.removeCron("c");
+    try testing.expectEqual(@as(?[]u8, null), try q.db.get(testing.allocator, "w/cron-floor/c"));
+}
+
+test "overlap skip holds across a crash between the job and the state, whenever the restart is" {
+    var writes: usize = 0;
+    var crashed = true;
+    while (crashed) : (writes += 1) {
+        var w: World = .init();
+        defer w.deinit();
+        w.wall.set(midnight);
+        var en = entry("0 * * * *");
+        en.overlap = .skip;
+        {
+            var q = try w.open();
+            defer q.close();
+            var e = try openEngine(&q, &.{en});
+            defer e.deinit();
+            _ = try expectWait(&e);
+            w.wall.set(midnight + hour);
+            w.sim.ops_until_crash = writes;
+            _ = e.next();
+            crashed = w.sim.crashed;
+        }
+        w.sim.reboot();
+        w.wall.set(midnight + 5 * hour);
+        var q = try w.open();
+        defer q.close();
+        var e = try openEngine(&q, &.{en});
+        defer e.deinit();
+        while (e.next() == .event) {}
+        try testing.expectEqual(@as(usize, 1), q.totalCount());
+    }
+    try testing.expect(writes > 3);
+}

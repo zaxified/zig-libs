@@ -281,6 +281,7 @@ pub const Signer = struct {
 pub const max_signature_len = rsa.max_modulus_len;
 
 /// The signature of `data`, the canonical header data, in `out`.
+/// For modules of this repository; may change between releases.
 pub fn signData(key: Key, data: []const u8, out: *[max_signature_len]u8) error{SigningFailed}![]const u8 {
     switch (key) {
         .rsa => |k| return rsa.signPkcs1v15Blinded(k.secret, Sha256, k.blinding, data, out) catch return error.SigningFailed,

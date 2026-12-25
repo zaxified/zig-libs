@@ -189,9 +189,11 @@ the ACCOUNT key (next section), chosen apart from it.
   `parseCsrAnyKey` of an ML-DSA CSR and an issuer whose key is ML-DSA.
 - **Probes.** `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): what the threads run leaves no seed and nothing below the burn,
   and the entry points leave no seed on the caller's stack. Into it `csrDer` reached 9 KiB, the PEM reader 37 KiB and
-  `jws.sign` 36 KiB (bound 128 KiB); `Manager.checkPair` 383 KiB (bound 512 KiB), the same with an ES256 leaf: that is the
-  chain verification of the `x509` module, not the key, so a caller of `checkPair` needs more than a caller of the rest
-  (1 MiB advised). x86_64, 2026-12-25; ReleaseSmall and aarch64 not measured since.
+  `jws.sign` 36 KiB (bound 128 KiB); `Manager.checkPair` with an EC issuer 51 KiB with an ML-DSA leaf and 35 KiB with an
+  ES256 leaf (bound 128 KiB; 383 KiB until `x509` stopped inlining ML-DSA verification into its path builder). An
+  ML-DSA signature of an issuer is verified on the caller's stack: `x509` measured its two-link chain at 140 KiB
+  (ML-DSA-44) to 329 KiB (ML-DSA-87), not probed through `checkPair` here, so 512 KiB are advised. x86_64, 2026-12-25;
+  ReleaseSmall and aarch64 not measured since.
 - **Oracles.** The CSR is signed and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte
   (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify` (OpenSSL 3.5.5) accepted it on
   2026-12-05. Open: a CSR whose outer SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature

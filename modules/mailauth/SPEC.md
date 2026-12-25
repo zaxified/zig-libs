@@ -6,7 +6,7 @@
 
 **Scope:** core — mail-auth 0.17.4 without its DKIM (surveyed 2026-12-25; source read; go-msgauth and blitiri.com.ar/go/spf for the field; SPF, DMARC, ARC and Authentication-Results are here, the reports are not)
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-25 · mutation none · src ?
 
 **Hardening:** fuzz none · ct n/a — every input is public; the module holds no secret
 
@@ -65,17 +65,26 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
 - **A target that is no name** (§4.8 leaves it open): `a`, `mx`, `exists` and `ptr` do not match;
   for `include` and `redirect` it is a missing record, a `permerror`.
 - A failure in the reverse zone is no name, not a `temperror` (§5.5).
+- **Only the domain decides `none`** (§4.3 gives it for a malformed `<domain>`). The HELO name and
+  the local part are the client's; a long one is evaluated, its macro value cut to 512 bytes.
 - A space may be in a name that macros made; the official suite asks for it.
 
 ### Readings of RFC 9989
 
 - A broken `p=`, or a broken `sp=` or `np=`, needs one valid URI in `rua=`: then the policy is
   `none`, else DMARC does not apply (`invalid_policy`, §4.10.1).
+- **An absent `p=` is read as `none`**, so `sp=` and `np=` still count. Two sentences disagree here.
+  §4.7: "If this tag is not present in an otherwise syntactically valid DMARC Policy Record, then
+  the record is treated as if it included "p=none" (see Section 4.10.1)". §4.10.1: "If a retrieved
+  DMARC Policy Record does not contain a valid "p" tag, or contains an "sp" or "np" tag that is not
+  valid, then" a `rua=` decides. We read §4.10.1's "does not contain a valid p" as a `p` that is
+  there and wrong, which leaves §4.7 its meaning.
 - Of a repeated tag the first counts; the RFC does not say.
 - Several policy records at a name count as none (§4.10).
 - `np=` costs one question, for the A record of the author domain, asked only when the answer can
   change the policy; NXDOMAIN means that it does not exist (§3.2.13).
-- A failed question is a `temperror` only when no other identifier is aligned.
+- A failed question is a `temperror` only when no other identifier is aligned. A name whose
+  question failed is not asked again, so `max_queries` holds under failures too.
 - **`t=y` in a DKIM key: a deviation.** RFC 6376 §3.6.1 says "Verifiers MUST NOT treat messages
   from Signers in testing mode differently from unsigned email". RFC 9989 says nothing about it:
   §4.4.1 takes any signature that verifies. Here such a signature can align, as in practice
@@ -86,14 +95,17 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
 ### `Authentication-Results`
 
 - Written: every value that is not an RFC 2045 token is quoted, `"` and `\` escaped; an address
-  or a domain in a property goes bare, as §2.2 has it. Control characters and bytes over 126 are
-  refused. The local part of MAIL FROM is not written.
+  or a domain in a property goes bare, as §2.2 has it, and of an address whose local part is no
+  RFC 5322 dot-atom only that part is quoted. Control characters and bytes over 126 are refused, and
+  so is a value that quoting would make longer than a line of 998 octets (RFC 5322 §2.1.1). The local
+  part of MAIL FROM is not written.
 - Read: comments and folds anywhere the grammar has them; bare values with `/`, `=`, `+`, `:` and
   `@`, as they are found in mail. A version other than 1 is an error (§2.2).
 - `strip`: a field goes when its authserv-id is one of ours (any case, quoted, after a comment or
   a fold, with a final dot, with a version after it, with a space before the colon), and also when
   the id cannot be read or the version is unknown (§5): what we cannot read, another program
-  might. A bare CR or LF in the header section is an error, since programs disagree on where such
+  might. So is a bare id with `()<>@,;:\"/[]?=` in it, which RFC 2045 `value` does not have and
+  a reader may cut at. A field name counts with control octets in it or around it. A bare CR or LF in the header section is an error, since programs disagree on where such
   a line ends.
 
 ### ARC
@@ -115,7 +127,16 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
   meaning §4.1.2 takes over. The suite's `ams_fields_c_na` wants "pass" for a
   field signed with the relaxed header form and no `c=`. That was the rule of draft-andersen-arc-04
   (April 2016, §5.1.2.1.2); the drafts from June 2016 on demand the tag. It fails here.
-- `From` must be signed, as in DKIM; `DKIM-Signature` is signed by default (§4.1.2 "SHOULD").
+- **`From` must be signed when sealing**, as in DKIM, and not when validating: RFC 8617 §4.1.2
+  takes the syntax of `DKIM-Signature`, but the ARC test suite passes message signatures without
+  `From` in `h=`, and the verdict follows the suite. `Result.from_signed` says whether the newest
+  one covers it; a caller must not override DMARC without it. `DKIM-Signature` is signed by default
+  (§4.1.2 "SHOULD").
+- **`i=`** takes comments around the position in all three fields (§4.2.1), read by one function
+  (`dkim.parts.tags.instanceAt`); `i` is lower case. In the two tag lists a comment with a `;` in it
+  still breaks the list.
+- `smtp.remote-ip` is written when the caller gives the address; `header.oldest-pass` never, since the
+  oldest signature is not looked for.
 
 ## Limits and refusals
 
@@ -126,7 +147,7 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
 | void lookups | 2, an option | §4.6.4 |
 | questions of an SPF check | 123 (`spf.max_queries`) | follows from the above |
 | SPF record; explanation | 8192; 512 bytes, options | ours |
-| `helo`, `mail_from` | 512 bytes | ours |
+| HELO name and local part in macros | 512 bytes (cut) | ours |
 | questions of a tree walk | 8 | RFC 9989 §4.10 |
 | signatures a walk is made for | 8, one naming the author domain itself needs none | ours |
 | questions of a DMARC check | 81 (`dmarc.max_queries`) | follows |

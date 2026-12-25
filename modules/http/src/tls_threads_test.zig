@@ -596,3 +596,24 @@ test "a shared TLS connection: after a failed send no record follows, whoever ha
     r.s.close();
     try testing.expectEqual(0, r.to_client.after_failure);
 }
+
+test "a shared TLS connection: after a flush that found no memory the reading task sends by itself again, in order" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Records = undefined;
+    try r.start();
+    defer r.stop();
+    const gpa = r.s.gpa;
+    try r.s.app_out.writer.writeAll("kept");
+    r.s.gpa = testing.failing_allocator;
+    const flushed = r.s.app_out.writer.flush();
+    r.s.gpa = gpa;
+    try testing.expectError(error.WriteFailed, flushed);
+    try r.s.conn.keyUpdate(.update_not_requested);
+    // Sent, not left in the queue of a task that is gone.
+    try testing.expectEqual(@as(usize, 0), r.s.queue.items.len);
+    r.s.close();
+    var got: [4]u8 = undefined;
+    try r.client.reader.readSliceAll(&got);
+    try testing.expectEqualStrings("kept", &got);
+    try testing.expectError(error.EndOfStream, r.client.reader.takeByte());
+}

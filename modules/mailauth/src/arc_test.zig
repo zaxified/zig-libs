@@ -42,6 +42,7 @@ test "ValiMail suite" {
     defer parsed.deinit();
     var cases: usize = 0;
     var failed: usize = 0;
+    var from_unsigned: usize = 0;
     for (parsed.value) |s| for (s.tests) |t| {
         cases += 1;
         const message = try std.mem.replaceOwned(u8, gpa, t.message, "\n", "\r\n");
@@ -51,6 +52,18 @@ test "ValiMail suite" {
         defer r.deinit();
         try testing.expect(zone.questions <= arc.max_queries);
         try testing.expectEqual(r.status == .pass, r.sets.len > 0);
+        if (r.status != .pass) try testing.expect(!r.from_signed);
+        // A chain that passes without `From` in the newest message signature: anybody can add an
+        // author to it, and the result says so.
+        if (r.status == .pass and !r.from_signed) {
+            from_unsigned += 1;
+            const forged = try std.mem.concat(gpa, u8, &.{ "From: ceo@bank.example\r\n", message });
+            defer gpa.free(forged);
+            var f = try zone.verify(forged);
+            defer f.deinit();
+            try testing.expectEqual(arc.Status.pass, f.status);
+            try testing.expect(!f.from_signed);
+        }
         // Signed relaxed and without `c=`, as draft-andersen-arc-04 had it. RFC 8617 §4.1.2 takes
         // the meaning of the tag from RFC 6376, where the default is simple/simple.
         const draft_only = std.mem.eql(u8, t.name, "ams_fields_c_na");
@@ -62,6 +75,7 @@ test "ValiMail suite" {
     };
     try testing.expectEqual(@as(usize, 0), failed);
     try testing.expectEqual(@as(usize, 187), cases);
+    try testing.expect(from_unsigned > 0);
 }
 
 const start =
@@ -158,6 +172,7 @@ test "three servers, one of them changes the message" {
     var r = try zone.verify(m);
     defer r.deinit();
     try testing.expectEqual(arc.Status.pass, r.status);
+    try testing.expect(r.from_signed);
     try testing.expectEqual(@as(usize, 4), zone.questions);
     try testing.expectEqual(@as(usize, 3), r.sets.len);
     for (r.sets, 1.., [_][]const u8{ "hop0.example", "hop1.example", "hop2.example" }, [_][]const u8{ "none", "pass", "pass" }) |set, n, domain, status| {
@@ -279,6 +294,11 @@ test "reasons" {
         .{ .from = "Results: i=1;", .to = "Results: i=0;", .reason = .syntax_error },
         .{ .from = "Results: i=1;", .to = "Results: i=001;", .reason = .syntax_error },
         .{ .from = "Results: i=1;", .to = "Results: i=1", .reason = .syntax_error },
+        .{ .from = "Results: i=1;", .to = "Results: I=1;", .reason = .syntax_error },
+        // comments around the position: read, and then the seal no longer fits
+        .{ .from = "Results: i=1;", .to = "Results: (a) i (b;) = (c) 1 (d);", .reason = .seal, .instance = 1, .key = .signature_mismatch },
+        .{ .from = "ARC-Seal: i=1;", .to = "ARC-Seal: i= (c) 1 (d (e));", .reason = .seal, .instance = 1, .key = .signature_mismatch },
+        .{ .from = "ARC-Message-Signature: i=1;", .to = "ARC-Message-Signature: i=1 (c);", .reason = .message_signature, .instance = 1, .key = .signature_mismatch },
         .{ .from = "Results: i=1;", .to = "Results: i=2;", .reason = .incomplete_set, .instance = 1 },
         .{ .from = "Received:", .to = "ARC-Authentication-Results: i=1; x; none\r\nReceived:", .reason = .duplicate_field, .instance = 1 },
         .{ .from = "cv=none", .to = "cv=pass", .reason = .wrong_chain_status, .instance = 1 },
@@ -300,7 +320,7 @@ test "reasons" {
 
         var b: authres.Builder = try .init(gpa, "mx.example");
         defer b.deinit();
-        try b.addArc(&r);
+        try b.addArc(&r, null);
         var f = try b.finish();
         defer f.deinit();
         try testing.expect(std.mem.find(u8, f.field, "arc=fail reason=") != null);

@@ -172,6 +172,41 @@ pub fn isQpSafe(c: u8) bool {
 /// A name `d=` or `s=` may hold: dot-separated labels of letters, digits, `-` and `_`, 1 to 63
 /// bytes each, 253 in all. It goes into a DNS query, so nothing else passes. An
 /// internationalized name is an A-label.
+pub const Instance = struct { n: u8, end: usize };
+
+/// The `position` of an ARC instance with the comments and folds allowed around it,
+/// `[CFWS] 1*2DIGIT [CFWS]` (RFC 8617 §4.2.1), at the start of `s`: its number and the bytes
+/// taken. Null when there is none. The one reader of `i=` for all three ARC fields.
+pub fn instanceAt(s: []const u8) ?Instance {
+    var i = skipCfws(s, 0) orelse return null;
+    var n: u8 = 0;
+    const start = i;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+        if (i - start == 2) return null;
+        n = n * 10 + (s[i] - '0');
+    }
+    if (i == start) return null;
+    return .{ .n = n, .end = skipCfws(s, i) orelse return null };
+}
+
+/// Past white space, folds and comments from `start`; null when a comment does not end.
+fn skipCfws(s: []const u8, start: usize) ?usize {
+    var i = start;
+    var depth: usize = 0;
+    while (i < s.len) : (i += 1) switch (s[i]) {
+        ' ', '\t', '\r', '\n' => {},
+        '(' => depth += 1,
+        ')' => if (depth == 0) return i else {
+            depth -= 1;
+        },
+        '\\' => if (depth == 0) return i else {
+            i += 1;
+        },
+        else => if (depth == 0) return i,
+    };
+    return if (depth == 0) @min(i, s.len) else null;
+}
+
 pub fn isDomainName(s: []const u8) bool {
     if (s.len == 0 or s.len > 253) return false;
     var it = std.mem.splitScalar(u8, s, '.');
@@ -235,4 +270,16 @@ test "domain names" {
     try testing.expect(isSameOrSubdomain("example.com", "example.com"));
     try testing.expect(!isSameOrSubdomain("badexample.com", "example.com"));
     try testing.expect(!isSameOrSubdomain("com", "example.com"));
+}
+
+test "the position of an ARC instance" {
+    for ([_]struct { []const u8, u8, usize }{
+        .{ "1", 1, 1 }, .{ " 50 ", 50, 4 }, .{ "(a)7(b (c) \\) )", 7, 15 }, .{ "3\r\n (x);", 3, 7 }, .{ "4 y", 4, 2 },
+    }) |c| {
+        const at = instanceAt(c[0]).?;
+        try std.testing.expectEqual(c[1], at.n);
+        try std.testing.expectEqual(c[2], at.end);
+    }
+    for ([_][]const u8{ "", "x", "100", "(1", "1 (", "(c)", "\\1" }) |bad|
+        try std.testing.expect(instanceAt(bad) == null);
 }

@@ -44,8 +44,10 @@ pub const Alignment = enum { relaxed, strict };
 
 /// A DMARC policy record (§4.7). The strings point into the text it was read from.
 pub const Record = struct {
-    /// `p=`; null when absent or not a policy.
+    /// `p=`; null when absent or not a policy. An absent one is read as `none` (§4.7).
     policy: ?Policy = null,
+    /// `p=` is there and is not a policy.
+    invalid_policy: bool = false,
     /// `sp=`, for subdomains that exist, and without `np=` for the others too.
     subdomain_policy: ?Policy = null,
     /// `np=`, for subdomains that do not exist.
@@ -78,16 +80,25 @@ pub const Record = struct {
             const eq = std.mem.findScalar(u8, part, '=') orelse continue;
             const name = std.mem.trim(u8, part[0..eq], " \t");
             const value = std.mem.trim(u8, part[eq + 1 ..], " \t");
+            var lower: [5]u8 = undefined;
+            if (name.len > lower.len) continue;
+            const tag = std.meta.stringToEnum(Tag, std.ascii.lowerString(&lower, name)) orelse continue;
+            if (seen.contains(tag)) continue;
+            seen.insert(tag);
             for (value) |c| {
-                if (c < 0x20 or c > 0x7e) break;
-            } else {
-                var lower: [5]u8 = undefined;
-                if (name.len > lower.len) continue;
-                const tag = std.meta.stringToEnum(Tag, std.ascii.lowerString(&lower, name)) orelse continue;
-                if (seen.contains(tag)) continue;
-                seen.insert(tag);
+                if (c >= 0x20 and c <= 0x7e) continue;
                 switch (tag) {
-                    .p => r.policy = word(Policy, value),
+                    .p => r.invalid_policy = true,
+                    .sp, .np => r.invalid_subdomain_policy = true,
+                    else => {},
+                }
+                break;
+            } else {
+                switch (tag) {
+                    .p => {
+                        r.policy = word(Policy, value);
+                        if (r.policy == null) r.invalid_policy = true;
+                    },
                     .sp => {
                         r.subdomain_policy = word(Policy, value);
                         if (r.subdomain_policy == null) r.invalid_subdomain_policy = true;
@@ -183,7 +194,9 @@ pub const Status = enum {
     fail,
     /// A DNS failure that may pass, and nothing that aligned without the missing answer.
     temperror,
-    /// No single author domain, or a record without a usable policy: DMARC does not apply.
+    /// No single author domain, or a record without a usable policy: DMARC does not apply. With
+    /// a `from_*` reason or `no_single_from` the sender has chosen this: do not deliver it as if
+    /// DMARC had no opinion (§11.5).
     permerror,
 };
 
@@ -201,8 +214,7 @@ pub const Reason = enum {
     from_several_domains,
     from_invalid_domain,
     from_non_ascii_domain,
-    /// `p=` is missing or wrong, or `sp=` or `np=` is wrong, and no `rua=` makes up for it
-    /// (§4.10.1).
+    /// `p=`, `sp=` or `np=` is there and is wrong, and no `rua=` makes up for it (§4.10.1).
     invalid_policy,
     /// The lookup failed for now.
     dns_failure,
@@ -220,7 +232,8 @@ pub const Result = struct {
     /// What the owner publishes for this author domain (`p=`, `sp=` or `np=`), before `t=`.
     policy: Policy = .none,
     /// What the owner asks for this message: `none` unless it failed, one level lower with
-    /// `t=y`. A request: §5.4 asks receivers not to reject for `reject` alone.
+    /// `t=y`. A request: a receiver MUST NOT reject for `p=reject` alone and, with no other
+    /// knowledge, MUST treat such mail as `quarantine` (§7.4).
     disposition: Policy = .none,
     spf_aligned: bool = false,
     /// The aligned signature, an index into `Input.dkim`. One whose key is not in test mode is
@@ -276,8 +289,8 @@ const Evaluator = struct {
     a: Allocator,
     lookup: Lookup,
     options: Options,
-    /// Every name asked for, with what was there.
-    cache: std.ArrayList(struct { domain: []const u8, record: ?*const Record }) = .empty,
+    /// Every name asked for, with what was there; a failure too, so that it is not asked again.
+    cache: std.ArrayList(struct { domain: []const u8, record: ?*const Record, failed: bool = false }) = .empty,
     /// Walks made for identifiers: one for SPF, `max_dkim_walks` for signatures.
     identifier_walks: usize = 0,
 
@@ -312,7 +325,7 @@ const Evaluator = struct {
         const record = at.record;
         r.record = record.*;
         r.policy_domain = at.domain;
-        const usable = record.policy != null and !record.invalid_subdomain_policy;
+        const usable = !record.invalid_policy and !record.invalid_subdomain_policy;
         if (!usable and !record.hasReportAddress()) {
             r.reason = .invalid_policy;
             return;
@@ -345,9 +358,10 @@ const Evaluator = struct {
         const passed = r.spf_aligned or r.dkim_aligned != null;
 
         if (usable) {
-            r.policy = record.policy.?;
+            const own = record.policy orelse .none;
+            r.policy = own;
             if (at.domain.len != author.len) {
-                const existing = record.subdomain_policy orelse record.policy.?;
+                const existing = record.subdomain_policy orelse own;
                 r.policy = existing;
                 if (record.nonexistent_policy) |np| if (np != existing) {
                     const there = e.exists(author) catch |err| if (passed) true else return err;
@@ -394,7 +408,9 @@ const Evaluator = struct {
 
     /// The one policy record at `domain`.
     fn recordAt(e: *Evaluator, domain: []const u8) Error!?*const Record {
-        for (e.cache.items) |c| if (names.eql(c.domain, domain)) return c.record;
+        for (e.cache.items) |c| if (names.eql(c.domain, domain)) {
+            return if (c.failed) error.TemporaryFailure else c.record;
+        };
         const record: ?*const Record = blk: {
             const name = try e.a.print("_dmarc.{s}", .{domain});
             if (!names.canAsk(name)) break :blk null; // too long to be there
@@ -403,7 +419,10 @@ const Evaluator = struct {
             switch (e.lookup.ask(name, .txt, &records)) {
                 .records => {},
                 .no_such_name, .no_data => break :blk null,
-                .temporary_failure => return error.TemporaryFailure,
+                .temporary_failure => {
+                    try e.cache.append(e.a, .{ .domain = domain, .record = null, .failed = true });
+                    return error.TemporaryFailure;
+                },
             }
             const text = &records.want.text;
             if (text.matches != 1 or text.too_large) break :blk null;

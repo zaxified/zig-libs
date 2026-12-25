@@ -139,6 +139,8 @@ fn readFn(ctx: *anyopaque, buf: []u8) netconf.TransportError!usize {
 }
 ```
 
+This recipe is for a transport of your own over SSH. Over TLS it does not apply: see [NETCONF over TLS](#netconf-over-tls).
+
 `read` returning **0 means "no data this round"**, not end of stream (that is
 `error.EndOfStream`), so a timed-out read leaves any half-received message intact and the
 caller decides whether to wait again or give up. `SshTransport` is the un-timed
@@ -228,17 +230,25 @@ name checked, so with `tlsclient`:
 var keys: tlsclient.ClientKeyPair = undefined;
 try keys.fromPem(gpa, client_pem, client_key, null);
 var tls: tlsclient.Client = undefined;
+// `bundle` holds the CA certificates, `bundle_lock` is a `std.Io.RwLock`.
+// `net_reader`, `net_writer`: the socket's `std.Io.net.Stream.Reader` and `Writer`.
 try tlsclient.Client.initInto(&tls, &net_reader.interface, &net_writer.interface, .{
     .host = .{ .explicit = "device1.example" },   // SAN check, RFC 9525
-    .ca = .{ .bundle = bundle },
+    .ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &bundle_lock, .bundle = &bundle } },
     .client_auth = keys.clientAuth(),             // RFC 7589 mutual authentication
     .read_buffer = &tls_in, .write_buffer = &tls_out,
     .entropy = &entropy, .realtime_now = std.Io.Clock.real.now(io),
 });
 var adapter: netconf.TlsTransport(tlsclient.Client) = .init(&tls, &net_writer.interface);
+adapter.net_reader = &net_reader; // so that a cancel arrives as error.Canceled
+adapter.net_writer = &net_writer;
 var c = try netconf.Client.init(gpa, adapter.transport(), .{});
 defer c.deinit();
-try c.hello();
+// Bound every exchange: a peer that stalls would hold it for ever.
+try deadline.run(io, deadline.fromMillis(io, 30_000), netconf.Client.hello, .{&c});
+var reply = try deadline.run(io, deadline.fromMillis(io, 30_000), netconf.Client.call, .{ &c, netconf.Rpc{ .lock = .running } });
+defer reply.deinit();
+try reply.expectOk();
 // ...
 try c.closeSession();
 try adapter.close(); // close_notify; the socket stays yours
@@ -246,6 +256,11 @@ try adapter.close(); // close_notify; the socket stays yours
 
 Port 6513 (`callhome.netconf_tls_port`). A connection that ends without close_notify is
 `error.ReadFailed`, not an end of stream.
+
+A TLS read never returns "nothing this round", so `Options.max_idle_reads` and the recipe under *Read timeouts* cannot
+bound a wait: a peer that stalls after the handshake holds `hello` or a reply for ever. Run them under `deadline.run`
+with `net_reader` and `net_writer` set, as above (`error.Timeout`; the session is then unusable, close the socket), or
+shut the socket down from another task. A call-home `Incoming.run` bounds the handshake only.
 
 ## Call Home
 
@@ -279,6 +294,13 @@ connection is closed and counted (`listener.refused()`).
 `allow_truncation_attacks` itself and demands a client certificate. An unknown device is
 `error.TlsConnectionRejected`, before our certificate or any `<hello>` is sent. With
 `ca = .bundle` every certificate, a pinned one too, must chain to it.
+
+"Demands a client certificate" means the option has to be set. A server that sends no CertificateRequest (or a
+`client_auth_select` that picks none) still gives a working session without the mutual authentication of RFC 7589:
+enforcing it is the server's part.
+
+A `HostKeyPin` keeps the answer in `matched`, so use **one pin for each connection**; handshakes that run at the same
+time must not share one.
 
 ## Verify
 

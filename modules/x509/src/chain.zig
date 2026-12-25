@@ -981,6 +981,30 @@ fn verifyP521Signature(sig_alg_oid: []const u8, message: []const u8, signature: 
     }
 }
 
+/// The ML-DSA signature check of one parameter set.
+///
+/// `noinline`, one function for each set: std's decoded key and signature are about 170 KB of locals for ML-DSA-87,
+/// and inlined they sat in the frame of `acceptCandidate`, which is on the stack once for every link of a path
+/// (ECDSA chains included: a two-link chain used 360 KB, ReleaseFast, x86_64).
+noinline fn mlDsaVerify(
+    comptime set: algorithm.MlDsa,
+    key_bytes: []const u8,
+    signature: []const u8,
+    message: []const u8,
+) VerifyChainError!void {
+    const Impl = algorithm.MlDsa.Impl(set);
+    // Both lengths are fixed by the parameter set, so a certificate that disagrees is rejected before any slice is
+    // reinterpreted.
+    if (key_bytes.len != Impl.PublicKey.encoded_length) return error.CertificatePublicKeyInvalid;
+    if (signature.len != Impl.Signature.encoded_length) return error.CertificateSignatureInvalidLength;
+    const pub_key = Impl.PublicKey.fromBytes(key_bytes[0..Impl.PublicKey.encoded_length].*) catch
+        return error.CertificatePublicKeyInvalid;
+    const sig = Impl.Signature.fromBytes(signature[0..Impl.Signature.encoded_length].*) catch
+        return error.CertificateSignatureInvalid;
+    // Pure ML-DSA with an empty context string, which is what RFC 9881 §4 specifies for certificate signatures.
+    sig.verify(message, pub_key) catch return error.CertificateSignatureInvalid;
+}
+
 /// Verifies an ML-DSA link (RFC 9881) — the second algorithm this module
 /// verifies itself rather than delegating, for the same reason as
 /// RSASSA-PSS: `std.crypto.Certificate` cannot name the OID, so
@@ -1033,21 +1057,7 @@ pub fn verifyMlDsaLink(
     const key_bytes = issuer_der[issuer_shape.pub_key_slice.start..issuer_shape.pub_key_slice.end];
 
     switch (set) {
-        inline else => |comptime_set| {
-            const Impl = algorithm.MlDsa.Impl(comptime_set);
-            // Both lengths are fixed by the parameter set, so a certificate
-            // that disagrees is rejected before any slice is reinterpreted.
-            if (key_bytes.len != Impl.PublicKey.encoded_length) return error.CertificatePublicKeyInvalid;
-            if (subject_shape.signature.len != Impl.Signature.encoded_length) return error.CertificateSignatureInvalidLength;
-
-            const pub_key = Impl.PublicKey.fromBytes(key_bytes[0..Impl.PublicKey.encoded_length].*) catch
-                return error.CertificatePublicKeyInvalid;
-            const sig = Impl.Signature.fromBytes(subject_shape.signature[0..Impl.Signature.encoded_length].*) catch
-                return error.CertificateSignatureInvalid;
-            // Pure ML-DSA with an empty context string, which is what
-            // RFC 9881 §4 specifies for certificate signatures.
-            sig.verify(subject_shape.message, pub_key) catch return error.CertificateSignatureInvalid;
-        },
+        inline else => |comptime_set| try mlDsaVerify(comptime_set, key_bytes, subject_shape.signature, subject_shape.message),
     }
 }
 
@@ -1158,16 +1168,7 @@ pub fn verifySignedBy(data: SignedData, issuer_der: CertDer) VerifyChainError!vo
         if (!std.mem.eql(u8, data_issuer, issuer_shape.subject)) return error.CertificateIssuerMismatch;
         const key_bytes = issuer_der[issuer_shape.pub_key_slice.start..issuer_shape.pub_key_slice.end];
         switch (set) {
-            inline else => |comptime_set| {
-                const Impl = algorithm.MlDsa.Impl(comptime_set);
-                if (key_bytes.len != Impl.PublicKey.encoded_length) return error.CertificatePublicKeyInvalid;
-                if (signature.len != Impl.Signature.encoded_length) return error.CertificateSignatureInvalidLength;
-                const pub_key = Impl.PublicKey.fromBytes(key_bytes[0..Impl.PublicKey.encoded_length].*) catch
-                    return error.CertificatePublicKeyInvalid;
-                const sig = Impl.Signature.fromBytes(signature[0..Impl.Signature.encoded_length].*) catch
-                    return error.CertificateSignatureInvalid;
-                sig.verify(message, pub_key) catch return error.CertificateSignatureInvalid;
-            },
+            inline else => |comptime_set| try mlDsaVerify(comptime_set, key_bytes, signature, message),
         }
         return;
     }

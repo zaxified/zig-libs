@@ -25,6 +25,8 @@ pub const Dir = struct {
     batch: []u8 = &.{},
     names: wire.NameIterator = .{ .cursor = .{ .rest = "" } },
     ended: bool = false,
+    /// The listing cannot go on: every further `readDir` returns this.
+    broken: ?error{ OutOfMemory, ReadFailed, UnexpectedAnswer } = null,
 };
 
 /// How a transfer is watched, and stopped.
@@ -497,18 +499,41 @@ pub const Client = struct {
     /// `.` and `..` are left out. Every other name comes as the server sent
     /// it: ask `Entry.isPlain` before it becomes a part of a local path. The
     /// listing ends when the server says so, or sends a packet without names;
-    /// one that never ends is for the caller to stop.
+    /// one that never ends is for the caller to stop. Three packets in a row
+    /// with no name but `.` and `..` are `UnexpectedAnswer`: the caller would
+    /// get no chance to stop.
+    ///
+    /// The server does not send a name twice. So when a batch is asked for and
+    /// does not arrive (`ReadFailed`) or cannot be kept (`OutOfMemory`), the
+    /// listing is broken: every further call returns the same error, and only
+    /// `closeDir` is left to do.
     pub fn readDir(c: *Client, dir: *Dir) Error!?wire.Entry {
+        if (dir.broken) |err| return err;
+        // Packets this call has had that brought no name.
+        var barren: u8 = 0;
         while (true) {
             while (dir.names.next()) |entry| {
                 if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
                 return entry;
             }
             if (dir.ended) return null;
+            // `.` and `..`, one in a packet each, are all an honest server has.
+            if (barren == 3) {
+                dir.broken = error.UnexpectedAnswer;
+                return error.UnexpectedAnswer;
+            }
+            barren += 1;
+            // A wait for a free place loses nothing: before the request.
+            while (c.session.available() == 0) _ = try c.step();
             const response = c.call(.{ .readdir = dir.handle.slice() }) catch |err| switch (err) {
                 error.EndOfFile => {
                     dir.ended = true;
                     return null;
+                },
+                // The server has gone on, or may have: the names are lost.
+                error.OutOfMemory, error.ReadFailed => |e| {
+                    dir.broken = e;
+                    return e;
                 },
                 else => |e| return e,
             };
@@ -519,7 +544,10 @@ pub const Client = struct {
             }
             if (dir.batch.len < names.bytes.len) {
                 // Nothing of the old batch is needed any more.
-                const bigger = try c.gpa.alloc(u8, names.bytes.len);
+                const bigger = c.gpa.alloc(u8, names.bytes.len) catch |err| {
+                    dir.broken = err;
+                    return err;
+                };
                 c.gpa.free(dir.batch);
                 dir.batch = bigger;
             }

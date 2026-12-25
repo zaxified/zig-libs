@@ -510,7 +510,9 @@ the read fails and the answer is 413, and a `content-length` mismatch resets
 the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. A stream that is reset, or a connection
 that ends, fails the read too, behind the octets that had arrived: a cut body never looks whole. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
-HEADERS frame is materialized into it once the body ends.
+HEADERS frame is materialized into it once the body ends. Whether a body follows
+and how long it is, `req.head.bodyLength()` says over every version (`.unknown`:
+no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
 
 - **Receive-side flow control differs by surface, on purpose.** A *buffered*
   body's WINDOW_UPDATE goes back on **arrival**: nothing can consume an

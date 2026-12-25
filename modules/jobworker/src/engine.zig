@@ -355,7 +355,10 @@ pub const Engine = struct {
     compacting: bool = false,
     compact_result: ?kv.CompactError!void = null,
     cron_due: ?i64 = null,
-    wall_seen: i64 = std.math.minInt(i64),
+    /// The wall time of the last look at the schedule. `maxInt` = look at
+    /// every entry at the next step, due or not: after a restart or `addCron` a
+    /// stored last due time may be far ahead of the clock.
+    wall_seen: i64 = std.math.maxInt(i64),
     /// This `next` asked the queue and got nothing.
     looked: bool = false,
     doing: @FieldType(Trouble, "doing") = .taking,
@@ -416,6 +419,7 @@ pub const Engine = struct {
     pub fn addCron(e: *Engine, entry: CronEntry) !void {
         try e.schedule.add(e.gpa, e.q, entry, e.q.wall.now());
         e.cron_due = e.schedule.nextDue();
+        e.wall_seen = std.math.maxInt(i64);
     }
 
     pub fn removeCron(e: *Engine, name: []const u8) !bool {

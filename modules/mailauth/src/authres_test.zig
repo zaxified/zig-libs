@@ -103,6 +103,17 @@ test "strip: a field that claims to be ours does not get in" {
         "Authentication-Results:\r\n",
         "Authentication-Results: \x00mx.example.com; spf=pass\r\n",
         "Authentication-Results: " ++ comptime strRepeat("a", 2000) ++ "; spf=pass\r\n",
+        // neither a token nor a quoted string: a reader may stop at the special character
+        "Authentication-Results: mx.example.com/1; spf=pass\r\n",
+        "Authentication-Results: mx.example.com,; spf=pass\r\n",
+        "Authentication-Results: mx.example.com:; spf=pass\r\n",
+        "Authentication-Results: mx.example.com=x; spf=pass\r\n",
+        "Authentication-Results: \"mx.example.com\"@other.example; spf=pass\r\n",
+        // the name, to a reader that drops control octets
+        "Authentication-Results\x0b: mx.example.com; spf=pass\r\n",
+        "Authentication-Results\x0c: mx.example.com; spf=pass\r\n",
+        "Authentication\x00-Results: mx.example.com; spf=pass\r\n",
+        "\x01Authentication-Results \x7f: mx.example.com; spf=pass\r\n",
         // the first line, hidden behind white space
         " Authentication-Results: mx.example.com; spf=pass\r\n",
     }, 0..) |field, i| {
@@ -125,6 +136,7 @@ test "strip: what stays" {
         "Authentication-Results: other.example (mx.example.com) 1; something broken\r\n" ++
         "Authentication-Results: sub.mx.example.com; none\r\n" ++
         "X-Authentication-Results: mx.example.com; none\r\n" ++
+        "Authentication- Results: mx.example.com; none\r\n" ++
         "no colon here\r\n\r\n";
     var s = try authres.strip(gpa, header, &ids);
     defer s.deinit();
@@ -172,9 +184,57 @@ test "builder: plain, quoted and refused values" {
     defer f.deinit();
     try testing.expectEqualStrings("Authentication-Results: \"my server\";\r\n" ++
         "\tauth/1=pass reason=\"a \\\"b\\\" \\\\ c; dkim=pass\"\r\n" ++
-        "\tsmtp.auth=joe@example.com smtp.mailfrom=\"\\\"; spf=pass (\\\"@example.com\"\r\n" ++
+        "\tsmtp.auth=joe@example.com smtp.mailfrom=\"\\\"; spf=pass (\\\"\"@example.com\r\n" ++
         "\tpolicy.iprev=\"2001:db8::1\" header.i=@example.com\r\n", f.field);
     try expectParsed("my server|auth/1=pass reason=a \"b\" \\ c; dkim=pass smtp.auth=joe@example.com smtp.mailfrom=\"; spf=pass (\"@example.com policy.iprev=2001:db8::1 header.i=@example.com", f.value());
+}
+
+test "builder: a local part that is a dot-atom stays bare, else it alone is quoted" {
+    var b = try authres.Builder.init(gpa, "mx.example");
+    defer b.deinit();
+    try b.add(.{ .method = "x", .result = "pass", .properties = &.{
+        .{ .type = "a", .name = "a", .value = "a=b/c?d+e@example.com" },
+        .{ .type = "a", .name = "b", .value = "a..b@example.com" },
+        .{ .type = "a", .name = "c", .value = "x@y@example.com" },
+    } });
+    try expectBuilt("Authentication-Results: mx.example;\r\n" ++
+        "\tx=pass a.a=a=b/c?d+e@example.com a.b=\"a..b\"@example.com\r\n" ++
+        "\ta.c=\"x@y\"@example.com\r\n", &b);
+}
+
+test "builder: no line over 998 octets" {
+    const quotes: [512]u8 = @splat('"');
+    try testing.expectError(error.InvalidAuthservId, authres.Builder.init(gpa, &quotes));
+    var b = try authres.Builder.init(gpa, quotes[0..400]);
+    defer b.deinit();
+    const property: authres.Property = .{ .type = "header", .name = "i", .value = quotes[0..492] ++ "a" };
+    try testing.expectError(error.InvalidEntry, b.add(.{ .method = "x", .result = "pass", .properties = &.{.{ .type = "header", .name = "i", .value = quotes[0..492] ++ "aa" }} }));
+    try testing.expectError(error.InvalidEntry, b.add(.{ .method = "x", .result = "pass", .reason = &quotes }));
+    try b.add(.{ .method = "x", .result = "pass", .reason = quotes[0..493], .properties = &.{property} });
+    // the signer's own text is left out when it cannot be carried
+    try b.addDkim(&.{.{ .status = .pass, .reason = .none, .header_index = 0, .domain = "example.net", .identity = &quotes }});
+    var f = try b.finish();
+    defer f.deinit();
+    var lines = std.mem.splitSequence(u8, f.field, "\r\n");
+    var longest: usize = 0;
+    while (lines.next()) |line| longest = @max(longest, line.len);
+    try testing.expectEqual(@as(usize, 998), longest);
+    try testing.expect(std.mem.find(u8, f.field, "header.d=example.net") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.field, "header.i="));
+}
+
+test "builder: arc with the address of the client" {
+    var b = try authres.Builder.init(gpa, "mx.example");
+    defer b.deinit();
+    var r: mailauth.arc.Result = .{ .status = .pass, .reason = .valid, .arena = .init(gpa) };
+    defer r.deinit();
+    try b.addArc(&r, .{ .v4 = .{ 192, 0, 2, 1 } });
+    try b.addArc(&r, .{ .v6 = .{ 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } });
+    try b.addArc(&r, null);
+    try expectBuilt("Authentication-Results: mx.example;\r\n" ++
+        "\tarc=pass smtp.remote-ip=192.0.2.1;\r\n" ++
+        "\tarc=pass smtp.remote-ip=\"2001:db8::1\";\r\n" ++
+        "\tarc=pass\r\n", &b);
 }
 
 test "builder: results of the checks" {

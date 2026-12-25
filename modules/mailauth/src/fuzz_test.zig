@@ -90,7 +90,7 @@ const Zone = struct {
             }
             return if (h % 2 == 0) .no_such_name else .no_data;
         }
-        const n = (h >> 8) % 13;
+        const n: usize = @intCast((h >> 8) % 13);
         if (n == 0) return if (h % 2 == 0) .no_such_name else .no_data;
         for (0..n) |i| {
             const byte: u8 = @truncate((h >> 16) +% i);
@@ -250,7 +250,10 @@ pub fn fuzzAuthres(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     };
     defer p.deinit();
     mark(.field_read);
-    if (names.eql(p.authserv_id, "mx.example") != (claim == .ours)) return error.ClaimDiffers;
+    // ours: our name, or an id that a reader may cut short (no token, no quoted string)
+    const ours = names.eql(p.authserv_id, "mx.example");
+    if (ours and claim != .ours) return error.ClaimDiffers;
+    if (!ours and claim == .ours and std.mem.findAny(u8, p.authserv_id, "()<>@,;:\\\"/[]?=") == null) return error.ClaimDiffers;
     if (claim == .ours) mark(.field_ours);
 
     var b = authres.Builder.init(gpa, p.authserv_id) catch |err| switch (err) {

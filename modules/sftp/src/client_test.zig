@@ -430,6 +430,73 @@ test "a listing whose packets are empty ends" {
     try c.closeDir(&dir);
 }
 
+test "a listing of nothing but dots ends, and does not go on for ever" {
+    var rb: [4096]u8 = undefined;
+    var server: Server = .init(gpa, &rb);
+    defer server.deinit();
+    try server.put("a", "", 0o100644);
+    try server.put(".", "", 0o040755);
+    var c: Client = try .init(gpa, &server.reader, server.writer(), .{});
+    defer c.deinit();
+    // Two such packets are what `.` and `..` can take, one name a packet.
+    server.dots_first = 2;
+    var dir = try c.openDir(".");
+    try testing.expectEqualStrings("a", (try c.readDir(&dir)).?.name);
+    try testing.expectEqual(null, try c.readDir(&dir));
+    try c.closeDir(&dir);
+    // A third one is no listing any more.
+    server.dots_first = 1000;
+    var endless = try c.openDir(".");
+    const before = server.served.get(.readdir);
+    try testing.expectError(error.UnexpectedAnswer, c.readDir(&endless));
+    try testing.expectEqual(before + 3, server.served.get(.readdir));
+    try testing.expectError(error.UnexpectedAnswer, c.readDir(&endless));
+    try testing.expectEqual(before + 3, server.served.get(.readdir));
+    try c.closeDir(&endless);
+    try testing.expectEqual(@as(usize, 0), server.openHandles());
+}
+
+test "a batch of names that did not arrive is not passed over" {
+    var rb: [4096]u8 = undefined;
+    var server: Server = .init(gpa, &.{});
+    defer server.deinit();
+    try server.put("first", "", 0o100644);
+    try server.put("second", "", 0o100644);
+    try server.put(".", "", 0o040755);
+    server.names_at_once = 1;
+    var mute: Mute = .{ .server = &server, .reader = .{ .vtable = &.{ .stream = Mute.stream }, .buffer = &rb, .seek = 0, .end = 0 } };
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var c: Client = try .init(failing.allocator(), &mute.reader, server.writer(), .{});
+    defer c.deinit();
+
+    var dir = try c.openDir(".");
+    mute.failing = true;
+    try testing.expectError(error.ReadFailed, c.readDir(&dir));
+    mute.failing = false;
+    try testing.expectError(error.ReadFailed, c.readDir(&dir));
+    try c.closeDir(&dir);
+
+    // Every allocation of the first `readDir` in turn.
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var listing = try c.openDir(".");
+        defer c.closeDir(&listing) catch {};
+        failing.fail_index = failing.alloc_index + n;
+        failing.resize_fail_index = failing.resize_index + n;
+        const got = c.readDir(&listing);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (got) |entry| {
+            try testing.expectEqualStrings("first", entry.?.name);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectError(error.OutOfMemory, c.readDir(&listing));
+        }
+    }
+    try testing.expect(n != 0);
+}
+
 test "makePath makes what is missing and minds what is there" {
     var rb: [4096]u8 = undefined;
     var server: Server = .init(gpa, &rb);
