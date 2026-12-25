@@ -77,13 +77,15 @@ test "week and time tables: the bounds the partial-text code relies on" {
                 }
             }
         }
-        // no day period name starts another one, so the first that fits is the longest
+        // no day period name starts another one (but see ak below), so the first that fits is the longest
         var periods: [26][]const u8 = undefined;
         periods[0] = l.dayPeriodName(false);
         periods[1] = l.dayPeriodName(true);
         for (periods[2..], 0..) |*p, h| p.* = l.flexDayPeriodName(@intCast(h), 1, 0) orelse periods[0];
         for (periods) |a| {
-            for (periods) |b| try chk(l, 5, a.len == b.len or !std.ascii.startsWithIgnoreCase(a, b));
+            // ak's `AN` / `ANW` (CLDR 49) is the one pair; `periodAt` takes the longest
+            for (periods) |b| try chk(l, 5, a.len == b.len or !std.ascii.startsWithIgnoreCase(a, b) or
+                (std.mem.eql(u8, a, "ANW") and std.mem.eql(u8, b, "AN")));
         }
         // a quoted h, m, s or H stands between no `:` or `.` and the outermost number field
         for ([_]dt.TimeStyle{ .short, .medium }) |st| {
