@@ -1767,13 +1767,19 @@ fn streamlocalClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.pro
     var conn = try ssh.connection.Connection.init(&t, gpa);
     defer conn.deinit();
 
-    const sock = try gpa.print("{s}/{s}", .{ dir, if (direct) "cecho.sock" else "cfwd.sock" });
+    // Relative to the repository, where the tool runs: the whole path is over
+    // the 107 octets of a socket address in a worktree.
+    const sock = try gpa.print(".zig-cache/{s}/{s}", .{ std.fs.path.basename(dir), if (direct) "cecho.sock" else "cfwd.sock" });
     defer gpa.free(sock);
     var peer: UnixPeer = .{ .io = io, .path = sock, .mode = if (direct) .echo else .connect };
     if (direct) {
         const th = try std.Thread.spawn(.{}, UnixPeer.run, .{&peer});
         defer th.join();
         while (!peer.ready.load(.acquire)) try io.sleep(.fromMilliseconds(10), .awake);
+        if (peer.err) |e| {
+            std.debug.print("direct-streamlocal: our own listener at {s}: {t}\n", .{ sock, e });
+            return false;
+        }
         const ch = try conn.openDirectStreamlocal("/w/cecho.sock", .{});
         defer ch.deinit();
         try ch.writeData("unix-ping");
