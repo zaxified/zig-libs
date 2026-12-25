@@ -11507,7 +11507,7 @@ const EarlyAnswerPeer = struct {
             var wbuf: [256]u8 = undefined;
             var sw = s.writer(p.io, &wbuf);
             var head_buf: [1024]u8 = undefined;
-            _ = h1.readHead(&sr.interface, &head_buf) catch return;
+            _ = h1.readHead(&sr.interface, &head_buf) catch continue; // dropped before its head was flushed
             sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch return;
             sw.interface.flush() catch return;
             var at: usize = 0;
@@ -11541,8 +11541,11 @@ test "upload: a short body fails finish, an overrun fails the writer, neither co
             defer listener.deinit(io);
             var peer: EarlyAnswerPeer = .{ .io = io, .listener = &listener };
             const thread = try std.Thread.spawn(.{}, EarlyAnswerPeer.run, .{&peer});
-            defer thread.join();
-            defer peer.release();
+            var joined = false;
+            defer if (!joined) {
+                peer.release();
+                thread.join();
+            };
             var url_buf: [64]u8 = undefined;
             const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
             var client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 3000 });
@@ -11572,6 +11575,7 @@ test "upload: a short body fails finish, an overrun fails the writer, neither co
             client.deinit();
             client = Client.init(io, testing.allocator, .{});
             thread.join();
+            joined = true;
             // The declared length is a ceiling for what reaches the wire.
             try testing.expect(peer.after_len[0] <= 3);
         }
