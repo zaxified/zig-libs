@@ -76,6 +76,21 @@ const status = try resilience.run(&op, .{
 });
 ```
 
+`Fetch` is a `GET`. A retry policy repeats every error by default, `error.RequestLost`
+included, so a request that is not idempotent (a `POST`) needs a `retryable`
+that accepts only failures from before the request could be sent, and
+`.follow_redirects = false`, or a later hop's failure looks like one of those:
+
+```zig
+fn beforeTheRequest(err: anyerror) bool {
+    return switch (err) {
+        error.UnknownHostName, error.ConnectFailed, error.TlsFailed => true,
+        else => false,
+    };
+}
+// .retry = .{ .max_attempts = 3, .retryable = &beforeTheRequest },
+```
+
 A bare "fn ptr + ctx" pair works via the adapter:
 `resilience.run(resilience.operation(&state, doFetch), policy)`.
 
