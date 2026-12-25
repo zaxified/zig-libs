@@ -23,7 +23,7 @@ Design + threat notes for auditors. Usage: see ./README.md. Attribution/provenan
 
 ## Compared with
 
-Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date. Claims about this module were checked with `rg` over `src/`. Competitor feature claims are *(inferred)* from prior knowledge of their public docs; none of their source was read.
+Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date. Go `crypto/x509` parser (master) and golang/go 97fc06af0 re-read 2026-12-25 for DER strictness. Claims about this module were checked with `rg` over `src/`. Competitor feature claims are *(inferred)* from prior knowledge of their public docs; none of their source was read.
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
@@ -92,7 +92,16 @@ That decision requires, per RFC 5280 — and `verifyChain` implements all of it:
   valid_policy_tree as RFC 9618's graph; `policy.decode`'s duplicate-policy check is
   linear in the certificate's policy count (a hash set in the check's arena).
 - Extension hygiene — no repeated extension, no critical one this module does
-  not act on (`extensions.checkHygiene`).
+  not act on, and no bytes after the value of keyUsage, basicConstraints,
+  subjectAltName or extKeyUsage; a nameConstraints value is well formed
+  (`extensions.checkHygiene`, `parseNameConstraints`).
+- Strict AlgorithmIdentifier: an OID and at most one parameters element. PKCS#1
+  v1.5 RSA and ECDSA signature algorithms take NULL or absent parameters, as
+  Go's `crypto/x509` (ECDSA NULL: golang/go 97fc06af0); anything else is
+  `CertificateSignatureAlgorithmUnsupported`.
+- Distrust: `Options.distrusted_spki` (SHA-256 of the SubjectPublicKeyInfo)
+  removes intermediates and anchors from the search, so another path, e.g. a
+  cross-signed one, can still be found. The leaf is not checked against it.
 - Readers for consumers that pick a chain by its certificates: `chain.certValidity`,
   `chain.certAuthorityKeyId`, `names.nameAttribute`. `names.parseIp4`/`parseIp6` are `netaddr`'s functions.
 - `extensions.zig` covers the fields listed in README.md; `authorityKeyIdentifier`'s
@@ -577,4 +586,6 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 ## Backlog / deferred
 
-None open.
+- **Composite ML-DSA signatures and keys (RFC 10073, 2026-11).** `algorithm.zig` names ML-DSA and SLH-DSA
+  only, so a certificate with a composite OID is refused. Add the composite OIDs here and in `keycodec` once a
+  reference implementation (OpenSSL or Go) ships them, so there is something to test against. Size: large.

@@ -439,7 +439,7 @@ pub const module_list = [_]Module{
     .{ .name = "opaque", .libs = &.{"crypto"}, .deps = &.{ "voprf", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "bulletproofs", .libs = &.{"crypto"}, .deps = &.{"ct25519"}, .test_deps = &.{"testkit"} },
     .{ .name = "xmss", .libs = &.{"crypto"}, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "minisign", .libs = &.{"crypto"}, .deps = &.{ "entropy", "b64ct", "wipealloc" }, .heavy = true, .test_deps = &.{"testkit"} },
+    .{ .name = "minisign", .libs = &.{"crypto"}, .deps = &.{ "entropy", "b64ct", "wipealloc", "slhdsa" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "otp", .libs = &.{"crypto"}, .deps = &.{"base32"}, .test_deps = &.{"testkit"} },
     .{ .name = "ctap2pin", .libs = &.{"crypto"}, .deps = &.{"p256"}, .test_deps = &.{"testkit"} },
     .{ .name = "ctap2", .libs = &.{"crypto"}, .deps = &.{ "cbor", "ctap2pin", "unitext" }, .test_deps = &.{ "testkit", "webauthn" } },
