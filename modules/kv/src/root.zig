@@ -740,6 +740,12 @@ fn keyLess(a: []const u8, b: []const u8) bool {
 /// `kvtree` recycles a page only after every reader of it is gone), and a
 /// file truncated BELOW a lent run by someone else is a SIGBUS on the next
 /// touch -- the store's lock is what keeps other writers out.
+///
+/// **Cancelation.** A cancel of the calling task (`Future.cancel`,
+/// `Group.cancel`, a time limit) does not interrupt an operation of this
+/// backend: each runs with cancelation blocked, and the request stays pending
+/// for the task's next cancelation point. Without that, a canceled `put` failed
+/// its write and poisoned the `Db` for every user of it.
 pub const FsStorage = FsStorageCapacity(default_max_handles);
 
 /// The smallest mapping `FsStorage.initMmap` makes of a file: virtual
@@ -870,6 +876,8 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
         }
 
         fn remapFor(self: *Self, h: Storage.Handle, end: u64, len: usize, off: u64) Storage.Error!?Storage.Ref {
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             const file = try self.fileOf(h);
             const m = &self.maps[h];
             // Under the lock `vTruncate` takes: a length read before a cut
@@ -919,12 +927,18 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
                 error.InputOutput => error.InputOutput,
                 error.IsDir => error.IsDir,
                 error.OutOfMemory => error.OutOfMemory,
+                // No entry below lets an `Io` cancel it (see the doc comment),
+                // so this comes only from an `Io` that ignores the protection:
+                // a failed operation like any other.
+                error.Canceled => error.Unexpected,
                 else => error.Unexpected,
             };
         }
 
         fn vOpen(ctx: *anyopaque, path: []const u8, mode: Storage.OpenMode) Storage.Error!Storage.Handle {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             // Held across the open itself: the slot must stay ours until the
             // file is in it (opens are rare next to reads and writes).
             self.table_lock.lockUncancelable(self.io);
@@ -961,16 +975,22 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 
         fn vSize(ctx: *anyopaque, h: Storage.Handle) Storage.Error!u64 {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             return (try self.fileOf(h)).length(self.io) catch |e| mapErr(e);
         }
 
         fn vPread(ctx: *anyopaque, h: Storage.Handle, buf: []u8, off: u64) Storage.Error!usize {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             return (try self.fileOf(h)).readPositionalAll(self.io, buf, off) catch |e| mapErr(e);
         }
 
         fn vWriteAll(ctx: *anyopaque, h: Storage.Handle, bytes: []const u8, off: u64) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             const file = try self.fileOf(h);
             if (self.read_only[h]) return error.AccessDenied;
             file.writePositionalAll(self.io, bytes, off) catch |e| return mapErr(e);
@@ -979,11 +999,15 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 
         fn vSync(ctx: *anyopaque, h: Storage.Handle) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             (try self.fileOf(h)).sync(self.io) catch |e| return mapErr(e);
         }
 
         fn vTruncate(ctx: *anyopaque, h: Storage.Handle, len: u64) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             const file = try self.fileOf(h);
             if (self.read_only[h]) return error.AccessDenied;
             if (!self.mmap_reads) return file.setLength(self.io, len) catch |e| mapErr(e);
@@ -1026,6 +1050,8 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
         /// `sync`.
         fn vSyncData(ctx: *anyopaque, h: Storage.Handle) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             const file = try self.fileOf(h);
             const fd = file.handle;
             while (true) {
@@ -1058,16 +1084,22 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 
         fn vRename(ctx: *anyopaque, old_path: []const u8, new_path: []const u8) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             std.Io.Dir.rename(self.dir, old_path, self.dir, new_path, self.io) catch |e| return mapErr(e);
         }
 
         fn vDelete(ctx: *anyopaque, path: []const u8) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             self.dir.deleteFile(self.io, path) catch |e| return mapErr(e);
         }
 
         fn vSyncDir(ctx: *anyopaque) Storage.Error!void {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             // `dir` may have been opened O_PATH (std's default for non-iterable
             // dir handles), which cannot be fsync'd — re-open "." as a real
             // handle (`iterate = true` forces a non-O_PATH fd) just for the sync.
@@ -1079,6 +1111,8 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
 
         fn vList(ctx: *anyopaque, gpa: Allocator, prefix: []const u8) Storage.Error!?Storage.Listing {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             // `dir` may be an O_PATH handle, which cannot be read (see `vSyncDir`).
             const d = self.dir.openDir(self.io, ".", .{ .iterate = true }) catch |e| return mapErr(e);
             defer d.close(self.io);
@@ -1117,12 +1151,16 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
         /// instead of parking the thread inside a library call forever.
         fn vTryLockExclusive(ctx: *anyopaque, h: Storage.Handle) Storage.Error!bool {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             return (try self.fileOf(h)).tryLock(self.io, .exclusive) catch |e| mapErr(e);
         }
 
         /// `flock(fd, LOCK_SH | LOCK_NB)`, the shared sibling of the above.
         fn vTryLockShared(ctx: *anyopaque, h: Storage.Handle) Storage.Error!bool {
             const self = cast(ctx);
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
             return (try self.fileOf(h)).tryLock(self.io, .shared) catch |e| mapErr(e);
         }
     };
@@ -5970,6 +6008,71 @@ test "concurrent puts from two threads (coarse lock smoke test)" {
     try testing.expectEqual(@as(usize, 100), db.count());
     try expectGet(&db, "a-49", "v");
     try expectGet(&db, "b-0", "v");
+}
+
+/// Runs `body(args)` in a task with a pending cancel request and checks that
+/// the request is still pending when it returns.
+fn inCanceledTask(comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) anyerror!void {
+            const io = testing.io;
+            while (true) io.sleep(.fromSeconds(1), .awake) catch break;
+            io.recancel();
+            try @call(.auto, body, a);
+            try testing.expectError(error.Canceled, io.checkCancel());
+        }
+    };
+    var task = try testing.io.concurrent(Task.run, .{args});
+    try task.cancel(testing.io);
+}
+
+fn canceledStoreOps(fs: *FsStorage) !void {
+    const gpa = testing.allocator;
+    const opts: Options = .{ .max_file_size = 96, .preallocate = 64 };
+    var db = try Db.open(gpa, fs.storage(), "c.kv", opts);
+    {
+        errdefer db.close();
+        try db.put("a", "1");
+        try db.put("a", "2");
+        try db.put("b", "a value long enough to roll the data file over");
+        try db.put("c", "and another one of the same length as the last");
+        try db.delete("b");
+        try db.sync();
+        try expectGet(&db, "a", "2");
+        const stats = try db.fileStats(gpa);
+        defer gpa.free(stats);
+        try testing.expect(stats.len > 1); // several files: merge has work
+        if (try db.mergePlan(gpa, .{})) |ids| {
+            defer gpa.free(ids);
+            try db.merge(ids);
+        }
+        try db.compact();
+        try db.put("d", "4");
+        var reader_fs = FsStorage.init(fs.io, fs.dir);
+        var reader = try Db.open(gpa, reader_fs.storage(), "c.kv", .{ .read_only = true });
+        defer reader.close();
+        try expectGet(&reader, "d", "4");
+    }
+    db.close();
+    db = try Db.open(gpa, fs.storage(), "c.kv", opts);
+    defer db.close();
+    try expectGet(&db, "a", "2");
+    try expectGet(&db, "b", null);
+    try expectGet(&db, "d", "4");
+}
+
+test "FsStorage: a pending cancel interrupts no operation and poisons nothing" {
+    for ([_]bool{ false, true }) |mmap| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var fs = if (mmap) FsStorage.initMmap(testing.io, tmp.dir) else FsStorage.init(testing.io, tmp.dir);
+        try inCanceledTask(canceledStoreOps, .{&fs});
+        // The store is as good as before for everyone else.
+        var db = try Db.open(testing.allocator, fs.storage(), "c.kv", .{});
+        defer db.close();
+        try db.put("e", "5");
+        try expectGet(&db, "e", "5");
+    }
 }
 
 test "real filesystem (FsStorage): persistence + compaction round-trip" {
