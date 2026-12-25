@@ -202,6 +202,14 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             t.due = null;
         }
 
+        /// The frames since some time went where nobody read them: what was received is reported again, at once.
+        pub fn owe(t: *Self) void {
+            if (t.largest == null) return;
+            t.pending = true;
+            t.at_once = true;
+            t.due = null;
+        }
+
         /// Writes the ACK frame; null when nothing was received or not even one range fits into `buf`.
         /// Ranges the peer knows to be acknowledged are left out, and the oldest if there is no room.
         /// The ACK stays owed until `sent`.

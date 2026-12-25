@@ -66,7 +66,7 @@ test "routes: rows come and go in any order, against a list" {
         }
     }
     while (list.pop()) |x| t.remove(x.hash, x.ref);
-    for (t.places) |p| try testing.expectEqual(@as(u29, std.math.maxInt(u29)), p.ref.slot);
+    for (t.places) |p| try testing.expectEqual(@as(u28, std.math.maxInt(u28)), p.ref.slot);
 }
 
 test "routes: a quarter is free, and coming and going does not wear it out" {

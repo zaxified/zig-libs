@@ -15,6 +15,8 @@ const connection = @import("../connection.zig");
 const endpoint = @import("../endpoint.zig");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const Row = @import("../endpoint_routes.zig").Row;
+const paths = @import("../connection_paths.zig");
 const Endpoint = endpoint.Endpoint;
 const Connection = connection.Connection;
 const Address = quic.Address;
@@ -52,6 +54,8 @@ pub const Options = struct {
     steered: bool = true,
     /// Tickets, resumption and 0-RTT.
     early: bool = false,
+    /// About so often the NAT of one client gets another port or host. A client needs a `keep_alive_ms` then.
+    rebind: u64 = 0,
     allocators: [2]?std.mem.Allocator = .{ null, null },
 };
 
@@ -68,6 +72,8 @@ pub const Job = struct {
     stay: bool = false,
     /// Uses the token of an earlier connection, if there is one.
     token: bool = false,
+    /// A key share that makes the ClientHello longer than one datagram.
+    wide: bool = false,
 };
 
 pub const End = enum { running, done, refused, bad_token, reset, idle, no_handshake, version, peer, local, no_memory };
@@ -330,6 +336,8 @@ pub const Worker = struct {
 
 pub const Host = struct {
     address: Address,
+    /// What others see of `address`.
+    outside: Address,
     workers: []Worker,
     /// Of the last connection, for the next one.
     token: [connection.max_token]u8 = undefined,
@@ -385,6 +393,8 @@ pub const Town = struct {
     batches: usize = 0,
     hops: usize = 0,
     sockets_full: usize = 0,
+    rebinds: usize = 0,
+    rebind_at: ?u64 = null,
     lost: usize = 0,
     /// Octets that went to an address nobody has.
     into_nothing: usize = 0,
@@ -399,8 +409,12 @@ pub const Town = struct {
         errdefer gpa.free(workers);
         t.* = .{ .gpa = gpa, .o = o, .world = world, .prng = .init(o.seed *% 0x9e3779b97f4a7c15), .random = undefined, .hosts = hosts, .workers = workers };
         t.random = t.prng.random();
-        hosts[0] = .{ .address = api.address(1, 443), .workers = workers[0..o.workers] };
-        for (hosts[1..], 0..) |*h, i| h.* = .{ .address = api.address(@intCast(100 + i), 50_000), .workers = workers[o.workers + i ..][0..1] };
+        if (o.rebind != 0) t.rebind_at = t.now + t.random.uintLessThan(u64, 2 * o.rebind);
+        hosts[0] = .{ .address = api.address(1, 443), .outside = api.address(1, 443), .workers = workers[0..o.workers] };
+        for (hosts[1..], 0..) |*h, i| {
+            const a = api.address(@intCast(100 + i), 50_000);
+            h.* = .{ .address = a, .outside = a, .workers = workers[o.workers + i ..][0..1] };
+        }
         var made: usize = 0;
         errdefer for (workers[0..made]) |*w| w.close();
         const mask = t.random.int(u8);
@@ -451,16 +465,19 @@ pub const Town = struct {
     // ── the air ─────────────────────────────────────────────────────────
 
     pub fn send(t: *Town, x: *const connection.Transmit, bytes: []const u8) !void {
+        const from = for (t.hosts) |*h| {
+            if (h.address.eql(&x.local)) break h.outside;
+        } else x.local;
         var at: usize = 0;
         while (at < bytes.len) : (at += x.segment_size) {
             const part = bytes[at..@min(bytes.len, at + x.segment_size)];
-            if (t.tap) |f| f(t, x.local, x.remote, part);
+            if (t.tap) |f| f(t, from, x.remote, part);
             if (t.chance(t.o.loss)) {
                 t.lost += 1;
                 continue;
             }
-            try t.put(x.local, x.remote, x.ecn, part);
-            if (t.chance(t.o.dup)) try t.put(x.local, x.remote, x.ecn, part);
+            try t.put(from, x.remote, x.ecn, part);
+            if (t.chance(t.o.dup)) try t.put(from, x.remote, x.ecn, part);
         }
     }
 
@@ -486,8 +503,18 @@ pub const Town = struct {
     }
 
     fn hostAt(t: *Town, a: Address) ?*Host {
-        for (t.hosts) |*h| if (h.address.eql(&a)) return h;
+        for (t.hosts) |*h| if (h.outside.eql(&a)) return h;
         return null;
+    }
+
+    /// The NAT of client `k` forgets it. What was on the way to the address before goes into nothing.
+    pub fn rebind(t: *Town, k: usize, kind: enum { port, host }) void {
+        const a = &t.hosts[1 + k].outside;
+        switch (kind) {
+            .port => a.ip4.port +%= 7,
+            .host => a.ip4.bytes[2] +%= 1,
+        }
+        t.rebinds += 1;
     }
 
     /// As the kernel chooses among sockets that share a port: by the first octet of the connection ID,
@@ -504,6 +531,10 @@ pub const Town = struct {
 
     /// What has arrived by now, in batches, then every worker's turns.
     pub fn settle(t: *Town) !void {
+        if (t.rebind_at) |at| if (at <= t.now) {
+            t.rebind(t.random.uintLessThan(usize, t.hosts.len - 1), if (t.random.uintLessThan(u8, 3) == 0) .host else .port);
+            t.rebind_at = t.now + 1 + t.random.uintLessThan(u64, 2 * t.o.rebind);
+        };
         while (t.air.peek()) |f| {
             if (f.at > t.now) break;
             const first = t.air.pop().?;
@@ -534,7 +565,7 @@ pub const Town = struct {
                 }
             }
             t.batches += @intFromBool(n > 1);
-            var batch: endpoint.Batch = .{ .local = first.to, .remote = first.from, .ecn = first.ecn, .bytes = buf[0..len], .segment_size = if (n == 1) 0 else first.bytes.len };
+            var batch: endpoint.Batch = .{ .local = h.address, .remote = first.from, .ecn = first.ecn, .bytes = buf[0..len], .segment_size = if (n == 1) 0 else first.bytes.len };
             try t.receive(t.steer(h, first.from, first.bytes), &batch, false);
         }
         for (t.workers) |*w| try w.turns();
@@ -561,6 +592,7 @@ pub const Town = struct {
             const x = if (w.e.blocked) w.full_until else w.e.nextTimeout() orelse continue;
             at = @min(x, at orelse x);
         }
+        if (t.rebind_at) |x| at = @min(x, at orelse return null);
         return at;
     }
 
@@ -606,8 +638,8 @@ pub const Town = struct {
             .entropy = &held.entropy,
             .session_cache = if (t.o.early) &t.world.cache else null,
             .early_data = t.o.early,
-            .key_share_groups = &.{.x25519},
-            .groups = &.{ .x25519, .secp256r1 },
+            .key_share_groups = if (job.wide) &.{ .x25519_ml_kem768, .x25519 } else &.{.x25519},
+            .groups = if (job.wide) &.{ .x25519_ml_kem768, .x25519, .secp256r1 } else &.{ .x25519, .secp256r1 },
         };
         const number: u32 = @intCast(t.ends.items.len);
         try t.ends.append(t.gpa, .running);
@@ -669,6 +701,15 @@ pub fn audit(e: *Endpoint) !void {
             // One that was retired in the packet that ended the connection stays until `release`.
             const rows_own = @popCount(x.rows & 0xf);
             if (rows_own < own or (rows_own != own and !c.isOver())) return error.ConnectionIdTooMany;
+        }
+        // A reset of the peer finds this connection, or one that has the same token and address.
+        for ([_]bool{ false, true }) |before| {
+            const has = x.rows >> @as(u3, if (before) @backingInt(Row.reset_before) else @backingInt(Row.reset)) & 1 != 0;
+            const from = paths.resetSource(c, before) orelse {
+                if (has) return error.ResetOfNobody;
+                continue;
+            };
+            if (e.findReset(e.routes.ofReset(from.token, from.remote), from.token, from.remote) == null) return error.LostReset;
         }
     }
     if (used != e.used or used != s.connections) return error.WrongUsed;

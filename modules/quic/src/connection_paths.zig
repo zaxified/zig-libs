@@ -79,6 +79,8 @@ pub const Side = struct {
     next: u8 = 0,
     /// Round trip and window of the fallback, if the peer's IP address is another one now.
     recovery: recovery_path.Path = undefined,
+    /// The packet numbers from which on nothing went to the fallback.
+    sent_since: [3]u62 = @splat(0),
 
     fn find(s: *Side, remote: *const Address) ?u8 {
         for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
@@ -125,6 +127,23 @@ pub fn isFallback(c: *const Connection, remote: *const Address) bool {
     return s.slots[s.fallback orelse return false].?.remote.eql(remote);
 }
 
+/// Where a stateless reset of the peer may come from, and what it ends with.
+pub const Source = struct { token: *const [16]u8, remote: *const Address };
+
+/// Of the address in use, or of the one before while the connection may go back there. Null: there is
+/// none, or the peer gave no token for the connection ID that goes with it.
+pub fn resetSource(c: *Connection, before: bool) ?Source {
+    const seq, const remote: *const Address = if (before) blk: {
+        const s = c.side_paths orelse return null;
+        const p = &s.slots[s.fallback orelse return null].?;
+        break :blk .{ p.theirs, &p.remote };
+    } else .{ inUse(c), &c.path.remote };
+    for (&c.remote_ids.slots) |*r| if (r.used and r.seq == seq) {
+        return .{ .token = if (r.token) |*t| t else return null, .remote = remote };
+    };
+    return null;
+}
+
 /// Server: a Handshake packet came, from the path in use or from `from`. Only who read our Initial can
 /// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and the address if it is
 /// the one they went to. A packet that somebody on the way copied proves nothing of the host it is sent
@@ -145,7 +164,7 @@ pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void
 }
 
 /// The path the connection began on. During the handshake it is the one in use, or the one to go back to.
-fn origin(c: *Connection) ?*Path {
+pub fn origin(c: *Connection) ?*Path {
     if (c.path.began) return &c.path;
     const s = c.side_paths orelse return null;
     const p = &s.slots[s.fallback orelse return null].?;
@@ -387,13 +406,19 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
         const i = freeSlot(c, s.?);
         s.?.slots[i] = before;
         s.?.fallback = i;
+        s.?.sent_since = c.recovery.numbers();
     } else {
         giveUp(c, before.theirs);
         freeIfEmpty(c);
     }
+    // Or somebody who copies packets from ever new addresses would keep us from the peer for ever.
+    const end = if (!keep and c.side_paths != null and c.side_paths.?.fallback != null) c.validation.ends_at else null;
     c.stats.paths_followed += 1;
     changed(c);
     begin(c);
+    if (end) |t| if (c.validation.ends_at) |*x| {
+        x.* = @min(x.*, t);
+    };
     return true;
 }
 
@@ -406,6 +431,12 @@ fn back(c: *Connection) void {
     s.slots[i] = null;
     s.fallback = null;
     _ = c.remote_ids.use(c.path.theirs);
+    // What went to the other address is due again at once. By the usual way it would be found lost only after an
+    // answer to something sent later, and somebody who copies that answer has us at the other address again.
+    c.recovery.dropFrom(c.now, s.sent_since, &Connection.Settled{ .c = c }) catch c.fail(.internal_error, null);
+    // And no ACK is ever sent again by itself. Without one the peer takes its packets for lost, and sends them
+    // again after a longer and longer time.
+    c.recovery.acknowledgeAgain();
     if (c.recovery.other != null) c.recovery.returnToPath(c.now);
     c.path.ask = false;
     giveUp(c, left);
@@ -485,6 +516,7 @@ fn succeeded(c: *Connection) void {
     c.stats.paths_validated += 1;
     c.notices.path_changed = true;
     if (c.side_paths) |s| {
+        if (s.fallback) |i| c.host_changed = !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
         freeIfEmpty(c);
         c.paths_changed +%= 1;

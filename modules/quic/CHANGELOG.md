@@ -7,9 +7,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 - **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a server follows a client whose address changes, in the handshake too, and
   proves the new address with PATH_CHALLENGE (RFC 9000 §8.2, §9). Until then it sends there at most three times what came
-  from there; a packet from the old address, or no answer, takes it back. Before, a datagram from another address was dropped, and the
+  from there; a packet from the old address, or no answer, takes it back, and what had gone elsewhere is sent again at once. Before, a datagram from another address was dropped, and the
   connection ended with its idle timeout. New: `Notice.path_changed`, `Closed.path_lost`, `Stats.paths_followed`,
   `paths_validated`, `paths_failed` and `paths_refused`. A switch over `Notice` or `Closed` needs the new members.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Endpoint`: a client is found from its new address too: a stateless reset of it counts from
+  the address in use and, while that is not proved, from the one before, each with its token; a client that proved another host
+  gets a new NEW_TOKEN token. The table of names has a row more for each connection of a server. A server no longer sends `disable_active_migration`.
 - **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake is not confirmed goes on probing, also after the first
   ACK of a Handshake packet (`recovery.Options.patient`), and a probe of the handshake carries one in 1-RTT. Without them a
   change of address right after the handshake could leave both ends waiting for each other.

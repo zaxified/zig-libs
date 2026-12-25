@@ -69,6 +69,9 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     const n: u32 = if (random.uintLessThan(u8, 40) == 0) 100 + random.uintLessThan(u32, 200) else 1 + random.uintLessThan(u32, 24);
     const streams: @FieldType(quic.connection.Config, "streams") = .{ .max_data = 60_000, .max_data_window = 120_000, .stream_data_bidi_local = 30_000, .stream_data_bidi_remote = 30_000, .send_stream_cap = 30_000, .send_conn_cap = 60_000 };
     const tight = random.uintLessThan(u8, 3) == 0;
+    // Its own dice, so that the towns stay what they were.
+    var more: std.Random.DefaultPrng = .init(~seed);
+    const rebind = Pick.of(more.random(), u64, &.{ 0, 0, 100 * ms, 700 * ms, 4000 * ms });
     try t.init(testing.allocator, w, .{
         .seed = seed,
         .workers = Pick.of(random, u8, &.{ 1, 1, 2, 3, 8 }),
@@ -86,7 +89,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         },
         .client = .{ .connection = undefined, .server = false, .max_connections = 400, .cid_len = Pick.of(random, u8, &.{ 8, 8, 9, 20 }), .unix_at_zero = 0 },
         .server_connection = .{ .streams = streams, .idle_timeout_ms = 20_000 },
-        .client_connection = .{ .streams = streams, .idle_timeout_ms = 20_000 },
+        .client_connection = .{ .streams = streams, .idle_timeout_ms = 20_000, .keep_alive_ms = if (rebind == 0) 0 else 1000 },
         .jitter = Pick.of(random, u64, &.{ 0, 0, 100_000, 5 * ms }),
         .loss = Pick.of(random, u16, &.{ 0, 0, 20, 100 }),
         .dup = Pick.of(random, u16, &.{ 0, 30 }),
@@ -94,6 +97,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         .full = Pick.of(random, u16, &.{ 0, 0, 50 }),
         .early = random.uintLessThan(u8, 3) == 0,
         .steered = random.uintLessThan(u8, 4) != 0,
+        .rebind = rebind,
     });
     defer t.deinit();
     for (0..n) |i| {
@@ -105,19 +109,22 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
             .rounds = 1 + random.uintLessThan(u8, 4),
             .version = if (random.uintLessThan(u8, 4) == 0) .v2 else .v1,
             .token = random.boolean(),
+            .wide = more.random().uintLessThan(u8, 3) == 0,
         });
     }
     try t.finish(300_000 * ms);
     sums.connections += n;
     for (std.enums.values(town.End)) |end| sums.ends[@backingInt(end)] += t.count(end);
     errdefer {
-        std.debug.print("{d} connections, tight {}, options {any}\n", .{ n, tight, .{ t.o.workers, t.o.clients, t.o.steered, t.o.loss, t.o.jitter, t.o.late, t.o.full, t.o.early } });
+        std.debug.print("{d} connections, tight {}, options {any}\n", .{ n, tight, .{ t.o.workers, t.o.clients, t.o.steered, t.o.loss, t.o.jitter, t.o.late, t.o.full, t.o.early, t.o.rebind } });
         for (std.enums.values(town.End)) |end| std.debug.print("{t} {d}  ", .{ end, t.count(end) });
         for (t.workers) |*x| std.debug.print("\n{any}", .{x.e.stats()});
         std.debug.print("\n", .{});
     }
-    if (t.count(.running) + t.count(.bad_token) + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
-    if (!tight and t.count(.done) != n and t.o.loss != 100) return error.NotAllDone;
+    // The token of a Retry names the port, and nobody follows a second Retry.
+    const moved = if (rebind == 0) 0 else t.count(.bad_token);
+    if (t.count(.running) + t.count(.bad_token) - moved + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
+    if (!tight and t.count(.done) + moved != n and t.o.loss != 100) return error.NotAllDone;
     for (t.workers) |*x| {
         const s = x.e.stats();
         if (s.connections != 0 or s.waiting != 0 or s.half_open.handshakes != 0 or s.half_open.octets != 0 or x.e.inUse() != 0) return error.SomethingLeft;
@@ -127,6 +134,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     }
     sums.mixed += t.mixed_batches;
     sums.full += t.sockets_full;
+    sums.rebinds += t.rebinds;
 }
 
 const Sums = struct {
@@ -142,6 +150,7 @@ const Sums = struct {
     junk: u64 = 0,
     mixed: u64 = 0,
     full: u64 = 0,
+    rebinds: u64 = 0,
 };
 
 test "endpoint: datagrams at another worker's socket are handed over, once" {

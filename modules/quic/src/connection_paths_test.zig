@@ -258,6 +258,60 @@ test "paths: who does not answer is asked again, and then the path before is tak
     }
 }
 
+test "paths: what went to an address that is given up goes to the one before at once" {
+    for ([_]Address{ port(1), host(0) }) |a| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const id = try request(d, 10);
+        try d.settle();
+        try say(d, a, &.{.ping}, 1200);
+        try testing.expect(at(s, a));
+        // A file, as much of it as three times what came from there, and none of it arrives.
+        const chunk: [2000]u8 = @splat('a');
+        try testing.expectEqual(chunk.len, try s.write(id, &chunk));
+        _ = try d.send(1);
+        d.lose(0);
+        try testing.expect(!s.streams.wantsWrite());
+        // One packet of the client from where it was, and all of it is on its way, before any answer.
+        try say(d, home, &.{.ping}, 0);
+        try testing.expect(at(s, home) and s.streams.wantsWrite());
+        _ = try d.send(1);
+        try d.deliver(0);
+        try testing.expectEqual(chunk.len, try read(d.client(), id));
+        try testing.expect(s.stats.packets_lost == 0);
+    }
+}
+
+test "paths: who sends copies from a new address each time gets no more time by it" {
+    for ([_]bool{ false, true }) |ports| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        const from = d.now;
+        // Nothing the server sends arrives. After three probe timeouts of a path nobody has measured it is back,
+        // whatever came until then.
+        var n: u16 = 0;
+        while (s.stats.paths_failed == 0) : (n += 1) {
+            try say(d, if (ports) port(1 + n) else host(@intCast(n)), &.{.ping}, 0);
+            try testing.expect(!at(s, home) and s.path.remote.eql(&(if (ports) port(1 + n) else host(@intCast(n)))));
+            _ = try d.send(1);
+            d.lose(0);
+            d.now = @min(d.now + 400 * ms, s.validation.ends_at.?);
+            s.handleTimeout(d.now);
+        }
+        try testing.expect(at(s, home) and d.now - from <= 3 * (999 + 25) * ms and n >= 7);
+        // And the next one has all of its time.
+        try say(d, port(100), &.{.ping}, 0);
+        try testing.expect(s.validation.ends_at.? >= d.now + 2990 * ms);
+        d.outside = port(100);
+        try d.wait(500 * ms);
+        try testing.expect(s.stats.paths_validated == 1 and at(s, port(100)));
+    }
+}
+
 test "paths: a spoofed address gets no more than three times what came from it" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();

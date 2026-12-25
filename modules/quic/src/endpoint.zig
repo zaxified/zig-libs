@@ -22,6 +22,7 @@ const tlsclient = @import("tlsclient");
 const types = @import("types.zig");
 const packet = @import("packet.zig");
 const connection = @import("connection.zig");
+const paths = @import("connection_paths.zig");
 const pool_mod = @import("pool.zig");
 const routes_mod = @import("endpoint_routes.zig");
 const answers = @import("endpoint_answers.zig");
@@ -336,9 +337,11 @@ const Slot = struct {
     half_open: bool = false,
     /// Which rows of the table it has, by `Row`, and their hashes.
     rows: u8 = 0,
-    hashes: [7]u32 = undefined,
+    hashes: [8]u32 = undefined,
     /// The connection ID of the peer whose reset token was looked at last.
     peer_seq: u64 = no_seq,
+    /// `Connection.paths_changed` as it was then.
+    paths_seen: u32 = 0,
     /// While `half_open`: what it holds.
     octets: i64 = 0,
 };
@@ -421,8 +424,8 @@ pub const Endpoint = struct {
         errdefer gpa.free(waiting);
         var timers: TimerHeap = try .init(gpa, n);
         errdefer timers.deinit(gpa);
-        // Its connection IDs, one row for how the client began, and one for the peer's reset token.
-        const each: usize = if (cfg.cid_len == 0) 2 else if (cfg.server) max_own + 2 else max_own + 1;
+        // Its connection IDs, how the client began, the reset token of the peer, and the same from the address before.
+        const each: usize = if (cfg.cid_len == 0) 2 else if (cfg.server) max_own + 3 else max_own + 1;
         e.* = .{
             .gpa = gpa,
             .count = .{ .child = gpa },
@@ -684,7 +687,9 @@ pub const Endpoint = struct {
             const name: *const Cid, const from: *const Address = switch (r.row) {
                 .first => blk: {
                     const c = e.slots[r.slot].c.?;
-                    break :blk .{ if (c.retry_scid) |*x| x else &c.original_dcid, &c.path.remote };
+                    // The address it began at. Once that is forgotten the hash alone speaks for it: the row
+                    // holds what comes late, and nothing in it is good for a connection that is this far.
+                    break :blk .{ if (c.retry_scid) |*x| x else &c.original_dcid, if (paths.origin(c)) |p| &p.remote else remote };
                 },
                 .waiting => .{ &e.waiting[r.slot].incoming.dcid, &e.waiting[r.slot].incoming.remote },
                 else => continue,
@@ -697,13 +702,12 @@ pub const Endpoint = struct {
 
     /// Through a keyed hash and then a comparison that takes the same time whatever differs (RFC 9000
     /// §10.3.1). Only from the address the connection talks to: a peer may name any token as its own.
-    fn findReset(e: *const Endpoint, hash: u32, token: *const [16]u8, remote: *const Address) ?u32 {
+    pub fn findReset(e: *const Endpoint, hash: u32, token: *const [16]u8, remote: *const Address) ?u32 {
         var it = e.routes.search(hash);
-        while (it.next()) |r| if (r.row == .reset) {
-            const c = e.slots[r.slot].c.?;
+        while (it.next()) |r| if (r.row == .reset or r.row == .reset_before) {
             keyedhash.countCompare();
-            const theirs = c.remote_ids.slots[c.remote_ids.current].token orelse continue;
-            if (std.crypto.timing_safe.eql([16]u8, theirs, token.*) and c.path.remote.eql(remote)) return r.slot;
+            const x = paths.resetSource(e.slots[r.slot].c.?, r.row == .reset_before) orelse continue;
+            if (std.crypto.timing_safe.eql([16]u8, x.token.*, token.*) and x.remote.eql(remote)) return r.slot;
         };
         return null;
     }
@@ -740,12 +744,12 @@ pub const Endpoint = struct {
     }
 
     fn bit(row: Row) u8 {
-        return @as(u8, 1) << @backingInt(row);
+        return @as(u8, 1) << @intCast(@backingInt(row));
     }
 
     fn addOwn(e: *Endpoint, i: u32, k: u2, cid: *const Cid) void {
         @memcpy(e.cidAt(i, k), cid.slice());
-        e.addRow(i, @fromBackingInt(@as(u3, k)), e.routes.ofCid(cid.slice()));
+        e.addRow(i, @fromBackingInt(@as(u4, k)), e.routes.ofCid(cid.slice()));
     }
 
     /// Connection IDs the connection wants or has done with, and the reset token of the peer's.
@@ -754,12 +758,12 @@ pub const Endpoint = struct {
         const c = s.c.?;
         requests: while (c.cidRequest()) |r| switch (r) {
             .retired => |cid| for (0..max_own) |k| {
-                const row: Row = @fromBackingInt(@as(u3, @intCast(k)));
+                const row: Row = @fromBackingInt(@as(u4, @intCast(k)));
                 if (s.rows & bit(row) != 0 and std.mem.eql(u8, e.cidAt(i, k), cid.slice())) e.removeRow(i, row);
             },
             .wanted => |n| for (0..n) |_| {
                 const k: u2 = for (0..max_own) |k| {
-                    if (s.rows & bit(@fromBackingInt(@as(u3, @intCast(k)))) == 0) break @intCast(k);
+                    if (s.rows & bit(@fromBackingInt(@as(u4, @intCast(k)))) == 0) break @intCast(k);
                 } else break :requests;
                 const cid = e.drawCid();
                 var token: [16]u8 = undefined;
@@ -770,14 +774,22 @@ pub const Endpoint = struct {
         };
         const theirs = &c.remote_ids.slots[c.remote_ids.current];
         const seq: u64 = if (theirs.token == null) no_seq else theirs.seq;
-        if (seq == s.peer_seq) return;
-        e.removeRow(i, .reset);
+        if (seq == s.peer_seq and c.paths_changed == s.paths_seen) return;
         s.peer_seq = seq;
-        const token = &(theirs.token orelse return);
-        const hash = e.routes.ofReset(token, &c.path.remote);
-        // A peer that gives several connections one token has one of them found by it, the one that had
-        // it first. Rows for all would be a chain as long as the peer likes.
-        if (e.findReset(hash, token, &c.path.remote) == null) e.addRow(i, .reset, hash);
+        s.paths_seen = c.paths_changed;
+        for ([_]Row{ .reset, .reset_before }) |row| e.removeRow(i, row);
+        for ([_]Row{ .reset, .reset_before }) |row| {
+            const x = paths.resetSource(c, row == .reset_before) orelse continue;
+            const hash = e.routes.ofReset(x.token, x.remote);
+            // A peer that gives several connections one token has one of them found by it, the one that had
+            // it first. Rows for all would be a chain as long as the peer likes.
+            if (e.findReset(hash, x.token, x.remote) == null) e.addRow(i, row, hash);
+        }
+        // A token names the host: the one the client has is no good for its next connection from here.
+        if (c.host_changed) {
+            c.host_changed = false;
+            e.giveToken(c);
+        }
     }
 
     fn tokenKeys(e: *const Endpoint) token_mod.Keys {
@@ -1128,7 +1140,7 @@ pub const Endpoint = struct {
 
     fn drop(e: *Endpoint, i: u32) void {
         const s = &e.slots[i];
-        for (0..s.hashes.len) |k| e.removeRow(i, @fromBackingInt(@as(u3, @intCast(k))));
+        for (0..s.hashes.len) |k| e.removeRow(i, @fromBackingInt(@as(u4, @intCast(k))));
         e.timers.remove(i);
         e.unlink(i);
         if (s.half_open) e.forgetLoad(s);
@@ -1160,6 +1172,8 @@ pub const Endpoint = struct {
         if (c.nextTimeout()) |t| if (t <= now) {
             const before = if (s.half_open) e.inUse() else 0;
             c.handleTimeout(now);
+            // It may have gone back to the address before, and its owner may hold it now.
+            e.identify(i);
             if (s.half_open) e.charge(i, before);
         };
         return handleOf(e, i);
@@ -1178,6 +1192,7 @@ pub const Endpoint = struct {
     pub fn hold(e: *Endpoint, h: Handle) void {
         e.settle();
         const s = e.slotOf(h) orelse return;
+        e.identify(h.index);
         e.blocked = true;
         e.timers.remove(h.index);
         if (s.list == .held) return;
@@ -1258,6 +1273,11 @@ pub const Endpoint = struct {
         // One that failed keeps its memory until its `release`, and stays counted.
         if (c.state != .connected and c.state != .confirmed) return;
         e.forgetLoad(s);
+        e.giveToken(c);
+    }
+
+    /// For the next connection of this client, from the host it is at.
+    fn giveToken(e: *Endpoint, c: *Connection) void {
         var nonce: token_mod.Nonce = undefined;
         e.draw(&nonce);
         var token: [token_mod.new_token_len]u8 = undefined;

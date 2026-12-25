@@ -461,3 +461,30 @@ test "connection: somebody copies the client's packets and is faster, with and w
     };
     try testing.expect(w.paths.followed > 200);
 }
+
+test "connection: a copier who is always faster stops nothing once the handshake is over" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var seed: u64 = 1;
+    for ([_]netmod.Copier{
+        .{ .every = 1, .from_us = 60_000 },
+        .{ .every = 1, .from_us = 60_000, .victims = 20 },
+        .{ .every = 1, .from_us = 200_000 },
+        // Another port of the client's own host.
+        .{ .every = 1, .from_us = 60_000, .victims = 0 },
+    }) |copier| for ([_]rigmod.Workload{ .{ .up = 100, .down = 300_000 }, .{ .up = 1_000_000, .down = 100 }, .{ .up = 200_000, .down = 200_000 } }) |work| for (0..2) |_| {
+        const p: netmod.Profile = .{ .name = "always", .up = clean.up, .down = clean.up, .copier = copier };
+        var c: Setup = .{ .world = w };
+        c.config.keep_alive_ms = keep_alive;
+        const s: Setup = .{ .world = w };
+        w.now_ms += 1000;
+        var res = Rig.expectClean(testing.allocator, .{ .seed = seed, .profile = &p, .workload = work, .client_ctx = &c, .server_ctx = &s }) catch |e| {
+            std.debug.print("copier {any}, work {any}, seed {d}\n", .{ copier, work, seed });
+            return e;
+        };
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.complete[0] and res.complete[1]);
+        seed += 1;
+    };
+    try testing.expect(w.paths.followed > 18 and w.paths.failed > 0);
+}

@@ -155,7 +155,10 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const h = e.c.tls.?;
             const bytes = h.params[0..h.params_len];
             try testing.expectEqual(grease, try hasReserved(bytes));
-            const v = (try transport_params.parse(bytes, side)).version_information.?;
+            const p = try transport_params.parse(bytes, side);
+            // The client may move, and its server follows. A client follows nobody.
+            try testing.expectEqual(side == .client, p.disable_active_migration);
+            const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);
             var seen: [3]u32 = @splat(0);
             var n: usize = 0;
@@ -1595,5 +1598,21 @@ test "conn: no Retry once the server has spoken, no Version Negotiation after a 
         const n = try packet.writeVersionNegotiation(&buf, to, e.original_dcid.slice(), &wire, 3);
         x.d.hit(0, buf[0..n]);
         try testing.expect(!e.isOver() and e.stats.dropped_foreign == 1);
+    }
+}
+
+test "conn: whoever has seen the first Initial can end a handshake, at either end" {
+    // Why a copier who is always faster gets nothing new out of it that a server follows him: the keys
+    // of Initial packets are made of a connection ID that everybody on the way can read (RFC 9001 §5.2).
+    for ([_]u1{ 0, 1 }) |victim| {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        _ = try d.send(0);
+        try d.deliver(1);
+        const c = d.ends[victim].c;
+        try testing.expect(c.state == .handshaking);
+        try d.attack(victim ^ 1, &.{.{ .connection_close = .{ .code = .no_error } }}, .{ .level = .initial, .pad_to = 1200 });
+        try testing.expect(c.isOver());
     }
 }

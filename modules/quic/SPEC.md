@@ -552,7 +552,7 @@ The numbers are those of the list of attacks the transport is designed against (
 | 12 | NEW_CONNECTION_ID | 4 kept, 8 retirements not yet acknowledged | CONNECTION_ID_LIMIT_ERROR |
 | 13 | RETIRE_CONNECTION_ID | 16 in a round trip | a glitch each |
 | 14 | PATH_CHALLENGE | one answer owed for each of 4 addresses, the newest | the older are not answered |
-| 15 | change its address all the time | 4 addresses known, 8 followed in a round trip, one proof under way; 728 octets while it is | not followed, counted (`paths_refused`) |
+| 15 | change its address all the time | 4 addresses known, 8 followed in a round trip, one proof under way; 752 octets while it is | not followed, counted (`paths_refused`) |
 | 16 | PATH_RESPONSE nobody asked for | — | a glitch each |
 | 17 | packets without keys | 4 kept, during the handshake | dropped, counted |
 | 21 | leave our answers unread | 256 KiB a stream, 4 MiB together and 16 KiB more for each open stream | short writes, `writable` later |
@@ -595,7 +595,7 @@ connections of an endpoint and are not in the numbers.
 | **bound held by a test** | **8,192** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
 | server, half open | 33,274 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,248; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 688; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
-| while a new address of the peer is proved | 728 more | the other addresses, and window and round trip of the one before |
+| while a new address of the peer is proved | 752 more | the other addresses, and window and round trip of the one before |
 | server, before the first octet | 28 KB | |
 | client, waiting for the server | 100 KB | the engine of `tlsclient` alone 52,448 |
 
@@ -616,7 +616,8 @@ its own (`Side`), so an idle connection does not pay for it. All of it is in `co
 **Who moves.** The client is moved by a NAT or by its own network; the server follows, with the first packet that is
 authentic, has the highest number so far and holds more than probing frames (§9.3). That is before the address is proved,
 so nothing waits for a round trip. An address from which only probes come is answered there and moves nobody. We do not
-move ourselves: a client here never chooses another local address.
+move ourselves: a client here never chooses another local address. So only a client sends `disable_active_migration`: its
+server has one address, and is not followed to another.
 
 | | |
 |---|---|
@@ -628,17 +629,25 @@ move ourselves: a client here never chooses another local address.
 | No memory for the block | Not followed; its next packet tries again |
 
 **Proof after the handshake** (§8.2). PATH_CHALLENGE in the first datagram there, again after one probe timeout and after
-two more, at most three times; after three probe timeouts, and no less than 3 s, the address is given up. The path before
+two more, at most three times; after three probe timeouts, and no less than 3 s, the address is given up. The time runs from the moment the last
+proved address was left, not from the last move: copies from a new address each time would else keep the connection from its
+peer for ever. The path before
 is asked once at the same time (§9.3.3). Until the answer the server sends three times what came from there, in datagrams
 as small as that allows (72 octets hold a challenge); an answer to a challenge that was smaller than 1200 octets proves the
 address, and a second one of full size the path (§8.2.1). With the proof everything about the path before goes, and
-`Notice.path_changed` says the address. Without it the connection goes back, with the window it had. If there is no
+`Notice.path_changed` says the address. Without it the connection goes back, with the window it had, and says again at once
+what it had said since: found lost in the usual way, it would wait for an answer that may take it away once more. It also
+acknowledges once more what it has received: an ACK that went elsewhere is never repeated by itself, and a client without one
+sends the same again after twice the time, and twice that. If there is no
 address that was proved, or where it began, to go back to, it is over (`Closed.path_lost`).
 
 **The peer at its old address wins** against somebody who copies its packets and sends them from elsewhere, faster: the
 next packet from the old address, if it is not copied too, brings the path back at once, without a proof and without the
-limit. Who copies *every* datagram, and is faster each time, holds the connection at an address that never answers; so
-near to the client he could drop its datagrams as well.
+limit. Who copies *every* datagram, and is faster each time, may end the handshake that way. He gains nothing by it: the keys
+of Initial packets are made of a connection ID that anybody on the way reads (RFC 9001 §5.2), so with one Initial and a
+CONNECTION_CLOSE in it he ends any handshake he can see, whether servers follow their clients or not. After the handshake
+he ends nothing. Every address of his is given up after 3 s, the connection goes back and moves about a window of data
+before the next copy takes it away: slow, and whole at the end (§9.3.3 asks for no more).
 
 **During the handshake** nobody can answer a challenge, and RFC 9000 §9 lets no client move by its own will. A NAT asks
 nobody, so the server follows here too, on Initial packets until it drops their keys, and on Handshake packets.
@@ -660,20 +669,22 @@ of the handshake carries one in 1-RTT (§6.2.4): a server that is done has no Ha
 the client is elsewhere now. That packet always has a PING: with nothing but NEW_CONNECTION_ID to repeat it would be a
 probing packet (§9.1), and move nobody.
 
-What is left are clients that stop that timer as early as the RFC lets them. The address changes at 0.5 to 49.5 ms, a round
+What is left are clients that stop that timer as early as the RFC lets them. For those stands our own client with that timer
+(`Setup.impatient`), which still has our probe in 1-RTT; it is no foreign one. The address changes at 0.5 to 49.5 ms, a round
 trip of 20 ms, 200 runs each; what failed ended by the handshake timeout of 10 s:
 
 | Change | Client's timer | Certificates | Loss 0 | 1 % | 5 % |
 |---|---|---|--:|--:|--:|
 | port | either | short | 0 | 0 | 0 |
 | port | ours | 4.5 KB more | 0 | 0 | 0 |
-| port | as RFC 9002 | 4.5 KB more | 0 | 1 | 2 |
+| port | RFC 9002 | 4.5 KB more | 0 | 1 | 2 |
 | host | either | short | 0 | 0 | 0 |
 | host | ours | 4.5 KB more | 0 | 0 | 0 |
-| host | as RFC 9002 | 4.5 KB more | 84 | 83 | 84 |
+| host | RFC 9002 | 4.5 KB more | 84 | 83 | 84 |
 
 The last line is the limit of this design: a server with more to say than three times what comes, and a client that has said
-all it had. The one and the two are clients whose datagrams from the new port were all lost, and who then wait in silence.
+all it had. The one and the two were traced: a datagram of the server is lost just before the port changes. The client has
+nothing to repeat and no timer, so it says nothing from its new port; the server repeats what is missing to the old one.
 
 **The challenge** is SipHash-2-4 of a counter, under a key of the connection drawn from its seed. A keyed hash of 64 bits,
 used as the pseudorandom function it was made to be: whoever has seen any number of challenges guesses the next with a
@@ -834,7 +845,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 - **A connection ID chosen by a client counts only together with its address.** A copied one from elsewhere takes nothing from anybody. The row stays until
   `release`, or a late copy of the first Initial would begin a second handshake.
 - **The reset token of a peer counts only together with its address**, is found through the keyed hash and compared in constant time (RFC 9000 §10.3.1). Only the
-  token of the connection ID in use has a row. When a server gives several connections from one client address the same token, the first one has the row and is the
+  tokens of the connection IDs in use have a row: one, and while a new address is proved a second, of the address before (→ *Paths*). When a server gives several connections from one client address the same token, the first one has the row and is the
   one a reset ends; the others end by their own timers. So a peer cannot take or remove another connection's row by naming its token: a later one gets no row, and leaves none behind when it goes. Rows for all of them would be a chain as long as the peer likes.
 - **A reset is looked for before another worker**, because where a connection ID would be it has random octets, and one in 256 of them for each worker names one.
   A reset the *kernel* steered to the socket of another worker by that octet is lost there: that worker knows no such token. The next packet of
@@ -855,6 +866,11 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 - **Two workers may still take the same client in**, when its first Initial arrives at one and its repetition at another. The client goes on with the one it hears first; what the other made is a half-open connection like any, counted in
   its octets and handshakes, and ends by `handshake_timeout_ms` (10 s) at the latest.
 - **A client whose port changes during its handshake** is found by its connection ID, at whatever worker it arrives. The connection follows it (→ *Paths*).
+- **One whose address changes between the two datagrams of its ClientHello**, or before it heard from its server, is somebody new: what it sends names a
+  connection ID of its own making, which counts only with its address. The first connection has half a ClientHello, counts among the handshakes and
+  their octets like any, and ends by its timer; the client says everything again and gets through with the second.
+- **The first connection ID of a client** keeps its row at the address it began at. When another address is proved that one is forgotten, and
+  the hash alone, under the key of the table, says that a late Initial belongs to it: nothing in such a packet is of use to a connection this far.
 - **Every connection ID of ours** is random from the generator, but for the first octet in a group of workers: `worker ^ cid_mask`, as `udpio` steers by.
 
 ### Bounds
@@ -881,7 +897,8 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   the client had made up; 70 octets for a Retry, 49 for NEW_TOKEN. Authenticated and not sent: the kind, the client's address, for a Retry also
   its port and the connection ID the Retry gave out. XChaCha and not AES-GCM, because hosts share the key and draw nonces on their own: 192 bits
   are enough for that for ever, 96 end at 2^32 tokens.
-- **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake.
+- **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake, and one more each time it has proved another host: the one
+  before names the host it left. A new port needs none.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
 - **NEW_TOKEN tokens can be used again** within their day, from the same address. All that a copy buys is "this address is real", which it is; no
@@ -889,7 +906,7 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   what it gets is one flight for one Initial.
 - **Clocks.** Hosts that share a key may differ by 5 s either way; a token from further ahead is not taken. `Config.unix_at_zero` wrong, whatever it says:
   tokens are not taken or outlive their time; routing, connections and a Retry of the same process go on.
-- **A bad token.** One of a Retry that is spoiled, late or from elsewhere: INVALID_TOKEN at once, because its client does not follow a second Retry. Any other: as if there were none.
+- **A bad token.** One of a Retry that is spoiled, late or from elsewhere: INVALID_TOKEN at once, because its client does not follow a second Retry. A NAT that changes the port between the two does that too; the client has to begin again. Any other: as if there were none.
 - **Keys** are the caller's, read through the pointers of `Config.keys` at each use, never copied, never wiped; both `token` and
   `token_before` are always tried. Without `token` or `reset` the endpoint draws its own, and wipes them. With several workers `token` is required:
   a client may come back from the Retry of one to another.
@@ -966,11 +983,8 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 - *Order among equals (4)* in the heap.
 - *Seen by another instrument only (5):* what tells memcheck that the verdict over a token is no secret (3, `ctgrind_harness`); two copies in the HMAC of a reset token, below a burn that covers them.
 
-### What paths and sockets will add, and where
+### What a path MTU search and sockets will add, and where
 
-- **Path validation and migration:** `Connection` gets a second path. The endpoint then keeps a row for the reset token of every connection ID of the peer in use, not of one
-  (`identify`, `Row.reset`); a row carries its hash, so a change of address takes away the right one; the row of the first connection ID stays with the address it began at. Routing by our connection IDs does not change.
-  `Transmit` carries both addresses already.
 - **Path MTU:** `Connection` alone.
 - **Sockets:** a driver over `udpio`; `Batch` is one GRO read, `Transmit` one GSO write, `worker` and `cid_mask` are those of its steering.
 
@@ -1107,7 +1121,7 @@ not change.
   means keeping a lost record's descriptors until recovery forgets the packet. Measure first, over a
   connection: the share of records reported lost that are acknowledged later, at which reordering depth (packets),
   and the stream octets retransmitted for them per connection; the cost is 32 octets per frame for as long.
-- **Paths**: a client that moves by its own will and `preferred_address`; for the endpoint, → *What paths and sockets will add*.
+- **Paths**: a client that moves by its own will and `preferred_address`; for the endpoint, → *What a path MTU search and sockets will add*.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
 - **Half-open server in 24 KiB** instead of 32.8: once the ClientHello is answered the joiner of TLS (9,220 octets) waits

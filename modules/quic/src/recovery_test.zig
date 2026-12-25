@@ -773,6 +773,32 @@ test "a path given up: replaced by the next, or forgotten, its packets count now
     try testing.expectEqual(@as(u64, 50 * ms), s.r.path().rtt.smoothed);
 }
 
+test "what was sent from some number on is dropped, in every space, and neither window nor round trip hears of it" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.handshakeKeysInstalled(s.now);
+    _ = try s.send(.initial, .{});
+    try s.sendMany(.handshake, 2);
+    try s.sendMany(.application, 3);
+    const from = s.r.numbers();
+    try testing.expectEqualSlices(u62, &.{ 1, 2, 3 }, &from);
+    try s.sendMany(.handshake, 1);
+    try s.sendMany(.application, 4);
+    const window = s.r.path().congestion.window();
+    try s.r.dropFrom(s.now, from, &s.l);
+    try check.invariants(&s.r, &s.l);
+    try testing.expectEqual(@as(usize, 5), s.l.count(.dropped));
+    try testing.expectEqual(@as(u64, 6 * 1200), s.r.path().in_flight);
+    // They may have arrived all the same.
+    s.now += 50 * ms;
+    const out = try s.ackOne(.application, 0, 6);
+    try testing.expect(out.acked == 3 and out.lost == 0);
+    // Slow start, by the three that count.
+    try testing.expectEqual(window + 3 * 1200, s.r.path().congestion.window());
+    try testing.expectEqual(null, s.r.path().rtt.first_sample);
+    try check.invariants(&s.r, &s.l);
+}
+
 test "an ACK of ours that arrived shortens the next ones" {
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();
@@ -791,6 +817,32 @@ test "an ACK of ours that arrived shortens the next ones" {
     var it = parsed.frame.ack.ranges();
     try testing.expectEqualDeep(@as(?Range, .{ .smallest = 6, .largest = 7 }), it.next());
     try testing.expectEqual(null, it.next());
+}
+
+test "what was acknowledged is acknowledged again when an ACK went where nobody was" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    var buf: [600]u8 = undefined;
+    s.r.acknowledgeAgain();
+    for (std.enums.values(recovery.Space)) |space| try testing.expect(!s.r.ackDue(space));
+    for (std.enums.values(recovery.Space)) |space| {
+        for ([_]u62{ 0, 1, 3 }) |pn| _ = s.r.packetReceived(s.now, space, pn, true, .not_ect);
+        _ = try s.send(space, .{ .acked = s.r.writeAck(s.now, space, &buf).?.largest });
+        try testing.expect(!s.r.ackDue(space) and !s.r.ackPending(space));
+    }
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    s.r.acknowledgeAgain();
+    try testing.expect(!s.r.ackDue(.initial));
+    for ([_]recovery.Space{ .handshake, .application }) |space| {
+        try testing.expect(s.r.ackDue(space) and s.r.ackPending(space));
+        const again = s.r.writeAck(s.now, space, &buf).?;
+        const parsed = try frame.parse(buf[0..again.len]);
+        var it = parsed.frame.ack.ranges();
+        try testing.expectEqualDeep(@as(?Range, .{ .smallest = 3, .largest = 3 }), it.next());
+        try testing.expectEqualDeep(@as(?Range, .{ .smallest = 0, .largest = 1 }), it.next());
+        _ = try s.send(space, .{ .acked = again.largest });
+        try testing.expect(!s.r.ackDue(space) and !s.r.ackPending(space));
+    }
 }
 
 test "the low half of an acknowledged number is enough" {

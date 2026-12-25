@@ -371,6 +371,8 @@ pub const Connection = struct {
     /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
     /// may have read them there.
     hello_spread: bool = false,
+    /// The peer has proved that it is at another host now. The endpoint takes it back.
+    host_changed: bool = false,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
     max_datagram: u16,
@@ -514,8 +516,8 @@ pub const Connection = struct {
             .active_connection_id_limit = ids.max_remote,
             .initial_source_connection_id = o.local_cid,
             .grease_quic_bit = cfg.grease,
-            // No path other than the first is used yet.
-            .disable_active_migration = true,
+            // A server follows its client. A client has nobody to follow: its server has one address.
+            .disable_active_migration = c.side == .client,
         };
         c.streams.transportParameters(&p);
         // A client that could not follow a change of version offers no other (RFC 9368 §2.3).

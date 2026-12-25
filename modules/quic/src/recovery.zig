@@ -426,6 +426,12 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             };
         }
 
+        /// The ACKs that left of late did not arrive: each space owes one now.
+        pub fn acknowledgeAgain(r: *Self) void {
+            for (&r.received_early, r.spaces[0..2]) |*t, *s| if (!s.discarded) t.owe();
+            r.received.owe();
+        }
+
         /// Writes the ACK frame of this space; null if there is nothing to acknowledge or no room.
         /// Give `largest` to `packetSent` as `acked`: only that ends the ACK's being owed, so a frame
         /// that never left (amplification limit, a failed build) is asked for again.
@@ -848,13 +854,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 r.probe_count = 0;
                 r.setTimer(now);
             }
-            try r.drop(space, handler, false);
+            try r.drop(space, handler, 0, false);
         }
 
         /// The server refused 0-RTT (RFC 9001 §4.6.2). 1-RTT packets keep counting in the same space.
         pub fn rejectEarlyData(r: *Self, now: Instant, handler: anytype) error{OutOfMemory}!void {
             defer r.setTimer(now);
-            try r.drop(.application, handler, true);
+            try r.drop(.application, handler, 0, true);
         }
 
         /// A Retry arrived: everything sent so far is void, window and round trip start afresh, the
@@ -868,19 +874,19 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
             var failed = false;
             for ([_]Space{ .initial, .handshake, .application }) |space| {
-                r.drop(space, handler, false) catch {
+                r.drop(space, handler, 0, false) catch {
                     failed = true;
                 };
             }
             if (failed) return error.OutOfMemory;
         }
 
-        fn drop(r: *Self, space: Space, handler: anytype, early_only: bool) error{OutOfMemory}!void {
+        fn drop(r: *Self, space: Space, handler: anytype, from: u62, early_only: bool) error{OutOfMemory}!void {
             const s = r.at(space);
             var failed = false;
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
-                if (e.flags.settled or (early_only and !e.flags.zero_rtt)) continue;
+                if (e.flags.settled or e.pn < from or (early_only and !e.flags.zero_rtt)) continue;
                 r.settle(s, e);
                 handler.onDropped(space, packetOf(e), e.record) catch {
                     failed = true;
@@ -917,6 +923,24 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         pub fn replacePath(r: *Self, now: Instant) void {
             r.orphan(r.active);
             r.begin(now);
+        }
+
+        /// The next packet number of each space, for `dropFrom`.
+        pub fn numbers(r: *const Self) [3]u62 {
+            var out: [3]u62 = undefined;
+            for (&out, &r.spaces) |*n, *s| n.* = @intCast(@min(s.next, std.math.maxInt(u62)));
+            return out;
+        }
+
+        /// Everything sent from these numbers on went to an address where the peer is not. It may have
+        /// arrived all the same: whoever sent it there may pass it on.
+        pub fn dropFrom(r: *Self, now: Instant, from: [3]u62, handler: anytype) error{OutOfMemory}!void {
+            defer r.setTimer(now);
+            var failed = false;
+            for (from, 0..) |n, i| r.drop(@fromBackingInt(@as(u2, @intCast(i))), handler, n, false) catch {
+                failed = true;
+            };
+            if (failed) return error.OutOfMemory;
         }
 
         /// Back to the path that was kept, as it was; the one in use is given up. The memory is the

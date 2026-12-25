@@ -376,10 +376,10 @@ test "endpoint: every connection has a seed of its own" {
 }
 
 test "endpoint: the tables have room for the rows a connection may have" {
-    // At a server four connection IDs, how it began and the peer's reset token; a client did not begin
-    // at anybody; and without connection IDs there is the address in their place.
+    // At a server four connection IDs, how it began and the peer's reset token, from the address before
+    // as well; a client did not begin at anybody and its server stays where it is; and without connection IDs there is the address in their place.
     const cfg: connection.Config = .{};
-    for ([_]struct { bool, u8, usize }{ .{ true, 8, 6 * 70 + 1 }, .{ false, 8, 5 * 70 }, .{ false, 0, 2 * 70 } }) |x| {
+    for ([_]struct { bool, u8, usize }{ .{ true, 8, 7 * 70 + 1 }, .{ false, 8, 5 * 70 }, .{ false, 0, 2 * 70 } }) |x| {
         const c: endpoint.Config = .{ .connection = &cfg, .server = x[0], .cid_len = x[1], .max_connections = 70, .max_waiting = 1, .unix_at_zero = 0 };
         var e: Endpoint = undefined;
         try e.init(testing.allocator, &c, &@splat(1));
