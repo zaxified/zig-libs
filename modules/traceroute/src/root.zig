@@ -416,6 +416,10 @@ pub const Options = struct {
     iface: ?[]const u8 = null,
     /// Source address to send from.
     source: ?netaddr.Ip = null,
+    /// Interface index that scopes an IPv6 link-local destination or `source`
+    /// (the zone of `fe80::1%eth0`); the kernel cannot send to one without it,
+    /// and `iface` does not supply it. Ignored for every other address.
+    scope_id: u32 = 0,
     /// UDP method: send from this source port (traceroute(8)'s `--sport`,
     /// e.g. for a firewall pinhole) instead of a kernel-chosen ephemeral
     /// one. It is still the correlation token (`LinuxTransport.ident`).
@@ -1290,6 +1294,8 @@ pub const MtrOptions = struct {
     // Live path only (`LiveMtr`), as in `Options`.
     iface: ?[]const u8 = null,
     source: ?netaddr.Ip = null,
+    /// See `Options.scope_id`.
+    scope_id: u32 = 0,
     source_port: ?u16 = null,
     tos: ?u8 = null,
     fwmark: ?u32 = null,
@@ -1357,6 +1363,7 @@ pub const MtrOptions = struct {
             .payload_fill = o.payload_fill,
             .iface = o.iface,
             .source = o.source,
+            .scope_id = o.scope_id,
             .source_port = o.source_port,
             .tos = o.tos,
             .fwmark = o.fwmark,
@@ -1749,6 +1756,8 @@ pub const LinuxTransport = struct {
     /// after `openWith` returned, when the caller's slice may be gone.
     iface_buf: [16]u8 = undefined,
     iface_len: u8 = 0,
+    /// `Options.scope_id`, for destinations given per probe.
+    scope_id: u32 = 0,
     tcp_attempts: [max_tcp_attempts]TcpAttempt = @splat(.{}),
     tcp_oldest: usize = 0,
 
@@ -1793,7 +1802,7 @@ pub const LinuxTransport = struct {
             .v4 => .v4,
             .v6 => .v6,
         };
-        const src_sa: ?SockAddr = if (opts.source) |src| sockAddr(src, 0) else null;
+        const src_sa: ?SockAddr = if (opts.source) |src| sockAddr(src, 0, opts.scope_id) else null;
         const sock_opts: icmp.Socket.Options = .{
             .iface = opts.iface,
             .tos = if (opts.method == .icmp) opts.tos else null,
@@ -1805,13 +1814,14 @@ pub const LinuxTransport = struct {
         };
         const dest_addr: DestAddr = switch (dest_ip) {
             .v4 => |q| .{ .v4 = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &q) } },
-            .v6 => |b| .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = 0 } },
+            .v6 => |b| .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = scopeOf(dest_ip, opts.scope_id) } },
         };
         if (opts.iface) |name| if (name.len > 16) return error.InterfaceBind;
         if (opts.method == .tcp) {
             var lt: LinuxTransport = .{
                 .sock = .{ .fd = -1, .kind = .dgram, .family = family, .ident = 0 },
                 .dest = dest_addr,
+                .scope_id = opts.scope_id,
                 .tcp = true,
                 .tcp_opts = opts,
             };
@@ -1833,7 +1843,7 @@ pub const LinuxTransport = struct {
             },
         };
         errdefer sock.close();
-        var lt: LinuxTransport = .{ .sock = sock, .dest = dest_addr };
+        var lt: LinuxTransport = .{ .sock = sock, .dest = dest_addr, .scope_id = opts.scope_id };
         if (opts.method == .udp) {
             const fd = try openUdp(family, opts, src_sa);
             lt.udp_fd = fd;
@@ -1868,6 +1878,7 @@ pub const LinuxTransport = struct {
         return .{
             .sock = .{ .fd = fd, .kind = .dgram, .family = family, .ident = port },
             .dest = dest,
+            .scope_id = opts.scope_id,
             .udp_fd = fd,
             .udp_port = port,
             .udp_errq = true,
@@ -1895,7 +1906,7 @@ pub const LinuxTransport = struct {
         o.source_port = null;
         const fd = openUdp(family, o, null) catch return error.UdpSocketFailed;
         defer _ = linux.close(fd);
-        const sa = sockAddr(dest, opts.udp_port_base);
+        const sa = sockAddr(dest, opts.udp_port_base, opts.scope_id);
         const rc = switch (sa) {
             .v4 => |*v| linux.connect(fd, @ptrCast(v), @sizeOf(linux.sockaddr.in)),
             .v6 => |*v| linux.connect(fd, @ptrCast(v), @sizeOf(linux.sockaddr.in6)),
@@ -1912,10 +1923,10 @@ pub const LinuxTransport = struct {
 
     const SockAddr = union(enum) { v4: linux.sockaddr.in, v6: linux.sockaddr.in6 };
 
-    fn sockAddr(ip: netaddr.Ip, port: u16) SockAddr {
+    fn sockAddr(ip: netaddr.Ip, port: u16, scope_id: u32) SockAddr {
         return switch (ip) {
             .v4 => |q| .{ .v4 = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.bytesToValue(u32, &q) } },
-            .v6 => |b| .{ .v6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = b, .scope_id = 0 } },
+            .v6 => |b| .{ .v6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = b, .scope_id = scopeOf(ip, scope_id) } },
         };
     }
 
@@ -2037,7 +2048,7 @@ pub const LinuxTransport = struct {
     fn destOf(lt: *const LinuxTransport, dest: netaddr.Ip) TransportError!DestAddr {
         return switch (dest) {
             .v4 => |q| if (lt.sock.family == .v4) .{ .v4 = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &q) } } else error.SendFailed,
-            .v6 => |b| if (lt.sock.family == .v6) .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = 0 } } else error.SendFailed,
+            .v6 => |b| if (lt.sock.family == .v6) .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = scopeOf(dest, lt.scope_id) } } else error.SendFailed,
         };
     }
 
@@ -2098,7 +2109,7 @@ pub const LinuxTransport = struct {
         if (opts.source != null or opts.source_port != null) {
             if (opts.source_port != null and linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, @ptrCast(&on), @sizeOf(u32))) != .SUCCESS)
                 return error.SendFailed;
-            bindSource(fd, family, opts.*, if (opts.source) |src| sockAddr(src, 0) else null) catch return error.SendFailed;
+            bindSource(fd, family, opts.*, if (opts.source) |src| sockAddr(src, 0, opts.scope_id) else null) catch return error.SendFailed;
         }
 
         const port = std.mem.nativeToBig(u16, dst_port);
@@ -2266,7 +2277,7 @@ pub const LinuxTransport = struct {
         const lt: *LinuxTransport = @ptrCast(@alignCast(ctx));
         const to: DestAddr = switch (dest) {
             .v4 => |q| if (lt.sock.family == .v4) .{ .v4 = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &q) } } else return error.SendFailed,
-            .v6 => |b| if (lt.sock.family == .v6) .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = 0 } } else return error.SendFailed,
+            .v6 => |b| if (lt.sock.family == .v6) .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = scopeOf(dest, lt.scope_id) } } else return error.SendFailed,
         };
         return lt.sendProbe(to, ttl, packet);
     }
@@ -2377,6 +2388,12 @@ pub const LinuxTransport = struct {
         return @intCast(icmp.monoNow());
     }
 };
+
+/// The `sin6_scope_id` of `ip`: `scope_id` for a link-local unicast or
+/// multicast address, which the kernel cannot route without one, else 0.
+fn scopeOf(ip: netaddr.Ip, scope_id: u32) u32 {
+    return if (ip.isLinkLocalUnicast() or ip.isLinkLocalMulticast()) scope_id else 0;
+}
 
 fn ipOf(src: icmp.Socket.RecvInfo.SrcAddr) ?netaddr.Ip {
     return switch (src) {
@@ -3701,6 +3718,40 @@ test "errQueuePacket: flow_stable takes the id from the payload, and a short quo
 
     info.packet = payload[0..3];
     try testing.expect(errQueuePacket(.v4, info, &out, .{ .sport = 4321, .flow_stable = true }) == null);
+}
+
+test "scopeOf: only a link-local address carries the interface index" {
+    for ([_][]const u8{ "fe80::1", "febf::ffff", "ff02::1", "ff12::1:2" }) |text|
+        try testing.expectEqual(@as(u32, 7), scopeOf(netaddr.parseIp(text).?, 7));
+    for ([_][]const u8{ "::1", "fec0::1", "2001:db8::1", "fd00::1", "ff05::1", "192.0.2.1" }) |text|
+        try testing.expectEqual(@as(u32, 0), scopeOf(netaddr.parseIp(text).?, 7));
+    const sa = LinuxTransport.sockAddr(netaddr.parseIp("fe80::2").?, 33434, 9);
+    try testing.expectEqual(@as(u32, 9), sa.v6.scope_id);
+}
+
+// Live, `unshare -rn`: a link-local address on `lo`, traced by each method.
+// Without the scope id the kernel refuses every send (EINVAL).
+test "live: an IPv6 link-local destination is reached with scope_id" {
+    if (builtin.os.tag != .linux) return testkit.skip("live link-local trace: needs Linux", .{});
+    const io = testing.io;
+    const r = std.process.run(testing.allocator, io, .{ .argv = &.{
+        "/bin/sh", "-c",
+        \\[ -z "$(ip -o link show up | grep -v ': lo:')" ] || exit 3
+        \\ip link set lo up && ip -6 addr add fe80::1/64 dev lo nodad && cat /sys/class/net/lo/ifindex
+        ,
+    } }) catch |err| return testkit.skip("live link-local trace: no shell ({s})", .{@errorName(err)});
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0)
+        return testkit.skip("live link-local trace: run as `unshare -rn` (needs `ip` and a netns with nothing up but lo)", .{});
+    const index = try std.fmt.parseInt(u32, std.mem.trim(u8, r.stdout, " \n"), 10);
+    const dest = netaddr.parseIp("fe80::1").?;
+    for ([_]Method{ .icmp, .udp, .tcp }) |method| {
+        var tr = try trace(testing.allocator, dest, .{ .method = method, .scope_id = index, .max_hops = 2, .probes_per_hop = 1 });
+        defer tr.deinit(testing.allocator);
+        try testing.expect(tr.reached);
+        try testing.expectEqual(@as(usize, 1), tr.hops.len);
+    }
 }
 
 test "payload_fill fills the payload of both methods" {
@@ -7452,11 +7503,11 @@ test "mutation 2026-11-27: errQueuePacket rebuilds the RFC 792 / RFC 4443 shape 
 }
 
 test "mutation 2026-11-27: LinuxTransport.sockAddr uses network byte order; destOf refuses another family" {
-    const s4 = LinuxTransport.sockAddr(ip4(1, 2, 3, 4), 33434);
+    const s4 = LinuxTransport.sockAddr(ip4(1, 2, 3, 4), 33434, 0);
     try testing.expectEqual(std.mem.nativeToBig(u16, 33434), s4.v4.port);
     var a6: [16]u8 = @splat(0);
     a6[15] = 1;
-    const s6 = LinuxTransport.sockAddr(.{ .v6 = a6 }, 33434);
+    const s6 = LinuxTransport.sockAddr(.{ .v6 = a6 }, 33434, 0);
     try testing.expectEqual(std.mem.nativeToBig(u16, 33434), s6.v6.port);
     var lt4: LinuxTransport = .{ .sock = .{ .fd = -1, .kind = .dgram, .family = .v4, .ident = 0 }, .dest = .{ .v4 = .{ .port = 0, .addr = 0 } } };
     _ = try lt4.destOf(ip4(1, 2, 3, 4));

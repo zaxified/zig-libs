@@ -405,7 +405,7 @@ Run with `scripts/modtest traceroute` (`zig build test-traceroute`).
 
 ## Backlog / deferred
 
-- **IPv6 link-local destinations.** For tracing or probing an `fe80::` neighbour. mtr main (2026-12-23, title only, GPL) added it. Every `sockaddr_in6` in `src/root.zig` is built with `scope_id = 0` and `netaddr.Ip` carries no zone, and `Options.iface` is not enough for `connect`/`sendto`. Accept a scope id (or `netaddr.ZonedIp`) and pass it into each of them. Size: S. (audit 2026-12-25)
+Nothing open.
 
 ## Anchoring
 
