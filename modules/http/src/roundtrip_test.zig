@@ -420,3 +420,192 @@ test "round_tripper redirects: the method token goes with the extension method o
         try testing.expectEqual(@as(usize, if (query) token.len else 0), rt.token_lens[1]);
     }
 }
+
+test "round_tripper: a response says the protocol it is given" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = Client.init(threaded.io(), testing.allocator, .{});
+    defer c.deinit();
+    for ([_]Client.Proto{ .http1_0, .http1_1, .http2, .http3 }, [_][]const u8{ "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0" }) |proto, text| {
+        var res = try c.synthetic(.{ .proto = proto });
+        defer res.deinit();
+        try testing.expectEqual(proto, res.proto());
+        try testing.expectEqualStrings(text, res.proto().text());
+    }
+    var res = try c.synthetic(.{});
+    defer res.deinit();
+    try testing.expectEqual(Client.Proto.http1_1, res.proto());
+}
+
+test "synthetic: a streamed body says why it failed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = Client.init(threaded.io(), testing.allocator, .{ .decompress = .gzip(1 << 20) });
+    defer c.deinit();
+    const Why = struct {
+        cause: ?Client.Error,
+        asked: u32 = 0,
+        fn why(ctx: ?*anyopaque) ?Client.Error {
+            const w: *@This() = @ptrCast(@alignCast(ctx.?));
+            w.asked += 1;
+            return w.cause;
+        }
+    };
+    const gzip_header = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03";
+    const Case = struct { cause: ?Client.Error = null, asks: bool = true, given: []const u8 = "abc", length: ?u64 = null, gz: bool = false, fails: bool = true, want: Client.Error };
+    for ([_]Case{
+        .{ .cause = error.Canceled, .want = error.Canceled },
+        .{ .cause = error.Timeout, .length = 10, .want = error.Timeout },
+        .{ .cause = error.StreamReset, .given = gzip_header, .gz = true, .want = error.StreamReset },
+        .{ .cause = null, .want = error.ReadFailed },
+        .{ .cause = error.Canceled, .asks = false, .want = error.ReadFailed },
+        // The source did not fail, it ended: the cause is not its to name.
+        .{ .cause = error.Canceled, .length = 10, .fails = false, .want = error.ReadFailed },
+    }, 0..) |case, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var w: Why = .{ .cause = case.cause };
+        var source: FailingSource = .init(case.given, case.fails);
+        var res = try c.synthetic(.{
+            .headers = if (case.gz) &.{.{ .name = "Content-Encoding", .value = "gzip" }} else &.{},
+            .decompress = case.gz,
+            .stream = .{ .reader = &source.reader, .length = case.length, .ctx = &w, .failure = if (case.asks) Why.why else null },
+        });
+        defer res.deinit();
+        try testing.expectEqual(@as(u32, 0), w.asked);
+        try testing.expectError(case.want, res.readAllAlloc(testing.allocator, 100));
+        try testing.expectEqual(case.want, res.readFailure());
+        try testing.expectEqual(case.asks and case.fails, w.asked != 0);
+    }
+}
+
+/// `given`, then the end or a failure.
+const FailingSource = struct {
+    given: []const u8,
+    fails: bool,
+    reader: std.Io.Reader,
+
+    fn init(given: []const u8, fails: bool) FailingSource {
+        return .{ .given = given, .fails = fails, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const s: *FailingSource = @alignCast(@fieldParentPtr("reader", r));
+        if (s.given.len == 0) return if (s.fails) error.ReadFailed else error.EndOfStream;
+        const n = try w.write(limit.sliceConst(s.given));
+        s.given = s.given[n..];
+        return n;
+    }
+};
+
+/// Takes a streamed body in, answers with `answers[i]`.
+const BodyTaker = struct {
+    answers: []const Client.Error!u16,
+    calls: usize = 0,
+    bodies: [4][32]u8 = undefined,
+    body_lens: [4]usize = undefined,
+    lengths: [4]?u64 = undefined,
+    methods: [4]http.Method = undefined,
+
+    fn trip(ctx: ?*anyopaque, c: *Client, req: Client.RoundTripRequest) Client.Error!Client.Response {
+        const t: *BodyTaker = @ptrCast(@alignCast(ctx.?));
+        const i = t.calls;
+        t.calls += 1;
+        t.methods[i] = req.method;
+        var w: std.Io.Writer = .fixed(&t.bodies[i]);
+        const s = req.stream orelse return error.MalformedResponse;
+        t.lengths[i] = s.length;
+        s.streamTo(&w) catch |err| return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            error.RequestBodyFailed => error.RequestBodyFailed,
+        };
+        t.body_lens[i] = w.end;
+        const status = t.answers[i] catch |err| return err;
+        return c.synthetic(.{ .status = status, .headers = &.{.{ .name = "Location", .value = "/elsewhere" }} });
+    }
+
+    fn body(t: *const BodyTaker, i: usize) []const u8 {
+        return t.bodies[i][0..t.body_lens[i]];
+    }
+};
+
+test "round_tripper: putFile and putFilePlain give it the file" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "up.bin", .data = "file content" });
+    const Never = struct {
+        fn intercept(_: ?*anyopaque, _: *Client.Chain) Client.Error!Client.Response {
+            return error.Intercepted;
+        }
+    };
+    const list = [_]Client.Interceptor{.{ .intercept = Never.intercept }};
+    for ([_]bool{ false, true }) |plain| {
+        // A redirect is an answer like any other, as over the network.
+        var t: BodyTaker = .{ .answers = &.{ 201, 307, 303, error.RequestBodyFailed } };
+        var c = Client.init(io, testing.allocator, .{ .interceptors = &list, .round_tripper = .{ .ctx = &t, .round_trip = BodyTaker.trip } });
+        defer c.deinit();
+        for ([_]u16{ 201, 307, 303 }, 0..) |status, i| {
+            const url = "http://example.invalid/x";
+            const got = if (plain) try c.putFilePlain(url, tmp.dir, "up.bin", .{}) else try c.putFile(url, tmp.dir, "up.bin", .{});
+            try testing.expectEqual(status, got);
+            try testing.expectEqual(i + 1, t.calls);
+            try testing.expectEqualStrings("file content", t.body(i));
+            try testing.expectEqual(@as(?u64, 12), t.lengths[i]);
+            try testing.expectEqual(http.Method.put, t.methods[i]);
+        }
+        // The file is what failed: `putFile` reports that as a read.
+        const failed = if (plain) c.putFilePlain("http://example.invalid/x", tmp.dir, "up.bin", .{}) else c.putFile("http://example.invalid/x", tmp.dir, "up.bin", .{});
+        try testing.expectError(error.ReadFailed, failed);
+        for ([_]Client.RequestOptions{ .{ .body = "" }, .{ .body_stream = .{ .reader = undefined } } }) |o| {
+            const refused = if (plain) c.putFilePlain("http://example.invalid/x", tmp.dir, "up.bin", o) else c.putFile("http://example.invalid/x", tmp.dir, "up.bin", o);
+            try testing.expectError(error.BodyNotAllowed, refused);
+        }
+        if (plain) try testing.expectError(error.UnsupportedScheme, c.putFilePlain("https://example.invalid/x", tmp.dir, "up.bin", .{}));
+        try testing.expectEqual(@as(usize, 4), t.calls);
+    }
+}
+
+test "interceptors: a retry must bring a new body_stream" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const Retry = struct {
+        fresh: ?*std.Io.Reader,
+        fn intercept(ctx: ?*anyopaque, chain: *Client.Chain) Client.Error!Client.Response {
+            const r: *@This() = @ptrCast(@alignCast(ctx.?));
+            var res = try chain.proceed();
+            if (res.status != 503) return res;
+            res.deinit();
+            if (r.fresh) |f| chain.options.body_stream.?.reader = f;
+            return chain.proceed();
+        }
+    };
+    const url = "http://example.invalid/";
+    for ([_]bool{ false, true }) |bring| {
+        for ([_]u32{ 0, 5000 }) |timeout| {
+            var first: std.Io.Reader = .fixed("0123456789");
+            var second: std.Io.Reader = .fixed("again");
+            var retry: Retry = .{ .fresh = if (bring) &second else null };
+            const list = [_]Client.Interceptor{.{ .ctx = &retry, .intercept = Retry.intercept }};
+            var t: BodyTaker = .{ .answers = &.{ 503, 200, 200 } };
+            var c = Client.init(threaded.io(), testing.allocator, .{ .interceptors = &list, .total_timeout_ms = timeout, .round_tripper = .{ .ctx = &t, .round_trip = BodyTaker.trip } });
+            defer c.deinit();
+            // Four octets of ten: what is left would pass for a body.
+            const result = c.request(.post, url, .{ .body_stream = .{ .reader = &first, .length = 4 } });
+            try testing.expectEqualStrings("0123", t.body(0));
+            if (bring) {
+                var res = try result;
+                res.deinit();
+                try testing.expectEqualStrings("agai", t.body(1));
+                // Another request may use the same reader again.
+                var more = try c.request(.post, url, .{ .body_stream = .{ .reader = &first, .length = 6 } });
+                more.deinit();
+                try testing.expectEqualStrings("456789", t.body(2));
+            } else {
+                try testing.expectError(error.RequestBodyFailed, result);
+                try testing.expectEqual(@as(usize, 1), t.calls);
+            }
+        }
+    }
+}

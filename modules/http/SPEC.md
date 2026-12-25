@@ -447,10 +447,17 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (a `Response` that owns no connection).
 - *Round tripper* (Go's `http.Client.Transport`): `Client.Options.round_tripper` answers every hop of `request` /
   `requestPlain` (the first request and each redirect followed, with the client's redirect rules, gates and
-  `max_redirects`) instead of a connection, with `RoundTripRequest{method, method_token, url, headers, body}`; the pool,
+  `max_redirects`) instead of a connection, with `RoundTripRequest{method, method_token, url, headers, body, stream}`; the pool,
   proxies, TLS, `http2` and `decompress` are bypassed and the response is returned as built. `Client.synthetic`
   builds the `Response` (status, reason, headers, body copied; `Content-Length` added; no body for 204/304). OkHttp's
-  network interceptors are this seam: a per-hop replacement of the transport, here not a wrapper around it.
+  network interceptors are this seam: a per-hop replacement of the transport, here not a wrapper around it. `putFile*`
+  use it too, one hop as over the network; `requestStreaming*` do not (backlog).
+- *Streamed request body (2026-12-25):* `RequestOptions.body_stream: RequestBody{reader, length}` is Go's `Request.Body`
+  with `ContentLength`: the exchange pulls it, over HTTP/1.1, HTTP/2 or a round tripper. It can be read once, and there is
+  no `GetBody`, so a redirect that keeps the body is returned (Go does the same without `GetBody`) and a dead pooled
+  connection is retried only while nothing was read. An interceptor that proceeds twice with the same reader is refused:
+  the rest of a half-read stream of unknown length would pass for a body. The caller's reader has its own error,
+  `RequestBodyFailed`, because `ReadFailed` is what a broken connection reports.
 - *h2 via ALPN:* `Client.Options.http2 = .alpn()` (a function pointer like `decompress`, so a client without it
   links no h2 code). Every `https://` dial offers `h2`,`http/1.1`; when the server picks h2 the exchange runs as a
   stream on that connection — redirects, streaming, `decompress`, the cookie jar, `max_conns_per_host` and the
@@ -999,12 +1006,13 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
   the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the
   TLS stream.
-- **A streamed synthetic body cannot say it was canceled** (2026-12-23): `SyntheticBody.reader` reports
-  `error.ReadFailed` only, so a `RoundTripper` over its own transport cannot surface `error.Canceled` from a body read.
-- **`Client.Proto` has no HTTP/3 member** (2026-12-23): a synthetic response says `.http1_1`.
-- **Public types HTTP/3 will still have to change** (2026-12-23): `RoundTripRequest.body` is a slice and `round_tripper`
-  does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no streamed upload and `ProxyHandler`
-  cannot use it.
+- **`requestStreaming*` over a round tripper** (2026-12-23): its body is pushed by the caller (`Upload.writer`), a round
+  tripper pulls one (`RoundTripRequest.stream`), so the call goes to the network even when `round_tripper` is set. For the
+  HTTP/3 client to settle: a pushed upload needs a transport interface of its own (open, writer, finish, abort), which is
+  also what `ProxyHandler` would use to forward over it.
+- **`requestStreaming*` and `putFile*` do not ask `RequestOptions.redirect_filter`** (found 2026-12-25): its text promises
+  a call before every dial, `request` makes it for the first one too, and these connect without it and without a word.
+  Over a round tripper `putFile*` ask it. Wanted: the same check there, `error.RedirectRefused`.
 
 ## Anchoring
 

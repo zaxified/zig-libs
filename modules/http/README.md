@@ -70,7 +70,14 @@ _ = res.status; // u16
 _ = res.header("content-type");
 _ = try res.reader().streamRemaining(some_writer); // no full-body buffering
 
-// Streaming request body (unknown length → chunked)
+// Streaming request body, pulled from a reader (null length → chunked)
+var res3 = try client.request(.put, url, .{ .body_stream = .{ .reader = &file_reader.interface, .length = size } });
+defer res3.deinit();
+// It can be sent once: a 307/308 is returned instead of followed, and nothing
+// is retried after the first read. The reader failing, or ending before
+// `length`, is `error.RequestBodyFailed`; the server never sees a whole body.
+
+// Streaming request body, pushed by the caller (unknown length → chunked)
 var up = try client.requestStreaming(.put, url, .{}, null);
 try up.writer().writeAll(part1); // … as much as you like
 var res2 = try up.finish();
@@ -104,7 +111,8 @@ var client = http.Client.init(io, gpa, .{ .interceptors = &list });
 retries included. `requestStreaming*`/`putFile*` are not intercepted (a
 streamed body cannot be replayed); the list is borrowed for the client's
 lifetime; do not call `request` on the same client from inside an
-interceptor. Bearer-token and tracing interceptors exist as test-only
+interceptor. A retry of a request with `body_stream` must set a new reader
+first. Bearer-token and tracing interceptors exist as test-only
 examples in `src/interceptor_test.zig`, not as module API.
 
 ### No network: round tripper and synthetic responses
@@ -113,12 +121,19 @@ examples in `src/interceptor_test.zig`, not as module API.
 `request`/`requestPlain` (redirects included) instead of a connection, and
 `client.synthetic(.{ .status = 200, .headers = ..., .body = "..." })` builds
 the `Response` for it, or for an interceptor that answers by itself. Tests and
-in-process backends need no socket (`src/roundtrip_test.zig`).
+in-process backends need no socket (`src/roundtrip_test.zig`). `.proto` is what
+`Response.proto` then says (`.http3` for a transport of that kind).
+
+A streamed request body arrives as `RoundTripRequest.stream`
+(`RequestOptions.body_stream`, and the file of `putFile*`); send it with
+`stream.streamTo(writer)`. **`requestStreaming*` goes to the network even when a
+round tripper is set.**
 
 A download need not sit in memory: give `synthetic` a `stream` instead of
 `body`. The body is read as the caller reads the `Response`; `length` (null =
-until the reader ends), `trailer` and `close` are optional, and `close` runs
-exactly once, also when the body is abandoned or `synthetic` fails.
+until the reader ends), `trailer`, `failure` (why the reader failed, e.g.
+`error.Canceled`) and `close` are optional, and `close` runs exactly once, also
+when the body is abandoned or `synthetic` fails.
 
 ```zig
 return client.synthetic(.{

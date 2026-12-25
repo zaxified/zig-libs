@@ -253,8 +253,13 @@ pub const Options = struct {
     /// the `Response` with `synthetic`. Interceptors still wrap the whole call;
     /// the pool, proxies, TLS, `http2` and `decompress` are not involved (the
     /// response is returned as the round tripper made it; it may ask for
-    /// decoding with `SyntheticOptions.decompress`). Not applied to
-    /// `requestStreaming*` and `putFile*`. Null (default) = the real exchange.
+    /// decoding with `SyntheticOptions.decompress`). `putFile*` go to it as well,
+    /// one hop, with the file as `RoundTripRequest.stream`.
+    ///
+    /// **`requestStreaming` and `requestStreamingPlain` go to the network even
+    /// when a round tripper is set**: their body is pushed by the caller, which
+    /// a round tripper cannot take. A streamed body it can take is
+    /// `RequestOptions.body_stream`. Null (default) = the real exchange.
     round_tripper: ?RoundTripper = null,
     /// A CA bundle shared by several clients, loaded once (`CaBundle.load`)
     /// — e.g. before a process confines itself (Landlock), for clients made
@@ -429,13 +434,17 @@ pub const Proto = enum {
     http1_0,
     http1_1,
     http2,
+    /// Only from a `RoundTripper` (`SyntheticOptions.proto`).
+    http3,
 
-    /// Go's `Response.Proto` spelling: `HTTP/1.0`, `HTTP/1.1`, `HTTP/2.0`.
+    /// Go's `Response.Proto` spelling: `HTTP/1.0`, `HTTP/1.1`, `HTTP/2.0`,
+    /// `HTTP/3.0`.
     pub fn text(p: Proto) []const u8 {
         return switch (p) {
             .http1_0 => "HTTP/1.0",
             .http1_1 => "HTTP/1.1",
             .http2 => "HTTP/2.0",
+            .http3 => "HTTP/3.0",
         };
     }
 };
@@ -511,14 +520,63 @@ pub const TlsOptions = struct {
     };
 };
 
+/// A request body read from a `std.Io.Reader` while it is sent
+/// (`RequestOptions.body_stream`), Go's `Request.Body` with `ContentLength`.
+pub const RequestBody = struct {
+    /// Borrowed until the call that sends it returns.
+    reader: *std.Io.Reader,
+    /// Exactly this many octets are sent, with `Content-Length`; what the
+    /// reader has beyond them stays in it, and one that ends sooner is
+    /// `error.RequestBodyFailed`. Null: the body ends when the reader ends
+    /// (HTTP/1.1: chunked). 0 is an empty body in memory: nothing is read, so
+    /// redirects and retries repeat it as they do `RequestOptions.body`.
+    length: ?u64 = null,
+
+    /// Send the body to `w`: `error.RequestBodyFailed` when the reader fails
+    /// or ends before `length`, `error.WriteFailed` when `w` fails. Does not
+    /// flush. For a `RoundTripper`.
+    pub fn streamTo(b: RequestBody, w: *std.Io.Writer) error{ RequestBodyFailed, WriteFailed }!void {
+        if (b.length) |n| return b.reader.streamExact64(w, n) catch |err| switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.ReadFailed, error.EndOfStream => error.RequestBodyFailed,
+        };
+        _ = b.reader.streamRemaining(w) catch |err| return switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.ReadFailed => error.RequestBodyFailed,
+        };
+    }
+};
+
 pub const RequestOptions = struct {
     /// Extra request headers. `Host`, `User-Agent` and `Accept-Encoding`
     /// override the defaults; `Connection`, `Content-Length` and
     /// `Transfer-Encoding` are managed by the client and ignored here.
     headers: []const http.Header = &.{},
     /// In-memory request body (sent with Content-Length; replayed on 307/308
-    /// redirects). For streaming uploads use `requestStreaming`.
+    /// redirects). For a streamed one use `body_stream` or `requestStreaming`.
     body: ?[]const u8 = null,
+    /// A request body read from a reader as it is sent, never held whole.
+    /// Setting `body` too is `error.BodyNotAllowed`.
+    ///
+    /// It can be sent once, so nothing that was read is sent again:
+    ///   * a 307/308 (and a 301/302 to a QUERY) is not followed, the response
+    ///     is returned; a redirect that becomes a GET is followed without the
+    ///     body, and the reader stays where the sending left it;
+    ///   * a dead pooled connection is not retried once the reader was read;
+    ///   * an `Interceptor` that calls `proceed` again must give it another
+    ///     reader (`error.RequestBodyFailed` otherwise).
+    ///
+    /// `error.RequestBodyFailed` is the caller's reader; a failure of the
+    /// network is what it is for `body` (`WriteFailed`, `StreamReset`, ...).
+    /// Either way the connection is closed (h2: the stream is reset), so the
+    /// server never sees a short body as a complete one. A response that comes
+    /// before the body is over is returned once the body is sent; a server
+    /// that stops reading fails the write, as in `requestStreaming`.
+    ///
+    /// The body goes out as the write buffer fills, and at its end. The reader
+    /// is read inside the exchange, on another task when `total_timeout_ms` is
+    /// set, and the time it takes counts in that budget.
+    body_stream: ?RequestBody = null,
     follow_redirects: bool = true,
     /// The destination gate, consulted before any dial (A1 G5; extended
     /// 2026-09-11 to cover the FIRST dial too — see `RedirectFilter.allow`).
@@ -639,8 +697,15 @@ pub const Error = error{
     /// or `pool.max_idle_total` over 4096. Checked before any dial.
     InvalidOptions,
     /// `requestStreaming`/`requestStreamingPlain` with a non-null
-    /// `options.body`: a streamed request's body comes from its `Upload`.
+    /// `options.body` or `options.body_stream`: a streamed request's body comes
+    /// from its `Upload`. Any other request with both of them set. Checked
+    /// before any dial.
     BodyNotAllowed,
+    /// `RequestOptions.body_stream` could not deliver the body: its reader
+    /// failed, ended before `length`, or had been read by an earlier attempt.
+    /// The reader itself knows why, a cancelation included (`File.Reader.err`).
+    /// Never a failure of the network.
+    RequestBodyFailed,
     /// Free for an `Interceptor` to refuse a request with (a policy veto, a
     /// failed token refresh): the client itself never returns it. Any other
     /// member of this set is just as valid for an interceptor to return.
@@ -757,6 +822,12 @@ pub const RoundTripRequest = struct {
     /// not added: there is no wire).
     headers: []const http.Header,
     body: ?[]const u8,
+    /// The body when it is streamed; `body` is null then. Send exactly what it
+    /// holds (`RequestBody.streamTo` does) and return its
+    /// `error.RequestBodyFailed` as it is, after ending the exchange so that
+    /// the peer sees no complete body. A round tripper that ignores this field
+    /// sends the request without its body.
+    stream: ?RequestBody = null,
 };
 
 /// What `Client.synthetic` builds a `Response` from.
@@ -775,6 +846,8 @@ pub const SyntheticOptions = struct {
     /// asked for gzip itself (the client adds no `Accept-Encoding` to what a
     /// `RoundTripper` sees). False: the body passes as given.
     decompress: bool = false,
+    /// What `Response.proto` says.
+    proto: Proto = .http1_1,
 };
 
 /// `SyntheticOptions.stream`. Everything here belongs to the `Response` from
@@ -785,7 +858,8 @@ pub const SyntheticOptions = struct {
 pub const SyntheticBody = struct {
     /// The body's octets, read on demand. Borrowed until `close`. Its
     /// `error.ReadFailed` reaches the caller as a broken connection does
-    /// (`error.ReadFailed` from `Response.readFailure` and `readAllAlloc`).
+    /// (`error.ReadFailed` from `Response.readFailure` and `readAllAlloc`,
+    /// unless `failure` names another error).
     /// `body_read_timeout_ms` does not apply: the reader bounds its own waits.
     reader: *std.Io.Reader,
     /// The body's length: exactly this many octets are read, and the reader
@@ -799,6 +873,12 @@ pub const SyntheticBody = struct {
     length: ?u64 = null,
     ctx: ?*anyopaque = null,
     close: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Why `reader` failed, asked by `Response.readFailure` (and so by
+    /// `readAllAlloc`) after it did, possibly more than once: `error.Canceled`
+    /// or `error.Timeout`, say, which a reader cannot report itself. Null, or
+    /// no function: `error.ReadFailed`. Not asked for a body that only ended
+    /// before its length.
+    failure: ?*const fn (ctx: ?*anyopaque) ?Error = null,
     /// `Response.trailer`, asked only once the body has been read to its end.
     trailer: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
 };
@@ -810,6 +890,8 @@ const StreamedBody = struct {
     ended: bool,
     /// The source failed or ended short: every later read fails too.
     failed: bool = false,
+    /// It ended short: nothing to ask it about.
+    short: bool = false,
     reader: std.Io.Reader,
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
@@ -821,6 +903,7 @@ const StreamedBody = struct {
             error.EndOfStream => {
                 if (b.left != null) { // short of `length`
                     b.failed = true;
+                    b.short = true;
                     return error.ReadFailed;
                 }
                 b.ended = true;
@@ -908,6 +991,7 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         .body = .{ .none = .fixed(slab[head_text.len..][0..body.len]) },
         .origin = undefined,
         .synthetic = true,
+        .synthetic_proto = o.proto,
     };
     // No socket behind `sr`, but `Conn.readFailure` asks it for the reason.
     conn.sr.err = null;
@@ -946,11 +1030,11 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     if (plain and url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    var payload: Payload = try .init(&options);
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
     var current_method = method;
-    var current_body = options.body;
     var url_owned: ?[]u8 = null;
     defer if (url_owned) |s| c.mem().free(s);
     var redirects: u8 = 0;
@@ -960,7 +1044,8 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .method_token = if (current_method == .other) options.method_token else "",
             .url = url,
             .headers = options.headers,
-            .body = current_body,
+            .body = payload.bytes(),
+            .stream = if (payload == .stream) payload.stream.body else null,
         });
         errdefer res.deinit();
         // A HEAD answer has no body whatever its head announces, and a stream
@@ -977,6 +1062,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         const status = res.status;
         if (!options.follow_redirects) return res;
         const next_method = redirectMethod(res.status, current_method, options.method_token) orelse return res;
+        if (payload == .stream and redirectKeepsBody(status, next_method)) return res;
         const location = res.head.header("location") orelse {
             if (res.status == 307 or res.status == 308) return res;
             return error.BadRedirect;
@@ -997,7 +1083,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         if (url_owned) |s| c.mem().free(s);
         url_owned = buf;
         url = next_url;
-        if (!redirectKeepsBody(status, next_method)) current_body = null;
+        if (!redirectKeepsBody(status, next_method)) payload = .none;
         current_method = next_method;
     }
 }
@@ -1022,6 +1108,8 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
 ///     `proceed`; the change reaches the downstream interceptors and the
 ///     exchange only. Slices set there (headers, body, url) must stay valid
 ///     until the interceptor returns.
+///   * A retry of a request with `body_stream` needs a new body: the reader
+///     of the attempt before is refused with `error.RequestBodyFailed`.
 ///   * The interceptor runs on a task of the `Io` when `total_timeout_ms` is
 ///     set (see `Options.total_timeout_ms`), possibly another thread than
 ///     the caller's, and concurrent requests run it concurrently: its `ctx`
@@ -1038,7 +1126,8 @@ pub const Interceptor = struct {
 /// What an `Interceptor` sees: the request it may change before `proceed`.
 /// Each interceptor gets its OWN `Chain`; `proceed` makes the next one from a
 /// copy of this one, so a chain can neither run past the end of the list nor
-/// recurse deeper than it. Leave `exchange`, `index` and `deadline` alone.
+/// recurse deeper than it. Leave `exchange`, `index`, `deadline` and
+/// `sent_stream` alone.
 pub const Chain = struct {
     client: *Client,
     method: http.Method,
@@ -1053,6 +1142,9 @@ pub const Chain = struct {
     index: usize = 0,
     /// The `total_timeout_ms` budget of the whole chain, retries included.
     deadline: ?std.Io.Clock.Timestamp = null,
+    /// The `body_stream` reader the last exchange was given: what is left in
+    /// it is not the body any more, and could pass for one.
+    sent_stream: ?*?*std.Io.Reader = null,
 
     /// Run the next interceptor, or the real exchange after the last one.
     /// `error.Timeout` when the chain's whole budget is spent (checked
@@ -1061,7 +1153,13 @@ pub const Chain = struct {
     pub fn proceed(self: *Chain) Error!Response {
         try self.client.checkDeadline(self.deadline);
         const list = self.client.options.interceptors;
-        if (self.index >= list.len) return self.exchange(self.client, self.method, self.url, self.options);
+        if (self.index >= list.len) {
+            if (self.sent_stream) |sent| if (self.options.body_stream) |b| {
+                if (sent.* == b.reader) return error.RequestBodyFailed;
+                sent.* = b.reader;
+            };
+            return self.exchange(self.client, self.method, self.url, self.options);
+        }
         const it = list[self.index];
         var next = self.*;
         next.index = self.index + 1;
@@ -1081,7 +1179,8 @@ fn requestIntercepted(
     exchange: *const fn (*Client, http.Method, []const u8, RequestOptions) Error!Response,
 ) Error!Response {
     const deadline = c.totalDeadline();
-    var chain: Chain = .{ .client = c, .method = method, .url = url_text, .options = options, .exchange = exchange, .deadline = deadline };
+    var sent_stream: ?*std.Io.Reader = null;
+    var chain: Chain = .{ .client = c, .method = method, .url = url_text, .options = options, .exchange = exchange, .deadline = deadline, .sent_stream = &sent_stream };
     if (deadline == null) return chain.proceed();
     return runBounded(c.io, c.options.inline_blocking, deadline, Chain.proceed, .{&chain}) catch |err| switch (err) {
         // As in `request`: nothing to cancel without a spare unit of
@@ -1128,6 +1227,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     var url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11): the caller's OWN destination is gated
     // too, not just a redirect target — before this, `redirect_filter`
     // covered only hop-to-hop, so a consumer that lets a user supply the
@@ -1142,7 +1242,6 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     // `url` itself gets reassigned to a redirect target below.
     const original_url = url;
     var current_method = method;
-    var current_body = options.body;
     var url_owned: ?[]u8 = null;
     defer if (url_owned) |s| c.mem().free(s);
     const h1_only = needsHttp1(options.headers);
@@ -1157,7 +1256,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         // a same-host https→http downgrade or a same-host port change
         // (CVE-2018-18074 class: cleartext credential / cross-service leak).
         const strip_sensitive = crossOrigin(original_url, url);
-        const plan: BodyPlan = if (current_body) |b| .{ .content_length = b.len } else .none;
+        const plan = payload.plan();
         const ask_gzip = c.requestsGzip(current_method, options.headers);
 
         var reused = false;
@@ -1174,7 +1273,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         var owned = true;
         errdefer if (owned) conn.destroy();
 
-        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, current_body, strip_sensitive, ask_gzip) catch |err| retry: {
+        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip) catch |err| retry: {
             // Retry exactly once, and only when BOTH hold: (1) `conn` came
             // from the pool (`reused`), so it might have gone stale while
             // parked — a freshly dialed connection failing this way is a
@@ -1182,13 +1281,14 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             // says the failure means nothing of this exchange reached the
             // peer as a live request (see its doc for the exact boundary).
             // We still hold the full request (method/url/headers and, on
-            // this in-memory-body path, `current_body` itself) and can
-            // resend it byte-for-byte on a fresh connection.
+            // this in-memory-body path, `payload` itself) and can
+            // resend it byte-for-byte on a fresh connection. Not so a
+            // streamed body whose reader was read.
             //
             // `requestStreaming`/`Upload` deliberately get a narrower version
             // of this (only before any caller body byte is touched) — see
             // its doc comment for why a blanket retry is not safe there.
-            if (!reused or !isStaleConnError(err)) return err;
+            if (!reused or !isStaleConnError(err) or payload.started()) return err;
             // A retry is fresh work: it must not start on a budget that is
             // already spent. Without this, a `runBounded` deadline that fires
             // during the first attempt would be *absorbed* by the retry —
@@ -1202,12 +1302,13 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             owned = false;
             conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
             owned = true;
-            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, current_body, strip_sensitive, ask_gzip);
+            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip);
         };
 
         redirect: {
             if (!options.follow_redirects) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
+            if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
                 // Like Go: 307/308 without Location is returned to the
                 // caller; on 301–303 it is a protocol error.
@@ -1246,7 +1347,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (!redirectKeepsBody(head.status, next_method)) current_body = null;
+            if (!redirectKeepsBody(head.status, next_method)) payload = .none;
             current_method = next_method;
             continue;
         }
@@ -1296,13 +1397,13 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11) — see `requestInner`'s identical gate.
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
     const original_url = url;
     var current_method = method;
-    var current_body = options.body;
     var url_owned: ?[]u8 = null;
     defer if (url_owned) |s| c.mem().free(s);
 
@@ -1311,7 +1412,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         try c.checkDeadline(deadline);
 
         const strip_sensitive = crossOrigin(original_url, url);
-        const plan: BodyPlan = if (current_body) |b| .{ .content_length = b.len } else .none;
+        const plan = payload.plan();
         const ask_gzip = c.requestsGzip(current_method, options.headers);
 
         var reused = false;
@@ -1328,19 +1429,20 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         var owned = true;
         errdefer if (owned) conn.destroy();
 
-        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, current_body, strip_sensitive, ask_gzip) catch |err| retry: {
-            if (!reused or !isStaleConnError(err)) return err;
+        const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip) catch |err| retry: {
+            if (!reused or !isStaleConnError(err) or payload.started()) return err;
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
             conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
             owned = true;
-            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, current_body, strip_sensitive, ask_gzip);
+            break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip);
         };
 
         redirect: {
             if (!options.follow_redirects) break :redirect;
             const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
+            if (payload == .stream and redirectKeepsBody(head.status, next_method)) break :redirect;
             const location = head.header("location") orelse {
                 if (head.status == 307 or head.status == 308) break :redirect;
                 return error.BadRedirect;
@@ -1369,7 +1471,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (!redirectKeepsBody(head.status, next_method)) current_body = null;
+            if (!redirectKeepsBody(head.status, next_method)) payload = .none;
             current_method = next_method;
             continue;
         }
@@ -1424,8 +1526,10 @@ pub const Response = struct {
     }
 
     /// The HTTP version the response came over: `.http2` when the request
-    /// went over an h2 connection (`Options.http2`).
+    /// went over an h2 connection (`Options.http2`); for a response made with
+    /// `synthetic`, what it was given.
     pub fn proto(res: *const Response) Proto {
+        if (res.conn.synthetic) return res.conn.synthetic_proto;
         if (res.conn.h2 != null) return .http2;
         return if (res.head.http1_0) .http1_0 else .http1_1;
     }
@@ -1476,6 +1580,11 @@ pub const Response = struct {
     pub fn readFailure(res: *Response) Error {
         if (res.gunzip) |g| if (g.failure) |f| return f;
         if (res.conn.h2 != null) if (res.conn.client.options.http2.?.vt.read_failure(res.conn)) |f| return f;
+        if (res.conn.body == .streamed) {
+            const b = &res.conn.body.streamed;
+            const s = res.conn.synthetic_body.?;
+            if (b.failed and !b.short) if (s.failure) |why| if (why(s.ctx)) |f| return f;
+        }
         return res.conn.readFailure();
     }
 
@@ -1903,17 +2012,21 @@ pub const Upload = struct {
         const c = u.conn.client;
         defer if (u.jar_url) |t| c.mem().free(t);
         errdefer u.conn.destroy();
-        const head = if (u.conn.h2 != null) try c.options.http2.?.vt.finish_upload(u.conn) else h: {
-            if (u.chunked) |*cw| cw.finish() catch return u.conn.writeFailure();
-            if (u.declared) |*d| {
-                d.interface.flush() catch return u.conn.writeFailure();
-                if (d.left != 0) return error.WriteFailed;
-            }
-            try u.conn.flushAll();
-            break :h try readResponseHead(u.conn);
-        };
+        const head = try u.finishHead();
         if (u.jar_url) |t| if (c.options.cookie_jar) |jar| jar.store(jar.ctx, http.Url.parse(t) catch unreachable, &head);
         return c.makeResponse(u.conn, u.method, head, u.ask_gzip, u.read_timeout_ms);
+    }
+
+    /// End the body and wait for the response head.
+    fn finishHead(u: *Upload) Error!h1.ResponseHead {
+        if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.finish_upload(u.conn);
+        if (u.chunked) |*cw| cw.finish() catch return u.conn.writeFailure();
+        if (u.declared) |*d| {
+            d.interface.flush() catch return u.conn.writeFailure();
+            if (d.left != 0) return error.WriteFailed;
+        }
+        try u.conn.flushAll();
+        return readResponseHead(u.conn);
     }
 
     /// Drop the request without reading a response.
@@ -1926,11 +2039,14 @@ pub const Upload = struct {
 
 /// Open a request whose body is streamed by the caller. `content_length`
 /// null selects chunked transfer-encoding. Redirects are NOT followed
-/// (a streamed body cannot be replayed); `options.body` must be null
-/// (`error.BodyNotAllowed` otherwise).
+/// (a streamed body cannot be replayed); `options.body` and
+/// `options.body_stream` must be null (`error.BodyNotAllowed` otherwise).
+///
+/// Goes to the network even when `Options.round_tripper` is set, and past
+/// `Options.interceptors`; `request` with `RequestOptions.body_stream` does not.
 pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, options: RequestOptions, content_length: ?u64) Error!Upload {
     try c.checkOptions();
-    if (options.body != null) return error.BodyNotAllowed;
+    if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
     const url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
@@ -2006,10 +2122,11 @@ fn writeUploadHead(c: *Client, conn: *Conn, method: http.Method, method_token: [
 /// comment for why this is a separate decl rather than a shared
 /// implementation. `http://` only: `error.UnsupportedScheme` on `https://`,
 /// checked before any dial. No redirect support either way (unchanged from
-/// `requestStreaming`): a streamed body cannot be replayed.
+/// `requestStreaming`): a streamed body cannot be replayed. Goes to the
+/// network even when `Options.round_tripper` is set, as `requestStreaming` does.
 pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const u8, options: RequestOptions, content_length: ?u64) Error!Upload {
     try c.checkOptions();
-    if (options.body != null) return error.BodyNotAllowed;
+    if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
     const url = try http.Url.parse(url_text);
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
@@ -2093,15 +2210,17 @@ pub fn getToFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const
 /// Content-Length (never buffered whole). Returns the response status; the
 /// response body is discarded. File-system failures map to
 /// `error.ReadFailed`; a cancelation that lands in one of them stays
-/// `error.Canceled`.
+/// `error.Canceled`. No redirect is followed and no interceptor runs. With
+/// `Options.round_tripper` set the file goes to it, not to the network.
 pub fn putFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const u8, options: RequestOptions) Error!u16 {
     var file = dir.openFile(c.io, sub_path, .{}) catch |err| return fsFailure(err, error.ReadFailed);
     defer file.close(c.io);
     const size = (file.stat(c.io) catch |err| return fsFailure(err, error.ReadFailed)).size;
 
-    var up = try c.requestStreaming(.put, url, options, size);
     var fbuf: [64 * 1024]u8 = undefined;
     var fr = file.reader(c.io, &fbuf);
+    if (c.options.round_tripper) |rt| return c.putFileRoundTrip(rt, url, options, &fr, size, false);
+    var up = try c.requestStreaming(.put, url, options, size);
     fr.interface.streamExact64(up.writer(), size) catch |err| {
         // `Reader.StreamError` is exactly `{ReadFailed, WriteFailed,
         // EndOfStream}`. `WriteFailed` is the network body write
@@ -2128,6 +2247,20 @@ pub fn putFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const u
         return mapped;
     };
     var res = try up.finish();
+    defer res.deinit();
+    return res.status;
+}
+
+/// `putFile` / `putFilePlain` over `Options.round_tripper`: one hop, as over
+/// the network.
+fn putFileRoundTrip(c: *Client, rt: RoundTripper, url: []const u8, options: RequestOptions, fr: *std.Io.File.Reader, size: u64, plain: bool) Error!u16 {
+    try c.checkOptions();
+    if (options.body != null or options.body_stream != null) return error.BodyNotAllowed;
+    var opts = options;
+    opts.body_stream = .{ .reader = &fr.interface, .length = size };
+    opts.follow_redirects = false;
+    var res = c.requestViaRoundTripper(rt, .put, url, opts, plain) catch |err|
+        return if (err == error.RequestBodyFailed) fileReadFailure(fr) else err;
     defer res.deinit();
     return res.status;
 }
@@ -2168,9 +2301,10 @@ pub fn putFilePlain(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []co
     defer file.close(c.io);
     const size = (file.stat(c.io) catch |err| return fsFailure(err, error.ReadFailed)).size;
 
-    var up = try c.requestStreamingPlain(.put, url, options, size);
     var fbuf: [64 * 1024]u8 = undefined;
     var fr = file.reader(c.io, &fbuf);
+    if (c.options.round_tripper) |rt| return c.putFileRoundTrip(rt, url, options, &fr, size, true);
+    var up = try c.requestStreamingPlain(.put, url, options, size);
     // See `putFile`'s identical catch for why `WriteFailed` alone routes
     // through `Conn.writeFailure`, why that must run before `abort()`, and
     // why `ReadFailed` routes through `fileReadFailure`.
@@ -2467,6 +2601,7 @@ const Conn = struct {
     /// Built by `Client.synthetic`: no socket, no pool slot, `slab` holds the
     /// head text and the body.
     synthetic: bool = false,
+    synthetic_proto: Proto = .http1_1,
     /// `SyntheticOptions.stream`, to be closed with this `Conn`.
     synthetic_body: ?SyntheticBody = null,
 
@@ -3701,6 +3836,75 @@ fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.
 
 /// Write the request head + optional in-memory body, flush, and read back
 /// the response head — one full h1 exchange on an already-acquired `conn`.
+/// The body the current hop carries (`RequestOptions.body` / `body_stream`).
+const Payload = union(enum) {
+    none,
+    memory: []const u8,
+    stream: struct {
+        body: RequestBody,
+        /// Set before the first read: from then on no other attempt or hop
+        /// can send it.
+        started: bool = false,
+    },
+
+    fn init(options: *const RequestOptions) Error!Payload {
+        const s = options.body_stream orelse return if (options.body) |b| .{ .memory = b } else .none;
+        if (options.body != null) return error.BodyNotAllowed;
+        // Nothing to read, so nothing that could be read twice.
+        if (s.length == 0) return .{ .memory = "" };
+        return .{ .stream = .{ .body = s } };
+    }
+
+    fn plan(p: *const Payload) BodyPlan {
+        return switch (p.*) {
+            .none => .none,
+            .memory => |b| .{ .content_length = b.len },
+            .stream => |s| if (s.body.length) |n| .{ .content_length = n } else .chunked,
+        };
+    }
+
+    fn bytes(p: *const Payload) ?[]const u8 {
+        return if (p.* == .memory) p.memory else null;
+    }
+
+    fn started(p: *const Payload) bool {
+        return p.* == .stream and p.stream.started;
+    }
+};
+
+/// `sendAndReadHead` for `RequestOptions.body_stream`: what the caller of
+/// `requestStreaming` does with its `Upload`. On the first hop only (a
+/// redirect takes no stream along), so there are no credentials to strip.
+fn sendStreamed(
+    c: *Client,
+    conn: *Conn,
+    method: http.Method,
+    method_token: []const u8,
+    url: http.Url,
+    headers: []const http.Header,
+    payload: *Payload,
+    ask_gzip: bool,
+) Error!h1.ResponseHead {
+    const plan = payload.plan();
+    c.writeUploadHead(conn, method, method_token, url, headers, plan, ask_gzip) catch |err|
+        return if (err == error.WriteFailed) conn.writeFailure() else err;
+    var up: Upload = .{ .conn = conn, .method = method, .chunked = null, .ask_gzip = ask_gzip };
+    if (conn.h2 == null) switch (plan) {
+        .none => unreachable,
+        .chunked => up.chunked = h1.ChunkedWriter.init(conn.plainWriter(), conn.body_buf) catch return conn.writeFailure(),
+        .content_length => |n| up.declared = declaredWriter(conn, n),
+    };
+    payload.stream.started = true;
+    payload.stream.body.streamTo(up.writer()) catch |err| switch (err) {
+        error.RequestBodyFailed => return error.RequestBodyFailed,
+        error.WriteFailed => {
+            if (conn.h2 != null) if (c.options.http2.?.vt.read_failure(conn)) |f| return f;
+            return conn.writeFailure();
+        },
+    };
+    return up.finishHead();
+}
+
 /// Factored out of `request`'s hop loop so the stale-pooled-connection retry
 /// there can attempt it twice against two different connections without
 /// duplicating the write/flush/read sequence.
@@ -3712,10 +3916,11 @@ fn sendAndReadHead(
     url: http.Url,
     headers: []const http.Header,
     plan: BodyPlan,
-    body: ?[]const u8,
+    payload: *Payload,
     strip_sensitive: bool,
     ask_gzip: bool,
 ) Error!h1.ResponseHead {
+    const body = payload.bytes();
     // `writeRequestHead`'s own `w: *std.Io.Writer` parameter has nowhere to
     // carry `Canceled` — like every other `std.Io.Writer` call, it can only
     // ever report the bare `error.WriteFailed` — so a cancelation reaching
@@ -3726,7 +3931,9 @@ fn sendAndReadHead(
     // pooled connection worth retrying — with the cancelation already
     // spent, the retry then blocks a second time with nothing left to
     // interrupt it.
-    const head = if (conn.h2 != null)
+    const head = if (payload.* == .stream)
+        try c.sendStreamed(conn, method, method_token, url, headers, payload, ask_gzip)
+    else if (conn.h2 != null)
         try c.options.http2.?.vt.exchange(conn, method, method_token, url, headers, plan, body, strip_sensitive, ask_gzip)
     else h: {
         writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, method_token, url, headers, c.options.user_agent, plan, strip_sensitive, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
@@ -8804,9 +9011,13 @@ const H2ClientLoopback = struct {
     url_buf: [64]u8,
 
     fn start(lb: *H2ClientLoopback, io: std.Io) !void {
+        return lb.startWith(io, h2ClientHandler);
+    }
+
+    fn startWith(lb: *H2ClientLoopback, io: std.Io, handler: Server.Handler) !void {
         const server = try testing.allocator.create(Server);
         errdefer testing.allocator.destroy(server);
-        server.* = Server.init(io, testing.allocator, .{ .handler = h2ClientHandler, .enable_h2c = true });
+        server.* = Server.init(io, testing.allocator, .{ .handler = handler, .enable_h2c = true });
         server.bind() catch |err| {
             server.deinit();
             return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -11499,6 +11710,7 @@ const EarlyAnswerPeer = struct {
     listener: *net.Server,
     after: [256]u8 = undefined,
     after_len: [2]usize = @splat(0),
+    answered: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
 
     fn run(p: *EarlyAnswerPeer) void {
@@ -11514,6 +11726,7 @@ const EarlyAnswerPeer = struct {
             _ = h1.readHead(&sr.interface, &head_buf) catch continue; // dropped before its head was flushed
             sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch return;
             sw.interface.flush() catch return;
+            p.answered.store(true, .release);
             var at: usize = 0;
             while (at < p.after.len) {
                 const got = sr.interface.peekGreedy(1) catch break;
@@ -11649,5 +11862,369 @@ test "redirect: QUERY keeps method and body on 301, 302, 307 and 308; 303 become
             try testing.expect(std.mem.startsWith(u8, second, if (status == 303) "GET /b " else "QUERY /b "));
             try testing.expectEqual(status != 303, has_body);
         };
+    }
+}
+
+// ── a request body read from a reader (`RequestOptions.body_stream`) ────────
+
+/// `content` octets of `testPlain`, then the end or an error. Counts what was
+/// taken, so a second attempt at the same body shows.
+const CountedSource = struct {
+    content: []const u8,
+    fails: bool = false,
+    taken: usize = 0,
+    /// When set: nothing past `gate_at` until it is true.
+    gate: ?*std.atomic.Value(bool) = null,
+    gate_at: usize = 0,
+    /// Waits on this for ever instead of ending.
+    stall: ?std.Io = null,
+    reader: std.Io.Reader,
+
+    fn init(s: *CountedSource, content: []const u8) void {
+        s.* = .{ .content = content, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const s: *CountedSource = @alignCast(@fieldParentPtr("reader", r));
+        if (s.gate) |g| if (s.taken >= s.gate_at) while (!g.load(.acquire)) std.atomic.spinLoopHint();
+        if (s.taken == s.content.len) {
+            if (s.stall) |io| {
+                io.sleep(.fromSeconds(3600), .awake) catch return error.ReadFailed;
+            }
+            return if (s.fails) error.ReadFailed else error.EndOfStream;
+        }
+        // Uneven pieces: no buffer of the client's ends where one of these does.
+        const n = try w.write(limit.sliceConst(s.content[s.taken..@min(s.content.len, s.taken + 777)]));
+        s.taken += n;
+        return n;
+    }
+};
+
+const BodyStreamServer = struct {
+    /// Bodies the handler read to their end. A cut one must never get here.
+    var complete: std.atomic.Value(u32) = .init(0);
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        _ = try req.reader().streamRemaining(&aw.writer);
+        _ = complete.fetchAdd(1, .monotonic);
+        const status = std.fmt.parseInt(u16, req.path[1..], 10) catch 200;
+        rw.setStatus(status);
+        if (status != 200) try rw.setHeader("Location", "/echo");
+        try rw.setHeader("X-Method", req.methodName());
+        try rw.setHeader("X-Length", req.header("content-length") orelse "none");
+        try rw.writeAll(aw.written());
+    }
+
+    /// The same answers without a server.
+    fn trip(_: ?*anyopaque, c: *Client, req: RoundTripRequest) Error!Response {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        var length: ?u64 = null;
+        if (req.stream) |s| {
+            if (req.body != null) return error.MalformedResponse;
+            length = s.length;
+            s.streamTo(&aw.writer) catch |err| return switch (err) {
+                error.WriteFailed => error.OutOfMemory,
+                error.RequestBodyFailed => error.RequestBodyFailed,
+            };
+        } else if (req.body) |b| {
+            length = b.len;
+            aw.writer.writeAll(b) catch return error.OutOfMemory;
+        }
+        _ = complete.fetchAdd(1, .monotonic);
+        var buf: [20]u8 = undefined;
+        const text = if (length) |n| std.mem.print(&buf, "{d}", .{n}) catch unreachable else "none";
+        const status = std.fmt.parseInt(u16, req.url.path[1..], 10) catch 200;
+        return c.synthetic(.{ .status = status, .body = aw.written(), .headers = &.{
+            .{ .name = "Location", .value = "/echo" },
+            .{ .name = "X-Method", .value = req.method.token() },
+            .{ .name = "X-Length", .value = text },
+        } });
+    }
+};
+
+/// The transports a request body goes over, each behind the same calls.
+const BodyStreamVia = enum {
+    h1,
+    h1_plain,
+    h2,
+    round_tripper,
+    round_tripper_plain,
+
+    /// In place: a connection of the pool points at its client.
+    fn start(via: BodyStreamVia, c: *Client, io: std.Io, lb: *H2ClientLoopback) !void {
+        c.* = Client.init(io, testing.allocator, .{
+            .http2 = if (via == .h2) .alpn() else null,
+            .total_timeout_ms = 10_000,
+            .round_tripper = switch (via) {
+                .round_tripper, .round_tripper_plain => .{ .round_trip = BodyStreamServer.trip },
+                else => null,
+            },
+        });
+        errdefer c.deinit();
+        if (via == .h2) try primeH2c(c, lb.url("/"));
+    }
+
+    fn send(via: BodyStreamVia, c: *Client, method: http.Method, url: []const u8, options: RequestOptions) Error!Response {
+        return switch (via) {
+            .h1_plain, .round_tripper_plain => c.requestPlain(method, url, options),
+            else => c.request(method, url, options),
+        };
+    }
+
+    /// Connections opened when `broken` exchanges ended with one closed.
+    fn dials(via: BodyStreamVia, broken: usize) usize {
+        return switch (via) {
+            .h1, .h1_plain => 1 + broken,
+            .h2 => 1,
+            .round_tripper, .round_tripper_plain => 0,
+        };
+    }
+};
+
+test "body_stream: the same bodies over HTTP/1.1, HTTP/2 and a round tripper" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var plain_buf: [200_000]u8 = undefined;
+    const plain = testPlain(&plain_buf);
+
+    const Case = struct { has: usize, length: ?u64, fails: bool = false, sent: ?usize };
+    const cases = [_]Case{
+        .{ .has = 200_000, .length = null, .sent = 200_000 }, // past every window and buffer
+        .{ .has = 200_000, .length = 200_000, .sent = 200_000 },
+        .{ .has = 1, .length = 1, .sent = 1 },
+        .{ .has = 0, .length = null, .sent = 0 },
+        .{ .has = 2500, .length = 1000, .sent = 1000 }, // the rest stays in the reader
+        .{ .has = 5, .length = 0, .sent = 0 },
+        // Never a complete body: ends early, or fails.
+        .{ .has = 999, .length = 1000, .sent = null },
+        .{ .has = 100_000, .length = 100_001, .sent = null },
+        .{ .has = 0, .length = 1, .sent = null },
+        .{ .has = 3000, .length = null, .fails = true, .sent = null },
+        .{ .has = 100_000, .length = null, .fails = true, .sent = null },
+        .{ .has = 3000, .length = 4000, .fails = true, .sent = null },
+        .{ .has = 0, .length = null, .fails = true, .sent = null },
+    };
+    for (std.enums.values(BodyStreamVia)) |via| {
+        var lb: H2ClientLoopback = undefined;
+        try lb.startWith(io, BodyStreamServer.handler);
+        defer lb.finish();
+        var client: Client = undefined;
+        try via.start(&client, io, &lb);
+        defer client.deinit();
+        BodyStreamServer.complete.store(0, .monotonic);
+        var complete: u32 = 0;
+        var broken: usize = 0;
+        for (cases, 0..) |case, n| {
+            errdefer std.debug.print("{t}, case {d}\n", .{ via, n });
+            var source: CountedSource = undefined;
+            source.init(plain[0..case.has]);
+            source.fails = case.fails;
+            // The client frames the body; the caller's own length is not sent.
+            const headers = [_]http.Header{.{ .name = "Content-Length", .value = "7" }};
+            const result = via.send(&client, .post, lb.url("/echo"), .{ .body_stream = .{ .reader = &source.reader, .length = case.length }, .headers = &headers });
+            if (case.sent) |sent| {
+                var res = try result;
+                defer res.deinit();
+                complete += 1;
+                try testing.expectEqual(@as(u16, 200), res.status);
+                try testing.expectEqual(@as(Proto, if (via == .h2) .http2 else .http1_1), res.proto());
+                var buf: [20]u8 = undefined;
+                try testing.expectEqualStrings(if (case.length) |l| try std.mem.print(&buf, "{d}", .{l}) else "none", res.header("x-length").?);
+                const body = try res.readAllAlloc(gpa, 1 << 20);
+                defer gpa.free(body);
+                try testing.expectEqualSlices(u8, plain[0..sent], body);
+                try testing.expectEqual(sent, source.taken);
+            } else {
+                broken += 1;
+                if (result) |answer| {
+                    var res = answer;
+                    res.deinit();
+                    return error.CutBodyAccepted;
+                } else |err| try testing.expectEqual(error.RequestBodyFailed, err);
+            }
+        }
+        // Whatever failed, the next request works, and no connection a body was
+        // cut on was used for it.
+        var source: CountedSource = undefined;
+        source.init("after");
+        var res = try via.send(&client, .put, lb.url("/echo"), .{ .body_stream = .{ .reader = &source.reader } });
+        defer res.deinit();
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("after", body);
+        // The connection is dialed again only when the next request needs it,
+        // so a run of failures costs one dial each but the last.
+        try testing.expectEqual(via.dials(broken), client.dialCount());
+        try testing.expectEqual(complete + 1, BodyStreamServer.complete.load(.monotonic));
+    }
+}
+
+test "body_stream: what a redirect does with the body, over every transport" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Case = struct {
+        path: []const u8,
+        method: http.Method,
+        length: ?u64,
+        status: u16,
+        /// What the last hop was, and what it carried.
+        seen: []const u8,
+        body: []const u8,
+    };
+    const cases = [_]Case{
+        // Would have to be sent again: the answer comes back.
+        .{ .path = "/307", .method = .post, .length = null, .status = 307, .seen = "POST", .body = "once" },
+        .{ .path = "/308", .method = .put, .length = 4, .status = 308, .seen = "PUT", .body = "once" },
+        .{ .path = "/302", .method = .query, .length = null, .status = 302, .seen = "QUERY", .body = "once" },
+        // Becomes a GET, which has no body.
+        .{ .path = "/301", .method = .post, .length = null, .status = 200, .seen = "GET", .body = "" },
+        .{ .path = "/302", .method = .post, .length = 4, .status = 200, .seen = "GET", .body = "" },
+        .{ .path = "/303", .method = .query, .length = null, .status = 200, .seen = "GET", .body = "" },
+        // Nothing to read, so nothing against sending it again.
+        .{ .path = "/307", .method = .post, .length = 0, .status = 200, .seen = "POST", .body = "" },
+    };
+    for (std.enums.values(BodyStreamVia)) |via| {
+        var lb: H2ClientLoopback = undefined;
+        try lb.startWith(io, BodyStreamServer.handler);
+        defer lb.finish();
+        var client: Client = undefined;
+        try via.start(&client, io, &lb);
+        defer client.deinit();
+        for (cases, 0..) |case, n| {
+            errdefer std.debug.print("{t}, case {d}\n", .{ via, n });
+            var source: CountedSource = undefined;
+            source.init("once");
+            var res = try via.send(&client, case.method, lb.url(case.path), .{ .body_stream = .{ .reader = &source.reader, .length = case.length } });
+            defer res.deinit();
+            try testing.expectEqual(case.status, res.status);
+            try testing.expectEqualStrings(case.seen, res.header("x-method").?);
+            const body = try res.readAllAlloc(gpa, 64);
+            defer gpa.free(body);
+            try testing.expectEqualStrings(case.body, body);
+            try testing.expectEqual(@as(usize, if (case.length == 0) 0 else 4), source.taken);
+        }
+    }
+}
+
+test "body_stream: with a body, or for a streaming upload, it is refused before anything is sent" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var source: CountedSource = undefined;
+    source.init("abc");
+    const stream: RequestBody = .{ .reader = &source.reader };
+    var lb: H2ClientLoopback = undefined;
+    try lb.startWith(io, BodyStreamServer.handler);
+    defer lb.finish();
+    BodyStreamServer.complete.store(0, .monotonic);
+    for (std.enums.values(BodyStreamVia)) |via| {
+        var client: Client = undefined;
+        try via.start(&client, io, &lb);
+        defer client.deinit();
+        const url = lb.url("/echo");
+        try testing.expectError(error.BodyNotAllowed, via.send(&client, .post, url, .{ .body = "", .body_stream = stream }));
+        try testing.expectError(error.BodyNotAllowed, client.requestStreaming(.post, url, .{ .body_stream = stream }, null));
+        try testing.expectError(error.BodyNotAllowed, client.requestStreamingPlain(.post, url, .{ .body_stream = stream }, null));
+    }
+    try testing.expectEqual(@as(usize, 0), source.taken);
+    try testing.expectEqual(@as(u32, 0), BodyStreamServer.complete.load(.monotonic));
+}
+
+test "body_stream: a dead pooled connection is not retried once the reader was read" {
+    for ([_]bool{ false, true }) |plain| {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        var vt: std.Io.VTable = undefined;
+        const io = ioWithoutBatch(threaded.io(), &vt);
+        const addr = try net.IpAddress.parse("127.0.0.1", 0);
+        var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("body_stream stale test listen failed ({t})", .{err});
+        defer listener.deinit(io);
+        var hung_up = std.atomic.Value(bool).init(false);
+        const thread = try std.Thread.spawn(.{}, staleConnOrigin, .{ io, &listener, &hung_up });
+        defer thread.join();
+        var client = Client.init(io, testing.allocator, .{});
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+        var first = try client.request(.get, url, .{});
+        drainAndDeinit(&first);
+        while (!hung_up.load(.acquire)) std.atomic.spinLoopHint();
+
+        var source: CountedSource = undefined;
+        source.init("once");
+        const options: RequestOptions = .{ .body_stream = .{ .reader = &source.reader } };
+        const result = if (plain) client.requestPlain(.put, url, options) else client.request(.put, url, options);
+        if (result) |answer| {
+            var res = answer;
+            res.deinit();
+            return error.SentTwice;
+        } else |err| try testing.expect(isStaleConnError(err));
+        try testing.expectEqual(@as(usize, 1), client.dialCount());
+        try testing.expectEqual(@as(usize, 4), source.taken);
+        // The origin's second connection, for a request that may be repeated.
+        var res = try client.request(.get, url, .{});
+        drainAndDeinit(&res);
+        try testing.expectEqual(@as(usize, 2), client.dialCount());
+    }
+}
+
+test "body_stream: a response that comes before the body is over is returned" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("body_stream early answer test listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var peer: EarlyAnswerPeer = .{ .io = io, .listener = &listener };
+    const thread = try std.Thread.spawn(.{}, EarlyAnswerPeer.run, .{&peer});
+    defer {
+        peer.release();
+        thread.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    // A write buffer the head and the first piece do not fit in: both are on
+    // the wire before the rest of the body exists.
+    var client = Client.init(io, testing.allocator, .{ .write_buffer_size = 32, .pool = .{ .enabled = false } });
+    defer client.deinit();
+    const content: [200]u8 = @splat('x');
+    var source: CountedSource = undefined;
+    source.init(&content);
+    source.gate = &peer.answered;
+    source.gate_at = 1;
+    var source_buf: [1]u8 = undefined;
+    source.reader.buffer = &source_buf;
+    var res = try client.request(.post, url, .{ .body_stream = .{ .reader = &source.reader, .length = content.len } });
+    defer res.deinit();
+    const body = try res.readAllAlloc(testing.allocator, 64);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("ok", body);
+    try testing.expectEqual(content.len, source.taken);
+}
+
+test "body_stream: the time the reader takes counts in total_timeout_ms" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.startWith(io, BodyStreamServer.handler);
+    defer lb.finish();
+    for ([_]BodyStreamVia{ .h1, .h2 }) |via| {
+        errdefer std.debug.print("{t}\n", .{via});
+        var client: Client = undefined;
+        try via.start(&client, io, &lb);
+        defer client.deinit();
+        client.options.total_timeout_ms = 50;
+        var source: CountedSource = undefined;
+        source.init("some");
+        source.stall = io;
+        try testing.expectError(error.Timeout, via.send(&client, .post, lb.url("/echo"), .{ .body_stream = .{ .reader = &source.reader } }));
     }
 }
