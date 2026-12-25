@@ -1048,6 +1048,26 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
   (`Conn.read_timed_out`, checked before the parked `Canceled`), the connection is never pooled. A cancelation during the
   read is recorded in `sr.err` as std does and stays `error.Canceled`.
 
+## Addresses given by the caller (2026-12-25)
+
+`RequestOptions.addresses` (Go: a `Transport.DialContext` of one's own; reqwest `resolve_to_addrs`; curl `--resolve`).
+What differs from those, and why:
+
+- **Port:** the address's, 0 the URL's. An `IpAddress` carries one; dialing another silently would surprise.
+- **Pool:** the key stays the URL's origin, and each `Conn` made from a list keeps the address that answered
+  (`Conn.peer`, port filled in). `peerAllowed` is the whole rule: with a list the peer must be in it (address, port,
+  IPv6 zone), without one the connection must have no `peer`. It is applied to idle HTTP/1.1 connections, to shared
+  HTTP/2 ones, and to the one `max_conns_per_host` would hand over; an unusable one there is closed for its slot.
+  Go, reqwest and curl key the pool by name and would reuse; a pin would then hold for the first dial only.
+- **The other way round too:** a request without a list takes no pinned connection, so one caller's override does not
+  steer the requests of another on a shared client. A client that never sets the field pays nothing.
+- **Attempts:** one at a time in the given order, no delay and no racing (the client has none of its own for a list; std's
+  `HostName.connect` does that for a lookup). A TLS failure ends the request.
+- **Proxy:** refused (`InvalidOptions`), not ignored: the proxy resolves by itself. Judged once, on the first URL: the
+  proxy choice is the origin's, and no other origin gets the list.
+- **Round tripper:** `takes_addresses` is off by default, because a transport written before the field would drop the pin.
+- Not covered: `connectH2c` / `connectH2Over` (the caller names the host, or brings the transport).
+
 ## The seam for multiplexed protocols (`mux.zig`)
 
 `mux.Mux(Session)` is everything between "a field section arrived" and "octets of the response go out" that is not about
