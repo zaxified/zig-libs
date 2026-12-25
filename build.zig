@@ -290,7 +290,7 @@ pub const module_list = [_]Module{
     .{ .name = "modbus", .libs = &.{"net"}, .deps = &.{"deadline"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
-    .{ .name = "dkim", .libs = &.{"net"}, .deps = &.{ "rsa", "ct25519" }, .test_deps = &.{"testkit"} }, // DKIM mail signatures (RFC 6376/8301/8463): sign and verify, DNS and time from the caller
+    .{ .name = "dkim", .libs = &.{"net"}, .deps = &.{ "rsa", "ct25519", "unitext" }, .test_deps = &.{"testkit"} }, // DKIM mail signatures (RFC 6376/8301/8463): sign and verify, DNS and time from the caller; unitext: IDNA for internationalized mail, linked only when the caller names idnaToAscii
     .{ .name = "mailauth", .libs = &.{"net"}, .deps = &.{ "dkim", "netaddr" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"rsa"} }, // what a receiver of mail asks after DKIM; dkim: its results, and one DNS lookup for both; netaddr: the client address; rsa (interop only): the key shared with dkimpy
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt", "sasl" }, .test_deps = &.{"testkit"}, .timing = true },
     .{ .name = "deadline", .libs = &.{"net"} }, // a call given a deadline: run on a concurrent std.Io task, canceled at the deadline (http, dns, llmclient, modbus, whois, pg)

@@ -186,6 +186,59 @@ fn readValue(p: *Parser, a: Allocator) ParseError![]const u8 {
     return out.items;
 }
 
+// ── Received-SPF ────────────────────────────────────────────────────────────
+
+/// A finished `Received-SPF` field (RFC 7208 §9.1). It goes above the `Received` field of this
+/// server and above older `Received-SPF` fields.
+pub const ReceivedSpf = struct {
+    /// `Received-SPF: …` with its final CRLF, folded.
+    field: []u8,
+    gpa: Allocator,
+
+    pub fn deinit(f: *ReceivedSpf) void {
+        f.gpa.free(f.field);
+        f.* = undefined;
+    }
+};
+
+/// Writes what `spf.check` found about `query`. `receiver` is the name of this host. A value
+/// that is not printable ASCII, is longer than `max_value_len` or would make too long a line is
+/// left out: most of them are the client's words. Caller owns the result.
+pub fn receivedSpf(gpa: Allocator, r: *const spf.Result, query: spf.Query, receiver: []const u8) Allocator.Error!ReceivedSpf {
+    var b: Builder = .{ .gpa = gpa };
+    defer b.deinit();
+    var ip_buf: [netaddr.max_ip_text_len]u8 = undefined;
+    const ip = netaddr.formatIp(query.ip, &ip_buf);
+    try b.raw("Received-SPF: ");
+    try b.raw(@tagName(r.status));
+    const pairs = [_][2][]const u8{
+        .{ "client-ip", ip },
+        .{ "identity", if (r.identity == .helo) "helo" else "mailfrom" },
+        .{ "envelope-from", query.mail_from },
+        .{ "helo", query.helo },
+        .{ "receiver", receiver },
+        .{ "mechanism", if (r.term.len == 0) "default" else r.term },
+        .{ "problem", if (r.status == .temperror or r.status == .permerror) @tagName(r.reason) else "" },
+    };
+    var written: usize = 0;
+    for (pairs) |pair| {
+        const value = pair[1];
+        const bare = isDotAtom(value);
+        var escapes: usize = 0;
+        for (value) |c| escapes += @intFromBool(c == '"' or c == '\\');
+        const len = value.len + if (bare) 0 else escapes + 2;
+        if (!isValue(value) or "\t=;".len + pair[0].len + len > max_line) continue;
+        if (written > 0) try b.raw(";");
+        try b.space(pair[0].len + 1 + len);
+        try b.raw(pair[0]);
+        try b.raw("=");
+        if (bare) try b.raw(value) else try b.quoted(value);
+        written += 1;
+    }
+    try b.raw("\r\n");
+    return .{ .field = try b.text.toOwnedSlice(gpa), .gpa = gpa };
+}
+
 // ── removing ────────────────────────────────────────────────────────────────
 
 pub const Claim = enum {
@@ -399,13 +452,14 @@ pub const Builder = struct {
     pub fn addDkim(b: *Builder, results: []const dkim.Result) AddError!void {
         if (results.len == 0) return b.add(.{ .method = "dkim", .result = "none" });
         for (results) |*r| {
-            var properties: [4]Property = undefined;
+            var properties: [5]Property = undefined;
             var n: usize = 0;
             const values = [_][2][]const u8{
-                .{ "d", r.domain },
+                .{ "d", if (r.domain_ascii.len > 0) r.domain_ascii else r.domain },
                 .{ "s", r.selector },
                 .{ "a", if (r.algorithm) |alg| alg.name() else "" },
                 .{ "i", r.identity }, // the signer's own text: left out when it cannot be carried
+                .{ "b", signaturePrefix(results, r) },
             };
             for (values) |v| if (isValue(v[1]) and fits(v[1], true, "\theader.=;".len + v[0].len)) {
                 properties[n] = .{ .type = "header", .name = v[0], .value = v[1] };
@@ -418,6 +472,18 @@ pub const Builder = struct {
                 .properties = properties[0..n],
             });
         }
+    }
+
+    /// `header.b` (RFC 6008 §4): the first 8 characters of `r.signature`, more until no other
+    /// signature among `results` starts the same way; empty without a signature.
+    fn signaturePrefix(results: []const dkim.Result, r: *const dkim.Result) []const u8 {
+        var len: usize = 8;
+        for (results) |*other| {
+            if (std.mem.eql(u8, other.signature, r.signature)) continue;
+            const same = std.mem.findDiff(u8, other.signature, r.signature) orelse continue;
+            len = @max(len, same + 1);
+        }
+        return r.signature[0..@min(len, r.signature.len)];
     }
 
     /// `dmarc=…` with the author domain and, when a policy was found, what its owner asks for.
