@@ -532,8 +532,10 @@ pub const FileSource = struct {
     file: std.Io.File,
     size: u64,
 
-    pub fn init(io: std.Io, file: std.Io.File) !FileSource {
-        const st = file.stat(io) catch return Error.ZipBadCentralDirectory;
+    /// `error.ReadFailed` when the size cannot be read, as for a read of the
+    /// source (a canceled one too).
+    pub fn init(io: std.Io, file: std.Io.File) error{ReadFailed}!FileSource {
+        const st = file.stat(io) catch return error.ReadFailed;
         return .{ .io = io, .file = file, .size = st.size };
     }
 
@@ -2922,6 +2924,23 @@ fn buildZip64(a: Allocator, name: []const u8, data: []const u8, method: std.zip.
     try buf.appendSlice(a, std.mem.asBytes(&eocd));
 
     return buf.toOwnedSlice(a);
+}
+
+test "FileSource.init: a size that cannot be read is a failed read, not a damaged archive" {
+    var vtable = testing.io.vtable.*;
+    vtable.fileStat = struct {
+        fn stat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.AccessDenied;
+        }
+    }.stat;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(testing.io, "t.zip", .{ .read = true });
+    defer file.close(testing.io);
+    try testing.expectError(error.ReadFailed, FileSource.init(io, file));
+    var archive: Archive = undefined;
+    try testing.expectError(error.ReadFailed, archive.init(io, testing.allocator, file));
 }
 
 test "Archive: enumerates members, skips dir entries, find + findSuffix" {
