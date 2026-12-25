@@ -365,8 +365,10 @@ Burned (`burn.cp_burn`, 4 KiB, bodies one frame down): `CookieChecker.init`/
 `initWithSecret`/`refresh`/`cookieFor`/`checkMac2`/`createReplyWithNonce` (`createReply` and `admit`
 only call these), `PeerCookie.consumeReply`, `keyFromBase64Into`, `buildSetRequests`/`...From`,
 `DeviceParser.feed`/`finishInto`. `Rm` goes in by `*const`, the checker and the cookie come out
-through `out`. `PeerCookie.current`, `Handshake.computeMac2` and `createInitiation`
-with a cookie measured 0 before and are left as they were (cookie by value).
+through `out`. `PeerCookie.current` and `createInitiation` with a cookie measured 0 before and are left as they
+were. `Handshake.computeMac2` takes the cookie by value: a build for size keeps that copy in the caller's frame
+(2026-12-25), which nothing here can clear; `computeMac2From` takes a pointer, and the messages use it.
+`conf.sync` clears `burn.sync_burn` (8 KiB in a build for size).
 Heap: `buildSetRequests` builds in a `wipealloc.WipingAllocator` (the shared `wipealloc` module: `free` and every shrink zero
 what they release, a growing `remap` is refused so the caller's alloc + copy + free path wipes the old
 block); `SetRequests.deinit` zeroes `buf` before freeing; `Device.deinit` and `DeviceParser.deinit`

@@ -51,6 +51,11 @@ pub const hs_burn = 8 * 1024;
 /// state and the netlink builder frames.
 pub const cp_burn = 4 * 1024;
 
+/// `conf.sync`. A build for size keeps the frames of `std.mem.sort` apart: they
+/// reach 5.8 KiB there and leave pointers and a peer's public key, no secret,
+/// below `cp_burn` (2026-12-25).
+pub const sync_burn = if (@import("builtin").mode == .small) 8 * 1024 else cp_burn;
+
 /// `noise.keyedMac`: keyed BLAKE2s-128 over the mac1 key (public-derived) or
 /// the cookie secret; per handshake message, so tight (2 KiB until measured in
 /// ReleaseFast).

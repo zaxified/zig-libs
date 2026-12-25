@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **CONSUMER-VISIBLE (additive):** `Handshake.computeMac2From(msg, *const cookie)`:
+  `computeMac2` without the copy of the cookie that the by-value argument leaves in the caller's frame; the
+  handshake messages use it. `conf.sync` clears 8 KiB in builds for size (was 4 KiB; pointers and a peer's
+  public key were left below it, no secret).
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-21** — Tests: the root-gated live test creates and deletes its wireguard link through `netlink`'s `linkAdd` / `linkDel` instead of running `ip`; no process is spawned from `src/` any more. No source change.
 - **2026-11-18** — **NO CONSUMER-VISIBLE CHANGE:** `src/wipe.zig` is replaced by the shared `wipealloc` module (same code; new dependency `wipealloc`); its one allocator test moved there. The card's audit `src` hash is re-recorded over this mechanical move (the moved code has its own whole-module mutation run, 8/8 killed).

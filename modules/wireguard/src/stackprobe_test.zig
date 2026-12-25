@@ -757,6 +757,9 @@ noinline fn cpCreateInitiationCookie() void {
 noinline fn cpComputeMac2() void {
     mac_out = h_ck.computeMac2(&addr_bytes, cookie_a);
 }
+noinline fn cpComputeMac2From() void {
+    mac_out = h_ck.computeMac2From(&addr_bytes, &cookie_a);
+}
 noinline fn cpBuildSet() void {
     reqs_g = wg.buildSetRequests(bump(), 0x1c, 1, cfg_g, wg.default_max_msg_len) catch unreachable;
 }
@@ -811,7 +814,8 @@ const steps2 = [_]Step2{
     .{ .name = "PeerCookie.consumeReply", .call = cpConsumeReply },
     .{ .name = "PeerCookie.current", .call = cpCurrent },
     .{ .name = "createInitiation (with cookie)", .call = cpCreateInitiationCookie },
-    .{ .name = "Handshake.computeMac2", .call = cpComputeMac2 },
+    .{ .name = "Handshake.computeMac2 (by-value cookie: arg copy)", .call = cpComputeMac2, .known = true },
+    .{ .name = "Handshake.computeMac2From", .call = cpComputeMac2From },
     .{ .name = "keyFromBase64Into", .call = cpKeyFromB64 },
     .{ .name = "buildSetRequests (by-value cfg: arg copy)", .call = cpBuildSet, .known = true },
     .{ .name = "SetRequests.deinit (1)", .call = cpDeinitSet },
