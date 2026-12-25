@@ -5,11 +5,106 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const http = @import("http");
 const netaddr = @import("netaddr");
 const exchange = @import("client_exchange.zig");
 
 const Io = std.Io;
 const Address = exchange.Address;
+
+/// `http.Client.RequestOptions.addresses`: where the caller wants the connection to go, and nowhere else. They are tried in
+/// his order.
+pub const Pin = struct {
+    list: [exchange.max_addresses]Address = undefined,
+    len: u8 = 0,
+
+    /// Of one address in a key: its family, port, octets and interface.
+    const width = 1 + 2 + 16 + 4;
+    pub const max_key = exchange.max_addresses * width;
+
+    comptime {
+        std.debug.assert(exchange.max_addresses >= http.Client.max_addresses);
+    }
+
+    /// `port` for those without one of their own.
+    pub fn of(given: []const Address, port: u16) Pin {
+        var p: Pin = .{};
+        for (given[0..@min(given.len, p.list.len)]) |a| {
+            p.list[p.len] = a;
+            if (a.getPort() == 0) p.list[p.len].setPort(port);
+            p.len += 1;
+        }
+        return p;
+    }
+
+    /// The same for the same addresses, in whatever order they are and how often; empty for none. So a connection
+    /// serves only who allows every place it may have been made to, and no one waits where another list may lead him.
+    pub fn key(p: *const Pin, buf: *[max_key]u8) []const u8 {
+        var rows: [exchange.max_addresses][width]u8 = undefined;
+        for (rows[0..p.len], p.list[0..p.len]) |*row, *a| {
+            row.* = @splat(0);
+            std.mem.writeInt(u16, row[1..3], a.getPort(), .big);
+            switch (a.*) {
+                .ip4 => |x| {
+                    row[0] = 4;
+                    row[3..7].* = x.bytes;
+                },
+                .ip6 => |x| {
+                    row[0] = 6;
+                    row[3..19].* = x.bytes;
+                    std.mem.writeInt(u32, row[19..23], x.interface.index, .big);
+                },
+            }
+        }
+        std.mem.sort([width]u8, rows[0..p.len], {}, struct {
+            fn less(_: void, x: [width]u8, y: [width]u8) bool {
+                return std.mem.lessThan(u8, &x, &y);
+            }
+        }.less);
+        var n: usize = 0;
+        for (rows[0..p.len], 0..) |*row, i| {
+            if (i != 0 and std.mem.eql(u8, row, &rows[i - 1])) continue;
+            buf[n..][0..width].* = row.*;
+            n += width;
+        }
+        return buf[0..n];
+    }
+};
+
+test Pin {
+    const v4 = struct {
+        fn f(last: u8, port: u16) Address {
+            return .{ .ip4 = .{ .bytes = .{ 192, 0, 2, last }, .port = port } };
+        }
+    }.f;
+    const v6 = struct {
+        fn f(port: u16, zone: u32) Address {
+            return .{ .ip6 = .{ .bytes = .{ 0xfe, 0x80 } ++ @as([13]u8, @splat(0)) ++ .{1}, .port = port, .interface = .{ .index = zone } } };
+        }
+    }.f;
+    var bufs: [2][Pin.max_key]u8 = undefined;
+    const Case = struct { a: []const Address, b: []const Address, same: bool };
+    for ([_]Case{
+        .{ .a = &.{}, .b = &.{}, .same = true },
+        .{ .a = &.{ v4(1, 0), v4(2, 0) }, .b = &.{ v4(2, 443), v4(1, 443), v4(2, 0) }, .same = true },
+        .{ .a = &.{v4(1, 0)}, .b = &.{}, .same = false },
+        .{ .a = &.{v4(1, 0)}, .b = &.{v4(2, 0)}, .same = false },
+        .{ .a = &.{v4(1, 0)}, .b = &.{ v4(1, 0), v4(2, 0) }, .same = false },
+        .{ .a = &.{v4(1, 0)}, .b = &.{v4(1, 444)}, .same = false },
+        // One address on two links is two hosts.
+        .{ .a = &.{v6(0, 1)}, .b = &.{v6(0, 2)}, .same = false },
+        .{ .a = &.{v6(0, 1)}, .b = &.{v6(443, 1)}, .same = true },
+    }) |case| {
+        const a = Pin.of(case.a, 443);
+        const b = Pin.of(case.b, 443);
+        try std.testing.expectEqual(case.same, std.mem.eql(u8, a.key(&bufs[0]), b.key(&bufs[1])));
+    }
+    // His order, and no more than are tried.
+    const many: [20]Address = @splat(v4(9, 0));
+    try std.testing.expectEqual(exchange.max_addresses, Pin.of(&many, 1).len);
+    const two = Pin.of(&.{ v4(2, 5), v4(1, 0) }, 443);
+    try std.testing.expect(two.list[0].eql(&v4(2, 5)) and two.list[1].eql(&v4(1, 443)));
+}
 
 /// Of one family that are looked at at all: a hosts file may have many lines for a name.
 const most = netaddr.max_sort_candidates / 2;

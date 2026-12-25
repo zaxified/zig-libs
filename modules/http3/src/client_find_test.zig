@@ -688,3 +688,97 @@ test "a client over TCP that would go in circles, or keep cookies of its own, is
     try testing.expectError(error.InvalidOptions, h3.init(gpa, io, .{ .mode = .{ .discover = &tcp } }));
     tcp.options.cookie_jar = null;
 }
+
+/// A request with `RequestOptions.addresses`, over the connections of `o`, and what came of it.
+fn pinned(o: *Origin, to: []const Io.net.IpAddress, want: []const u8) !void {
+    return o.expectWith(.get, "localhost", .{ .addresses = to }, want);
+}
+
+const here: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+/// Loopback, too, and none of the servers listens there.
+const nobody: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = 0 } };
+
+test "addresses the caller gives: no lookup, connections of their own, and none of them for who gives others or none" {
+    var watched: Watched = undefined;
+    Origin.options_io = watched.init();
+    defer Origin.options_io = null;
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    // At the port of the origin: only an offer of its own place counts for them.
+    var options = h.plain(Origin.answer, null);
+    options.address = .{ .ip4 = .loopback(o.server.boundAddress().getPort()) };
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, options);
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.says("h3=\":{d}\"", .{port});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+
+    const opened = struct {
+        fn f(x: *Origin, n: u64, asked: u32) !void {
+            try testing.expectEqual(n, x.h3.stats().connections_opened);
+            try testing.expectEqual(asked, Watched.asked.load(.acquire));
+        }
+    }.f;
+    try o.expect("h3  -");
+    try opened(&o, 1, 1);
+    // The one that is there was made by a lookup.
+    try pinned(&o, &.{here}, "h3  -");
+    try opened(&o, 2, 1);
+    // The same list again, its port written out; and without a list the first connection.
+    try pinned(&o, &.{.{ .ip4 = .loopback(port) }}, "h3  -");
+    try o.expect("h3  -");
+    try opened(&o, 2, 1);
+    // Another list, in both orders.
+    try pinned(&o, &.{ here, nobody }, "h3  -");
+    try pinned(&o, &.{ nobody, here }, "h3  -");
+    try opened(&o, 3, 1);
+    // Where nobody is nobody answers, whatever connections there are.
+    const before = s.stats().requests;
+    o.h3.options.discovery.fallback_ms = 30;
+    if (o.http.request(.get, o.url("localhost"), .{ .addresses = &.{nobody} })) |got| {
+        var res = got;
+        res.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.ConnectFailed, err);
+    try testing.expectEqual(before, s.stats().requests);
+    try opened(&o, 3, 1);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
+test "the other way round: a connection made to given addresses serves nobody who gives none" {
+    var r: ch.Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    for ([_]bool{ true, false, true, false }, [_]u64{ 1, 2, 2, 2 }) |gives, opened| {
+        var res = try r.http.request(.get, r.url("/hello"), .{ .addresses = if (gives) &.{here} else &.{} });
+        defer res.deinit();
+        try testing.expectEqual(.http3, res.proto());
+        try testing.expectEqual(opened, r.h3.stats().connections_opened);
+    }
+}
+
+test "addresses the caller gives: no offer leads elsewhere, and TCP goes there, too" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, h.plain(Origin.answer, null));
+    defer s.deinit();
+    const port = s.address().getPort();
+    // Not by chance the origin's own place.
+    if (port == o.server.boundAddress().getPort()) return;
+    o.says("h3=\":{d}\"", .{port});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    try pinned(&o, &.{here}, "h1  -");
+    // Nor if the list has that very place: what is meant is the origin.
+    try pinned(&o, &.{ here, .{ .ip4 = .loopback(port) } }, "h1  -");
+    try testing.expectError(error.ConnectFailed, o.http.request(.get, o.url("localhost"), .{ .addresses = &.{nobody} }));
+    try testing.expectEqual(0, s.stats().connections_opened);
+    var buf: [64]u8 = undefined;
+    try o.expect(o.overH3(&buf, port));
+    // Through a proxy they have no meaning, and are not dropped without a word.
+    o.tcp.options.proxy = .{ .https = "http://127.0.0.1:1" };
+    try testing.expectError(error.InvalidOptions, o.http.request(.get, o.url("www.localhost"), .{ .addresses = &.{here} }));
+}

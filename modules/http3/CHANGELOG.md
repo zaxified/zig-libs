@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED (`Client`): `http.Client.RequestOptions.addresses`.** The connection goes to the addresses the caller gives, over HTTP/3
+  and over TCP, without a lookup or a question to the DNS; an `Alt-Svc` or HTTPS record that leads elsewhere is not followed. A
+  connection made so serves only requests with the same list, and none without one.
 - **2026-12-25** — **BEHAVIOURAL (fix, server): `Options.http.compression` alone compresses.** It did nothing, without a word, unless
   `gzip_scratch` was set as well, which nobody used. Whoever set only the first now sends gzip to clients that accept it, as
   `http.Server` does.

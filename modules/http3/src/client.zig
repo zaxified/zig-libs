@@ -281,7 +281,7 @@ pub const Client = struct {
 
     /// For `http.Client.Options.round_tripper`. Any number of clients may have it.
     pub fn roundTripper(c: *Client) http.Client.RoundTripper {
-        return .{ .ctx = c, .round_trip = roundTrip };
+        return .{ .ctx = c, .round_trip = roundTrip, .takes_addresses = true };
     }
 
     /// What an origin says in `alt-svc`, for a caller that knows it from elsewhere, or remembers it from the last time.
@@ -351,6 +351,8 @@ pub const Client = struct {
         defer if (trip.asked) |q| q.unref();
         const alt = try trip.find() orelse return c.overTcp(tcp, &req);
         const moved = alt.port != req.url.port or !std.ascii.eqlIgnoreCase(alt.host(), req.url.host);
+        // The caller has said where the origin is. Only the origin itself may be there.
+        if (moved and req.addresses.len != 0) return c.overTcp(tcp, &req);
         if (moved) if (req.redirect_filter) |f| {
             var to = req.url;
             to.host = alt.host();
@@ -388,6 +390,7 @@ pub const Client = struct {
             .upgrade = req.upgrade,
             .interim = req.interim,
             .whole_server = whole_server,
+            .addresses = req.addresses,
         });
         // One of a 421 is not to be heard (RFC 7838 section 6).
         if (u.scheme == .https and res.status != 421) {
@@ -440,6 +443,8 @@ const Trip = struct {
     fn find(t: *Trip) Error!?alt_svc.Cache.Found {
         const c = t.c;
         const u = &t.req.url;
+        // Who brings the addresses wants no question to the DNS.
+        if (t.req.addresses.len != 0) return c.known.get(u.host, u.port, c.now());
         const look = c.known.look(u.host, u.port, c.now());
         if (look.ask) if (c.desk) |*d| if (!t.hc.options.inline_blocking) {
             const q = d.ask(u.host, u.port, look.what == .unknown) orelse return offer(c.known.look(u.host, u.port, c.now()));
@@ -568,6 +573,9 @@ const Trip = struct {
         var need: usize = 256 + 2 * u.host.len + 3 * host.len + u.path.len + u.query.len + agent.len + req.method_token.len;
         if (req.upgrade) |up| need += up.protocol.len;
         for (req.headers) |h| need += h.name.len + h.value.len;
+        var pin_buf: [addresses.Pin.max_key]u8 = undefined;
+        const pin = addresses.Pin.of(req.addresses, port).key(&pin_buf);
+        need += pin.len;
         x.text = try c.gpa.alloc(u8, need);
         var text: Text = .{ .free = x.text };
         const fields = try c.gpa.alloc(qpack.Field, req.headers.len + 9);
@@ -575,10 +583,11 @@ const Trip = struct {
         var list: std.ArrayList(qpack.Field) = .initBuffer(fields);
 
         const name = text.lower(u.host);
-        x.route = .{ .key = undefined, .name_len = @intCast(name.len), .name_port = u.port, .port = port };
+        x.route = .{ .key = undefined, .name_len = @intCast(name.len), .name_port = u.port, .port = port, .pin_len = @intCast(pin.len) };
         _ = text.print(":{d}>", .{u.port});
         _ = text.lower(host);
         _ = text.print(":{d}", .{port});
+        _ = text.copy(pin);
         x.route.key = x.text[0 .. x.text.len - text.free.len];
 
         var own_host: ?[]const u8 = null;
@@ -801,6 +810,12 @@ const Trip = struct {
     }
 
     fn lookup(t: *Trip, host: []const u8, port: u16, out: *[exchange.max_addresses]exchange.Address, until: ?Io.Timestamp) Error!u8 {
+        // Everybody who waits for this connection has given the same ones.
+        if (t.req.addresses.len != 0) {
+            const pin: addresses.Pin = .of(t.req.addresses, port);
+            @memcpy(out[0..pin.len], pin.list[0..pin.len]);
+            return pin.len;
+        }
         if (Io.net.IpAddress.parse(host, port)) |a| {
             out[0] = a;
             return 1;

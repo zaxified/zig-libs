@@ -79,6 +79,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
   methods without a body go early, to servers visited before.
 - **Trust for tests:** `.tls = .{ .trust = .self_signed }`.
+- `RequestOptions.addresses` holds over HTTP/3 and over TCP, and an offer of the server that leads elsewhere is not followed. Requests with the same
+  list share a connection; give the same one again rather than a new one each time.
 - `RequestOptions.interim` is told of 103 (Early Hints) and the like while the request waits, as over TCP.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
 

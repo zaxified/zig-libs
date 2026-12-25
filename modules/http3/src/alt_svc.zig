@@ -357,6 +357,11 @@ pub const Cache = struct {
 
     /// Where the origin serves HTTP/3, if that is known, still holds, and worked the last time.
     pub fn look(c: *Cache, host: []const u8, port: u16, now: u64) Look {
+        return c.lookFor(host, port, now, true);
+    }
+
+    /// `asks`: the caller asks the DNS when he is told to. Else somebody after him is.
+    fn lookFor(c: *Cache, host: []const u8, port: u16, now: u64, asks: bool) Look {
         var buf: Text = .{};
         const key = keyOf(&buf, host, port) orelse return .{ .what = .no };
         const nothing: Look = .{ .what = .unknown, .ask = true };
@@ -367,7 +372,7 @@ pub const Cache = struct {
             c.drop(e);
             return nothing;
         }
-        const due = e.by == .dns and now >= e.ask_at;
+        const due = asks and e.by == .dns and now >= e.ask_at;
         if (due) e.ask_at = now +| min_ask_s * std.time.ns_per_s;
         // "Nothing there" is in use as well: without it the next request would wait for the DNS.
         if (e.host.len == 0 or now >= e.broken_until) e.touched = now;
@@ -375,9 +380,9 @@ pub const Cache = struct {
         return .{ .what = .{ .yes = .{ .text = e.host, .port = e.port, .by = e.by } }, .ask = due };
     }
 
-    /// `look`, for who only wants to know where.
+    /// `look`, for who only wants to know where, and asks nobody.
     pub fn get(c: *Cache, host: []const u8, port: u16, now: u64) ?Found {
-        return switch (c.look(host, port, now).what) {
+        return switch (c.lookFor(host, port, now, false).what) {
             .yes => |f| f,
             .no, .unknown => null,
         };
@@ -664,6 +669,8 @@ test "cache: what the DNS says is used up to a day behind its time, and asked fo
     // No answer: it goes on as it is, and is asked for again.
     c.noteDns("a", 443, null, 101 * s);
     try testing.expect(!c.look("a", 443, 160 * s - 1).ask);
+    // Who will not ask takes that from nobody.
+    try testing.expect(c.get("a", 443, 160 * s) != null);
     try testing.expect(c.look("a", 443, 160 * s).ask);
     try testing.expect(c.look("a", 443, (24 * 3600 + 100) * s - 1).what == .yes);
     try testing.expect(c.look("a", 443, (24 * 3600 + 100) * s).what == .unknown);

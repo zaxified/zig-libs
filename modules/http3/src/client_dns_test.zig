@@ -208,7 +208,7 @@ test "nothing in the DNS, nonsense, or no answer: TCP, and it is not asked again
     }
 }
 
-test "who has nothing to ask for: an address, a client that starts no tasks, http" {
+test "who has nothing to ask for: an address, a client that starts no tasks, http, addresses of the caller" {
     var b: Bench = undefined;
     try b.init(.{ .inline_blocking = true });
     defer b.deinit();
@@ -217,6 +217,9 @@ test "who has nothing to ask for: an address, a client that starts no tasks, htt
     b.o.http.options.inline_blocking = false;
     try b.o.expectWith(.get, "127.0.0.1", .{}, "h1  -");
     try testing.expectError(error.ConnectFailed, b.o.http.request(.get, "http://localhost:1/", .{}));
+    // Who brings the addresses.
+    try b.o.expectWith(.get, "localhost", .{ .addresses = &.{.{ .ip4 = .loopback(0) }} }, "h1  -");
+    try testing.expectEqual(0, Watched.asked.load(.acquire));
     try testing.expectEqual(0, b.d.asked.load(.acquire));
 }
 

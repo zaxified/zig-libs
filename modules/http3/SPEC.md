@@ -458,6 +458,15 @@ nobody listens is no different: the engine does not hear of ICMP), and a ticket 
 Compared (2026-12-25, sources): Go's `net.Dialer` begins the second family after 300 ms and tries each in its own line; quic-go's
 `http3.Transport` takes one address of the lookup and no other; curl begins with IPv6 and alternates every 200 ms.
 
+**Addresses the caller gives** (`http.Client.RequestOptions.addresses`; the rules are `http`'s, SPEC there). Nothing is looked up, the DNS
+is not asked for records, and TCP gets them, too. An offer counts only when it names the origin's own host and port: another
+place, whoever offers it, sends the request over TCP to those addresses. They are tried in the caller's order, the next one 250 ms
+after the last and not only when that has failed. **The pool:** the list, its order and repeats left out, is part of the key
+(`client_addresses.Pin`). So a connection made with one serves requests with the same one, and none without; `http` lets it serve
+any list that has its peer. The stricter rule is for those who wait: they get whatever connection their origin makes next, and that may
+go to any address of the list. Who gives a new list each time gets a new connection each time. Marks of an
+offer are shared with everybody: a list where nobody answers over UDP costs the origin HTTP/3 for `broken_ms`.
+
 **Who waits behind a connection that ends.** However it ends (GOAWAY, idle, room for another one, the server's close, loss),
 one function, `Pool.leave`, takes it from those who wait. They go back to "a connection is being made", with the clocks of
 that: `connect_timeout_ms` and `fallback_ms` begin again, but not `connect_timeout_ms` of a tunnel, which has waited for the
@@ -539,7 +548,7 @@ record as it came, and every rule is on this side:
 addresses, and waits: until the record is there, or the addresses are and then a fifth of their time more, at least 5 ms and at most
 `wait_ms` (50; Chromium's figures), and in no case longer than `fallback_ms` or its own `total_timeout_ms`. Whoever comes
 meanwhile waits at the same question. The addresses serve the connection over HTTP/3. A request that goes over TCP looks them up
-once more, because `http.Client` has no way to be given them (→ Backlog). So an origin without HTTP/3, or a DNS that does not
+once more, because `http.Client` has no way to take them as a lookup's result (→ Backlog). So an origin without HTTP/3, or a DNS that does not
 answer, costs its first request a second lookup and at most those 50 ms.
 
 | Known of the origin | DNS | `Alt-Svc` with `h3` | `Alt-Svc: clear` | 421 |
@@ -794,9 +803,9 @@ over a kernel's QUIC sockets has to answer these.
   the connection keeps while it is busy, or a chain of small ones, would end that. Keeping blocks needs a decision
   first: how much memory a connection may hold when it has nothing to send.
 - **Client: the addresses of a first request are looked up twice** when it asked the DNS for HTTPS records and goes over TCP
-  (2026-12-25). `http.Client` needs a field for that: `RequestOptions.addresses: []const std.Io.net.IpAddress = &.{}`, used for the
-  connection of the first hop in place of a lookup, the name staying what TLS and `Host` are about. It would also serve callers
-  who have checked an address and want that one. Size: S, in `http`.
+  (2026-12-25). `RequestOptions.addresses` of `http` is no way to hand them on: it is a pin. A connection made with it serves no
+  later request without it, so the second request to the origin would pay a handshake for the lookup saved; and its addresses are
+  tried one after another, where a lookup's race. What it needs is a hint in `http`, used as a lookup's result is. Size: S, in `http`.
 - **Client: remember which family won** (2026-12-25), for the client as a whole and some minutes, so that new connections begin
   with it (RFC 8305 section 4 allows that; a change of network has to end it), and hear of ICMP errors (`IP_RECVERR`, in `quicio`).
   It would give back the 250 ms and the early data of "Several addresses". Size: S, and M for the second.

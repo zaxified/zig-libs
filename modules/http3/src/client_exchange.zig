@@ -99,9 +99,12 @@ pub const Mailbox = struct {
 
 /// Where a request goes.
 pub const Route = struct {
-    /// "name:port>host:port", lower case. Requests with the same one share a connection.
+    /// "name:port>host:port", lower case, and what `client_addresses.Pin` adds. Requests with the same one share a
+    /// connection.
     key: []const u8,
     name_len: u16,
+    /// Octets at the end of `key`: the addresses the caller gave. 0: he gave none, and the name is looked up.
+    pin_len: u16 = 0,
     /// Of the origin.
     name_port: u16,
     /// To connect to.
@@ -115,7 +118,7 @@ pub const Route = struct {
     /// Whose addresses are asked for: the origin's, or an alternative's (RFC 7838).
     pub fn host(r: *const Route) []const u8 {
         const at = std.mem.findScalarPos(u8, r.key, r.name_len, '>').? + 1;
-        return r.key[at..std.mem.findScalarLast(u8, r.key, ':').?];
+        return r.key[at..std.mem.findScalarLast(u8, r.key[0 .. r.key.len - r.pin_len], ':').?];
     }
 };
 
