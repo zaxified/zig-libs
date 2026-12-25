@@ -125,7 +125,7 @@ What others do, from their documentation:
 | this module | times of day: at the jump; repeating: not run | times of day: once; repeating: twice |
 | Vixie cron, cronie (`cron(8)`) | jobs at a specific time, or less than hourly, run at once after a jump under 3 h; more frequent ones by the new time | those are not run again |
 | robfig/cron v3 | "jobs scheduled during daylight-savings leap-ahead transitions will not be run" | not stated |
-| Quartz (Java FAQ and best practices) | not run | may run twice, and the two pages differ |
+| Quartz 2.5 `CronTrigger` (FAQ) | not run | once; an every-15-minutes trigger is silent for the repeated hour (its best-practices page warns of duplicates) |
 | systemd `OnCalendar=` | not stated in `systemd.time(7)`; reported as not run | not stated |
 
 Vixie cron's limit of 3 h (a larger jump is a corrected clock) is not copied: a change of the zone is in the zone's
