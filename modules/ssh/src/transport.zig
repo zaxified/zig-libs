@@ -2379,6 +2379,19 @@ pub fn dhGroupExchangeHash(
 /// The largest DH-group prime magnitude byte length (group16, 4096-bit).
 pub const dh_max_prime_len = group16_prime.len;
 
+/// Octets of a Diffie-Hellman secret exponent, for the fixed groups and
+/// group exchange alike: 512 bits whatever the prime, as OpenSSH and Go.
+/// They give 256 bits against Pollard's lambda, more than any group here is
+/// worth (RFC 7919 §5.2), and a full-length exponent let an unauthenticated
+/// client buy several times the CPU per key exchange.
+pub const dh_exponent_len = 64;
+
+/// A fresh secret exponent (never zero, and below every prime accepted).
+pub fn dhSecretExponent(entropy: Entropy, x: *[dh_exponent_len]u8) void {
+    entropy.fill(x);
+    x[x.len - 1] |= 1;
+}
+
 pub fn isDhGroupKex(name: []const u8) bool {
     return DhGroup.forName(name) != null;
 }
@@ -2403,8 +2416,9 @@ pub fn hashStringH(comptime H: type, sh: *H, data: []const u8) void {
 /// constant-time in the secret exponent, returning the minimal big-endian
 /// magnitude in `out`. `pub` for `dhGroupKexServer`'s reuse.
 ///
-/// montint's `powMont` (fixed 5-bit windows, branchless table gather), with
-/// the exponent loaded by a branchless limb loader. NOT `std.crypto.ff`'s
+/// montint's `powMontBits` (fixed 5-bit windows, branchless table gather), with
+/// the exponent loaded by a branchless limb loader; its length in octets is
+/// public and sets the work. NOT `std.crypto.ff`'s
 /// `powWithEncodedExponent`: measured (threshold_ecdsa ctgrind,
 /// objdump), LLVM compiles its constant-time window select to a conditional
 /// jump in ReleaseFast, so the DH secret's 4-bit windows leaked here.
@@ -2425,7 +2439,7 @@ fn dhPowN(comptime bits: comptime_int, prime_be: []const u8, base_be: []const u8
     const base = m.elementFromBytesBE(base_be) catch return error.KexFailed; // public (g, or the peer's value)
     var e = beToLimbsCt(L, exp_be);
     defer std.crypto.secureZero(u64, &e);
-    var r = m.powMont(&base, &e);
+    var r = m.powMontBits(&base, &e, 8 * exp_be.len);
     defer std.crypto.secureZero(u64, &r);
     var full: [M.encoded_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &full);
@@ -2515,18 +2529,13 @@ fn dhGroupKexBody(
     const group = DhGroup.forName(kex_name) orelse return error.UnsupportedAlgorithm;
     const g = [_]u8{2};
 
-    // Secret exponent x: a full prime-length random value (secrecy dominates;
-    // constant-time modexp keeps it side-channel-safe). Never zero.
-    var x: [group16_prime.len]u8 = undefined;
-    const xb = x[0..group.prime.len];
+    var x: [dh_exponent_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &x);
-    entropy.fill(xb);
-    xb[0] &= 0x7f; // keep x < p (top bit clear is sufficient for these primes)
-    xb[xb.len - 1] |= 1; // ensure nonzero
+    dhSecretExponent(entropy, &x);
 
     // e = g^x mod p.
     var ebuf: [group16_prime.len]u8 = undefined;
-    const e = try dhPowModPrime(group.prime, &g, xb, &ebuf);
+    const e = try dhPowModPrime(group.prime, &g, &x, &ebuf);
 
     // SSH_MSG_KEXDH_INIT: byte || mpint e.
     var ibuf: [8 + group16_prime.len]u8 = undefined;
@@ -2552,7 +2561,7 @@ fn dhGroupKexBody(
     // K = f^x mod p.
     var kbuf: [group16_prime.len]u8 = undefined;
     defer std.crypto.secureZero(u8, &kbuf);
-    const k_mag = try dhPowModPrime(group.prime, f_mag, xb, &kbuf);
+    const k_mag = try dhPowModPrime(group.prime, f_mag, &x, &kbuf);
 
     var res = KexResult{};
     dhGroupExchangeHash(&res, group.digest(), client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, e, f_mag, k_mag);
@@ -2640,7 +2649,7 @@ pub fn gexPow(m: *const GexMod, base_be: []const u8, exp_be: []const u8, out: []
     const base = m.elemFromBytesBE(base_be) catch return error.KexFailed; // public
     var e = GexMod.loadBE(exp_be) catch return error.KexFailed;
     defer std.crypto.secureZero(u64, &e);
-    var r = m.pow(&base, &e);
+    var r = m.powBits(&base, &e, 8 * exp_be.len);
     defer std.crypto.secureZero(u64, &r);
     var full: [gex_max_prime_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &full);
@@ -2819,15 +2828,12 @@ fn dhGexKexBody(
     const gc = g;
     const m = GexMod.fromBytesBE(pc) catch return error.KexFailed;
 
-    // Secret x: one byte shorter than p (so x < p), never zero.
-    var x: [gex_max_prime_len]u8 = undefined;
-    const xb = x[0 .. pc.len - 1];
+    var x: [dh_exponent_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &x);
-    entropy.fill(xb);
-    xb[xb.len - 1] |= 1;
+    dhSecretExponent(entropy, &x);
 
     var ebuf: [gex_max_prime_len]u8 = undefined;
-    const e = try gexPow(&m, gc, xb, &ebuf);
+    const e = try gexPow(&m, gc, &x, &ebuf);
 
     // SSH_MSG_KEX_DH_GEX_INIT: byte || mpint e.
     var ibuf: [8 + gex_max_prime_len]u8 = undefined;
@@ -2848,7 +2854,7 @@ fn dhGexKexBody(
 
     var kbuf: [gex_max_prime_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &kbuf);
-    const k_mag = try gexPow(&m, f, xb, &kbuf);
+    const k_mag = try gexPow(&m, f, &x, &kbuf);
 
     out.* = .{};
     try gexFinishDigest(d, out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, pc, gc, e, f, k_mag);
@@ -7521,7 +7527,7 @@ test "verifyCertHostSignature: the cert type and the signature name are checked 
     const hk: srv.HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x62)) };
     const hb = try hk.publicBlob(gpa);
     defer gpa.free(hb);
-    const cert = try certs.sign(gpa, try keys.PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    const cert = try certs.sign(gpa, try keys.PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(cert);
     const h = "exchange hash H";
     const sig = try hk.signWithHash(gpa, h, null);

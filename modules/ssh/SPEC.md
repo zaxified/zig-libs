@@ -292,7 +292,8 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 - **The DH exponent goes through montint, not `std.crypto.ff`.** `dhPowModPrime` is montint's `powMont`
   (fixed 5-bit windows, branchless table gather) with a branchless exponent loader: `ff`'s window select
   compiles to a conditional jump in ReleaseFast, which leaked the exponent's windows. Group exchange
-  (`gexPow`) uses the same kernel on `GexMod`.
+  (`gexPow`) uses the same kernel on `GexMod`. The exponent has 512 random bits whatever the group (`dh_exponent_len`):
+  its length is public, and a full-length one lets an unauthenticated peer buy a 4096-bit modular exponentiation.
 - **Secrets do not stay on the stack.** The per-method KEX entry points take `out: *KexResult` and burn
   their bodies (std's X25519, the `mlkem` module's ML-KEM and the modexp frames included); the KEX rounds, `installCipher`,
   `deriveKeys` and `writePacket`/`readPacket` burn theirs (`burn.zig`). `stackprobe_test.zig` and
@@ -381,7 +382,7 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   options out of lexical order or duplicated (Go's `parseTuples`, OpenSSH's `cert_parse_options`), a
   certificate as CA key, trailing bytes and anything over `max_cert_blob_len` (16 KiB). `CertChecker`
   follows Go's `CheckCert` order: revoked, unsupported critical option (`source-address` is enforced
-  later by the userauth path, as in Go), principal (empty list = any), validity window (`time_infinity`
+  later by the userauth path, as in Go), principal (an empty list or an empty name matches nobody, as in OpenSSH 10.3 and x/crypto), validity window (`time_infinity`
   never expires), then the CA signature; the trust decisions (`is_user_authority`, `is_host_authority`,
   `is_revoked`) and the clock are the caller's, like Go's. `hostKeyVerifier()` and `publickeyCallback()`
   plug it into the client handshake and `serveUserauth`; a plain key goes to the matching fallback.

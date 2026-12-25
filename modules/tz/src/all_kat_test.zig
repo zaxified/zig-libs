@@ -117,7 +117,7 @@ test "all kat: every zone matches Python zoneinfo, 1970..2050 (state, transition
     var r: Reader = .{ .b = bin };
     try testing.expectEqualStrings("TZKAT1\n", r.bytes(7));
     const rel = r.bytes(r.byte());
-    try testing.expectEqualStrings("2026a", rel);
+    try testing.expectEqualStrings("2026f", rel);
     const n_abbr = r.varint();
     var abbrs: [256][]const u8 = undefined;
     for (0..n_abbr) |i| abbrs[i] = r.bytes(r.byte());

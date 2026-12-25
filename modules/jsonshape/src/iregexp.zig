@@ -9,13 +9,10 @@
 //! classes. Rewritten here, because the meaning differs: `.` excludes `\r` as
 //! well as `\n` (§5.3), and `(…)` does not capture.
 //!
-//! `^` is an anchor only as the first atom of a branch and `$` only as the last,
-//! unquantified, in any branch, a group's too; anywhere else they are the
-//! characters. RFC 9485's grammar calls both NormalChar and says no more, while
-//! its own §5 mappings pass them to engines that anchor on them, and the
-//! compliance suite pins that where they lead or end a pattern ("functions, match,
-//! explicit caret": `match("abc", "^ab.*")` holds). So the suite's cases hold, and
-//! `a$b`, which as anchors could never match, means what NormalChar says.
+//! `^` and `$` outside a class are ordinary characters: RFC 9485's grammar makes
+//! both NormalChar and has no anchors, and the compliance suite pins it since
+//! 2026-12-09 ("functions, match, caret is an ordinary character"). `match()`
+//! covers the whole string by itself, and `search()` cannot be tied to an end.
 //!
 //! `translate` returns null for a pattern outside the grammar or past a limit
 //! below. RFC 9535 §2.4.6 and §2.4.7 make `match()`/`search()` false for such a
@@ -84,11 +81,9 @@ pub fn translate(out: []u8, pattern: []const u8) ?[]const u8 {
 fn alternatives(t: *T, depth: u32) Fail!u32 {
     var total: u32 = 0;
     while (true) {
-        var first = true;
         while (t.peek()) |c| {
             if (c == '|' or c == ')') break;
-            total +|= try piece(t, depth, first);
-            first = false;
+            total +|= try piece(t, depth);
         }
         if (t.peek() != '|') return @max(total, 1);
         t.i += 1;
@@ -96,8 +91,8 @@ fn alternatives(t: *T, depth: u32) Fail!u32 {
     }
 }
 
-fn piece(t: *T, depth: u32, first: bool) Fail!u32 {
-    const weight = try atom(t, depth, first);
+fn piece(t: *T, depth: u32) Fail!u32 {
+    const weight = try atom(t, depth);
     const c = t.peek() orelse return weight;
     switch (c) {
         '*', '+', '?' => {
@@ -148,7 +143,7 @@ fn count(t: *T) Fail!u32 {
     return v;
 }
 
-fn atom(t: *T, depth: u32, first: bool) Fail!u32 {
+fn atom(t: *T, depth: u32) Fail!u32 {
     const c = t.s[t.i];
     switch (c) {
         '(' => {
@@ -169,15 +164,10 @@ fn atom(t: *T, depth: u32, first: bool) Fail!u32 {
         '\\' => try escape(t),
         // The characters NormalChar leaves out.
         ')', '*', '+', '?', ']', '{', '|', '}' => return error.NotIRegexp,
-        '^' => {
+        // Characters here, anchors to the engine.
+        '^', '$' => {
             t.i += 1;
-            const quantified = if (t.peek()) |n| n == '*' or n == '+' or n == '?' or n == '{' else false;
-            try t.emit(if (first and !quantified) "^" else "\\^");
-        },
-        '$' => {
-            t.i += 1;
-            const last = if (t.peek()) |n| n == '|' or n == ')' else true;
-            try t.emit(if (last) "$" else "\\$");
+            try t.emit(&.{ '\\', c });
         },
         else => try t.copyChar(),
     }
@@ -307,14 +297,14 @@ fn expectTranslate(pattern: []const u8, want: ?[]const u8) !void {
 test "I-Regexp: rewritten where the engine reads the text differently" {
     try expectTranslate("", "");
     try expectTranslate("abc", "abc");
-    try expectTranslate("^a$", "^a$");
-    try expectTranslate("^", "^");
-    try expectTranslate("$", "$");
+    try expectTranslate("^a$", "\\^a\\$");
+    try expectTranslate("^", "\\^");
+    try expectTranslate("$", "\\$");
     try expectTranslate("a$b", "a\\$b");
     try expectTranslate("a^b", "a\\^b");
-    try expectTranslate("x|^y$|z", "x|^y$|z");
-    try expectTranslate("(^a$)b", "(?:^a$)b");
-    try expectTranslate("^^a$$", "^\\^a\\$$");
+    try expectTranslate("x|^y$|z", "x|\\^y\\$|z");
+    try expectTranslate("(^a$)b", "(?:\\^a\\$)b");
+    try expectTranslate("^^a$$", "\\^\\^a\\$\\$");
     try expectTranslate("^*$+", "\\^*\\$+");
     try expectTranslate("[a$]", "[a$]");
     try expectTranslate(".", "[^\\n\\r]");

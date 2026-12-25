@@ -106,7 +106,7 @@ requests.
   the result plus `serverSaslCreds`; a multi-step mechanism is the caller's loop while the code is
   `sasl_bind_in_progress`. `bindExternal(authzid)` is EXTERNAL's one step (an empty credentials string for
   no authzid, as go-ldap sends). `bindPlain` and `bindScram` drive the `sasl` module's PLAIN and SCRAM client:
-  SCRAM verifies the server signature, so a `success` with a missing or wrong `v=` is `ServerNotAuthenticated`
+  SCRAM verifies the server signature, so a `success` with a missing or wrong `v=`, or one sent before the exchange ran, is `ServerNotAuthenticated`
   (mutual authentication, RFC 5802 §5.1), and accepts the server-final with the success result or in a further
   in-progress step that it closes with an empty response. Their errors are `SaslError`, kept apart from `Error`.
 

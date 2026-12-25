@@ -7,8 +7,8 @@
 //!    (its own footer parser) over the same tzdata release;
 //!  - `rule_rows`: POSIX strings no release ships -- Jn and n day forms, rule
 //!    times past 24 h or negative, offsets with minutes, rules that cross the
-//!    UTC year -- answered by the majority of glibc, Python zoneinfo and Go's
-//!    time package (the dissenter, or a three-way split, is in `dissent`).
+//!    UTC year -- answered by IANA tzcode's `localtime.c`; `dissent` names
+//!    which of glibc, Python zoneinfo and Go's time package answer otherwise.
 //!
 //! For each zone or string: the offset at the range start, and at every
 //! change the new offset at the instant itself, the old one a second before,
@@ -86,7 +86,30 @@ test "posix kat: every zone's footer era matches Python zoneinfo (2037..2050)" {
     try expectRows(&kat.zone_rows, ZoneByIndex{}, ZoneLabel{});
 }
 
-test "posix kat: POSIX strings no release ships match the glibc/Python/Go majority" {
+test "posix kat: POSIX strings no release ships match IANA tzcode" {
     if (tz.zone_filter != null) return error.SkipZigTest; // -Dtz-zones: these tests need every zone
     try expectRows(&kat.rule_rows, RuleByIndex{}, RuleLabel{});
+}
+
+// glibc and Go answer these differently from tzcode (`posix_kat.dissent`), so
+// the expectations are also worked out by hand, from POSIX and RFC 9636 §3.3.1.
+test "a POSIX rule that crosses into the next UTC year is read from the year it belongs to" {
+    const jan1: i64 = 1_893_456_000; // 2030-01-01T00:00:00Z
+    // DST from Dec 31 23:00 at UTC-11, that is Jan 1 10:00 UTC of the next year, to day 100.
+    const late: tz.Zone = .{ .name = "late", .init_off = 0, .init_dst = false, .trans = &.{}, .posix = "XXX11YYY,J365/23,J100" };
+    try testing.expectEqual(@as(i32, -11 * 3600), tz.offsetAt(&late, jan1).off);
+    try testing.expectEqual(@as(i32, -11 * 3600), tz.offsetAt(&late, jan1 + 10 * 3600 - 1).off);
+    try testing.expectEqual(@as(i32, -10 * 3600), tz.offsetAt(&late, jan1 + 10 * 3600).off);
+    try testing.expectEqual(jan1 + 10 * 3600, tz.nextTransition(&late, jan1).?.ts);
+    // RFC 9636's DST all year: each end meets the next start.
+    const always: tz.Zone = .{ .name = "always", .init_off = 0, .init_dst = false, .trans = &.{}, .posix = "EST5EDT,0/0,J365/25" };
+    for ([_]i64{ -1, 0, 5 * 3600 - 1, 5 * 3600, 5 * 3600 + 1, 180 * 86400 }) |d| {
+        const got = tz.offsetAt(&always, jan1 + d);
+        try testing.expectEqual(@as(i32, -4 * 3600), got.off);
+        try testing.expect(got.dst);
+    }
+    try testing.expectEqual(null, tz.nextTransition(&always, jan1));
+    // The ends of the time range stay in range.
+    _ = tz.offsetAt(&late, std.math.maxInt(i64));
+    _ = tz.offsetAt(&late, std.math.minInt(i64));
 }

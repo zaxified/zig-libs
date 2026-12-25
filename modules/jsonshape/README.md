@@ -2,7 +2,7 @@
 
 Reshape JSON into a [`dataframe.Frame`](../dataframe/README.md): path
 descent to array item(s) + typed column projection. The paths are RFC 9535
-JSONPath, complete: all 715 cases of the official compliance suite pass. The
+JSONPath, complete: all 753 cases of the official compliance suite pass. The
 same engine is public as a query API (`compile`, `query`, `queryFirst`,
 `queryLocated`).
 
@@ -19,7 +19,7 @@ same engine is public as a query API (`compile`, `query`, `queryFirst`,
 Provenance: original work of the zig-libs authors (MIT); ownership/error
 semantics are deliberate design choices. No third-party code. Committed data:
 `src/testdata/cts.json` is the JSONPath Compliance Test Suite
-(`jsonpath-standard/jsonpath-compliance-test-suite` at `20ebdcce`, BSD-2-Clause,
+(`jsonpath-standard/jsonpath-compliance-test-suite` at `9c3681e0`, BSD-2-Clause,
 see `NOTICE`, recipe in `tools/README.md`). `tools/go_bench/go.mod` and
 `tools/rust_bench/Cargo.lock` pin the foreign sides of the benchmark
 (theory/jsonpath, ojg; serde_json_path, jsonpath-rust: all MIT), which are built
@@ -122,8 +122,8 @@ honoring the column's declared `ColumnType`, including JSON's
   a cache of 8, in fixed memory, each compile charged to `max_work`. A match charges
   the subject's length, scaled by the program's size past 128 instructions, so a
   large program over a long subject is `WorkLimit` rather than seconds of VM.
-- **`^` and `$` in a pattern.** An anchor only as a branch's first atom (`^`) or its
-  last (`$`); elsewhere the character: `a$b` matches `a$b`. See `SPEC.md`.
+- **`^` and `$` in a pattern are characters**, wherever they stand: I-Regexp has no
+  anchors. `match()` covers the whole string without them.
 - **A `count()` past `max_matches` is `TooManyMatches`**, and a document deeper than
   64 levels under a descent is `DepthLimit`: refusals, not wrong answers.
 - **Arena-scoped strings.** Text cells parsed from JSON strings borrow the

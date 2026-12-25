@@ -13,9 +13,9 @@ const J = std.json.Value;
 const suite = @embedFile("testdata/cts.json");
 
 /// What the frozen file holds. A regenerated file that lost cases fails here.
-const expect_cases = 715;
-const expect_invalid = 249;
-const expect_regex = 56;
+const expect_cases = 753;
+const expect_invalid = 270;
+const expect_regex = 70;
 
 fn sameJson(x: J, y: J) bool {
     return switch (x) {

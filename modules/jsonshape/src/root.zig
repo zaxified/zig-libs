@@ -834,6 +834,9 @@ const Query = struct {
     /// `$…` (from the document root) rather than `@…` (from the current node).
     absolute: bool,
     segs: []const Seg,
+    /// A bracket of its own has blanks just inside: `@[ 0 ]`. The grammar of a
+    /// singular query, an operand of a comparison, has no room for them.
+    spaced: bool = false,
 
     /// RFC 9535 §2.3.5.1: only name and index selectors, one per segment —
     /// a query that yields at most one node, so it can be compared.
@@ -1054,6 +1057,8 @@ const Parser = struct {
     /// RFC 9535's grammar exactly (`compile`), rather than `ShapeSpec.path`'s
     /// permissive top-level names, stray dots and `-` in names.
     strict: bool = false,
+    /// `parseBracket` skipped blanks just inside a bracket.
+    spaced: bool = false,
     regexes: u32 = 0,
     regex_scratch: ?*RegexScratch = null,
     /// Custom functions (`compileWith`); empty for `shape` and `compile`.
@@ -1064,6 +1069,11 @@ const Parser = struct {
     }
     fn skipWs(p: *Parser) void {
         while (p.i < p.s.len and (p.s[p.i] == ' ' or p.s[p.i] == '\t' or p.s[p.i] == '\n' or p.s[p.i] == '\r')) p.i += 1;
+    }
+    fn skipInnerWs(p: *Parser) void {
+        const from = p.i;
+        p.skipWs();
+        if (p.i != from) p.spaced = true;
     }
     fn eat(p: *Parser, tok: []const u8) bool {
         if (!std.mem.startsWith(u8, p.s[p.i..], tok)) return false;
@@ -1198,7 +1208,7 @@ fn parseBracket(p: *Parser) ParseError![]const Selector {
     p.i += 1;
     var sels: std.ArrayList(Selector) = .empty;
     while (true) {
-        p.skipWs();
+        p.skipInnerWs();
         const c = p.peek() orelse return error.Syntax;
         if (c == '*') {
             p.i += 1;
@@ -1213,7 +1223,7 @@ fn parseBracket(p: *Parser) ParseError![]const Selector {
         } else if (c == ':' or c == '-' or std.ascii.isDigit(c)) {
             try sels.append(p.a, try parseIndexOrSlice(p));
         } else return error.Syntax;
-        p.skipWs();
+        p.skipInnerWs();
         if (p.eat(",")) continue;
         if (p.eat("]")) break;
         return error.Syntax;
@@ -1245,7 +1255,7 @@ fn parseIndexOrSlice(p: *Parser) ParseError!Selector {
     p.skipWs();
     if (p.peek() != ':') {
         const v = try parseInt(p);
-        p.skipWs();
+        p.skipInnerWs();
         if (p.peek() != ':') return .{ .index = v };
         sl.start = v;
     }
@@ -1373,13 +1383,27 @@ fn parseBasic(p: *Parser) ParseError!Expr {
     if (try parseQuery(p)) |q| {
         p.skipWs();
         const op = parseOp(p) orelse return .{ .exists = q };
-        if (!q.isSingular()) return error.Syntax; // only a singular query compares
-        return .{ .cmp = .{ .l = .{ .query = q }, .op = op, .r = try parseComparable(p) } };
+        try checkOperand(p, q);
+        return .{ .cmp = .{ .l = .{ .query = q }, .op = op, .r = try parseOperand(p) } };
     }
     const l = try parseComparable(p);
     p.skipWs();
     const op = parseOp(p) orelse return error.Syntax; // a value is not a test
-    return .{ .cmp = .{ .l = l, .op = op, .r = try parseComparable(p) } };
+    return .{ .cmp = .{ .l = l, .op = op, .r = try parseOperand(p) } };
+}
+
+/// Only a singular query compares, and `compile` takes it as the grammar writes
+/// it: no blanks inside its brackets (before one they are fine). As a function's
+/// argument the same query is a `filter-query`, which may have them.
+fn checkOperand(p: *const Parser, q: Query) ParseError!void {
+    if (!q.isSingular() or (p.strict and q.spaced)) return error.Syntax;
+}
+
+/// The right side of a comparison.
+fn parseOperand(p: *Parser) ParseError!Comparable {
+    const c = try parseComparable(p);
+    if (c == .query) try checkOperand(p, c.query);
+    return c;
 }
 
 fn parseParen(p: *Parser) ParseError!Expr {
@@ -1442,7 +1466,11 @@ fn parseQuery(p: *Parser) ParseError!?Query {
     p.i += 1;
     try p.enter();
     defer p.depth -= 1;
-    return .{ .absolute = c == '$', .segs = try parseSegs(p, true) };
+    // (a query nested in this one clears it too, but only in a filter, and
+    // then this one is not singular)
+    p.spaced = false;
+    const segs = try parseSegs(p, true);
+    return .{ .absolute = c == '$', .segs = segs, .spaced = p.spaced };
 }
 
 fn parseComparable(p: *Parser) ParseError!Comparable {
