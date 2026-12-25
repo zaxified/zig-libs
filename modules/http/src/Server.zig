@@ -2302,6 +2302,9 @@ const TimeoutReader = struct {
     had_request: bool = false,
     reader: Reader,
     timed_out: bool = false,
+    /// The read that failed last did so because its task was canceled. The
+    /// connection may go on after that (a handler gave up reading a body), and
+    /// end for another reason.
     canceled: bool = false,
     /// Whose `ConnControl.probe` is asked before the stall timeout ends the
     /// connection.
@@ -2396,7 +2399,7 @@ const TimeoutReader = struct {
         if (t.expired()) {
             t.timed_out = true;
         } else if (t.src.err) |err| {
-            if (err == error.Canceled) t.canceled = true;
+            t.canceled = err == error.Canceled;
         }
         return error.ReadFailed;
     }
@@ -4056,7 +4059,10 @@ pub const GunzipBody = struct {
     /// after `EndOfStream` (std's `readVec` swallows the first one when it
     /// already copied bytes, and `readSliceShort` then asks once more), and
     /// the end check must not run twice -- the second `checkTrailer` read a
-    /// trailer that was already consumed and failed a valid body.
+    /// trailer that was already consumed and failed a valid body. A read that
+    /// failed is final, for whatever reason: the header and the trailer are
+    /// read in pieces, and one that went on behind a time limit or a canceled
+    /// read would take the middle of a header for its beginning.
     ended: enum { running, done, failed } = .running,
     reader: Reader,
 
@@ -4094,6 +4100,13 @@ pub const GunzipBody = struct {
             .done => return error.EndOfStream,
             .failed => return error.ReadFailed,
         }
+        return c.decode(w, limit) catch |err| {
+            if (err == error.ReadFailed) c.ended = .failed;
+            return err;
+        };
+    }
+
+    fn decode(c: *GunzipBody, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         if (c.trailer_check) |*tc| {
             if (!tc.header_done) {
                 gzip.skipGzipHeader(tc.source) catch |err| switch (err) {
@@ -11842,6 +11855,29 @@ test "cancel: a canceled socket read is recovered from the reader's err field" {
     try testing.expectError(error.ReadFailed, fut.cancel(io));
     try testing.expect(tr.canceled);
     try testing.expect(!tr.timed_out);
+}
+
+test "cancel: a connection that goes on after a canceled read and then dies has died, and was not canceled" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try cancelListener(io);
+    defer server.deinit(io);
+    var pair = try SilentPeer.open(io, &server);
+    defer pair.close(io);
+
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var tr: TimeoutReader = .init(&sr, io, null, 0, 0, &buf);
+    var fut = try io.concurrent(cancelReadOnce, .{&tr});
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectError(error.ReadFailed, fut.cancel(io));
+    try testing.expect(tr.canceled);
+    // As the socket reader does on a reset.
+    sr.err = error.ConnectionResetByPeer;
+    try testing.expectEqual(error.ReadFailed, tr.readFailure());
+    try testing.expect(!tr.canceled);
 }
 
 test "cancel: a cancelation while a write stall deadline is armed is not filed as a stalled peer" {

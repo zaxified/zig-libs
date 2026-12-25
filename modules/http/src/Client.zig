@@ -2140,6 +2140,9 @@ const Gunzip = struct {
     /// Why the last read failed, when it was the body and not the
     /// transport (`Response.readFailure`). Sticky.
     failure: ?Error,
+    /// A read failed, for whatever reason, and the decoder may have lost its
+    /// place: the header and the trailer of a member are read in pieces. Final.
+    broken: bool,
     reader: std.Io.Reader,
 
     fn init(g: *Gunzip, raw: *std.Io.Reader, max_bytes: u64) void {
@@ -2149,12 +2152,20 @@ const Gunzip = struct {
         g.crc = 0;
         g.size = 0;
         g.failure = null;
+        g.broken = false;
         g.reader = .{ .vtable = &.{ .stream = stream }, .buffer = &g.scratch.out, .seek = 0, .end = 0 };
     }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const g: *Gunzip = @alignCast(@fieldParentPtr("reader", r));
-        if (g.failure != null) return error.ReadFailed;
+        if (g.broken) return error.ReadFailed;
+        return g.decode(w, limit) catch |err| {
+            if (err == error.ReadFailed) g.broken = true;
+            return err;
+        };
+    }
+
+    fn decode(g: *Gunzip, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         while (true) switch (g.state) {
             .done => return error.EndOfStream,
             .member_start => {
@@ -11281,6 +11292,25 @@ test "Gunzip: a failed decoder stays failed on every later read, never ends clea
     // ... and the recorded cause is still the first one, not whatever a later
     // read tripped over (`Response.readFailure` reports it).
     try testing.expect(g.failure.? == error.BodyTooLarge);
+}
+
+test "Gunzip: a read of the transport that fails is final, wherever it was" {
+    const FailsOnce = @import("cut_read_test.zig").FailsOnce;
+    for (0..gz_member.len) |at| {
+        errdefer std.debug.print("failed at {d}\n", .{at});
+        var in_buf: [64]u8 = undefined;
+        var src: FailsOnce = .init(&gz_member, at, &in_buf);
+        const g = try gunzipOver(&src.interface, 4096);
+        defer testing.allocator.destroy(g);
+        var out: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try testing.expectError(error.ReadFailed, g.reader.streamRemaining(&w));
+        const before = w.end;
+        for (0..3) |_| try testing.expectError(error.ReadFailed, g.reader.streamRemaining(&w));
+        try testing.expectEqual(before, w.end);
+        // Not the body's fault: `Response.readFailure` asks the connection.
+        try testing.expectEqual(@as(?Error, null), g.failure);
+    }
 }
 
 test "Gunzip: a read with a zero limit returns 0 and decodes nothing" {
