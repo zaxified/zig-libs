@@ -322,6 +322,7 @@ Not implemented: `includeContext`, `metadata`. `notifications/elicitation/comple
   `removeTool`/`removeResource`/`removePrompt`/`removeResourceTemplate`.
 - **Extensions:** `addMethod` / `addNotification` for vendor methods;
   `setCapabilityExtras(extensions_json, experimental_json)`.
+  **MCP Events** (`mcp.events`, Beta): see *Events* below.
   **MCP Apps** (`mcp.apps`): `toolMeta` / `resourceMeta` for the `_meta.ui` of a tool and of a
   `ui://` resource, `HtmlResource` for a fixed page served as `text/html;profile=mcp-app`,
   `extensions_json` for `setCapabilityExtras`, `ClientCapabilities.apps` for what the client
@@ -350,6 +351,61 @@ over an in-memory pipe. For sampling/elicitation: request lines compared
 and per-mode gating, the schema subset, the credential refusal, response
 correlation (by id, out of order, wrong peer, unknown id, after cancel), and an
 ask-then-act round-trip over `serve`.
+
+## Events (Beta)
+
+`mcp.events` is the MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415): the server offers event types, and
+a client that subscribes to one gets its occurrences by polling (`events/poll`) or on a held stream (`events/stream`).
+
+**The API is Beta and may break.** The SEP is final, but the extension's own specification is stage Beta; this is built
+against ext-events commit `537c03d` (2026-12-11). It exists for requests of revision 2026-07-28 only.
+
+```zig
+var ev = try mcp.events.Events.init(gpa, io, .{});
+defer ev.deinit();
+try ev.addType(.{
+    .name = "ticket.updated",
+    .description = "Fires when a ticket changes",
+    .input_schema =
+    \\{"type":"object","properties":{"queue":{"type":"string"}}}
+    ,
+    .payload_schema = mcp.schemaOf(struct { id: []const u8 }),
+    .select = byQueue, // which subscriber gets which event
+});
+server.push = true; // for `events/stream`
+try ev.attach(&server); // keep `ev` at this address while the server runs
+
+// When it happened, under the lock that serializes the server:
+_ = try ev.emit(sink, "ticket.updated", .{ .data = "{\"id\":\"T-1\"}", .key = "billing" });
+
+fn byQueue(_: ?*anyopaque, _: std.mem.Allocator, sub: *const mcp.events.Subscriber, e: *mcp.events.Event) bool {
+    const queue = sub.arguments.object.get("queue") orelse return true;
+    return std.mem.eql(u8, queue.string, e.key);
+}
+```
+
+- **Two kinds of type.** `emit` feeds a type from the application; the newest events stay in a ring in memory (1000
+  events, 4 MiB, 10 minutes), and a cursor from before a restart reads as `truncated`. With `EventType.check` the server
+  asks the application what is new since a cursor, and the cursor is the upstream's own.
+- **Somebody calls `tick`.** This module has no thread and no timer. `Events.tick(sink)` sends heartbeats, runs the
+  checks, repeats `authorize`, goes on with a stream that was behind and ends leases; it returns when it wants to be
+  called again. Over HTTP `mcp-http`'s `Transport.runEvents` is that loop. Without it nothing grows, but a stream
+  gets no heartbeat (clients take it for dead) and a checked type sends nothing.
+- **Hooks run under the server's lock:** `select` for every event times every open stream of the type, `authorize` on
+  every poll, every new stream and each minute per stream. Answer from memory.
+- **Ending it:** `terminate(sink, name, pe, id)` for one subscriber or all, `removeType`, then
+  `Server.notifyEventsListChanged(sink)`.
+- **A client that reads slowly** costs no queue: a stream is a position in the ring and goes on from there, or gets
+  `truncated: true` when the ring has moved past it.
+- **Limits** (`events.Options`): 32 KiB an event, 16 KiB of arguments, 1000 events and 1 MiB a poll answer, 1024
+  subscriptions, 256 of them per principal. All callers without a principal count as one: on a server without
+  authentication raise `max_per_principal`.
+- **Cost:** one `emit` to 1024 streams with a `select` that compares one argument takes 0.4 to 1 ms for an event of
+  100 bytes to 1 KiB and about 5 ms for one of 32 KiB, all of it under the lock, and 0.05 to 0.5 ms when no stream
+  wants it. An open stream holds 1.7 KiB, an event is held once for all (ReleaseFast, x86_64, writes into memory,
+  2026-12-25).
+
+Webhook delivery (`events/subscribe`) is not offered and answers `Unsupported`; SPEC *Backlog* says why.
 
 ## Multi round-trip requests (spec 2026-07-28)
 
@@ -412,6 +468,6 @@ fn deploy(ctx: ?*anyopaque, call: *mcp.ToolCall) bool {
 
 ## Not provided
 
-The client role, logging, the tasks extension, sampling-with-tools and roots are not offered, and neither are JSON-RPC
+The client role, logging, the tasks extension, webhook delivery of events, sampling-with-tools and roots are not offered, and neither are JSON-RPC
 batching, legacy HTTP+SSE or full JSON Schema 2020-12 (`pattern` is not checked); the Streamable HTTP transport is the
 sibling `mcp-http`. SPEC *What is deliberately not done* has the reasons and *Backlog / deferred* what is still open.
