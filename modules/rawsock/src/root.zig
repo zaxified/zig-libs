@@ -420,6 +420,30 @@ pub const StatsError = error{StatsFailed};
 /// fd; copy freely, `close` once. No internal state — reentrant.
 pub const Socket = struct {
     fd: i32,
+    /// The bound interface's `rx_dropped` at `open`, for `stats().if_drops`;
+    /// null when the socket captures on every interface or the counter could
+    /// not be read.
+    if_base: ?IfDropBase = null,
+
+    const IfDropBase = struct {
+        name: [linux.IFNAMESIZE]u8,
+        len: u8,
+        rx_dropped: u64,
+    };
+
+    pub const Stats = struct {
+        /// Frames queued for this socket since the last `stats` call.
+        packets: u32,
+        /// Of those, dropped because the receive queue was full.
+        drops: u32,
+        /// Frames the INTERFACE dropped before any socket saw them, since
+        /// `open` (not reset by reading; libpcap's `ps_ifdrop`): the delta of
+        /// `/sys/class/net/<if>/statistics/rx_dropped`. Null without
+        /// `Options.iface` or without that file. ⚠ sysfs answers for the
+        /// network namespace it was mounted in; a capture in another namespace
+        /// reports null, or a same-named, same-index interface's counter.
+        if_drops: ?u64 = null,
+    };
 
     pub const Options = struct {
         /// Bind capture to this interface by name; null = all interfaces.
@@ -517,9 +541,17 @@ pub const Socket = struct {
         if (opts.recv_timeout_ms != 0) {
             setRcvTimeout(fd, opts.recv_timeout_ms) catch return error.TimeoutFailed;
         }
+        var if_base: ?IfDropBase = null;
         if (opts.iface) |name| {
             const idx = ifaceIndexOn(fd, name) catch return error.NoSuchInterface;
             try bindPacket(fd, idx, ethertype);
+            // `ifaceIndexOn` accepted the name, so it fits.
+            var base: IfDropBase = .{ .name = @splat(0), .len = @intCast(name.len), .rx_dropped = 0 };
+            @memcpy(base.name[0..name.len], name);
+            if (readIfDropped(name, idx)) |n| {
+                base.rx_dropped = n;
+                if_base = base;
+            }
         }
         // Best-effort: ask the kernel to surface PACKET_AUXDATA (the VLAN
         // tag `skb_vlan_untag` strips before this socket ever sees the
@@ -535,7 +567,7 @@ pub const Socket = struct {
         // leaves `Frame.timestamp_ns` null rather than failing the open —
         // and keeps `OpenError` unchanged for callers that switch on it.
         if (opts.timestamps) enableTimestamps(fd) catch {};
-        return .{ .fd = fd };
+        return .{ .fd = fd, .if_base = if_base };
     }
 
     /// Open a `SOCK_DGRAM` (cooked) send-only socket bound to `ifindex`. The
@@ -624,12 +656,18 @@ pub const Socket = struct {
     /// Without this there is no way to tell a socket that lost 98.9% of a
     /// burst from one that saw a quiet wire: both return `error.WouldBlock`
     /// from `recv`. See `A1/rawsock.md` F5.
-    pub fn stats(self: Socket) StatsError!struct { packets: u32, drops: u32 } {
+    pub fn stats(self: Socket) StatsError!Stats {
         var st: TpacketStats = undefined;
         var len: linux.socklen_t = @sizeOf(TpacketStats);
         const rc = linux.getsockopt(self.fd, linux.SOL.PACKET, linux.PACKET.STATISTICS, @ptrCast(&st), &len);
         if (linux.errno(rc) != .SUCCESS) return error.StatsFailed;
-        return .{ .packets = st.packets, .drops = st.drops };
+        var out: Stats = .{ .packets = st.packets, .drops = st.drops };
+        if (self.if_base) |b| {
+            const idx = ifaceIndexOn(self.fd, b.name[0..b.len]) catch return out;
+            // A counter that went back (the interface was recreated) is 0.
+            if (readIfDropped(b.name[0..b.len], idx)) |n| out.if_drops = n -| b.rx_dropped;
+        }
+        return out;
     }
 
     /// Cooked send: the kernel prepends an Ethernet header (dst = `dst_hwaddr`,
@@ -830,6 +868,29 @@ fn parseTimestampNs(control: []const u8) ?u64 {
 }
 
 // ── interface helpers ─────────────────────────────────────────────────────────
+
+/// The decimal number a small sysfs file holds, or null.
+fn readSysfsCounter(path: [*:0]const u8) ?u64 {
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [32]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return std.fmt.parseInt(u64, std.mem.trimEnd(u8, buf[0..n], "\n"), 10) catch null;
+}
+
+/// `rx_dropped` of interface `name`, or null when sysfs has no such interface
+/// with index `ifindex` (it shows another network namespace).
+fn readIfDropped(name: []const u8, ifindex: i32) ?u64 {
+    var path: [96]u8 = undefined;
+    const index_path = std.mem.printSentinel(&path, "/sys/class/net/{s}/ifindex", .{name}, 0) catch return null;
+    const shown = readSysfsCounter(index_path) orelse return null;
+    if (shown != ifindex) return null;
+    const drop_path = std.mem.printSentinel(&path, "/sys/class/net/{s}/statistics/rx_dropped", .{name}, 0) catch return null;
+    return readSysfsCounter(drop_path);
+}
 
 /// Look up an interface index by name (`SIOCGIFINDEX`). Unprivileged — uses a
 /// throwaway datagram socket for the ioctl, so no `CAP_NET_RAW` is needed.
@@ -2678,6 +2739,50 @@ test "F5 fix: Socket.stats() reports a real packet count (needs CAP_NET_RAW + ne
     // the fix; a real, positive, kernel-reported count is the measurement.
     const after = try cap.stats();
     try testing.expect(after.packets >= 1);
+}
+
+test "readSysfsCounter: a number with its newline, and nothing else" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "0\n", 0 },
+        .{ "18446744073709551615\n", std.math.maxInt(u64) },
+        .{ "42", 42 },
+        .{ "", null },
+        .{ "-1\n", null },
+        .{ "12 34\n", null },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "c", .data = case[0] });
+        var buf: [128]u8 = undefined;
+        const path = try std.mem.printSentinel(&buf, ".zig-cache/tmp/{s}/c", .{tmp.sub_path}, 0);
+        try testing.expectEqual(case[1], readSysfsCounter(path));
+    }
+    try testing.expectEqual(@as(?u64, null), readSysfsCounter("/nonexistent/counter"));
+}
+
+test "stats: if_drops is a delta since open, and null on every-interface capture (needs CAP_NET_RAW)" {
+    const lo = ifaceByName("lo") catch return error.SkipZigTest;
+    const now = readIfDropped("lo", lo) orelse return testkit.skip("rawsock if_drops: sysfs has no lo", .{});
+    // Another index is another namespace's interface.
+    try testing.expectEqual(@as(?u64, null), readIfDropped("lo", lo + 1));
+    var sock = Socket.open(test_ethertype, .{ .iface = "lo" }) catch |e| switch (e) {
+        error.AccessDenied, error.NoSuchInterface => return error.SkipZigTest,
+        else => return e,
+    };
+    defer sock.close();
+    try testing.expect(sock.if_base.?.rx_dropped >= now);
+    // A baseline behind the counter shows up as drops; one ahead of it is 0.
+    var behind = sock;
+    behind.if_base.?.rx_dropped = 0;
+    try testing.expectEqual(@as(?u64, readIfDropped("lo", lo).?), (try behind.stats()).if_drops);
+    behind.if_base.?.rx_dropped = std.math.maxInt(u64);
+    try testing.expectEqual(@as(?u64, 0), (try behind.stats()).if_drops);
+
+    var all = try Socket.open(test_ethertype, .{});
+    defer all.close();
+    try testing.expectEqual(@as(?u64, null), (try all.stats()).if_drops);
 }
 
 test "F14 fix: Options.recv_buf_bytes actually moves SO_RCVBUF (needs CAP_NET_RAW)" {

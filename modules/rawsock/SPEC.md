@@ -175,7 +175,7 @@ Root-free tests (pure helpers, `sockaddr_ll` decode, BPF encoding, struct ABI si
 
 ## Backlog / deferred
 
-- **Interface drop count in the statistics.** libpcap 1.11.1 (2026-11-24) fills `ps_ifdrop` from `/sys/class/net/<if>/statistics/rx_dropped`; `Socket.stats` returns only the `PACKET_STATISTICS` packets and drops, so loss at the interface is invisible. Add an optional field with the delta since the socket was opened. Size: S. (audit 2026-12-25)
+Nothing open.
 
 ## Roadmap
 

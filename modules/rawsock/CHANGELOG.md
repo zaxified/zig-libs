@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Socket.stats` also returns `if_drops`, the frames the bound interface dropped since `open` (`rx_dropped` in sysfs, libpcap's `ps_ifdrop`); null without `Options.iface`. The result type is now the named `Socket.Stats`, and `Socket` carries the baseline in a defaulted field.
 - **2026-12-13** — Not visible from outside the module: a delta mutation run over the LLC, OSI and legacy words added oracle rows (tcpdump -r) and one test; no behaviour changed.
 - **2026-12-13** — **ADDED:** filter words `llc [type]`, `stp`, `netbeui`, `iso [proto N]`, `clnp esis isis`, `l1 l2 iih lsp snp csnp psnp`, `ipx atalk aarp`, `decnet lat moprc mopdl sca`, and `fddi` / `tr` as spellings of `ether`. **FIXED:** `ether proto N` for N up to 1500 is an LLC SAP test and `ether proto 0x809b` / `0x80f3` also accept SNAP, as libpcap compiles them (they were plain EtherType tests, so 802.3 frames never matched); on PPP and over `pppoes` the DECnet protocol is 0x0027 as libpcap's; `ether src|dst host MAC` accepts the `host`. Verdicts of 144 expressions over 244 frames and 41 refusals from `tcpdump -r` (libpcap 1.10.6). `decnet host|src|dst|net` and these words off Ethernet stay `UnsupportedExpression`. Delta mutation: not yet run.
 
