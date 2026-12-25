@@ -58,12 +58,17 @@ pub fn sendTo(self: *const IoSocket, dest: net.IpAddress, packet: []const u8) So
         error.AccessDenied => error.PermissionDenied,
         error.MessageOversize => error.MessageTooLong,
         error.SystemResources => error.WouldBlock,
+        error.Canceled => blk: {
+            self.io.recancel(); // `SendError` cannot say it
+            break :blk error.Unexpected;
+        },
         else => error.Unexpected,
     };
 }
 
 /// Every reply already received, without waiting, into `b`'s slots: the
-/// shape of `Socket.recvBatch`.
+/// shape of `Socket.recvBatch`. A cancel of the calling task ends the batch
+/// and stays pending.
 pub fn recvBatch(self: *const IoSocket, b: *Socket.RecvBatch) error{SlabTooSmall}![]const Socket.RecvInfo {
     const need = std.math.mul(usize, Socket.batch_max, b.slot_size) catch return error.SlabTooSmall; // sweep IC-10
     if (b.slab.len < need) return error.SlabTooSmall;
@@ -71,7 +76,10 @@ pub fn recvBatch(self: *const IoSocket, b: *Socket.RecvBatch) error{SlabTooSmall
     var n: usize = 0;
     while (n < Socket.batch_max) : (n += 1) {
         const slot = b.slab[n * b.slot_size ..][0..b.slot_size];
-        const msg = self.socket.receiveTimeout(self.io, slot, now) catch break;
+        const msg = self.socket.receiveTimeout(self.io, slot, now) catch |err| {
+            if (err == error.Canceled) self.io.recancel();
+            break;
+        };
         b.infos[n] = infoOf(msg);
     }
     return b.infos[0..n];
@@ -137,4 +145,31 @@ test "audit: recvBatch sizes the slab exactly, one slot per reply, each describe
         try std.testing.expectEqual(seq, std.mem.readInt(u16, g.packet[6..8], .big));
         try std.testing.expect(g.src == .v4);
     }
+}
+
+const Canceled = struct {
+    fn send(io: std.Io, s: *IoSocket) !void {
+        s.io = io;
+        const lo = ipOf(linux.sockaddr.in{ .port = 0, .addr = std.mem.bytesToValue(u32, &[4]u8{ 127, 0, 0, 1 }) });
+        var pk: [8]u8 = @splat(0);
+        pk[0] = 8;
+        try std.testing.expectError(error.Unexpected, s.sendTo(lo, &pk));
+    }
+    fn receive(io: std.Io, s: *IoSocket) !void {
+        s.io = io;
+        var slab: [Socket.batch_max * 32]u8 = undefined;
+        var b: Socket.RecvBatch = .{ .slab = &slab, .slot_size = 32 };
+        try std.testing.expectEqual(@as(usize, 0), (try s.recvBatch(&b)).len);
+    }
+};
+
+test "a cancel that stops a send or a receive stays pending" {
+    const cancel = @import("testkit").cancel;
+    const io = std.testing.io;
+    var s = open(io, .v4, null) catch return error.SkipZigTest;
+    defer s.close();
+    const Send = cancel.At("operate");
+    const Receive = cancel.At("batchAwaitConcurrent");
+    try Send.arrivesAt(0, false, Canceled.send, .{ Send.io(), &s });
+    try Receive.arrivesAt(0, false, Canceled.receive, .{ Receive.io(), &s });
 }

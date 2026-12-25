@@ -80,6 +80,10 @@ fails with it once. `Socket.sendTo` retries once on the errnos `icmp_err_convert
   wait goes through `nsToTimespec`, which saturates the seconds to the `sec` type's maximum; `icmp_errors` and
   the other `Stats` counters saturate.
 
+**Cancelation (`std.Io` transport).** `SendError` and `recvBatch` cannot say
+`error.Canceled`, so a cancel that stops a send or a receive is left pending
+(`Io.recancel`) and the pinger's next wait returns it.
+
 ## Threat model / out of scope
 Raw/DGRAM ICMP sockets need CAP_NET_RAW or a permissive `ping_group_range`; the module does not
 acquire privilege, only uses what it is given. It does **not authenticate replies** — a reply is
