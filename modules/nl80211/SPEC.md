@@ -316,7 +316,7 @@ the completion event can fire in the gap and be lost.
 
 **Events are typed** (`Event.kind()`): scan complete/aborted, scheduled-scan results/stopped, `CONNECT`, `ROAM`,
 `DISCONNECT`, `NEW_STATION`, `DEL_STATION`; any other command is `.other` with its number. A CONNECT/ROAM carries the BSSID
-(`mac`), `status_code`, `timed_out` and the association request/response elements (`req_ie`, `resp_ie`), a DISCONNECT the
+(`mac`), `status_code`, `timed_out` with `timeout_reason` (which step: scan, authentication, association) and the association request/response elements (`req_ie`, `resp_ie`), a DISCONNECT the
 `reason_code`, `disconnected_by_ap` (who started it, the way `iw event` prints "(by AP)" / "(local choice)") and its elements
 (`ie`), a NEW_STATION its statistics (`station`, the dump's decoder; a malformed nest costs the statistics, not the event).
 `Event.connectSucceeded` is `iw`'s "connected to": status 0 and no timeout. Element blobs are **copied** into the event
@@ -454,7 +454,6 @@ attribution.
   and carried unchanged; named bit accessors need either a capture from an HE/EHT radio (this host's iwlwifi is 802.11ac, so a
   table built from memory could not be checked against anything) or a permissive source for the bit layout (IEEE 802.11ax/be is
   paywalled; the kernel's `ieee80211.h` is GPL-2.0 and was not read).
-- **CONNECT and MLME timeout reason.** wl-nl80211 v1.0.0-rc1 (2026-12-02) reports `NL80211_ATTR_TIMEOUT_REASON`; `parseEvent` (`src/client.zig`) keeps only the `timed_out` flag, so a caller cannot tell which step timed out. Add an optional `timeout_reason` to `Event`. Size: S. (audit 2026-12-25)
 - **Radar and regulatory events classified.** For an access point or monitor on DFS channels. wl-nl80211 main (2026-12-08) classifies them; `Event.Kind` (`src/client.zig`) has neither, so `REG_CHANGE` and radar events arrive as `.other`. Add kinds for regulatory change (also `WIPHY_REG_CHANGE`) and radar, with the radar event value and frequency. Size: S. (audit 2026-12-25)
 
 ## Anchoring

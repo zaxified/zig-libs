@@ -989,6 +989,9 @@ pub const Event = struct {
     mac: ?uapi.Mac = null,
     /// `NL80211_ATTR_TIMED_OUT`: a CONNECT that ended because the AP did not answer.
     timed_out: bool = false,
+    /// `NL80211_ATTR_TIMEOUT_REASON`: which step timed out; null when the
+    /// kernel said nothing.
+    timeout_reason: ?uapi.TimeoutReason = null,
     /// `NL80211_ATTR_DISCONNECTED_BY_AP`: a DISCONNECT the AP started (otherwise
     /// the local side did).
     disconnected_by_ap: bool = false,
@@ -1199,6 +1202,7 @@ pub fn parseEvent(cmd: u8, attr_bytes: []const u8) codec.Error!Event {
         uapi.ATTR.STATUS_CODE => e.status_code = try a.asU16(),
         uapi.ATTR.REASON_CODE => e.reason_code = try a.asU16(),
         uapi.ATTR.TIMED_OUT => e.timed_out = true,
+        uapi.ATTR.TIMEOUT_REASON => e.timeout_reason = @fromBackingInt(try a.asU32()),
         uapi.ATTR.DISCONNECTED_BY_AP => e.disconnected_by_ap = true,
         uapi.ATTR.REQ_IE => e.req_ie.set(a.data),
         uapi.ATTR.RESP_IE => e.resp_ie.set(a.data),
@@ -2724,4 +2728,33 @@ test "mutation 2026-11-25: an element blob of exactly max_event_ie is whole; ROA
     defer bad.deinit(gpa);
     try codec.appendAttr(gpa, &bad, uapi.ATTR.MLD_ADDR, &.{ 1, 2, 3 });
     try testing.expectError(error.BadLength, parseEvent(uapi.CMD.ROAM, bad.items));
+}
+
+test "parseEvent: the timeout reason of a CONNECT" {
+    const gpa = testing.allocator;
+    var a: std.ArrayList(u8) = .empty;
+    defer a.deinit(gpa);
+    try codec.appendAttrU32(gpa, &a, uapi.ATTR.WIPHY, 1);
+    try codec.appendAttrU32(gpa, &a, uapi.ATTR.IFINDEX, 3);
+
+    const bare = try parseEvent(uapi.CMD.CONNECT, a.items);
+    try testing.expect(bare.timeout_reason == null);
+
+    const reasons = [_]uapi.TimeoutReason{ .unspecified, .scan, .auth, .assoc, @fromBackingInt(9) };
+    for ([_]u32{ 0, 1, 2, 3, 9 }, reasons) |wire, want| {
+        var t: std.ArrayList(u8) = .empty;
+        defer t.deinit(gpa);
+        try codec.appendAttr(gpa, &t, uapi.ATTR.TIMED_OUT, &.{});
+        try codec.appendAttrU32(gpa, &t, uapi.ATTR.TIMEOUT_REASON, wire);
+        const e = try parseEvent(uapi.CMD.CONNECT, t.items);
+        try testing.expect(e.timed_out);
+        try testing.expectEqual(@as(?uapi.TimeoutReason, want), e.timeout_reason);
+    }
+
+    for ([_]u16{uapi.ATTR.TIMEOUT_REASON}) |t| {
+        var short: std.ArrayList(u8) = .empty;
+        defer short.deinit(gpa);
+        try codec.appendAttrU16(gpa, &short, t, 1);
+        try testing.expectError(error.BadLength, parseEvent(uapi.CMD.CONNECT, short.items));
+    }
 }

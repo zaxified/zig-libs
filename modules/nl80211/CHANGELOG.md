@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE (source):** `Event.timeout_reason` (`TimeoutReason`: scan, auth, assoc) from `NL80211_ATTR_TIMEOUT_REASON`. Tested on messages built from `nl80211.h`.
 - **2026-12-25** — **ADDITIVE (source):** EHT (Wi-Fi 7) and HE 6 GHz capabilities per interface type: `HeCaps.he_6ghz_capa` and `HeCaps.eht` (`caps.EhtCaps`: MAC, PHY, MCS/NSS set, PPE thresholds as bytes). No named bit accessors. Tested on messages built from `nl80211.h`; no Wi-Fi 6E or 7 radio was available.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
 - **2026-11-23** — **Fix (dead stack), NO API CHANGE:** `connect.pmkFromPassphrase` left the passphrase and the PMK in std's PBKDF2-HMAC-SHA1 frames (the doc said so: the module had no burn). It now runs one frame down under `pbkdf2_burn` (4 KiB, `src/burn.zig`); new probe `src/stackprobe_test.zig` (6 needles, 223..239 B deep with the burn disabled; clean with it).

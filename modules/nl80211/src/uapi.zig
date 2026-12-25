@@ -145,6 +145,7 @@ pub const ATTR = struct {
     pub const FEATURE_FLAGS: u16 = 143;
     pub const DFS_REGION: u16 = 146;
     pub const WDEV: u16 = 153;
+    pub const TIMEOUT_REASON: u16 = 248;
     pub const SCAN_FLAGS: u16 = 158;
     pub const CHANNEL_WIDTH: u16 = 159;
     pub const CENTER_FREQ1: u16 = 160;
@@ -489,6 +490,16 @@ pub const mcast_group = struct {
 // ── enums ──────────────────────────────────────────────────────────────────
 
 /// enum nl80211_iftype.
+/// enum nl80211_timeout_reason: which step of a CONNECT timed out.
+pub const TimeoutReason = enum(u32) {
+    unspecified = 0,
+    /// Scan (AP discovery).
+    scan = 1,
+    auth = 2,
+    assoc = 3,
+    _,
+};
+
 pub const Iftype = enum(u32) {
     unspecified = 0,
     adhoc = 1,
