@@ -435,6 +435,11 @@ pub const TextStyle = struct {
     /// The em, in points.
     size: f64,
     color: Color = .black,
+    /// Kern the pairs as the font says (`fontsubset.Kerning`, script `latn`):
+    /// `Page.text` and `textRotated` place the glyphs with `TJ`, and
+    /// `Document.textWidth` measures the same. A font whose layout tables
+    /// cannot be read is `BadFont` then.
+    kerning: bool = false,
 };
 
 /// How the open end of a stroked line is finished (`J`, ISO 32000-1 8.4.3.3).
@@ -538,6 +543,8 @@ const Font = struct {
     chars: std.ArrayList(u21),
     /// A text names it, if only with characters it lacks.
     named: bool = false,
+    /// The pairs of the font; null when its layout tables are damaged.
+    kerning: ?fontsubset.Kerning,
 };
 
 const Attached = struct { name: []u8, spec: u32 };
@@ -710,6 +717,7 @@ pub const Document = struct {
         for (d.fonts.items) |*f| {
             f.used.deinit(gpa);
             f.chars.deinit(gpa);
+            if (f.kerning) |*k| k.deinit();
         }
         d.fonts.deinit(gpa);
         for (d.bookmarks.items) |b| gpa.free(b.title);
@@ -761,8 +769,13 @@ pub const Document = struct {
         var used: fontsubset.GlyphSet = try .init(d.gpa);
         errdefer used.deinit(d.gpa);
         var chars: std.ArrayList(u21) = .empty;
+        errdefer chars.deinit(d.gpa);
         try chars.append(d.gpa, 0);
-        d.fonts.appendAssumeCapacity(.{ .font = font, .used = used, .chars = chars });
+        const kerning: ?fontsubset.Kerning = fontsubset.Kerning.init(d.gpa, &font, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null, // damaged layout tables only refuse a kerned text
+        };
+        d.fonts.appendAssumeCapacity(.{ .font = font, .used = used, .chars = chars, .kerning = kerning });
         return @fromBackingInt(@intCast(d.fonts.items.len - 1));
     }
 
@@ -773,10 +786,30 @@ pub const Document = struct {
         return &d.fonts.items[@backingInt(id)].font;
     }
 
+    /// The glyphs of a text's characters, for `Kerning`; a copy starts again.
+    const Glyphs = struct {
+        font: *const fontsubset.Font,
+        it: std.unicode.Utf8Iterator,
+
+        pub fn next(g: *Glyphs) ?u16 {
+            return g.font.glyph(g.it.nextCodepoint() orelse return null) orelse 0;
+        }
+    };
+
     /// The codes of the characters left in `it`, four hex digits each, and the
-    /// subset's record of the glyphs and what they stand for.
-    fn writeGlyphs(d: *Document, f: *Font, w: *Writer, it: *std.unicode.Utf8Iterator) Error!void {
-        while (it.nextCodepoint()) |cp| {
+    /// subset's record of the glyphs and what they stand for. With `adjust`
+    /// (font units, one per character) the string is broken where the pen
+    /// moves, inside a `TJ` array the caller opens and closes.
+    fn writeGlyphs(d: *Document, f: *Font, w: *Writer, it: *std.unicode.Utf8Iterator, adjust: ?[]const i32) Error!void {
+        var i: usize = 0;
+        while (it.nextCodepoint()) |cp| : (i += 1) {
+            // Before the glyph: what the pair it closes moves the pen by. TJ
+            // counts thousandths of the em, to the left.
+            if (adjust) |a| if (i != 0 and a[i - 1] != 0) {
+                try w.writeAll("> ");
+                try writeNumber(w, @as(f64, @floatFromInt(-@as(i64, a[i - 1]))) * 1000 / @as(f64, @floatFromInt(f.font.units_per_em)));
+                try w.writeAll(" <");
+            };
             const gid = f.font.glyph(cp) orelse 0;
             try f.chars.ensureUnusedCapacity(d.gpa, 1);
             const id = try f.used.add(d.gpa, gid);
@@ -790,9 +823,13 @@ pub const Document = struct {
     /// How wide the text will be, in points.
     pub fn textWidth(d: *const Document, style: TextStyle, text: []const u8) error{ InvalidUtf8, BadFont }!f64 {
         const f = try d.fontInfo(style.font);
-        var units: u64 = 0;
+        var units: i64 = 0;
         var it = (try std.unicode.Utf8View.init(text)).iterator();
-        while (it.nextCodepoint()) |cp| units += f.advance(f.glyph(cp) orelse 0);
+        if (style.kerning) {
+            const kerning = if (d.fonts.items[@backingInt(style.font)].kerning) |*k| k else return error.BadFont;
+            units = kerning.total(Glyphs{ .font = f, .it = it }) catch return error.BadFont;
+        }
+        while (it.nextCodepoint()) |cp| units +|= f.advance(f.glyph(cp) orelse 0);
         return @as(f64, @floatFromInt(units)) * style.size / @as(f64, @floatFromInt(f.units_per_em));
     }
 
@@ -1723,6 +1760,20 @@ pub const Page = struct {
             if ((f.font.glyph(cp) orelse 0) == 0 or !unicodeAllowed(cp)) return error.UnmappedText;
         };
         it = (try std.unicode.Utf8View.init(s)).iterator();
+        // Everything that can refuse the kerned text comes before the content.
+        var adjust: []i32 = &.{};
+        defer d.gpa.free(adjust);
+        if (style.kerning) {
+            const kerning = if (f.kerning) |*k| k else return error.BadFont;
+            var glyphs: std.ArrayList(u16) = .empty;
+            defer glyphs.deinit(d.gpa);
+            var source: Document.Glyphs = .{ .font = &f.font, .it = it };
+            while (source.next()) |g| try glyphs.append(d.gpa, g);
+            adjust = try d.gpa.alloc(i32, glyphs.items.len);
+            kerning.adjust(glyphs.items, adjust) catch return error.BadFont;
+        }
+        // Without a pair that moves, the bytes are the unkerned ones.
+        const kerned = adjust.len > 1 and !std.mem.allEqual(i32, adjust[0 .. adjust.len - 1], 0);
         const marked = try p.beginContent();
         f.named = true;
         const w = &p.content.writer;
@@ -1735,13 +1786,14 @@ pub const Page = struct {
             const c = @cos(t);
             const sn = @sin(t);
             try writeNumbers(w, &.{ c, sn, -sn, c, x, p.size.h - y });
-            try w.writeAll("Tm <");
+            try w.writeAll("Tm ");
         } else {
             try writeNumbers(w, &.{ x, p.size.h - y });
-            try w.writeAll("Td <");
+            try w.writeAll("Td ");
         }
-        try d.writeGlyphs(f, w, &it);
-        try w.writeAll("> Tj ET\n");
+        try w.writeAll(if (kerned) "[<" else "<");
+        try d.writeGlyphs(f, w, &it, if (kerned) adjust else null);
+        try w.writeAll(if (kerned) ">] TJ ET\n" else "> Tj ET\n");
         try p.endContent(marked);
     }
 
@@ -2327,7 +2379,7 @@ pub const Page = struct {
             if (row.len == 0) continue;
             var it = (try std.unicode.Utf8View.init(row)).iterator();
             try w.writeByte('<');
-            try d.writeGlyphs(f, w, &it);
+            try d.writeGlyphs(f, w, &it, null);
             try w.writeAll("> Tj\n");
         }
         try w.writeAll("ET\nQ\n");

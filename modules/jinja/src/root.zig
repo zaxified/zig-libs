@@ -178,6 +178,14 @@ pub const Options = struct {
     /// the time spent inside one, so with untrusted templates every registered
     /// function must be cheap or bound itself.
     max_host_calls: usize = 1 << 20,
+    /// The work one render may do, in steps; null (the default) for no limit.
+    /// A step is one template statement or expression evaluated, one loop
+    /// iteration, one item a filter, method or operator walks or builds, or 64
+    /// bytes of text it reads or writes (SPEC §6.4). Past the budget the render
+    /// fails with `error.StepBudgetExceeded`, which nothing in the template can
+    /// catch; `Diagnostic.steps` says what a render used. The time inside a
+    /// host function, filter or test is not measured.
+    max_steps: ?u64 = null,
 };
 
 pub const CompileError = parser.Error;
@@ -411,6 +419,7 @@ pub const Template = struct {
         // render's first error look like a later one ("first reason wins").
         d.len = 0;
         d.line = 0;
+        d.steps = 0;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         var budget: RenderBudget = .{
@@ -425,6 +434,7 @@ pub const Template = struct {
             .max_call_depth = self.env.options.max_call_depth,
             .max_templates = self.env.options.max_templates,
             .max_host_calls = self.env.options.max_host_calls,
+            .max_steps = self.env.options.max_steps,
             .random_seed = self.env.options.random_seed,
         }, .{
             .ctx = self.env,
@@ -523,6 +533,7 @@ test {
     _ = @import("diag.zig");
     _ = @import("engine_test.zig");
     _ = @import("function_test.zig");
+    _ = @import("budget_test.zig");
     _ = @import("chain_scope_test.zig");
     _ = @import("scope_test.zig");
     _ = @import("mutation_test.zig");

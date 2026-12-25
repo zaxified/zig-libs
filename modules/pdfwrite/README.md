@@ -24,6 +24,8 @@ defer page.deinit();
 try page.text(style, 50, 70, "Příliš žluťoučký kůň");
 try page.text(style, 545 - try doc.textWidth(style, "99,00"), 70, "99,00"); // right-aligned
 try page.line(50, 75, 545, 75, .{ .width = 0.5 });
+// kerned pairs (the font's `kern`); `textWidth` with this style measures the same
+try page.text(.{ .font = font, .size = 24, .kerning = true }, 50, 110, "AVATAR");
 try page.end();
 
 try doc.finish(); // fonts, page tree, table of objects; flushes the writer
@@ -64,7 +66,7 @@ refused (`error.BadAttachment`), part 3 stays the default. The example's `annots
 
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
-**What it does not do (yet):** alpha and luminosity masks, kerning, PDF/A-1; and on purpose encryption, forms,
+**What it does not do (yet):** alpha and luminosity masks, PDF/A-1; and on purpose encryption, forms,
 reading PDFs, layout, standard fonts, signatures, SVG and CMYK. The survey against krilla, pdf-writer, printpdf,
 gopdf, fpdf2, libharu, PDFio and pdfkit, and the reason for each, are in [`SPEC.md`](SPEC.md) (`Compared with`,
 `Backlog`).

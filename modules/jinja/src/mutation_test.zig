@@ -945,12 +945,12 @@ fn deep(gpa: std.mem.Allocator, step: []const u8, n: usize, wrap: []const u8) ![
     return renderWith(gpa, .{}, tpl, .{ .map = .{ .pairs = &.{} } });
 }
 
-test "mutation 2026-11-27: pprint nesting is capped at 64 levels, through lists, dict values and dict keys" {
+test "mutation 2026-11-27: pprint nesting is capped at value.max_value_depth (256; 64 until 2026-12-25), through lists, dict values and dict keys" {
     const gpa = testing.allocator;
     for ([_]struct { step: []const u8, wrap: []const u8, ok: usize }{
-        .{ .step = "[ns.x]", .wrap = "ns.x", .ok = 64 },
-        .{ .step = "{'a': ns.x}", .wrap = "ns.x", .ok = 64 },
-        .{ .step = "(ns.x,)", .wrap = "{ns.x: 1}", .ok = 63 },
+        .{ .step = "[ns.x]", .wrap = "ns.x", .ok = 256 },
+        .{ .step = "{'a': ns.x}", .wrap = "ns.x", .ok = 256 },
+        .{ .step = "(ns.x,)", .wrap = "{ns.x: 1}", .ok = 255 },
     }) |c| {
         const good = try deep(gpa, c.step, c.ok, c.wrap);
         gpa.free(good);
