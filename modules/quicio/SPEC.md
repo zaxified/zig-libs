@@ -117,7 +117,7 @@ A connection that is finished holds its place until the App says `.done`, or for
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
 | `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
-| another socket has the port, that of another group too | `init`: `AddressInUse`, because the first socket is bound alone and shared afterwards. The kernel's own choice (port 0) for a socket that shares from the start may be a port others of the same user share. What comes later and shares without asking is not seen |
+| another socket has the port, that of another group too | `init`: `AddressInUse`, see "One group for a port" |
 | `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells each of its peers, whatever became of the send to another; the whole group closes, `wait` returns the error |
 
 ## Limits
@@ -131,6 +131,20 @@ A connection that is finished holds its place until the App says `.done`, or for
 | unsent | one batch of 64 KiB for each worker |
 
 Sockets never fragment (`IP_PMTUDISC_PROBE`): the search for the MTU of a path would find nothing else out.
+
+**One group for a port** (Linux, the only system there is a driver for). The socket of the first worker is bound without
+`SO_REUSEPORT`: that fails if anybody has the port, and for port 0 the kernel gives one that nobody has. A socket that asks to
+share before it is bound may be given, for port 0 too, a port that sharing sockets of the same user hold. The option is set
+on the first socket when it is bound, and the others are bound after that, with the option. Another process of the same user
+that binds this port
+
+- between the bind and the option gets `EADDRINUSE`, whether it asks to share or not;
+- after the option gets `EADDRINUSE` if it does not ask to share. If it does, it is let in, and the kernel tells nobody: the
+  filter then counts its socket among the workers, and packets go to it that are lost there. That holds between the workers'
+  binds too, and nothing here can prevent it.
+
+Both were tried on kernel 7.3 with IPv4 and IPv6. That a process of another user is never let in is what `socket(7)` says,
+not tried here.
 
 **Addresses.** What a dual-stack socket gets from an IPv4 peer comes from `::ffff:a.b.c.d`, and `quic` compares addresses as
 they are. So `connect` turns an IPv4 address into that form when the socket is of family IPv6, and the App sees it so in both
