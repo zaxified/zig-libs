@@ -59,6 +59,9 @@ pub const mountinfo = @import("mountinfo.zig");
 pub const table = @import("table.zig");
 /// Path -> containing mount over a parsed table (`df FILE`, `mountpoint`).
 pub const lookup = @import("lookup.zig");
+/// The mount a path is on, asked of the kernel (`statmount(2)`, mountinfo as
+/// the fallback).
+pub const statmount = @import("statmount.zig");
 /// Pseudo / network filesystem classification by type name.
 pub const classify = @import("classify.zig");
 
@@ -78,6 +81,7 @@ test {
     _ = mountinfo;
     _ = table;
     _ = lookup;
+    _ = statmount;
     _ = classify;
     _ = @import("sweep_test.zig");
     _ = @import("lookup_fuzz_test.zig");

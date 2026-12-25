@@ -274,6 +274,43 @@ Not applicable — no secret material is handled anywhere in this module.
   use an arena (or another bulk allocator) rather than a general-purpose one**,
   the same advice `procnet`'s own high-row-count parsers give.
 
+## `statmount.mountOf`
+
+`statx(STATX_MNT_ID_UNIQUE)` names the mount a path is on, `statmount(2)`
+describes it. Opt-in: nothing else in the module uses it. The result is the
+`MountinfoEntry` of that row of `/proc/self/mountinfo`, field for field; the
+text fields are rebuilt from `mnt_attr`, `sb_flags` and the propagation fields.
+
+**Fallback.** The table is read, and the row picked by the id `statx(STATX_MNT_ID)`
+gives, so the kernel resolves the path in both ways; without that id (before
+Linux 5.8) the path is resolved first and looked up by name. Taken when
+`statx`/`statmount` answer `ENOSYS`, `EPERM` or anything unexpected, when the
+kernel does not report `supported_mask` with every string a row needs, and for
+a row that needs a spelling not taken from a real table here: security-module
+options (`opt_sec_num != 0`), an id-mapped mount, an unknown attribute or
+super-block flag. A mount gone between the two calls (`ENOENT`) is asked about
+again, three times. An error about the path is returned, never a reason to
+fall back.
+
+**Cost and why there is no listing** (measured 2026-12-25, Linux 7.3, a C probe,
+kernel time only, no parsing):
+
+| mounts | read `mountinfo` | `listmount` + `statmount` of each | `statx` + `statmount` of one path |
+|--:|--:|--:|--:|
+| 82 | 166 µs | 274 µs | 3.4 µs |
+| 89 | 164 µs | 318 µs | 4.5 µs |
+| 1079 | 3655 µs | 6098 µs | 4.7 µs |
+
+A `listmount` backend for the whole table would be 1.6-1.9 times slower than
+reading the file, so it was not built.
+
+**Checked** against the file on this kernel: every mount of the running host,
+and in a private user and mount namespace (made by the test itself) a symlink
+into another mount, a bind mount of a subdirectory and two mounts stacked on
+one directory. The `propagate_from`, id-mapped and security-option spellings are
+not reproduced by a live mount here; the first is pinned by a built record, the
+other two go to the table.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -399,6 +436,4 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
 
 ## Backlog / deferred
 
-- **`statmount`/`listmount` lookup** (Linux 6.8/6.13): `lookup` works over parsed mountinfo, whose
-  cost grows with the mount count. A second backend with mountinfo as fallback, worth it only on hosts
-  with very many mounts. Ref: moby/sys `mountinfo` v0.8.0. Size M.
+None open.

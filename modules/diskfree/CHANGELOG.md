@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `statmount.mountOf(gpa, io, path)`: the mount a path is on, as a `mountinfo.MountinfoEntry`, asked of the kernel (`statx` + `statmount(2)`, Linux 6.8) with `/proc/self/mountinfo` as the fallback. It follows symlinks (`lookup.containing` is lexical) and costs microseconds however many mounts there are. Linux 7.3: 4.7 µs against 3.7 ms of reading the table at 1079 mounts.
 - **2026-12-25** — **BEHAVIOURAL (fix):** `table.collect` / `collectWith` / `readTable` never ask an `autofs` mount point, also with `include_pseudo`: `statfs` on it mounted the filesystem behind it (measured in a VM against a `systemd.automount` unit). The all view no longer has a row for an untriggered automount point; once it is mounted, the mounted filesystem is the row, as before.
 - **2026-12-25** — **Fix:** `mountinfo` rows whose super options hold unescaped spaces (WSL2 9p) keep the whole field; `super_options` was cut at the first space.
 - **2026-12-13** — **ADDED:** `statfs.fstatfs(fd)` (and `diskfree.fstatfs`): `statfs` by open file descriptor, the same `Usage` as `query`; `StatfsError.BadFileDescriptor` (`EBADF`, `fstatfs` only). `query` and `fstatfs` now share one syscall path (`run`). Delta mutation: not yet run.
