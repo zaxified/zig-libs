@@ -274,10 +274,16 @@ pub const Listener = struct {
         return self.refused_count.load(.monotonic);
     }
 
-    /// The next device. It never waits for a peer to send anything.
+    /// The next device. It never waits for a peer to send anything. A
+    /// connection that failed before it could be taken is passed over; what
+    /// comes back as an error concerns the listener (out of descriptors:
+    /// wait a moment and call again).
     pub fn accept(self: *Listener, io: std.Io) std.Io.net.Server.AcceptError!Incoming {
         while (true) {
-            var stream = try self.server.accept(io);
+            var stream = self.server.accept(io) catch |err| switch (err) {
+                error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => continue,
+                else => |e| return e,
+            };
             if (self.pending_count.load(.monotonic) >= self.max_pending) {
                 _ = self.refused_count.fetchAdd(1, .monotonic);
                 stream.close(io);
