@@ -80,6 +80,8 @@ const Conn = struct {
     going_away: bool = false,
     /// `stopReading` calls.
     stops: u32 = 0,
+    /// Tunnels accepted and not over.
+    tunnels: usize = 0,
     /// From here on the connection is lost.
     lost: enum { nothing, interim, fields, data, end } = .nothing,
     /// The peer resets a stream as soon as it has all it was offered.
@@ -291,6 +293,17 @@ const Conn = struct {
         s.held();
         s.stops += 1;
         if (s.out.getPtr(id)) |o| o.stop = .no_error;
+    }
+
+    pub fn tunnelOpened(s: *Conn, id: StreamId) void {
+        s.held();
+        s.jobs.getPtr(id).?.lent = 1;
+        s.tunnels += 1;
+    }
+
+    pub fn tunnelClosed(s: *Conn, lent: usize) void {
+        s.held();
+        s.tunnels -= lent;
     }
 
     /// A stream's octets hold nothing of the others: the connection stays.
@@ -1815,3 +1828,70 @@ const Slow = struct {
         return Timed.ping.len;
     }
 };
+
+test "mux: every form of `:protocol` (RFC 8441, 4; RFC 9220, 3)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const connect: F = .{ .name = ":method", .value = "CONNECT" };
+    const websocket: F = .{ .name = ":protocol", .value = "websocket" };
+    const scheme: F = .{ .name = ":scheme", .value = "https" };
+    const path: F = .{ .name = ":path", .value = "/chat?a=1" };
+    const authority: F = .{ .name = ":authority", .value = "a.example" };
+    const Want = union(enum) { ok, malformed, status: u16 };
+    const good = [_]F{ connect, websocket, scheme, path, authority };
+    for ([_]struct { []const F, Want }{
+        .{ &good, .ok },
+        .{ &.{ authority, path, scheme, websocket, connect }, .ok },
+        .{ &.{ connect, .{ .name = ":protocol", .value = "WebSocket" }, scheme, path, authority }, .ok },
+        // The authority may come as Host, as a GET's may (RFC 9113, 8.3.1).
+        .{ &.{ connect, websocket, scheme, path, .{ .name = "host", .value = "a.example" } }, .ok },
+        // With CONNECT only, and then with all four.
+        .{ &.{ .{ .name = ":method", .value = "GET" }, websocket, scheme, path, authority }, .malformed },
+        .{ &.{ websocket, scheme, path, authority }, .malformed },
+        .{ &.{ connect, websocket, path, authority }, .malformed },
+        .{ &.{ connect, websocket, scheme, authority }, .malformed },
+        .{ &.{ connect, websocket, scheme, path }, .malformed },
+        .{ &.{ connect, websocket, scheme, path, .{ .name = ":authority", .value = "" } }, .malformed },
+        .{ &.{ connect, websocket, authority }, .malformed },
+        // Once, before the fields, and a token.
+        .{ &.{ connect, websocket, websocket, scheme, path, authority }, .malformed },
+        .{ &.{ connect, scheme, path, authority, .{ .name = "x", .value = "y" }, websocket }, .malformed },
+        .{ &.{ connect, .{ .name = ":protocol", .value = "" }, scheme, path, authority }, .malformed },
+        .{ &.{ connect, .{ .name = ":protocol", .value = "web socket" }, scheme, path, authority }, .malformed },
+        .{ &.{ connect, .{ .name = ":protocol", .value = "websocket," }, scheme, path, authority }, .malformed },
+        // A protocol of others is well-formed.
+        .{ &.{ connect, .{ .name = ":protocol", .value = "connect-udp" }, scheme, path, authority }, .{ .status = 501 } },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("form {d}\n", .{i});
+        for ([_]bool{ false, true }) |h3| for ([_]bool{ false, true }) |allow_connect| for ([_]bool{ false, true }) |websockets| {
+            const got = try mux.checkHead(arena_state.allocator(), c[0], .{
+                .allow_connect = allow_connect,
+                .websocket = websockets,
+                .decode_gzip = false,
+                .body_len = null,
+                .needs_authority = h3,
+            });
+            if (!websockets) {
+                try testing.expect(got == .malformed);
+                continue;
+            }
+            switch (c[1]) {
+                .ok => {
+                    try testing.expectEqual(http.Method.get, got.ok.method);
+                    try testing.expectEqualStrings("GET", got.ok.method_token);
+                    try testing.expectEqualStrings("/chat", got.ok.path);
+                    try testing.expectEqualStrings("a=1", got.ok.query);
+                    try testing.expectEqualStrings("a.example", got.ok.authority.?);
+                    try testing.expect(std.ascii.eqlIgnoreCase("websocket", got.ok.connect_protocol.?));
+                },
+                .malformed => try testing.expect(got == .malformed),
+                .status => |status| try testing.expectEqual(status, got.status),
+            }
+        };
+    }
+    // A plain CONNECT stays what it was, whichever of the two is on.
+    for ([_]bool{ false, true }) |allow_connect| {
+        const got = try mux.checkHead(arena_state.allocator(), &.{ connect, authority }, .{ .allow_connect = allow_connect, .websocket = true, .decode_gzip = false, .body_len = null, .needs_authority = true });
+        if (allow_connect) try testing.expectEqual(null, got.ok.connect_protocol) else try testing.expectEqual(@as(u16, 501), got.status);
+    }
+}

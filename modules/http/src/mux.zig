@@ -205,6 +205,16 @@ pub fn isConnectFields(fields: []const hpack.Field) bool {
     return false;
 }
 
+/// A decoded HEADERS block with `:protocol` in it: an extended CONNECT (RFC
+/// 8441 §4, RFC 9220 §3), or something malformed that looks like one.
+fn namesProtocol(fields: []const hpack.Field) bool {
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, ":protocol")) return true;
+        if (f.name.len == 0 or f.name[0] != ':') return false;
+    }
+    return false;
+}
+
 /// What `Options.stream_request` sees: the decoded HEADERS block, exactly
 /// as it came off the wire, before any body octet has arrived.
 ///
@@ -315,6 +325,9 @@ pub const Gate = struct {
     parked: u32 = 0,
     /// `Dispatcher.stall_timeout_ms`, hoisted (OS-thread path only).
     stall_ms: ?u32 = null,
+    /// Requests with `Job.tunnel` in `jobs`. Changed by whoever changes `jobs`,
+    /// under the lock.
+    tunnels: u32 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
@@ -362,6 +375,8 @@ pub const Gate = struct {
     /// whenever its own stream moved.
     pub const Stall = struct {
         deadline_ns: ?i96 = null,
+        /// False: this wait has no end of its own.
+        bounded: bool = true,
     };
 
     /// What `wait` waits past. **Caller holds the lock.**
@@ -405,7 +420,7 @@ pub const Gate = struct {
         if (g.gone.load(.acquire)) return error.Closed;
         const fio = futexIo();
         var timeout: std.Io.Timeout = .none;
-        if (g.stall_ms) |ms| {
+        if (if (stall.bounded) g.stall_ms else null) |ms| {
             const now = std.Io.Timestamp.now(fio, .awake).nanoseconds;
             const deadline = stall.deadline_ns orelse blk: {
                 const d = now + @as(i96, ms) * std.time.ns_per_ms;
@@ -481,6 +496,13 @@ pub const Job = struct {
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
     streaming: bool = false,
+    /// The request names a `:protocol`: its octets are no body but one direction
+    /// of a tunnel, once the handler accepts it. No trailers, no body cap.
+    tunnel: bool = false,
+    /// The session's own: what it lent the connection for this tunnel.
+    lent: usize = 0,
+    /// `Server.Upgraded.shutdown`: the handler's reads end.
+    cut: bool = false,
     /// `Admission.early_data`.
     early_data: bool = false,
     /// The handler is running against this job right now.
@@ -609,6 +631,10 @@ pub const CheckedHead = struct {
     content_length: ?u64,
     /// The body is gzip, to be decoded for the handler.
     gzip: bool,
+    /// The `:protocol` of an extended CONNECT. `method` is then `.get`: that is
+    /// what the same request is over HTTP/1.1 (RFC 6455 §4.1), so routes and
+    /// rules by method hold for it on every protocol.
+    connect_protocol: ?[]const u8 = null,
 };
 
 /// The rules a decoded request head is held to before a handler runs, whatever
@@ -616,6 +642,9 @@ pub const CheckedHead = struct {
 /// request that is answered without a handler.
 pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     allow_connect: bool,
+    /// Take an extended CONNECT for `websocket`. False: `:protocol` is an
+    /// unknown pseudo-header.
+    websocket: bool = false,
     /// `Content-Encoding: gzip` is decoded here; false refuses it.
     decode_gzip: bool,
     /// Octets of the whole body; null while it is still arriving.
@@ -643,6 +672,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     var path_full: ?[]const u8 = null;
     var scheme: ?[]const u8 = null;
     var authority: ?[]const u8 = null;
+    var protocol: ?[]const u8 = null;
     var content_length: ?u64 = null;
     var content_encoding: ?[]const u8 = null;
     var content_encodings: usize = 0;
@@ -666,6 +696,8 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
                 &scheme
             else if (std.mem.eql(u8, f.name, ":authority"))
                 &authority
+            else if (opts.websocket and std.mem.eql(u8, f.name, ":protocol"))
+                &protocol
             else {
                 malformed = true; // unknown/response pseudo-header (§8.3)
                 break;
@@ -733,11 +765,23 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     if (authority) |a| if (!h1.isValidHost(a)) {
         malformed = true;
     };
+    if (protocol) |p| if (!h1.isToken(p)) {
+        malformed = true;
+    };
     if (malformed) return .malformed;
     // Every token reaches the handler, as on h1 — except CONNECT, which
     // on h2 (RFC 9113 §8.5) turns the stream into a tunnel this server
     // does not provide.
-    const method = http.Method.fromToken(method_tok.?);
+    var method_token = method_tok.?;
+    var method = http.Method.fromToken(method_token);
+    if (protocol) |p| {
+        // RFC 8441 §4: with CONNECT only, and then `:scheme`, `:path` and the
+        // authority say what they say for a GET.
+        if (method != .connect or scheme == null or path_full == null or authority == null or authority.?.len == 0) return .malformed;
+        if (!std.ascii.eqlIgnoreCase(p, "websocket")) return .{ .status = 501 };
+        method = .get;
+        method_token = method.token();
+    }
     const is_connect = method == .connect;
     if (is_connect) {
         if (!opts.allow_connect) return .{ .status = 501 };
@@ -805,14 +849,15 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         return .{ .status = 415 };
 
     return .{ .ok = .{
-        .method_token = method_tok.?,
+        .method_token = method_token,
         .method = method,
         .target = target,
         .path = path,
         .query = query,
         .authority = authority,
-        .content_length = content_length,
+        .content_length = if (protocol == null) content_length else null,
         .gzip = decode_gzip,
+        .connect_protocol = protocol,
     } };
 }
 
@@ -911,6 +956,7 @@ pub const Options = struct {
     on_error_ctx: ?*anyopaque = null,
     stream_request: ?StreamRequestFn = null,
     allow_connect: bool = false,
+    websocket: bool = false,
     dispatcher: ?Dispatcher = null,
 };
 
@@ -941,6 +987,8 @@ fn checkTransport(comptime S: type) void {
         .{ "sendAnswer", fn (*S, Id, []const hpack.Field, []const u8) Disposition },
         .{ "abort", fn (*S, Id, Abort) Disposition },
         .{ "stopReading", fn (*S, Id) void },
+        .{ "tunnelOpened", fn (*S, Id) void },
+        .{ "tunnelClosed", fn (*S, usize) void },
         .{ "overCap", fn (*S, Id) Disposition },
         .{ "credit", fn (*S, Id, usize) void },
         .{ "released", fn (*S, usize) void },
@@ -1086,6 +1134,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With an empty text (the answer to HEAD) the head carries the end itself (HTTP/2: END_STREAM on HEADERS, no DATA frame). With no room for all of it: `abort` |
 /// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost. A stream whose response is complete and whose request still arrives has nothing to give up: the code, if one goes out, is `stopReading`'s. A closed stream gets nothing |
 /// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
+/// | `tunnelOpened` | the handler accepted an extended CONNECT: the stream stays open for as long as the handler runs, and may be quiet or slow without harm to the others. What the session lends the connection for it goes into `Job.lent` |
+/// | `tunnelClosed` | the request of a tunnel is removed: `Job.lent` comes back |
 /// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
 /// | `credit` | the handler took so many octets of a stream; may be called for one that is gone |
 /// | `released` | octets nobody will read are thrown away; what is left to credit is the connection's |
@@ -1195,15 +1245,20 @@ pub fn Mux(comptime Session: type) type {
             const streaming = (if (s.opts.stream_request) |pred|
                 pred(s.opts.context, .{ .fields = headers.fields })
             else
-                false) or (s.opts.allow_connect and isConnectFields(headers.fields));
+                false) or (s.opts.allow_connect and isConnectFields(headers.fields)) or
+                // Also one that will be refused: its stream may never end.
+                namesProtocol(headers.fields);
+            const tunnel = s.opts.websocket and namesProtocol(headers.fields);
             try s.jobs.put(s.gpa, id, .{
                 .id = id,
                 .headers = headers,
                 .complete = how.complete,
                 .streaming = streaming,
+                .tunnel = tunnel,
                 .early_data = how.early_data,
                 .remaining = if (streaming) declaredLength(headers.fields) else null,
             });
+            s.gate.tunnels += @intFromBool(tunnel);
         }
 
         /// What the body of a request has to come to. A tunnel's has no length
@@ -1222,7 +1277,8 @@ pub fn Mux(comptime Session: type) type {
         /// handler has its request would override the routing, and a CR/LF
         /// would inject a field into `Request.trailer`'s CRLF form.
         pub fn takeTrailers(s: *Session, job: *Job, list: *hpack.HeaderList) bool {
-            if (job.trailers != null or !trailerBlockIsValid(list.*)) {
+            // A tunnel carries DATA alone (RFC 9113 §8.5).
+            if (job.tunnel or job.trailers != null or !trailerBlockIsValid(list.*)) {
                 list.deinit(s.gpa);
                 return false;
             }
@@ -1540,6 +1596,8 @@ pub fn Mux(comptime Session: type) type {
             if (s.jobs.fetchOrderedRemove(id)) |kv| {
                 var job = kv.value;
                 std.debug.assert(!job.dispatched);
+                s.gate.tunnels -= @intFromBool(job.tunnel);
+                if (job.lent != 0) s.tunnelClosed(job.lent);
                 s.released(job.owed);
                 job.deinit(s.gpa);
             }
@@ -1619,6 +1677,7 @@ pub fn Mux(comptime Session: type) type {
 
             const rh = switch (checkHead(arena, req_headers.fields, .{
                 .allow_connect = s.opts.allow_connect,
+                .websocket = s.opts.websocket,
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
                 .body_len = if (streaming) null else buffered_body.len,
                 .needs_authority = Session.protocol == .h3,
@@ -1635,6 +1694,7 @@ pub fn Mux(comptime Session: type) type {
             const authority = rh.authority;
             const content_length = rh.content_length;
             const decode_gzip = rh.gzip;
+            const tunnel = rh.connect_protocol != null;
 
             // ── synthesize the h1-shaped request the handler expects ────────
             // `Request.header`/`iterateHeaders` read a raw header block, so one
@@ -1697,16 +1757,19 @@ pub fn Mux(comptime Session: type) type {
             // goes back after every stream and the next stream reuses it warm.
             const RW = Server.ResponseWriter;
             const scratch_len = 4096;
+            // What a tunnel's reader holds is also what its protocol can see at once (`Reader.peek`):
+            // as much as over HTTP/1.1 by default.
+            const body_len: usize = if (tunnel) 16 * 1024 else scratch_len;
             const framer_buf_len = 256;
             const slab = arena.alignedAlloc(
                 u8,
                 .of(RW),
-                @sizeOf(RW) + scratch_len * @as(usize, if (streaming) 2 else 1) +
+                @sizeOf(RW) + body_len + @as(usize, if (streaming) scratch_len else 0) +
                     s.opts.response_buffer_size + framer_buf_len,
             ) catch return .close;
             const rw: *RW = @ptrCast(slab[0..@sizeOf(RW)]);
-            const body_scratch = slab[@sizeOf(RW)..][0..scratch_len];
-            var cut: usize = @sizeOf(RW) + scratch_len;
+            const body_scratch = slab[@sizeOf(RW)..][0..body_len];
+            var cut: usize = @sizeOf(RW) + body_len;
             // Only one of the two body surfaces is ever wired into `body`, so
             // they share `body_scratch`; the streaming one needs a second buffer
             // (see `StreamBody.scratch`) and only takes its slice when it is live.
@@ -1731,9 +1794,10 @@ pub fn Mux(comptime Session: type) type {
             cut += s.opts.response_buffer_size;
             const framer_buf = slab[cut..][0..framer_buf_len];
             var sb: StreamBody = .init(s, id, arena, .{
-                .budget = s.opts.max_body_bytes,
+                .budget = if (tunnel) null else s.opts.max_body_bytes,
                 .buffer = body_scratch,
                 .scratch = stream_scratch,
+                .bounded = !tunnel,
             });
             var body: Server.RequestBody = if (streaming)
                 .{ .external = &sb.reader }
@@ -1776,6 +1840,7 @@ pub fn Mux(comptime Session: type) type {
                 .conn_request_index = req_index,
                 .stream_id = id,
                 .protocol = Session.protocol,
+                .connect_protocol = rh.connect_protocol,
                 .early_data = early_data,
             };
             // Dispatched handlers run beside the connection task, which sees a
@@ -1841,6 +1906,7 @@ pub fn Mux(comptime Session: type) type {
             var framer: Framer = .init(s, id, arena, .{
                 .hold_cap = @max(s.opts.response_buffer_size, 1),
                 .buffer = framer_buf,
+                .asks_tunnel = tunnel,
             });
             // §8.1.2.1 wants the pseudo-header first and the sink sees the status
             // last, so its slot is reserved now and filled in `sinkHeadDone`.
@@ -1851,6 +1917,8 @@ pub fn Mux(comptime Session: type) type {
                 .head_request = rh.method == .head,
                 // No `content-length` on a 2xx to CONNECT (RFC 9110 §9.3.6).
                 .tunnelable = rh.method == .connect,
+                .upgradable = tunnel,
+                .upgrade_in = if (tunnel) &sb.reader else null,
                 .date = date,
                 .server_name = s.opts.server_name,
                 .alt_svc = s.opts.alt_svc,
@@ -1878,7 +1946,7 @@ pub fn Mux(comptime Session: type) type {
             // response the handler is asking to keep open. Where the framing
             // cannot keep one, the flag is ignored and the response ends
             // normally — as `ResponseWriter.detach` documents.
-            if (!failed and rw.detached and s.canDetach()) {
+            if (!failed and rw.detached and !rw.handed_over and s.canDetach()) {
                 if (detachJob(s, &framer, rw, id, &sb)) return .keep;
             }
             if (!failed) rw.end() catch {
@@ -1892,6 +1960,12 @@ pub fn Mux(comptime Session: type) type {
                 failed = true;
             };
 
+            if (framer.unaccepted) {
+                // The 2xx of a handler that knows of no tunnel. To the client it
+                // would say that one is open (RFC 8441 §5).
+                reportError(s, .request_refused, null, 501);
+                return respondError(s, id, 501);
+            }
             if (framer.dead) return framer.disp; // stream or connection gone
             if (failed) {
                 if (!framer.headers_sent) {
@@ -1911,7 +1985,8 @@ pub fn Mux(comptime Session: type) type {
                 // of a truncated body silently passed off as complete.
                 s.gate.lock();
                 defer s.gate.unlock();
-                return s.abort(id, .internal);
+                // A tunnel that breaks off says CANCEL (RFC 8441 §5, RFC 9220 §3).
+                return s.abort(id, if (framer.tunnel) .canceled else .internal);
             }
             if (framer.finish() == .close) return .close;
             if (rw.connectionMustClose()) {
@@ -2088,6 +2163,11 @@ pub fn Mux(comptime Session: type) type {
             /// Body octets withheld so END_STREAM can ride the last DATA frame.
             held: std.ArrayList(u8) = .empty,
             data_sent: bool = false,
+            /// The request is an extended CONNECT; `tunnel`: the handler took it.
+            asks_tunnel: bool,
+            tunnel: bool = false,
+            /// It was answered with a 2xx and not taken: nothing of that is sent.
+            unaccepted: bool = false,
             /// The staged trailer section, as h2 fields (§8.1).
             trailers: std.ArrayList(hpack.Field) = .empty,
 
@@ -2105,7 +2185,7 @@ pub fn Mux(comptime Session: type) type {
             disp: Disposition = .keep,
             interface: Writer,
 
-            const InitOptions = struct { hold_cap: usize, buffer: []u8 };
+            const InitOptions = struct { hold_cap: usize, buffer: []u8, asks_tunnel: bool };
 
             fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) Framer {
                 return .{
@@ -2113,6 +2193,7 @@ pub fn Mux(comptime Session: type) type {
                     .id = id,
                     .arena = arena,
                     .hold_cap = opts.hold_cap,
+                    .asks_tunnel = opts.asks_tunnel,
                     .interface = .{
                         .vtable = &.{ .drain = drainFn, .flush = flushFn },
                         .buffer = opts.buffer,
@@ -2124,7 +2205,23 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .tunnel = sinkTunnel, .cut = sinkCut };
+            }
+
+            /// The head that comes next opens the tunnel. The flush behind it sends it.
+            fn sinkTunnel(ctx: *anyopaque) void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                std.debug.assert(f.asks_tunnel);
+                f.tunnel = true;
+            }
+
+            fn sinkCut(ctx: *anyopaque) void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                f.s.gate.lock();
+                defer f.s.gate.unlock();
+                const job = f.s.jobs.getPtr(f.id) orelse return;
+                job.cut = true;
+                f.s.gate.announce();
             }
 
             fn sinkInterim(ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void {
@@ -2188,6 +2285,10 @@ pub fn Mux(comptime Session: type) type {
             ) Writer.Error!void {
                 const f: *Framer = @ptrCast(@alignCast(ctx));
                 if (f.dead) return error.WriteFailed;
+                if (f.asks_tunnel and !f.tunnel and status >= 200 and status < 300) {
+                    f.unaccepted = true;
+                    return f.die(.keep);
+                }
                 f.chunked = chunked;
                 f.fields.items[0].value = std.mem.print(&f.status_buf, "{d}", .{status}) catch
                     return f.die(.close);
@@ -2223,6 +2324,13 @@ pub fn Mux(comptime Session: type) type {
             fn flushFn(w: *Writer) Writer.Error!void {
                 const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
                 try Writer.defaultFlush(w);
+                if (f.tunnel and !f.headers_sent) {
+                    if (f.dead) return error.WriteFailed;
+                    try f.sendHead(false);
+                    f.s.gate.lock();
+                    defer f.s.gate.unlock();
+                    f.s.tunnelOpened(f.id);
+                }
                 if (f.held.items.len != 0) {
                     try f.emit(f.held.items, false);
                     f.held.clearRetainingCapacity();
@@ -2473,7 +2581,7 @@ pub fn Mux(comptime Session: type) type {
                 if (f.held.items.len != 0) {
                     f.emit(f.held.items, !has_trailers) catch return f.disp;
                     f.held.clearRetainingCapacity();
-                } else if (!has_trailers and f.data_sent) {
+                } else if (!has_trailers and (f.data_sent or f.tunnel)) {
                     f.emit("", true) catch return f.disp;
                 }
                 if (has_trailers) {
@@ -2522,12 +2630,15 @@ pub fn Mux(comptime Session: type) type {
             /// body would not survive that: `onData` may append to — and therefore
             /// reallocate — the very buffer we would be copying out of.
             scratch: []u8,
+            /// `Gate.Stall.bounded`: a tunnel may be quiet for as long as it likes.
+            bounded: bool,
             reader: Reader,
 
             const InitOptions = struct {
                 budget: ?u64,
                 buffer: []u8,
                 scratch: []u8,
+                bounded: bool,
             };
 
             fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) StreamBody {
@@ -2537,6 +2648,7 @@ pub fn Mux(comptime Session: type) type {
                     .arena = arena,
                     .budget = opts.budget,
                     .scratch = opts.scratch,
+                    .bounded = opts.bounded,
                     .reader = .{
                         .vtable = &.{ .stream = streamFn, .readVec = refillReadVec },
                         .buffer = opts.buffer,
@@ -2552,7 +2664,7 @@ pub fn Mux(comptime Session: type) type {
                 const b: *StreamBody = @alignCast(@fieldParentPtr("reader", r));
                 // Every call returns as soon as it copied something, so one call is
                 // one wait: its clock starts at the first `waitForPeer`.
-                var stall: Gate.Stall = .{};
+                var stall: Gate.Stall = .{ .bounded = b.bounded };
                 while (true) {
                     var n: usize = 0;
                     var seen: u32 = undefined;
@@ -2565,7 +2677,7 @@ pub fn Mux(comptime Session: type) type {
                         defer b.s.gate.unlock();
                         seen = b.s.gate.ticket();
                         const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
-                        if (job.rst) break :blk .fail;
+                        if (job.rst or job.cut) break :blk .fail;
                         const src = limit.sliceConst(job.unread());
                         if (src.len != 0) {
                             n = @min(src.len, b.scratch.len);

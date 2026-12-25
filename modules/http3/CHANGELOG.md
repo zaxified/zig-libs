@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `ServerConnection` has `tunnelOpened` and `tunnelClosed`, which `http.mux` calls
+  for a WebSocket; there is no option yet that lets one come.
 - **2026-12-25** — **ADDED:** `Client`: HTTP/3 behind `http.Client` (`Client.roundTripper` for its `Options.round_tripper`),
   one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
   by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only

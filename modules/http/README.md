@@ -394,7 +394,7 @@ serves every extension method; `router.any` does not (chi: 405).
 forward proxy answers it with `rw.tunnel(200)` — a 2xx without
 Content-Length or Transfer-Encoding (RFC 9110 §9.3.6), flushed — and then
 `req.upgraded(rw)` is the connection (Go: `WriteHeader` + `Hijack`). Over
-HTTP/2, CONNECT is answered 501 (a tunnel on a stream is not provided).
+HTTP/2, CONNECT is answered 501 unless `Options.h2_allow_connect` is on.
 Authority-form is refused for every other method, and `CONNECT *`,
 `CONNECT host/path`, `CONNECT user@host` are 400 — Go lets all of them
 through (recorded in the Go oracle's divergence table).
@@ -623,7 +623,9 @@ HEADERS frame is materialized into it once the body ends.
   `h2` and `http/1.1`) terminates it on the listener; or terminate in front (any proxy, or your own
   TLS layer over `serveByAlpn` / `serveStream`). **PROXY protocol:** `Options.proxy_protocol = .{ .trusted = ... }`
   reads a balancer's HAProxy header so `Request.peerAddress` is the real client's. **h2 CONNECT:**
-  `Options.h2_allow_connect` hands the tunnel to the handler (501 otherwise).
+  `Options.h2_allow_connect` hands the tunnel to the handler (501 otherwise). **WebSocket over HTTP/2** (RFC 8441):
+  `Options.h2_websocket = true` with an `h2_dispatcher`; the handler is the one of HTTP/1.1 (`websocket.accept`), and holds
+  one of the dispatcher's `max_concurrent_handlers` (8 by default) for as long as the WebSocket lives.
 
 ## Multicore accept engine (SO_REUSEPORT thread-per-core)
 
@@ -660,7 +662,10 @@ half of an API gateway. It strips hop-by-hop headers both ways (RFC 9110
 (both directions), rewrites `Host` to the backend authority (default),
 streams request and response bodies without full buffering, and maps a
 dead backend → **502**, a timeout → **504**, no selectable backend → **503**,
-a target with a `.` or `..` segment written with `%2e` → **400**.
+a target with a `.` or `..` segment written with `%2e` → **400**. An `Upgrade`
+the backend accepts passes through, and so does a WebSocket that came over
+HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): the
+backend sees the HTTP/1.1 upgrade. Not to an `.h2c`/`.h2` backend.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
@@ -967,7 +972,10 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   stream and the connection goes back to the pool. One request at a time
   per connection: concurrent requests to one origin use several
   connections (Go multiplexes them on one — SPEC Backlog). A request with
-  `Connection: Upgrade` + `Upgrade` always goes over HTTP/1.1.
+  `Connection: Upgrade` + `Upgrade` always goes over HTTP/1.1;
+  `RequestOptions.upgrade` asks for a WebSocket over whichever version the
+  server takes it on, and `Response.upgraded()` is the tunnel over each
+  (`websocket.connect` does both and checks the handshake).
 - 1xx interim responses are skipped (101 returned as-is); HEAD/204/304
   responses get an empty body reader; an HTTP/1.1 chunked trailer section
   is captured behind the head: `Response.trailer(name)` answers on h1 as on

@@ -25,7 +25,10 @@
 //!   the two connections are spliced, bytes copied both ways (two tasks of
 //!   the client's `Io`) until either side stops. A `101` for another
 //!   protocol, or one nobody asked for, answers 502. The upgraded client
-//!   connection is out of the HTTP timeouts (`Request.upgraded`).
+//!   connection is out of the HTTP timeouts (`Request.upgraded`). A WebSocket
+//!   a client opens over HTTP/2 or HTTP/3 (extended CONNECT, RFC 8441 and
+//!   RFC 9220; the server's `websocket` option) reaches an h1 backend as such
+//!   an upgrade, with a key and its check made here.
 //! - **Forwarding headers:** appends the socket peer to `X-Forwarded-For`
 //!   (de-facto; every inbound line joins the chain, which is dropped when the
 //!   client lists the field in `Connection`), sets `X-Forwarded-Proto` /
@@ -89,10 +92,9 @@
 //!
 //! ## Known gaps (this pass)
 //!
-//! - **Upgrade over HTTP/2** either way is not carried: an h2 client
-//!   cannot ask (RFC 9113 §8.6 removed Upgrade; RFC 8441 extended CONNECT
-//!   is not implemented), and to an `.h2c`/`.h2` backend the request goes
-//!   on as a plain one.
+//! - **Upgrade to an `.h2c`/`.h2` backend** is not carried: a client's
+//!   `Upgrade` goes on as a plain request, and a WebSocket over HTTP/2 or
+//!   HTTP/3 is answered 501 (SPEC, Backlog).
 //! - **Go's timed `FlushInterval`** (flush at most every N ms) has no
 //!   counterpart: `Flush` is per read or by buffer.
 //! - **A `Rewrite` hook sees the raw query.** Go re-encodes a query with a
@@ -456,10 +458,19 @@ pub const ProxyHandler = struct {
         self.buildRequestHeaders(&pr) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
         // An upgrade (WebSocket, …) asked for: the two hop-by-hop fields
         // that carry it go on again (RFC 9110 §7.8; Go does the same).
+        // One that came as an extended CONNECT is an Upgrade over HTTP/1.1
+        // (RFC 8441 §5), with the key that request had no use for.
         const upgrade = upgradeRequested(req, rw);
+        var key_buf: [24]u8 = undefined;
         if (upgrade) |protocol| {
             pr.headers.add("Connection", "Upgrade") catch return self.fail(rw, req, error.BadOutboundRequest, 502);
             pr.headers.add("Upgrade", protocol) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
+            if (req.connect_protocol != null) {
+                var random: [16]u8 = undefined;
+                self.config.client.io.randomSecure(&random) catch |e| return self.fail(rw, req, e, 502);
+                pr.headers.set("Sec-WebSocket-Key", std.base64.standard.Encoder.encode(&key_buf, &random)) catch
+                    return self.fail(rw, req, error.BadOutboundRequest, 502);
+            }
         }
         if (self.config.rewrite) |hook| {
             hook.func(hook.ctx, &pr) catch |e| return self.fail(rw, req, e, 502);
@@ -520,7 +531,7 @@ pub const ProxyHandler = struct {
         if (res.status != 101 and !finalStatus(res.status)) return self.relayFailed(rw, req);
         rw.setStatus(res.status);
         relayHead(rw, res.head) catch return self.relayFailed(rw, req);
-        if (res.status == 101) return self.relayUpgrade(rw, req, &res, upgrade, &via_buf);
+        if (res.status == 101) return self.relayUpgrade(rw, req, &res, upgrade, &key_buf, &via_buf);
         return self.finishResponse(rw, req, res.status, res.header("via"), res.reader(), &via_buf);
     }
 
@@ -534,12 +545,20 @@ pub const ProxyHandler = struct {
         req: *Server.Request,
         res: *Client.Response,
         asked: ?[]const u8,
+        /// The key made here for an extended CONNECT.
+        key: *const [24]u8,
         via_buf: []u8,
     ) anyerror!void {
         const want = asked orelse return self.fail(rw, req, error.UpgradeMismatch, 502);
         const got = (if (connectionLists(res.head.iterate(), "upgrade")) res.header("upgrade") else null) orelse
             return self.fail(rw, req, error.UpgradeMismatch, 502);
         if (!std.ascii.eqlIgnoreCase(got, want)) return self.fail(rw, req, error.UpgradeMismatch, 502);
+        if (req.connect_protocol != null) {
+            // The client gave no key to check this with; whoever asked checks it.
+            const accept = res.header("sec-websocket-accept") orelse "";
+            if (!std.mem.eql(u8, accept, &acceptKey(key))) return self.fail(rw, req, error.UpgradeMismatch, 502);
+            try rw.delHeader("Sec-WebSocket-Accept");
+        }
 
         const via = buildVia(via_buf, res.header("via"), self.config.via_pseudonym) catch
             return self.relayFailed(rw, req);
@@ -946,9 +965,10 @@ fn peerText(req: *Server.Request, buf: *[netaddr.max_ip_text_len]u8) ?[]const u8
 /// (`name[/version]`, both tokens — a list could never match the backend's
 /// single answer), and the request is an HTTP/1.1 one without a body served
 /// over a socket (`ResponseWriter.upgrade` and `Request.upgraded` can hand
-/// the connection over). Otherwise null, and the two fields are dropped as
-/// hop-by-hop.
+/// the connection over). Or `websocket`, by an extended CONNECT over HTTP/2 or
+/// HTTP/3. Otherwise null, and the two fields are dropped as hop-by-hop.
 fn upgradeRequested(req: *Server.Request, rw: *const Server.ResponseWriter) ?[]const u8 {
+    if (req.connect_protocol != null) return if (rw.upgradable) "websocket" else null;
     if (!rw.upgradable or rw.upgrade_in == null or req.control == null) return null;
     if (!connectionLists(req.head.iterate(), "upgrade")) return null;
     const protocol = req.header("upgrade") orelse return null;
@@ -956,6 +976,16 @@ fn upgradeRequested(req: *Server.Request, rw: *const Server.ResponseWriter) ?[]c
     if (!h1.isToken(protocol[0 .. slash orelse protocol.len])) return null;
     if (slash) |i| if (!h1.isToken(protocol[i + 1 ..])) return null;
     return protocol;
+}
+
+/// `Sec-WebSocket-Accept` for a key (RFC 6455 §4.2.2).
+fn acceptKey(key: *const [24]u8) [28]u8 {
+    var h: std.crypto.hash.Sha1 = .init(.{});
+    h.update(key);
+    h.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    var out: [28]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&out, &h.finalResult());
+    return out;
 }
 
 /// Copy bytes both ways between an upgraded client connection and an
