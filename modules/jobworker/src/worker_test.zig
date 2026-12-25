@@ -256,6 +256,44 @@ test "canceling the task of `run` is a shutdown without a grace, and the cancel 
     try testing.expectEqual(@as(u32, 1), b.canceled.raw);
 }
 
+test "a caller that blocked its cancel is not stopped by one" {
+    var world: World = .init();
+    defer world.deinit();
+    var q = try world.open();
+    defer q.close();
+    var b: Bench = .{};
+    var w: Worker = try .init(gpa, io, &q, .{ .handlers = &handlers(&b) });
+    defer w.deinit();
+    b.worker = &w;
+    _ = try w.enqueue("wait", "", .{});
+    const f = struct {
+        fn outer(worker: *Worker) !bool {
+            const old = io.swapCancelProtection(.blocked);
+            const report = worker.run();
+            _ = io.swapCancelProtection(old);
+            try testing.expectEqual(root.Report{}, try report);
+            io.checkCancel() catch return true;
+            return false;
+        }
+        const Run = @typeInfo(@TypeOf(outer)).@"fn".return_type.?;
+        fn cancel(run: *Io.Future(Run)) Run {
+            return run.cancel(io);
+        }
+    };
+    var run = try io.concurrent(f.outer, .{&w});
+    try b.started.until(1);
+    var canceler = try io.concurrent(f.cancel, .{&run});
+    // Time for the cancel to arrive where it must not. It bounds nothing from above.
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try testing.expectEqual(@as(u32, 0), b.canceled.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), w.stats().running);
+    b.open.add();
+    try b.ended.until(1);
+    w.stop();
+    try testing.expect(try canceler.await(io));
+    try testing.expectEqual(@as(usize, 0), q.totalCount());
+}
+
 test "a canceled handler can still enqueue: the cancel does not reach the store" {
     // Real files: only there a write is a point where a cancel arrives.
     var tmp = testing.tmpDir(.{});

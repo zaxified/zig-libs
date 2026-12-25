@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-25 · mutation none · src ?
 
 **Hardening:** fuzz n/a — takes no bytes from outside; the one record it decodes (a cron state) is its own and checked for damage by a test · ct n/a — job scheduling, no secret · panic none
 

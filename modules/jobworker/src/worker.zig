@@ -224,7 +224,8 @@ pub const Worker = struct {
                 .event => |ev| w.engine.opts.hooks.emit(ev),
                 .compact => |c| w.spawnCompact(c),
                 .wait => |ns| {
-                    if (!canceled) _ = io.swapCancelProtection(.unblocked);
+                    // Not `.unblocked`: a caller that blocked its cancel keeps it blocked.
+                    if (!canceled) _ = io.swapCancelProtection(old);
                     defer _ = io.swapCancelProtection(.blocked);
                     io.futexWaitTimeout(u32, &w.wake.raw, seen, .{ .duration = .{
                         .raw = .fromNanoseconds(ns),
