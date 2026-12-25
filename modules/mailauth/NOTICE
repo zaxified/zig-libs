@@ -1,6 +1,6 @@
 mailauth — third-party attribution
 
-`modules/mailauth` is written from RFC 7208. The source
+`modules/mailauth` is written from RFC 7208 and RFC 9989. The source
 of `github.com/stalwartlabs/mail-auth` 0.17.4 (Apache-2.0 OR MIT),
 `github.com/emersion/go-msgauth` (MIT) and `github.com/albertito/spf` (MIT)
 was read for behaviour and API scope; nothing was copied. Records and fields

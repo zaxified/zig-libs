@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! mailauth — what a receiver of mail asks next to DKIM: `spf` (RFC 7208).
+//! mailauth — what a receiver of mail asks next to DKIM: `spf` (RFC 7208) and
+//! `dmarc` (RFC 9989).
 //!
 //! No DNS and no clock inside: the caller gives one `Lookup`, which serves the `dkim` module too,
 //! and the time.
@@ -8,7 +9,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "Checks of incoming mail next to DKIM: SPF (RFC 7208), DNS and time from the caller.",
+    .doc = "Checks of incoming mail next to DKIM: SPF (RFC 7208) and DMARC (RFC 9989), DNS and time from the caller.",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -26,6 +27,7 @@ pub const RecordType = lookup.RecordType;
 pub const Answer = lookup.Answer;
 
 pub const spf = @import("spf.zig");
+pub const dmarc = @import("dmarc.zig");
 
 test {
     _ = @import("names.zig");
@@ -33,6 +35,9 @@ test {
     _ = @import("spf_macro.zig");
     _ = @import("spf.zig");
     _ = @import("spf_suite_test.zig");
+    _ = @import("address.zig");
+    _ = @import("dmarc.zig");
+    _ = @import("dmarc_test.zig");
     _ = @import("spf_test.zig");
     _ = @import("fuzz_test.zig");
 }

@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-//! Deterministic fuzz harnesses (`MAILAUTH_FUZZ=<runs>[,<seed>]`, testkit's driver; harness name
-//! `mailauth-spf`).
+//! Deterministic fuzz harnesses (`MAILAUTH_FUZZ=<runs>[,<seed>]`, testkit's driver; harness names
+//! `mailauth-spf` and `mailauth-dmarc`).
 //!
 //! `mailauth-spf`: a made-up zone of SPF records from random pieces that include and redirect to
 //! each other, a client that says anything. The number of questions stays under `max_queries`,
 //! every name asked for is one a question can be made of, and an explanation is clean text.
+//!
+//! `mailauth-dmarc`: a zone of policy records, `From` fields and signatures from pieces. The
+//! questions stay under `max_queries`; a pass always rests on a domain that shares the last
+//! label with the author domain.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
+const dkim = @import("dkim");
 const mailauth = @import("root.zig");
 const names = @import("names.zig");
 const fuzz_driver = testkit.fuzz.driver;
@@ -23,6 +28,12 @@ const Label = enum {
     spf_temporary,
     spf_none,
     spf_explained,
+    dmarc_pass,
+    dmarc_fail,
+    dmarc_none,
+    dmarc_no_author,
+    dmarc_temporary,
+    dmarc_bad_policy,
 };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
@@ -138,17 +149,88 @@ pub fn fuzzSpf(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
     }
 }
 
+const dmarc_pieces = [_][]const u8{
+    " p=reject;", " p=none;", " sp=quarantine;", " np=reject;", " np=none;", " psd=y;", " psd=n;", " psd=u;",                  " t=y;", " adkim=s;",
+    " aspf=s;",   ";",        " p=x;",           " sp=;",       "=",         " rua=",   "a",       " rua=mailto:a@b.example;", "\x80",  " pct=1;",
+};
+
+const domains = [_][]const u8{ "0.1.2.3.example", "1.2.3.example", "2.3.example", "3.example", "4.3.example", "5.4.3.example", "example", "other.test", "9.8.7.6.5.4.3.2.1.0.3.example", "3.EXAMPLE" };
+
+pub fn fuzzDmarc(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var raw: [6][256]u8 = undefined;
+    var texts: [6][]const u8 = undefined;
+    for (&raw, &texts) |*buf, *t| {
+        var w: std.Io.Writer = .fixed(buf);
+        if (src.index(2) == 0) {
+            w.writeAll("v=DMARC1;") catch {};
+            if (src.index(4) != 0) w.writeAll(" p=quarantine;") catch {};
+            pieces(S, src, &w, &dmarc_pieces, 5);
+        }
+        t.* = w.buffered();
+    }
+    var from_buf: [512]u8 = undefined;
+    var from: std.Io.Writer = .fixed(&from_buf);
+    if (src.index(4) == 0) {
+        pieces(S, src, &from, &.{ "a@", "3.example", "<", ">", ",", ":", ";", "\"", "(", ")", " ", "\\", "\r\n ", "[1.2.3.4]", "\xc3\xa9", ".", "x" }, 12);
+    } else from.print(" \"x\" <a@{s}>", .{domains[src.index(domains.len)]}) catch {};
+    var results: [12]dkim.Result = undefined;
+    for (&results) |*d| d.* = .{
+        .status = if (src.index(4) == 0) .permfail else .pass,
+        .reason = .none,
+        .header_index = 0,
+        .domain = domains[src.index(domains.len)],
+        .testing = src.index(4) == 0,
+    };
+    const by_spf: mailauth.spf.Result = .{ .status = if (src.index(2) == 0) .pass else .fail, .reason = .matched, .identity = .mail_from, .domain = domains[src.index(domains.len)], .arena = undefined };
+    const signatures = results[0..src.index(results.len + 1)];
+    var zone: Zone = .{ .seed = src.index(1 << 30), .texts = &texts, .prefix = "_dmarc." };
+    var r = try mailauth.dmarc.check(gpa, .{ .context = &zone, .lookupFn = Zone.lookup }, .{
+        .from = from.buffered(),
+        .spf = &by_spf,
+        .dkim = signatures,
+    }, .{});
+    defer r.deinit();
+    if (zone.bad_name) return error.AskedForBadName;
+    if (zone.questions > mailauth.dmarc.max_queries) return error.TooManyQuestions;
+    if (r.status != .fail and r.disposition != .none) return error.PolicyWithoutFailure;
+    if (@backingInt(r.disposition) > @backingInt(r.policy)) return error.StricterThanPublished;
+    if ((r.status == .pass) != (r.spf_aligned or r.dkim_aligned != null)) return error.BadStatus;
+    if (r.record != null and !names.isWithin(r.author_domain, r.policy_domain)) return error.ForeignPolicy;
+    const last = if (r.author_domain.len > 0) names.lastLabels(r.author_domain, 1) else "";
+    if (r.spf_aligned and (by_spf.status != .pass or !names.isWithin(by_spf.domain, last))) return error.ForgedPass;
+    if (r.dkim_aligned) |i| {
+        if (signatures[i].status != .pass or !names.isWithin(signatures[i].domain, last)) return error.ForgedPass;
+        if (signatures[i].testing != r.dkim_testing) return error.BadTesting;
+    }
+    switch (r.status) {
+        .pass => mark(.dmarc_pass),
+        .fail => mark(.dmarc_fail),
+        .none => mark(.dmarc_none),
+        .temperror => mark(.dmarc_temporary),
+        .permerror => if (r.reason == .invalid_policy) mark(.dmarc_bad_policy) else mark(.dmarc_no_author),
+    }
+}
+
 fn fuzzSpfSmith(_: void, smith: *testing.Smith) !void {
     try fuzzSpf(testing.Smith, smith, testing.allocator);
+}
+
+fn fuzzDmarcSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzDmarc(testing.Smith, smith, testing.allocator);
 }
 
 test "fuzz: SPF" {
     try testing.fuzz({}, fuzzSpfSmith, .{});
 }
 
+test "fuzz: DMARC" {
+    try testing.fuzz({}, fuzzDmarcSmith, .{});
+}
+
 test "fuzz driver: MAILAUTH_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ fuzzSpf, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-spf" } },
+        .{ fuzzDmarc, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-dmarc" } },
     });
 }
 
@@ -157,7 +239,7 @@ test "fuzz harness: 1500 seeds reach every label" {
     for (0..1500) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
-        inline for (.{fuzzSpf}) |f| f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+        inline for (.{ fuzzSpf, fuzzDmarc }) |f| f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("seed {d}: {t}\n", .{ seed, err });
             return err;
         };

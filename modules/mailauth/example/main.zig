@@ -1,32 +1,79 @@
 // SPDX-License-Identifier: MIT
 
-//! SPF for a client and the address it gives in MAIL FROM. The DNS is a table in memory.
+//! A message at the border: SPF, DKIM and DMARC. The DNS is a table in memory.
 
 const std = @import("std");
 const mailauth = @import("mailauth");
+const dkim = @import("dkim");
+const Ed25519 = std.crypto.sign.Ed25519;
 
 fn must(ok: bool, src: std.builtin.SourceLocation) void {
     if (!ok) std.debug.panic("example check failed at {s}:{d}", .{ src.file, src.line });
 }
 
-fn lookup(_: ?*anyopaque, name: []const u8, kind: mailauth.RecordType, out: *mailauth.Records) mailauth.Answer {
-    if (!std.ascii.eqlIgnoreCase(name, "example.com")) return .no_such_name;
-    if (kind != .txt) return .no_data;
-    out.txt(&.{"v=spf1 ip4:192.0.2.0/24 -all"});
-    return .records;
-}
+const Zone = struct {
+    key_record: []const u8,
+
+    fn lookup(context: ?*anyopaque, name: []const u8, kind: mailauth.RecordType, out: *mailauth.Records) mailauth.Answer {
+        const zone: *const Zone = @ptrCast(@alignCast(context.?));
+        const texts = [_][2][]const u8{
+            .{ "example.com", "v=spf1 ip4:192.0.2.0/24 -all" },
+            .{ "_dmarc.example.com", "v=DMARC1; p=reject" },
+            .{ "s2026._domainkey.example.com", zone.key_record },
+        };
+        for (texts) |t| {
+            if (!std.ascii.eqlIgnoreCase(name, t[0])) continue;
+            if (kind != .txt) return .no_data;
+            out.txt(&.{t[1]});
+            return .records;
+        }
+        return .no_such_name;
+    }
+};
+
+const message =
+    "From: Joe <joe@example.com>\r\n" ++
+    "To: Suzie <suzie@example.net>\r\n" ++
+    "Subject: Is dinner ready?\r\n" ++
+    "\r\n" ++
+    "We lost the game.\r\n";
 
 pub fn main() !void {
     var da: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer if (da.deinit() != 0) @panic("leak");
-    for ([_]u8{ 2, 3 }) |net| {
-        var spf = try mailauth.spf.check(da.allocator(), .{ .lookupFn = lookup }, .{
-            .ip = .{ .v4 = .{ 192, 0, net, 25 } },
-            .helo = "mail.example.com",
-            .mail_from = "joe@example.com",
-        }, 1_800_000_000, .{});
-        defer spf.deinit();
-        must((spf.status == .pass) == (net == 2), @src());
-        std.debug.print("192.0.{d}.25: spf={t} by {s}\n", .{ net, spf.status, spf.term });
-    }
+    const gpa = da.allocator();
+    const now = 1_800_000_000;
+
+    // The sender's side: a DKIM signature. A real key comes from io.randomSecure.
+    const pair = try Ed25519.KeyPair.generateDeterministic(@splat(1));
+    var b64: [44]u8 = undefined;
+    var record_buf: [128]u8 = undefined;
+    var zone: Zone = .{ .key_record = try std.mem.print(&record_buf, "v=DKIM1; k=ed25519; p={s}", .{
+        std.base64.standard.Encoder.encode(&b64, &pair.public_key.toBytes()),
+    }) };
+    var signature = try dkim.sign(gpa, message, .{ .domain = "example.com", .selector = "s2026", .key = .{ .ed25519 = &pair } }, now);
+    defer signature.deinit();
+    const received = try std.mem.concat(gpa, u8, &.{ signature.field, message });
+    defer gpa.free(received);
+
+    // Our side.
+    const lookup: mailauth.Lookup = .{ .context = &zone, .lookupFn = Zone.lookup };
+    var spf = try mailauth.spf.check(gpa, lookup, .{
+        .ip = .{ .v4 = .{ 192, 0, 2, 25 } },
+        .helo = "mail.example.com",
+        .mail_from = "joe@example.com",
+    }, now, .{});
+    defer spf.deinit();
+    var signatures = try dkim.verify(gpa, received, lookup.forDkim(), now, .{});
+    defer signatures.deinit();
+    var dmarc = try mailauth.dmarc.check(gpa, lookup, .{
+        .from = signatures.from,
+        .spf = &spf,
+        .dkim = signatures.results,
+    }, .{});
+    defer dmarc.deinit();
+    must(spf.status == .pass, @src());
+    must(signatures.results[0].status == .pass, @src());
+    must(dmarc.status == .pass and dmarc.spf_aligned and dmarc.dkim_aligned.? == 0, @src());
+    std.debug.print("spf={t} dkim={t} dmarc={t}\n", .{ spf.status, signatures.results[0].status, dmarc.status });
 }

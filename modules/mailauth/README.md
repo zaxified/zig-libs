@@ -1,7 +1,7 @@
 # mailauth
 
-**What a receiver of mail asks next to DKIM:** SPF (RFC 7208). With the [`dkim`](../dkim/README.md) module this is
-the start of the check of an incoming message.
+**What a receiver of mail asks next to DKIM:** SPF (RFC 7208) and DMARC (RFC 9989). With the [`dkim`](../dkim/README.md) module this is
+the check of an incoming message.
 
 - **Model after:** `mail-auth`; `go-msgauth`; `blitiri.com.ar/go/spf`.
   **Platform:** any. **Role:** both. **Concurrency:** reentrant. **Deps:** `dkim`, `netaddr`.
@@ -13,14 +13,28 @@ the start of the check of an incoming message.
 
 ```zig
 const mailauth = @import("mailauth");
+const dkim = @import("dkim");
 
 const lookup: mailauth.Lookup = .{ .context = &dns_context, .lookupFn = dnsLookup };
 
+// 1. SPF, at MAIL FROM
 var spf = try mailauth.spf.check(gpa, lookup, .{ .ip = client_ip, .helo = helo, .mail_from = mail_from }, now, .{});
 defer spf.deinit();
+
+// 2. DKIM, over the message as it came
+var signatures = try dkim.verify(gpa, message, lookup.forDkim(), now, .{});
+defer signatures.deinit();
+
+// 3. DMARC, from both
+var dmarc = try mailauth.dmarc.check(gpa, lookup, .{
+    .from = signatures.from,
+    .spf = &spf,
+    .dkim = signatures.results,
+}, .{});
+defer dmarc.deinit();
 ```
 
-With a DNS in memory: [`example/main.zig`](example/main.zig)
+The whole of it, with a DNS in memory, is [`example/main.zig`](example/main.zig)
 (`zig build run-example-mailauth`).
 
 ### The lookup, with the `dns` module
@@ -67,7 +81,7 @@ const Dns = struct {
 
 `Records` keeps only what the question needs, so a large answer costs no memory. The names asked
 for come partly from the message: they are printable ASCII without `\`, but quote them in a log.
-One check may ask up to `spf.max_queries` (123) questions, one after
+One check may ask up to `spf.max_queries` (123) or `dmarc.max_queries` (81) questions, one after
 another; bound the time of the whole in your lookup (RFC 7208 §4.6.4 suggests 20 seconds at
 least) and answer `.temporary_failure` once it is used up. A cache belongs there too.
 
@@ -78,16 +92,30 @@ least) and answer `.temporary_failure` once it is used up. A cache belongs there
 stands, and for a `fail` the `explanation` the domain publishes.
 
 - With an empty `mail_from` (a bounce) the HELO name is checked. To check HELO on its own as
-  well, call `check` a second time.
+  well, call `check` a second time; do not give that result to DMARC.
 - An `explanation` is a stranger's text (printable ASCII, at most 512 bytes): say so when you put
   it into an SMTP reply. RFC 7372 has the codes: `550 5.7.23` for a `fail`.
 - `%{r}` in it is `Options.receiver`.
 
+## DMARC
+
+`dmarc.check` takes the value of the `From` field and the two results. `disposition` is what the
+owner of the domain asks for this message: `none`, `quarantine` or `reject`, one level lower with
+`t=y`. It is a request; RFC 9989 §7.4 warns against rejecting for it alone, because of mailing
+lists.
+
+- The organizational domain comes from the tree walk of RFC 9989. There is no public suffix list.
+- `dkim_testing`: the pass rests on a signature whose key is in test mode (`t=y`).
+- A `From` with several addresses of one domain is that domain; of several domains, a
+  `permerror` (`from_several_domains`). So is a missing or a second `From`.
+- Reports are not written; the addresses are in `record`.
+
 ## Names
 
 All names are compared as ASCII, without regard to case. **There is no IDNA conversion inside:**
-give U-labels as A-labels (`xn--…`).
+give U-labels as A-labels (`xn--…`), for `From` through `dmarc.Input.author_domain`. A `From`
+whose domain is not ASCII is otherwise `from_non_ascii_domain`.
 
-Provenance: from RFC 7208. `mail-auth`, `go-msgauth` and
+Provenance: from RFC 7208 and RFC 9989. `mail-auth`, `go-msgauth` and
 `blitiri.com.ar/go/spf` were studied, nothing was copied. The SPF test suite of the OpenSPF
 project is test data under its own licence (see [`NOTICE`](NOTICE)).
