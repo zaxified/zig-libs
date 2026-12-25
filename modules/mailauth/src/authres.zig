@@ -475,7 +475,8 @@ pub const Builder = struct {
     }
 
     /// `header.b` (RFC 6008 §4): the first 8 characters of `r.signature`, more until no other
-    /// signature among `results` starts the same way; empty without a signature.
+    /// signature among `results` starts the same way, `max_value_len` at the most; empty without
+    /// a signature.
     fn signaturePrefix(results: []const dkim.Result, r: *const dkim.Result) []const u8 {
         var len: usize = 8;
         for (results) |*other| {
@@ -483,7 +484,7 @@ pub const Builder = struct {
             const same = std.mem.findDiff(u8, other.signature, r.signature) orelse continue;
             len = @max(len, same + 1);
         }
-        return r.signature[0..@min(len, r.signature.len)];
+        return r.signature[0..@min(len, r.signature.len, max_value_len)];
     }
 
     /// `dmarc=…` with the author domain and, when a policy was found, what its owner asks for.

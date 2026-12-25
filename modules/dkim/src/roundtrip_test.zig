@@ -713,6 +713,33 @@ test "internationalized names: written as U-labels, asked for as A-labels" {
     }
 }
 
+test "z=: a fold inside an escape is read back" {
+    const pair = try edPair();
+    var options = edOptions(&pair);
+    options.copied_headers = &.{"X-Odd"};
+    const odd: [300]u8 = @splat(';');
+    const full = try signed("X-Odd: " ++ odd ++ "\r\n" ++ message, options);
+    defer gpa.free(full);
+    var list: @import("tags.zig").List = .{};
+    const end = std.mem.find(u8, full, "\r\nX-Odd: ").?;
+    try @import("tags.zig").parse(&list, full["DKIM-Signature:".len..end]);
+    const copy = list.get("z").?.value;
+    try testing.expect(std.mem.find(u8, copy, "=\r\n") != null or std.mem.find(u8, copy, "=3\r\n") != null);
+    var out: [512]u8 = undefined;
+    try testing.expectEqualStrings("X-Odd: " ++ odd, try @import("tags.zig").qpDecode(copy, &out));
+}
+
+test "Signer.init: out of memory is not a bad name" {
+    const pair = try edPair();
+    var o = edOptions(&pair);
+    o.idna = dkim.idnaToAscii;
+    o.domain = "b\xc3\xbccher.example";
+    o.identity = null;
+    var s = try dkim.Signer.init(gpa, o);
+    s.deinit();
+    try testing.expectError(error.OutOfMemory, dkim.Signer.init(testing.failing_allocator, o));
+}
+
 test "z=: the copied fields are encoded, bounded and not used in verification" {
     const pair = try edPair();
     var options = edOptions(&pair);

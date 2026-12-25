@@ -261,6 +261,22 @@ test "header.b tells two signatures of a domain apart (RFC 6008)" {
     defer one.deinit();
     try one.addDkim(results[0..1]);
     try expectBuilt("Authentication-Results: mx.example;\r\n\tdkim=pass header.d=a.example header.b=AAAAAAAA\r\n", &one);
+    // a copy that differs only at the end (RSA-4096) does not take the property away
+    const long: [683]u8 = @splat('/');
+    results[0].signature = &(long ++ "A".*);
+    results[1].signature = &(long ++ "B".*);
+    var two = try authres.Builder.init(gpa, "mx.example");
+    defer two.deinit();
+    try two.addDkim(results[0..2]);
+    var g = try two.finish();
+    defer g.deinit();
+    var q = try authres.parse(gpa, g.value());
+    defer q.deinit();
+    for (q.entries) |entry| {
+        const last = entry.properties[entry.properties.len - 1];
+        try testing.expectEqualStrings("b", last.name);
+        try testing.expectEqualStrings(long[0..authres.max_value_len], last.value);
+    }
 }
 
 test "Received-SPF: what the client said cannot break the field" {
