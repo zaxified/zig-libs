@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix):** a request whose head does not come within `head_timeout` is reset with
+  H3_REQUEST_REJECTED, not H3_REQUEST_CANCELLED: no application has seen it, and the client may send it again
+  (RFC 9114 section 4.1.1).
 - **2026-12-23** — **BUG FIX:** a client was told the end of a request twice, as `reset` or `end` and then as
   `failed`, when a GOAWAY that did not take the request came behind that end while the request was still being sent.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the server that wait for a thread give up after

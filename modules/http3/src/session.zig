@@ -1161,7 +1161,9 @@ pub fn Session(comptime T: type) type {
                 if (s.now < d.at) continue;
                 switch (d.what) {
                     .stuck => s.abandonReading(q, st, code.request_cancelled),
-                    .head, .body => s.fail(q, st, code.request_cancelled),
+                    // No application has seen it (RFC 9114 section 4.1.1).
+                    .head => s.fail(q, st, code.request_rejected),
+                    .body => s.fail(q, st, code.request_cancelled),
                 }
             }
         }

@@ -119,7 +119,7 @@ requests in a burst stay far below it (tested).
 | What a peer does | Bound (default) | At the bound |
 |---|---|---|
 | requests lost before an answer: the peer cancels, or sends what the server has to give up (content-length, malformed head or trailers, trailers too large, too many blocked octets, no whole head; CVE-2025-8671 MadeYouReset) | `resets` 100, then 10/s | connection closed, H3_EXCESSIVE_LOAD |
-| a head that never comes (blocked sections included) | `head_timeout` 10 s; `holdHeads` lets it count anew, up to a bound | stream reset, H3_REQUEST_CANCELLED |
+| a head that never comes (blocked sections included) | `head_timeout` 10 s; `holdHeads` lets it count anew, up to a bound | stream reset, H3_REQUEST_REJECTED: it may be sent again |
 | a body that stops | `body_timeout` 60 s from the last octet; waiting trailers included | stream reset |
 | a body nobody reads | `stuck_reader` 60 s with none taken | reading given up (`read_abandoned`) |
 | a large field section | `max_field_section_size` 64 KiB, `max_fields` 128 | `head_too_large` (answer 431); trailers: stream reset |
@@ -228,7 +228,7 @@ left, so that no path leaves one open for ever and keeps a drain from ending.
 | What a peer or a handler does | Bound (default) | At the bound |
 |---|---|---|
 | a head | `limits.max_field_section_size` 16 KiB, as over HTTP/2; the session's SETTINGS say it | 431, with a body also when the method is not known: it may be in what was not read, so an answer to HEAD can have one here |
-| a head that stays half | `limits.head_timeout` 10 s. While octets of another request are left in the transport this clock stands still, for `unread_timeout` 60 s at most: so 70 s after the stream appeared at the latest | reset, H3_REQUEST_CANCELLED |
+| a head that stays half | `limits.head_timeout` 10 s. While octets of another request are left in the transport this clock stands still, for `unread_timeout` 60 s at most: so 70 s after the stream appeared at the latest | reset, H3_REQUEST_REJECTED |
 | a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
 | a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
@@ -509,9 +509,6 @@ over real sockets has to answer these.
   block above 32 KiB is mapped and given back for each response: `std.heap.smp_allocator` passes such sizes on. Blocks
   the connection keeps while it is busy, or a chain of small ones, would end that. Keeping blocks needs a decision
   first: how much memory a connection may hold when it has nothing to send.
-- **A head that is never whole ends with H3_REQUEST_CANCELLED.** No application has seen such a request, and for that
-  RFC 9114 section 4.1.1 has H3_REQUEST_REJECTED (SHOULD), after which a client may send it again. To decide for the
-  session as a whole.
 - **A client** with `http`'s request API, over `Session`.
 - **The driver of a server**: a listener, its sleep and wake, many connections in one task ("What a driver has to do").
 - **Detached responses: a push that waits.** `Detached.push` says `WouldBlock`; there is no event for "room again".

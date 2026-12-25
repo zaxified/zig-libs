@@ -100,7 +100,9 @@ test "row 20: a head or a body that never comes" {
             // More of the head does not extend it.
             try h.write(.client, id, "\x00");
             try h.wait(2 * second);
-            try testing.expectEqual(if (limit != 0) @as(?u62, code.request_cancelled) else null, h.raw(.client, id).reset);
+            // Nobody has seen the request: it may be sent again (RFC 9114 section 4.1.1).
+            try testing.expectEqual(if (limit != 0) @as(?u62, code.request_rejected) else null, h.raw(.client, id).reset);
+            try testing.expectEqual(if (limit != 0) @as(?u62, code.request_rejected) else null, h.raw(.client, id).stopped);
             try testing.expectEqual(@as(usize, if (limit != 0) 0 else 1), h.ses(.server).live());
         }
         // The body: every octet starts the time again.
@@ -658,7 +660,7 @@ test "a blocked stream is under the head timeout" {
         defer h.deinit();
         const id = try rawRequest(T, &h, blocked_head, false);
         try h.wait(11 * second);
-        try testing.expectEqual(@as(?u62, code.request_cancelled), h.raw(.client, id).reset);
+        try testing.expectEqual(@as(?u62, code.request_rejected), h.raw(.client, id).reset);
     }
 }
 
