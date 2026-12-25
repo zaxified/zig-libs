@@ -1511,8 +1511,13 @@ pub const Connection = struct {
                 // Flow control charges the whole payload incl. padding (§6.1).
                 if (h.length > c.conn_recv_window)
                     return c.fail(.connection, 0, error.FlowControlError);
-                if (h.length > st.recv_window)
+                if (h.length > st.recv_window) {
+                    // Discarded, and charged to the connection all the same:
+                    // the peer did (§6.9).
+                    c.conn_recv_window -= h.length;
+                    try c.creditDiscarded(out, h.length);
                     return c.fail(.stream, d.stream_id, error.FlowControlError);
+                }
                 c.conn_recv_window -= h.length;
                 st.recv_window -= h.length;
                 const padding = h.length - @as(u32, @intCast(d.data.len));
@@ -2955,6 +2960,32 @@ test "connection: DATA past the receive window → FLOW_CONTROL_ERROR" {
     // 5 × 16000 = 80000 > 65535: the fifth frame overdraws the window.
     for (0..5) |_| try encodeData(gpa, &wire, 1, &chunk, .{});
     try expectViolation(&conn, wire.items, error.FlowControlError, .connection);
+}
+
+test "connection: DATA past its stream's window is charged to the connection, and given back" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try conn.sendWindowUpdate(&out, 0, 100_000);
+    try encodeHeaders(gpa, &wire, 1, &.{0x82}, .{});
+    const chunk: [16_000]u8 = @splat(0xaa);
+    for (0..4) |_| try encodeData(gpa, &wire, 1, &chunk, .{});
+    try conn.recv(wire.items, &out, &events);
+    const before = conn.conn_recv_window;
+    out.clearRetainingCapacity();
+    wire.clearRetainingCapacity();
+    // The peer took these octets off its connection window too (§6.9).
+    try encodeData(gpa, &wire, 1, &chunk, .{ .pad = 9 });
+    try testing.expectError(error.FlowControlError, conn.recv(wire.items, &out, &events));
+    try testing.expectEqual(.stream, conn.violation.?.scope);
+    try testing.expectEqual(before, conn.conn_recv_window);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 16_010 >> 8, 16_010 & 0xff }, out.items);
 }
 
 test "connection: frames on a half-closed(remote) stream → STREAM_CLOSED" {
