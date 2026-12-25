@@ -423,7 +423,8 @@ pub const Pair = struct {
         errdefer p.server.deinit();
         options.address = o.client_address orelse o.address;
         options.endpoint = endpoint(false);
-        options.endpoint.max_connections = o.connections;
+        // One that is over keeps its place here for a while, and the next must not be refused for it.
+        options.endpoint.max_connections = @max(64, o.connections);
         options.shared_port = o.clients == 1;
         options.receive_slots = 1;
         options.close_code = 8;

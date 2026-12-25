@@ -641,3 +641,18 @@ test "the end: nothing of what users sent is left in memory that is given back" 
         try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));
     }
 }
+
+test "the end: the keys the group drew are gone" {
+    var peer: Peer = undefined;
+    try peer.init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    const at: *const volatile [@sizeOf(@TypeOf(g.keys))]u8 = @ptrCast(&g.keys);
+    const drawn = at.*;
+    g.deinit();
+    // It tells in ReleaseFast: in the safe modes `undefined` is written over them too.
+    var still: usize = 0;
+    for (drawn, 0..) |k, i| still += @intFromBool(at[i] == k);
+    // A few are the same by chance.
+    try testing.expect(still < drawn.len / 4);
+}

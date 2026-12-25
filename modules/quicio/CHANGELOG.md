@@ -6,7 +6,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests for what the second set of mutants survived: wakes and the turn at
-  a stop of connections that rest, a worker that breaks with connections held and one peer out of reach, buffer sizes.
+  a stop of connections that rest, a worker that breaks with connections held and one peer out of reach, buffer sizes; the keys in memory after the end.
 - **2026-12-25** — **Fix** (before its first release): a group on port 0 with several workers could get the port of another
   group of the same user, whose packets then went to both. The first socket is bound alone and shares the port afterwards.
 - **2026-12-25** — BEHAVIOURAL, found by mutants. A worker that cannot go on tells each peer: it stopped at the first send that
