@@ -7,7 +7,8 @@
 //! lives its own life can show: grpc-go closes connections by age, limits
 //! streams, stops gracefully, counts PINGs and turns a client away for too
 //! many. The other way round a grpc-go client, with its retry policy and its
-//! PINGs, calls this module's server.
+//! PINGs, calls this module's server. At last a grpc-go client calls a grpc-go
+//! server through `http.ProxyHandler`.
 //!
 //! The peer is `go_peer/`, built offline from the module cache into
 //! `.zig-cache/interop-grpc`.
@@ -302,6 +303,62 @@ fn reverse(gpa: Allocator, io: Io, arena: Allocator, handlers: u32) !void {
     _ = p.end();
 }
 
+/// Their client, `http.ProxyHandler`, their server, HTTP/2 on both sides. The
+/// client waits for the answer to each message of the bidirectional call, and the
+/// server announces no trailer.
+fn proxied(gpa: Allocator, io: Io, arena: Allocator) !void {
+    std.debug.print("a grpc-go client, http.ProxyHandler, a grpc-go server\n", .{});
+    var backend: Peer = undefined;
+    try backend.start(io, arena, &.{"server"});
+    const at = try backend.address();
+    const pool: *grpc.HandlerPool = try .init(gpa, io, .{ .workers = 40, .per_connection = 40, .global_cap = 40 });
+    defer pool.deinit();
+    var client: http.Client = .init(io, gpa, .{});
+    defer client.deinit();
+    var upstream: http.h2_upstream.Pool = .init(gpa, .{ .client = &client });
+    defer upstream.deinit();
+    var handler: http.proxy.ProxyHandler = try .init(.{
+        .client = &client,
+        .h2_upstream = &upstream,
+        .backend = .{ .host = "127.0.0.1", .port = at.getPort(), .protocol = .h2c },
+    });
+    var server: http.Server = .init(io, gpa, .{
+        .handler = http.proxy.ProxyHandler.handler,
+        .context = &handler,
+        .enable_h2c = true,
+        .h2_stream_request = everything,
+        .max_body_bytes = null, // it counts all messages of a call
+        .h2_dispatcher = pool.dispatcher(),
+    });
+    defer server.deinit();
+    try server.bind();
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *http.Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    var p: Peer = undefined;
+    try p.start(io, arena, &.{ "client", try arena.print("127.0.0.1:{d}", .{server.boundAddress().getPort()}) });
+    for ([_][3][]const u8{
+        .{ "unary", "0", "32 unary calls at once through the proxy" },
+        .{ "bidi", "0 true", "a bidirectional call through the proxy, message by message" },
+        .{ "missing", "Unimplemented", "a status without a message through the proxy" },
+    }) |w| {
+        const got = p.await(w[0]) catch "nothing";
+        if (!std.mem.eql(u8, got, w[1])) std.debug.print("    got: {s}\n", .{got});
+        check(w[2], std.mem.eql(u8, got, w[1]));
+    }
+    _ = p.end();
+    check("and one connection to the server", backend.end() <= 1);
+}
+
+fn everything(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+    return true;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -327,6 +384,7 @@ pub fn main(init: std.process.Init) !u8 {
     try forward(init.gpa, io, arena);
     // As many handlers as calls, fewer, and one after another on the connection's own task.
     for ([_]u32{ 100, 8, 0 }) |handlers| try reverse(init.gpa, io, arena, handlers);
+    try proxied(init.gpa, io, arena);
     std.debug.print("\n{d} checks, {d} failed\n", .{ checks, failures });
     return @intFromBool(failures != 0);
 }
