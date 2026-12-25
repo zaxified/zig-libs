@@ -8,6 +8,8 @@
 //! the body's locals. `stackprobe_test.zig` goes red when a body outgrows its
 //! burn.
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -68,4 +70,8 @@ pub const pq_burn_1024 = 132 * 1024;
 /// the message transform only, 1.1 KiB deep in ReleaseFast (AES
 /// round keys no longer expanded per message). Was `aead_burn` (8 KiB), which
 /// made a 64-byte seal 1.7x Go's.
-pub const msg_burn = 2 * 1024;
+///
+/// arm64 built for size is far deeper (Zig 0.17.1, 2026-12-24, Cortex-A72
+/// ReleaseSmall): `Context.seal` and `open` with AES-128-GCM reach 3.2 KiB
+/// below the burn's top and left key octets under 2 KiB, so 5 KiB there.
+pub const msg_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 5 * 1024 else 2 * 1024;

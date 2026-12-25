@@ -808,7 +808,7 @@ pub fn verifyEab(
     // The expected MAC is computed and compared one frame down, then burned:
     // computed here, its by-value copies stayed above the burn (mutation run
     // wave 2, finding W2-F1).
-    if (!burn.run(burn.key_burn, bool, eabMacMatches, .{ hmac_key, input, mac }))
+    if (!burn.run(burn.eab_burn, bool, eabMacMatches, .{ hmac_key, input, mac }))
         return error.BadSignature;
     return .{
         .arena = arena,

@@ -7,6 +7,8 @@
 //! (`stack` and `run` identical in every module). `stackprobe_test.zig` goes
 //! red when a body outgrows its burn.
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -43,10 +45,24 @@ pub const init_burn = 1024;
 /// `Protection.seal` / `open` under AES-GCM, once per record: the record body
 /// and the in-place GCM below it. How deep they reach depends on what the
 /// compiler inlines, which differs between programs linked from this same
-/// source: 0.6 to 1.75 KiB below the burn's top over six builds (2026-12-12,
-/// ReleaseFast and ReleaseSafe, x86-64 and arm64, both key sizes, 0 B to
-/// 16 KiB). ~1.45x the deepest; `stackprobe_test.zig` fails above 4/5 of it.
-pub const record_aes_burn = 2560;
+/// source, and most of all between targets. Measured (Zig 0.17.1, AES in
+/// hardware): the deepest octet below the burn's top, records of 0 B to 16 KiB.
+///
+/// | | x86_64 | arm64 Cortex-A72 |
+/// |---|--:|--:|
+/// | ReleaseFast and ReleaseSafe (2026-12-12, six builds) | 0.6 to 1.75 KiB | |
+/// | ReleaseSmall (2026-12-24) | 856 | 4736 |
+/// | ReleaseFast (2026-12-24) | | 2264 |
+///
+/// So 2.5 KiB, ~1.45x the deepest, except on arm64: 7 KiB in a build for size
+/// (1.5x) and 3 KiB in ReleaseFast (1.35x), where 2.5 KiB left a ninth.
+/// `stackprobe_test.zig` fails above 4/5 of the burn.
+pub const record_aes_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small)
+    7 * 1024
+else if (builtin.cpu.arch == .aarch64 and builtin.mode == .fast)
+    3 * 1024
+else
+    2560;
 
 /// The same under ChaCha20-Poly1305, which burns its own 1-4 KiB: only the
 /// record body's frame above that burn is left (the nonce, the copied tag,

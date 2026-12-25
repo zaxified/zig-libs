@@ -9,6 +9,8 @@
 //! purpose: inlined into the entry point, the burn would land above the body's
 //! locals. `stackprobe_test.zig` goes red when a body outgrows its burn.
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -76,8 +78,12 @@ pub const ks_burn = 8 * 1024;
 
 /// Per-record `aead.Protection.protect` / `unprotect` and the sequence-number
 /// masks: on the data path, so tight (AES-GCM / ChaCha20-Poly1305 plus a
-/// 16-byte block). Margin, not a measured depth.
-pub const aead_burn = 4 * 1024;
+/// 16-byte block). Margin, not a measured depth, except on arm64 built for size
+/// (Zig 0.17.1, 2026-12-24, Cortex-A72 ReleaseSmall): AES-256-GCM
+/// `protectCtx`/`unprotectCtx` reach 4.9 KiB below the burn's top and the
+/// DTLS 1.2 record paths 5.4 KiB, and left key octets under 4 KiB, so 8 KiB
+/// there (1.5 times the deepest).
+pub const aead_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 8 * 1024 else 4 * 1024;
 
 /// `aead.encryptSequenceNumberAes` (the stateless form holds one AES context:
 /// 240 B on AES hardware, ~4 KiB with the bitsliced packed keys on the

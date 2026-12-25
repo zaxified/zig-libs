@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: arm64 ReleaseSmall left key-stream octets below the 2 KiB clearing of the short path (2368 octets reached); that build now clears 3.5 KiB. Other builds are unchanged.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** the x/crypto engine's dead-stack burn is 1 KiB instead of 1536 B (the stack probe measures the engine at 943-975 B below the burn's start); about 1 % off a 1420-byte seal/open. Every dependent module's stack probe re-run clean (ReleaseFast).
 
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** test builds only: `test_hooks` gained `force_refuse`, which makes `refuseTooLong` refuse any length so a test reaches `decryptBody`'s counter-wrap refusal without a 256 GiB buffer (survivor triage; the refusal itself is unchanged).

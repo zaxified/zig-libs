@@ -45,5 +45,9 @@ const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std
 
 /// `init`, `seal`, `open`, `encrypt`, `decrypt`: 24 KiB on the software
 /// backend (as `aescbc`/`aeskw`, whose bodies over the same contexts reach
-/// ~20.9 KiB), none on AES hardware.
-pub const ccm_burn = if (soft) 24 * 1024 else 0;
+/// ~20.9 KiB), none on AES hardware in ReleaseFast and ReleaseSafe. A build for
+/// size spills round keys and plaintext even on hardware: measured 2026-12-24
+/// (Zig 0.17.1, x86_64 and arm64 Cortex-A72 ReleaseSmall), the probes found them
+/// down to 1.9 KiB below their region top in all of `seal`, `open`, `encrypt`
+/// and `decrypt`, about 1.7 KiB below the entry, so 3 KiB there.
+pub const ccm_burn = if (soft) 24 * 1024 else if (@import("builtin").mode == .small) 3 * 1024 else 0;
