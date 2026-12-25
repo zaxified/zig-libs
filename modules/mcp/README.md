@@ -392,11 +392,17 @@ fn byQueue(_: ?*anyopaque, _: std.mem.Allocator, sub: *const mcp.events.Subscrib
   called again. Over HTTP `mcp-http`'s `Transport.runEvents` is that loop. Without it nothing grows, but a stream
   gets no heartbeat (clients take it for dead) and a checked type sends nothing.
 - **Hooks run under the server's lock:** `select` for every event times every open stream of the type, `authorize` on
-  every poll, every new stream and each minute per stream. Answer from memory.
+  every poll, every new stream and each minute per stream. Answer from memory. The repeat for an open stream has no
+  request behind it, so `sub.auth` is null: decide by `sub.principal`.
+- **A stream ends with its token:** at `AuthInfo.expires_at` of the request that opened it, with `Forbidden`. The client
+  subscribes again from its cursor with a new token.
+- **Who is asking** (`Options.principal`) is `sub:<subject>` or `client:<client id>`. When tokens of several issuers are
+  let in, put the issuer into it.
 - **Ending it:** `terminate(sink, name, pe, id)` for one subscriber or all, `removeType`, then
   `Server.notifyEventsListChanged(sink)`.
 - **A client that reads slowly** costs no queue: a stream is a position in the ring and goes on from there, or gets
-  `truncated: true` when the ring has moved past it.
+  `truncated: true` when the ring has moved past it. One that makes no room for its next event during a whole heartbeat
+  interval is let go.
 - **Limits** (`events.Options`): 32 KiB an event, 16 KiB of arguments, 1000 events and 1 MiB a poll answer, 1024
   subscriptions, 256 of them per principal. All callers without a principal count as one: on a server without
   authentication raise `max_per_principal`.

@@ -712,9 +712,13 @@ const Held = struct {
     early: std.ArrayList(u8) = .empty,
     /// `finish` was called, or `early` ran over under `.end_stream`.
     finished: bool = false,
+    /// What `mcp` ended the stream with (`mcp.PushSink.end`), for after the
+    /// queue. Under `Transport.lock`.
+    last: []u8 = &.{},
 
     fn deinit(h: *Held) void {
         h.early.deinit(h.gpa);
+        h.gpa.free(h.last);
     }
 
     fn send(h: *Held, bytes: []const u8) error{ Closed, Full }!void {
@@ -877,7 +881,9 @@ pub const Transport = struct {
     /// `mcp.events.Events.tick` under `lock` whenever it is due, until
     /// canceled. Start it with `io.concurrent` once `Events.attach` ran, and
     /// cancel it before the server's `Events` goes away. Needs `listens`, or
-    /// there is no stream to serve.
+    /// there is no stream to serve, and a real `lock`: this is a second thread
+    /// on `mcp.Server`, and the default `Lock.none` lets it race the requests
+    /// even of a server that has one thread.
     pub fn runEvents(t: *const Transport, io: std.Io) std.Io.Cancelable!void {
         const events = t.server.events orelse return;
         while (true) {
@@ -890,12 +896,14 @@ pub const Transport = struct {
         }
     }
 
-    /// `mcp` has written the last line of an `events/stream`: close it once
-    /// that is delivered.
-    fn sinkEnd(ctx: ?*anyopaque, peer: u64) void {
+    /// `mcp` has ended an `events/stream`: its own thread writes `last` once
+    /// the queue is delivered (`heldListen`). Out of memory it ends without.
+    fn sinkEnd(ctx: ?*anyopaque, peer: u64, last: []const u8) void {
         const t: *const Transport = @ptrCast(@alignCast(ctx.?));
         const l = t.listens orelse return;
-        if (l.heldOf(peer)) |h| h.finish();
+        const h = l.heldOf(peer) orelse return;
+        if (h.last.len == 0) h.last = h.gpa.dupe(u8, last) catch &.{};
+        h.finish();
     }
 
     fn sinkWriterFor(ctx: ?*anyopaque, peer: u64) ?*std.Io.Writer {
@@ -1807,7 +1815,10 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
     t.lock.acquire();
     t.listens.?.remove(peer);
     const alive = why != .peer_gone and why != .write_failed;
-    if (alive) closeListen(t, &adapter, peer);
+    if (alive) if (held.last.len != 0) {
+        adapter.writer.writeAll(held.last) catch {};
+        adapter.writer.flush() catch {};
+    } else closeListen(t, &adapter, peer);
     t.server.forgetPeer(peer);
     t.lock.release();
     if (!alive) return;
@@ -7143,4 +7154,69 @@ test "events: a client that reads late gets every event, whatever the queue hold
         while (std.mem.findPos(u8, got.written(), from, "\"eventId\"")) |at| : (events_seen += 1) from = at + 1;
     }
     try testing.expect(std.mem.find(u8, got.written(), "\"truncated\":true") == null);
+}
+
+test "events: a stream ended while its client is behind still says why, after what was queued" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var ev = try buildEvents(&server);
+    defer ev.deinit();
+    ev.options.ring_bytes = 64 * 1024 * 1024;
+    try ev.attach(&server);
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface(), .listen_queue_bytes = 1 };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    const stream = try live.connect();
+    defer stream.close(io);
+    try sendAll(io, stream, stream_wire);
+    try waitFor(io, &listens, oneListen);
+    const data = try gpa.alloc(u8, 30_000);
+    defer gpa.free(data);
+    @memset(data, 'a');
+    data[0..6].* = "{\"d\":\"".*;
+    data[data.len - 2 ..][0..2].* = "\"}".*;
+    // Until the queue refuses many in a row: the socket is full too.
+    var taken: usize = 0;
+    var refused: usize = 0;
+    var tries: usize = 0;
+    while (refused < 20) : (tries += 1) {
+        try testing.expect(tries < 1000);
+        {
+            transport.lock.acquire();
+            defer transport.lock.release();
+            const before = ev.subs.items[0].kind.stream.seq;
+            const wrote = try ev.emit(transport.pushSink(), "x", .{ .data = data });
+            taken += @intCast(ev.subs.items[0].kind.stream.seq - before);
+            refused = if (wrote == 0) refused + 1 else 0;
+        }
+        sleepMs(io, 2);
+    }
+    {
+        transport.lock.acquire();
+        defer transport.lock.release();
+        try testing.expectEqual(1, try ev.terminate(transport.pushSink(), "x", mcp.events.forbidden("over"), null));
+        try testing.expectEqual(0, ev.subscriptionCount());
+    }
+    var rbuf: [64 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var got: std.Io.Writer.Allocating = .init(gpa);
+    defer got.deinit();
+    _ = try sr.interface.streamRemaining(&got.writer);
+    const text = got.written();
+    try testing.expectEqual(taken, countOf(text, "\"eventId\""));
+    var at = std.mem.findLast(u8, text, "\"eventId\"").?;
+    for ([_][]const u8{ "events/terminated", "\"message\":\"over\"", "\"id\":7,\"result\"", "0\r\n\r\n" }) |part| {
+        at = std.mem.findPos(u8, text, at, part) orelse return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
+    try waitFor(io, &listens, noListen);
 }

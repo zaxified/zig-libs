@@ -3940,10 +3940,13 @@ pub const ListChange = enum { tools, prompts, resources };
 pub const PushSink = struct {
     ctx: ?*anyopaque = null,
     writerFor: *const fn (ctx: ?*anyopaque, peer: u64) ?*std.Io.Writer,
-    /// Told after the server ended an `events/stream` of `peer` and wrote its
-    /// last line: a transport whose peer is one held response closes it once
-    /// that is delivered. Null (stdio): there is nothing to close.
-    end: ?*const fn (ctx: ?*anyopaque, peer: u64) void = null,
+    /// The server ended an `events/stream` of `peer`. `last` is what the client
+    /// still has to get: whole lines, `notifications/events/terminated` when
+    /// there is a reason and then the request's result. A transport whose peer
+    /// is one held response copies them, delivers them after everything it took
+    /// before, however full its queue is, and closes the response. Null
+    /// (stdio): they go to the peer's writer, and there is nothing to close.
+    end: ?*const fn (ctx: ?*anyopaque, peer: u64, last: []const u8) void = null,
 };
 
 /// Subscriptions one peer may hold, each kind (resources/subscribe uris;

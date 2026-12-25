@@ -228,7 +228,8 @@ session-era clients on the same endpoint:
 
 - **Events (Beta).** With an `mcp.events.Events` attached to the server, `events/stream` is held open the same way (same
   two conditions), and `Mcp-Name` / `Mcp-Param-*` are checked on the methods that name an event type. The extension
-  needs a clock; `runEvents` is that loop:
+  needs a clock; `runEvents` is that loop. It is a second thread on the `mcp.Server`: set `Transport.lock`, also on a
+  server that has one thread.
 
   ```zig
   var clock = try io.concurrent(mcphttp.Transport.runEvents, .{ &transport, io });

@@ -327,8 +327,16 @@ checked (no regex in the subset); cancellation over stdio only takes effect betw
     held. A checked type's cursor is the application's and survives a restart. Nothing is written to disk.
   - *A stream is a position, not a queue.* When the transport has no room for a whole line, the position stays and the
     next `emit` or `tick` goes on from it; once the ring has moved past it the client gets a new
-    `notifications/events/active` with `truncated: true`. A stream that took nothing for a whole heartbeat interval is ended by
-    `tick`. So one slow reader costs neither memory nor the others.
+    `notifications/events/active` with `truncated: true`. A stream that had no room for its next event for a whole
+    heartbeat interval is ended by `tick`; a heartbeat short enough to fit does not count as room. So one slow reader costs
+    neither memory nor the others. A replay, from the ring or from a check, goes out by pages of about 64 KiB, the opening
+    request's answer included.
+  - *The last lines are not a position.* `terminated` and the request's result go to the transport as one piece
+    (`PushSink.end`), which delivers them after its queue however full that is; a refused line there would be lost with
+    the stream, and the client would come back not knowing that it was told to go.
+  - *A stream ends with its token* (`AuthInfo.expires_at` at the opening), as a poll with that token would be refused; the
+    extension's text is silent on it. The repeated `authorize` has no request and so no `AuthInfo`: keeping a copy of the
+    old one would offer a hook claims nobody verified since.
   - *Poll keeps no state*, except for a type with subscribe hooks: there one lease per principal, name and arguments
     says when `on_subscribe` and `on_unsubscribe` run.
   - *No thread, no timer:* `tick` is the caller's (`mcp-http`'s `Transport.runEvents`). Without it streams lose
@@ -387,7 +395,8 @@ that the user who opens it is the user it was minted for) is the application's, 
 principal, so that anonymous clients cannot fill the table for authenticated ones; among themselves they can. An event's
 visibility is the application's: `authorize` decides per subscription, `select` per event, and with neither, every caller
 the transport let in sees everything. A revoked grant takes effect at the next poll or within
-`Options.reauthorize_ms`, or at once through `terminate`. Hooks run under the server's lock, so a slow one stops every
+`Options.reauthorize_ms`, or at once through `terminate`; an expired token ends its stream, and no event goes out after it.
+Principals are names: `defaultPrincipal` keeps a user and a client of the same name apart, but `AuthInfo` has no issuer. Hooks run under the server's lock, so a slow one stops every
 client. A payload is text from the application to a model: do not pass on third-party text as if it were trusted.
 
 **Known limits** (documented behaviour a consumer relies on; none is a defect):

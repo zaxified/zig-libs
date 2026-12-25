@@ -93,9 +93,12 @@ const Rig = struct {
         return if (c.closed) null else &c.writer;
     }
 
-    fn end(ctx: ?*anyopaque, _: u64) void {
+    /// What a held response's transport does: the last lines need no room.
+    fn end(ctx: ?*anyopaque, peer: u64, last: []const u8) void {
         const r: *Rig = @ptrCast(@alignCast(ctx.?));
         r.ended += 1;
+        const c = &r.channels[@intCast(peer)];
+        if (!c.closed) c.out.appendSlice(testing.allocator, last) catch @panic("OOM");
     }
 
     fn advance(r: *Rig, ms: i64) void {
@@ -641,6 +644,32 @@ test "a checked stream: replay page by page, the transport full in the middle of
     try testing.expectEqual(0, r.events.subscriptionCount());
 }
 
+test "a checked stream: a page is bounded by bytes, the rest follows at once and once" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    const big = "{\"d\":\"" ++ @as([20_000]u8, @splat('a')) ++ "\"}";
+    var ten: [10]ev.Event = undefined;
+    for (&ten, 0..) |*e, i| e.* = .{ .id = "0123456789"[i..][0..1], .data = big };
+    var s: Script = .{ .events = &ten, .next = "c1" };
+    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
+    try testing.expectEqual(4, std.mem.count(u8, try r.stream("\"name\":\"x\",\"cursor\":\"c0\""), "eventId"));
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    try testing.expectEqualStrings("c0", s.cursor.?);
+    try testing.expectEqual(1000, r.events.tick(r.sink()));
+    const got = r.took(0);
+    var at: usize = 0;
+    for (ten) |e| {
+        const line = "\"eventId\":\"" ++ "0" ++ "\"";
+        var want = line.*;
+        want[line.len - 2] = e.id[0];
+        at = std.mem.findPos(u8, got, at, &want) orelse return error.Missing;
+    }
+    try testing.expectEqual(10, std.mem.count(u8, got, "eventId"));
+    try testing.expectEqual(1, std.mem.count(u8, got, "\"cursor\":\"c1\""));
+    try testing.expectEqual(3, s.calls);
+}
+
 // ── streams of emit-fed types ───────────────────────────────────────────────
 
 const Pick = struct {
@@ -753,6 +782,60 @@ test "an idle client that does not read is let go too: its heartbeats do not fit
     r.advance(5000);
     _ = r.events.tick(r.sink());
     try testing.expectEqual(0, r.events.subscriptionCount());
+}
+
+test "a heartbeat that fits does not hide that the next event does not" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(.{ .name = "x", .description = "d", .select = Pick.byTeam });
+    _ = try r.stream("\"name\":\"x\",\"arguments\":{\"team\":\"a\"}");
+    _ = r.took(0);
+    const big = "{\"d\":\"" ++ @as([2000]u8, @splat('a')) ++ "\"}";
+    r.advance(10_000);
+    r.channels[0].room = 1000;
+    try testing.expectEqual(0, try r.events.emit(r.sink(), "x", .{ .data = big, .key = "a" }));
+    r.advance(20_000);
+    try testing.expectEqual(100, r.events.tick(r.sink()));
+    try testing.expect(std.mem.find(u8, r.took(0), "heartbeat") != null);
+    r.advance(9_999);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(1, r.events.subscriptionCount());
+    // The event goes out in time: the count begins anew.
+    r.channels[0].room = 3000;
+    _ = r.events.tick(r.sink());
+    try testing.expect(std.mem.find(u8, r.took(0), "aaa") != null);
+    try testing.expectEqual(0, try r.events.emit(r.sink(), "x", .{ .data = big, .key = "a" }));
+    r.advance(29_999);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(1, r.events.subscriptionCount());
+    r.advance(1);
+    _ = r.events.tick(r.sink());
+    try testing.expectEqual(0, r.events.subscriptionCount());
+    // Ended without a reason, but with its answer.
+    try testing.expect(std.mem.endsWith(u8, r.took(0), close_1));
+}
+
+test "the end of a stream that is behind: the reason reaches a client without room" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    r.channels[0].room = 0;
+    try testing.expectEqual(0, try r.emit("x", "{}"));
+    try testing.expectEqual(1, try r.events.terminate(r.sink(), "x", ev.forbidden("over"), null));
+    try testing.expectEqualStrings(notification("terminated", "\"error\":{\"code\":-32024,\"message\":\"over\"}") ++ close_1, r.took(0));
+    // A transport with nothing to close gets the same on its writer.
+    r.channels[0].room = std.math.maxInt(usize);
+    _ = try r.stream("\"name\":\"x\"");
+    _ = r.took(0);
+    var plain = r.sink();
+    plain.end = null;
+    try testing.expectEqual(1, try r.events.terminate(plain, "x", ev.forbidden("over"), null));
+    try testing.expectEqualStrings(notification("terminated", "\"error\":{\"code\":-32024,\"message\":\"over\"}") ++ close_1, r.took(0));
+    try testing.expectEqual(1, r.ended);
 }
 
 test "without any tick: streams live on emit alone, and nothing grows" {
@@ -871,10 +954,10 @@ test "authorize: on each poll, when a stream opens, and while it is open" {
     const alice: mcp.AuthInfo = .{ .client_id = "cli", .subject = "alice" };
     const app: mcp.AuthInfo = .{ .client_id = "cli" };
     _ = try r.send(0, &alice, "1", "events/poll", "\"name\":\"x\"");
-    try testing.expectEqualStrings("alice", gate.principal[0..gate.principal_len]);
+    try testing.expectEqualStrings("sub:alice", gate.principal[0..gate.principal_len]);
     try testing.expect(gate.had_auth);
     _ = try r.send(0, &app, "1", "events/poll", "\"name\":\"x\"");
-    try testing.expectEqualStrings("cli", gate.principal[0..gate.principal_len]);
+    try testing.expectEqualStrings("client:cli", gate.principal[0..gate.principal_len]);
     try testing.expectEqual(2, gate.began);
     gate.refuse = ev.forbidden("not yours");
     try testing.expectEqualStrings(errorLine("\"code\":-32024,\"message\":\"not yours\""), try r.send(0, &alice, "1", "events/stream", "\"name\":\"x\""));
@@ -890,7 +973,7 @@ test "authorize: on each poll, when a stream opens, and while it is open" {
     _ = r.events.tick(r.sink());
     try testing.expectEqual(asked + 1, gate.asked);
     try testing.expect(!gate.had_auth); // no request, no token
-    try testing.expectEqualStrings("alice", gate.principal[0..gate.principal_len]);
+    try testing.expectEqualStrings("sub:alice", gate.principal[0..gate.principal_len]);
     gate.refuse = ev.forbidden("revoked");
     _ = r.took(0);
     r.advance(60_000);
@@ -900,6 +983,47 @@ test "authorize: on each poll, when a stream opens, and while it is open" {
     const long: [ev.max_principal_len + 1]u8 = @splat('p');
     const huge: mcp.AuthInfo = .{ .client_id = "cli", .subject = &long };
     try testing.expect(std.mem.find(u8, try r.send(0, &huge, "1", "events/poll", "\"name\":\"x\""), "-32024") != null);
+}
+
+test "a stream ends with the token it was opened with, and gets nothing after it" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    try r.events.addType(simple);
+    const now_s = spec_time / 1000;
+    const alice: mcp.AuthInfo = .{ .subject = "alice", .expires_at = now_s + 90 };
+    const bob: mcp.AuthInfo = .{ .subject = "bob" };
+    const never: mcp.AuthInfo = .{ .subject = "eve", .expires_at = std.math.maxInt(i64) };
+    for ([_]*const mcp.AuthInfo{ &alice, &bob, &never }, 0..) |who, peer| {
+        _ = try r.send(peer, who, "1", "events/stream", "\"name\":\"x\"");
+        _ = r.took(peer);
+    }
+    r.advance(89_500);
+    // Due when it expires.
+    try testing.expectEqual(500, r.events.tick(r.sink()));
+    try testing.expectEqual(3, try r.emit("x", "{}"));
+    for (0..3) |peer| _ = r.took(peer);
+    r.advance(499);
+    try testing.expectEqual(3, try r.emit("x", "{}"));
+    for (0..3) |peer| _ = r.took(peer);
+    r.advance(1);
+    try testing.expectEqual(2, try r.emit("x", "{}"));
+    try testing.expectEqualStrings("", r.took(0));
+    _ = r.events.tick(r.sink());
+    try testing.expectEqualStrings(notification("terminated", "\"error\":{\"code\":-32024,\"message\":\"The access token has expired\"}") ++ close_1, r.took(0));
+    try testing.expectEqual(2, r.events.subscriptionCount());
+}
+
+test "a client and a user of the same name are two principals" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .max_per_principal = 1 });
+    defer r.deinit();
+    try r.events.addType(simple);
+    const user: mcp.AuthInfo = .{ .client_id = "cli", .subject = "alice" };
+    const app: mcp.AuthInfo = .{ .client_id = "alice" };
+    _ = try r.send(0, &user, "1", "events/stream", "\"name\":\"x\"");
+    try testing.expect(std.mem.find(u8, try r.send(1, &app, "1", "events/stream", "\"name\":\"x\""), "events/active") != null);
+    try testing.expect(std.mem.find(u8, try r.send(1, &app, "2", "events/stream", "\"name\":\"x\""), "-32025") != null);
 }
 
 test "poll leases: one per principal, name and arguments; renewed by a poll, ended by time or terminate" {

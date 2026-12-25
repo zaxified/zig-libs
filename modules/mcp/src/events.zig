@@ -103,7 +103,8 @@ pub const Subscriber = struct {
     principal: ?[]const u8,
     /// The subscription's `arguments` (an object, checked against `input_schema`).
     arguments: Value,
-    /// The request's `AuthInfo`; null in every call that no request caused.
+    /// The request's `AuthInfo`; null in every call that no request caused
+    /// (`on_unsubscribe`, `select` and the repeated `authorize` of an open stream).
     auth: ?*const root.AuthInfo,
 };
 
@@ -169,6 +170,11 @@ pub const SelectFn = *const fn (ctx: ?*anyopaque, arena: std.mem.Allocator, sub:
 /// `Options.reauthorize_ms` for each open stream, many of them in one `tick`:
 /// answer from memory. It does not run per event; what may be seen of one event
 /// is `SelectFn`'s.
+///
+/// The repeat for an open stream comes without a request: `sub.auth` is null
+/// there, whoever opened it. Decide by `sub.principal`, and do not read a
+/// missing `auth` as "not authenticated". The token's expiry needs no hook: the
+/// stream ends with it (`forbidden`).
 pub const AuthorizeFn = *const fn (ctx: ?*anyopaque, sub: *const Subscriber) ?ProtocolError;
 /// A subscription begins: set up what feeds it. A refusal leaves nothing behind.
 pub const SubscribeFn = *const fn (ctx: ?*anyopaque, sub: *const Subscriber) ?ProtocolError;
@@ -279,19 +285,23 @@ pub const Options = struct {
     check_interval_ms: u32 = 5_000,
     /// Between two `authorize` calls for one open stream.
     reauthorize_ms: u32 = 60_000,
-    /// The canonical name of who is asking, for quotas, leases and the hooks.
-    principal: *const fn (auth: ?*const root.AuthInfo) ?[]const u8 = defaultPrincipal,
+    /// The canonical name of who is asking, for quotas, leases and the hooks;
+    /// null = nobody in particular. Two callers with one name are one: name the
+    /// issuer too when tokens of several are let in. `arena` lives as long as
+    /// the request.
+    principal: *const fn (arena: std.mem.Allocator, auth: ?*const root.AuthInfo) error{OutOfMemory}!?[]const u8 = defaultPrincipal,
     clock: ?Clock = null,
     /// Told of each event left out, with the type's name.
     report: ?*const fn (ctx: ?*anyopaque, name: []const u8, problem: Problem) void = null,
     report_ctx: ?*anyopaque = null,
 };
 
-/// The token's subject, else its client id.
-pub fn defaultPrincipal(auth: ?*const root.AuthInfo) ?[]const u8 {
+/// `sub:` and the token's subject, else `client:` and its client id: a client
+/// is not the user who has the same name.
+pub fn defaultPrincipal(arena: std.mem.Allocator, auth: ?*const root.AuthInfo) error{OutOfMemory}!?[]const u8 {
     const a = auth orelse return null;
-    if (a.subject.len != 0) return a.subject;
-    if (a.client_id.len != 0) return a.client_id;
+    if (a.subject.len != 0) return try std.mem.concat(arena, u8, &.{ "sub:", a.subject });
+    if (a.client_id.len != 0) return try std.mem.concat(arena, u8, &.{ "client:", a.client_id });
     return null;
 }
 
@@ -408,8 +418,13 @@ const Stream = struct {
     heartbeat_ms: u32,
     last_sent_ms: i64,
     next_auth_ms: i64,
+    /// Wall-clock time the token it was opened with ends.
+    expires_ms: ?i64 = null,
     /// Since when the transport has had no room.
     stalled_ms: ?i64 = null,
+    /// What had no room was an event or a position: only one of them ends the
+    /// stall, not a heartbeat that is short enough to fit.
+    behind: bool = false,
     /// Emit-fed: sequence number of the last event sent or passed over.
     seq: u64 = 0,
     // Checked types. The cursor all events up to are sent, and the id of the
@@ -423,18 +438,33 @@ const Stream = struct {
     /// The client was told of the truncation the checks still report.
     told_truncated: bool = false,
 
-    /// Write one line. False = the transport has no room: nothing was written.
+    /// Write an event or a position. False = the transport has no room:
+    /// nothing was written.
     fn write(st: *Stream, w: *std.Io.Writer, line: []const u8, at: i64) bool {
-        w.writeAll(line) catch return st.stall(at);
-        w.flush() catch return st.stall(at);
-        st.stalled_ms = null;
-        st.last_sent_ms = at;
-        return true;
+        st.behind = !st.put(w, line, at);
+        if (!st.behind) st.stalled_ms = null;
+        return !st.behind;
     }
 
-    fn stall(st: *Stream, at: i64) bool {
-        if (st.stalled_ms == null) st.stalled_ms = at;
-        return false;
+    /// Write a line that says nothing of what the client still lacks.
+    fn notice(st: *Stream, w: *std.Io.Writer, line: []const u8, at: i64) void {
+        if (st.put(w, line, at) and !st.behind) st.stalled_ms = null;
+    }
+
+    /// The client has been sent everything there is.
+    fn caughtUp(st: *Stream) void {
+        if (st.behind) st.stalled_ms = null;
+        st.behind = false;
+    }
+
+    fn put(st: *Stream, w: *std.Io.Writer, line: []const u8, at: i64) bool {
+        const ok = if (w.writeAll(line)) |_| if (w.flush()) |_| true else |_| false else |_| false;
+        if (ok) st.last_sent_ms = at else if (st.stalled_ms == null) st.stalled_ms = at;
+        return ok;
+    }
+
+    fn expired(st: *const Stream, wall: i64) bool {
+        return if (st.expires_ms) |e| wall >= e else false;
     }
 };
 
@@ -619,13 +649,14 @@ pub const Events = struct {
         const t = self.findType(name) orelse return error.UnknownEventType;
         if (t.def.check != null) return error.NotEmitFed;
         const at = self.timeOf(.steady);
+        const wall = self.timeOf(.wall);
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         try self.keep(scratch.allocator(), t, ev, at);
 
         var sent: usize = 0;
         for (self.subs.items) |s| {
-            if (s.type != t or s.kind != .stream) continue;
+            if (s.type != t or s.kind != .stream or s.kind.stream.expired(wall)) continue;
             const w = sink.writerFor(sink.ctx, s.kind.stream.peer) orelse continue;
             _ = scratch.reset(.retain_capacity);
             // Out of memory: the position stands, the next `emit` or `tick` goes on.
@@ -697,7 +728,7 @@ pub const Events = struct {
 
     /// Do what is due: heartbeats, the checks of checked types, repeated
     /// `authorize` calls, the rest of a replay, the end of streams whose client
-    /// stopped reading and of poll leases that ran out. Returns in how many
+    /// stopped reading or whose token expired, and of poll leases that ran out. Returns in how many
     /// milliseconds to call it again, at most `max_tick_wait_ms`; 0 = at once,
     /// but let go of the server's lock in between. See `attach` for what does
     /// not happen without it.
@@ -724,6 +755,11 @@ pub const Events = struct {
         const s = self.subs.items[i];
         const st = &s.kind.stream;
         const def = &s.type.def;
+        const wall = self.timeOf(.wall);
+        if (st.expired(wall)) {
+            self.endStream(sink, i, forbidden("The access token has expired"));
+            return max_tick_wait_ms;
+        }
         if (def.authorize) |f| if (at >= st.next_auth_ms) {
             st.next_auth_ms = at +| self.options.reauthorize_ms;
             if (f(def.ctx, &s.who)) |pe| {
@@ -738,7 +774,7 @@ pub const Events = struct {
         } else if (at >= st.next_check_ms) {
             // Not again at once when this one fails in some way.
             st.next_check_ms = at +| self.options.check_interval_ms;
-            const age: ?u64 = if (st.floor_ms) |f| std.math.lossyCast(u64, self.timeOf(.wall) -| f) else null;
+            const age: ?u64 = if (st.floor_ms) |f| std.math.lossyCast(u64, wall -| f) else null;
             switch (try self.runCheck(arena, s.type, &s.who, st.cursor, self.options.default_poll_events, age)) {
                 .page => |page| try self.sendPage(arena, s, w, page, at),
                 .refused => |pe| switch (pe.code) {
@@ -746,14 +782,14 @@ pub const Events = struct {
                         self.endStream(sink, i, pe);
                         return max_tick_wait_ms;
                     },
-                    else => _ = st.write(w, try notifyError(arena, "error", st.id_json, pe), at),
+                    else => st.notice(w, try notifyError(arena, "error", st.id_json, pe), at),
                 },
             }
         }
         if (at -| st.last_sent_ms >= st.heartbeat_ms)
-            _ = st.write(w, try notify(arena, "heartbeat", .{ .cursor = try position(arena, s) }, st.id_json), at);
+            st.notice(w, try notify(arena, "heartbeat", .{ .cursor = try position(arena, s) }, st.id_json), at);
         if (st.stalled_ms) |since| {
-            // A client that has read nothing for a whole interval has gone, or
+            // A client that has made no room for a whole interval has gone, or
             // cannot keep up; it reconnects from its cursor.
             if (at -| since < st.heartbeat_ms) return 100;
             self.endStream(sink, i, null);
@@ -763,7 +799,7 @@ pub const Events = struct {
         var due = st.last_sent_ms +| st.heartbeat_ms;
         if (def.check != null) due = @min(due, st.next_check_ms);
         if (def.authorize != null) due = @min(due, st.next_auth_ms);
-        return due -| at;
+        return @min(due -| at, if (st.expires_ms) |e| e -| wall else max_tick_wait_ms);
     }
 
     fn expireLeases(self: *Events, at: i64) void {
@@ -888,6 +924,9 @@ pub const Events = struct {
         errdefer self.dropSub(self.subs.items.len - 1);
         const st = &s.kind.stream;
         st.id_json = try s.arena.allocator().dupe(u8, id_json);
+        if (auth) |a| if (a.expires_at) |sec| {
+            st.expires_ms = sec *| std.time.ms_per_s;
+        };
 
         if (req.type.def.check == null) {
             const start = self.startAt(req.type, req.cursor, req.max_age_ms, at);
@@ -1036,7 +1075,7 @@ pub const Events = struct {
         var max_age: ?u64 = null;
         if (present(p.get("maxAgeMs"))) |v|
             max_age = wholeNumber(v, 0) orelse return .{ .refused = invalidParams("Invalid maxAgeMs") };
-        const principal = self.options.principal(auth);
+        const principal = try self.options.principal(arena, auth);
         if (principal) |x| if (x.len > max_principal_len) return .{ .refused = forbidden("Principal too long") };
         const who: Subscriber = .{ .id = 0, .name = t.def.name, .mode = mode, .principal = principal, .arguments = args, .auth = auth };
         if (t.def.authorize) |f| if (f(t.def.ctx, &who)) |pe| return .{ .refused = pe };
@@ -1138,31 +1177,27 @@ pub const Events = struct {
     }
 
     /// End a stream from this side: `terminated` when there is a reason to
-    /// give, then the answer its request was waiting for. What cannot be
-    /// written now is lost: the client finds its stream ended and asks again.
+    /// give, then the answer its request was waiting for. The transport gets
+    /// them together and keeps them until the client has them (`PushSink.end`).
+    /// Out of memory they are lost: the stream ends without a word.
     fn endStream(self: *Events, sink: root.PushSink, i: usize, reason: ?ProtocolError) void {
-        const s = self.subs.items[i];
-        const st = &s.kind.stream;
-        if (sink.writerFor(sink.ctx, st.peer)) |w| {
-            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
-            defer scratch.deinit();
-            self.writeEnd(scratch.allocator(), w, st.id_json, reason) catch {};
-        }
+        const st = &self.subs.items[i].kind.stream;
         const peer = st.peer;
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const last = self.lastLines(scratch.allocator(), st.id_json, reason) catch "";
         self.dropSub(i);
-        if (sink.end) |f| f(sink.ctx, peer);
+        if (sink.end) |f| return f(sink.ctx, peer, last);
+        const w = sink.writerFor(sink.ctx, peer) orelse return;
+        w.writeAll(last) catch return;
+        w.flush() catch {};
     }
 
-    fn writeEnd(self: *const Events, arena: std.mem.Allocator, w: *std.Io.Writer, id_json: []const u8, reason: ?ProtocolError) error{ OutOfMemory, WriteFailed }!void {
-        if (reason) |pe| {
-            try w.writeAll(try notifyError(arena, "terminated", id_json, pe));
-            try w.flush();
-        }
+    fn lastLines(self: *const Events, arena: std.mem.Allocator, id_json: []const u8, reason: ?ProtocolError) error{OutOfMemory}![]const u8 {
         var aw: std.Io.Writer.Allocating = .init(arena);
-        const server = self.server orelse return;
-        server.writeStreamClose(&aw.writer, id_json) catch return error.OutOfMemory;
-        try w.writeAll(aw.written());
-        try w.flush();
+        if (reason) |pe| aw.writer.writeAll(try notifyError(arena, "terminated", id_json, pe)) catch return error.OutOfMemory;
+        if (self.server) |server| server.writeStreamClose(&aw.writer, id_json) catch return error.OutOfMemory;
+        return aw.written();
     }
 
     /// Where a subscription begins in the ring.
@@ -1218,10 +1253,12 @@ pub const Events = struct {
             }
             st.seq += 1;
         }
+        st.caughtUp();
         return done;
     }
 
-    /// Write a check's events to a stream. Each carries the cursor the page
+    /// Write a check's events to a stream, about `stream_page_bytes` of them:
+    /// the check is asked again for the rest, at once. Each carries the cursor the page
     /// began at, the last one the cursor after it, so a client that reconnects
     /// in between gets the page again and drops what it has by `eventId`.
     fn sendPage(self: *Events, arena: std.mem.Allocator, s: *Sub, w: *std.Io.Writer, page: Checked, at: i64) error{OutOfMemory}!void {
@@ -1233,17 +1270,25 @@ pub const Events = struct {
         if (st.sent_id.len != 0) for (page.events, 1..) |o, k| {
             if (std.mem.eql(u8, o.id, st.sent_id)) from = k;
         };
+        var bytes: usize = 0;
         for (page.events[from..], from + 1..) |o, k| {
+            if (bytes >= stream_page_bytes) {
+                st.next_check_ms = at;
+                return;
+            }
             const cursor = if (k == page.events.len) page.cursor else st.cursor;
             // Before the write: once an event is sent, that must not get lost.
             const sent_id = try self.gpa.dupe(u8, o.id);
-            if (!st.write(w, try eventLine(arena, s.type.def.name, o, cursor, st.id_json), at)) {
+            const line = try eventLine(arena, s.type.def.name, o, cursor, st.id_json);
+            if (!st.write(w, line, at)) {
                 self.gpa.free(sent_id);
                 return self.checkSoon(st, at);
             }
             self.gpa.free(st.sent_id);
             st.sent_id = sent_id;
+            bytes += line.len;
         }
+        st.caughtUp();
         const moved = !std.mem.eql(u8, st.cursor, page.cursor);
         if (moved) {
             const next = try self.gpa.dupe(u8, page.cursor);

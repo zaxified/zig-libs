@@ -153,9 +153,10 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
 - **`events/stream` held open (`mcp.events`, Beta).** The same machinery: a private peer, the same `Listens`, the same final
   result when the server or `Listens.finishAll` ends it. Different: a full queue refuses the line and keeps the
   connection (`mcp` holds the stream's position and goes on from it; ending it would only make the client replay), the
-  queue is at least one longest event, and one stream can be ended alone (`mcp.PushSink.end`, after
-  `notifications/events/terminated`). `Transport.runEvents` calls `Events.tick` under `lock` and lets go of it between
-  calls.
+  queue is at least one longest event, and one stream can be ended alone: `mcp.PushSink.end` hands over the last lines, which the
+  request's own thread writes after the queue is delivered, so a full queue cannot swallow the reason. `Transport.runEvents`
+  calls `Events.tick` under `lock` and lets go of it between calls; it is a second thread, so it needs a real `lock`.
+  A held `subscriptions/listen` and a session's `GET` do not end when their token expires.
 
 ## Threat model / limits
 
