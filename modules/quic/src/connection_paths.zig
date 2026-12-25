@@ -17,6 +17,7 @@ const types = @import("types.zig");
 const recovery_path = @import("recovery_path.zig");
 const connection = @import("connection.zig");
 const mtu = @import("connection_mtu.zig");
+const burn = @import("burn.zig");
 const Connection = connection.Connection;
 const Address = types.Address;
 const Instant = types.Instant;
@@ -249,18 +250,24 @@ fn asked(c: *const Connection, p: *const Path, data: *const [8]u8) ?u8 {
 /// Eight octets that nobody can know who does not receive there (§8.2.1): SipHash-2-4 of a counter under a
 /// key only this has. Told from random ones by nobody, so each is guessed with a chance of 2^-64.
 pub fn challenge(c: *const Connection, number: u32) [8]u8 {
-    var message: [4]u8 = undefined;
-    std.mem.writeInt(u32, &message, number, .little);
     var out: [8]u8 = undefined;
-    std.crypto.auth.siphash.SipHash64(2, 4).create(&out, &message, &c.challenge_key);
+    burn.run(burn.challenge_burn, void, challengeBody, .{ &out, number, &c.challenge_key });
     return out;
 }
 
+fn challengeBody(out: *[8]u8, number: u32, key: *const [16]u8) void {
+    var message: [4]u8 = undefined;
+    std.mem.writeInt(u32, &message, number, .little);
+    std.crypto.auth.siphash.SipHash64(2, 4).create(out, &message, key);
+}
+
 /// The key of `challenge`, from the seed of the connection.
-pub fn challengeKey(seed: *const [32]u8) [16]u8 {
-    var out: [16]u8 = undefined;
-    std.crypto.auth.siphash.SipHash128(2, 4).create(&out, seed[16..], seed[0..16]);
-    return out;
+pub fn makeKey(out: *[16]u8, seed: *const [32]u8) void {
+    burn.run(burn.challenge_burn, void, keyBody, .{ out, seed });
+}
+
+fn keyBody(out: *[16]u8, seed: *const [32]u8) void {
+    std.crypto.auth.siphash.SipHash128(2, 4).create(out, seed[16..], seed[0..16]);
 }
 
 /// The peer has retired connection IDs of its own, or given others. `before` was in use until then.

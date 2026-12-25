@@ -493,7 +493,7 @@ pub const Connection = struct {
             .streams = .init(o.pool, side, cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
             .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
-            .challenge_key = paths.challengeKey(o.seed),
+            .challenge_key = undefined,
             .moves_from = o.now,
             .largest = cfg.max_datagram,
             .local_cid = o.local_cid,
@@ -510,6 +510,7 @@ pub const Connection = struct {
             .spin = o.seed[16] & 1 != 0,
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
+        paths.makeKey(&c.challenge_key, o.seed);
         errdefer c.release();
         c.token = try c.gpa.dupe(u8, o.token);
 
@@ -587,6 +588,7 @@ pub const Connection = struct {
     }
 
     fn release(c: *Connection) void {
+        std.crypto.secureZero(u8, &c.challenge_key);
         c.streams.deinit();
         c.releaseTls();
         if (c.peer_params) |p| c.gpa.destroy(p);
