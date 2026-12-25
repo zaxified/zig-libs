@@ -87,9 +87,15 @@ deployment, not a hope.
 `mcp.Server` is not internally synchronized and `http.Server` serves from
 several connection threads. Inject `Transport.lock` (a `Lock` seam, same shape
 as `jwt.Lock`, with the `std.Io.Mutex` example there) to serialize `handleMessage`,
-or run the server single-threaded. The lock is held while a tool runs and while an SSE
-stream's messages are written to the socket, so never a spinlock. Body reads and the
-framing of a JSON response happen outside it.
+or run the server single-threaded. The lock is held while a tool runs, so never a
+spinlock. Nothing is read from or written to a client under it: a client that does not
+read keeps its own request waiting, not the others.
+
+A running tool's progress is written by a task of its own (on the server's `Io`, started
+by the first message), at most `listen_queue_bytes` (64 KiB) of it waiting: progress that a
+slow client has no room for is left out, the response never is. Over HTTP/3 or a stream
+you serve yourself, set `Transport.stream_io`; without it progress arrives together with
+the response.
 
 - **Role:** server. **Platform:** any. **Deps:** `router`,
   `http`, `mcp`, `clock`.

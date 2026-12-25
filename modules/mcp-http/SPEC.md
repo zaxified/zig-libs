@@ -130,6 +130,14 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   transport lock (the watch fired before any call was in flight to cancel) never runs it, and a disconnect that
   beats the call's registration inside `mcp` is kept (`cancelInflightSticky`) and cancels the call at once. Over a
   socket only; socket-free there is no peer to watch.
+- **No write to a peer under `Transport.lock` (2026-12-25).** `mcp` writes into memory (`SseAdapter`), and the
+  request's thread puts it on the response after the release. While a tool runs, a `Feeder` task writes its progress: the
+  lock stays with the tool, the wait for the client with the feeder. Giving the lock up around each write was the other
+  way, refused because a handler would then run interleaved with others at every progress report. Waiting progress is
+  bounded by `listen_queue_bytes` and left out past it (a client that is behind needs the newest state, and the count only
+  has to grow); requests to the client and the response are the application's output and are kept whole. A listen is
+  registered under the lock and acknowledged after it; what is sent in between waits in `Held.early`. Tests:
+  `src/lock_test.zig`, every such path with a client that does not read, over HTTP/1.1 and with an HTTP/2 window of zero.
 - **`subscriptions/listen` held open (`Transport.listens`).** With `mcp.Server.push` on, `mcp`
   acknowledges a listen and keeps it open. With a `Listens` registry the POST then stays open on an
   `http.Server.Hold`: the listen gets a private peer handle, is registered under it in the same
