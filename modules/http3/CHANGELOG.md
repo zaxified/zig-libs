@@ -9,6 +9,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
   by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only
   a session or the server compiles neither the client nor these.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Client` (content, life of connections, discovery), and what
+  they found in it before any release: a connection attempt in the way of the next address at the limit of connections, a
+  request that waited for ever for a place, the reason given for a request cut by the end of its connection, one
+  unsendable request that marked its server as broken. Addresses without a route are skipped at once.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the transport over a connection of `quic` moved to `carrier.zig`,
   unchanged, so that a client can share it.
 - **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,

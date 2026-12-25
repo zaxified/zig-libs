@@ -31,6 +31,7 @@ const Driver = struct {
 
     pub fn connect(d: *Driver, place: *Pool.Place, address: Address) pool.ConnectError!void {
         const e = d.engine;
+        if (!routed(e.io, &address)) return error.Unreachable;
         var tls = e.tls;
         // The origin, also when it is an alternative that is connected to (RFC 7838 section 2.1).
         tls.host = .{ .explicit = place.origin.route.name() };
@@ -41,6 +42,18 @@ const Driver = struct {
             error.EntropyUnavailable => error.EntropyUnavailable,
             error.AddressFamilyUnsupported, error.InvalidConfig, error.AddressInUse => error.Unreachable,
         };
+    }
+
+    /// False: this machine has no way there, IPv6 addresses above all where it has none. A datagram to it would vanish
+    /// without a word, and the next address would have to wait. Connecting a socket for datagrams sends nothing.
+    fn routed(io: Io, address: *const Address) bool {
+        const s = address.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| return switch (err) {
+            error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown, error.AddressUnavailable, error.AddressFamilyUnsupported, error.AccessDenied => false,
+            // That is no word about the address.
+            else => true,
+        };
+        s.close(io);
+        return true;
     }
 
     pub fn now(d: *Driver) u64 {
@@ -104,6 +117,7 @@ const App = struct {
 
 pub const Engine = struct {
     gpa: Allocator,
+    io: Io,
     apps: []App,
     config: quic.connection.Config,
     /// What every connection starts with, but for the name.
@@ -116,6 +130,7 @@ pub const Engine = struct {
         const n = &o.connections;
         e.* = .{
             .gpa = gpa,
+            .io = io,
             .apps = try gpa.alloc(App, o.workers),
             .config = .{
                 .idle_timeout_ms = n.silence_ms,
@@ -163,7 +178,13 @@ pub const Engine = struct {
     fn listen(e: *Engine, io: Io, address: Address, ip6_only: ?bool, o: *const client.Options) quicio.InitError!void {
         return e.group.init(e.gpa, io, e.apps, .{
             .address = address,
-            .endpoint = .{ .connection = &e.config, .server = false, .max_connections = o.connections.max, .unix_at_zero = 0 },
+            .endpoint = .{
+                .connection = &e.config,
+                .server = false,
+                // A connection that was closed keeps its place there for a moment, in which it answers what still comes.
+                .max_connections = @min(2 *| o.connections.max +| 64, 1 << 24),
+                .unix_at_zero = 0,
+            },
             .shared_port = false,
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,

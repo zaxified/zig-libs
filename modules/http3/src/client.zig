@@ -599,7 +599,12 @@ const Trip = struct {
         defer x.release();
         while (x.stage != .sent) {
             if (x.failure) |err| {
-                if (falls_back) t.broke(x);
+                switch (err) {
+                    error.OutOfMemory => return err,
+                    // Of this request; the alternative is as good as before.
+                    error.InvalidHeader, error.HeadTooLarge => {},
+                    else => if (falls_back) t.broke(x),
+                }
                 return .{ .elsewhere = err };
             }
             if (x.wants_addresses) {

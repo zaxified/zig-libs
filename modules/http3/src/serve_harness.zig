@@ -10,6 +10,7 @@ const quicio = @import("quicio");
 const qpack = @import("qpack");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const tlsresume = @import("tlsresume");
 const testkit = @import("testkit");
 const serve = @import("serve.zig");
 const server = @import("server.zig");
@@ -46,6 +47,27 @@ pub const client_tls: tlsclient.quic.Options = .{
     // The driver fills them in.
     .realtime_now = undefined,
     .entropy = undefined,
+};
+
+/// The keys of tickets, as somebody who runs a server has them.
+pub const Tickets = struct {
+    ring: tlsresume.stek.DefaultRing,
+    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
+    tickets: tlsserver.Tickets,
+    tls: tlsserver.Config,
+
+    pub fn init(t: *Tickets) !void {
+        var secret: [32]u8 = undefined;
+        try io.randomSecure(&secret);
+        t.* = .{ .ring = .init(), .stek = .{ .ring = &t.ring }, .tickets = undefined, .tls = server_tls };
+        t.ring.rotate(1, &secret, std.Io.Clock.real.now(io).toSeconds());
+        t.tickets = .{ .ticketer = t.stek.ticketer(), .clock = .{ .now_ms = milliseconds } };
+        t.tls.tickets = &t.tickets;
+    }
+
+    fn milliseconds(_: ?*anyopaque) i64 {
+        return std.Io.Clock.real.now(io).toMilliseconds();
+    }
 };
 
 /// `init`, `start` and the address; a skip where there is no loopback.

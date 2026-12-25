@@ -65,7 +65,7 @@ pub const Site = struct {
         if (is(path, "/echo-head")) {
             try rw.setHeader("content-type", "text/plain");
             const w = rw.writer();
-            try w.print("{s} {s} {s}\n", .{ req.method_token, req.path, @tagName(req.protocol) });
+            try w.print("{s} {s} {s}\n", .{ req.method_token, req.target, @tagName(req.protocol) });
             var it = req.iterateHeaders();
             while (it.next()) |f| try w.print("{s}: {s}\n", .{ f.name, f.value });
             return;
@@ -240,9 +240,11 @@ pub const Script = struct {
     connections: std.atomic.Value(u32) = .init(0),
     /// PINGs and the like: what came at all.
     came: std.atomic.Value(u32) = .init(0),
-    /// Resets of requests, and the last code.
+    /// Requests the client let go of, and the last code.
     resets: std.atomic.Value(u32) = .init(0),
     reset_code: std.atomic.Value(u64) = .init(0),
+    /// Answers the client has whole.
+    delivered: std.atomic.Value(u32) = .init(0),
     /// It stands still: it neither reads nor answers.
     frozen: std.atomic.Value(bool) = .init(false),
     tls: tlsserver.Config = undefined,
@@ -310,7 +312,7 @@ pub const Script = struct {
                             fields.deinit(gpa);
                             s.on(p, x.id, s.requests.fetchAdd(1, .acq_rel));
                         },
-                        .reset => |x| {
+                        .reset, .stopped => |x| {
                             s.reset_code.store(x.code, .release);
                             _ = s.resets.fetchAdd(1, .acq_rel);
                         },
@@ -322,6 +324,7 @@ pub const Script = struct {
                             var fields = x.fields;
                             fields.deinit(gpa);
                         },
+                        .delivered => _ = s.delivered.fetchAdd(1, .acq_rel),
                         .closed => p.closed = true,
                         else => {},
                     }

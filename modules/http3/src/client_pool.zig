@@ -240,6 +240,7 @@ pub fn Pool(comptime E: type) type {
             o.at = 0;
             o.asked = null;
             o.next_dial = null;
+            o.last_error = error.ConnectFailed;
             while (o.waiting.pop()) |x| {
                 x.origin = null;
                 giveBack(x, err);
@@ -282,7 +283,8 @@ pub fn Pool(comptime E: type) type {
                         o.last_error = error.ConnectFailed;
                         continue;
                     },
-                    error.TooMany => return p.stall(o),
+                    // More than were counted here: those that are closed and still answer their server.
+                    error.TooMany => return p.giveUp(o, error.ConnectFailed),
                     error.Closing => return p.giveUp(o, error.ConnectionClosed),
                     error.OutOfMemory => return p.giveUp(o, error.OutOfMemory),
                     error.EntropyUnavailable => return p.giveUp(o, error.EntropyUnavailable),
@@ -330,6 +332,11 @@ pub fn Pool(comptime E: type) type {
                 if (pl.retired) return;
                 if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
             }
+            // Else its own attempt at an address that does not answer is in the way of the next one.
+            if (oldest == null) for (p.places.items) |pl| if (pl.origin == o and !pl.up) {
+                oldest = pl;
+                break;
+            };
             if (oldest) |pl| {
                 retire(pl);
                 pl.link.wake();
@@ -358,6 +365,7 @@ pub fn Pool(comptime E: type) type {
                 o.count = 0;
                 o.at = 0;
                 o.next_dial = null;
+                o.last_error = error.ConnectFailed;
                 tell(o, .connected);
             } else pl.retired = true;
             // After `tell`: who gave up before that has said by now that it does not work.
@@ -380,7 +388,8 @@ pub fn Pool(comptime E: type) type {
             var hopeless = false;
             if (!pl.up) {
                 o.dialing -= 1;
-                o.last_error = err;
+                // Somebody who is not who he should be says more than another address where nobody is.
+                if (o.last_error != error.TlsFailed) o.last_error = err;
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
                 o.fruitless = if (pl.served or pl.finished) 0 else o.fruitless + 1;
@@ -447,7 +456,7 @@ pub fn Pool(comptime E: type) type {
                     any = p.step(pl, x, now) or any;
                 }
                 if (any) continue;
-                if (pl.up and pl.streams.items.len == 0 and !pl.finished and
+                if (pl.streams.items.len == 0 and !pl.finished and (pl.up or pl.retired) and
                     (pl.retired or now >= pl.idle_since +| p.settings.idle))
                 {
                     retire(pl);
@@ -555,7 +564,11 @@ pub fn Pool(comptime E: type) type {
             if (pl.cause != null) return;
             const i = std.mem.findScalar(*Exchange, pl.streams.items, x) orelse return;
             _ = pl.streams.swapRemove(i);
-            if (pl.streams.items.len == 0) pl.idle_since = p.engine.now();
+            if (pl.streams.items.len == 0) {
+                pl.idle_since = p.engine.now();
+                // Somebody else waits for its place.
+                if (p.stalled and pl.origin.waiting.items.len == 0) retire(pl);
+            }
             x.place = null;
             x.letGo();
         }
@@ -615,6 +628,8 @@ pub fn Pool(comptime E: type) type {
                 },
                 .read_abandoned => |s| if (find(pl, s.id)) |x| p.abort(pl, x, error.ReadFailed),
                 .reset, .failed => |s| if (find(pl, s.id)) |x| {
+                    // Cut by the end of the connection. `.closed` comes next, and says why.
+                    if (event == .failed and s.code == code.request_cancelled and pl.h3.closed != null) return;
                     x.acquire();
                     if (s.code == code.request_rejected) x.unprocessed = true;
                     x.fail(switch (s.code) {

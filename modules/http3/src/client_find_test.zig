@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+
+//! `Client` that finds out by `Alt-Svc` who has HTTP/3, over loopback: a server over TCP that says so, and what is
+//! there when one goes and looks.
+
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http");
+const tlsserver = @import("tlsserver");
+const transport = @import("transport.zig");
+const serve = @import("serve.zig");
+const client = @import("client.zig");
+const h = @import("serve_harness.zig");
+const ch = @import("client_harness.zig");
+const Script = ch.Script;
+
+const io = testing.io;
+const gpa = testing.allocator;
+const Io = std.Io;
+
+/// The origin, over TCP, with whatever `alt-svc` a test wants; and the client.
+const Origin = struct {
+    handler: http.Server.Handler = answer,
+    alt_buf: [128]u8 = undefined,
+    alt: []const u8 = "",
+    tls: tlsserver.Config = undefined,
+    server: http.Server = undefined,
+    thread: std.Thread = undefined,
+    tcp: http.Client = undefined,
+    h3: client.Client = undefined,
+    http: http.Client = undefined,
+    url_buf: [128]u8 = undefined,
+
+    /// Which protocol it was, and `alt-used` if it is there.
+    fn answer(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+        if (req.context) |ctx| {
+            const o: *Origin = @ptrCast(@alignCast(ctx));
+            if (o.alt.len != 0) try rw.setHeader("alt-svc", o.alt);
+        }
+        var body: [64]u8 = undefined;
+        const n = try req.reader().readSliceShort(&body);
+        try rw.writer().print("{t} {s} {s}", .{ req.protocol, body[0..n], req.header("alt-used") orelse "-" });
+    }
+
+    /// In place.
+    fn init(o: *Origin, options: client.Options, tcp: http.Client.Options, outer: http.Client.Options) !void {
+        o.* = .{ .tls = h.server_tls };
+        o.tls.alpn_protocols = &.{ "h2", "http/1.1" };
+        o.server = .init(io, gpa, .{ .handler = answer, .context = o, .addr = "127.0.0.1", .port = 0, .tls = .{ .config = &o.tls } });
+        errdefer o.server.deinit();
+        o.server.bind() catch |err| return @import("testkit").loopbackSkip("no loopback: {t}", .{err});
+        o.thread = try std.Thread.spawn(.{}, run, .{&o.server});
+        errdefer o.stopServer();
+        var inner = tcp;
+        inner.tls = .{ .verify = .insecure_no_verify };
+        o.tcp = .init(io, gpa, inner);
+        errdefer o.tcp.deinit();
+        var c = options;
+        c.mode = .{ .discover = &o.tcp };
+        try o.h3.init(gpa, options_io, c);
+        o.http = .init(io, gpa, ch.Rig.with(outer, &o.h3));
+    }
+
+    /// Of the client under test.
+    var options_io: Io = testing.io;
+
+    fn run(s: *http.Server) void {
+        s.serve() catch |err| std.debug.print("tcp: {t}\n", .{err});
+    }
+
+    fn stopServer(o: *Origin) void {
+        o.server.shutdown();
+        o.thread.join();
+    }
+
+    fn deinit(o: *Origin) void {
+        o.http.deinit();
+        o.h3.deinit();
+        o.tcp.deinit();
+        o.stopServer();
+        o.server.deinit();
+    }
+
+    fn says(o: *Origin, comptime format: []const u8, args: anytype) void {
+        o.alt = std.mem.print(&o.alt_buf, format, args) catch unreachable;
+    }
+
+    fn url(o: *Origin, host: []const u8) []const u8 {
+        return std.mem.print(&o.url_buf, "https://{s}:{d}/", .{ host, o.server.boundAddress().getPort() }) catch unreachable;
+    }
+
+    fn expect(o: *Origin, want: []const u8) !void {
+        return o.expectWith(.get, "localhost", .{}, want);
+    }
+
+    fn expectWith(o: *Origin, method: http.Method, host: []const u8, options: http.Client.RequestOptions, want: []const u8) !void {
+        var res = try o.http.request(method, o.url(host), options);
+        defer res.deinit();
+        const got = try res.readAllAlloc(gpa, 1000);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+};
+
+/// Of tests that must not go over TCP because this machine is slow.
+const patient: client.Options = blk: {
+    var o = ch.plain;
+    o.discovery.fallback_ms = 20_000;
+    break :blk o;
+};
+
+/// Of tests in which nobody answers.
+const hasty: client.Options = blk: {
+    var o = ch.plain;
+    o.discovery.fallback_ms = 30;
+    break :blk o;
+};
+
+test "the first answer comes over TCP and says where HTTP/3 is; the next one comes from there, until it is taken back" {
+    for ([_]?http.Client.Http2{ null, .alpn() }) |http2| {
+        var o: Origin = undefined;
+        try o.init(patient, .{ .http2 = http2 }, .{});
+        defer o.deinit();
+        var s: serve.Server = undefined;
+        try h.begin(&s, gpa, h.plain(Origin.answer, &o));
+        defer s.deinit();
+        const port = s.address().getPort();
+        const first = if (http2 == null) "h1  -" else "h2  -";
+        try o.expect(first);
+        o.says("h2=\":1\", h3=\":{d}\"; ma=60", .{port});
+        try o.expect(first);
+        var buf: [64]u8 = undefined;
+        const over_h3 = try std.mem.print(&buf, "h3  localhost:{d}", .{port});
+        try o.expect(over_h3);
+        try o.expect(over_h3);
+        try testing.expectEqual(1, o.h3.stats().connections_opened);
+        try testing.expectEqual(2, o.h3.stats().answered);
+        // What comes over HTTP/3 has a say, too.
+        o.says("clear", .{});
+        try o.expect(over_h3);
+        try o.expect(first);
+        try testing.expectEqual(0, o.h3.stats().fallbacks);
+
+        // Somebody else may know it as well.
+        o.says("h3=\":{d}\"", .{port});
+        o.h3.learn(try .parse(o.url("LOCALHOST")), o.alt);
+        try o.expect(over_h3);
+        // Another name is another origin.
+        try o.expectWith(.get, "127.0.0.1", .{}, first);
+    }
+}
+
+test "nobody answers over UDP: the request goes over TCP, and the next ones do not try again" {
+    var o: Origin = undefined;
+    try o.init(hasty, .{}, .{});
+    defer o.deinit();
+    var deaf = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+    defer deaf.close(io);
+    o.says("h3=\":{d}\"", .{deaf.address.getPort()});
+    try o.expect("h1  -");
+    // A body that is read once is still there for TCP.
+    var source: Io.Reader = .fixed("body");
+    try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "h1 body -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    for (0..3) |_| try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try testing.expectEqual(0, o.h3.stats().connections_opened);
+}
+
+test "a connection that comes late is used from then on" {
+    var o: Origin = undefined;
+    try o.init(hasty, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "200", "late, but there");
+        }
+    }.on);
+    defer s.deinit();
+    s.frozen.store(true, .release);
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    s.frozen.store(false, .release);
+    try h.wait(&o, struct {
+        fn f(x: *Origin) bool {
+            return x.h3.stats().connections_opened == 1;
+        }
+    }.f);
+    // The word that it works comes right behind that count.
+    try h.wait(&o, struct {
+        fn f(x: *Origin) bool {
+            return x.h3.known.get("localhost", x.server.boundAddress().getPort(), 0) != null;
+        }
+    }.f);
+    try o.expect("late, but there");
+}
+
+test "a request that HTTP/3 cannot carry goes over TCP, and is no word against the server" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, h.plain(Origin.answer, null));
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.h3.learn(try .parse(o.url("localhost")), blk: {
+        o.says("h3=\":{d}\"", .{port});
+        break :blk o.alt;
+    });
+    var buf: [64]u8 = undefined;
+    const over_h3 = try std.mem.print(&buf, "h3  localhost:{d}", .{port});
+    try o.expect(over_h3);
+    // More than the server's SETTINGS allow.
+    const long: [20_000]u8 = @splat('x');
+    if (o.http.request(.get, o.url("localhost"), .{ .headers = &.{.{ .name = "x-long", .value = &long }} })) |got| {
+        var res = got;
+        defer res.deinit();
+        try testing.expect(res.proto() != .http3);
+    } else |_| {}
+    try testing.expectEqual(1, s.stats().requests);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try o.expect(over_h3);
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
+}
+
+test "an alternative that cannot show to be the origin gets no request" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, h.plain(Origin.answer, null));
+    defer s.deinit();
+    // It is "localhost" and can prove that. That is not what counts for who asks for 127.0.0.1.
+    o.says("h3=\"localhost:{d}\"", .{s.address().getPort()});
+    try o.expectWith(.get, "127.0.0.1", .{}, "h1  -");
+    try o.expectWith(.get, "127.0.0.1", .{}, "h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try testing.expectEqual(0, s.stats().requests);
+    try testing.expectEqual(0, o.h3.stats().connections_opened);
+}
+
+/// `testing.io`, with a count of the names that are looked up.
+const Watched = struct {
+    vtable: Io.VTable,
+    var asked: std.atomic.Value(u32) = .init(0);
+    var real: *const Io.VTable = undefined;
+
+    fn init(w: *Watched) Io {
+        real = io.vtable;
+        w.vtable = io.vtable.*;
+        w.vtable.netLookup = lookup;
+        asked.store(0, .release);
+        return .{ .userdata = io.userdata, .vtable = &w.vtable };
+    }
+
+    fn lookup(ctx: ?*anyopaque, name: Io.net.HostName, results: *Io.Queue(Io.net.HostName.LookupResult), o: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+        _ = asked.fetchAdd(1, .acq_rel);
+        return real.netLookup(ctx, name, results, o);
+    }
+};
+
+test "the filter of destinations has a word about the alternative, before its name is looked up" {
+    const Filter = struct {
+        refuse: bool,
+        asked: u32 = 0,
+        host: [32]u8 = undefined,
+        len: usize = 0,
+        port: u16 = 0,
+
+        fn allow(ctx: ?*anyopaque, from: http.Url, to: http.Url) bool {
+            const f: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (from.port == to.port) return true;
+            f.asked += 1;
+            f.port = to.port;
+            f.len = to.host.len;
+            @memcpy(f.host[0..f.len], to.host);
+            return !f.refuse;
+        }
+    };
+    var watched: Watched = undefined;
+    Origin.options_io = watched.init();
+    defer Origin.options_io = io;
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, h.plain(Origin.answer, null));
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.says("h3=\"localhost:{d}\"", .{port});
+    var no: Filter = .{ .refuse = true };
+    const options: http.Client.RequestOptions = .{ .redirect_filter = .{ .ctx = &no, .allow = Filter.allow } };
+    for (0..3) |_| try o.expectWith(.get, "localhost", options, "h1  -");
+    try testing.expectEqual(2, no.asked);
+    try testing.expectEqualStrings("localhost", no.host[0..no.len]);
+    try testing.expectEqual(port, no.port);
+    // Not a trace of it: no question for the name, no connection. It is a no of this caller, not a failure.
+    try testing.expectEqual(0, Watched.asked.load(.acquire));
+    try testing.expectEqual(0, o.h3.stats().fallbacks);
+    try testing.expectEqual(0, s.stats().connections_opened);
+
+    var yes: Filter = .{ .refuse = false };
+    var buf: [64]u8 = undefined;
+    try o.expectWith(.get, "localhost", .{ .redirect_filter = .{ .ctx = &yes, .allow = Filter.allow } }, try std.mem.print(&buf, "h3  localhost:{d}", .{port}));
+    try testing.expectEqual(1, Watched.asked.load(.acquire));
+}
+
+test "421 from the alternative: it is forgotten, and the origin is asked if the body can be sent again" {
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "421", "not me");
+        }
+    }.on);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    try o.expectWith(.post, "localhost", .{ .body = "again" }, "h1 again -");
+    try testing.expectEqual(1, s.requests.load(.acquire));
+    // The answer over TCP named it anew. This body is gone once it was read, so the answer is the caller's.
+    var source: Io.Reader = .fixed("once");
+    try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "not me");
+    try testing.expectEqual(2, s.requests.load(.acquire));
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
+test "proxies: what goes through one goes over TCP, and never past it" {
+    var o: Origin = undefined;
+    try o.init(patient, .{ .proxy = .{ .https = "http://127.0.0.1:1", .no_proxy = "direct.localhost" } }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    try h.begin(&s, gpa, h.plain(Origin.answer, null));
+    defer s.deinit();
+    var buf: [32]u8 = undefined;
+    o.h3.learn(try .parse(o.url("www.localhost")), try std.mem.print(&buf, "h3=\":{d}\"", .{s.address().getPort()}));
+    // Nobody is at the proxy, and that is what the request finds.
+    try testing.expectError(error.ConnectFailed, o.http.request(.get, o.url("www.localhost"), .{}));
+    try testing.expectEqual(0, s.stats().connections_opened);
+    // One of the outer client that the inner one does not know of.
+    o.http.options.proxy = .{ .https = "http://127.0.0.1:1" };
+    try testing.expectError(error.BadProxy, o.http.request(.get, o.url("direct.localhost"), .{}));
+}
+
+test "a client over TCP that would go in circles, or keep cookies of its own, is refused" {
+    var tcp: http.Client = .init(io, gpa, .{});
+    defer tcp.deinit();
+    var h3: client.Client = undefined;
+    tcp.options.round_tripper = .{ .round_trip = undefined };
+    try testing.expectError(error.InvalidOptions, h3.init(gpa, io, .{ .mode = .{ .discover = &tcp } }));
+    tcp.options.round_tripper = null;
+    tcp.options.cookie_jar = .{ .ctx = undefined, .write_cookies = undefined, .store = undefined };
+    try testing.expectError(error.InvalidOptions, h3.init(gpa, io, .{ .mode = .{ .discover = &tcp } }));
+    tcp.options.cookie_jar = null;
+}

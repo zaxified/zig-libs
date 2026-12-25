@@ -7,7 +7,6 @@ const testing = std.testing;
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
-const tlsresume = @import("tlsresume");
 const workerpool = @import("workerpool");
 const serve = @import("serve.zig");
 const server = @import("server.zig");
@@ -17,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const Call = h.Call;
 const Visit = h.Visit;
 const Client = h.Client;
+const Tickets = h.Tickets;
 const Request = http.Server.Request;
 const ResponseWriter = http.Server.ResponseWriter;
 const io = h.io;
@@ -716,27 +716,6 @@ test "workers share the port, and each of them has connections" {
     try testing.expectEqual(@as(u64, 32), r.server.stats().requests);
 }
 
-/// The keys of tickets, as somebody who runs a server has them.
-const Tickets = struct {
-    ring: tlsresume.stek.DefaultRing,
-    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
-    tickets: tlsserver.Tickets,
-    tls: tlsserver.Config,
-
-    fn init(t: *Tickets) !void {
-        var secret: [32]u8 = undefined;
-        try io.randomSecure(&secret);
-        t.* = .{ .ring = .init(), .stek = .{ .ring = &t.ring }, .tickets = undefined, .tls = h.server_tls };
-        t.ring.rotate(1, &secret, std.Io.Clock.real.now(io).toSeconds());
-        t.tickets = .{ .ticketer = t.stek.ticketer(), .clock = .{ .now_ms = milliseconds } };
-        t.tls.tickets = &t.tickets;
-    }
-
-    fn milliseconds(_: ?*anyopaque) i64 {
-        return std.Io.Clock.real.now(io).toMilliseconds();
-    }
-};
-
 test "early data: safe requests are served, others get 425, and a ticket brings it once at whichever worker" {
     var t: Tickets = undefined;
     try t.init();
@@ -921,6 +900,10 @@ test "only the drivers of the engine know sockets, datagrams and the endpoint of
     // connection itself, which is its purpose, and nothing of how it is driven.
     const sources = [_]struct { name: []const u8, text: []const u8 }{
         .{ .name = "carrier.zig", .text = @embedFile("carrier.zig") },
+        .{ .name = "client.zig", .text = @embedFile("client.zig") },
+        .{ .name = "client_pool.zig", .text = @embedFile("client_pool.zig") },
+        .{ .name = "client_exchange.zig", .text = @embedFile("client_exchange.zig") },
+        .{ .name = "alt_svc.zig", .text = @embedFile("alt_svc.zig") },
         .{ .name = "serve.zig", .text = @embedFile("serve.zig") },
         .{ .name = "server.zig", .text = @embedFile("server.zig") },
         .{ .name = "session.zig", .text = @embedFile("session.zig") },
