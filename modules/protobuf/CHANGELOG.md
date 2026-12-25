@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **New (ADDITIVE):** the canonical proto3 JSON mapping, `protobuf.json`: `encode`, `encodeAlloc`, `decode`,
+  `fieldName`, `AnyType` with `wkt_any_types`, every field kind, map, `oneof` and well-known type. `Field` gained `json_name` and
+  `Info` a field of the same name (both default to `null`); an enum may declare `pb_enum_names`. Official conformance suite
+  (protobuf v36.2, recommended cases included): 1503 successes, 0 failures; against protobuf-go v1.36.12, 1109 documents with
+  20 intended differences (SPEC, *JSON mapping*).
+- **2026-12-25** — Fix: a message of about 150 fields, a third of them maps and `oneof` members, did not compile
+  ("evaluation exceeded 2000000 backwards branches"), for the wire format either. Found by the suite's own message.
 - **2026-12-23** — Fix: a map field with more than `maxInt(u32)` entries is `OutOfMemory` instead of a trap.
 - **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `wkt.Timestamp.fromUnixNanos` and `wkt.Duration.fromNanos` saturate `seconds` at the `i64` range for a nanosecond count beyond it instead of trapping on `@intCast` (Debug / ReleaseSafe) or invoking undefined behaviour (ReleaseFast); the result then fails `isValid`. Test: `wkt.test.sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping`. Delta mutation: see SPEC.
 

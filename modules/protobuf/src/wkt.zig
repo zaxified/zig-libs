@@ -6,9 +6,10 @@
 //! byte-compatible with every other implementation (checked against the
 //! reference's own `timestamp_pb2`, `struct_pb2`, … in `wkt_test.zig`).
 //!
-//! The JSON mappings these types are best known for (RFC 3339 timestamps,
-//! `"1.5s"` durations, `Struct` as a JSON object) are not here: they belong to
-//! the canonical JSON mapping, which this module does not implement (SPEC.md).
+//! The JSON forms these types are best known for (RFC 3339 timestamps,
+//! `"1.5s"` durations, `Struct` as a JSON object) are in `json.zig`, which
+//! recognises the types of this file by identity: a message of your own with
+//! the same fields is an ordinary message in JSON.
 
 const std = @import("std");
 const schema = @import("schema.zig");
@@ -160,8 +161,12 @@ pub const Any = struct {
     }
 };
 
-/// `google.protobuf.NullValue`.
-pub const NullValue = enum(i32) { null_value = 0, _ };
+/// `google.protobuf.NullValue`: `null` in JSON.
+pub const NullValue = enum(i32) {
+    null_value = 0,
+    _,
+    pub const pb_enum_names = .{ .null_value = "NULL_VALUE" };
+};
 
 /// `google.protobuf.Struct`: a JSON object — `map<string, Value> fields = 1`.
 pub const Struct = struct {

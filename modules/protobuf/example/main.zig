@@ -4,7 +4,8 @@
 //! nested submessage and a repeated field) as a plain Zig struct, encode it
 //! to wire bytes, decode those bytes back, and reject a truncated frame the
 //! way a real receiver must — by name, not by falling through to a generic
-//! failure.
+//! failure. The same request then arrives as JSON, as an HTTP gateway in front
+//! of a gRPC service gets it.
 //!
 //! This is an example in the gate sense — it is built by
 //! `zig build check-examples` against the PUBLISHED module (`deps` only, no
@@ -92,4 +93,36 @@ pub fn main() !void {
         error.UnknownField => std.debug.print("strict receiver rejected an undeclared field\n", .{}),
         else => return err,
     };
+
+    try gateway(gpa,
+        \\{"customerId": 4711, "tags": ["rush"], "shipTo": {"city": "Brno", "zip": "60200"}}
+    );
+    try gateway(gpa,
+        \\{"customerId": "many"}
+    );
+}
+
+/// One POST through a gRPC gateway: the JSON body becomes the wire bytes the
+/// service takes, and its wire answer JSON again. A bad body is the client's
+/// error (HTTP 400), with the place it is in.
+fn gateway(gpa: std.mem.Allocator, body: []const u8) !void {
+    const json = protobuf.json;
+    var where: json.Diagnostics = .{};
+    var request = json.decode(CreateOrderRequest, gpa, body, .{ .diagnostics = &where }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            std.debug.print("400: {t} at byte {d}, field {s}\n", .{ err, where.offset, where.field });
+            return;
+        },
+    };
+    defer request.deinit();
+    const to_service = try protobuf.encodeAlloc(gpa, request.value, .{});
+    defer gpa.free(to_service);
+
+    // The service would answer with a message of its own; here it echoes.
+    var answer = try protobuf.decode(CreateOrderRequest, gpa, to_service, .{});
+    defer answer.deinit();
+    const text = try json.encodeAlloc(gpa, answer.value, .{ .unset = .unpopulated });
+    defer gpa.free(text);
+    std.debug.print("200: {s}\n", .{text});
 }

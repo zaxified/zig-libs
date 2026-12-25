@@ -449,7 +449,7 @@ fn varintOf(comptime kind: Kind, comptime E: type, elem: E) u64 {
 /// proto3 language guide ("Default Field Values") says "If a float or double
 /// value is set to +0 it will not be serialized, but -0 is considered distinct
 /// and will be serialized", and `-0.0 == 0` in IEEE 754 would drop it.
-fn isDefault(comptime kind: Kind, comptime E: type, elem: E) bool {
+pub fn isDefault(comptime kind: Kind, comptime E: type, elem: E) bool {
     return switch (kind) {
         .string, .bytes => elem.len == 0,
         .bool => !elem,
