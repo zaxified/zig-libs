@@ -33,6 +33,7 @@ const jsontext = @import("jsontext");
 const testkit = @import("testkit");
 const http = @import("http");
 const datefmt = @import("datefmt");
+const keycodec = @import("keycodec");
 const router = @import("router");
 const jws = @import("jws.zig");
 const x509 = @import("x509.zig");
@@ -951,7 +952,8 @@ fn parseRenewalInfo(gpa: Allocator, body: []const u8) Error!RenewalInfo {
     defer parsed.deinit();
     const start = parseRfc3339(parsed.value.suggestedWindow.start) orelse return error.MalformedResponse;
     const end = parseRfc3339(parsed.value.suggestedWindow.end) orelse return error.MalformedResponse;
-    if (end < start) return error.MalformedResponse;
+    // RFC 9773 §4.2: the end MUST be after the start.
+    if (end <= start) return error.MalformedResponse;
     const url: ?[]u8 = if (parsed.value.explanationURL) |u| try gpa.dupe(u8, u) else null;
     return .{ .window_start = start, .window_end = end, .explanation_url = url, .retry_after_s = null };
 }
@@ -1420,16 +1422,35 @@ pub fn downloadChain(c: *Client, order: *const Order, preferred_chain: ?[]const 
             }
         }
     }
-    // The label is a literal well under `max_pem_label_len`, so `LabelTooLong`
-    // cannot occur here; mapping it to 0 keeps the branch fail-closed anyway
-    // rather than widening `Error` with a variant no caller can trigger.
-    const chain_blocks = x509.pemBlockCount("CERTIFICATE", pem) catch 0;
-    if (chain_blocks == 0 or chain_blocks > max_chain_certs) return error.MalformedResponse;
-    const not_after = x509.certNotAfter(c.gpa, pem) catch |err| switch (err) {
+    const chain_pem = try certificateBlocks(c.gpa, pem);
+    errdefer c.gpa.free(chain_pem);
+    const not_after = x509.certNotAfter(c.gpa, chain_pem) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
     };
-    return .{ .chain_pem = try c.gpa.dupe(u8, pem), .not_after = not_after };
+    return .{ .chain_pem = chain_pem, .not_after = not_after };
+}
+
+/// The `CERTIFICATE` blocks of a downloaded chain, each as it was written with
+/// its line ending; whatever else the CA put around them is dropped (the chain
+/// is stored and served as it is). No certificate, more than
+/// `max_chain_certs`, or a block without its END line is `MalformedResponse`.
+fn certificateBlocks(gpa: Allocator, text: []const u8) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var count: usize = 0;
+    var it: keycodec.pem.Iterator = .init(text);
+    while (it.next() catch return error.MalformedResponse) |block| {
+        if (!std.mem.eql(u8, block.label, "CERTIFICATE")) continue;
+        if (count == max_chain_certs) return error.MalformedResponse;
+        count += 1;
+        const start = @intFromPtr(block.label.ptr) - @intFromPtr(text.ptr) - "-----BEGIN ".len;
+        try out.appendSlice(gpa, text[start..it.pos]);
+        const rest = text[it.pos..];
+        try out.appendSlice(gpa, if (std.mem.startsWith(u8, rest, "\r\n")) "\r\n" else "\n");
+    }
+    if (count == 0) return error.MalformedResponse;
+    return out.toOwnedSlice(gpa);
 }
 
 /// Whether the issuer of the LAST certificate in `chain_pem` has the common
@@ -3539,6 +3560,9 @@ const MockCa = struct {
     alt_link_count: u32 = 1,
     /// The default chain is served this many times over (2 certificates each).
     chain_copies: u32 = 1,
+    /// Text a sloppy CA wraps around the certificates of its chain answer.
+    chain_head: []const u8 = "",
+    chain_tail: []const u8 = "",
     /// The `Accept` header of the last verified POST (`last_accept_seen` = present at all).
     last_accept: [64]u8 = undefined,
     last_accept_len: usize = 0,
@@ -4282,7 +4306,9 @@ fn mcCert(ctx: *router.Ctx) anyerror!void {
         try ctx.res.writeAll(chain);
         return;
     }
+    try ctx.res.writeAll(m.chain_head);
     for (0..m.chain_copies) |_| try ctx.res.writeAll(x509.test_cert_pem ++ x509.test_root_cert_pem);
+    try ctx.res.writeAll(m.chain_tail);
 }
 
 /// The alternate chain: the leaf alone, so its topmost certificate's issuer
@@ -5573,6 +5599,39 @@ test "W1: RFC 3339 formatting of order validity" {
 /// extension our own `csrDer` never writes.
 const openssl_csr_hex = "308201273081ce020100302e3119301706035504030c1061636d652d706f632e6578616d706c653111300f060355040a0c08536f6d65204f72673059301306072a8648ce3d020106082a8648ce3d03010703420004f45aeeb349ed660135e274eacec814bbd7eb0a10ae13397b6a1d1a99fa64ee8b9ddabd6aedf91d8a236927a8c0c97936275d3b418c099475f5b7f74cb71f6145a03e303c06092a864886f70d01090e312f302d301b0603551d1104143012821061636d652d706f632e6578616d706c65300e0603551d0f0101ff040403020780300a06082a8648ce3d04030203480030450220059138aafbecafdea2f5b7e4ad1a0965de0ece3d889f030e16e2d1ed7eb350330221009a67d5861e830daeb12d246451aeb31db28959273aece3bcd18b51d35d5f5dfb";
 
+test "the chain keeps only the certificate blocks of the CA's answer" {
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    var c = try w1Client(&lab, &zone, 76, &account_key);
+    defer c.deinit();
+    lab.mock.chain_head = "subject=example.org\n-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+    lab.mock.chain_tail = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n<html>bye</html>\n";
+
+    var csr: [openssl_csr_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&csr, openssl_csr_hex);
+    var chain = try c.obtainWithCsr(&csr, .{});
+    defer chain.deinit(testing.allocator);
+    try testing.expectEqualStrings(x509.test_cert_pem ++ x509.test_root_cert_pem, chain.chain_pem);
+}
+
+test "certificateBlocks: line endings, a missing final newline, the count limit" {
+    const gpa = testing.allocator;
+    const a = "-----BEGIN CERTIFICATE-----\r\nAAAA\r\n-----END CERTIFICATE-----";
+    const got = try certificateBlocks(gpa, a ++ "\r\n\r\n" ++ a);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(a ++ "\r\n" ++ a ++ "\n", got);
+    try testing.expectError(error.MalformedResponse, certificateBlocks(gpa, "no certificate here"));
+    try testing.expectError(error.MalformedResponse, certificateBlocks(gpa, a ++ "\n-----BEGIN CERTIFICATE-----\nAAAA\n"));
+    const one = a ++ "\n";
+    const ten = try certificateBlocks(gpa, one ++ one ++ one ++ one ++ one ++ one ++ one ++ one ++ one ++ one);
+    gpa.free(ten);
+    try testing.expectError(error.MalformedResponse, certificateBlocks(gpa, one ++ one ++ one ++ one ++ one ++ one ++ one ++ one ++ one ++ one ++ one));
+}
+
 test "W1: obtainWithCsr issues for a foreign (openssl) CSR; a broken one is InvalidCsr" {
     var lab: Lab = undefined;
     try lab.start(false);
@@ -6056,9 +6115,11 @@ test "RenewalInfo.pickTime reaches the window's last second and never leaves it"
     try testing.expect(hit_end);
 }
 
-test "parseRenewalInfo: an empty window is fine, an inverted one is not" {
-    var ri = try parseRenewalInfo(testing.allocator, "{\"suggestedWindow\":{\"start\":\"2026-01-01T00:00:00Z\",\"end\":\"2026-01-01T00:00:00Z\"}}");
+test "parseRenewalInfo: a window whose end is not after its start is refused" {
+    // RFC 9773 §4.2: the end MUST be after the start.
+    var ri = try parseRenewalInfo(testing.allocator, "{\"suggestedWindow\":{\"start\":\"2026-01-01T00:00:00Z\",\"end\":\"2026-01-01T00:00:01Z\"}}");
     ri.deinit(testing.allocator);
+    try testing.expectError(error.MalformedResponse, parseRenewalInfo(testing.allocator, "{\"suggestedWindow\":{\"start\":\"2026-01-01T00:00:00Z\",\"end\":\"2026-01-01T00:00:00Z\"}}"));
     try testing.expectError(error.MalformedResponse, parseRenewalInfo(testing.allocator, "{\"suggestedWindow\":{\"start\":\"2026-01-01T00:00:01Z\",\"end\":\"2026-01-01T00:00:00Z\"}}"));
 }
 

@@ -1701,11 +1701,39 @@ test "ARI: an end-only change re-picks, a window past the end clamps, Retry-Afte
     try testing.expect(renewAtOf(&m) != first_pick);
 
     // A window after the certificate's end: renew an hour before it ends; Retry-After capped at a week.
-    fake.ari_window = .{ .start = day0 + 200 * day, .end = day0 + 200 * day, .retry_after_s = 8 * day };
+    fake.ari_window = .{ .start = day0 + 200 * day, .end = day0 + 200 * day + 1, .retry_after_s = 8 * day };
     f.clock.t += 60;
     const next = m.maintain();
     try testing.expectEqual(day0 + 90 * day - 3600, renewAtOf(&m));
     try testing.expectEqual(f.clock.t + 7 * day, next);
+}
+
+test "ARI: a window whose end is not after its start is no information" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{
+        .script = &.{.{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } }},
+        .ari_window = .{ .start = day0 + 10 * day, .end = day0 + 10 * day, .retry_after_s = 7200 },
+    };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(true));
+    try m.manage(a_names);
+    _ = m.maintain(); // issued
+    const own_schedule = renewAtOf(&m);
+    // Polled: the empty window leaves the schedule alone, the next poll waits
+    // as the CA asked.
+    try testing.expectEqual(f.clock.t + 7200, m.maintain());
+    try testing.expectEqual(@as(usize, 1), fake.window_calls);
+    try testing.expectEqual(own_schedule, renewAtOf(&m));
+
+    // An inverted one likewise.
+    fake.ari_window = .{ .start = day0 + 11 * day, .end = day0 + 10 * day, .retry_after_s = 7200 };
+    f.clock.t += 7200;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), fake.window_calls);
+    try testing.expectEqual(own_schedule, renewAtOf(&m));
 }
 
 test "ARI: a renewed certificate takes the CA's window again, even an unchanged one" {

@@ -997,6 +997,13 @@ fn pollAri(m: *Manager, e: *Entry, t: i64) void {
             }
             continue;
         };
+        // RFC 9773 §4.2: the end is after the start. A window that is not
+        // says nothing: a failed poll, the schedule stays.
+        if (w.end <= w.start) {
+            unsupported = false;
+            if (w.retry_after_s) |ra| retry_after = @max(retry_after orelse 0, ra);
+            continue;
+        }
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
         if (w.start != e.ari_start or w.end != e.ari_end) {
