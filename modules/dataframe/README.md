@@ -38,7 +38,8 @@ position.
   `head`/`tail`, `slice`, `char_at`, `pad` (ljust/rjust/center), `zfill`, `translate`,
   `to_integer(base)`), `contains_any` and `replace_many`. `find`/`rfind`, `find_regex` and
   `find_many` give CHARACTER offsets (polars py-2.2.0), which compose with `slice`; `bin.find` /
-  `bin.find_many` give byte offsets over `.binary`.
+  `bin.find_many` give byte offsets over `.binary`. `replace_expr` is `str.replace` /
+  `str.replace_all` with the pattern and value taken from expressions, row by row.
 - **More verbs:** `groupFilter` (pandas `groupby.filter`, polars `having`), `ngroup`,
   `joinWhere` (inequality join), `mergeOrdered`, `mergeSorted`, `pivotMany` (several
   values), `dummies` (`get_dummies`), `combineFirst`, `update`, `repeatRows`,

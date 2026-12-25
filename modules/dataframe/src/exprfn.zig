@@ -879,6 +879,37 @@ pub fn replaceMany(a: std.mem.Allocator, t: []const u8, patterns: []const []cons
     return out.items;
 }
 
+/// polars `str.replace` / `str.replace_all` with a literal pattern and value: the first
+/// `limit` (null: all) occurrences of `p`, non-overlapping. An empty `p` matches before every
+/// character and at the end. Past `max_text_result` is `error.TooLarge`.
+pub fn replaceLiteral(a: std.mem.Allocator, t: []const u8, p: []const u8, with: []const u8, limit: ?usize) error{ OutOfMemory, TooLarge }![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0; // text before `i` is done
+    var left: usize = limit orelse std.math.maxInt(usize);
+    while (left > 0) : (left -= 1) {
+        const at = if (p.len == 0) i else (try findIn(a, t[i..], p) orelse break) + i;
+        try out.appendSlice(a, t[i..at]);
+        try out.appendSlice(a, with);
+        if (out.items.len > max_text_result) return error.TooLarge;
+        if (p.len != 0) {
+            i = at + p.len;
+            continue;
+        }
+        if (at == t.len) {
+            i = at;
+            break;
+        }
+        // The character after the empty match stays.
+        var end = at + 1;
+        while (end < t.len and t[end] & 0xC0 == 0x80) end += 1;
+        try out.appendSlice(a, t[at..end]);
+        i = end;
+    }
+    try out.appendSlice(a, t[i..]);
+    if (out.items.len > max_text_result) return error.TooLarge;
+    return out.items;
+}
+
 /// Non-overlapping occurrences of `p` (Python's `count`; an empty `p` matches between
 /// every two characters and at both ends).
 pub fn countMatches(t: []const u8, p: []const u8) usize {

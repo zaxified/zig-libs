@@ -42,6 +42,10 @@ test "dataframe-regex off: every pattern is BadPattern (BadArgument for splitCol
     const x: df.Expr = .{ .col = "x" };
     try testing.expectError(error.BadPattern, df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .contains_regex = .{ .x = &x, .pattern = "\\d" } } }}));
     try testing.expectError(error.BadPattern, df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .replace_regex = .{ .x = &x, .pattern = "\\d", .with = "#" } } }}));
+    const pat: df.Expr = .{ .lit = .{ .text = "a" } };
+    try testing.expectError(error.BadPattern, df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .replace_expr = .{ .x = &x, .pattern = &pat, .value = &pat } } }}));
+    // A literal one needs none.
+    _ = try df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .replace_expr = .{ .x = &x, .pattern = &pat, .value = &pat, .literal = true } } }});
     try testing.expectError(error.BadPattern, df.selectColumns(a, f, .{ .matches = "^x$" }));
     try testing.expectError(error.BadArgument, df.splitColumns(a, f, .{ .col = "x", .by = "\\d", .regex = true }));
     // A literal split and the plain string functions need no regex.

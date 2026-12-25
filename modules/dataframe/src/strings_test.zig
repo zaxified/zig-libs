@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! What the polars replay (`oracle2l_test.zig`) cannot ask: cells that are not UTF-8, `rfind`
-//! (polars has none) and offsets composing with `slice`.
+//! (polars has none), offsets composing with `slice`, and the pattern cache of `replace_expr`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -61,6 +61,59 @@ test "find_many: overlapping matches ending in a later position keep their own c
     const got = r.get(0).list;
     try testing.expectEqual(want.len, got.len());
     for (want, 0..) |w, i| try testing.expectEqual(w, got.get(i).int);
+}
+
+test "replaceLiteral: limit, empty pattern, the result bound" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("-h-é-", try fnx.replaceLiteral(a, "hé", "", "-", null));
+    try testing.expectEqualStrings("-h-é", try fnx.replaceLiteral(a, "hé", "", "-", 2));
+    try testing.expectEqualStrings("hé", try fnx.replaceLiteral(a, "hé", "", "-", 0));
+    try testing.expectEqualStrings("xxaa", try fnx.replaceLiteral(a, "aaaaaa", "aa", "x", 2));
+    const big = try a.alloc(u8, 1 << 20);
+    @memset(big, 'a');
+    try testing.expectError(error.TooLarge, fnx.replaceLiteral(a, big, "a", big, null));
+}
+
+test "replace_expr: more patterns than the cache holds, in a repeating order, answer as each alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 40 patterns over 400 rows, so slots are evicted and refilled many times.
+    const n = 400;
+    const ss = try a.alloc([]const u8, n);
+    const ps = try a.alloc([]const u8, n);
+    const vs = try a.alloc([]const u8, n);
+    for (ss, ps, vs, 0..) |*s, *p, *v, i| {
+        const k = (i * 7) % 40;
+        s.* = try a.print("x{d}y{d}z", .{ k, k });
+        p.* = try a.print("y{d}(z)", .{k});
+        v.* = "$1$1";
+    }
+    const f = try textColumn(a, &.{ "s", "p", "v" }, &.{ ss, ps, vs });
+    const x: Expr = .{ .col = "s" };
+    const p: Expr = .{ .col = "p" };
+    const v: Expr = .{ .col = "v" };
+    const r = try evalOne(a, f, .{ .replace_expr = .{ .x = &x, .pattern = &p, .value = &v } });
+    for (0..n) |i| {
+        const k = (i * 7) % 40;
+        try testing.expectEqualStrings(try a.print("x{d}zz", .{k}), r.get(i).text);
+    }
+}
+
+test "replace_expr: a pattern or value that is no text is BadExpr; an invalid regex after eviction still fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try textColumn(a, &.{"s"}, &.{&.{"aaa"}});
+    const x: Expr = .{ .col = "s" };
+    const one: Expr = .{ .lit = .{ .int = 1 } };
+    const t: Expr = .{ .lit = .{ .text = "a" } };
+    try testing.expectError(error.BadExpr, evalOne(a, f, .{ .replace_expr = .{ .x = &x, .pattern = &one, .value = &t } }));
+    try testing.expectError(error.BadExpr, evalOne(a, f, .{ .replace_expr = .{ .x = &x, .pattern = &t, .value = &one } }));
+    const bad: Expr = .{ .lit = .{ .text = "[" } };
+    try testing.expectError(error.BadPattern, evalOne(a, f, .{ .replace_expr = .{ .x = &x, .pattern = &bad, .value = &t } }));
 }
 
 test "bin.find_many: refusals as str.find_many" {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Replay of `oracle2l_vectors.json` (`tools/oracle2l.py`, polars 2.2.0): character offsets of
-//! `str.find` / `str.find_many` and byte offsets of `bin.find` / `bin.find_many`.
+//! `str.find` / `str.find_many`, byte offsets of `bin.find` / `bin.find_many`, and
+//! `replace` / `replace_all` with the pattern and the value from expressions.
 
 const std = @import("std");
 const testing = std.testing;
@@ -95,7 +96,14 @@ fn replay(a: std.mem.Allocator, c: J) !void {
         exprs[0] = .{ .find_many = .{ .x = s, .patterns = try strs(a, c, "patterns"), .ascii_case_insensitive = flag(c, "ascii_case_insensitive"), .overlapping = flag(c, "overlapping"), .leftmost = flag(c, "leftmost") } };
     } else if (is(op, "bin_find_many")) {
         exprs[0] = .{ .bin = .{ .x = s, .op = .{ .find_many = .{ .patterns = try strs(a, c, "patterns"), .ascii_case_insensitive = flag(c, "ascii_case_insensitive"), .overlapping = flag(c, "overlapping"), .leftmost = flag(c, "leftmost") } } } };
-    } else unreachable; // the replace cases are skipped below
+    } else {
+        const p = try a.create(Expr);
+        p.* = if (is(op, "replace_const_p")) .{ .lit = .{ .text = c.object.get("pattern").?.string } } else .{ .col = "p" };
+        const v = try a.create(Expr);
+        v.* = if (is(op, "replace_const_v")) .{ .lit = .{ .text = c.object.get("value").?.string } } else .{ .col = "v" };
+        const nv = c.object.get("n").?;
+        exprs[0] = .{ .replace_expr = .{ .x = s, .pattern = p, .value = v, .all = flag(c, "all"), .literal = flag(c, "literal"), .n = if (nv == .null) null else @intCast(nv.integer) } };
+    }
     for (exprs[0..n]) |e| {
         const res = df.mutate(a, f, &.{.{ .out = "o", .expr = e }});
         const err = c.object.get("error").?;
@@ -129,9 +137,8 @@ test "polars 2.2.0: find offsets and replace from expressions" {
     var skipped: usize = 0;
     for (cases) |c| {
         const op = c.object.get("op").?.string;
-        if (std.mem.startsWith(u8, op, "replace")) continue;
         // Without `-Ddataframe-regex` a regex is `BadPattern`; `knobs_test.zig` covers that.
-        if (!@import("knobs.zig").regex_enabled and (std.mem.eql(u8, op, "find"))) {
+        if (!@import("knobs.zig").regex_enabled and (std.mem.eql(u8, op, "find") or !flag(c, "literal") and std.mem.startsWith(u8, op, "replace"))) {
             skipped += 1;
             continue;
         }

@@ -1095,6 +1095,12 @@ the reason).
   the text before it (continuation bytes subtracted): an ASCII prefix is that one pass and no more, the whole
   cell is validated only when the prefix holds a high byte. `find_many` keeps a cursor, so a cell is scanned once
   whatever the number of matches. `bin.find` / `bin.find_many` give bytes.
+- **`Expr.replace_expr`** (polars `str.replace` / `str.replace_all` with expression pattern and value; 2026-12-25):
+  `literal` makes both plain text (polars). A null pattern or an invalid regex is `error.BadPattern` even over a
+  null cell; a null value keeps the text, but `error.BadExpr` when all occurrences are asked for (both polars).
+  `n = 0` replaces nothing (polars); `n` above 1 with a regex is allowed here (polars refuses it), as in
+  `replace_regex`. The 16 patterns last used stay compiled; each slot reuses its memory, so a column of distinct
+  patterns does not grow the call's memory with its length (inferred from the arena reset, not measured).
 - *`readFwf`* (pandas `read_fwf`): `colspecs` (half-open character ranges), `widths` or `.infer`
   (pandas' detection over the first `infer_nrows` lines, the header included); offsets count
   characters; cells stripped of the delimiter and typed by `readCsv` itself, so every CSV option and
@@ -1406,4 +1412,3 @@ the end cell with 0).
 - **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). The option on the verbs W3 left landed the same day (§ Reference roles, "Added 2026-11-29"; the JSON writers, `upsample`, `toMarkdown` and `glimpse` need none, reasons there). Left: polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.
-- **`replace` / `replace_all` with a pattern per row.** polars py-2.2.0 (#30950) takes the pattern and value from expressions; ours are compile-time strings. Allow expressions, with a small cache of the last compiled pattern. Size: M. (audit 2026-12-25)
