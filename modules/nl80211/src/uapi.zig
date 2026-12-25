@@ -380,6 +380,12 @@ pub const BAND_IFTYPE_ATTR = struct {
     pub const HE_CAP_PHY: u16 = 3;
     pub const HE_CAP_MCS_SET: u16 = 4;
     pub const HE_CAP_PPE: u16 = 5;
+    pub const HE_6GHZ_CAPA: u16 = 6;
+    pub const VENDOR_ELEMS: u16 = 7;
+    pub const EHT_CAP_MAC: u16 = 8;
+    pub const EHT_CAP_PHY: u16 = 9;
+    pub const EHT_CAP_MCS_SET: u16 = 10;
+    pub const EHT_CAP_PPE: u16 = 11;
 };
 
 /// enum nl80211_ext_feature_index — bit numbers in `ATTR.EXT_FEATURES`
