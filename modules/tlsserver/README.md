@@ -21,7 +21,8 @@ rest are disabled with a reason; `SPEC.md`).
 - **Model after:** RFC 8446; rustls `ServerConnection` for scope and the buffer-driven split.
 - **Platform:** any (pure computation; `Connection` uses std.Io). **Role:** server.
   **Concurrency:** single owner; with a `Connection.Guard`, one reader and serialised writers on
-  fibers of one thread (`src/connection.zig`), never across threads. **Deps:** `tls13`, `aesgcm`,
+  fibers of one thread, or on threads if they write with `append`, `flush` and `writeAll` instead of `writer()`
+  (`src/connection.zig`). **Deps:** `tls13`, `aesgcm`,
   `chachapoly`, `netaddr`, `x509`, `rsa`, `keycodec`, `tlsresume`, `p256`, `p384`,
   `p521`, `hpke`.
 
