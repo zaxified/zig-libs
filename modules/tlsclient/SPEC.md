@@ -134,7 +134,7 @@ marked `zig-libs tlsclient` in `Client.zig`:
   PKCS#1 v1.5 or PSS), the scheme chosen from the server's list in its order
   (TLS 1.2 schemes name only the hash, so a P-256 key may sign ECDSA+SHA384
   there), `client_auth_select` (Go `GetClientCertificate`) called with the
-  request's schemes and CA names, and **TLS 1.2 client certificates** (RFC
+  request's schemes and CA names (the first 64), and **TLS 1.2 client certificates** (RFC
   5246 §7.4.4-7.4.8: Certificate before ClientKeyExchange, CertificateVerify
   over SHA-256/384/512 running hashes of the messages, kept only when client
   auth is configured). Ed25519 client keys stay TLS 1.3 only: PureEdDSA
@@ -203,7 +203,11 @@ marked `zig-libs tlsclient` in `Client.zig`:
   nothing offered a server's ALPN is ignored, as std ignores it.
 - **Client certificates, TLS 1.3 (RFC 8446 §4.3.2, §4.4.2-4.4.3).**
   `Options.client_auth` (default null: an empty Certificate, Go's answer;
-  std's is `TlsUnexpectedMessage`). `parseCertRequest`
+  std's is `TlsUnexpectedMessage`). The CA names of a request are a hint
+  (Go and rustls keep all of them): the first 64 are kept, the rest are
+  parsed and dropped, and the chooser is told
+  (`certificate_authorities_truncated`); the static `client_auth` does not look
+  at CA names. `parseCertRequest`
   keeps the context and whether `signature_algorithms` (mandatory, once)
   lists our scheme. Before the client Finished: a Certificate echoing the
   context with the chain (no entry extensions) and a CertificateVerify signed
@@ -777,8 +781,6 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
   declined. No consumer asked.
 - **A CertificateVerify after a TLS 1.3 client key held elsewhere** (offloaded signing): neither client has it; `client_auth`
   takes the key itself. `tlsserver` has the shape to follow (`signature_needed`).
-- **A CertificateRequest names at most 64 CAs** (`CertRequest.max_cas`; `TlsCertificateRequestTooLarge`), so a server that lists
-  hundreds is refused whatever `handshake_buffer` holds. Size: S.
 - **A message just under 2^14 octets whose last record goes on with the next message** is `TlsRecordOverflow` too, when both do
   not fit 2^14 + 1 octets; a lent `handshake_buffer` cures it for the two messages that use it. Without one it needs a join that
   takes only the message's own octets. Size: S.

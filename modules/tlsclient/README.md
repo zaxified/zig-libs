@@ -80,6 +80,7 @@ var client = try tls.Client.init(&r.interface, &w.interface, .{
     .alpn_protocols = &.{ "h2", "http/1.1" },          // RFC 7301 offer
     .client_auth = .{ .certificate_chain = &.{ leaf_der, intermediate_der }, .key = &key },
     // or .client_auth_select = .{ .context = ctx, .select = pick }  (Go GetClientCertificate)
+    // info.certificate_authorities holds at most 64 CA names; more set `..._truncated`.
     .connection_info = &info,                           // Go ConnectionState
     .verify_connection = .{ .context = ctx, .verify = check }, // Go VerifyConnection
     .session_cache = &cache,                            // TLS 1.3 and 1.2 resumption (Go ClientSessionCache)

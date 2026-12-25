@@ -765,8 +765,15 @@ pub const CertificateRequestInfo = struct {
     version: tls.ProtocolVersion,
     signature_schemes: []const tls.SignatureScheme,
     /// The DER DistinguishedNames of the CAs the server accepts (empty:
-    /// any). Valid during the callback only.
+    /// any). Valid during the callback only. At most `max_cas` (64) names:
+    /// when the server listed more, these are the first of them and
+    /// `certificate_authorities_truncated` is set.
     certificate_authorities: []const []const u8,
+    /// The server named more CAs than `certificate_authorities` holds. A
+    /// CA that is not in the list may still be accepted: a chooser that
+    /// finds no certificate for the listed names must not conclude that none
+    /// fits.
+    certificate_authorities_truncated: bool = false,
 };
 
 /// `Options.client_auth_select`.
@@ -834,8 +841,9 @@ pub const InitError = error{
     ClientKeyInvalid,
     /// A certificate came with an extension the ClientHello did not offer.
     TlsUnsupportedExtension,
-    /// A CertificateRequest listing more schemes or CA names than this
-    /// client keeps (`CertRequest.max_schemes`, `max_cas`).
+    /// A CertificateRequest listing more signature schemes than this client
+    /// keeps (`CertRequest.max_schemes`). More CA names than are kept are not
+    /// an error (`CertificateRequestInfo.certificate_authorities_truncated`).
     TlsCertificateRequestTooLarge,
     /// `min_version` above `max_version`, or either not TLS 1.2 / 1.3.
     VersionsInvalid,
@@ -3247,6 +3255,8 @@ const CertRequest = struct {
     /// TLS 1.2 certificate_types: rsa_sign(1) / ecdsa_sign(64) listed.
     rsa_ok: bool = true,
     ecdsa_ok: bool = true,
+    /// The request named more CAs than `max_cas`; the first are kept.
+    cas_truncated: bool = false,
     // The answer (`choose`): the credential and the scheme it signs with.
     auth: ?ClientAuth = null,
     scheme_ok: bool = false,
@@ -3264,7 +3274,7 @@ const CertRequest = struct {
     /// secret-api-ok: picks by the key's type and the server's schemes; the key's octets are not read.
     pub fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
         req.auth = if (options.client_auth_select) |sel| blk: {
-            const info: CertificateRequestInfo = .{ .version = version, .signature_schemes = req.offered(), .certificate_authorities = cas };
+            const info: CertificateRequestInfo = .{ .version = version, .signature_schemes = req.offered(), .certificate_authorities = cas, .certificate_authorities_truncated = req.cas_truncated };
             break :blk sel.select(sel.context, &info);
         } else options.client_auth;
         const auth = req.auth orelse return;
@@ -3300,8 +3310,10 @@ fn readSchemes(req: *CertRequest, d: *tls.Decoder) !void {
 }
 
 /// certificate_authorities: DistinguishedName<1..2^16-1> each, in a
-/// u16-length list (RFC 8446 §4.2.4, RFC 5246 §7.4.4).
-fn readCas(cas: *[CertRequest.max_cas][]const u8, d: *tls.Decoder) !usize {
+/// u16-length list (RFC 8446 §4.2.4, RFC 5246 §7.4.4). The names are a hint
+/// (Go and rustls keep every one): the first `max_cas` are kept, the rest
+/// are read and checked the same and `truncated` is set.
+fn readCas(cas: *[CertRequest.max_cas][]const u8, d: *tls.Decoder, truncated: *bool) !usize {
     try d.ensure(2);
     const total = d.decode(u16);
     var ld = try d.sub(total);
@@ -3311,8 +3323,12 @@ fn readCas(cas: *[CertRequest.max_cas][]const u8, d: *tls.Decoder) !usize {
         const len = ld.decode(u16);
         if (len == 0) return error.TlsDecodeError;
         try ld.ensure(len);
-        if (n == CertRequest.max_cas) return error.TlsCertificateRequestTooLarge;
-        cas[n] = ld.slice(len);
+        const name = ld.slice(len);
+        if (n == CertRequest.max_cas) {
+            truncated.* = true;
+            continue;
+        }
+        cas[n] = name;
         n += 1;
     }
     return n;
@@ -3352,7 +3368,7 @@ fn readCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas
                 if (!extd.eof()) return error.TlsDecodeError;
             },
             .certificate_authorities => {
-                cas_len.* = try readCas(cas, &extd);
+                cas_len.* = try readCas(cas, &extd, &req.cas_truncated);
                 if (!extd.eof()) return error.TlsDecodeError;
             },
             else => {},
@@ -3376,7 +3392,7 @@ fn parseCertRequest12(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, 
         else => {},
     };
     try readSchemes(&req, hsd);
-    cas_len.* = try readCas(cas, hsd);
+    cas_len.* = try readCas(cas, hsd, &req.cas_truncated);
     if (!hsd.eof()) return error.TlsDecodeError;
     return req;
 }
@@ -4938,6 +4954,82 @@ test "parseCertRequest: context, our scheme, mandatory signature_algorithms" {
     var short = "\x05ab".*;
     d = .fromTheirSlice(&short);
     if (pcr(&d, .ed25519)) |_| return error.TestExpectedError else |_| {}
+}
+
+test "CertificateRequest: more CA names than are kept are cut, told to the chooser, still checked (TLS 1.2 and 1.3)" {
+    const Seen = struct {
+        n: usize = 0,
+        truncated: bool = false,
+        fn select(ctx: ?*anyopaque, info: *const CertificateRequestInfo) ?ClientAuth {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.n = info.certificate_authorities.len;
+            self.truncated = info.certificate_authorities_truncated;
+            for (info.certificate_authorities, 0..) |name, i| std.debug.assert(name.len == 2 and name[1] == @as(u8, @truncate(i)));
+            return null;
+        }
+    };
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 0, 1, CertRequest.max_cas, CertRequest.max_cas + 1, 300 }) |count| {
+        for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |version| {
+            // Each name: two octets, its index.
+            var list: std.ArrayList(u8) = .empty;
+            defer list.deinit(gpa);
+            for (0..count) |i| try list.appendSlice(gpa, &.{ 0, 2, @intCast(i >> 8), @truncate(i) });
+            var msg: std.ArrayList(u8) = .empty;
+            defer msg.deinit(gpa);
+            var u16b: [2]u8 = undefined;
+            const schemes = "\x00\x02\x08\x07"; // ed25519
+            if (version == .tls_1_3) {
+                try msg.appendSlice(gpa, "\x00"); // empty context
+                const ext_len = 4 + schemes.len + (if (count == 0) @as(usize, 0) else 4 + 2 + list.items.len);
+                std.mem.writeInt(u16, &u16b, @intCast(ext_len), .big);
+                try msg.appendSlice(gpa, &u16b);
+                try msg.appendSlice(gpa, "\x00\x0d\x00\x04" ++ schemes);
+                if (count != 0) {
+                    try msg.appendSlice(gpa, "\x00\x2f");
+                    std.mem.writeInt(u16, &u16b, @intCast(list.items.len + 2), .big);
+                    try msg.appendSlice(gpa, &u16b);
+                }
+            } else {
+                try msg.appendSlice(gpa, "\x01\x40" ++ schemes); // ecdsa_sign
+            }
+            if (version == .tls_1_2 or count != 0) {
+                std.mem.writeInt(u16, &u16b, @intCast(list.items.len), .big);
+                try msg.appendSlice(gpa, &u16b);
+                try msg.appendSlice(gpa, list.items);
+            }
+
+            var cas: [CertRequest.max_cas][]const u8 = undefined;
+            var n: usize = 0;
+            var d: tls.Decoder = .fromTheirSlice(msg.items);
+            var req = if (version == .tls_1_3) try parseCertRequest(&d, &cas, &n) else try parseCertRequest12(&d, &cas, &n);
+            var seen: Seen = .{};
+            const options: Options = .{
+                .host = .no_verification,
+                .ca = .no_verification,
+                .client_auth_select = .{ .context = &seen, .select = Seen.select },
+                .write_buffer = &.{},
+                .read_buffer = &.{},
+                .entropy = undefined,
+                .realtime_now = .{ .nanoseconds = 0 },
+            };
+            req.choose(&options, version, cas[0..n]);
+            try std.testing.expectEqual(@min(count, CertRequest.max_cas), seen.n);
+            try std.testing.expectEqual(count > CertRequest.max_cas, seen.truncated);
+
+            // A name of length 0 behind the ones that are kept is still refused.
+            if (count > CertRequest.max_cas) {
+                const at = msg.items.len - 4;
+                msg.items[at + 1] = 0;
+                d = .fromTheirSlice(msg.items);
+                if (version == .tls_1_3) {
+                    try std.testing.expectError(error.TlsDecodeError, parseCertRequest(&d, &cas, &n));
+                } else {
+                    try std.testing.expectError(error.TlsDecodeError, parseCertRequest12(&d, &cas, &n));
+                }
+            }
+        }
+    }
 }
 
 test "CertificateVerify: the RFC 8446 §4.4.3 content, verified with the public key" {
