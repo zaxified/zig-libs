@@ -781,3 +781,126 @@ test "addTree: a symlink is refused by default, stored or skipped on request" {
     try testing.expectEqual(@as(usize, 1), archive3.entries.items.len);
     try testing.expect(archive3.find("ln") == null);
 }
+
+// ── Links found in the destination ──────────────────────────────────────────
+
+fn oneZip(a: std.mem.Allocator, names: []const []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var zw = zs.ArchiveWriter.init(a, &out.writer);
+    defer zw.deinit();
+    for (names) |name| {
+        if (std.mem.endsWith(u8, name, "/")) {
+            try zw.addDirectory(name, .{});
+        } else {
+            try zw.addEntry(name, "payload", .{ .method = .store });
+        }
+    }
+    try zw.finish();
+    return out.toOwnedSlice();
+}
+
+fn extractNames(names: []const []const u8, dest: std.Io.Dir, opts: zs.ExtractOptions) !void {
+    const bytes = try oneZip(testing.allocator, names);
+    defer testing.allocator.free(bytes);
+    var ms: zs.MemorySource = .{ .bytes = bytes };
+    var archive: zs.Archive = undefined;
+    try archive.initSource(testing.allocator, ms.source(), .{ .list_directories = true });
+    defer archive.deinit();
+    try zs.extractAll(&archive, testing.io, dest, opts);
+}
+
+/// `dest/` and `outside/` side by side, `dest/sub` a link to `target`.
+fn linkedDest(tmp: *testing.TmpDir, link: []const u8, target: []const u8) !std.Io.Dir {
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "dest/real");
+    try tmp.dir.createDirPath(io, "dest/a/b");
+    var dest = try tmp.dir.openDir(io, "dest", .{ .iterate = true });
+    errdefer dest.close(io);
+    dest.symLink(io, target, link, .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    return dest;
+}
+
+fn expectAbsent(dir: std.Io.Dir, path: []const u8) !void {
+    try testing.expectError(error.FileNotFound, dir.statFile(testing.io, path, .{}));
+}
+
+test "extractAll refuses a linked directory below the destination, inside it or out" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need a privilege there
+    const io = testing.io;
+    const cases = [_]struct { link: []const u8, target: []const u8, entry: []const u8, landed: []const u8 }{
+        .{ .link = "a/b/sub", .target = "../../../outside", .entry = "a/b/sub/c/x", .landed = "outside/c" },
+        .{ .link = "sub", .target = "../outside", .entry = "sub/x", .landed = "outside/x" },
+        .{ .link = "sub", .target = "real", .entry = "sub/x", .landed = "dest/real/x" },
+        .{ .link = "sub", .target = "../outside", .entry = "sub/", .landed = "outside/x" },
+        .{ .link = "sub", .target = "../outside", .entry = "sub/d/", .landed = "outside/d" },
+        .{ .link = "sub", .target = "../outside", .entry = "./sub/x", .landed = "outside/x" },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dest = try linkedDest(&tmp, c.link, c.target);
+        defer dest.close(io);
+        try testing.expectError(error.ZipUnsafeSymlink, extractNames(&.{ "first", c.entry }, dest, .{ .overwrite = true }));
+        try expectAbsent(tmp.dir, c.landed);
+        // What came before the refused entry stays.
+        _ = try dest.statFile(io, "first", .{});
+    }
+}
+
+test "extractAll follow_parent_symlinks writes through a linked directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dest = try linkedDest(&tmp, "sub", "../outside");
+    defer dest.close(io);
+    try extractNames(&.{ "sub/x", "sub/d/" }, dest, .{ .follow_parent_symlinks = true });
+    _ = try tmp.dir.statFile(io, "outside/x", .{});
+    _ = try tmp.dir.statFile(io, "outside/d", .{});
+}
+
+test "extractAll never writes through a link at the entry's own name" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    for ([_]bool{ false, true }) |follow| {
+        for ([_][]const u8{ "f", "a/f" }) |name| {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(io, .{ .sub_path = "victim", .data = "keep" });
+            try tmp.dir.createDirPath(io, "dest/a");
+            var dest = try tmp.dir.openDir(io, "dest", .{});
+            defer dest.close(io);
+            try dest.symLink(io, if (name.len == 1) "../victim" else "../../victim", name, .{});
+            const opts: zs.ExtractOptions = .{ .follow_parent_symlinks = follow };
+            try testing.expectError(error.PathAlreadyExists, extractNames(&.{name}, dest, opts));
+            var replace = opts;
+            replace.overwrite = true;
+            try extractNames(&.{name}, dest, replace);
+            var buf: [16]u8 = undefined;
+            try testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "victim", &buf));
+            try testing.expectEqualStrings("payload", try dest.readFile(io, name, &buf));
+            try testing.expectEqual(std.Io.File.Kind.file, (try dest.statFile(io, name, .{ .follow_symlinks = false })).kind);
+        }
+    }
+}
+
+test "extractAll: a linked destination is the caller's choice; a file in the way is NotDir" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/dest");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    var dest = try tmp.dir.openDir(io, "link/dest", .{});
+    defer dest.close(io);
+    try extractNames(&.{ "a/b/c", "a/b/d", "e/", "./g", "h//i" }, dest, .{});
+    for ([_][]const u8{ "real/dest/a/b/c", "real/dest/a/b/d", "real/dest/e", "real/dest/g", "real/dest/h/i" }) |p|
+        _ = try tmp.dir.statFile(io, p, .{});
+
+    try testing.expectError(error.NotDir, extractNames(&.{"g/x"}, dest, .{}));
+}
