@@ -104,6 +104,8 @@ pub const Validation = struct {
     ends_at: ?Instant = null,
     /// When the next challenge goes out.
     again_at: ?Instant = null,
+    /// No later than this the path before is taken again, however often the peer goes on moving.
+    until: Instant = 0,
     /// Which of the challenges were in a datagram of full size, by bit.
     full: u8 = 0,
 };
@@ -215,6 +217,8 @@ pub fn elsewhere(c: *Connection, d: *const connection.Datagram, moves: bool, use
 /// PATH_RESPONSE, whatever path it came by (§8.2.3). False: nobody asked for it.
 pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
     if (asked(c, &c.path, data)) |i| {
+        // It was asked beside another one, and the connection came back to it. A late answer proves nothing that is not known.
+        if (c.validation.ends_at == null) return true;
         c.path.validated = true;
         if (c.validation.full >> @intCast(i) & 1 != 0) succeeded(c) else {
             // §8.2.1: the address is proved, but not that full datagrams arrive.
@@ -432,13 +436,15 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
         giveUp(c, before.theirs);
         freeIfEmpty(c);
     }
-    // Or somebody who copies packets from ever new addresses would keep us from the peer for ever.
-    const end = if (!keep and c.side_paths != null and c.side_paths.?.fallback != null) c.validation.ends_at else null;
+    // Or somebody who copies packets from ever new addresses would keep us from the peer for ever. The bound is twice the
+    // time of one proof: so a second address has all of its time, and those after it what is left.
+    const until: ?Instant = if (!keep and c.side_paths != null and c.side_paths.?.fallback != null and c.validation.ends_at != null) c.validation.until else null;
     c.stats.paths_followed += 1;
     changed(c, same);
     begin(c);
-    if (end) |t| if (c.validation.ends_at) |*x| {
+    if (until) |t| if (c.validation.ends_at) |*x| {
         x.* = @min(x.*, t);
+        c.validation.until = t;
     };
     return true;
 }
@@ -496,7 +502,9 @@ pub fn begin(c: *Connection) void {
     c.path.asked = 0;
     c.path.ask = c.state == .confirmed;
     if (!c.path.ask) return;
-    c.validation.ends_at = c.now +| 3 * @max(c.recovery.probeTimeout(), initial_timeout);
+    const long = 3 * @max(c.recovery.probeTimeout(), initial_timeout);
+    c.validation.ends_at = c.now +| long;
+    c.validation.until = c.now +| 2 * long;
     urge(c);
 }
 
@@ -558,7 +566,8 @@ fn succeeded(c: *Connection) void {
     c.validation = .{};
     c.path.asked = 0;
     c.stats.paths_validated += 1;
-    c.notices.path_changed = true;
+    // Where the connection began is no other address, though the proof may have come only now.
+    if (!c.path.began) c.notices.path_changed = true;
     if (c.side_paths) |s| {
         if (s.fallback) |i| c.host_changed = !sameHost(&s.slots[i].?.remote, &c.path.remote);
         for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));

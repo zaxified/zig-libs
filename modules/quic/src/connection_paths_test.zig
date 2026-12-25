@@ -295,8 +295,7 @@ test "paths: who sends copies from a new address each time gets no more time by 
         const d = b.d;
         const s = d.server();
         const from = d.now;
-        // Nothing the server sends arrives. After three probe timeouts of a path nobody has measured it is back,
-        // whatever came until then.
+        // Nothing the server sends arrives. After twice the time of one proof it is back, whatever came until then.
         var n: u16 = 0;
         while (s.stats.paths_failed == 0) : (n += 1) {
             try say(d, if (ports) port(1 + n) else host(@intCast(n)), &.{.ping}, 0);
@@ -306,7 +305,7 @@ test "paths: who sends copies from a new address each time gets no more time by 
             d.now = @min(d.now + 400 * ms, s.validation.ends_at.?);
             s.handleTimeout(d.now);
         }
-        try testing.expect(at(s, home) and d.now - from <= 3 * (999 + 25) * ms and n >= 7);
+        try testing.expect(at(s, home) and d.now - from <= 2 * 3 * (999 + 25) * ms and n >= 14);
         // And the next one has all of its time.
         try say(d, port(100), &.{.ping}, 0);
         try testing.expect(s.validation.ends_at.? >= d.now + 2990 * ms);
@@ -314,6 +313,71 @@ test "paths: who sends copies from a new address each time gets no more time by 
         try d.wait(500 * ms);
         try testing.expect(s.stats.paths_validated == 1 and at(s, port(100)));
     }
+}
+
+test "paths: a second change just before the end of the first proof leaves time to ask twice" {
+    for ([_]Address{ port(1), host(1) }, [_]Address{ port(2), host(2) }) |first, second| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        try say(d, first, &.{.ping}, 60);
+        const last = s.validation.ends_at.? - ms;
+        while (d.now < last) {
+            _ = try d.send(1);
+            d.lose(0);
+            d.now = @min(last, @max(d.now, s.nextTimeout().?));
+            s.handleTimeout(d.now);
+        }
+        try testing.expect(at(s, first));
+        // The last thing the client says. The first question is lost, and only the second one arrives.
+        d.outside = second;
+        try say(d, second, &.{.ping}, 60);
+        for (1..3) |k| {
+            while (true) {
+                _ = try d.send(1);
+                if (s.path.asked == k) break;
+                d.lose(0);
+                d.now = @max(d.now, s.nextTimeout().?);
+                s.handleTimeout(d.now);
+                try testing.expect(at(s, second));
+            }
+            if (k == 1) d.lose(0);
+        }
+        try d.deliver(0);
+        try d.settle();
+        try testing.expect(at(s, second) and s.path.validated and s.stats.paths_failed == 0);
+    }
+}
+
+test "paths: a late answer from the path before does not put it to the proof again" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    unit.drain(s);
+    try say(d, host(0), &.{.ping}, 1200);
+    const side = s.side_paths.?;
+    const p = &side.slots[side.fallback.?].?;
+    _ = try d.send(1);
+    d.lose(0);
+    try testing.expect(p.asked == 1);
+    const answer = paths.challenge(s, p.first_asked);
+    // The peer at its old address says something else first.
+    try say(d, home, &.{.ping}, 0);
+    try testing.expect(at(s, home) and s.path.validated);
+    try expectOnePath(s);
+    try say(d, home, &.{.{ .path_response = answer }}, 0);
+    try expectOnePath(s);
+    // And then is silent for long: an address that was proved, and no other to go to, is not lost by it.
+    const from = d.now;
+    while (d.now - from < 8000 * ms) {
+        _ = try d.send(1);
+        d.lose(0);
+        d.now = @min(from + 8000 * ms, @max(d.now, s.nextTimeout() orelse from + 8000 * ms));
+        s.handleTimeout(d.now);
+    }
+    try testing.expect(!s.isOver() and at(s, home) and s.stats.paths_validated == 0 and s.stats.glitches == 0 and s.notice() == null);
 }
 
 test "paths: an address that only probed, with the connection ID in use, does not keep it from being changed" {
@@ -1110,6 +1174,43 @@ fn begunUnproved(d: *Duo) !void {
     _ = try d.send(0);
     try d.deliver(1);
     try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
+}
+
+test "paths: the address where the connection began is no other one, though it is proved only after the handshake" {
+    var b = try heard(null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try begunUnproved(d);
+    unit.drain(s);
+    try d.wait(200 * ms);
+    try testing.expect(at(s, home) and s.path.validated and s.stats.paths_validated == 1);
+    try testing.expect(s.notice() == null);
+    // The next one is, and that one again when it comes after another.
+    for ([_]Address{ port(1), home }) |a| {
+        d.outside = a;
+        d.client().ping_owed = true;
+        try d.settle();
+        try testing.expectEqual(a, s.notice().?.path_changed);
+        try testing.expect(s.notice() == null);
+    }
+}
+
+test "paths: an address is told when it is proved, also if the peer had moved on before anybody asked" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    unit.drain(s);
+    d.outside = port(1);
+    d.client().ping_owed = true;
+    try d.settle();
+    try testing.expect(at(s, port(1)) and s.path.validated);
+    try say(d, host(2), &.{.ping}, 60);
+    try testing.expect(at(s, host(2)) and s.notice() == null);
+    _ = try silence(d);
+    try testing.expectEqual(port(1), s.notice().?.path_changed);
+    try testing.expect(s.notice() == null);
 }
 
 test "paths: no memory while the questions to two addresses go out" {

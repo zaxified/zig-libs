@@ -7,6 +7,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after 7 moves of a peer that failed, each with a
   connection ID of its own, no other was followed; the path in use now changes its connection ID before the list of those given up is full.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): a late answer
+  from an address the connection had gone back to put that address to the proof again, and could end the connection with
+  `Closed.path_lost`, or told `Notice.path_changed` for an address that had not changed. The address where a connection began is no
+  longer told either when it is proved only after the handshake. A second change of address just before the end of a proof has all of its time.
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after a lost datagram in the handshake no size of
   datagrams above 1200 octets was ever looked for: a probe still owed for Initial or Handshake packets, whose keys are gone, stood in the way.
   `transmit` with `max_datagrams = 0` gives nothing; it could give a single probe or an answer to another address.

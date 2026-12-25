@@ -148,6 +148,40 @@ test "endpoint: after moves that came to nothing a reset is good with the token 
     try auditAll(&r);
 }
 
+test "endpoint: a client that never answers from its new address is found at the old one, with the rows it had" {
+    for ([_]bool{ false, true }) |knowingly| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const e = r.server();
+        const c = only(e);
+        moveOver(&r, 0, n);
+        try r.t.run(second);
+        try testing.expect(c.stats.paths_validated == 1 and c.side_paths == null);
+        const rows = e.routes.len;
+        const home = c.path.remote;
+        // One datagram comes from elsewhere, and is the last one: the client is gone without a word.
+        if (knowingly) moveOver(&r, 0, n) else {
+            r.t.rebind(0, .port);
+            speak(&r, n);
+        }
+        try r.t.settle();
+        const away = r.t.hosts[1].outside;
+        const w, const a = appOf(&r, n);
+        w.let(a.handle);
+        // Its endpoint would answer with a reset.
+        r.t.rebind(0, .host);
+        try r.t.run(100 * ms);
+        try testing.expect(c.path.remote.eql(&away) and !c.path.validated);
+        try auditAll(&r);
+        try r.t.run(4 * second);
+        try testing.expect(c.stats.paths_failed == 1 and c.path.remote.eql(&home) and c.path.validated and c.side_paths == null);
+        try testing.expectEqual(rows, e.routes.len);
+        try auditAll(&r);
+    }
+}
+
 test "endpoint: the first Initial of a client that has moved on opens nothing when it comes late" {
     for ([_]bool{ false, true }) |proved| {
         var r: Rig = try .init(.{});

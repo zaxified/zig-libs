@@ -235,7 +235,8 @@ pub const Notice = union(enum) {
     /// Client: for `Options.token` of a later connection to this server. Valid until the next
     /// `receive`.
     new_token: []const u8,
-    /// Server: the peer is at another address now, and has proved it. `peer` says it before that.
+    /// Server: the peer is at another address now, and has proved it. `peer` says it before that. An address that was the
+    /// peer's before is told again only when another one was in between.
     path_changed: Address,
 };
 
@@ -853,7 +854,8 @@ pub const Connection = struct {
             c.notices.new_token = false;
             return .{ .new_token = c.received_token };
         }
-        if (c.notices.path_changed) {
+        // The next address may be there before the last one was told, and is not proved yet.
+        if (c.notices.path_changed and c.path.validated) {
             c.notices.path_changed = false;
             return .{ .path_changed = c.path.remote };
         }
