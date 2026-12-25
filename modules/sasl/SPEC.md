@@ -111,7 +111,10 @@ proof, the server signature until it is compared, PLAIN/LOGIN credentials, beare
 - SCRAM client: iteration count `Limits.min_iterations` (default 4096, RFC 7677 §4) to
   `Limits.max_iterations` (default 1,000,000: the server picks the work, the client pays;
   pgx caps at 10 M, node-postgres at 100 k); a count is a positive decimal without sign or
-  leading zero (RFC 5802 §7 `posit-number`), over u32 is refused.
+  leading zero (RFC 5802 §7 `posit-number`), over u32 is refused. The default stays at 1,000,000
+  although one client (MailKit, 2026-12-16) went to 2,000,000: that is another client's ceiling,
+  not a server seen in the field, and ours bounds what a hostile server costs us. A caller that
+  meets such a server raises `Limits.max_iterations`.
 - Nonce: printable ASCII without `,`, 1–128 characters each side; a server-first whose nonce is
   the client's with nothing added is taken (RFC 5802 §7 makes `s-nonce` optional; xdg-go/scram and
   libpq take it). Salt: 1–256 bytes.
@@ -201,4 +204,4 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- **Default SCRAM iteration ceiling.** `Limits.max_iterations` (`src/scram.zig`) is 1,000,000; the audit found a newer value of 2,000,000 in the field (MailKit main, commit of 2026-12-16), so a server configured above our ceiling is refused with `IterationCountRefused` unless the caller raises the limit. Decide whether to raise the default or to leave it and say why. Size: S. (audit 2026-12-25)
+None open.

@@ -20,6 +20,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   answer it SSH_MSG_UNIMPLEMENTED and go on, as OpenSSH's `sshd` does; after authentication nothing changes. New field `transport.Transport.refuse_peer_rekey`.
   A client here whose own `rekey()` (or `rekey_limit_*`) is refused this way goes on under the current keys (`kex_count` does not move) instead of waiting
   for a KEXINIT that never comes.
+- **2026-12-25** — BEHAVIOURAL: while a server refuses a client's re-exchange (before authentication), a key exchange message is answered SSH_MSG_UNIMPLEMENTED as
+  well, instead of ending the connection with `ProtocolError`. That is the guessed first packet a client may send behind its KEXINIT (`first_kex_packet_follows`),
+  which OpenSSH's `sshd` answers the same way.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probes of the handshake look for the keys of the cipher in use, not for the whole
   cipher state, whose unused part is undefined. A new test: the client's exponent in the
   fixed-group exchanges comes from the entropy source and is never zero. Tests only.

@@ -517,7 +517,7 @@ so the security properties below are in effect, not aspirational.
   its KEXINIT with SSH_MSG_UNIMPLEMENTED, as OpenSSH 10.6 does (`do_authentication2` resets the
   whole dispatch table to `dispatch_protocol_error`, KEXINIT included, so strict KEX, whose
   rule covers the initial exchange only, is not touched). A guessed key-exchange packet sent after
-  such a KEXINIT is still a protocol error here (OpenSSH answers that one UNIMPLEMENTED too). The
+  such a KEXINIT, like any KEX message before authentication, is answered UNIMPLEMENTED too. The
   server's own re-exchange at `rekey_limit_*` is not suppressed before authentication: a client that
   does not expect one there (OpenSSH's `ssh`) ends the connection; only a login that passes 1 GiB
   or 2^28 packets gets there. A client here whose own re-exchange is refused goes on under the
@@ -865,6 +865,13 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   same (`auth2-passwd.c` logs "password change not supported" and fails the attempt) and Go's server
   refuses one outright. The client half is implemented.
 - The `CheckHostIP` second lookup by address (OpenSSH's default has been `no` since 8.5).
+
+## Failed negotiation
+
+A negotiation with no common algorithm closes the connection without
+SSH_MSG_DISCONNECT, as OpenSSH 10.2's `sshd` (measured 2026-12-25) and Go
+`x/crypto/ssh` v0.59 (read) do; RFC 4253 §7.1 asks for the disconnection, not
+for the message.
 
 ## Backlog / deferred
 

@@ -140,6 +140,18 @@ including octal-escaped paths — see `mounts.unescapeOctal`'s doc comment);
 `readMounts`/`readMountinfo` are the thin live-file wrappers. A missing or
 unreadable `/proc` file returns `null`, not an error.
 
+`statmount.mountOf` asks the kernel which mount a path is on (`statx` +
+`statmount`, Linux 6.8; `/proc/self/mountinfo` on older kernels) and returns
+that row. It follows symlinks and the path must exist, where `lookup` is
+lexical; it works without privilege, and its cost does not grow with the number
+of mounts:
+
+```zig
+const m = (try diskfree.statmount.mountOf(gpa, io, "/var/log")) orelse return;
+defer m.free(gpa);
+std.log.info("{s} on {s} ({s})", .{ m.mount_source, m.mount_point, m.fs_type });
+```
+
 ## Not provided
 
 Filesystem-type-magic → name resolution (`Usage.fs_type_magic` is exposed raw), `/proc/<pid>/mounts`

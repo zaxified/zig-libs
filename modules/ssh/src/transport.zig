@@ -3665,8 +3665,9 @@ pub const Transport = struct {
     /// Server, set while userauth is running (`serverHandshake`'s service
     /// request and `userauth.serveUserauth` set and clear it): a KEXINIT the
     /// peer starts now is answered SSH_MSG_UNIMPLEMENTED and no exchange
-    /// runs, as OpenSSH's `sshd` does before authentication. A re-exchange
-    /// this side starts is not affected.
+    /// runs, as OpenSSH's `sshd` does before authentication; so is a KEX
+    /// message (a guessed first packet) that follows it. A re-exchange this
+    /// side starts is not affected.
     refuse_peer_rekey: bool = false,
     pending: std.ArrayList(PendingPacket) = .empty,
     /// Index of the next queued packet (popping from the front without
@@ -3808,7 +3809,14 @@ pub const Transport = struct {
                     continue;
                 },
                 else => |n| {
-                    if (isKexMessage(n)) return error.ProtocolError; // outside an exchange
+                    if (isKexMessage(n)) {
+                        // While a re-exchange is refused, the peer may have
+                        // sent its guessed first packet behind the KEXINIT
+                        // (§7): refused the same way, as `sshd` does.
+                        if (!t.refuse_peer_rekey) return error.ProtocolError; // outside an exchange
+                        try t.sendUnimplemented(seq);
+                        continue;
+                    }
                     if (!isRecognized(n)) {
                         try t.sendUnimplemented(seq);
                         continue;
