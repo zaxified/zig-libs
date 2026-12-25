@@ -21,7 +21,8 @@ pub const max_ptr_names = lookup_impl.max_names;
 /// DNS questions of one check at the most: the first record, ten `mx` terms with ten hosts each,
 /// the names of the address with their ten addresses, the explanation.
 pub const max_queries = 1 + max_dns_terms * (1 + max_mx_hosts) + (1 + max_ptr_names) + 1;
-/// Longest `helo` and `mail_from`; a longer one is `malformed_domain`.
+/// Bytes of the HELO name and of the local part that the macros see; the rest is cut, as in every
+/// macro value. The length of neither changes the verdict: only the domain decides `none`.
 pub const max_identity = macro.max_value;
 
 /// What the SMTP client said and where it came from.
@@ -143,8 +144,9 @@ pub fn check(gpa: Allocator, lookup: Lookup, query: Query, now: u64, options: Op
         .lookup = lookup,
         .options = options,
         .ip = query.ip.unmap(),
-        .helo = try a.dupe(u8, helo),
-        .local = try a.dupe(u8, local),
+        // The client chooses both, and `expand` reads no further.
+        .helo = try a.dupe(u8, helo[0..@min(helo.len, max_identity)]),
+        .local = try a.dupe(u8, local[0..@min(local.len, max_identity)]),
         .sender_domain = try a.dupe(u8, domain),
         .now = now,
     };
@@ -155,8 +157,7 @@ pub fn check(gpa: Allocator, lookup: Lookup, query: Query, now: u64, options: Op
         .domain = e.sender_domain,
         .arena = undefined,
     };
-    const readable = query.helo.len <= max_identity and query.mail_from.len <= max_identity;
-    if (readable and names.isDomain(domain) and names.labelCount(domain) > 1) {
+    if (names.isDomain(domain) and names.labelCount(domain) > 1) {
         result.status = e.checkHost(e.sender_domain, .top) catch |err| switch (err) {
             error.Stop => e.stopped,
             error.OutOfMemory => return error.OutOfMemory,
@@ -296,6 +297,8 @@ const Evaluator = struct {
     void_lookups: u32 = 0,
     /// The names of `ip` whose addresses include it (§5.5); null until asked for.
     validated: ?[]const []const u8 = null,
+    /// The question for those names came back empty: a void lookup for each `ptr` term.
+    no_reverse: bool = false,
 
     stopped: Status = .permerror,
     reason: Reason = .no_match,
@@ -462,7 +465,10 @@ const Evaluator = struct {
     /// The host names of the client's address that lead back to it. The reverse zone is not the
     /// checked domain's, so a failure in it is no name, not a `temperror` (§5.5).
     fn validatedNames(e: *Evaluator, empty: *bool) Allocator.Error![]const []const u8 {
-        if (e.validated) |v| return v;
+        if (e.validated) |v| {
+            empty.* = e.no_reverse;
+            return v;
+        }
         var buf: [80]u8 = undefined;
         var hosts: Records = .{ .want = .{ .names = .{} } };
         var list: std.ArrayList([]const u8) = .empty;
@@ -473,10 +479,11 @@ const Evaluator = struct {
                 if (e.lookup.ask(host, e.addressKind(), &out) == .records and out.want.address.matched)
                     try list.append(e.a, try e.a.dupe(u8, host));
             },
-            .no_such_name, .no_data => empty.* = true,
+            .no_such_name, .no_data => e.no_reverse = true,
             .temporary_failure => {},
         }
         e.validated = list.items;
+        empty.* = e.no_reverse;
         return list.items;
     }
 
@@ -521,7 +528,7 @@ const Evaluator = struct {
             .fixed => |s| for (s) |c| out.put(c),
             .macro => |m| {
                 // `%{s}`: both parts come from one identity, or the local part is "postmaster"
-                var buf: [max_identity + 16]u8 = undefined;
+                var buf: [max_identity + 1 + names.max_len]u8 = undefined;
                 var ip_buf: [63]u8 = undefined;
                 const value: []const u8 = switch (m.letter) {
                     .s => std.mem.print(&buf, "{s}@{s}", .{ e.local, e.sender_domain }) catch unreachable,

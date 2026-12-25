@@ -9,6 +9,7 @@ const spf = @import("spf.zig");
 const dmarc = @import("dmarc.zig");
 const arc = @import("arc.zig");
 const names = @import("names.zig");
+const netaddr = @import("netaddr");
 const Parser = @import("address.zig").Parser;
 
 const Allocator = std.mem.Allocator;
@@ -196,12 +197,24 @@ pub const Claim = enum {
 
 /// Whom the value of an `Authentication-Results` field claims to come from. `ids` are the
 /// authserv-ids of this side of the border; case and a final dot do not matter. A U-label is
-/// not compared with its A-label: list both.
+/// not compared with its A-label: list both. An id that is neither a token nor a quoted string
+/// (RFC 2045 `value`) is `ours`: a reader that stops at the first `()<>@,;:\"/[]?=` may take it
+/// for one of the names.
 pub fn claim(value: []const u8, ids: []const []const u8) Claim {
     var buf: [1024]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buf);
     var p: Parser = .{ .s = value };
-    const id = names.withoutRoot(readId(&p, fixed.allocator()) catch return .ours);
+    p.skip() catch return .ours;
+    const quoted = p.peek() == '"';
+    if (quoted) {
+        var probe = p;
+        var nowhere: std.Io.Writer.Discarding = .init(&.{});
+        _ = probe.quoted(&nowhere.writer) catch return .ours;
+        if (probe.peek() == '@') return .ours;
+    }
+    const read = readId(&p, fixed.allocator()) catch return .ours;
+    if (!quoted) for (read) |c| if (!isTokenByte(c) and c < 0x80) return .ours;
+    const id = names.withoutRoot(read);
     for (ids) |own| if (names.eql(id, names.withoutRoot(own))) return .ours;
     return .foreign;
 }
@@ -247,7 +260,7 @@ pub fn strip(gpa: Allocator, header: []const u8, ids: []const []const u8) StripE
         }
         const field = header[start..i];
         if (std.mem.findScalar(u8, field, ':')) |colon| {
-            if (names.eql(std.mem.trim(u8, field[0..colon], " \t\r\n"), Field.name) and claim(field[colon + 1 ..], ids) == .ours) {
+            if (isOurName(field[0..colon]) and claim(field[colon + 1 ..], ids) == .ours) {
                 removed += 1;
                 continue;
             }
@@ -255,6 +268,23 @@ pub fn strip(gpa: Allocator, header: []const u8, ids: []const []const u8) StripE
         try out.appendSlice(gpa, field);
     }
     return .{ .header = try out.toOwnedSlice(gpa), .removed = removed, .gpa = gpa };
+}
+
+/// `raw`, what stands before the colon, is the name of this field for a reader that drops
+/// control octets or white space around it.
+fn isOurName(raw: []const u8) bool {
+    var n: usize = 0;
+    var spaces = false;
+    for (raw) |c| {
+        if (c < 0x20 or c == 0x7f) continue;
+        if (c == ' ') {
+            spaces = n > 0;
+            continue;
+        }
+        if (spaces or n == Field.name.len or std.ascii.toLower(c) != std.ascii.toLower(Field.name[n])) return false;
+        n += 1;
+    }
+    return n == Field.name.len;
 }
 
 // ── writing ─────────────────────────────────────────────────────────────────
@@ -281,6 +311,8 @@ pub const Field = struct {
 
 /// Longest single value `Builder.add` takes.
 pub const max_value_len = 512;
+/// Longest line without its CRLF (RFC 5322 §2.1.1), which quoting must not pass.
+const max_line = 998;
 
 /// Builds the field. A value that is not a plain word is quoted; one that quoting cannot carry
 /// (a control character, a byte over 126) is refused, never passed on.
@@ -292,13 +324,15 @@ pub const Builder = struct {
 
     pub const AddError = Allocator.Error || error{
         /// A method, result, type or name that is not a keyword, or a value that is empty, over
-        /// `max_value_len`, or not printable ASCII. Nothing was added.
+        /// `max_value_len`, not printable ASCII, or one that quoting would make longer than a
+        /// line of 998 octets. Nothing was added.
         InvalidEntry,
     };
 
     /// `authserv_id` names this server or its organization: a host name as a rule.
     pub fn init(gpa: Allocator, authserv_id: []const u8) (Allocator.Error || error{InvalidAuthservId})!Builder {
-        if (!isValue(authserv_id)) return error.InvalidAuthservId;
+        if (!isValue(authserv_id) or !fits(authserv_id, false, Field.name.len + ": ".len + "; none".len))
+            return error.InvalidAuthservId;
         var b: Builder = .{ .gpa = gpa };
         errdefer b.deinit();
         try b.raw(Field.name ++ ": ");
@@ -313,9 +347,11 @@ pub const Builder = struct {
 
     pub fn add(b: *Builder, entry: Entry) AddError!void {
         if (!isKeyword(entry.method) or !isKeyword(entry.result)) return error.InvalidEntry;
-        if (entry.reason) |r| if (!isValue(r)) return error.InvalidEntry;
+        // a folded line is a tab, the property and, after the last one, the next entry's `;`
+        if (entry.reason) |r| if (!isValue(r) or !fits(r, false, "\treason=;".len)) return error.InvalidEntry;
         for (entry.properties) |p| {
             if (!isKeyword(p.type) or !isKeyword(p.name) or !isValue(p.value)) return error.InvalidEntry;
+            if (!fits(p.value, true, p.type.len + p.name.len + "\t.=;".len)) return error.InvalidEntry;
         }
         const len = b.text.items.len;
         errdefer b.text.shrinkRetainingCapacity(len);
@@ -371,7 +407,7 @@ pub const Builder = struct {
                 .{ "a", if (r.algorithm) |alg| alg.name() else "" },
                 .{ "i", r.identity }, // the signer's own text: left out when it cannot be carried
             };
-            for (values) |v| if (isValue(v[1])) {
+            for (values) |v| if (isValue(v[1]) and fits(v[1], true, "\theader.=;".len + v[0].len)) {
                 properties[n] = .{ .type = "header", .name = v[0], .value = v[1] };
                 n += 1;
             };
@@ -407,12 +443,17 @@ pub const Builder = struct {
         });
     }
 
-    /// `arc=…`, with what broke the chain.
-    pub fn addArc(b: *Builder, r: *const arc.Result) AddError!void {
+    /// `arc=…`, with what broke the chain, and `smtp.remote-ip` when `remote_ip`, the address of
+    /// the SMTP client, is given (RFC 8617 §6 asks for it).
+    pub fn addArc(b: *Builder, r: *const arc.Result, remote_ip: ?netaddr.Ip) AddError!void {
+        var buf: [netaddr.max_ip_text_len]u8 = undefined;
+        var properties: [1]Property = undefined;
+        if (remote_ip) |ip| properties[0] = .{ .type = "smtp", .name = "remote-ip", .value = netaddr.formatIp(ip, &buf) };
         try b.add(.{
             .method = "arc",
             .result = @tagName(r.status),
             .reason = if (r.status == .fail) @tagName(r.reason) else null,
+            .properties = properties[0..@intFromBool(remote_ip != null)],
         });
     }
 
@@ -435,12 +476,20 @@ pub const Builder = struct {
         b.column = 8;
     }
 
-    /// `property`: an address and a domain name are written bare, as §2.2 wants them.
+    /// `property`: an address and a domain name are written bare, as §2.2 wants them; of an
+    /// address whose local part is no dot-atom only that part is quoted.
     fn writeValue(b: *Builder, s: []const u8, property: bool) Allocator.Error!void {
-        const bare = for (s) |c| {
-            if (!isTokenByte(c)) break false;
-        } else true;
-        if (bare or (property and isAddress(s))) return b.raw(s);
+        switch (formOf(s, property)) {
+            .bare => try b.raw(s),
+            .quoted => try b.quoted(s),
+            .quoted_local => |at| {
+                try b.quoted(s[0..at]);
+                try b.raw(s[at..]);
+            },
+        }
+    }
+
+    fn quoted(b: *Builder, s: []const u8) Allocator.Error!void {
         try b.raw("\"");
         for (s) |c| {
             if (c == '"' or c == '\\') try b.raw("\\");
@@ -449,6 +498,35 @@ pub const Builder = struct {
         try b.raw("\"");
     }
 };
+
+const Form = union(enum) {
+    bare,
+    quoted,
+    /// The index of the `@`.
+    quoted_local: usize,
+};
+
+fn formOf(s: []const u8, property: bool) Form {
+    for (s) |c| {
+        if (!isTokenByte(c)) break;
+    } else return .bare;
+    if (!property) return .quoted;
+    const at = std.mem.findScalarLast(u8, s, '@') orelse return .quoted;
+    if (!names.isDomain(s[at + 1 ..])) return .quoted;
+    return if (at == 0 or isDotAtom(s[0..at])) .bare else .{ .quoted_local = at };
+}
+
+/// The written value and `prefix` bytes before and after it make a line of `max_line` at most.
+fn fits(s: []const u8, property: bool, prefix: usize) bool {
+    var escapes: usize = 0;
+    const end = switch (formOf(s, property)) {
+        .bare => return prefix + s.len <= max_line,
+        .quoted => s.len,
+        .quoted_local => |at| at,
+    };
+    for (s[0..end]) |c| escapes += @intFromBool(c == '"' or c == '\\');
+    return prefix + s.len + escapes + 2 <= max_line;
+}
 
 fn dkimResult(r: *const dkim.Result) []const u8 {
     return switch (r.status) {
@@ -481,12 +559,13 @@ fn isTokenByte(c: u8) bool {
     return c > 0x20 and c < 0x7f and std.mem.findScalar(u8, "()<>@,;:\\\"/[]?=", c) == null;
 }
 
-/// `local@domain` or `@domain` of characters nothing else gives a meaning to.
-fn isAddress(s: []const u8) bool {
-    const at = std.mem.findScalar(u8, s, '@') orelse return false;
-    if (at > 0 and (s[0] == '.' or s[at - 1] == '.')) return false;
-    for (s[0..at], 0..) |c, i| {
-        if (!isTokenByte(c) or (c == '.' and s[i + 1] == '.')) return false;
+/// RFC 5322 §3.2.3 dot-atom-text.
+fn isDotAtom(s: []const u8) bool {
+    if (s.len == 0 or s[0] == '.' or s[s.len - 1] == '.') return false;
+    for (s, 0..) |c, i| {
+        if (c == '.') {
+            if (s[i - 1] == '.') return false;
+        } else if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-/=?^_`{|}~", c) == null) return false;
     }
-    return names.isDomain(s[at + 1 ..]);
+    return true;
 }
