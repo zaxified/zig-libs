@@ -25,6 +25,8 @@ const Known = struct { id: []const u8, cell: ?[]const u8 = null, why: []const u8
 const known = [_]Known{
     .{ .id = "extract_many-emptylist", .why = "polars refuses an empty pattern list (`str.extract_many` not supported for dtypes `str` and `list[null]`); an empty list matches nothing here, so every row is an empty list (a superset)" },
     .{ .id = "find_many-emptylist", .why = "as extract_many-emptylist" },
+    // These vectors are polars 2.1 byte offsets; py-2.2.0 counts characters (`oracle2l_test.zig`).
+    .{ .id = "find_many-utf8", .why = "polars 2.1 byte offsets; this module counts characters since polars py-2.2.0" },
     .{ .id = "time-cast-str-lax", .why = "polars' `cast(pl.Time)` refuses every String (`str.to_time` is its route, replayed by time-str-to-time); `cast` here parses the text as `str.to_time(strict=False)` does (a superset)" },
     .{ .id = "time-cast-str-strict", .why = "as time-cast-str-lax: `cast` parses the text (strict: an unparsable text is `error.CastFailed`)" },
     .{ .id = "time-cast-str-from-time", .why = "polars' `cast(pl.String)` of a Time drops the fraction (`00:00:00.120` becomes `00:00:00`, a polars quirk: display, JSON and CSV keep it); the text here keeps it, so it reads back" },

@@ -396,8 +396,9 @@ pub const Binary = enum {
     /// `strip_prefix`).
     strip_prefix,
     strip_suffix,
-    /// The byte offset of the first / last `r` in `l`, null when absent (polars `find`;
-    /// pandas' `find` gives -1 and counts characters).
+    /// The CHARACTER offset of the first / last `r` in `l`, null when absent (polars `str.find`
+    /// since py-2.2.0, so it composes with `slice`; pandas' `find` gives -1). `bin.find` gives
+    /// the byte offset of a `.binary` operand.
     find,
     rfind,
     /// Non-overlapping occurrences of the literal `r` (Python's `count`).
@@ -484,8 +485,9 @@ pub const Expr = union(enum) {
     /// matched substrings as a list of text (`fnx.findMany`; no match is an empty list). An
     /// empty pattern, or `overlapping` with `leftmost`, is `error.BadExpr`.
     extract_many: struct { x: *const Expr, patterns: []const []const u8, ascii_case_insensitive: bool = false, overlapping: bool = false, leftmost: bool = false },
-    /// polars `str.find_many`: as `extract_many`, the BYTE offsets of the matches as a list
-    /// of `uint32` (an offset past `u32` is `error.TooLarge`).
+    /// polars `str.find_many`: as `extract_many`, the CHARACTER offsets of the matches as a
+    /// list of `uint32` (an offset past `u32` is `error.TooLarge`); `bin.find_many` gives byte
+    /// offsets.
     find_many: struct { x: *const Expr, patterns: []const []const u8, ascii_case_insensitive: bool = false, overlapping: bool = false, leftmost: bool = false },
     /// One calendar component (pandas `dt.<part>`, polars `dt.<part>()`); see `dtfn`
     /// for the three temporal cell shapes.
@@ -518,8 +520,8 @@ pub const Expr = union(enum) {
     extract: struct { x: *const Expr, pattern: []const u8, group: usize = 1 },
     /// polars `str.count_matches(pattern)`, pandas `str.count`: non-overlapping matches.
     count_regex: struct { x: *const Expr, pattern: []const u8 },
-    /// polars `str.find(pattern, literal=False)`: the BYTE offset (polars' unit, not the
-    /// character index Python's `str.find` gives) of the first match, null when there is none
+    /// polars `str.find(pattern, literal=False)`: the CHARACTER offset (polars' unit since
+    /// py-2.2.0) of the first match, null when there is none
     /// or the cell is not text. With `literal` the pattern is plain text. pandas has no
     /// regex `find` returning null (`str.find` is literal and answers -1; use `find` there).
     /// An invalid pattern is `error.BadPattern` (polars `strict=True`).
@@ -529,6 +531,16 @@ pub const Expr = union(enum) {
     /// `literal`. `n` (pandas `n=`; zero is `error.BadExpr`) replaces the first `n` matches
     /// and wins over `all`.
     replace_regex: struct { x: *const Expr, pattern: []const u8, with: []const u8, all: bool = true, literal: bool = false, n: ?usize = null },
+    /// polars `str.replace(pattern, value)` / `str.replace_all` (`all`) with the pattern and the
+    /// value taken from expressions, row by row. polars' meaning of the options, unlike
+    /// `replace_regex`: `literal` makes BOTH the pattern and the value plain text; without it the
+    /// value is a template (`$1`, `${name}`, `$$`). `n` replaces the first `n` matches and wins
+    /// over `all` (0: nothing). A null cell of `x` gives null. A null pattern is
+    /// `error.BadPattern`, as is an invalid regex (both even where `x` is null, polars); a null
+    /// value keeps the text, except when all occurrences are asked for (`error.BadExpr`,
+    /// polars). A pattern or value cell that is no text is `error.BadExpr`. The last 16
+    /// patterns stay compiled, so a column that repeats a few patterns compiles each once.
+    replace_expr: struct { x: *const Expr, pattern: *const Expr, value: *const Expr, all: bool = false, literal: bool = false, n: ?usize = null },
     /// A UTC instant as the wall clock of the IANA `zone` (`"Europe/Prague"`) shows it:
     /// polars `convert_time_zone` then the wall clock, pandas `tz_convert`. See
     /// `dtfn.toLocal`; an unknown zone is `error.BadExpr`.
@@ -864,6 +876,7 @@ const Inst = union(enum) {
     truncate_zoned: struct { d: dtf.Duration, mode: dtf.RoundTo, zone: *const tz.Zone },
     add_business_days: struct { n: i64, mask: [7]bool, holidays: []const i64, roll: dtf.Roll, plain: bool },
     regex: RegexInst,
+    replace_expr: *ReplaceExpr,
     to_local: *const tz.Zone,
     from_local: struct { zone: *const tz.Zone, policy: dtf.TzPolicy },
     list: lf.ListOp,
@@ -1022,6 +1035,56 @@ const RegexInst = struct {
     limit: ?usize = null,
     /// `extract_groups`' field names, one per group.
     names: []const []const u8 = &.{},
+};
+
+/// `replace_expr`: the options, and the compiled patterns of the rows seen so far (a program
+/// runs on one thread, row after row).
+const ReplaceExpr = struct {
+    all: bool,
+    literal: bool,
+    n: ?usize,
+    cache: PatternCache,
+};
+
+/// The patterns most recently compiled for a `replace_expr`, least recently used out. Each slot
+/// has an arena of its own over the program's allocator, reset and reused on eviction, so a column
+/// of distinct patterns holds no more than the largest `size` of them.
+const PatternCache = struct {
+    const size = 16;
+    const Slot = struct { arena: std.heap.ArenaAllocator, key: ?[]const u8 = null, m: *regex.Matcher = undefined, used: u64 = 0 };
+    a: std.mem.Allocator,
+    slots: []Slot = &.{},
+    clock: u64 = 0,
+
+    fn get(c: *PatternCache, pattern: []const u8) Error!*regex.Matcher {
+        if (c.slots.len == 0) {
+            c.slots = try c.a.alloc(Slot, size);
+            for (c.slots) |*s| s.* = .{ .arena = .init(c.a) };
+        }
+        c.clock += 1;
+        var victim = &c.slots[0];
+        for (c.slots) |*s| {
+            if (s.key) |k| if (std.mem.eql(u8, k, pattern)) {
+                s.used = c.clock;
+                return s.m;
+            };
+            if (s.used < victim.used) victim = s;
+        }
+        victim.key = null;
+        _ = victim.arena.reset(.retain_capacity);
+        const sa = victim.arena.allocator();
+        const re = try sa.create(regex.Regex);
+        re.* = regex.Regex.compileOptions(sa, pattern, .{ .syntax = .rust }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BadPattern,
+        };
+        const m = try sa.create(regex.Matcher);
+        m.* = try regex.Matcher.init(sa, re);
+        victim.m = m;
+        victim.key = try sa.dupe(u8, pattern);
+        victim.used = c.clock;
+        return m;
+    }
 };
 
 const Program = struct {
@@ -1454,6 +1517,14 @@ const Compiler = struct {
                 try c.go(r.x, depth + 1);
                 try c.push(.{ .regex = .{ .op = .replace, .m = try c.matcher(r.pattern), .groups = &.{}, .with = r.with, .all = r.all, .literal = r.literal, .limit = r.n } }, 1);
             },
+            .replace_expr => |r| {
+                try c.go(r.x, depth + 1);
+                try c.go(r.pattern, depth + 1);
+                try c.go(r.value, depth + 1);
+                const st = try c.a.create(ReplaceExpr);
+                st.* = .{ .all = r.all, .literal = r.literal, .n = r.n, .cache = .{ .a = c.a } };
+                try c.push(.{ .replace_expr = st }, 3);
+            },
             .to_local => |r| {
                 const zone = knobs.tzFind(r.zone) orelse return error.BadExpr;
                 try c.go(r.x, depth + 1);
@@ -1552,6 +1623,11 @@ const Compiler = struct {
             .bin => |r| {
                 if (binTypeOf(c.f, r.x) == .no) return error.BadExpr;
                 if (r.op == .reinterpret and !bf.isReinterpretType(r.op.reinterpret.to)) return error.BadExpr;
+                if (r.op == .find_many) {
+                    const m = r.op.find_many;
+                    for (m.patterns) |pat| if (pat.len == 0) return error.BadExpr;
+                    if (m.overlapping and m.leftmost) return error.BadExpr;
+                }
                 try c.go(r.x, depth + 1);
                 try c.push(.{ .bin = r.op }, 1);
                 // `get` is a UInt8, `size` in bytes a UInt32, `reinterpret` its width (polars).
@@ -2407,8 +2483,8 @@ fn evalBinary(a: std.mem.Allocator, op: Binary, l: Value, r: Value) Error!Value 
             return switch (op) {
                 .strip_prefix => .{ .text = if (std.mem.startsWith(u8, t, p)) t[p.len..] else t },
                 .strip_suffix => .{ .text = if (std.mem.endsWith(u8, t, p)) t[0 .. t.len - p.len] else t },
-                .find => if (try fnx.findIn(a, t, p)) |i| .{ .int = @intCast(i) } else .null,
-                .rfind => if (try fnx.findLastIn(a, t, p)) |i| .{ .int = @intCast(i) } else .null,
+                .find => if (try fnx.findIn(a, t, p)) |i| .{ .int = @intCast(fnx.charOffset(t, i)) } else .null,
+                .rfind => if (try fnx.findLastIn(a, t, p)) |i| .{ .int = @intCast(fnx.charOffset(t, i)) } else .null,
                 else => .{ .int = @intCast(try fnx.countMatchesIn(a, t, p)) },
             };
         },
@@ -2713,7 +2789,7 @@ fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
         },
         .find => {
             const hit = r.m.find(t, 0) orelse return .null;
-            return .{ .int = std.math.cast(i64, hit.start) orelse return .null };
+            return .{ .int = @intCast(fnx.charOffset(t, hit.start)) };
         },
         .extract => {
             if (!r.m.captures(t, 0, r.groups)) return .null;
@@ -2721,13 +2797,12 @@ fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
             return .{ .text = span.slice(t) };
         },
         .replace => {
-            var out: std.Io.Writer.Allocating = .init(a);
-            defer out.deinit();
+            var out: fnx.BoundedText = .{ .a = a };
+            defer out.list.deinit(a);
             const limit: ?usize = r.limit orelse if (r.all) null else 1;
             const res = if (r.literal) r.m.replaceNLiteral(&out.writer, t, r.with, limit) else r.m.replaceN(&out.writer, t, r.with, limit);
-            res catch return error.OutOfMemory; // the only way an Allocating writer fails
-            if (out.written().len > fnx.max_text_result) return error.TooLarge;
-            return .{ .text = try out.toOwnedSlice() };
+            res catch return out.failure();
+            return .{ .text = try out.list.toOwnedSlice(a) };
         },
         .extract_all => {
             var pieces: std.ArrayList(Value) = .empty;
@@ -2756,6 +2831,30 @@ fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
     }
 }
 
+/// One row of `replace_expr`: text `s`, pattern `p`, value `v` (checked in this order, as polars).
+fn replaceExprCell(a: std.mem.Allocator, r: *ReplaceExpr, s: Value, p: Value, v: Value) Error!Value {
+    if (p == .null) return error.BadPattern;
+    if (p != .text) return error.BadExpr;
+    // Compiled before the text is looked at: an invalid pattern fails on a null row too.
+    const m = if (r.literal) null else try r.cache.get(p.text);
+    const limit: ?usize = r.n orelse if (r.all) null else 1;
+    if (v == .null) {
+        if (limit == null) return error.BadExpr;
+        return if (s == .text) s else .null;
+    }
+    if (v != .text) return error.BadExpr;
+    if (s != .text) return .null;
+    const t = s.text;
+    if (limit) |n| if (n == 0) return s;
+    if (m) |matcher| {
+        var out: fnx.BoundedText = .{ .a = a };
+        defer out.list.deinit(a);
+        matcher.replaceN(&out.writer, t, v.text, limit) catch return out.failure();
+        return .{ .text = try out.list.toOwnedSlice(a) };
+    }
+    return .{ .text = try fnx.replaceLiteral(a, t, p.text, v.text, limit) };
+}
+
 /// `extract_many` / `find_many` of one cell: the list of matched substrings or of start offsets.
 fn manyCell(a: std.mem.Allocator, t: []const u8, patterns: []const []const u8, fold: bool, mode: fnx.ManyMode, offsets: bool) Error!Value {
     var hits: std.ArrayList(fnx.ManyHit) = .empty;
@@ -2763,9 +2862,10 @@ fn manyCell(a: std.mem.Allocator, t: []const u8, patterns: []const []const u8, f
     try fnx.findMany(a, t, patterns, fold, mode, &hits);
     const cells = try a.alloc(Value, hits.items.len);
     defer a.free(cells);
+    var cur: fnx.CharCursor = .{ .t = t };
     for (cells, hits.items) |*cell, h| {
         cell.* = if (offsets)
-            .{ .int = std.math.cast(u32, h.start) orelse return error.TooLarge }
+            .{ .int = std.math.cast(u32, cur.startOf(h.start, h.start + h.len)) orelse return error.TooLarge }
         else
             .{ .text = t[h.start..][0..h.len] };
     }
@@ -2882,6 +2982,10 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                     continue;
                 }
                 stack[sp - 1] = try regexCell(a, r, v.text);
+            },
+            .replace_expr => |r| {
+                stack[sp - 3] = try replaceExprCell(a, r, stack[sp - 3], stack[sp - 2], stack[sp - 1]);
+                sp -= 2;
             },
             .truncate_zoned => |r| {
                 const v = stack[sp - 1];
@@ -3486,6 +3590,7 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
         },
         .split, .split_regex, .extract_all, .split_ws, .rsplit, .extract_many => .{ .inner = &text_items, .typed = true },
         .find_many => .{ .inner = &u32_items, .typed = true },
+        .bin => |b| if (b.op == .find_many) .{ .inner = &u32_items, .typed = true } else .{},
         .repeat_by, .list_eval => .{ .typed = true },
         else => .{},
     };
@@ -3827,6 +3932,10 @@ fn refuseBinaryOperand(f: Frame, e: *const Expr) Error!void {
     switch (e.*) {
         inline .replace, .pad, .slice, .strip_chars, .translate, .to_integer, .contains_any, .replace_many, .extract_many, .find_many, .strptime, .contains_regex, .extract, .count_regex, .find_regex, .replace_regex, .split, .split_regex, .extract_all, .extract_groups, .split_ws, .rsplit, .partition, .split_fields, .wrap, .slice_replace, .encode, .decode, .affix_any, .replace_n, .match_regex, .to_datetime, .normalize => |r| {
             if (binTypeOf(f, r.x) == .yes) return error.BadExpr;
+        },
+        // Text, pattern and value are all string operands.
+        .replace_expr => |r| for ([_]*const Expr{ r.x, r.pattern, r.value }) |x| {
+            if (binTypeOf(f, x) == .yes) return error.BadExpr;
         },
         .unary => |u| {
             if (u.op != .is_null and u.op != .not_null and binTypeOf(f, u.x) == .yes) return error.BadExpr;

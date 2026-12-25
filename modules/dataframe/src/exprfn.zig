@@ -301,6 +301,73 @@ fn charCount(t: []const u8) usize {
     return std.unicode.utf8CountCodepoints(t) catch t.len;
 }
 
+/// A writer that collects one result text and fails, before appending, once it would pass
+/// `max_text_result`: a regex replacement writes match by match, and a value taken from the data
+/// times a text of many matches asks for terabytes. `failure` says why a write failed.
+pub const BoundedText = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList(u8) = .empty,
+    over: bool = false,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    pub fn failure(b: *const BoundedText) error{ OutOfMemory, TooLarge } {
+        return if (b.over) error.TooLarge else error.OutOfMemory;
+    }
+
+    /// Unbuffered: every write comes here.
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const b: *BoundedText = @alignCast(@fieldParentPtr("writer", w));
+        const n = std.Io.Writer.countSplat(data, splat);
+        if (n > max_text_result - b.list.items.len) {
+            b.over = true;
+            return error.WriteFailed;
+        }
+        b.list.ensureUnusedCapacity(b.a, n) catch return error.WriteFailed;
+        for (data[0 .. data.len - 1]) |d| b.list.appendSliceAssumeCapacity(d);
+        for (0..splat) |_| b.list.appendSliceAssumeCapacity(data[data.len - 1]);
+        return n;
+    }
+};
+
+/// UTF-8 continuation bytes of `t` (one vectorised pass).
+fn continuationBytes(t: []const u8) usize {
+    var n: usize = 0;
+    for (t) |c| n += @intFromBool(c & 0xC0 == 0x80);
+    return n;
+}
+
+/// The character offset of byte offset `at` of `t`, what `slice` counts: the characters
+/// before it (polars `str.find`). An ASCII prefix is one scan of that prefix and the answer
+/// is `at`; only a prefix with high bytes checks the whole cell, and a cell that is not
+/// UTF-8 counts bytes, as `charStarts` does.
+pub fn charOffset(t: []const u8, at: usize) usize {
+    const cont = continuationBytes(t[0..at]);
+    if (cont == 0 or !std.unicode.utf8ValidateSlice(t)) return at;
+    return at - cont;
+}
+
+/// `charOffset` for many offsets of one cell, asked in non-decreasing order of the match END,
+/// so the whole cell is scanned once.
+pub const CharCursor = struct {
+    t: []const u8,
+    end: usize = 0,
+    /// Continuation bytes before `end`.
+    cont: usize = 0,
+    /// Set once on the first high byte: whether the cell is UTF-8 (else offsets are bytes).
+    valid: ?bool = null,
+
+    /// The character offset of the start of the match `t[start..end]`; `end` not below the
+    /// previous call's.
+    pub fn startOf(c: *CharCursor, start: usize, end: usize) usize {
+        c.cont += continuationBytes(c.t[c.end..end]);
+        c.end = end;
+        const before = c.cont - continuationBytes(c.t[start..end]);
+        if (before == 0) return start;
+        if (c.valid == null) c.valid = std.unicode.utf8ValidateSlice(c.t);
+        return if (c.valid.?) start - before else start;
+    }
+};
+
 /// Characters `offset ..` for `length` of them (polars `str.slice`): a negative offset
 /// counts from the end, null length runs to the end; a range past either end is cut.
 pub fn slice(a: std.mem.Allocator, t: []const u8, offset: i64, length: ?usize) error{OutOfMemory}![]const u8 {
@@ -834,6 +901,37 @@ pub fn replaceMany(a: std.mem.Allocator, t: []const u8, patterns: []const []cons
         try out.appendSlice(a, if (with.len == 1) with[0] else with[hit.pat]);
         if (out.items.len > max_text_result) return error.TooLarge;
         i = hit.start + hit.len;
+    }
+    try out.appendSlice(a, t[i..]);
+    if (out.items.len > max_text_result) return error.TooLarge;
+    return out.items;
+}
+
+/// polars `str.replace` / `str.replace_all` with a literal pattern and value: the first
+/// `limit` (null: all) occurrences of `p`, non-overlapping. An empty `p` matches before every
+/// character and at the end. Past `max_text_result` is `error.TooLarge`.
+pub fn replaceLiteral(a: std.mem.Allocator, t: []const u8, p: []const u8, with: []const u8, limit: ?usize) error{ OutOfMemory, TooLarge }![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0; // text before `i` is done
+    var left: usize = limit orelse std.math.maxInt(usize);
+    while (left > 0) : (left -= 1) {
+        const at = if (p.len == 0) i else (try findIn(a, t[i..], p) orelse break) + i;
+        try out.appendSlice(a, t[i..at]);
+        try out.appendSlice(a, with);
+        if (out.items.len > max_text_result) return error.TooLarge;
+        if (p.len != 0) {
+            i = at + p.len;
+            continue;
+        }
+        if (at == t.len) {
+            i = at;
+            break;
+        }
+        // The character after the empty match stays.
+        var end = at + 1;
+        while (end < t.len and t[end] & 0xC0 == 0x80) end += 1;
+        try out.appendSlice(a, t[at..end]);
+        i = end;
     }
     try out.appendSlice(a, t[i..]);
     if (out.items.len > max_text_result) return error.TooLarge;
