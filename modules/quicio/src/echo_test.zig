@@ -30,8 +30,8 @@ test "echo: over IPv4 and IPv6, with and without batches" {
             .{ .remote = p.server.address(), .octets = 0 },
         };
         for ([_]*Group{ &p.server, &p.client }) |g| {
-            // One worker needs no steering, and batches are as they were asked for.
-            try testing.expect(!g.steered());
+            // One worker needs neither steering nor slabs, and batches are as they were asked for.
+            try testing.expect(!g.steered() and g.workers[0].handover == null);
             if (!batches) try testing.expect(!g.workers[0].socket.gro and !g.workers[0].socket.gso);
         }
         try p.run(&jobs);

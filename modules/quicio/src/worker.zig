@@ -30,7 +30,7 @@ const share_ns = std.time.ns_per_ms;
 /// broken.
 const max_strange = 100;
 
-pub const StartError = signal_mod.Signal.Error || udpio.BindError || udpio.SteerError || error{ OutOfMemory, InvalidConfig };
+pub const StartError = signal_mod.Signal.Error || udpio.BindError || error{ OutOfMemory, InvalidConfig };
 
 /// What ends a worker, and with it the group.
 pub const RunError = error{
@@ -147,8 +147,6 @@ pub const Setup = struct {
     index: u8,
     address: Address,
     socket: udpio.Options,
-    /// Octet the group steers by; null: not steered.
-    steer: ?u8,
     endpoint: quic.endpoint.Config,
     receive_slots: u16,
     /// 0: datagrams are not handed over.
@@ -168,8 +166,6 @@ pub fn Worker(comptime App: type) type {
         socket: udpio.Socket,
         /// The socket's address is a wildcard: each send names the address it leaves from.
         wildcard: bool,
-        /// The kernel took the filter, which is one for the whole group.
-        steered: bool,
         reach: Reach,
         signal: Signal,
         marks: Marks,
@@ -236,8 +232,6 @@ pub fn Worker(comptime App: type) type {
             try step();
             var socket = try udpio.Socket.bind(shared.io, s.address, s.socket);
             errdefer socket.close(shared.io);
-            // Refused: the hand-over does it alone.
-            const steered = if (s.steer) |mask| if (socket.attachCidSteering(.{ .xor = mask })) |_| true else |_| false else false;
             try step();
             var signal: Signal = try .init();
             errdefer signal.deinit();
@@ -266,7 +260,6 @@ pub fn Worker(comptime App: type) type {
                 .index = s.index,
                 .socket = socket,
                 .wildcard = isWildcard(&s.address),
-                .steered = steered,
                 .reach = .of(&socket),
                 .signal = signal,
                 .marks = marks,

@@ -130,7 +130,7 @@ that thread call `stop`: then there is only that thread to wait for.
 - **One group for a port.** The kernel lets several programs of one user share
   it, with one filter for all of their sockets, that of the last one: packets of
   the one then go to the other. `init` refuses a port that is taken
-  (`AddressInUse`). A program that comes later and shares without asking, it
+  (`AddressInUse`), and one the kernel chooses is nobody else's. A program that comes later and shares without asking, it
   cannot prevent.
 - **Tickets need the same keys at all workers.** A client that comes back may
   come to any of them; with keys of its own for each worker, resumption works

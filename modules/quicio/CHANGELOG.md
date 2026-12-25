@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix** (before its first release): a group on port 0 with several workers could get the port of another
+  group of the same user, whose packets then went to both. The first socket is bound alone and shares the port afterwards.
 - **2026-12-25** — BEHAVIOURAL, found by mutants. A worker that cannot go on tells each peer: it stopped at the first send that
   failed. While a failed receive is waited out, a socket with an error does not keep the worker from sleep. `Stats.sends`
   counts sends of which the socket took something, answers without a connection among them; `Stats.truncated` is gone, for a

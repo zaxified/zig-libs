@@ -47,6 +47,7 @@ fn inNamespace(queue: ?tc.QdiscSpec, body: *const fn () anyerror!void) !void {
     if (pid == 0) {
         if (!isolate(queue)) linux.exit_group(no_namespace);
         body() catch |err| {
+            if (err == error.SkipZigTest) linux.exit_group(no_namespace);
             std.debug.print("in the namespace: {t}\n", .{err});
             linux.exit_group(1);
         };
@@ -83,6 +84,29 @@ fn fullSocket() anyerror!void {
 // netem would not do: it gives the sender its buffer back while it delays a packet.
 test "a send buffer that is full most of the time: the rest is kept, connections are held, and all arrives" {
     try inNamespace(.{ .tbf = .{ .rate = 25_000_000, .burst = 8192, .limit = 8 << 20 } }, fullSocket);
+}
+
+/// One port for whoever does not name one.
+fn onePort() anyerror!void {
+    const path = "/proc/sys/net/ipv4/ip_local_port_range";
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return testkit.skip("the range of ports cannot be set here", .{});
+    const range = "40000 40000";
+    const wrote = linux.write(@intCast(rc), range, range.len);
+    _ = linux.close(@intCast(rc));
+    try testing.expectEqual(range.len, wrote);
+    var apps: [4]app.Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var a: app.Group = undefined;
+    try app.make(&a, testing.allocator, apps[0..2], .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    defer a.deinit();
+    try testing.expectEqual(@as(u16, 40000), a.address().getPort());
+    var b: app.Group = undefined;
+    try testing.expectError(error.AddressInUse, b.init(testing.allocator, app.io, apps[2..4], .{ .address = app.any4, .endpoint = app.endpoint(true) }));
+}
+
+test "a port the kernel chooses is not one that another group shares" {
+    try inNamespace(null, onePort);
 }
 
 fn badNetwork() anyerror!void {

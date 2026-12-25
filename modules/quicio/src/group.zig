@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const quic = @import("quic");
@@ -76,6 +77,8 @@ pub fn Group(comptime App: type) type {
         workers: []Worker,
         threads: []?std.Thread,
         started: bool = false,
+        /// The kernel took the filter.
+        steers: bool = false,
         keys: Keys,
         /// Test seam: which thread cannot be made, from 1.
         fail_thread: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -118,17 +121,10 @@ pub fn Group(comptime App: type) type {
             errdefer gpa.free(g.workers);
 
             const together = n > 1 and o.shared_port;
-            if (together and o.address.getPort() != 0) {
-                // The kernel lets another group of the same user in without a word, and then one filter
-                // steers for both. One socket that does not share finds out.
-                var alone = try udpio.Socket.bind(io, o.address, .{ .ip6_only = o.ip6_only });
-                alone.close(io);
-            }
             var setup: worker_mod.Setup = .{
                 .index = 0,
                 .address = o.address,
                 .socket = .{
-                    .reuse_port = together,
                     .ip6_only = o.ip6_only,
                     .gro = o.gro,
                     .gso = o.gso,
@@ -137,7 +133,6 @@ pub fn Group(comptime App: type) type {
                     .recv_buffer = o.recv_buffer,
                     .send_buffer = o.send_buffer,
                 },
-                .steer = if (together and o.steering == .auto) mask[0] else null,
                 .endpoint = o.endpoint,
                 .receive_slots = o.receive_slots,
                 .handed = if (together) o.handed else 0,
@@ -156,9 +151,20 @@ pub fn Group(comptime App: type) type {
                 e.worker = if (together) @intCast(i) else 0;
                 try w.init(gpa, &g.shared, g.workers, app, &setup);
                 made += 1;
-                // The others take the port the first one got.
-                if (together) setup.address = w.socket.address();
+                if (!together or i != 0) continue;
+                // Shared only from here on. A port that is shared when it is bound may be one that others of
+                // the same user share already, also if the kernel chose it, and one filter would steer
+                // for both.
+                const on: u32 = 1;
+                _ = linux.setsockopt(w.socket.net.handle, linux.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&on), 4);
+                // The others take it. If it could not be shared, their `bind` says so.
+                setup.address = w.socket.address();
+                setup.socket.reuse_port = true;
             }
+            // The kernel takes it from two sockets on. Refused: the hand-over does it alone.
+            if (o.steering == .auto) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
+                g.steers = true;
+            } else |_| {};
         }
 
         /// Stops at once what still runs, and closes the sockets. Connections that are open hear of it, as
@@ -254,7 +260,7 @@ pub fn Group(comptime App: type) type {
 
         /// Any thread: whether the kernel spreads datagrams by connection.
         pub fn steered(g: *const Self) bool {
-            return g.workers[0].steered;
+            return g.steers;
         }
 
         /// Any thread.

@@ -84,9 +84,9 @@ of them comes first, and in both orders the worker has another turn. What is lef
 
 ## Start and stop
 
-`init` draws the keys, binds in the order of the workers (the first one resolves port 0; each asks for the filter, which is one for all),
-and makes endpoints and signals; `start` makes the threads. A failure at any step gives back all before it. Datagrams that
-come between the two wait in the kernel.
+`init` draws the keys, binds in the order of the workers (the first one resolves port 0, and shares the port when it has
+it), makes endpoints and signals and attaches the filter; `start` makes the threads. A failure at any step gives back all
+before it. Datagrams that come between the two wait in the kernel.
 
 | phase | until | what happens |
 |---|---|---|
@@ -117,7 +117,7 @@ A connection that is finished holds its place until the App says `.done`, or for
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
 | `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
-| another socket has the port, that of another group too | `init`: `AddressInUse`, found by one socket that does not ask to share. Two that start at the same moment can still miss each other, and what comes later and shares is not seen |
+| another socket has the port, that of another group too | `init`: `AddressInUse`, because the first socket is bound alone and shared afterwards. The kernel's own choice (port 0) for a socket that shares from the start may be a port others of the same user share. What comes later and shares without asking is not seen |
 | `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells each of its peers, whatever became of the send to another; the whole group closes, `wait` returns the error |
 
 ## Limits
