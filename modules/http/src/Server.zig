@@ -4070,6 +4070,8 @@ pub const ResponseWriter = struct {
     /// head ("gzip", or `encoder.name`); null = identity.
     content_encoding: ?[]const u8 = null,
     status: u16 = 200,
+    /// Interim heads sent by `sendInterim`.
+    interims: u8 = 0,
     headers: [max_response_headers]http.Header = undefined,
     headers_len: usize = 0,
     /// Explicit Content-Length set via `setHeader`.
@@ -4306,9 +4308,60 @@ pub const ResponseWriter = struct {
     /// the wire (mirrors Go's "superfluous WriteHeader"). A 1xx status is
     /// interim (RFC 9110 §15.2) and never goes out as the head of a response:
     /// the write, flush or `end` that would send it fails with
-    /// `error.WriteFailed`, and the server answers 500. `upgrade` sends 101.
+    /// `error.WriteFailed`, and the server answers 500. `sendInterim` sends one,
+    /// `upgrade` 101.
     pub fn setStatus(rw: *ResponseWriter, status: u16) void {
         if (!rw.sent_head) rw.status = status;
+    }
+
+    pub const InterimError = Writer.Error || error{
+        /// The final head is on the wire: nothing interim may follow it.
+        HeadersSent,
+        /// Not a 1xx status, or 101, which is `upgrade`'s.
+        BadStatus,
+        /// What `setHeader` refuses, or a field that frames a message or speaks
+        /// of the connection (`Content-Length`, `Transfer-Encoding`, `Trailer`,
+        /// `Connection`, `Upgrade` ...).
+        InvalidHeader,
+        /// More fields than a response may have.
+        TooManyHeaders,
+        /// `max_interim` went out already.
+        TooManyInterim,
+    };
+
+    /// How many interim heads one response may have. Clients give up on many (this
+    /// module's own after 8). The `100 Continue` that `Request.reader` sends by
+    /// itself does not count.
+    pub const max_interim = 4;
+
+    /// Send an interim response (RFC 9110 §15.2) ahead of the final one, at once
+    /// and with these fields only: 103 with `Link` fields while the handler still
+    /// works on the answer (Early Hints, RFC 8297), or 100 to invite the body
+    /// before asking for it. Status and headers set on the writer are neither
+    /// sent nor changed. On HTTP/1.1, HTTP/2 and HTTP/3, for `HEAD` as well; an
+    /// HTTP/1.0 client knows no interim response and gets none.
+    ///
+    /// Writes to the peer, so over HTTP/1.1 and HTTP/2 it may block as `flush`
+    /// does. After `error.WriteFailed` the response is lost.
+    pub fn sendInterim(rw: *ResponseWriter, status: u16, headers: []const http.Header) InterimError!void {
+        if (rw.sent_head) return error.HeadersSent;
+        if (status < 100 or status > 199 or status == 101) return error.BadStatus;
+        if (headers.len > max_response_headers) return error.TooManyHeaders;
+        for (headers) |hd| {
+            if (!validHeaderName(hd.name) or !validHeaderValue(hd.value)) return error.InvalidHeader;
+            if (managedHeader(hd.name) or http.mux.isConnectionSpecific(hd.name)) return error.InvalidHeader;
+        }
+        if (rw.http1_0) return;
+        if (rw.interims == max_interim) return error.TooManyInterim;
+        rw.interims += 1;
+        // The client has its answer: the body comes, and is read or drained.
+        if (status == 100) rw.continue_pending = false;
+        errdefer rw.failed = true;
+        if (rw.field_sink) |sink| return sink.interim(sink.ctx, status, headers);
+        try rw.out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reasonPhrase(status) });
+        for (headers) |hd| try rw.out.print("{s}: {s}\r\n", .{ hd.name, trimValue(hd.value) });
+        try rw.out.writeAll("\r\n");
+        try rw.out.flush();
     }
 
     pub const SetHeaderError = error{ HeadersSent, TooManyHeaders, InvalidHeader, HeaderBytesExhausted };
@@ -5427,6 +5480,12 @@ pub const ResponseWriter = struct {
         ctx: *anyopaque,
         put: *const fn (ctx: *anyopaque, name: []const u8, value: []const u8) Writer.Error!void,
         head_done: *const fn (ctx: *anyopaque, status: u16, chunked: bool, content_length: ?u64) Writer.Error!void,
+        /// An interim head (`sendInterim`), whole. Unlike with `put`, the names
+        /// come as the handler wrote them and a value may have blanks around it.
+        /// The default drops it: a client can do without.
+        interim: *const fn (ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void = dropInterim,
+
+        fn dropInterim(_: *anyopaque, _: u16, _: []const http.Header) Writer.Error!void {}
     };
 
     const Framing = union(enum) { none, content_length: u64, chunked };
@@ -14167,6 +14226,64 @@ fn maServe(handler: Handler, wire: []const u8, out_buf: []u8) []const u8 {
         .trailers = &trailer_buf,
     });
     return out.buffered();
+}
+
+fn interimHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/hint")) try rw.sendInterim(103, &.{.{ .name = "Link", .value = " </a.css> " }});
+    if (std.mem.eql(u8, req.path, "/invite")) try rw.sendInterim(100, &.{});
+    if (std.mem.eql(u8, req.path, "/unread")) return rw.sendInterim(100, &.{});
+    try rw.setHeader("Content-Length", "2");
+    var buf: [2]u8 = "ok".*;
+    if (req.method == .post) try req.reader().readSliceAll(&buf);
+    try rw.writeAll(&buf);
+}
+
+const interim_final = "HTTP/1.1 200 OK\r\nDate: " ++ test_date ++ "\r\nServer: test\r\nContent-Length: 2\r\n";
+
+test "sendInterim: the head on the wire, and none for HTTP/1.0" {
+    var out_buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings(
+        "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n" ++ interim_final ++ "\r\nok",
+        maServe(interimHandler, "GET /hint HTTP/1.1\r\nHost: t\r\n\r\n", &out_buf),
+    );
+    for ([_][]const u8{ "/hint", "/invite" }) |path| {
+        var wire: [64]u8 = undefined;
+        const got = maServe(interimHandler, try std.mem.print(&wire, "GET {s} HTTP/1.0\r\n\r\n", .{path}), &out_buf);
+        try testing.expectEqual(1, maCount(got, "HTTP/1."));
+        try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+    }
+}
+
+test "sendInterim: the 100 a client waits for goes out once, and the connection stays" {
+    const next = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+    const go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+    const both = interim_final ++ "\r\nhi" ++ interim_final ++ "\r\nok";
+    for ([_][2][]const u8{
+        .{ "/invite", go_on ++ both },
+        // Hints do not invite: the first read does.
+        .{ "/hint", "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n" ++ go_on ++ both },
+        // Invited and not read: drained, so the next request is read where it begins.
+        .{ "/unread", go_on ++ "HTTP/1.1 200 OK\r\nDate: " ++ test_date ++ "\r\nServer: test\r\nContent-Length: 0\r\n\r\n" ++ interim_final ++ "\r\nok" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var wire: [256]u8 = undefined;
+        var out_buf: [4096]u8 = undefined;
+        const sent = try std.mem.print(&wire, "POST {s} HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi" ++ next, .{c[0]});
+        try testing.expectEqualStrings(c[1], maServe(interimHandler, sent, &out_buf));
+    }
+}
+
+test "sendInterim: a client that is gone fails the response" {
+    const T = struct {
+        fn handler(_: *Request, rw: *ResponseWriter) anyerror!void {
+            // The rest of the buffer has no room for the head.
+            try testing.expectError(error.WriteFailed, rw.sendInterim(103, &.{.{ .name = "Link", .value = "</a.css>" }}));
+            try testing.expect(rw.failed);
+        }
+    };
+    var out_buf: [16]u8 = undefined;
+    const got = maServe(T.handler, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", &out_buf);
+    try testing.expect(got.len <= out_buf.len and maCount(got, "200") == 0);
 }
 
 fn maCount(hay: []const u8, needle: []const u8) usize {

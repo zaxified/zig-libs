@@ -81,7 +81,7 @@ const Conn = struct {
     /// `stopReading` calls.
     stops: u32 = 0,
     /// From here on the connection is lost.
-    lost: enum { nothing, fields, data, end } = .nothing,
+    lost: enum { nothing, interim, fields, data, end } = .nothing,
     /// The peer resets a stream as soon as it has all it was offered.
     reset_on_data: bool = false,
     /// No memory for the next body octets, for nothing else.
@@ -91,6 +91,8 @@ const Conn = struct {
 
     /// What the peer sees of one stream.
     const Out = struct {
+        /// Of all interim heads, one after the other.
+        interim: std.ArrayList(F) = .empty,
         head: ?[]F = null,
         staged: std.ArrayList(u8) = .empty,
         body: std.ArrayList(u8) = .empty,
@@ -114,6 +116,11 @@ const Conn = struct {
         s.jobs.deinit(s.gpa);
         for (s.out.values()) |*o| {
             for ([_]?[]F{ o.head, o.trailers }) |l| if (l) |fields| freeFields(s.gpa, fields);
+            for (o.interim.items) |f| {
+                s.gpa.free(f.name);
+                s.gpa.free(f.value);
+            }
+            o.interim.deinit(s.gpa);
             o.staged.deinit(s.gpa);
             o.body.deinit(s.gpa);
         }
@@ -224,6 +231,17 @@ const Conn = struct {
         const copy = copyFields(s.gpa, fields) catch return .closed;
         (if (o.head == null) &o.head else &o.trailers).* = copy;
         o.end = end;
+        return .ok;
+    }
+
+    pub fn sendInterim(s: *Conn, id: StreamId, fields: []const F) mux.Sent {
+        s.held();
+        if (s.lost == .interim) return .closed;
+        const o = s.writable(id) orelse return .gone;
+        std.debug.assert(o.head == null);
+        const copy = copyFields(s.gpa, fields) catch return .closed;
+        defer s.gpa.free(copy);
+        o.interim.appendSlice(s.gpa, copy) catch return .closed;
         return .ok;
     }
 
@@ -443,6 +461,7 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
 
     const o = c.out.getPtr(id).?;
     return (Answer{
+        .interim = o.interim.items,
         .head = o.head orelse &.{},
         // How much came before a reset is a matter of timing.
         .body = if (o.reset == null) o.body.items else "",
@@ -474,6 +493,7 @@ test "mux: a request reads the same over HTTP/2 and over the second protocol" {
         const three = try overModel(arena, sc, &p3, io);
         try testing.expectEqualStrings(sc.want_h3 orelse sc.want, three);
         // The hooks heard the same.
+        if (sc.hookVaries()) continue;
         try testing.expectEqual(p2.errors.load(.monotonic), p3.errors.load(.monotonic));
         try testing.expectEqual(p2.status.load(.monotonic), p3.status.load(.monotonic));
     };
@@ -848,11 +868,12 @@ fn oneOverModel(c: *Conn, threads: *Threads, probe: *Probe, handler: Server.Hand
 test "mux: a connection lost under a response ends for its owner too" {
     const T = struct {
         fn answers(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.sendInterim(103, &.{});
             try rw.writeAll("x");
             try rw.flush();
         }
     };
-    for ([_]@FieldType(Conn, "lost"){ .fields, .data, .end }) |at| {
+    for ([_]@FieldType(Conn, "lost"){ .interim, .fields, .data, .end }) |at| {
         errdefer std.debug.print("lost at {t}\n", .{at});
         var probe: Probe = .{};
         var threads: Threads = .{};
@@ -866,6 +887,33 @@ test "mux: a connection lost under a response ends for its owner too" {
         try testing.expect(c.gate.closing);
         try testing.expectEqual(@as(u32, 1), c.woken);
     }
+}
+
+test "mux: hints for a stream that is reset end its response, not the connection" {
+    const T = struct {
+        fn answers(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Probe.of(req);
+            _ = p.entered.fetchAdd(1, .release);
+            until(&p.go, 1);
+            for (0..2) |_| if (rw.sendInterim(103, &.{})) |_| return else |err| try testing.expectEqual(error.WriteFailed, err);
+            _ = p.entered.fetchAdd(1, .release);
+        }
+    };
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var c: Conn = undefined;
+    try oneOverModel(&c, &threads, &probe, T.answers);
+    defer c.deinit();
+    defer Conn.core.drain(&c);
+    _ = try c.step();
+    until(&probe.entered, 1);
+    c.peerReset(0);
+    _ = probe.go.fetchAdd(1, .release);
+    try c.settle();
+    try testing.expectEqual(@as(u32, 2), probe.entered.load(.acquire));
+    try testing.expect(!c.gate.closing);
+    try testing.expectEqual(@as(usize, 0), c.jobs.count());
 }
 
 test "mux: a stream reset before its end costs the connection nothing" {

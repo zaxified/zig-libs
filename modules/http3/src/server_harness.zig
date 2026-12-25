@@ -315,7 +315,7 @@ pub fn Rig(comptime T: type) type {
             var staged: usize = 0;
             for (c.outs.items) |o| {
                 staged += o.held;
-                try std.testing.expectEqual(o.staged.items.len + o.tail.items.len + (o.sending.items.len - o.sent) + o.send_tail.items.len + o.taken, o.held);
+                try std.testing.expectEqual(o.interim.items.len + o.send_interim.items.len + o.staged.items.len + o.tail.items.len + (o.sending.items.len - o.sent) + o.send_tail.items.len + o.taken, o.held);
             }
             try std.testing.expectEqual(staged, c.staged_total);
             var unread: usize = 0;

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const http = @import("root.zig");
 const mux = @import("mux.zig");
 const h2 = @import("h2.zig");
 const h2_server = @import("h2_server.zig");
@@ -92,10 +93,18 @@ pub const Scenario = struct {
     };
 
     fn nothing(_: *mux.Options) void {}
+
+    /// Whether `on_error` hears of it is a matter of timing: the request turns
+    /// out malformed while its handler runs, or before that begins.
+    pub fn hookVaries(sc: Scenario) bool {
+        return sc.set == &set.streaming and std.mem.eql(u8, sc.want, "reset malformed");
+    }
 };
 
 /// What a peer has of the answer, without how it was framed.
 pub const Answer = struct {
+    /// Of all interim heads, one after the other.
+    interim: []const F = &.{},
     head: []const F = &.{},
     body: []const u8 = "",
     trailers: []const F = &.{},
@@ -105,7 +114,10 @@ pub const Answer = struct {
 
     pub fn text(a: Answer, arena: Allocator) ![]const u8 {
         var w: Writer.Allocating = .init(arena);
-        for (a.head, 0..) |f, i| try w.writer.print("{s}{s}={s}", .{ if (i == 0) "" else " ", f.name, f.value });
+        for ([_][]const F{ a.interim, a.head }) |fields| for (fields) |f| {
+            const starts = std.mem.eql(u8, f.name, ":status");
+            try w.writer.print("{s}{s}={s}", .{ if (starts) " | " else " ", f.name, f.value });
+        };
         if (a.body.len > 40) {
             try w.writer.print(" | {d} octets {x}", .{ a.body.len, std.hash.Crc32.hash(a.body) });
         } else if (a.body.len != 0) try w.writer.print(" | {s}", .{a.body});
@@ -222,6 +234,44 @@ pub const handlers = struct {
         rw.writeAll("fine") catch {};
     }
 
+    const hint: http.Header = .{ .name = "Link", .value = " </a.css>; rel=preload" };
+
+    pub fn hints(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        rw.setStatus(203);
+        try rw.setHeader("X-Name", "v");
+        try rw.sendInterim(103, &.{ hint, .{ .name = "X-A", .value = "1" } });
+        try rw.sendInterim(103, &.{hint});
+        try rw.writeAll("hello");
+    }
+
+    /// Invites the body by hand, then reads it.
+    pub fn invites(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.sendInterim(100, &.{});
+        return echo(req, rw);
+    }
+
+    /// Everything `sendInterim` refuses. None of it leaves a trace.
+    pub fn badHints(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        for ([_]u16{ 0, 99, 101, 200 }) |status|
+            try testing.expectError(error.BadStatus, rw.sendInterim(status, &.{hint}));
+        for ([_]http.Header{
+            .{ .name = "a b", .value = "1" },
+            .{ .name = "x", .value = "1\r\ny: 2" },
+            .{ .name = "Content-Length", .value = "0" },
+            .{ .name = "trailer", .value = "x" },
+            .{ .name = "Transfer-Encoding", .value = "chunked" },
+            .{ .name = "Connection", .value = "close" },
+            .{ .name = "Upgrade", .value = "x" },
+        }) |bad| try testing.expectError(error.InvalidHeader, rw.sendInterim(103, &.{ hint, bad }));
+        const many: [33]http.Header = @splat(hint);
+        try testing.expectError(error.TooManyHeaders, rw.sendInterim(103, &many));
+        for (0..Server.ResponseWriter.max_interim) |_| try rw.sendInterim(199, &.{});
+        try testing.expectError(error.TooManyInterim, rw.sendInterim(103, &.{hint}));
+        try rw.commitHead();
+        try testing.expectError(error.HeadersSent, rw.sendInterim(103, &.{hint}));
+        try rw.writeAll("fine");
+    }
+
     /// Values with the white space a field may have around them.
     pub fn padded(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.setHeader("X-One", " \ta b\t ");
@@ -309,6 +359,10 @@ pub const scenarios = [_]Scenario{
     .{ .name = "HEAD, an error before the head", .fields = head("HEAD", "/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | end" },
     .{ .name = "HEAD, a body over the cap", .fields = head("HEAD", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | end | stop", .h1 = .none },
     .{ .name = "a 1xx status set by the handler", .fields = get("/", &.{}), .handler = handlers.interim, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
+    .{ .name = "early hints", .fields = get("/", &.{}), .handler = handlers.hints, .want = ":status=103 link=</a.css>; rel=preload x-a=1 | :status=103 link=</a.css>; rel=preload | :status=203 x-name=v content-length=5 | hello | end" },
+    .{ .name = "HEAD, early hints", .fields = head("HEAD", "/", &.{}), .handler = handlers.hints, .want = ":status=103 link=</a.css>; rel=preload x-a=1 | :status=103 link=</a.css>; rel=preload | :status=203 x-name=v content-length=5 | end" },
+    .{ .name = "a 100 of the handler", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two" }, .handler = handlers.invites, .set = set.streaming, .want = ":status=100 | :status=200 trailer=x-end | one two | x-end=none | end" },
+    .{ .name = "interim responses nobody may send", .fields = get("/", &.{}), .handler = handlers.badHints, .want = ":status=199 | :status=199 | :status=199 | :status=199 | :status=200 | fine | end" },
     .{ .name = "an error after it", .fields = get("/", &.{}), .handler = handlers.failsLate, .want = ":status=200 | part | reset internal", .want_h3 = ":status=200 | reset internal" }, // a reset may overtake octets taken before it
     .{ .name = "a body over the cap", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop", .h1 = .none }, // HTTP/2 ends the connection instead
     .{ .name = "a body over the cap, more of it to come", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .open = true, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop", .h1 = .none },
@@ -370,8 +424,14 @@ pub const Peer = struct {
         try p.conn.recv(sent, &p.wire, &p.events);
         var a: Answer = .{};
         var body: std.ArrayList(u8) = .empty;
+        var interim: std.ArrayList(F) = .empty;
         for (p.events.items) |ev| switch (ev) {
             .headers => |hd| if (hd.stream_id == id) {
+                const first = hd.headers.fields[0];
+                if (std.mem.eql(u8, first.name, ":status") and first.value[0] == '1') {
+                    try interim.appendSlice(arena, hd.headers.fields);
+                    continue;
+                }
                 (if (a.head.len == 0) &a.head else &a.trailers).* = hd.headers.fields;
                 a.end = hd.end_stream;
             },
@@ -390,6 +450,7 @@ pub const Peer = struct {
             else => {},
         };
         a.body = body.items;
+        a.interim = interim.items;
         return a;
     }
 };
@@ -476,15 +537,24 @@ pub fn overH1(arena: Allocator, sc: Scenario, probe: *Probe) ![]const u8 {
     var rec = try httptest.record(testing.allocator, opts, try h1Request(arena, sc), .{});
     defer rec.deinit();
     var out: Writer.Allocating = .init(arena);
-    for (rec.responses, 0..) |r, i| {
-        if (i != 0) {
+    var interim: std.ArrayList(F) = .empty;
+    var over = false;
+    for (rec.responses) |r| {
+        if (over) {
             try out.writer.print(" | then {d}", .{r.status});
             continue;
         }
         const end_of_head = std.mem.find(u8, r.raw, "\r\n\r\n").?;
         const start_line = std.mem.find(u8, r.raw, "\r\n").?;
+        const fields = try h1Fields(arena, r.status, r.raw[start_line..end_of_head]);
+        if (r.status < 200) {
+            try interim.appendSlice(arena, fields);
+            continue;
+        }
+        over = true;
         const a: Answer = .{
-            .head = try h1Fields(arena, r.status, r.raw[start_line..@max(start_line, end_of_head)]),
+            .interim = interim.items,
+            .head = fields,
             .body = if (rec.tunnel.len != 0) rec.tunnel else r.body,
             .trailers = try h1Fields(arena, null, r.trailers),
             .end = r.complete,

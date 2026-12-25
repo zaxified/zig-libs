@@ -564,6 +564,15 @@ HEADERS frame is materialized into it once the body ends.
   `Server.BodyLimit` (Go `MaxBytesReader`: a per-handler cap below
   `max_body_bytes`, a declared length over it refused before `100 Continue`,
   the connection closed after it trips).
+- **Interim responses:** `rw.sendInterim(103, &.{.{ .name = "Link", .value =
+  "</app.css>; rel=preload; as=style" }})` sends Early Hints (RFC 8297) at once,
+  while the handler still works on the answer; `rw.sendInterim(100, &.{})`
+  invites the body before the first read does. HTTP/1.1, HTTP/2 and HTTP/3; an
+  HTTP/1.0 client gets none. At most `ResponseWriter.max_interim` (4) per
+  response, none after the final head (`error.HeadersSent`), no 101 (that is
+  `upgrade`) and no `Content-Length`, `Transfer-Encoding` or connection field.
+  It writes to the client, so it may block as `flush` does. `ProxyHandler`
+  does not pass on the interim responses of a backend.
 - **More of Go's `net/http`, held to Go by the oracle:** `http.serveContent(req,
   rw, bytes, .{ .etag, .last_modified, .content_type })` (Go `ServeContent` for
   an in-memory representation: preconditions → 412/304, `If-Range`, one range →

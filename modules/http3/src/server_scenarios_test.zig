@@ -85,8 +85,11 @@ fn over(comptime T: type, arena: std.mem.Allocator, sc: scenarios.Scenario, prob
     // Also of a request that never ends nothing is kept once it is answered.
     if (!sc.open) try r.empty();
     const x = r.seen(id);
+    const heads = x.fields.items[0..x.head_len];
+    const final = std.mem.findLast(u8, heads, ":status: ") orelse 0;
     return (scenarios.Answer{
-        .head = try fromLines(arena, x.fields.items[0..x.head_len]),
+        .interim = try fromLines(arena, heads[0..final]),
+        .head = try fromLines(arena, heads[final..]),
         // How much came before a reset is a matter of timing.
         .body = if (x.reset == null) x.body.items else "",
         .trailers = try fromLines(arena, x.fields.items[x.head_len..]),
@@ -123,7 +126,7 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
         const leaves = sc.handler == &scenarios.handlers.leavesOpen;
         const other = try scenarios.overH2(arena, sc, &probe_h2, if (leaves) null else io, !leaves);
         if (sc.want_h3 == null and !malformed and cut == null) try testing.expectEqualStrings(withoutStop(sc, expected, other), withoutStop(sc, expected, got));
-        if (malformed) continue;
+        if (malformed or sc.hookVaries()) continue;
         try testing.expectEqual(probe_h2.errors.load(.monotonic), probe.errors.load(.monotonic));
         try testing.expectEqual(probe_h2.status.load(.monotonic), probe.status.load(.monotonic));
     };

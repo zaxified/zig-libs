@@ -935,6 +935,7 @@ fn checkTransport(comptime S: type) void {
     const Id = S.StreamId;
     for (.{
         .{ "sendFields", fn (*S, Id, []const hpack.Field, bool) Sent },
+        .{ "sendInterim", fn (*S, Id, []const hpack.Field) Sent },
         .{ "sendData", fn (*S, Id, []const u8, bool) Taken },
         .{ "sendEnd", fn (*S, Id) Sent },
         .{ "sendAnswer", fn (*S, Id, []const hpack.Field, []const u8) Disposition },
@@ -2123,7 +2124,26 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim };
+            }
+
+            fn sinkInterim(ctx: *anyopaque, status: u16, headers: []const http.Header) Writer.Error!void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                if (f.dead) return error.WriteFailed;
+                const list = f.arena.alloc(hpack.Field, headers.len + 1) catch return f.die(.close);
+                var digits: [5]u8 = undefined;
+                list[0] = .{ .name = ":status", .value = std.mem.print(&digits, "{d}", .{status}) catch unreachable };
+                for (headers, list[1..]) |hd, *to| to.* = .{
+                    .name = std.ascii.allocLowerString(f.arena, hd.name) catch return f.die(.close),
+                    .value = std.mem.trim(u8, hd.value, " \t"),
+                };
+                f.s.gate.lock();
+                defer f.s.gate.unlock();
+                switch (f.s.sendInterim(f.id, list)) {
+                    .ok => {},
+                    .gone => return f.die(.keep),
+                    .closed => return f.die(.close),
+                }
             }
 
             fn sinkPut(ctx: *anyopaque, name: []const u8, value: []const u8) Writer.Error!void {

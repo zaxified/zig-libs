@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED:** a handler's `ResponseWriter.sendInterim` (`103 Early Hints`, `100 Continue`) goes out ahead
+  of the response. One that is larger than the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is left out.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.mux`, which now counts a streamed body against its
   declared `content-length` as well. The requests of `http.mux_scenarios` have more of them with a length that is wrong,
   and run over HTTP/1.1 too.

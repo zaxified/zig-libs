@@ -1361,6 +1361,14 @@ const Session = struct {
         return .ok;
     }
 
+    /// An interim head. The handler goes on working behind it, on this very task
+    /// without a dispatcher, so it does not wait for company.
+    pub fn sendInterim(s: *Session, id: u31, fields: []const hpack.Field) Sent {
+        const sent = s.sendFields(id, fields, false);
+        if (sent == .ok) s.flushWire() catch return .closed;
+        return sent;
+    }
+
     /// Body octets, as many as both windows allow (the layer splits frames per
     /// the peer's SETTINGS_MAX_FRAME_SIZE). `end_stream` counts once all of
     /// `bytes` went.
@@ -6153,6 +6161,30 @@ test "mutation run 2: connection-specific response fields a handler sets never r
             return err;
         };
     }
+}
+
+test "h2: hints are on the wire while the handler, on the connection's own task, still works" {
+    const gpa = testing.allocator;
+    const T = struct {
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const out: *Writer = @ptrCast(@alignCast(req.context.?));
+            const before = out.end;
+            try rw.sendInterim(103, &.{.{ .name = "Link", .value = "</a.css>" }});
+            try testing.expect(out.end > before + 9);
+            try rw.writeAll("ok");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/x"), true);
+    var in: Reader = .fixed(peer.wire.items);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{ .handler = T.handler, .context = &out }, &in, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+    try testing.expectEqualStrings("ok", peer.resp(sid).body.items);
 }
 
 test "mutation run 2: detach — a push of exactly the writable credit goes out, close forgets the stream, an unknown id is StreamGone" {
