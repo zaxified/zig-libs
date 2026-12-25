@@ -211,6 +211,14 @@ pub const Handshake = struct {
         return p;
     }
 
+    /// Client: `ns` have passed since `create`, for the arrival time of the tickets fed after this. The
+    /// clock is `realtime_now` and what passed since; an owner who gave none (0) gets none.
+    pub fn elapsed(h: *Handshake, ns: u64) void {
+        const e = if (h.engine == .client) h.engine.client else return;
+        const began = e.options.realtime_now.nanoseconds;
+        if (began != 0) e.tls.setTime(.{ .nanoseconds = began +| ns });
+    }
+
     /// What an offloaded key has to sign, while `Progress.signature_needed` is unanswered.
     pub fn signatureRequest(h: *const Handshake) ?tlsserver.SignatureRequest {
         return switch (h.engine) {

@@ -489,9 +489,12 @@ pub const Town = struct {
             .tickets = if (o.early) &world.tickets else null,
             .early_data = if (o.early) &world.early else null,
         };
+        world.since = &t.now;
     }
 
     pub fn deinit(t: *Town) void {
+        t.world.now_ms = t.world.wallClock();
+        t.world.since = null;
         for (t.workers) |*w| w.close();
         while (t.air.pop()) |f| t.gpa.free(f.bytes);
         t.air.deinit(t.gpa);
@@ -706,7 +709,7 @@ pub const Town = struct {
             .ca = .self_signed,
             .alpn_protocols = &.{"sim"},
             .transport_parameters = "",
-            .realtime_now = .{ .nanoseconds = @as(i96, t.world.now_ms) * std.time.ns_per_ms },
+            .realtime_now = .{ .nanoseconds = @as(i96, t.world.wallClock()) * std.time.ns_per_ms },
             .entropy = &held.entropy,
             .session_cache = if (t.o.early) &t.world.cache else null,
             .early_data = t.o.early,
