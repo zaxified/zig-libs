@@ -70,8 +70,17 @@ const Rig = struct {
     tools_run: std.atomic.Value(u32) = .init(0),
     tools_done: std.atomic.Value(u32) = .init(0),
 
-    fn start(r: *Rig, h2: bool) !void {
+    const Mode = enum {
+        h1,
+        /// Each stream on a thread.
+        h2,
+        /// No dispatcher: the connection's own thread runs the handlers.
+        h2_alone,
+    };
+
+    fn start(r: *Rig, mode: Mode) !void {
         const gpa = testing.allocator;
+        const h2 = mode != .h1;
         r.big = if (h2) big_h2 else big_h1;
         r.lock = .{};
         r.threads = .{};
@@ -103,7 +112,7 @@ const Rig = struct {
             // Longer than any wait here: a held lock is not let go by it.
             .write_timeout_ms = 120_000,
             .enable_h2c = h2,
-            .h2_dispatcher = if (h2) .{ .ctx = &r.threads, .spawn = Threads.spawn, .stall_timeout_ms = 120_000 } else null,
+            .h2_dispatcher = if (mode == .h2) .{ .ctx = &r.threads, .spawn = Threads.spawn, .stall_timeout_ms = 120_000 } else null,
         });
         errdefer r.http.deinit();
         r.http.bind() catch return error.SkipZigTest;
@@ -278,7 +287,7 @@ test "HTTP/1.1: a client that does not read what it asked for holds up nobody" {
         if (!q.h1) continue;
         const rig = try testing.allocator.create(Rig);
         defer testing.allocator.destroy(rig);
-        try rig.start(false);
+        try rig.start(.h1);
         defer rig.stop();
         const io = rig.io();
         if (q.keepalive) rig.transport.post_keepalive = .{ .io = io, .interval_ms = 1 };
@@ -317,10 +326,10 @@ test "HTTP/1.1: a client that does not read what it asked for holds up nobody" {
 
 test "HTTP/2: a client that gives a stream no window holds up nobody" {
     var failed: usize = 0;
-    for (requests) |q| {
+    for ([_]Rig.Mode{ .h2, .h2_alone }) |mode| for (requests) |q| {
         const rig = try testing.allocator.create(Rig);
         defer testing.allocator.destroy(rig);
-        try rig.start(true);
+        try rig.start(mode);
         defer rig.stop();
         const io = rig.io();
         if (q.keepalive) rig.transport.post_keepalive = .{ .io = io, .interval_ms = 1 };
@@ -346,7 +355,7 @@ test "HTTP/2: a client that gives a stream no window holds up nobody" {
         othersAreServed(rig, q) catch {
             failed += 1;
         };
-    }
+    };
     try testing.expectEqual(0, failed);
 }
 
@@ -363,14 +372,14 @@ fn waits(_: ?*anyopaque, call: *mcp.ToolCall) bool {
     return false;
 }
 
-test "a tool's progress reaches the client while the tool runs, over HTTP/1.1 and HTTP/2" {
+test "a tool's progress reaches the client while the tool runs, over HTTP/1.1 and HTTP/2, with a dispatcher and without" {
     const q: Request = .{ .name = "", .method = "tools/call", .mcp_name = "waits", .params = "\"name\":\"waits\",\"arguments\":{},\"_meta\":{\"progressToken\":1," };
     const body = try bodyOf(testing.allocator, q);
     defer testing.allocator.free(body);
-    for ([_]bool{ false, true }) |h2| {
+    for ([_]Rig.Mode{ .h1, .h2, .h2_alone }) |mode| {
         const rig = try testing.allocator.create(Rig);
         defer testing.allocator.destroy(rig);
-        try rig.start(h2);
+        try rig.start(mode);
         defer rig.stop();
         try rig.server.addTool(.{ .name = "waits", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = waits });
         progress_read.store(false, .release);
@@ -383,7 +392,7 @@ test "a tool's progress reaches the client while the tool runs, over HTTP/1.1 an
         var sw = stream.writer(io, &wbuf);
         var got: [4096]u8 = undefined;
         var len: usize = 0;
-        if (h2) {
+        if (mode != .h1) {
             var session = try http.h2_client.Session.init(testing.allocator, &sr.interface, &sw.interface, .{});
             defer session.deinit();
             const sid = try session.request(.post, "/mcp", .{ .authority = "127.0.0.1", .body = body, .headers = &.{

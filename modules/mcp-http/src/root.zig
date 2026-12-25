@@ -821,17 +821,19 @@ pub const Transport = struct {
     /// Bytes of notifications one held listen may have queued and not yet
     /// written; a burst past it ends that stream with the graceful close
     /// (the client re-subscribes) rather than dropping notifications unseen.
-    /// Of the stream of a POSTed request it bounds the progress: a
+    /// Of the stream of a POSTed request it bounds the progress: of the
     /// `notifications/progress` past it, because the client reads slower than
-    /// the tool reports, is left out. The response and everything else the
-    /// server writes for that request is kept, whatever its size.
+    /// the tool reports, only the newest is kept. The response and everything
+    /// else the server writes for that request is kept, whatever its size.
     listen_queue_bytes: usize = 64 * 1024,
     /// Runs the task that writes a running tool's progress to its client while
     /// the tool holds `lock` (started with the first such message, ended with
-    /// the request). Null: the server's own `io`, over HTTP/1.1 and over
-    /// HTTP/2 with `h2_dispatcher`. Where that is not to be had (HTTP/3,
-    /// `serveStream` without a socket) and this is null too, progress goes out
-    /// together with the response. `post_keepalive.io` serves as well.
+    /// the request). Null: the server's own `io`, over HTTP/1.1 and HTTP/2.
+    /// Where that is not to be had (HTTP/3, `serveStream` without a socket, an
+    /// `h2_dispatcher` of fibers, an `Io` that starts no more tasks) and this
+    /// is null too, progress goes out together with the response, and
+    /// `listen_queue_bytes` bounds that of the whole call.
+    /// `post_keepalive.io` serves as well.
     stream_io: ?std.Io = null,
     /// Idle timeout and heartbeat of a held listen (`http.Server.Hold.Options`;
     /// `on_full` is the transport's own). Default: neither, as the
@@ -1562,7 +1564,8 @@ fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer:
     adapter.finish(); // emit a trailing partial line (defensive; mcp ends with \n)
     t.lock.release();
     feeder.stop();
-    adapter.writeOut();
+    // A failed write of an `initialize` answer has to be known here.
+    if (minted != null) adapter.writeOut() else adapter.writeLast();
     if (minted) |sid| {
         if (std.meta.isError(rc) or adapter.failed or !adapter.saw_ok_response) releaseMinted(t, sid);
     }
@@ -1710,7 +1713,7 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
     adapter.finish();
     t.lock.release();
     feeder.stop(); // from here on only this thread writes the response
-    adapter.writeOut();
+    adapter.writeLast();
     return modernStreamTail(t, ctx, &adapter, rc);
 }
 
@@ -1798,8 +1801,11 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
     } else |_| {}
     if (!registered) t.server.forgetPeer(peer);
     t.lock.release();
+    if (!registered) {
+        adapter.writeLast();
+        return modernStreamTail(t, ctx, &adapter, rc);
+    }
     adapter.writeOut();
-    if (!registered) return modernStreamTail(t, ctx, &adapter, rc);
 
     var why: http.Server.Hold.End = .write_failed;
     var holding = false;
@@ -1824,7 +1830,7 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
     t.lock.release();
     if (!alive) return;
     if (!holding) ctx.res.writeAll(held.early.items) catch return;
-    adapter.writeOut();
+    adapter.writeLast();
 }
 
 /// The graceful close of `peer`'s listen, as the stream's last event, for
@@ -1917,7 +1923,8 @@ const SseAdapter = struct {
     /// Woken by what a running tool says; null: nobody writes before the
     /// request's own thread does.
     feeder: ?*Feeder = null,
-    /// Progress is left out while this much waits in `queue`.
+    /// While this much waits in `queue`, of progress only the newest is kept
+    /// (`late`).
     progress_limit: usize = 64 * 1024,
 
     /// Of what follows, shared with the feeder; never held while writing.
@@ -1926,6 +1933,10 @@ const SseAdapter = struct {
     queue: std.ArrayList(u8) = .empty,
     /// What was taken last: the two change places.
     taken: std.ArrayList(u8) = .empty,
+    /// The newest progress line, when `queue` had no room for it: a client that
+    /// is behind learns where the tool is, not where it was. Stands after
+    /// everything in `queue`.
+    late: std.ArrayList(u8) = .empty,
     held: ?[]u8 = null,
     /// The response is a stream: an event is queued, or a comment went out.
     started: bool = false,
@@ -1933,6 +1944,8 @@ const SseAdapter = struct {
     failed: bool = false,
     /// Used by whoever writes, one at a time.
     head_set: bool = false,
+    /// The response ends behind what `writeOut` writes now (`writeLast`).
+    ending: bool = false,
 
     fn init(gpa: std.mem.Allocator, rw: *http.Server.ResponseWriter, buffer: []u8) SseAdapter {
         return .{
@@ -1946,6 +1959,7 @@ const SseAdapter = struct {
         self.pending.deinit(self.gpa);
         self.queue.deinit(self.gpa);
         self.taken.deinit(self.gpa);
+        self.late.deinit(self.gpa);
         if (self.held) |h| self.gpa.free(h);
     }
 
@@ -1990,15 +2004,22 @@ const SseAdapter = struct {
                 self.held = self.gpa.dupe(u8, trimmed) catch return error.WriteFailed;
                 return;
             }
-            if (self.queue.items.len + trimmed.len > self.progress_limit and isProgress(trimmed)) return;
-            // More follows a held line (never from `mcp`, whose response is
-            // its last line): it was not alone after all — stream both.
-            if (self.held) |h| {
-                try self.enqueue(h);
-                self.held = null;
-                self.gpa.free(h);
+            if (self.held == null and isProgress(trimmed) and
+                (self.late.items.len != 0 or self.queue.items.len + trimmed.len > self.progress_limit))
+            {
+                self.late.clearRetainingCapacity();
+                self.late.appendSlice(self.gpa, trimmed) catch return error.WriteFailed;
+            } else {
+                // More follows a held line (never from `mcp`, whose response is
+                // its last line): it was not alone after all — stream both.
+                if (self.held) |h| {
+                    try self.enqueue(h);
+                    self.held = null;
+                    self.gpa.free(h);
+                }
+                self.queueLate();
+                try self.enqueue(trimmed);
             }
-            try self.enqueue(trimmed);
             self.started = true;
         }
         // The request's thread sends a response itself, in a moment.
@@ -2013,6 +2034,13 @@ const SseAdapter = struct {
             aw.writer.end = before;
             return error.WriteFailed;
         };
+    }
+
+    /// Move `late` to the end of `queue`. Caller holds the lock.
+    fn queueLate(self: *SseAdapter) void {
+        if (self.late.items.len == 0) return;
+        self.enqueue(self.late.items) catch {}; // out of memory: one progress less
+        self.late.clearRetainingCapacity();
     }
 
     fn isStarted(self: *SseAdapter) bool {
@@ -2030,7 +2058,9 @@ const SseAdapter = struct {
                 lockSpin(&self.lock);
                 defer self.lock.unlock();
                 self.taken.clearRetainingCapacity();
-                if (self.failed or self.queue.items.len == 0) return;
+                if (self.failed) return;
+                self.queueLate();
+                if (self.queue.items.len == 0) return;
                 std.mem.swap(std.ArrayList(u8), &self.queue, &self.taken);
             }
             self.writeEvents(self.taken.items) catch {
@@ -2042,6 +2072,13 @@ const SseAdapter = struct {
         }
     }
 
+    /// `writeOut` when the response ends right after it: the last event leaves
+    /// with that end, in one write.
+    fn writeLast(self: *SseAdapter) void {
+        self.ending = true;
+        self.writeOut();
+    }
+
     /// `text` is whole events. Each ends with an empty line and has none inside.
     fn writeEvents(self: *SseAdapter, text: []const u8) !void {
         try self.setHead();
@@ -2049,8 +2086,8 @@ const SseAdapter = struct {
         while (rest.len != 0) {
             const end = (std.mem.find(u8, rest, "\n\n") orelse rest.len - 2) + 2;
             try self.rw.writer().writeAll(rest[0..end]);
-            try self.rw.flush();
             rest = rest[end..];
+            if (rest.len != 0 or !self.ending) try self.rw.flush();
         }
     }
 
@@ -2106,7 +2143,8 @@ const SseAdapter = struct {
         self.writer.flush() catch {};
         const rest = std.mem.trimEnd(u8, self.pending.items, "\r\n");
         if (rest.len != 0) self.emitLine(rest) catch {};
-        self.pending.clearRetainingCapacity();
+        // It grew to the response's size, whose copy may now wait long.
+        self.pending.clearAndFree(self.gpa);
     }
 };
 
@@ -2136,15 +2174,13 @@ const Feeder = struct {
     }
 
     /// The `Io` of the server the request came over, when a task of it may
-    /// write the response while the request's thread is busy.
+    /// write the response while the request's thread is busy (`Request.io`:
+    /// the body has been read to its end, and nothing the tool can reach uses
+    /// the connection). Not where handlers are fibers of one thread: the tool
+    /// keeps it, and the task would not run before the tool is done.
     fn serverIo(req: *const http.Server.Request) ?std.Io {
-        if (req.h2_live) |l| {
-            if (!l.can_block) return null;
-            return if (l.server) |s| s.io else null;
-        }
-        if (req.stream_id != null) return null;
-        const c = req.control orelse return null;
-        return if (c.tr != null) c.server.io else null;
+        if (req.h2_live) |l| if (!l.can_block) return null;
+        return req.io;
     }
 
     /// With `post_keepalive`, start at once. A no-op unless `body` is a request
@@ -2196,7 +2232,8 @@ const Feeder = struct {
         lockSpin(&f.adapter.lock);
         defer f.adapter.lock.unlock();
         if (f.done) return .stop;
-        return if (!f.adapter.failed and f.adapter.queue.items.len != 0) .write else .wait;
+        const a = f.adapter;
+        return if (!a.failed and (a.queue.items.len != 0 or a.late.items.len != 0)) .write else .wait;
     }
 
     fn run(f: *Feeder, io: std.Io) void {
@@ -2576,9 +2613,10 @@ test "SSE-on-POST: Accept text/event-stream → response delivered as an SSE dat
     ), &buf);
     try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
     try testing.expect(std.mem.find(u8, got, "Content-Type: text/event-stream") != null);
-    try testing.expect(std.mem.find(u8, got, "Transfer-Encoding: chunked") != null);
-    // The JSON-RPC response is framed as one SSE data event (whole event in one
-    // chunk, so the substrings are contiguous).
+    // Nothing was flushed before the end: one write, of a known length.
+    try testing.expect(std.mem.find(u8, got, "Content-Length: ") != null);
+    try testing.expect(std.mem.find(u8, got, "Transfer-Encoding") == null);
+    // The JSON-RPC response is framed as one SSE data event.
     try testing.expect(std.mem.find(u8, got, "data: {\"jsonrpc\"") != null);
     try testing.expect(std.mem.find(u8, got, "\"echo\"") != null);
 }
@@ -6510,6 +6548,7 @@ test "mutation 2026-11-27: closing one of two overlapping tools/call with the sa
 // ── keep-alive comments on a POST response stream ──────────────────────────
 
 const sse_accept = "Accept: application/json, text/event-stream\r\n";
+const work_wire = postHeaders(sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: work\r\n", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"work\",\"arguments\":{},\"_meta\":{\"progressToken\":1," ++ modern_meta["\"_meta\":{".len..] ++ "}}");
 
 /// A transport lock that sleeps, to keep a request silent before dispatch
 /// (`acquire_ms`) or between the response and the feeder's end (`release_ms`).
@@ -6821,6 +6860,22 @@ test "post keep-alive: the feeder stops at once, and a response held back gets n
     feeder.stop(); // idempotent
 }
 
+test "POST as SSE: a bound below one progress line still lets the newest through" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .listen_queue_bytes = 1 };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var buf: [8192]u8 = undefined;
+    const got = runWire(&r, work_wire, &buf);
+    // Nobody writes before the response here, so only the newest is left.
+    try testing.expect(std.mem.find(u8, got, "step one") == null);
+    const newest = std.mem.find(u8, got, "step two") orelse return error.NoProgress;
+    try testing.expect(std.mem.findPos(u8, got, newest, "\"id\":7,\"result\"") != null);
+}
+
 test "2026-07-28: a stream whose response finds no memory does not end as if it were whole" {
     const gpa = testing.allocator;
     const long = struct {
@@ -6889,31 +6944,40 @@ test "post keep-alive: a cancel that comes while the feeder is waited for stays 
     try testing.expect(task.cancel(io));
 }
 
-test "a stream's queue: progress past the bound is left out, everything else is kept, in order" {
+test "a stream's queue: past the bound the newest progress is kept, and everything else, in order" {
     const gpa = testing.allocator;
     var buf: [64]u8 = undefined;
     var adapter = SseAdapter.init(gpa, undefined, &buf);
     defer adapter.deinit();
     adapter.progress_limit = 1000;
     const progress = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n";
-    for (0..100) |_| try adapter.writer.writeAll(progress);
-    try adapter.writer.flush();
+    const say = struct {
+        fn say(a: *SseAdapter, n: usize) !void {
+            try a.writer.print("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":{d}}}}}\n", .{n});
+            try a.writer.flush();
+        }
+    }.say;
+    for (0..100) |n| try say(&adapter, n);
     try testing.expect(adapter.queue.items.len <= 1000 + "data: \n\n".len);
-    const kept = std.mem.count(u8, adapter.queue.items, "progress\":1");
+    const kept = std.mem.count(u8, adapter.queue.items, "progress\":");
     try testing.expect(kept > 5);
+    // The newest one waits behind those the queue has.
+    try testing.expect(std.mem.endsWith(u8, adapter.late.items, "\"progress\":99}}"));
     const others = [_][]const u8{
         "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"sampling/createMessage\",\"params\":{}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/elicitation/complete\",\"params\":{}}",
         "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}",
     };
-    for (others) |line| {
+    for (others, 0..) |line, i| {
         try adapter.writer.writeAll(line);
-        try adapter.writer.writeAll("\n" ++ progress);
+        try adapter.writer.writeAll("\n");
+        if (i == 0) for (100..200) |n| try say(&adapter, n);
     }
     adapter.finish();
-    try testing.expectEqual(kept, std.mem.count(u8, adapter.queue.items, "progress\":1"));
+    try testing.expectEqual(kept + 2, std.mem.count(u8, adapter.queue.items, "progress\":"));
     var at: usize = 0;
-    for (others) |line| at = (std.mem.findPos(u8, adapter.queue.items, at, line) orelse return error.Missing) + line.len;
+    for ([_][]const u8{ "progress\":0}", "progress\":99}", others[0], "progress\":199}", others[1], others[2] }) |line|
+        at = (std.mem.findPos(u8, adapter.queue.items, at, line) orelse return error.Missing) + line.len;
     try testing.expectEqualStrings("\n\n", adapter.queue.items[at..]);
 
     // Which lines need no task: a response's thread writes it at once.

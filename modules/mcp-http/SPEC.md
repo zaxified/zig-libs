@@ -134,8 +134,11 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   request's thread puts it on the response after the release. While a tool runs, a `Feeder` task writes its progress: the
   lock stays with the tool, the wait for the client with the feeder. Giving the lock up around each write was the other
   way, refused because a handler would then run interleaved with others at every progress report. Waiting progress is
-  bounded by `listen_queue_bytes` and left out past it (a client that is behind needs the newest state, and the count only
-  has to grow); requests to the client and the response are the application's output and are kept whole. A listen is
+  bounded by `listen_queue_bytes`; past it one message is kept, always the newest, which is what a client that is behind
+  wants to know. Requests to the client and the response are the application's output and are kept whole. The feeder needs the
+  server's `Io` (`http.Server.Request.io`), over HTTP/2 without a dispatcher too: the request's body has been read to its end
+  before, no `PeerWatch` can run there, and nothing a tool can reach uses the connection, so until `Feeder.stop` the feeder is the
+  only one to read or write it, as the handler itself would be. A listen is
   registered under the lock and acknowledged after it; what is sent in between waits in `Held.early`. Tests:
   `src/lock_test.zig`, every such path with a client that does not read, over HTTP/1.1 and with an HTTP/2 window of zero.
 - **`subscriptions/listen` held open (`Transport.listens`).** With `mcp.Server.push` on, `mcp`
@@ -160,6 +163,10 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
 
 ## Threat model / limits
 
+- **Answers wait in memory.** An answer is held whole until its client has taken it, as SSE and as JSON. What clients that do not
+  read can hold is (requests open at once) x (largest answer), for as long as the server lets a write wait
+  (`http.Server.Options.write_timeout_ms`, over HTTP/2 the dispatcher's `stall_timeout_ms`): the server's limits of connections and
+  streams bound it, not this module.
 - **DNS-rebinding guard: Origin and Host.** With `Transport.allowed_origins` non-empty, every
   request to the endpoint path (any method) whose `Origin` header is present but not listed (compared ignoring ASCII case), or repeated, is
   answered **403** before anything else; a request with no `Origin` (a non-browser client) is
