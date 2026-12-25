@@ -64,6 +64,10 @@ pub const Options = struct {
     /// 2^14 ms and at most 20 (RFC 9000 §18.2), which `transport_params` holds a peer to.
     max_ack_delay: u64 = 25 * std.time.ns_per_ms,
     ack_delay_exponent: u5 = 3,
+    /// A client keeps the timer of RFC 9002 §6.2.2.1 until the handshake is confirmed, and not only until
+    /// the first ACK of a Handshake packet. For a server that takes the path of its client for a new one
+    /// in the middle of the handshake, and then may be short of octets once more.
+    patient: bool = false,
 };
 
 /// Which packet numbers are left out, so that an ACK for something never received shows (RFC 9000
@@ -132,7 +136,11 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         received_early: [2]ack_tracker.AckTrackerOf(ack_tracker.early_window, ack_tracker.max_reported) = @splat(.init(0)),
         /// 0-RTT and 1-RTT packets received.
         received: ack_tracker.AckTrackerOf(ack_tracker.window, ack_tracker.max_reported),
-        paths: [2]Path,
+        /// The path that data is sent on.
+        current: Path,
+        /// One that was left and may be needed again, in memory of the caller; null while there is none.
+        other: ?*Path = null,
+        /// Which of the two `current` is, as entries of the tables name it.
         active: u1 = 0,
         side: types.Side,
         algorithm: congestion.Algorithm,
@@ -145,6 +153,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         confirmed: bool = false,
         /// The server has seen that this address is ours; always true for a server.
         peer_validated: bool,
+        /// `Options.patient`, while the handshake is not confirmed.
+        patient: bool,
         handshake_keys: bool = false,
         amplification_blocked: bool = false,
         probe_count: u6 = 0,
@@ -179,25 +189,32 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// The peer's counts in the ACK with the largest number so far.
             ect0_seen: u64 = 0,
             ce_seen: u64 = 0,
+
+            /// The peer's counts go on, and nothing is concluded from them.
+            fn passEcn(s: *PacketSpace, ack: *const frame.Ack) void {
+                const c = ack.ecn orelse return;
+                s.ect0_seen = @max(s.ect0_seen, c.ect0);
+                s.ce_seen = @max(s.ce_seen, c.ce);
+            }
         };
 
         pub fn init(o: Options) Self {
             const max_datagram = @max(1200, o.max_datagram);
-            const fresh: Path = .init(o.algorithm, max_datagram, o.initial_rtt);
             var r: Self = .{
                 .received = .init(o.max_ack_delay),
-                .paths = .{ fresh, fresh },
+                .current = .init(o.algorithm, max_datagram, o.initial_rtt),
                 .side = o.side,
                 .algorithm = o.algorithm,
                 .initial_rtt = o.initial_rtt,
                 .ack_delay_exponent = o.ack_delay_exponent,
                 .peer_validated = o.side == .server,
+                .patient = o.patient and o.side == .client,
             };
             r.at(.application).skips = .init(o.seed);
             return r;
         }
 
-        /// What is still in the tables goes unreported.
+        /// What is still in the tables goes unreported. `other` is the caller's to free.
         pub fn deinit(r: *Self, gpa: Allocator) void {
             for (&r.spaces) |*s| s.sent.deinit(gpa);
             r.* = undefined;
@@ -209,7 +226,17 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         /// The path that data is sent on.
         pub fn path(r: *Self) *Path {
-            return &r.paths[r.active];
+            return &r.current;
+        }
+
+        /// The path an entry of a table names. While `other` is null they all name `current`.
+        fn pathOf(r: *Self, index: u1) *Path {
+            return if (index == r.active) &r.current else r.other.?;
+        }
+
+        /// The two paths as entries of the tables number them.
+        fn pair(r: *Self) [2]?*Path {
+            return if (r.active == 0) .{ &r.current, r.other } else .{ r.other, &r.current };
         }
 
         // ── Sending ─────────────────────────────────────────────────────────
@@ -268,7 +295,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// §6.2.1), on the active path: the PTO that the closing and draining periods (three of
         /// it), the idle timeout and a key update count in (RFC 9000 §10, RFC 9001 §6.5).
         pub fn probeTimeout(r: *const Self) u64 {
-            return r.paths[r.active].rtt.probeTimeout() +| r.peer_ack_delay;
+            return r.current.rtt.probeTimeout() +| r.peer_ack_delay;
         }
 
         /// For `packet_number.encodedLen`.
@@ -306,8 +333,6 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// congestion event, has no part in persistent congestion and says nothing about ECN.
             mtu_probe: bool = false,
             record: Record,
-            /// Null: the active path.
-            path: ?u1 = null,
         };
 
         /// Report every packet, those with nothing but an ACK too, before it leaves. On an error
@@ -327,8 +352,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 else => r.received_early[@backingInt(space)].sent(),
             };
 
-            const index = p.path orelse r.active;
-            const where = &r.paths[index];
+            const where = &r.current;
             if (p.ecn == .ect0) {
                 s.ect0_sent += 1;
                 where.ecn.onSent(now, where.rtt.probeTimeout(), tracked and !p.mtu_probe);
@@ -350,7 +374,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .ect0 = p.ecn == .ect0,
                     .zero_rtt = p.zero_rtt,
                     .has_ack = p.acked != null,
-                    .path = index,
+                    .path = r.active,
                     .mtu_probe = p.mtu_probe,
                 },
             });
@@ -407,6 +431,12 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .application => r.received.isDue(),
                 else => r.received_early[@backingInt(space)].isDue(),
             };
+        }
+
+        /// The ACKs that left of late did not arrive: each space owes one now.
+        pub fn acknowledgeAgain(r: *Self) void {
+            for (&r.received_early, r.spaces[0..2]) |*t, *s| if (!s.discarded) t.owe();
+            r.received.owe();
         }
 
         /// Writes the ACK frame of this space; null if there is nothing to acknowledge or no room.
@@ -477,7 +507,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 for (start..@max(start, end)) |i| {
                     const e = s.sent.at(i);
                     if (e.flags.settled) continue;
-                    const p = &r.paths[e.flags.path];
+                    const p = r.pathOf(e.flags.path);
                     if (e.flags.in_flight) {
                         const t = &tally[e.flags.path];
                         t.any = true;
@@ -514,6 +544,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
             // §5.1: only from the largest number, and only if something ack-eliciting is new.
             var sampled: [2]bool = .{ false, false };
+            // Marks of two paths in one count, or of one that was given up: nobody can tell whose they are.
+            const foreign = (tally[0].any and tally[1].any) or if (newest) |n| n.flags.ack_eliciting and !n.flags.in_flight else false;
             // What was sent on a path given up since then says nothing about the one in its place.
             if (newest) |n| if (!n.flags.in_flight) {
                 newest = null;
@@ -525,17 +557,20 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                         delay = @as(u64, ack.delay) *| (@as(u64, 1) << r.peer_ack_delay_exponent) *| std.time.ns_per_us;
                         if (r.confirmed) delay = @min(delay, r.peer_ack_delay);
                     }
-                    r.paths[n.flags.path].rtt.update(now, now -| n.time_sent, delay);
+                    r.pathOf(n.flags.path).rtt.update(now, now -| n.time_sent, delay);
                     sampled[n.flags.path] = true;
                 }
             }
 
-            const starts = [2]?Instant{ r.paths[0].recovery_start, r.paths[1].recovery_start };
-            if (advanced) r.checkEcn(now, s, ack, newest, marked);
+            const both = r.pair();
+            var starts: [2]?Instant = undefined;
+            for (both, &starts) |p, *t| t.* = if (p) |x| x.recovery_start else null;
+            if (advanced) if (foreign) s.passEcn(ack) else r.checkEcn(now, s, ack, newest, marked);
             const persistent = r.detectLost(now, space, handler, &out.lost, &failed);
 
-            for (&r.paths, &tally, 0..) |*p, *t, i| {
+            for (both, &tally, 0..) |maybe, *t, i| {
                 if (!t.any) continue;
+                const p = maybe.?;
                 // A new recovery period takes in everything that was under way; after persistent
                 // congestion there is none and slow start begins with this frame (appendix B.8).
                 var growing = t.growing;
@@ -571,13 +606,14 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         fn settle(r: *Self, s: *PacketSpace, e: *Table.Entry) void {
             e.flags.settled = true;
             if (e.flags.ack_eliciting) s.eliciting -= 1;
-            if (e.flags.in_flight) r.paths[e.flags.path].in_flight -= e.size;
+            if (e.flags.in_flight) r.pathOf(e.flags.path).in_flight -= e.size;
         }
 
         /// RFC 9000 §13.4.2.1. Only for an ACK that raised the largest number: others may be old.
         fn checkEcn(r: *Self, now: Instant, s: *PacketSpace, ack: *const frame.Ack, newest: ?Table.Entry, marked: u64) void {
-            const p = if (newest) |n| &r.paths[n.flags.path] else r.path();
-            if (p.ecn.state == .failed) return;
+            const p = if (newest) |n| r.pathOf(n.flags.path) else r.path();
+            // For the next path.
+            if (p.ecn.state == .failed) return s.passEcn(ack);
             const c = ack.ecn orelse {
                 if (marked > 0) p.ecn.state = .failed;
                 return;
@@ -608,7 +644,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
             const Run = struct { newest: ?Instant = null, first: ?Instant = null, longest: u64 = 0 };
             var runs: [2]Run = @splat(.{});
-            const delays = [2]u64{ r.paths[0].rtt.lossDelay(), r.paths[1].rtt.lossDelay() };
+            const both = r.pair();
+            var delays: [2]u64 = undefined;
+            for (both, &delays) |p, *d| d.* = if (p) |x| x.rtt.lossDelay() else 0;
 
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
@@ -624,7 +662,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     s.loss_time = @min(lost_at, s.loss_time orelse lost_at);
                     continue;
                 }
-                const p = &r.paths[e.flags.path];
+                const p = both[e.flags.path].?;
                 // A lost MTU probe was too large, or unlucky (RFC 9000 §14.4).
                 if (e.flags.in_flight and !e.flags.mtu_probe) {
                     run.newest = @max(e.time_sent, run.newest orelse 0);
@@ -643,8 +681,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
 
             var persistent: [2]bool = .{ false, false };
-            for (&r.paths, &runs, &persistent) |*p, *run, *is| {
+            for (both, &runs, &persistent) |maybe, *run, *is| {
                 const sent = run.newest orelse continue;
+                const p = maybe.?;
                 _ = p.congestionEvent(now, sent);
                 const period = (p.rtt.probeTimeout() +| r.peer_ack_delay) *| persistent_threshold;
                 if (run.longest > period) {
@@ -743,7 +782,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
             // §6.2.2.1: the server may be waiting for more octets from us, so somebody has to speak,
             // also with nothing but 0-RTT under way.
-            if (r.timer == null and !r.peer_validated) {
+            if (r.timer == null and (!r.peer_validated or r.patient)) {
                 r.arm(now +| base *| factor, .unblock, if (r.handshake_keys) .handshake else .initial);
             }
         }
@@ -796,6 +835,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         pub fn handshakeConfirmed(r: *Self, now: Instant) void {
             r.confirmed = true;
             r.peer_validated = true;
+            r.patient = false;
             r.setTimer(now);
         }
 
@@ -824,13 +864,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 r.probe_count = 0;
                 r.setTimer(now);
             }
-            try r.drop(space, handler, false);
+            try r.drop(space, handler, 0, false);
         }
 
         /// The server refused 0-RTT (RFC 9001 §4.6.2). 1-RTT packets keep counting in the same space.
         pub fn rejectEarlyData(r: *Self, now: Instant, handler: anytype) error{OutOfMemory}!void {
             defer r.setTimer(now);
-            try r.drop(.application, handler, true);
+            try r.drop(.application, handler, 0, true);
         }
 
         /// A Retry arrived: everything sent so far is void, window and round trip start afresh, the
@@ -844,19 +884,19 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
             var failed = false;
             for ([_]Space{ .initial, .handshake, .application }) |space| {
-                r.drop(space, handler, false) catch {
+                r.drop(space, handler, 0, false) catch {
                     failed = true;
                 };
             }
             if (failed) return error.OutOfMemory;
         }
 
-        fn drop(r: *Self, space: Space, handler: anytype, early_only: bool) error{OutOfMemory}!void {
+        fn drop(r: *Self, space: Space, handler: anytype, from: u62, early_only: bool) error{OutOfMemory}!void {
             const s = r.at(space);
             var failed = false;
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
-                if (e.flags.settled or (early_only and !e.flags.zero_rtt)) continue;
+                if (e.flags.settled or e.pn < from or (early_only and !e.flags.zero_rtt)) continue;
                 r.settle(s, e);
                 handler.onDropped(space, packetOf(e), e.record) catch {
                     failed = true;
@@ -877,25 +917,78 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             p.repace(now);
         }
 
-        /// Starts the state of another path in the slot that is not active and returns its index,
-        /// for `Sent.path` and `usePath`. What is still under way there counts for no window any
-        /// more (RFC 9000 §9.4); its loss is still found.
-        pub fn openPath(r: *Self) u1 {
-            const index = r.active ^ 1;
-            for (&r.spaces) |*s| {
-                for (0..s.sent.len) |i| {
-                    const e = s.sent.at(i);
-                    if (e.flags.path == index) e.flags.in_flight = false;
-                }
-            }
-            r.paths[index] = .init(r.algorithm, r.path().max_datagram, r.initial_rtt);
-            return index;
+        /// The peer has another address (RFC 9000 §9.4): window, round trip, pacer, marks and the size
+        /// of datagrams begin anew. What the path had is moved to `keep`, which stays the caller's memory
+        /// and is used until `returnToPath` or `forgetPath`; its packets go on counting there. Not while
+        /// another path is kept.
+        pub fn leavePath(r: *Self, now: Instant, keep: *Path) void {
+            std.debug.assert(r.other == null);
+            keep.* = r.current;
+            r.other = keep;
+            r.active ^= 1;
+            r.begin(now);
         }
 
-        pub fn usePath(r: *Self, now: Instant, index: u1) void {
-            r.active = index;
+        /// As `leavePath`, but the path left is given up at once. One kept before stays.
+        pub fn replacePath(r: *Self, now: Instant) void {
+            r.orphan(r.active);
+            r.begin(now);
+        }
+
+        /// The next packet number of each space, for `dropFrom`.
+        pub fn numbers(r: *const Self) [3]u62 {
+            var out: [3]u62 = undefined;
+            for (&out, &r.spaces) |*n, *s| n.* = @intCast(@min(s.next, std.math.maxInt(u62)));
+            return out;
+        }
+
+        /// Everything sent from these numbers on went to an address where the peer is not. It may have
+        /// arrived all the same: whoever sent it there may pass it on.
+        pub fn dropFrom(r: *Self, now: Instant, from: [3]u62, handler: anytype) error{OutOfMemory}!void {
+            defer r.setTimer(now);
+            var failed = false;
+            for (from, 0..) |n, i| r.drop(@fromBackingInt(@as(u2, @intCast(i))), handler, n, false) catch {
+                failed = true;
+            };
+            if (failed) return error.OutOfMemory;
+        }
+
+        /// Back to the path that was kept, as it was; the one in use is given up. The memory is the
+        /// caller's again.
+        pub fn returnToPath(r: *Self, now: Instant) void {
+            r.current = r.other.?.*;
+            r.active ^= 1;
+            r.forgetPath();
+            r.moved(now);
+        }
+
+        /// The path that is not in use is given up, and its memory the caller's again.
+        pub fn forgetPath(r: *Self) void {
+            if (r.other == null) return;
+            r.orphan(r.active ^ 1);
+            r.other = null;
+        }
+
+        fn begin(r: *Self, now: Instant) void {
+            r.current = .init(r.algorithm, 1200, r.initial_rtt);
+            r.moved(now);
+        }
+
+        fn moved(r: *Self, now: Instant) void {
+            r.probe_count = 0;
             r.pacer_wake = null;
             r.setTimer(now);
+        }
+
+        /// The packets under way on a path given up count for no window, round trip or mark any more
+        /// (RFC 9000 §9.4). Their loss is still found, by the clock of the path in use.
+        fn orphan(r: *Self, index: u1) void {
+            for (&r.spaces) |*s| for (0..s.sent.len) |i| {
+                const e = s.sent.at(i);
+                if (e.flags.path != index) continue;
+                e.flags.in_flight = false;
+                e.flags.path = r.active;
+            };
         }
     };
 }

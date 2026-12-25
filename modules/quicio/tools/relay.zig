@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! A bad network on the loopback address: a socket that passes datagrams on to a server, and loses,
-//! doubles, swaps and damages some of them both ways, or loses all of the first two seconds. One thread; each client gets a socket of its own
-//! towards the server, so that the server tells them apart.
+//! doubles, swaps and damages some of them both ways, or loses all of the first two seconds, or gives a client another port as a NAT does
+//! that has forgotten it. One thread; each client gets a socket of its own towards the server, so that the server tells them apart.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -26,11 +26,17 @@ pub const Relay = struct {
     doubled: u64 = 0,
     swapped: u64 = 0,
     damaged: u64 = 0,
+    moved: u64 = 0,
     /// Kept back until the next one has gone.
     held: [2]struct { len: usize = 0, client: usize = 0, bytes: [2048]u8 = undefined } = @splat(.{}),
 
-    pub const Kind = enum { lossy, deaf };
-    const Client = struct { address: Address, back: udpio.Socket };
+    pub const Kind = union(enum) {
+        lossy,
+        deaf,
+        /// So many times for each client.
+        moving: u32,
+    };
+    const Client = struct { address: Address, back: udpio.Socket, passed: u32 = 0, moved: u32 = 0, next: u32 = 12 };
     const options: udpio.Options = .{ .gro = false, .gso = false, .recv_buffer = 1 << 20 };
 
     pub fn start(r: *Relay, io: Io, to: Address, kind: Kind, seed: u64) !void {
@@ -83,6 +89,25 @@ pub const Relay = struct {
         if (r.kind == .deaf) {
             if (r.began.durationTo(Io.Clock.awake.now(r.io)).toMilliseconds() < 2000) r.lost += 1 else r.send(way, i, bytes);
             return;
+        }
+        if (r.kind == .moving) {
+            const most = r.kind.moving;
+            const c = &r.clients[i];
+            c.passed += 1;
+            // At a packet of the client, as a NAT does it: without one the server could not know, and a client that only
+            // receives has nothing to send. Twelve is after the handshake, fifty often within a flight. What is on its
+            // way to the old port is lost.
+            if (way == 0 and c.moved < most and c.passed >= c.next) move: {
+                var here = r.to;
+                here.setPort(0);
+                const back = udpio.Socket.bind(r.io, here, options) catch break :move;
+                c.back.close(r.io);
+                c.back = back;
+                c.moved += 1;
+                c.next = c.passed + 50;
+                r.moved += 1;
+            }
+            return r.send(way, i, bytes);
         }
         const die = r.prng.random().uintLessThan(u32, 1000);
         if (die < 30) {

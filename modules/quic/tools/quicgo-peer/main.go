@@ -6,7 +6,7 @@
 // pattern; the server answers with that many octets of the pattern. Both check what they read.
 //
 //	quicgo-peer -server [-versions 1,2] [-p256] [-retry] [-early] [-client-cert]
-//	quicgo-peer -client 127.0.0.1:PORT [-versions 1] [-p256] [-early] [-requests N] [-up N] [-down N]
+//	quicgo-peer -client 127.0.0.1:PORT [-versions 1] [-p256] [-early] [-move] [-requests N] [-up N] [-down N]
 //
 // A server prints "port N" first, then a line for every connection; it ends when its input does. A
 // client prints a line for every connection and "ok".
@@ -143,6 +143,7 @@ func main() {
 	requests := flag.Int("requests", 1, "")
 	up := flag.Int("up", 100, "")
 	down := flag.Int("down", 100, "")
+	move := flag.Bool("move", false, "the client goes to another port in the middle, and proves the way first")
 	flag.Parse()
 
 	conf := &quic.Config{Allow0RTT: *early, MaxIdleTimeout: 10 * time.Second}
@@ -192,7 +193,18 @@ func main() {
 		times = 2
 	}
 	for i := 0; i < times; i++ {
-		c, err := quic.DialAddrEarly(ctx, *client, t, conf)
+		dial := func() (*quic.Conn, error) { return quic.DialAddrEarly(ctx, *client, t, conf) }
+		if *move {
+			// DialAddr uses empty connection IDs, and a second socket could not tell whose a packet is.
+			dial = func() (*quic.Conn, error) {
+				u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				must(err)
+				to, err := net.ResolveUDPAddr("udp4", *client)
+				must(err)
+				return (&quic.Transport{Conn: u}).DialEarly(ctx, to, t, conf)
+			}
+		}
+		c, err := dial()
 		must(err)
 		if !*early {
 			<-c.HandshakeComplete()
@@ -204,6 +216,15 @@ func main() {
 				defer wg.Done()
 				must(request(c, *up, *down))
 			}()
+		}
+		if *move {
+			time.Sleep(5 * time.Millisecond)
+			u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			must(err)
+			p, err := c.AddPath(&quic.Transport{Conn: u})
+			must(err)
+			must(p.Probe(ctx))
+			must(p.Switch())
 		}
 		wg.Wait()
 		// A ticket may still be on its way.

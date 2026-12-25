@@ -10,11 +10,14 @@
 const std = @import("std");
 const quic = @import("../root.zig");
 const real = @import("real.zig");
+const proof = @import("proof.zig");
 const api = @import("api.zig");
 const connection = @import("../connection.zig");
 const endpoint = @import("../endpoint.zig");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const Row = @import("../endpoint_routes.zig").Row;
+const paths = @import("../connection_paths.zig");
 const Endpoint = endpoint.Endpoint;
 const Connection = connection.Connection;
 const Address = quic.Address;
@@ -48,10 +51,14 @@ pub const Options = struct {
     late: u16 = 0,
     /// How often, in a thousand, a socket takes no more for a while.
     full: u16 = 0,
+    /// Longer datagrams vanish.
+    mtu: usize = 65535,
     /// Sockets are chosen by connection ID where there is one, or always by the peer's address.
     steered: bool = true,
     /// Tickets, resumption and 0-RTT.
     early: bool = false,
+    /// About so often the NAT of one client gets another port or host. A client needs a `keep_alive_ms` then.
+    rebind: u64 = 0,
     /// How many clients, in a thousand, offer a post-quantum key share: their ClientHello takes two
     /// datagrams, and what comes between them waits for its keys.
     wide: u16 = 0,
@@ -76,6 +83,8 @@ pub const Job = struct {
     stay: bool = false,
     /// Uses the token of an earlier connection, if there is one.
     token: bool = false,
+    /// A key share that makes the ClientHello longer than one datagram.
+    wide: bool = false,
 };
 
 pub const End = enum { running, done, refused, bad_token, reset, idle, no_handshake, version, peer, local, no_memory };
@@ -87,10 +96,14 @@ pub const Story = struct {
     wide: bool,
     /// Handshake datagrams the network lost, on the way from the client and to it.
     lost: [2]u16 = .{ 0, 0 },
+    /// So many times, at moments of their own, all that the server said in 1-RTT went to an address the client had before.
+    nowhere: u16 = 0,
+    nowhere_at: u64 = 0,
     /// Datagrams the server gave no answer to because of a limit or a rate.
     limited: u16 = 0,
-    /// Once a worker has made its connection.
-    accepted: bool = false,
+    /// Where it was when a worker made its connection. Its first connection ID counts only with that address, so
+    /// elsewhere its Initials are those of somebody new, whom a limit may refuse.
+    accepted: ?Address = null,
 };
 
 const Stream = struct { id: StreamId = @fromBackingInt(0), open: bool = false, want: u32 = 0, asked: u8 = 0, moved: u32 = 0, over: bool = false };
@@ -154,9 +167,10 @@ pub const Worker = struct {
     /// Accepts a client that waits.
     pub fn admit(w: *Worker, id: endpoint.WaitingId) !void {
         const original = w.e.incoming(id).?.original_dcid;
-        const story: ?*Story = for (w.town.stories.items) |*s| {
-            if (s.original.eql(original.slice())) break s;
-        } else null;
+        const from = w.e.incoming(id).?.remote;
+        const story: ?*Story, const number: u32 = for (w.town.stories.items, 0..) |*s, i| {
+            if (s.original.eql(original.slice())) break .{ s, @intCast(i) };
+        } else .{ null, std.math.maxInt(u32) };
         const h = w.e.accept(w.town.now, id, .{ .tls = &w.town.tls }) catch |err| switch (err) {
             error.TooMany => {
                 if (story) |s| s.limited += 1;
@@ -167,8 +181,8 @@ pub const Worker = struct {
             error.OutOfMemory => if (w.town.starving) return else return err,
             else => return err,
         };
-        w.apps[h.index] = .{ .used = true, .server = true, .handle = h };
-        if (story) |s| s.accepted = true;
+        w.apps[h.index] = .{ .used = true, .server = true, .handle = h, .number = number };
+        if (story) |s| s.accepted = from;
     }
 
     /// The loop of a driver: turns until nobody wants one.
@@ -203,7 +217,7 @@ pub const Worker = struct {
                 @memcpy(w.host.token[0..x.len], x);
                 w.host.token_len = x.len;
             },
-            .handshake_confirmed => {},
+            .handshake_confirmed, .path_changed => {},
             .signature_needed => return error.Unexpected,
         };
         while (c.event()) |x| switch (x) {
@@ -216,13 +230,14 @@ pub const Worker = struct {
         if (!c.isOver()) if (a.server) try serve(a, c) else try w.ask(a, c);
         const known = w.e.blocked;
         if (w.full()) {
-            if (t.o.keeps_batch and !known and w.unsent == null) if (c.transmit(t.now, &w.unsent_octets, 12)) |x| {
+            if (t.o.keeps_batch and !known and w.unsent == null) if (try proof.transmit(c, t.now, &w.unsent_octets, 12)) |x| {
                 w.unsent = x;
                 t.batches_kept += 1;
             };
             return w.e.hold(h);
         }
-        if (c.transmit(t.now, &w.out, 12)) |x| {
+        if (try proof.transmit(c, t.now, &w.out, 12)) |x| {
+            if (t.follow == a.number) std.debug.print("{d:>7} us {s} says {d} of {d} to port {d} of {d}: {t}, address proved {}\n", .{ t.now / 1000 - 1_000_000, if (a.server) "server" else "client", x.len, x.segment_size, x.remote.getPort(), x.remote.ip4.bytes[2], c.state, c.path.validated });
             try t.send(&x, w.out[0..x.len]);
             w.e.wake(h);
         }
@@ -250,15 +265,19 @@ pub const Worker = struct {
     fn ended(w: *Worker, a: *App, why: connection.Closed) !void {
         const t = w.town;
         if (a.server) {
+            if (t.follow == a.number) std.debug.print("{d:>7} us server ended: {any}\n", .{ t.now / 1000 - 1_000_000, why });
             switch (why) {
                 .local => |x| if (x.space == .transport and !t.excused(x.code)) return error.ServerFoundFault,
                 else => {},
             }
             return;
         }
+        if (t.follow == a.number) std.debug.print("{d:>7} us client ended: {any}, {}\n", .{ t.now / 1000 - 1_000_000, why, w.e.get(a.handle).?.stats });
         const end: End = switch (why) {
             .idle_timeout => .idle,
             .handshake_timeout => .no_handshake,
+            // Only a server follows anybody.
+            .path_lost => return error.Unexpected,
             .stateless_reset => .reset,
             .version_mismatch => .version,
             .local => |x| if (x.space == .transport) {
@@ -365,30 +384,20 @@ pub const Worker = struct {
         }
     }
 
-    /// What a change of path will do: goes over to the peer's next connection ID, if it has given one, and
-    /// retires the one before. In their order, because `Remote` knows what is retired by one number: a
-    /// NEW_CONNECTION_ID that comes again for an earlier one is then no new one.
+    /// What a client that changes paths does: goes over to a connection ID of the peer that nothing went
+    /// to yet, and retires the one before, in whatever order they came.
     fn rotate(c: *Connection) void {
         const r = &c.remote_ids;
-        const old = &r.slots[r.current];
-        var best: ?u8 = null;
-        for (&r.slots, 0..) |*s, i| {
-            if (s.used and s.seq > old.seq and (best == null or s.seq < r.slots[best.?].seq)) best = @intCast(i);
-        }
-        const next = best orelse return;
-        for (&r.retiring) |*x| if (x.state == .free) {
-            x.* = .{ .state = .owed, .seq = old.seq };
-            break;
-        } else return;
-        old.used = false;
-        r.current = next;
-        r.slots[next].addressed = true;
-        r.retired_below = r.slots[next].seq;
+        const before = r.slots[r.current].seq;
+        const next = r.spare() orelse return;
+        if (!r.use(next) or !r.giveUp(before)) unreachable;
     }
 };
 
 pub const Host = struct {
     address: Address,
+    /// What others see of `address`.
+    outside: Address,
     workers: []Worker,
     /// Of the last connection, for the next one.
     token: [connection.max_token]u8 = undefined,
@@ -446,6 +455,8 @@ pub const Town = struct {
     batches: usize = 0,
     hops: usize = 0,
     sockets_full: usize = 0,
+    rebinds: usize = 0,
+    rebind_at: ?u64 = null,
     batches_kept: usize = 0,
     /// Clients with a post-quantum key share.
     wide: usize = 0,
@@ -463,8 +474,12 @@ pub const Town = struct {
         errdefer gpa.free(workers);
         t.* = .{ .gpa = gpa, .o = o, .world = world, .prng = .init(o.seed *% 0x9e3779b97f4a7c15), .random = undefined, .hosts = hosts, .workers = workers };
         t.random = t.prng.random();
-        hosts[0] = .{ .address = api.address(1, 443), .workers = workers[0..o.workers] };
-        for (hosts[1..], 0..) |*h, i| h.* = .{ .address = api.address(@intCast(100 + i), 50_000), .workers = workers[o.workers + i ..][0..1] };
+        if (o.rebind != 0) t.rebind_at = t.now + t.random.uintLessThan(u64, 2 * o.rebind);
+        hosts[0] = .{ .address = api.address(1, 443), .outside = api.address(1, 443), .workers = workers[0..o.workers] };
+        for (hosts[1..], 0..) |*h, i| {
+            const a = api.address(@intCast(100 + i), 50_000);
+            h.* = .{ .address = a, .outside = a, .workers = workers[o.workers + i ..][0..1] };
+        }
         var made: usize = 0;
         errdefer for (workers[0..made]) |*w| w.close();
         const mask = t.random.int(u8);
@@ -519,13 +534,17 @@ pub const Town = struct {
     // ── the air ─────────────────────────────────────────────────────────
 
     pub fn send(t: *Town, x: *const connection.Transmit, bytes: []const u8) !void {
+        const from = for (t.hosts) |*h| {
+            if (h.address.eql(&x.local)) break h.outside;
+        } else x.local;
         var at: usize = 0;
         while (at < bytes.len) : (at += x.segment_size) {
             const part = bytes[at..@min(bytes.len, at + x.segment_size)];
-            if (t.tap) |f| f(t, x.local, x.remote, part);
+            if (t.tap) |f| f(t, from, x.remote, part);
+            if (part.len > t.o.mtu) continue;
             const lost = t.chance(t.o.loss);
-            if (t.o.loss != 0 or t.follow != null) if (t.clientOf(x.local, x.remote, part)) |k| {
-                const back = x.local.eql(&t.hosts[0].address);
+            if (t.o.loss != 0 or t.o.rebind != 0 or t.follow != null) if (t.clientOf(from, x.remote, part)) |k| {
+                const back = from.eql(&t.hosts[0].address);
                 if (lost) t.stories.items[k].lost[@intFromBool(back)] += 1;
                 if (t.follow == k) t.tell(if (back) "server" else "client", if (lost) "lost" else "sent", part);
             };
@@ -533,8 +552,8 @@ pub const Town = struct {
                 t.lost += 1;
                 continue;
             }
-            try t.put(x.local, x.remote, x.ecn, part);
-            if (t.chance(t.o.dup)) try t.put(x.local, x.remote, x.ecn, part);
+            try t.put(from, x.remote, x.ecn, part);
+            if (t.chance(t.o.dup)) try t.put(from, x.remote, x.ecn, part);
         }
     }
 
@@ -546,7 +565,7 @@ pub const Town = struct {
             else => return null,
         };
         const back = from.eql(&t.hosts[0].address);
-        const w = &(t.hostAt(if (back) to else from) orelse return null).workers[0];
+        const w = &(t.hostOnce(if (back) to else from) orelse return null).workers[0];
         const a = &w.apps[w.e.findCid(long[@intFromBool(!back)]) orelse return null];
         return if (a.used and !a.server) a.number else null;
     }
@@ -556,6 +575,15 @@ pub const Town = struct {
         var w: quic.packet.Walker = .init(@constCast(bytes), .{ .short_dcid_len = 0, .grease_bit = true });
         while (w.next()) |p| std.debug.print(" {t} {d}", .{ p, p.bytes().len });
         std.debug.print("\n", .{});
+    }
+
+    /// Which client a packet with a short header was for, by the connection ID in it.
+    fn whoseShort(t: *Town, to: Address, bytes: []const u8) ?u32 {
+        const w = &(t.hostOnce(to) orelse return null).workers[0];
+        const n = w.cfg.cid_len;
+        if (w.cfg.server or bytes.len <= n or bytes[0] & 0x80 != 0) return null;
+        const a = &w.apps[w.e.findCid(bytes[1..][0..n]) orelse return null];
+        return if (a.used and !a.server) a.number else null;
     }
 
     fn silent(w: *const Worker) u64 {
@@ -580,8 +608,26 @@ pub const Town = struct {
     }
 
     fn hostAt(t: *Town, a: Address) ?*Host {
-        for (t.hosts) |*h| if (h.address.eql(&a)) return h;
+        for (t.hosts) |*h| if (h.outside.eql(&a)) return h;
         return null;
+    }
+
+    /// Whose it is, or was before a NAT gave another one: `rebind` leaves the last octet.
+    fn hostOnce(t: *Town, a: Address) ?*Host {
+        if (a != .ip4) return null;
+        for (t.hosts) |*h| if (h.outside.ip4.bytes[3] == a.ip4.bytes[3]) return h;
+        return null;
+    }
+
+    /// The NAT of client `k` forgets it. What was on the way to the address before goes into nothing.
+    pub fn rebind(t: *Town, k: usize, kind: enum { port, host }) void {
+        const a = &t.hosts[1 + k].outside;
+        switch (kind) {
+            .port => a.ip4.port +%= 7,
+            .host => a.ip4.bytes[2] +%= 1,
+        }
+        t.rebinds += 1;
+        if (t.follow) |n| if (n < t.stories.items.len) std.debug.print("{d:>7} us the NAT of host {d}: port {d} of {d}\n", .{ t.now / 1000 - 1_000_000, k, a.getPort(), a.ip4.bytes[2] });
     }
 
     /// As the kernel chooses among sockets that share a port: by the first octet of the connection ID,
@@ -598,12 +644,24 @@ pub const Town = struct {
 
     /// What has arrived by now, in batches, then every worker's turns.
     pub fn settle(t: *Town) !void {
+        if (t.rebind_at) |at| if (at <= t.now) {
+            t.rebind(t.random.uintLessThan(usize, t.hosts.len - 1), if (t.random.uintLessThan(u8, 3) == 0) .host else .port);
+            t.rebind_at = t.now + 1 + t.random.uintLessThan(u64, 2 * t.o.rebind);
+        };
         while (t.air.peek()) |f| {
             if (f.at > t.now) break;
             const first = t.air.pop().?;
             defer t.gpa.free(first.bytes);
             const h = t.hostAt(first.to) orelse {
                 t.into_nothing += first.bytes.len;
+                if (t.clientOf(first.from, first.to, first.bytes)) |k| {
+                    t.stories.items[k].lost[1] += 1;
+                    if (t.follow == k) t.tell("server", "sent to nobody", first.bytes);
+                } else if (t.whoseShort(first.to, first.bytes)) |k| {
+                    const s = &t.stories.items[k];
+                    if (s.nowhere_at != t.now) s.nowhere +|= 1;
+                    s.nowhere_at = t.now;
+                }
                 continue;
             };
             var buf: [16 * 1500]u8 = undefined;
@@ -624,7 +682,7 @@ pub const Town = struct {
                 }
             }
             t.batches += @intFromBool(n > 1);
-            var batch: endpoint.Batch = .{ .local = first.to, .remote = first.from, .ecn = first.ecn, .bytes = buf[0..len], .segment_size = if (n == 1) 0 else first.bytes.len };
+            var batch: endpoint.Batch = .{ .local = h.address, .remote = first.from, .ecn = first.ecn, .bytes = buf[0..len], .segment_size = if (n == 1) 0 else first.bytes.len };
             try t.receive(t.steer(h, first.from, first.bytes), &batch, false);
         }
         for (t.workers) |*w| try w.turns();
@@ -640,9 +698,9 @@ pub const Town = struct {
                 const part = whole.bytes[at..@min(at + each, whole.bytes.len)];
                 const k = t.clientOf(whole.remote, whole.local, part) orelse continue;
                 const s = &t.stories.items[k];
-                if (s.accepted) continue;
-                s.limited += 1;
                 if (t.follow == k) t.tell("server", "ignored", part);
+                if (s.accepted) |*a| if (a.eql(&whole.remote)) continue;
+                s.limited += 1;
             }
         };
         while (w.e.receive(t.now, batch, &t.reply)) |o| switch (o) {
@@ -666,6 +724,7 @@ pub const Town = struct {
             const x = if (!w.e.blocked) due orelse continue else if (t.o.minds_timers) @min(w.full_until, due orelse w.full_until) else w.full_until;
             at = @min(x, at orelse x);
         }
+        if (t.rebind_at) |x| at = @min(x, at orelse return null);
         return at;
     }
 
@@ -702,7 +761,7 @@ pub const Town = struct {
         const held = try t.gpa.create(Held);
         errdefer t.gpa.destroy(held);
         t.random.bytes(&held.entropy);
-        const wide = t.chance(t.o.wide);
+        const wide = t.chance(t.o.wide) or job.wide;
         t.wide += @intFromBool(wide);
         held.options = .{
             .host = .{ .explicit = "localhost" },
@@ -779,6 +838,15 @@ pub fn audit(e: *Endpoint) !void {
             // One that was retired in the packet that ended the connection stays until `release`.
             const rows_own = @popCount(x.rows & 0xf);
             if (rows_own < own or (rows_own != own and !c.isOver())) return error.ConnectionIdTooMany;
+        }
+        // A reset of the peer finds this connection, or one that has the same token and address.
+        for ([_]bool{ false, true }) |before| {
+            const has = x.rows >> @as(u3, if (before) @backingInt(Row.reset_before) else @backingInt(Row.reset)) & 1 != 0;
+            const from = paths.resetSource(c, before) orelse {
+                if (has) return error.ResetOfNobody;
+                continue;
+            };
+            if (e.findReset(e.routes.ofReset(from.token, from.remote), from.token, from.remote) == null) return error.LostReset;
         }
     }
     if (used != e.used or used != s.connections) return error.WrongUsed;

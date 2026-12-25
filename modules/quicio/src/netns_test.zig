@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! What the loopback of the host does not show: a send buffer that is really full, because a queue
-//! holds what was sent, a network that loses and reorders, and an MTU of 1500. Each test forks, and the
+//! holds what was sent, a network that loses and reorders, and an MTU that is not huge. Each test forks, and the
 //! child makes a network namespace of its own (a process with threads cannot). It needs no privilege;
 //! where that is not permitted the test skips and says so.
 
@@ -22,7 +22,7 @@ const Ifreq = extern struct {
     value: extern union { flags: i16, mtu: i32, pad: [24]u8 },
 };
 
-fn isolate(queue: ?tc.QdiscSpec) bool {
+fn isolate(queue: ?tc.QdiscSpec, mtu: i32) bool {
     if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNET)) != .SUCCESS) return false;
     const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return false;
@@ -30,7 +30,7 @@ fn isolate(queue: ?tc.QdiscSpec) bool {
     defer _ = linux.close(fd);
     var request: Ifreq = .{ .name = @splat(0), .value = .{ .pad = @splat(0) } };
     request.name[0..2].* = "lo".*;
-    request.value.mtu = 1500;
+    request.value.mtu = mtu;
     if (linux.errno(linux.ioctl(fd, linux.SIOCSIFMTU, @intFromPtr(&request))) != .SUCCESS) return false;
     request.value = .{ .pad = @splat(0) };
     request.value.flags = 1; // IFF_UP
@@ -42,10 +42,14 @@ fn isolate(queue: ?tc.QdiscSpec) bool {
 }
 
 fn inNamespace(queue: ?tc.QdiscSpec, body: *const fn () anyerror!void) !void {
+    return inNamespaceOf(1500, queue, body);
+}
+
+fn inNamespaceOf(mtu: i32, queue: ?tc.QdiscSpec, body: *const fn () anyerror!void) !void {
     const pid = linux.fork();
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
     if (pid == 0) {
-        if (!isolate(queue)) linux.exit_group(no_namespace);
+        if (!isolate(queue, mtu)) linux.exit_group(no_namespace);
         body() catch |err| {
             if (err == error.SkipZigTest) linux.exit_group(no_namespace);
             std.debug.print("in the namespace: {t}\n", .{err});
@@ -122,25 +126,56 @@ test "loss and reordering: all arrives" {
     try inNamespace(.{ .netem = .{ .delay_ns = std.time.ns_per_ms, .loss_pct = 2, .reorder_pct = 5 } }, badNetwork);
 }
 
-fn small() anyerror!void {
+fn probesTooLarge() anyerror!void {
     var p: Pair = .{};
     try p.init(.{});
     defer p.deinit();
     try p.start();
-    // Larger than what the interface carries: nothing arrives, neither whole nor in fragments.
-    const large: quic.connection.Config = .{ .max_datagram = 4000, .handshake_timeout_ms = 300 };
-    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1, .config = &large }};
-    try testing.expect(p.client.post(0, &jobs[0].task));
-    try p.wait(@as([]Job, &jobs), app.allOver);
-    try testing.expectEqual(.handshake_timeout, jobs[0].closed.?);
+    const large: quic.connection.Config = .{ .max_datagram = 4000 };
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 300_000, .config = &large }};
+    try p.run(&jobs);
+    // The probes above 1472 octets, and nothing else.
+    const s = p.client.stats(0);
+    try testing.expect(s.oversize != 0 and s.oversize == s.lost);
+}
+
+test "a ceiling above the MTU: the probes are lost, not sent in fragments, and the connection works" {
+    try inNamespace(null, probesTooLarge);
+}
+
+fn noRoom() anyerror!void {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    const short: quic.connection.Config = .{ .handshake_timeout_ms = 300 };
+    // The second one shows that the worker goes on.
+    for (0..2) |_| {
+        var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1, .config = &short }};
+        try testing.expect(p.client.post(0, &jobs[0].task));
+        try p.wait(@as([]Job, &jobs), app.allOver);
+        try testing.expectEqual(.handshake_timeout, jobs[0].closed.?);
+    }
     const s = p.client.stats(0);
     try testing.expect(s.oversize != 0 and s.oversize == s.lost);
     try testing.expectEqual(@as(u64, 0), p.server.stats(0).receives);
-    // The worker goes on.
-    var next = [_]Job{.{ .remote = p.server.address(), .octets = 100_000 }};
-    try p.run(&next);
 }
 
-test "a datagram above the MTU is lost, not sent in fragments, and costs its connection only" {
-    try inNamespace(null, small);
+test "an MTU below what QUIC needs: nothing arrives, neither whole nor in fragments, and the worker goes on" {
+    // 1200 octets and the headers of UDP and IPv4 are 1228.
+    try inNamespaceOf(1227, null, noRoom);
+}
+
+fn justRoom() anyerror!void {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 300_000 }};
+    try p.run(&jobs);
+    try testing.expect(p.client.stats(0).oversize != 0);
+}
+
+test "an MTU of exactly what QUIC needs" {
+    try inNamespaceOf(1228, null, justRoom);
 }

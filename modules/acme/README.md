@@ -154,6 +154,9 @@ const next_due = manager.maintain();
 - **Your clock or ours.** `maintain` is one step and returns the epoch second
   it next has work; `run` is the loop. A server that already has a timer
   (the web-server consumer does) calls `maintain` from it.
+- **Forced renewal:** `manager.renewAt("example.org", null)` renews at once
+  (a leaked key, a CA notice), or from a given epoch second; the request is
+  held in memory until a new certificate is there.
 - **Storage** is an interface: `DirStorage` on disk, `MemStorage` in memory,
   or your own (a database, a key-value service). Layout:
   `certificates/<name>.pem` (key + chain, one atomic write), `accounts/<issuer>/account.key`,
@@ -386,6 +389,23 @@ var cert = try client.obtain(&.{ "*.example.org", "example.org" });
   DNS-01 can validate one); `.dns_01` without a publisher is
   `error.DnsPublisherMissing`; `present` returning false is
   `error.DnsPublishFailed`.
+
+## Stateless HTTP-01
+
+A server on port 80 that does not run the orders itself can answer them from
+the account key alone: every well-formed token gets `token.thumbprint`.
+
+```zig
+// On the ordering side, once: the thumbprint is public.
+const thumbprint = acme.jws.thumbprintBase64(account_key.public_key);
+// On the serving side:
+var responder = acme.Responder.initStateless(gpa, thumbprint);
+defer responder.deinit();
+try app_router.use(responder.middleware());
+```
+
+Whoever holds that account key can get a certificate for every name whose
+port 80 reaches this server.
 
 ## TLS-ALPN-01 (RFC 8737)
 

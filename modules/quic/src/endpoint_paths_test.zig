@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT
+
+//! Clients of an endpoint whose address changes: which rows find them, at which worker, what they cost,
+//! and what is left of a handshake that went on from somewhere else.
+
+const std = @import("std");
+const testing = std.testing;
+const quic = @import("root.zig");
+const connection = @import("connection.zig");
+const connection_paths = @import("connection_paths.zig");
+const endpoint = @import("endpoint.zig");
+const testkit = @import("testkit");
+const town = @import("sim/town.zig");
+const rules = @import("endpoint_rules_test.zig");
+const Rig = rules.Rig;
+const End = town.End;
+const ms = town.ms;
+const second = 1000 * ms;
+
+const Connection = quic.Connection;
+const patient: connection.Config = .{ .keep_alive_ms = 500 };
+
+/// The client says something to its server, from wherever it is.
+fn speak(r: *Rig, number: u32) void {
+    const w, const a = appOf(r, number);
+    w.e.get(a.handle).?.ping_owed = true;
+    w.e.wake(a.handle);
+}
+
+/// As a client that changes its address knowingly: with another connection ID of the server's.
+fn moveOver(r: *Rig, k: usize, number: u32) void {
+    const c = r.clientOf(number);
+    const before = c.remote_ids.slots[c.remote_ids.current].seq;
+    const next = c.remote_ids.spare().?;
+    std.debug.assert(c.remote_ids.use(next) and c.remote_ids.giveUp(before));
+    r.t.rebind(k, .port);
+    speak(r, number);
+}
+
+fn appOf(r: *Rig, number: u32) struct { *town.Worker, *town.App } {
+    for (r.t.hosts[1..]) |*h| for (h.workers[0].apps) |*a| if (a.used and a.number == number) return .{ &h.workers[0], a };
+    unreachable;
+}
+
+/// The only connection of `e`.
+fn only(e: *endpoint.Endpoint) *Connection {
+    std.debug.assert(e.used == 1);
+    for (e.slots) |*s| if (s.c) |c| return c;
+    unreachable;
+}
+
+fn auditAll(r: *Rig) !void {
+    for (r.t.workers) |*w| try town.audit(w.e);
+}
+
+fn resetOf(buf: *[60]u8, token: *const [16]u8) []u8 {
+    @memset(buf, 0x33);
+    buf[0] = 0x41;
+    @memcpy(buf[1..9], "nobody's");
+    buf[44..60].* = token.*;
+    return buf;
+}
+
+test "endpoint: while a new address is not proved, a reset is good from it and from the one before, each with its token" {
+    // What arrives from which address with which token, and whether it ends the connection.
+    const Case = struct { proved: bool, token: u1, at: u1, ends: bool };
+    for ([_]Case{
+        .{ .proved = false, .token = 0, .at = 1, .ends = false },
+        .{ .proved = false, .token = 1, .at = 0, .ends = false },
+        .{ .proved = false, .token = 0, .at = 0, .ends = true },
+        .{ .proved = false, .token = 1, .at = 1, .ends = true },
+        .{ .proved = true, .token = 0, .at = 0, .ends = false },
+        .{ .proved = true, .token = 0, .at = 1, .ends = false },
+        .{ .proved = true, .token = 1, .at = 1, .ends = true },
+    }) |x| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const e = r.server();
+        const c = only(e);
+        // The first connection ID of a client has no token. From here on there is one.
+        moveOver(&r, 0, n);
+        try r.t.run(second);
+        try testing.expect(c.stats.paths_validated == 1 and c.side_paths == null);
+        try auditAll(&r);
+        const rows = e.routes.len;
+
+        const old = connection_paths.resetSource(c, false).?;
+        const before: [16]u8 = old.token.*;
+        const from = [2]quic.Address{ old.remote.*, blk: {
+            moveOver(&r, 0, n);
+            break :blk r.t.hosts[1].outside;
+        } };
+        // Its datagram arrives, and the answer is under way.
+        try r.t.run(if (x.proved) second else 12 * ms);
+        try testing.expect(c.path.remote.eql(&from[1]));
+        try testing.expectEqual(@as(u64, if (x.proved) 2 else 1), c.stats.paths_validated);
+        try testing.expectEqual(rows + @intFromBool(!x.proved), e.routes.len);
+        try auditAll(&r);
+
+        const tokens = [2][16]u8{ before, connection_paths.resetSource(c, false).?.token.* };
+        try testing.expect(!std.mem.eql(u8, &tokens[0], &tokens[1]));
+        var buf: [60]u8 = undefined;
+        // What is no reset is a packet for nobody, and gets one itself.
+        const o = r.hit(e, from[x.at], resetOf(&buf, &tokens[x.token]));
+        try testing.expect(if (x.ends) o == null else o.? == .reply);
+        try testing.expectEqual(if (x.ends) .draining else connection.State.confirmed, c.state);
+        try auditAll(&r);
+    }
+}
+
+test "endpoint: after moves that came to nothing a reset is good with the token of the connection ID taken instead, and no other" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const n = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const e = r.server();
+    const c = only(e);
+    // The first connection ID of a client has no token. From here on there is one.
+    moveOver(&r, 0, n);
+    try r.t.run(second);
+    try testing.expect(c.stats.paths_validated == 1 and c.side_paths == null);
+    const rows = e.routes.len;
+    const old = connection_paths.resetSource(c, false).?;
+    const before: [16]u8 = old.token.*;
+    const home = old.remote.*;
+    const first = c.remote_ids.slots[c.remote_ids.current].seq;
+    for (0..4) |_| {
+        moveOver(&r, 0, n);
+        // Its datagram has arrived, and nothing else. Then it is at home again.
+        try r.t.run(12 * ms);
+        try testing.expect(!c.path.remote.eql(&home));
+        r.t.hosts[1].outside = home;
+        speak(&r, n);
+        try r.t.run(second);
+        try testing.expect(c.path.remote.eql(&home) and c.side_paths == null);
+        try auditAll(&r);
+    }
+    try testing.expect(c.remote_ids.slots[c.remote_ids.current].seq != first and c.remote_ids.gone_count == 0);
+    try testing.expectEqual(rows, e.routes.len);
+    var buf: [60]u8 = undefined;
+    try testing.expect(r.hit(e, home, resetOf(&buf, &before)).? == .reply);
+    try testing.expectEqual(connection.State.confirmed, c.state);
+    const now: [16]u8 = connection_paths.resetSource(c, false).?.token.*;
+    try testing.expect(r.hit(e, home, resetOf(&buf, &now)) == null);
+    try testing.expectEqual(connection.State.draining, c.state);
+    try auditAll(&r);
+}
+
+test "endpoint: a client that never answers from its new address is found at the old one, with the rows it had" {
+    for ([_]bool{ false, true }) |knowingly| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const e = r.server();
+        const c = only(e);
+        moveOver(&r, 0, n);
+        try r.t.run(second);
+        try testing.expect(c.stats.paths_validated == 1 and c.side_paths == null);
+        const rows = e.routes.len;
+        const home = c.path.remote;
+        // One datagram comes from elsewhere, and is the last one: the client is gone without a word.
+        if (knowingly) moveOver(&r, 0, n) else {
+            r.t.rebind(0, .port);
+            speak(&r, n);
+        }
+        try r.t.settle();
+        const away = r.t.hosts[1].outside;
+        const w, const a = appOf(&r, n);
+        w.let(a.handle);
+        // Its endpoint would answer with a reset.
+        r.t.rebind(0, .host);
+        try r.t.run(100 * ms);
+        try testing.expect(c.path.remote.eql(&away) and !c.path.validated);
+        try auditAll(&r);
+        try r.t.run(4 * second);
+        try testing.expect(c.stats.paths_failed == 1 and c.path.remote.eql(&home) and c.path.validated and c.side_paths == null);
+        try testing.expectEqual(rows, e.routes.len);
+        try auditAll(&r);
+    }
+}
+
+test "endpoint: the first Initial of a client that has moved on opens nothing when it comes late" {
+    for ([_]bool{ false, true }) |proved| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        var first: [1500]u8 = undefined;
+        const bytes = (try r.transmit(n)).?;
+        const len = bytes.len;
+        @memcpy(first[0..len], bytes);
+        const e = r.server();
+        const at = r.t.hosts[1].address;
+        try r.t.hosts[0].workers[0].admit(r.hit(e, at, bytes).?.incoming);
+        try r.t.run(second);
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+        r.t.rebind(0, .host);
+        speak(&r, n);
+        try r.t.run(if (proved) second else 12 * ms);
+        const c = only(e);
+        try testing.expect(c.stats.paths_followed == 1 and c.stats.paths_validated == @intFromBool(proved));
+        const accepted = e.stats().accepted;
+        try testing.expect(r.hit(e, at, first[0..len]) == null);
+        try testing.expectEqual(accepted, e.stats().accepted);
+        try testing.expectEqual(@as(u32, 1), e.used);
+        try testing.expectEqual(connection.State.confirmed, c.state);
+        try auditAll(&r);
+    }
+}
+
+test "endpoint: a client that proved another host gets a token for it, with another port it needs none" {
+    var r: Rig = try .init(.{ .server_connection = patient, .client_connection = patient, .server = blk: {
+        var c: endpoint.Config = .{ .connection = undefined, .server = true, .unix_at_zero = 1_797_984_000 };
+        c.retry_from = .{ .handshakes = 0, .octets = 1 << 30 };
+        break :blk c;
+    } });
+    defer r.deinit();
+    const h = &r.t.hosts[1];
+    const n = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    try testing.expect(h.token_len != 0);
+    try testing.expectEqual(@as(u64, 1), r.server().stats().retries);
+    h.token_len = 0;
+    r.t.rebind(0, .port);
+    try r.t.run(2 * second);
+    try testing.expect(only(r.server()).stats.paths_validated == 1 and h.token_len == 0);
+    r.t.rebind(0, .host);
+    try r.t.run(2 * second);
+    try testing.expect(only(r.server()).stats.paths_validated == 2 and h.token_len != 0);
+    // It is good there: nobody asks this client to come again.
+    const m = try r.t.connect(0, .{ .token = true });
+    try r.t.run(2 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[m]);
+    try testing.expectEqual(@as(u64, 1), r.server().stats().retries);
+    try testing.expect(!r.clientOf(n).isOver());
+}
+
+test "endpoint: a client whose address changes between the two datagrams of its ClientHello gets through, and what it left behind ends by its timer" {
+    for ([_]u8{ 1, 3 }) |workers| {
+        var r: Rig = try .init(.{ .workers = workers });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true, .wide = true });
+        const w, const a = appOf(&r, n);
+        const c = w.e.get(a.handle).?;
+        // The first datagram is on its way, the second comes from another address.
+        const one = c.transmit(r.t.now, &r.a, 1).?;
+        try r.t.send(&one, r.a[0..one.len]);
+        r.t.rebind(0, .host);
+        const two = c.transmit(r.t.now, &r.a, 1).?;
+        try testing.expect(two.len >= 1200);
+        try r.t.send(&two, r.a[0..two.len]);
+        w.e.rearm(a.handle, null);
+        try r.t.run(12 * ms);
+        // Neither half is a ClientHello. Both are connections, and both are counted.
+        const held = sum(&r);
+        try testing.expectEqual(@as(u32, 2), held.half_open.handshakes);
+        try testing.expectEqual(held.connections, held.half_open.handshakes);
+        try testing.expectEqual(inUse(&r), held.half_open.octets);
+        try auditAll(&r);
+
+        try r.t.run(3 * second);
+        try testing.expectEqual(End.done, r.t.ends.items[n]);
+        try testing.expectEqual(@as(u32, 1), sum(&r).half_open.handshakes);
+        try testing.expectEqual(@as(u32, 2), sum(&r).connections);
+        // The handshake timer of the other: ten seconds from its first datagram.
+        try r.t.run(8 * second);
+        try testing.expectEqual(@as(u32, 0), sum(&r).half_open.handshakes);
+        try testing.expectEqual(@as(usize, 0), sum(&r).half_open.octets);
+        try testing.expectEqual(@as(u32, 1), sum(&r).connections);
+        try testing.expect(!r.clientOf(n).isOver());
+        try auditAll(&r);
+    }
+}
+
+fn sum(r: *Rig) endpoint.Stats {
+    var out: endpoint.Stats = .{};
+    for (r.t.hosts[0].workers) |*w| {
+        const s = w.e.stats();
+        out.connections += s.connections;
+        out.half_open.handshakes += s.half_open.handshakes;
+        out.half_open.octets += s.half_open.octets;
+    }
+    return out;
+}
+
+fn inUse(r: *Rig) usize {
+    var n: usize = 0;
+    for (r.t.hosts[0].workers) |*w| n += w.e.inUse();
+    return n;
+}
+
+test "endpoint: every connection with a second path at once: what it costs, and that it comes back" {
+    const n = 100;
+    var r: Rig = try .init(.{ .clients = n, .server_connection = .{ .idle_timeout_ms = 60_000 }, .client_connection = .{ .idle_timeout_ms = 60_000 } });
+    defer r.deinit();
+    for (0..n) |k| _ = try r.t.connect(k, .{ .stay = true });
+    try r.t.run(5 * second);
+    try testing.expectEqual(@as(usize, n), r.t.count(.done));
+    const e = r.server();
+    const idle = e.inUse();
+    const rows = e.routes.len;
+    for (0..n) |k| {
+        r.t.rebind(k, .host);
+        speak(&r, @intCast(k));
+    }
+    try r.t.run(11 * ms);
+    var with: usize = 0;
+    for (e.slots) |*s| if (s.c) |c| {
+        with += @intFromBool(c.side_paths != null);
+    };
+    try testing.expectEqual(@as(usize, n), with);
+    try auditAll(&r);
+    const peak = e.inUse();
+    if ((testkit.getEnv("QUIC_SIM_STATS") != null)) std.debug.print("{d} connections: {d} octets idle, {d} more each while an address is proved\n", .{ n, idle / n, (peak - idle) / n });
+    // `Side`, and the table of what is in flight.
+    try testing.expect(peak > idle and peak - idle <= n * 2048);
+    try r.t.run(5 * second);
+    for (e.slots) |*s| if (s.c) |c| {
+        try testing.expect(c.side_paths == null and c.stats.paths_validated == 1);
+    };
+    try testing.expectEqual(rows, e.routes.len);
+    try testing.expect(e.inUse() <= idle + n * 256);
+    try auditAll(&r);
+}
+
+test "endpoint: the second path of a handshake counts among what handshakes hold" {
+    const n = 40;
+    var r: Rig = try .init(.{ .clients = n });
+    defer r.deinit();
+    for (0..n) |k| _ = try r.t.connect(k, .{});
+    try r.t.settle();
+    // The answers are lost, and what the clients say to them. Then a client hears that its server began.
+    r.t.o.loss = 1000;
+    try r.t.run(1005 * ms);
+    r.t.o.loss = 0;
+    try r.t.run(10 * ms);
+    const e = r.server();
+    try testing.expectEqual(@as(u32, n), e.stats().half_open.handshakes);
+    r.t.o.loss = 1000;
+    try r.t.run(10 * ms);
+    r.t.o.loss = 0;
+    var moved: usize = 0;
+    for (0..n) |k| {
+        const c = r.clientOf(@intCast(k));
+        try testing.expect(c.stats.packets_received != 0);
+        r.t.rebind(k, .port);
+        c.handleTimeout(@max(r.t.now, c.nextTimeout().?));
+        const bytes = (try r.transmit(@intCast(k))) orelse continue;
+        // One with nothing but the Initial keys of both: the handshake is not over with it.
+        _ = r.hit(e, r.t.hosts[1 + k].outside, bytes);
+    }
+    for (e.slots) |*s| if (s.c) |c| {
+        moved += @intFromBool(c.side_paths != null);
+    };
+    try testing.expect(moved != 0);
+    const load = e.stats().half_open;
+    try testing.expectEqual(@as(u32, n), load.handshakes);
+    try testing.expectEqual(e.inUse(), load.octets);
+    try auditAll(&r);
+}
+
+test "endpoint: clients without connection IDs are followed wherever they go" {
+    for ([_]u8{ 1, 3 }) |workers| {
+        var o: town.Options = .{ .workers = workers, .clients = 6, .rebind = 400 * ms, .loss = 10, .server_connection = patient, .client_connection = patient };
+        o.client.cid_len = 0;
+        o.client.max_connections = 1;
+        var r: Rig = try .init(o);
+        defer r.deinit();
+        for (0..6) |k| _ = try r.t.connect(k, .{ .rounds = 20, .octets = 8000 });
+        var followed: u64 = 0;
+        for (0..12) |_| {
+            try r.t.run(second);
+            try auditAll(&r);
+            for (r.t.hosts[0].workers) |*w| for (w.e.slots) |*s| if (s.c) |c| {
+                followed = @max(followed, c.stats.paths_followed);
+            };
+        }
+        try r.t.finish(60 * second);
+        try testing.expectEqual(@as(usize, 6), r.t.count(.done));
+        try testing.expect(followed > 0 and r.t.rebinds > 10);
+    }
+}

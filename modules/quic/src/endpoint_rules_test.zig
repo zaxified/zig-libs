@@ -899,7 +899,7 @@ test "endpoint: a handshake goes on when the group of workers changes in the mid
     try testing.expectEqual(@as(u64, 0), sum.dropped_handed);
 }
 
-test "endpoint: a client whose port changes in the middle of its handshake is known, but has to begin again" {
+test "endpoint: a client whose port changes in the middle of its handshake is known and followed" {
     var r: Rig = try .init(.{ .workers = 3 });
     defer r.deinit();
     const n = try halfHeard(&r);
@@ -923,9 +923,9 @@ test "endpoint: a client whose port changes in the middle of its handshake is kn
     const before = c.stats;
     var b = o.batch;
     try testing.expect(right.e.receive(r.t.now, &b, &r.reply) == null);
-    // The way of a connection changes when it can be tried, and not before its handshake is over.
-    try testing.expectEqual(before.dropped_address + 1, c.stats.dropped_address);
-    try testing.expectEqual(before.packets_received, c.stats.packets_received);
+    try testing.expectEqual(before.dropped_address, c.stats.dropped_address);
+    try testing.expect(c.stats.packets_received > before.packets_received and c.stats.paths_followed == 1);
+    try testing.expect(c.path.remote.eql(&from(9)));
     try testing.expectEqual(@as(u64, 0), right.e.stats().dropped_handed);
 }
 

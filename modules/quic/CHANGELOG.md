@@ -5,6 +5,46 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by the fuzz test): a Handshake packet proved the address
+  where a connection began though its Initial packets had gone to another port of the host too and may have been read only there. The limit of three times what came is
+  now lifted for that host until the handshake is over, and the address is asked after it.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after 7 moves of a peer that failed, each with a
+  connection ID of its own, no other was followed; the path in use now changes its connection ID before the list of those given up is full.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): a late answer
+  from an address the connection had gone back to put that address to the proof again, and could end the connection with
+  `Closed.path_lost`, or told `Notice.path_changed` for an address that had not changed. The address where a connection began is no
+  longer told either when it is proved only after the handshake. A second change of address just before the end of a proof has all of its time.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): the key that path challenges are made with is cleared with the
+  connection, and what its making leaves on the stack is overwritten.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after a lost datagram in the handshake no size of
+  datagrams above 1200 octets was ever looked for: a probe still owed for Initial or Handshake packets, whose keys are gone, stood in the way.
+  `transmit` with `max_datagrams = 0` gives nothing; it could give a single probe or an answer to another address.
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release): a server whose client has a new address and waits in silence always asks
+  it, as long as three times what came pays for a challenge. A challenge that the congestion window held back lost its octets to an ACK and
+  the probe timeout with them; session tickets filled the datagram that was meant for it; the address where the connection began had to pay for
+  1200 octets after the handshake too; and a proof that came by a third address left the probe timeout stopped.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: datagrams grow from 1200 octets to what the path carries, up to
+  `Config.max_datagram`, which is a ceiling now and 1452 by default (was the size in use, 1200). While data is under way single
+  probes ask for a size (RFC 8899), and six large packets lost in a row, or two probe timeouts, take it back to 1200. **The socket has to
+  be one that does not fragment**; where that cannot be had, `max_datagram = 1200` ends the search. `transmit` with a buffer shorter than the size in use gives
+  datagrams that fit it. `max_udp_payload_size` says the chunk size of the pool. New: `Stats.mtu_probes`, `mtu_probes_lost`, `mtu_black_holes`.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.recovery`: an ACK over packets of two paths says nothing about ECN on the path in use, and
+  neither does one over packets of a path that was given up.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a server follows a client whose address changes, in the handshake too, and
+  proves the new address with PATH_CHALLENGE (RFC 9000 §8.2, §9). Until then it sends there at most three times what came
+  from there; a packet from the old address, or no answer, takes it back, and what had gone elsewhere is sent again at once. Before, a datagram from another address was dropped, and the
+  connection ended with its idle timeout. New: `Notice.path_changed`, `Closed.path_lost`, `Stats.paths_followed`,
+  `paths_validated`, `paths_failed` and `paths_refused`. A switch over `Notice` or `Closed` needs the new members.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Endpoint`: a client is found from its new address too: a stateless reset of it counts from
+  the address in use and, while that is not proved, from the one before, each with its token; a client that proved another host
+  gets a new NEW_TOKEN token. The table of names has a row more for each connection of a server. A server no longer sends `disable_active_migration`.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake is not confirmed goes on probing, also after the first
+  ACK of a Handshake packet (`recovery.Options.patient`), and a probe of the handshake carries one in 1-RTT. Without them a
+  change of address right after the handshake could leave both ends waiting for each other.
+- **2026-12-25** — **BREAKING** (before the first release): `recovery.Recovery` holds one path; `leavePath`, `returnToPath`, `replacePath` and
+  `forgetPath` take the place of `openPath`, `usePath` and `Sent.path`, and the path that was left lies in memory of the caller. An idle connection is 240 octets smaller.
+- **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is
+  nothing new. It could end the connection with CONNECTION_ID_LIMIT_ERROR.
 - **2026-12-25** — **ADDITIVE:** `Notice.connected` has `resumed`: whether the handshake took up the session of a ticket, at
   both ends, also when 0-RTT was refused or not asked for.
 - **2026-12-25** — **Fix**, `quic.Connection` (before its first release; found against ngtcp2 and quic-go): a client dates a

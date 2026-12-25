@@ -312,6 +312,81 @@ test "manage: issue, store, serve, renew at two thirds with replaces, restart fr
     try expectServes(&m2, "a.example", chainOf(fx.a2_crt));
 }
 
+test "renewAt: a forced renewal issues anew, at once or from a given time, and survives a failure" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+        .{ .fail = .{ .problem = "rate limited" } },
+        .{ .ok = .{ .chain = chainOf(fx.a2_crt), .key = fx.a2_key } },
+    } };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(&.{ "a.example", "www.a.example" });
+    try testing.expect(!m.renewAt("b.example", null));
+    try testing.expect(!m.renewAt("", null));
+    _ = m.maintain(); // a1, due by itself only at day 60
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // Scheduled: by a second name, an hour ahead. Nothing before then.
+    const at = f.clock.t + 3600;
+    try testing.expect(m.renewAt("WWW.a.example.", at));
+    try testing.expectEqual(at, m.maintain());
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    f.clock.t = at;
+    const retry = m.maintain(); // the issuer fails
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+    try testing.expectEqual(at + 60, retry);
+    f.clock.t = retry;
+    _ = m.maintain(); // still owed: a2
+    try testing.expectEqual(@as(usize, 3), fake.calls);
+    try expectServes(&m, "a.example", chainOf(fx.a2_crt));
+    // Answered: nothing more is ordered.
+    f.clock.t += 60;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 3), fake.calls);
+}
+
+test "renewAt: null is now and cuts a back-off short; the stored certificate is not taken back" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+    } };
+    {
+        var m = f.manager(opts());
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(a_names);
+        _ = m.maintain();
+    }
+    // A restart: a1 is in storage and was never loaded when the request comes.
+    var fake2: FakeIssuer = .{ .script = &.{
+        .{ .fail = .{ .problem = "down", .retry_after_s = 3600 } },
+        .{ .ok = .{ .chain = chainOf(fx.a2_crt), .key = fx.a2_key } },
+    } };
+    var m2 = f.manager(opts());
+    defer m2.deinit();
+    try m2.addIssuer(fake2.issuer(false));
+    try m2.manage(a_names);
+    try testing.expect(m2.renewAt("a.example", null));
+    try testing.expect(m2.maintain() > f.clock.t + 60); // a1 loaded and served; the order failed
+    try testing.expectEqual(@as(usize, 1), fake2.calls);
+    try expectServes(&m2, "a.example", chainOf(fx.a1_crt));
+
+    try testing.expect(m2.renewAt("a.example", null)); // again: no waiting
+    _ = m2.maintain();
+    try testing.expectEqual(@as(usize, 2), fake2.calls);
+    try expectServes(&m2, "a.example", chainOf(fx.a2_crt));
+    f.clock.t += 60;
+    _ = m2.maintain();
+    try testing.expectEqual(@as(usize, 2), fake2.calls);
+}
+
 /// A clock another thread may move.
 const JumpClock = struct {
     t: std.atomic.Value(i64),
@@ -1701,11 +1776,39 @@ test "ARI: an end-only change re-picks, a window past the end clamps, Retry-Afte
     try testing.expect(renewAtOf(&m) != first_pick);
 
     // A window after the certificate's end: renew an hour before it ends; Retry-After capped at a week.
-    fake.ari_window = .{ .start = day0 + 200 * day, .end = day0 + 200 * day, .retry_after_s = 8 * day };
+    fake.ari_window = .{ .start = day0 + 200 * day, .end = day0 + 200 * day + 1, .retry_after_s = 8 * day };
     f.clock.t += 60;
     const next = m.maintain();
     try testing.expectEqual(day0 + 90 * day - 3600, renewAtOf(&m));
     try testing.expectEqual(f.clock.t + 7 * day, next);
+}
+
+test "ARI: a window whose end is not after its start is no information" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{
+        .script = &.{.{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } }},
+        .ari_window = .{ .start = day0 + 10 * day, .end = day0 + 10 * day, .retry_after_s = 7200 },
+    };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(true));
+    try m.manage(a_names);
+    _ = m.maintain(); // issued
+    const own_schedule = renewAtOf(&m);
+    // Polled: the empty window leaves the schedule alone, the next poll waits
+    // as the CA asked.
+    try testing.expectEqual(f.clock.t + 7200, m.maintain());
+    try testing.expectEqual(@as(usize, 1), fake.window_calls);
+    try testing.expectEqual(own_schedule, renewAtOf(&m));
+
+    // An inverted one likewise.
+    fake.ari_window = .{ .start = day0 + 11 * day, .end = day0 + 10 * day, .retry_after_s = 7200 };
+    f.clock.t += 7200;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 2), fake.window_calls);
+    try testing.expectEqual(own_schedule, renewAtOf(&m));
 }
 
 test "ARI: a renewed certificate takes the CA's window again, even an unchanged one" {

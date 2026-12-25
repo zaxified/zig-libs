@@ -15,6 +15,8 @@ const frame = @import("frame.zig");
 const keys_mod = @import("keys.zig");
 const recovery_mod = @import("recovery.zig");
 const connection = @import("connection.zig");
+const paths = @import("connection_paths.zig");
+const mtu = @import("connection_mtu.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 
@@ -23,6 +25,10 @@ const tag_len = quic_crypto.Suite.tag_length;
 const min_padded = 1200;
 /// With less room no further packet is begun in a datagram.
 const min_room = 128;
+/// The smallest datagrams for an address that is not proved and has not paid for a full one: three
+/// times the smallest packet of a client pays for the first, a PATH_CHALLENGE fits into the second.
+const min_handshake = 100;
+const min_one_rtt = paths.challenge_size;
 /// So little missing from a full datagram is filled up when more is to come: the batch can go on.
 const small_rest = 64;
 /// So many packets with nothing but an ACK, then one with a PING: a pure receiver would never learn
@@ -30,13 +36,24 @@ const small_rest = 64;
 const silent_most = 16;
 
 pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Transmit {
+    if (max_datagrams == 0) return null;
     switch (c.state) {
         .finished, .draining => return null,
         .closing => return closing(c, out),
         .handshaking, .connected, .confirmed => {},
     }
-    const size = c.max_datagram;
-    if (out.len < size) return null;
+    if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
+        if (aside(c, p, out)) |t| return t;
+        if (c.state == .closing) return closing(c, out);
+    };
+    // Beside the data, and before it: what the window has left is spent in a moment.
+    if (mtu.due(c)) |n| if (n <= out.len and c.probes[0] | c.probes[1] | c.probes[2] == 0) {
+        if (search(c, out[0..n])) |t| return t;
+        if (c.isOver()) return closing(c, out);
+    };
+    // Less room makes smaller datagrams, never none while there is any for the smallest.
+    const size: usize = @min(c.max_datagram, out.len);
+    if (size < min_padded) return null;
     const ecn = c.recovery.ecnToSend();
     var len: usize = 0;
     var n: u16 = 0;
@@ -45,19 +62,19 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
         // A fault: what is in this datagram never leaves, as if it were lost.
         if (d == 0) break;
         // At once: the next one of the batch has only the rest of what an unproved address may get.
-        c.path.sent +|= d;
+        c.path.count(d);
         len += d;
         n += 1;
         if (d != size) break;
     }
     if (len == 0) return if (c.state == .closing) closing(c, out) else null;
-    return give(c, ecn, len, if (n == 1) len else size, n);
+    return give(c, &c.path, ecn, len, if (n == 1) len else size, n);
 }
 
-fn give(c: *Connection, ecn: types.Ecn, len: usize, segment: usize, datagrams: u16) connection.Transmit {
+fn give(c: *Connection, p: *const paths.Path, ecn: types.Ecn, len: usize, segment: usize, datagrams: u16) connection.Transmit {
     c.stats.octets_sent += len;
     c.stats.datagrams_sent += datagrams;
-    return .{ .local = c.path.local, .remote = c.path.remote, .ecn = ecn, .len = len, .segment_size = @intCast(segment) };
+    return .{ .local = p.local, .remote = p.remote, .ecn = ecn, .len = len, .segment_size = @intCast(segment) };
 }
 
 /// A packet whose payload is written but not protected yet: padding may still be added.
@@ -137,18 +154,35 @@ const Builder = struct {
 
 /// Fills one datagram and returns its length, 0 when nothing goes out.
 fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
-    const budget = c.path.budget();
-    if (budget < min_padded) {
-        // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it.
-        c.recovery.setAmplificationBlocked(c.now, true);
+    const all = c.path.budget();
+    // Where the connection began, a server's Initial packets have to be padded; after the handshake it is an address like any.
+    const least_budget: u64 = if (c.state != .handshaking) min_one_rtt else if (c.path.began) min_padded else min_handshake;
+    // Too much is under way for the challenge that is due (`paths.urge`): it goes with the next probe.
+    const permit: ?bool = if (c.path.ask and c.probes[@backingInt(recovery_mod.Space.application)] == 0) c.recovery.mayTransmit(c.now) == .octets else null;
+    const withheld = permit != null and !permit.?;
+    // What the next challenges need stays, or one lost datagram is the end of an address whose peer waits in silence.
+    // So would an ACK be, sent before the first one: three times the smallest packet pays for little more than that.
+    const kept = min_one_rtt * (@as(u64, paths.challengesLeft(c)) + @intFromBool(withheld));
+    const budget = if (c.path.ask and !withheld) @max(@min(all, least_budget), all -| kept) else all -| kept;
+    if (budget < least_budget) {
+        // RFC 9000 §8.1. A smaller datagram could carry an ACK; the next one received pays for it. While there is enough for
+        // a challenge the probe timeout has to come.
+        const blocked = !withheld or all < least_budget;
+        c.recovery.setAmplificationBlocked(c.now, blocked);
+        if (!blocked) c.recovery.heldBack(c.now, .application);
         return 0;
     }
-    var b: Builder = .{ .c = c, .buf = whole[0..@intCast(@min(whole.len, budget))], .ecn = ecn };
+    // The proof may have come by another address, and not with a datagram from this one.
+    c.recovery.setAmplificationBlocked(c.now, false);
+    var b: Builder = .{ .c = c, .buf = whole[0..@intCast(@min(whole.len, budget))], .ecn = ecn, .permit = permit };
     var handshake_sent = false;
+    const asked = c.path.asked;
     for ([_]Level{ .initial, .handshake, .application }) |l| {
         const level: Level = if (l == .application and !c.keys.has(.write, .application)) .early else l;
         if (!c.keys.has(.write, level)) continue;
-        if (b.buf.len - b.end() < min_room) break;
+        if (b.open != null and b.buf.len - b.end() < min_room) break;
+        // §14.1: it would have to be padded, and may not be.
+        if (level == .initial and b.buf.len < min_padded) continue;
         if (level == .application) updateKeys(c);
         build(&b, level) catch |err| c.fail(switch (err) {
             error.OutOfMemory => .internal_error,
@@ -159,11 +193,13 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
         if (o.level == .handshake) handshake_sent = true;
         // §14.1: a client's Initial always, a server's when it wants an ACK.
         if (o.level == .initial and (c.side == .client or o.eliciting)) b.pad = true;
+        if (o.level == .initial and o.eliciting and !c.path.began) paths.helloSent(c);
     }
     const at = b.end();
-    const least: usize = if (b.pad) min_padded else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
+    const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
     b.seal(least);
     if (c.isOver()) return 0;
+    if (c.path.asked != asked) paths.challenged(c, b.pos);
     // RFC 9001 §4.9.1.
     if (handshake_sent and c.side == .client) c.discard(.initial);
     return b.pos;
@@ -205,13 +241,16 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     var o: Open = .{ .level = level, .start = start, .head = head, .payload = 0, .pn = pn };
 
     if (reads and c.recovery.ackPending(space)) {
-        // One octet is left for a PING.
-        if (c.recovery.writeAck(c.now, space, payload[0 .. payload.len - 1])) |w| {
+        // Something is left for a PING, and for what a small datagram was begun for.
+        const rest: usize = if (level == .application and (c.path.ask or c.path.answer != null)) 19 else 1;
+        if (c.recovery.writeAck(c.now, space, payload[0..payload.len -| rest])) |w| {
             o.payload = w.len;
             o.acked = w.largest;
         }
     }
     if (data) {
+        // First of all: the octets a small datagram has are those that were kept for this, and session tickets would take them.
+        if (level == .application and c.path.ask and payload.len - o.payload >= 9 and put(&o, payload, .{ .path_challenge = paths.nextChallenge(c, &c.path) })) b.pad = true;
         if (level != .early) crypto(c, &o, payload, space);
         if (level == .application) ownFrames(b, &o, payload);
         if (level == .application or level == .early) {
@@ -221,7 +260,10 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
             if (w.len != 0) o.eliciting = true;
         }
     }
-    if (ping and !o.eliciting) {
+    // A client's probe says always that it is where it comes from: what it repeats may be nothing but
+    // NEW_CONNECTION_ID, which moves no server (RFC 9000 §9.1).
+    const here = probe and level == .application and c.side == .client and o.payload < payload.len;
+    if (here or (ping and !o.eliciting)) {
         payload[o.payload] = @intCast(comptime frame.Kind.wireType(.ping));
         o.payload += 1;
         o.eliciting = true;
@@ -254,15 +296,18 @@ fn hasOwn(c: *Connection, level: Level) bool {
     return switch (level) {
         .initial, .handshake => if (c.cryptoOf(level.space())) |s| s.wants() else false,
         .early => false,
-        .application => c.crypto.wants() or c.handshake_done_owed or c.new_token_owed or c.path_response != null or
+        .application => c.crypto.wants() or c.handshake_done_owed or c.new_token_owed or c.path.answer != null or c.path.ask or
             c.local_ids.owed() != null or c.remote_ids.owed() != null,
     };
 }
 
 fn writeHeader(c: *Connection, buf: []u8, level: Level, pn: u62, acked: ?u62) ?packet.Written {
+    return writeHeaderTo(c, c.remote_ids.cid().slice(), buf, level, pn, acked);
+}
+
+fn writeHeaderTo(c: *Connection, dcid: []const u8, buf: []u8, level: Level, pn: u62, acked: ?u62) ?packet.Written {
     const pn_len = packet_number.encodedLen(pn, acked) catch return null;
     const fixed_bit = !c.peer_grease_bit or c.random() & 1 != 0;
-    const dcid = c.remote_ids.cid().slice();
     if (level == .application) return packet.writeShort(buf, .{
         .dcid = dcid,
         .pn = pn,
@@ -313,9 +358,12 @@ fn ownFrames(b: *Builder, o: *Open, payload: []u8) void {
         c.handshake_done_owed = false;
         o.own.handshake_done = true;
     }
-    if (c.path_response) |data| if (put(o, payload, .{ .path_response = data })) {
-        c.path_response = null;
+    if (c.path.answer) |data| if (put(o, payload, .{ .path_response = data })) {
+        c.path.answer = null;
         b.pad = true;
+        // §9.3.3: something that is no probe, so that the peer sees where we are, whoever else sends it
+        // copies of our packets.
+        _ = put(o, payload, .ping);
     };
     while (c.remote_ids.owed()) |r| {
         if (!put(o, payload, .{ .retire_connection_id = r.seq })) break;
@@ -345,6 +393,57 @@ fn put(o: *Open, payload: []u8, f: frame.Frame) bool {
     o.payload += n;
     o.eliciting = true;
     return true;
+}
+
+/// The answer and the question owed to an address that is not in use, in a datagram of its own; null when
+/// none is or may go. Nobody follows the packet: its loss says nothing about the path in use, and neither
+/// frame is ever sent again (RFC 9000 §13.3).
+fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
+    if ((p.answer == null and !p.ask) or c.state != .confirmed) return null;
+    const size: usize = @intCast(@min(min_padded, out.len, p.budget()));
+    if (size < min_one_rtt) return null;
+    const space: recovery_mod.Space = .application;
+    updateKeys(c);
+    if (c.keys.writeUsedUp(.application)) {
+        c.fail(.aead_limit_reached, null);
+        return null;
+    }
+    const pn = c.recovery.nextPacketNumber(space) catch return null;
+    const dcid = c.remote_ids.cidOf(p.theirs) orelse return null;
+    const buf = out[0..size];
+    const head = writeHeaderTo(c, dcid.slice(), buf, .application, pn, c.recovery.largestAcked(space)) orelse return null;
+    const payload = buf[head.len .. size - tag_len];
+    var n: usize = 0;
+    // Room for both: `min_one_rtt`.
+    if (p.answer) |data| n += (frame.Frame{ .path_response = data }).write(payload) catch return null;
+    if (p.ask) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
+    @memset(payload[n..], 0);
+    const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
+    c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty }) catch return null;
+    p.answer = null;
+    p.count(len);
+    c.stats.packets_sent += 1;
+    return give(c, p, .not_ect, len, len, 1);
+}
+
+/// A datagram as long as `buf` that says nothing but asks for an ACK (RFC 9000 §14.4). Null: not now.
+fn search(c: *Connection, buf: []u8) ?connection.Transmit {
+    const space: recovery_mod.Space = .application;
+    if (c.recovery.mayTransmit(c.now) != .octets) return null;
+    updateKeys(c);
+    if (c.keys.writeUsedUp(.application)) return null;
+    c.recovery.reserve(c.gpa, space, 1) catch return null;
+    const pn = c.recovery.nextPacketNumber(space) catch return null;
+    const head = writeHeader(c, buf, .application, pn, c.recovery.largestAcked(space)) orelse return null;
+    const payload = buf[head.len .. buf.len - tag_len];
+    @memset(payload, 0);
+    _ = (@as(frame.Frame, .ping)).write(payload) catch return null;
+    const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
+    c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = true, .mtu_probe = true, .record = .empty }) catch return null;
+    mtu.sent(c, @intCast(len), pn);
+    c.path.count(len);
+    c.stats.packets_sent += 1;
+    return give(c, &c.path, .not_ect, len, len, 1);
 }
 
 /// Starts a key update of ours when it is time (RFC 9001 §6.1, §6.6).
@@ -407,6 +506,6 @@ fn closing(c: *Connection, out: []u8) ?connection.Transmit {
     }
     if (pos == 0) return null;
     c.close_owed = false;
-    c.path.sent +|= pos;
-    return give(c, .not_ect, pos, pos, 1);
+    c.path.count(pos);
+    return give(c, &c.path, .not_ect, pos, pos, 1);
 }

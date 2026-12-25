@@ -44,5 +44,9 @@ pub const mask_burn = 256;
 /// in `endpoint_stackprobe_test.zig`.
 pub const reset_burn = 1024;
 
+/// SipHash of one challenge, or of the seed for its key: once per question, answer and connection. Measured in
+/// `endpoint_stackprobe_test.zig`.
+pub const challenge_burn = 512;
+
 /// A draw from the generator of an endpoint, whose state gives every later connection ID.
 pub const draw_burn = 1024;
