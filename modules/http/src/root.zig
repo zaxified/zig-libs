@@ -654,6 +654,7 @@ test {
     _ = @import("own_answers_test.zig");
     _ = @import("tls_threads_test.zig");
     _ = @import("h2_send_test.zig");
+    _ = @import("loss_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

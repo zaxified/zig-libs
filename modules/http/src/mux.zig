@@ -588,7 +588,7 @@ pub const Job = struct {
         }
         if (job.read_pos < reclaim_min_bytes or job.read_pos * 2 < len) return;
         const rest = len - job.read_pos;
-        std.mem.copyForwards(u8, job.body.items[0..rest], job.body.items[job.read_pos..len]);
+        @memmove(job.body.items[0..rest], job.body.items[job.read_pos..len]);
         zeroize.zeroize(job.body.items[rest..len]);
         job.body.shrinkRetainingCapacity(rest);
         job.read_pos = 0;
@@ -1299,14 +1299,18 @@ pub fn Mux(comptime Session: type) type {
         /// The request ends here. False: its body is shorter than declared, the
         /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
         pub fn takeEnd(job: *Job) bool {
+            // One that is short gets no end: its reader would take it for whole.
+            if ((job.remaining orelse 0) != 0) return false;
             job.complete = true;
-            return (job.remaining orelse 0) == 0;
+            return true;
         }
 
         /// Body octets of a request arrived. False: they are more than declared,
         /// the request is malformed.
         pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) bool {
             if (job.streaming) {
+                // Given up. What is kept is still read, so nothing may follow a gap.
+                if (job.rst) return true;
                 if (job.remaining) |left| {
                     if (bytes.len > left) return false;
                     job.remaining = left - bytes.len;
@@ -2668,6 +2672,9 @@ pub fn Mux(comptime Session: type) type {
                 // Every call returns as soon as it copied something, so one call is
                 // one wait: its clock starts at the first `waitForPeer`.
                 var stall: Gate.Stall = .{ .bounded = b.bounded };
+                // Nobody reads the connection any more. What it brought last may
+                // have arrived together with its end: look once more.
+                var closed = false;
                 while (true) {
                     var n: usize = 0;
                     var seen: u32 = undefined;
@@ -2680,7 +2687,7 @@ pub fn Mux(comptime Session: type) type {
                         defer b.s.gate.unlock();
                         seen = b.s.gate.ticket();
                         const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
-                        if (job.rst or job.cut) break :blk .fail;
+                        if (job.cut) break :blk .fail;
                         const src = limit.sliceConst(job.unread());
                         if (src.len != 0) {
                             n = @min(src.len, b.scratch.len);
@@ -2698,6 +2705,9 @@ pub fn Mux(comptime Session: type) type {
                             b.materializeTrailers();
                             break :blk .eof;
                         }
+                        // The loss is told after what arrived before it, as on
+                        // HTTP/1.1: a cut body ends in an error, never in an end.
+                        if (job.rst or closed) break :blk .fail;
                         break :blk .wait;
                     };
                     switch (step) {
@@ -2710,7 +2720,10 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall) catch return error.ReadFailed,
+                        .wait => waitForPeer(b.s, seen, &stall) catch |err| switch (err) {
+                            error.Closed => closed = true,
+                            error.Canceled, error.Stalled => return error.ReadFailed,
+                        },
                         .copied => {
                             // Outside the lock on purpose: this write can re-enter
                             // the connection through `Framer` (see `scratch`), which

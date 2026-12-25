@@ -1470,11 +1470,7 @@ pub const Connection = struct {
         // slices handed out by the previous recv() die here — documented.
         if (c.recv_pos > 0) {
             const remaining = c.recv_buf.items.len - c.recv_pos;
-            std.mem.copyForwards(
-                u8,
-                c.recv_buf.items[0..remaining],
-                c.recv_buf.items[c.recv_pos..],
-            );
+            @memmove(c.recv_buf.items[0..remaining], c.recv_buf.items[c.recv_pos..]);
             c.recv_buf.shrinkRetainingCapacity(remaining);
             c.recv_pos = 0;
         }

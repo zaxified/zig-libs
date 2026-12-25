@@ -61,10 +61,13 @@ const F = hpack.Field;
 /// `resets` and `ends` flush once or a few times less, because frames staged in one
 /// section of the lock leave together. Not an octet differs. (`malformed`, whole, was
 /// not up to date.) `threads` does not record its flushes any more.
+/// Then 30 sessions of `length` and 1 of `random`: a streamed body that turns out not to
+/// be as long as declared is read as far as it came before the read fails. In 3 of them
+/// that is as far as the limit of the body, which the handler is then told.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
     .{ .group = "malformed", .sessions = 756, .all = 0x26996ee6b579b02a, .part = 0x896143dc8af557f5 },
-    .{ .group = "length", .sessions = 1275, .all = 0xeb8623dde1938d26, .part = 0x277b390c9a9c3faa },
+    .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
     .{ .group = "bodies", .sessions = 4230, .all = 0xa86478c3f8cab67b, .part = 0x1c0fd5eb18cd2924 },
     .{ .group = "trailers", .sessions = 972, .all = 0xe36185b4d134dc72, .part = 0x238da612a788a0b3 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
@@ -72,7 +75,7 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "ends", .sessions = 444, .all = 0x5e71a381e7d6d258, .part = 0x807647ef90fc31bb },
     .{ .group = "limits", .sessions = 852, .all = 0x99b644c824601da4, .part = 0xb18a5f5e2ead2adf },
     .{ .group = "detached", .sessions = 2112, .all = 0x1136a3df71bf1806, .part = 0xa94d262aa9c4d70c },
-    .{ .group = "random", .sessions = 3000, .all = 0x3ba6f7f673315c93, .part = 0x61b557bbb2a286ea },
+    .{ .group = "random", .sessions = 3000, .all = 0xc81d489a4a7eb3d6, .part = 0x61b557bbb2a286ea },
     .{ .group = "threads", .sessions = 400, .all = 0x21edc2a0810d32cc, .part = 0x864ff2b8e1bb3052 },
 };
 

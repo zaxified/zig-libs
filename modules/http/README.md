@@ -507,7 +507,8 @@ On such a route the handler is dispatched when the HEADERS arrive and
 `req.reader()` yields DATA as it lands (blocking only when nothing has
 arrived, ending only at END_STREAM). Both checks stay: over `max_body_bytes`
 the read fails and the answer is 413, and a `content-length` mismatch resets
-the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. `req.trailer()` /
+the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. A stream that is reset, or a connection
+that ends, fails the read too, behind the octets that had arrived: a cut body never looks whole. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
 HEADERS frame is materialized into it once the body ends.
 

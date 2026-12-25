@@ -375,6 +375,13 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   ends the stream with RST_STREAM(CANCEL), a body read fails. Reference: nginx `send_timeout` /
   `client_body_timeout` (60 s between two successive operations, h2 streams included); Go `x/net/http2`'s
   per-stream write deadline resets with INTERNAL_ERROR, this module keeps CANCEL for every abandoned wait.
+- *What arrived is delivered before a loss is told*, server and client, bodies and tunnels: after a RST_STREAM or the end of
+  the connection a reader gets the octets received before it and then the failure, never an end (a body whose END_STREAM came
+  first is whole). HTTP/1.1 does so by itself, HTTP/3 has it from `mux` and in its client. Go `x/net/http2` does the same on
+  both sides (`pipe.CloseWithError`); RFC 9113 §5.4.2 and §6.4 leave it open. It is safe for a body because every reader of
+  one tells a failure from an end. Not so: a response that is malformed (its trailer section, a second head) is refused as a
+  whole (§8.1.1), a GOAWAY refuses what the server never saw, and `Server.Upgraded.shutdown`, the handler's own wish, ends its
+  reads at once (Go: `BreakWithError`). The h2 client gives the head of a response that was reset behind it, too.
 - *Sending beside the reading (dispatcher only):* frames are staged under the session lock and sent outside it. Whoever leaves
   the lock with frames staged sends them (`Gate.leave` → `Session.leaveHandler`), one task at a time: it swaps `wire` for an
   empty list, lets the lock go and writes; what others stage meanwhile is the next batch. The order on the wire is so the
@@ -1065,9 +1072,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
   `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
   timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.
-- **A body that ended together with the connection reads as failed** (2026-12-25, LOW): over `mux` with a dispatcher, a
-  handler that waits for its body when END_STREAM and the end of the connection arrive at once gets `error.ReadFailed`,
-  because `Gate.wait` reports the connection first. Nobody is left to read the answer.
 - **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is

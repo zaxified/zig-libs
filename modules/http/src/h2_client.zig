@@ -341,7 +341,7 @@ const Pending = struct {
 
     fn dropRead(p: *Pending) void {
         const rest = p.unread().len;
-        std.mem.copyForwards(u8, p.body.items[0..rest], p.unread());
+        @memmove(p.body.items[0..rest], p.unread()); // `copyForwards` goes octet by octet
         p.body.shrinkRetainingCapacity(rest);
         p.read_pos = 0;
     }
@@ -933,6 +933,9 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // A head that arrived is told before the loss that came behind it
+            // (`waitBody` does the same for the body).
+            if (p.headers != null) return;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -944,9 +947,10 @@ pub const Session = struct {
             }
             // `end` without headers is a headerless response: let the caller
             // surface it as MalformedResponse rather than block forever.
-            if (p.headers != null or p.end) return;
+            if (p.end) return;
             if (s.broken) |e| return e;
-            try s.pump();
+            // A connection that broke may have brought it with its last octets.
+            s.pump() catch |e| if (s.broken == null) return e;
         }
     }
 
@@ -962,6 +966,9 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // What arrived before a loss is delivered before the loss is told,
+            // as on HTTP/1.1. The body still ends in an error, never in an end.
+            if (p.read_pos < p.body.items.len) return true;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -971,7 +978,6 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.StreamRefused;
             }
-            if (p.read_pos < p.body.items.len) return true;
             // Only END_STREAM ends the body — a lull in the DATA frames does
             // not, and neither does a trailer section that has not landed
             // yet. Reporting "done" any earlier would let a caller act on a
@@ -991,7 +997,7 @@ pub const Session = struct {
                     return error.Timeout;
                 }
             };
-            try s.pumpUntil(limit_at);
+            s.pumpUntil(limit_at) catch |e| if (s.broken == null) return e;
         }
     }
 
