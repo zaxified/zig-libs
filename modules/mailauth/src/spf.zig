@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const netaddr = @import("netaddr");
+const dkim = @import("dkim");
 const lookup_impl = @import("lookup.zig");
 const names = @import("names.zig");
 const macro = @import("spf_macro.zig");
@@ -47,6 +48,9 @@ pub const Options = struct {
     explain: bool = true,
     /// Longest explanation taken, before and after expansion; a longer one is dropped.
     max_explanation_bytes: usize = 512,
+    /// Internationalized mail (RFC 8616 §4): a MAIL FROM domain with U-labels is checked under
+    /// its A-labels. Null answers `none` for it. The HELO name is A-labels by the RFC.
+    idna: ?dkim.ToAscii = null,
 };
 
 pub const Status = enum {
@@ -138,6 +142,18 @@ pub fn check(gpa: Allocator, lookup: Lookup, query: Query, now: u64, options: Op
             if (at > 0) local = query.mail_from[0..at];
         }
         domain = names.withoutRoot(domain);
+        if (options.idna) |convert| {
+            for (domain) |c| {
+                if (c < 0x80) continue;
+                if (!std.unicode.utf8ValidateSlice(domain)) break;
+                domain = convert(a, domain) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidDomain => domain,
+                };
+                domain = names.withoutRoot(domain);
+                break;
+            }
+        }
     }
     var e: Evaluator = .{
         .a = a,
@@ -149,6 +165,9 @@ pub fn check(gpa: Allocator, lookup: Lookup, query: Query, now: u64, options: Op
         .local = try a.dupe(u8, local[0..@min(local.len, max_identity)]),
         .sender_domain = try a.dupe(u8, domain),
         .now = now,
+        .local_not_ascii = for (local) |c| {
+            if (c >= 0x80) break true;
+        } else false,
     };
     var result: Result = .{
         .status = .none,
@@ -292,6 +311,9 @@ const Evaluator = struct {
     local: []const u8,
     sender_domain: []const u8,
     now: u64,
+    /// A UTF-8 local part is no DNS label: a term that would use it matches nothing
+    /// (RFC 8616 §4).
+    local_not_ascii: bool,
 
     dns_terms: u32 = 0,
     void_lookups: u32 = 0,
@@ -351,7 +373,8 @@ const Evaluator = struct {
                 e.explanation_domain = domain;
                 return m.qualifier;
             }
-            const spec = policy.redirect orelse {
+            const redirect = if (policy.redirect) |spec| if (e.local_not_ascii and macro.usesLocalPart(spec)) null else spec else null;
+            const spec = redirect orelse {
                 e.reason = .no_match;
                 e.term = "";
                 e.term_domain = "";
@@ -426,6 +449,9 @@ const Evaluator = struct {
             else => {},
         }
         try e.countTerm();
+        if (e.local_not_ascii) {
+            if (m.spec) |spec| if (macro.usesLocalPart(spec)) return false;
+        }
         const name = if (m.spec) |spec| try e.target(spec, domain) else domain;
         if (m.kind == .include) return try e.checkHost(name, .include) == .pass;
         // A name that no question can be made of (§4.8 leaves it open): nothing is there.

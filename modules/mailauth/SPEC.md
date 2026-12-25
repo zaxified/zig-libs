@@ -135,8 +135,25 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
 - **`i=`** takes comments around the position in all three fields (§4.2.1), read by one function
   (`dkim.parts.tags.instanceAt`); `i` is lower case. In the two tag lists a comment with a `;` in it
   still breaks the list.
+- `header.b` (RFC 6008 §4): the shortest beginning of at least 8 characters that no other reported
+  signature shares; a signature that is not base64 has none.
 - `smtp.remote-ip` is written when the caller gives the address; `header.oldest-pass` never, since the
   oldest signature is not looked for.
+
+## Internationalized mail (RFC 8616)
+
+| RFC 8616 | Here |
+|---|---|
+| §4: HELO names are A-labels | a U-label HELO is `malformed_domain` |
+| §4: a MAIL FROM domain may be U-labels; convert before the lookup and in macros | with `spf.Options.idna`; `Result.domain` is the A-label form; without it `none` |
+| §4: terms with `%{s}` / `%{l}` and a non-ASCII local part match nothing | yes, without asking; such a `redirect=` is passed over (`neutral`) |
+| §4: SPF records hold A-labels | unchanged |
+| §5: DKIM | the `dkim` module (`VerifyOptions.idna`); DMARC aligns `Result.domain_ascii` |
+| §6: U-labels in the `From` domain become A-labels | with `dmarc.Options.idna`, also for `Input.author_domain` |
+| §6: `rua=`, `ruf=` are ASCII | read as they are |
+
+`Authentication-Results` and `Received-SPF` are written in ASCII: `header.d` is the A-label form, a
+UTF-8 `s=`, `i=`, local part or HELO is left out.
 
 ## Limits and refusals
 
@@ -207,15 +224,15 @@ own; reach is measured by the driver's labels (`fuzz harness: 1500 seeds reach e
   read over.
 - **Aggregate and failure reports** (RFC 9990, RFC 9991): never here. They need storage and a
   sender; the addresses are in `Record`.
-- **IDNA conversion:** never here; names are ASCII, the caller converts.
+- **IDNA conversion of its own:** the converter is the caller's choice (`dkim.ToAscii`), so that a
+  program without internationalized mail carries no Unicode tables.
+- **The `(...)` comment of `Received-SPF`** (§9.1 SHOULD): prose for people; every value a program
+  needs is a key.
+- **ARC with U-labels:** RFC 8616 does not speak of it.
 - **Sender ID** (`spf2.0`): historic.
 
 ## Backlog / deferred
 
 - **An `ed25519-sha256` ARC chain against a foreign implementation** (mail-auth): dkimpy has none.
-- **`header.b`** in `Authentication-Results` (RFC 6008), to tell two signatures of one domain
-  apart: `dkim.Result` does not give the signature value.
-- **`Received-SPF`** (RFC 7208 §9.1): the older field for the same thing; `Authentication-Results`
-  is written instead.
 - **Hardening for the next grade**: mutation run, long fuzz runs, no-panic sweep, a benchmark
   against mail-auth.
