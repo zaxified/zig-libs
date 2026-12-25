@@ -64,11 +64,14 @@ const F = hpack.Field;
 /// Then 30 sessions of `length` and 1 of `random`: a streamed body that turns out not to
 /// be as long as declared is read as far as it came before the read fails. In 3 of them
 /// that is as far as the limit of the body, which the handler is then told.
+/// Then 54 sessions of `bodies` with streamed uploads: the window of the connection is
+/// given back as octets arrive, not as the handler reads. Only WINDOW_UPDATE frames of
+/// stream 0 differ, in their place or how much they give by then.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
     .{ .group = "malformed", .sessions = 756, .all = 0x26996ee6b579b02a, .part = 0x896143dc8af557f5 },
     .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
-    .{ .group = "bodies", .sessions = 4230, .all = 0xa86478c3f8cab67b, .part = 0x1c0fd5eb18cd2924 },
+    .{ .group = "bodies", .sessions = 4230, .all = 0x46383259fbe48e08, .part = 0x5eb937bc983189df },
     .{ .group = "trailers", .sessions = 972, .all = 0xe36185b4d134dc72, .part = 0x238da612a788a0b3 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
     .{ .group = "resets", .sessions = 2304, .all = 0xbe0cebb8e816bfef, .part = 0xe2ca2adeeb89f0e5 },
@@ -539,7 +542,7 @@ const Threads = struct {
 /// A coroutine hands over only in a futex wait; the connection also when it
 /// reads: then every handler runs until it waits or ends. So the order is a
 /// function of the session alone.
-const Coroutines = struct {
+pub const Coroutines = struct {
     gpa: Allocator,
     threaded: std.Io.Threaded,
     vtable: std.Io.VTable,
@@ -559,7 +562,7 @@ const Coroutines = struct {
         thread: std.Thread = undefined,
     };
 
-    fn init(s: *Coroutines, gpa: Allocator) void {
+    pub fn init(s: *Coroutines, gpa: Allocator) void {
         s.* = .{ .gpa = gpa, .threaded = .init(gpa, .{}), .vtable = undefined, .main = .{ .s = s }, .list = .empty, .cur = &s.main };
         s.vtable = s.threaded.io().vtable.*;
         s.vtable.futexWait = futexWait;
@@ -568,7 +571,7 @@ const Coroutines = struct {
         std.debug.assert(active == null);
         active = s;
     }
-    fn deinit(s: *Coroutines) void {
+    pub fn deinit(s: *Coroutines) void {
         for (s.list.items) |co| {
             co.thread.join();
             s.gpa.destroy(co);
@@ -577,10 +580,10 @@ const Coroutines = struct {
         active = null;
         s.threaded.deinit();
     }
-    fn io(s: *Coroutines) std.Io {
+    pub fn io(s: *Coroutines) std.Io {
         return .{ .userdata = s.threaded.io().userdata, .vtable = &s.vtable };
     }
-    fn spawn(ctx: ?*anyopaque, task: h2_server.Task) bool {
+    pub fn spawn(ctx: ?*anyopaque, task: h2_server.Task) bool {
         const s: *Coroutines = @ptrCast(@alignCast(ctx.?));
         const co = s.gpa.create(Co) catch @panic("corpus: out of memory");
         co.* = .{ .s = s, .task = task };
@@ -613,7 +616,7 @@ const Coroutines = struct {
         me.go.waitUncancelable(s.threaded.io());
     }
     /// The connection waits for its peer: every handler goes as far as it can.
-    fn settle(s: *Coroutines) void {
+    pub fn settle(s: *Coroutines) void {
         // A handler of an inline pump never reads here: only the connection does.
         std.debug.assert(s.cur == &s.main);
         while (s.runnable()) |co| s.hand(co);
