@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — libseccomp 2.6.1 (and 2.6.0) builds wrong programs from several conditional rules on one syscall: with `a2 >= 0xffffffff` and then `a2 >= 1064063461 && a3 < 0xffffffff` (one action, `seccomp_rule_add_exact`), the second rule is missing from `seccomp_export_pfc`, and the kernel running the exported program lets `getppid(10, 0xffffffff, 1064063461, 0xfffffffe, …)` through; `tools/interop.zig` finds 166–284 such inputs per seed (`lib_defect`: no precedence question -- at most one rule matches, or all that match share an action -- and libseccomp still answers otherwise, both dropped rules and actions no rule names), this module 0 against the direct evaluation of the rules (test "seccomp.buildRules on the kernel: two conditional rules of one syscall on the same argument both hold (libseccomp 2.6.0 drops the second)") (measured 2026-10-27) · correctness — a `.u32` condition compares the low word, what the kernel acts on for an `int` parameter; libseccomp's `SCMP_A*_32` casts the datum to 32 bits and still compares 64, so a raw syscall with junk above bit 31 passes its rule (`tools/interop.zig` `u32_width`, ~20,000 inputs per seed; test "seccomp.buildRules on the kernel: argument conditions decide, a junk high word does not bypass a .u32 rule, ge is exact at the boundary") (measured 2026-10-27) · feature — rule sets of up to 24 conditional rules build in microseconds; libseccomp 2.6.1 spends over 5 s on 4–13 of 1,200 such sets per seed (`tools/interop.zig` `lib_timeout`, optimize level 1) (measured 2026-10-27)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-15 (397/431, 34 eq) · src fb5fc8c897d7aa0a
+**Audit:** review 2026-11-07 · mutation 2026-12-25 (417/455, 38 eq) · src dec37308b032793b
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — syscall filtering (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: Threads: past an 8 KiB /proc/self/status no longer skips the thread guard, idempotent Ruleset.deinit, maxInt ids refused before any change)
 
@@ -355,7 +355,7 @@ syscalls, not the code under test. `runInChild` checks `waitpid`'s return too.
 - **Fuzz:** none; the card's Hardening line records that no fuzz obligation applies. The seeded random-rule model
   test above plays that role for the codegen.
 - **Constant time:** n/a — syscall filtering, no secret.
-- **Audit:** the card's `**Audit:**` line is the score of the 2026-12-15 whole-module mutation run (431 mutants of
+- **Audit:** the card's `**Audit:**` line is cumulative over the delta runs (below) and the score of the 2026-12-15 whole-module mutation run (431 mutants of
   `root.zig` and `notify.zig`, 397 killed, 34 equivalent or unobservable, none open); see "Mutation record, whole run
   (2026-12-15)".
 - **Bench:** `zig build bench-sandbox` (`tools/bench.zig`), see Performance.
@@ -378,6 +378,7 @@ the downloaded module and crate compared with the copies read; their provenance 
 - **Automatic tree dispatch.** `.tree` is opt-in because the linear program is smaller and easier to audit below
   ~50 numbers.
 - **Upstream report of the libseccomp rule-merge defect** — libseccomp 2.6.0 and 2.6.1 drop a conditional rule / take an action no rule names when several conditional rules of one syscall compare the same argument (the `Ahead` line; reproducer: the two `getppid` rules of the kernel test, `seccomp_export_pfc` shows the second missing). It is not reported upstream (the report is the owner's); when it is, re-check the `Ahead` claim against the fixed release.
+- **Delta mutation 2026-12-25** (Landlock ABI 10 and 11, every changed production line that runs): 24 mutants, 20 killed, 4 unobservable, 0 open: a quiet rule silently not added (only the audit log differs), a failing `PR_GET_NO_NEW_PRIVS`, the `has != 1` test (without CAP_SYS_ADMIN the kernel then refuses with the same error) and the flag bit left set (matters only below ABI 11).
 
 ## Open
 
