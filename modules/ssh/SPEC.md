@@ -843,6 +843,14 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
+- **Key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042).** russh 0.66.0 (2026-12-04) has
+  both; the only post-quantum exchange in `transport.zig` is `mlkem768x25519-sha256`. Add them as non-default options, test
+  against russh. Size: M, value: middle. (audit 2026-12-25)
+- **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
+  `ssh-mldsa44-ed25519` only. Add it beside `mldsa_ed25519.zig` once the draft's encoding is fixed; test against OpenSSH.
+  Size: L, value: middle. (audit 2026-12-25)
+- **Public-key queries (`PK_OK`) that count as attempts.** OpenSSH 10.6 counts them after 6 (`max-pk-ok`); in `userauth.zig`
+  they are free up to `max_auth_requests` (128). Consider an option with a default near OpenSSH's. Size: S, value: low. (audit 2026-12-25)
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

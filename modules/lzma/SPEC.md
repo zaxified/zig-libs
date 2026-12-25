@@ -277,4 +277,12 @@ algorithm*.
 
 ## Backlog / deferred
 
-None open.
+- **Prefetch of the next position's hash buckets in the match finders.** XZ Utils 5.8.5 (2026-12-03, commits
+  3334c3672 and 4083cbd8b) does it; `lz_enc.zig` has no `@prefetch`. Port it, measure the encoder against 5.8.5 and move
+  the reference version. The output bytes must not change. Size: S, value: middle. (audit 2026-12-25)
+- **x86 BCJ filter, the rewritten loop.** XZ Utils 5.8.5 (e6a312654): same transform, simpler and faster; `filters.zig` has
+  the older LZMA SDK shape. Goldens stay byte-identical; measure the x86 chain. Size: S, value: low. (audit 2026-12-25)
+- **`threads = 0` and a cgroup's CPU limit.** XZ Utils 5.8.5 (a38dc905e) caps the thread count by cgroup v2 `cpu.max` and
+  the memory by `memory.max`; the encoder takes `std.Thread.getCpuCount`. Cap it, or document that a caller in a
+  container passes `threads`. Size: S, value: low. (audit 2026-12-25)
+
