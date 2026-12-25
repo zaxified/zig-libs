@@ -383,6 +383,17 @@ test "conn: a connection that has to stay pings" {
     try testing.expect(!b.d.client().isOver() and !b.d.server().isOver());
 }
 
+test "conn: one that is kept alive pings within the idle timeout, and no longer when it is let go" {
+    var b: Bench = try .connected(plain, plain);
+    defer b.deinit();
+    b.d.server().keepAlive(true);
+    try b.d.wait(200_000 * ms);
+    try testing.expect(!b.d.client().isOver() and !b.d.server().isOver());
+    b.d.server().keepAlive(false);
+    try b.d.wait(200_000 * ms);
+    try testing.expect(b.d.server().isOver());
+}
+
 // ── what does not count ─────────────────────────────────────────────────────
 
 /// The whole connection as octets, but for what may change: counters, and the credit of the path.
