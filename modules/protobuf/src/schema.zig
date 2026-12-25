@@ -248,8 +248,11 @@ fn infosImpl(comptime T: type) []const Info {
         // protobuf schemas routinely have dozens of fields, so this budget
         // is sized for a few hundred: quadratic in `n` plus per-field
         // overhead puts a 256-field message in the low hundreds of
-        // thousands of branches, not the low thousands.
-        @setEvalBranchQuota(2_000_000);
+        // thousands of branches, not the low thousands. That estimate was too
+        // low: `TestAllTypesProto3` of the official conformance suite (about 150
+        // fields, a third of them maps and oneof members) needs more than
+        // 2_000_000. The number costs nothing when it is not used.
+        @setEvalBranchQuota(50_000_000);
         if (@typeInfo(T) != .@"struct")
             @compileError("protobuf: " ++ typeName(T) ++ " is not a struct");
         if (!@hasDecl(T, "pb_fields"))
