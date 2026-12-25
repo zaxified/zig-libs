@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix, BEHAVIOURAL:** a cancel that arrives while `TcpTransport` connects is `error.Canceled` at once. Before, the next address was tried (waiting up to the system's connect timeout) and the request was gone. Since release `2026-09-19`.
 - **2026-12-23** — Fix: `Chain.get` answers an empty name for an index at or past `count` (out of bounds before).
 
 - **2026-12-03** — Internal: the deadline on a blocking call now comes from the new `deadline` module (`deadline.run`) instead of this module's own copy of the helper; same outcomes, plus: when the caller's own task is canceled and the call still succeeds in the cancelation window, the success is returned and the cancel is re-armed for the caller's next cancelation point (before, it was lost).

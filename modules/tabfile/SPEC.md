@@ -151,11 +151,13 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 - A title of two cells over a text table (`Owner;Jana;;;`) is still taken for the header when it holds no value.
 - Windows: opening a file another program holds was not tried.
 
-## Backlog / deferred
+## Cancelation
 
-- **A canceled `copy` ends in `ReadFailed` or `WriteFailed`** and the request is lost to the caller. Such work is long and should stay cancelable, so
-  the fix is a name for it in the public error set (**BREAKING** for an exhaustive `switch`) or `io.recancel()` before the
-  mapped error. Found by reading 2026-12-25. Size: S.
+A call that a cancel of the calling task stops answers `ReadFailed` or `WriteFailed` and puts the request back
+(`io.recancel`), so the task's next cancelation point gives `error.Canceled`; `Error` has no name for it. `copy`
+empties `output` with cancelation blocked.
+
+## Backlog / deferred
 
 A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
 typed `'=1+2` as the same bytes (README, *Not provided*).

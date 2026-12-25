@@ -296,6 +296,11 @@ whichever call was flusher — an access log never fails the request. On the dir
 
 `RotatingFile.write` and its writer are not interrupted by a cancel of the calling task; it stays pending.
 
+`Sink` over a caller's writer loses a cancel that the writer consumed: `Writer` says only
+`WriteFailed`, and `log` swallows it. It does not block cancelation around the write, because
+the writer may be a socket or a pipe nobody reads, and a shutdown that cancels its tasks would
+then wait without an end, which is worse than a lost request. `RotatingFile` is a local file.
+
 ## Threat model / out of scope
 
 A codec for a machine-generated `Entry` (or a live HTTP request via `entryFromRequest`), not a
@@ -370,9 +375,7 @@ Nothing is allocated and nothing is copied when the input is clean.
 
 ## Backlog / deferred
 
-- **`Sink` over a caller's writer drops a cancel** that this writer consumed: the `Writer` interface says only
-  `WriteFailed`. `RotatingFile` is not affected (it blocks cancelation for a line). Needs a hook for the reason, or a
-  sentence in the README. Found by reading 2026-12-25. Size: S.
+None open.
 
 ## Anchoring
 

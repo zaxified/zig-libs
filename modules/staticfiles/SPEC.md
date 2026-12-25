@@ -378,6 +378,15 @@ Content-Length buffers) is stack-local to the call that computes it, copied by t
 writer's `setHeader` before that call returns — no threadlocal state involved. No dynamic
 allocation on the serve path; the 64 KiB streaming buffer is stack-local per request too.
 
+## Cancelation
+
+No error set of this module can say `error.Canceled`. A cancel of the calling task that
+stops a file system call is left pending (`Io.recancel`) behind the error the caller does
+get (`error.IoError`, `error.WriteFailed`, a 4xx or 500 status), so the next cancelation
+point returns it. `Snapshot.build` asks for a pending request after the walk and returns
+`error.IoError`: a step that can only skip its entry must not leave a tree with files
+missing. A directory listing that a cancel cuts short says `[listing incomplete]`.
+
 ## Anchoring
 
 **Anchor grade:** class A · oracle EXTERNAL

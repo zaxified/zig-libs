@@ -96,6 +96,14 @@ zig-libs authors — the constructions are public standards (RFC 7693 for BLAKE2
 - **`Algorithm`.** Thirteen members (`src/root.zig`); `sha512_256` and `sha512_224` are NIST SHA-512/t (distinct IV), not plain
   truncation; `keccak256` / `keccak512` use the original `0x01` padding (Ethereum, Go `NewLegacyKeccak256`), so they differ from `sha3_*`; `blake2s256` is unkeyed BLAKE2s-256 (RFC 7693). `Algorithm.Impl` names the engine type of each.
 
+## Cancelation
+
+`hashFile*`, `sha256File` and `verifyEntry` answer "could not be read" with `null` or
+`.unreadable`, which cannot say `error.Canceled`. A cancel of the calling task that stops
+the open, the stat or a read is left pending (`Io.recancel`): the caller's next
+cancelation point returns it. `verifyAll` therefore ends quickly, with the remaining
+entries counted as `unreadable`.
+
 ## Threat model / out of scope
 Provides integrity/fingerprinting, **not authentication** — a bare digest is not a MAC; an attacker
 who can change the data can change the digest. Use `webhooksig` (HMAC) or a signature for

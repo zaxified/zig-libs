@@ -923,6 +923,9 @@ pub const ServerConfig = struct {
     /// first. `serverHandshake` picks the first algorithm on the *client's*
     /// `server_host_key_algorithms` name-list for which a key is loaded
     /// here (RFC 4253 §7.1 negotiation is client-preference-ordered).
+    ///
+    /// An ed25519 or rsa key whose public and secret halves are not of one
+    /// pair is refused by `serverHandshake` with `error.UnsupportedAlgorithm`.
     host_keys: []const HostKey,
     /// OpenSSH host certificates (`certs`, `ssh-keygen -s -h`) for keys in
     /// `host_keys`, offered ahead of the plain keys (OpenSSH's order) to a
@@ -1741,6 +1744,7 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
     if (config.host_keys.len == 0) return error.UnsupportedAlgorithm;
     t.role = .server;
     t.gpa = gpa;
+    for (config.host_keys) |*key| try checkHostKeyHalves(key);
     t.server_host_keys = config.host_keys;
     for (config.host_certificates) |hc| try checkHostCertificate(gpa, config.host_keys, hc);
     t.server_host_certificates = config.host_certificates;
@@ -1809,6 +1813,32 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
             },
             else => return error.ProtocolError,
         }
+    }
+}
+
+/// Refuse a key assembled by hand from halves of two pairs, where comparing
+/// stored bytes can tell: an ed25519 key would panic at its first signature,
+/// an rsa key would advertise a key its signatures do not verify under. For
+/// ecdsa and the hybrid key only deriving the public half again could tell, at
+/// the cost of a signature per handshake; a mismatch there does not panic, the
+/// client refuses the signature.
+fn checkHostKeyHalves(key: *const HostKey) transport.TransportError!void {
+    switch (key.*) {
+        // The secret key's second half is the public key it belongs to
+        // (compared in place: `publicKeyBytes` would copy the seed).
+        .ed25519 => |*kp| if (!std.mem.eql(u8, kp.secret_key.bytes[32..], &kp.public_key.toBytes()))
+            return error.UnsupportedAlgorithm,
+        .rsa => |*r| {
+            var a: [rsa.max_modulus_len]u8 = undefined;
+            var b: [rsa.max_modulus_len]u8 = undefined;
+            r.secret_key.n.toBytes(&a, .big) catch return error.UnsupportedAlgorithm;
+            r.public_key.n.toBytes(&b, .big) catch return error.UnsupportedAlgorithm;
+            if (!std.mem.eql(u8, &a, &b)) return error.UnsupportedAlgorithm;
+            r.secret_key.e.toBytes(&a, .big) catch return error.UnsupportedAlgorithm;
+            r.public_key.e.toBytes(&b, .big) catch return error.UnsupportedAlgorithm;
+            if (!std.mem.eql(u8, &a, &b)) return error.UnsupportedAlgorithm;
+        },
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521, .mldsa44_ed25519 => {},
     }
 }
 
@@ -2052,6 +2082,35 @@ test "HostKey type compiles" {
     try t.expectEqualStrings("rsa-sha2-512", rsa_hk512.algorithmName());
 
     _ = &seed;
+}
+
+test "serverHandshake refuses a host key whose halves do not match, before any byte" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const one = try Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const two = try Ed25519.KeyPair.generateDeterministic(@splat(2));
+
+    var rsa_key: HostKey = undefined;
+    try HostKey.fromOpenSSH(&rsa_key, fixture_rsa_key, null);
+    var rsa_other_e = rsa_key;
+    var n: [rsa.max_modulus_len]u8 = undefined;
+    try rsa_key.rsa.public_key.n.toBytes(&n, .big);
+    rsa_other_e.rsa.public_key = try rsa.PublicKey.fromBytes(std.mem.trimStart(u8, &n, &.{0}), &.{3});
+
+    const bad = [_]HostKey{
+        .{ .ed25519 = .{ .public_key = two.public_key, .secret_key = one.secret_key } },
+        rsa_other_e,
+    };
+    for (bad) |key| {
+        // A good key first: every loaded key is looked at, not only the one used.
+        const keys = [_]HostKey{ .{ .ed25519 = one }, key };
+        var in: std.Io.Reader = .fixed("");
+        var buf: [256]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var tr = transport.Transport.init(&in, &out);
+        try t.expectError(error.UnsupportedAlgorithm, serverHandshake(&tr, gpa, .{ .host_keys = &keys }));
+        try t.expectEqual(@as(usize, 0), out.end);
+    }
 }
 
 test "ServerConfig is constructible with a default server_software" {

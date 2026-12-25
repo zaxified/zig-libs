@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix, BEHAVIOURAL: a cancel of the calling task is no longer lost. `copy` and `Source` still report the stopped read or write as `ReadFailed` / `WriteFailed`, and the request now stays pending (`io.recancel`): the next cancelation point gives `error.Canceled`. A canceled `copy` empties `output`. Not in a release before this.
 - **2026-12-25** — BEHAVIOURAL: a record over several lines with a filled field beyond the table's width marks a field
   that holds a line break and the delimiter `unclosed_quote`, as a short record does. One exactly as wide as the table is
   read as a text, by decision (`SPEC.md`).

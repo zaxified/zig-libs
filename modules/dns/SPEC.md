@@ -445,6 +445,12 @@ Consumer build options (CONVENTIONS §4.2), for a consumer that wants hop names 
   AD bit only (*Threat model*).
 - **Zone files, AXFR/IXFR, the server side**: miekg/dns's territory, not a stub client's.
 
+## Cancelation
+
+A canceled file read is `error.Canceled` and loads nothing: `resolv.conf`, the hosts file and the file's stamp
+are read again by the next call. Where there is no error to return (the periodic re-check) the request is put
+back (`io.recancel`) and the loaded copy stays.
+
 ## Backlog / deferred
 
 None open.

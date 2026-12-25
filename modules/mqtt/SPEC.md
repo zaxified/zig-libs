@@ -513,6 +513,13 @@ The bench is `zig build bench-mqtt` (`BENCH_ROUNDS=5`, ReleaseFast): one raw dri
 
 - The valgrind `memcheck` pass of the stress test predates persistent sessions, 5.0 and the clean-session queue and has not been repeated for them (a valgrind run must not use a Debug build).
 
+## Cancelation
+
+A cancel of the task in `TcpServer.serve` stops accepting, cancels the connection tasks and returns
+`error.Canceled`; `shutdown` only stops accepting and waits for the connections. A connection task whose request
+is used up by a write is ended by the server's `stopping` flag before its next read. Other accept errors are
+retried with a back-off of 10 ms to 1 s.
+
 ## Backlog / deferred
 
 

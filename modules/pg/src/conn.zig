@@ -4478,7 +4478,9 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
             },
         };
         var addrs: AddressList = .{};
-        addrs.resolve(io, h, port) catch {
+        addrs.resolve(io, h, port) catch |e| {
+            // Not a failed lookup: no further host is tried.
+            if (e == error.Canceled) return error.Canceled;
             recordAttempt(c, cfg, d, .{ .host_index = hi, .outcome = .lookup_failed }, null);
             continue;
         };
