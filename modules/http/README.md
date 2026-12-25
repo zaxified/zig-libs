@@ -106,8 +106,7 @@ request without a list never takes one made with a list. A redirect to the same
 origin keeps the list; one to another origin is looked up, so a caller that
 judges destinations needs `redirect_filter` too (or `follow_redirects = false`).
 With a proxy for the URL, or a `round_tripper` without `takes_addresses`, the
-request fails with `error.InvalidOptions` (`http3.Client` does not take them
-yet).
+request fails with `error.InvalidOptions`. `http3.Client` takes them.
 
 ### Interceptors (auth, retry, tracing)
 
