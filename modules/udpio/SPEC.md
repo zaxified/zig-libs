@@ -79,8 +79,8 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   every segment again after `receive` and hands the strays over.
 - **Error queue** (`recv_errors`, off by default). `IP_RECVERR` also makes the kernel report ICMP errors on an
   unconnected socket, as a pending error that fails the next send or receive. That report may be of another datagram,
-  so `send`/`trySend` try once more (an error of this datagram recurs; a local "too big" may then be queued twice)
-  and `receive` takes it and goes on (at most 8 a call). `std.Io.Threaded` cannot take such errors, so the socket
+  so `send`/`trySend` try again, 8 tries in all (an error of this datagram recurs; "too big" is tried only twice,
+  and may then be queued twice), and `receive` takes it and goes on (at most 8 a call). `std.Io.Threaded` cannot take such errors, so the socket
   polls itself (`own_wait`). `POLLERR` stays up while the queue holds entries: `receive` answers it with an empty
   slice instead of spinning inside, and a full send buffer waits 1 ms per round.
 - A group member that closes gives its index to the last member (`socket(7)`); tested.

@@ -1191,6 +1191,39 @@ test "errors: an earlier datagram's report does not fail the next send or receiv
     try testing.expectEqual(@as(usize, 1), (try s.takeErrors(&out)).len);
 }
 
+test "errors: every errno a report can leave is sent past, eight tries in all" {
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{ .recv_errors = true, .gso = false });
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    const data: [30]u8 = @splat(1);
+    const messages = [_]root.Outgoing{
+        .{ .to = &to, .data = &data },
+        .{ .to = &to, .data = &data, .segment_size = 10 },
+    };
+    for (messages) |m| {
+        // `icmp_err_convert`, `icmpv6_err_convert`, time exceeded, parameter problem.
+        for ([_]linux.E{ .NETUNREACH, .HOSTUNREACH, .NOPROTOOPT, .CONNREFUSED, .OPNOTSUPP, .HOSTDOWN, .NONET, .PROTO, .ACCES }) |e| {
+            tx.report_fault = e;
+            tx.report_faults = 7;
+            try tx.send(io, m);
+            try testing.expectEqual(@as(u8, 0), tx.report_faults);
+        }
+        tx.report_fault = .CONNREFUSED;
+        tx.report_faults = 8;
+        try testing.expectError(error.ConnectionRefused, tx.send(io, m));
+        // "Too big" may be the datagram's own, and each try queues it: one more try only.
+        tx.report_fault = .MSGSIZE;
+        tx.report_faults = 1;
+        try tx.send(io, m);
+        tx.report_faults = 3;
+        try testing.expectError(error.MessageOversize, tx.send(io, m));
+        try testing.expectEqual(@as(u8, 1), tx.report_faults);
+        tx.report_faults = 0;
+    }
+}
+
 test "errors: without the option an unconnected socket hears nothing, and wrap finds the option" {
     var s = try bind(any4, .{});
     defer s.close(io);
