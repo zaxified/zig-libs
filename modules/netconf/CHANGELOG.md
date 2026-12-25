@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Documentation (no code change): over TLS a wait is bounded by `deadline.run` or a socket shutdown,
+  not by the read-timeout recipe; a `HostKeyPin` serves one connection; `connectTls` requires the client certificate
+  option, it cannot make the server ask for it.
 - **2026-12-25** — ADDED NETCONF over TLS (RFC 7589) and Call Home (RFC 8071): `TlsTransport(Tls)` (adapter over a TLS client session such as `tlsclient.Client`; `close` sends close_notify), `callhome.Listener` / `Incoming` (ports 4334, 4335; cap on unfinished connections, `refused` count, deadline per handshake), `callhome.connectTls` and `callhome.HostKeyPin` (a caller is a listed `Device` — pinned host key, pinned certificate, or a name under a CA — or is refused; no trust on first use; no client certificate and no `<hello>` to an unknown device). New module dependencies `x509`, `deadline`. Tests in `tls_test.zig` over loopback against `tlsserver` and `ssh`'s server.
 - **2026-12-23** — Fix: `Client.receiveReply` no longer drops the reply that overflows `max_queued_replies`; it is kept (the queue holds at most one more than the cap), and while the queue is over the cap nothing more is read. `Client.send` reserves the correlation slot before writing, so an allocation failure cannot leave a sent request untracked. Tests in `client.zig`.
 - **2026-11-21** — ADDED `Client.receiveAnyReply` (the next reply of any outstanding request in arrival order, with its `message-id`: `Client.Completed`) and `Client.outstandingCount`; buffered out-of-order replies are returned first. `receiveReply` is unchanged. Tests in `client.zig`.

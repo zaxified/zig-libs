@@ -38,6 +38,9 @@ pub const Worker = struct {
     compact_done: std.atomic.Value(bool) = .init(false),
     compact_result: kv.CompactError!void = {},
     ran: bool = false,
+    /// `run` returned and left handlers behind: the queue may be gone. Under
+    /// `mutex`.
+    closed: bool = false,
     /// What `run` returned (also when it returned an error).
     report: engine_mod.Report = .{},
     /// The cancel protection of the task that holds the lock (`lockQueue`).
@@ -71,7 +74,9 @@ pub const Worker = struct {
     }
 
     /// Frees the worker; not while `run` is running. The queue stays the
-    /// caller's and may be closed before this.
+    /// caller's and may be closed before this, once `run` has returned: from
+    /// then on a handler that is still running gets `error.Stopped` from every
+    /// call here that would use the queue. Calls of other tasks have to be over.
     ///
     /// **It waits for handlers that ignored their cancel** (`Report.stuck`), for
     /// as long as they run: a thread cannot be ended from outside, and its
@@ -94,7 +99,7 @@ pub const Worker = struct {
     /// `Queue.enqueue` under the worker's lock; an idle worker takes the job
     /// at once. Handlers may call it.
     pub fn enqueue(w: *Worker, job_type: []const u8, payload: []const u8, options: jobqueue.EnqueueOptions) !JobId {
-        const q = w.lockQueue();
+        const q = try w.lockQueue();
         defer w.unlockQueue();
         return q.enqueue(job_type, payload, options);
     }
@@ -103,7 +108,7 @@ pub const Worker = struct {
     /// ends with an error; if the handler succeeds after all, the job is done.
     /// `error.JobLeased`: somebody leased it by hand from the raw queue.
     pub fn cancel(w: *Worker, id: JobId) !engine_mod.CancelResult {
-        _ = w.lockQueue();
+        _ = try w.lockQueue();
         defer w.unlockQueue();
         return w.engine.cancel(id);
     }
@@ -118,36 +123,36 @@ pub const Worker = struct {
     /// `stop` with a grace of the caller's; 0 cancels the handlers now. After
     /// `stop` it can only shorten the time that is left.
     pub fn stopWithin(w: *Worker, grace_ns: u64) void {
-        _ = w.lockQueue();
+        w.lock();
         defer w.unlockQueue();
-        w.engine.stop(grace_ns);
+        if (!w.closed) w.engine.stop(grace_ns);
     }
 
     /// Take no new jobs until `setPaused(false)`; the running ones and the
     /// schedule go on.
     pub fn setPaused(w: *Worker, paused: bool) void {
-        _ = w.lockQueue();
+        w.lock();
         defer w.unlockQueue();
         w.engine.setPaused(paused);
     }
 
     /// The same for one partition. In memory: a restart forgets it.
     pub fn setPartitionPaused(w: *Worker, partition: []const u8, paused: bool) Allocator.Error!void {
-        _ = w.lockQueue();
+        w.lock();
         defer w.unlockQueue();
         return w.engine.setPartitionPaused(partition, paused);
     }
 
     /// Errors: `schedule.AddError`, and the store's.
     pub fn addCron(w: *Worker, entry: schedule_mod.CronEntry) !void {
-        _ = w.lockQueue();
+        _ = try w.lockQueue();
         defer w.unlockQueue();
         return w.engine.addCron(entry);
     }
 
     /// Forgets the entry and when it last ran. Jobs it has enqueued stay.
     pub fn removeCron(w: *Worker, name: []const u8) !bool {
-        _ = w.lockQueue();
+        _ = try w.lockQueue();
         defer w.unlockQueue();
         return w.engine.removeCron(name);
     }
@@ -171,11 +176,22 @@ pub const Worker = struct {
     ///
     /// The calling task cannot be canceled until `unlockQueue`: a cancel in the
     /// middle of a write would poison the store.
-    pub fn lockQueue(w: *Worker) *Queue {
+    ///
+    /// `error.Stopped` (nothing is locked then): `run` has returned with
+    /// handlers still running, see `deinit`.
+    pub fn lockQueue(w: *Worker) error{Stopped}!*Queue {
+        w.lock();
+        if (w.closed) {
+            w.unlockQueue();
+            return error.Stopped;
+        }
+        return w.engine.q;
+    }
+
+    fn lock(w: *Worker) void {
         const old = w.io.swapCancelProtection(.blocked);
         w.mutex.lockUncancelable(w.io);
         w.held_protection = old;
-        return w.engine.q;
     }
 
     pub fn unlockQueue(w: *Worker) void {
@@ -237,6 +253,11 @@ pub const Worker = struct {
                 },
                 .stopped => |r| {
                     w.report = r;
+                    if (r.stuck > 0) {
+                        w.mutex.lockUncancelable(io);
+                        defer w.mutex.unlock(io);
+                        w.closed = true;
+                    }
                     return if (r.fatal) error.StoreFailed else r;
                 },
             }
