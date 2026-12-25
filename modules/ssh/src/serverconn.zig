@@ -405,6 +405,14 @@ pub const ServerConn = struct {
     seq: u64 = 0,
     next_id: u32 = 0,
     disconnected: bool = false,
+    /// Answer every global request with REQUEST_FAILURE as it comes, instead
+    /// of keeping it for `next`. For an application that calls no `next` for
+    /// a while, because it serves one channel: a client that sends
+    /// `keepalive@openssh.com` hangs up when nobody answers, and what is kept
+    /// is bounded (`Options.max_pending_events`). Without effect while an
+    /// earlier global request still waits for its reply: replies carry no
+    /// number and go out in order (RFC 4254 §4).
+    refuse_global_requests: bool = false,
     global_reply: ?bool = null,
     /// Why the last `openChannel` failed.
     last_open_failure: ?OpenFailure = null,
@@ -578,6 +586,13 @@ pub const ServerConn = struct {
         return null;
     }
 
+    /// A global request given out or queued waits for its reply.
+    fn owesGlobalReply(self: *const ServerConn) bool {
+        if (self.current) |q| if (!self.answered and q.ev == .global_request and q.ev.global_request.want_reply) return true;
+        for (self.queue.items[self.queue_head..]) |q| if (q.ev == .global_request and q.ev.global_request.want_reply) return true;
+        return false;
+    }
+
     /// Queue `ev`, which points into `buf` (handed over, freed with it).
     fn enqueue(self: *ServerConn, ev: Event, buf: []u8) Error!void {
         errdefer self.gpa.free(buf);
@@ -613,6 +628,10 @@ pub const ServerConn = struct {
             .SSH_MSG_GLOBAL_REQUEST => {
                 const kind = try c.string();
                 const want_reply = try c.boolean();
+                if (self.refuse_global_requests and !self.owesGlobalReply()) {
+                    if (want_reply) try self.sendGlobalReply(false, "");
+                    return;
+                }
                 const buf = try self.gpa.dupe(u8, payload);
                 try self.enqueue(.{ .global_request = .{
                     .conn = self,
@@ -1663,4 +1682,40 @@ test "serverconn: answering a request sent without want_reply puts nothing on th
     const before = (try h.sent()).len;
     try req.reply(true, "");
     try testing.expectEqual(before, (try h.sent()).len);
+}
+
+test "serverconn: refuse_global_requests answers while nobody calls next, and never before an earlier one" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try openSession(a, 1, 1000, 1000),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "keepalive@openssh.com" }, .{ .b = 1 } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "no-reply-wanted" }, .{ .b = 0 } }),
+        try msg(a, &.{ ty(.SSH_MSG_CHANNEL_DATA), .{ .u = 0 }, .{ .s = "abc" } }),
+        // Not refused, and not answered yet when the last one comes.
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "tcpip-forward" }, .{ .b = 1 } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "keepalive@openssh.com" }, .{ .b = 1 } }),
+    }, .{});
+    const ch = try (try h.conn.next()).new_channel.accept();
+    var buf: [3]u8 = undefined;
+    h.conn.refuse_global_requests = true;
+    try testing.expectEqual(@as(usize, 3), try ch.read(&buf));
+    h.conn.refuse_global_requests = false;
+    const out = try h.sent();
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try expectMsg(a, out[1], &.{ty(.SSH_MSG_REQUEST_FAILURE)});
+    try h.conn.pumpPacket();
+    h.conn.refuse_global_requests = true;
+    try h.conn.pumpPacket();
+    try testing.expectEqual(@as(usize, 2), (try h.sent()).len);
+    const kinds = [_][]const u8{ "tcpip-forward", "keepalive@openssh.com" };
+    var i: usize = 0;
+    while (i < kinds.len) switch (try h.conn.next()) {
+        .global_request => |q| {
+            try testing.expectEqualStrings(kinds[i], q.kind);
+            i += 1;
+        },
+        else => {},
+    };
 }
