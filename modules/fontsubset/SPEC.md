@@ -107,14 +107,26 @@ font's glyph ids in text order.
   itself. Glyph and class sets cost their words for each clear, copy, union or comparison
   (`Closure.newSet` and its siblings); a list its items (`Coverage`, rules, records, lookup lists,
   shared and own point numbers in `readPoints`); a copy its size (device tables); a variation delta
-  its regions times axes (`delta_budget_steps`, 2^28); a tuple its points, four a contour, and the
-  axes past 64. Where many records may name one thing, it is counted each time it is walked:
+  its regions times axes (`delta_budget_steps`, 2^28); a tuple one step and one more for eight
+  axes before anything, then its points, four a contour, and the axes past 64; a composite that
+  transforms or moves a component, the component's points, at every level. Where many records may name one thing, it is counted each time it is walked:
   `VarData` region indices (summed first, at most the store's bytes over two plus 65 536) and the
-  language systems of a table (`max_lang_features`, 2^18 feature indices). A tuple's scratch and
+  language systems of a table (`max_lang_features`, 2^18 feature indices) and the lookups of its
+  features (`layout.max_feature_lookups`, 2^18). A tuple's scratch and
   shared points go with the glyph. CFF charstrings share one token budget (2^24 plus 64 a byte);
-  hint removal builds each charstring anew in one pass. Not priced: WOFF 2.0 compression, linear in
-  the output, which the cap bounds; `Kerning` over a long text, where only one pair is bounded
-  (`max_pair_cost`).
+  hint removal builds each charstring anew in one pass. What is written is bounded too: the octets of layout
+  subtables, every pass of the writer counted, by 16 times the font plus 4 MiB (a table that needs
+  extension lookups is written four times, so about 4 times the font plus 1 MiB reaches the
+  result). Not priced: WOFF compression; a web font over 4 times the font plus 1 MiB is refused
+  for `.woff` and `.woff2` instead, so the worst case is compressing that much (a 75 KB font: at
+  most 1.35 MB; the worst one built gives 0.93 MB, WOFF 2.0 in 0.54 s, so about a second), while `.sfnt` of the same font may still be taken. `Kerning` over a
+  long text is not priced either: only one pair is bounded (`max_pair_cost`).
+- **Hostile input, search (`src/cost_search_test.zig`):** a driver builds hostile fonts (shared
+  offsets, maximal counts, empty tuples, nested composites, repeated subtables, long feature lists,
+  CFF subroutines) and judges CPU time against the steps taken from every budget plus input and
+  output octets, 80 ns a unit for calls over 30 ms (real fonts: at most 32). Run it after a change
+  to a loop: `FONTSUBSET_COST=100000 zig build test-fontsubset` built in ReleaseSafe. It does not
+  search WOFF packing or `Kerning.adjust`.
 - **Hostile input:** every offset and count checked, products of counts too (they pass 32 bits);
   at most `max_subtables` (1024) pair subtables and `kern` subtables, more is `Malformed`. A lookup
   without subtables is dropped, so there are at most 1024 lookups: a glyph costs at most 1024 lookup

@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, fix** (`subset`, in the releases since tag `2026-12-23`): small
+  fonts could cost seconds: `gvar` tuples that list no points cost no step (258 KB, 14 s); a chain
+  of composites moved every point again at every level (5 KB, 2.5 s, 291 MiB); features naming one
+  long lookup list (87 KB, 1 s, 320 MiB); layout subtables over one run of bytes wrote 32 MB from
+  75 KB and took 7 s to compress. All are counted now, and a WOFF or WOFF 2.0 result is refused
+  (`Malformed`) when the font file would be over 4 times the source plus 1 MiB.
 - **2026-12-25** — **SECURITY, fix** (`subset`, in the releases since tag `2026-12-23`): fonts of
   130 to 280 KB cost 3 to 26 seconds or up to 4 GiB: a language system that many scripts name,
   lookup visits that cloned a glyph set for one step, tuples of a glyph with 32 767 contours, shared

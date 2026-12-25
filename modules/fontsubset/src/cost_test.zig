@@ -129,7 +129,7 @@ fn oneScript(records: u16, feature_indices: []const u16) ![]u8 {
 }
 
 /// A single substitution of one glyph on by a delta of 1, as a lookup.
-const step_lookup = [_]u16{ 1, 0, 1, 8, 1, 6, 1, 1, 1 };
+const step_lookup = [_]u16{ 1, 0, 1, 8, 1, 6, 1, 1, 1, 1 };
 
 test "a language system of 65535 features that 1000 scripts name" {
     const zeros: [0xffff]u16 = @splat(0);
@@ -234,4 +234,94 @@ test "a call that would hold more than its limit is Malformed, not OutOfMemory" 
     _ = try set.add(gpa, 1);
     try testing.expectError(error.Malformed, fs.subset(gpa, &font, &set, .{ .max_working_memory = 64 }));
     gpa.free(try fs.subset(gpa, &font, &set, .{ .max_working_memory = 1 << 20 }));
+}
+
+test "4095 tuples that list no points, on 8000 glyphs" {
+    var data: Bytes = .empty;
+    defer data.deinit(gpa);
+    try u16s(&data, &.{ 4095, 4 + 4 * 4095 });
+    try data.appendNTimes(gpa, 0, 4 * 4095);
+    const var_table = try gvar(8000, data.items);
+    defer gpa.free(var_table);
+    const bytes = try build(8000, &.{}, 0, &.{ .{ .tag = "fvar", .data = &fvar }, .{ .tag = "gvar", .data = var_table } });
+    defer gpa.free(bytes);
+    try refused(bytes, 2, 8000);
+}
+
+test "100 features that name one list of 3000 lookups" {
+    for ([_]u16{ 80, 100 }, [_]bool{ true, false }) |records, fits| {
+        const scripts = try oneScript(1, &.{0});
+        defer gpa.free(scripts);
+        var features: Bytes = .empty;
+        defer features.deinit(gpa);
+        try u16s(&features, &.{records});
+        for (0..records) |_| {
+            try features.appendSlice(gpa, "liga");
+            try u16s(&features, &.{2 + 6 * records});
+        }
+        const lookups: [3000]u16 = @splat(0);
+        try u16s(&features, &.{ 0, lookups.len });
+        try u16s(&features, &lookups);
+        var table: Bytes = .empty;
+        defer table.deinit(gpa);
+        try u32s(&table, &.{0x00010000});
+        const at_features: u16 = @intCast(10 + scripts.len);
+        try u16s(&table, &.{ 10, at_features, at_features + @as(u16, @intCast(features.items.len)) });
+        try table.appendSlice(gpa, scripts);
+        try table.appendSlice(gpa, features.items);
+        try u16s(&table, &.{ 1, 4 });
+        try u16s(&table, &step_lookup);
+        const bytes = try build(4, &.{}, 0, &.{.{ .tag = "GSUB", .data = table.items }});
+        defer gpa.free(bytes);
+        if (fits) {
+            const font: fs.Font = try .parse(bytes, 0);
+            var set: fs.GlyphSet = try .init(gpa);
+            defer set.deinit(gpa);
+            _ = try set.add(gpa, 1);
+            gpa.free(try fs.subset(gpa, &font, &set, .{ .cmap = true }));
+        } else try refused(bytes, 1, 2);
+    }
+}
+
+/// A font of 1024 glyphs whose GSUB has one lookup of `subtables` multiple
+/// substitutions of 30 glyphs, each to its own stretch of one run of numbers:
+/// about 50 KB to write for a subtable of 66 bytes, and no two alike.
+fn wideSubst(subtables: u16) ![]u8 {
+    var lookup_list: Bytes = .empty;
+    defer lookup_list.deinit(gpa);
+    const head = 6 + 2 * subtables;
+    try u16s(&lookup_list, &.{ 1, 4, 2, 0, subtables });
+    // every subtable is 6 bytes of header and 60 of offsets, then the shared rest
+    const each = 6 + 2 * 30;
+    for (0..subtables) |i| try u16s(&lookup_list, &.{@intCast(head + i * each)});
+    for (0..subtables) |i| {
+        const shared: u16 = @intCast((subtables - i) * each);
+        try u16s(&lookup_list, &.{ 1, shared, 30 });
+        // the sequence at place `p` of the run takes its count from there
+        for (0..30) |j| try u16s(&lookup_list, &.{@intCast(shared + 10 + 2 * ((i * 30 + j) % 1000))});
+    }
+    try u16s(&lookup_list, &.{ 2, 1, 1, 30, 0 }); // coverage: glyphs 1 to 30
+    var prng: std.Random.DefaultPrng = .init(0);
+    for (0..2000) |_| try u16s(&lookup_list, &.{prng.random().intRangeLessThan(u16, 700, 1000)});
+    const scripts = try oneScript(1, &.{0});
+    defer gpa.free(scripts);
+    const table = try gsub(scripts, &.{0}, lookup_list.items);
+    defer gpa.free(table);
+    return build(1024, &.{}, 0, &.{.{ .tag = "GSUB", .data = table }});
+}
+
+test "layout tables far larger than their source are not written" {
+    for ([_]u16{ 4, 200 }, [_]bool{ true, false }) |subtables, fits| {
+        const bytes = try wideSubst(subtables);
+        defer gpa.free(bytes);
+        const font: fs.Font = try .parse(bytes, 0);
+        var set: fs.GlyphSet = try .init(gpa);
+        defer set.deinit(gpa);
+        for (1..31) |g| _ = try set.add(gpa, @intCast(g));
+        if (fits) {
+            const out = try fs.subset(gpa, &font, &set, .{ .cmap = true });
+            defer gpa.free(out);
+            try testing.expect(out.len > 100_000);
+        } else try testing.expectError(error.Malformed, fs.subset(gpa, &font, &set, .{ .cmap = true }));
+    }
 }
