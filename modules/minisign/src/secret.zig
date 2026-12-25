@@ -27,6 +27,7 @@ const ops_limit_sensitive = m.ops_limit_sensitive;
 const mem_limit_sensitive = m.mem_limit_sensitive;
 
 const SecretKeyCodec = Base64Codec(RawSecretKey.wire_length);
+/// scrypt-keystream length: `key_number || secret_key || checksum`.
 const encrypted_block_length = key_number_length + secret_key_length + checksum_length; // 104
 /// `scrypt.Params.fromLimits` hardcodes block size `r = 8` (RFC 7914) and
 /// asserts below `r * 128` bytes.

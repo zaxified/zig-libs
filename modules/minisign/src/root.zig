@@ -678,7 +678,6 @@ pub const KeyPair = struct {
     }
 };
 
-/// scrypt-keystream length: `key_number || secret_key || checksum`.
 /// What `sealSecretKey` can fail with: scrypt's errors, and the two cost caps.
 pub const SealSecretKeyError = std.crypto.pwhash.KdfError || error{ OpsLimitTooLarge, MemLimitTooLarge };
 
