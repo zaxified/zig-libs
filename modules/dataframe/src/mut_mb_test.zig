@@ -683,9 +683,10 @@ test "entropy: nothing present, a zero sum, a zero term, null skipped (mut 10528
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // The NaN cases are not asserted: no vector says what entropy does with a NaN (SPEC § Reference roles).
-    try testing.expectEqual(@as(?f64, null), df.entropy(series(try fxn(&.{ null, null }, a)), std.math.e, false));
-    try testing.expectEqual(@as(?f64, null), df.entropy(series(try fx(&.{ 0, 0 }, a)), std.math.e, true));
+    try testing.expectEqual(@as(f64, 0), df.entropy(series(try fxn(&.{ null, null }, a)), std.math.e, false).?);
+    try testing.expect(std.math.isNan(df.entropy(series(try fx(&.{ 0, 0 }, a)), std.math.e, true).?));
+    // only a column of another kind has no answer
+    try testing.expectEqual(@as(?f64, null), df.entropy((try txt(a, &.{"a"})).series("s").?, std.math.e, true));
     try testing.expectEqual(@as(f64, 0), df.entropy(series(try fx(&.{ 0, 1 }, a)), std.math.e, true).?);
     try testing.expectApproxEqAbs(@as(f64, @log(2.0)), df.entropy(series(try fxn(&.{ 1, null, 1 }, a)), std.math.e, true).?, 1e-12);
 }

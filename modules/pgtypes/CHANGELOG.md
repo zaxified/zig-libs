@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY:** `Registry.load` named `pg_type` and the other catalogs, `regtype`, `oid` and its operators without a schema, so a schema ahead of `pg_catalog` in `search_path` could make it fail or answer with its own rows. All are now qualified with `pg_catalog`.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the container binaries' payload cursor is `pg.wire.Reader` instead of a private copy of it; same results and errors.
 - **2026-12-04** — Container binaries read through `pg.wire.Reader`; one `lowerHex` shared by scalar and network; the other hex digit reader is `std.fmt.charToDigit`. Same results.
 - **2026-12-04** — **Tests:** a non-zero integer bound to a float4/float8 was not tested at all (the sign and the magnitude of `intToFloatExact`); a test now holds every width, both signs and the exactness limits. Delta audit of the aarch64 i256 fix: no code change.

@@ -568,7 +568,7 @@ test "GPD estimates: formulas exact, fit within the measured gap of empyrical's 
     var worst_var: f64 = 0;
     for (v.gpds) |g| {
         // VaR and ES from empyrical's own parameters: the formulas, exactly
-        const ve = cal.gpdVarEs(g.threshold, g.scale, g.shape, g.n_losses, g.n_exceed, g.p);
+        const ve = cal.gpdVarEs(g.threshold, g.scale, g.shape, g.n_total, g.n_exceed, g.p);
         try near(g.var_, ve.var_estimate, 1e-8);
         try near(g.es, ve.es_estimate, 1e-8);
         const r = try cal.gpdRiskEstimates(a, g.xs, g.p);
@@ -603,10 +603,12 @@ test "GPD edges: no loss, bad probability, non-finite, tiny losses, one loss" {
     // losses far below the smallest threshold: nothing to fit, zeros, and it returns
     const tiny = try cal.gpdRiskEstimates(a, &.{ -1e-12, -1e-13, 0.5 }, 0.01);
     try testing.expectEqual(@as(f64, 0), tiny.var_estimate);
-    // one loss: the exponential fit through it (scale = the loss), no hang
+    // one loss: a tie with the threshold 0.1 is no exceedance, so u = 0.05 and the exponential
+    // fit goes through the excess 0.05
     const one = try cal.gpdRiskEstimates(a, &.{ -0.1, 0.0, 0.0 }, 0.01);
-    try testing.expectEqual(@as(f64, 0.1), one.threshold);
-    try near(0.1, one.scale, 1e-12);
+    try testing.expectEqual(@as(f64, 0.05), one.threshold);
+    try near(0.05, one.scale, 1e-12);
+    try near(0.05 - 0.05 * @log(0.03), one.var_estimate, 1e-12);
     try testing.expectEqual(@as(f64, 0), one.shape);
     // identical losses and a heavy tail both finish with finite numbers
     var big: [2000]f64 = undefined;
@@ -615,7 +617,8 @@ test "GPD edges: no loss, bad probability, non-finite, tiny losses, one loss" {
     try testing.expect(std.math.isFinite(hv.scale) and std.math.isFinite(hv.shape) and hv.shape >= 0);
     @memset(&big, -0.03);
     const same = try cal.gpdRiskEstimates(a, &big, 0.05);
-    try near(0.03, same.scale, 1e-12);
+    try testing.expectEqual(@as(f64, 0.025), same.threshold);
+    try near(0.005, same.scale, 1e-12);
     try testing.expectEqual(@as(f64, 0), same.shape);
 }
 
@@ -808,18 +811,17 @@ test "hurstExponent on exactly 16 values uses the block size 16 too" {
 
 test "gpdRiskEstimates: a heavy tail gets an interior fit (shape > 0)" {
     // 100 losses log-spaced from 1e-4 to 0.8 (y_i = 1e-4 * 8000^(i/99)), var_p = 0.5.
-    // Reference: scipy Nelder-Mead MLE of the GPD (location 0) on the exceedances, the same
-    // threshold loop (0.2 halved until VaR > 0): u = 0.2 / 32 = 0.00625 with 54 exceedances,
-    // scale 0.0974209516816752, shape 0.5025090427873784, VaR 0.013894485056590114,
-    // ES 0.2174406462118097. The fit is flat near the optimum, hence 1e-5.
+    // Reference: scipy `fmin` (xtol 1e-12, ftol 1e-14) MLE of the GPD (location 0) on the excesses
+    // over u = 0.2 / 32 = 0.00625 (54 of them, the first threshold covering var_p), then
+    // VaR and ES by McNeil and Frey's formulas. The fit is flat near the optimum, hence 1e-4.
     var xs: [100]f64 = undefined;
     for (&xs, 0..) |*x, i| x.* = -(1e-4 * @exp(@log(8000.0) * @as(f64, @floatFromInt(i)) / 99.0));
     const g = try cal.gpdRiskEstimates(testing.allocator, &xs, 0.5);
     try near(0.00625, g.threshold, 1e-12);
-    try near(0.0974209516816752, g.scale, 1e-5);
-    try near(0.5025090427873784, g.shape, 1e-5);
-    try near(0.013894485056590114, g.var_estimate, 1e-5);
-    try near(0.2174406462118097, g.es_estimate, 1e-5);
+    try near(0.07003501695241401, g.scale, 1e-4);
+    try near(0.7578399393811739, g.shape, 1e-4);
+    try near(0.011800251398933051, g.var_estimate, 1e-4);
+    try near(0.31837937491918883, g.es_estimate, 1e-4);
 }
 
 test "montecarlo: bust and goal thresholds are inclusive (fixed seed 1, every path identical)" {

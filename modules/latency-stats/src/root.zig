@@ -322,7 +322,8 @@ pub const PercentileSnapshot = struct {
 ///
 /// Percentile semantics: `valueAtPercentile` returns the *highest equivalent
 /// value* of the bucket containing the requested rank, so it never
-/// under-reports the true percentile.
+/// under-reports the true percentile; percentile 0 alone returns that bucket's
+/// lowest value.
 ///
 /// Pattern — percentiles alongside the zero-alloc `Accumulator` (the
 /// histogram is opt-in and does not change the existing path):
@@ -649,10 +650,13 @@ pub const Histogram = struct {
     /// value of the bucket containing the `max(1, round(p/100 * total))`-th
     /// smallest recorded value (round-half-up rank, immune to float noise
     /// like 99.9/100*1000 -> 999.0000000000001) — never below the true
-    /// percentile, and above it by at most `maxRelativeError`. 0 when empty.
+    /// percentile, and above it by at most `maxRelativeError`. Percentile 0
+    /// (also NaN or negative) is instead the *lowest* value of the minimum's
+    /// bucket, as in HdrHistogram_c. 0 when empty.
     pub fn valueAtPercentile(self: *const Histogram, p: f64) u64 {
         if (self.total_count == 0) return 0;
         const target = self.rankAtPercentile(p);
+        const zeroth = !(p > 0);
 
         // Skip whole blocks of slots whose sum stays below the target (a
         // vector add per block instead of a compare per slot), then walk the
@@ -669,7 +673,10 @@ pub const Histogram = struct {
         }
         for (self.counts[i..], i..) |c, j| {
             cumulative += c;
-            if (cumulative >= target) return self.highestEquivalentAtIndex(j);
+            if (cumulative >= target) {
+                const high = self.highestEquivalentAtIndex(j);
+                return if (zeroth) self.lowestEquivalent(high) else high;
+            }
         }
         unreachable; // target <= total_count, so the loop always hits it
     }
@@ -1081,8 +1088,11 @@ test "Histogram: LCG distribution vs sorted oracle within guaranteed error" {
         for (percentiles) |p| {
             const truth = sortedPercentile(&sorted, p);
             const got = h.valueAtPercentile(p);
-            try testing.expect(got >= truth); // never under-reports
-            const rel = @as(f64, @floatFromInt(got - truth)) / @as(f64, @floatFromInt(truth));
+            // never under-reports, except percentile 0, the bucket's lowest value
+            const over = if (p == 0) truth else got;
+            const under = if (p == 0) got else truth;
+            try testing.expect(over >= under);
+            const rel = @as(f64, @floatFromInt(over - under)) / @as(f64, @floatFromInt(truth));
             try testing.expect(rel <= bound);
         }
     }
@@ -1581,4 +1591,17 @@ test "countBetween and countAtValue clamp the upper bound to highest as well" {
     h.record(5_000_000); // clamped to highest
     try testing.expectEqual(@as(u64, 2), h.countBetween(0, std.math.maxInt(u64)));
     try testing.expectEqual(@as(u64, 1), h.countAtValue(std.math.maxInt(u64)));
+}
+
+test "percentile 0 is the lowest value of the minimum's bucket, as in HdrHistogram_c" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 3_600_000_000_000, .sigfigs = 3 });
+    defer h.deinit();
+    // 3 significant figures: 1_000_000 lies in the bucket [999_936, 1_000_447] (width 512).
+    h.record(1_000_000);
+    h.record(2_000_000);
+    try testing.expectEqual(@as(u64, 999_936), h.valueAtPercentile(0));
+    try testing.expectEqual(@as(u64, 999_936), h.valueAtPercentile(-5));
+    try testing.expectEqual(@as(u64, 999_936), h.valueAtPercentile(std.math.nan(f64)));
+    // any p above 0 keeps the highest value of the bucket
+    try testing.expectEqual(@as(u64, 1_000_447), h.valueAtPercentile(0.001));
 }

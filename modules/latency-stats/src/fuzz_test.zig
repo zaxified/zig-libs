@@ -257,7 +257,7 @@ fn harnessAdd(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
         // min and max lie in non-empty slots, and nothing non-empty lies outside them
         if (a.countAtValue(a.min()) == 0 or a.countAtValue(a.max()) == 0) return error.ExtremeInEmptySlot;
         if (a.valueAtPercentile(100) != a.highestEquivalent(a.max())) return error.NonEmptySlotAboveMax;
-        if (a.valueAtPercentile(0) != a.highestEquivalent(a.min())) return error.NonEmptySlotBelowMin;
+        if (a.valueAtPercentile(0) != a.lowestEquivalent(a.min())) return error.NonEmptySlotBelowMin;
     }
     if (a.total_count == maxU) mark(.add_saturated) else if (before == 0) mark(.add_copy) else mark(.add_plain);
 }
