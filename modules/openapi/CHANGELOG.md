@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Info.openapi_version` (`.@"3.1"` default, `.@"3.2"`): a 3.2.0 document carries `router`'s QUERY routes as the Path Item's `query` operation; `validateOpenApi32` checks one. The 3.1 output is unchanged.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** a route for `QUERY` is left out of the document, as before when it was one for `.other`: OpenAPI 3.1 has no field for it.
 - **2026-11-24** — **NO CONSUMER-VISIBLE CHANGE:** the docs page's script-string writer is now `jsontext.writeString` (`invalid_utf8 = .verbatim`, `short_escapes = .none`, `escape_chars = "<"`); output byte-identical to the old copy (differential over 400,000 random and edge strings, run before the copy was deleted). New dependency: `jsontext`.
 - **2026-11-20** — **NO CONSUMER-VISIBLE CHANGE:** per-route response bookkeeping is linear in a route's `responses` and `response_examples` lists (a status hash set for the duplicate scan and the documented-status check, one status-to-example map built per route instead of a scan per response). Output unchanged; a route with 100 000 responses and as many examples took tens of seconds before.
