@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Deterministic fuzz harnesses (`MAILAUTH_FUZZ=<runs>[,<seed>]`, testkit's driver; harness names
-//! `mailauth-spf`, `mailauth-dmarc` and `mailauth-authres`).
+//! `mailauth-spf`, `mailauth-dmarc`, `mailauth-authres` and `mailauth-arc`).
 //!
 //! `mailauth-spf`: a made-up zone of SPF records from random pieces that include and redirect to
 //! each other, a client that says anything. The number of questions stays under `max_queries`,
@@ -13,6 +13,10 @@
 //!
 //! `mailauth-authres`: a field from pieces. What `parse` accepts and the builder takes comes back
 //! the same from `parse`; what `parse` reads as ours, `claim` calls ours.
+//!
+//! `mailauth-arc`: a message sealed by one to three servers. It passes with a field added that is
+//! not signed, and does not when a byte of an ARC field is changed or an ARC field is added; sealing
+//! what came out of that gives a chain with the status that went in.
 
 const std = @import("std");
 const testing = std.testing;
@@ -41,6 +45,12 @@ const Label = enum {
     field_refused,
     field_rebuilt,
     field_ours,
+    arc_pass,
+    arc_changed,
+    arc_added,
+    arc_unreadable,
+    arc_sealed_broken,
+    arc_never_extended,
 };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
@@ -272,6 +282,89 @@ pub fn fuzzAuthres(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     mark(.field_rebuilt);
 }
 
+const ArcKeys = struct {
+    fn lookup(_: ?*anyopaque, name: []const u8, _: mailauth.RecordType, out: *mailauth.Records) mailauth.Answer {
+        if (!std.ascii.eqlIgnoreCase(name, "s._domainkey.a.example")) return .no_such_name;
+        const key = pair() catch return .temporary_failure;
+        var b64: [44]u8 = undefined;
+        out.txt(&.{ "v=DKIM1; k=ed25519; p=", std.base64.standard.Encoder.encode(&b64, &key.public_key.toBytes()) });
+        return .records;
+    }
+
+    fn pair() !std.crypto.sign.Ed25519.KeyPair {
+        return .generateDeterministic(@splat(9));
+    }
+};
+
+fn sealed(gpa: std.mem.Allocator, message: []const u8, received: mailauth.arc.Status) ![]u8 {
+    var b: mailauth.authres.Builder = try .init(gpa, "a.example");
+    defer b.deinit();
+    var f = try b.finish();
+    defer f.deinit();
+    const key = try ArcKeys.pair();
+    var s = try mailauth.arc.seal(gpa, message, f, .{ .domain = "a.example", .selector = "s", .key = .{ .ed25519 = &key }, .received = received }, 1_800_000_000);
+    defer s.deinit();
+    return std.mem.concat(gpa, u8, &.{ s.fields, message });
+}
+
+pub fn fuzzArc(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const arc = mailauth.arc;
+    var message = try std.mem.concat(gpa, u8, &.{"From: a@a.example\r\nSubject: x\r\n\r\nbody\r\n"});
+    defer gpa.free(message);
+    var hops = 1 + src.index(3);
+    var chain: usize = 0;
+    while (hops > 0) : (hops -= 1) {
+        const next = try sealed(gpa, message, if (chain == 0) .none else .pass);
+        chain = next.len - (message.len - chain);
+        gpa.free(message);
+        message = next;
+    }
+    const what = src.index(3);
+    switch (what) {
+        0 => {
+            const i = src.index(chain);
+            message[i] ^= @as(u8, 1) << @intCast(src.index(3)); // no change of case
+        },
+        else => {
+            var raw: [128]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&raw);
+            if (what == 1) {
+                w.writeAll(([_][]const u8{ "ARC-Seal", "arc-message-signature ", "ARC-Authentication-Results" })[src.index(3)]) catch {};
+                w.writeAll(([_][]const u8{ ": i=1", ": i=2", ": i=3", ": i=4", ": i=" })[src.index(5)]) catch {};
+                if (src.index(2) == 0) w.writeAll("; cv=fail") catch {} else pieces(S, src, &w, &.{ "1", "0", ";", " ", "=", "a=rsa-sha256", "; cv=pass", "; cv=fail", "\r\n ", "x", "; b=AAAA" }, 8);
+                w.writeAll("\r\n") catch {};
+            } else w.writeAll("X-Seen: yes\r\n") catch {};
+            const next = try std.mem.concat(gpa, u8, &.{ w.buffered(), message });
+            gpa.free(message);
+            message = next;
+        },
+    }
+    const lookup: mailauth.Lookup = .{ .lookupFn = ArcKeys.lookup };
+    var r = arc.verify(gpa, message, lookup, 1_800_000_000, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return mark(.arc_unreadable),
+    };
+    defer r.deinit();
+    if ((r.status == .pass) != (what == 2)) return error.WrongStatus;
+    switch (what) {
+        0 => mark(.arc_changed),
+        1 => mark(.arc_added),
+        else => mark(.arc_pass),
+    }
+    const again = sealed(gpa, message, r.status) catch |err| switch (err) {
+        error.AlreadyFailed => return if (r.reason == .failed_before) mark(.arc_never_extended) else error.WrongRefusal,
+        else => return err,
+    };
+    defer gpa.free(again);
+    var after = try arc.verify(gpa, again, lookup, 1_800_000_000, .{});
+    defer after.deinit();
+    if (after.status != r.status) return error.StatusChanged;
+    if (r.status == .fail) {
+        if (after.reason != .failed_before) return error.BrokenChainNotMarked;
+        mark(.arc_sealed_broken);
+    }
+}
+
 fn fuzzSpfSmith(_: void, smith: *testing.Smith) !void {
     try fuzzSpf(testing.Smith, smith, testing.allocator);
 }
@@ -282,6 +375,10 @@ fn fuzzDmarcSmith(_: void, smith: *testing.Smith) !void {
 
 fn fuzzAuthresSmith(_: void, smith: *testing.Smith) !void {
     try fuzzAuthres(testing.Smith, smith, testing.allocator);
+}
+
+fn fuzzArcSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzArc(testing.Smith, smith, testing.allocator);
 }
 
 test "fuzz: SPF" {
@@ -296,20 +393,26 @@ test "fuzz: Authentication-Results" {
     try testing.fuzz({}, fuzzAuthresSmith, .{});
 }
 
+test "fuzz: ARC" {
+    try testing.fuzz({}, fuzzArcSmith, .{});
+}
+
 test "fuzz driver: MAILAUTH_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ fuzzSpf, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-spf" } },
         .{ fuzzDmarc, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-dmarc" } },
         .{ fuzzAuthres, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-authres" } },
+        .{ fuzzArc, .{ .prefix = "MAILAUTH_FUZZ", .name = "mailauth-arc" } },
     });
 }
 
 test "fuzz harness: 1500 seeds reach every label" {
     counts = @splat(0);
+    // ARC signs and verifies several times for one input: 200 of them
     for (0..1500) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
-        inline for (.{ fuzzSpf, fuzzDmarc, fuzzAuthres }) |f| f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+        inline for (.{ fuzzSpf, fuzzDmarc, fuzzAuthres, fuzzArc }) |f| if (f != fuzzArc or seed < 200) f(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("seed {d}: {t}\n", .{ seed, err });
             return err;
         };

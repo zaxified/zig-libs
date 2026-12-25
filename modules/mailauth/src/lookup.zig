@@ -23,8 +23,8 @@ pub const Answer = enum {
 
 /// Asks the DNS for the records of type `kind` at `name`, gives each one to `out` (following a
 /// CNAME is the lookup's work), and says how it ended. `name` has no trailing dot, labels of 1
-/// to 63 bytes, 253 in all, and only printable ASCII (a space is possible) without `\`; part of it may come from the
-/// message, so quote it if it goes anywhere but into a DNS packet.
+/// to 63 bytes, 253 in all, and only printable ASCII (a space is possible) without `\`; part of it
+/// may come from the message, so quote it if it goes anywhere but into a DNS packet.
 pub const Lookup = struct {
     context: ?*anyopaque = null,
     lookupFn: *const fn (context: ?*anyopaque, name: []const u8, kind: RecordType, out: *Records) Answer,

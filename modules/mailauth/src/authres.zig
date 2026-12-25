@@ -7,6 +7,7 @@ const std = @import("std");
 const dkim = @import("dkim");
 const spf = @import("spf.zig");
 const dmarc = @import("dmarc.zig");
+const arc = @import("arc.zig");
 const names = @import("names.zig");
 const Parser = @import("address.zig").Parser;
 
@@ -403,6 +404,15 @@ pub const Builder = struct {
                 else => @tagName(r.reason),
             },
             .properties = properties[0..n],
+        });
+    }
+
+    /// `arc=…`, with what broke the chain.
+    pub fn addArc(b: *Builder, r: *const arc.Result) AddError!void {
+        try b.add(.{
+            .method = "arc",
+            .result = @tagName(r.status),
+            .reason = if (r.status == .fail) @tagName(r.reason) else null,
         });
     }
 

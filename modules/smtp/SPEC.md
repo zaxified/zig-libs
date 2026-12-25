@@ -413,7 +413,7 @@ CONVENTIONS.md §5 also puts outside NOTICE's scope.
 * **DKIM signing / verification (RFC 6376), ARC, SPF, DMARC.** DKIM is the `dkim` module; a
   `verbatim` header (`Header.verbatim`; `raw` folds and would break DKIM `simple`) attaches its
   signature. Nothing here canonicalises or signs. The checks of a received message (SPF, DMARC,
-  `Authentication-Results`) are the `mailauth` module.
+  `Authentication-Results`, ARC) are the `mailauth` module.
 * **A DSN report composer and RFC 6533 `utf-8` ORCPT address types.** The RFC 3461 parameters are
   sent and the null reverse-path `<>` is supported; a `multipart/report` composer is not built, and
   `utf-8` ORCPT address types are refused, since their encoding is not xtext.

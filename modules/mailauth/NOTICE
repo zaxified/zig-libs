@@ -1,6 +1,6 @@
 mailauth — third-party attribution
 
-`modules/mailauth` is written from RFC 7208, RFC 9989 and RFC 8601. The source
+`modules/mailauth` is written from RFC 7208, RFC 9989, RFC 8617 and RFC 8601. The source
 of `github.com/stalwartlabs/mail-auth` 0.17.4 (Apache-2.0 OR MIT),
 `github.com/emersion/go-msgauth` (MIT) and `github.com/albertito/spf` (MIT)
 was read for behaviour and API scope; nothing was copied. Records and fields
@@ -39,3 +39,18 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------
+
+`src/testdata/arc_suite.json` is the ARC test suite of ValiMail, converted by
+`tools/convert_suites.py` from `tests/arc-draft-validation-tests.yml` and
+`tests/arc-draft-sign-tests.yml` of github.com/ValiMail/arc_test_suite, commit
+f137dcb9d6d5baeef1310024ce9ccca94a9a92c8. Test data only as well. Its licence:
+
+Copyright <2017> ValiMail Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

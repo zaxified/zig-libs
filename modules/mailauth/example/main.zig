@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! A message at the border: SPF, DKIM and DMARC, then a forged `Authentication-Results` out and
-//! our own in. The DNS is a table in memory.
+//! our own in, and an ARC set for the next server. The DNS is a table in memory.
 
 const std = @import("std");
 const mailauth = @import("mailauth");
@@ -76,6 +76,9 @@ pub fn main() !void {
     defer dmarc.deinit();
     must(spf.status == .pass, @src());
     must(signatures.results[0].status == .pass, @src());
+    var arc = try mailauth.arc.verify(gpa, received, lookup, now, .{});
+    defer arc.deinit();
+    must(arc.status == .none, @src());
     must(dmarc.status == .pass and dmarc.spf_aligned and dmarc.dkim_aligned.? == 0, @src());
 
     const end = std.mem.find(u8, received, "\r\n\r\n").? + 2;
@@ -88,9 +91,24 @@ pub fn main() !void {
     try builder.addSpf(&spf);
     try builder.addDkim(signatures.results);
     try builder.addDmarc(&dmarc);
+    try builder.addArc(&arc);
     var field = try builder.finish();
     defer field.deinit();
 
-    // What goes on into the mailbox.
-    std.debug.print("{s}{s}{s}", .{ field.field, clean.header, received[end..] });
+    // What goes on into the mailbox, or, sealed, to the next server.
+    const passed_on = try std.mem.concat(gpa, u8, &.{ field.field, clean.header, received[end..] });
+    defer gpa.free(passed_on);
+    var set = try mailauth.arc.seal(gpa, passed_on, field, .{
+        .domain = "example.com", // ours, in the real world
+        .selector = "s2026",
+        .key = .{ .ed25519 = &pair },
+        .received = arc.status,
+    }, now);
+    defer set.deinit();
+    const sealed = try std.mem.concat(gpa, u8, &.{ set.fields, passed_on });
+    defer gpa.free(sealed);
+    var next = try mailauth.arc.verify(gpa, sealed, lookup, now, .{});
+    defer next.deinit();
+    must(next.status == .pass and next.sets.len == 1, @src());
+    std.debug.print("{s}", .{sealed});
 }
