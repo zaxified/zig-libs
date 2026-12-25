@@ -270,6 +270,8 @@ pub const Script = struct {
     on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void,
     requests: std.atomic.Value(u32) = .init(0),
     connections: std.atomic.Value(u32) = .init(0),
+    /// Of those, the ones it has forgotten: nothing drives them any more.
+    forgotten: std.atomic.Value(u32) = .init(0),
     /// PINGs and the like: what came at all.
     came: std.atomic.Value(u32) = .init(0),
     /// Requests the client let go of, and the last code.
@@ -373,8 +375,9 @@ pub const Script = struct {
             }
         }
 
-        pub fn gone(_: *App, p: *Peer) void {
+        pub fn gone(a: *App, p: *Peer) void {
             p.h3.deinit();
+            _ = a.s.forgotten.fetchAdd(1, .acq_rel);
         }
     };
 

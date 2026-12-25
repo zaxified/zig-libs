@@ -187,6 +187,8 @@ pub const Exchange = struct {
     /// `down` is full and the owner stopped.
     down_blocked: bool = false,
     trailers: ?HeaderList = null,
+    /// A call of `trailer` waited as long as it may: the calls after it do not wait again.
+    end_given_up: bool = false,
     failure: ?Error = null,
     /// The server said that it did nothing for this request (RFC 9114 section 4.1.1).
     unprocessed: bool = false,
@@ -418,14 +420,36 @@ pub const Exchange = struct {
         x.poke();
     }
 
+    /// Asked only for a body that was read to its end (`http.Client.Response.trailer`), so no octet waits for a
+    /// reader that will not come: the wait below is for the end of the stream alone. With a declared length the body
+    /// ends before the stream does, and the trailers come behind it.
+    ///
+    /// The wait is `body_read_timeout_ms` long, once for the response: a caller that asks for several names of a
+    /// stream that does not end pays it at the first. With no limit (0, the default) it is as long as a read of the
+    /// body would be: until the stream ends or fails, or the connection does.
     fn trailer(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
         const x: *Exchange = @ptrCast(@alignCast(ctx.?));
         x.acquire();
         defer x.release();
+        x.awaitTrailers();
         // They do not change once they are here.
         const list = x.trailers orelse return null;
         for (list.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
         return null;
+    }
+
+    /// Under the lock. Until the trailers are here, the stream has ended or failed, or one read of the body would
+    /// have been given up, which is remembered. A cancellation ends it too, and stays pending.
+    fn awaitTrailers(x: *Exchange) void {
+        if (x.end_given_up) return;
+        const until: ?Io.Timestamp = after(x.io, x.read_timeout_ms);
+        while (x.trailers == null and (x.settling or (!x.down_end and x.failure == null))) {
+            if (passed(x.io, until)) {
+                x.end_given_up = true;
+                return;
+            }
+            x.park(until) catch return x.io.recancel();
+        }
     }
 };
 

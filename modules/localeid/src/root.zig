@@ -17,7 +17,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "Locale names: BCP 47 and POSIX (`cs_CZ.UTF-8@euro`) to one canonical tag, and the CLDR 46 fallback chain (shorter names, parentLocales main and collations) a module walks against its own table; no allocation.",
+    .doc = "Locale names: BCP 47 and POSIX (`cs_CZ.UTF-8@euro`) to one canonical tag, and the CLDR 49 fallback chain (shorter names, parentLocales main and collations) a module walks against its own table; no allocation.",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -181,6 +181,10 @@ test "Fallback: shorter names, CLDR main parents, root ends" {
     try expectChain("pt_AO", '_', &parents.main, &.{ "pt_AO", "pt_PT", "pt" });
     try expectChain("az_Arab_IR", '_', &parents.main, &.{ "az_Arab_IR", "az_Arab" });
     try expectChain("nb", '_', &parents.main, &.{ "nb", "no" });
+    // CLDR 49: more of the English of Europe, and `ht` no longer under `fr_HT`.
+    try expectChain("en_CZ", '_', &parents.main, &.{ "en_CZ", "en_150", "en_001", "en" });
+    try expectChain("ht", '_', &parents.main, &.{"ht"});
+    try expectChain("suz_Sunu", '_', &parents.main, &.{"suz_Sunu"});
     try expectChain("", '_', &parents.main, &.{});
 }
 
@@ -207,8 +211,8 @@ test "parent lists: sorted, no child twice, every name canonical" {
             if (!eql(p[1], "root")) try testing.expectEqualStrings(p[1], canonical(p[1], &buf, '_'));
         }
     }
-    try testing.expectEqual(@as(usize, 182), parents.main.len);
-    try testing.expectEqual(@as(usize, 6), parents.collations.len);
+    try testing.expectEqual(@as(usize, 198), parents.main.len);
+    try testing.expectEqual(@as(usize, 5), parents.collations.len);
 }
 
 test {

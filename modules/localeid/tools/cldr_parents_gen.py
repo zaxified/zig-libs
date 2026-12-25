@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""CLDR 46 parentLocales -> src/cldr_parents.zig.
+"""CLDR 49 parentLocales -> src/cldr_parents.zig.
 
-    python3 -I cldr_parents_gen.py <dir> --fetch   download CLDR 46 supplementalData.xml into <dir>
+    python3 -I cldr_parents_gen.py <dir> --fetch   download CLDR 49 supplementalData.xml into <dir>
     python3 -I cldr_parents_gen.py <dir> --table   write src/cldr_parents.zig
     python3 -I cldr_parents_gen.py <dir> --check   exit 1 when src/cldr_parents.zig is stale
 
 Two lists: the main one (`<parentLocales>` without a component; parent `root`
 included, it stops the fallback) and the collations one
-(`component="collations"`). The other components of CLDR 46 (segmentations,
+(`component="collations"`). The other components of CLDR 49 (segmentations,
 grammaticalFeatures, plurals) have empty lists: those take the shorter names only.
 """
 
@@ -17,7 +17,7 @@ import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 
-RELEASE = "46"
+RELEASE = "49"
 URL = f"https://raw.githubusercontent.com/unicode-org/cldr/release-{RELEASE}/common/supplemental/supplementalData.xml"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "cldr_parents.zig")

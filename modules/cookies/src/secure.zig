@@ -32,8 +32,10 @@
 //! - `signed`: HMAC-SHA256, value = base64(tag) ‖ value (44 + n bytes).
 //!   Default `.bound` MACs `name "=" value`, so a value signed for one cookie
 //!   is refused under another name; `.format = .cookie_rs` MACs the value
-//!   alone, byte-compatible with cookie-rs `SignedJar`, which does not bind
+//!   alone, byte-compatible with cookie-rs 0.18 `SignedJar`, which does not bind
 //!   the name (a value can be replayed under any cookie the same key signs).
+//!   cookie-rs 0.19 (unreleased) MACs the name too, in a format of its own
+//!   that this module does not write or read.
 //! - `Key`: 32-byte signing key ‖ 32-byte encryption key, as cookie-rs's
 //!   `Key`; `fromBytesInto` = `Key::from`, `deriveInto` = `Key::derive_from`
 //!   (HKDF-SHA256 Expand, the master used as PRK, cookie-rs's info string).
@@ -138,7 +140,8 @@ pub const signed = struct {
     pub const Format = enum {
         /// MAC over `name "=" value`: a value is valid only under its name.
         bound,
-        /// cookie-rs `SignedJar`: MAC over the value alone.
+        /// cookie-rs 0.18 `SignedJar`: MAC over the value alone. Not the
+        /// 0.19 format (0xFF ‖ name length ‖ name ‖ value).
         cookie_rs,
     };
 

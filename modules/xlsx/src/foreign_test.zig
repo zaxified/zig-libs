@@ -218,3 +218,25 @@ test "books of other programs, as calamine reads them" {
     try testing.expectEqual(misfits.len, marked);
     try testing.expect(cells > 1000);
 }
+
+// `tools/hidden_columns.py`: C, E to F and everything from H are hidden. Not
+// among `books`, as calamine does not say which columns are.
+test "hidden columns as openpyxl writes them and LibreOffice saves them again" {
+    for ([_][]const u8{
+        @embedFile("testdata/hidden_columns.xlsx"),
+        @embedFile("testdata/hidden_columns-libreoffice.xlsx"),
+    }) |file| {
+        const source: xlsx.MemorySource = .{ .bytes = file };
+        var book = try xlsx.Reader.init(testing.allocator, source.source(), .{});
+        defer book.deinit();
+        const sheet = try book.openSheet(0);
+        defer sheet.close();
+        var col: u32 = 0;
+        while (col < 16384) : (col += 1) {
+            const want = col == 2 or col == 4 or col == 5 or col >= 7;
+            try testing.expectEqual(want, sheet.columnHidden(col));
+        }
+        const header = (try sheet.next()).?;
+        try testing.expectEqual(@as(usize, 7), header.cells.len);
+    }
+}

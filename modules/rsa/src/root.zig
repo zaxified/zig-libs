@@ -67,8 +67,11 @@
 //! checks `m^e ≡ c (mod n)`, returning `error.FaultDetected` on mismatch rather
 //! than a faulty value an attacker could use to factor `n`. F2 (base blinding):
 //! with a `Blinding.csprng` the op runs on `c·r^e mod n` for a fresh random
-//! unit `r` and unblinds by `r⁻¹ mod n`, masking any residual
-//! (compiler-defeated) timing/power signal on the secret exponent. Both add
+//! unit `r` and unblinds by `r⁻¹ mod n`, so that a residual
+//! (compiler-defeated) signal does not follow a base the attacker chose. It
+//! does not hide the exponent itself, which is the same in every op, and
+//! power or electromagnetic measurement is outside what this module promises
+//! (`SPEC.md`, "Threat model" and "What is deliberately not done"). Both add
 //! roughly one extra public-modexp (plus, when blinding, an inverse) per
 //! private op — the expected cost.
 //!
@@ -1235,7 +1238,7 @@ pub const Blinding = union(enum) {
     none,
 
     /// Base blinding ON from a pair the caller keeps between operations
-    /// (`BlindingCache`, the OpenSSL/BoringSSL `BN_BLINDING` scheme): each op
+    /// (`BlindingCache`, OpenSSL's `BN_BLINDING` scheme): each op
     /// squares the cached pair instead of drawing and inverting a fresh `r`,
     /// and a fresh `r` comes from the cache's CSPRNG every
     /// `BlindingCache.refresh_every` ops. Same masking guarantee as
@@ -1427,10 +1430,10 @@ fn privateOpCrtPtr(sk: *const SecretKey, in: []const u8, out: []u8, blinding: Bl
     const c = sk.n_mont.elemFromBytesBE(in) catch return error.MessageRepresentativeOutOfRange;
 
     // F2 (base blinding): with `.csprng`, run the CRT op on c' = c·r^e mod n
-    // and unblind the result by r⁻¹ mod n below. This randomizes every secret-
-    // dependent intermediate so any residual (compiler-defeated) timing/power
-    // signal is masked. With `.none` the op runs unblinded but the F3 fault
-    // check still applies.
+    // and unblind the result by r⁻¹ mod n below. This randomizes the
+    // intermediates that depend on the base, not the exponent, so a residual
+    // (compiler-defeated) signal does not follow a chosen c. With `.none` the
+    // op runs unblinded but the F3 fault check still applies.
     var cp: MontElem = undefined;
     defer std.crypto.secureZero(u64, &cp);
     var cq: MontElem = undefined;

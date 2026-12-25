@@ -336,9 +336,7 @@ Deflate and never writes):
 
 ## Backlog / deferred
 
-- **`FileSource.init` says `ZipBadCentralDirectory` when the file's size cannot be read** (`stat` failed: closed, no
-  permission, canceled): a trouble of the file is taken for a damaged archive. `ReadFailed` is what the reads of the same
-  source give.
+None open.
 
 ## Anchoring
 

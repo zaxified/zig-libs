@@ -52,8 +52,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   (`sealRandom`) or the caller (`seal`), the cookie name as AD, base64(nonce ‖ ct ‖ tag) —
   cookie-rs `PrivateJar`'s exact format, so values cross between a Rust and a Zig service with the
   same key. `signed`: base64(HMAC-SHA256) ‖ value; `.bound` (default) MACs `name=value`,
-  `.cookie_rs` MACs the value alone (cookie-rs `SignedJar`, which lets a value be replayed under
-  another cookie name). `Key` = signing ‖ encryption (cookie-rs `Key`); `deriveInto` = HKDF-SHA256
+  `.cookie_rs` MACs the value alone (cookie-rs 0.18 `SignedJar`, which lets a value be replayed under
+  another cookie name; 0.19, still a release candidate, MACs `0xFF ‖ len(name) as u64 BE ‖ name ‖ value`,
+  which `.cookie_rs` neither writes nor accepts). `Key` = signing ‖ encryption (cookie-rs `Key`); `deriveInto` = HKDF-SHA256
   Expand with the master as PRK and cookie-rs's info string. `verify`/`open` take a key list
   (rotation; every key is tried, so time depends on the list length only) and answer only
   value-or-null. `open` decrypts in place inside the caller's buffer and wipes it on refusal. `seal`/`sealTimed` refuse a value over AES-GCM's `max_message_len` (about 64 GiB) with `error.InvalidValue`, and an `out` that overlaps the tail the record is built in with `error.NoSpaceLeft`.
@@ -130,8 +131,7 @@ Run: `scripts/modtest cookies` (Debug and `-Doptimize=ReleaseFast`); `zig build 
 
 ## Backlog / deferred
 
-- **`.cookie_rs` signed format is cookie-rs 0.18.** cookie-rs 0.19.0-rc.0 (edf764c77, 2026-11-23) signs the name too, so the claim of byte compatibility in `src/secure.zig` holds for 0.18 only (our default `.bound` already binds the name). State that, or add the 0.19 format once it is final. Size: S. (audit 2026-12-25)
-- **`__Http-` and `__Host-Http-` name prefixes.** The layered cookies draft, in cookie-rs 0.19.0-rc.0 (c929b11d5), adds them; `Jar` ingest and `SetCookie.check` know only `__Secure-` and `__Host-`. Require HttpOnly (and the `__Host-` rules for the second). Size: S. (audit 2026-12-25)
+- **cookie-rs 0.19 signed format** (name under the MAC), once 0.19 is released. Size: S.
 
 ## Anchoring
 

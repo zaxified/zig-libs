@@ -24,4 +24,4 @@ while (fb.next()) |name| { // "es_MX", "es_419", "es"
 - Extensions (`-u-`, `-t-`, `-x-`) are cut from the tag; read keywords from the original name.
 
 Provenance: clean-room from UTS #35 part 1 (unicode_locale_id, parentLocales); the table is
-generated from CLDR 46 data, whose licence is in [`NOTICE`](NOTICE).
+generated from CLDR 49 data, whose licence is in [`NOTICE`](NOTICE).

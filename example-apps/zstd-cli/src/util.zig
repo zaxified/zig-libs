@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! File-name tables of libzstd 1.5.7's `programs/util.c`: `-r` (directories
+//! File-name tables of libzstd 1.6.0's `programs/util.c`: `-r` (directories
 //! expanded in `readdir` order), `--filelist` (one name per line) and the
 //! directories `--output-dir-mirror` recreates. The messages are the C
 //! command's text.
@@ -74,19 +74,19 @@ pub fn expand(env: Env, arena: std.mem.Allocator, names: []const []const u8, fol
     return out.items;
 }
 
-/// `UTIL_createFileNamesTable_fromFileName`: the lines of a regular file of
-/// at most 50 MiB, each without its `\n`; null when it cannot be read or
+/// `UTIL_createFileNamesTable_fromFileList`: the lines of a regular file, a
+/// pipe or a process substitution of at most 50 MiB, each without its `\n`; null when it cannot be read or
 /// has no line.
 pub fn readFileList(env: Env, arena: std.mem.Allocator, name: []const u8) ?[]const []const u8 {
     const st = fio.stat(env, name) orelse return null;
-    if (st.kind != .file or st.size > max_file_of_names_size) return null;
-    const bytes = Io.Dir.cwd().readFileAlloc(env.io, name, arena, .limited(max_file_of_names_size + 1)) catch |e| {
-        // `perror("zstd:util:readLinesFromFile")`
-        disp.at(1, "zstd:util:readLinesFromFile: {s}\n", .{fio.strerror(e)});
-        return null;
-    };
-    // `fgets` into a buffer of the file's size + 1: every line whole; a
-    // line ends at `\n` or at the end of the file, and an empty last
+    if (st.kind != .file and st.kind != .named_pipe and !fio.isFdPath(name)) return null;
+    const file = Io.Dir.cwd().openFile(env.io, name, .{}) catch return null;
+    defer file.close(env.io);
+    // streamed: a pipe has no size
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(env.io, &buf);
+    const bytes = reader.interface.allocRemaining(arena, .limited(max_file_of_names_size)) catch return null;
+    // every line whole; a line ends at `\n` or at the end of the file, and an empty last
     // piece (the file ends with `\n`) is no line
     var lines: Names = .empty;
     var rest = bytes;

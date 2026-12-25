@@ -161,8 +161,9 @@ fn options(src: std.Random) tabfile.Options {
     o.header = switch (pick(src, 3)) {
         0 => .auto,
         1 => .none,
-        else => .{ .row = @intCast(pick(src, 8)) },
+        else => .{ .row = @intCast(pick(src, 8) * ([_]u32{ 1, 1, 1, 50 })[pick(src, 4)]) },
     };
+    o.max_header_row = ([_]u32{ 0, 0, 8, 250, std.math.maxInt(u32) })[pick(src, 5)];
     if (pick(src, 4) == 0) o.known_names = &.{};
     if (pick(src, 4) == 0) o.total_captions = &.{ "1", "a" };
     o.sheet = if (pick(src, 16) == 0) 1 else null;

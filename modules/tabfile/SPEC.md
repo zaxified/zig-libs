@@ -50,6 +50,9 @@ a window. **Not now:** `.ods`, fixed-width text.
   else the first row of the table if it
   has no value in it (digits with separators); else none. A sheet also takes a row of texts with one cell less than
   the table (at least two) when it lies over the rows below and the first full row below it is not texts over values.
+  A text takes the line right above the records when it has a field less (at least two), every field a text, and
+  the record under it a value; a header so chosen or found by name gets an empty caption in front, or at the end when
+  every record ends in an empty field.
 - **Table start without a header**, found or given: for a text the first record with two fields (one in a table of one
   column), for a sheet the first row with two filled cells. A preamble of two cells comes back as data: visible is
   better than lost. The formats differ on purpose: a text writes every field of a record, so `Novak;;` is a row of
@@ -61,7 +64,12 @@ a window. **Not now:** `.ods`, fixed-width text.
   inside a range, or a range of whole columns, is own row; a single cell with a fixed row is a constant; other sheets
   and texts are skipped), or a first text among `total_captions` in a row that is not full. Only a data row is marked.
 - **Quoted line breaks:** read as recognition reads them, whatever the field count. A record over several lines that is
-  short of the table, with a field holding a line break and the delimiter, has that field `bad` (`unclosed_quote`).
+  not as wide as the table (short of it, or with a filled field beyond it), with a field holding a line break and the
+  delimiter, has that field `bad` (`unclosed_quote`).
+- **A stray quote that closes where a text could, leaving a record as wide as the table** (`1;"x;2` / `3;y";4` in a
+  table of three) is read as that text, and nothing is marked (decided 2026-12-25): it is valid CSV. DuckDB 2.0.0 and
+  polars 2.1.0 read it the same way. No rule on the record alone is right clearly more often than wrong: a text whose
+  every line has as many delimiters as a row (an address of two lines in a comma file) looks exactly like it.
 - **Why not `csvstream.sniff`:** it reads a file that is a table from its first line; an export has preambles, footers
   and decimal commas, and the header may be named by the caller.
 
@@ -106,7 +114,9 @@ written the code; no further panic found. Every allocation of `open`, `next` and
 | workbook | `xlsx.ReadOptions.upload` |
 
 Refused: what is neither a text nor a workbook, `.xls`, `.xlsb`, password-protected workbooks. A header row given by
-number must be among the sampled ones for a text file (`error.NoSuchRow`). No std hash map is built over text of the
+number beyond the sample of a text file is read on to only up to `max_header_row` (0 by default:
+`error.NoSuchRow`); the read is one pass of the file up to that line, each record under `max_record_bytes`. A blank
+line or one inside a quoted field is no header. No std hash map is built over text of the
 file: names are searched linearly, at most `max_columns` of them.
 
 ## Anchoring
@@ -143,10 +153,5 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 
 ## Backlog / deferred
 
-- **A stray quote that leaves a record as wide as the table or wider** joins its lines without a mark; only a short
-  record is told apart from a real quoted line break.
-- **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
-
-- **Hidden columns** of a workbook are read like others: the `xlsx` reader does not report them. Needs that first.
-- **A header row beyond the sample** of a text file: read on to it.
-- **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.
+None open. A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
+typed `'=1+2` as the same bytes (README, *Not provided*).

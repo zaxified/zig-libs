@@ -369,6 +369,7 @@ allocator that overwrites what is freed. A handler that never returns keeps its 
 | many connections | `connections.max` 10 000 for each worker; no bound for one address (backlog) | refused |
 | an address it does not have | QUIC: three octets for one until the address is validated | |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
+| unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
 | slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |
 | … from many connections | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
 | octets nobody reads yet | `connections.max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | the client waits |
@@ -378,6 +379,11 @@ allocator that overwrites what is freed. A handler that never returns keeps its 
 The pool is the narrow place. A handler holds its thread while its client takes the answer, so whoever serves slow
 clients or event streams wants more threads, a `dispatcher` with fibers, or answers left open (`ResponseWriter.detach`), which
 hold a record of the connection and no thread.
+
+**Eight streams, not three.** RFC 9114 section 6.2 wants at least three and warns against being tight: a client may
+spend some on reserved types (section 6.2.3) or extensions (quinn and quic-go allow 100 by default). Three was the
+default of `quic`'s streams, taken over unexamined; no bound here was computed from it. With eight a client has five
+beside control and QPACK, and the worst a hostile one adds over three is five streams' worth of the row above.
 
 **0-RTT** (RFC 8470). Off unless `early_data` is given with `tls.tickets`. All workers ask one register under one lock, for a
 client may come back to any of them. It lives as long as the process: early data recorded before a restart is taken once
@@ -431,6 +437,7 @@ lies in memory then, at most what the windows let in. Everything else fails with
 
 | What it does | Bound (default) | At the bound |
 |---|---|---|
+| a server's unidirectional streams | 8 at once, not an option (the server's own limit and its reasons: "The whole server"); a stream of an unknown type is refused, a glitch each | it waits |
 | sends faster than is read | `buffer`, then `max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | it waits |
 | sends nothing | `silence_ms` 30 s, with a PING each `keep_alive_ms` 10 s | the connection counts as lost |
 | lives, and does not answer | the caller's `total_timeout_ms`, `body_read_timeout_ms` | the request is cancelled, the connection stays |
@@ -500,7 +507,15 @@ over TCP, as if it had not been early ("Sent or not").
 `scripts/modtest http3`.
 
 - `session_test`: requests and answers over both transports, and the error cases of h3spec's HTTP/3 and QPACK
-  suites as tests of both sides (table below; `h3spec` itself needs a server over a real connection).
+  suites as tests of both sides (table below).
+- `serve_uni_test`: thirty streams of a reserved type one after another, ended or not, with requests before and after;
+  seven that never say their type, what they make the server hold, and the eighth that waits; the option.
+- `client_uni_test`: the client's side of it, against a server that opens all it may before each answer.
+- `client_trailer_test`: a trailer behind a body of a declared length, a reset or a late end in its place, and the one
+  wait of a stream that does not end (a simulated clock).
+- `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
+  transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
+  encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.
 - `session_bound_test`: each bound of the table above, attacked with it and with it off; a slow reader of a 4 MiB
   echo; a close with an answer on the way; GOAWAY; priorities; blocked sections; late limits and early data;
   allocation failure at every step; memory.
@@ -524,14 +539,15 @@ over TCP, as if it had not been early ("Sent or not").
   wait for what they need; `HTTP3_PATIENCE=<seconds>` (20) only ends a test that is stuck. Skipped without loopback.
 - `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig)): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
-  all three protocols by `alt-svc`) and ngtcp2's client with nghttp3 (three requests).
+  all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
+  down, 1 MB up on one connection).
 - `client_test`, `client_life_test`, `client_find_test`: `Client` behind `http.Client` over the loopback address, against
   `Server`, and against a server that does what no good one does (falls silent, rejects, resets, refuses streams, leaves);
   bodies larger than every window against slow readers and writers, 50 callers on one connection, cancels, time limits,
   tickets and 0-RTT, a UDP port where nobody answers, alternatives that lie, proxies, a filter whose no is checked
   against the lookups of names. No test bounds a measured time from above.
 - `tools/interop_client.zig`: against quic-go's server (12 kinds of requests, one after a graceful stop, 0-RTT, discovery and
-  falling back) and ngtcp2's with nghttp3.
+  falling back), ngtcp2's with nghttp3, nginx 1.29.3 and Caddy 2.10.2 (a 3 MB file, small ones, a 404, one connection).
 - `session_vectors_test`: frames of quic-go's client and server, recorded by `tools/go_vectors`.
 - `transport_test`: a type with every function passes; for each function a type in which only that one is wrong is
   refused with its name (`contractError` returns the message, so nothing has to fail to compile); names and imports of

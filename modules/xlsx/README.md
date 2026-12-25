@@ -86,7 +86,8 @@ An import and an export together: [example/main.zig](example/main.zig).
 - **Formulas** are not computed: `value` is what the program that saved the file saw. A shared formula is a number and
   the text in its first cell. A cell with a formula and no value is `.empty`: the file was never recalculated.
 - **Rows and cells without a place** follow the one before. Cells come by column, rows as the file has them.
-- **Hidden** sheets and rows are read like others, and say so.
+- **Hidden** sheets, rows and columns are read like others, and say so: `SheetInfo.visibility`, `Row.hidden`,
+  `SheetReader.columnHidden`.
 - **Errors tell a file that is something else** (`NotZip`, `XlsFile`, `XlsbFile`, `Encrypted`, `NotAWorkbook`) from a
   damaged one (`DamagedZip`, `ChecksumMismatch`, `MalformedPart`) and from one over a limit (`LimitExceeded`).
   `Diagnostics` has the part, the byte, the row and the column (`cellName` takes them) and the limit.

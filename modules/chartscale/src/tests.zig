@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const Decimal = @import("decimal").Decimal;
+const datefmt = @import("datefmt");
 const cs = @import("root.zig");
 
 fn dec(s: []const u8) Decimal {
@@ -615,4 +616,309 @@ test "date step: half steps are for month and quarter data only, want is capped"
     try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 1 }, try cs.dateStep(date(2026, 1, 1), date(2027, 3, 1), 3, .day));
     try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 2 }, try cs.dateStep(date(2026, 1, 1), date(2027, 12, 31), 4, .quarter));
     try testing.expectEqual(cs.DateStep{ .span = .year, .every = 10 }, try cs.dateStep(date(1, 1, 1), date(9999, 12, 31), std.math.maxInt(u32), .day));
+}
+
+fn invertible(lo: []const u8, hi: []const u8, from: f64, to: f64) cs.Linear {
+    return .{ .lo = dec(lo), .hi = dec(hi), .from = from, .to = to };
+}
+
+fn expectDecimal(expected: []const u8, got: Decimal) !void {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(expected, try std.mem.print(&buf, "{f}", .{got}));
+}
+
+test "invert: the places of the ticks, or those asked for" {
+    const l = invertible("0", "100", 0, 300);
+    // Ticks of 0..100 are tens, so whole numbers.
+    try expectDecimal("33", try l.invert(100, .{}));
+    try expectDecimal("33.333", try l.invert(100, .{ .places = 3 }));
+    try expectDecimal("33.333333333333", try l.invert(100, .{ .places = 200 }));
+    try expectDecimal("-33", try l.invert(-100, .{}));
+    // Half away from zero, on both sides.
+    try expectDecimal("1", try invertible("0", "2", 0, 4).invert(1, .{ .places = 0 }));
+    try expectDecimal("-1", try invertible("0", "-2", 0, 4).invert(1, .{ .places = 0 }));
+    try expectDecimal("2", try invertible("0", "2", 0, 4).invert(3, .{ .places = 0 }));
+    // Ticks of 0..1 are tenths.
+    try expectDecimal("0.3", try invertible("0", "1", 0, 1000).invert(333, .{}));
+    // A range written downwards.
+    try expectDecimal("75", try invertible("0", "100", 300, 0).invert(75, .{}));
+    try expectDecimal("25", try invertible("100", "0", 0, 300).invert(225, .{}));
+}
+
+test "invert: clamped or not, degenerate scales, refusals" {
+    const l = invertible("10", "20", 0, 100);
+    try expectDecimal("25", try l.invert(150, .{}));
+    try expectDecimal("20", try l.invert(150, .{ .clamp = true }));
+    try expectDecimal("10", try l.invert(-1, .{ .clamp = true }));
+    try expectDecimal("10", try l.invert(-std.math.inf(f64), .{ .clamp = true }));
+    try testing.expectError(error.NotFinite, l.invert(std.math.inf(f64), .{}));
+    try testing.expectError(error.NotFinite, l.invert(std.math.nan(f64), .{ .clamp = true }));
+    try testing.expectError(error.NotFinite, invertible("10", "20", 0, std.math.nan(f64)).invert(1, .{}));
+    // Equal ends: that value everywhere. No length: the middle.
+    try expectDecimal("7", try invertible("7", "7", 0, 100).invert(31, .{}));
+    try expectDecimal("15", try invertible("10", "20", 50, 50).invert(3, .{}));
+    try testing.expectError(error.NotFinite, invertible("10", "20", 50, 50).invert(std.math.nan(f64), .{}));
+    try testing.expectError(error.Overflow, l.invert(1e300, .{}));
+    const wide: cs.Linear = .{ .lo = .{ .raw = std.math.minInt(i128) }, .hi = .{ .raw = std.math.maxInt(i128) }, .from = 0, .to = 1 };
+    try testing.expectEqual(wide.hi.raw, (try wide.invert(1, .{ .places = 12 })).raw);
+    try testing.expectEqual(wide.lo.raw, (try wide.invert(0, .{ .places = 12 })).raw);
+    try testing.expectError(error.Overflow, wide.invert(2, .{ .places = 12 }));
+}
+
+test "invert: a tiny position, the sign still decides a tie" {
+    // lo + t * range with t = 2^-1074 is a hair above lo, which is a tie.
+    const l = invertible("0.5", "1.5", 0, 1);
+    try expectDecimal("1", try l.invert(std.math.floatTrueMin(f64), .{ .places = 0 }));
+    const down = invertible("-0.5", "-1.5", 0, 1);
+    try expectDecimal("-1", try down.invert(std.math.floatTrueMin(f64), .{ .places = 0 }));
+}
+
+test "invert: a tick's position gives the tick back" {
+    const axis = try cs.nice(dec("-13.7"), dec("91.2"), 8, .{});
+    const l: cs.Linear = .{ .lo = axis.lo, .hi = axis.hi, .from = 480, .to = 20 };
+    for (0..axis.step.count) |i| {
+        const v = axis.step.at(@intCast(i));
+        try testing.expectEqual(v.raw, (try l.invert(l.pos(v), .{ .places = axis.step.places() })).raw);
+    }
+}
+
+test "band rounded: whole step, the rest outside by the alignment" {
+    const b = cs.Band.initRound(3, 0, 100, 0.2, 0.2, 0.5);
+    // step floor(100 / 3.2) = 31, width round(24.8) = 25, start round((100 - 31 * 2.8) / 2) = 7
+    try testing.expectEqual(@as(f64, 31), b.step);
+    try testing.expectEqual(@as(f64, 25), b.width);
+    try testing.expectEqual(@as(f64, 7), b.start);
+    try testing.expectEqual(@as(f64, 0), cs.Band.initRound(3, 0, 100, 0, 0, 0).start);
+    try testing.expectEqual(@as(f64, 1), cs.Band.initRound(3, 0, 100, 0, 0, 1).start);
+    try testing.expectEqual(cs.Band.initRound(3, 0, 100, 0, 0, 0.5).start, cs.Band.initRound(3, 0, 100, 0, 0, std.math.nan(f64)).start);
+    try testing.expectEqual(@as(f64, 0), cs.Band.initRound(3, 0, 100, 0, 0, -3).start);
+    try testing.expectEqual(@as(f64, 1), cs.Band.initRound(3, 0, 100, 0, 0, 7).start);
+    // Downwards: category 0 at the top.
+    const down = cs.Band.initRound(3, 100, 0, 0, 0, 0.5);
+    try testing.expectEqual(@as(f64, 67), down.pos(0));
+    try testing.expectEqual(@as(f64, 1), down.pos(2));
+}
+
+fn dt(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) cs.Date {
+    return .{ .year = year, .month = month, .day = day, .hour = hour, .minute = minute, .second = second };
+}
+
+fn expectClock(expected: []const u8, it_in: cs.ClockTicks) !void {
+    var it = it_in;
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var first = true;
+    while (it.next()) |d| {
+        if (!first) try w.writeByte(' ');
+        first = false;
+        try w.print("{d}T{d:0>2}:{d:0>2}:{d:0>2}", .{ d.day, d.hour, d.minute, d.second });
+    }
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "clock step: the step nearest to span / want, a day or more is the date axis" {
+    const a = dt(2026, 3, 1, 0, 0, 0);
+    const cases = [_]struct { to: cs.Date, want: u32, step: ?cs.ClockStep }{
+        .{ .to = dt(2026, 3, 1, 0, 0, 4), .want = 10, .step = .{ .unit = .second, .every = 1 } },
+        .{ .to = dt(2026, 3, 1, 0, 1, 0), .want = 10, .step = .{ .unit = .second, .every = 5 } },
+        .{ .to = dt(2026, 3, 1, 0, 10, 0), .want = 10, .step = .{ .unit = .minute, .every = 1 } },
+        .{ .to = dt(2026, 3, 1, 1, 0, 0), .want = 4, .step = .{ .unit = .minute, .every = 15 } },
+        .{ .to = dt(2026, 3, 1, 12, 0, 0), .want = 4, .step = .{ .unit = .hour, .every = 3 } },
+        .{ .to = dt(2026, 3, 3, 0, 0, 0), .want = 4, .step = .{ .unit = .hour, .every = 12 } },
+        .{ .to = dt(2026, 3, 7, 0, 0, 0), .want = 4, .step = null },
+        // 12 h and a day: 17 h is nearer 12, 18 h nearer a day.
+        .{ .to = dt(2026, 3, 1, 16, 0, 0), .want = 1, .step = .{ .unit = .hour, .every = 12 } },
+        .{ .to = dt(2026, 3, 1, 18, 0, 0), .want = 1, .step = null },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c.step, try cs.clockStep(a, c.to, c.want, .second));
+        try testing.expectEqual(c.step, try cs.clockStep(c.to, a, c.want, .second));
+    }
+    try testing.expectEqual(@as(?cs.ClockStep, .{ .unit = .minute, .every = 1 }), try cs.clockStep(a, dt(2026, 3, 1, 0, 0, 10), 10, .minute));
+    try testing.expectEqual(@as(?cs.ClockStep, .{ .unit = .hour, .every = 1 }), try cs.clockStep(a, a, 0, .hour));
+    try testing.expectError(error.InvalidDate, cs.clockStep(dt(2026, 3, 1, 24, 0, 0), a, 4, .second));
+    try testing.expectError(error.InvalidDate, cs.clockStep(a, dt(2026, 3, 1, 0, 60, 0), 4, .second));
+    try testing.expectError(error.InvalidDate, cs.clockStep(a, dt(2026, 3, 1, 0, 0, 60), 4, .second));
+    try testing.expectError(error.InvalidDate, cs.clockStep(a, dt(2026, 2, 29, 0, 0, 0), 4, .second));
+}
+
+test "clock ticks: from midnight, both ends included, downwards too" {
+    const from = dt(2026, 3, 1, 22, 7, 0);
+    const to = dt(2026, 3, 2, 1, 0, 0);
+    const half: cs.ClockStep = .{ .unit = .minute, .every = 30 };
+    try expectClock("1T22:30:00 1T23:00:00 1T23:30:00 2T00:00:00 2T00:30:00 2T01:00:00", try cs.clockTicks(from, to, half));
+    try expectClock("2T01:00:00 2T00:30:00 2T00:00:00 1T23:30:00 1T23:00:00 1T22:30:00", try cs.clockTicks(to, from, half));
+    // A step that does not divide a day restarts at each midnight.
+    try expectClock("1T14:00:00 1T21:00:00 2T00:00:00 2T07:00:00 2T14:00:00", try cs.clockTicks(dt(2026, 3, 1, 8, 0, 0), dt(2026, 3, 2, 14, 0, 0), .{ .unit = .hour, .every = 7 }));
+    // A fraction past a tick leaves it out at the start and keeps it at the end.
+    var late = dt(2026, 3, 1, 10, 0, 0);
+    late.nanosecond = 1;
+    try expectClock("1T11:00:00", try cs.clockTicks(late, dt(2026, 3, 1, 11, 0, 0), .{ .unit = .hour, .every = 1 }));
+    try expectClock("1T10:00:00", try cs.clockTicks(dt(2026, 3, 1, 10, 0, 0), late, .{ .unit = .hour, .every = 0 }));
+    // None between two ticks.
+    try expectClock("", try cs.clockTicks(dt(2026, 3, 1, 10, 1, 0), dt(2026, 3, 1, 10, 2, 0), .{ .unit = .hour, .every = 1 }));
+    // Before 1970.
+    try expectClock("31T23:59:55 1T00:00:00", try cs.clockTicks(dt(1969, 12, 31, 23, 59, 55), dt(1970, 1, 1, 0, 0, 0), .{ .unit = .second, .every = 5 }));
+    const one: cs.ClockStep = .{ .unit = .second, .every = 1 };
+    try testing.expectEqual(cs.max_periods, (try cs.clockTicks(dt(2026, 1, 1, 0, 0, 0), dt(2026, 1, 1, 2, 46, 39), one)).count());
+    try testing.expectError(error.TooMany, cs.clockTicks(dt(2026, 1, 1, 0, 0, 0), dt(2026, 1, 1, 2, 46, 40), one));
+    try testing.expectError(error.InvalidDate, cs.clockTicks(dt(2026, 1, 1, 0, 0, 0), dt(2026, 13, 1, 0, 0, 0), one));
+}
+
+test "seconds: exact, with nanoseconds" {
+    var d = dt(1970, 1, 2, 0, 0, 1);
+    d.nanosecond = 500_000_000;
+    try expectDecimal("86401.5", try cs.seconds(d));
+    try expectDecimal("-1", try cs.seconds(dt(1969, 12, 31, 23, 59, 59)));
+    try testing.expectError(error.InvalidDate, cs.seconds(dt(1970, 1, 1, 0, 0, 61)));
+}
+
+fn expectLog(expected: []const u8, lo: []const u8, hi: []const u8, want: u32) !void {
+    const t2 = try cs.logTicks(dec(lo), dec(hi), want);
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (0..t2.count()) |i| {
+        if (i != 0) try w.writeByte(' ');
+        try w.print("{f}", .{t2.at(@intCast(i))});
+    }
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "log ticks: 1 to 9 of each decade, powers alone, or plain ticks" {
+    try expectLog("1 2 3 4 5 6 7 8 9 10", "1", "10", 10);
+    try expectLog("10 9 8 7 6 5 4 3 2 1", "10", "1", 10);
+    try expectLog("0.3 0.4 0.5 0.6 0.7 0.8 0.9 1 2 3 4 5 6 7 8 9 10 20 30", "0.25", "33", 10);
+    try expectLog("1 10 100 1000 10000 100000", "1", "100000", 5);
+    try expectLog("0.000001 0.0001 0.01 1 100 10000 1000000", "0.000001", "1000000", 6);
+    // Too narrow: plain ticks.
+    try expectLog("100 101 102 103 104 105 106 107 108 109 110", "100", "110", 10);
+    try expectLog("", "1", "10", 0);
+    try expectLog("5", "5", "5", 10);
+    try testing.expectError(error.NotPositive, cs.logTicks(.zero, dec("1"), 10));
+    try testing.expectError(error.NotPositive, cs.logTicks(dec("1"), dec("-1"), 10));
+    // The limits of a Decimal.
+    const all = try cs.logTicks(.{ .raw = 1 }, .{ .raw = std.math.maxInt(i128) }, 100);
+    try testing.expectEqual(@as(i128, 1), all.at(0).raw);
+    try testing.expectEqual(@as(u8, 12), all.places(0));
+    try testing.expectEqual(std.math.pow(i128, 10, 38), all.at(all.count() - 1).raw);
+    const few = try cs.logTicks(.{ .raw = 1 }, .{ .raw = std.math.maxInt(i128) }, 4);
+    try testing.expectEqual(@as(u8, 0), few.places(few.count() - 1));
+    try testing.expectEqual(all.at(all.count() - 1).raw, all.at(all.count() + 5).raw);
+}
+
+test "log ticks: places of each tick" {
+    const t2 = try cs.logTicks(dec("0.02"), dec("500"), 10);
+    try testing.expectEqual(@as(u8, 2), t2.places(0));
+    try testing.expectEqual(@as(u8, 0), t2.places(t2.count() - 1));
+}
+
+test "log scale: decades at equal distances, only above zero" {
+    const l: cs.Log = .{ .lo = dec("1"), .hi = dec("1000"), .from = 300, .to = 0 };
+    try testing.expectApproxEqAbs(@as(f64, 300), l.pos(dec("1")).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 200), l.pos(dec("10")).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0), l.pos(dec("1000")).?, 1e-9);
+    try testing.expectEqual(@as(?f64, null), l.pos(.zero));
+    try testing.expectEqual(@as(?f64, null), l.pos(dec("-1")));
+    try testing.expectEqual(@as(?f64, null), (cs.Log{ .lo = .zero, .hi = dec("1"), .from = 0, .to = 1 }).pos(dec("1")));
+    try testing.expectEqual(@as(f64, 0.5), (cs.Log{ .lo = dec("5"), .hi = dec("5"), .from = 0, .to = 1 }).pos(dec("5")).?);
+}
+
+fn vectorNumber(s: []const u8) !f64 {
+    return std.fmt.parseFloat(f64, s);
+}
+
+test "invert, rounded bands, time and log ticks are those of D3 (frozen vectors)" {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("d3_more_vectors.txt"), '\n');
+    var kinds: [4]usize = @splat(0);
+    while (lines.next()) |line| {
+        errdefer std.debug.print("case: {s}\n", .{line});
+        var parts = std.mem.splitScalar(u8, line[2..], ';');
+        var head = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        switch (line[0]) {
+            'I' => {
+                const lo = try vectorValue(head.next().?);
+                const hi = try vectorValue(head.next().?);
+                const from = try vectorNumber(head.next().?);
+                const to = try vectorNumber(head.next().?);
+                const clamp = head.next().?[0] == '1';
+                const x = try vectorNumber(head.next().?);
+                const d3 = try vectorNumber(parts.next().?);
+                const l: cs.Linear = .{ .lo = lo, .hi = hi, .from = from, .to = to };
+                const places: u8 = 4;
+                const got = try l.invert(x, .{ .places = places, .clamp = clamp });
+                // D3 does not round: ours is the nearest of four places.
+                try testing.expectApproxEqAbs(d3, got.toFloat(), 0.5e-4 + @abs(d3) * 1e-12);
+                try testing.expectEqual(@as(i128, 0), @rem(got.raw, 100_000_000));
+                kinds[0] += 1;
+            },
+            'B' => {
+                const n = try std.fmt.parseInt(usize, head.next().?, 10);
+                const from = try vectorNumber(head.next().?);
+                const to = try vectorNumber(head.next().?);
+                const inner = try vectorNumber(head.next().?);
+                const outer = try vectorNumber(head.next().?);
+                const b = cs.Band.initRound(n, from, to, inner, outer, try vectorNumber(head.next().?));
+                var size = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+                try testing.expectEqual(try vectorNumber(size.next().?), b.step);
+                try testing.expectEqual(try vectorNumber(size.next().?), b.width);
+                var starts = std.mem.tokenizeScalar(u8, parts.next() orelse "", ' ');
+                var i: usize = 0;
+                while (starts.next()) |v| : (i += 1) try testing.expectEqual(try vectorNumber(v), b.pos(i));
+                try testing.expectEqual(n, i);
+                kinds[1] += 1;
+            },
+            'T' => {
+                const a = try std.fmt.parseInt(i64, head.next().?, 10);
+                const b = try std.fmt.parseInt(i64, head.next().?, 10);
+                const want = try std.fmt.parseInt(u32, head.next().?, 10);
+                var expected = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+                const from = clockOf(a);
+                const to = clockOf(b);
+                if (try cs.clockStep(from, to, want, .second)) |step| {
+                    var it = try cs.clockTicks(from, to, step);
+                    while (expected.next()) |v| {
+                        const d = it.next() orelse return error.TestUnexpectedResult;
+                        try testing.expectEqual(try std.fmt.parseInt(i64, v, 10), (try cs.seconds(d)).trunc());
+                    }
+                    try testing.expectEqual(@as(?cs.Date, null), it.next());
+                    kinds[2] += 1;
+                } else {
+                    var before: ?i64 = null;
+                    while (expected.next()) |v| {
+                        const s = try std.fmt.parseInt(i64, v, 10);
+                        if (before) |p| try testing.expect(@abs(s - p) >= 86400);
+                        before = s;
+                    }
+                }
+            },
+            'L' => {
+                const lo = try vectorValue(head.next().?);
+                const hi = try vectorValue(head.next().?);
+                const t2 = try cs.logTicks(lo, hi, try std.fmt.parseInt(u32, head.next().?, 10));
+                var expected = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+                var i: u32 = 0;
+                while (expected.next()) |e| : (i += 1) {
+                    try testing.expect(i < t2.count());
+                    const d3 = try vectorNumber(e);
+                    try testing.expectApproxEqRel(d3, try number(t2.at(i)), 1e-12);
+                }
+                try testing.expectEqual(t2.count(), i);
+                kinds[3] += 1;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(@as(usize, 200), kinds[0]);
+    try testing.expectEqual(@as(usize, 300), kinds[1]);
+    try testing.expect(kinds[2] > 200);
+    try testing.expectEqual(@as(usize, 400), kinds[3]);
+}
+
+fn clockOf(s: i64) cs.Date {
+    var d = datefmt.epochDayToYmd(@divFloor(s, 86400));
+    const rest: u32 = @intCast(@mod(s, 86400));
+    d.hour = rest / 3600;
+    d.minute = rest / 60 % 60;
+    d.second = rest % 60;
+    return d;
 }

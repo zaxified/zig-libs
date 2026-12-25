@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! `zstd -b`: a port of libzstd 1.5.7's `programs/benchzstd.c` and
+//! `zstd -b`: a port of libzstd 1.6.0's `programs/benchzstd.c` and
 //! `benchfn.c` onto zig-libs' zstd module. The same measurement as the C
-//! command -- the input cut into `-B` blocks, each compressed by a reused
+//! command -- the input cut into `--split` chunks, each compressed by a reused
 //! context (`ZSTD_compress2`) and decompressed by a stream
 //! (`ZSTD_decompressStream`), timed in runs of about a second until `-i`
 //! seconds are spent, the fastest run kept -- and the same output, so the
@@ -25,7 +25,7 @@ pub const Mode = enum { both, decode_only };
 pub const Params = struct {
     mode: Mode = .both,
     nb_seconds: u32 = 3,
-    block_size: usize = 0,
+    chunk_size: usize = 0,
     target_cblock_size: u32 = 0,
     nb_workers: u32 = 0,
     additional_param: i32 = 0,
@@ -295,14 +295,17 @@ fn benchMem(env: fio.Env, src_in: []const u8, file_sizes: []const usize, level: 
                 disp.at(1, "Error {d} : {s} \n", .{ 32, "Decompressed size cannot be determined: cannot benchmark" });
                 return 32;
             };
-            total += d;
+            total = std.math.add(u64, total, d) catch {
+                disp.at(1, "Error {d} : {s} \n", .{ 32, "decompressed size is too large for local system" });
+                return 32;
+            };
             off += fs;
         }
         c_size = src.len;
         src_size = @intCast(total);
         ratio = @as(f64, @floatFromInt(src_size)) / @as(f64, @floatFromInt(c_size));
     }
-    const block_size: usize = (if (params.block_size >= 32 and params.mode != .decode_only) params.block_size else src_size) + @intFromBool(src_size == 0);
+    const chunk_size: usize = (if (params.chunk_size >= 32 and params.mode != .decode_only) params.chunk_size else src_size) + @intFromBool(src_size == 0);
 
     // the blocks: per file, cut to block_size (decode-only: one per file)
     var blocks: std.ArrayList(Block) = .empty;
@@ -312,9 +315,9 @@ fn benchMem(env: fio.Env, src_in: []const u8, file_sizes: []const usize, level: 
         var off: usize = 0;
         for (file_sizes) |fs| {
             var remaining = fs;
-            const nb: usize = if (params.mode == .decode_only) 1 else (remaining + block_size - 1) / block_size;
+            const nb: usize = if (params.mode == .decode_only) 1 else (remaining + chunk_size - 1) / chunk_size;
             for (0..nb) |_| {
-                const n = if (params.mode == .decode_only) remaining else @min(remaining, block_size);
+                const n = if (params.mode == .decode_only) remaining else @min(remaining, chunk_size);
                 blocks.append(gpa, .{ .src = src[off..][0..n], .c_room = &.{}, .res = &.{} }) catch fio.fatal(31, "allocation error : not enough memory", .{});
                 c_total += if (params.mode == .decode_only) n else zstd.compressBound(n);
                 off += n;
@@ -433,7 +436,7 @@ fn benchLevels(env: fio.Env, src: []const u8, file_sizes: []const usize, start: 
     }
     if (disp.level == 1 and params.additional_param == 0) {
         const out = disp.out();
-        out.print("bench {s} {s}: input {d} bytes, {d} seconds, {d} KB blocks\n", .{ "1.5.7", "", src.len, params.nb_seconds, params.block_size >> 10 }) catch {};
+        out.print("bench {s} {s}: input {d} bytes, {d} seconds, {d} KB chunks\n", .{ "1.6.0", "", src.len, params.nb_seconds, params.chunk_size >> 10 }) catch {};
         out.flush() catch {};
     }
     var level = start;
@@ -504,7 +507,7 @@ pub fn benchFiles(env: fio.Env, names: []const []const u8, dict_name: ?[]const u
 /// `BMK_syntheticTest`: lorem ipsum, or with a compressibility (`-P#`)
 /// datagen's data, of the block size or 10 MB.
 pub fn syntheticTest(env: fio.Env, compressibility: ?f64, start: i32, end: i32, cp: fio.CParams, params: *const Params) u8 {
-    const size: usize = if (params.block_size != 0) params.block_size else 10_000_000;
+    const size: usize = if (params.chunk_size != 0) params.chunk_size else 10_000_000;
     const src = env.gpa.alloc(u8, size) catch {
         disp.at(1, "allocation error : not enough memory \n", .{});
         return 16;

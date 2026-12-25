@@ -29,14 +29,18 @@ try t.rewind();                      // from the first row again
   workbook is copied byte for byte. A failed copy leaves the output empty.
 - **Text.** `sep=X`, the delimiter (one that splits a row into your `known_names` wins; your order of `delimiters`
   wins a tie: put `;` first where the decimal mark is a comma), titles above the table, a short footer, the header (by
-  `known_names`, else a first row without values, below titles alone in their lines), quoted line breaks.
+  `known_names`, else a first row without values, below titles alone in their lines), quoted line breaks. A header row
+  you give beyond the sample is read on to, up to `max_header_row` lines. A header one caption short of its records
+  gets an empty one in front (row names, as R and pandas read it), or at the end when every record ends in an
+  empty field; it is then a `guess` unless your names or `header` chose it.
 - **Workbooks.** The table may start anywhere; `row.at` is the sheet's row. Numbers keep their digits and number format;
   a day stored with a time is a `datetime`; error cells, formulas without a value and values that are not what the cell
   says are `bad`. A header may miss one caption; a day in it is its ISO date. 1904 workbooks are dated right.
   `merged_ranges` counts the merged ranges after the last row.
 - **Rows are only marked.** `place` (above, header, data), `hidden`, `total` (a `SUM`/`SUBTOTAL` over other rows and
   none of its own, or a row that starts with one of `total_captions`), `outside` (cells left of the table, and above it
-  cells too far right). Rows with nothing in them are passed over. `blank_rows` counts those the file writes out (`;;`,
+  cells too far right). A workbook's hidden columns are read like the others; `source.columnHidden(i)` says which.
+  Rows with nothing in them are passed over. `blank_rows` counts those the file writes out (`;;`,
   an empty row present in a sheet), not empty lines of a text or rows a sheet leaves out.
 - **Errors** are told apart (`NotATable`, `OldWorkbook`, `BinaryWorkbook`, `PasswordProtected`, `Damaged`,
   `LimitExceeded`), with row and column in `diagnostics`. A damaged workbook may show only at its end: commit nothing
@@ -44,8 +48,12 @@ try t.rewind();                      // from the first row again
 
 ## Not provided
 
-`.xls`, `.xlsb`, `.ods`, fixed-width text, delimiters of several bytes, locale reading of numbers and days in texts,
-hidden columns, writing.
+`.xls`, `.xlsb`, `.ods`, fixed-width text, delimiters of several bytes, locale reading of numbers and days in texts, writing.
+
+No option takes off the guard apostrophe of a CSV export (`csvsafe`): it cannot be told from what a person typed.
+`csvsafe` puts `'` before `=1+2` and leaves `'=1+2` as it is, so both arrive as `'=1+2`. A reader that knows the file
+was exported that way, and that no value of its own began with `'`, may cut the first byte of a text where
+`csvsafe.needsGuard(text[1..])` says so.
 
 ## Verify
 

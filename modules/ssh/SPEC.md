@@ -52,9 +52,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 | `streamlocal@openssh.com` (Unix-socket forwarding: `DialUnix`, `ListenUnix`; server side handed to the application) | `connection` (`openDirectStreamlocal`, `requestStreamlocalForward`), `serverconn` (`DirectStreamlocal`, `StreamlocalForward`, `forwardedStreamlocalExtra`) | done (2026-12-04; podman lane both roles) |
 | GSSAPI (`GSSAPIWithMICAuthMethod`, `ServerConfig.GSSAPIWithMICConfig`) | `gssapi` (the caller's GSS-API seam), `userauth.ClientMethod.gssapi_with_mic`, `userauth.AuthConfig.gssapi` | done (2026-12-04; both roles; Go with mock mechanisms both ways; live Kerberos not run, see Anchoring) |
 | `Insecure*` algorithms (DSA, CBC, 3DES, RC4, SHA-1 DH, `ssh-rsa`) as explicit opt-in | `transport.insecure_*`: `diffie-hellman-group1-sha1` / `-group14-sha1` / `-group-exchange-sha1`, `aes128/192/256-cbc`, `3des-cbc`, `hmac-sha1`, `hmac-sha1-96` (both roles), `ssh-rsa` host keys (client verifies) | done 2026-12-04; never default. DSA, RC4 (`arcfour*`) and server-side `ssh-rsa` omitted, reasons in *What is deliberately not done* |
-| SFTP | — | its own module (Go: `pkg/sftp`, not `x/crypto/ssh`), see Roadmap |
+| SFTP | — | its own module, [`sftp`](../sftp/README.md) (Go: `pkg/sftp`, not `x/crypto/ssh`) |
 
-**Where we are ahead:** against the Zig implementations whose READMEs we read: the ML-KEM-768/X25519 hybrid KEX plus curve25519, NIST ECDH P-256/P-384/P-521, DH group-exchange and DH group14/16, rsa-sha2 and P-256/P-384/P-521 host keys, ChaCha20-Poly1305 and AES-GCM ciphers, RFC 8308 `server-sig-algs`, server role included (misshod: one algorithm of each kind; sshz README states no algorithm list, so its algorithm set is unchecked) · **Where we are behind:** no SFTP, no X11 forwarding and no agent forwarding on the server side (the client forwards one), no server-side TCP/IP forwarding (the server owns no sockets by design), no DSA or RC4 (removed upstream; SHA-1/CBC/3DES legacy opt-ins exist, off by default), and server handlers that are one-shot callbacks (a "shell" served here is batch, not a pty driving a process) (see *What is deliberately not done* and *Backlog / deferred*); sshz advertises Dropbear/libssh interop besides.
+**Where we are ahead:** against the Zig implementations whose READMEs we read: the ML-KEM-768/X25519 hybrid KEX plus curve25519, NIST ECDH P-256/P-384/P-521, DH group-exchange and DH group14/16, rsa-sha2 and P-256/P-384/P-521 host keys, ChaCha20-Poly1305 and AES-GCM ciphers, RFC 8308 `server-sig-algs`, server role included (misshod: one algorithm of each kind; sshz README states no algorithm list, so its algorithm set is unchecked) · **Where we are behind:** no X11 forwarding and no agent forwarding on the server side (the client forwards one), no server-side TCP/IP forwarding (the server owns no sockets by design), no DSA or RC4 (removed upstream; SHA-1/CBC/3DES legacy opt-ins exist, off by default), and server handlers that are one-shot callbacks (a "shell" served here is batch, not a pty driving a process) (see *What is deliberately not done* and *Backlog / deferred*); sshz advertises Dropbear/libssh interop besides.
 
 ## Design & invariants
 
@@ -517,7 +517,7 @@ so the security properties below are in effect, not aspirational.
   its KEXINIT with SSH_MSG_UNIMPLEMENTED, as OpenSSH 10.6 does (`do_authentication2` resets the
   whole dispatch table to `dispatch_protocol_error`, KEXINIT included, so strict KEX, whose
   rule covers the initial exchange only, is not touched). A guessed key-exchange packet sent after
-  such a KEXINIT is still a protocol error here (OpenSSH answers that one UNIMPLEMENTED too). The
+  such a KEXINIT, like any KEX message before authentication, is answered UNIMPLEMENTED too. The
   server's own re-exchange at `rekey_limit_*` is not suppressed before authentication: a client that
   does not expect one there (OpenSSH's `ssh`) ends the connection; only a login that passes 1 GiB
   or 2^28 packets gets there. A client here whose own re-exchange is refused goes on under the
@@ -866,6 +866,13 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   refuses one outright. The client half is implemented.
 - The `CheckHostIP` second lookup by address (OpenSSH's default has been `no` since 8.5).
 
+## Failed negotiation
+
+A negotiation with no common algorithm closes the connection without
+SSH_MSG_DISCONNECT, as OpenSSH 10.2's `sshd` (measured 2026-12-25) and Go
+`x/crypto/ssh` v0.59 (read) do; RFC 4253 §7.1 asks for the disconnection, not
+for the message.
+
 ## Backlog / deferred
 
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
@@ -879,15 +886,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal,
   GSSAPI and the legacy opt-ins: all done 2026-12-04 (see the parity table). What remains of the
   phase is the Backlog row (agent key management and forwarding) and a live Kerberos run of `gssapi-with-mic` (Anchoring, named gap).
-- **SFTP client** (draft-ietf-secsh-filexfer-02 v3). File transfer is the other reason people use SSH from a
-  library (russh and libssh2 have it). Decided 2026-12-04: its own module (`sftp`) on top of this
-  module's `subsystem` channel, not part of `ssh`. Reasons: Go keeps it out of `x/crypto/ssh` too (it is
-  `github.com/pkg/sftp`), russh ships it as the separate crate `russh-sftp`; it is a file protocol with
-  its own packet grammar, versioning (v3 vs the later drafts) and file-system semantics that a
-  transport consumer (netconf, a git client) should not compile or audit; and it needs nothing from
-  `ssh` beyond a byte stream, which `subsystem` already gives. No sibling exists yet.
-  Effort: large. Fits the scope.
-  Size: weeks (a new module over `subsystem`, draft-02 v3 packets, OpenSSH sftp-server interop).
 - *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* ssh-agent key management (Design § ssh-agent key management), left: smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
   `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent that also gets `session-bind`.
 

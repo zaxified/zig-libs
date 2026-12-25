@@ -43,7 +43,7 @@ Try it:
   ./zig-out/bin/zstd -19 somefile          # -> somefile.zst
   ./zig-out/bin/zstd -d somefile.zst -o back
   ./zig-out/bin/zstd -l somefile.zst
-  ./smoke.sh                               # checks it against a real zstd 1.5.7, if installed
+  ./smoke.sh                               # checks it against a real zstd 1.6.0, if installed
 
 See README.md for what it does and does not do.
 MSG

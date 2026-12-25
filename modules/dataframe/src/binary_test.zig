@@ -740,6 +740,7 @@ fn strOps(a: std.mem.Allocator, x: *const Expr) ![]const Expr {
         .{ .count_regex = .{ .x = x, .pattern = "a" } },
         .{ .find_regex = .{ .x = x, .pattern = "a" } },
         .{ .replace_regex = .{ .x = x, .pattern = "a", .with = "b" } },
+        .{ .replace_expr = .{ .x = x, .pattern = x, .value = x } },
         .{ .split = .{ .x = x, .by = "a" } },
         .{ .split_regex = .{ .x = x, .pattern = "a" } },
         .{ .extract_all = .{ .x = x, .pattern = "a" } },

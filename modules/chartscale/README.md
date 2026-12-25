@@ -28,6 +28,24 @@ const step = try chartscale.dateStep(first_day, last_day, 6, .month);
 var it = try chartscale.dates(first_day, last_day, .month);
 while (it.next()) |day| if (try chartscale.labelled(day, .month, step)) label(day);
 
+// A position back to a value: to the places of the axis, held inside it.
+const v = try y.invert(mouse_y, .{ .places = axis.step.places(), .clamp = true });
+
+// Bars on whole pixels, what is left over shared half and half.
+const px = chartscale.Band.initRound(months, left, right, 0.2, 0.1, 0.5);
+
+// A logarithmic axis, ends above zero.
+const log_y: chartscale.Log = .{ .lo = low, .hi = high, .from = bottom, .to = top };
+const marks = try chartscale.logTicks(low, high, 10);
+for (0..marks.count()) |i| line(log_y.pos(marks.at(@intCast(i))).?, marks.places(@intCast(i)));
+
+// Hours and minutes. Null: the range asks for days (`dateStep`).
+if (try chartscale.clockStep(start, end, 6, .minute)) |every| {
+    var clock = try chartscale.clockTicks(start, end, every);
+    const x_of: chartscale.Linear = .{ .lo = try chartscale.seconds(start), .hi = try chartscale.seconds(end), .from = left, .to = right };
+    while (clock.next()) |at| mark(x_of.pos(try chartscale.seconds(at)), at.hour, at.minute);
+}
+
 try chartscale.stack(values_of_one_category, parts); // positive up, negative down
 try chartscale.shares(values, percents, 1);          // add up to exactly 100
 ```
@@ -37,7 +55,10 @@ try chartscale.shares(values, percents, 1);          // add up to exactly 100
 - Ends given upside down give the same ticks from the top down. Equal ends give that one value; `want` 0 gives none.
 - `nice` with `want` 1 around zero has no step that stays; it gives the first widening (-1..1 → -2..2), D3 the ends as
   they were.
-- A date is a `datefmt.DateParts` (only year, month and day are read), years 1..9999. Weeks start on Monday.
+- A date is a `datefmt.DateParts` (year, month and day; the clock functions also read the time), years 1..9999.
+  Weeks start on Monday.
+- Times are your own clock, without a time zone. Daylight saving is yours: on a change of clocks an hour is missing
+  or repeated, and the ticks do not know.
 
 ## Verify
 

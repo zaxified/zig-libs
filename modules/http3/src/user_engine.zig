@@ -163,6 +163,7 @@ pub const Engine = struct {
         errdefer gpa.free(e.apps);
         const s = &e.config.streams;
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
+        s.max_streams_uni = n.max_streams_uni;
         s.max_stream_window = n.max_stream_window;
         s.stream_data_bidi_remote = @min(s.stream_data_bidi_remote, n.max_stream_window);
         s.max_data_window = n.max_connection_window;

@@ -174,6 +174,9 @@ flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRAC
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
 
+A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
+needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
+
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 
@@ -231,8 +234,10 @@ several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 `scripts/modtest http3`; `HTTP3_FUZZ=10000 scripts/modtest http3 -Doptimize=ReleaseSafe` for the fuzz
 driver (harnesses `http3-toy`, `http3-session`, `http3-server`); `zig build interop-http3` for clients of others
-(quic-go, ngtcp2 with nghttp3; [`tools/interop.zig`](tools/interop.zig) says what it needs), and
-`zig build interop-http3-client` for their servers ([`tools/interop_client.zig`](tools/interop_client.zig)).
+(quic-go, ngtcp2 with nghttp3, curl with quiche; [`tools/interop.zig`](tools/interop.zig) says what it needs),
+`zig build interop-http3-client` for their servers (quic-go, ngtcp2, nginx, Caddy;
+[`tools/interop_client.zig`](tools/interop_client.zig)), and `zig build interop-h3spec` for the conformance cases of
+h3spec ([`tools/h3spec.zig`](tools/h3spec.zig)).
 
 Provenance: original work, written from RFC 9114 and RFC 9000, and for the kernel's manners from the public
 description of its socket interface; no source of it was read. The test vectors in

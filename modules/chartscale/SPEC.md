@@ -35,15 +35,14 @@ Surveyed 2026-12-23 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 Zig: `std` has nothing of the kind; no maintained Zig library for axis ticks was found (a search, not a proof).
 
 **Where we are ahead:** ticks and ends are exact decimals (no `0.30000000000000004`, no end moved a step by rounding),
-no allocation, and percent shares that add up to exactly 100. **Where we are behind:** no logarithmic scale, no position
-back to a value, no axis finer than a day, no rounding of bands to whole pixels (→ Backlog; the last three are cheap,
-the log scale is not).
+no allocation, and percent shares that add up to exactly 100. **Where we are behind:** no power, symlog or colour scales, no
+time below a second, no `nice` or `invert` of a logarithmic scale.
 
 ## What this module is, and what it is not
 
 The numbers a chart needs before anything is drawn. **Never:** colours, legends, text and its fitting, drawing commands,
-reading data. **Not now:** logarithmic axes; axes of hours and minutes (nothing finer than a day); a band scale that
-rounds to whole pixels (the caller rounds).
+reading data. **Not now:** logarithms of a base other than 10, and of negative values; time steps below a second;
+time zones (the times are the caller's own clock).
 
 ## Rules and where they differ from D3
 
@@ -67,9 +66,27 @@ rounds to whole pixels (the caller rounds).
 - **Shares** are not D3's `expand` (which divides by a signed sum): negative values are `error.Negative`, rounding is by
   largest remainder so that the parts add up to exactly 100.
 
+- **`invert`** is d3's `linear.invert` with a rounding D3 does not have: half away from zero, to the places of the
+  scale's ten ticks or those asked for. The position is a float, so the only rounding before the last is that of
+  `(x - from) / (to - from)`; the value is computed from it in integers. Equal ends give `lo`, a scale of no length
+  the middle of the ends (D3's answers). Not clamped unless asked, as D3.
+- **`initRound`** is d3 `rangeRound`: the step is rounded down, the first edge and the width to the nearest whole
+  number (not down), and `alignment` shares what is left over.
+- **Logarithmic ticks** are d3 `scaleLog().ticks` with base 10, in exact decimals. The position is a float. Past
+  `want` decades the step between powers of ten is chosen by the span of the float logarithms, as D3; which tick
+  values come out is exact. Under `want` decades the ticks are 1 to 9 of each, or the ticks of a plain axis when that
+  finds fewer than half of `want`.
+- **Time steps** are d3-time's below a day: 1, 5, 15, 30 s and min, 1, 3, 6, 12 h, chosen by the nearer ratio; a day
+  or more is `dateStep`'s (null). Times are a clock without zone (`datefmt.DateParts`), so a change of daylight saving
+  is the caller's: an hour may be missing or repeated on their clock and the ticks do not know. Below a second D3
+  takes milliseconds; here the step stays 1 s. `clockTicks` counts multiples from midnight.
+
 ## Limits and refusals
 
-`max_want` 1000; `max_periods` 10,000; years 1..9999 (`error.InvalidDate`). No allocation.
+`max_want` 1000; `max_periods` 10,000 (also the ticks of `clockTicks`, `error.TooMany`); years 1..9999 and a time
+within 23:59:59 (`error.InvalidDate`); `logTicks` refuses an end of zero or less (`error.NotPositive`); `invert`
+refuses a position that is not a number (`error.NotFinite`) and a value outside a `Decimal` (`error.Overflow`).
+No allocation.
 
 ## Anchoring
 
@@ -82,9 +99,11 @@ decimal texts. Of the date cases those of single days and of weeks are adapted a
 ## Verification
 
 `scripts/modtest chartscale`: the ported D3 cases (`src/tests.zig`), D3's own answers for 600 random ranges
-(`src/d3_vectors.txt`, made by `tools/d3_vectors.mjs`), properties over 20,000 random ranges and 3,000 random share
-lists, the limits of a `Decimal` and of the calendar, and six fuzz harnesses (`src/fuzz_test.zig`, `CHARTSCALE_FUZZ`:
-axis, shares, stack, dates, places, hand-made structs) that also run over 300 fixed seeds each.
+(`src/d3_vectors.txt`, made by `tools/d3_vectors.mjs`), D3's answers for 1200 cases of `invert`, `rangeRound`, time and
+log ticks (`src/d3_more_vectors.txt`; d3-scale 4.0.2, d3-time 3.1.1), properties over 20,000 random ranges and 3,000 random share
+lists, the limits of a `Decimal` and of the calendar, and ten fuzz harnesses (`src/fuzz_test.zig`, `CHARTSCALE_FUZZ`:
+axis, shares, stack, dates, places, hand-made structs, invert, rounded
+bands, time ticks, log ticks) that also run over 300 fixed seeds each.
 
 **Mutation 2026-12-23:** whole module, 113 mutants in `src/root.zig`, 98 killed, 15 equivalent (the same step for
 both comparisons at an impossible or harmless equality, cost-only paths, checks another check covers), 0 open.
@@ -94,10 +113,6 @@ both comparisons at an impossible or harmless equality, cost-only paths, checks 
 
 ## Backlog / deferred
 
-- A position back to a value (`Linear.invert`, D3 `invert`): every equivalent has it; needs a decision on how a float
-  is rounded to a `Decimal` (to the places of a step, probably).
-- A logarithmic scale with its ticks: every equivalent has it; a module part of its own on exact decimals.
-- Band positions rounded to whole pixels (D3 `rangeRound`): the caller rounds today.
-- Time axes finer than a day (hours, minutes).
+- `Log.invert` and nice ends of a logarithmic scale (D3 has both).
 - `shares` searches for its cut with 256-bit remainders, so its cost grows with the number of parts times about 100;
   fine for the series of a chart, worth a selection pass if somebody shares out thousands.

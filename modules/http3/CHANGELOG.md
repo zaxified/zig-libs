@@ -13,6 +13,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   release yet): it needs `keepAlive(on)`.
 - **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): `trust = .insecure` takes a certificate of any name, as it
   says; it still compared the name. Such a connection leaves no ticket behind.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** a test of `Client` froze its scripted server before that one was
+  done with the connection before, and then waited for ever; the harness counts the connections it has forgotten.
+- **2026-12-25** — **BEHAVIOURAL** (`Client`, not in a release yet): a server may have 8 unidirectional streams open
+  at once instead of 3, room for streams of reserved and extension types (RFC 9114 section 6.2).
+- **2026-12-25** — **Fix** (`Client`, not in a release yet): `Response.trailer` could answer null for a trailer that
+  was on its way, when the answer declared its length: the body ends with the last octet of that length, the
+  trailers come behind it. It now waits for the end of the stream, at most `body_read_timeout_ms` and once for a
+  response; with no such limit (the default) as long as the connection lives.
+- **2026-12-25** — **ADDED, BEHAVIOURAL** (`Server`): a client may have 8 unidirectional streams open at once instead
+  of 3, settable as `serve.Options.connections.max_streams_uni` (under 3: `InvalidOptions`). Room for streams of
+  reserved and extension types (RFC 9114 section 6.2).
 - **2026-12-25** — **ADDED:** `Client`: HTTP/3 behind `http.Client` (`Client.roundTripper` for its `Options.round_tripper`),
   one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
   by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only
