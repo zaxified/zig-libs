@@ -55,7 +55,7 @@ otherwise than practice:
   (`PROTOCOL` 4.2: "Clients MUST check the version number").
 - **Fields that are not there**: a STATUS without its two strings is read as if
   they were empty, since servers of versions before 3 leave them out. Octets
-  behind the last field are not accepted.
+  behind the last field are ignored, as OpenSSH does.
 - **`limits@openssh.com`** is asked once after the greeting. Zero is "no limit"
   there and leaves our own; chunks are never larger than what fits
   `max_packet`.
