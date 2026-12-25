@@ -510,6 +510,28 @@ fn childFixture(dir: [*:0]const u8) !void {
     try tmpfs("fx-under", "d");
     try tmpfs("fx-over", "d");
 
+    // Space, backslash, tab and newline, which the file writes as octal escapes:
+    // in a mount point, in the root of a bind mount and in a source.
+    const odd = "s p\\a\tb\nc";
+    const odd_source = "so ur\\ce\ttab\nnl";
+    try ok(linux.mkdir(odd, 0o700));
+    try tmpfs(odd_source, odd);
+    try ok(linux.mkdir("b/" ++ odd, 0o700));
+    try ok(linux.mkdir("odd-bind", 0o700));
+    try ok(linux.mount("b/" ++ odd, "odd-bind", null, linux.MS.BIND, 0));
+    // An overlay whose lower directories have a space and a comma, which stand
+    // escaped in the super options. Not every namespace may mount one.
+    for ([_][*:0]const u8{ "low er", "com,ma", "merged" }) |name| try ok(linux.mkdir(name, 0o700));
+    const data: [*:0]const u8 = "lowerdir=low er:com\\,ma";
+    const overlay = linux.errno(linux.mount("fx-ov", "merged", "overlay", 0, @intFromPtr(data))) == .SUCCESS;
+    if (overlay) {
+        _ = try compare(gpa, io, "merged");
+        const e = (try fromTable(gpa, io, "merged")) orelse return error.NoAnswer;
+        defer e.free(gpa);
+        if (std.mem.find(u8, e.super_options, "low\\040er") == null or
+            std.mem.find(u8, e.super_options, "\\054ma") == null) return error.WrongOptions;
+    }
+
     const Case = struct { path: []const u8, source: []const u8, root: []const u8 };
     for ([_]Case{
         .{ .path = "a", .source = "fx-a", .root = "/" },
@@ -517,6 +539,8 @@ fn childFixture(dir: [*:0]const u8) !void {
         .{ .path = "a/link/..", .source = "fx-b", .root = "/" },
         .{ .path = "c", .source = "fx-b", .root = "/inside" }, // a bind mount
         .{ .path = "d", .source = "fx-over", .root = "/" }, // two mounts on one directory
+        .{ .path = odd, .source = odd_source, .root = "/" },
+        .{ .path = "odd-bind", .source = "fx-b", .root = "/" ++ odd },
     }) |case| {
         // Where there is no statmount the fallback alone is checked.
         _ = try compare(gpa, io, case.path);

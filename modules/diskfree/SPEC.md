@@ -304,6 +304,14 @@ kernel time only, no parsing):
 A `listmount` backend for the whole table would be 1.6-1.9 times slower than
 reading the file, so it was not built.
 
+**Escapes** (measured, Linux 7.3): `statmount` returns the root, mount point
+and source as they are (space, tab, newline and backslash unescaped), which is
+what our parser makes of the file, and returns the filesystem's options escaped
+exactly as the file writes them (`\040`, `\054`, `\134`), which the parser
+leaves raw. So no string is rewritten. The test mounts such names (mount point,
+bind root, source, and an overlay where the namespace allows one) and requires
+one answer.
+
 **Checked** against the file on this kernel: every mount of the running host,
 and in a private user and mount namespace (made by the test itself) a symlink
 into another mount, a bind mount of a subdirectory and two mounts stacked on
