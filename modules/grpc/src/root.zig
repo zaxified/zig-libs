@@ -364,6 +364,7 @@ test {
     _ = server_mod;
     _ = health_mod;
     _ = retry_mod;
+    _ = client_mod;
     _ = target_mod;
     _ = @import("client_test.zig");
     _ = @import("server_options_test.zig");

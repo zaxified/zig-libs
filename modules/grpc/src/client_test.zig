@@ -69,6 +69,8 @@ const Fake = struct {
     listener: Io.net.Server = undefined,
     /// One for each request, in the order they come; then `ok`.
     script: []const Action = &.{},
+    /// Requests for this method are held, whatever the script has.
+    held_path: ?[]const u8 = null,
     settings: h2.Settings = .{},
     /// Connections closed right behind the server's SETTINGS.
     turn_away: u32 = 0,
@@ -160,7 +162,8 @@ const Fake = struct {
 
     fn accept(f: *Fake) Io.Cancelable!void {
         const i = f.io();
-        while (true) {
+        // `flush` may have used the cancelation of `stop` up.
+        while (!f.stopping.load(.acquire)) {
             const stream = f.listener.accept(i) catch return;
             const l = gpa.create(Link) catch return;
             f.lock();
@@ -196,7 +199,7 @@ const Fake = struct {
         var r = l.stream.reader(f.io(), &buf);
         var events: std.ArrayList(h2.Event) = .empty;
         defer events.deinit(gpa);
-        while (true) {
+        while (!f.stopping.load(.acquire)) { // as in `accept`
             while (f.deaf and l.index < f.deaf_links and f.requests() != 0) {
                 if (f.stopping.load(.acquire)) return;
                 sleepMs(f.io(), 5);
@@ -243,6 +246,9 @@ const Fake = struct {
                 });
                 const s = &f.seen.items[n];
                 for (hd.headers.fields) |fl| {
+                    if (f.held_path) |held| if (std.mem.eql(u8, fl.name, ":path") and std.mem.eql(u8, fl.value, held)) {
+                        s.action = .hold;
+                    };
                     if (std.mem.eql(u8, fl.name, ":authority")) @memcpy(s.authority[0..fl.value.len], fl.value);
                     if (std.mem.eql(u8, fl.name, "grpc-previous-rpc-attempts"))
                         s.previous = try std.fmt.parseInt(u32, fl.value, 10);
@@ -822,6 +828,31 @@ test "client: close lets a running call end in its grace, and ends it after" {
     }
 }
 
+test "client: a call the server refuses while the client closes was canceled" {
+    for ([_]Action{ .refuse, .{ .rst = .refused_stream } }) |how| {
+        var f: Fake = .{ .script = &.{.hold} };
+        try f.start();
+        defer f.stop();
+        var s: Side = undefined;
+        try s.to(&.{f.address}, .{});
+        {
+            errdefer s.stop() catch {};
+            var call: Task = .{ .side = &s };
+            try call.begin();
+            var open = true;
+            errdefer if (open) call.cancel() catch {};
+            try eventually(s.io(), &f, Fake.sawOne);
+            var closing = try s.io().concurrent(Client.close, .{ s.client, patience_ms });
+            defer closing.await(s.io());
+            try eventually(s.io(), &s, isShut);
+            f.answer(0, how);
+            open = false;
+            try testing.expectError(error.Cancelled, call.end());
+        }
+        try s.stop();
+    }
+}
+
 // ── addresses ───────────────────────────────────────────────────────────────
 
 test "client: round_robin goes around the addresses, and around a dead one" {
@@ -1086,7 +1117,9 @@ test "client: a repeated call brings everything that was sent, whoever finds the
 }
 
 test "client: the service config sets the deadline, the wait and the limits of its method" {
-    var f: Fake = .{ .script = &.{.hold} };
+    // Not by the script: the time may be over before the call is on the wire,
+    // and the next one, which has no deadline, would be held in its place.
+    var f: Fake = .{ .held_path = "/s.S/M" };
     try f.start();
     defer f.stop();
     var s: Side = undefined;
@@ -1892,9 +1925,11 @@ test "client: calls on many threads, and close(0) in the middle of them" {
         odd: std.atomic.Value(u32) = .init(0),
         fn run(k: *@This(), side: *Side) void {
             while (true) {
-                side.echo("in turn", .{}) catch |err| {
+                var why: grpc.Failure = .{};
+                defer why.deinit(gpa);
+                side.echo("in turn", .{ .failure = &why }) catch |err| {
                     if (err != error.Cancelled) {
-                        std.debug.print("a call ended with {t}\n", .{err});
+                        std.debug.print("a call ended with {t}: {s}\n", .{ err, why.message });
                         _ = k.odd.fetchAdd(1, .monotonic);
                     }
                     return;
