@@ -1143,13 +1143,9 @@ fn Splice(comptime Back: type) type {
     };
 }
 
-/// A `Sec-WebSocket-Key` as RFC 6455 §4.1 has it: 16 octets in base64.
 fn validKey(value: ?[]const u8) ?*const [24]u8 {
     const key = value orelse return null;
-    if (key.len != 24) return null;
-    var out: [16]u8 = undefined;
-    std.base64.standard.Decoder.decode(&out, key) catch return null;
-    return key[0..24];
+    return if (h1.isWebSocketKey(key)) key[0..24] else null;
 }
 
 /// Whether the outbound request asks for the server as a whole.
@@ -3924,6 +3920,9 @@ test "proxy h2: a WebSocket to a backend that does not offer the extended CONNEC
         .{ .key = "", .status = 400 },
         .{ .key = "Sec-WebSocket-Key: short\r\n", .status = 400 },
         .{ .key = "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n", .status = 400 },
+        // 24 characters too, but of 18 and of 17 octets.
+        .{ .key = "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAAA\r\n", .status = 400 },
+        .{ .key = "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAA=\r\n", .status = 400 },
     }) |c| {
         const gpa = testing.allocator;
         var threaded = std.Io.Threaded.init(gpa, .{});

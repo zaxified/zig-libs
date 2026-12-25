@@ -449,6 +449,16 @@ fn findHeaderBySplit(block: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+test "a WebSocket key is 16 octets in base64, whatever else has 24 characters" {
+    try testing.expect(isWebSocketKey("dGhlIHNhbXBsZSBub25jZQ=="));
+    for ([_][]const u8{
+        "", "dGhlIHNhbXBsZSBub25jZQ", "dGhlIHNhbXBsZSBub25jZQ===", // the length
+        "AAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAA=", // 18 and 17 octets
+        "!!!!!!!!!!!!!!!!!!!!!!==", "AAAAAAAAAAAAAAAAAAAAAB==",
+        "========================",
+    }) |key| try testing.expect(!isWebSocketKey(key));
+}
+
 test "findHeader agrees with the split-per-line form on random blocks of every length 0..300" {
     var prng: std.Random.DefaultPrng = .init(0x4ead);
     const rnd = prng.random();
@@ -764,6 +774,18 @@ pub const RequestHead = struct {
         return iterateHeaderBlock(h.header_block);
     }
 };
+
+/// A `Sec-WebSocket-Key` as RFC 6455 §4.2.1 has it: 16 octets in base64.
+pub fn isWebSocketKey(key: []const u8) bool {
+    if (key.len != 24) return false;
+    // 24 characters without `==` are 17 or 18 octets, more than `out` takes, and
+    // `decode` does not look. The key is from the peer.
+    const decoder = std.base64.standard.Decoder;
+    if ((decoder.calcSizeForSlice(key) catch return false) != 16) return false;
+    var out: [16]u8 = undefined;
+    decoder.decode(&out, key) catch return false;
+    return true;
+}
 
 /// RFC 7230 token characters (method names, header names).
 pub fn isTchar(c: u8) bool {
