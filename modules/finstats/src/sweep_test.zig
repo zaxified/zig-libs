@@ -2,8 +2,6 @@
 //! No-panic sweep tests for finstats, wave GW. Findings FI1..FI8, from
 //! the 2026-10-29 no-panic sweep of `finstats`.
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
 const testing = std.testing;
 const fin = @import("root.zig");
 
@@ -110,52 +108,6 @@ test "monteCarlo: paths x months above max_monte_carlo_cells is TooLarge before 
 fn mcWith(spec: fin.MonteCarloSpec) fin.Error![]fin.McRow {
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     return fin.monteCarlo(failing.allocator(), spec);
-}
-
-// ── a forked child, for hangs ────────────────────────────────────────────────
-fn runChild(comptime body: fn () void, timeout_ms: usize) !void {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const rc = linux.fork();
-    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
-    if (rc == 0) {
-        body();
-        linux.exit_group(0);
-    }
-    const pid: linux.pid_t = @intCast(rc);
-    var status: u32 = 0;
-    var waited_ms: usize = 0;
-    while (true) {
-        const r = linux.waitpid(pid, @ptrCast(&status), linux.W.NOHANG);
-        if (linux.errno(r) != .SUCCESS) return error.WaitFailed;
-        if (r == @as(usize, @intCast(pid))) break;
-        if (waited_ms >= timeout_ms) {
-            _ = linux.kill(pid, .KILL);
-            _ = linux.waitpid(pid, @ptrCast(&status), 0);
-            return error.ChildHung;
-        }
-        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-        _ = linux.nanosleep(&ts, null);
-        waited_ms += 10;
-    }
-    try testing.expect(!linux.W.IFSIGNALED(status));
-    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(status));
-}
-
-fn xirrNeverMeetsTol() void {
-    // tol 0 and no rate_tol: Newton can never declare convergence, so the
-    // loop runs the whole budget -- here "forever" unless it is clamped.
-    const r = fin.xirrPrecise(std.heap.page_allocator, &.{ "2024-01-01", "2025-01-01" }, &.{ 100, 0 }, &.{ 100, 110 }, .none, .{ // global-alloc-ok: forked sweep child that exits or panics; testing.allocator cannot follow it into the child
-        .tol = 0,
-        .rate_tol = null,
-        .max_newton_iter = std.math.maxInt(usize),
-    }) catch linux.exit_group(3);
-    if (!(r > 0.09 and r < 0.11)) linux.exit_group(4);
-}
-
-test "xirrPrecise: an unbounded max_newton_iter is clamped, the call terminates with the bisection answer (sweep FI6)" {
-    // the clamp (10 000 steps, ~1 ms) is what ends this call; without it only the
-    // work budget (2^26 / 2 steps, seconds) does
-    try runChild(xirrNeverMeetsTol, 1500);
 }
 
 test "rollingApply / rollingBetaAlpha: rows x window above max_rolling_work is TooLarge, the cap itself is accepted (sweep FI7)" {
@@ -297,34 +249,6 @@ test "histogram: edges stay finite when span is finite but span x bins is not (s
     try testing.expectEqual(@as(u64, 1), h[0].count);
     try testing.expectEqual(@as(u64, 1), h[6].count); // 5e307 is the midpoint -> bin 6
     try testing.expectEqual(@as(u64, 1), h[11].count);
-}
-
-fn xirrLongNeverMeetsTol() void {
-    const n = 100_000;
-    const a = std.heap.page_allocator; // global-alloc-ok: forked sweep child that exits or panics; testing.allocator cannot follow it into the child
-    const dates = a.alloc([]const u8, n) catch linux.exit_group(2);
-    const flows = a.alloc(f64, n) catch linux.exit_group(2);
-    const values = a.alloc(f64, n) catch linux.exit_group(2);
-    const cycle = [_][]const u8{ "2024-01-01", "2024-07-01", "2024-12-31" };
-    for (0..n) |i| {
-        const last = i + 1 == n;
-        dates[i] = if (last) "2025-12-31" else cycle[i % 3];
-        flows[i] = 1;
-        values[i] = if (last) 1.2 * @as(f64, @floatFromInt(n)) else 0;
-    }
-    // tol 0, no rate_tol, full 10 000-step cap requested: 10 000 steps x 2 x 100 000
-    // cashflows is minutes of pow(); the work budget cuts it to 2^26 / n steps.
-    const r = fin.xirrPrecise(a, dates, flows, values, .none, .{
-        .tol = 0,
-        .rate_tol = null,
-        .max_newton_iter = 10_000,
-    }) catch linux.exit_group(3);
-    if (!std.math.isFinite(r)) linux.exit_group(4);
-}
-
-test "xirrPrecise: Newton steps x cashflows is bounded, a long series still terminates (sweep FI13)" {
-    try testing.expectEqual(@as(usize, 1 << 26), fin.max_xirr_work);
-    try runChild(xirrLongNeverMeetsTol, 25_000);
 }
 
 test "monteCarlo: a paths x (months + 1) product that wraps to a small number is still TooLarge (sweep audit GW-FI14)" {

@@ -511,11 +511,15 @@ test "hand-built frames whose storage disagrees with the declared width never pa
         v.seen.deinit(testing.allocator);
     }
     var total: usize = 0;
+    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
     for (widths) |ty| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        for ([_]usize{ 5, 130 }) |n| {
+        // 130 rows is a third bitmap word: the two ends of the integer widths and
+        // the float; every width with DATAFRAME_FUZZ set.
+        const long = full or ty == .int8 or ty == .uint64 or ty == .float32;
+        for (@as([]const usize, if (long) &.{ 5, 130 } else &.{5})) |n| {
             const storages = try hostileStorages(a, ty, n);
             for (storages) |sd| {
                 const f = try hand(a, ty, sd, n);
@@ -584,7 +588,9 @@ test "2^18 rows of all-max and all-min cells through the aggregates and cumulati
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const n = 1 << 18;
+    // No accumulator of these widths needs more rows to leave its type; 2^18 with
+    // DATAFRAME_FUZZ set.
+    const n: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 1 << 18 else 1 << 16;
     const ks = try a.alloc(i64, n);
     for (ks, 0..) |*k, i| k.* = @intCast(i & 1);
     var v: Viol = .{ .a = testing.allocator };

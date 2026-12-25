@@ -594,7 +594,10 @@ test "golden interop: a truncated or corrupted capture is a typed error, never a
                 }
             } else |_| {}
         }
-        // Every single-byte 0xff flip.
+        // Every single-byte 0xff flip. One key for all of them: deriving it
+        // hashes 1 MiB.
+        var key_buf: [usm.max_key_len]u8 = undefined;
+        const key: []const u8 = if (case.auth) |proto| try usm.passwordToKey(proto, password, &engine_id, &key_buf) else &.{};
         var mut: [512]u8 = undefined;
         for (0..dg.len) |i| {
             @memcpy(mut[0..dg.len], dg);
@@ -602,8 +605,6 @@ test "golden interop: a truncated or corrupted capture is a typed error, never a
             if (v3.decode(mut[0..dg.len])) |m| {
                 if (usm.parse(m.security_parameters)) |sp| {
                     if (case.auth) |proto| {
-                        var key_buf: [usm.max_key_len]u8 = undefined;
-                        const key = try usm.passwordToKey(proto, password, &engine_id, &key_buf);
                         // Negative control: the whole message is authenticated,
                         // so NO single-byte corruption may ever authenticate.
                         // Rejection may be AuthenticationFailed or a typed parse

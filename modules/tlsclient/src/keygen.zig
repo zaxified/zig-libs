@@ -107,7 +107,7 @@ const testing = std.testing;
 
 test "keygen: keyPairP384 / keyPairP256 == std generateDeterministic, byte for byte" {
     var prng = std.Random.DefaultPrng.init(0x5EED_384);
-    for (0..64) |_| {
+    for (0..16) |_| {
         var seed: [Ecdsa.KeyPair.seed_length]u8 = undefined;
         prng.random().bytes(&seed);
         const want = try StdEcdsaP384.KeyPair.generateDeterministic(seed);

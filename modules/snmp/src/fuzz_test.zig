@@ -548,8 +548,10 @@ test "fuzz driver: SNMP_FUZZ (v3 reply)" {
     try fuzz_driver.run(fuzzV3Reply, .{ .prefix = "SNMP_FUZZ", .name = "snmp-v3-reply", .scale = 64 });
 }
 
-test "fuzz harness: v3 reply, 500 seeds, reaches every outcome" {
-    try ReplyMark.reach(fuzzV3Reply, "snmp-v3-reply", 500);
+test "fuzz harness: v3 reply, 120 seeds, reaches every outcome" {
+    // Each authenticated seed derives its keys several times (1 MiB of hashing
+    // each): longer runs are SNMP_FUZZ, the driver above.
+    try ReplyMark.reach(fuzzV3Reply, "snmp-v3-reply", 120);
 }
 
 // ── snmp-v3-notify ──────────────────────────────────────────────────────────

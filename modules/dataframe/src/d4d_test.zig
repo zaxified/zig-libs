@@ -372,7 +372,8 @@ test "d4d join: unique build keys take the one-pass pairs and equal the cell pat
     const on_cols = [_][]const u8{ "g", "g2", "gt", "gf", "i", "fi", "t", "f" };
     const hows = [_]df.JoinHow{ .inner, .left, .left, .inner, .right, .full, .semi, .anti };
     var trial: usize = 0;
-    while (trial < 600) : (trial += 1) {
+    const trials: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 600 else 200;
+    while (trial < trials) : (trial += 1) {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();

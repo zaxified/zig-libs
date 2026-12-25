@@ -291,7 +291,11 @@ test "sweep: extract_many and find_many over hostile patterns and texts return, 
     for (ten_k, 0..) |*p, i| p.* = if (i % 3 == 0) "a" else if (i % 3 == 1) "\xc3" else "ab";
     const sets = [_][]const []const u8{ &.{}, &.{"a"}, &.{ "a", "aa", "aaa" }, &.{rep('x', 300)}, &.{ "\xff", "\xc3", "\xa9" }, &.{ "é", "É" }, ten_k };
     const flags = [_]Opts{ .{}, .{ .fold = true }, .{ .overlapping = true }, .{ .leftmost = true }, .{ .fold = true, .overlapping = true } };
-    for (texts) |t| for (sets) |ps| for (flags) |o| for ([_]bool{ false, true }) |offs| {
+    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
+    for (texts, 0..) |t, ti| for (sets) |ps| for (flags) |o| for ([_]bool{ false, true }) |offs| {
+        // Compiling 10 000 patterns is the cost: they meet the empty, a matching
+        // and the long text (every text with DATAFRAME_FUZZ set).
+        if (!full and ps.len == ten_k.len and ti != 0 and ti != 2 and ti != texts.len - 1) continue;
         var one = std.heap.ArenaAllocator.init(testing.allocator);
         defer one.deinit();
         _ = runMany(one.allocator(), .{ .text = t }, manyExpr(offs, ps, o)) catch |e| switch (e) {

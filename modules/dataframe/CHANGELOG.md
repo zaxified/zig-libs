@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for their run time: the slow grids take every pair of their options instead of the product, and several sweeps run fewer or smaller inputs; the full forms run with `DATAFRAME_FUZZ` set.
 - **2026-12-25** — **Fix:** `replace_regex` (and `replace_expr`) built the whole result before comparing it with `max_text_result`, so a long replacement over a text of many matches could ask for gigabytes; they stop at the bound now and answer `error.TooLarge`.
 - **2026-12-25** — **BREAKING:** `find`, `rfind`, `find_regex` and `find_many` return CHARACTER offsets, as polars py-2.2.0 (`str.find` / `str.find_many`), so they compose with `slice`; they returned byte offsets. To keep byte offsets, cast the column to `.binary` and use the new `bin.find` / `bin.find_many`. An ASCII cell answers as before.
 - **2026-12-25** — **ADDITIVE:** `Expr.replace_expr`, polars `str.replace` / `str.replace_all` with the pattern and the value taken from expressions, row by row (`all`, `literal`, `n`; `literal` covers pattern and value, unlike `replace_regex`, where it covers the value only); the last 16 compiled patterns are kept. `BinOp.find` and `BinOp.find_many` (`Expr.bin`, byte offsets).

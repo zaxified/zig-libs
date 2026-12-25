@@ -132,7 +132,14 @@ test "rolling_time over many partitions is capped as a whole (sweep S2-2)" {
     defer arena.deinit();
     const a = arena.allocator();
     // 5 partitions of 24000 rows, a period that reaches back to the first row: 5 x ~2.9e8 > 2^30.
-    const f = try groupedFrame(a, 5, 24000);
+    var f = try groupedFrame(a, 5, 24000);
+    // Every value null: a visit is counted either way, and an unoptimized build
+    // does not sum 2^30 numbers on the way to the cap.
+    const none = try a.alloc(u64, (f.len + 63) / 64);
+    @memset(none, 0);
+    const data = try a.dupe(df.ColumnData, f.data);
+    data[1].float.valid = none;
+    f.data = data;
     try testing.expectError(error.TooLarge, df.window(a, f, .{
         .value_col = "v",
         .out = "r",
