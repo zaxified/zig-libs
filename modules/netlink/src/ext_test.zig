@@ -1592,3 +1592,24 @@ test "kinds: GRE_KEY marks the direction that has a key, GRE_SEQ both (RFC 2784/
         }
     }
 }
+
+test "gre: ignore-df and fwmark are written as ip sends them and read back" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const req = try root.builders.linkAdd(gpa, 1, (root.Create{}).flags(), .{ .name = "g0", .kind = "gre", .kind_data = .{ .gre = .{ .pmtudisc = false, .ignore_df = true, .fwmark = 0x2a } } });
+    defer gpa.free(req);
+    // The two attributes of `ip link add g0 type gre … nopmtudisc ignore-df fwmark 0x2a`.
+    const ignore_df = "\x05\x00\x13\x00\x01\x00\x00\x00";
+    const fwmark = "\x08\x00\x14\x00\x2a\x00\x00\x00";
+    try testing.expect(std.mem.find(u8, req, ignore_df) != null);
+    try testing.expect(std.mem.find(u8, req, fwmark) != null);
+
+    const unset = try root.builders.linkAdd(gpa, 1, (root.Create{}).flags(), .{ .name = "g0", .kind = "gre", .kind_data = .{ .gre = .{} } });
+    defer gpa.free(unset);
+    try testing.expect(std.mem.find(u8, unset, "\x00\x13\x00") == null);
+    try testing.expect(std.mem.find(u8, unset, "\x00\x14\x00") == null);
+
+    const g = (try e.parseKindInfo("gre", ignore_df ++ fwmark)).gre;
+    try testing.expect(g.ignore_df);
+    try testing.expectEqual(@as(u32, 0x2a), g.fwmark);
+}

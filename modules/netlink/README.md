@@ -136,6 +136,8 @@ const via = try nl.routeGet(.{ .dst = &.{ 10, 20, 0, 77 } });   // ip route get
 const l = try nl.linkByName("eth0");                           // no full dump
 try nl.linkAdd(.{ .name = "vx0", .kind = "vxlan", .parent = a,
     .kind_data = .{ .vxlan = .{ .vni = 42, .port = 4789 } } }, .{});
+try nl.linkAdd(.{ .name = "gre1", .kind = "gre", .kind_data = .{ .gre = .{ .remote = &.{ 10, 0, 0, 2 },
+    .pmtudisc = false, .ignore_df = true, .fwmark = 42 } } }, .{});
 // l.info is .vxlan / .macvlan / .ipvlan / .vrf / .bond / .bridge / .gre / .iptun / .geneve
 //        / .ip6gre / .ip6tnl / .vti / .xfrm / .bareudp / .netkit / .can
 ```
