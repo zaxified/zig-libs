@@ -875,9 +875,6 @@ for the message.
 
 ## Backlog / deferred
 
-- **A host key whose halves do not match is a panic** (found 2026-12-25, LOW): `HostKey.ed25519` built by hand from a
-  public and a secret half of different pairs ends in `@panic` at the first signature (`server.zig`, `signBody`). A key read from
-  a file is checked before. Wanted: the server's `init` checks each host key once and returns an error. Size: S.
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
   `ssh-mldsa44-ed25519` only. Add it beside `mldsa_ed25519.zig` once the draft's encoding is fixed; test against OpenSSH.
   Size: L, value: middle. (audit 2026-12-25)
