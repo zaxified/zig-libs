@@ -36,7 +36,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [godbus/dbus](https://github.com/godbus/dbus) | Go | BSD-2-Clause | 1.2k | v5.2.2 (2025-12-29) | D-Bus client for Go: calls, signals, exported objects. |
 | Zig `std` / ecosystem | Zig | MIT (std) | — | Zig 0.16.0 | `std.Io.net` gives unix sockets (`std` checked only by name, *inferred*); no Zig request/reply bus found: the only `zig-ipc` hit (pseudocc/zig-ipc, MIT, 7 stars) is a shared-memory example. |
 
-**Where we are ahead:** small, libc-free (raw syscalls) and dependency-light (`framing` only); the frame length is checked before the body is read and the request buffer is sized to the announced length, so a peer cannot force a per-connection allocation; socket lifecycle (stale-socket unlink) handled; a scratch `Bus` with a change `version`. **Where we are behind:** `Mux` serves many connections from one thread but runs `dispatch` one request at a time, no persistent or multiplexed connections, no push/pub-sub, no in-band auth (peer uid check only), timeouts are opt-in per call (`Options.timeout_ms`; default blocks), Linux only, pathname sockets only (no abstract namespace) — see *What is deliberately not done* and *Backlog / deferred*.
+**Where we are ahead:** small, libc-free (raw syscalls) and dependency-light (`framing` only); the frame length is checked before the body is read and the request buffer is sized to the announced length, so a peer cannot force a per-connection allocation; socket lifecycle (stale-socket unlink) handled; a scratch `Bus` with a change `version`. **Where we are behind:** `Mux` serves many connections from one thread but runs `dispatch` one request at a time, no persistent or multiplexed connections, no push/pub-sub, no in-band auth (peer uid check only), timeouts are opt-in per call (`Options.timeout_ms`; default blocks), Linux only, pathname sockets only (no abstract namespace) — see *What is deliberately not done* and *Roadmap*.
 
 ## Design & invariants
 
@@ -79,6 +79,15 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   after the connection exists; a silent or stalled peer returns `error.Timeout`, never a hang.
   `dispatch` time is not interrupted, and the unix `connect` is not timed (it does not wait for
   `accept` while the backlog has room). `request`/`handleOne` keep blocking forever.
+- **Cancel is opt-in, by giving an `io`** (`Server.io`, `Options.io`, `FdReader.io`, `FdWriter.io`). Without one every
+  wait is a raw system call that `std.Io` cannot interrupt. With one: connect, accept and the client's and server's reads
+  are `std.Io` calls, woken by the cancel itself; `std.Io` has no operation for "room in a socket" or for the `Mux` poll
+  set, so those two waits are `poll` in pieces of 20 ms with a cancelation point before each (an idle `Mux.step` with no
+  bound wakes 50 times a second). A write sends first and waits only on a full socket. The cancel ends the call with
+  `error.Canceled`; `Mux.step` also returns it when `dispatch` does, and drops that connection. `dispatch` itself and the
+  raw helpers (`readExact`, `writeAllFd`, `connectUnix`) are not covered. Cost, ReleaseFast, 40,000 round trips of 64
+  bytes, medians of 10: without `io` unchanged (16.2 µs before, 15.9 after); with `io` 16.3 µs (+2.6 %), with `io` and a
+  deadline 22.0 µs against 21.3 (+3 %), both inside the run-to-run spread.
 - **Descriptors are `CLOEXEC`** at creation (listen, connect, accepted), so a spawned child never
   inherits the listening socket. `Server.listen` unlinks a stale socket path first; `deinit`
   closes and unlinks its own.
@@ -150,13 +159,6 @@ dropped an entry). Delta mutation of the changed lines: 9 of 9 killed.
   only (a conscious ceiling).
 
 **Socket path ownership and resource failures (2026-12-23).** `listen` unlinks only a socket nothing accepts on (a connect probe answers); any other file, a symlink and a live server are `BindFailed`. `deinit` removes the path only while it is still the file that was bound (device and inode). Two servers starting on one path at the same moment are not serialised: the probe and the bind are not one step. A failed `accept4` (descriptor exhaustion) keeps the listen socket out of the next poll, which waits at most 100 ms. An `error.OutOfMemory` from `step` closes the connection it was reading: its bytes have left the socket. A write with a deadline needs a socket, as `FdWriter` says; `Client` and `Server`, the only users of deadlines, have one.
-
-## Backlog / deferred
-
-- **A cancel of the calling task does not interrupt a call** (found 2026-12-25): the client reads, the accept
-  loops and their `poll` are raw system calls, which `std.Io` cannot cancel; a blocked call ends at its deadline
-  or with the peer, and the request stays pending. It would take reading, accepting and waiting through `std.Io`
-  operations instead of `std.os.linux`. Size: M.
 
 ## Roadmap
 
