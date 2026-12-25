@@ -50,6 +50,11 @@ try t.rewind();                      // from the first row again
 
 `.xls`, `.xlsb`, `.ods`, fixed-width text, delimiters of several bytes, locale reading of numbers and days in texts, writing.
 
+No option takes off the guard apostrophe of a CSV export (`csvsafe`): it cannot be told from what a person typed.
+`csvsafe` puts `'` before `=1+2` and leaves `'=1+2` as it is, so both arrive as `'=1+2`. A reader that knows the file
+was exported that way, and that no value of its own began with `'`, may cut the first byte of a text where
+`csvsafe.needsGuard(text[1..])` says so.
+
 ## Verify
 
 ```

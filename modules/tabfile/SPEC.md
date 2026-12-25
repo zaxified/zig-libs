@@ -153,4 +153,5 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 
 ## Backlog / deferred
 
-- **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.
+None open. A guard apostrophe of a CSV export is not taken off (decided 2026-12-25): `csvsafe` writes `=1+2` and a
+typed `'=1+2` as the same bytes (README, *Not provided*).
