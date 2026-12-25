@@ -592,6 +592,10 @@ Consumer build options (CONVENTIONS §4.2):
 
 ## Backlog / deferred
 
+- **`DynModint.powPublic` as one function per slot size** (2026-12-25). It is one frame of 37 KiB for all key sizes
+  (`DynModint(8192)`, x86_64 ReleaseSmall): the locals of every slot lie side by side. A caller with a secret base has to
+  clear all of it, so `rsa` clears 80 KiB behind an OAEP encryption (1.3 µs, 7 % at 2048 bits). With a `noinline` function
+  per slot about 20 KiB is expected to be enough, not measured. `pow` (60 KiB) and `isProbablePrime` are built the same way.
 - *BOUNCED (hardware):* **aarch64 asm core (`UMULH`/`ADCS`)** (survey 2026-09-30): arm64 servers and phones run the portable CIOS only (~1.5×
   slower than amd64 asm at 2048 bits, by the module's own ff→portable→asm ratios). Effort M-L, untestable without arm64
   CI. Fits §2.
