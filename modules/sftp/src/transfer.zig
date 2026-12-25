@@ -162,6 +162,8 @@ pub const Download = struct {
     /// Takes the answer to one of the READs. What is next in order goes to
     /// `sink` at once. How the transfer ends is told by `outcome`, not by an
     /// error: a refusal counts only when everything before it has arrived.
+    /// After `error.OutOfMemory` the same answer may be given again, as long as
+    /// what it borrows is there.
     pub fn accept(d: *Download, answer: Session.Answer, sink: *Writer) (AcceptError || Allocator.Error)!void {
         const i = for (0..d.count) |i| {
             if (d.at(i).id == answer.id) break i;

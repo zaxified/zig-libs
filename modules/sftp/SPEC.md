@@ -6,7 +6,7 @@
 
 **Scope:** core — pkg/sftp v1.13.13 (surveyed 2026-12-25; the client's calls, pipelined transfers and more of OpenSSH's extensions; gaps: a server, one client shared between threads, a Reader and Writer over an open remote file, walking and deleting trees — Backlog)
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-25 · mutation none · src ?
 
 **Hardening:** fuzz none · ct n/a — no key material: file names and data travel inside the transport's encryption
 
@@ -159,7 +159,7 @@ server with refusals, stops and short answers. No ctgrind rows. The card's
 
 ## Open
 
-No review by a second reader, no mutation run and no measurement of speed yet.
+Read by a second reader on 2026-12-25; no mutation run and no measurement of speed yet.
 Tried against OpenSSH only.
 
 ## Backlog / deferred
@@ -179,6 +179,6 @@ Tried against OpenSSH only.
   what `ls -l` needs without parsing `long_name`.
 - **Another server in the interop run**: pkg/sftp's `server_standalone` and
   russh-sftp's example through `--server`.
-- **Hardening for the next grade**: a review of its own, a mutation run, long
+- **Hardening for the next grade**: a mutation run, long
   fuzz runs, the no-panic sweep, a benchmark against pkg/sftp and OpenSSH's
   `sftp` over the same transport.
