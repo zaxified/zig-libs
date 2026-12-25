@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, Fix:** a 2026-07-28 `subscriptions/listen` that is not held open (`Transport.listens` null, `stream = .off`, or a client that does not accept SSE) stayed registered in a server with `mcp.Server.push` on. Any client could send 1024 of them; from then on every such listen was refused with "Too many subscriptions" until a restart, and each kept up to 256 KiB. A denial of service since tag `2026-11-02`. Such a listen now ends at once with the graceful-close result, as documented; it used to end without one.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** live tests for `Transport.post_keepalive` over HTTP/2 (comments reach the client, a reset stream cancels the tool) and under a server `response_timeout_ms` that ends the stream while the tool runs.
 - **2026-12-25** — **ADDITIVE (opt-in):** `Transport.post_keepalive` writes SSE comment lines on the response stream of a POSTed request while it is silent, so an intermediary does not cut a long tool call that reports no progress. Once a comment has gone out, the answer is an SSE event with status 200.
 - **2026-12-25** — **SECURITY, BEHAVIOURAL:** an integer `Mcp-Param-*` header is compared exactly (above 2^53 a disagreeing header passed); a body integer outside ±(2^53 - 1) and non-decimal header spellings (exponent, hex) are `HeaderMismatch`.
