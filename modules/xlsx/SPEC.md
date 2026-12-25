@@ -28,7 +28,7 @@ Surveyed 2026-12-23; stars and pushes from the GitHub API that day, features fro
 | [qax-os/excelize](https://github.com/qax-os/excelize) | Go | BSD-3-Clause | 21k | 2026-12 | edits files; computes formulas |
 | [tafia/calamine](https://github.com/tafia/calamine) — **reference** for reading | Rust | MIT | 2.5k | 2026-12 | reads `.xls`, `.xlsb` and `.ods` too; tables, pivot tables, pictures, styles; shifts shared formulas; deserializes rows into structs |
 
-**Where we are behind:** shared formulas are not shifted (→ Backlog); everything in *What is deliberately not done*.
+**Where we are behind:** everything in *What is deliberately not done*.
 
 ## What differs from XlsxWriter
 
@@ -118,11 +118,32 @@ double but for this.
 - A part that is there twice is an error when it is opened. calamine refuses an archive with any name twice, LibreOffice
   did not open one with two sheets of one name, openpyxl takes the last.
 - Error values are the file's text; calamine has a list (`#GETTING_DATA` is its `#DATA!`).
-- A shared formula is not shifted to each of its cells, and an array's is in its first cell only, with the range.
+- A shared formula is moved to each of its cells only with `shift_shared_formulas` (calamine always does), and an
+  array's is in its first cell only, with the range.
 - A zip entry whose local header has another name than the directory is read; calamine's zip crate refuses it.
 
 openpyxl 3.1.5 agrees on the 19 348 values it can read, but for: ends of texts it does not trim, `_x000D_` it does not
 undo in shared strings, dates with a time under a format that shows only a date (it gives both), Strict workbooks (it sees no sheets).
+
+### Shared formulas
+
+With `shift_shared_formulas` the reader keeps the text of each first cell (`si` indexes a list) and moves it to the
+cells that share the number, whether or not they lie in the first one's `ref`: the relative columns and rows by the
+distance between the cells (`src/formula.zig`). Texts in quotes, quoted sheet names, `[…]`, function, sheet and table
+names and names too large for a cell stay; a reference off the sheet is `#REF!`, a range with one end off it too. A
+sharing cell that comes before the first one keeps "". The bytes read and made are charged to
+`max_shared_formula_bytes`, which also bounds the list, so a number of 4 294 967 295 is a limit and not 100 GiB. The
+moved texts equal openpyxl 3.1.5 `Translator`'s on 600 made formulas (`tools/shared_formulas.py`); openpyxl raises off
+the sheet, so `#REF!` rests on the spreadsheets' own behaviour as documented, not on a run of one.
+
+### zip64 for a large sheet
+
+`SheetOptions.zip64` asks `zipstream` for the zip64 records before the sheet starts: the local header asks for version
+45 and carries the zip64 extra with zero sizes, the data descriptor has 64-bit sizes (APPNOTE 4.3.9.2), the central
+directory the values. Go 1.26's writer decides at the end and writes no local extra. Checked 2026-12-25 through the same
+`zipstream` path with a stored entry of 4.1 GiB and a second entry behind it: `unzip -t` and Python's `zipfile.testzip`
+find no error. A sheet of that size was not written (the Debug build does not finish one in 5 minutes), and nothing was
+checked in Excel.
 
 ### Limits of the reader
 
@@ -227,11 +248,8 @@ error values other than the format's own).
 
 ## Backlog / deferred
 
-- **Shifting a shared formula** to the cell that shares it (calamine does), if an importer ever needs the text of each.
 - **Check in Excel**: that the package (no `dimension`, no theme, data descriptors) opens without repair, and how it
   shows built-in date formats in other locales; how it reads `_xHHHH_` in a sheet name or formula; how many custom number
   formats it takes (its documentation says 200 to 250, the module does not count them).
-- **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it; now it is
-  `error.ZipWriteTooLarge` from `Sheet.finish`, after the whole sheet was written.
 - **Error values**: `Value.err` takes any `#…` text; whether Excel opens a file with one it does not know is not
   checked.

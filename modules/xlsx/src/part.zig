@@ -64,6 +64,7 @@ pub const Limit = enum {
     max_merged,
     max_links,
     max_link_bytes,
+    max_shared_formula_bytes,
     /// No option: a tag, an attribute or a nesting no workbook has.
     xml,
 };
@@ -142,6 +143,14 @@ pub const Options = struct {
     max_links: usize = 1 << 17,
     /// The addresses of a sheet's links together, 64 bytes more for each.
     max_link_bytes: usize = 64 << 20,
+    /// Give a cell that shares a formula the text of it, the relative references
+    /// moved to the cell (`Formula.text`). Off, its text is "" and only the
+    /// first cell has one.
+    shift_shared_formulas: bool = false,
+    /// With `shift_shared_formulas`, per sheet: the texts of the first cells,
+    /// and for each cell that shares one the text read and the text made. One
+    /// long formula shared by a million cells costs that many times its length.
+    max_shared_formula_bytes: usize = 256 << 20,
 
     /// For files that strangers send to a server: a sheet of a few hundred
     /// thousand rows, not the largest there are. The other limits stay.
@@ -153,6 +162,7 @@ pub const Options = struct {
         .max_string_bytes = 64 << 20,
         .max_row_bytes = 16 << 20,
         .max_link_bytes = 16 << 20,
+        .max_shared_formula_bytes = 64 << 20,
     };
 };
 

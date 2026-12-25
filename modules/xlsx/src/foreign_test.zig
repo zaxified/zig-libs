@@ -10,6 +10,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const xlsx = @import("root.zig");
 const parseRef = @import("cell.zig").parseRef;
+const formula = @import("formula.zig");
 
 const Book = struct { name: []const u8, file: []const u8, want: []const u8 };
 
@@ -239,4 +240,33 @@ test "hidden columns as openpyxl writes them and LibreOffice saves them again" {
         const header = (try sheet.next()).?;
         try testing.expectEqual(@as(usize, 7), header.cells.len);
     }
+}
+
+// `tools/shared_formulas.py`: random formulas and what openpyxl's `Translator`
+// makes of them when they are moved.
+test "formulas are moved as openpyxl moves them" {
+    var lines = std.mem.splitScalar(u8, @embedFile("testdata/shared_formulas.tsv"), '\n');
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const Sink = struct {
+        w: *std.Io.Writer,
+        pub fn put(s: @This(), bytes: []const u8) std.Io.Writer.Error!void {
+            try s.w.writeAll(bytes);
+        }
+    };
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var f = std.mem.splitScalar(u8, line, '\t');
+        const rows = try std.fmt.parseInt(i64, f.next().?, 10);
+        const cols = try std.fmt.parseInt(i64, f.next().?, 10);
+        const text = f.next().?;
+        const want = f.next().?;
+        out.clearRetainingCapacity();
+        try formula.shift(text, rows, cols, Sink{ .w = &out.writer });
+        errdefer std.debug.print("{s}\n", .{line});
+        try testing.expectEqualStrings(want, out.written());
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 600), n);
 }

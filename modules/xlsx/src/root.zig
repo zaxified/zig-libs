@@ -112,6 +112,7 @@ test {
     _ = numfmt;
     _ = @import("container.zig");
     _ = @import("text.zig");
+    _ = @import("formula.zig");
     _ = @import("reader_test.zig");
     _ = @import("foreign_test.zig");
     _ = @import("writer_test.zig");

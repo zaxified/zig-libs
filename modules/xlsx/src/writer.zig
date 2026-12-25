@@ -52,6 +52,11 @@ pub const SheetOptions = struct {
     max_outline: u3 = 0,
     /// A group's own line stands above its rows rather than below.
     summary_above: bool = false,
+    /// The sheet's XML may pass 4 GiB (XlsxWriter's `use_zip64`): write its
+    /// entry with zip64 records, which must be said before the first row. Off,
+    /// such a sheet is `error.ZipWriteTooLarge` at `Sheet.finish`. It changes
+    /// the file by a few dozen bytes, so it is not the default.
+    zip64: bool = false,
 };
 
 pub const RowOptions = struct {
@@ -164,7 +169,7 @@ pub const Writer = struct {
         errdefer wb.broken = true;
         var path: [48]u8 = undefined;
         const part = try std.mem.print(&path, "xl/worksheets/sheet{d}.xml", .{wb.sheets.items.len});
-        const out = try wb.zip.beginEntry(part, .{ .level = wb.options.level });
+        const out = try wb.zip.beginEntry(part, .{ .level = wb.options.level, .force_zip64 = o.zip64 });
         wb.current = .{
             .wb = wb,
             .out = out,

@@ -122,6 +122,45 @@ test "a sheet: every kind of cell" {
     try b.expectNotIn("xl/workbook.xml", "calcPr");
 }
 
+test "a sheet that may pass 4 GiB is written with zip64 records, and only that one" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("Big", .{ .zip64 = true });
+    try s.row(&.{.{ .value = .{ .text = "x" } }}, .{});
+    _ = try s.finish();
+    const t = try b.wb.addSheet("Small", .{});
+    try t.row(&.{.{ .value = .{ .text = "y" } }}, .{});
+    _ = try t.finish();
+    try b.wb.finish();
+    const file = b.out.written();
+    // The local header asks for version 45 and has the zip64 extra; the
+    // second sheet's stays as it was.
+    var at: usize = 0;
+    var seen: usize = 0;
+    while (std.mem.findPos(u8, file, at, "PK\x03\x04")) |i| : (at = i + 4) {
+        const name_len = std.mem.readInt(u16, file[i + 26 ..][0..2], .little);
+        const name = file[i + 30 ..][0..name_len];
+        const version = std.mem.readInt(u16, file[i + 4 ..][0..2], .little);
+        if (std.mem.eql(u8, name, sheet1)) {
+            try testing.expectEqual(45, version);
+            try testing.expectEqual(0xffffffff, std.mem.readInt(u32, file[i + 18 ..][0..4], .little));
+            seen += 1;
+        } else if (std.mem.eql(u8, name, "xl/worksheets/sheet2.xml")) {
+            try testing.expectEqual(20, version);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(2, seen);
+    const source: xlsx.MemorySource = .{ .bytes = file };
+    var book = try xlsx.Reader.init(testing.allocator, source.source(), .{});
+    defer book.deinit();
+    const r = try book.openSheet(0);
+    defer r.close();
+    try testing.expectEqualStrings("x", (try r.next()).?.cells[0].value.text);
+    try testing.expectEqual(null, try r.next());
+}
+
 test "error values" {
     var b: Book = undefined;
     try b.init();

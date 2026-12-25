@@ -275,6 +275,52 @@ test "hidden columns: ranges that overlap, run past the sheet, or name nothing" 
     try testing.expect(!s.columnHidden(0));
 }
 
+fn expectDumpWith(file: []const u8, options: xlsx.ReadOptions, expected: []const u8) !void {
+    const got = try dump(testing.allocator, file, options);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "shared formulas: moved to each cell when asked" {
+    const gpa = testing.allocator;
+    const rows = "<row r=\"2\"><c r=\"C2\"><f t=\"shared\" ref=\"C2:D4\" si=\"0\">A2+$B$1</f></c>" ++
+        "<c r=\"D2\"><f t=\"shared\" si=\"0\"/></c><c r=\"E2\"><f t=\"shared\" si=\"5\"/></c></row>" ++
+        "<row r=\"3\"><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>7</v></c>" ++
+        // Out of order: its first cell comes later.
+        "<c r=\"E3\"><f t=\"shared\" si=\"1\"/></c></row>" ++
+        "<row r=\"4\"><c r=\"E4\"><f t=\"shared\" ref=\"E4:E5\" si=\"1\">SUM(A1:A3)</f></c></row>" ++
+        "<row r=\"5\"><c r=\"E5\"><f t=\"shared\" si=\"1\"/></c><c r=\"F5\"><f t=\"array\" si=\"0\">A1</f></c></row>";
+    const files = [_]File{ package_rels, workbook_rels, workbook, sheet(rows) };
+    const file = try pack(gpa, &files);
+    defer gpa.free(file);
+    try expectDumpWith(file, .{},
+        \\2: C=-{A2+$B$1#0@D4} D=-{#0} E=-{#5}
+        \\3: C=7{#0} E=-{#1}
+        \\4: E=-{SUM(A1:A3)#1@E5}
+        \\5: E=-{#1} F=-{A1}
+        \\
+    );
+    try expectDumpWith(file, .{ .shift_shared_formulas = true },
+        \\2: C=-{A2+$B$1#0@D4} D=-{B2+$B$1#0} E=-{#5}
+        \\3: C=7{A3+$B$1#0} E=-{#1}
+        \\4: E=-{SUM(A1:A3)#1@E5}
+        \\5: E=-{SUM(A2:A4)#1} F=-{A1}
+        \\
+    );
+    // What the long ones cost is bounded.
+    const d = try expectFail(error.LimitExceeded, &files, .{ .shift_shared_formulas = true, .max_shared_formula_bytes = 20 });
+    try testing.expectEqual(xlsx.Limit.max_shared_formula_bytes, d.limit.?);
+    // Off, nothing is kept and nothing is charged.
+    const got = try dump(gpa, file, .{ .max_shared_formula_bytes = 0 });
+    gpa.free(got);
+}
+
+test "shared formulas: a number as large as they come is a limit, not memory" {
+    const rows = "<row><c><f t=\"shared\" si=\"4294967295\">A1</f></c></row>";
+    const d = try expectFail(error.LimitExceeded, &.{ package_rels, workbook_rels, workbook, sheet(rows) }, .{ .shift_shared_formulas = true });
+    try testing.expectEqual(xlsx.Limit.max_shared_formula_bytes, d.limit.?);
+}
+
 test "a cell that is in another row than its row" {
     const cases = [_]struct { []const u8, u32, u32 }{
         .{ "<row r=\"7\"><c r=\"A7\"/><c r=\"C9\"/></row>", 6, 2 },

@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `SheetOptions.zip64` for a sheet whose XML may pass 4 GiB; off, the file is the same to
+  the byte.
+- **2026-12-25** — **BREAKING:** `Limit` has a new member `max_shared_formula_bytes`; an exhaustive `switch` needs it.
+  ADDITIVE: `ReadOptions.shift_shared_formulas` (off) gives each cell of a shared formula its text, moved as a
+  spreadsheet moves it, within `max_shared_formula_bytes` (256 MiB; 64 MiB in `upload`).
 - **2026-12-25** — ADDITIVE: `SheetReader.columnHidden`, the columns `<cols>` hides, as `Row.hidden` does for rows.
   Only a `<cols>` in front of the rows counts.
 - **2026-12-23** — FIXED, from the independent review of the reader. A small file whose relationship ids collide in a hash

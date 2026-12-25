@@ -16,6 +16,7 @@ const container = @import("container.zig");
 const numfmt = @import("numfmt.zig");
 const parts = @import("part.zig");
 const styles = @import("styles.zig");
+const formula = @import("formula.zig");
 const text = @import("text.zig");
 
 const Part = parts.Part;
@@ -51,6 +52,8 @@ pub const SheetInfo = struct {
 /// A formula, without the leading `=`, as the file has it.
 pub const Formula = struct {
     /// "" for a cell that shares the formula of another one: see `shared`.
+    /// With `ReadOptions.shift_shared_formulas` such a cell has the first one's
+    /// text moved to its place, when that one came before it.
     text: []const u8,
     /// The number of a formula that several cells share. The first of them has
     /// the text; in the others its relative references are to be shifted.
@@ -780,6 +783,14 @@ pub const SheetReader = struct {
     keep: Keep,
     merged: std.ArrayList(cell.Range),
     links: std.ArrayList(ReadLink),
+    /// The first cells of the shared formulas, by their numbers; for
+    /// `shift_shared_formulas`, else empty.
+    masters: std.ArrayList(?Master),
+    master_texts: std.heap.ArenaAllocator,
+    /// What is left of `max_shared_formula_bytes`.
+    shared_left: usize,
+
+    const Master = struct { text: []const u8, row: u32, col: u32 };
 
     fn start(s: *SheetReader, r: *Reader, info: *const SheetInfo) Error!void {
         const o = &r.options;
@@ -798,6 +809,9 @@ pub const SheetReader = struct {
         s.keep = .init(r.gpa, o.max_link_bytes, .max_link_bytes);
         s.merged = .empty;
         s.links = .empty;
+        s.masters = .empty;
+        s.master_texts = .init(r.gpa);
+        s.shared_left = o.max_shared_formula_bytes;
         errdefer s.release();
         if (!s.part.is((try s.part.root()).name, "worksheet")) return error.NotAWorksheet;
         while (try s.part.child()) |e| {
@@ -814,6 +828,8 @@ pub const SheetReader = struct {
         s.cells.deinit(s.book.gpa);
         s.text.deinit();
         s.keep.arena.deinit();
+        s.masters.deinit(s.book.gpa);
+        s.master_texts.deinit();
     }
 
     /// Is the column hidden, `col` counted from 0? A hidden column's cells are
@@ -1014,7 +1030,7 @@ pub const SheetReader = struct {
                 try readString(p, &s.text);
                 inline_text = s.text.value();
             } else if (p.is(e.name, "f")) {
-                c.formula = try s.readFormula(e);
+                c.formula = try s.readFormula(e, row.* orelse s.next_row, c.col);
             } else try p.skip();
         }
         if (inline_text) |t| {
@@ -1024,7 +1040,8 @@ pub const SheetReader = struct {
         return c.col;
     }
 
-    fn readFormula(s: *SheetReader, e: xml.reader.ElementStart) Error!Formula {
+    /// `row` and `col` are the cell's, for a shared formula that is moved.
+    fn readFormula(s: *SheetReader, e: xml.reader.ElementStart, row: u32, col: u32) Error!Formula {
         var f: Formula = .{ .text = "" };
         if (e.attributes.len != 0) {
             const kind = e.attr("", "t") orelse "";
@@ -1034,7 +1051,47 @@ pub const SheetReader = struct {
         s.text.begin();
         try readContent(&s.part, &s.text);
         f.text = s.text.value();
+        if (f.shared) |n| if (s.book.options.shift_shared_formulas) {
+            if (f.text.len != 0) try s.keepMaster(n, .{ .text = f.text, .row = row, .col = col }) else f.text = try s.sharedText(n, row, col) orelse "";
+        };
         return f;
+    }
+
+    fn charge(s: *SheetReader, bytes: usize) Error!void {
+        if (bytes > s.shared_left) return s.part.over(.max_shared_formula_bytes);
+        s.shared_left -= bytes;
+    }
+
+    /// A later first cell of the same number replaces the earlier one.
+    fn keepMaster(s: *SheetReader, n: u32, m: Master) Error!void {
+        const more = @as(usize, n) +| 1 -| s.masters.items.len;
+        if (more != 0) {
+            try s.charge(more *| @sizeOf(?Master));
+            try s.masters.appendNTimes(s.book.gpa, null, more);
+        }
+        try s.charge(m.text.len);
+        var own = m;
+        own.text = try s.master_texts.allocator().dupe(u8, m.text);
+        s.masters.items[n] = own;
+    }
+
+    /// Null when the number's first cell has not come.
+    fn sharedText(s: *SheetReader, n: u32, row: u32, col: u32) Error!?[]const u8 {
+        if (n >= s.masters.items.len) return null;
+        const m = s.masters.items[n] orelse return null;
+        try s.charge(m.text.len);
+        s.text.begin();
+        const Sink = struct {
+            text: *RowText,
+            part: *Part,
+            pub fn put(out: @This(), bytes: []const u8) Error!void {
+                try out.text.append(out.part, bytes);
+            }
+        };
+        try formula.shift(m.text, @as(i64, row) - m.row, @as(i64, col) - m.col, Sink{ .text = &s.text, .part = &s.part });
+        const out = s.text.value();
+        try s.charge(out.len);
+        return out;
     }
 
     fn setValue(s: *SheetReader, c: *ReadCell, kind: Kind, v: []u8) Error!void {
