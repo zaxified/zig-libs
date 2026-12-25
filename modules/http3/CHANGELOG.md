@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED (`Server`):** a dispatcher of the caller hears of the end of each handler (`http.mux.Dispatcher.finished`).
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server):** a `:path` with a `#` in it is malformed (H3_MESSAGE_ERROR), as in
   `http`; `%23` is data.
 - **2026-12-25** — **Fix (in `http`):** `ResponseWriter.commitHead` sends the head at once, and `flush` gets through response compression; live tests for both here.

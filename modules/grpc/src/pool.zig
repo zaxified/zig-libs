@@ -63,7 +63,7 @@ pub const HandlerPool = struct {
 
     /// The `http` dispatcher over this pool (what `Router.pool` installs).
     pub fn dispatcher(p: *HandlerPool) http.h2_server.Dispatcher {
-        return .{ .ctx = p, .spawn = spawn, .max_concurrent_handlers = p.per_connection };
+        return .{ .ctx = p, .spawn = spawn, .finished = finished, .max_concurrent_handlers = p.per_connection };
     }
 
     fn spawn(ctx: ?*anyopaque, task: http.h2_server.Task) bool {
@@ -94,6 +94,12 @@ pub const HandlerPool = struct {
         const task = slot.task;
         p.gpa.destroy(slot);
         task.func(task.ctx);
+    }
+
+    /// Before the connection starts the next call in the place of this one, so
+    /// that the pool has the place then.
+    fn finished(ctx: ?*anyopaque) void {
+        const p: *HandlerPool = @ptrCast(@alignCast(ctx.?));
         _ = p.live.fetchSub(1, .acq_rel);
     }
 };
@@ -137,9 +143,10 @@ test "HandlerPool: the global cap refuses past its count and a finished handler 
     try testing.expect(!d.spawn(d.ctx, task)); // one live, cap 1
     g.open.store(true, .release);
     try waitFor(ranIs, &g, p, 1);
-    while (p.live.load(.acquire) != 0) std.Thread.yield() catch {};
+    d.finished.?(d.ctx); // the session's part
     try testing.expect(d.spawn(d.ctx, task)); // the place was given back
     try waitFor(ranIs, &g, p, 2);
+    try testing.expect(!d.spawn(d.ctx, task)); // only `finished` gives it back
 }
 
 test "HandlerPool: the default cap is four handlers per CPU, and a failed spawn gives its place back" {

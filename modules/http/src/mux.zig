@@ -177,6 +177,14 @@ pub const Dispatcher = struct {
     /// cap waits in the (already bounded) jobs map and is dispatched the
     /// moment a slot frees — the same wait every stream does today.
     max_concurrent_handlers: u32 = 8,
+    /// Called once for every task that `spawn` took, on that task, when its
+    /// handler is over and before the session starts the next ready stream in
+    /// its place. That `spawn` comes out of `task.func` itself, so a dispatcher
+    /// that counts what runs, to refuse at a limit, has to give the place back
+    /// here: after `task.func` is too late, and the streams that waited for
+    /// the place would be refused. The caller holds the session lock: do not
+    /// wait, and do not call `spawn`.
+    finished: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Without `io` only: how long a handler may wait for its peer without
     /// the stream moving -- for send credit (a WINDOW_UPDATE) while writing
     /// the response, or for more request body while reading it -- before
@@ -1577,6 +1585,7 @@ pub fn Mux(comptime Session: type) type {
                 }
                 s.gate.inflight -= 1;
                 s.gate.announce(); // the drain in `run` waits for `inflight == 0`
+                if (s.opts.dispatcher) |d| if (d.finished) |finished| finished(d.ctx);
                 // A slot just freed: pull the next ready stream in now rather
                 // than at the next wire event (see `dispatchReady`).
                 dispatchReady(s);

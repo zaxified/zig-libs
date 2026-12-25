@@ -193,6 +193,7 @@ pub const Server = struct {
         s.http.dispatcher = s.dispatcher;
         s.http.dispatcher.?.ctx = s;
         s.http.dispatcher.?.spawn = spawn;
+        if (s.dispatcher.finished != null) s.http.dispatcher.?.finished = finished;
 
         const setup: Setup = .{
             .options = &s.options,
@@ -288,6 +289,11 @@ pub const Server = struct {
         const taken = s.dispatcher.spawn(s.dispatcher.ctx, task);
         _ = (if (taken) &s.requests else &s.rejected).fetchAdd(1, .monotonic);
         return taken;
+    }
+
+    fn finished(ctx: ?*anyopaque) void {
+        const s: *Server = @ptrCast(@alignCast(ctx.?));
+        s.dispatcher.finished.?(s.dispatcher.ctx);
     }
 
     fn submit(ctx: ?*anyopaque, task: mux.Task) bool {

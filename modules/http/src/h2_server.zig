@@ -5353,7 +5353,7 @@ const PoolDispatcher = struct {
     }
 
     fn iface(d: *PoolDispatcher, per_conn: u32) Dispatcher {
-        return .{ .ctx = d, .spawn = spawn, .max_concurrent_handlers = per_conn };
+        return .{ .ctx = d, .spawn = spawn, .finished = finished, .max_concurrent_handlers = per_conn };
     }
 
     fn spawn(ctx: ?*anyopaque, task: Task) bool {
@@ -5381,10 +5381,13 @@ const PoolDispatcher = struct {
 
     fn runSlot(ctx: *anyopaque) void {
         const slot: *Slot = @ptrCast(@alignCast(ctx));
-        const d = slot.d;
         const task = slot.task;
-        d.gpa.destroy(slot);
+        slot.d.gpa.destroy(slot);
         task.func(task.ctx);
+    }
+
+    fn finished(ctx: ?*anyopaque) void {
+        const d: *PoolDispatcher = @ptrCast(@alignCast(ctx.?));
         _ = d.live.fetchSub(1, .acq_rel);
     }
 };
@@ -7694,6 +7697,23 @@ test "mutation run 2: dispatcher — never more handlers in flight than max_conc
     try runOffline(&peer, .{ .handler = CapProbe.handler, .dispatcher = pd.iface(2) }, &out_buf);
     for (sids) |sid| try testing.expectEqualStrings("ok", peer.resp(sid).body.items);
     try testing.expect(CapProbe.max_live.load(.acquire) <= 2);
+}
+
+test "dispatcher: a stream that waits for a handler's place gets it, also when the pool has no other" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    var sids: [6]u31 = undefined;
+    for (&sids) |*sid| sid.* = try stageGet(&peer, "/hello");
+    var pd = try PoolDispatcher.init(gpa, threaded.io(), 2, 1);
+    defer pd.deinit();
+    var out_buf: [32 * 1024]u8 = undefined;
+    try runOffline(&peer, .{ .handler = testHandler, .dispatcher = pd.iface(1) }, &out_buf);
+    for (sids) |sid| try testing.expectEqual(@as(u16, 200), peer.resp(sid).status);
+    try testing.expectEqual(@as(u32, 0), pd.live.load(.acquire));
 }
 
 test "mutation run 2: dispatcher — a worker's .close stops further dispatch on that connection" {
