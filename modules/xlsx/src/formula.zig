@@ -13,6 +13,11 @@ const cell = @import("cell.zig");
 /// neither is a name of a function, sheet or table, or a name too large for a
 /// cell. A reference moved off the sheet is `#REF!`, a range with one end off
 /// it too.
+///
+/// In `x:Name!`, `x` is the first sheet of a range of sheets unless it is a
+/// cell of the grid or stands behind a `!`: a sheet named like a cell is quoted
+/// by Excel, so an unquoted `JAN2024:` is the cell, `Jan:` and `XFE1:` are
+/// sheets.
 pub fn shift(text: []const u8, rows: i64, cols: i64, out: anytype) !void {
     var i: usize = 0;
     // What is not moved is copied in pieces from here.
@@ -36,12 +41,14 @@ pub fn shift(text: []const u8, rows: i64, cols: i64, out: anytype) !void {
                 const last = wordEnd(text, end + 1);
                 const second = text[end + 1 .. last];
                 const after: u8 = if (last < text.len) text[last] else 0;
-                if (second.len != 0 and after == '!') {
+                const sheets = second.len != 0 and after == '!' and (i == 0 or text[i - 1] != '!') and
+                    if (Ref.parse(first)) |a| a.kind() != .cell else true;
+                if (sheets) {
                     // `Sheet1:Sheet3!A1`.
                     i = last;
                     continue;
                 }
-                if (second.len != 0 and after != '(' and after != '[') {
+                if (second.len != 0 and after != '(' and after != '[' and after != '!') {
                     if (Ref.parse(first)) |a| if (Ref.parse(second)) |b| if (a.kind() == b.kind()) {
                         const x = a.moved(rows, cols);
                         const y = b.moved(rows, cols);
@@ -216,7 +223,7 @@ test "what is a reference, and what only looks like one" {
     // texts, sheets, tables, functions, names
     try expectShift("\"A1\"&\"a \"\"B2\"", "\"A1\"&\"a \"\"B2\"", 1, 1);
     try expectShift("'A1'!B2+Sheet1!B2+'It''s A1'!B2", "'A1'!A1+Sheet1!A1+'It''s A1'!A1", 1, 1);
-    try expectShift("A1!B2+Sheet1:Sheet3!B2+AB1:AB3!B2", "A1!A1+Sheet1:Sheet3!A1+AB1:AB3!A1", 1, 1);
+    try expectShift("A1!B2+Sheet1:Sheet3!B2", "A1!A1+Sheet1:Sheet3!A1", 1, 1);
     try expectShift("LOG10(B2)+ATAN2(B2,1)+AB12(B2)", "LOG10(A1)+ATAN2(A1,1)+AB12(A1)", 1, 1);
     try expectShift("Tbl[A1]+Tbl[[#This Row],[A1]]+Tbl['[A1]+[1]Sheet!B2+B2", "Tbl[A1]+Tbl[[#This Row],[A1]]+Tbl['[A1]+[1]Sheet!A1+A1", 1, 1);
     try expectShift("name_A1+A1_x+A1.B+AAAA1+XFE1+A1048577+A0+A01+1E5+1.5+TRUE+#N/A", "name_A1+A1_x+A1.B+AAAA1+XFE1+A1048577+A0+A01+1E5+1.5+TRUE+#N/A", 3, 3);
@@ -224,6 +231,19 @@ test "what is a reference, and what only looks like one" {
     // unchanged spelling where nothing moves, capitals where it does
     try expectShift("$a$1+a1", "$a$1+a1", 0, 0);
     try expectShift("$a$1+B1", "$a$1+a1", 0, 1);
+}
+
+test "a cell in front of a sheet's name is not the first of two sheets" {
+    try expectShift("SUM(A2:Sheet1!A6)", "SUM(A1:Sheet1!A5)", 1, 0);
+    try expectShift("Sheet1!A2:Sheet1!A6", "Sheet1!A1:Sheet1!A5", 1, 0);
+    try expectShift("'Sheet1'!A2:'Sheet1'!A6", "'Sheet1'!A1:'Sheet1'!A5", 1, 0);
+    try expectShift("SUM(A2:'My sheet'!A6)", "SUM(A1:'My sheet'!A5)", 1, 0);
+    // Behind a `!` even a word that could name a sheet is what it looks like.
+    try expectShift("Data!AC2:AB3!B2", "Data!AB1:AB3!A1", 1, 1);
+    // Sheets: no cell of the grid in front.
+    try expectShift("Jan:Mar!B2+XFE1:XFE3!B2+JANU1:MARU1!B2+'JAN2024:MAR2024'!B2", "Jan:Mar!A1+XFE1:XFE3!A1+JANU1:MARU1!A1+'JAN2024:MAR2024'!A1", 1, 1);
+    // A cell of the grid, so Excel would have quoted a sheet of this name.
+    try expectShift("JAN2025:MAR2024!A2", "JAN2024:MAR2024!A1", 1, 0);
 }
 
 test "off the sheet is #REF!" {
