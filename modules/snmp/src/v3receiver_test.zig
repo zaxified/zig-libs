@@ -325,6 +325,87 @@ test "the trap sender's time window: replay inside it accepted, older and lower 
     try testing.expect(n.first_contact);
 }
 
+/// A trap of `sender_id` with the sender's clock `boots`/`time`, kept in `buf`.
+fn capture(loop: *Loop, sender: User, boots: u32, time: u32, buf: []u8) ![]const u8 {
+    const t = try makeTrap(loop, sender, &sender_id, boots, time, 1);
+    @memcpy(buf[0..t.len], t);
+    return buf[0..t.len];
+}
+
+test "the trap sender's time window ages with our clock: a captured trap is refused a day later" {
+    const sender = senderUser(.auth_no_priv, .hmac_sha256, .aes128_cfb);
+    var w: World = undefined;
+    try w.init(sender, null);
+    var loop: Loop = .{ .rx = &w.rx };
+    var buf: [2][v3client.max_message_len]u8 = undefined;
+    const suppressed = try capture(&loop, sender, 5, 900, &buf[0]);
+    const delivered = try capture(&loop, sender, 5, 1000, &buf[1]);
+    _ = try expectNotification(try w.rx.receive(delivered, clock));
+    const later: rxm.LocalClock = .{ .boots = 3, .time = clock.time + 86_400 };
+    _ = try expectRejected(try w.rx.receive(delivered, later), .not_in_time_window);
+    _ = try expectRejected(try w.rx.receive(suppressed, later), .not_in_time_window);
+}
+
+test "the trap sender's time window: the 150 s edge is on the notion, and a repeat does not renew it" {
+    const sender = senderUser(.auth_no_priv, .hmac_sha256, .aes128_cfb);
+    var w: World = undefined;
+    try w.init(sender, null);
+    var loop: Loop = .{ .rx = &w.rx };
+    var buf: [v3client.max_message_len]u8 = undefined;
+    const t = try capture(&loop, sender, 5, 1000, &buf);
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 3, .time = 1000 }));
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 3, .time = 1100 }));
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 3, .time = 1150 }));
+    _ = try expectRejected(try w.rx.receive(t, .{ .boots = 3, .time = 1151 }), .not_in_time_window);
+    // Our clock stepping back counts as nothing elapsed.
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 3, .time = 10 }));
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 2, .time = 100_000 }));
+}
+
+test "the trap sender's time window: a sender whose clock runs slow is followed" {
+    const sender = senderUser(.auth_no_priv, .hmac_sha256, .aes128_cfb);
+    var w: World = undefined;
+    try w.init(sender, null);
+    var loop: Loop = .{ .rx = &w.rx };
+    var buf: [2][v3client.max_message_len]u8 = undefined;
+    const first = try capture(&loop, sender, 5, 1000, &buf[0]);
+    const second = try capture(&loop, sender, 5, 1001, &buf[1]);
+    _ = try expectNotification(try w.rx.receive(first, .{ .boots = 3, .time = 1000 }));
+    // A day here, one second there: newer than the latest received, so taken.
+    const later: rxm.LocalClock = .{ .boots = 3, .time = 87_400 };
+    _ = try expectNotification(try w.rx.receive(second, later));
+    // The notion is 1001 now: 1000 is inside the window again (RFC 3414).
+    _ = try expectNotification(try w.rx.receive(first, later));
+}
+
+test "the trap sender's time window: after our restart our new time has elapsed" {
+    const sender = senderUser(.auth_no_priv, .hmac_sha256, .aes128_cfb);
+    var w: World = undefined;
+    try w.init(sender, null);
+    var loop: Loop = .{ .rx = &w.rx };
+    var buf: [v3client.max_message_len]u8 = undefined;
+    const t = try capture(&loop, sender, 5, 1000, &buf);
+    _ = try expectNotification(try w.rx.receive(t, .{ .boots = 3, .time = 1000 }));
+    const soon = try expectNotification(try w.rx.receive(t, .{ .boots = 4, .time = 150 }));
+    try testing.expect(!soon.first_contact);
+    _ = try expectRejected(try w.rx.receive(t, .{ .boots = 4, .time = 151 }), .not_in_time_window);
+}
+
+test "the trap sender's time window at the top of the engineTime range" {
+    const sender = senderUser(.auth_no_priv, .hmac_sha256, .aes128_cfb);
+    var w: World = undefined;
+    try w.init(sender, null);
+    var loop: Loop = .{ .rx = &w.rx };
+    var buf: [2][v3client.max_message_len]u8 = undefined;
+    const top: u32 = std.math.maxInt(i32);
+    const old = try capture(&loop, sender, 5, top - 10, &buf[0]);
+    const newest = try capture(&loop, sender, 5, top, &buf[1]);
+    _ = try expectNotification(try w.rx.receive(old, .{ .boots = 3, .time = 0 }));
+    const later: rxm.LocalClock = .{ .boots = 3, .time = std.math.maxInt(u32) };
+    _ = try expectRejected(try w.rx.receive(old, later), .not_in_time_window);
+    _ = try expectNotification(try w.rx.receive(newest, later));
+}
+
 test "the cache is bounded and the least recently used sender is evicted" {
     const sender = senderUser(.auth_no_priv, .hmac_sha1, .aes128_cfb);
     var w: World = undefined;
