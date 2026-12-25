@@ -825,6 +825,46 @@ test "json: depth is counted the same way in every shape, reading and writing" {
     try refused(wkt.Value, error.DepthExceeded, deep);
 }
 
+const Chain = struct {
+    kids: []const Chain = &.{},
+    pub const pb_fields = .{ .kids = Field{ .number = 1, .kind = .message } };
+};
+
+test "json: AnyType.of in a function body" {
+    const types = [_]json.AnyType{.of("t.Leaf", Leaf)} ++ json.wkt_any_types;
+    var got = try json.decode(wkt.Any, gpa, "{\"@type\":\"x/t.Leaf\",\"n\":1}", .{ .any_types = &types });
+    defer got.deinit();
+    try std.testing.expectEqualStrings("\x08\x01", got.value.value);
+}
+
+test "json: the place of @type in an Any does not change what depth is taken" {
+    const types = [_]json.AnyType{.of("t.Chain", Chain)};
+    const options: json.DecodeOptions = .{ .any_types = &types };
+    const limit: json.DecodeOptions = .{};
+    // The Any is one level, each `kids` element one more: an array and an object.
+    for ([_]usize{ 1, 40, limit.max_depth - 1, limit.max_depth, 200 }) |levels| {
+        const kids = try nested("[{\"kids\":", "[]", "}]", levels - 1);
+        defer gpa.free(kids);
+        for ([_]bool{ true, false }) |first| {
+            const text = if (first)
+                try gpa.print("{{\"@type\":\"x/t.Chain\",\"kids\":{s}}}", .{kids})
+            else
+                try gpa.print("{{\"kids\":{s},\"@type\":\"x/t.Chain\"}}", .{kids});
+            defer gpa.free(text);
+            if (levels <= limit.max_depth) {
+                var got = try json.decode(wkt.Any, gpa, text, options);
+                got.deinit();
+            } else try std.testing.expectError(error.DepthExceeded, json.decode(wkt.Any, gpa, text, options));
+        }
+    }
+    // What is only looked over before `@type` is bounded as well.
+    const deep = try nested("[", "", "]", 100_000);
+    defer gpa.free(deep);
+    const text = try gpa.print("{{\"kids\":{s},\"@type\":\"x/t.Chain\"}}", .{deep});
+    defer gpa.free(text);
+    try std.testing.expectError(error.DepthExceeded, json.decode(wkt.Any, gpa, text, options));
+}
+
 test "json: the memory cap holds for lists, strings and Any" {
     const big = try nested("0,", "0", "", 20_000);
     defer gpa.free(big);

@@ -222,7 +222,9 @@ A NaN has the bits of Zig's `nan`, not of the sender's: JSON has one NaN. A `Nul
 level is one here and three on the wire, so a document of 64 nested `Struct`s needs a wire `max_depth` of its own. All memory of a
 decode is charged to `max_arena_bytes`; the encoder allocates only for an `Any` and for a map whose keys are not in ascending order
 (the duplicate check sorts an index: the keys may be a sender's), under the same cap. Finding `@type` costs one more pass over the
-object at each level of `Any`, so at most `max_depth` passes over the input.
+object at each level of `Any`, so at most `max_depth` passes over the input. That pass only looks for `@type`: it refuses
+more than `2 * (max_depth - depth)` objects and arrays inside one member (a level read is at most two containers there, a
+repeated or map field and its message), so the order of the members never decides whether a document is taken.
 
 ### Text format
 
