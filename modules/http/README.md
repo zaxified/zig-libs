@@ -973,7 +973,8 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   one when nothing of it was sent, the server refused it, or its method is
   idempotent (`Method.isIdempotent`). Any other, a `POST` say, ends with
   `error.RequestLost`: the server may have acted on it. `h2_upstream.Pool`
-  does the same.
+  does the same. Refused is what a GOAWAY leaves out, and what is reset with
+  REFUSED_STREAM.
 - **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
   the client frees and what a finished exchange left in a connection that
   stays open (tokens, cookies, login bodies, TLS keys). Off by default; your

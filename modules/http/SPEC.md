@@ -200,9 +200,11 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   No reader task is started (leader/followers rather than Go's read-loop goroutine), so a `Session` needs no `Io`
   concurrency of its own. A follower canceled while it waits
   fails `error.Canceled` and the session lives on; so does a canceled reader when `Sync.read_canceled` says its read
-  failure was the cancelation (the `Client` reads the socket reader's error), else a failed read latches the session
-  as `ConnectionClosed`. Over TLS a read canceled inside a record may leave the record layer unusable, which then
-  fails the session: an h2 request's `total_timeout_ms` firing while it is the reader can cost the other requests on
+  failure was the cancelation (the `Client` and `h2_upstream.Pool` read the socket reader's error; a dialer's stream
+  tells by `H2Session.read_canceled`), else a failed read latches the session
+  as `ConnectionClosed`. A canceled read of a socket took nothing from it, and half a frame that came before stays in
+  `h2.Connection`, so the next reader goes on there; of a canceled write nobody knows the rest of the frame. Over TLS
+  a read canceled inside a record may leave the record layer unusable, which then fails the session: an h2 request's `total_timeout_ms` firing while it is the reader can cost the other requests on
   that connection (Go avoids this with its dedicated read loop). The body stall limit (`body_read_timeout_ms`) is not
   like that: its read gives up between two reads of the record layer without consuming a byte, so it fails only its own
   stream (§ Client body stall limit).
@@ -225,7 +227,14 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     can be made again whatever its method. A turn that had begun counts as seen, also when its write failed at once.
     `Client.requestStreaming`, `h2_upstream.Pool.begin` and `beginStream` wait until the head is written
     (`StreamOptions.wait_sent`), since later they could not make it again. A head that waits is not waited for any more
-    once a GOAWAY says that the server will not look at it (`error.StreamRefused`).
+    once a GOAWAY says that the server will not look at it (`error.StreamRefused`), nor does a body wait for credit then.
+  - *Refused* (RFC 9113 §8.7) is what a GOAWAY leaves out and what is reset with REFUSED_STREAM. It is made again once,
+    whatever its method. After the reset the connection stays in use: the pool makes the second attempt there, `Client`
+    on a new one, since the old one takes as many streams as it takes. `Pool.begin` sees a refusal only until the
+    request is sent, `roundtrip` also while it waits for the response. A second refusal, or one of a request that nobody
+    makes again, is `error.StreamReset` from the pool and `error.ConnectionClosed` from `Client`.
+  - *An answer before the end of the body* (RFC 9113 §8.1) counts, not the send that failed: `Session.request` returns
+    the stream when its response head is there.
   - *What may have left* goes out again only when its method is idempotent (`Method.isIdempotent`, RFC 9110 §9.2.2), in
     `Client` as in `h2_upstream.Pool`. Any other request ends with `error.RequestLost`, which is not
     `error.ConnectionClosed`: that one stands for a pooled connection that was dead before the request. A connection
@@ -235,8 +244,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   - *Who reads never waits for who writes*, since a server that is held in a write of its own may take nothing before
     that is read: answers to PING and SETTINGS are left to the sender. *Sending for others* ends after two turns: a
     `readBody` with more credit waits up to 5 ms for the end of the turn then, to take the next one (`Sync.relief`), and
-    leaves the credit to the sender if it does not come; so a turn that lasts longer relieves the sender only if a
-    reader happens to wait at its end. There is no order among the tasks that wait for a turn.
+    leaves the credit to the sender if it does not come. One such wait for a turn (`Sync.no_relief`), or each read of
+    octets that are here would cost 5 ms while a write stands still; so a turn that lasts longer does not relieve the
+    sender. There is no order among the tasks that wait for a turn.
   - *A cancelation in a write* waits for the end of the turn if `Sync.timed_writes` says that somebody ends a
     write that lasts too long (`Sync.sending_since` is what to look at); no frame is cut, and the frames of others that
     are left go to the next sender. Without that promise it ends the write and with it the session, as a canceled write
@@ -1193,8 +1203,17 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   the same; Go repeats only idempotent methods, or what was not written at all, and so does RFC 9110 §9.2.2 for clients
   that do not know better. `stillIdle` makes the case rare that the retry is there for. To decide. Size: S.
 - **A canceled call with nobody beside it writes its reset without a clock** (2026-12-25; `Client`'s pool,
-  `h2_upstream.Pool`): on a socket that is full to the brim that write waits as long as the peer likes. Only a limit of
+  `h2_upstream.Pool`): on a socket that is full to the brim that write waits as long as the peer likes. Since a canceled
+  read no longer ends the pool's connection, the task that was reading can meet it, too. Only a limit of
   time for a write cures it (`Sync.timed_writes`, as in the `grpc` client). Size: S once the transport has one.
+- **A request that dialed its HTTP/2 connection itself is not made again** (2026-12-25) by `Client` when the server refuses
+  it, or when it may be sent twice: the retry is for connections from the pool (`reused`). On HTTP/2 the judgment is
+  `h2glue.failSent`'s, which does not need that. `h2_upstream.Pool` makes it again. Size: S.
+- **A refusal after `h2_upstream.Pool.begin` returned is the caller's** (2026-12-25): `complete` and `awaitHead` have no
+  request to make again. `ProxyHandler`, which streams through them, fails the request. It could make one without a
+  body again. Size: S.
+- **A cancelation can still be lost on the way to a second attempt** (2026-12-25) in two writes whose error nobody looks
+  at: the GOAWAY of a connection that the pool closes, and the credit of a reader. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
