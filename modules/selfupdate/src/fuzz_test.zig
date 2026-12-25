@@ -437,9 +437,10 @@ test "fuzz driver: SELFUPDATE_FUZZ" {
     });
 }
 
-test "fuzz harness: 2000 seeds reach every label" {
+test "fuzz harness: 2000 seeds (500 in Debug) reach every label" {
     counts = @splat(0);
-    for (0..2000) |seed| {
+    const seeds: usize = if (testkit.longForm("SELFUPDATE_FUZZ")) 2000 else 500;
+    for (0..seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         fuzzVerify(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
@@ -448,7 +449,7 @@ test "fuzz harness: 2000 seeds reach every label" {
         };
     }
     for (counts, 0..) |c, i| if (c == 0) {
-        std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        std.debug.print("reach: label {t} never hit in {d} seeds\n", .{ @as(Label, @fromBackingInt(@intCast(i))), seeds });
         return error.HarnessDoesNotReach;
     };
 }
