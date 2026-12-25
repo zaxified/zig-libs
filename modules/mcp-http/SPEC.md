@@ -378,10 +378,6 @@ tools that reach the transport or wait for a cancellation).
 
 ## Backlog / deferred
 
-- **SSE keep-alive comments on an idle POST response stream.** A long tool call with no progress sends
-  nothing, so an intermediary may cut the connection; heartbeats exist only on the GET stream and held
-  listens. go-sdk v1.9.0 has an interval for it. Needs a timer on the request thread. Size M.
-
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.
 - Decided: `scope_for` is consulted for POSTed JSON-RPC requests only; GET streams and DELETE are gated by the token and `required_scopes`.
