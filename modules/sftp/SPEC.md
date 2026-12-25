@@ -131,6 +131,9 @@ nothing, and what one task gets wrong stays in its own `Session`.
   are the most.
 - **A client that is gone** leaves its places until the answers come; they are
   dropped, and a handle in one of them is closed by the next one that writes.
+  So is a handle that had come and was not looked at, and one whose CLOSE was
+  not written yet. No memory is needed for that: there is room for one handle for
+  each place, and a client gives up at least one place for each handle it leaves.
 - **The end** is told to each client when it has fetched the answers that came
   before.
 
@@ -157,9 +160,11 @@ a lock around that, `gate`, and takes from below it the two things that wait:
 |---|---|
 | one waits for the peer, another sends | the gate is free; the second does not wait |
 | the peer stops in the middle of a packet | who takes it in has the gate, and all wait; a time limit on the transport's reader ends it, for all |
+| a cancelation in the middle of a packet or a re-exchange | waits until it is taken in whole, with the same limit; then `finish` gives back a transport that is good. When the rest does not come, `finish` says `BrokenTransport` |
 | the reader has to write while a message is being sent | packets are made whole under the gate, one after the other |
 | a re-exchange, from either side | goes through in one piece under the gate, by whoever came upon it; the peer's data meanwhile is kept by `ssh` |
 | a window used up | the writer waits as a reader does, and any of them takes in the packet that opens it. Only pieces that fit the window are given to `ssh`, which would wait with the gate otherwise |
+| one reads from the network, another needs octets | he waits until the first is back, and does not look at the buffer before (`filling`) |
 | packets kept by `ssh`, of which no octet tells any more | asked for (`hasPending`) before anybody waits; and who waits already is woken after every packet another has taken in (`turn`) |
 | a packet that cannot be right | the end for all; nothing after it is looked at |
 
@@ -245,7 +250,8 @@ follows from that:
 
 | Request | waits for these that came before it |
 |---|---|
-| READ, WRITE | WRITEs, or READs and WRITEs, of the same octets of the file |
+| READ | WRITEs that end behind its first octet |
+| WRITE | READs that begin in front of its end, and WRITEs of the same octets |
 | FSTAT, FSYNC, FSTATVFS | all WRITEs and FSETSTATs of the file |
 | WRITE to a file opened for appending, FSETSTAT, CLOSE | everything for the file |
 | READDIR | the READDIR before it in this listing |
@@ -255,9 +261,16 @@ follows from that:
 | CLOSE of a file open for writing also | anything with a path, and the other way round: a rename often follows |
 | OPEN with the table of handles full also | the CLOSEs before it |
 
-- **A hole.** Whether a READ beside a WRITE further back in the file finds the
-  end or the zeros which that WRITE has put before itself is open, as the two do
-  not overlap.
+- **A hole.** A WRITE behind the end of a file puts zeros in front of itself, so
+  whether a READ of that place finds zeros or the end depends on which of the
+  two is done first, though they do not overlap. The draft names overlap only as
+  an example, so a READ and a WRITE keep their order unless the WRITE ends in
+  front of the READ. That costs something only where one file is read and written
+  at the same time.
+- **For no octet, or the last one.** A request for nothing counts as one for the
+  octet at its offset. What is about the whole file (CLOSE, FSETSTAT, FSTAT and
+  the like, an appending WRITE, READDIR) says so by itself (`whole`) and not by a
+  range, which an empty request would escape.
 - **Which file** is asked of the file system: `fileId` for an open file (the
   inode in `DirectoryFs`), `fileIdAt` for a path, and that only when a request
   would have to wait otherwise. Without them every handle is a file of its own,
@@ -340,7 +353,7 @@ For the server:
 | data in the answer to a READ | 255 KiB (`max_read`); more is a short read | OpenSSH's |
 | names in the answer to a READDIR | 100, and 32 KiB | OpenSSH's; ours |
 | served at the same time by `serveParallel` | 8 (`workers`), two buffers each | pkg/sftp's |
-| requests taken in by it and not done | 128 (`requests`), 2 MiB (`held`) | ours |
+| requests taken in by it and not done | 128 (`requests`, at most 1024), 2 MiB (`held`) | ours |
 | a path in `DirectoryFs`, links put in | 4096 octets, 40 links, 1024 directories opened | Linux; Linux; ours |
 
 What ends the client's session, because nothing after it can be believed

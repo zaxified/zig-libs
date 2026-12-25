@@ -19,18 +19,28 @@ pub const Options = struct {
     /// `Server.Options.max_read` and one of 32 KiB.
     workers: u8 = 8,
     /// Requests taken from the client and not done yet, 1 at least. When there
-    /// are so many, nothing more is read.
+    /// are so many, nothing more is read. More than `max_requests` count as
+    /// that many: every one that comes or ends is compared with all others.
     requests: u16 = 128,
     /// Octets of those requests, file data of WRITEs above all. One request is
     /// taken even when it alone is larger.
     held: u32 = 2 * 1024 * 1024,
+
+    pub const max_requests = 1024;
+
+    /// For this module.
+    pub fn bounded(o: Options) Options {
+        return .{ .workers = @max(1, o.workers), .requests = @min(o.requests, max_requests), .held = o.held };
+    }
 };
 
 /// What a request touches, as far as the order of requests depends on it.
 ///
 /// The draft (6.1): requests for the same file take effect in the order in
 /// which they came, "as if" each had waited for the answer to the one before;
-/// READs and WRITEs that do not overlap may go side by side. Which file a path
+/// READs and WRITEs that do not overlap may go side by side. A READ in front of
+/// a WRITE does overlap in this sense: what lies between the end of the file and
+/// the WRITE is the end of the file before it, and zeros after it. Which file a path
 /// leads to only the file system knows; before it is asked, and when it cannot
 /// say (`FileSystem.VTable.fileIdAt`), it may be any.
 pub const Mark = struct {
@@ -47,9 +57,14 @@ pub const Mark = struct {
     /// With `looks`: the file.
     leads_to: union(enum) { any, none, id: u64 } = .any,
     file: ?Key = null,
-    /// With `file`, the octets it is about, `to` not included.
-    from: u64 = 0,
-    to: u64 = std.math.maxInt(u64),
+    /// With `file`: about all of it, whatever its size, and about the handle.
+    /// Never to be said with `first` and `last`: requests for no octet, and
+    /// for the last one there is, have to be found too.
+    whole: bool = false,
+    /// With `file` and not `whole`: the octets, both included. A request for
+    /// none counts as one for the first of them.
+    first: u64 = 0,
+    last: u64 = 0,
     /// With `file`: others for the same octets cannot go beside it.
     writes: bool = false,
     /// With `file`: size, data or attributes are not the same afterwards.
@@ -86,15 +101,19 @@ pub const Mark = struct {
             // A file that was written to may be renamed next, and some file
             // systems do their work in `close`. One that was only read holds
             // up nobody, however long its last READ takes.
-            .close => m = .{ .path = if (file) |f| f.writes else false, .closes = true, .file = key, .writes = true },
-            .read => |q| m = .{ .file = key, .from = q.offset, .to = q.offset +| q.len },
-            .write => |q| m = if (appends)
-                .{ .file = key, .writes = true, .changes = true }
-            else
-                .{ .file = key, .from = q.offset, .to = q.offset +| q.data.len, .writes = true, .changes = true },
-            .fstat, .fstatvfs, .fsync => m.file = key,
-            .fsetstat => m = .{ .file = key, .writes = true, .changes = true },
-            .readdir => m = .{ .file = key, .writes = true },
+            .close => m = .{ .path = if (file) |f| f.writes else false, .closes = true, .file = key, .whole = true, .writes = true },
+            .read => |q| m = .{ .file = key, .first = q.offset, .last = q.offset +| (q.len -| 1) },
+            .write => |q| m = .{
+                .file = key,
+                .whole = appends,
+                .first = q.offset,
+                .last = q.offset +| (q.data.len -| 1),
+                .writes = true,
+                .changes = true,
+            },
+            .fstat, .fstatvfs, .fsync => m = .{ .file = key, .whole = true },
+            .fsetstat => m = .{ .file = key, .whole = true, .writes = true, .changes = true },
+            .readdir => m = .{ .file = key, .whole = true, .writes = true },
             .limits, .expand_path, .copy_data, .home_directory, .extended => {},
         }
         return m;
@@ -127,7 +146,11 @@ pub const Mark = struct {
             if ((earlier.sets or (earlier.looks and later.changes)) and earlier.mayLeadTo(file)) return true;
         }
         if (!later.sameFile(earlier)) return false;
-        return (later.writes or earlier.writes) and later.from < earlier.to and earlier.from < later.to;
+        if (!later.writes and !earlier.writes) return false;
+        if (later.whole or earlier.whole) return true;
+        // Of a READ and a WRITE only a WRITE that ends in front of the READ
+        // leaves it what it is.
+        return (!earlier.writes or later.first <= earlier.last) and (!later.writes or earlier.first <= later.last);
     }
 };
 
@@ -368,11 +391,12 @@ pub const Crew = struct {
             k.wakeAnother();
             if (k.mustAsk(job)) {
                 job.asked = true;
-                job.mark.leads_to = leads_to: {
+                const leads_to = leads_to: {
                     k.mutex.unlock(k.io);
                     defer k.mutex.lockUncancelable(k.io);
                     break :leads_to k.ask(job.request);
                 };
+                job.mark.leads_to = leads_to catch |err| return k.fail(err);
                 job.running = false;
                 k.waiting += 1;
                 continue;
@@ -406,7 +430,8 @@ pub const Crew = struct {
         return false;
     }
 
-    fn ask(k: *Crew, request: Request) @FieldType(Mark, "leads_to") {
+    /// A cancelation comes only once: who keeps it to himself goes on for ever.
+    fn ask(k: *Crew, request: Request) error{Canceled}!@FieldType(Mark, "leads_to") {
         const path, const follow = switch (request) {
             .open => |q| .{ q.path, true },
             .stat => |path| .{ path, true },
@@ -419,6 +444,7 @@ pub const Crew = struct {
         const fileIdAt = k.server.fs.vtable.fileIdAt.?;
         return if (fileIdAt(k.server.fs.context, path, follow)) |id| .{ .id = id } else |err| switch (err) {
             error.NoSuchFile => .none,
+            error.Canceled => error.Canceled,
             else => .any,
         };
     }

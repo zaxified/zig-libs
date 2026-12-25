@@ -211,8 +211,7 @@ pub const Server = struct {
         if (r.buffer.len == 0) return error.UnbufferedReader;
         if (s.state == .broken) return error.SessionBroken;
         if (!s.fs.side_by_side) return s.serve(r, w);
-        var crew: parallel.Crew = .{ .server = s, .io = io, .writer = w, .options = options };
-        crew.options.workers = @max(1, options.workers);
+        var crew: parallel.Crew = .{ .server = s, .io = io, .writer = w, .options = options.bounded() };
         return crew.serve(r);
     }
 

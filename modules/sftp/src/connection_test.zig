@@ -207,6 +207,81 @@ test "a client that goes with an OPEN under way leaves no file open" {
     try testing.expect(r.connection.places.items.len <= 4);
 }
 
+test "a HANDLE that came and was not looked at is closed when its client goes" {
+    var fs: MemoryFs = .{};
+    defer fs.deinit();
+    try fs.put('a', "0123456789");
+    var r: Rig = undefined;
+    // One request each: no place is to spare.
+    try r.init(fs.fileSystem(), .one_by_one, 1 << 20, .{ .max_outstanding = 1 });
+    defer r.deinit();
+    const other = try r.connection.acquire();
+    defer r.connection.release(other);
+    for (0..3) |round| {
+        const gone = try r.connection.acquire();
+        fs.held_paths = true;
+        var task = io.concurrent(openFile, .{ gone, "a" }) catch return error.SkipZigTest;
+        fs.waitForWaiting(1);
+        try testing.expectError(error.ReadFailed, task.cancel(io));
+        fs.release();
+        // The answer to the OPEN came before this one.
+        _ = try other.stat("a");
+        try testing.expect(fs.opened == fs.closed + 1);
+        // Another takes over its part while the CLOSE is still to be written.
+        r.connection.release(gone);
+        const next = try r.connection.acquire();
+        defer r.connection.release(next);
+        if (round != 0) _ = try next.stat("a");
+        _ = try other.stat("a");
+        _ = try other.stat("a");
+        try testing.expectEqual(fs.opened, fs.closed);
+    }
+}
+
+test "a CLOSE a client has not written yet is written when it goes" {
+    var fs: MemoryFs = .{};
+    defer fs.deinit();
+    try fs.put('a', "0123456789");
+    for ([_]usize{ 0, 1, 60, 500 }) |before| {
+        var r: Rig = undefined;
+        try r.init(fs.fileSystem(), .one_by_one, 1 << 20, .{});
+        defer r.deinit();
+        const other = try r.connection.acquire();
+        defer r.connection.release(other);
+        const gone = try r.connection.acquire();
+        const a = try gone.open("a", .{ .read = true, .write = true }, .{});
+        // Whatever stands before it, and wherever it is cut.
+        const data: [500]u8 = @splat('x');
+        _ = try gone.session.request(gone.writer, .{ .write = .{ .handle = a.handle.slice(), .offset = 0, .data = data[0..before] } }, 0);
+        _ = try gone.session.request(gone.writer, .{ .close = a.handle.slice() }, 0);
+        r.connection.release(gone);
+        _ = try other.stat("a");
+        _ = try other.stat("a");
+        try testing.expectEqual(fs.opened, fs.closed);
+    }
+}
+
+fn comeAndGo(c: *Connection, rounds: usize) anyerror!void {
+    for (0..rounds) |_| c.release(try c.acquire());
+}
+
+test "clients come and go in several tasks at the same time" {
+    var fs: MemoryFs = .{};
+    defer fs.deinit();
+    try fs.put('a', "0123456789");
+    var r: Rig = undefined;
+    try r.init(fs.fileSystem(), .one_by_one, 1 << 20, .{ .max_outstanding = 3 });
+    defer r.deinit();
+    var tasks: [4]Io.Future(anyerror!void) = undefined;
+    var n: usize = 0;
+    defer for (tasks[0..n]) |*t| t.cancel(io) catch {};
+    while (n < tasks.len) : (n += 1)
+        tasks[n] = io.concurrent(comeAndGo, .{ &r.connection, 3000 }) catch return error.SkipZigTest;
+    for (&tasks) |*t| try t.await(io);
+    // Each has counted only those who were there.
+    try testing.expect(r.connection.places.items.len <= 4 * 3);
+}
+
 fn uploadForever(client: *Client, file: sftp.File, data: []const u8) anyerror!void {
     while (true) {
         var source: Reader = .fixed(data);

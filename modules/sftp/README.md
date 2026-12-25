@@ -228,8 +228,10 @@ _ = try client.downloadFile("remote/file", &sink.writer, .{});
   unless a task asks for something now and then (`realpath(".")`). The two
   ends of the stream are used at the same time.
 - A task that is canceled while it waits for an answer gets `ReadFailed`, one
-  that waits for its turn to write `WriteFailed`; the others go on. What was asked and is not wanted any
-  more is dropped when it comes, and files opened by it are closed.
+  that waits for its turn to write `WriteFailed`; the others go on. What was
+  asked and is not wanted any more is dropped when it comes, and files opened by
+  it are closed, at the latest when the client has been released and another one
+  writes.
 - When the connection breaks everybody gets an error, now and from then on;
   `connection.err` has the reason.
 - Who writes slowly, or not at all, to a peer that takes nothing holds up the
@@ -249,9 +251,15 @@ try stream.finish(); // when they are done: the channel is yours again
 ```
 
 Until `finish` nobody else may use the channel or its transport, or only with
-`stream.gate`. A peer that stops in the middle of a packet or of a key
-re-exchange holds up everybody; the bound for that is a time limit on the
-transport's reader, as above.
+`stream.gate`. `finish` fails when a packet could not be taken in or sent whole:
+then the SSH connection is lost with it. On a server the stream answers global
+requests with a refusal meanwhile (`refuse_global_requests` of `ServerConn`), so
+that a client's keepalive gets its answer; other events wait for `next`.
+
+A peer that stops in the middle of a packet or of a key re-exchange holds up
+everybody, `Connection.deinit` and a cancelation too, which wait for the rest of
+it so that the SSH connection stays good; the bound for that is a time limit on
+the transport's reader, as above.
 
 ## Names from the server are data
 

@@ -153,13 +153,32 @@ pub const MemoryFs = struct {
 
     const File = struct { data: std.ArrayList(u8), mode: u32, id: u64 };
     const Node = struct {
-        file: *File,
-        name: u8,
-        append: bool,
+        /// null: a directory.
+        file: ?*File,
+        name: u8 = 0,
+        append: bool = false,
         open: bool = true,
-        ranges: [16]?Range = @splat(null),
+        /// Names given out already.
+        listed: usize = 0,
+        uses: [16]?Use = @splat(null),
     };
-    const Range = struct { from: u64, to: u64, writes: bool };
+    /// What a call does with a file. Said in other words than `Mark` does, so
+    /// that a mistake there is not one here too.
+    const Use = struct {
+        whole: bool = false,
+        from: u64 = 0,
+        len: u64 = 0,
+        changes: bool = false,
+
+        fn clash(a: Use, b: Use) bool {
+            if (!a.changes and !b.changes) return false;
+            if (a.whole or b.whole) return true;
+            if (a.len == 0 or b.len == 0) return false;
+            return a.from < @as(u128, b.from) + b.len and b.from < @as(u128, a.from) + a.len;
+        }
+    };
+    /// Of every directory.
+    const entries = 150;
 
     pub fn deinit(m: *MemoryFs) void {
         for (m.files.items) |f| {
@@ -189,8 +208,15 @@ pub const MemoryFs = struct {
         .write = write,
         .fstat = fstat,
         .fsetstat = fsetstat,
+        .fsync = fsync,
+        .fstatvfs = fstatvfs,
         .stat = stat,
+        .lstat = stat,
         .setstat = setstat,
+        .lsetstat = setstat,
+        .openDir = openDir,
+        .nextEntry = nextEntry,
+        .closeDir = closeDir,
         .rename = rename,
         .remove = remove,
         .realpath = realpath,
@@ -258,28 +284,27 @@ pub const MemoryFs = struct {
         m.mutex.unlock(io);
     }
 
-    fn begin(m: *MemoryFs, node: usize, range: Range) usize {
+    fn begin(m: *MemoryFs, node: usize, use: Use) usize {
         var free: usize = 0;
-        for (m.nodes.items, 0..) |n, i| for (n.ranges) |other| {
+        const file = m.nodes.items[node].file;
+        for (m.nodes.items, 0..) |n, i| for (n.uses) |other| {
             const o = other orelse continue;
-            if (if (m.ids) n.file != m.nodes.items[node].file else i != node) continue;
-            if ((o.writes or range.writes) and o.from < range.to and range.from < o.to) m.broke_promise = true;
+            if (if (m.ids and file != null) n.file != file else i != node) continue;
+            if (use.clash(o)) m.broke_promise = true;
         };
         const n = &m.nodes.items[node];
         if (!n.open) m.broke_promise = true;
-        while (n.ranges[free] != null) free += 1;
-        n.ranges[free] = range;
+        while (n.uses[free] != null) free += 1;
+        n.uses[free] = use;
         m.at_once += 1;
         m.most_at_once = @max(m.most_at_once, m.at_once);
         return free;
     }
 
     fn end(m: *MemoryFs, node: usize, i: usize) void {
-        m.nodes.items[node].ranges[i] = null;
+        m.nodes.items[node].uses[i] = null;
         m.at_once -= 1;
     }
-
-    const whole: Range = .{ .from = 0, .to = std.math.maxInt(u64), .writes = true };
 
     fn open(c: *anyopaque, path: []const u8, flags: wire.OpenFlags, _: wire.Attributes) FileSystem.Error!FileSystem.Node {
         const m = of(c);
@@ -289,12 +314,10 @@ pub const MemoryFs = struct {
         const place = try m.at(path);
         if (place.* == null) {
             if (!flags.create) return error.NoSuchFile;
-            // As long as all are: a READ beside a WRITE further back may or
-            // may not see the hole that one makes, and both are right.
-            m.put(path[0], &@as([200]u8, @splat(0))) catch return error.RemoteFailure;
+            m.put(path[0], "") catch return error.RemoteFailure;
         }
         const file = place.*.?;
-        if (flags.truncate) @memset(file.data.items, 0);
+        if (flags.truncate) file.data.clearRetainingCapacity();
         m.nodes.append(gpa, .{ .file = file, .name = path[0], .append = flags.append }) catch return error.RemoteFailure;
         m.opened += 1;
         return m.nodes.items.len - 1;
@@ -304,7 +327,7 @@ pub const MemoryFs = struct {
         const m = of(c);
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
-        return m.nodes.items[node].file.id;
+        return m.nodes.items[node].file.?.id;
     }
 
     fn fileIdAt(c: *anyopaque, path: []const u8, _: bool) FileSystem.Error!u64 {
@@ -319,14 +342,41 @@ pub const MemoryFs = struct {
         const m = of(c);
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
-        const i = m.begin(node, .{ .from = 0, .to = 0, .writes = true });
-        defer m.end(node, i);
-        for (m.nodes.items[node].ranges, 0..) |r, k| if (r != null and k != i) {
+        // Nobody uses the handle now, or will.
+        const n = &m.nodes.items[node];
+        if (!n.open) m.broke_promise = true;
+        for (n.uses) |use| if (use != null) {
             m.broke_promise = true;
         };
+        n.open = false;
         try m.dawdle(null, false);
-        m.nodes.items[node].open = false;
         m.closed += 1;
+    }
+
+    fn openDir(c: *anyopaque, _: []const u8) FileSystem.Error!FileSystem.Node {
+        const m = of(c);
+        m.enter();
+        defer m.leave();
+        try m.dawdle(null, false);
+        m.nodes.append(gpa, .{ .file = null }) catch return error.RemoteFailure;
+        m.opened += 1;
+        return m.nodes.items.len - 1;
+    }
+
+    const closeDir = close;
+
+    fn nextEntry(c: *anyopaque, node: FileSystem.Node) FileSystem.Error!?wire.Entry {
+        const m = of(c);
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        const i = m.begin(node, .{ .whole = true, .changes = true });
+        defer m.end(node, i);
+        const listed = m.nodes.items[node].listed;
+        if (listed % 40 == 0) try m.dawdle(null, false);
+        if (listed == entries) return null;
+        m.nodes.items[node].listed = listed + 1;
+        const names = "abcdefghijklmnopqrstuvwxyz";
+        return .{ .name = names[listed % names.len ..], .long_name = "", .attributes = .{ .size = listed } };
     }
 
     fn read(c: *anyopaque, node: FileSystem.Node, buffer: []u8, offset: u64) FileSystem.Error!usize {
@@ -334,10 +384,10 @@ pub const MemoryFs = struct {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.begun += 1;
-        const i = m.begin(node, .{ .from = offset, .to = offset +| buffer.len, .writes = false });
+        const i = m.begin(node, .{ .from = offset, .len = buffer.len });
         defer m.end(node, i);
         try m.dawdle(m.nodes.items[node].name, false);
-        const data = m.nodes.items[node].file.data.items;
+        const data = m.nodes.items[node].file.?.data.items;
         if (offset >= data.len) return 0;
         const n = @min(buffer.len, data.len - offset);
         @memcpy(buffer[0..n], data[offset..][0..n]);
@@ -350,20 +400,22 @@ pub const MemoryFs = struct {
         defer m.mutex.unlock(io);
         m.begun += 1;
         const append = m.nodes.items[node].append;
-        const i = m.begin(node, if (append) whole else .{ .from = offset, .to = offset +| data.len, .writes = true });
+        const i = m.begin(node, .{ .whole = append, .from = offset, .len = data.len, .changes = true });
         defer m.end(node, i);
         try m.dawdle(m.nodes.items[node].name, true);
-        const f = m.nodes.items[node].file;
+        const f = m.nodes.items[node].file.?;
+        // Nothing makes no file longer, wherever it is put.
+        if (data.len == 0) return;
+        if (!append and offset > 1 << 20) return error.NoSpaceLeft;
         const from: usize = if (append) f.data.items.len else @intCast(offset);
-        if (from + data.len > f.data.items.len) grow(f, from + data.len) catch return error.NoSpaceLeft;
+        if (from + data.len > f.data.items.len) resize(f, from + data.len) catch return error.NoSpaceLeft;
         @memcpy(f.data.items[from..][0..data.len], data);
     }
 
-    fn grow(f: *File, len: usize) !void {
+    fn resize(f: *File, len: usize) !void {
         const had = f.data.items.len;
-        if (len <= had) return;
         try f.data.resize(gpa, len);
-        @memset(f.data.items[had..], 0);
+        if (len > had) @memset(f.data.items[had..], 0);
     }
 
     fn describe(f: *const File) wire.Attributes {
@@ -371,7 +423,7 @@ pub const MemoryFs = struct {
     }
 
     fn change(f: *File, a: wire.Attributes) FileSystem.Error!void {
-        if (a.size) |size| grow(f, @intCast(size)) catch return error.NoSpaceLeft;
+        if (a.size) |size| resize(f, @intCast(size)) catch return error.NoSpaceLeft;
         if (a.permissions) |mode| f.mode = mode;
     }
 
@@ -379,18 +431,29 @@ pub const MemoryFs = struct {
         const m = of(c);
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
+        const i = m.begin(node, .{ .whole = true });
+        defer m.end(node, i);
         try m.dawdle(null, false);
-        return describe(m.nodes.items[node].file);
+        return describe(m.nodes.items[node].file.?);
+    }
+
+    fn fsync(c: *anyopaque, node: FileSystem.Node) FileSystem.Error!void {
+        _ = try fstat(c, node);
+    }
+
+    fn fstatvfs(c: *anyopaque, node: FileSystem.Node) FileSystem.Error!wire.StatVfs {
+        _ = try fstat(c, node);
+        return std.mem.zeroes(wire.StatVfs);
     }
 
     fn fsetstat(c: *anyopaque, node: FileSystem.Node, a: wire.Attributes) FileSystem.Error!void {
         const m = of(c);
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
-        const i = m.begin(node, whole);
+        const i = m.begin(node, .{ .whole = true, .changes = true });
         defer m.end(node, i);
         try m.dawdle(null, false);
-        return change(m.nodes.items[node].file, a);
+        return change(m.nodes.items[node].file.?, a);
     }
 
     fn stat(c: *anyopaque, path: []const u8) FileSystem.Error!wire.Attributes {
@@ -449,9 +512,13 @@ const Rig = struct {
     next_id: u32 = 1,
 
     fn init(r: *Rig, fs: *MemoryFs, server_options: Server.Options, options: sftp.ParallelOptions) !void {
+        return r.initOver(fs, fs.fileSystem(), server_options, options);
+    }
+
+    fn initOver(r: *Rig, fs: *MemoryFs, system: FileSystem, server_options: Server.Options, options: sftp.ParallelOptions) !void {
         r.* = .{
             .fs = fs,
-            .server = try .init(gpa, fs.fileSystem(), server_options),
+            .server = try .init(gpa, system, server_options),
             .up = .init(&r.buffers[0], &.{}),
             .down = .init(&r.buffers[1], &.{}),
             .buffers = undefined,
@@ -542,7 +609,7 @@ test "a READ that takes long holds up neither other files nor the rest of its ow
     const closing = try r.send(.{ .close = a.slice() });
     const late = try r.read(&a, 0, 1);
     try testing.expectEqual(.ok, (try r.answer(try r.send(.{ .close = c.slice() }))).status.code);
-    try testing.expectEqual(@as(?u64, 200), (try r.answer(try r.send(.{ .stat = "c" }))).attributes.size);
+    try testing.expectEqual(@as(?u64, 3), (try r.answer(try r.send(.{ .stat = "c" }))).attributes.size);
     // Several of the slow file at once, but not all workers.
     fs.waitForWaiting(4);
     for (slow) |id| try testing.expect(!r.answers.contains(id));
@@ -578,6 +645,97 @@ test "the client goes away with requests under way: all are served, every file i
     try testing.expectEqual(.ok, (try r.answer(ids[3])).status.code);
     try r.finish();
     try testing.expectEqual(@as(usize, 1), fs.closed);
+}
+
+test "a CLOSE waits for requests that touch no octet, or the last one there is" {
+    const end = std.math.maxInt(u64);
+    for ([_]enum { empty_write, last_write, last_read }{ .empty_write, .last_write, .last_read }) |case| {
+        var fs: MemoryFs = .{};
+        defer fs.deinit();
+        try fs.put('a', "0123456789");
+        var r: Rig = undefined;
+        try r.init(&fs, .{}, .{});
+        defer r.deinit();
+        const a = try r.open("a", .{ .read = true, .write = true });
+        fs.held_file = 'a';
+        const slow = switch (case) {
+            .empty_write => try r.send(.{ .write = .{ .handle = a.slice(), .offset = 0, .data = "" } }),
+            .last_write => try r.send(.{ .write = .{ .handle = a.slice(), .offset = end, .data = "x" } }),
+            .last_read => try r.read(&a, end, 5),
+        };
+        fs.waitForWaiting(1);
+        const closing = try r.send(.{ .close = a.slice() });
+        // A second one for the same handle finds nothing, but not before that.
+        const again = try r.send(.{ .close = a.slice() });
+        for (0..20) |_| _ = try r.answer(try r.send(.limits));
+        try testing.expect(!r.answers.contains(closing) and !r.answers.contains(again));
+        fs.release();
+        _ = try r.answer(slow);
+        try testing.expectEqual(.ok, (try r.answer(closing)).status.code);
+        try testing.expectEqual(.failure, (try r.answer(again)).status.code);
+        try r.finish();
+        try testing.expect(!fs.broke_promise);
+        try testing.expectEqual(@as(usize, 1), fs.closed);
+    }
+}
+
+/// A READ that no cancelation reaches, and a path that is asked for ever.
+const Deaf = struct {
+    inner: FileSystem,
+    asking: Io.Event = .unset,
+    asked: Io.Event = .unset,
+
+    fn of(c: *anyopaque) *Deaf {
+        return @ptrCast(@alignCast(c));
+    }
+    fn open(c: *anyopaque, path: []const u8, flags: wire.OpenFlags, a: wire.Attributes) FileSystem.Error!FileSystem.Node {
+        return of(c).inner.vtable.open.?(of(c).inner.context, path, flags, a);
+    }
+    fn close(c: *anyopaque, node: FileSystem.Node) FileSystem.Error!void {
+        return of(c).inner.vtable.close.?(of(c).inner.context, node);
+    }
+    fn fileId(c: *anyopaque, node: FileSystem.Node) u64 {
+        return of(c).inner.vtable.fileId.?(of(c).inner.context, node);
+    }
+    fn fileIdAt(c: *anyopaque, _: []const u8, _: bool) FileSystem.Error!u64 {
+        const d = of(c);
+        d.asking.set(io);
+        defer d.asked.set(io);
+        var never: Io.Event = .unset;
+        try never.wait(io);
+        return 0;
+    }
+    fn setstat(_: *anyopaque, _: []const u8, _: wire.Attributes) FileSystem.Error!void {}
+    fn read(c: *anyopaque, _: FileSystem.Node, _: []u8, _: u64) FileSystem.Error!usize {
+        of(c).asked.waitUncancelable(io);
+        // Time for the other one to go on, if it does.
+        for (0..2000) |_| std.Thread.yield() catch {};
+        return error.Canceled;
+    }
+    const vtable: FileSystem.VTable = .{ .open = open, .close = close, .fileId = fileId, .fileIdAt = fileIdAt, .setstat = setstat, .read = read };
+};
+
+test "canceled while the file system is asked where a path leads: nothing more is begun" {
+    var fs: MemoryFs = .{};
+    defer fs.deinit();
+    try fs.put('a', "0123456789");
+    var deaf: Deaf = .{ .inner = fs.fileSystem() };
+    var r: Rig = undefined;
+    try r.initOver(&fs, .{ .context = &deaf, .vtable = &Deaf.vtable, .side_by_side = true }, .{}, .{ .workers = 2 });
+    defer r.deinit();
+    const a = try r.open("a", .{ .read = true });
+    _ = try r.read(&a, 0, 1);
+    _ = try r.send(.{ .setstat = .{ .path = "b", .attributes = .{} } });
+    deaf.asking.waitUncancelable(io);
+    const late = try r.send(.limits);
+    r.up.close();
+    try testing.expectError(error.Canceled, r.task.?.cancel(io));
+    r.task = null;
+    r.down.close();
+    while (r.packet()) |body| {
+        defer gpa.free(body);
+        try testing.expect((try wire.parseResponse(body)).id != late);
+    } else |err| try testing.expectEqual(error.EndOfStream, err);
 }
 
 test "with the table of handles full an OPEN waits for the CLOSE before it" {
@@ -735,7 +893,9 @@ test "which requests wait for which" {
     appends.what.file.appends = true;
     var other = file;
     other.key = 8;
+    const listing: Server.Slot = .{ .what = .{ .dir = .{ .node = 0 } } };
     const h = "handle";
+    const close: Mark = .of(.{ .close = h }, &file, 0);
     const Case = struct { Mark, Mark, bool };
     const read = struct {
         fn f(slot: *const Server.Slot, from: u64, len: u32) Mark {
@@ -769,6 +929,29 @@ test "which requests wait for which" {
         .{ read(&file, 10, 5), write(&file, 5, "01234"), false },
         .{ read(&file, 10, 5), write(&file, 5, "012345"), true },
         .{ read(&file, end - 1, 9), write(&file, end - 1, "0"), true },
+        .{ write(&file, end, "0"), write(&file, end, "0"), true },
+        .{ write(&file, 0, "0123456789"), write(&file, 10, "0"), false },
+        // A WRITE further back makes a hole, which would be the end of the
+        // file for a READ that came too early or too late.
+        .{ write(&file, 20, "0"), read(&file, 10, 5), true },
+        .{ read(&file, 10, 5), write(&file, 20, "0"), true },
+        // What is about the whole file is about it also for nothing, and at
+        // the last offset there is.
+        .{ write(&file, 0, ""), close, true },
+        .{ write(&file, end, "0"), close, true },
+        .{ write(&file, end, ""), close, true },
+        .{ read(&file, end, 5), close, true },
+        .{ read(&file, 0, 0), close, true },
+        .{ read(&file, end, 0), .of(.{ .close = h }, &only_read, 0), true },
+        .{ close, read(&file, end, 5), true },
+        .{ read(&file, end, 5), .of(.{ .fsetstat = .{ .handle = h, .attributes = .{} } }, &file, 0), true },
+        .{ write(&file, 0, ""), .of(.{ .fsetstat = .{ .handle = h, .attributes = .{} } }, &file, 0), true },
+        .{ .of(.{ .fsetstat = .{ .handle = h, .attributes = .{} } }, &file, 0), read(&file, end, 5), true },
+        .{ read(&file, end, 5), write(&appends, 0, "0"), true },
+        .{ write(&appends, 0, ""), write(&file, 0, ""), true },
+        .{ write(&file, end, "0"), .of(.{ .fstat = h }, &file, 0), true },
+        .{ .of(.{ .readdir = h }, &listing, 2), .of(.{ .readdir = h }, &listing, 2), true },
+        .{ .of(.{ .readdir = h }, &listing, 2), .of(.{ .close = h }, &listing, 2), true },
         .{ write(&file, 0, "0"), read(&other, 0, 9), false },
         .{ write(&appends, 0, "0"), read(&file, 50, 9), true },
         .{ write(&file, 0, "0"), .of(.{ .fstat = h }, &file, 0), true },
@@ -826,7 +1009,7 @@ fn againstTheSerialOne(seed: u64) !void {
     };
     // The table does not get full: then an OPEN may find a place that a CLOSE
     // after it has made free, and get a yes where the other server says no.
-    const options: Server.Options = .{ .max_read = 100 };
+    const options: Server.Options = .{ .max_read = 100, .max_handles = 400 };
     var serial: Server = try .init(gpa, plain.fileSystem(), options);
     defer serial.deinit();
     var expected: std.AutoHashMapUnmanaged(u32, []u8) = .empty;
@@ -850,38 +1033,61 @@ fn againstTheSerialOne(seed: u64) !void {
         .held = if (random.boolean()) 100 else 1 << 20,
     });
     defer r.deinit();
-    // By the number of the OPEN: the handles of the one and of the other.
-    const Pair = struct { a: wire.Handle, b: wire.Handle };
+    // The handle of the one, and of the other once it is needed: until then
+    // the OPEN may be under way, with others behind it.
+    const Pair = struct { a: wire.Handle, id: u32, b: ?wire.Handle = null };
     var handles: std.ArrayList(Pair) = .empty;
     defer handles.deinit(gpa);
     const names = [_][]const u8{ "a", "b", "c", "d" };
     var fill: [60]u8 = undefined;
-    for (0..150) |step| {
-        const pair: Pair = if (handles.items.len == 0) .{ .a = try .from("none"), .b = try .from("none") } else handles.items[
+    for (0..300) |step| {
+        var none: Pair = .{ .a = try .from("none"), .id = 0, .b = try .from("none") };
+        const pair: *Pair = if (handles.items.len == 0) &none else &handles.items[
             // The last ones are open more often.
             handles.items.len - 1 - @min(random.uintLessThan(usize, handles.items.len), random.uintLessThan(usize, 7))
         ];
         @memset(&fill, @truncate(step));
-        const len = random.intRangeAtMost(u8, 1, fill.len);
-        const at = random.uintAtMost(u64, 200 - len);
+        const len = if (random.uintLessThan(u8, 6) == 0) 0 else random.intRangeAtMost(u8, 1, fill.len);
+        // Within the file, further back, and both ends of what an offset can be.
+        const at = switch (random.uintLessThan(u8, 10)) {
+            0, 1 => 0,
+            2 => std.math.maxInt(u64) - random.uintLessThan(u64, 3),
+            3, 4 => random.uintAtMost(u64, 500),
+            else => random.uintAtMost(u64, 200 - len),
+        };
         const name = names[random.uintLessThan(usize, 4)];
-        const both = [_][]const u8{ pair.a.slice(), pair.b.slice() };
-        const pick = random.uintLessThan(u8, 20);
+        const pick = random.uintLessThan(u8, 26);
+        const by_handle = switch (pick) {
+            0...12, 17...19, 21, 22 => true,
+            else => false,
+        };
+        if (by_handle and pair.b == null) {
+            const got = try r.answer(pair.id);
+            if (got != .handle) return error.TestExpectedHandle;
+            pair.b = try .from(got.handle);
+        }
+        const both = if (by_handle) [_][]const u8{ pair.a.slice(), pair.b.?.slice() } else [_][]const u8{ "", "" };
         const flags: wire.OpenFlags = .{ .read = true, .write = random.boolean(), .create = random.boolean(), .append = random.uintLessThan(u8, 5) == 0, .truncate = random.uintLessThan(u8, 5) == 0 };
         const mode = random.uintLessThan(u32, 0o1000);
         const new = names[random.uintLessThan(usize, 4)];
-        const grows: ?u64 = if (random.boolean()) random.intRangeAtMost(u64, 200, 400) else null;
+        const size: ?u64 = if (random.boolean()) random.uintAtMost(u64, 400) else null;
         var requests: [2]wire.Request = undefined;
         for (&requests, both) |*q, handle| q.* = switch (pick) {
             0...5 => .{ .read = .{ .handle = handle, .offset = at, .len = len } },
             6...10 => .{ .write = .{ .handle = handle, .offset = at, .data = fill[0..len] } },
             11 => .{ .fstat = handle },
-            12 => .{ .fsetstat = .{ .handle = handle, .attributes = .{ .size = grows, .permissions = mode } } },
+            12 => .{ .fsetstat = .{ .handle = handle, .attributes = .{ .size = size, .permissions = mode } } },
             13 => .{ .stat = name },
-            14 => .{ .setstat = .{ .path = name, .attributes = .{ .size = grows, .permissions = mode } } },
+            14 => .{ .setstat = .{ .path = name, .attributes = .{ .size = size, .permissions = mode } } },
             15 => .{ .rename = .{ .old = name, .new = new } },
             16 => .{ .remove = name },
             17 => .{ .close = handle },
+            18 => .{ .fsync = handle },
+            19 => .{ .fstatvfs = handle },
+            20 => .{ .opendir = name },
+            21, 22 => .{ .readdir = handle },
+            23 => .{ .lstat = name },
+            24 => .{ .lsetstat = .{ .path = name, .attributes = .{ .size = size, .permissions = mode } } },
             else => .{ .open = .{ .path = name, .flags = flags, .attributes = .{} } },
         };
         const id = try r.send(requests[1]);
@@ -893,11 +1099,7 @@ fn againstTheSerialOne(seed: u64) !void {
         const body = try gpa.dupe(u8, out.written()[4..]);
         try expected.put(gpa, id, body);
         const want = (try wire.parseResponse(body)).response;
-        if (want == .handle) {
-            const got = try r.answer(id);
-            if (got != .handle) return error.TestExpectedHandle;
-            try handles.append(gpa, .{ .a = try .from(want.handle), .b = try .from(got.handle) });
-        }
+        if (want == .handle) try handles.append(gpa, .{ .a = try .from(want.handle), .id = id });
     }
     r.up.close();
     var it = expected.iterator();
@@ -905,7 +1107,10 @@ fn againstTheSerialOne(seed: u64) !void {
         _ = try r.answer(e.key_ptr.*);
         const got = r.answers.get(e.key_ptr.*).?;
         errdefer std.debug.print("request {d}\n", .{e.key_ptr.*});
-        if ((try wire.parseResponse(e.value_ptr.*)).response != .handle) try testing.expectEqualSlices(u8, e.value_ptr.*, got);
+        if ((try wire.parseResponse(e.value_ptr.*)).response != .handle)
+            try testing.expectEqualSlices(u8, e.value_ptr.*, got)
+        else
+            try testing.expect((try wire.parseResponse(got)).response == .handle);
     }
     try r.finish();
     for (plain.names, fs.names) |a, b| {
@@ -1005,6 +1210,15 @@ test "over a directory: our client, files both ways" {
             defer got.deinit();
             _ = try client.downloadFile("one", &got.writer, .{ .chunk = chunk });
             try testing.expectEqualSlices(u8, data, got.written());
+        }
+        // A CLOSE right behind WRITEs of nothing: the file is still there for them.
+        for (0..300) |_| {
+            const f = try client.open("two", .{ .write = true, .create = true }, .{});
+            for (0..7) |_| {
+                const id = try client.session.request(client.writer, .{ .write = .{ .handle = f.handle.slice(), .offset = 0, .data = "" } }, 0);
+                client.session.abandon(id);
+            }
+            try client.close(f);
         }
         // Two handles of one file: `fileId` keeps their order.
         const w = try client.open("one", .{ .write = true, .append = true }, .{});

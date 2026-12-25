@@ -12,6 +12,7 @@ const wire = @import("wire.zig");
 const session_zig = @import("session.zig");
 const Session = session_zig.Session;
 const RequestId = session_zig.RequestId;
+const Framer = @import("framer.zig").Framer;
 const Client = @import("client.zig").Client;
 
 /// Lends clients to tasks.
@@ -62,6 +63,11 @@ pub const Connection = struct {
     free: ?u16 = null,
     /// Files that were opened for a client that is gone. The next one that
     /// writes closes them.
+    ///
+    /// Has room for one for each of `places`, and more there cannot be: as many
+    /// places are free as the clients there are may still take (`acquire`) and
+    /// one for each of these. A client that goes gives up at least one for each
+    /// handle it leaves here, since its session still counts the request.
     orphans: std.ArrayList(wire.Handle) = .empty,
     /// Why the connection is over.
     err: ?Client.TransportError = null,
@@ -100,7 +106,9 @@ pub const Connection = struct {
             .first = client.session,
             .task = undefined,
         };
-        c.task = try io.concurrent(receive, .{c});
+        // The task has it to itself, with what it may have of the next packet.
+        c.first.framer = .{ .max_packet = client.session.framer.max_packet };
+        c.task = try io.concurrent(receive, .{ c, client.session.framer });
     }
 
     /// Every client has to be released before. The stream stays open.
@@ -134,6 +142,8 @@ pub const Connection = struct {
             .writer = .{ .vtable = &.{ .drain = Port.drain, .flush = Port.flush }, .buffer = &p.small },
         };
         errdefer p.client.session.deinit();
+        try p.staged.ensureTotalCapacity(c.gpa, p.small.len);
+        errdefer p.staged.deinit(c.gpa);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         try c.addPlaces(c.options.max_outstanding);
@@ -142,23 +152,46 @@ pub const Connection = struct {
     }
 
     /// Nothing of the client may be used any more, streams and listings
-    /// included. Answers still to come are dropped, and what they open is
-    /// closed. What it has open stays open: `close` first.
+    /// included. Answers that came and were not taken, or are still to come, are
+    /// dropped, and what they open is closed, by the next client that writes.
+    /// What it has open stays open: `close` first.
     pub fn release(c: *Connection, client: *Client) void {
         const p: *Port = @fieldParentPtr("client", client);
-        client.deinit();
         {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
             c.ports.remove(&p.node);
+            c.takeHandles(p.reader.buffered(), .handle);
+            c.takeHandles(p.inbox.items, .handle);
+            // And a CLOSE of its own for such a file may not be written yet.
+            p.staged.appendSliceAssumeCapacity(p.writer.buffered());
+            c.takeHandles(p.staged.items, .close);
             for (c.places.items) |*place| if (place.port == p) {
                 place.port = null;
             };
         }
+        // Not before: another one's `acquire` looks at the session of all.
+        client.deinit();
         p.inbox.deinit(c.gpa);
         p.fetched.deinit(c.gpa);
         p.staged.deinit(c.gpa);
         c.gpa.destroy(p);
+    }
+
+    /// Of whole `packets` the handles in those of this `kind`, HANDLE or CLOSE:
+    /// in both nothing but the handle follows the id. With `mutex`.
+    fn takeHandles(c: *Connection, packets: []const u8, kind: wire.PacketType) void {
+        var rest = packets;
+        while (rest.len >= 4) {
+            const len = std.mem.readInt(u32, rest[0..4], .big);
+            if (rest.len - 4 < len) return;
+            const body = rest[4..][0..len];
+            rest = rest[4 + len ..];
+            if (body.len < 9 or body[0] != @backingInt(kind)) continue;
+            const n = std.mem.readInt(u32, body[5..9], .big);
+            if (n != body.len - 9) continue;
+            c.orphans.appendAssumeCapacity(wire.Handle.from(body[9..]) catch continue);
+        }
     }
 
     /// Room for the requests of one more client, beside those that the ones
@@ -207,15 +240,13 @@ pub const Connection = struct {
 
     // ── from the server ─────────────────────────────────────────────────────
 
-    fn receive(c: *Connection) void {
-        c.receiveAll() catch |err| c.fail(err);
+    fn receive(c: *Connection, had: Framer) void {
+        var framer = had;
+        defer framer.deinit(c.gpa);
+        c.receiveAll(&framer) catch |err| c.fail(err);
     }
 
-    fn receiveAll(c: *Connection) Client.TransportError!void {
-        // With what it may have of the next packet.
-        var framer = c.first.framer;
-        c.first.framer = .{ .max_packet = framer.max_packet };
-        defer framer.deinit(c.gpa);
+    fn receiveAll(c: *Connection, framer: *Framer) Client.TransportError!void {
         const r = c.reader;
         while (true) {
             var bytes: []const u8 = r.buffered();
@@ -328,7 +359,8 @@ const Port = struct {
     writer: Writer,
     /// Gathers the small pieces a request is written in.
     small: [512]u8 = undefined,
-    /// Requests not written yet, the last one perhaps not whole.
+    /// Requests not written yet, the last one perhaps not whole. There is
+    /// always room for `small` behind them.
     staged: std.ArrayList(u8) = .empty,
     /// Some lie in the buffer of the connection's writer.
     unflushed: bool = false,
@@ -362,11 +394,13 @@ const Port = struct {
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const p: *Port = @alignCast(@fieldParentPtr("writer", w));
         const gpa = p.connection.gpa;
-        p.staged.appendSlice(gpa, w.buffered()) catch return error.WriteFailed;
+        p.staged.ensureUnusedCapacity(gpa, w.end + p.small.len) catch return error.WriteFailed;
+        p.staged.appendSliceAssumeCapacity(w.buffered());
         w.end = 0;
         var n: usize = 0;
         for (data, 0..) |part, i| for (0..if (i == data.len - 1) splat else 1) |_| {
-            p.staged.appendSlice(gpa, part) catch return error.WriteFailed;
+            p.staged.ensureUnusedCapacity(gpa, part.len + p.small.len) catch return error.WriteFailed;
+            p.staged.appendSliceAssumeCapacity(part);
             n += part.len;
         };
         if (p.staged.items.len >= enough) try p.send(false);

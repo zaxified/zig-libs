@@ -42,7 +42,9 @@ const Writer = std.Io.Writer;
 /// one, and a write may have looked good that never went out. Canceling a task
 /// that waits for the peer here can be the end for the others too, since it may
 /// be the one that reads for them. `Connection` and `serveParallel` cancel only
-/// when all is over.
+/// when all is over. **A cancelation waits for the rest of a packet** that has
+/// begun, and of a re-exchange: with half of it taken in the transport would be
+/// lost.
 ///
 /// **Memory:** about `max_unsent` octets that wait to be sent, twice, and what
 /// `ssh` holds: data up to the channel's window (a client's `max_output`), and
@@ -86,9 +88,12 @@ pub fn SharedChannelStream(comptime Channel: type) type {
         busy: bool = false,
         /// Writing to the network failed.
         cut: bool = false,
-        /// What came could not be taken in, and nothing after it can.
+        /// `ssh` has failed in the middle of something: what comes after it
+        /// cannot be believed.
         broken: bool = false,
         over: bool = false,
+        /// What `ServerConn.refuse_global_requests` was.
+        refused_before: bool = false,
         gpa: std.mem.Allocator,
         sender: Io.Future(void) = undefined,
 
@@ -122,14 +127,15 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             self.sender = try io.concurrent(send, .{self});
             t.reader = &self.from_peer;
             t.writer = &self.to_peer;
+            if (serves) self.refused_before = self.refuse(true);
         }
 
         /// Waits until all is sent, or cannot be, and gives the transport
         /// back, with what it had read ahead. Nobody may use `reader` or
-        /// `writer` any more. After an error a part of a packet may be out, and
-        /// the transport is good for nothing. A cancelation waits here for
-        /// nothing any more, but counts as such an error.
-        pub fn finish(self: *Self) error{WriteFailed}!void {
+        /// `writer` any more. After an error, whichever, the transport is good
+        /// for nothing. A cancelation waits here for nothing any more, but
+        /// counts as such an error.
+        pub fn finish(self: *Self) FinishError!void {
             const io = self.io;
             self.mutex.lockUncancelable(io);
             while (!self.cut and (self.busy or self.unsent.items.len != 0))
@@ -146,7 +152,24 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             t.writer = self.upper;
             self.unsent.deinit(self.gpa);
             self.sending.deinit(self.gpa);
+            if (serves) _ = self.refuse(self.refused_before);
             if (!all) return error.WriteFailed;
+            if (self.broken) return error.BrokenTransport;
+        }
+
+        pub const FinishError = error{
+            /// A part of a packet may be out.
+            WriteFailed,
+            /// A packet or a re-exchange was not gone through to its end:
+            /// what comes next cannot be read, or not be sent. `err` may say why.
+            BrokenTransport,
+        };
+
+        /// Nobody calls `next` meanwhile, which would answer a keepalive.
+        fn refuse(self: *Self, on: bool) bool {
+            if (!@hasField(@TypeOf(self.channel.conn.*), "refuse_global_requests")) return false;
+            defer self.channel.conn.refuse_global_requests = on;
+            return self.channel.conn.refuse_global_requests;
         }
 
         fn transportOf(channel: *Channel) @TypeOf(if (serves) channel.conn.t else channel.t) {
@@ -161,7 +184,7 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             while (true) {
-                while (self.unsent.items.len == 0) {
+                while (self.cut or self.unsent.items.len == 0) {
                     if (self.over) return;
                     self.changed.wait(io, &self.mutex) catch return;
                 }
@@ -186,7 +209,12 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             if (self.cut) return error.WriteFailed;
             var n: usize = 0;
             for (data, 0..) |part, i| for (0..if (i == data.len - 1) splat else 1) |_| {
-                self.unsent.appendSlice(self.gpa, part) catch return error.WriteFailed;
+                self.unsent.appendSlice(self.gpa, part) catch {
+                    // Nothing can come behind a part of a packet.
+                    self.cut = true;
+                    self.changed.broadcast(self.io);
+                    return error.WriteFailed;
+                };
                 n += part.len;
             };
             return n;
@@ -203,11 +231,15 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             const self: *Self = @alignCast(@fieldParentPtr("from_peer", r));
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            while (self.lower.bufferedLen() == 0) {
-                if (self.end) |err| return err;
+            while (true) {
+                // First of all: who fills does it without `mutex`.
                 if (self.filling) {
                     self.changed.wait(self.io, &self.mutex) catch return error.ReadFailed;
-                } else self.fill();
+                    continue;
+                }
+                if (self.lower.bufferedLen() != 0) break;
+                if (self.end) |err| return err;
+                self.fill();
             }
             const n = try w.write(limit.sliceConst(self.lower.buffered()));
             self.lower.toss(n);
@@ -215,7 +247,7 @@ pub fn SharedChannelStream(comptime Channel: type) type {
         }
 
         /// With `mutex`, which it lets go of. Nobody else fills, and `lower` is
-        /// empty.
+        /// empty. Until `filling` is false again nobody looks at `lower`.
         fn fill(self: *Self) void {
             if (self.end != null) return;
             self.filling = true;
@@ -248,7 +280,9 @@ pub fn SharedChannelStream(comptime Channel: type) type {
                 defer self.mutex.unlock(io);
                 if (self.broken) return error.ChannelClosed;
                 const there = t.hasPending() or self.from_peer.bufferedLen() != 0 or
-                    self.end != null or (!self.filling and self.lower.bufferedLen() != 0);
+                    (!self.filling and self.lower.bufferedLen() != 0);
+                // The end came between two packets, and nothing is broken.
+                if (!there and !self.filling) if (self.end) |err| return err;
                 const seen = self.turn;
                 if (!there or self.unsent.items.len > max_unsent) {
                     self.gate.unlock(io);
@@ -266,12 +300,28 @@ pub fn SharedChannelStream(comptime Channel: type) type {
                     return;
                 }
             }
+            const before = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(before);
             const taken_in = if (serves) self.channel.conn.pumpPacket() else self.channel.pumpPacket();
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             self.turned();
             _ = taken_in catch |err| {
                 self.broken = true;
+                return err;
+            };
+        }
+
+        /// `ssh` has said no to sending something. A closed channel is no harm
+        /// to the transport.
+        fn noteIfBroken(self: *Self, result: anytype) @TypeOf(result) {
+            return result catch |err| {
+                if (err != error.ChannelClosed) {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    self.broken = true;
+                    self.turned();
+                }
                 return err;
             };
         }
@@ -289,7 +339,10 @@ pub fn SharedChannelStream(comptime Channel: type) type {
                 if (serves) {
                     if (channel.buffered().len != 0) {
                         const buffer = limit.slice(try w.writableSliceGreedy(1));
-                        const n = channel.read(buffer) catch |err| {
+                        // It may send new window, and begin a re-exchange.
+                        const before = self.io.swapCancelProtection(.blocked);
+                        defer _ = self.io.swapCancelProtection(before);
+                        const n = self.noteIfBroken(channel.read(buffer)) catch |err| {
                             self.failed(err);
                             return error.ReadFailed;
                         };
@@ -357,7 +410,9 @@ pub fn SharedChannelStream(comptime Channel: type) type {
             // gate. A closed channel says so itself.
             const n = if (state.remote_window == 0) rest.len else @min(rest.len, state.remote_window, piece);
             const part = rest.*[0..n];
-            try (if (serves) self.channel.write(part) else self.channel.writeData(part));
+            const before = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(before);
+            try self.noteIfBroken(if (serves) self.channel.write(part) else self.channel.writeData(part));
             rest.* = rest.*[n..];
         }
     };

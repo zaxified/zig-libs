@@ -330,11 +330,158 @@ test "a packet that has begun holds up who writes until its end, or the end of a
             s.down.close();
             try testing.expectError(error.ReadFailed, reading.await(io));
             try testing.expect(s.stream.err != null);
-            // Written it can be still; an answer nobody will get.
-            try writing.await(io);
+            writing.await(io) catch {};
             try testing.expectError(error.ReadFailed, s.stream.reader.takeByte());
-            try s.stream.finish();
+            // Nobody can go on with half a packet.
+            try testing.expectError(error.BrokenTransport, s.stream.finish());
         }
+    }
+}
+
+fn cancelIt(reading: *Io.Future(Reader.Error!void)) Reader.Error!void {
+    return reading.cancel(io);
+}
+
+test "who reads is canceled in the middle of a packet: it is taken in whole, and the transport is good" {
+    var s: Script = undefined;
+    try s.init(100);
+    defer s.deinit();
+    var word: [20]u8 = undefined;
+    var reading = try concurrent(readWord, .{ &s.stream.reader, &word });
+    s.down.waitForWait(1);
+    try writeWord(&s.down.writer, "d\x00");
+    s.down.waitForWait(2);
+    var canceling = try concurrent(cancelIt, .{&reading});
+    for (0..100) |_| std.Thread.yield() catch {};
+    try writeWord(&s.down.writer, "\x02okd\x00\x03two");
+    // It had to wait for more, and was canceled there.
+    try testing.expectError(error.ReadFailed, canceling.await(io));
+    try s.stream.finish();
+    try s.peer.put(.data, "more");
+    while (!std.mem.endsWith(u8, s.channel.stdout.items, "more")) _ = try s.channel.pumpPacket();
+}
+
+test "who reads is canceled between two packets: the transport is good" {
+    var s: Script = undefined;
+    try s.init(100);
+    defer s.deinit();
+    var word: [4]u8 = undefined;
+    var reading = try concurrent(readWord, .{ &s.stream.reader, &word });
+    s.down.waitForWait(1);
+    try testing.expectError(error.ReadFailed, reading.cancel(io));
+    // Later ones notice it too.
+    try testing.expectError(error.ReadFailed, s.stream.reader.takeByte());
+    try s.stream.finish();
+    try s.peer.put(.data, "more");
+    _ = try s.channel.pumpPacket();
+    try testing.expectEqualStrings("more", s.channel.stdout.items);
+}
+
+/// A reader that stands still when it has put octets into its buffer and has
+/// not come back yet, until the peer has seen the beginning of a re-exchange.
+const Slow = struct {
+    reader: Reader,
+    buffer: [64]u8,
+    tube: *Tube,
+    filled: Io.Event = .unset,
+    go: Io.Event = .unset,
+    looked: bool = false,
+
+    fn readVec(r: *Reader, _: [][]u8) Reader.Error!usize {
+        const w: *Slow = @alignCast(@fieldParentPtr("reader", r));
+        w.tube.reader.fill(1) catch |err| return err;
+        const n = @min(w.tube.reader.bufferedLen(), r.buffer.len - r.end);
+        @memcpy(r.buffer[r.end..][0..n], w.tube.reader.buffered()[0..n]);
+        w.tube.reader.toss(n);
+        @atomicStore(usize, &r.end, r.end + n, .seq_cst);
+        if (w.filled.isSet()) return 0;
+        w.filled.set(io);
+        w.go.waitUncancelable(io);
+        for (0..2000) |_| std.Thread.yield() catch {};
+        if (@atomicLoad(usize, &r.seek, .seq_cst) != 0) w.looked = true;
+        return 0;
+    }
+
+    fn stream(_: *Reader, _: *Writer, _: Io.Limit) Reader.StreamError!usize {
+        unreachable;
+    }
+};
+
+test "what one is reading in, another does not touch" {
+    var s: Script = undefined;
+    try s.init(100);
+    defer s.deinit();
+    try s.stream.finish();
+    var slow: Slow = .{ .reader = undefined, .buffer = undefined, .tube = &s.down };
+    slow.reader = .{ .vtable = &.{ .stream = Slow.stream, .readVec = Slow.readVec }, .buffer = &slow.buffer, .seek = 0, .end = 0 };
+    s.ours.reader = &slow.reader;
+    s.stream.init(gpa, io, &s.channel, &s.rb, &s.wb) catch return error.SkipZigTest;
+    var word: [4]u8 = undefined;
+    var reading = try concurrent(readWord, .{ &s.stream.reader, &word });
+    defer reading.cancel(io) catch {};
+    s.down.waitForWait(1);
+    try s.peer.put(.data, "late");
+    slow.filled.waitUncancelable(io);
+    // Now somebody begins a re-exchange, and has to read himself.
+    s.ours.rekey_after = 0;
+    var writing = try concurrent(writeWord, .{ &s.stream.writer, "word" });
+    defer writing.cancel(io) catch {};
+    try s.expect(.start, "");
+    s.ours.rekey_after = std.math.maxInt(usize);
+    slow.go.set(io);
+    try s.peer.put(.start, "");
+    try s.expect(.new_keys, "");
+    try s.peer.put(.new_keys, "");
+    try reading.await(io);
+    try writing.await(io);
+    try testing.expectEqualStrings("late", &word);
+    try testing.expect(!slow.looked);
+    try s.stream.finish();
+}
+
+/// Says no to the allocation number so and so.
+const Scarce = struct {
+    left: usize,
+
+    fn allocator(s: *Scarce) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(c: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Scarce = @ptrCast(@alignCast(c));
+        if (s.left == 0) return null;
+        s.left -= 1;
+        return gpa.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        gpa.rawFree(memory, alignment, ra);
+    }
+};
+
+test "no memory for a packet: an end, and never half of one before another" {
+    for (0..4) |left| {
+        var s: Script = undefined;
+        try s.init(1 << 20);
+        defer s.deinit();
+        try s.stream.finish();
+        var scarce: Scarce = .{ .left = left };
+        s.stream.init(scarce.allocator(), io, &s.channel, &s.rb, &s.wb) catch return error.SkipZigTest;
+        var word: [1000]u8 = undefined;
+        var failed = false;
+        for (1..word.len) |n| {
+            @memset(word[0..n], @truncate(n));
+            writeWord(&s.stream.writer, word[0..n]) catch {
+                failed = true;
+                break;
+            };
+        }
+        try testing.expect(failed);
+        try testing.expectError(error.WriteFailed, writeWord(&s.stream.writer, "more"));
+        try testing.expectError(error.WriteFailed, s.stream.finish());
+        s.up.close();
+        while (s.peer.get()) |p| try testing.expectEqual(Kind.data, p.kind) else |err| try testing.expectEqual(error.EndOfStream, err);
+        try testing.expectEqual(@as(usize, 0), s.peer.reader.bufferedLen());
     }
 }
 
@@ -481,7 +628,7 @@ test "a network that takes nothing more, one that sends nonsense, and an end" {
         try testing.expectEqual(@as(?anyerror, error.TestNoPacket), s.stream.err);
         // What comes after it is not looked at.
         try testing.expectError(error.ReadFailed, s.stream.reader.takeByte());
-        try s.stream.finish();
+        try testing.expectError(error.BrokenTransport, s.stream.finish());
     }
     try s.init(1000);
     {
