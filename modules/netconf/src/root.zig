@@ -149,6 +149,7 @@ test {
     _ = tls;
     _ = callhome;
     _ = @import("tls_test.zig");
+    _ = @import("peer_test.zig");
     _ = @import("fuzz_test.zig");
 }
 
