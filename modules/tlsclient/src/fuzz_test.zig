@@ -2225,3 +2225,32 @@ test "a TLS 1.3 Certificate over 2^14 octets: protected records joined in handsh
     const n = try buildFlight13(&long_in, "", tm.th0, sh, @splat(0x5c), client_x25519.public_key, .{ .long_cert = true, .cleartext_inside = true });
     try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(long_in[0..n], null).init_err);
 }
+
+test "a TLS 1.2 CertificateRequest over 2^14 octets goes through handshake_buffer too" {
+    try ensureTemplates();
+    var short: [4096]u8 = undefined;
+    const n = try buildFlight12(&short, .{});
+    const done_at = n - (5 + 4); // ServerHelloDone, the last record
+    // ecdsa_sign, ecdsa_secp256r1_sha256, then 64 CA names of 300 octets
+    // (the most `init` reads).
+    var msg: [4 + 8 + 64 * 302]u8 = undefined;
+    var w = Writer.fixed(&msg);
+    w.writeByte(@backingInt(tls.HandshakeType.certificate_request)) catch unreachable;
+    w.writeInt(u24, msg.len - 4, .big) catch unreachable;
+    w.writeAll(&.{ 1, 64, 0, 2, 4, 3 }) catch unreachable;
+    w.writeInt(u16, 64 * 302, .big) catch unreachable;
+    for (0..64) |_| {
+        w.writeInt(u16, 300, .big) catch unreachable;
+        w.splatByteAll(0x30, 300) catch unreachable;
+    }
+    try testing.expectEqual(msg.len, w.end);
+    var out = Writer.fixed(&long_in);
+    out.writeAll(short[0..done_at]) catch unreachable;
+    putPlain(&out, msg[0..16384]);
+    putPlain(&out, msg[16384..]);
+    out.writeAll(short[done_at..n]) catch unreachable;
+    defer ov = .{};
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(out.buffered(), null).init_err);
+    ov.handshake_buffer = long_hb[0..msg.len];
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(out.buffered(), null).init_err);
+}
