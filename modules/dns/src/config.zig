@@ -163,6 +163,22 @@ pub fn isDnsAvoided(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(last, "onion") or std.ascii.eqlIgnoreCase(last, "invalid");
 }
 
+/// `localhost` and every name under it (RFC 6761 §6.3): the last label is
+/// `localhost`, any case, one trailing dot allowed. Address lookups answer
+/// these with the loopback addresses themselves.
+pub fn isLocalhost(name: []const u8) bool {
+    const n = if (name.len > 0 and name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
+    const last = if (std.mem.lastIndexOfScalar(u8, n, '.')) |d| n[d + 1 ..] else n;
+    return std.ascii.eqlIgnoreCase(last, "localhost");
+}
+
+test "isLocalhost: localhost as the last label only (RFC 6761 \u{a7}6.3)" {
+    for ([_][]const u8{ "localhost", "LocalHost.", "x.localhost", "a.b.LOCALHOST." }) |n|
+        try std.testing.expect(isLocalhost(n));
+    for ([_][]const u8{ "localhost.example", "localhost.localdomain", "mylocalhost", "localhost..", "", "." }) |n|
+        try std.testing.expect(!isLocalhost(n));
+}
+
 test "parseResolvConf: rotate, single-request(-reopen), use-vc/usevc, no-aaaa (resolv.conf(5))" {
     const c = parseResolvConf("options rotate single-request-reopen usevc no-aaaa\n");
     try std.testing.expect(c.rotate and c.single_request and c.use_vc and c.no_aaaa);

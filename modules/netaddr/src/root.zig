@@ -1939,41 +1939,72 @@ pub fn scopeOf(ip: Ip) Scope {
     }
 }
 
-/// One row of the RFC 6724 §2.1 default policy table.
+/// What one row of an address selection policy table gives an address.
 pub const Policy = struct { precedence: u8, label: u8 };
 
-const PolicyEntry = struct { prefix: [16]u8, bits: u8, policy: Policy };
+/// An RFC 6724 §2.1 policy table: the longest matching row wins, whatever the
+/// order. `policyOf`, `sortDestinations` and `selectSource` use `rfc6724`; the
+/// `…Table` variants take another one, e.g. `rfc10076`, or a copy of its rows
+/// plus the site's known-local ULA prefixes (RFC 10076 §3.3: precedence 45,
+/// label 14).
+pub const PolicyTable = struct {
+    rows: []const Row,
 
-fn policyEntry(comptime prefix_text: []const u8, comptime bits: u8, precedence: u8, label: u8) PolicyEntry {
-    return .{
-        .prefix = comptime (parseIp6(prefix_text) orelse @compileError("bad policy prefix")),
-        .bits = bits,
-        .policy = .{ .precedence = precedence, .label = label },
-    };
-}
+    pub const Row = struct { prefix: [16]u8, bits: u8, policy: Policy };
 
-/// RFC 6724 §2.1 default policy table, longest prefix first (first match
-/// wins). Identical rows to Go's `rfc6724policyTable`.
-const policy_table = [_]PolicyEntry{
-    policyEntry("::1", 128, 50, 0),
-    policyEntry("::ffff:0.0.0.0", 96, 35, 4),
-    policyEntry("::", 96, 1, 3),
-    policyEntry("2001::", 32, 5, 5),
-    policyEntry("2002::", 16, 30, 2),
-    policyEntry("3ffe::", 16, 1, 12),
-    policyEntry("fec0::", 10, 1, 11),
-    policyEntry("fc00::", 7, 3, 13),
-    policyEntry("::", 0, 40, 1),
+    /// RFC 6724 §2.1; identical rows to Go's `rfc6724policyTable`, and what
+    /// glibc's `getaddrinfo` uses without a gai.conf.
+    pub const rfc6724: PolicyTable = .{ .rows = &.{
+        row("::1", 128, 50, 0),
+        row("::ffff:0.0.0.0", 96, 35, 4),
+        row("::", 96, 1, 3),
+        row("2001::", 32, 5, 5),
+        row("2002::", 16, 30, 2),
+        row("3ffe::", 16, 1, 12),
+        row("fec0::", 10, 1, 11),
+        row("fc00::", 7, 3, 13),
+        row("::", 0, 40, 1),
+    } };
+
+    /// RFC 10076 §3.1: ULAs above IPv4 (30 against 20), 6to4 down to 5.
+    pub const rfc10076: PolicyTable = .{ .rows = &.{
+        row("::1", 128, 50, 0),
+        row("::ffff:0.0.0.0", 96, 20, 4),
+        row("::", 96, 1, 3),
+        row("2001::", 32, 5, 5),
+        row("2002::", 16, 5, 2),
+        row("3ffe::", 16, 1, 12),
+        row("fec0::", 10, 1, 11),
+        row("fc00::", 7, 30, 13),
+        row("::", 0, 40, 1),
+    } };
+
+    fn row(comptime prefix_text: []const u8, comptime bits: u8, precedence: u8, label: u8) Row {
+        return .{
+            .prefix = comptime (parseIp6(prefix_text) orelse @compileError("bad policy prefix")),
+            .bits = bits,
+            .policy = .{ .precedence = precedence, .label = label },
+        };
+    }
+
+    /// The policy for `ip`; IPv4 is classified as IPv4-mapped. Precedence 0,
+    /// label 0 when no row matches (both built-in tables have `::/0`). A row
+    /// with `bits` above 128 matches nothing.
+    pub fn policyOf(table: PolicyTable, ip: Ip) Policy {
+        const b = ip.as16();
+        var best: ?Row = null;
+        for (table.rows) |r| {
+            if (r.bits > 128 or (best != null and r.bits <= best.?.bits)) continue;
+            if (prefixMatches(&r.prefix, r.bits, &b)) best = r;
+        }
+        return if (best) |r| r.policy else .{ .precedence = 0, .label = 0 };
+    }
 };
 
 /// Look up the RFC 6724 policy (precedence + label) for an address. IPv4 is
 /// classified as IPv4-mapped, so plain v4 gets precedence 35 / label 4.
 pub fn policyOf(ip: Ip) Policy {
-    const b = ip.as16();
-    for (policy_table) |e| {
-        if (prefixMatches(&e.prefix, e.bits, &b)) return e.policy;
-    }
-    unreachable; // ::/0 matches everything
+    return PolicyTable.rfc6724.policyOf(ip);
 }
 
 /// RFC 6724 §2.1 destination precedence (higher = preferred).
@@ -2030,29 +2061,29 @@ pub fn commonPrefixLen(a: Ip, b: Ip) u8 {
 
 const Attr = struct { scope: u4, precedence: u8, label: u8 };
 
-fn attrOf(ip: Ip) Attr {
-    const p = policyOf(ip);
+fn attrOf(table: PolicyTable, ip: Ip) Attr {
+    const p = table.policyOf(ip);
     return .{ .scope = @backingInt(scopeOf(ip)), .precedence = p.precedence, .label = p.label };
 }
 
-fn attrOfSource(ip: ?Ip) Attr {
+fn attrOfSource(table: PolicyTable, ip: ?Ip) Attr {
     const i = ip orelse return .{ .scope = 0, .precedence = 0, .label = 0 };
-    return attrOf(i);
+    return attrOf(table, i);
 }
 
 /// RFC 6724 §6 pairwise comparison: should destination `da` (with selected
 /// source `sa`, null = unusable) be tried before `db`? Implements rules
 /// 1/2/5/6/8/9; rules 3/4/7 need OS state we don't track (same as Go).
 /// Returning false for equal pairs keeps the sort stable (rule 10).
-fn destinationBefore(da: Ip, sa: ?Ip, db: Ip, sb: ?Ip) bool {
+fn destinationBefore(table: PolicyTable, da: Ip, sa: ?Ip, db: Ip, sb: ?Ip) bool {
     // Rule 1: avoid unusable destinations.
     if (sa != null and sb == null) return true;
     if (sa == null and sb != null) return false;
 
-    const ada = attrOf(da);
-    const adb = attrOf(db);
-    const asa = attrOfSource(sa);
-    const asb = attrOfSource(sb);
+    const ada = attrOf(table, da);
+    const adb = attrOf(table, db);
+    const asa = attrOfSource(table, sa);
+    const asb = attrOfSource(table, sb);
 
     // Rule 2: prefer matching scope.
     const a_scope_match = ada.scope == asa.scope;
@@ -2106,6 +2137,11 @@ fn destinationBefore(da: Ip, sa: ?Ip, db: Ip, sb: ?Ip) bool {
 /// a shorter `srcs` became an out-of-bounds read/write in the build that
 /// ships.
 pub fn sortDestinationsWithSources(dsts: []Ip, srcs: []?Ip) error{MismatchedLengths}!void {
+    return sortDestinationsWithSourcesTable(.rfc6724, dsts, srcs);
+}
+
+/// `sortDestinationsWithSources` with the caller's policy table.
+pub fn sortDestinationsWithSourcesTable(table: PolicyTable, dsts: []Ip, srcs: []?Ip) error{MismatchedLengths}!void {
     if (dsts.len != srcs.len) return error.MismatchedLengths;
     if (dsts.len < 2) return;
     // Insertion sort: stable (rule 10), no scratch, and candidate lists from
@@ -2115,7 +2151,7 @@ pub fn sortDestinationsWithSources(dsts: []Ip, srcs: []?Ip) error{MismatchedLeng
         const d = dsts[i];
         const s = srcs[i];
         var j = i;
-        while (j > 0 and destinationBefore(d, s, dsts[j - 1], srcs[j - 1])) : (j -= 1) {
+        while (j > 0 and destinationBefore(table, d, s, dsts[j - 1], srcs[j - 1])) : (j -= 1) {
             dsts[j] = dsts[j - 1];
             srcs[j] = srcs[j - 1];
         }
@@ -2142,11 +2178,16 @@ pub const max_sort_candidates = 64;
 /// sort a prefix than fail can slice to `max_sort_candidates` themselves;
 /// silently sorting part of the set would answer a different question.
 pub fn sortDestinations(dsts: []Ip, srcFor: *const fn (Ip) ?Ip) error{TooManyCandidates}!void {
+    return sortDestinationsTable(.rfc6724, dsts, srcFor);
+}
+
+/// `sortDestinations` with the caller's policy table.
+pub fn sortDestinationsTable(table: PolicyTable, dsts: []Ip, srcFor: *const fn (Ip) ?Ip) error{TooManyCandidates}!void {
     if (dsts.len > max_sort_candidates) return error.TooManyCandidates;
     if (dsts.len < 2) return;
     var srcs: [max_sort_candidates]?Ip = undefined;
     for (dsts, 0..) |d, i| srcs[i] = srcFor(d);
-    sortDestinationsWithSources(dsts, srcs[0..dsts.len]) catch unreachable; // lengths match by construction
+    sortDestinationsWithSourcesTable(table, dsts, srcs[0..dsts.len]) catch unreachable; // lengths match by construction
 }
 
 /// Ask the OS which source address it would pick for `dst`: connect() on a
@@ -2205,17 +2246,22 @@ pub fn systemSource(dst: Ip) ?Ip {
 /// 7 (temporary addresses) — same corners glibc documents and Go leaves to
 /// the OS. First candidate wins ties, so pass candidates in interface order.
 pub fn selectSource(candidates: []const Ip, dst: Ip) ?usize {
+    return selectSourceTable(.rfc6724, candidates, dst);
+}
+
+/// `selectSource` with the caller's policy table (its labels, rule 6).
+pub fn selectSourceTable(table: PolicyTable, candidates: []const Ip, dst: Ip) ?usize {
     const want_v4 = dst.unmap() == .v4;
     var best: ?usize = null;
     for (candidates, 0..) |c, i| {
         if ((c.unmap() == .v4) != want_v4) continue;
-        if (best == null or sourceBefore(c, candidates[best.?], dst)) best = i;
+        if (best == null or sourceBefore(table, c, candidates[best.?], dst)) best = i;
     }
     return best;
 }
 
 /// RFC 6724 §5 pairwise: is source `sa` strictly better than `sb` for `dst`?
-fn sourceBefore(sa: Ip, sb: Ip, dst: Ip) bool {
+fn sourceBefore(table: PolicyTable, sa: Ip, sb: Ip, dst: Ip) bool {
     // Rule 1: prefer same address.
     if (sa.eql(dst)) return true;
     if (sb.eql(dst)) return false;
@@ -2230,9 +2276,9 @@ fn sourceBefore(sa: Ip, sb: Ip, dst: Ip) bool {
     // Rules 3/4/5 (deprecated / home / outgoing interface): not implemented.
 
     // Rule 6: prefer matching label.
-    const label_d = labelOf(dst);
-    const a_match = labelOf(sa) == label_d;
-    const b_match = labelOf(sb) == label_d;
+    const label_d = table.policyOf(dst).label;
+    const a_match = table.policyOf(sa).label == label_d;
+    const b_match = table.policyOf(sb).label == label_d;
     if (a_match and !b_match) return true;
     if (!a_match and b_match) return false;
 
@@ -3322,4 +3368,44 @@ test "strict zone parse refuses CR, LF, NUL, ']' and other control bytes; the de
     try testing.expect(parseAddrPort("[fe80::1%e\n0]:80") != null);
     try testing.expect(parseAddrPortStrict("[fe80::1%e\n0]:80") == null);
     try testing.expect(parseAddrPortStrict("1.2.3.4:80") != null);
+}
+
+test "PolicyTable.rfc10076: the rows of RFC 10076 §3.1, and ULA before IPv4" {
+    const t: PolicyTable = .rfc10076;
+    const want = [_]struct { ip: []const u8, precedence: u8, label: u8 }{
+        .{ .ip = "::1", .precedence = 50, .label = 0 },
+        .{ .ip = "2606:4700::1111", .precedence = 40, .label = 1 },
+        .{ .ip = "fd00::1", .precedence = 30, .label = 13 },
+        .{ .ip = "192.0.2.1", .precedence = 20, .label = 4 },
+        .{ .ip = "2002::1", .precedence = 5, .label = 2 },
+        .{ .ip = "2001::1", .precedence = 5, .label = 5 },
+        .{ .ip = "::2", .precedence = 1, .label = 3 },
+        .{ .ip = "fec0::1", .precedence = 1, .label = 11 },
+        .{ .ip = "3ffe::1", .precedence = 1, .label = 12 },
+    };
+    for (want) |w| try testing.expectEqual(Policy{ .precedence = w.precedence, .label = w.label }, t.policyOf(mkIp(w.ip)));
+
+    var srcs = [_]?Ip{ mkIp("192.0.2.2"), mkIp("fd00::2") };
+    var dsts = [_]Ip{ mkIp("192.0.2.1"), mkIp("fd00::1") };
+    try sortDestinationsWithSources(&dsts, &srcs);
+    try testing.expect(dsts[0].eql(mkIp("192.0.2.1")));
+    try sortDestinationsWithSourcesTable(.rfc10076, &dsts, &srcs);
+    try testing.expect(dsts[0].eql(mkIp("fd00::1")));
+}
+
+test "PolicyTable: a known-local ULA row beats GUA, whatever its place in the rows" {
+    // RFC 10076 §5.3, with §3.3's precedence 45 / label 14 for fd12:3456:789a::/48.
+    const local: PolicyTable.Row = .{ .prefix = mkIp("fd12:3456:789a::").as16(), .bits = 48, .policy = .{ .precedence = 45, .label = 14 } };
+    var rows: [PolicyTable.rfc10076.rows.len + 1]PolicyTable.Row = undefined;
+    @memcpy(rows[0 .. rows.len - 1], PolicyTable.rfc10076.rows);
+    rows[rows.len - 1] = local; // behind ::/0 and fc00::/7: longest match decides
+    const t: PolicyTable = .{ .rows = &rows };
+    var srcs = [_]?Ip{ mkIp("2001:db8::2"), mkIp("fd12:3456:789a::2") };
+    var dsts = [_]Ip{ mkIp("2001:db8::1"), mkIp("fd12:3456:789a::1") };
+    try sortDestinationsWithSourcesTable(t, &dsts, &srcs);
+    try testing.expect(dsts[0].eql(mkIp("fd12:3456:789a::1")));
+    // Source rule 6 reads the same table: the known-local source for a known-local destination.
+    const candidates = [_]Ip{ mkIp("fd00:1::1"), mkIp("fd12:3456:789a::2") };
+    try testing.expectEqual(@as(?usize, 1), selectSourceTable(t, &candidates, mkIp("fd12:3456:789a::1")));
+    try testing.expectEqual(Policy{ .precedence = 0, .label = 0 }, (PolicyTable{ .rows = &.{} }).policyOf(mkIp("::1")));
 }

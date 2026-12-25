@@ -306,9 +306,10 @@ pub const PasswordParseError = error{
 pub const max_iterations = 10_000_000;
 pub const hash_len = 64;
 pub const max_salt_len = 64;
-/// The iteration count `mosquitto_passwd` 2.1 writes (the stored field is
-/// read from each line, so other counts verify too).
-pub const default_iterations = 1000;
+/// The count for a new hash, as current Mosquitto's default (`mosquitto_passwd`
+/// 2.1 releases wrote 1000). The stored field is read from each line, so other
+/// counts verify too.
+pub const default_iterations = 20000;
 
 const Parsed = struct {
     iterations: u32,
@@ -670,7 +671,7 @@ test "passwords: lines made by the real mosquitto_passwd verify" {
     var salt_bytes: [64]u8 = undefined;
     try std.base64.standard.Decoder.decode(&salt_bytes, golden_bob_salt);
     var out: [256]u8 = undefined;
-    const mine = try formatHash(&out, "hunter2", &salt_bytes, default_iterations);
+    const mine = try formatHash(&out, "hunter2", &salt_bytes, 1000);
     try testing.expectEqualStrings(golden_bob["bob:".len..], mine);
 }
 
@@ -846,7 +847,7 @@ test "review M4: an unknown user is charged the table's iteration count; a signe
     var e: [2]Entry = undefined;
     const pw = try Passwords.parse(line, &e);
     try testing.expectEqual(@as(u32, 7), pw.dummyIterations());
-    try testing.expectEqual(@as(u32, default_iterations), (Passwords{ .entries = &.{} }).dummyIterations());
+    try testing.expectEqual(@as(u32, 20000), (Passwords{ .entries = &.{} }).dummyIterations());
     try testing.expect(pw.verify("u", "pw"));
     try testing.expect(!pw.verify("nobody", "pw"));
     // "+7" parsed as 7 before

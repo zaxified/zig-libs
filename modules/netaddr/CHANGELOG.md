@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `PolicyTable` (`rfc6724`, `rfc10076`, or the caller's rows; longest match) with `sortDestinationsTable`, `sortDestinationsWithSourcesTable` and `selectSourceTable`. The existing functions keep the RFC 6724 table.
 - **2026-12-04** — **NEW:** `parsePort` is now `pub` (strict decimal port, 1-5 digits, no leading zero, <= 65535), the single copy `http` and `proxyproto` used to duplicate. Test in `root.zig`.
 - **2026-11-20** — ADDED `isStrictZone`, `parseIpZonedStrict` and `parseAddrPortStrict` (opt-in; the default parses are unchanged and still take any zone byte, as Go `netip` does): they refuse a zone with CR, LF, NUL, another control byte or `]`. Test in `root.zig`.
 - **2026-11-15** — **NEW:** `Ip.key(v6_bits) [16]u8`: a fixed-size per-client map key (IPv4 zero-padded, IPv6 masked to `v6_bits`, clamped to 128) (consumer request 2026-11-15).

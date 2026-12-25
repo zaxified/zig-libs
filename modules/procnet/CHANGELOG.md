@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** `PidStatus.name()` returns the process name itself: the kernel's `\n` and `\\` escapes are undone, and leading or trailing spaces are kept (only the separating tab is dropped).
 - **2026-11-21** — ADDED `ConntrackFlow.reply_src`/`reply_dst`/`reply_sport`/`reply_dport` (the second tuple of the line, where NAT shows), `mark`, `use` and `orig_packets`/`orig_bytes`/`reply_packets`/`reply_bytes` (0 without `nf_conntrack_acct`); all defaulted, so existing struct literals still compile. The original-direction fields are unchanged.
 - **2026-11-20** — ADDED `SocketOwnerOptions.max_bytes` (default `maxInt(usize)`, so unchanged): an opt-in byte budget for the owner records; the effective cap is `min(max_owners, max_bytes / @sizeOf(SocketOwner))` and `truncated` is set when it fires. Test in `sweep_test.zig`.
 - **2026-11-19** — **Behaviour change:** `readNetstat`/`readSnmp`/`readPidNetstat`/`readPidSnmp` and `readPidCgroups` read line-wise (`readVirtualLinesReporting`): when the file exceeds the read limit (1 MiB / 64 KiB) the incomplete last line is dropped, so a counter or a cgroup path cut inside its last field is no longer reported as a shorter one (the open low-severity item of the 2026-11-02 delta review). ADDED `CgroupList.truncated` (defaults to false). Tests in `pairs.zig` and `pidfiles.zig` use the new limit-parameterised internals.

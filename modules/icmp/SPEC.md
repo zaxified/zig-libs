@@ -57,7 +57,7 @@ fails with it once. `Socket.sendTo` retries once on the errnos `icmp_err_convert
 - `Config.io` runs the `Pinger` over `std.Io` instead of raw syscalls: ping sockets from `std.Io.net`
   (`IoSocket`), clocks and waits from the `Io`, so a deterministic or evented `Io` can drive it. That path
   has no RAW sockets, kernel receive timestamps, TTL/TOS, error queue or interface binding: `ttl`, `tos`,
-  `dont_fragment`, `fwmark`, `iface`, `oiface` and `socket_mode = .raw` give `error.NeedsRawSockets`
+  `dont_fragment`, `allow_fragmentation`, `fwmark`, `iface`, `oiface` and `socket_mode = .raw` give `error.NeedsRawSockets`
   (`pinger.zig` `ensureIoSockets`); `recv_buf_size` is ignored.
 - `Stats.stddevNs()` is the population standard deviation of the received RTTs (pro-bing's `StdDevRtt`
   definition, Welford online, no stored samples; `null` before the first reply, 0 after one);
@@ -159,7 +159,9 @@ can be opened. Run: `zig build test-icmp`.
 
 ## Backlog / deferred
 
-None open.
+- **The address a reply was sent to** (fping `--print-reply-dst`): `RecvInfo` / `ReplyInfo` carry no
+  destination address. Needs IP_PKTINFO / IPV6_RECVPKTINFO on the receive socket and one more cmsg in
+  `parseControl`; matters on a multi-homed prober. Ref: fping 5.6 (#461, #521). Size S.
 
 ## Anchoring
 

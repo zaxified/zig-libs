@@ -399,4 +399,7 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
 
 ## Backlog / deferred
 
-None open.
+- **Automounts in the all view.** With `include_pseudo = true`, `table.collect` calls `statfs` on `autofs` mount points. If `statfs` triggers the automount, listing a table mounts filesystems; uutils `df` skips that for this reason. The kernel's `filesystems/autofs.rst` speaks only of `stat`, so it is unmeasured: run it against a `systemd.automount` unit and, if it mounts, skip `autofs` before the query even in the all view. Ref: uutils coreutils `df` release note on automounts. Size S.
+- **`statmount`/`listmount` lookup** (Linux 6.8/6.13): `lookup` works over parsed mountinfo, whose
+  cost grows with the mount count. A second backend with mountinfo as fallback, worth it only on hosts
+  with very many mounts. Ref: moby/sys `mountinfo` v0.8.0. Size M.

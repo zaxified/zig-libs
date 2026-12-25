@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** `mountinfo` rows whose super options hold unescaped spaces (WSL2 9p) keep the whole field; `super_options` was cut at the first space.
 - **2026-12-13** — **ADDED:** `statfs.fstatfs(fd)` (and `diskfree.fstatfs`): `statfs` by open file descriptor, the same `Usage` as `query`; `StatfsError.BadFileDescriptor` (`EBADF`, `fstatfs` only). `query` and `fstatfs` now share one syscall path (`run`). Delta mutation: not yet run.
 
 
