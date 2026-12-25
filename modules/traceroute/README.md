@@ -71,8 +71,7 @@ On a multi-homed host, `Options.iface` / `.source` / `.tos` / `.fwmark` pick
 the egress for the live `trace`; `.source_port` fixes the UDP method's source
 port (traceroute(8)'s `--sport`).
 
-An IPv6 link-local destination or source needs `Options.scope_id`, the
-interface index (the zone of `fe80::1%eth0`).
+An IPv6 link-local destination (`fe80::…`) needs `Options.iface`, its zone.
 
 ```zig
 const traceroute = @import("traceroute");
