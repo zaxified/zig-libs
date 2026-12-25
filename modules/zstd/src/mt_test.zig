@@ -16,6 +16,7 @@
 const std = @import("std");
 const zstd = @import("root.zig");
 const corpus = @import("testdata/corpus.zig");
+const long = @import("test_long.zig");
 const goldens = @import("testdata/mt_goldens.zig");
 const param_test = @import("param_test.zig");
 const stream_test = @import("stream_test.zig");
@@ -115,7 +116,11 @@ test "multithreaded output is libzstd's for every worker count, and decodes back
     inl_strm.mt_run_inline = true;
     var mismatches: usize = 0;
     var runs: usize = 0;
-    for (corpus.mt_cases) |mc| {
+    var rows: usize = 0;
+    var want_runs: usize = 0;
+    // 0: the jobs on the calling thread, with 3 workers' layout
+    const counts = corpus.mt_test_workers ++ [_]u32{0};
+    for (corpus.mt_cases, 0..) |mc, mc_i| {
         const src = try gpa.alloc(u8, mc.input.len);
         defer gpa.free(src);
         corpus.generate(mc.input, src);
@@ -126,8 +131,13 @@ test "multithreaded output is libzstd's for every worker count, and decodes back
         defer gpa.free(out);
         for (mc.levels) |level| for (mc.checksums) |ck| {
             const g = find(mc, level, ck).?;
-            for (corpus.mt_test_workers ++ [_]u32{0}) |w| {
-                // 0: the jobs on the calling thread, with 3 workers' layout
+            // Short run: the first case runs with every count, each other
+            // row with one of them in turn; every row meets its golden.
+            const all = long.on() or mc_i == 0;
+            const picked: []const u32 = if (all) &counts else counts[rows % counts.len ..][0..1];
+            rows += 1;
+            want_runs += picked.len;
+            for (picked, 0..) |w, w_i| {
                 const inline_run = w == 0;
                 const workers: u32 = if (inline_run) 3 else w;
                 const c = if (inline_run) &inl else &ctx;
@@ -142,7 +152,7 @@ test "multithreaded output is libzstd's for every worker count, and decodes back
                     mismatches += 1;
                     continue;
                 }
-                if (w == 1) decodeBack(gpa, mc, dict, z, src) catch |e| {
+                if (w_i == 0) decodeBack(gpa, mc, dict, z, src) catch |e| {
                     std.debug.print("{s} level {d}: decoding back: {t}\n", .{ mc.name, level, e });
                     return e;
                 };
@@ -150,7 +160,8 @@ test "multithreaded output is libzstd's for every worker count, and decodes back
         };
     }
     try std.testing.expectEqual(@as(usize, 0), mismatches);
-    try std.testing.expectEqual(goldens.rows.len * (corpus.mt_test_workers.len + 1), runs);
+    try std.testing.expectEqual(goldens.rows.len, rows);
+    try std.testing.expectEqual(want_runs, runs);
 }
 
 test "rsyncable holds for its frame only" {
@@ -410,6 +421,9 @@ fn runOnPool(gpa: std.mem.Allocator, pool: *zstd.ThreadPool, workers: u32, part:
     var mismatches: usize = 0;
     for (corpus.mt_cases, 0..) |mc, i| {
         if (i % parts != part) continue;
+        // Short run: every other case, at one of its levels. What the pool
+        // does not depend on the row; every row is held to its golden above.
+        if (!long.on() and (i / parts) % 2 != 0) continue;
         const src = try gpa.alloc(u8, mc.input.len);
         defer gpa.free(src);
         corpus.generate(mc.input, src);
@@ -418,7 +432,10 @@ fn runOnPool(gpa: std.mem.Allocator, pool: *zstd.ThreadPool, workers: u32, part:
         const dict = if (mc.dict) |name| dict_buf[0..corpus.buildDict(corpus.findDict(name), &trained, dict_buf)] else dict_buf;
         const out = try gpa.alloc(u8, zstd.compressBound(src.len));
         defer gpa.free(out);
-        for (mc.levels) |level| for (mc.checksums) |ck| {
+        const one = [_]i32{mc.levels[(i / 2) % mc.levels.len]};
+        const levels: []const i32 = if (long.on()) mc.levels else &one;
+        const checksums: []const bool = if (long.on()) mc.checksums else mc.checksums[0..1];
+        for (levels) |level| for (checksums) |ck| {
             const g = find(mc, level, ck).?;
             const z = try compressCaseOn(gpa, &ctx, &strm, pool, mc, level, ck, workers, dict, src, out);
             defer if (mc.schedule != null) gpa.free(z);

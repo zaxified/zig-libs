@@ -514,6 +514,7 @@ test "frames no encoder writes decode as in libzstd (4 streams of 6 literals, X1
 
 const dblock = @import("dblock.zig");
 const corpus = @import("testdata/corpus.zig");
+const long = @import("test_long.zig");
 
 const Outcome = union(enum) { ok: []u8, err: anyerror };
 
@@ -581,16 +582,17 @@ test "the assembly Huffman loops decode as the Zig ones, valid and damaged frame
     const rnd = prng.random();
     const entries0 = huf_dec.asmEntriesForTest();
     var frames: usize = 0;
-    for (corpus.cases) |case| {
+    for (corpus.cases, 0..) |case, case_i| {
         if (case.len > 300_000) continue;
-        const src = try gpa.alloc(u8, case.len);
-        defer gpa.free(src);
-        corpus.generate(case, src);
+        const src = try corpus.cached(case_i);
         for ([_]i32{ 1, 3, 19 }) |level| {
+            // Short run: the optimal parser's frames from small inputs, and
+            // fewer damaged copies of a large one.
+            if (!long.on() and level == 19 and case.len > 40_000) continue;
             const z = try zstd.compressAlloc(gpa, src, .{ .level = level });
             defer gpa.free(z);
             frames += 1;
-            for (0..9) |round| {
+            for (0..if (long.on() or case.len <= 40_000) @as(usize, 9) else 3) |round| {
                 const damaged = try gpa.dupe(u8, z);
                 defer gpa.free(damaged);
                 if (round > 0) damaged[rnd.uintLessThan(usize, damaged.len)] ^= @as(u8, 1) << rnd.int(u3);
@@ -631,16 +633,17 @@ test "the assembly sequence loop decodes as the Zig one, valid and damaged frame
     const rnd = prng.random();
     const entries0 = dblock.fastSeqEntriesForTest();
     var frames: usize = 0;
-    for (corpus.cases) |case| {
+    for (corpus.cases, 0..) |case, case_i| {
         if (case.len > 300_000) continue;
-        const src = try gpa.alloc(u8, case.len);
-        defer gpa.free(src);
-        corpus.generate(case, src);
+        const src = try corpus.cached(case_i);
         for ([_]i32{ 1, 3, 19 }) |level| {
+            // Short run: the optimal parser's frames from small inputs, and
+            // fewer damaged copies of a large one.
+            if (!long.on() and level == 19 and case.len > 40_000) continue;
             const z = try zstd.compressAlloc(gpa, src, .{ .level = level });
             defer gpa.free(z);
             frames += 1;
-            for (0..9) |round| {
+            for (0..if (long.on() or case.len <= 40_000) @as(usize, 9) else 3) |round| {
                 const damaged = try gpa.dupe(u8, z);
                 defer gpa.free(damaged);
                 if (round > 0) damaged[rnd.uintLessThan(usize, damaged.len)] ^= @as(u8, 1) << rnd.int(u3);

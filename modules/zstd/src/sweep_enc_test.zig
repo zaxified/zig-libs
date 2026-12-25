@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const zstd = @import("root.zig");
+const long = @import("test_long.zig");
 const dict_builder = @import("dict_builder.zig");
 const stream = @import("stream.zig");
 const huf = @import("huf.zig");
@@ -269,7 +270,7 @@ test "probe: random Stream calls never crash, stable buffers included (sweep ZE-
     var obuf: [40000]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(0x5eed0002);
     const r = prng.random();
-    for (0..1500) |it| {
+    for (0..if (long.on()) @as(usize, 1500) else 300) |it| {
         const stable_in = it % 3 == 0;
         const stable_out = it % 5 == 0;
         const level: i32 = switch (it % 4) {
@@ -332,7 +333,7 @@ test "probe: random buffer-less call orders never crash (sweep ZE-4)" {
     defer a.deinit();
     var b: zstd.Compressor = .init(gpa);
     defer b.deinit();
-    for (0..2500) |_| {
+    for (0..if (long.on()) @as(usize, 2500) else 500) |_| {
         const c = if (r.boolean()) &a else &b;
         var at: usize = 0;
         for (0..6) |_| {

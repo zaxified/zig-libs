@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const zstd = @import("root.zig");
+const long = @import("test_long.zig");
 const frame = @import("frame.zig");
 const params = @import("params.zig");
 const corpus = @import("testdata/corpus.zig");
@@ -50,7 +51,9 @@ test "a compressor allocates exactly its estimate, and no size needs more than t
     for (levels) |level| for (advanced) |adv| {
         const opts: zstd.Options = .{ .level = level, .advanced = adv };
         const any = try zstd.estimateCompressorSize(null, opts);
-        for ([_]usize{ 0, 1, 100, 16384, 16385, 131072, 131073, 262144, 262145, 600000 }) |n| {
+        // 262145 is past the last size tier; the long form adds 600 000.
+        const sizes = [_]usize{ 0, 1, 100, 16384, 16385, 131072, 131073, 262144, 262145, 600000 };
+        for (sizes[0..if (long.on()) sizes.len else sizes.len - 1]) |n| {
             var c: zstd.Compressor = .init(gpa);
             defer c.deinit();
             _ = try c.compress(dst, src[0..n], opts);
@@ -111,7 +114,8 @@ test "a stream allocates exactly its estimate; without a size, no frame needs mo
             }
         };
         // a frame ended in its first call is sized for its input
-        for ([_]usize{ 0, 16384, 131073, 262144, 600000 }) |n| {
+        const sizes = [_]usize{ 0, 16384, 131073, 262144, 600000 };
+        for (sizes[0..if (long.on()) sizes.len else sizes.len - 1]) |n| {
             var s = try zstd.Stream.init(gpa, any_opts);
             defer s.deinit();
             var in: zstd.InBuffer = .{ .src = src[0..n] };

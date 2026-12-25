@@ -14,6 +14,7 @@ const std = @import("std");
 const stream = @import("stream.zig");
 const zstd = @import("root.zig");
 const corpus = @import("testdata/corpus.zig");
+const long = @import("test_long.zig");
 const goldens = @import("testdata/stream_goldens.zig");
 const param_test = @import("param_test.zig");
 
@@ -176,7 +177,7 @@ test "streaming output is byte-identical to libzstd 1.6.0's ZSTD_compressStream2
     var reused = try stream.Stream.init(gpa, .{});
     defer reused.deinit();
     var frames: u32 = 0;
-    for (corpus.stream_cases) |sc| {
+    for (corpus.stream_cases, 0..) |sc, sc_i| {
         const dec = if (std.mem.find(u8, sc.schedule, "format=1") != null) &dec_magicless else &dec_zstd1;
         const case = findCase(sc.case);
         const src = try gpa.alloc(u8, case.len);
@@ -185,7 +186,10 @@ test "streaming output is byte-identical to libzstd 1.6.0's ZSTD_compressStream2
         // one byte more than the input: a frame decoding too long is caught
         const back = try gpa.alloc(u8, src.len + 1);
         defer gpa.free(back);
-        for (sc.levels) |level| for ([_]bool{ false, true }) |ck| {
+        for (sc.levels, 0..) |level, level_i| for ([_]bool{ false, true }) |ck| {
+            // Short run: a large input has the checksum on every other row
+            // (it changes one header bit and the trailer).
+            if (!long.on() and case.len > 40_000 and ck != ((sc_i + level_i) % 2 == 1)) continue;
             const g = find(sc, level, ck).?;
             const r = try runOn(gpa, &reused, src, level, ck, sc.schedule, .none);
             defer gpa.free(r.out);
