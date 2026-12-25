@@ -423,6 +423,25 @@ pub const Limits = struct {
     /// empty DATA/unknown) before GOAWAY(ENHANCE_YOUR_CALM); any new
     /// request stream or productive DATA resets it.
     max_unproductive_frames: u32 = 1024,
+    /// How long a request whose body the server collects may bring no octet of
+    /// it and not its end, waiting trailers included. Then its stream is reset
+    /// (CANCEL). The clock of `http3`'s `Limits.body_timeout`: a body that a
+    /// handler reads waits by the dispatcher's rules (`stall_timeout_ms`, or
+    /// the embedder's cancelation) instead. 0: for ever. In nanoseconds.
+    ///
+    /// This one and `unread_timeout` are looked at when the connection brings
+    /// something. One that brings nothing at all is ended by the read timeout
+    /// of its transport (`Server.Options.read_timeout_ms`), not by them.
+    body_timeout: u64 = 60 * std.time.ns_per_s,
+    /// How long a handler that reads its body may take none of it, or a
+    /// request may wait for a handler, while octets of it are unread and the
+    /// connection's receive window is shut: nothing with a body comes in then,
+    /// on any stream. The first is reset with CANCEL and its octets given back
+    /// to the window, the second with REFUSED_STREAM and may be sent again.
+    /// While the window is open a handler may leave octets unread for as long
+    /// as it likes. As `http3`'s `Options.unread_timeout`. 0: for ever. In
+    /// nanoseconds.
+    unread_timeout: u64 = 60 * std.time.ns_per_s,
 };
 
 /// Serve HTTP/2 requests from `in`, responding on `out`, until the peer
@@ -635,6 +654,8 @@ const Session = struct {
     /// Connection-level credit returned by the handlers/discards but not yet
     /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
     conn_unsent: usize = 0,
+    /// How often the connection's receive window was opened.
+    opened: u32 = 0,
     /// Request streams in flight, in arrival order (served in that order).
     ///
     /// A job STAYS here while its handler runs — the streaming surfaces need
@@ -957,6 +978,7 @@ const Session = struct {
             const res = s.conn.recv(chunk, &s.wire, &s.events);
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents();
+            s.clocks();
             s.flushWire() catch return error.Closed;
             if (res) |_| {
                 return;
@@ -1093,6 +1115,7 @@ const Session = struct {
             return;
         };
         job.owed += d.data.len;
+        job.pieces +%= @intFromBool(d.data.len != 0);
         if (d.end_stream) job.complete = true;
         // Streaming is consumption-driven: `StreamBody` returns this credit when
         // the handler actually takes the octets. Buffered is arrival-driven
@@ -1188,6 +1211,7 @@ const Session = struct {
             return false;
         s.grant(0, s.conn_unsent);
         s.conn_unsent = 0;
+        s.opened +%= 1;
         return true;
     }
 
@@ -1255,6 +1279,57 @@ const Session = struct {
             return true;
         }
         return false;
+    }
+
+    /// What time brings about (`Limits.body_timeout`, `unread_timeout`), after
+    /// each batch of the peer's. **Caller holds the lock.**
+    fn clocks(s: *Session) void {
+        var now: ?u64 = null;
+        var i: usize = 0;
+        while (i < s.jobs.count()) {
+            const job = &s.jobs.values()[i];
+            const clock = s.clockOf(job) orelse {
+                job.since = null;
+                i += 1;
+                continue;
+            };
+            const t = now orelse @as(u64, @intCast(std.Io.Clock.awake.now(s.gate.io orelse Gate.futexIo()).nanoseconds));
+            now = t;
+            if (job.since == null or job.mark != clock.mark) {
+                job.since = t;
+                job.mark = clock.mark;
+            }
+            if (t - job.since.? < clock.limit) {
+                i += 1;
+                continue;
+            }
+            // Either way this one has no clock any more, or is gone: `i` stays.
+            const id: u31 = @intCast(job.id);
+            if (job.streaming and !job.dispatched) {
+                s.refuse(id); // no handler has seen it: it may be sent again
+                continue;
+            }
+            _ = s.abort(id, .canceled);
+            core.dropJob(s, id);
+            // The handler may stay stuck elsewhere. The others get the window
+            // now, and it can take nothing of its octets any more.
+            if (s.jobs.getPtr(id)) |left| s.credit(id, left.owed);
+        }
+    }
+
+    const Clock = struct { limit: u64, mark: u32 };
+
+    /// The clock `job` is under: how long it may run, and a number that is
+    /// another one as soon as it starts again.
+    fn clockOf(s: *const Session, job: *const Job) ?Clock {
+        const l = &s.opts.limits;
+        if (job.rst or job.over_cap) return null;
+        if (!job.streaming) {
+            if (job.complete or l.body_timeout == 0) return null;
+            return .{ .limit = l.body_timeout, .mark = job.pieces };
+        }
+        if (job.owed == 0 or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
+        return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
     }
 
     // ── the response side: one engine, streaming ────────────────────────────────

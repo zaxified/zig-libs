@@ -494,6 +494,13 @@ pub const Job = struct {
     /// only), fired when `rst` is set or the connection ends. Set and
     /// cleared under the session lock, fired under it.
     watcher: ?*held.Watcher = null,
+    /// The owner's clock of this request, if it keeps one: when it was started,
+    /// and the count of what restarts it as it was then. The core leaves both
+    /// alone.
+    since: ?u64 = null,
+    mark: u32 = 0,
+    /// Pieces of the body that arrived.
+    pieces: u32 = 0,
 
     /// Mark the stream dead under its handler and tell a watching one.
     /// **Caller holds the session lock.**
@@ -1114,8 +1121,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// reads holds at most the stream's receive window. How long it may hold it has
 /// no bound here. One belongs to the owner: it knows when octets arrived, sees
 /// `Job.owed` with the gate held, and can end the stream (`abort`, `dropJob`,
-/// `announce`) whatever the handler does. It needs no wait of its own, so
-/// nothing in `Gate` stands in its way.
+/// `announce`) whatever the handler does (`h2_server.Limits.unread_timeout`).
+/// It needs no wait of its own, so nothing in `Gate` stands in its way.
 pub fn Mux(comptime Session: type) type {
     checkTransport(Session);
     return struct {

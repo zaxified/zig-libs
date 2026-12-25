@@ -1445,3 +1445,288 @@ test "mux: a body there is no memory for ends for the peer too, whatever the han
         try testing.expectEqual(@as(usize, 0), c.jobs.count());
     }
 }
+
+// ── what time ends over HTTP/2 ──────────────────────────────────────────────
+
+/// A client whose octets come in steps, the clock moved on before each.
+const Timed = struct {
+    var clock_ns: i96 = 0;
+
+    fn read(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .fromNanoseconds(clock_ns);
+    }
+
+    const Step = struct {
+        /// Nanoseconds since the step before.
+        after: i96 = 0,
+        /// Handlers that have entered by then.
+        entered: u32 = 0,
+        /// `/some` takes that many octets first, or `/leaves` returns.
+        take: u32 = 0,
+        send: []const u8 = ping,
+    };
+
+    const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x00" ++ "12345678";
+    const window = 65_535;
+
+    steps: []const Step,
+    next: usize = 0,
+    entered: std.atomic.Value(u32) = .init(0),
+    go: std.atomic.Value(u32) = .init(0),
+    taken: std.atomic.Value(u32) = .init(0),
+    over: std.atomic.Value(bool) = .init(false),
+    reader: Reader,
+
+    fn stream(r: *Reader, w: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
+        const t: *Timed = @alignCast(@fieldParentPtr("reader", r));
+        if (t.next == t.steps.len) {
+            t.over.store(true, .release);
+            return error.EndOfStream;
+        }
+        const step = t.steps[t.next];
+        t.next += 1;
+        until(&t.entered, step.entered);
+        const all = t.go.fetchAdd(step.take, .release) + step.take;
+        until(&t.taken, all);
+        clock_ns += step.after;
+        try w.writeAll(step.send);
+        return step.send.len;
+    }
+
+    fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const t: *Timed = @ptrCast(@alignCast(req.context.?));
+        if (std.mem.eql(u8, req.path, "/count"))
+            return rw.writer().print("{d}", .{try req.reader().discardRemaining()});
+        const some = std.mem.eql(u8, req.path, "/some");
+        _ = t.entered.fetchAdd(1, .release);
+        var had: u32 = 0;
+        const start = std.Io.Clock.awake.now(testing.io);
+        while (!t.over.load(.acquire)) : (std.Thread.yield() catch {}) {
+            // The client never gets to its end if the connection broke off.
+            if (start.durationTo(std.Io.Clock.awake.now(testing.io)).toSeconds() > 30) return error.LeftAlone;
+            if (std.mem.eql(u8, req.path, "/idle") or t.go.load(.acquire) == had) continue;
+            had += 1;
+            if (some) {
+                // Past the reader's buffer, which would take more.
+                var one: [1]u8 = undefined;
+                var w: Writer = .fixed(&one);
+                try testing.expectEqual(@as(usize, 1), try req.reader().stream(&w, .limited(1)));
+            }
+            _ = t.taken.fetchAdd(1, .release);
+            if (!some) break;
+        }
+    }
+
+    fn streamed(_: ?*anyopaque, preview: mux.RequestPreview) bool {
+        return !std.mem.eql(u8, preview.path(), "/count");
+    }
+
+    /// What the client sees of each request in `ids`, after all of `steps`.
+    fn answers(arena: Allocator, limits: h2_server.Limits, steps: []const Step, ids: []const u31) ![]const u8 {
+        clock_ns = 0;
+        var vtable = testing.io.vtable.*;
+        vtable.now = read;
+        const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+        var t: Timed = .{ .steps = steps, .reader = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = try arena.alloc(u8, 256 * 1024),
+            .seek = 0,
+            .end = 0,
+        } };
+        var threads: Threads = .{ .io = io };
+        defer threads.join();
+        var d = threads.dispatcher();
+        d.max_concurrent_handlers = 2;
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, .{
+            .handler = site,
+            .context = &t,
+            .stream_request = streamed,
+            .dispatcher = d,
+            .limits = limits,
+        }, &t.reader, &out.writer);
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        for (0..8) |_| _ = try peer.conn.startStream(&peer.wire, get("/", &.{}), false);
+        var text: Writer.Allocating = .init(arena);
+        for (ids, 0..) |id, i| {
+            if (i == 0) {
+                try peer.conn.recv(out.written(), &peer.wire, &peer.events);
+                // They last until the next `recv`.
+                for (peer.events.items) |*ev| if (ev.* == .data) {
+                    ev.data.data = try arena.dupe(u8, ev.data.data);
+                };
+            }
+            try text.writer.print("{s}{d}: {s}", .{ if (i == 0) "" else ", ", id, try (try peer.answer(arena, id, "")).text(arena) });
+        }
+        for (peer.events.items) |ev| if (ev == .goaway) try text.writer.print(", goaway {t}", .{ev.goaway.code});
+        return text.written();
+    }
+
+    /// `n` octets of a body, in frames.
+    inline fn data(comptime id: u31, comptime n: usize, comptime end: bool) []const u8 {
+        return comptime blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: []const u8 = "";
+            var left = n;
+            while (true) {
+                const len = @min(left, 16_384);
+                left -= len;
+                const zeros: [len]u8 = @splat('0');
+                out = out ++ std.mem.toBytes(std.mem.nativeToBig(u32, @as(u32, len) << 8))[0..3] ++ [_]u8{ 0, if (end and left == 0) 1 else 0 } ++
+                    std.mem.toBytes(std.mem.nativeToBig(u32, id)) ++ zeros;
+                if (left == 0) break;
+            }
+            break :blk out;
+        };
+    }
+
+    /// The head of a request, its fields without a table.
+    inline fn open(comptime id: u31, comptime method: []const u8, comptime path: []const u8, comptime end: bool) []const u8 {
+        return comptime blk: {
+            var block: []const u8 = "";
+            for (head(method, path, &.{})) |f|
+                block = block ++ [_]u8{ 0, f.name.len } ++ f.name ++ [_]u8{f.value.len} ++ f.value;
+            break :blk [_]u8{ 0, 0, block.len, 1, if (end) 5 else 4 } ++ std.mem.toBytes(std.mem.nativeToBig(u32, id)) ++ block;
+        };
+    }
+
+    const hello = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++ "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+};
+
+test "mux: over HTTP/2 a body the server collects may stand still for body_timeout" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const post = Timed.hello ++ Timed.open(1, "POST", "/count", false);
+    const limits: h2_server.Limits = .{ .body_timeout = 100 };
+    for ([_]struct { steps: []const Timed.Step, late: []const u8 = "1: reset canceled" }{
+        .{ .steps = &.{ .{ .send = post }, .{ .after = 99 }, .{ .after = 1 } } },
+        // An octet starts the time again, a frame without one does not.
+        .{ .steps = &.{ .{ .send = post }, .{ .after = 60, .send = Timed.data(1, 1, false) }, .{ .after = 99 }, .{ .after = 1 } } },
+        .{ .steps = &.{ .{ .send = post }, .{ .after = 60, .send = Timed.data(1, 0, false) }, .{ .after = 39 }, .{ .after = 1 } } },
+        // One that ends has all the time there is, and so has one without a limit.
+        .{ .steps = &.{ .{ .send = post ++ Timed.data(1, 3, true) }, .{ .after = 1000 } }, .late = "1: :status=200 content-length=1 | 3 | end" },
+        // Another stream's octets are not its own.
+        .{ .steps = &.{ .{ .send = post ++ Timed.open(3, "POST", "/count", false) }, .{ .after = 99, .send = Timed.data(3, 5, false) }, .{ .after = 1 } } },
+    }, 0..) |x, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqualStrings(x.late, try Timed.answers(arena, limits, x.steps, &.{1}));
+        if (i != 3) try testing.expectEqualStrings("1: ", try Timed.answers(arena, limits, x.steps[0 .. x.steps.len - 1], &.{1}));
+    }
+    const ages: []const Timed.Step = &.{ .{ .send = post }, .{ .after = std.math.maxInt(u64) }, .{ .send = Timed.data(1, 3, true) } };
+    try testing.expectEqualStrings("1: :status=200 content-length=1 | 3 | end", try Timed.answers(arena, .{ .body_timeout = 0 }, ages, &.{1}));
+    try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (h2_server.Limits{}).body_timeout);
+}
+
+test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeout" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const limits: h2_server.Limits = .{ .unread_timeout = 100, .body_timeout = 0 };
+    const all = Timed.window;
+    const idle = Timed.hello ++ Timed.open(1, "POST", "/idle", false);
+    const some = Timed.hello ++ Timed.open(1, "POST", "/some", false);
+    for ([_]struct { steps: []const Timed.Step, ids: []const u31 = &.{1}, late: []const u8 = "1: reset canceled" }{
+        // The handler still runs when its octets are given back: the next
+        // request gets the whole window.
+        .{
+            .steps = &.{ .{ .send = idle }, .{ .entered = 1, .send = Timed.data(1, all, false) }, .{ .after = 99 }, .{ .after = 1 }, .{ .send = Timed.open(3, "POST", "/count", false) ++ Timed.data(3, all, true) } },
+            .ids = &.{ 1, 3 },
+            .late = "1: reset canceled, 3: :status=200 content-length=5 | 65535 | end",
+        },
+        // The time runs from when the handler began, or took an octet, or the
+        // window was open.
+        .{ .steps = &.{ .{ .send = some }, .{ .entered = 1, .send = Timed.data(1, all, false) }, .{ .after = 99 }, .{ .take = 1, .after = 1, .send = Timed.data(1, 1, false) }, .{ .after = 99 }, .{ .after = 1 } } },
+        .{ .steps = &.{ .{ .send = idle }, .{ .send = Timed.data(1, all - 1, false) ++ Timed.open(3, "POST", "/some", false) ++ Timed.data(3, 1, false) }, .{ .entered = 2, .after = 99 }, .{ .take = 1, .after = 1, .send = Timed.data(3, 1, false) }, .{ .after = 99 }, .{ .after = 1 } } },
+        // One that waits for a handler.
+        .{
+            .steps = &.{ .{ .send = Timed.hello ++ Timed.open(1, "GET", "/leaves", true) ++ Timed.open(3, "GET", "/leaves", true) }, .{ .entered = 2, .send = Timed.open(5, "POST", "/idle", false) ++ Timed.data(5, all, false) }, .{ .after = 99 }, .{ .after = 1 } },
+            .ids = &.{5},
+            .late = "5: reset refused",
+        },
+    }, 0..) |x, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqualStrings(x.late, try Timed.answers(arena, limits, x.steps, x.ids));
+        const cut = x.steps.len - @as(usize, if (i == 0) 2 else 1);
+        const before = try Timed.answers(arena, limits, x.steps[0..cut], x.ids[0..1]);
+        try testing.expect(std.mem.find(u8, before, "canceled") == null and std.mem.find(u8, before, "refused") == null);
+    }
+    // One that gets its handler has its time from there.
+    const late: []const Timed.Step = &.{
+        .{ .send = Timed.hello ++ Timed.open(1, "GET", "/leaves", true) ++ Timed.open(3, "GET", "/idle", true) },
+        .{ .entered = 2, .send = Timed.open(5, "POST", "/idle", false) ++ Timed.data(5, all, false) },
+        .{ .after = 99, .take = 1 },
+        .{ .entered = 3, .after = 1 },
+        .{ .after = 99 },
+        .{ .after = 1 },
+    };
+    try testing.expectEqualStrings("5: reset canceled", try Timed.answers(arena, limits, late, &.{5}));
+    const before = try Timed.answers(arena, limits, late[0..5], &.{5});
+    try testing.expect(std.mem.find(u8, before, "reset canceled") == null);
+    // With an octet of room in the window, or without a limit, for ever.
+    for ([_]struct { h2_server.Limits, []const u8 }{ .{ limits, Timed.data(1, all - 1, false) }, .{ .{ .unread_timeout = 0 }, Timed.data(1, all, false) } }) |x| {
+        const steps: []const Timed.Step = &.{ .{ .send = idle }, .{ .entered = 1, .send = x[1] }, .{ .after = std.math.maxInt(u64) }, .{} };
+        const text = try Timed.answers(arena, x[0], steps, &.{1});
+        try testing.expect(std.mem.find(u8, text, "canceled") == null);
+    }
+    try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (h2_server.Limits{}).unread_timeout);
+}
+
+test "mux: over HTTP/2 the clocks hold without a dispatcher as well" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = struct {
+        fn floods(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const zeros: [70_000]u8 = @splat('0');
+            try rw.writeAll(&zeros);
+        }
+    };
+    // A body that stops; a handler that waits for room and leaves its own unread.
+    for ([_][]const u8{ Timed.open(1, "POST", "/count", false), Timed.open(1, "POST", "/x", false) ++ Timed.data(1, Timed.window, false) }) |req| {
+        var in: Reader = .fixed(try std.mem.concat(arena, u8, &.{ Timed.hello, req }));
+        // One ping for each read: the buffer of `Slow` holds one of them.
+        var slow: Slow = .init(&in, try arena.alloc(u8, 70_000));
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, .{
+            .handler = T.floods,
+            .stream_request = Timed.streamed,
+            .limits = .{ .body_timeout = 1, .unread_timeout = 1 },
+        }, &slow.reader, &out.writer);
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        _ = try peer.conn.startStream(&peer.wire, get("/", &.{}), false);
+        const text = try (try peer.answer(arena, 1, out.written())).text(arena);
+        try testing.expect(std.mem.endsWith(u8, text, "reset canceled"));
+    }
+}
+
+/// All of `first` in one read, then a ping for each of three reads, some time
+/// after the one before.
+const Slow = struct {
+    first: *Reader,
+    pings: u32 = 0,
+    reader: Reader,
+
+    fn init(first: *Reader, buffer: []u8) Slow {
+        return .{ .first = first, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *Reader, w: *Writer, _: std.Io.Limit) Reader.StreamError!usize {
+        const s: *Slow = @alignCast(@fieldParentPtr("reader", r));
+        const whole = s.first.buffered();
+        if (whole.len != 0) {
+            try w.writeAll(whole);
+            s.first.toss(whole.len);
+            return whole.len;
+        }
+        if (s.pings == 3) return error.EndOfStream;
+        s.pings += 1;
+        testing.io.sleep(.fromMicroseconds(100), .awake) catch return error.ReadFailed;
+        try w.writeAll(Timed.ping);
+        return Timed.ping.len;
+    }
+};

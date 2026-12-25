@@ -913,7 +913,18 @@ whether its end comes with its head is up to the network. Nobody reads the rest,
 (H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
 the octets and gives their window back: the connection's always, the stream's until `max_body_bytes` is used up; from
 there the peer waits, and the response goes on. When the response ends first, RST_STREAM(NO_ERROR) follows (RFC 9113
-section 8.1). There is no `body_timeout` over HTTP/2, for such a request as for any other.
+section 8.1). `Limits.body_timeout` does not hold for such a request: nothing of it is kept, and to end its stream would end the
+response.
+
+**Two clocks of `h2_server`** (2026-12-25), with the meaning they have in `http3`: `Limits.body_timeout` for a body the
+server collects and that brings nothing (reset with CANCEL), and `Limits.unread_timeout` for octets nobody takes while they
+keep the connection's window shut (CANCEL for a running handler, REFUSED_STREAM for a request that waits for one). Both
+60 s, 0 for none. HTTP/3 can be stricter about the second only where a transport holds the streams apart; HTTP/2 has one
+window for all of them, so one handler that never reads stops every upload of the connection. Its octets are given back at
+the reset, not when the handler returns; the memory (one window at most) stays until then. The owner of a connection waits
+in a read, so it looks at the clocks after each batch the peer sent: while nothing arrives, only the transport's read
+timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
+that comes whole costs no clock read.
 
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
@@ -952,19 +963,18 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   (audit 2026-12-25)
 - **`h2_client` drops a malformed trailer section of a response** (2026-12-25): RFC 9113 §8.1.1 wants a stream error, as
   `h2_server` answers one in a request.
-- **No clock on an HTTP/2 request body** (2026-12-23): `h2_server` has no counterpart to `body_timeout`. A request whose
-  body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
-  or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The
-  same for a response left open whose request never ends.
+- **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
+  `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
+  timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.
+- **A body that ended together with the connection reads as failed** (2026-12-25, LOW): over `mux` with a dispatcher, a
+  handler that waits for its body when END_STREAM and the end of the connection arrive at once gets `error.ReadFailed`,
+  because `Gate.wait` reports the connection first. Nobody is left to read the answer.
 - **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
-- **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a
-  receive window of memory for as long as it runs. The owner of a connection can bound it (`Job.owed` with the gate held,
-  then `dropJob`); see "Received octets that nobody reads" at `mux.Mux`.
 - **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
   the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
   the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the
