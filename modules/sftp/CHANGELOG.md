@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Behavioural:** after `ReadFailed` or `OutOfMemory` from
+  `Client.readDir` that listing returns the same error again (new field
+  `Dir.broken`); before, it went on without the names of the lost batch.
 - **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
   to set permissions or owner of the served directory itself, and `readlink` of
   a link with an absolute text.
