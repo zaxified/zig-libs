@@ -150,4 +150,6 @@ Provenance: clean-room from draft-ietf-secsh-filexfer-02 and section 4 of
 OpenSSH's `PROTOCOL`. [pkg/sftp](https://github.com/pkg/sftp) (BSD-2-Clause) is
 the reference whose surface was studied, with
 [russh-sftp](https://github.com/AspectUnk/russh-sftp) (Apache-2.0) beside it; no
-source was ported. OpenSSH's `sftp-server` and `sftp` are black-box oracles.
+source was ported. OpenSSH's `sftp-server` and `sftp` are black-box oracles;
+`src/testdata/openssh.txt` is an exchange with the first of them, recorded by
+`zig build interop-sftp -- --capture`.

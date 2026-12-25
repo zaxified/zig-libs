@@ -129,7 +129,8 @@ pub const Result = struct {
     domain: []const u8 = "",
     /// `s=`
     selector: []const u8 = "",
-    /// `i=`, decoded; `@<domain>` when absent.
+    /// `i=`, decoded; `@<domain>` when absent. The part before the `@` is the signer's own text and
+    /// may hold any byte, line breaks included: quote it before writing it into a header or a log.
     identity: []const u8 = "",
     /// The names of `h=`, in its order.
     signed_headers: []const []const u8 = &.{},
