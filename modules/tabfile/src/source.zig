@@ -200,6 +200,10 @@ pub const Source = struct {
                 } else null;
                 if (header != null) {
                     s.layout.header_sure = .certain;
+                } else if (u.count != 0 and u.start != 0 and try s.headsShort(scratch, list, u.start - 1, columns, d)) {
+                    // As a choice between a header and a title of one cell less.
+                    header = u.start - 1;
+                    s.layout.header_sure = .guess;
                 } else if (start < list.len) {
                     const table = start;
                     start = try s.pastTitles(scratch, list, table, columns, d);
@@ -248,15 +252,48 @@ pub const Source = struct {
         if (start < list.len) s.layout.table_row = list[start].at + lines_before;
         if (header) |h| {
             const names = try s.split(scratch, list[h].bytes, d);
-            const own = try s.arena.allocator().alloc([]const u8, names.len);
-            for (names, own) |name, *to| to.* = try s.arena.allocator().dupe(u8, name);
+            // A header a caption short of the records under it: of a column of
+            // row names in front, or of the empty field a delimiter at the end
+            // of every record leaves behind. Over `max_columns` the header stays
+            // as it is, and the records say what is wrong.
+            const short = names.len >= 2 and names.len + 1 == columns and columns <= o.max_columns and
+                h + 1 < list.len and list[h + 1].count == columns;
+            const width = names.len + @intFromBool(short);
+            const own = try s.arena.allocator().alloc([]const u8, width);
+            @memset(own, "");
+            const front = short and !try s.endsEmpty(scratch, list[h + 1 ..], columns, d);
+            for (names, own[@intFromBool(front)..][0..names.len]) |name, *to| to.* = try s.arena.allocator().dupe(u8, name);
             s.layout.names = own;
-            s.layout.columns = @intCast(names.len);
+            s.layout.columns = @intCast(width);
             s.layout.header_row = s.layout.table_row;
         }
         // The limit may be far more than any record has: `splitRecord` grows it.
         s.fields = try s.gpa.alloc([]const u8, @min(o.max_columns, 64));
         try s.restartText();
+    }
+
+    /// Is record `h`, one field less than the table, its header? Every field of
+    /// it a text, and a value in the full record under it: else that one may
+    /// well be the header, under a title of two cells.
+    fn headsShort(s: *Source, arena: Allocator, list: []const detect.Record, h: usize, columns: u32, d: u8) Error!bool {
+        if (list[h].count < 2 or list[h].count + 1 != columns) return false;
+        for (try s.split(arena, list[h].bytes, d)) |f| {
+            if (f.len == 0 or detect.looksLikeValue(f)) return false;
+        }
+        for (try s.split(arena, list[h + 1].bytes, d)) |f| {
+            if (detect.looksLikeValue(f)) return true;
+        }
+        return false;
+    }
+
+    /// Is the last field of every full record empty?
+    fn endsEmpty(s: *Source, arena: Allocator, list: []const detect.Record, columns: u32, d: u8) Error!bool {
+        for (list) |r| {
+            if (r.count != columns) continue;
+            const fields = try s.split(arena, r.bytes, d);
+            if (fields[fields.len - 1].len != 0) return false;
+        }
+        return true;
     }
 
     /// The header's place under titles: lines with no text past their first

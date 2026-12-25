@@ -30,7 +30,9 @@ try t.rewind();                      // from the first row again
 - **Text.** `sep=X`, the delimiter (one that splits a row into your `known_names` wins; your order of `delimiters`
   wins a tie: put `;` first where the decimal mark is a comma), titles above the table, a short footer, the header (by
   `known_names`, else a first row without values, below titles alone in their lines), quoted line breaks. A header row
-  you give beyond the sample is read on to, up to `max_header_row` lines.
+  you give beyond the sample is read on to, up to `max_header_row` lines. A header one caption short of its records
+  gets an empty one in front (row names, as R and pandas read it), or at the end when every record ends in an
+  empty field; it is then a `guess` unless your names or `header` chose it.
 - **Workbooks.** The table may start anywhere; `row.at` is the sheet's row. Numbers keep their digits and number format;
   a day stored with a time is a `datetime`; error cells, formulas without a value and values that are not what the cell
   says are `bad`. A header may miss one caption; a day in it is its ISO date. 1904 workbooks are dated right.

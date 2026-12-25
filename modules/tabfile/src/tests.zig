@@ -392,6 +392,66 @@ test "text: a header read on to past the first 64 KiB, after `sep=`" {
     try testing.expectError(error.LimitExceeded, f.open(text.items, .{ .header = .{ .row = 42 }, .max_header_row = 42, .max_record_bytes = 1000 }));
 }
 
+test "text: a header with a caption less than its records" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const cases = [_]struct { text: []const u8, header: ?u32, names: []const []const u8, rows: []const u8 }{
+        // row names in front, as R and pandas read such a file
+        .{ .text = "Name;Qty\n1;bolt;2\n2;nut;3\n", .header = 1, .names = &.{ "", "Name", "Qty" }, .rows = "1 header:Name|Qty|\n2:1|bolt|2\n3:2|nut|3\n" },
+        // a delimiter at the end of every record
+        .{ .text = "Name;Qty\nbolt;2;\nnut;3;\n", .header = 1, .names = &.{ "Name", "Qty", "" }, .rows = "1 header:Name|Qty|\n2:bolt|2|\n3:nut|3|\n" },
+        // the last field is filled once: it belongs to the front
+        .{ .text = "Name;Qty\nbolt;2;\nnut;3;x\n", .header = 1, .names = &.{ "", "Name", "Qty" }, .rows = "1 header:Name|Qty|\n2:bolt|2|\n3:nut|3|x\n" },
+        // under a title, and after `sep=`
+        .{ .text = "sep=;\nList\nName;Qty\n1;bolt;2\n2;nut;3\n", .header = 3, .names = &.{ "", "Name", "Qty" }, .rows = "2 above:List||\n3 header:Name|Qty|\n4:1|bolt|2\n5:2|nut|3\n" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.text});
+        const s = try f.open(c.text, .{ .delimiter = ';' });
+        defer s.deinit();
+        try testing.expectEqual(c.header, s.layout.header_row);
+        try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+        try testing.expectEqual(c.names.len, s.layout.columns);
+        for (c.names, s.layout.names) |want, got| try testing.expectEqualStrings(want, got);
+        try expectRows(s, c.rows);
+    }
+    // Found by the caller's names, or given: the columns line up all the same.
+    for ([_]tabfile.Options{
+        .{ .known_names = &.{ "name", "qty" } },
+        .{ .header = .{ .row = 1 } },
+    }) |how| {
+        const s = try f.open("Name;Qty\n1;bolt;2\n2;nut;3\n", how);
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 3), s.layout.columns);
+        try testing.expectEqualStrings("Qty", s.layout.names[2]);
+    }
+    // Over the limit no caption is added: a row says so, as without one.
+    const s = try f.open("Name;Qty\n1;bolt;2\n2;nut;3\n", .{ .header = .{ .row = 1 }, .max_columns = 2 });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), s.layout.columns);
+    _ = (try s.next()).?;
+    try testing.expectError(error.LimitExceeded, s.next());
+}
+
+test "text: a line a field short of the table that is no header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // a value in it, an empty field in it, a header in the full line under it,
+    // two fields less, and no value under it
+    for ([_][]const u8{
+        "Total;2\n1;bolt;2\n2;nut;3\n",
+        "Name;\n1;bolt;2\n2;nut;3\n",
+        "Owner;Jana\nId;Name;Qty\n1;bolt;2\n2;nut;3\n",
+        "Name;Qty\n1;bolt;2;x\n2;nut;3;y\n",
+        "City;Country\nr;Brno;CZ\ns;Praha;CZ\n",
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        const s = try f.open(text, .{ .delimiter = ';' });
+        defer s.deinit();
+        try testing.expect(s.layout.header_row == null or s.layout.header_row.? != 1);
+    }
+}
+
 test "workbook: hidden columns are read and said to be hidden" {
     const bytes = try workbookCols("", "<cols><col min=\"4\" max=\"4\" hidden=\"1\"/></cols>", "<row r=\"1\">" ++
         str("C1", "Code") ++ str("D1", "Cost") ++ str("E1", "Price") ++ "</row>" ++

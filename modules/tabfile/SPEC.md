@@ -50,6 +50,9 @@ a window. **Not now:** `.ods`, fixed-width text.
   else the first row of the table if it
   has no value in it (digits with separators); else none. A sheet also takes a row of texts with one cell less than
   the table (at least two) when it lies over the rows below and the first full row below it is not texts over values.
+  A text takes the line right above the records when it has a field less (at least two), every field a text, and
+  the record under it a value; a header so chosen or found by name gets an empty caption in front, or at the end when
+  every record ends in an empty field.
 - **Table start without a header**, found or given: for a text the first record with two fields (one in a table of one
   column), for a sheet the first row with two filled cells. A preamble of two cells comes back as data: visible is
   better than lost. The formats differ on purpose: a text writes every field of a record, so `Novak;;` is a row of
@@ -149,5 +152,3 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
   record is told apart from a real quoted line break.
 
 - **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.
-
-- **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
