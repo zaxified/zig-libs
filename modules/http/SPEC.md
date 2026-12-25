@@ -98,7 +98,10 @@ unconditionally, *and* a field must have been advertised in `Trailer` first — 
 handler-chosen trailers are a request-smuggling and cache-poisoning vector because intermediaries
 treat trailers inconsistently. An h2 request whose trailer section has a pseudo-header, a field that
 breaks §8.2.1, a connection-specific one or `te` is malformed: RST_STREAM(PROTOCOL_ERROR), and a
-handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). Never-panic: malformed
+handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). **A request target has no
+fragment** (RFC 9112 §3.2, RFC 9113 §8.3.1): a `#` in it is a 400, or a reset stream, before any handler, because the
+layers disagree on where such a path ends. nginx routes on what is before the `#` and keeps the whole in `$request_uri`,
+hyper cuts it off, Go leaves it in `URL.Path`, Envoy refuses it (CVE-2021-32779). Never-panic: malformed
 requests are typed errors → 400/413/414/431/500; handler errors/panics become a clean 500.
 Foundational module: `router`, `dns` (DoH),
 `rdap`, `acme`, `mcp-http`, and the whole REST/API cluster sit on it. Original work of the zig-libs

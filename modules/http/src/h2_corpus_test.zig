@@ -72,9 +72,11 @@ const F = hpack.Field;
 /// what is out at any read; only `F` lines do, in `malformed` (2), `bodies` (585),
 /// `trailers` (48), `coding` (54), `resets` (8), `ends` (2), `detached` (960) and
 /// `random` (170).
+/// Then the sessions of `malformed` with the path `/w#f`: a fragment is malformed, they are
+/// reset before the handler.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
-    .{ .group = "malformed", .sessions = 756, .all = 0xb21d35d725e9df2a, .part = 0x896143dc8af557f5 },
+    .{ .group = "malformed", .sessions = 756, .all = 0xdba4bd969f49f161, .part = 0x896143dc8af557f5 },
     .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
     .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
     .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },

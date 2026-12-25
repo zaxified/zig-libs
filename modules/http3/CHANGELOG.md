@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server):** a `:path` with a `#` in it is malformed (H3_MESSAGE_ERROR), as in
+  `http`; `%23` is data.
 - **2026-12-25** — **ADDED (`Client`): `http.Client.RequestOptions.addresses`.** The connection goes to the addresses the caller gives, over HTTP/3
   and over TCP, without a lookup or a question to the DNS; an `Alt-Svc` or HTTPS record that leads elsewhere is not followed. A
   connection made so serves only requests with the same list, and none without one.

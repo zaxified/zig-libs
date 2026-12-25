@@ -13381,6 +13381,30 @@ test "serveStream: absolute-form targets give path, query and Host from the auth
     }
 }
 
+test "serveStream: a fragment in the target is a 400 in every form, an escaped one is data" {
+    const cases = [_]struct { line: []const u8, body: ?[]const u8 = null }{
+        .{ .line = "GET /public#/../admin" },
+        .{ .line = "GET /a?q=1#f" },
+        .{ .line = "GET /#" },
+        .{ .line = "GET http://t/a#f" },
+        .{ .line = "GET http://t#/a" },
+        .{ .line = "OPTIONS *#" },
+        .{ .line = "CONNECT t:443#f" },
+        .{ .line = "GET /a%23/b?q=%23", .body = "/a%23/b|q=%23|/a%23/b?q=%23|t" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.line});
+        var wire_buf: [256]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "{s} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .{c.line});
+        var out_buf: [1024]u8 = undefined;
+        const got = runPq(wire, &out_buf);
+        if (c.body) |body| {
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
+            try testing.expect(std.mem.endsWith(u8, got, body));
+        } else try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
+    }
+}
+
 test "normalizePathInto refuses a short buffer (2026-11-07)" {
     var buf: [4]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, normalizePathInto(&buf, "/a/./b"));
