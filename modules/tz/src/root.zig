@@ -297,17 +297,46 @@ fn footerTransitionsIn(f: *const Footer, year: i32) ?[2]i64 {
     return .{ start_local - f.utc_std, end_local - d.utc_dst };
 }
 
+/// Whether both rules land inside their own UTC year in every year, whatever
+/// the rule time (at most 167 h) and the offset add: then the year of the
+/// instant alone decides its state. Every rule a tzdata release ships does.
+fn staysInYear(d: *const posix.Dst) bool {
+    for ([_]posix.Rule{ d.start, d.end }) |r| switch (r) {
+        .mwd => |m| if (m.month < 2 or m.month > 11) return false,
+        .julian, .yday => return false,
+    };
+    return true;
+}
+
+/// DST is on when the last rule instant at or before `unix` started it. A
+/// rule time or offset may move an instant into the neighbouring UTC year, so
+/// the rules of the years around are read too, unless `staysInYear`. An end
+/// that meets the next start is no change (RFC 9636 §3.3.1, DST all year).
 fn evalFooter(f: *const Footer, unix: i64) ?Located {
     const std_state: Located = .{ .off = f.utc_std, .dst = false, .abbr = .{ .text = f.std_abbr } };
-    const d = f.dst orelse return std_state;
-    const t = footerTransitionsIn(f, datefmt.unixToParts(unix).year) orelse return null;
-    const start_utc = t[0];
-    const end_utc = t[1];
+    if (f.dst == null) return std_state;
+    const d = &f.dst.?;
+    const year = datefmt.unixToParts(unix).year;
 
-    const in_dst = if (start_utc <= end_utc)
-        (unix >= start_utc and unix < end_utc) // northern hemisphere
-    else
-        (unix >= start_utc or unix < end_utc); // southern hemisphere (wraps year)
+    const in_dst = if (staysInYear(d)) in_year: {
+        const t = footerTransitionsIn(f, year) orelse return null;
+        break :in_year if (t[0] <= t[1])
+            (unix >= t[0] and unix < t[1]) // northern hemisphere
+        else
+            (unix >= t[0] or unix < t[1]); // southern hemisphere (wraps year)
+    } else around: {
+        // i64: `year + 1` overflows i32 at the edge of what `DateParts` holds.
+        var y = @as(i64, year) - 1;
+        var last_start: ?i64 = null;
+        var last_end: ?i64 = null;
+        while (y <= @as(i64, year) + 1) : (y += 1) {
+            const t = footerTransitionsIn(f, yearClamp(y)) orelse return null;
+            if (t[0] <= unix) last_start = @max(last_start orelse t[0], t[0]);
+            if (t[1] <= unix) last_end = @max(last_end orelse t[1], t[1]);
+        }
+        const s = last_start orelse break :around false;
+        break :around s >= (last_end orelse break :around true);
+    };
 
     return if (in_dst) .{ .off = d.utc_dst, .dst = true, .abbr = .{ .text = d.abbr } } else std_state;
 }
@@ -726,7 +755,7 @@ test "resolveLocal: every Python-zoneinfo vector (same pinned tzdata)" {
 }
 
 /// The release `tz_data.zig` is generated from, read from its header comment.
-const tz_release = "2026a";
+const tz_release = "2026f";
 
 test "tz_release matches tz_data.zig's own header" {
     if (zone_filter != null) return error.SkipZigTest; // -Dtz-zones: these tests need every zone

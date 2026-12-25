@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* zseq -- differential oracle for the sequence-level API of modules/zstd:
- * runs libzstd 1.5.7's ZSTD_generateSequences, ZSTD_mergeBlockDelimiters,
+ * runs libzstd 1.6.0's ZSTD_generateSequences, ZSTD_mergeBlockDelimiters,
  * ZSTD_compressSequences, ZSTD_compressSequencesAndLiterals, and
  * ZSTD_compress2 / ZSTD_compressStream2 with a registered example sequence
  * producer, the way the module's tests do.

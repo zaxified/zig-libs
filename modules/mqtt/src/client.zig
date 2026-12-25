@@ -239,6 +239,8 @@ pub const Client = struct {
     const Pending = struct {
         id: u16,
         kind: Kind,
+        /// SUBSCRIBE / UNSUBSCRIBE: filters sent; the ack must carry one code each.
+        filters: usize = 0,
 
         const Kind = enum {
             publish_qos1, // awaiting PUBACK
@@ -520,6 +522,7 @@ pub const Client = struct {
         for (filters) |f| topic_rules.validateFilter(f.filter) catch return error.InvalidFilter;
         const id = try c.allocPacketId(.subscribe);
         errdefer c.removePending(id);
+        c.pending[c.pending_len - 1].filters = filters.len; // the entry just appended
         const bytes = try packet.encodePacket(c.tx_buf, c.version, .{ .subscribe = .{ .packet_id = id, .filters = filters, .properties = properties } });
         try c.send(now, bytes);
         return id;
@@ -537,6 +540,7 @@ pub const Client = struct {
         for (filters) |f| topic_rules.validateFilter(f) catch return error.InvalidFilter;
         const id = try c.allocPacketId(.unsubscribe);
         errdefer c.removePending(id);
+        c.pending[c.pending_len - 1].filters = filters.len; // the entry just appended
         const bytes = try packet.encodePacket(c.tx_buf, c.version, .{ .unsubscribe = .{ .packet_id = id, .filters = filters, .properties = properties } });
         try c.send(now, bytes);
         return id;
@@ -958,12 +962,18 @@ pub const Client = struct {
                 return null;
             },
             .suback => |sa| {
-                if (c.pendingKind(sa.packet_id) != .subscribe) return error.ProtocolViolation;
+                const i = c.pendingIndex(sa.packet_id) orelse return error.ProtocolViolation;
+                if (c.pending[i].kind != .subscribe) return error.ProtocolViolation;
+                // One code per filter requested (spec 3.9.3).
+                if (sa.codes.len != c.pending[i].filters) return error.ProtocolViolation;
                 c.removePending(sa.packet_id);
                 return .{ .suback = sa };
             },
             .unsuback => |ua| {
-                if (c.pendingKind(ua.packet_id) != .unsubscribe) return error.ProtocolViolation;
+                const i = c.pendingIndex(ua.packet_id) orelse return error.ProtocolViolation;
+                if (c.pending[i].kind != .unsubscribe) return error.ProtocolViolation;
+                // 5.0 answers each filter (3.11.3); a 3.1.1 UNSUBACK carries no codes.
+                if (c.version == .v5 and ua.codes.len != c.pending[i].filters) return error.ProtocolViolation;
                 c.removePending(ua.packet_id);
                 return .{ .unsuback = ua };
             },
@@ -1333,6 +1343,37 @@ test "subscribe → SUBACK with mixed granted QoS incl. 0x80 → message deliver
     const uid = try c.unsubscribe(4, &.{"sport/#"});
     try c.feed(try packet.encodeUnsuback(&buf, uid));
     try testing.expectEqual(uid, (try c.poll(5)).?.unsuback.packet_id);
+}
+
+test "SUBACK with another number of codes than filters is a protocol violation" {
+    var tt = TestTransport{};
+    var rx: [256]u8 = undefined;
+    var tx: [256]u8 = undefined;
+    var c = try makeConnected(&tt, &rx, &tx);
+    var buf: [16]u8 = undefined;
+    for ([_][]const u8{ &.{0x00}, &.{ 0x00, 0x00, 0x00 } }) |codes| {
+        tt = .{};
+        c = try makeConnected(&tt, &rx, &tx);
+        const id = try c.subscribe(1, &.{ .{ .filter = "a" }, .{ .filter = "b" } });
+        try c.feed(try packet.encodeSuback(&buf, id, codes));
+        try testing.expectError(error.ProtocolViolation, c.poll(2));
+    }
+    tt = .{};
+    c = try makeConnected(&tt, &rx, &tx);
+    // A 3.1.1 UNSUBACK has no codes to count.
+    const uid = try c.unsubscribe(3, &.{ "a", "b" });
+    try c.feed(try packet.encodeUnsuback(&buf, uid));
+    try testing.expectEqual(uid, (try c.poll(4)).?.unsuback.packet_id);
+}
+
+test "v5 UNSUBACK with another number of codes than filters is a protocol violation" {
+    var tt = TestTransport{};
+    var rx: [256]u8 = undefined;
+    var tx: [256]u8 = undefined;
+    var c = try makeConnected5(&tt, &rx, &tx, &.{}, .{});
+    const uid = try c.unsubscribe(1, &.{ "a", "b" });
+    try feed5(&c, .{ .unsuback = .{ .packet_id = uid, .codes = &.{0x00} } });
+    try testing.expectError(error.ProtocolViolation, c.poll(2));
 }
 
 test "QoS 1 receive: message delivered and PUBACK sent automatically" {

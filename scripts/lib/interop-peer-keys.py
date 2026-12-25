@@ -2,6 +2,7 @@
 """Per-module digest of the interop peers in scripts/lib/ci-environment.sh.
 
     interop-peer-keys.py <ci-environment.sh> <module>...
+    interop-peer-keys.py --check <ci-environment.sh>
 
 prints one `<module> TAB <12 hex>` line per module. The digest covers the
 lines of the script that can change what module's interop take runs against:
@@ -19,7 +20,9 @@ a shared line re-takes everything -- which it may well affect.
 The block structure is read from COLUMN-0 `if ... then` / `fi` lines only, the
 script's own layout (nested shell inside a block is indented or one-line). If
 that structure does not close cleanly, every module gets the digest of the
-whole file: the old key, never a weaker one.
+whole file: the old key, never a weaker one. That is safe and silent, so
+`--check` (checks-fast) names the line the parser stops at: one `needs A ||
+needs B; then  # comment` had every edit re-take every module, 2026-12-15..25.
 """
 import hashlib
 import re
@@ -42,8 +45,12 @@ def roles_of(cond: str):
     return roles
 
 
-def parse(text: str):
-    """Returns [(line, needs_sets, interop_ok)] or None when the structure does not close."""
+def parse(text: str, why=None):
+    """Returns [(line, needs_sets, interop_ok)] or None when the structure does not close.
+
+    `why`, a list, gets the reason for a None and the `if needs` lines read as
+    something else (their block would then count for every module)."""
+    why = [] if why is None else why
     stack = []  # entries: ("needs", set) | ("want", bool) | ("other", None)
     out = []
     # Continuation lines are one logical line; a heredoc body is content only.
@@ -69,6 +76,7 @@ def parse(text: str):
             heredoc = hd.group(1)
         if line.startswith("if ") and not line.endswith("fi"):
             if not OPENS.match(line):
+                why.append(f"not `if ... then` to the end of the line: {line}")
                 return None  # `then` on its own line: not this script's layout
             m = NEEDS.match(line)
             w = WANT.match(line)
@@ -78,25 +86,47 @@ def parse(text: str):
                 entry = ("want", "interop" in roles_of(w.group(1)) or "all" in roles_of(w.group(1)))
             else:
                 entry = ("other", None)
+                if re.search(r"\bneeds\b", line):
+                    why.append(f"not `if needs <module> <module>...; then`: {line}")
             out.append((line, [e[1] for e in stack if e[0] == "needs"], all(e[1] for e in stack if e[0] == "want")))
             stack.append(entry)
             continue
         if CLOSES.match(line) and not line.startswith(("#", " ", "\t")):
             if not stack:
+                why.append(f"closes nothing: {line}")
                 return None
             out.append((line, [e[1] for e in stack if e[0] == "needs"], all(e[1] for e in stack if e[0] == "want")))
             stack.pop()
             continue
         out.append((line, [e[1] for e in stack if e[0] == "needs"], all(e[1] for e in stack if e[0] == "want")))
     if stack:
+        why.append(f"{len(stack)} `if` never closed")
         return None
     return out
+
+
+def check(path: str) -> int:
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    why: list = []
+    parse(text, why)
+    # The check has to see the defect it is for, or it proves nothing.
+    for bad in ("if needs a || needs b; then  # c\nx\nfi\n", "if needs a || needs b; then\nx\nfi\n", "if needs a; then\nx\n", "fi\n"):
+        seen: list = []
+        parse(bad, seen)
+        if not seen:
+            why.append(f"self-test: not seen as unreadable: {bad!r}")
+    for w in why:
+        print(f"{path}: {w}", file=sys.stderr)
+    return 1 if why else 0
 
 
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
+    if sys.argv[1] == "--check":
+        return check(sys.argv[2])
     path, modules = sys.argv[1], sys.argv[2:]
     with open(path, encoding="utf-8") as f:
         text = f.read()

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* zoracle -- the live libzstd peer of `zig build interop-zstd`
- * (modules/zstd/tools/interop.zig). One process, linked with libzstd 1.5.7
+ * (modules/zstd/tools/interop.zig). One process, linked with libzstd 1.6.0
  * built from the pinned checkout's sources (interop.zig builds it with
  * `zig cc`), answering requests on stdin with replies on stdout until EOF,
  * so a run asks it thousands of questions without a process per question.

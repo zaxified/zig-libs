@@ -248,7 +248,7 @@ pub const Failure = struct {
     /// The cause: a `Client`/`h2_upstream` error, a hook's own error, or
     /// one of `ForwardError`.
     err: anyerror,
-    /// What the default handler answers for it (501, 502, 503 or 504).
+    /// What the default handler answers for it (400, 501, 502, 503 or 504).
     status: u16,
 };
 
@@ -264,6 +264,8 @@ pub const ForwardError = error{
     RequestBodyFailed,
     /// The backend's answer cannot go onto our response (see `relayFailed`).
     ResponseNotRelayable,
+    /// The target has a `.` or `..` path segment written with `%2e`: 400.
+    EncodedDotSegment,
     /// An HTTP/2 backend was selected and `Config.h2_upstream` is null.
     NoH2Upstream,
     /// The backend answered `101` to a request that asked for no upgrade,
@@ -433,6 +435,9 @@ pub const ProxyHandler = struct {
         // CONNECT asks for a tunnel to the authority it names, which is a
         // forward proxy's job; a reverse proxy has no request to relay.
         if (req.method == .connect) return self.fail(rw, req, error.MethodNotSupported, 501);
+        // Routing reads `%2e` as ordinary text; a backend that decodes it
+        // would resolve the segment outside the routed prefix.
+        if (hasEncodedDotSegment(req.target)) return self.fail(rw, req, error.EncodedDotSegment, 400);
         const picked = self.pickBackend(req) orelse return self.fail(rw, req, error.NoBackend, 503);
 
         // ── build the outbound request, then let the hook edit it ───────
@@ -615,7 +620,11 @@ pub const ProxyHandler = struct {
 
         // Origin-form target: the raw inbound target unless a hook rewrote it.
         var target_buf: [max_url_len]u8 = undefined;
-        const target = if (self.config.rewrite == null)
+        // A target whose dot segments routing resolved goes on resolved, as
+        // on the h1 path.
+        const resolved = req.target.len != 0 and req.target[0] == '/' and
+            !std.mem.eql(u8, req.target[0 .. std.mem.findScalar(u8, req.target, '?') orelse req.target.len], req.path);
+        const target = if (self.config.rewrite == null and !resolved)
             (if (req.target.len == 0) "/" else req.target)
         else
             buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
@@ -990,6 +999,29 @@ fn originForm(path: []const u8, query: []const u8) bool {
     return true;
 }
 
+/// Whether the path of `target` has a segment that is `.` or `..` once `%2e`
+/// is decoded, and was written with at least one `%2e`.
+fn hasEncodedDotSegment(target: []const u8) bool {
+    const path = target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len];
+    if (std.mem.findScalar(u8, path, '%') == null) return false;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        var rest = segment;
+        var dots: usize = 0;
+        var encoded = false;
+        while (rest.len != 0) : (dots += 1) {
+            if (rest[0] == '.') {
+                rest = rest[1..];
+            } else if (std.ascii.startsWithIgnoreCase(rest, "%2e")) {
+                rest = rest[3..];
+                encoded = true;
+            } else break;
+        }
+        if (encoded and rest.len == 0 and dots <= 2) return true;
+    }
+    return false;
+}
+
 /// `path` + `?query` (when non-empty) into `buf`.
 fn buildTarget(buf: []u8, path: []const u8, query: []const u8) error{Overflow}![]const u8 {
     var w: std.Io.Writer = .fixed(buf);
@@ -1028,6 +1060,9 @@ fn relayHead(rw: *Server.ResponseWriter, head: h1.ResponseHead) !void {
         if (std.ascii.eqlIgnoreCase(entry.name, "via")) continue;
         // The backend's alternative service is its own, not this proxy's.
         if (std.ascii.eqlIgnoreCase(entry.name, "alt-svc")) continue;
+        // With `Transfer-Encoding` the length does not frame the body we
+        // read (RFC 9112 §6.3).
+        if (head.has_transfer_encoding and std.ascii.eqlIgnoreCase(entry.name, "content-length")) continue;
         try relayField(rw, head.iterate(), at, entry.name, entry.value);
     }
 }
@@ -1051,6 +1086,8 @@ const FieldIter = struct {
 /// `setHeader` replaces by name, so relaying line by line kept only the last.
 fn relayField(rw: *Server.ResponseWriter, fields: anytype, at: usize, name: []const u8, value: []const u8) !void {
     if (std.ascii.eqlIgnoreCase(name, "set-cookie")) return rw.addSetCookie(value);
+    // The parsers refuse differing lengths, so repeated lines are one length.
+    if (std.ascii.eqlIgnoreCase(name, "content-length")) return rw.setHeader(name, value);
     var joined: [max_joined_field_len]u8 = undefined;
     var w: std.Io.Writer = .fixed(&joined);
     var it = fields;
@@ -1131,6 +1168,7 @@ fn buildUrl(buf: []u8, backend: Backend, path: []const u8, query: []const u8) er
 /// byte is on the wire; the caller guarantees that).
 fn gatewayError(rw: *Server.ResponseWriter, status: u16, pseudonym: []const u8) anyerror!void {
     return gatewayErrorReason(rw, status, pseudonym, switch (status) {
+        400 => "Bad Request\n",
         502 => "Bad Gateway\n",
         503 => "Service Unavailable\n",
         504 => "Gateway Timeout\n",
@@ -3334,4 +3372,63 @@ test "mutation 2026-11-28: reverse proxy over h2: h2_max_body_bytes is the exact
 
 fn backend_and_proxy_connect(io: std.Io, proxy: *Server) !std.Io.net.Stream {
     return proxy.boundAddress().connect(io, .{ .mode = .stream });
+}
+
+test "relayHead: the Content-Length of a chunked response stays behind, identical lines are one" {
+    const cases = [_]struct { fields: []const u8, declared: ?u64 }{
+        .{ .fields = "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n", .declared = null },
+        .{ .fields = "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n", .declared = null },
+        .{ .fields = "Content-Length: 5\r\nContent-Length: 5\r\n", .declared = 5 },
+        .{ .fields = "Content-Length: 5\r\n", .declared = 5 },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("fields {s}\n", .{c.fields});
+        var raw: [256]u8 = undefined;
+        const block = try std.mem.print(&raw, "HTTP/1.1 200 OK\r\n{s}\r\n", .{c.fields});
+        const head = try h1.ResponseHead.parse(block);
+        var out_buf: [256]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&out_buf);
+        var body_buf: [16]u8 = undefined;
+        var chunk_buf: [16]u8 = undefined;
+        var rw: Server.ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{});
+        try relayHead(&rw, head);
+        try testing.expectEqual(c.declared, rw.declared_len);
+    }
+}
+
+test "proxy: a target with an encoded dot segment is 400 before anything is dialed" {
+    var client = Client.init(testing.io, testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer client.deinit();
+    var ph = ProxyHandler.init(.{ .client = &client, .backend = .{ .host = "127.0.0.1", .port = 1 } });
+    const cases = [_]struct { target: []const u8, refused: bool }{
+        .{ .target = "/api/%2e%2e/admin", .refused = true },
+        .{ .target = "/api/%2E%2E/admin", .refused = true },
+        .{ .target = "/api/.%2e/admin", .refused = true },
+        .{ .target = "/api/%2E./admin", .refused = true },
+        .{ .target = "/api/%2e/admin", .refused = true },
+        .{ .target = "/api/%2e%2e", .refused = true },
+        // Popped by the `..` behind it in the normalized path, still refused.
+        .{ .target = "/api/%2e%2e/../x", .refused = true },
+        .{ .target = "http://t/api/%2e%2e/admin", .refused = true },
+        // Not dot segments: reach the (dead) backend.
+        .{ .target = "/api/%2e%2e%2e/x", .refused = false },
+        .{ .target = "/api/a%2eb/%2ehidden", .refused = false },
+        .{ .target = "/api/x?q=/%2e%2e/", .refused = false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("target {s}\n", .{c.target});
+        var wire_buf: [128]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "GET {s} HTTP/1.1\r\nHost: t\r\n\r\n", .{c.target});
+        var rec = try httptest.record(testing.allocator, .{ .handler = ProxyHandler.handler, .context = &ph, .server_name = null }, wire, .{});
+        defer rec.deinit();
+        try testing.expectEqual(@as(u16, if (c.refused) 400 else 502), (try rec.only()).status);
+    }
+}
+
+test "proxy h2: plain dot segments are forwarded resolved, as on the h1 path" {
+    var out: HopOut = .{};
+    try h2Hop(&out, .{ .wire = "GET /a/b/../c/./d?x=.. HTTP/1.1\r\nHost: t\r\n\r\n" });
+    defer out.rec.deinit();
+    try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+    try testing.expect(std.mem.find(u8, out.seenBytes(), ":path: /a/c/d?x=..\n") != null);
 }

@@ -41,6 +41,12 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// Was 8 KiB, a margin from dtls (2026-10-08).
 pub const ks_burn = 6 * 1024;
 
+/// `prf12.prf` (the TLS 1.2 PRF), on arm64 ReleaseFast only: std's HMAC left
+/// copies of the secret, of A(i) and of the output 2.6 KiB down (Zig 0.17.1,
+/// 2026-12-24, Cortex-A72; dtls's probe found them), below the temporaries the
+/// function wipes itself. No clearing elsewhere: nothing was found there.
+pub const prf_burn = if (@import("builtin").cpu.arch == .aarch64 and @import("builtin").mode == .fast) 4 * 1024 else 0;
+
 // `certverify.sign` signers, moved with the file from `dtls/src/burn.zig`
 // (2026-10-20); depths measured there, by dtls's `stackprobe_test.zig`.
 

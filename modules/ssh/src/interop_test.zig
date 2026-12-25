@@ -2091,7 +2091,7 @@ test "loopback: a host certificate is negotiated and checked, a user certificate
     const other = testHostKey(0x74);
     const ob = try other.publicBlob(gpa);
     defer gpa.free(ob);
-    const wrong_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    const wrong_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(wrong_cert);
     const r4 = try certLoopback(&host[0], wrong_cert, ca_blob, &user, user_cert);
     try t.expectError(error.UnsupportedAlgorithm, r4.server);
@@ -2217,7 +2217,7 @@ test "live: ssh-keygen certificates parse field by field and verify under the CA
         try keygen(io, "ed25519", k);
         const kp = try gpa.print("{s}.pub", .{k});
         defer gpa.free(kp);
-        try certSign(io, rca, kp, true, "", &.{});
+        try certSign(io, rca, kp, true, "", &.{}); // no `-n`: ssh-keygen warns, and signs
         const cp = try gpa.print("{s}-cert.pub", .{k});
         defer gpa.free(cp);
         const blob = try readPubBlob(gpa, io, cp);
@@ -2226,7 +2226,8 @@ test "live: ssh-keygen certificates parse field by field and verify under the CA
         try cert.parse(blob);
         try std.testing.expectEqual(certs.CertType.host, cert.cert_type);
         try std.testing.expectEqual(@as(u64, certs.time_infinity), cert.valid_before);
-        try std.testing.expect(cert.allowsPrincipal("anything"));
+        try std.testing.expectEqual(@as(usize, 0), cert.principals_raw.len);
+        try std.testing.expect(!cert.allowsPrincipal("anything"));
         var sc = messages.Cursor{ .b = cert.signature };
         try std.testing.expectEqualStrings("rsa-sha2-512", try sc.string());
         try cert.verifySignature();
@@ -2580,7 +2581,7 @@ test "live: agent add (ed25519, ecdsa p256/p384/p521, rsa, ed25519 and rsa certi
     for ([_]usize{ 0, 4 }, 0..) |ki, j| {
         const pb = try keyset[ki].publicBlob(gpa);
         defer gpa.free(pb);
-        cert_blobs[j] = try certs.sign(gpa, try ssh_keys.PublicKey.parse(pb), .{ .nonce = "n", .cert_type = .user, .key_id = "agent-test" }, &ca, null);
+        cert_blobs[j] = try certs.sign(gpa, try ssh_keys.PublicKey.parse(pb), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"}, .key_id = "agent-test" }, &ca, null);
     }
     defer for (cert_blobs) |b| gpa.free(b);
     try c.add(gpa, &keyset[0], .{ .certificate = cert_blobs[0], .comment = "k-ed25519-cert" });

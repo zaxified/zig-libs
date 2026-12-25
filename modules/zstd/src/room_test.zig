@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! One-shot compression into less room than `compressBound` (Z29) against
-//! libzstd 1.5.7.
+//! libzstd 1.6.0.
 //!
 //! For every `corpus.room_cases` entry the recipe bisected the least
 //! destination capacity libzstd's one-shot call (`ZSTD_compress2`, with

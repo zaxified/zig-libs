@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** line and column in `Diagnostic` and the line numbers in `$err_N` messages treat CR, CRLF (once), U+2028 and U+2029 as line ends, not only LF.
 - **2026-12-23** — **BEHAVIOURAL:** the work budget that comes with `ParseOptions.max_object_members` grows with the input and the cap (`jsontext.probeWorkBudget`): large honest documents pass, and raising the cap lets one object of that size through.
 - **2026-12-23** — **BREAKING, SECURITY:** `parseFromSlice` refuses, with the new `error.TooManyMembers`, an object of more than `ParseOptions.max_object_members` (new, default 1000) members or a sum of members² over `jsontext`'s budget: keys chosen to collide in `std.json`'s maps cost the square of their number (220 KB: 1.0 s). `preprocess` alone checks nothing.
 - **2026-11-24** — **NO CONSUMER-VISIBLE CHANGE:** the private JSON string writer for the recovery-error messages is now `jsontext.writeString` (`invalid_utf8 = .verbatim`, `short_escapes = .tnr`); output byte-identical to the old copy (differential over 400,000 random and edge strings, run before the copy was deleted). New dependency: `jsontext`.

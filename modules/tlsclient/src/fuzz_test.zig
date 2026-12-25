@@ -143,7 +143,7 @@ const Templates = struct {
 var tm: Templates = .{};
 var tm_ready = false;
 
-var in_buf: [Client.min_buffer_len]u8 = undefined;
+var in_buf: [2 * Client.min_buffer_len]u8 = undefined;
 var read_buf: [Client.min_buffer_len]u8 = undefined;
 var write_buf: [Client.min_buffer_len]u8 = undefined;
 var big_out: [2 * Client.min_buffer_len]u8 = undefined; // mutation 2026-11-28: room for a whole handshake's output
@@ -181,6 +181,8 @@ const Override = struct {
     verify: ?Client.VerifyConnection = null,
     key_log: ?*Client.SslKeyLog = null,
     select: Client.ClientAuthSelect = .{ .select = selectNone },
+    request_ocsp: bool = true,
+    request_scts: bool = true,
 };
 var ov: Override = .{};
 
@@ -224,6 +226,8 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
         .ech_config_list = ov.ech,
         .verify_connection = ov.verify,
         .ssl_key_log = ov.key_log,
+        .request_ocsp = ov.request_ocsp,
+        .request_scts = ov.request_scts,
     };
     var o: Outcome = .{};
     if (Client.initInto(&sink, &reader, w, opts)) |_| {
@@ -463,6 +467,14 @@ const V13 = struct {
     /// mutation 2026-11-28: a CertificateRequest (context "", signature_algorithms [ecdsa_secp256r1_sha256])
     /// right after the EncryptedExtensions, in its record (RFC 8446 §4.3.2).
     cr_before_cert: bool = false,
+    /// That CertificateRequest's body.
+    cr_body: []const u8 = &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 },
+    /// The extensions of the leaf's CertificateEntry, and of a second entry
+    /// (the same certificate again) when not null.
+    entry_exts: []const u8 = "",
+    entry_exts2: ?[]const u8 = null,
+    /// Zero octets of padding in the EncryptedExtensions' record.
+    ee_pad: usize = 0,
 };
 
 /// mutation 2026-11-28: handshake bytes waiting for the next encrypted record.
@@ -519,21 +531,42 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
     const ee = hsMsg(&buf, .encrypted_extensions, v.ee);
     th.update(ee);
     var cr_buf: [32]u8 = undefined;
-    const cr_early = if (v.cr_before_cert) hsMsg(&cr_buf, .certificate_request, &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 }) else cr_buf[0..0];
+    const cr_early = if (v.cr_before_cert) hsMsg(&cr_buf, .certificate_request, v.cr_body) else cr_buf[0..0];
     th.update(cr_early);
 
     const der = if (v.leaf) leaf_cert_der else server_cert_der;
-    body[0] = 0;
-    std.mem.writeInt(u24, body[1..4], @intCast(3 + der.len + 2), .big);
-    std.mem.writeInt(u24, body[4..7], @intCast(der.len), .big);
-    @memcpy(body[7..][0..der.len], der);
-    std.mem.writeInt(u16, body[7 + der.len ..][0..2], 0, .big);
-    const cert = hsMsg(&cert_buf, .certificate, body[0 .. 7 + der.len + 2]);
+    var cw = Writer.fixed(&body);
+    cw.writeAll(&.{ 0, 0, 0, 0 }) catch unreachable; // context "", list length patched
+    for ([_]?[]const u8{ v.entry_exts, v.entry_exts2 }) |entry| {
+        const exts = entry orelse break;
+        cw.writeInt(u24, @intCast(der.len), .big) catch unreachable;
+        cw.writeAll(der) catch unreachable;
+        cw.writeInt(u16, @intCast(exts.len), .big) catch unreachable;
+        cw.writeAll(exts) catch unreachable;
+    }
+    std.mem.writeInt(u24, body[1..4], @intCast(cw.end - 4), .big);
+    const cert = hsMsg(&cert_buf, .certificate, body[0..cw.end]);
     th.update(cert);
 
     pend.add(ee);
     pend.add(cr_early);
     if (v.frag_cert != 0) pend.add(cert[0..v.frag_cert]);
+    if (v.ee_pad != 0) {
+        const S = struct {
+            var inner: [tls.max_ciphertext_len]u8 = undefined;
+            var rec: [tls.max_ciphertext_len]u8 = undefined;
+        };
+        const n = pend.len + 1 + v.ee_pad;
+        @memset(S.inner[0..n], 0);
+        @memcpy(S.inner[0..pend.len], pend.buf[0..pend.len]);
+        S.inner[pend.len] = @backingInt(tls.ContentType.handshake);
+        var header: [5]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
+        std.mem.writeInt(u16, header[3..5], @intCast(n + 16), .big);
+        Aead.encrypt(S.rec[0..n], S.rec[n..][0..16], S.inner[0..n], &header, iv, key); // sequence 0
+        putRecord(&w13, .application_data, S.rec[0 .. n + 16]);
+        pend.len = 0;
+        seq = 1;
+    }
     pend.flush(&w13, key, iv, &seq);
     for (0..v.ccs_after_ee) |_| putRecord(&w13, .change_cipher_spec, &.{1});
     for (0..v.empties) |_| {
@@ -1267,6 +1300,163 @@ test "a full record with the caller's plaintext still buffered is record_overflo
         try testing.expectEqual(error.EndOfStream, e);
     }
     try testing.expectEqual(small.len + (1 << 14), got);
+}
+
+// ── competitor delta 2026-12-25: checks that rustls, BoringSSL and OpenSSL have and this client did not ──
+
+/// `runClient` over the TLS 1.3 flight `v` with the ServerHello `sh`, for the
+/// ClientHello the options in `ov` make.
+fn runFlight13(sh: []const u8, v: V13) !Outcome {
+    const S = struct {
+        var flight: [24 * 1024]u8 = undefined;
+    };
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    const client_x25519 = X25519.KeyPair.generateDeterministic(tm.entropy[208..240].*);
+    var sent: Writer = undefined;
+    _ = runClient("", &sent);
+    var th0 = Sha256.init(.{});
+    th0.update(sent.buffered()[tls.record_header_len..]);
+    const n = try buildFlight13(&S.flight, "", th0, sh, @splat(0x5c), client_x25519.public_key, v);
+    return runClient(S.flight[0..n], null);
+}
+
+test "TLS 1.3 comes only from supported_versions, and only beside legacy_version 0x0303" {
+    try ensureTemplates();
+    var buf: [256]u8 = undefined;
+    const sh = buf[0..tm.server_hello_len];
+    @memcpy(sh, tm.server_hello[0..sh.len]);
+    try testing.expectEqual(@as(?anyerror, null), (try runFlight13(sh, .{})).init_err); // control
+    // legacy_version 0x0304 beside a right supported_versions.
+    sh[5] = 4;
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), (try runFlight13(sh, .{})).init_err);
+    // legacy_version 0x0304 and no supported_versions (the six octets at 76).
+    var bare: [256]u8 = undefined;
+    @memcpy(bare[0..76], sh[0..76]);
+    @memcpy(bare[76..][0 .. sh.len - 82], sh[82..]);
+    const n = sh.len - 6;
+    std.mem.writeInt(u24, bare[1..4], @intCast(n - 4), .big);
+    std.mem.writeInt(u16, bare[74..76], @intCast(n - 76), .big);
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), (try runFlight13(bare[0..n], .{})).init_err);
+    // A compression method.
+    sh[5] = 3;
+    sh[73] = 1;
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), (try runFlight13(sh, .{})).init_err);
+}
+
+test "a TLS 1.2 ServerHello with supported_versions or key_share is illegal_parameter" {
+    try ensureTemplates();
+    var flight: [4096]u8 = undefined;
+    const share = comptime [_]u8{ 0, 51, 0, 36, 0, 29, 0, 32 } ++ @as([32]u8, @splat(9));
+    for ([_][]const u8{ &.{ 0, 43, 0, 2, 3, 3 }, &share }) |exts| {
+        const n = try buildFlight12(&flight, .{ .sh_exts = exts });
+        try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(flight[0..n], null).init_err);
+    }
+    // Control: without them the flight is taken to its end.
+    const n = try buildFlight12(&flight, .{});
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(flight[0..n], null).init_err);
+}
+
+test "a CertificateEntry extension this client did not offer is unsupported_extension, in every entry" {
+    const ocsp = [_]u8{ 0, 5, 0, 5, 1, 0, 0, 1, 0x30 };
+    const sct = [_]u8{ 0, 18, 0, 5, 0, 3, 0, 1, 0x42 };
+    const unknown = [_]u8{ 0x7a, 0x7a, 0, 0 };
+    const share = [_]u8{ 0, 51, 0, 2, 0, 29 };
+    try ensureTemplates();
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    defer ov = .{};
+    const Case = struct { exts: []const u8, ocsp: bool = true, scts: bool = true, err: ?anyerror };
+    for ([_]Case{
+        .{ .exts = &ocsp, .err = null },
+        .{ .exts = &sct, .err = null },
+        .{ .exts = &(ocsp ++ sct), .err = null },
+        .{ .exts = &ocsp, .ocsp = false, .err = error.TlsUnsupportedExtension },
+        .{ .exts = &sct, .scts = false, .err = error.TlsUnsupportedExtension },
+        .{ .exts = &unknown, .err = error.TlsUnsupportedExtension },
+        // Offered, but it does not belong here (RFC 8446 §4.2).
+        .{ .exts = &share, .err = error.TlsIllegalParameter },
+        .{ .exts = &(ocsp ++ ocsp), .err = error.TlsIllegalParameter },
+        .{ .exts = &(sct ++ sct), .err = error.TlsIllegalParameter },
+    }) |case| {
+        errdefer std.debug.print("extensions {x}\n", .{case.exts});
+        ov = .{ .request_ocsp = case.ocsp, .request_scts = case.scts };
+        try testing.expectEqual(case.err, (try runFlight13(sh, .{ .entry_exts = case.exts })).init_err);
+        try testing.expectEqual(case.err, (try runFlight13(sh, .{ .entry_exts2 = case.exts })).init_err);
+    }
+}
+
+test "octets after the list in a CertificateRequest's signature_algorithms or certificate_authorities are a decode_error" {
+    try ensureTemplates();
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    for ([_]struct { body: []const u8, err: ?anyerror }{
+        .{ .body = &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 }, .err = null },
+        .{ .body = &.{ 0, 0, 9, 0, 13, 0, 5, 0, 2, 4, 3, 0 }, .err = error.TlsDecodeError },
+        .{ .body = &.{ 0, 0, 16, 0, 13, 0, 4, 0, 2, 4, 3, 0, 47, 0, 4, 0, 2, 0, 0 }, .err = error.TlsDecodeError }, // an empty name
+        .{ .body = &.{ 0, 0, 18, 0, 13, 0, 4, 0, 2, 4, 3, 0, 47, 0, 6, 0, 3, 0, 1, 0x30, 0 }, .err = error.TlsDecodeError },
+        .{ .body = &.{ 0, 0, 17, 0, 13, 0, 4, 0, 2, 4, 3, 0, 47, 0, 5, 0, 3, 0, 1, 0x30 }, .err = null },
+    }) |case| {
+        errdefer std.debug.print("body {x}\n", .{case.body});
+        try testing.expectEqual(case.err, (try runFlight13(sh, .{ .cr_before_cert = true, .cr_body = case.body })).init_err);
+    }
+}
+
+test "record lengths: 2^14 octets in the clear and 2^14 + 1 of inner plaintext, one more is record_overflow" {
+    try ensureTemplates();
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    // Encrypted handshake record: EncryptedExtensions (6 octets), type, padding.
+    const full = (1 << 14) + 1 - 6 - 1;
+    try testing.expectEqual(@as(?anyerror, null), (try runFlight13(sh, .{ .ee_pad = full })).init_err);
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), (try runFlight13(sh, .{ .ee_pad = full + 1 })).init_err);
+    // In the clear: an unfinished handshake message fills the record.
+    const S = struct {
+        var rec: [tls.max_ciphertext_record_len]u8 = undefined;
+    };
+    @memset(&S.rec, 0);
+    for ([_]struct { n: u16, err: anyerror }{
+        .{ .n = 1 << 14, .err = error.TlsConnectionTruncated },
+        .{ .n = (1 << 14) + 1, .err = error.TlsRecordOverflow },
+    }) |case| {
+        S.rec[0..3].* = .{ @backingInt(tls.ContentType.handshake), 3, 3 };
+        std.mem.writeInt(u16, S.rec[3..5], case.n, .big);
+        S.rec[5] = @backingInt(tls.HandshakeType.server_hello);
+        std.mem.writeInt(u24, S.rec[6..9], 20_000, .big);
+        try testing.expectEqual(@as(?anyerror, case.err), runClient(S.rec[0 .. 5 + @as(usize, case.n)], null).init_err);
+    }
+    // Application data: 2^14 octets and the type are read, one more is not.
+    const hs_end = tm.f13_records[6];
+    for ([_]usize{ (1 << 14) + 1, (1 << 14) + 2 }) |n| {
+        const Big = struct {
+            var inner: [(1 << 14) + 2]u8 = undefined;
+            var out: [(1 << 14) + 2 + 16]u8 = undefined;
+        };
+        @memcpy(big_in[0..hs_end], tm.f13[0..hs_end]);
+        @memset(&Big.inner, 'b');
+        Big.inner[n - 1] = @backingInt(tls.ContentType.application_data);
+        var header: [5]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
+        std.mem.writeInt(u16, header[3..5], @intCast(n + 16), .big);
+        Aead.encrypt(Big.out[0..n], Big.out[n..][0..16], Big.inner[0..n], &header, tm.aiv, tm.akey);
+        @memcpy(big_in[hs_end..][0..5], &header);
+        @memcpy(big_in[hs_end + 5 ..][0 .. n + 16], Big.out[0 .. n + 16]);
+        var reader = Reader.fixed(big_in[0 .. hs_end + 5 + n + 16]);
+        var dw: Writer.Discarding = .init(&out_buf);
+        try Client.initInto(&sink, &reader, &dw.writer, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .write_buffer = &write_buf,
+            .read_buffer = &read_buf,
+            .entropy = &tm.entropy,
+            .realtime_now = .{ .nanoseconds = 0 },
+            .allow_truncation_attacks = true,
+            .key_share_groups = &flight_key_shares,
+        });
+        if (n == (1 << 14) + 1) {
+            try testing.expectEqual(@as(usize, 1 << 14), try sink.reader.discardRemaining());
+        } else {
+            try testing.expectError(error.ReadFailed, sink.reader.discardRemaining());
+            try testing.expectEqual(@as(?Client.ReadError, error.TlsRecordOverflow), sink.read_err);
+        }
+    }
 }
 
 /// One TLS 1.3 record over the raw inner plaintext `inner` (content type and

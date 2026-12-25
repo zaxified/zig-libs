@@ -293,6 +293,15 @@ Capture-derived facts recorded as tests rather than byte goldens: the set dataty
 ## Backlog / deferred
 
 - *BOUNCED (hardware):* **Non-x86 goldens** (wait: hardware). The captures are little-endian; every golden test skips on a big-endian host (netlink's host-endian header fields would differ). The wire layer itself is endian-explicit and would need a big-endian capture to be pinned; no big-endian machine is available here.
+- **ENOBUFS on a large acked batch** (unmeasured). `commit` with `ack` sends the whole batch, then
+  reads the ACKs; nothing sets SO_RCVBUF, so thousands of ACKs may overflow the socket queue and
+  `commit` report an error although the kernel applied the batch (google/nftables #370). Experiment:
+  in `unshare -rn`, one batch of 2000 to 10000 add-rule commands with `ack = true` must succeed. If it
+  does not: SO_RCVBUF(FORCE) sized by the command count, or NLM_F_ACK on the last command only, and
+  say that Overrun after `commit` does not mean rollback. Size S.
+- **Statements on a JSON set or map declaration** (`"stmt"`, e.g. a per-element counter): the native
+  path has them, the JSON `Set`/`Map` does not. Check against `nft -c -j`. Ref: nftables-rs
+  `045887373`. Size S.
 
 ## Anchoring
 

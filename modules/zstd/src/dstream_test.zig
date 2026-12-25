@@ -328,12 +328,12 @@ test "stream hints, input consumption and the hostage byte, as libzstd" {
 }
 
 test "the single-pass shortcut needs room for exactly the content" {
-    // window 1 KB, content size 1025, one raw block of 1025 bytes: over the
-    // block maximum, so only the one-shot shortcut takes it
+    // window 1 MB, content size 1025, one raw block of 1025 bytes: the window
+    // is over the limit set below, which only the one-shot shortcut skips
     var f: [11 + 1025]u8 = undefined;
     @memcpy(f[0..4], &[_]u8{ 0x28, 0xb5, 0x2f, 0xfd });
     f[4] = 0x40;
-    f[5] = 0x00;
+    f[5] = 0x50;
     std.mem.writeInt(u16, f[6..8], 1025 - 256, .little);
     const h: u32 = (1025 << 3) | 1;
     f[8] = @truncate(h);
@@ -342,12 +342,12 @@ test "the single-pass shortcut needs room for exactly the content" {
     @memset(f[11..], 'q');
     var buf: [1025]u8 = undefined;
     for ([_]usize{ 1024, 1025 }) |cap| {
-        var s = try zstd.DecompressStream.init(gpa, .{});
+        var s = try zstd.DecompressStream.init(gpa, .{ .window_log_max = 10 });
         defer s.deinit();
         var o: zstd.OutBuffer = .{ .dst = buf[0..cap] };
         var in: zstd.InBuffer = .{ .src = &f };
         if (cap == 1024) {
-            try std.testing.expectError(error.CorruptionDetected, s.decompressStream(&o, &in));
+            try std.testing.expectError(error.FrameParameterWindowTooLarge, s.decompressStream(&o, &in));
         } else {
             try std.testing.expectEqual(@as(usize, 0), try s.decompressStream(&o, &in));
             try std.testing.expectEqual(@as(usize, 1025), o.pos);
@@ -355,10 +355,10 @@ test "the single-pass shortcut needs room for exactly the content" {
     }
 }
 
-test "an RLE block over the block maximum: one-shot takes it, the stream does not" {
+test "an RLE block over the block maximum is refused, one-shot and streamed" {
     const f = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, @truncate((1025 << 3) | 3), @truncate(((1025 << 3) | 3) >> 8), @truncate(((1025 << 3) | 3) >> 16), 'r' };
     var out: [4096]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1025), try zstd.decompress(gpa, &out, &f));
+    try std.testing.expectError(error.CorruptionDetected, zstd.decompress(gpa, &out, &f));
     var s = try zstd.DecompressStream.init(gpa, .{});
     defer s.deinit();
     var o: zstd.OutBuffer = .{ .dst = &out };

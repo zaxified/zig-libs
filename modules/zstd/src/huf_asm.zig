@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! The inner loops of the four-stream Huffman fast decoders in assembly
-//! (port of libzstd lib/decompress/huf_decompress_amd64.S, v1.5.7): x86-64
+//! (port of libzstd lib/decompress/huf_decompress_amd64.S, v1.6.0): x86-64
 //! with BMI2, LLVM builds only. Everywhere else `huf_dec.zig` runs its Zig
 //! loops, which compute the same bytes.
 //!

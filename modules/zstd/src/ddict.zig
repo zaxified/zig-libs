@@ -1,22 +1,16 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Digested dictionaries for the decoder: a dictionary's entropy tables
 //! read once (`ZSTD_loadDEntropy`) and reused across frames.
 //!
 //! Port of lib/decompress/zstd_ddict.c and the `ZSTD_loadDEntropy` /
 //! `ZSTD_getDictID_from*` parts of lib/decompress/zstd_decompress.c
-//! (v1.5.7).
+//! (v1.6.0).
 //!
-//! libzstd treats a dictionary's *whole* buffer -- the magic number,
-//! dictionary ID and entropy tables included, when present -- as reachable
-//! match history once it is digested into a `ZSTD_DDict`
-//! (`ZSTD_copyDDictParameters` sets `prefixStart`/`dictEnd` from
-//! `ddict->dictContent`/`dictSize`, unmodified). Only the separate,
-//! undigested one-shot path (`ZSTD_decompress_usingDict`, this port's
-//! `Decompressor.decompress` with `Options.dictionary` raw bytes) strips
-//! the entropy header first (`ZSTD_decompress_insertDictionary`): its
-//! history is the content bytes *after* `loadDEntropy`'s return value.
-//! Both are ported faithfully; see decompress.zig and SPEC.md, §
-//! Dictionaries.
+//! Match history is a dictionary's content *after* its header (magic
+//! number, dictionary ID, entropy tables, repeat offsets), digested or not:
+//! libzstd 1.6.0's rule. Up to 1.5.7 a `ZSTD_DDict` made the header
+//! reachable too, so a frame could copy bytes out of the entropy tables;
+//! such a frame is corrupt now (`history`).
 
 const std = @import("std");
 const dbits = @import("dbits.zig");
@@ -57,9 +51,12 @@ pub const Entropy = struct {
 /// the value itself -- not only its content -- must stay alive and where
 /// it is until every frame decoded with it is done.
 pub const DDict = struct {
-    /// The whole dictionary buffer, as given to `init`/`initByReference`
-    /// -- reachable as history in full, header included (see above).
+    /// The whole dictionary buffer, as given to `init`/`initByReference`,
+    /// header included; what a frame may reach is `history`.
     content: []const u8,
+    /// `dictHeaderSize`: the bytes of `content` before the dictionary's own
+    /// content; 0 for raw content.
+    header_size: usize = 0,
     /// Set when `content` is an owned copy (`init`), freed by `deinit`.
     owned: bool = false,
     /// Set when `content` is a copy, owned (`init`) or in a caller's
@@ -126,6 +123,11 @@ pub const DDict = struct {
         d.* = undefined;
     }
 
+    /// The part of `content` frames may match into.
+    pub fn history(d: *const DDict) []const u8 {
+        return d.content[d.header_size..];
+    }
+
     /// `ZSTD_getDictID_fromDDict`.
     pub fn dictId(d: *const DDict) u32 {
         return d.dict_id;
@@ -145,7 +147,7 @@ pub const DDict = struct {
             return; // pure content mode
         }
         d.dict_id = readLE32(d.content, frame_id_size);
-        _ = loadDEntropy(&d.entropy, d.content) catch return error.DictionaryCorrupted;
+        d.header_size = loadDEntropy(&d.entropy, d.content) catch return error.DictionaryCorrupted;
         d.entropy_present = true;
     }
 };

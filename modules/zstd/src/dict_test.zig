@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Compression with dictionaries against libzstd 1.5.7.
+//! Compression with dictionaries against libzstd 1.6.0.
 //!
 //! Every `corpus.dict_cases` entry -- an input, a dictionary (raw content
 //! from the corpus generators, zstd dictionaries trained by libzstd's
@@ -190,7 +190,7 @@ fn withDict(opts: zstd.Options, d: zstd.Dictionary) zstd.Options {
     return o;
 }
 
-test "output with dictionaries is byte-identical to libzstd 1.5.7" {
+test "output with dictionaries is byte-identical to libzstd 1.6.0" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var mismatches: usize = 0;

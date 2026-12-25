@@ -75,6 +75,8 @@ var up = try client.requestStreaming(.put, url, .{}, null);
 try up.writer().writeAll(part1); // … as much as you like
 var res2 = try up.finish();
 defer res2.deinit();
+// With a length instead of null, exactly that many octets must be written:
+// otherwise the writer or `finish` fails with `error.WriteFailed`.
 ```
 
 ### Interceptors (auth, retry, tracing)
@@ -378,9 +380,13 @@ Authority-form is refused for every other method, and `CONNECT *`,
 through (recorded in the Go oracle's divergence table).
 
 On the client, `RequestOptions.method_token` names the method sent for
-`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go). The
+`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go); `QUERY`
+keeps method and body on 301 and 302 (RFC 10008). The
 client does not send CONNECT itself (`Options.proxy` builds its tunnels).
 The reverse proxy relays any extension method and answers CONNECT 501.
+A CONNECT the handler does not take over (`tunnel`, `upgrade`) closes the
+HTTP/1.1 connection, and no 2xx to CONNECT carries `Content-Length` or
+`Transfer-Encoding`.
 
 ### Response trailers
 
@@ -624,7 +630,8 @@ half of an API gateway. It strips hop-by-hop headers both ways (RFC 9110
 `X-Forwarded-Proto` / `X-Forwarded-Host`, injects `Via: 1.1 <pseudonym>`
 (both directions), rewrites `Host` to the backend authority (default),
 streams request and response bodies without full buffering, and maps a
-dead backend → **502**, a timeout → **504**, no selectable backend → **503**.
+dead backend → **502**, a timeout → **504**, no selectable backend → **503**,
+a target with a `.` or `..` segment written with `%2e` → **400**.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});

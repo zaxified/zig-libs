@@ -55,6 +55,7 @@ pub fn main() !void {
         error.TruncatedInput,
         error.ReservedBitSet,
         error.InvalidWindowBits,
+        error.WindowTooLarge,
         error.InvalidLength,
         error.InvalidPadding,
         error.InvalidHuffman,

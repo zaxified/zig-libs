@@ -1956,6 +1956,9 @@ phase_checks_fast_tail() {
     step "ci-red-issue self-test" python3 -I scripts/lib/ci-red-issue.py --self-test
     step "mutation score self-test" python3 -I scripts/mutation/score.py --self-test
     step "check-ci-cache-keys" ./scripts/checks/check-ci-cache-keys.sh
+    # A layout the parser cannot read makes every edit re-take every interop
+    # program, and nothing says so.
+    step "interop-peer-keys --check" python3 -I scripts/lib/interop-peer-keys.py --check scripts/lib/ci-environment.sh
     step "check-fingerprint-exempt" ./scripts/checks/fingerprint-exempt.py
     step "check-scripts-doc" zig build check-scripts-doc
     step "check-package" zig build check-package

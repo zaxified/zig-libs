@@ -94,7 +94,8 @@ switch (other.steal()) {                // any thread: oldest first
   slots (default 63), positions claimed by one CAS on a `u64` counter, a block
   recycled once a later scan sees every slot read; one spare block kept, so a
   steady flow allocates nothing. `push` (fails only when a new block cannot be
-  allocated, the queue unchanged), `pop`, `len`, `isEmpty`. No EBR, no pool, no
+  allocated, the queue unchanged), `pop`, `popExclusive` (drain by a sole
+  owner), `len`, `isEmpty`. No EBR, no pool, no
   participants — 0.5–0.8× crossbeam's time (§8), where `Queue(T)` is 2–4×. The
   allocator must be thread-safe (consumers free blocks). See `SPEC.md` §4d.
 - `BoundedQueue(T, capacity, .{ .consumers })` / `BoundedOptions` / `Consumers`

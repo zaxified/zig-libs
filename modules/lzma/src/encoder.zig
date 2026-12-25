@@ -159,6 +159,8 @@ const Lzma2 = struct {
     need_state_reset: bool = false,
     need_dictionary_reset: bool = true,
     uncompressed_size: usize = 0,
+    /// Of the LZMA chunk in `buf`; from `startStored` on, the size of the
+    /// second stored chunk, 0 for none.
     compressed_size: usize = 0,
     buf_pos: usize = 0,
     buf: [lzma2_header_max + le.lzma2_chunk_max]u8 = undefined,
@@ -188,6 +190,20 @@ const Lzma2 = struct {
         l.need_state_reset = false;
         l.need_dictionary_reset = false;
         l.compressed_size += lzma2_header_max;
+    }
+
+    /// The chunk did not compress: it goes out stored, with the `read_ahead`
+    /// bytes the match finder is ahead of the coder. Those come after the
+    /// size was compared, so a chunk just under the limit may exceed what
+    /// one header can say; the rest is then a second chunk (liblzma 5.8.5,
+    /// GHSA-vhhh-g38j-pr8q: a corrupt stream before that).
+    fn startStored(l: *Lzma2, read_ahead: usize) void {
+        const total = l.uncompressed_size + read_ahead;
+        l.uncompressed_size = @min(total, le.lzma2_chunk_max);
+        l.compressed_size = total - l.uncompressed_size;
+        l.headerUncompressed();
+        l.need_state_reset = true;
+        l.seq = .uncompressed_header;
     }
 
     fn headerUncompressed(l: *Lzma2) void {
@@ -260,11 +276,8 @@ const State = struct {
                 l.uncompressed_size += mf.read_pos - mf.read_ahead - read_start;
                 if (ret != .stream_end) return .ok;
                 if (l.compressed_size >= l.uncompressed_size) {
-                    l.uncompressed_size += mf.read_ahead;
+                    l.startStored(mf.read_ahead);
                     mf.read_ahead = 0;
-                    l.headerUncompressed();
-                    l.need_state_reset = true;
-                    l.seq = .uncompressed_header;
                     continue;
                 }
                 l.headerLzma(st.o);
@@ -281,15 +294,23 @@ const State = struct {
                 l.seq = .uncompressed_copy;
             },
             .uncompressed_copy => {
-                // mf_read: the chunk's bytes are in the window just before read_pos.
+                // mf_read: the chunk's bytes are in the window just before
+                // read_pos, a second chunk's between the two.
                 const out_avail = out.len - out_pos.*;
                 const copy_size = @min(out_avail, l.uncompressed_size);
-                const from = mf.read_pos - l.uncompressed_size;
+                const from = mf.read_pos - l.compressed_size - l.uncompressed_size;
                 @memcpy(out[out_pos.*..][0..copy_size], mf.buffer[from..][0..copy_size]);
                 out_pos.* += copy_size;
                 l.uncompressed_size -= copy_size;
                 if (l.uncompressed_size != 0) return .ok;
-                l.seq = .init;
+                if (l.compressed_size == 0) {
+                    l.seq = .init;
+                    continue;
+                }
+                l.uncompressed_size = l.compressed_size;
+                l.compressed_size = 0;
+                l.headerUncompressed();
+                l.seq = .uncompressed_header;
             },
         };
         return .ok;
@@ -430,7 +451,10 @@ pub const Encoder = struct {
         errdefer gpa.destroy(st);
         var lzo = o.lzOptions();
         if (format == .xz or format == .lzma2) {
-            if (lzo.before_size + lzo.dict_size < le.lzma2_chunk_max) lzo.before_size = le.lzma2_chunk_max - lzo.dict_size;
+            // A stored chunk is copied from the window, the bytes read ahead
+            // included (`startStored`).
+            const history = le.lzma2_chunk_max + lzo.after_size;
+            if (lzo.before_size + lzo.dict_size < history) lzo.before_size = history - lzo.dict_size;
         }
         const mf = lz.Mf.init(gpa, lzo) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -877,3 +901,63 @@ pub const StreamWriter = struct {
         return n + last.len * splat;
     }
 };
+
+test "a stored chunk that the bytes read ahead push past 64 KiB goes out as two" {
+    // No input is known that gets here (nor upstream), so the state is made
+    // by hand: a chunk of `total` bytes that did not compress, `ahead` of
+    // them read ahead, all of it just before `read_pos`.
+    const gpa = std.testing.allocator;
+    const dec = @import("decoder.zig");
+    const max = le.lzma2_chunk_max;
+    const ahead = 300;
+    var data: [max + ahead]u8 = undefined;
+    var prng: std.Random.DefaultPrng = .init(5);
+    prng.random().bytes(&data);
+    for ([_]struct { total: usize, chunks: usize }{
+        .{ .total = ahead + 1, .chunks = 1 },
+        .{ .total = max, .chunks = 1 },
+        .{ .total = max + 1, .chunks = 2 },
+        .{ .total = max + ahead, .chunks = 2 },
+    }) |case| for ([_]usize{ 1, 7, 4096, 1 << 17 }) |room| {
+        var sink: Writer.Discarding = .init(&.{});
+        var e = try Encoder.init(gpa, &sink.writer, .lzma2, .{});
+        defer e.deinit();
+        const st = e.st;
+        const n: u32 = @intCast(case.total);
+        @memcpy(st.mf.buffer[0..n], data[0..n]);
+        st.mf.read_pos = n;
+        st.mf.write_pos = n;
+        st.mf.action = .finish;
+        st.l2.uncompressed_size = n - ahead;
+        st.l2.compressed_size = n - ahead;
+        st.l2.startStored(ahead);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const piece = try gpa.alloc(u8, room);
+        defer gpa.free(piece);
+        while (true) {
+            var pos: usize = 0;
+            const ret = st.lzma2Encode(piece, &pos);
+            try out.appendSlice(gpa, piece[0..pos]);
+            if (ret == .stream_end) break;
+        }
+        try std.testing.expectEqual(case.total + 3 * case.chunks + 1, out.items.len);
+        const back = try dec.decompress(gpa, out.items, .{ .lzma2 = .{ .dict_size = 1 << 20 } }, .{});
+        defer gpa.free(back);
+        try std.testing.expectEqualSlices(u8, data[0..n], back);
+    };
+}
+
+test "the window keeps a stored chunk and what is read ahead of it, however small the dictionary" {
+    const gpa = std.testing.allocator;
+    var sink: Writer.Discarding = .init(&.{});
+    for ([_]u32{ lz.dict_size_min, 32 << 10, 65 << 10 }) |dict_size| {
+        var o = preset(6, false);
+        o.dict_size = dict_size;
+        var e = try Encoder.init(gpa, &sink.writer, .lzma2, .{ .lzma = o });
+        defer e.deinit();
+        const after = e.st.mf.keep_size_after - e.st.mf.match_len_max;
+        try std.testing.expect(after > 0);
+        try std.testing.expect(e.st.mf.keep_size_before >= le.lzma2_chunk_max + after);
+    }
+}

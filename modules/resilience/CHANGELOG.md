@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** a breaker could score a slow call admitted while `closed` as a half-open probe's verdict (closing or re-opening it). `run` now reports under the admission's state generation and stale verdicts move nothing. **ADDITIVE:** `admit()`/`recordTicket()`, `Ticket`, and optional `VTable.admit`/`recordTicket`. Ticketless `record` callers keep the old behaviour.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (260/278, 18 eq); 27 tests in `src/mutation_test.zig`. `Options.minimum_calls` documents its time-mode default (1). Test only.
 - **2026-11-21** — **Additive:** `Retry.backoff` (`Backoff.exponential` default, `.linear` = `base × attempt`, Polly's linear) and `Retry.interval` (a caller-supplied `fn (attempt) u64` schedule, resilience4j `IntervalFunction`); both are capped at `max_delay_ms` and jittered like the exponential schedule. Existing `Retry` values are unchanged.
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** the private monotonic OS read behind `Clock.monotonic` (duplicate-code pass) is replaced by the `clock` module: `Clock` is now `clock.Clock` (same fields, `.monotonic`, `now()`; additionally `.coarse` and `since()`). A failed read still gives 0; a negative timespec field now maps to 0 instead of tripping `@intCast`. New dependency: `clock`.

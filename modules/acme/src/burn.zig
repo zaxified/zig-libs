@@ -39,6 +39,13 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// itself is `p256`'s and burns its own frames.
 pub const key_burn = 8 * 1024;
 
+/// `jws.verifyEab`'s MAC comparison. In a build for size the call leaves up to
+/// 14 KiB below the burn's top (Zig 0.17.1, 2026-12-24, x86_64 and arm64
+/// Cortex-A72 ReleaseSmall), where 8 KiB left the probe red on its residue
+/// rule; no key or MAC octet was among what was found, so it may be the JSON
+/// parsing before the comparison. 20 KiB there, 1.4 times the depth.
+pub const eab_burn = if (@import("builtin").mode == .small) 20 * 1024 else key_burn;
+
 /// The private-key PEM writers (`ecPrivateKeyToPem`, `pkcs8PrivateKeyToPem`,
 /// `rsaPrivateKeyToPem`): an RSA key goes through `rsa`'s encoder, whose
 /// frames reach 10775 B for a 2048-bit key (ReleaseFast probe, mutation run

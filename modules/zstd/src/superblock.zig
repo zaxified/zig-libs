@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Superblocks: a block's sequences cut into several compressed blocks of
 //! about `targetCBlockSize` bytes each (port of libzstd
-//! lib/compress/zstd_compress_superblock.c, v1.5.7). The whole block's
+//! lib/compress/zstd_compress_superblock.c, v1.6.0). The whole block's
 //! entropy tables are built once; the first sub-block that writes literals
 //! or sequences carries them, the later ones say `set_repeat`. A sub-block
 //! that would not shrink is folded into the next; what the last one cannot

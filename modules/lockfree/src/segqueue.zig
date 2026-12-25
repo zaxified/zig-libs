@@ -4,7 +4,7 @@
 //! participant handles and no epoch domain: the counterpart of crossbeam's
 //! `SegQueue`, beside the Michael-Scott `mpmc.Queue` (one node and one EBR pin
 //! per item) and the bounded `BoundedQueue`. Designed here;
-//! crossbeam's source was not read.
+//! crossbeam's algorithm was not read.
 //!
 //! **Positions.** `tail` (producers) and `head` (consumers) are `u64`
 //! positions that only grow; each block of `block_slots` slots covers one
@@ -412,6 +412,28 @@ fn Impl(comptime T: type, comptime opts: Options, comptime fault: Fault) type {
             }
         }
 
+        /// `pop` for a caller that owns the queue exclusively, to drain it
+        /// (e.g. free what the items own before `deinit`): no CAS and no
+        /// waiting. No other thread may be inside `push` or `pop`, and their
+        /// writes must be visible here (joined, or handed over).
+        pub fn popExclusive(self: *Self) ?T {
+            const pos = self.head.value.index.load(.monotonic);
+            if (pos == self.tail.value.index.load(.monotonic)) return null;
+            // With nobody else inside, no hand-off is half done: `pos` is a
+            // slot, its item is written and `next` is set for the last one.
+            const off = pos % lap;
+            const b = self.head.value.block.load(.monotonic);
+            const slot = &b.slots[@intCast(off)];
+            const value = slot.value;
+            slot.state.store(read, .monotonic);
+            if (off == closed - 1) {
+                self.head.value.block.store(b.next.load(.monotonic).?, .monotonic);
+                self.head.value.index.store(pos + 2, .monotonic);
+                self.retire(b);
+            } else self.head.value.index.store(pos + 1, .monotonic);
+            return value;
+        }
+
         /// Items claimed by producers and not yet by consumers, from one
         /// consistent snapshot of both ends. An item whose producer has
         /// claimed but not finished writing counts.
@@ -482,6 +504,39 @@ test "SegQueue len counts across laps and the closed position" {
     try testing.expectEqual(@as(u64, 3), Q.slotsBefore(3)); // the closed position
     try testing.expectEqual(@as(u64, 3), Q.slotsBefore(4)); // next lap, offset 0
     try testing.expectEqual(@as(u64, 5), Q.slotsBefore(6));
+}
+
+test "SegQueue popExclusive drains in order across blocks and leaves the queue usable" {
+    for ([_]usize{ 0, 1, 3, 4, 10 }) |count| {
+        var q = try SegQueue(*u32, .{ .block_slots = 3 }).init(testing.allocator);
+        defer q.deinit();
+        for (0..2) |_| {
+            for (0..count) |i| {
+                const p = try testing.allocator.create(u32);
+                p.* = @intCast(i);
+                try q.push(p);
+            }
+            var next: u32 = 0;
+            while (q.popExclusive()) |p| : (next += 1) {
+                try testing.expectEqual(next, p.*);
+                testing.allocator.destroy(p);
+            }
+            try testing.expectEqual(count, next);
+            try testing.expectEqual(@as(usize, 0), q.len());
+            try testing.expect(q.pop() == null);
+        }
+    }
+}
+
+test "SegQueue pop and popExclusive take turns" {
+    var q = try SegQueue(u64, .{ .block_slots = 3 }).init(testing.allocator);
+    defer q.deinit();
+    for (0..20) |i| try q.push(i);
+    for (0..20) |i| {
+        const got = if (i % 2 == 0) q.pop() else q.popExclusive();
+        try testing.expectEqual(@as(?u64, i), got);
+    }
+    try testing.expect(q.popExclusive() == null);
 }
 
 test "SegQueue carries a payload wider than a word" {

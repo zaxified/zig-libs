@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Match finders for the `greedy`, `lazy`, `lazy2` and `btlazy2` strategies.
 //!
-//! Port of libzstd lib/compress/zstd_lazy.c (v1.5.7): the hash-chain finder
+//! Port of libzstd lib/compress/zstd_lazy.c (v1.6.0): the hash-chain finder
 //! (`ZSTD_HcFindBestMatch`), the row-based finder (`ZSTD_RowFindBestMatch`),
 //! the lazily sorted binary tree of `btlazy2` (`ZSTD_BtFindBestMatch`,
 //! "DUBT") and the parser that all three feed

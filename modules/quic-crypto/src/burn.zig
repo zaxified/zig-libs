@@ -76,12 +76,15 @@ pub const keyed_burn = if (soft_aes) packet_burn else switch (builtin.cpu.arch) 
 /// on AES hardware the round keys only pass through registers and the body
 /// dirties 16 B, the block; on std's software backend the bitsliced rounds
 /// dirty 4.7 KiB (AES-256). ReleaseFast, 2026-12-23.
-pub const mask_burn = if (soft_aes) 8 * 1024 else 256;
+pub const mask_burn = if (soft_aes) 8 * 1024 else if (builtin.mode == .small) 1024 else 256;
 
 /// One mask from `HeaderKey`'s ChaCha20 key. The body dirties under 512 B
 /// (std's vector block function, ReleaseFast, native and `-Dcpu=x86_64`,
 /// 2026-12-23), whatever the CPU has.
-pub const mask_chacha_burn = 512;
+///
+/// Built for size the body reaches further: 912 octets on x86_64 and 1328 on
+/// arm64 (ReleaseSmall, 2026-12-24), so both masks clear more there.
+pub const mask_chacha_burn = if (builtin.mode == .small) 2 * 1024 else 512;
 
 /// std compiled its software AES backend (bitsliced rounds, packed keys in the
 /// context; the same test as `aesct.soft_backend`).

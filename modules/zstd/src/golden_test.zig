@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Byte-exactness against libzstd 1.5.7.
+//! Byte-exactness against libzstd 1.6.0.
 //!
 //! For every corpus case, level and checksum setting, the frame this module
 //! produces must have the length and SHA-256 that libzstd's `ZSTD_compress2`
@@ -45,7 +45,7 @@ test "every covered corpus combination has a golden row, and nothing else does" 
     try std.testing.expectEqual(n, goldens.rows.len);
 }
 
-test "output is byte-identical to libzstd 1.5.7 on the whole corpus, and decodes back" {
+test "output is byte-identical to libzstd 1.6.0 on the whole corpus, and decodes back" {
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var mismatches: usize = 0;

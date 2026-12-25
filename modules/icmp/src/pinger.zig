@@ -129,6 +129,9 @@ pub const Config = struct {
     tos: ?u8 = null,
     /// Set the Don't Fragment flag (fping -M).
     dont_fragment: bool = false,
+    /// Turn path MTU discovery off so routers may fragment large probes
+    /// (fping --frag). Excludes `dont_fragment` (`error.ConflictingOptions`).
+    allow_fragmentation: bool = false,
     /// Routing mark (fping -k/--fwmark); requires CAP_NET_ADMIN.
     fwmark: ?u32 = null,
     /// Bind sockets to an interface (fping -I); requires CAP_NET_RAW.
@@ -144,8 +147,9 @@ pub const Config = struct {
     /// `std.Io.net` (`IoSocket`), clocks and waits from the `Io`. What a
     /// deterministic `Io` (a simulator) or an evented one needs. That path
     /// has no RAW sockets, kernel receive timestamps, TTL/TOS, error queue
-    /// or interface binding: `ttl`, `tos`, `dont_fragment`, `fwmark`,
-    /// `iface`, `oiface` and `socket_mode = .raw` are refused with
+    /// or interface binding: `ttl`, `tos`, `dont_fragment`,
+    /// `allow_fragmentation`, `fwmark`, `iface`, `oiface` and
+    /// `socket_mode = .raw` are refused with
     /// `error.NeedsRawSockets`; `recv_buf_size` is ignored.
     io: ?std.Io = null,
 };
@@ -666,6 +670,7 @@ pub const Pinger = struct {
             .ttl = self.cfg.ttl,
             .tos = self.cfg.tos,
             .dont_fragment = self.cfg.dont_fragment,
+            .allow_fragmentation = self.cfg.allow_fragmentation,
             .fwmark = self.cfg.fwmark,
             .iface = self.cfg.iface,
             .oiface_index = oiface_index,
@@ -689,7 +694,7 @@ pub const Pinger = struct {
 
     fn ensureIoSockets(self: *Pinger, io: std.Io) RunError!void {
         const c = &self.cfg;
-        if (c.ttl != null or c.tos != null or c.dont_fragment or c.fwmark != null or
+        if (c.ttl != null or c.tos != null or c.dont_fragment or c.allow_fragmentation or c.fwmark != null or
             c.iface != null or c.oiface != null or c.socket_mode == .raw) return error.NeedsRawSockets;
         for (self.targets.items) |*t| switch (t.addr) {
             .v4 => if (self.sock4 == null) {

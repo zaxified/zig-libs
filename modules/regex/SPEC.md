@@ -441,6 +441,10 @@ Consumer build options (CONVENTIONS §4.2), after Rust `regex-syntax`'s `unicode
 
 Open items.
 
+- **Re-run the head-to-head against current quangdn42/regex.zig and zig-utils/zig-regex** (their main up to
+  2026-12-16 and v0.3.0 to v0.5.0: large performance waves in PikeVM rows, first-byte skip, SIMD prefilters, DFA
+  self-loop acceleration; commit titles read 2026-12-25). The card was measured 2026-11-24, against quangdn42 at
+  `a22a2e68`. Size M.
 - *BOUNCED (waits-external):* **The next Unicode version** — unitext's `tools/ucd_gen/fetch.sh <v>` and `ranges_gen.py --ucd data/<v> -out src`; re-run the Go replay
   (its UNICODE_VERSION count moves) and check new binary properties or property values against regex-syntax once it carries
   that version.

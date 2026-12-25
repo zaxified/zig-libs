@@ -369,6 +369,23 @@ fn parseCpuList(s: *PidStatus, v: []const u8) void {
     }
 }
 
+/// Undo the kernel's escaping of `Name` in `status`, which covers newline
+/// (`\n`) and backslash (`\\`) only. Clamped to `dst`; returns the length.
+fn unescapeName(dst: []u8, v: []const u8) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < v.len and n < dst.len) : (n += 1) {
+        var c = v[i];
+        i += 1;
+        if (c == '\\' and i < v.len and (v[i] == 'n' or v[i] == '\\')) {
+            c = if (v[i] == 'n') '\n' else '\\';
+            i += 1;
+        }
+        dst[n] = c;
+    }
+    return n;
+}
+
 /// Parse `/proc/<pid>/status`. Pure, allocation-free; never fails — an
 /// unknown key, a line without `:` or a non-numeric value is skipped or reads 0.
 pub fn parsePidStatus(text: []const u8) PidStatus {
@@ -379,7 +396,11 @@ pub fn parsePidStatus(text: []const u8) PidStatus {
         const key = std.meta.stringToEnum(StatusKey, std.mem.trim(u8, line[0..colon], " \t")) orelse continue;
         const v = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
         switch (key) {
-            .Name => s.name_len = @intCast(procnet.copyClamped(&s.name_buf, v)),
+            .Name => {
+                // The one tab is the separator; spaces belong to the name.
+                const raw = line[colon + 1 ..];
+                s.name_len = @intCast(unescapeName(&s.name_buf, if (std.mem.startsWith(u8, raw, "\t")) raw[1..] else raw));
+            },
             .State => s.state = if (v.len > 0) v[0] else 0,
             .Tgid => s.tgid = firstUint(v),
             .Pid => s.pid = firstUint(v),
@@ -711,6 +732,15 @@ test "parsePidStatus: real capture" {
     try testing.expectEqual(@as(u64, 8), s.cpus_allowed_count);
     try testing.expectEqual(@as(u64, 2), s.nonvoluntary_ctxt_switches);
     try testing.expectEqual(@as(u64, 2), s.totalCtxtSwitches());
+}
+
+test "parsePidStatus: Name keeps its spaces and undoes the kernel's two escapes" {
+    // comm " a\\b<newline>c ", as fs/proc/array.c prints it
+    const s = parsePidStatus("Name:\t a\\\\b\\nc \nPid:\t1\n");
+    try std.testing.expectEqualStrings(" a\\b\nc ", s.name());
+    // a backslash that starts no escape stays
+    try std.testing.expectEqualStrings("x\\t\\", parsePidStatus("Name:\tx\\t\\\n").name());
+    try std.testing.expectEqual(@as(u64, 1), s.pid);
 }
 
 test "parsePidStatus: kernel thread, nested namespaces, cpu lists, hostile values" {

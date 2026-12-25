@@ -127,7 +127,8 @@ pub const Logarithmic = struct {
 pub const Tick = struct {
     /// The percentile asked for (the last tick says exactly 100).
     percentile: f64,
-    /// `valueAtPercentile(percentile)`: the highest equivalent value.
+    /// The highest equivalent value, at percentile 0 too (where
+    /// `valueAtPercentile(0)` gives the lowest).
     value: u64,
     /// Samples at or below `value`'s slot.
     cumulative: u64,

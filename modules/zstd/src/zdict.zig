@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! Dictionary finalization (port of libzstd lib/dictBuilder/zdict.c, v1.5.7,
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! Dictionary finalization (port of libzstd lib/dictBuilder/zdict.c, v1.6.0,
 //! less its legacy trainer): `ZDICT_finalizeDictionary`,
 //! `ZDICT_addEntropyTablesFromBuffer`, `ZDICT_getDictID`,
 //! `ZDICT_getDictHeaderSize`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate modules/zstd/src/testdata/dict_kats.zig from libzstd v1.5.7:
+# Regenerate modules/zstd/src/testdata/dict_kats.zig from libzstd v1.6.0:
 # a raw-content dictionary, two small zstd-format dictionaries (different
 # dictionary IDs, trained by ZDICT_trainFromBuffer on unrelated corpora so
 # the mismatch and multi-dictionary tests are meaningful), one of them
@@ -23,14 +23,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 mod=$(dirname "$here")
 root=$(cd "$mod/../.." && pwd)
 R=${ZSTD_REF:-$root/.zig-cache/zstd-ref}
-pin=f8745da6ff1ad1e7bab384bd1f9d742439278e99 # tag v1.5.7
+pin=916e8e70b33317d469a41ee837e47317807815c8 # tag v1.6.0
 
 if [ ! -d "$R/lib" ]; then
-    git clone --quiet --depth 1 --branch v1.5.7 https://github.com/facebook/zstd.git "$R"
+    git clone --quiet --depth 1 --branch v1.6.0 https://github.com/facebook/zstd.git "$R"
 fi
 got=$(git -C "$R" rev-parse HEAD)
 if [ "$got" != "$pin" ]; then
-    echo "libzstd checkout at $got, expected v1.5.7 ($pin)" >&2
+    echo "libzstd checkout at $got, expected v1.6.0 ($pin)" >&2
     exit 1
 fi
 make -C "$R/lib" -j"$(nproc)" libzstd.a >/dev/null
@@ -151,7 +151,7 @@ def rd(name):
 lines = []
 lines.append('// SPDX-License-Identifier: MIT')
 lines.append(f'// Generated for Z2c (2026-09-24) by tools/gen-dict-testdata.sh from libzstd')
-lines.append(f'// 1.5.7 ({pin}): a raw-content dictionary,')
+lines.append(f'// 1.6.0 ({pin}): a raw-content dictionary,')
 lines.append('// a zstd-format one trained by ZDICT_trainFromBuffer (two, with different')
 lines.append('// dictionary IDs, for the mismatch and multi-dictionary cases), and frames')
 lines.append('// ZSTD_compress_usingDict emits with each. full_dict_corrupt is full_dict')

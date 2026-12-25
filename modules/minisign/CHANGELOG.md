@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `minisign.slh`: minisign 2.0 SLH-DSA-SHA2-128s ("SL") public keys, secret keys (plain and scrypt) and signatures: parse, generate, sign, verify; vectors from the 2.0.1 binary. New dependency `slhdsa`.
+- **2026-12-25** — **BEHAVIOURAL:** Ed25519 verification (file, digest, trusted comment) is strict and cofactorless (`verifyStrict`, as zig-minisign); signatures with a small-order component are refused. The same functions refuse a public key whose `sig_alg` is not "Ed".
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `signDigest` (`src/stackprobe3_test.zig`). Clean. Test only.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-18** — **NO CONSUMER-VISIBLE CHANGE:** `burn.WipeAllocator` is replaced by the shared `wipealloc` module's `WipingAllocator` (same code; new dependency `wipealloc`); the stack-burn helpers in `burn.zig` are unchanged. The moved code has its own whole-module mutation run (8/8 killed).

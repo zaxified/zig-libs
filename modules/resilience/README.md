@@ -111,9 +111,12 @@ the point; call `run` again later to probe after the cooldown.
 - **Observability:** `Options.listener` is called on every state change,
   outside the lock; `counts()` returns lifetime totals (successes, failures,
   ignored, slow, refusals, transitions) and the current window.
-- **Breaker contract:** ask `allow()` before each call; when admitted,
-  report exactly one `onSuccess()`/`onFailure()`. Results reported while
-  `open` (stragglers from before the trip) are ignored. The `open →
+- **Breaker contract:** ask `admit()` before each call; when it returns a
+  ticket, report exactly one `recordTicket(ticket, outcome, duration_ns)`.
+  A verdict from before the last state change or mode call moves nothing
+  (`run` does this). `allow()` with `onSuccess()`/`onFailure()` still works,
+  but cannot tell a straggler from before the trip from a half-open probe;
+  its results are ignored only while the breaker is `open`. The `open →
   half_open` transition is lazy — `state()` reports `.open` after the
   cooldown until an `allow()` asks to probe.
 - **Jitter:** **full jitter** is the recommended flavor (uniform `[0, d]`,

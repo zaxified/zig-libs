@@ -15,10 +15,12 @@
 //!   typed helpers for the common options; `finish` appends End and can
 //!   pad to the classic BOOTP 300-byte minimum.
 //!
-//! Option overload (option 52) is handled minimally: the overload value is
-//! surfaced as `Message.overload` and the `sname`/`file` regions are
-//! exposed raw, so a caller can run `OptionIterator` over them; the typed
-//! fields are only extracted from the main options field.
+//! Option overload (option 52, read from the options field only) makes the
+//! `file` and then the `sname` region carry options too (RFC 2131 §4.1): a
+//! typed field the options field left null is filled from `file`, then
+//! `sname`. A damaged option there ends that region, or is skipped, without
+//! failing the message (`concatOption` reports it). The regions are also
+//! exposed raw, for `OptionIterator`.
 //!
 //! Provenance: clean-room from RFC 2131 (message format) and RFC 2132
 //! (option codes and layouts).
@@ -96,6 +98,8 @@ pub const OptionCode = enum(u8) {
     host_name = 12,
     domain_name = 15,
     ntp_servers = 42,
+    /// RFC 8910.
+    captive_portal = 114,
     vendor_specific = 43,
     requested_ip = 50,
     lease_time = 51,
@@ -218,7 +222,7 @@ pub const Message = struct {
     /// The raw options field (after the cookie), for re-iteration.
     options_raw: []const u8,
 
-    // Typed options (null when absent).
+    // Typed options (null when absent; see the module comment on overload).
     message_type: ?MessageType = null,
     requested_ip: ?[4]u8 = null,
     server_id: ?[4]u8 = null,
@@ -250,6 +254,19 @@ pub const Message = struct {
     /// Option 121 (RFC 3442); walk it with `classlessRoutes` (which reports a
     /// malformed route as an error).
     classless_static_routes: ?[]const u8 = null,
+    /// Option 114 (RFC 8910): the captive portal API URI,
+    /// `urn:ietf:params:capport:unrestricted` when there is none.
+    captive_portal: ?[]const u8 = null,
+
+    /// The typed fields `parse` also fills from `file` and `sname`. `overload`
+    /// is not one: it is read from the options field alone.
+    const overloadable = .{
+        "message_type",     "requested_ip",       "server_id",               "lease_time_s",
+        "subnet_mask",      "routers",            "dns_servers",             "domain_name",
+        "host_name",        "param_request_list", "client_id",               "ntp_servers",
+        "vendor_specific",  "vendor_class_id",    "tftp_server_name",        "bootfile_name",
+        "relay_agent_info", "domain_search",      "classless_static_routes", "captive_portal",
+    };
 
     pub fn parse(bytes: []const u8) ParseError!Message {
         if (bytes.len < header_len + magic_cookie.len) return ParseError.Truncated;
@@ -274,37 +291,56 @@ pub const Message = struct {
         };
 
         var it = OptionIterator.init(m.options_raw);
-        while (try it.next()) |opt| {
-            switch (@as(OptionCode, @fromBackingInt(@intCast(opt.code)))) {
-                .message_type => m.message_type = @fromBackingInt(@intCast(try one(opt.data))),
-                .requested_ip => m.requested_ip = try four(opt.data),
-                .server_id => m.server_id = try four(opt.data),
-                .lease_time => m.lease_time_s = std.mem.readInt(u32, &try four(opt.data), .big),
-                .subnet_mask => m.subnet_mask = try four(opt.data),
-                .router => m.routers = try ip4List(opt.data),
-                .dns_server => m.dns_servers = try ip4List(opt.data),
-                .domain_name => m.domain_name = opt.data,
-                .host_name => m.host_name = opt.data,
-                .param_request_list => m.param_request_list = opt.data,
-                .client_id => m.client_id = opt.data,
-                .option_overload => m.overload = @fromBackingInt(@intCast(try one(opt.data))),
-                .ntp_servers => m.ntp_servers = try ip4List(opt.data),
-                .vendor_specific => m.vendor_specific = opt.data,
-                .vendor_class_id => m.vendor_class_id = opt.data,
-                .tftp_server_name => m.tftp_server_name = opt.data,
-                .bootfile_name => m.bootfile_name = opt.data,
-                // 82/119/121 are validated lazily, by their iterators: a
-                // malformed sub-structure must not make the whole message
-                // unparseable — a caller watching for rogue DHCP servers
-                // still needs the header and server id of a message whose
-                // option 121 is garbage.
-                .relay_agent_info => m.relay_agent_info = opt.data,
-                .domain_search => m.domain_search = opt.data,
-                .classless_static_route => m.classless_static_routes = opt.data,
-                else => {}, // unknown/untyped: reachable via optionIterator()
+        while (try it.next()) |opt| try m.setTyped(opt);
+        if (m.overload != null) m.fillFromOverload();
+        return m;
+    }
+
+    fn setTyped(m: *Message, opt: RawOption) ParseError!void {
+        switch (@as(OptionCode, @fromBackingInt(@intCast(opt.code)))) {
+            .message_type => m.message_type = @fromBackingInt(@intCast(try one(opt.data))),
+            .requested_ip => m.requested_ip = try four(opt.data),
+            .server_id => m.server_id = try four(opt.data),
+            .lease_time => m.lease_time_s = std.mem.readInt(u32, &try four(opt.data), .big),
+            .subnet_mask => m.subnet_mask = try four(opt.data),
+            .router => m.routers = try ip4List(opt.data),
+            .dns_server => m.dns_servers = try ip4List(opt.data),
+            .domain_name => m.domain_name = opt.data,
+            .host_name => m.host_name = opt.data,
+            .param_request_list => m.param_request_list = opt.data,
+            .client_id => m.client_id = opt.data,
+            .option_overload => m.overload = @fromBackingInt(@intCast(try one(opt.data))),
+            .ntp_servers => m.ntp_servers = try ip4List(opt.data),
+            .vendor_specific => m.vendor_specific = opt.data,
+            .vendor_class_id => m.vendor_class_id = opt.data,
+            .tftp_server_name => m.tftp_server_name = opt.data,
+            .bootfile_name => m.bootfile_name = opt.data,
+            // 82/119/121 are validated lazily, by their iterators: a
+            // malformed sub-structure must not make the whole message
+            // unparseable — a caller watching for rogue DHCP servers
+            // still needs the header and server id of a message whose
+            // option 121 is garbage.
+            .relay_agent_info => m.relay_agent_info = opt.data,
+            .domain_search => m.domain_search = opt.data,
+            .classless_static_route => m.classless_static_routes = opt.data,
+            .captive_portal => m.captive_portal = opt.data,
+            else => {}, // unknown/untyped: reachable via optionIterator()
+        }
+    }
+
+    fn fillFromOverload(m: *Message) void {
+        const regions = m.optionRegions();
+        for (regions[1..]) |region| {
+            // Collected apart, so the last instance within a region wins while
+            // an earlier region's value stays.
+            var found = m.*;
+            inline for (overloadable) |name| @field(found, name) = null;
+            var it = OptionIterator.init(region);
+            while (it.next() catch null) |opt| found.setTyped(opt) catch continue;
+            inline for (overloadable) |name| {
+                if (@field(m, name) == null) @field(m, name) = @field(found, name);
             }
         }
-        return m;
     }
 
     /// Option 82's sub-options (circuit id = 1, remote id = 2, …).
@@ -1324,7 +1360,8 @@ test "corpus: every DHCP seed reaches the option walker, and the counts are pinn
     }
     try testing.expectEqual(entries.len - 1, nonempty); // one seed IS the empty datagram
     try testing.expectEqual(@as(usize, 6), total.parsed);
-    try testing.expectEqual(@as(usize, 15), total.typed);
+    // 16: one of them, the overload seed's host name, comes from `sname`.
+    try testing.expectEqual(@as(usize, 16), total.typed);
     try testing.expectEqual(@as(usize, 15), total.options);
     try testing.expectEqual(@as(usize, 2), total.overloaded);
     try testing.expectEqual(@as(usize, 6), total.ips);
@@ -1533,4 +1570,39 @@ test "fuzz driver: L2DISCO_FUZZ (dhcp)" {
 
 test "fuzz harness: 400 seeds in every test run, and they get everywhere (dhcp)" {
     try fz.checkReach("l2disco dhcp", .{ fuzzDhcpParse, fuzzDhcpMutated }, 400);
+}
+
+test "DHCP: overloaded file and sname fill the typed fields the options field left null" {
+    var buf: [400]u8 = undefined;
+    var b = try Builder.init(&buf, .{ .op = .boot_reply, .xid = 4 });
+    try b.addOption(@backingInt(OptionCode.subnet_mask), &.{ 255, 255, 255, 0 });
+    try b.addOption(@backingInt(OptionCode.option_overload), &.{3});
+    const len = (try b.finish(.{})).len;
+    // `file` (offset 108): message type, server id, a mask that loses, and an
+    // overload option that is not to be read.
+    const file = [_]u8{ 53, 1, 2, 54, 4, 192, 0, 2, 1, 1, 4, 255, 0, 0, 0, 52, 1, 1, 255 };
+    // `sname` (offset 44): a server id that loses to `file`, a router, and a
+    // captive portal URI.
+    const sname = [_]u8{ 54, 4, 192, 0, 2, 99, 3, 4, 192, 0, 2, 254, 114, 3, 'u', ':', 'p', 255 };
+    buf[108..][0..file.len].* = file;
+    buf[44..][0..sname.len].* = sname;
+    const m = try Message.parse(buf[0..len]);
+    try testing.expectEqual(MessageType.offer, m.message_type.?);
+    try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, &m.server_id.?);
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, &m.subnet_mask.?);
+    try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 254 }, &m.routers.?.first());
+    try testing.expectEqualStrings("u:p", m.captive_portal.?);
+    try testing.expectEqual(Overload.both, m.overload.?);
+    // A damaged option in an overloaded region does not fail the message.
+    buf[108..111].* = .{ 54, 2, 7 };
+    buf[111] = 9;
+    buf[112..115].* = .{ 53, 200, 0 };
+    const damaged = try Message.parse(buf[0..len]);
+    try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 99 }, &damaged.server_id.?);
+    // Without option 52 the regions are not read.
+    var plain: [400]u8 = undefined;
+    var p = try Builder.init(&plain, .{ .op = .boot_reply, .xid = 5 });
+    const plain_len = (try p.finish(.{})).len;
+    plain[108..][0..file.len].* = file;
+    try testing.expectEqual(@as(?MessageType, null), (try Message.parse(plain[0..plain_len])).message_type);
 }

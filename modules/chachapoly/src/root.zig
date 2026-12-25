@@ -1025,7 +1025,9 @@ pub const xcrypto_burn = 1024;
 /// a probe can measure how deep the unburned body reaches. With the burn on,
 /// the dirtied depth is just the burn's own end and shows no margin.
 pub var skip_aead_burn: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
-const short_path_burn = 2 * 1024;
+/// The short path: 2368 octets on arm64 built for size (ReleaseSmall,
+/// 2026-12-24), so that build clears more.
+const short_path_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 7 * 512 else 2 * 1024;
 /// The wide engine reaches 3.0 KiB at 1-4 KiB of input and 3.4 KiB at a full
 /// 16 KiB TLS record, 223 B of that above the burn's start (AVX2, ReleaseFast,
 /// 2026-11-04: `xorBody`'s three sibling frames; before them 3.9 and 4.5 KiB under

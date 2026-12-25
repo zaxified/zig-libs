@@ -161,7 +161,7 @@ pub const CheckError = error{
     BadSignature,
     /// A host certificate where a user one was needed, or the reverse.
     WrongCertType,
-    /// The principal is not among the certificate's non-empty valid principals.
+    /// The principal is not among the certificate's valid principals.
     PrincipalNotAllowed,
     /// The clock is before `valid after`.
     NotYetValid,
@@ -300,11 +300,13 @@ pub const Certificate = struct {
         return .{ .c = .{ .b = self.extensions_raw } };
     }
 
-    /// `principal` is allowed: the list names it, or is empty
-    /// (`PROTOCOL.certkeys`: "a zero-length valid principals field means the
-    /// certificate is valid for any principal of the specified type").
+    /// The certificate names `principal`. One without principals is good for
+    /// nobody, and an empty name matches nothing: as OpenSSH since 10.3 and
+    /// Go, for user and host certificates alike. (`PROTOCOL.certkeys` had an
+    /// empty list mean any principal, so a certificate signed without names
+    /// by mistake opened every account: CVE-2024-7594.)
     pub fn allowsPrincipal(self: *const Certificate, principal: []const u8) bool {
-        if (self.principals_raw.len == 0) return true;
+        if (principal.len == 0) return false;
         var it = self.principals();
         while (it.next()) |p| if (std.mem.eql(u8, p, principal)) return true;
         return false;
@@ -374,8 +376,9 @@ pub const Fields = struct {
     serial: u64 = 0,
     cert_type: CertType,
     key_id: []const u8 = "",
-    /// Empty: valid for any principal.
-    principals: []const []const u8 = &.{},
+    /// The user or host names it is good for: at least one, none empty
+    /// (`sign` refuses it otherwise, as Go's `SignCert`).
+    principals: []const []const u8,
     valid_after: u64 = 0,
     valid_before: u64 = time_infinity,
     /// Written in name order whatever order they come in (Go sorts too);
@@ -385,15 +388,23 @@ pub const Fields = struct {
 };
 
 pub const SignError = std.mem.Allocator.Error || error{
-    /// A duplicated option name, or the result would exceed
-    /// `max_cert_blob_len`.
+    /// No principal or an empty one, a duplicated option name, or the
+    /// result would exceed `max_cert_blob_len`.
     InvalidCertificate,
 };
 
 /// Certify `subject` with the CA key `ca` (Go `Certificate.SignCert`),
 /// returning the certificate blob (owned by `gpa`). An RSA CA signs with
 /// `rsa_hash` (null: its own hash; Go and `ssh-keygen` use SHA-512).
+// secret-api-ok: the key is touched only by `HostKey.signWithHash`, which burns its own frames.
 pub fn sign(gpa: std.mem.Allocator, subject: PublicKey, fields: Fields, ca: *const server.HostKey, rsa_hash: ?server.HostKey.RsaHash) SignError![]u8 {
+    if (fields.principals.len == 0) return error.InvalidCertificate;
+    for (fields.principals) |p| if (p.len == 0) return error.InvalidCertificate;
+    return signAnyPrincipals(gpa, subject, fields, ca, rsa_hash);
+}
+
+/// `sign` without its check of the principals.
+fn signAnyPrincipals(gpa: std.mem.Allocator, subject: PublicKey, fields: Fields, ca: *const server.HostKey, rsa_hash: ?server.HostKey.RsaHash) SignError![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     const w = &aw.writer;
@@ -795,7 +806,7 @@ test "every key type certifies and verifies, under ed25519, ecdsa and rsa CAs" {
     for (&cas) |*ca| for (&subjects) |*s| {
         const sb = try s.publicBlob(gpa);
         defer gpa.free(sb);
-        const blob = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .host }, ca, null);
+        const blob = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, ca, null);
         defer gpa.free(blob);
         var cert: Certificate = undefined;
         try cert.parse(blob);
@@ -810,7 +821,7 @@ test "parse refuses: trailing bytes, a truncation, options out of order or dupli
     const subj = edKey(10);
     const sb = try blobOf(gpa, &subj);
     defer gpa.free(sb);
-    const blob = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "nonce", .cert_type = .user, .extensions = &.{.{ .name = "permit-pty" }} }, &ca, null);
+    const blob = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "nonce", .cert_type = .user, .principals = &.{"p"}, .extensions = &.{.{ .name = "permit-pty" }} }, &ca, null);
     defer gpa.free(blob);
     var cert: Certificate = undefined;
     try cert.parse(blob);
@@ -858,7 +869,7 @@ test "parse refuses: trailing bytes, a truncation, options out of order or dupli
     try checkOptionList(w.buffered());
 
     // Duplicate names are refused when signing too.
-    try tt.expectError(error.InvalidCertificate, sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .extensions = &.{ .{ .name = "x" }, .{ .name = "x" } } }, &ca, null));
+    try tt.expectError(error.InvalidCertificate, sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"}, .extensions = &.{ .{ .name = "x" }, .{ .name = "x" } } }, &ca, null));
 }
 
 test "CertChecker.checkCert: Go's order and verdicts" {
@@ -925,6 +936,42 @@ test "CertChecker.checkCert: Go's order and verdicts" {
     try tt.expectError(error.BadSignature, ch.checkCert("alice", &fc));
 }
 
+test "a certificate without principals, or for an empty one, is good for nobody" {
+    const gpa = tt.allocator;
+    const ca = edKey(21);
+    const cab = try blobOf(gpa, &ca);
+    defer gpa.free(cab);
+    const subj = edKey(22);
+    const sb = try blobOf(gpa, &subj);
+    defer gpa.free(sb);
+    const pk = try PublicKey.parse(sb);
+    var clock: FixedClock = .{ .t = 5 };
+    var trust: TrustCa = .{ .ca = cab };
+    var ch: CertChecker = .{
+        .clock = .{ .ctx = &clock, .nowFn = FixedClock.now },
+        .is_user_authority = .{ .ctx = &trust, .checkFn = TrustCa.user },
+        .is_host_authority = .{ .ctx = &trust, .checkFn = TrustCa.host },
+    };
+    const cb = ch.publickeyCallback();
+    const v = ch.hostKeyVerifier();
+    const alg = "ssh-ed25519-cert-v01@openssh.com";
+    for ([_][]const []const u8{ &.{}, &.{""}, &.{ "", "alice" } }) |principals| {
+        try tt.expectError(error.InvalidCertificate, sign(gpa, pk, .{ .nonce = "n", .cert_type = .user, .principals = principals }, &ca, null));
+        const user = try signAnyPrincipals(gpa, pk, .{ .nonce = "n", .cert_type = .user, .principals = principals }, &ca, null);
+        defer gpa.free(user);
+        const host = try signAnyPrincipals(gpa, pk, .{ .nonce = "n", .cert_type = .host, .principals = principals }, &ca, null);
+        defer gpa.free(host);
+        for ([_][]const u8{ "root", "", "alice" }) |name| {
+            const ok = principals.len == 2 and name.len != 0 and !std.mem.eql(u8, name, "root");
+            const req: userauth.AuthRequest = .{ .user = name, .completed = .empty, .session_id = "sid" };
+            try tt.expectEqual(ok, cb.decideFn(cb.ctx, &req, alg, user) == .accept);
+            if (!ok) try tt.expectEqual(@as(?CheckError, error.PrincipalNotAllowed), ch.last_error);
+            try tt.expectEqual(ok, v.verify(.{ .host = name, .port = 22, .key_type = alg, .key_blob = host }) == .accept);
+            if (!ok) try tt.expectEqual(@as(?CheckError, error.PrincipalNotAllowed), ch.last_error);
+        }
+    }
+}
+
 test "CertChecker as a publickey callback: CA trust, cert type, grant copied, plain keys to the fallback" {
     const gpa = tt.allocator;
     const ca = edKey(14);
@@ -941,7 +988,7 @@ test "CertChecker as a publickey callback: CA trust, cert type, grant copied, pl
         .extensions = &.{.{ .name = "permit-pty" }},
     }, &ca, null);
     defer gpa.free(user_cert);
-    const host_cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    const host_cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .host, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(host_cert);
 
     var clock: FixedClock = .{ .t = 5 };
@@ -995,7 +1042,7 @@ test "CertChecker as a host-key verifier: host cert for the dialled name, plain 
     defer gpa.free(hb);
     const host_cert = try sign(gpa, try PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host, .principals = &.{"server.example"} }, &ca, null);
     defer gpa.free(host_cert);
-    const user_cert = try sign(gpa, try PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const user_cert = try sign(gpa, try PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(user_cert);
 
     var clock: FixedClock = .{ .t = 5 };
@@ -1144,7 +1191,7 @@ test "CertChecker grant limits: more than max_grant_options options, or more tha
     }
     // Exactly the limit is granted; one more is refused.
     for ([_]usize{ max_grant_options, max_grant_options + 1 }) |count| {
-        const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .extensions = opts[0..count] }, &ca, null);
+        const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .principals = &.{"alice"}, .extensions = opts[0..count] }, &ca, null);
         defer gpa.free(cert);
         const d = cb.decideFn(cb.ctx, &req, alg, cert);
         if (count == max_grant_options) {
@@ -1158,7 +1205,7 @@ test "CertChecker grant limits: more than max_grant_options options, or more tha
     const big = try gpa.alloc(u8, max_grant_bytes);
     defer gpa.free(big);
     @memset(big, 'v');
-    const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .extensions = &.{.{ .name = "x", .value = big }} }, &ca, null);
+    const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .principals = &.{"alice"}, .extensions = &.{.{ .name = "x", .value = big }} }, &ca, null);
     defer gpa.free(cert);
     try tt.expect(cb.decideFn(cb.ctx, &req, alg, cert) == .reject);
     try tt.expectEqual(@as(?CheckError, error.TooManyOptions), ch.last_error);

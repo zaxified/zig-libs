@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: on arm64 ReleaseFast `prf12.prf` left copies of its secret, chain value and output on the dead stack; it now clears 4 KiB below itself there. Other builds are unchanged.
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta mutation audit of `prf12` and the `certverify` signer path (34 mutants, all killed); tests added for the exporter's reserved labels and context edges and `HashAlg.len`; card refreshed (214/240, 26 eq).
 - **2026-12-04** — **Added:** `prf12`, the TLS 1.2 key derivation moved here from `dtls` (duplicate-code pass #6): `prf12.prf` (RFC 5246 §5 P_SHA256/P_SHA384, temporaries wiped), `masterSecret` (RFC 5246 §8.1 / RFC 7627 §4), `keyBlock`, `finishedVerifyData`, `exportKeyingMaterial` (RFC 5705 §4, `ExportError{ReservedLabel, ContextTooLong}`), `HashAlg`, `master_secret_len`, `verify_data_len`. Same code and KATs as `dtls.prf12`; `tlsclient`'s TLS 1.2 exporter now uses it too.
 - **2026-11-27** — Fix: Ed25519 signing (`signContent` with an `.ed25519` key and `Ed25519Signer.signContent`) no longer leaves the hedging noise on the dead stack. The 32 noise bytes travel by value into `ct25519`, so copies sat in tls13's own frames above ct25519's signing burn (regression from the 2026-11-27 prepared-signer change); both paths now run under a 4 KiB `burn.run` like the ECDSA and RSA arms, with a ReleaseFast stack probe on each. Plus killing tests from the 2026-11-25 delta mutation run.

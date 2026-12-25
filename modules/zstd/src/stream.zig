@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
 //! Streaming compression (port of `ZSTD_compressStream2` and
-//! `ZSTD_compressStream_generic`, lib/compress/zstd_compress.c, v1.5.7, with
+//! `ZSTD_compressStream_generic`, lib/compress/zstd_compress.c, v1.6.0, with
 //! buffered input and output — libzstd's default buffer modes — or the
 //! caller's own, `Advanced.stable_in_buffer` / `stable_out_buffer`).
 //!
@@ -240,14 +240,17 @@ pub const Stream = struct {
             // input held back by an earlier call is taken back below (`pos -=`):
             // a `pos` under it breaks the stable-input contract
             if (s.opts.advanced.stable_in_buffer and input.pos < s.stable_in_not_consumed) return error.StabilityConditionNotRespected;
+            // ... and so does another buffer or position, whether this call
+            // holds its input back too or starts the frame
+            if (s.stable_in_not_consumed != 0) {
+                if (!s.opts.advanced.stable_in_buffer) return error.StabilityConditionNotRespected;
+                if (input.src.ptr != s.expected_in.ptr) return error.StabilityConditionNotRespected;
+                if (input.pos != s.expected_in.len) return error.StabilityConditionNotRespected;
+            }
             const total_input_size = input_size + s.stable_in_not_consumed;
             // input presumed stable across calls, no flush requested, not
             // even one block yet: wait for more, for better parameters
             if (s.opts.advanced.stable_in_buffer and end_op == .@"continue" and total_input_size < params.block_size_max_abs) {
-                if (s.stable_in_not_consumed != 0) { // not the first time
-                    if (input.src.ptr != s.expected_in.ptr) return error.StabilityConditionNotRespected;
-                    if (input.pos != s.expected_in.len) return error.StabilityConditionNotRespected;
-                }
                 // pretend the input was consumed, and keep track of where
                 // compression resumes
                 input.pos = input.src.len;
@@ -260,6 +263,12 @@ pub const Stream = struct {
         }
         try s.checkBufferStability(output, input);
         if (s.stage == .mt) {
+            // The input's size is checked before the workers get it: the
+            // output of a posted job can no longer be withheld.
+            if (!s.mt.?.frame_ended) if (s.pledged) |p| {
+                const if_all_consumed = s.mt.?.ingested + s.stable_in_not_consumed + (input.src.len - input.pos);
+                if (if_all_consumed > p or (end_op == .end and if_all_consumed != p)) return error.SrcSizeWrong;
+            };
             if (s.params_changed) {
                 s.mt.?.updateLevel(s.opts.level, s.opts.src_size_hint, s.opts.advanced);
                 s.params_changed = false;

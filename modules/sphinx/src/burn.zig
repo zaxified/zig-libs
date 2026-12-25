@@ -7,6 +7,8 @@
 //! `stackprobe2_test.zig` goes red when a body outgrows its burn. Copied from
 //! `hpke/src/burn.zig` (`stack` and `run` identical in every module).
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -33,4 +35,7 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 }
 
 /// One HMAC-SHA256 / one ChaCha20 stream state; per hop, so a tight 2 KiB.
-pub const kdf_burn = 2 * 1024;
+/// arm64 built for size reaches 2.1 KiB below the burn's top in
+/// `generateCipherStream` (Zig 0.17.1, 2026-12-24, Cortex-A72 ReleaseSmall) and
+/// left key octets under 2 KiB, so 3 KiB there.
+pub const kdf_burn = if (builtin.cpu.arch == .aarch64 and builtin.mode == .small) 3 * 1024 else 2 * 1024;

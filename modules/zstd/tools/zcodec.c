@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (drives libzstd 1.5.7 -- see ../NOTICE)
-// Driver of the libzstd 1.5.7 internals behind src/codec_open_test.zig. It #includes
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (drives libzstd 1.6.0 -- see ../NOTICE)
+// Driver of the libzstd 1.6.0 internals behind src/codec_open_test.zig. It #includes
 // lib/compress/zstd_compress.c, so the file's static functions are callable, and is
 // linked with the other library sources (tools/gen-codec-open-goldens.sh).
 //   zcodec params          ZSTD_getCParams_internal / ZSTD_adjustCParams_internal rows and a grid hash

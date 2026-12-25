@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: arm64 ReleaseSmall left key-stream octets below the 2 KiB clearing of `generateCipherStream`; that build now clears 3 KiB. Other builds are unchanged.
 - **2026-12-23** — Fix: `failure.packetLen` saturates instead of overflowing. Docs: the short-buffer contract of `bigsize.write`; the cost of `unwrap` on an over-long packet.
 
 - **2026-12-22** — **BREAKING:** `deriveHopSecrets` returns `error.HopCountMismatch` when `out.len != hop_pubkeys.len` (its error set gains that member: an exhaustive `switch` over the returned error must add the branch). It was an assert, so ReleaseFast wrote past `out`. **FIX:** `hopframe.rightShift` / `leftShift` with a shift over the buffer length move nothing (was an assert).

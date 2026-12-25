@@ -44,6 +44,11 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
 const max_ciphertext_len = tls.max_ciphertext_len;
+/// RFC 8446 §5.1, RFC 5246 §6.2.1. In TLS 1.3 the content type (§5.2) comes on top.
+const max_plaintext_len = 1 << 14;
+/// Handshake octets `init` holds at once: one record, or what is left of a
+/// message with the next record behind it.
+const CleartextBuf = [max_plaintext_len + 1]u8;
 /// zig-libs tlsclient: consecutive non-advancing records `init` accepts
 /// during the handshake (Go `crypto/tls` conn.go `maxUselessRecords`).
 const max_useless_records = 16;
@@ -585,9 +590,13 @@ fn keepScts(ci: *ConnectionInfo, list: []const u8) error{ TlsDecodeError, Connec
     }
 }
 
-/// The leaf's CertificateEntry extensions in TLS 1.3: status_request holds a
-/// CertificateStatus, signed_certificate_timestamp an SCT list.
-fn leafEntryExtensions(ci: *ConnectionInfo, exts: tls.Decoder, want_ocsp: bool, want_scts: bool) !void {
+/// The extensions of a CertificateEntry in TLS 1.3: status_request holds a
+/// CertificateStatus, signed_certificate_timestamp an SCT list, each once and
+/// only if the ClientHello asked (RFC 8446 §4.2, §4.4.2). `keep`: the leaf's
+/// go there.
+fn entryExtensions(keep: ?*ConnectionInfo, exts: tls.Decoder, want_ocsp: bool, want_scts: bool) !void {
+    var ocsp_seen = false;
+    var scts_seen = false;
     var d = exts;
     while (!d.eof()) {
         try d.ensure(4);
@@ -595,11 +604,20 @@ fn leafEntryExtensions(ci: *ConnectionInfo, exts: tls.Decoder, want_ocsp: bool, 
         const n = d.decode(u16);
         const ed = try d.sub(n);
         switch (et) {
-            .status_request => if (want_ocsp) {
-                ci.ocsp_response = try ci.keep(try parseCertificateStatus(ed.rest()));
+            .status_request => {
+                if (!want_ocsp) return error.TlsUnsupportedExtension;
+                if (ocsp_seen) return error.TlsIllegalParameter;
+                ocsp_seen = true;
+                if (keep) |ci| ci.ocsp_response = try ci.keep(try parseCertificateStatus(ed.rest()));
             },
-            .signed_certificate_timestamp => if (want_scts) try keepScts(ci, ed.rest()),
-            else => {},
+            .signed_certificate_timestamp => {
+                if (!want_scts) return error.TlsUnsupportedExtension;
+                if (scts_seen) return error.TlsIllegalParameter;
+                scts_seen = true;
+                if (keep) |ci| try keepScts(ci, ed.rest());
+            },
+            // Known, so in the wrong message; anything else was not asked for.
+            else => return if (hello.known(@backingInt(et))) error.TlsIllegalParameter else error.TlsUnsupportedExtension,
         }
     }
 }
@@ -749,6 +767,8 @@ pub const InitError = error{
     ClientCertificateTooLarge,
     /// `ClientAuth.key` is not a valid key for its curve.
     ClientKeyInvalid,
+    /// A certificate came with an extension the ClientHello did not offer.
+    TlsUnsupportedExtension,
     /// A CertificateRequest listing more schemes or CA names than this
     /// client keeps (`CertRequest.max_schemes`, `max_cas`).
     TlsCertificateRequestTooLarge,
@@ -888,7 +908,7 @@ fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, ver
             const all_extd = try certs_decoder.sub(total_ext_size);
             // zig-libs tlsclient: the leaf's OCSP response and
             // SCTs ride in its entry (RFC 8446 §4.4.2.1).
-            if (cert_index == 0) if (info) |ci| try leafEntryExtensions(ci, all_extd, options.request_ocsp, options.request_scts);
+            try entryExtensions(if (cert_index == 0) info else null, all_extd, options.request_ocsp, options.request_scts);
         }
 
         // zig-libs tlsclient: every certificate is proven
@@ -1275,7 +1295,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
 
     var cleartext_fragment_start: usize = 0;
     var cleartext_fragment_end: usize = 0;
-    var cleartext_bufs: [2][tls.max_ciphertext_inner_record_len]u8 = undefined;
+    var cleartext_bufs: [2]CleartextBuf = undefined;
     // zig-libs tlsclient: a handshake message split across records is joined
     // in `cleartext_bufs[frag_buf][cleartext_fragment_start..end]` (std lost
     // a cleartext first fragment, and read a protected one from the wrong
@@ -1332,6 +1352,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         }
         var ctd, const ct = content: switch (cipher_state) {
             .cleartext => {
+                if (record_len > max_plaintext_len) return error.TlsRecordOverflow;
                 if (cleartext_fragment_end == 0) break :content .{ record_decoder, record_ct };
                 // zig-libs tlsclient: the rest of a split message.
                 const cleartext_buf = &cleartext_bufs[frag_buf];
@@ -1355,6 +1376,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         const P = @TypeOf(p.*).A;
                         if (record_len < P.AEAD.tag_length) return error.TlsRecordOverflow;
                         const ciphertext = record_decoder.slice(record_len - P.AEAD.tag_length);
+                        if (ciphertext.len > max_plaintext_len + 1) return error.TlsRecordOverflow;
                         const cleartext_fragment_buf = cleartext_buf[cleartext_fragment_end..];
                         if (ciphertext.len > cleartext_fragment_buf.len) return error.TlsRecordOverflow;
                         const cleartext = cleartext_fragment_buf[0..ciphertext.len];
@@ -1403,6 +1425,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         const P = @TypeOf(p.*).A;
                         if (record_len < P.record_iv_length + P.mac_length) return error.TlsRecordOverflow;
                         const message_len: u16 = record_len - @as(u16, P.record_iv_length + P.mac_length);
+                        if (message_len > max_plaintext_len) return error.TlsRecordOverflow;
                         const cleartext_fragment_buf = cleartext_buf[cleartext_fragment_end..];
                         if (message_len > cleartext_fragment_buf.len) return error.TlsRecordOverflow;
                         const cleartext = cleartext_fragment_buf[0..message_len];
@@ -1503,7 +1526,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         try hsd.ensure(@as(usize, legacy_session_id_echo_len) + 2 + 1);
                         const legacy_session_id_echo = hsd.slice(legacy_session_id_echo_len);
                         const cipher_suite_tag = hsd.decode(tls.CipherSuite);
-                        hsd.skip(1); // legacy_compression_method
+                        if (hsd.decode(u8) != 0) return error.TlsIllegalParameter; // legacy_compression_method
                         var supported_version: ?u16 = null;
                         // zig-libs tlsclient: ALPN.
                         var alpn_seen = false;
@@ -1614,6 +1637,15 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             }
                         }
 
+                        // zig-libs tlsclient: TLS 1.3 is chosen by supported_versions
+                        // alone, beside legacy_version 0x0303; an older version by
+                        // legacy_version, and then neither it nor a key_share may be
+                        // there (RFC 8446 §4.1.3, §4.2.1). std took whichever came.
+                        if (supported_version) |v| {
+                            if (v != @backingInt(tls.ProtocolVersion.tls_1_3) or legacy_version != @backingInt(tls.ProtocolVersion.tls_1_2))
+                                return error.TlsIllegalParameter;
+                        } else if (legacy_version == @backingInt(tls.ProtocolVersion.tls_1_3) or key_share.getSharedSecret() != null)
+                            return error.TlsIllegalParameter;
                         tls_version = @fromBackingInt(@intCast(supported_version orelse legacy_version));
                         // zig-libs tlsclient: the version must be one we offered.
                         if (!versionOffered(versions, tls_version)) return error.TlsIllegalParameter;
@@ -2576,7 +2608,7 @@ fn joined(buf: []u8, start: usize) tls.Decoder {
 /// is in a cleartext buffer, else (a cleartext record, read in place) copied
 /// to the start of buffer `cur`.
 fn keepPartial(
-    bufs: *[2][tls.max_ciphertext_inner_record_len]u8,
+    bufs: *[2]CleartextBuf,
     cur: usize,
     partial: []const u8,
     frag_start: *usize,
@@ -3210,8 +3242,12 @@ fn readCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas
                 if (seen) return error.TlsIllegalParameter;
                 seen = true;
                 try readSchemes(&req, &extd);
+                if (!extd.eof()) return error.TlsDecodeError;
             },
-            .certificate_authorities => cas_len.* = try readCas(cas, &extd),
+            .certificate_authorities => {
+                cas_len.* = try readCas(cas, &extd);
+                if (!extd.eof()) return error.TlsDecodeError;
+            },
             else => {},
         }
     }
@@ -3772,6 +3808,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 if (record_len < P.AEAD.tag_length) return failRead(c, error.TlsBadLength);
                 const ad = input.take(tls.record_header_len) catch unreachable; // already peeked
                 const ciphertext_len = record_len - P.AEAD.tag_length;
+                if (ciphertext_len > max_plaintext_len + 1) return failRead(c, error.TlsRecordOverflow);
                 const ciphertext = input.take(ciphertext_len) catch unreachable; // already peeked
                 const auth_tag = (input.takeArray(P.AEAD.tag_length) catch unreachable).*; // already peeked
                 const nonce = nonce: {
@@ -3797,6 +3834,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 // zig-libs tlsclient: checked, as the handshake path already was.
                 if (record_len < P.record_iv_length + P.mac_length) return failRead(c, error.TlsBadLength);
                 const message_len: u16 = record_len - @as(u16, P.record_iv_length + P.mac_length);
+                if (message_len > max_plaintext_len) return failRead(c, error.TlsRecordOverflow);
                 const ad_header = input.take(tls.record_header_len) catch unreachable; // already peeked
                 const ad = mem.toBytes(big(c.read_seq)) ++
                     ad_header[0 .. 1 + 2] ++
@@ -5442,19 +5480,19 @@ test "sweep: the server-controlled ALPN and CertificateRequest parsers on damage
     try std.testing.expect(reach[2] > 1000 and reach[3] > 6000);
 }
 
-test "leafEntryExtensions: TLS 1.3 CertificateEntry OCSP and SCTs are kept; malformed ones refused" {
+test "entryExtensions: TLS 1.3 CertificateEntry OCSP and SCTs are kept; malformed or unasked ones refused" {
     var storage: [256]u8 = undefined;
     var ci: ConnectionInfo = .init(&storage);
     // status_request: ocsp(1), u24 5, the response; then an SCT list of one.
     const exts = "\x00\x05\x00\x09\x01\x00\x00\x05\x30\x03\x0a\x01\x01" ++
         "\x00\x12\x00\x07\x00\x05\x00\x03abc";
-    try leafEntryExtensions(&ci, .fromTheirSlice(@constCast(exts)), true, true);
+    try entryExtensions(&ci, .fromTheirSlice(@constCast(exts)), true, true);
     try std.testing.expectEqualSlices(u8, "\x30\x03\x0a\x01\x01", ci.ocsp_response);
     try std.testing.expectEqual(@as(usize, 1), ci.signedCertificateTimestamps().len);
     try std.testing.expectEqualStrings("abc", ci.signedCertificateTimestamps()[0]);
-    // Not asked for: ignored.
+    // Not asked for: refused, nothing kept.
     var ci2: ConnectionInfo = .init(&storage);
-    try leafEntryExtensions(&ci2, .fromTheirSlice(@constCast(exts)), false, false);
+    try std.testing.expectError(error.TlsUnsupportedExtension, entryExtensions(&ci2, .fromTheirSlice(@constCast(exts)), false, false));
     try std.testing.expectEqual(@as(usize, 0), ci2.ocsp_response.len);
     // A list length that lies, an empty SCT, a status type that is not ocsp.
     try std.testing.expectError(error.TlsDecodeError, keepScts(&ci2, "\x00\x09\x00\x03abc"));

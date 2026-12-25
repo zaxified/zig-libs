@@ -628,14 +628,14 @@ sudo apt-get install "${APT_QUIET[@]}" libseccomp-dev >/dev/null 2>&1 \
     && echo "libseccomp-dev: OK" || echo "libseccomp-dev: install failed"
 else not_needed sandbox; fi
 # interop-zstd compiles this checkout's lib/ with `zig cc`; it refuses any
-# other commit (tag v1.5.7 = f8745da6ff1ad1e7bab384bd1f9d742439278e99).
+# other commit (tag v1.6.0 = 916e8e70b33317d469a41ee837e47317807815c8).
 if needs zstd; then
 ZSTD_REF=.zig-cache/zstd-ref
-if [[ "$(git -C "$ZSTD_REF" rev-parse HEAD 2>/dev/null)" != f8745da6ff1ad1e7bab384bd1f9d742439278e99 ]]; then
-    git clone -q --depth 1 --branch v1.5.7 https://github.com/facebook/zstd.git "$ZSTD_REF" >/dev/null 2>&1 || true
+if [[ "$(git -C "$ZSTD_REF" rev-parse HEAD 2>/dev/null)" != 916e8e70b33317d469a41ee837e47317807815c8 ]]; then
+    git clone -q --depth 1 --branch v1.6.0 https://github.com/facebook/zstd.git "$ZSTD_REF" >/dev/null 2>&1 || true
 fi
-[[ "$(git -C "$ZSTD_REF" rev-parse HEAD 2>/dev/null)" == f8745da6ff1ad1e7bab384bd1f9d742439278e99 ]] \
-    && echo "zstd-ref: v1.5.7" || echo "zstd-ref: clone failed"
+[[ "$(git -C "$ZSTD_REF" rev-parse HEAD 2>/dev/null)" == 916e8e70b33317d469a41ee837e47317807815c8 ]] \
+    && echo "zstd-ref: v1.6.0" || echo "zstd-ref: clone failed"
 else not_needed zstd; fi
 echo "::endgroup::"
 
@@ -700,7 +700,8 @@ bash modules/enip/tools/opener.sh >/tmp/enip-opener.log 2>&1 \
 else not_needed enip; fi
 # matrix-crypto's homeserver (tuwunel, release binary + sha256) and matrix-sdk-crypto's
 # program (cargo, committed Cargo.lock); kept between runs by its marker, like Pebble.
-if needs matrix-crypto || needs matrix-client; then  # matrix-client: tuwunel for its OAuth 2.0 run
+# matrix-client needs tuwunel too, for its OAuth 2.0 run.
+if needs matrix-crypto matrix-client; then
 bash modules/matrix-crypto/tools/peers.sh >/tmp/matrix-peers.log 2>&1 \
     && echo "tuwunel, crypto-oracle (matrix-crypto peers): OK" \
     || { echo "tuwunel, crypto-oracle (matrix-crypto peers): failed"; tail -20 /tmp/matrix-peers.log; }

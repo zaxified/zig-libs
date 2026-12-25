@@ -2588,7 +2588,7 @@ test "quic: CertificateRequest, Certificate, CertificateVerify and Finished that
     try expectFailure(&c, .handshake, cv, error.TlsDecryptError, 0x133);
 }
 
-test "quic: a known extension in a message it does not belong to -- CertificateRequest, a certificate's entry, a ticket; unknown ones ignored" {
+test "quic: a known extension in a message it does not belong to -- CertificateRequest, a certificate's entry, a ticket; unknown ones ignored but in the entry" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
     var g: Genuine = undefined;
@@ -2650,7 +2650,10 @@ test "quic: a known extension in a message it does not belong to -- CertificateR
             _ = try c.feed(.initial, g.sh);
             _ = try c.feed(.handshake, g.message(0));
         }
-        if (!x.known or mem.findScalar(Where, x.belongs, where) != null) {
+        if (!x.known and (where == .leaf or where == .issuer)) {
+            // An entry's extensions answer the hello's (RFC 8446 §4.4.2).
+            try expectFailure(&c, level, m, error.TlsUnsupportedExtension, 0x16e);
+        } else if (!x.known or mem.findScalar(Where, x.belongs, where) != null) {
             try testing.expectEqual(quic.Result{}, try c.feed(level, m));
         } else try expectFailure(&c, level, m, error.TlsIllegalParameter, 0x12f);
     };
@@ -2659,6 +2662,23 @@ test "quic: a known extension in a message it does not belong to -- CertificateR
     _ = try c.feed(.initial, g.sh);
     _ = try c.feed(.handshake, g.message(0));
     try expectFailure(&c, .handshake, msgOf(11, &.{ "\x00\x00", &len16(2 * (3 + 2) + chain[0].len + chain[1].len + 3), "\x00", &len16(chain[0].len), chain[0], "\x00\x03\x7a\x7a\x00", "\x00", &len16(chain[1].len), chain[1], "\x00\x00" }), error.TlsDecodeError, 0x132);
+    // An OCSP response or SCTs nobody asked for.
+    for ([_][]const u8{ comptime ext(5, "\x01\x00\x00\x01\x30"), comptime ext(18, "\x00\x03\x00\x01s") }) |x| {
+        var opts = g.opts;
+        opts.request_ocsp = false;
+        opts.request_scts = false;
+        g.opts = opts;
+        try g.record(.{});
+        try g.client(&c);
+        _ = try c.feed(.initial, g.sh);
+        _ = try c.feed(.handshake, g.message(0));
+        try expectFailure(&c, .handshake, msgOf(11, &.{ "\x00\x00", &len16(3 + 2 + chain[0].len + x.len), "\x00", &len16(chain[0].len), chain[0], &len16(x.len), x }), error.TlsUnsupportedExtension, 0x16e);
+    }
+    // Octets after the list of signature_algorithms.
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    _ = try c.feed(.handshake, g.message(0));
+    try expectFailure(&c, .handshake, msgOf(13, &.{"\x00\x00\x09\x00\x0d\x00\x05\x00\x02\x04\x03\x00"}), error.TlsDecodeError, 0x132);
     // A request without signature_algorithms (RFC 8446 §9.2).
     for ([_][]const u8{ "\x00\x00\x00", "\x00\x00\x04\x00\x30\x00\x00" }) |body| {
         try g.client(&c);

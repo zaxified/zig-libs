@@ -209,7 +209,7 @@ const rules = [_]validate.Rule{
 
 `match_field` (code `field_match`) holds when `Cross.match(sibling_text, value)` is true: go-playground's
 `postcode_iso3166_alpha2_field` is `.{ .op = .match_field, .other = "country", .match = validate.postcode.matches }`.
-`validate.postcode` (a table of 161 countries' postcode patterns, in the binary only of a program that names it) also
+`validate.postcode` (a table of 164 countries' postcode patterns, in the binary only of a program that names it) also
 gives the fixed form: `.pattern = .{ .matcher = validate.postcode.matcher("US") }`, or `validate.postcode.matches("US", "12345")`.
 
 "Present" is key presence (an explicit `null` is present). A comparison runs on a present, non-null field
@@ -245,7 +245,7 @@ hostnames and origins (`fqdn` `dns_rfc1035_label` `hostname_rfc952` `hostname_po
 `udp6_addr` `udp_addr` `ip4_addr` `ip6_addr` `ip_addr`, literal IPs only), ISO code sets (`iso3166_1_alpha2` `iso3166_2`
 `iso3166_1_alpha2_eu` `iso3166_1_alpha3` `iso3166_1_alpha3_eu` `iso3166_1_alpha_numeric`
 `iso3166_1_alpha_numeric_eu` `iso4217` `iso4217_numeric`), `bcp47_language_tag` `bcp47_strict_language_tag`,
-`bic_iso_9362_2014` `bic`, `credit_card` `luhn_checksum`, `cve` `ssn` `ein` `cron`. All pure, no
+`bic_iso_9362_2014` `bic`, `credit_card` `luhn_checksum`, `cve` `ssn` `ein` `cron`, `hostname_label`. All pure, no
 allocation, never a panic.
 
 ## Semantics (pydantic / JSON Schema alignment)

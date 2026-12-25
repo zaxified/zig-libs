@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! zstd — Zstandard (RFC 8878) compressor for every level, 1-22 and the
-//! negative ("fast") levels, byte-identical to libzstd 1.5.7, and a decoder
+//! negative ("fast") levels, byte-identical to libzstd 1.6.0, and a decoder
 //! ported from libzstd's, one-shot and streaming.
 //!
 //! The compressor is a port of every libzstd strategy — `fast`, `dfast`,
@@ -10,7 +10,7 @@
 //! matching (which libzstd switches on at level 22 for inputs over 64 MB,
 //! and at any level as the option `Advanced.long_distance_matching`),
 //! and the Huffman and FSE encoders. For the same input and level it emits exactly the bytes
-//! `ZSTD_compress2()` from libzstd v1.5.7 does (one-shot, content size in the
+//! `ZSTD_compress2()` from libzstd v1.6.0 does (one-shot, content size in the
 //! header, checksum optional) — that equality is what the tests pin, not
 //! merely round-trips.
 //!
@@ -65,13 +65,13 @@ pub const dict_builder = @import("dict_builder.zig");
 pub const seekable = @import("seekable.zig");
 
 pub const meta = .{
-    .doc = "Zstandard (RFC 8878) compressor, levels 1-22 and negative levels — byte-identical to libzstd 1.5.7 `ZSTD_compress2` and `ZSTD_compressStream2`, with libzstd's advanced parameters (magicless frames, explicit window/strategy, splitters, block size, long-distance matching as `--long`, targetCBlockSize superblocks), the sequence-level API (compressSequences, generateSequences, a block-level sequence producer) and reusable contexts in one workspace of exactly estimated size, caller-provided if wanted — and a decoder ported from libzstd's, one-shot and streaming (`ZSTD_decompressStream`, a `std.Io.Reader`), checksums, concatenated and skippable frames, frame queries",
+    .doc = "Zstandard (RFC 8878) compressor, levels 1-22 and negative levels — byte-identical to libzstd 1.6.0 `ZSTD_compress2` and `ZSTD_compressStream2`, with libzstd's advanced parameters (magicless frames, explicit window/strategy, splitters, block size, long-distance matching as `--long`, targetCBlockSize superblocks), the sequence-level API (compressSequences, generateSequences, a block-level sequence producer) and reusable contexts in one workspace of exactly estimated size, caller-provided if wanted — and a decoder ported from libzstd's, one-shot and streaming (`ZSTD_decompressStream`, a `std.Io.Reader`), checksums, concatenated and skippable frames, frame queries",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .codec,
     .concurrency = .reentrant,
-    .model_after = "libzstd 1.5.7 (facebook/zstd), every strategy fast..btultra2; output checked byte-for-byte against it",
+    .model_after = "libzstd 1.6.0 (facebook/zstd), every strategy fast..btultra2; output checked byte-for-byte against it",
     .deps = .{},
 };
 
@@ -238,9 +238,9 @@ pub fn adjustCParams(cp: CParams, src_size: ?u64, dict_size: u64) CParams {
 /// `ZSTD_VERSION_NUMBER` / `ZSTD_versionNumber()`: the libzstd release whose
 /// output this module reproduces, as major * 100 * 100 + minor * 100 +
 /// release.
-pub const version_number: u32 = 10507;
+pub const version_number: u32 = 10600;
 /// `ZSTD_VERSION_STRING` / `ZSTD_versionString()`.
-pub const version_string = "1.5.7";
+pub const version_string = "1.6.0";
 
 /// Worst-case compressed size of `src_size` bytes (`ZSTD_compressBound`).
 pub fn compressBound(src_size: usize) usize {
@@ -766,6 +766,7 @@ test {
     _ = @import("zdict.zig");
     _ = @import("dict_golden_test.zig");
     _ = @import("sweep_enc_test.zig");
+    _ = @import("upstream160_test.zig");
 }
 
 /// Decode with std. std's own checksum verification is a TODO panic in the
@@ -877,7 +878,7 @@ test "a destination below the bound: libzstd's frame, or DstSizeTooSmall where l
     try std.testing.expectError(error.DstSizeTooSmall, c.compressUsingDict(buf[0..17], "hello", "", 3));
 }
 
-test "version: libzstd 1.5.7" {
-    try std.testing.expectEqual(@as(u32, 10507), version_number);
-    try std.testing.expectEqualStrings("1.5.7", version_string);
+test "version: libzstd 1.6.0" {
+    try std.testing.expectEqual(@as(u32, 10600), version_number);
+    try std.testing.expectEqualStrings("1.6.0", version_string);
 }

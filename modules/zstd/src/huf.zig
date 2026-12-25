@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! Huffman literal encoder (port of libzstd lib/compress/huf_compress.c, v1.5.7).
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! Huffman literal encoder (port of libzstd lib/compress/huf_compress.c, v1.6.0).
 //!
 //! `readCTable` is `HUF_readCTable`, for a dictionary's table. The
 //! "optimal depth" table-log search libzstd enables from `btultra` up is

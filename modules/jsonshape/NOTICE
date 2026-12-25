@@ -3,7 +3,7 @@ jsonshape — third-party attribution
 
 src/testdata/cts.json is the JSONPath Compliance Test Suite, unmodified, from
 https://github.com/jsonpath-standard/jsonpath-compliance-test-suite
-commit 20ebdcce5008c8a777ee9c80ad853ecf606950b5 (test data only; it is compiled
+commit 9c3681e0822c4ac3c806c5c9b07c3737bc7d82be (test data only; it is compiled
 into this module's test binary, never into a consumer's program).
 The recipe is in tools/README.md.
 

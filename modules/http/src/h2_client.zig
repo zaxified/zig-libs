@@ -1191,12 +1191,19 @@ fn statusOf(list: hpack.HeaderList) ?u16 {
 
 /// Are the regular (non-pseudo) fields of a decoded response block ones HTTP
 /// can carry? RFC 9113 §8.2.1: a lowercase token name and a value without
-/// CR, LF or NUL; the same rule `Client`'s h2 glue applies to a head.
+/// CR, LF or NUL; the same rule `Client`'s h2 glue applies to a head. And
+/// `content-length` is digits, the same on every line (§8.1.1).
 fn fieldsValid(list: hpack.HeaderList) bool {
+    var content_length: ?u64 = null;
     for (list.fields) |f| {
         if (f.name.len != 0 and f.name[0] == ':') continue;
         if (!h1.isToken(f.name) or !h1.isValidFieldValue(f.value)) return false;
         for (f.name) |b| if (std.ascii.isUpper(b)) return false;
+        if (std.mem.eql(u8, f.name, "content-length")) {
+            const n = h1.parseContentLengthStrict(f.value) catch return false;
+            if (content_length) |prev| if (prev != n) return false;
+            content_length = n;
+        }
     }
     return true;
 }
@@ -3209,4 +3216,43 @@ test "stall limit: a frame on the stream that carries no body octet (an empty DA
     try testing.expectEqualStrings("A", r.a.body[0..r.a.len]);
     try r.data(r.sid_b, "B", true);
     try awaitTrue(r.io, &r.b.done);
+}
+
+test "h2 client: differing or unparsable content-length lines make the response malformed" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { a: []const u8, b: ?[]const u8, ok: bool }{
+        .{ .a = "4", .b = "5", .ok = false },
+        .{ .a = "+4", .b = null, .ok = false },
+        .{ .a = "4, 4", .b = null, .ok = false },
+        .{ .a = "x", .b = "4", .ok = false },
+        .{ .a = "4", .b = "4", .ok = true },
+        .{ .a = "4", .b = null, .ok = true },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case {s} {?s}\n", .{ c.a, c.b });
+        var in: Reader = .fixed("");
+        var out_buf: [8192]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var s: Session = try .init(gpa, &in, &out, .{});
+        defer s.deinit();
+        const sid = try s.request(.get, "/", .{ .authority = "t" });
+        var srv: ScriptedServer = try .init(out.buffered());
+        defer srv.deinit();
+        const fields = [_]hpack.Field{
+            .{ .name = ":status", .value = "200" },
+            .{ .name = "content-length", .value = c.a },
+            .{ .name = "content-length", .value = c.b orelse "" },
+        };
+        try srv.conn.sendHeaders(&srv.wire, sid, fields[0..if (c.b == null) 2 else 3], false);
+        try srv.conn.sendData(&srv.wire, sid, "body", true);
+        in = .fixed(srv.wire.items);
+        try s.pump();
+        if (c.ok) {
+            var res = try s.awaitResponse(sid);
+            defer res.deinit(gpa);
+            try testing.expectEqualStrings("body", res.body);
+        } else {
+            try testing.expectError(error.MalformedResponse, s.awaitHead(sid));
+        }
+    }
 }

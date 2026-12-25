@@ -45,5 +45,11 @@ const std = @import("std");
 /// residue, red on `-Doptimize=ReleaseFast -Dcpu=x86_64` since the 11-26 probe
 /// sweep added the case — no CI lane runs that combination), so 12 KiB.
 /// `stackprobe_test.zig` measures both in ReleaseFast.
+///
+/// On AES hardware a build for size leaves more than the 512 B of the other
+/// builds (Zig 0.17.1, 2026-12-24; deepest octet below the burn's top without any
+/// burn): x86_64 Small 480, arm64 (Cortex-A72) Small 956, arm64 Fast 272, in
+/// `Aes192DecryptCtx.init` and its `initInto`. So a build for size clears 1.5
+/// KiB, 1.6 times the deepest.
 pub const schedule_burn = if (@import("aesct").soft_backend and
-    std.options.side_channels_mitigations != .none) 12 * 1024 else 512;
+    std.options.side_channels_mitigations != .none) 12 * 1024 else if (@import("builtin").mode == .small) 1536 else 512;

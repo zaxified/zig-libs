@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.5.7 -- see ../NOTICE)
-//! Block pre-splitting (port of libzstd lib/compress/zstd_preSplit.c, v1.5.7).
+// SPDX-License-Identifier: BSD-3-Clause AND MIT (port of libzstd 1.6.0 -- see ../NOTICE)
+//! Block pre-splitting (port of libzstd lib/compress/zstd_preSplit.c, v1.6.0).
 //!
 //! Before a full 128 KB block is compressed, libzstd may cut it where the byte
 //! statistics change. Since 1.5.7 this runs for every strategy once the frame

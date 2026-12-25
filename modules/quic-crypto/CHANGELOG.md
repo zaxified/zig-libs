@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: ReleaseSmall (x86_64 and arm64) left header-protection key octets below the clearing of `HeaderKey.mask` (up to 1328 octets reached, 256 or 512 cleared); such builds now clear 1 KiB (AES) and 2 KiB (ChaCha20). Other builds are unchanged.
 - **2026-12-23** — **Performance:** `Protection.Keyed.seal` / `open` (and so `PacketKey.seal` / `open`) clear less stack behind each
   packet: 2 KiB on x86_64 and 3 KiB on arm64 instead of 4 KiB, with AES in hardware. The old number was a margin nobody had
   measured. The deepest octets these frames leave are 1247 and 1788 (`burn.zig` has the table by target and build mode), so the
