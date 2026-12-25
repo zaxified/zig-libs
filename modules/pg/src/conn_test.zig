@@ -4324,3 +4324,14 @@ test "startup: libpq's desync guard after AuthenticationOk, as on a query" {
     // A short type of 30001 bytes: libpq's "lost synchronization".
     try expectRefused(&.{&.{ .startup, .{ .send = ok ++ comptime paramStatusOfLen(30001) ++ rest } }}, "host=127.0.0.1 port={d} sslmode=disable", error.ProtocolViolation);
 }
+
+test "a canceled connect stops at the name lookup: no further host, no attempt" {
+    const Body = struct {
+        fn run() !void {
+            var d: conn.Diagnostic = .{};
+            try testing.expectError(error.Canceled, connectTo(testing.io, "host=localhost,localhost port=1 sslmode=disable", &d));
+            try testing.expectEqual(0, d.attemptList().len);
+        }
+    };
+    try testkit.cancel.inCanceledTask(Body.run, .{});
+}
