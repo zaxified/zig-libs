@@ -773,6 +773,8 @@ pub const SheetReader = struct {
     failure: Error,
     /// The row after the last one.
     next_row: u32,
+    /// The columns `<cols>` hides, for `columnHidden`.
+    hidden_columns: std.StaticBitSet(cell.max_columns),
     cells: std.ArrayList(ReadCell),
     text: RowText,
     keep: Keep,
@@ -790,6 +792,7 @@ pub const SheetReader = struct {
         s.state = .rows;
         s.failure = undefined;
         s.next_row = 0;
+        s.hidden_columns = .empty;
         s.cells = .empty;
         s.text = .{ .gpa = r.gpa, .max_text = o.max_text, .max_bytes = o.max_row_bytes };
         s.keep = .init(r.gpa, o.max_link_bytes, .max_link_bytes);
@@ -799,7 +802,9 @@ pub const SheetReader = struct {
         if (!s.part.is((try s.part.root()).name, "worksheet")) return error.NotAWorksheet;
         while (try s.part.child()) |e| {
             if (s.part.is(e.name, "sheetData")) return;
-            try s.readOther(e);
+            // Only here: the format puts it in front of the rows, and what
+            // came later would be of no use to a caller that has read them.
+            if (s.part.is(e.name, "cols")) try s.readCols() else try s.readOther(e);
         }
         try s.end();
     }
@@ -809,6 +814,13 @@ pub const SheetReader = struct {
         s.cells.deinit(s.book.gpa);
         s.text.deinit();
         s.keep.arena.deinit();
+    }
+
+    /// Is the column hidden, `col` counted from 0? A hidden column's cells are
+    /// given like any other's. Known from `openSheet` on: the format names the
+    /// columns before the rows.
+    pub fn columnHidden(s: *const SheetReader, col: u32) bool {
+        return col < cell.max_columns and s.hidden_columns.isSet(col);
     }
 
     pub fn close(s: *SheetReader) void {
@@ -1078,6 +1090,21 @@ pub const SheetReader = struct {
     }
 
     /// A child of the sheet's root that is not its rows.
+    /// `<col min max hidden>`, `min` and `max` counted from 1. Ranges may
+    /// overlap and may run past the last column; one that names no column is
+    /// passed over. A bit each, so a range costs the same however wide it is.
+    fn readCols(s: *SheetReader) Error!void {
+        const p = &s.part;
+        while (try p.child()) |c| : (try p.skip()) {
+            if (!p.is(c.name, "col")) continue;
+            if (!(parts.parseBool(c.attr("", "hidden") orelse "") orelse false)) continue;
+            const min = parts.parseUnsigned(u32, c.attr("", "min") orelse "") orelse continue;
+            const max = parts.parseUnsigned(u32, c.attr("", "max") orelse "") orelse continue;
+            if (min == 0 or min > max or min > cell.max_columns) continue;
+            s.hidden_columns.setRangeValue(.{ .start = min - 1, .end = @min(max, cell.max_columns) }, true);
+        }
+    }
+
     fn readOther(s: *SheetReader, e: xml.reader.ElementStart) Error!void {
         const p = &s.part;
         const gpa = s.keep.arena.allocator();

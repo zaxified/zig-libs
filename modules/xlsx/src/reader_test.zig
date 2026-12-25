@@ -243,6 +243,38 @@ test "places: rows and cells without a reference, out of order, twice" {
     , &.{workbook});
 }
 
+test "hidden columns: ranges that overlap, run past the sheet, or name nothing" {
+    const gpa = testing.allocator;
+    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, .{
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"" ++ main_ns ++ "\"><cols>" ++
+            "<col min=\"2\" max=\"3\" hidden=\"1\"/><col min=\"3\" max=\"5\" hidden=\"true\"/>" ++
+            "<col min=\"8\" max=\"8\" width=\"3\"/><col min=\"9\" max=\"9\" hidden=\"0\"/>" ++
+            "<col min=\"10\" hidden=\"1\"/><col max=\"11\" hidden=\"1\"/><col min=\"0\" max=\"12\" hidden=\"1\"/>" ++
+            "<col min=\"14\" max=\"13\" hidden=\"1\"/><col min=\"16385\" max=\"16390\" hidden=\"1\"/>" ++
+            "<other min=\"15\" max=\"15\" hidden=\"1\"/><col min=\"16000\" max=\"4294967295000\" hidden=\"1\"/>" ++
+            "</cols><sheetData><row><c><v>1</v></c><c><v>2</v></c></row></sheetData>" ++
+            "<cols><col min=\"1\" max=\"1\" hidden=\"1\"/></cols></worksheet>",
+    } });
+    defer gpa.free(file);
+    const source: xlsx.MemorySource = .{ .bytes = file };
+    var book = try xlsx.Reader.init(gpa, source.source(), .{});
+    defer book.deinit();
+    const s = try book.openSheet(0);
+    defer s.close();
+    // Known before the first row, and the cells of a hidden column are given.
+    var got: [20]bool = undefined;
+    for (&got, 0..) |*g, col| g.* = s.columnHidden(@intCast(col));
+    for (got, 0..) |g, col| try testing.expectEqual(col >= 1 and col <= 4, g);
+    try testing.expect(!s.columnHidden(15998));
+    try testing.expect(s.columnHidden(15999) and s.columnHidden(16383));
+    try testing.expect(!s.columnHidden(16384) and !s.columnHidden(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(usize, 2), (try s.next()).?.cells.len);
+    try s.finish();
+    // What stands behind the rows changes nothing.
+    try testing.expect(!s.columnHidden(0));
+}
+
 test "a cell that is in another row than its row" {
     const cases = [_]struct { []const u8, u32, u32 }{
         .{ "<row r=\"7\"><c r=\"A7\"/><c r=\"C9\"/></row>", 6, 2 },

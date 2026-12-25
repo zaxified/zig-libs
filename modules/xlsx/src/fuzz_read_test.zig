@@ -312,7 +312,9 @@ const Element = struct {
 const refs = "A1 B1 C1 A2 B7 AA3 XFD1 $C$3";
 const ranges = "A1 A1:B2 C3:A1 $B$2:$C$9 A1:XFD1048576";
 const elements = [_]Element{
-    .{ .name = "worksheet", .children = "sheetPr dimension sheetData sheetData sheetData mergeCells hyperlinks autoFilter" },
+    .{ .name = "worksheet", .children = "sheetPr dimension cols sheetData sheetData sheetData mergeCells hyperlinks autoFilter" },
+    .{ .name = "cols", .children = "col col col" },
+    .{ .name = "col", .attributes = &.{ .{ "min", "0 1 2 3 16384 99999999999 -1" }, .{ "max", "0 1 3 16384 16385 4294967295 x" }, .{ "hidden", "1 0 true maybe" } } },
     .{ .name = "sheetData", .children = "row row row row" },
     .{ .name = "row", .children = "c c c c c", .attributes = &.{ .{ "r", "1 2 3 3 7 100" }, .{ "hidden", "1 0 true" }, .{ "outlineLevel", "0 1 7 8" } } },
     .{ .name = "c", .children = "v v v f is", .attributes = &.{ .{ "r", refs }, .{ "s", "0 1 2 3 4" }, .{ "t", "s str b n e d inlineStr" } } },
@@ -464,6 +466,9 @@ fn readAll(gpa: Allocator, src: anytype, file: []const u8, bytes_for_each: usize
         };
         defer s.close();
         try testing.expectEqual(xlsx.SheetKind.worksheet, info.kind);
+        for ([_]u32{ 0, 1, 16383, 16384, std.math.maxInt(u32) }) |col| {
+            if (s.columnHidden(col)) hit("hidden column");
+        }
         var position = s.position();
         // Sometimes leave it before the end, or pass over the rest.
         var left = if (chance(src, 8)) src.index(4) else std.math.maxInt(usize);
