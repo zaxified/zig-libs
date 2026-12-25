@@ -456,12 +456,28 @@ pub const Pool = struct {
 
     /// The response trailer section once the body is complete, else null;
     /// borrowed until `finish`.
+    ///
+    /// Only while no other task sends on the stream; else `trailersOwned`.
     pub fn trailers(p: *Pool, call: *const Call) ?hpack.HeaderList {
         _ = p;
         const shared = call.shared;
         shared.sync.lock();
         defer shared.sync.unlock();
         return shared.hs.session.trailers(call.sid);
+    }
+
+    /// `trailers`, in a copy of the caller's (`deinit(gpa)`): for one that has
+    /// another task send on the stream, whose failure frees what is borrowed.
+    /// `error.UnknownStream` when it already did.
+    pub fn trailersOwned(p: *Pool, call: *const Call, gpa: Allocator) Error!?hpack.HeaderList {
+        _ = p;
+        const shared = call.shared;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        const s = &shared.hs.session;
+        if (!s.streams.contains(call.sid)) return error.UnknownStream;
+        const list = s.trailers(call.sid) orelse return null;
+        return try dupeFields(gpa, list.fields);
     }
 
     /// End `call`: a stream finished both ways is released, any other reset
@@ -1001,6 +1017,7 @@ test "h2_upstream: a streamed call sends its body in pieces and reads the respon
     }
     try testing.expectEqual(@as(usize, 40 * 4096), total);
     try testing.expectEqual(@as(?hpack.HeaderList, null), pool.trailers(&call));
+    try testing.expectEqual(@as(?hpack.HeaderList, null), try pool.trailersOwned(&call, gpa));
     finished = true;
     pool.finish(call);
     try testing.expectEqual(@as(usize, 1), pool.liveSessionCount());
@@ -1009,6 +1026,9 @@ test "h2_upstream: a streamed call sends its body in pieces and reads the respon
     // drained, and the connection lives on.
     const call2 = try pool.begin(be, .{ .method = .get, .path = "/hello", .authority = "backend" });
     _ = try pool.awaitHead(&call2);
+    // The stream is lost while the call lives, as when a task beside fails to send.
+    pool.cancelTunnel(&call2);
+    try testing.expectError(error.UnknownStream, pool.trailersOwned(&call2, gpa));
     pool.finish(call2);
     var res = try pool.roundtrip(be, .{ .method = .get, .path = "/hello", .authority = "backend" });
     defer res.deinit(gpa);

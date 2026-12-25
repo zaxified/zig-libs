@@ -587,13 +587,16 @@ pub const ProxyHandler = struct {
         const at_hand = bodyAtHand(&res);
         try self.finishResponse(rw, req, res.status, res.header("via"), res.reader(), at_hand, &via_buf, beside);
         // The end of the connection is the end of such a body; here it may be
-        // the one that `BodyUpload` made when the client failed.
-        if (body != .none and res.conn.body == .until_close and upload.result.load(.acquire) == .failed)
-            return error.ProxyBackendStreamAborted;
-        names = res.head.iterate();
-        while (names.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "trailer")) {
-            var it = std.mem.tokenizeAny(u8, f.value, ", \t");
-            while (it.next()) |name| if (res.trailer(name)) |v| rw.setTrailer(name, v) catch {};
+        // one that `BodyUpload` made, when the client failed or time ran out.
+        if (body != .none and res.conn.body == .until_close) switch (upload.result.load(.acquire)) {
+            .failed, .timed_out => return error.ProxyBackendStreamAborted,
+            else => {},
+        };
+        // Lines that the client had no room for: `Client.Options.max_head_bytes`.
+        if (res.trailersTruncated() and rw.trailersSupported()) return self.relayFailed(rw, req, beside);
+        return switch (res.conn.body) {
+            .chunked => |*b| if (b.state == .done) self.relayTrailers(rw, req, c.gpa, b.iterateTrailers(), beside),
+            else => self.relayTrailers(rw, req, c.gpa, Announced{ .res = &res, .fields = res.head.iterate() }, beside),
         };
     }
 
@@ -688,6 +691,22 @@ pub const ProxyHandler = struct {
         // backend head buffer they pointed into; `setHeader` copies those
         // bytes now, and the body is likewise in the writer's own buffer or
         // already framed onto the wire. The serving loop ends the response.
+    }
+
+    /// End the response with the trailers of the backend, whether it announced
+    /// them or not, each as often as it comes (Go copies `res.Trailer`, the ones
+    /// nobody announced with `http.TrailerPrefix`). Left out are fields that no
+    /// trailer section may have, and all of them where the response has none:
+    /// with a `Content-Length`, without a body, to an HTTP/1.0 client. Any other
+    /// that cannot go on breaks the response off, as the client could not tell.
+    fn relayTrailers(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, gpa: std.mem.Allocator, fields: anytype, upload: ?*BodyUpload) anyerror!void {
+        if (!rw.trailersSupported()) return;
+        var list: std.ArrayList(http.Header) = .empty;
+        defer list.deinit(gpa);
+        var it = fields;
+        while (it.next()) |f| try list.append(gpa, .{ .name = f.name, .value = f.value });
+        if (list.items.len == 0) return;
+        rw.endWithTrailers(list.items) catch return self.relayFailed(rw, req, upload);
     }
 
     /// Forward to an HTTP/2 (h2/h2c) backend through the shared
@@ -821,18 +840,18 @@ pub const ProxyHandler = struct {
         if (accepted) return self.relayTunnel(rw, req, pool, &call, head.header("via"), if (accept) |*a| a else null, &via_buf);
         // Response trailers (RFC 9113 §8.1), as Go's `ReverseProxy`: the
         // names the backend announced in `Trailer` are declared before the
-        // body, so the response goes out chunked with the section after it,
-        // and their values are set when the body ends (`H2Body`), with those
-        // of fields it did not announce. A field a trailer section must never
-        // carry, or one the writer cannot take (HEAD, no body, a declared
-        // length), is dropped.
+        // body, so the response goes out chunked with the section after it.
+        // The fields follow when the body has ended, announced or not
+        // (`relayTrailers`).
         for (fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
         }
         // The body streams too: read off the stream as the client takes it.
-        var answer: H2Body = .{ .pool = pool, .call = &call, .rw = rw, .cap = cap };
+        var answer: H2Body = .{ .pool = pool, .call = &call, .cap = cap };
         answer.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &answer.buf, .seek = 0, .end = 0 };
-        return self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, pool.bodyAtHand(&call), &via_buf, up);
+        defer if (answer.trailers) |*list| list.deinit(pool.gpa);
+        try self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, pool.bodyAtHand(&call), &via_buf, up);
+        if (answer.trailers) |list| try self.relayTrailers(rw, req, pool.gpa, FieldIter{ .fields = list.fields }, up);
     }
 
     /// The backend took the extended CONNECT: accept the client's WebSocket, 101
@@ -924,14 +943,14 @@ pub const ProxyHandler = struct {
 
     /// The response body of an h2 `Call`, read as it arrives; past `cap`
     /// octets the read fails (the relay ends the response, or answers 502
-    /// while nothing is on the wire). At its end the trailer values go on
-    /// the response.
+    /// while nothing is on the wire). At its end `trailers` is there.
     const H2Body = struct {
         pool: *h2_upstream.Pool,
         call: *const h2_upstream.Call,
-        rw: *Server.ResponseWriter,
         cap: usize,
         got: usize = 0,
+        /// A copy (`pool.gpa`): the upload beside may lose the stream.
+        trailers: ?hpack.HeaderList = null,
         buf: [8 * 1024]u8 = undefined,
         reader: std.Io.Reader = undefined,
 
@@ -941,9 +960,7 @@ pub const ProxyHandler = struct {
             if (dest.len == 0) return 0;
             const n = b.pool.readBody(b.call, dest) catch return error.ReadFailed;
             if (n == 0) {
-                if (b.pool.trailers(b.call)) |tl| {
-                    for (tl.fields) |f| b.rw.setUnannouncedTrailer(f.name, f.value) catch {};
-                }
+                if (b.trailers == null) b.trailers = b.pool.trailersOwned(b.call, b.pool.gpa) catch return error.ReadFailed;
                 return error.EndOfStream;
             }
             b.got += n;
@@ -1456,8 +1473,27 @@ fn bodyAtHand(res: *Client.Response) bool {
     };
 }
 
+/// The trailers that a response over another protocol than HTTP/1.1 announced: a
+/// `Client.Response` answers for one name, with its first value.
+const Announced = struct {
+    res: *const Client.Response,
+    fields: h1.HeaderIterator,
+    names: std.mem.TokenIterator(u8, .any) = .{ .buffer = "", .delimiter = ", \t", .index = 0 },
+
+    fn next(it: *Announced) ?h1.HeaderEntry {
+        while (true) {
+            if (it.names.next()) |name| {
+                if (it.res.trailer(name)) |value| return .{ .name = name, .value = value };
+            } else {
+                const f = it.fields.next() orelse return null;
+                if (std.ascii.eqlIgnoreCase(f.name, "trailer")) it.names = std.mem.tokenizeAny(u8, f.value, ", \t");
+            }
+        }
+    }
+};
+
 /// Announce what a backend announced in one `Trailer` line; a name that cannot be
-/// a trailer of this response is left out.
+/// a trailer of this response, or one too many, is not announced.
 fn declareTrailers(rw: *Server.ResponseWriter, names: []const u8) void {
     var it = std.mem.tokenizeAny(u8, names, ", \t");
     while (it.next()) |name| rw.declareTrailer(name) catch {};
@@ -3617,6 +3653,7 @@ const RawH2Server = struct {
     listener: *net.Server,
     gpa: std.mem.Allocator,
     reply: []const hpack.Field,
+    trailers: []const hpack.Field = &.{},
     /// Interim responses before it, `:status` included.
     interims: []const []const hpack.Field = &.{},
     accepted: std.atomic.Value(bool) = .init(false),
@@ -3665,7 +3702,8 @@ const RawH2Server = struct {
                         for (b.reply, 0..) |f, i| fields[i + 1] = f;
                         for (b.interims) |list| try conn.sendHeaders(&wire, hd.stream_id, list, false);
                         try conn.sendHeaders(&wire, hd.stream_id, fields[0 .. b.reply.len + 1], false);
-                        try conn.sendData(&wire, hd.stream_id, "ok", true);
+                        try conn.sendData(&wire, hd.stream_id, "ok", b.trailers.len == 0);
+                        if (b.trailers.len != 0) try conn.sendHeaders(&wire, hd.stream_id, b.trailers, true);
                         answered = true;
                     },
                     else => {},
@@ -3842,6 +3880,7 @@ fn plainH2Dial(ctx: ?*anyopaque, backend: h2_upstream.Backend) Client.Error!*Cli
 const H2Hop = struct {
     wire: []const u8,
     reply: []const hpack.Field = &.{},
+    trailers: []const hpack.Field = &.{},
     interims: []const []const hpack.Field = &.{},
     protocol: UpstreamProtocol = .h2c,
     rewrite: ?Rewrite = null,
@@ -3859,7 +3898,7 @@ fn h2Hop(out: *HopOut, h: H2Hop) !void {
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("h2 backend listen failed ({t})", .{err});
     defer listener.deinit(io);
-    var backend: RawH2Server = .{ .io = io, .listener = &listener, .gpa = gpa, .reply = h.reply, .interims = h.interims };
+    var backend: RawH2Server = .{ .io = io, .listener = &listener, .gpa = gpa, .reply = h.reply, .trailers = h.trailers, .interims = h.interims };
     const bt = try std.Thread.spawn(.{}, RawH2Server.run, .{&backend});
     var proxy_client = Client.init(io, gpa, .{});
     defer proxy_client.deinit();
@@ -4621,7 +4660,7 @@ fn turnsHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void 
         try rw.writer().print("[{s}]", .{w.buffered()});
         try rw.flush();
     }
-    try rw.setUnannouncedTrailer("grpc-status", "7");
+    try rw.endWithTrailers(&.{.{ .name = "grpc-status", .value = "7" }});
 }
 
 test "proxy: a client that waits for an answer to each piece it sends gets it, over either version on either side" {
@@ -4688,12 +4727,11 @@ test "proxy: a client that waits for an answer to each piece it sends gets it, o
         try pool.sendBody(&call, "", true);
         var rest: [8]u8 = undefined;
         try testing.expectEqual(@as(usize, 0), try pool.readBody(&call, &rest));
-        if (backend == .h2c) {
-            const fields = pool.trailers(&call).?.fields;
-            try testing.expectEqual(@as(usize, 1), fields.len);
-            try testing.expectEqualStrings("grpc-status", fields[0].name);
-            try testing.expectEqualStrings("7", fields[0].value);
-        }
+        var trailers = (try pool.trailersOwned(&call, gpa)).?;
+        defer trailers.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), trailers.fields.len);
+        try testing.expectEqualStrings("grpc-status", trailers.fields[0].name);
+        try testing.expectEqualStrings("7", trailers.fields[0].value);
     }
 }
 
@@ -5013,6 +5051,61 @@ test "proxy: a coded request body goes on as it came, also where the server deco
     try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
     try testing.expect(std.mem.find(u8, out.seenBytes(), "Content-Encoding: gzip") != null);
     try testing.expect(std.mem.endsWith(u8, out.seenBytes(), "\r\n\r\nCODED"));
+}
+
+const many_trailers = [_]hpack.Field{
+    .{ .name = "x-warning", .value = "one" },
+    .{ .name = "x-warning", .value = "two" },
+} ++ @as([Server.max_response_trailers]hpack.Field, @splat(.{ .name = "x-more", .value = "v" })) ++ [_]hpack.Field{
+    .{ .name = "grpc-status", .value = "3" },
+    .{ .name = "grpc-status-details-bin", .value = &@as([Server.header_copy_bytes + 1000]u8, @splat('d')) },
+};
+
+const many_trailer_lines = blk: {
+    var lines: []const u8 = "";
+    for (many_trailers) |f| lines = lines ++ f.name ++ ": " ++ f.value ++ "\r\n";
+    break :blk lines[0..lines.len].*;
+};
+
+test "proxy: all trailers of a backend go on in their order, announced or not, however many and long, or the response breaks off" {
+    const get = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    const end = "\r\n2\r\nok\r\n0\r\n" ++ many_trailer_lines ++ "\r\n";
+    {
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = get, .trailers = &many_trailers });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.endsWith(u8, out.rec.raw, end));
+    }
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status\r\n\r\n2\r\nok\r\n0\r\n";
+    {
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = get, .reply = chunked ++ many_trailer_lines ++ "Content-Length: 1\r\n\r\n" });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.find(u8, out.rec.raw, "\r\nTrailer: grpc-status\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, out.rec.raw, end));
+    }
+    { // More than the client of the backend keeps: no end, so nobody takes it for whole.
+        const line = "x-long: " ++ @as([20_000]u8, @splat('l')) ++ "\r\n";
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = get, .reply = chunked ++ "grpc-status: 3\r\n" ++ line ++ "\r\n" });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.find(u8, out.rec.raw, "ok") != null);
+        try testing.expect(!std.mem.endsWith(u8, out.rec.raw, "\r\n\r\n"));
+        try testing.expect(std.mem.find(u8, out.rec.raw, "grpc-status: 3") == null);
+    }
+    { // A value that may not go on, with nothing sent yet and behind the head.
+        const reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ngrpc-status: 3\r\nx-bad: \x01\r\n\r\n";
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = get, .reply = reply });
+        defer out.rec.deinit();
+        try testing.expect(std.mem.find(u8, out.rec.raw, "0\r\n\r\n") == null);
+        try testing.expect(std.mem.find(u8, out.rec.raw, "grpc-status") == null);
+    }
+    // No trailer section: as before, and as Go does.
+    var out: HopOut = .{};
+    try h2Hop(&out, .{ .wire = get, .reply = &.{.{ .name = "content-length", .value = "2" }}, .trailers = &many_trailers });
+    defer out.rec.deinit();
+    try testing.expect(std.mem.endsWith(u8, out.rec.raw, "\r\n\r\nok"));
 }
 
 /// An HTTP/2 backend that opens its windows wide and reads nothing behind the head

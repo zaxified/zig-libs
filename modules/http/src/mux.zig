@@ -2184,7 +2184,9 @@ pub fn Mux(comptime Session: type) type {
         /// unbounded growth. (Its companion `max_staged_head` went away with the
         /// staged head itself -- the response head now crosses as fields, bounded by
         /// `ResponseWriter`'s own `max_response_headers`.)
-        const max_staged_line = 4096;
+        const max_staged_line: usize = 4096;
+        /// A trailer may be one another server sent (`ResponseWriter.endWithTrailers`).
+        const max_trailer_line: usize = 64 * 1024;
 
         /// Re-frames the HTTP/1.1 response `ResponseWriter` produces into HTTP/2
         /// frames **while it is being produced** — a `std.Io.Writer` the response
@@ -2548,7 +2550,7 @@ pub fn Mux(comptime Session: type) type {
 
             fn appendLine(f: *Framer, bytes: []const u8) Writer.Error!void {
                 f.line.appendSlice(f.arena, bytes) catch return f.die(.close);
-                if (f.line.items.len > max_staged_line) return f.die(.close);
+                if (f.line.items.len > (if (f.cstate == .trailer) max_trailer_line else max_staged_line)) return f.die(.close);
             }
 
             /// Body octets, framing already stripped: everything above `hold_cap`

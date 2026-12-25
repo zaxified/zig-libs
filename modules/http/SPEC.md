@@ -79,7 +79,7 @@ shared across both forward paths; both paths stream bodies (the h2 one bounded b
 tasks of one upstream connection drive its session together (`h2_client.Session.Sync`, Go's `ClientConn`
 shape: whichever task waits for the backend reads the socket for all, with the session lock released), so
 streams on one connection are collected in parallel across OS threads. h2 flow control is exercised
-end-to-end (WINDOW_UPDATE past the initial window); an h2 upstream's announced response trailers are
+end-to-end (WINDOW_UPDATE past the initial window); an h2 upstream's response trailers are
 relayed to the client. **Client buffer pool (`bufpool.BufferPool`):** an optional bounded, shared,
 thread-safe slab pool wired via `Client.Options.buffer_pool`, backing h2 upstream dial buffers so a
 gateway that churns h2 connections reuses `O(peak)` slabs instead of allocating one per dial (h1's
@@ -369,8 +369,10 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   there is none (one write for the ordinary answer); a backend that fails behind it breaks the response off, over HTTP/1.1
   by the closed connection inside the chunked body, over HTTP/2 and HTTP/3 by a reset stream.
   Nothing is retried once a head went out with a body to follow. Trailers of a request are dropped, as by Go and nginx.
-  Trailers of an answer go on, from an HTTP/2 backend also those it did not announce (gRPC's `grpc-status`), where the
-  client's response has a trailer section. `TE: trailers` goes on to an HTTP/2 backend (as in Go), and the length of a known
+  Trailers of an answer go on, announced or not (gRPC's `grpc-status`), where the client's response has a trailer section:
+  all of them in order, a repeated name with every value, as Go relays `res.Trailer`. `ResponseWriter.endWithTrailers`
+  writes them past the table and the 4 KiB store of `setTrailer`, and one that cannot go on breaks the answer off, as
+  nothing else would tell the client. `TE: trailers` goes on to an HTTP/2 backend (as in Go), and the length of a known
   body as `content-length`, `0` for a POST, PUT or PATCH without one.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
