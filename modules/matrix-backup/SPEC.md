@@ -69,6 +69,9 @@ Base64 is read with and without padding, written without (the export file: with)
 
 `scripts/modtest matrix-backup`. Round trips with every change refused (`src/backup_test.zig`), the replay, two fuzz harnesses (`MATRIX_BACKUP_FUZZ=<runs>`), the dead-stack probe (ReleaseFast), ctgrind (`scripts/checks/ctgrind.sh matrix-backup`: 0 contexts for the recovery key, secret storage and passphrase; 3 for the backup, all verdicts: std's X25519 identity check twice, the padding once). The card's `**Audit:**` line is the current review and mutation score.
 
+**Dead stack 2026-12-25:** the probe runs in ReleaseSmall and on arm64 too. In arm64 ReleaseFast it found the padded passphrase
+and the outer HMAC pad in the frame of `pbkdf2` itself; the two keyed states are computed under a clearing of their own now.
+
 **Mutation 2026-12-12** (whole module, schemata, ReleaseSafe and ReleaseFast): six gaps became tests (neighbours of the white space characters in a recovery key, first bit of a backup MAC, a broken storage description opened with the right recovery key, the exact line width of an export, other white space inside an export, heap copies wiped before they are freed), one redundant `memset` was removed. The 15 equivalent mutants each drop one wipe of a stack buffer inside `burn.run`, which overwrites the same stack afterwards.
 
 ## What is deliberately not done
