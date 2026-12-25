@@ -5032,7 +5032,7 @@ test "h2c dogfood: large response streams past the initial window (flow control,
     // WINDOW_UPDATE path actually ran (the server could not have finished
     // a 200 KiB body inside a 64 KiB window otherwise).
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (h2_client.Options{}).connection_window),
         hs.session.conn.conn_recv_window,
     );
 }
@@ -5084,7 +5084,7 @@ test "h2c dogfood: the same body read INCREMENTALLY over a real socket (loopback
     try testing.expect(hs.session.trailers(sid) == null);
     // Every consumed octet was granted back (§6.9 reconciliation).
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (h2_client.Options{}).connection_window),
         hs.session.conn.conn_recv_window,
     );
     hs.session.release(sid);

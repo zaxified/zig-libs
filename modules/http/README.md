@@ -214,9 +214,13 @@ s.release(sid);
 - **Receive-side flow control follows consumption, not arrival**: the
   WINDOW_UPDATE for an octet (§6.9) is sent when `readBody` hands it to the
   caller, so "credit outstanding" means "buffer space actually free". A
-  caller that stops reading applies real backpressure to the peer (and, on
-  the shared connection window, to the other streams — §6.9 head-of-line
-  blocking, which is what backpressure over one connection *is*).
+  caller that stops reading applies real backpressure to the peer, on its own
+  stream: the window of the connection is larger
+  (`h2_client.Options.connection_window`, 1 GiB as in Go's transport), so the
+  other streams go on. A session keeps at most one stream window unread
+  (65 535 octets, `Options.settings.initial_window_size`) for each open
+  request; `connection_window = 65_535` makes that the bound of the whole
+  connection, at the price that one unread response stops all of them.
 - **Send-side**: `sendData` blocks until every octet is away, reading the
   connection for grants when the peer's window is shut; `sendDataPartial`
   is the non-blocking variant and returns the count it accepted, which Zig

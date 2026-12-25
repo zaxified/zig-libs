@@ -460,8 +460,13 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   connection (multiplexing: *Backlog*).
 - *`h2_client` holds no credit back (2026-12-25):* what the caller took of a body is a WINDOW_UPDATE for stream and
   connection at once, whatever its size, so there is nothing that a response left unread could leave waiting, as there
-  was in `h2_server`. A response nobody reads takes at most its own window. If that is the whole of the connection's
-  (both are 65 535 by default), the other downloads wait for it: see `readBody` on why that is so.
+  was in `h2_server`. 
+- *The connection's receive window of `h2_client` (2026-12-25)* is `Options.connection_window`, 1 GiB, sent in one write
+  with SETTINGS. It was 65 535, no more than one stream's, on purpose (2026-07-30): a larger one was thought to move
+  unbounded growth from one window to the other. It does not, since each stream is still held to its own window until its
+  octets are taken: the bound was 65 535 octets in all and is 65 535 for each open request. The price of the old one
+  was that a response nobody reads stopped all others, which through `ProxyHandler` over a shared backend
+  connection let one client hold up everybody. Go's transport does the same (1 GiB, and 4 MiB for a stream).
 - *`h2_client` validates response fields:* a final response head whose field has an uppercase or non-token name or
   a CR/LF/NUL value is a stream error (RST_STREAM PROTOCOL_ERROR, RFC 9113 §8.1.1/§8.2.1) and the waiting call
   fails `MalformedResponse`. A trailer section with such a field or a pseudo-header, or without END_STREAM, does the

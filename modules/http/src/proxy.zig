@@ -3083,6 +3083,158 @@ const RawH2Server = struct {
     }
 };
 
+/// An HTTP/2 backend whose first response is `long` octets, sent as fast as the
+/// windows take them and before anything of the second one, which has two.
+const GreedyH2Server = struct {
+    io: std.Io,
+    listener: *net.Server,
+    const long = 200_000;
+
+    fn run(b: *GreedyH2Server) void {
+        b.serve() catch {};
+    }
+
+    fn serve(b: *GreedyH2Server) !void {
+        const gpa = testing.allocator;
+        const s = try b.listener.accept(b.io);
+        defer s.close(b.io);
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = s.reader(b.io, &rbuf);
+        var sw = s.writer(b.io, &wbuf);
+        var conn: h2.Connection = .init(gpa, .server, .{});
+        defer conn.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer events.deinit(gpa);
+        const filler: [1024]u8 = @splat('x');
+        var left = [_]usize{ long, 2 };
+        var ids: [2]u31 = undefined;
+        var asked: usize = 0;
+        try conn.sendPreface(&wire);
+        while (true) {
+            for (ids[0..asked], left[0..asked]) |id, *n| while (n.* != 0) {
+                const window = @min(conn.conn_send_window, conn.stream(id).?.send_window);
+                const now: usize = @min(n.*, filler.len, @as(usize, @intCast(@max(0, window))));
+                if (now == 0) break;
+                n.* -= now;
+                try conn.sendData(&wire, id, filler[0..now], n.* == 0);
+            };
+            try sw.interface.writeAll(wire.items);
+            try sw.interface.flush();
+            wire.clearRetainingCapacity();
+            _ = try sr.interface.peekGreedy(1);
+            const bytes = sr.interface.buffered();
+            try conn.recv(bytes, &wire, &events);
+            sr.interface.toss(bytes.len);
+            for (events.items) |*ev| {
+                if (ev.* == .headers and asked != ids.len) {
+                    ids[asked] = ev.headers.stream_id;
+                    asked += 1;
+                    try conn.sendHeaders(&wire, ev.headers.stream_id, &.{.{ .name = ":status", .value = "200" }}, false);
+                }
+                ev.deinit(gpa);
+            }
+            events.clearRetainingCapacity();
+        }
+    }
+};
+
+/// A client that takes nothing of its response before `go`.
+const IdleClient = struct {
+    context: *ProxyHandler,
+    stuck: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    got: usize = 0,
+    buf: [1024]u8 = undefined,
+    out: std.Io.Writer = undefined,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const c: *IdleClient = @alignCast(@fieldParentPtr("out", w));
+        c.stuck.store(true, .release);
+        while (!c.go.load(.acquire)) std.Thread.yield() catch {};
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| n += d.len;
+        n += data[data.len - 1].len * splat;
+        c.got += w.end + n;
+        w.end = 0;
+        return n;
+    }
+
+    fn run(c: *IdleClient) void {
+        c.out = .{ .vtable = &.{ .drain = drain }, .buffer = &c.buf };
+        var in: std.Io.Reader = .fixed("GET /long HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        var head_buf: [1024]u8 = undefined;
+        var request_body_buf: [256]u8 = undefined;
+        var response_body_buf: [1024]u8 = undefined;
+        var chunk_buf: [1024]u8 = undefined;
+        var trailer_buf: [256]u8 = undefined;
+        Server.serveStream(.{ .handler = ProxyHandler.handler, .context = c.context }, &in, &c.out, .{
+            .head = &head_buf,
+            .request_body = &request_body_buf,
+            .response_body = &response_body_buf,
+            .chunk = &chunk_buf,
+            .trailers = &trailer_buf,
+        });
+    }
+};
+
+test "proxy h2: a client that does not read its response does not hold up the others on the connection" {
+    const T = struct {
+        fn other(ph: *ProxyHandler, done: *std.atomic.Value(bool), rec: *anyerror!httptest.Recording) void {
+            rec.* = httptest.record(testing.allocator, .{ .handler = ProxyHandler.handler, .context = ph }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", .{});
+            done.store(true, .release);
+        }
+        /// False: not within 20 s.
+        fn comes(io: std.Io, flag: *std.atomic.Value(bool)) bool {
+            const until = std.Io.Clock.awake.now(io).toNanoseconds() + 20 * std.time.ns_per_s;
+            while (!flag.load(.acquire)) {
+                if (std.Io.Clock.awake.now(io).toNanoseconds() > until) return false;
+                std.Thread.yield() catch {};
+            }
+            return true;
+        }
+    };
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("h2 backend listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var backend: GreedyH2Server = .{ .io = io, .listener = &listener };
+    const bt = try std.Thread.spawn(.{}, GreedyH2Server.run, .{&backend});
+    defer bt.join();
+    var proxy_client = Client.init(io, gpa, .{});
+    defer proxy_client.deinit();
+    var pool = h2_upstream.Pool.init(gpa, .{ .client = &proxy_client });
+    defer pool.deinit(); // closes the connection: the backend's loop ends
+    var ph = try ProxyHandler.init(.{
+        .client = &proxy_client,
+        .h2_upstream = &pool,
+        .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort(), .protocol = .h2c },
+    });
+
+    var idle: IdleClient = .{ .context = &ph };
+    const it = try std.Thread.spawn(.{}, IdleClient.run, .{&idle});
+    const stuck = T.comes(io, &idle.stuck);
+    var done: std.atomic.Value(bool) = .init(false);
+    var rec: anyerror!httptest.Recording = undefined;
+    const ot = try std.Thread.spawn(.{}, T.other, .{ &ph, &done, &rec });
+    const served = T.comes(io, &done);
+    idle.go.store(true, .release);
+    it.join();
+    ot.join();
+    var other = try rec;
+    defer other.deinit();
+    try testing.expect(stuck);
+    try testing.expect(served);
+    try testing.expectEqualStrings("xx", (try other.only()).body);
+    try testing.expect(idle.got > GreedyH2Server.long);
+    try testing.expectEqual(@as(usize, 1), pool.dialCount());
+}
+
 fn plainH2Dial(ctx: ?*anyopaque, backend: h2_upstream.Backend) Client.Error!*Client.H2Session {
     const c: *Client = @ptrCast(@alignCast(ctx.?));
     return c.connectH2c(backend.host, backend.port, .{});

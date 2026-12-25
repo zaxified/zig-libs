@@ -174,6 +174,16 @@ pub const Options = struct {
     /// buffer until OOM. null = unlimited. `readBody` streams and is not
     /// subject to it.
     max_response_body_bytes: ?u64 = 64 << 20,
+    /// Octets of response bodies the server may have on the way to us, or that
+    /// wait here to be read, on all streams together: the connection's receive
+    /// window (§6.9.1), announced right behind SETTINGS. The protocol starts it
+    /// at 65 535 and cannot make it smaller, so a lower value means that.
+    ///
+    /// One stream is held to `settings.initial_window_size` whatever this says,
+    /// so what a session keeps unread is at most that for each open request.
+    /// With 65 535 it is as much for all of them, and one response nobody reads
+    /// can hold up every other one on the connection. Go's transport has 1 GiB.
+    connection_window: u32 = 1 << 30,
 };
 
 /// The request *head* — everything `openStream` needs. `RequestOptions`
@@ -445,6 +455,8 @@ pub const Session = struct {
         };
         errdefer s.deinit();
         try s.conn.sendPreface(&s.wire);
+        const more = @min(options.connection_window, h2.max_window_size) -| h2.default_initial_window_size;
+        if (more != 0) s.conn.sendWindowUpdate(&s.wire, 0, @intCast(more)) catch return error.OutOfMemory;
         s.flushWire() catch return error.WriteFailed;
         return s;
     }
@@ -714,13 +726,13 @@ pub const Session = struct {
     /// makes "credit outstanding" mean "buffer space actually free", which
     /// is the property §5.2 exists to give.
     ///
-    /// The price is that a caller who stops reading eventually stalls the
-    /// shared connection window and with it the other streams (§6.9
-    /// head-of-line blocking). That is not a bug to be engineered away by
-    /// granting the connection window early — early grants would only move
-    /// the unbounded growth from one window to the other. It is the
-    /// peer-visible consequence of not reading, which is what backpressure
-    /// is.
+    /// A caller who stops reading shuts the window of this stream and no other:
+    /// the connection's window is larger (`Options.connection_window`), and the
+    /// streams' own windows bound what is held, one window for each open
+    /// request. Until 2026-12-25 the connection's window was no larger than one
+    /// stream's, so that one response left unread stopped all of them; a larger
+    /// one is no early credit, since it promises nothing a stream's window does
+    /// not hold back.
     ///
     /// Two corollaries this implementation honours: octets we *discard*
     /// (data for a reset or already-released stream) are credited back
@@ -1827,7 +1839,7 @@ test "h2 client: a trailer section that is malformed fails the response (§8.1.1
         try peer.fromClient(&out);
         if (!c.ok) try testing.expect(peer.sawReset(sid, .protocol_error));
         // Whatever was read, dropped or came late: the window is whole.
-        try testing.expectEqual(@as(i64, h2.default_initial_window_size), srv.conn.conn_send_window);
+        try testing.expectEqual(@as(i64, (Options{}).connection_window), srv.conn.conn_send_window);
     };
 }
 
@@ -1838,7 +1850,7 @@ test "h2 client: a download goes on beside a response nobody reads that holds th
     var in: Reader = .fixed("");
     var out_buf: [8192]u8 = undefined;
     var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
+    var s: Session = try .init(gpa, &in, &out, .{ .connection_window = 0 }); // 65 535, no more than a stream
     defer s.deinit();
     const idle = try s.request(.get, "/idle", .{ .authority = "t" });
     const sid = try s.request(.get, "/big", .{ .authority = "t" });
@@ -1971,7 +1983,7 @@ test "h2 client: response spanning many DATA frames replenishes flow control (of
     // Every received octet was granted back: the connection receive window
     // is back at its initial value (§6.9 reconciliation).
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (Options{}).connection_window),
         s.conn.conn_recv_window,
     );
     // …and the staged WINDOW_UPDATEs landed in the transport.
@@ -2276,7 +2288,7 @@ test "h2 client: WINDOW_UPDATE is owed on consumption, not on arrival (§5.2/§6
     var in: Reader = .fixed("");
     var out_buf: [16384]u8 = undefined;
     var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
+    var s: Session = try .init(gpa, &in, &out, .{ .connection_window = 0 }); // 65 535, no more than a stream
     defer s.deinit();
 
     const sid = try s.request(.get, "/big", .{ .authority = "t" });
@@ -2338,6 +2350,113 @@ test "h2 client: WINDOW_UPDATE is owed on consumption, not on arrival (§5.2/§6
     }
     try testing.expectEqual(w + rbuf.len, total);
     s.release(sid);
+}
+
+test "h2 client: the connection's window goes out in one write with SETTINGS" {
+    const Sink = struct {
+        writes: u32 = 0,
+        got: [128]u8 = undefined,
+        len: usize = 0,
+        w: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+        fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const k: *@This() = @alignCast(@fieldParentPtr("w", w));
+            std.debug.assert(data.len == 1 and splat == 1);
+            k.writes += 1;
+            @memcpy(k.got[k.len..][0..data[0].len], data[0]);
+            k.len += data[0].len;
+            return data[0].len;
+        }
+    };
+    const gpa = testing.allocator;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(gpa);
+    try plain.appendSlice(gpa, h2.preface);
+    try h2.encodeSettings(gpa, &plain, (Options{}).settings);
+    for ([_]struct { u32, u32 }{
+        .{ (Options{}).connection_window, (1 << 30) - 65_535 },
+        .{ 0, 0 },
+        .{ 65_535, 0 },
+        .{ 65_536, 1 },
+        .{ std.math.maxInt(u32), (1 << 31) - 1 - 65_535 },
+    }) |c| {
+        var in: Reader = .fixed("");
+        var sink: Sink = .{};
+        var s: Session = try .init(gpa, &in, &sink.w, .{ .connection_window = c[0] });
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 1), sink.writes);
+        const got = sink.got[0..sink.len];
+        try testing.expect(std.mem.startsWith(u8, got, plain.items));
+        const rest = got[plain.items.len..];
+        try testing.expectEqual(@as(usize, if (c[1] == 0) 0 else 13), rest.len);
+        if (c[1] == 0) continue;
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 4, 8, 0, 0, 0, 0, 0 }, rest[0..9]);
+        try testing.expectEqual(c[1], std.mem.readInt(u32, rest[9..13], .big));
+    }
+}
+
+test "h2 client: what is kept unread is one window for each request, whatever the server sends" {
+    const gpa = testing.allocator;
+    const w = h2.default_initial_window_size;
+    const n = 6;
+    var in: Reader = .fixed("");
+    var out_buf: [16384]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{});
+    defer s.deinit();
+    var ids: [n]u31 = undefined;
+    for (&ids) |*id| id.* = try s.request(.get, "/", .{ .authority = "t" });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    const conn = &peer.srv.conn;
+    const wire = &peer.srv.wire;
+    const filler: [w]u8 = @splat('x');
+    // Each stream to the end of its window: 200 octets of padding a frame in the first two.
+    for (ids, 0..) |id, i| {
+        try conn.sendHeaders(wire, id, &ok_fields, false);
+        if (i > 1) {
+            try conn.sendData(wire, id, &filler, false);
+            continue;
+        }
+        const st = conn.streams.getPtr(id).?;
+        while (st.send_window != 0) {
+            const len: usize = @intCast(@min(1000, st.send_window));
+            const pad: u8 = if (len > 201) 200 else 0;
+            try h2.encodeData(gpa, wire, id, filler[0 .. len - if (pad == 0) 0 else @as(usize, pad) + 1], .{ .pad = if (pad == 0) null else pad });
+            st.send_window -= @intCast(len);
+            conn.conn_send_window -= @intCast(len);
+        }
+    }
+    try peer.toClient(&in);
+    _ = try s.awaitHead(ids[n - 1]);
+    var held: usize = 0;
+    for (ids) |id| {
+        try testing.expect(s.unreadLen(id) <= w);
+        held += s.unreadLen(id);
+    }
+    try testing.expect(held <= n * @as(usize, w));
+    try testing.expectEqual((n - 2) * @as(usize, w), held - s.unreadLen(ids[0]) - s.unreadLen(ids[1]));
+    // Padding is consumed where it stands: what the two do not hold, they were given back.
+    try peer.fromClient(&out);
+    // Two are canceled. What comes for them, and for one released, is kept nowhere.
+    s.cancel(ids[2], .cancel);
+    s.cancel(ids[3], .cancel);
+    s.release(ids[4]);
+    for (0..40) |_| for (ids[2..5]) |id| {
+        try h2.encodeData(gpa, wire, id, filler[0..16_384], .{});
+        conn.conn_send_window -= 16_384;
+    };
+    try h2.encodePing(gpa, wire, @splat(0), false);
+    try peer.toClient(&in);
+    try s.pump();
+    for (ids[2..5]) |id| try testing.expectEqual(@as(usize, 0), s.unreadLen(id));
+    try testing.expectEqual(@as(usize, 3), s.streams.count());
+    try peer.fromClient(&out);
+    // Once the rest is dropped as well, the connection's window is whole.
+    for ([_]usize{ 0, 1, 5 }) |i| s.cancel(ids[i], .cancel);
+    try peer.fromClient(&out);
+    try testing.expectEqual(s.conn.conn_recv_window + s.conn.conn_pad_owed, @as(i64, (Options{}).connection_window));
+    try testing.expectEqual(s.conn.conn_recv_window, conn.conn_send_window);
 }
 
 test "h2 client: a peer that shuts the send window mid-body, then reopens it (offline)" {
@@ -2491,7 +2610,7 @@ test "h2 client: cancel resets the stream and returns the unread octets' credit 
     // window permanently and the connection eventually stalls for good. All
     // 4 KiB are accounted for — 1 KiB by consumption, 3 KiB by the drop —
     // so the peer's connection window is whole again.
-    const w: i64 = h2.default_initial_window_size;
+    const w: i64 = (Options{}).connection_window;
     try testing.expectEqual(w, peer.srv.conn.conn_send_window);
     // Not on the stream window: only what the caller actually READ was ever
     // granted there — the 3 KiB it walked away from were credited back on
@@ -2540,7 +2659,7 @@ test "h2 client: DATA for a stream we no longer hold is credited immediately (of
     // Every octet the peer sent is back in its connection window.
     try peer.fromClient(&out);
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (Options{}).connection_window),
         peer.srv.conn.conn_send_window,
     );
 }
