@@ -24,6 +24,9 @@ WHAT WAS TAKEN
     Appendix A.1, verbatim. They are self-checking in a way hex KATs are not:
     a transcription error makes ML-DSA verification fail, so the test that
     consumes them is also the test that they were copied correctly.
+  - `src/dpop_test.zig` — the two example DPoP proofs, the example access token,
+    its hash and the key's thumbprint of RFC 9449 (Figures 2, 9, 13 and 14).
+    Added 2026-12-25; the same grant and the same conditions.
 
 THE GRANT THIS RESTS ON
 -----------------------
@@ -40,6 +43,9 @@ Reproduced as the Revised BSD License requires:
 
     Copyright (c) 2026 IETF Trust and the persons identified as the
     authors of RFC 9964. All rights reserved.
+
+    Copyright (c) 2023 IETF Trust and the persons identified as the
+    authors of RFC 9449. All rights reserved.
 
     Redistribution and use in source and binary forms, with or without
     modification, are permitted provided that the following conditions are
