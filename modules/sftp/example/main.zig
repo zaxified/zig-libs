@@ -46,6 +46,27 @@ pub fn main() !void {
     _ = try client.downloadFile("fox", &sink.writer, .{ .offset = 20 });
     must(std.mem.eql(u8, sink.written(), text[20..]), @src());
 
+    // As a stream: a `std.Io.Writer` that writes behind, a `std.Io.Reader`
+    // that reads ahead, both in buffers of ours.
+    const file = try client.open("fox", .{ .read = true, .write = true }, .{});
+    {
+        var write_buffer: [64]u8 = undefined;
+        var writer: sftp.FileWriter = undefined;
+        try writer.init(&client, file, &write_buffer, .{ .offset = text.len });
+        defer writer.deinit();
+        try writer.interface.print(" {d} times.", .{2});
+        try writer.interface.flush(); // the server has said yes to all of it
+
+        var read_buffer: [32]u8 = undefined;
+        var reader: sftp.FileReader = undefined;
+        try reader.init(&client, file, &read_buffer, .{});
+        defer reader.deinit();
+        must(std.mem.eql(u8, try reader.interface.takeDelimiterExclusive('.'), text[0 .. text.len - 1]), @src());
+        try reader.seekTo(text.len);
+        must(std.mem.eql(u8, try reader.interface.take(9), " 2 times."), @src());
+    }
+    try client.close(file);
+
     // A no of the server is an error with a name, and its words are kept.
     if (client.stat("wolf")) |_| unreachable else |err| switch (err) {
         error.NoSuchFile => std.debug.print("wolf: {f}\n", .{&client.last_refusal}),

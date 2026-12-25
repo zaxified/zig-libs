@@ -65,6 +65,9 @@ pub const Download = struct {
     allowed: usize,
     next: u64,
     end: u64,
+    /// Nothing is asked for at or beyond this offset for now: the room a
+    /// `FileReader` has. Moving it is no end of the transfer.
+    stop: u64 = std.math.maxInt(u64),
     /// The lowest offset at which the server said EOF.
     eof: ?u64 = null,
     delivered: u64 = 0,
@@ -127,6 +130,27 @@ pub const Download = struct {
         return d.outcome != .running;
     }
 
+    /// Begins anew at `offset`, keeping the ring. Requests still outstanding
+    /// are not taken back: `abandon` first.
+    pub fn restart(d: *Download, offset: u64) void {
+        for (0..d.count) |i| d.at(i).held.deinit(d.gpa);
+        d.first = 0;
+        d.count = 0;
+        d.allowed = @min(2, d.ring.len);
+        d.next = offset;
+        d.stop = std.math.maxInt(u64);
+        d.eof = null;
+        d.delivered = 0;
+        d.outcome = if (offset == std.math.maxInt(u64)) .end_of_file else .running;
+        d.refusal = .{};
+    }
+
+    /// Whether an answer to one of its requests is still to come.
+    pub fn waiting(d: *const Download) bool {
+        for (0..d.count) |i| if (d.at(i).id != null) return true;
+        return false;
+    }
+
     /// Lets go of all requests without an answer. The session tells of each
     /// with `.dropped`.
     pub fn abandon(d: *Download, session: *Session) void {
@@ -146,8 +170,9 @@ pub const Download = struct {
             if (session.available() == 0) return;
             c.id = try d.ask(session, w, c.offset, c.missing);
         }
-        while (d.count < d.allowed and d.eof == null and d.next < d.end and session.available() != 0) {
-            const len: u32 = @intCast(@min(d.chunk, d.end - d.next));
+        const limit = @min(d.end, d.stop);
+        while (d.count < d.allowed and d.eof == null and d.next < limit and session.available() != 0) {
+            const len: u32 = @intCast(@min(d.chunk, limit - d.next));
             const id = try d.ask(session, w, d.next, len);
             d.count += 1;
             d.at(d.count - 1).* = .{ .id = id, .offset = d.next, .missing = len };
@@ -331,17 +356,28 @@ pub const Upload = struct {
                 if (u.staged < u.staging.len) u.source_ended = true;
             }
             if (u.staged == 0) break;
-            const id = try session.request(w, .{ .write = .{
-                .handle = u.handle.slice(),
-                .offset = u.next,
-                .data = u.staging[0..u.staged],
-            } }, u.context);
-            u.count += 1;
-            u.at(u.count - 1).* = .{ .id = id, .len = @intCast(u.staged) };
-            u.next += u.staged;
+            try u.send(session, w, u.staging[0..u.staged]);
             u.staged = 0;
         }
         u.settle();
+    }
+
+    /// One WRITE of `data` at `next`: at most `staging.len` octets, and only
+    /// with a free place in the ring (`full`) and in the session. `data` is
+    /// not kept.
+    pub fn send(u: *Upload, session: *Session, w: *Writer, data: []const u8) Session.RequestError!void {
+        const id = try session.request(w, .{ .write = .{
+            .handle = u.handle.slice(),
+            .offset = u.next,
+            .data = data,
+        } }, u.context);
+        u.count += 1;
+        u.at(u.count - 1).* = .{ .id = id, .len = @intCast(data.len) };
+        u.next += data.len;
+    }
+
+    pub fn full(u: *const Upload) bool {
+        return u.count == u.ring.len;
     }
 
     /// Takes the answer to one of the WRITEs. See `Download.accept`.
