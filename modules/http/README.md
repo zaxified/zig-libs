@@ -134,7 +134,14 @@ var client = http.Client.init(io, gpa, .{ .interceptors = &list });
 
 `proceed` may be called 0 times (return `error.Intercepted` or any other
 `Error` to refuse) or several (retry); the interceptor must `deinit` every
-`Response` it does not return. `total_timeout_ms` covers the whole chain,
+`Response` it does not return.
+
+A retrying interceptor must look at the method, not only at the error.
+`error.RequestLost` comes only from a pooled connection; on a new one the same
+loss is `ConnectionClosed`, `ReadFailed` or `WriteFailed` (or `Timeout`), so a
+`POST` repeated on any of those can reach the server twice.
+
+`total_timeout_ms` covers the whole chain,
 retries included. `requestStreaming*`/`putFile*` are not intercepted (a
 streamed body cannot be replayed); the list is borrowed for the client's
 lifetime; do not call `request` on the same client from inside an

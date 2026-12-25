@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: a POST-as-GET (a poll, a certificate download) whose kept-alive connection the CA closed after taking the request failed the order with `HttpFailed` since `http` stopped repeating such a POST itself; it now goes out once more with a new nonce. A request with a payload is still not sent twice.
 - **2026-12-25** — **SECURITY (crash):** with an RSA certificate key the documented 512 KiB thread stack was not enough (`Manager.checkPair` needed about 513 KiB, generation 578 KiB: SIGSEGV in a handshake thread). The RSA load, generation and CSR signature now run on a thread of their own, as the ML-DSA ones do; `Manager.checkPair`, `x509.csrDer` and `obtain` can fail with `ThreadUnavailable` for an RSA key too. **ADDITIVE:** `jws.generateRsaKeyPairOwnStack`.
 - **2026-12-25** — **BEHAVIOURAL:** an issued certificate that could not be checked no longer replaces a stored one, is kept by an on-demand name across handshakes, gives way to a newer one found in storage, and does not put off a due renewal of the pair already held.
 - **2026-12-25** — **BEHAVIOURAL:** storage that fails to load (`StorageFailed`) while the `Manager` holds no certificate for the names is a failure with back-off, not an order; after `Manager.max_unreadable_loads` (3) in a row a certificate is ordered.

@@ -2537,7 +2537,9 @@ const PostResult = struct {
 /// POST `payload` ("" = POST-as-GET, §6.3) to `url` as a JWS signed with the
 /// account key.
 /// Handles nonce refill and transparently retries `badNonce` rejections
-/// (§6.5). Returns whatever status the CA answered — callers decide.
+/// (§6.5). A POST-as-GET that the CA may have received but did not answer
+/// (`error.RequestLost`: a kept-alive connection closed under it) goes out once
+/// more with a new nonce; a request with a payload is not sent again. Returns whatever status the CA answered — callers decide.
 /// `a` provides the result's memory (an arena in the flow).
 fn postJws(c: *Client, a: Allocator, url: []const u8, payload: []const u8, mode: KeyMode) Error!PostResult {
     return c.postSigned(a, url, payload, mode, &c.account_key);
@@ -2567,6 +2569,7 @@ fn postSignedAccept(c: *Client, a: Allocator, url: []const u8, payload: []const 
     };
     var attempts_left: u8 = 3;
     var unavailable_left: u8 = c.options.max_unavailable_retries;
+    var lost_read_left = true;
     while (true) {
         const nonce = try c.takeNonce();
         defer c.gpa.free(nonce);
@@ -2593,7 +2596,15 @@ fn postSignedAccept(c: *Client, a: Allocator, url: []const u8, payload: []const 
             // would burn the nonce unseen, a 307/308 send the signed body to a
             // host of the CA's choosing. The 3xx comes back as a refusal.
             .follow_redirects = false,
-        }) catch |err| return mapHttpError(err);
+        }) catch |err| {
+            // An empty payload only reads (§6.3), so a second one does no
+            // harm; `http` cannot know that of a POST and leaves it to us.
+            if (err == error.RequestLost and payload.len == 0 and lost_read_left) {
+                lost_read_left = false;
+                continue;
+            }
+            return mapHttpError(err);
+        };
         defer res.deinit();
         try c.harvestNonce(&res);
 
@@ -6580,6 +6591,117 @@ fn oneShotClient(io: std.Io, transport: *http.Client, port: u16, account_key: *j
     var o = opts;
     o.directory_url = try std.mem.print(url_buf, "http://127.0.0.1:{d}/dir", .{port});
     return Client.init(io, testing.allocator, transport, account_key, o);
+}
+
+/// A CA that answers newNonce and every POST, except that the first
+/// `drop_posts` POSTs are read whole and met with a close: the request
+/// arrived, no answer did. Each of them comes on a kept-alive connection, the
+/// one that carried the nonce request.
+const DroppingPeer = struct {
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    drop_posts: u32,
+    posts: std.atomic.Value(u32) = .init(0),
+    nonces: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(u32) = .init(0),
+
+    fn run(p: *DroppingPeer) void {
+        while (p.stop.load(.acquire) == 0) {
+            const s = p.listener.accept(p.io) catch return;
+            defer s.close(p.io);
+            p.serve(s) catch {};
+        }
+    }
+
+    fn serve(p: *DroppingPeer, s: std.Io.net.Stream) !void {
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [512]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        while (true) {
+            var post = false;
+            var len: usize = 0;
+            var first = true;
+            while (true) {
+                const line = try sr.interface.takeDelimiterInclusive('\n');
+                if (std.mem.eql(u8, line, "\r\n")) break;
+                if (first) post = std.mem.startsWith(u8, line, "POST ");
+                first = false;
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:"))
+                    len = try std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \r\n"), 10);
+            }
+            try sr.interface.discardAll(len);
+            if (!post) {
+                const n = p.nonces.fetchAdd(1, .acq_rel);
+                try sw.interface.print("HTTP/1.1 200 OK\r\nReplay-Nonce: nonce{d}\r\nContent-Length: 0\r\n\r\n", .{n});
+            } else {
+                if (p.posts.fetchAdd(1, .acq_rel) < p.drop_posts) return;
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            }
+            try sw.interface.flush();
+        }
+    }
+
+    fn release(p: *DroppingPeer, port: u16) void {
+        p.stop.store(1, .release);
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return;
+        const s = addr.connect(p.io, .{ .mode = .stream }) catch return;
+        s.close(p.io);
+    }
+};
+
+/// One signed POST of `payload` against a `DroppingPeer`; `want_status` null:
+/// it must fail with `HttpFailed`.
+fn postThroughDrops(payload: []const u8, drop_posts: u32, want_status: ?u16, want_posts: u32) !void {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err|
+        return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var peer: DroppingPeer = .{ .io = io, .listener = &listener, .drop_posts = drop_posts };
+    const th = try std.Thread.spawn(.{}, DroppingPeer.run, .{&peer});
+    defer th.join();
+    defer peer.release(port);
+
+    var transport = http.Client.init(io, testing.allocator, .{});
+    defer transport.deinit();
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    var url_buf: [64]u8 = undefined;
+    var c = try oneShotClient(io, &transport, port, &account_key, &url_buf, .{});
+    defer c.deinit();
+    var url: [64]u8 = undefined;
+    const target = try std.mem.print(&url, "http://127.0.0.1:{d}/order", .{port});
+    c.dir = .{
+        .new_nonce = try testing.allocator.dupe(u8, target),
+        .new_account = try testing.allocator.dupe(u8, target),
+        .new_order = try testing.allocator.dupe(u8, target),
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const got = c.postSigned(arena.allocator(), target, payload, .jwk, &c.account_key);
+    if (want_status) |status| {
+        try testing.expectEqual(status, (try got).status);
+    } else try testing.expectError(error.HttpFailed, got);
+    try testing.expectEqual(want_posts, peer.posts.load(.acquire));
+    // Every POST had a nonce of its own.
+    try testing.expectEqual(want_posts, peer.nonces.load(.acquire));
+}
+
+test "a lost POST-as-GET goes round once more with a new nonce" {
+    try postThroughDrops("", 1, 200, 2);
+}
+
+test "a lost POST-as-GET is repeated once, not twice" {
+    try postThroughDrops("", 2, null, 2);
+}
+
+test "a lost POST with a payload is not sent again" {
+    try postThroughDrops("{}", 1, null, 1);
 }
 
 test "review M2: a CA that stalls mid-body ends in Timeout (body_timeout_ms)" {
