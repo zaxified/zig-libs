@@ -535,7 +535,10 @@ no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
   | collected (the default) | `max_body_bytes`, for all requests of the connection together | 1 MiB |
   | streamed (`h2_stream_request`), and tunnels | `h2_limits.max_concurrent_streams` × 65 535 octets | 100 × 65 535 = 6.5 MB |
 
-  The buffers grow by halves, so up to half as much again is allocated. The
+  That many octets nobody has read. The memory for them can be more: a
+  buffer grows by halves, up to half as much again, and beside a handler that
+  reads, what it has read is dropped in batches, up to one window more. Count
+  up to three windows (200 KB) for each streamed request a handler reads. The
   second line is reached by a client that starts 100 uploads to streaming
   routes at once and handlers that do not read them; it was 64 KiB until
   2026-12-25. **To lower it** where many connections share little memory,
@@ -544,6 +547,8 @@ no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
   that are not read yet. With `max_unread` below 65 535 octets for each
   request a client has open at once, uploads that wait for a handler can stop
   the running ones again, until `h2_limits.unread_timeout` (60 s) resets one.
+  Tunnels do not count, nor does a request that was reset or is malformed
+  while its handler still runs: each holds 65 535 octets at most.
   A client that fills all of it and then says nothing loses the connection
   after `read_timeout_ms` (10 s). One that keeps sending a little does not,
   only after `max_h2c_connection_ms` (4 h): count on the bound above for every
@@ -704,7 +709,10 @@ the backend accepts passes through, and so does a WebSocket that came over
 HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): an
 HTTP/1.1 backend sees the upgrade, an `.h2c`/`.h2` one an extended CONNECT, if it
 offers it (else **502**). The interim responses of a backend (103 Early Hints) go
-on, and `OPTIONS *` reaches it as `*`.
+on, and `OPTIONS *` reaches it as `*`. The request body is sent whole before the
+response is looked at: a request that goes on in both directions at once, such as a
+bidirectional gRPC call whose client waits for an answer before it sends more,
+stands still until a timeout.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
@@ -815,8 +823,11 @@ timeouts:
 
 0 (or null for the size limits) disables the individual bound.
 
-A **cancelation is not a stall.** Cancel the connection tasks (`Group.cancel`
-on the group `serve` fills, or cancel the task `serve` itself runs on) and
+A **cancelation is not a stall.** Cancel the task `serve` runs on, whether it
+accepts or waits for its connections after `shutdown`: it ends them all as
+`close` does, cancels their tasks and returns `error.Canceled`, and the server
+is closed. (Or cancel the connection tasks alone, `Group.cancel` on the group
+`serve` fills.) Then
 each connection leaves its read or write wait immediately, rather than
 sitting out the remaining `read_timeout_ms`/`write_timeout_ms` first: the
 waits are ordinary `std.Io` reads and writes. Handing a caller-owned stream to `serveStream` (the BYO-TLS

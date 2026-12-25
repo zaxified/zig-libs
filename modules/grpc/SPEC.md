@@ -513,6 +513,9 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 ## Backlog / deferred
 
+- **An optional limit for a request stream** (2026-12-25), of messages or of time: a client without a deadline that sends
+  empty messages (5 octets each) keeps a handler for ever, since the clock for a silent client starts again with each.
+  Until then it is the handler's affair (`Router.httpOptions`). Size: S.
 - **Hedging** (`hedgingPolicy` of gRFC A6): several attempts of one call at once; `ClientCall` has one at a time.
 - **Service config as JSON** (`service_config.md`), as DNS TXT records or a control plane send it: here it is a
   Zig value.

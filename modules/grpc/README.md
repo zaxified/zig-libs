@@ -305,7 +305,11 @@ What bounds a call, and what runs beside what:
   another handler takes some of the requests, set `max_body_bytes` in the options they return.
 - **Memory of a connection.** Messages that no handler has read yet stay within the windows of the calls: at most
   `h2_limits.max_concurrent_streams` × 65 535 octets, 6.5 MB at the default of 100 (README of `http`, "What one HTTP/2
-  connection can make the server hold").
+  connection can make the server hold"). The calls that run come on top: each may hold a message that is not
+  whole yet, up to `max_recv_message_size` (4 MiB), and twice that if it is compressed. So count handlers for a
+  connection (`HandlerPool` `per_connection`, 8) × 4 MiB: 8 unfinished calls at the defaults held 35 MB, for as
+  long as the client liked, as no deadline applies unless it sends one. To hold less, lower
+  `max_recv_message_size` first, then `per_connection`.
 - **Handlers.** Without `Router.pool` a connection's calls run one after another; with a `grpc.HandlerPool`,
   `per_connection` of them at once. Calls beyond that wait and hold up nobody.
 

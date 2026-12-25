@@ -136,6 +136,26 @@ const App = struct {
     }
 };
 
+/// The windows of a stream and of the connection at first; null where `max_connection_window` has no octet
+/// for each stream.
+///
+/// The octets of a request that waits for a handler stay in the transport, and those of the running ones have to
+/// get past them, or no handler ever gets free. So the connection's window holds the first window of every
+/// stream there may be, from the start, and an eighth of itself beside them. `quic` raises a limit once an
+/// eighth of the window was read (`flow.zig`), or for less when the client says that it is blocked, which it need not
+/// (RFC 9000 section 4.1: SHOULD). Whatever waits, at least that eighth is the running ones', so an
+/// update always comes due by what they read. A window grows only for who is read.
+fn firstWindows(n: *const serve.Options.Connections, streams: u32) ?struct { stream: u32, connection: u64 } {
+    const most = n.max_connection_window;
+    const count: u64 = @max(1, streams);
+    const usable = most - most / 8 - @intFromBool(most % 8 != 0);
+    const share = @min(usable / count, n.max_stream_window, (quic.connection.Config{}).streams.stream_data_bidi_remote);
+    if (share == 0) return null;
+    const sum = share * count;
+    // At least 8/7 of the sum.
+    return .{ .stream = @intCast(share), .connection = @min(sum + (sum + 6) / 7, most) };
+}
+
 pub const Engine = struct {
     gpa: Allocator,
     apps: []App,
@@ -148,6 +168,7 @@ pub const Engine = struct {
     pub fn init(e: *Engine, gpa: Allocator, io: Io, setup: *const serve.Setup) serve.InitError!void {
         const o = setup.options;
         const n = &o.connections;
+        const first = firstWindows(n, o.http.limits.max_streams_bidi) orelse return error.InvalidOptions;
         e.* = .{
             .gpa = gpa,
             .apps = try gpa.alloc(App, o.workers),
@@ -165,13 +186,9 @@ pub const Engine = struct {
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
         s.max_streams_uni = n.max_streams_uni;
         s.max_stream_window = n.max_stream_window;
-        // The octets of a request that waits for a handler stay in here, and those of the running ones
-        // have to get past them, or no handler ever gets free. So the connection's window holds the first
-        // window of every stream there may be, from the start. A window grows only for who is read.
-        const share = n.max_connection_window / @max(1, s.max_streams_bidi);
-        s.stream_data_bidi_remote = @intCast(@max(1, @min(s.stream_data_bidi_remote, n.max_stream_window, share)));
+        s.stream_data_bidi_remote = first.stream;
         s.max_data_window = n.max_connection_window;
-        s.max_data = @min(@as(u64, s.stream_data_bidi_remote) * s.max_streams_bidi, n.max_connection_window);
+        s.max_data = first.connection;
 
         // Asked now, not when the first client comes.
         var tls = o.tls.*;

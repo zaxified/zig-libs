@@ -1124,6 +1124,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
   that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
+- **`ProxyHandler` sends the whole request body before it looks at the response** (2026-12-25), so a request in both
+  directions at once (a bidirectional gRPC call) stands still until a timeout once its client waits for an answer. The cure
+  is a task for the body, as `splice` has one, and an answer that may come first and end the upload. Size: M.
 - **`ProxyHandler` does not tell an HTTP/2 backend the length of a request body it knows.** The body is whole and its end is
   told, but a backend that wants a `content-length` (411, or a limit checked before the body) does not see one. Go's
   transport sends it. Add it to the outbound fields when `bodyLength()` is `.known`. Size: S. (2026-12-25)

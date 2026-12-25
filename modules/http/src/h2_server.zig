@@ -477,8 +477,9 @@ pub const Limits = struct {
     /// that wait for a handler can then keep the octets of the running ones out,
     /// so that nothing moves until `unread_timeout`. Rather lower
     /// `max_concurrent_streams`; or leave room here for 65 535 octets of each
-    /// request a client has open at once. A tunnel (WebSocket) does not count:
-    /// it holds its own 65 535 at most.
+    /// request a client has open at once. Not counted, 65 535 octets each at
+    /// most: a tunnel (WebSocket), and a request that is reset or malformed
+    /// while its handler still runs.
     max_unread: ?usize = null,
     /// Only with `max_unread`: how long a handler that reads its body may take
     /// none of it, or a request may wait for a handler, while octets of it are
@@ -1231,6 +1232,9 @@ const Session = struct {
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents();
             s.clocks();
+            // The octets of whatever was given up in this batch, by the peer or by
+            // us, are room again (`aboveUnread`).
+            _ = s.offerConn();
             s.flushWire() catch return error.Closed;
             if (res) |_| {
                 return;
@@ -1506,10 +1510,15 @@ const Session = struct {
 
     /// How many of the octets nobody has taken are more than `Limits.max_unread`.
     /// Summed anew, as `mux` sums the collected bodies: it cannot drift.
+    ///
+    /// Those of a request that was given up (`Job.rst`: its client reset it, it is
+    /// malformed, or a clock ran out) do not count. Its handler may never take
+    /// them, and nothing here could end that: no clock runs for it. There are no
+    /// more of these than handlers.
     fn aboveUnread(s: *const Session) usize {
         const most = s.opts.limits.max_unread orelse return 0;
         var n: usize = 0;
-        for (s.jobs.values()) |*job| if (!job.tunnel) {
+        for (s.jobs.values()) |*job| if (!job.tunnel and !job.rst) {
             n += job.owed;
         };
         return n -| most;
@@ -1615,9 +1624,9 @@ const Session = struct {
             }
             _ = s.abort(id, .canceled);
             core.dropJob(s, id);
-            // The handler may stay stuck elsewhere. The others get the window
-            // now, and it can take nothing of its octets any more.
-            if (s.jobs.getPtr(id)) |left| s.credit(id, left.owed);
+            // The handler may stay stuck elsewhere. The others get the window before
+            // the next one is judged by it (`aboveUnread`).
+            _ = s.offerConn();
         }
     }
 

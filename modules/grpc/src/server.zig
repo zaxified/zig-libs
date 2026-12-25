@@ -284,6 +284,11 @@ pub const Router = struct {
     /// all the same, or when another handler takes some of the requests, set
     /// `max_body_bytes` in what this returns.
     ///
+    /// Nothing bounds the number of messages, nor the time of a call whose
+    /// client sends no deadline: one that sends an empty message now and
+    /// then keeps its handler. A handler that reads a request stream has to
+    /// count or watch the clock itself.
+    ///
     /// `enable_h2c` is forced on: gRPC is HTTP/2 only, and prior-knowledge
     /// h2c is how the built-in accept loop speaks it. For gRPC over TLS,
     /// terminate TLS yourself and call `h2_server.serveStream` with
