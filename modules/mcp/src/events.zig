@@ -71,6 +71,12 @@ pub const min_heartbeat_ms = 5_000;
 pub const max_tick_wait_ms = 1_000;
 /// About what one `emit` or `tick` writes to one stream that is behind.
 const stream_page_bytes = 64 * 1024;
+/// One `tick` stops after about this much work and goes on in the next: octets
+/// read from a check or written, and a flat price for what costs without any.
+const tick_work = 1024 * 1024;
+const check_work = 64 * 1024;
+const turn_work = 1024;
+const event_work = 256;
 
 pub const Mode = enum { poll, push };
 
@@ -431,12 +437,27 @@ const Stream = struct {
     // last one sent of the page after it (when the transport took only a part).
     cursor: []u8 = &.{},
     sent_id: []u8 = &.{},
+    /// The line there was no room for: until it is written no check runs.
+    kept: ?Kept = null,
+    /// How many events a check is asked for: what one page took, when that was
+    /// less than `Options.default_poll_events`.
+    ask: usize = std.math.maxInt(usize),
     next_check_ms: i64 = 0,
     /// Wall-clock time before which nothing is replayed (`maxAgeMs`); null once
     /// the replay is over.
     floor_ms: ?i64 = null,
     /// The client was told of the truncation the checks still report.
     told_truncated: bool = false,
+
+    /// `id` is the event's, "" for `active` (the truncation).
+    const Kept = struct { line: []u8, id: []u8 };
+
+    fn dropKept(st: *Stream, gpa: std.mem.Allocator) void {
+        const k = st.kept orelse return;
+        gpa.free(k.line);
+        gpa.free(k.id);
+        st.kept = null;
+    }
 
     /// Write an event or a position. False = the transport has no room:
     /// nothing was written.
@@ -481,7 +502,8 @@ const Sub = struct {
     fn destroy(s: *Sub, gpa: std.mem.Allocator) void {
         switch (s.kind) {
             .lease => {},
-            .stream => |st| {
+            .stream => |*st| {
+                st.dropKept(gpa);
                 gpa.free(st.cursor);
                 gpa.free(st.sent_id);
             },
@@ -501,6 +523,12 @@ pub const Events = struct {
     server: ?*root.Server = null,
     next_epoch: u64,
     next_id: u64 = 1,
+    /// What this `tick` has done so far (`tick_work`).
+    work: usize = 0,
+    /// The round of turns `tick` is in, one for each stream: `subs[0..turn]`
+    /// still wait for theirs, and the earliest time one of the others is due.
+    turn: usize = 0,
+    round_due_ms: i64 = 0,
 
     /// `io` gives the time and, once, the random start of the cursor epochs.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) std.Io.RandomSecureError!Events {
@@ -728,26 +756,36 @@ pub const Events = struct {
 
     /// Do what is due: heartbeats, the checks of checked types, repeated
     /// `authorize` calls, the rest of a replay, the end of streams whose client
-    /// stopped reading or whose token expired, and of poll leases that ran out. Returns in how many
-    /// milliseconds to call it again, at most `max_tick_wait_ms`; 0 = at once,
-    /// but let go of the server's lock in between. See `attach` for what does
-    /// not happen without it.
+    /// stopped reading or whose token expired, and of poll leases that ran out.
+    /// Returns in how many milliseconds to call it again, at most
+    /// `max_tick_wait_ms`; 0 = at once, but let go of the server's lock in
+    /// between: with many streams or large events one call does a part (about
+    /// 1 MiB of events or 16 checks, and never less than one stream) and the
+    /// next goes on from there. See `attach` for what does not happen without it.
     pub fn tick(self: *Events, sink: root.PushSink) u32 {
         const at = self.timeOf(.steady);
         self.expireLeases(at);
-        var wait: i64 = max_tick_wait_ms;
+        self.work = 0;
+        // A stream that goes away between two calls is replaced by the last
+        // one: nobody loses a turn, at worst one gets two.
+        self.turn = @min(self.turn, self.subs.items.len);
+        if (self.turn == 0) {
+            self.turn = self.subs.items.len;
+            self.round_due_ms = at +| max_tick_wait_ms;
+        }
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
-        var i: usize = self.subs.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.subs.items[i].kind != .stream) continue;
+        while (self.turn > 0) {
+            if (self.work >= tick_work) return 0;
+            self.turn -= 1;
+            if (self.subs.items[self.turn].kind != .stream) continue;
+            self.work += turn_work;
             _ = scratch.reset(.retain_capacity);
             // Out of memory: the stream stays as it is, for the next `tick`.
-            const due = self.tickStream(scratch.allocator(), sink, i, at) catch max_tick_wait_ms;
-            wait = @min(wait, due);
+            const due = self.tickStream(scratch.allocator(), sink, self.turn, at) catch max_tick_wait_ms;
+            self.round_due_ms = @min(self.round_due_ms, at +| due);
         }
-        return @intCast(@max(wait, 0));
+        return @intCast(std.math.clamp(self.round_due_ms -| at, 0, max_tick_wait_ms));
     }
 
     /// One stream's turn; in how long it is due again. It may be gone afterwards.
@@ -771,11 +809,11 @@ pub const Events = struct {
         var more = false;
         if (def.check == null) {
             more = (try self.pump(arena, s, w, at)).more;
-        } else if (at >= st.next_check_ms) {
+        } else if (self.sendKept(st, w, at) and at >= st.next_check_ms) {
             // Not again at once when this one fails in some way.
             st.next_check_ms = at +| self.options.check_interval_ms;
             const age: ?u64 = if (st.floor_ms) |f| std.math.lossyCast(u64, wall -| f) else null;
-            switch (try self.runCheck(arena, s.type, &s.who, st.cursor, self.options.default_poll_events, age)) {
+            switch (try self.runCheck(arena, s.type, &s.who, st.cursor, @min(st.ask, self.options.default_poll_events), age)) {
                 .page => |page| try self.sendPage(arena, s, w, page, at),
                 .refused => |pe| switch (pe.code) {
                     code.forbidden, code.not_found, code.unsupported => {
@@ -1245,8 +1283,10 @@ pub const Events = struct {
         var bytes: usize = 0;
         while (st.seq < t.last()) {
             if (bytes >= stream_page_bytes) return .{ .more = true };
+            self.work += event_work;
             if (try self.selected(arena, t, &s.who, t.after(st.seq))) |o| {
                 const line = try eventLine(arena, t.def.name, o, try cursorText(arena, t, st.seq + 1), st.id_json);
+                self.work += line.len;
                 if (!st.write(w, line, at)) return .{};
                 bytes += line.len;
                 done.wrote_last = st.seq + 1 == t.last();
@@ -1257,22 +1297,36 @@ pub const Events = struct {
         return done;
     }
 
-    /// Write a check's events to a stream, about `stream_page_bytes` of them:
-    /// the check is asked again for the rest, at once. Each carries the cursor the page
-    /// began at, the last one the cursor after it, so a client that reconnects
-    /// in between gets the page again and drops what it has by `eventId`.
+    /// Write a check's events to a stream, about `stream_page_bytes` of them.
+    /// Each carries the cursor the page began at, the last one the cursor after
+    /// it, so a client that reconnects in between gets the page again and drops
+    /// what it has by `eventId`.
+    ///
+    /// When only a part went out, the next check is asked for that part, which
+    /// moves the cursor past it, and the ones after it for as many events: what
+    /// is read from the application stays in proportion to what is sent.
     fn sendPage(self: *Events, arena: std.mem.Allocator, s: *Sub, w: *std.Io.Writer, page: Checked, at: i64) error{OutOfMemory}!void {
         const st = &s.kind.stream;
-        if (page.truncated and !st.told_truncated and
-            !st.write(w, try activeLine(arena, st, pageStart(st, page), true), at)) return self.checkSoon(st, at);
+        if (page.truncated and !st.told_truncated) {
+            const line = try activeLine(arena, st, pageStart(st, page), true);
+            if (!st.write(w, line, at)) return self.keepLine(st, line, "", at);
+        }
         st.told_truncated = page.truncated;
         var from: usize = 0;
         if (st.sent_id.len != 0) for (page.events, 1..) |o, k| {
             if (std.mem.eql(u8, o.id, st.sent_id)) from = k;
         };
+        if (st.sent_id.len != 0 and from == 0 and page.has_more and st.ask < self.options.default_poll_events) {
+            // The page ends before what was sent of the one before it: an
+            // upstream with coarse cursors cuts elsewhere when more has come.
+            st.next_check_ms = at;
+            st.ask *|= 2;
+            return;
+        }
         var bytes: usize = 0;
         for (page.events[from..], from + 1..) |o, k| {
             if (bytes >= stream_page_bytes) {
+                st.ask = page.events[k - 2].nth;
                 st.next_check_ms = at;
                 return;
             }
@@ -1280,9 +1334,11 @@ pub const Events = struct {
             // Before the write: once an event is sent, that must not get lost.
             const sent_id = try self.gpa.dupe(u8, o.id);
             const line = try eventLine(arena, s.type.def.name, o, cursor, st.id_json);
+            self.work += line.len;
             if (!st.write(w, line, at)) {
                 self.gpa.free(sent_id);
-                return self.checkSoon(st, at);
+                st.ask = o.nth;
+                return self.keepLine(st, line, o.id, at);
             }
             self.gpa.free(st.sent_id);
             st.sent_id = sent_id;
@@ -1297,17 +1353,45 @@ pub const Events = struct {
             self.gpa.free(st.sent_id);
             st.sent_id = &.{};
         }
-        if (!page.has_more) st.floor_ms = null else if (moved) st.next_check_ms = at;
+        if (!page.has_more) {
+            st.floor_ms = null;
+        } else if (moved) {
+            st.next_check_ms = at;
+            if (from == 0 and bytes < stream_page_bytes / 2) st.ask = @min(st.ask, self.options.default_poll_events) *| 2;
+        } else if (st.ask < self.options.default_poll_events) {
+            // This upstream's cursor cannot stand between the events asked for.
+            st.next_check_ms = at;
+            st.ask *|= 2;
+        }
+    }
+
+    /// Keep the line the transport had no room for: it is what goes out next,
+    /// and needs no check. Out of memory the page is read again, soon.
+    fn keepLine(self: *Events, st: *Stream, line: []const u8, id: []const u8, at: i64) void {
+        st.next_check_ms = at +| @min(1000, self.options.check_interval_ms);
+        const own = self.gpa.dupe(u8, line) catch return;
+        const own_id = self.gpa.dupe(u8, id) catch return self.gpa.free(own);
+        st.kept = .{ .line = own, .id = own_id };
+    }
+
+    /// Whether nothing waits for room any more.
+    fn sendKept(self: *Events, st: *Stream, w: *std.Io.Writer, at: i64) bool {
+        const k = st.kept orelse return true;
+        self.work += k.line.len;
+        if (!st.write(w, k.line, at)) return false;
+        if (k.id.len == 0) {
+            st.told_truncated = true;
+        } else {
+            std.mem.swap([]u8, &st.sent_id, &st.kept.?.id);
+        }
+        st.dropKept(self.gpa);
+        st.next_check_ms = at;
+        return true;
     }
 
     /// The position a client has before it reads the page's events.
     fn pageStart(st: *const Stream, page: Checked) []const u8 {
         return if (page.events.len == 0) page.cursor else st.cursor;
-    }
-
-    /// The transport took a part of a page: the rest is read again, soon.
-    fn checkSoon(self: *const Events, st: *Stream, at: i64) void {
-        st.next_check_ms = at +| @min(1000, self.options.check_interval_ms);
     }
 
     /// What a check found, checked in turn.
@@ -1322,6 +1406,8 @@ pub const Events = struct {
     fn runCheck(self: *Events, arena: std.mem.Allocator, t: *Type, who: *const Subscriber, cursor: ?[]const u8, max_events: usize, max_age_ms: ?u64) error{OutOfMemory}!union(enum) { page: Checked, refused: ProtocolError } {
         var c: Check = .{ .arena = arena, .subscriber = who, .cursor = cursor, .max_events = max_events, .max_age_ms = max_age_ms };
         const ok = t.def.check.?(t.def.ctx, &c);
+        self.work += check_work;
+        for (c.events.items) |ev| self.work += event_work + ev.data.len + ev.meta_json.len;
         if (c.failure) |pe| return .{ .refused = pe };
         if (!ok) return .{ .refused = internalError("Event check failed") };
         if (c.next.len == 0 or c.next.len > max_cursor_len or !std.unicode.utf8ValidateSlice(c.next))
@@ -1332,8 +1418,8 @@ pub const Events = struct {
         const floor: i64 = if (max_age_ms) |age| self.timeOf(.wall) -| std.math.lossyCast(i64, age) else std.math.minInt(i64);
         var kept: std.ArrayList(Occurrence) = .empty;
         var truncated = c.truncated;
-        for (c.events.items) |ev| {
-            const o = self.checkEvent(arena, t, ev) catch |e| {
+        for (c.events.items, 1..) |ev, nth| {
+            var o = self.checkEvent(arena, t, ev) catch |e| {
                 self.complain(t, switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.InvalidEvent => .invalid,
@@ -1346,7 +1432,10 @@ pub const Events = struct {
                 self.complain(t, .invalid);
             } else if (o.time_ms < floor) {
                 truncated = true;
-            } else try kept.append(arena, o);
+            } else {
+                o.nth = nth;
+                try kept.append(arena, o);
+            }
         }
         return .{ .page = .{ .events = kept.items, .cursor = c.next, .truncated = truncated, .has_more = c.has_more, .next_poll_ms = c.next_poll_ms } };
     }
@@ -1519,6 +1608,8 @@ const Occurrence = struct {
     time_ms: i64,
     data: []const u8,
     meta_json: []const u8,
+    /// From a check: which of its events this was, counted from 1.
+    nth: usize = 0,
 };
 
 /// On a stream, an event also has its cursor and its subscription.

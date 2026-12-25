@@ -454,6 +454,44 @@ test "finish: trailing metadata that cannot be written turns the RPC INTERNAL, n
 
 // ── the happy path, and where the status lives on it ────────────────────────
 
+/// How many times the server writes to its transport for `calls` calls that
+/// arrive together.
+fn writesFor(path: []const u8, calls: usize) !usize {
+    const Counting = struct {
+        n: usize = 0,
+        writer: Writer,
+
+        fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const c: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            c.n += 1;
+            w.end = 0;
+            return Writer.countSplat(data, splat);
+        }
+    };
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const req = try encodeReq(gpa, .{ .text = "hi", .count = 1 });
+    defer gpa.free(req);
+    for (0..calls) |_| _ = try startCall(&peer, path, &.{req});
+    var in: Reader = .fixed(peer.wire.items);
+    var buf: [16 * 1024]u8 = undefined;
+    var out: Counting = .{ .writer = .{ .vtable = &.{ .drain = Counting.drain }, .buffer = &buf } };
+    http.h2_server.serve(gpa, router.h2ServerOptions(.{ .handler = server.handleHttp }), &in, &out.writer);
+    return out.n;
+}
+
+test "server: the only reply of a call leaves in one write with its status" {
+    const before = try writesFor("/echo.Echo/Unary", 1);
+    // Without a dispatcher calls answered in a row share even that write.
+    try testing.expectEqual(before, try writesFor("/echo.Echo/Unary", 3));
+    try testing.expectEqual(before, try writesFor("/echo.Echo/ClientStream", 3));
+    // A reply of a stream is out before the next one is made.
+    try testing.expectEqual(before + 1, try writesFor("/echo.Echo/ServerStream", 1));
+}
+
 test "server: a unary call answers HEADERS, DATA, then a TRAILER section" {
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa);

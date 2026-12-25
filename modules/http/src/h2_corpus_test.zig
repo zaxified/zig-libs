@@ -67,18 +67,23 @@ const F = hpack.Field;
 /// Then 54 sessions of `bodies` with streamed uploads: the window of the connection is
 /// given back as octets arrive, not as the handler reads. Only WINDOW_UPDATE frames of
 /// stream 0 differ, in their place or how much they give by then.
+/// Then 1829 sessions without a dispatcher whose handler flushes or detaches: what it
+/// wrote is out at that point, not when the server next reads. Not an octet differs, nor
+/// what is out at any read; only `F` lines do, in `malformed` (2), `bodies` (585),
+/// `trailers` (48), `coding` (54), `resets` (8), `ends` (2), `detached` (960) and
+/// `random` (170).
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
-    .{ .group = "malformed", .sessions = 756, .all = 0x26996ee6b579b02a, .part = 0x896143dc8af557f5 },
+    .{ .group = "malformed", .sessions = 756, .all = 0xb21d35d725e9df2a, .part = 0x896143dc8af557f5 },
     .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
-    .{ .group = "bodies", .sessions = 4230, .all = 0x46383259fbe48e08, .part = 0x5eb937bc983189df },
-    .{ .group = "trailers", .sessions = 972, .all = 0xe36185b4d134dc72, .part = 0x238da612a788a0b3 },
-    .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
-    .{ .group = "resets", .sessions = 2304, .all = 0xbe0cebb8e816bfef, .part = 0xe2ca2adeeb89f0e5 },
-    .{ .group = "ends", .sessions = 444, .all = 0x5e71a381e7d6d258, .part = 0x807647ef90fc31bb },
+    .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
+    .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
+    .{ .group = "coding", .sessions = 3696, .all = 0x23f249b01b023d58, .part = 0x621f9859f87a7685 },
+    .{ .group = "resets", .sessions = 2304, .all = 0x27ff393e0f3cc17b, .part = 0x9d950013873fc1f1 },
+    .{ .group = "ends", .sessions = 444, .all = 0x7225ebdad55202bd, .part = 0xb8409b261d0838d3 },
     .{ .group = "limits", .sessions = 852, .all = 0x99b644c824601da4, .part = 0xb18a5f5e2ead2adf },
-    .{ .group = "detached", .sessions = 2112, .all = 0x1136a3df71bf1806, .part = 0xa94d262aa9c4d70c },
-    .{ .group = "random", .sessions = 3000, .all = 0xc81d489a4a7eb3d6, .part = 0x61b557bbb2a286ea },
+    .{ .group = "detached", .sessions = 2112, .all = 0x273174f4045a7b98, .part = 0xa653e1584e9ef6ab },
+    .{ .group = "random", .sessions = 3000, .all = 0x0115c7055891fb09, .part = 0x589c6bb4aacc3cef },
     .{ .group = "threads", .sessions = 400, .all = 0x21edc2a0810d32cc, .part = 0x864ff2b8e1bb3052 },
 };
 

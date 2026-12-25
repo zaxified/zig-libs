@@ -1026,7 +1026,10 @@ fn checkTransport(comptime S: type) void {
         .{ "canDetach", fn (*const S) bool },
         .{ "detach", fn (*S, Id, Rest) bool },
     }) |f| checkFn(who, S, f[0], f[1]);
-    if (S.inline_handlers) checkFn(who, S, "pump", fn (*S) error{Closed}!void);
+    if (S.inline_handlers) {
+        checkFn(who, S, "pump", fn (*S) error{Closed}!void);
+        checkFn(who, S, "sendStaged", fn (*S) Writer.Error!void);
+    }
 }
 
 fn checkField(comptime who: []const u8, comptime S: type, comptime name: []const u8, comptime T: type) void {
@@ -1170,6 +1173,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
+/// | `sendStaged` | only with `inline_handlers = true`: a handler flushes, and nobody else sends what is staged before it returns |
 ///
 /// ## `Detached` over a session with a dispatcher
 ///
@@ -1929,6 +1933,7 @@ pub fn Mux(comptime Session: type) type {
                 .peer = s.opts.peer,
                 .is_tls = s.opts.is_tls,
                 .conn_request_index = req_index,
+                .io = if (s.server()) |srv| srv.io else null,
                 .stream_id = id,
                 .protocol = Session.protocol,
                 .connect_protocol = rh.connect_protocol,
@@ -2426,6 +2431,9 @@ pub fn Mux(comptime Session: type) type {
                     try f.emit(f.held.items, false);
                     f.held.clearRetainingCapacity();
                 }
+                // Nobody else sends what is staged before the handler returns.
+                if (Session.inline_handlers and !f.s.gate.threaded and !f.dead)
+                    f.s.sendStaged() catch return f.die(.close);
             }
 
             /// Mark the stream unusable and report it to `ResponseWriter` as a write

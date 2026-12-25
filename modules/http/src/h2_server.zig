@@ -988,7 +988,8 @@ const Session = struct {
     /// **Who flushes, and why it differs by mode.** Without a dispatcher the
     /// task that stages a response is the task that will next reach `pump`,
     /// and `pump` flushes before it blocks, so staging is safe and the whole
-    /// ready round leaves in one write. With one, a worker may finish a
+    /// ready round leaves in one write. Only a handler that asks for it
+    /// (`ResponseWriter.flush`) has it sent before (`sendStaged`). With one, a worker may finish a
     /// response while the connection task is *already* blocked in that read;
     /// nothing would then push the bytes out until the peer sent something
     /// unprompted, which for a peer waiting on this very response is never.
@@ -1059,6 +1060,12 @@ const Session = struct {
         if (s.gate.threaded) return s.stillWrites();
         try s.spillWire();
         try s.out.flush();
+    }
+
+    /// A handler asked for what it wrote to be sent now
+    /// (`ResponseWriter.flush`), without a dispatcher.
+    pub fn sendStaged(s: *Session) Writer.Error!void {
+        return s.flushWire();
     }
 
     // ── with a dispatcher: staged under the gate, sent outside it ────────
@@ -4683,6 +4690,304 @@ test "h2c integration: a stingy window splits a directly written body, and every
     try testing.expect(std.mem.allEqual(u8, r.body.items, 'Z'));
     try testing.expect(r.data_frames >= 2 * Bulk.body.len / stream_window);
     try testing.expectEqual(@as(?h2.ErrorCode, null), r.rst);
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+}
+
+/// What a sequential session (no dispatcher) sends and when: a transport that
+/// counts its writes, and fails them once told to.
+const Sends = struct {
+    out: std.ArrayList(u8) = .empty,
+    writes: usize = 0,
+    fail: bool = false,
+    /// Octets out and writes made, noted by the handler.
+    seen: std.ArrayList([2]usize) = .empty,
+    handled: usize = 0,
+    refused: bool = false,
+    writer: Writer = undefined,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const c: *Sends = @alignCast(@fieldParentPtr("writer", w));
+        if (c.fail) return error.WriteFailed;
+        c.writes += 1;
+        c.out.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        for (data[0 .. data.len - 1]) |d| c.out.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+        for (0..splat) |_| c.out.appendSlice(testing.allocator, data[data.len - 1]) catch return error.WriteFailed;
+        return Writer.countSplat(data, splat);
+    }
+
+    fn note(c: *Sends) !void {
+        try c.seen.append(testing.allocator, .{ c.out.items.len, c.writes });
+    }
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const c: *Sends = @ptrCast(@alignCast(req.context.?));
+        c.handled += 1;
+        try c.note();
+        if (std.mem.eql(u8, req.path, "/pieces")) {
+            try rw.flush(); // nothing written: nothing sent
+            try c.note();
+            try rw.writeAll("one");
+            try rw.flush();
+            try c.note();
+            try rw.flush();
+            try c.note();
+            try rw.writeAll("two");
+            try rw.flush();
+            return c.note();
+        }
+        if (std.mem.eql(u8, req.path, "/fails")) {
+            c.fail = true;
+            try rw.writeAll("one");
+            rw.flush() catch |err| {
+                c.refused = err == error.WriteFailed;
+                return err;
+            };
+            return;
+        }
+        try rw.writeAll("whole");
+    }
+
+    /// The requests of `paths` in one segment, answered one after another.
+    fn run(c: *Sends, peer: *TestPeer, paths: []const []const u8) !void {
+        try peer.conn.sendPreface(&peer.wire);
+        for (paths) |path| _ = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", path), true);
+        var in: Reader = .fixed(peer.wire.items);
+        var buf: [4096]u8 = undefined;
+        c.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &buf };
+        serve(testing.allocator, .{ .handler = handler, .context = c }, &in, &c.writer);
+        peer.wire.clearRetainingCapacity();
+        try peer.feed(c.out.items);
+    }
+
+    fn deinit(c: *Sends) void {
+        c.out.deinit(testing.allocator);
+        c.seen.deinit(testing.allocator);
+    }
+};
+
+test "h2 without a dispatcher: flush sends what was written, once, and nothing when there is nothing" {
+    var plain: Sends = .{};
+    defer plain.deinit();
+    var p1: TestPeer = .init(testing.allocator, .{});
+    defer p1.deinit();
+    try plain.run(&p1, &.{ "/", "/" });
+    // Two whole responses leave in one write, as before.
+    try testing.expectEqual(plain.seen.items[0], plain.seen.items[1]);
+    try testing.expectEqual(plain.seen.items[0][1] + 1, plain.writes);
+
+    var c: Sends = .{};
+    defer c.deinit();
+    var peer: TestPeer = .init(testing.allocator, .{});
+    defer peer.deinit();
+    try c.run(&peer, &.{"/pieces"});
+    const seen = c.seen.items;
+    try testing.expectEqual(5, seen.len);
+    try testing.expectEqual(seen[0], seen[1]);
+    try testing.expectEqual(seen[1][1] + 1, seen[2][1]);
+    try testing.expect(std.mem.endsWith(u8, c.out.items[0..seen[2][0]], "one"));
+    try testing.expectEqual(seen[2], seen[3]);
+    try testing.expectEqual(seen[3][1] + 1, seen[4][1]);
+    try testing.expect(std.mem.endsWith(u8, c.out.items[0..seen[4][0]], "two"));
+    // The end, behind the last flush, takes a write of its own.
+    try testing.expectEqual(seen[4][1] + 1, c.writes);
+    try testing.expectEqualStrings("onetwo", peer.resp(1).body.items);
+    try testing.expect(peer.resp(1).end);
+}
+
+test "h2 without a dispatcher: a flush that cannot send ends the connection" {
+    var c: Sends = .{};
+    defer c.deinit();
+    var peer: TestPeer = .init(testing.allocator, .{});
+    defer peer.deinit();
+    try c.run(&peer, &.{ "/fails", "/" });
+    try testing.expect(c.refused);
+    // The request behind it has no connection to be answered on.
+    try testing.expectEqual(1, c.handled);
+}
+
+/// The first piece must reach the client before the handler goes on; `/endless`
+/// flushes small pieces until a write fails.
+const Pieces = struct {
+    var client_has_it: std.atomic.Value(bool) = .init(false);
+    var in_time: std.atomic.Value(bool) = .init(false);
+    var failed: std.atomic.Value(bool) = .init(false);
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const io = testing.io;
+        if (std.mem.eql(u8, req.path, "/endless")) {
+            const piece: [1000]u8 = @splat('p');
+            while (true) {
+                rw.writeAll(&piece) catch break;
+                rw.flush() catch break;
+            }
+            failed.store(true, .release);
+            return error.WriteFailed;
+        }
+        try rw.writeAll("first");
+        try rw.flush();
+        in_time.store(if (awaitFlag(io, &client_has_it)) |_| true else |_| false, .release);
+        try rw.writeAll("last");
+    }
+};
+
+test "h2c integration: without a dispatcher a flushed piece is with the client while the handler runs" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Pieces.client_has_it.store(false, .release);
+    Pieces.in_time.store(false, .release);
+    var server = Server.init(io, gpa, .{ .handler = Pieces.handler, .enable_h2c = true });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [16384]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/"), true);
+    try peer.sendWire(&sw.interface);
+    while (peer.resps.getPtr(sid) == null or !peer.resp(sid).end) {
+        try peer.pumpSocket(&sr.interface);
+        if (peer.resps.getPtr(sid)) |r| {
+            if (r.body.items.len != 0) Pieces.client_has_it.store(true, .release);
+        }
+    }
+    try testing.expect(Pieces.in_time.load(.acquire));
+    try testing.expectEqualStrings("firstlast", peer.resp(sid).body.items);
+}
+
+test "h2c integration: without a dispatcher the write timeout ends a flush to a client that takes nothing" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Pieces.failed.store(false, .release);
+    var server = Server.init(io, gpa, .{
+        .handler = Pieces.handler,
+        .enable_h2c = true,
+        .write_timeout_ms = 150,
+        .read_timeout_ms = 0,
+        .request_timeout_ms = 0,
+        .idle_timeout_ms = 0,
+    });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+
+    // Windows that never shut, so only the socket can hold the handler up.
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = std.math.maxInt(i31) });
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    try peer.conn.sendWindowUpdate(&peer.wire, 0, std.math.maxInt(i31) - 65_535);
+    _ = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/endless"), true);
+    try peer.sendWire(&sw.interface);
+    try awaitFlag(io, &Pieces.failed);
+}
+
+/// A handler whose response a task writes while it does something else itself
+/// (`Request.io`): here it waits until the client has all of that.
+const ByTask = struct {
+    const n = 20_000;
+    var client_has_it: std.atomic.Value(bool) = .init(false);
+    var in_time: std.atomic.Value(bool) = .init(false);
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        if (!std.mem.eql(u8, req.path, "/task")) return rw.writeAll("other");
+        const io = req.io.?;
+        var task = try io.concurrent(write, .{rw});
+        const ok = if (awaitFlag(io, &client_has_it)) |_| true else |_| false;
+        in_time.store(ok, .release);
+        try task.await(io);
+        try rw.writeAll("end");
+    }
+
+    fn write(rw: *Server.ResponseWriter) anyerror!void {
+        try rw.writeAll(&@as([n]u8, @splat('t')));
+        try rw.flush();
+    }
+};
+
+test "h2c integration: a task on Request.io writes, and reads the connection, while the handler works" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    ByTask.client_has_it.store(false, .release);
+    ByTask.in_time.store(false, .release);
+    var server = Server.init(io, gpa, .{ .handler = ByTask.handler, .enable_h2c = true });
+    defer server.deinit();
+    try bindOrSkip(&server);
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [16384]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+
+    var peer: TestPeer = .init(gpa, .{ .initial_window_size = 5000 });
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/task"), true);
+    try peer.sendWire(&sw.interface);
+
+    var granted: usize = 0;
+    var second: ?u31 = null;
+    while (second == null or peer.resps.getPtr(second.?) == null or !peer.resp(second.?).end) {
+        try peer.pumpSocket(&sr.interface);
+        if (peer.resps.getPtr(sid)) |c| {
+            const got = c.body.items.len;
+            if (got > granted) {
+                // Only the task can take what comes now: another request, one
+                // given up at once, and the room it waits for.
+                if (second == null) {
+                    second = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/after"), true);
+                    const gone = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/gone"), true);
+                    try peer.conn.sendRstStream(&peer.wire, gone, .cancel);
+                }
+                const inc: u31 = @intCast(got - granted);
+                try peer.conn.sendWindowUpdate(&peer.wire, 0, inc);
+                if (!c.end) try peer.conn.sendWindowUpdate(&peer.wire, sid, inc);
+                granted = got;
+                if (got == ByTask.n) ByTask.client_has_it.store(true, .release);
+            }
+        }
+        try peer.sendWire(&sw.interface);
+    }
+    try testing.expect(ByTask.in_time.load(.acquire));
+    try testing.expectEqual(ByTask.n + "end".len, peer.resp(sid).body.items.len);
+    try testing.expect(std.mem.endsWith(u8, peer.resp(sid).body.items, "tend"));
+    try testing.expectEqualStrings("other", peer.resp(second.?).body.items);
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 

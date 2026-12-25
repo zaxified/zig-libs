@@ -664,6 +664,22 @@ pub const Call = struct {
     /// response head, which is what takes the Trailers-Only shape off the
     /// table for the rest of this call.
     pub fn send(c: *Call, message: []const u8) CallError!void {
+        try c.put(message);
+        // Each message is pushed all the way out: a server-streaming reply
+        // that sits in the response buffer until the handler returns is not
+        // a stream.
+        c.rw.flush() catch return c.writeDied();
+        c.messages_sent += 1;
+    }
+
+    /// `send` for the only reply of a call, with nothing but the status behind
+    /// it: both leave together, in one write.
+    fn sendOnly(c: *Call, message: []const u8) CallError!void {
+        try c.put(message);
+        c.messages_sent += 1;
+    }
+
+    fn put(c: *Call, message: []const u8) CallError!void {
         if (c.router.options.max_send_message_size) |limit| {
             if (message.len > limit) return error.SendMessageTooLarge;
         }
@@ -681,12 +697,6 @@ pub const Call = struct {
         frame.writeHeader(&hdr, packed_msg != null, @intCast(wire.len));
         c.body(&hdr) catch return c.writeDied();
         c.body(wire) catch return c.writeDied();
-        // Each message is pushed all the way out: a server-streaming reply
-        // that sits in the response buffer until the handler returns is not
-        // a stream. With a trailer section coming, this costs nothing on
-        // the wire — END_STREAM rides the trailing HEADERS either way.
-        c.rw.flush() catch return c.writeDied();
-        c.messages_sent += 1;
     }
 
     /// Stage an initial-metadata field. Must precede the first `send` /
@@ -987,6 +997,12 @@ pub fn Methods(comptime Req: type, comptime Rep: type) type {
                 defer s.call.gpa.free(bytes);
                 return s.call.send(bytes);
             }
+
+            fn sendOnly(s: *Stream, value: Rep) !void {
+                const bytes = try pb.encodeAlloc(s.call.gpa, value, .{});
+                defer s.call.gpa.free(bytes);
+                return s.call.sendOnly(bytes);
+            }
         };
 
         /// One request, one reply. "Exactly one request" is enforced: a
@@ -1005,7 +1021,7 @@ pub fn Methods(comptime Req: type, comptime Rep: type) type {
                         e.deinit();
                         return c.fail(.internal, "unary request carried more than one message");
                     }
-                    return s.send(try f(c, got.value));
+                    return s.sendOnly(try f(c, got.value));
                 }
             };
             return .{ .name = name, .run = Impl.run };
@@ -1039,7 +1055,7 @@ pub fn Methods(comptime Req: type, comptime Rep: type) type {
             const Impl = struct {
                 fn run(c: *Call) anyerror!void {
                     var s: Stream = .{ .call = c };
-                    return s.send(try f(&s));
+                    return s.sendOnly(try f(&s));
                 }
             };
             return .{ .name = name, .run = Impl.run };

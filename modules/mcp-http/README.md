@@ -92,10 +92,11 @@ spinlock. Nothing is read from or written to a client under it: a client that do
 read keeps its own request waiting, not the others.
 
 A running tool's progress is written by a task of its own (on the server's `Io`, started
-by the first message), at most `listen_queue_bytes` (64 KiB) of it waiting: progress that a
-slow client has no room for is left out, the response never is. Over HTTP/3 or a stream
-you serve yourself, set `Transport.stream_io`; without it progress arrives together with
-the response.
+by the first message). At most `listen_queue_bytes` (64 KiB) of it waits for a slow client,
+and of what comes after that the newest message; the response is never left out. Over
+HTTP/3, a stream you serve yourself or an `h2_dispatcher` of fibers, set
+`Transport.stream_io`; without it progress arrives together with the response, and the
+bound is for the whole call, however fast the client reads.
 
 - **Role:** server. **Platform:** any. **Deps:** `router`,
   `http`, `mcp`, `clock`.
