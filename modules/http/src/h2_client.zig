@@ -901,6 +901,10 @@ pub const Session = struct {
         var seen: u32 = 0;
         while (true) {
             const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
+            if (p.malformed) { // its trailer section
+                s.dropStream(sid);
+                return error.MalformedResponse;
+            }
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -1082,24 +1086,20 @@ pub const Session = struct {
                             // see them raw either. Same recovery as a
                             // refused push: RST_STREAM, later DATA discarded.
                             hd.headers.deinit(s.gpa);
-                            p.malformed = true;
-                            p.rst = .protocol_error;
-                            s.conn.sendRstStream(&s.wire, hd.stream_id, .protocol_error) catch {};
+                            s.refuseResponse(p, hd.stream_id);
                         } else {
                             p.headers = hd.headers; // ownership moves
                         }
                     } else if (p.trailers == null and hd.end_stream and !containsPseudoHeader(hd.headers) and fieldsValid(hd.headers)) {
-                        // The trailer section (§8.1). A trailer block that
-                        // carries pseudo-header fields is malformed by the
-                        // same section, and a `:status` arriving after the
-                        // real one is a response-override primitive — such
-                        // a block is dropped rather than surfaced. So is one
-                        // without END_STREAM: trailers end the stream (§8.1;
-                        // the server-side check in `h2` is role-bound because
-                        // a client's response may carry 1xx heads first).
-                        p.trailers = hd.headers; // ownership moves
+                        p.trailers = hd.headers; // the trailer section (§8.1); ownership moves
                     } else {
-                        hd.headers.deinit(s.gpa); // malformed or a third block
+                        // Pseudo-header fields (a second `:status` would override
+                        // the one the caller acts on), an invalid field, or a
+                        // block that does not end the stream: malformed as the
+                        // head would be (§8.1, §8.1.1). `h2` checks the last only
+                        // for a server, because 1xx heads may come first here.
+                        hd.headers.deinit(s.gpa);
+                        s.refuseResponse(p, hd.stream_id);
                     }
                     if (hd.end_stream and !p.malformed) p.end = true;
                 },
@@ -1151,6 +1151,15 @@ pub const Session = struct {
                 else => {},
             }
         }
+    }
+
+    /// The response on `sid` is malformed (§8.1.1): a stream error. Whoever
+    /// waits for it gets `error.MalformedResponse`; what still comes for it is
+    /// discarded.
+    fn refuseResponse(s: *Session, p: *Pending, sid: u31) void {
+        p.malformed = true;
+        p.rst = .protocol_error;
+        s.conn.sendRstStream(&s.wire, sid, .protocol_error) catch {};
     }
 
     /// Latch a connection-scoped failure; every later call repeats it.
@@ -1756,84 +1765,106 @@ test "h2 client: readBody on a stream whose head was invalid is MalformedRespons
     try testing.expectError(error.MalformedResponse, s.readBody(sid, &rbuf));
 }
 
-test "h2 client: a trailer block with an invalid field is dropped like one with a pseudo-header; a valid one is kept" {
+test "h2 client: a trailer section that is malformed fails the response (§8.1.1)" {
     const gpa = testing.allocator;
-    const cases = [_]struct { field: hpack.Field, kept: bool }{
-        .{ .field = .{ .name = "X-Upper", .value = "v" }, .kept = false },
-        .{ .field = .{ .name = "x-checksum", .value = "a\nb" }, .kept = false },
-        .{ .field = .{ .name = "x-checksum", .value = "deadbeef" }, .kept = true },
+    const cases = [_]struct { fields: []const hpack.Field, end: bool = true, ok: bool = false }{
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "deadbeef" }}, .ok = true },
+        .{ .fields = &.{.{ .name = "X-Upper", .value = "v" }} },
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "a\nb" }} },
+        // A second `:status`, the override this guard is for.
+        .{ .fields = &.{ .{ .name = ":status", .value = "500" }, .{ .name = "x-checksum", .value = "deadbeef" } } },
+        // An interim head behind the final one, and trailers that do not end the stream.
+        .{ .fields = &.{.{ .name = ":status", .value = "103" }}, .end = false },
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "deadbeef" }}, .end = false },
     };
-    for (cases) |c| {
+    for (cases, 0..) |c, i| for ([_]enum { collect, read, head_first }{ .collect, .read, .head_first }) |how| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ i, how });
         var in: Reader = .fixed("");
         var out_buf: [8192]u8 = undefined;
         var out: Writer = .fixed(&out_buf);
         var s: Session = try .init(gpa, &in, &out, .{});
         defer s.deinit();
-        const sid = try s.request(.get, "/t", .{ .authority = "t" });
-        var srv: ScriptedServer = try .init(out.buffered());
-        defer srv.deinit();
+        // Its request is still being sent, so the stream is open and can be reset.
+        const sid = try s.openStream(.post, "/t", .{ .authority = "t" });
+        const other = try s.request(.get, "/o", .{ .authority = "t" });
+        var peer: Peer = try .init(&out);
+        defer peer.deinit();
+        const srv = &peer.srv;
         try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
         try srv.conn.sendData(&srv.wire, sid, "hello", false);
-        try srv.conn.sendHeaders(&srv.wire, sid, &.{c.field}, true);
-        in = .fixed(srv.wire.items);
-        var res = try s.awaitResponse(sid);
+        var rbuf: [16]u8 = undefined;
+        if (how != .collect) {
+            try peer.toClient(&in);
+            try testing.expectEqual(@as(u16, 200), (try s.awaitHead(sid)).status);
+            if (how == .read) try testing.expectEqualStrings("hello", rbuf[0..try s.readBody(sid, &rbuf)]);
+        }
+        try srv.conn.sendHeaders(&srv.wire, sid, c.fields, c.end);
+        if (!c.end) try srv.conn.sendData(&srv.wire, sid, "more", true);
+        try srv.conn.sendHeaders(&srv.wire, other, &ok_fields, false);
+        try srv.conn.sendData(&srv.wire, other, "fine", true);
+        try peer.toClient(&in);
+        if (c.ok) {
+            if (how == .read) {
+                try testing.expectEqual(@as(usize, 0), try s.readBody(sid, &rbuf));
+                try testing.expect(s.trailers(sid) != null);
+                s.release(sid);
+            } else {
+                var res = try s.awaitResponse(sid);
+                defer res.deinit(gpa);
+                try testing.expectEqualStrings("hello", res.body);
+                try testing.expectEqualStrings("deadbeef", res.trailer("x-checksum").?);
+            }
+        } else {
+            if (how == .read)
+                try testing.expectError(error.MalformedResponse, s.readBody(sid, &rbuf))
+            else
+                try testing.expectError(error.MalformedResponse, s.awaitResponse(sid));
+            try testing.expectError(error.UnknownStream, s.readBody(sid, &rbuf));
+        }
+        var res = try s.awaitResponse(other);
         defer res.deinit(gpa);
-        try testing.expectEqualStrings("hello", res.body);
-        try testing.expectEqual(c.kept, res.trailers != null);
+        try testing.expectEqualStrings("fine", res.body);
+        try peer.fromClient(&out);
+        if (!c.ok) try testing.expect(peer.sawReset(sid, .protocol_error));
+        // Whatever was read, dropped or came late: the window is whole.
+        try testing.expectEqual(@as(i64, h2.default_initial_window_size), srv.conn.conn_send_window);
+    };
+}
+
+test "h2 client: a download goes on beside a response nobody reads that holds the rest of the window" {
+    const gpa = testing.allocator;
+    const w: usize = h2.default_initial_window_size;
+    const mine = 20_000; // the server's threshold for a WINDOW_UPDATE is above that
+    var in: Reader = .fixed("");
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{});
+    defer s.deinit();
+    const idle = try s.request(.get, "/idle", .{ .authority = "t" });
+    const sid = try s.request(.get, "/big", .{ .authority = "t" });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    const conn = &peer.srv.conn;
+    const filler: [w]u8 = @splat('x');
+    try conn.sendHeaders(&peer.srv.wire, sid, &ok_fields, false);
+    try conn.sendData(&peer.srv.wire, sid, filler[0..mine], false);
+    try peer.toClient(&in);
+    var rbuf: [mine]u8 = undefined;
+    var got: usize = 0;
+    while (got < mine) got += try s.readBody(sid, &rbuf);
+    // Now the other one takes all but what was read, and stays unread.
+    try conn.sendHeaders(&peer.srv.wire, idle, &ok_fields, false);
+    try conn.sendData(&peer.srv.wire, idle, filler[0 .. w - mine], false);
+    for (0..10) |round| {
+        try peer.fromClient(&out);
+        try testing.expectEqual(@as(i64, mine), conn.conn_send_window);
+        try conn.sendData(&peer.srv.wire, sid, filler[0..mine], round == 9);
+        try peer.toClient(&in);
+        got = 0;
+        while (got < mine) got += try s.readBody(sid, &rbuf);
     }
-}
-
-test "h2 client: a trailer block carrying pseudo-headers is dropped (§8.1)" {
-    const gpa = testing.allocator;
-    var in: Reader = .fixed("");
-    var out_buf: [8192]u8 = undefined;
-    var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
-    defer s.deinit();
-
-    const sid = try s.request(.get, "/t", .{ .authority = "t" });
-    var srv: ScriptedServer = try .init(out.buffered());
-    defer srv.deinit();
-    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
-    try srv.conn.sendData(&srv.wire, sid, "hello", false);
-    // A second `:status` after the real one — the override this guard is for.
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{
-        .{ .name = ":status", .value = "500" },
-        .{ .name = "x-checksum", .value = "deadbeef" },
-    }, true);
-    in = .fixed(srv.wire.items);
-
-    var res = try s.awaitResponse(sid);
-    defer res.deinit(gpa);
-    // The real status stands and the whole malformed block is gone.
-    try testing.expectEqual(@as(u16, 200), res.status);
-    try testing.expect(res.trailers == null);
-    try testing.expectEqualStrings("hello", res.body);
-}
-
-test "h2 client: a second HEADERS without END_STREAM is not taken as trailers (§8.1, 2026-11-07)" {
-    const gpa = testing.allocator;
-    var in: Reader = .fixed("");
-    var out_buf: [8192]u8 = undefined;
-    var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
-    defer s.deinit();
-
-    const sid = try s.request(.get, "/t", .{ .authority = "t" });
-    var srv: ScriptedServer = try .init(out.buffered());
-    defer srv.deinit();
-    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = "x-early", .value = "1" }}, false);
-    try srv.conn.sendData(&srv.wire, sid, "hello", false);
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = "x-checksum", .value = "abc" }}, true);
-    in = .fixed(srv.wire.items);
-
-    var res = try s.awaitResponse(sid);
-    defer res.deinit(gpa);
-    try testing.expectEqual(@as(u16, 200), res.status);
-    try testing.expect(res.trailer("x-early") == null);
-    try testing.expectEqualStrings("abc", res.trailer("x-checksum").?);
-    try testing.expectEqualStrings("hello", res.body);
+    try testing.expectEqual(@as(usize, 0), try s.readBody(sid, &rbuf));
+    try testing.expectEqual(w - mine, s.unreadLen(idle));
 }
 
 test "h2 client: server RST_STREAM fails that request; other streams continue (offline)" {

@@ -458,9 +458,14 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   `MalformedResponse`. `Response.proto()`, `Response.trailer`, `error.StreamReset`; a body closed early resets the
   stream (CANCEL) and pools the connection, as Go. A request asking to upgrade dials without h2. One exchange per
   connection (multiplexing: *Backlog*).
+- *`h2_client` holds no credit back (2026-12-25):* what the caller took of a body is a WINDOW_UPDATE for stream and
+  connection at once, whatever its size, so there is nothing that a response left unread could leave waiting, as there
+  was in `h2_server`. A response nobody reads takes at most its own window. If that is the whole of the connection's
+  (both are 65 535 by default), the other downloads wait for it: see `readBody` on why that is so.
 - *`h2_client` validates response fields:* a final response head whose field has an uppercase or non-token name or
   a CR/LF/NUL value is a stream error (RST_STREAM PROTOCOL_ERROR, RFC 9113 §8.1.1/§8.2.1) and the waiting call
-  fails `MalformedResponse`; an invalid trailer block is dropped like one with a pseudo-header.
+  fails `MalformedResponse`. A trailer section with such a field or a pseudo-header, or without END_STREAM, does the
+  same to the response it ends (2026-12-25; it was dropped).
 - *Transparent gzip:* `Client.Options.decompress = .gzip(max_bytes)` (null = off; `max_bytes` a decoded-size cap
   Go lacks; a function pointer because a runtime flag cost every client +23 KB in the size probe, this +1 KB).
   Go's rules for asking (no caller `Accept-Encoding`, no `Range`, not HEAD) and for decoding (`Content-Encoding:
@@ -970,8 +975,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
   Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
   (audit 2026-12-25)
-- **`h2_client` drops a malformed trailer section of a response** (2026-12-25): RFC 9113 §8.1.1 wants a stream error, as
-  `h2_server` answers one in a request.
 - **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
   `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
   timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.
