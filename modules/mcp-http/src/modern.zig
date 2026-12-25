@@ -15,7 +15,9 @@
 //! `MCP-Protocol-Version` = the `_meta` version, `Mcp-Method` = `method`,
 //! `Mcp-Name` = `params.name` / `params.uri` on `tools/call`, `prompts/get`
 //! and `resources/read`, and `Mcp-Param-{Name}` = each tool argument its
-//! `inputSchema` marks with `x-mcp-header`. A missing, duplicated, malformed
+//! `inputSchema` marks with `x-mcp-header`. With the Events extension on the
+//! server (`mcp.events`) its four methods that name an event type carry
+//! `Mcp-Name` too, and `Mcp-Param-{Name}` as that type's `inputSchema` says. A missing, duplicated, malformed
 //! or disagreeing header is 400 with a `HeaderMismatch` (-32020) error. The
 //! point is the one the spec gives: a load balancer that routes on a header
 //! and a server that executes the body must be looking at the same request.
@@ -114,7 +116,8 @@ pub fn classify(arena: std.mem.Allocator, headers: Headers, body: []const u8, se
     if (method == null or !std.mem.eql(u8, hm, method.?))
         return mismatch(arena, id, "Mcp-Method header does not match the body's method");
 
-    const name_field: ?[]const u8 = if (std.mem.eql(u8, method.?, "tools/call") or std.mem.eql(u8, method.?, "prompts/get"))
+    const events: ?*const mcp.events.Events = if (mcp.events.Method.parse(method.?)) |m| (if (m.namesType()) server.events else null) else null;
+    const name_field: ?[]const u8 = if (std.mem.eql(u8, method.?, "tools/call") or std.mem.eql(u8, method.?, "prompts/get") or events != null)
         "name"
     else if (std.mem.eql(u8, method.?, "resources/read"))
         "uri"
@@ -131,13 +134,17 @@ pub fn classify(arena: std.mem.Allocator, headers: Headers, body: []const u8, se
         if (body_name == null or !std.mem.eql(u8, decoded, body_name.?))
             return mismatch(arena, id, "Mcp-Name header does not match the body");
 
-        if (std.mem.eql(u8, method.?, "tools/call")) {
-            if (findTool(server, body_name.?)) |tool| {
-                const args: ?std.json.Value = if (params.?.get("arguments")) |a| (if (a == .object) a else null) else null;
-                if (try checkParamHeaders(arena, headers, tool.input_schema, args, id)) |line| return .{ .mismatch = line };
-            }
-            // An unknown tool: `mcp` answers -32602, and there is no schema
-            // whose headers could disagree.
+        const input_schema: ?[]const u8 = if (events) |e|
+            e.inputSchema(body_name.?)
+        else if (std.mem.eql(u8, method.?, "tools/call"))
+            (if (findTool(server, body_name.?)) |tool| tool.input_schema else null)
+        else
+            null;
+        // An unknown tool or event type: `mcp` answers that, and there is no
+        // schema whose headers could disagree.
+        if (input_schema) |schema| {
+            const args: ?std.json.Value = if (params.?.get("arguments")) |a| (if (a == .object) a else null) else null;
+            if (try checkParamHeaders(arena, headers, schema, args, id)) |line| return .{ .mismatch = line };
         }
     }
     return .modern;

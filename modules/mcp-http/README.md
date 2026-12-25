@@ -220,6 +220,21 @@ session-era clients on the same endpoint:
   // shutting down: listens.finishAll() (http.Server.shutdownGraceful does it too)
   ```
 
+- **Events (Beta).** With an `mcp.events.Events` attached to the server, `events/stream` is held open the same way (same
+  two conditions), and `Mcp-Name` / `Mcp-Param-*` are checked on the methods that name an event type. The extension
+  needs a clock; `runEvents` is that loop:
+
+  ```zig
+  var clock = try io.concurrent(mcphttp.Transport.runEvents, .{ &transport, io });
+  defer clock.cancel(io) catch {}; // before the `Events` goes away
+  // elsewhere, under the same lock: _ = try ev.emit(transport.pushSink(), "ticket.updated", .{ .data = json });
+  ```
+
+  A stream's queue is made large enough for one event of the size `events.Options.max_event_bytes` allows. A client that
+  reads slowly is not disconnected for it: its stream waits and goes on, or says what it lost. Behind a proxy that
+  cuts silent connections the granted heartbeat (30 s unless the client asks for less) has to be shorter than the
+  proxy's timeout.
+
 ## Not provided
 
 TLS, rate limiting, issuing tokens or an authorization server (SPEC *What is
