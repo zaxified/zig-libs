@@ -1566,6 +1566,8 @@ const Link = struct {
 const Links = struct {
     links: [2]Link,
     dialed: usize = 0,
+    /// Of an `order`.
+    headers: []const http.Header = &.{},
     client: Client,
     pool: h2_upstream.Pool,
 
@@ -1574,6 +1576,7 @@ const Links = struct {
 
     fn start(all: *Links, io: std.Io) !void {
         all.dialed = 0;
+        all.headers = &.{};
         for (&all.links) |*l| {
             l.* = .{ .io = io, .in = undefined };
             l.in = .init(io, 1 << 20, &l.in_buf);
@@ -1630,7 +1633,7 @@ const Links = struct {
     }
 
     fn order(all: *Links, method: http.Method, body: ?[]const u8) h2_upstream.Error!void {
-        const call = try all.pool.begin(backend, .{ .method = method, .path = "/order", .authority = "t", .body = body });
+        const call = try all.pool.begin(backend, .{ .method = method, .path = "/order", .authority = "t", .body = body, .headers = all.headers });
         all.pool.finish(call);
     }
 };
@@ -1642,10 +1645,13 @@ test "turns: h2_upstream.Pool does not make a request again that the server may 
     const much = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(much);
     @memset(much, 'm');
-    for ([_]http.Method{ .post, .get }) |method| {
+    for ([_]?http.Method{ .post, .get, null }) |m| {
+        const method = m orelse .post;
         var all: Links = undefined;
         try all.start(io);
         defer all.stop();
+        // The caller allows it, whatever the method.
+        if (m == null) all.headers = &.{.{ .name = "Idempotency-Key", .value = "k" }};
         const l = &all.links[0];
         const upload = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/up", .authority = "t" });
         defer all.pool.finish(upload);
@@ -1662,7 +1668,7 @@ test "turns: h2_upstream.Pool does not make a request again that the server may 
         try testing.expectError(error.WriteFailed, up.cancel(io));
         const got = order.await(io);
         try testing.expectEqual(1, try l.orders());
-        if (method == .post) {
+        if (m == .post) {
             try testing.expectError(error.RequestLost, got);
             try testing.expectEqual(1, all.dialed);
         } else {

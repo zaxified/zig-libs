@@ -226,12 +226,12 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     `Client.requestStreaming`, `h2_upstream.Pool.begin` and `beginStream` wait until the head is written
     (`StreamOptions.wait_sent`), since later they could not make it again. A head that waits is not waited for any more
     once a GOAWAY says that the server will not look at it (`error.StreamRefused`).
-  - *What may have left* goes out again only when its method is idempotent (`Method.isIdempotent`, RFC 9110 §9.2.2), in
+  - *What may have left* goes out again only when it may be repeated (`Method.isRepeatable`, RFC 9110 §9.2.2), in
     `Client` as in `h2_upstream.Pool`. Any other request ends with `error.RequestLost`, which is not
     `error.ConnectionClosed`: that one stands for a pooled connection that was dead before the request. A connection
     that several calls use can be lost by one of them while the server works on the request of another, so on HTTP/2
-    the two must be told apart. The rule of Go (`shouldRetryRequest`, `isReplayable`), but for PUT and DELETE, which Go
-    does not repeat, and its `Idempotency-Key`, which is not looked at here.
+    the two must be told apart. The rule of Go (`shouldRetryRequest`, `isReplayable`, its `Idempotency-Key` included),
+    but for PUT and DELETE, which Go does not repeat.
   - *Who reads never waits for who writes*, since a server that is held in a write of its own may take nothing before
     that is read: answers to PING and SETTINGS are left to the sender. *Sending for others* ends after two turns: a
     `readBody` with more credit waits up to 5 ms for the end of the turn then, to take the next one (`Sync.relief`), and
@@ -272,8 +272,19 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   response nobody asked for, or the end of the stream, closes it, and the request takes the next one or dials. Go and
   hyper read all the time the connection is idle, so they see the same a little earlier; a response that arrives between
   the look and the request is read as its answer in all three. On an `Io` without timed reads the look sees nothing and
-  the stale-connection retry is what remains. Cost: one `poll` per reused connection, 1–2.6 µs on a 24 µs loopback GET
-  (2026-12-14, ReleaseFast, unshielded); ten mutants of the look and the retry, all killed.
+  the retry is what remains, for what may be repeated. Cost: one `poll` per reused connection, 1–2.6 µs on a 24 µs loopback GET
+  (2026-12-14, ReleaseFast, unshielded; again on 2026-12-25: 999 `poll` in 1000 GETs, 2.2 µs of 26.8, best of 15); ten mutants of the look and the retry, all killed.
+- *Client, a lost HTTP/1.1 request (2026-12-25):* when a pooled connection fails before the response head, `judgeRetry`
+  sends the request once more on a new one if nothing of it was written or `Method.isRepeatable` allows it; else
+  `error.RequestLost`. The same rule as on HTTP/2. "Nothing written" is known, not guessed: `Conn.watchSend` puts a
+  vtable on the socket writer when the pool hands the connection out, and the first write that succeeds takes it off.
+  What is left between `stillIdle` and the request: a close that is on its way (up to half a round trip), and the time
+  from the first write until the server sees the request. A POST that meets it ends with `RequestLost`, though the server
+  most likely dropped it: the client cannot know. curl repeats it, Go does not. On a new connection nothing is
+  repeated, and the error is the transport's. For `requestStreaming` and `putFile` the question does not come up: they
+  repeat only when a write of the head failed, so its end never left and the server has no request. What fails after
+  that, in the body or the wait for the answer, is not repeated whatever the method, and the caller gets the
+  transport's error; a body from `body_stream` likewise once it was read.
 - *h2 upstream (`h2_upstream.Pool`):* every `Call` drives its connection's session the same way, so tasks collect
   their streams in parallel; `beginStream`/`sendBody`/`awaitHead`/`readBody`/`finish` stream both bodies, and the
   reverse proxy's h2 path relays them so.
@@ -1201,10 +1212,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   (`stillIdle`). A GOAWAY that waits there is read with the answer and the request made again; a connection that was
   closed without one costs a POST its `error.RequestLost`. One read without waiting, through the session, would find
   both. Size: S.
-- **HTTP/1.1 sends a POST again** (2026-12-25) when a pooled connection fails before the response head, by a write, a
-  read or a close: once, on a new connection. A server that took the request and died over it sees it twice. curl does
-  the same; Go repeats only idempotent methods, or what was not written at all, and so does RFC 9110 §9.2.2 for clients
-  that do not know better. `stillIdle` makes the case rare that the retry is there for. To decide. Size: S.
 - **A canceled call with nobody beside it writes its reset without a clock** (2026-12-25; `Client`'s pool,
   `h2_upstream.Pool`): on a socket that is full to the brim that write waits as long as the peer likes. Only a limit of
   time for a write cures it (`Sync.timed_writes`, as in the `grpc` client). Size: S once the transport has one.

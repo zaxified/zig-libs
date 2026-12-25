@@ -261,7 +261,7 @@ pub const Pool = struct {
     /// cold or retired), send HEADERS + body under flow control, and return a
     /// `Call` to collect with `complete`. Returns only when all of it is written.
     /// When the connection turns out to be dead, a request of which nothing was
-    /// sent, or whose method is idempotent (`Method.isIdempotent`), goes out once
+    /// sent, or which may be repeated (`Method.isRepeatable`), goes out once
     /// more on a new one; any other fails with `error.RequestLost`, since the
     /// backend may have acted on it. Not after this task's own cancelation, which
     /// is `error.Canceled`.
@@ -287,7 +287,7 @@ pub const Pool = struct {
             if (!isDeadSession(err)) return err;
             // That was this task's own cancelation: it goes no further.
             if (err == error.WriteFailed and shared.hs.writeCanceled()) return error.Canceled;
-            if (written and !parts.method.isIdempotent()) return switch (err) {
+            if (written and !parts.method.isRepeatable(parts.headers)) return switch (err) {
                 error.ConnectionClosed, error.WriteFailed => error.RequestLost,
                 else => err,
             };
