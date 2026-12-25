@@ -168,6 +168,17 @@ const Parser = struct {
     }
 };
 
+/// Why an alternative is left alone. A later one takes away what an earlier one does not.
+pub const Why = enum {
+    /// No connection in the time a request has for it. One that comes after all lifts it.
+    late,
+    /// There was a connection, or none could be, and no request was served. An answer lifts it.
+    failed,
+    /// 421: it does not speak for the origin. Nothing lifts it, and the offer is gone with it: the origin has to make
+    /// it again (RFC 7838 section 6).
+    misdirected,
+};
+
 /// What origins said. Times are of a monotonic clock, in nanoseconds. Any thread.
 pub const Cache = struct {
     gpa: Allocator,
@@ -186,6 +197,8 @@ pub const Cache = struct {
         expires: u64,
         /// It did not work, and is not tried before.
         broken_until: u64 = 0,
+        /// Of `broken_until`.
+        why: Why = .late,
         touched: u64,
     };
 
@@ -267,7 +280,7 @@ pub const Cache = struct {
         if (known) |e| {
             // The same one said again is no reason to try it again.
             const same = e.port == a.port and std.ascii.eqlIgnoreCase(e.host.slice(), where);
-            e.* = .{ .origin = e.origin, .host = .of(where), .port = a.port, .expires = expires, .touched = now, .broken_until = if (same) e.broken_until else 0 };
+            e.* = .{ .origin = e.origin, .host = .of(where), .port = a.port, .expires = expires, .touched = now, .broken_until = if (same) e.broken_until else 0, .why = e.why };
             return;
         }
         const e = c.room(now) orelse return;
@@ -305,32 +318,30 @@ pub const Cache = struct {
     }
 
     /// The alternative at `alt_host`:`alt_port` did not work: it is left alone for a while.
-    pub fn broke(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, now: u64) void {
-        c.set(host, port, alt_host, alt_port, now +| c.broken_ns);
-    }
-
-    /// It works after all.
-    pub fn works(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16) void {
-        c.set(host, port, alt_host, alt_port, 0);
-    }
-
-    fn set(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, until: u64) void {
-        var buf: Text = .{};
-        const key = keyOf(&buf, host, port) orelse return;
+    pub fn broke(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, why: Why, now: u64) void {
         c.lock.lockUncancelable(c.io);
         defer c.lock.unlock(c.io);
-        const e = c.find(key) orelse return;
-        // The origin may have named another one meanwhile.
-        if (e.port == alt_port and std.ascii.eqlIgnoreCase(e.host.slice(), alt_host)) e.broken_until = until;
+        const e = c.findAlternative(host, port, alt_host, alt_port) orelse return;
+        // What is known already says more.
+        if (now < e.broken_until and @backingInt(e.why) > @backingInt(why)) return;
+        e.why = why;
+        e.broken_until = now +| c.broken_ns;
+        if (why == .misdirected) e.expires = e.broken_until;
     }
 
-    /// The origin is not served there (421): as if it had never been said.
-    pub fn forget(c: *Cache, host: []const u8, port: u16) void {
-        var buf: Text = .{};
-        const key = keyOf(&buf, host, port) orelse return;
+    /// It works after all, as far as that says something about `at_most` and what is less.
+    pub fn works(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16, at_most: Why) void {
         c.lock.lockUncancelable(c.io);
         defer c.lock.unlock(c.io);
-        if (c.find(key)) |e| c.drop(e);
+        const e = c.findAlternative(host, port, alt_host, alt_port) orelse return;
+        if (@backingInt(e.why) <= @backingInt(at_most)) e.broken_until = 0;
+    }
+
+    /// Under the lock. Null also when the origin has named another one meanwhile.
+    fn findAlternative(c: *Cache, host: []const u8, port: u16, alt_host: []const u8, alt_port: u16) ?*Entry {
+        var buf: Text = .{};
+        const e = c.find(keyOf(&buf, host, port) orelse return null) orelse return null;
+        return if (e.port == alt_port and std.ascii.eqlIgnoreCase(e.host.slice(), alt_host)) e else null;
     }
 
     pub fn count(c: *Cache) usize {
@@ -443,9 +454,6 @@ test "cache: what is said holds for its time, for that origin, and the last word
         c.learn("a.example", 443, gone, 0, 0);
         try testing.expectEqual(0, c.count());
     }
-    c.learn("a.example", 443, "h3=\":1\"", 0, 0);
-    c.forget("a.example", 443);
-    try testing.expectEqual(0, c.count());
 }
 
 test "cache: an alternative that did not work is left alone for a while, also when it is said again" {
@@ -454,23 +462,50 @@ test "cache: an alternative that did not work is left alone for a while, also wh
     defer c.deinit();
     c.learn("a.example", 443, "h3=\":443\"", 0, 0);
     try testing.expectEqualStrings("a.example", c.get("a.example", 443, 0).?.host());
-    c.broke("a.example", 443, "a.example", 443, 0);
+    c.broke("a.example", 443, "a.example", 443, .late, 0);
     try testing.expectEqual(null, c.get("a.example", 443, 300 * s - 1));
     c.learn("a.example", 443, "h3=\":443\"", 0, s);
     try testing.expectEqual(null, c.get("a.example", 443, 300 * s - 1));
     try testing.expect(c.get("a.example", 443, 300 * s) != null);
 
     // Another one is another matter, and a late verdict about the first is not about it.
-    c.broke("a.example", 443, "A.example", 443, 0);
+    c.broke("a.example", 443, "A.example", 443, .late, 0);
     c.learn("a.example", 443, "h3=\":444\"", 0, 0);
     try testing.expectEqual(444, c.get("a.example", 443, 0).?.port);
-    c.broke("a.example", 443, "A.example", 443, 0);
+    c.broke("a.example", 443, "A.example", 443, .late, 0);
     try testing.expectEqual(444, c.get("a.example", 443, 0).?.port);
 
-    c.broke("a.example", 443, "a.example", 444, 0);
+    c.broke("a.example", 443, "a.example", 444, .late, 0);
     try testing.expectEqual(null, c.get("a.example", 443, 0));
-    c.works("a.example", 443, "a.example", 444);
+    c.works("a.example", 443, "a.example", 444, .late);
     try testing.expect(c.get("a.example", 443, 0) != null);
+}
+
+test "cache: what lifts a mark depends on why it is there" {
+    const s = std.time.ns_per_s;
+    const whys = std.enums.values(Why);
+    for (whys) |first| for (whys) |second| for ([_]Why{ .late, .failed }) |sign| {
+        errdefer std.debug.print("{t}, {t}, then lifted up to {t}\n", .{ first, second, sign });
+        var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+        defer c.deinit();
+        c.learn("a", 443, "h3=\":1\"", 0, 0);
+        c.broke("a", 443, "a", 1, first, 0);
+        c.broke("a", 443, "a", 1, second, s);
+        c.works("a", 443, "a", 1, sign);
+        // The graver of the two counts, in whatever order they came.
+        const why: Why = if (@backingInt(first) > @backingInt(second)) first else second;
+        try testing.expectEqual(@backingInt(why) <= @backingInt(sign), c.get("a", 443, 2 * s) != null);
+        // Over is over, but for a 421, after which the origin has to say it again.
+        try testing.expectEqual(why != .misdirected, c.get("a", 443, 301 * s) != null);
+    };
+
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.learn("a", 443, "h3=\":1\"", 0, 0);
+    c.broke("a", 443, "a", 1, .misdirected, 0);
+    c.learn("a", 443, "h3=\":1\"", 0, s);
+    try testing.expectEqual(null, c.get("a", 443, 300 * s - 1));
+    try testing.expectEqual(1, c.get("a", 443, 300 * s).?.port);
 }
 
 test "cache: bounded; who was not used for longest makes room, and first who is over" {

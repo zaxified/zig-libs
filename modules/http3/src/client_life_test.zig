@@ -258,6 +258,45 @@ test "a caller that is canceled lets go of its request and leaves the connection
     try testing.expectEqual(1, r.h3.stats().connections_opened);
 }
 
+test "a request that is given up before the connections' thread has seen it is in nobody's way" {
+    for ([_]enum { canceled, connect_timeout, total_timeout }{ .canceled, .connect_timeout, .total_timeout }) |way| {
+        errdefer std.debug.print("{t}\n", .{way});
+        var p: Pair = undefined;
+        try p.init(ok, ch.plain, .{ .connect_timeout_ms = 5_000, .total_timeout_ms = 0 });
+        defer p.deinit();
+        var hold: ch.Hold = undefined;
+        try hold.begin(&p.h3);
+        var hasty: http.Client = .init(io, gpa, Rig.with(.{
+            .connect_timeout_ms = if (way == .connect_timeout) 20 else 0,
+            .total_timeout_ms = if (way == .total_timeout) 20 else 0,
+        }, &p.h3));
+        defer hasty.deinit();
+        var a: Aside = .{ .http = &hasty };
+        @memcpy(a.buf[0..p.url().len], p.url());
+        a.url = a.buf[0..p.url().len];
+        const got = blk: {
+            // Whatever happens, the client cannot end while its thread stands.
+            errdefer hold.release() catch {};
+            if (way != .canceled) break :blk a.ask();
+            var asking = io.concurrent(Aside.ask, .{&a}) catch {
+                try hold.release();
+                return error.SkipZigTest;
+            };
+            errdefer _ = asking.cancel(io) catch {};
+            try h.wait(&p, struct {
+                fn f(x: *Pair) bool {
+                    return x.h3.stats().waiting == 1;
+                }
+            }.f);
+            break :blk asking.cancel(io);
+        };
+        try hold.release();
+        try testing.expectError(if (way == .canceled) error.Canceled else error.Timeout, got);
+        try p.expect(200, "ok");
+        try testing.expectEqual(1, p.script.requests.load(.acquire));
+    }
+}
+
 test "a caller that is canceled at the body gets that as the reason; the server hears that nobody listens" {
     const S = struct {
         fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
@@ -616,6 +655,40 @@ test "however a connection ends that took nothing, who waits behind it is served
             try testing.expectEqual(3, p.h3.stats().connections_opened);
         }
     };
+}
+
+test "a server that says GOAWAY at each request, long before its answer, serves all who wait" {
+    const S = struct {
+        var peers: [6]*Script.Peer = undefined;
+        var ids: [6]transport.StreamId = undefined;
+
+        fn on(q: *Script.Peer, id: transport.StreamId, n: u32) void {
+            q.h3.shutdown(&q.carrier, .final);
+            peers[n] = q;
+            ids[n] = id;
+            // Not before the last one is here.
+            if (n == 5) for (peers, ids) |peer, i| {
+                peer.say(i, "200", "ok");
+                peer.link.wake();
+            };
+        }
+    };
+    var p: Pair = undefined;
+    try p.init(S.on, ch.plain, .{ .total_timeout_ms = 20_000 });
+    defer p.deinit();
+    p.script.config.streams.max_streams_bidi = 1;
+    var hold: ch.Hold = undefined;
+    try hold.begin(&p.h3);
+    var all: [6]Aside = @splat(.{ .http = &p.http });
+    for (&all) |*a| try a.start(p.url());
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().waiting == 6;
+        }
+    }.f);
+    try hold.release();
+    for (&all) |*a| try testing.expectEqual(200, try a.join());
+    try testing.expectEqual(6, p.h3.stats().connections_opened);
 }
 
 test "a client that ends while a request waits behind a connection that takes nothing: the request is told" {

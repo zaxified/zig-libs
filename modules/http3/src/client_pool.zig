@@ -72,9 +72,9 @@ pub fn Pool(comptime E: type) type {
         /// Some origin waits for a connection of another one to end.
         stalled: bool = false,
         counts: Counts = .{},
-        /// A connection for `route` is up.
-        up_ctx: *anyopaque,
-        up: *const fn (ctx: *anyopaque, route: *const exchange.Route) void,
+        /// What a connection for `route` has shown, each once for a connection.
+        sign_ctx: *anyopaque,
+        sign: *const fn (ctx: *anyopaque, route: *const exchange.Route, what: exchange.Sign) void,
 
         const Origin = struct {
             route: exchange.Route,
@@ -91,6 +91,7 @@ pub fn Pool(comptime E: type) type {
             at: u8 = 0,
             next_dial: ?u64 = null,
             stalled: bool = false,
+            /// Connections in a row that took no request, or ended without an answer to any.
             fruitless: u8 = 0,
             last_error: Error = error.ConnectFailed,
         };
@@ -119,14 +120,14 @@ pub fn Pool(comptime E: type) type {
             sent_code: ?u62 = null,
         };
 
-        pub fn init(gpa: Allocator, io: Io, engine: *E, settings: Settings, nudge: *const fn (*anyopaque) void, nudge_ctx: *anyopaque, up: *const fn (*anyopaque, *const exchange.Route) void, up_ctx: *anyopaque) Self {
+        pub fn init(gpa: Allocator, io: Io, engine: *E, settings: Settings, nudge: *const fn (*anyopaque) void, nudge_ctx: *anyopaque, sign: *const fn (*anyopaque, *const exchange.Route, exchange.Sign) void, sign_ctx: *anyopaque) Self {
             return .{
                 .gpa = gpa,
                 .engine = engine,
                 .settings = settings,
                 .mailbox = .{ .io = io, .ctx = nudge_ctx, .nudge = nudge },
-                .up = up,
-                .up_ctx = up_ctx,
+                .sign = sign,
+                .sign_ctx = sign_ctx,
             };
         }
 
@@ -169,7 +170,14 @@ pub fn Pool(comptime E: type) type {
                     pl.link.wake();
                 } else if (x.origin) |at| {
                     p.waiterSaid(@ptrCast(@alignCast(at)), x);
-                } else p.admit(x) catch |err| giveBack(x, err);
+                } else {
+                    x.acquire();
+                    const quit = x.quit;
+                    x.release();
+                    // Its caller has left before anybody saw it, and says nothing more: it must not be asked for
+                    // addresses, which all others would wait for. One that leaves from here on is in the mailbox again.
+                    if (quit) x.letGo() else p.admit(x) catch |err| giveBack(x, err);
+                }
             }
         }
 
@@ -357,15 +365,8 @@ pub fn Pool(comptime E: type) type {
             // Of one that was not up, or came second, or left before.
             if (o.current != pl) return;
             o.current = null;
-            if (o.waiting.items.len == 0) {
-                o.fruitless = 0;
-                return;
-            }
-            o.fruitless = if (pl.served) 0 else o.fruitless + 1;
-            if (o.fruitless >= max_fruitless) {
-                o.fruitless = 0;
-                return p.giveUp(o, err);
-            }
+            // What became of the requests it took is not known yet: `gone` says that.
+            if (!pl.served) p.inVain(o, err);
             for (o.waiting.items) |x| {
                 x.acquire();
                 defer x.release();
@@ -374,6 +375,14 @@ pub fn Pool(comptime E: type) type {
                 x.ring();
             }
             p.pump(o);
+        }
+
+        /// One more connection that was of no use to those who wait. The last one in a row ends their wait.
+        fn inVain(p: *Self, o: *Origin, err: Error) void {
+            o.fruitless = if (o.waiting.items.len == 0) 0 else o.fruitless + 1;
+            if (o.fruitless < max_fruitless) return;
+            o.fruitless = 0;
+            p.giveUp(o, err);
         }
 
         /// Somebody there has no connection that is up: he waits, or went early with one that is still being made.
@@ -394,7 +403,8 @@ pub fn Pool(comptime E: type) type {
             Counts.add(&p.counts.open);
             if (resumed) Counts.add(&p.counts.resumed);
             if (early) Counts.add(&p.counts.early);
-            if (o.current == null) {
+            // It may have been given up in the moment in which it came up (`stall`).
+            if (o.current == null and !pl.retired) {
                 o.current = pl;
                 // The next connection asks for the addresses anew.
                 o.count = 0;
@@ -416,7 +426,9 @@ pub fn Pool(comptime E: type) type {
                 x.release();
             };
             // After `tell`: who gave up before that has said by now that it does not work.
-            p.up(p.up_ctx, &o.route);
+            p.sign(p.sign_ctx, &o.route, .up);
+            // It serves those who went early with it, and is no way for the others.
+            if (o.current == null) p.pump(o);
         }
 
         /// The connection is no more. The last call for it.
@@ -439,6 +451,8 @@ pub fn Pool(comptime E: type) type {
                 if (o.last_error != error.TlsFailed) o.last_error = err;
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
+                // Whoever waits behind another connection that is up has nothing to do with this one.
+                if (pl.served and !pl.answered and (o.current == null or o.current == pl)) p.inVain(o, err);
                 p.leave(pl, err);
             }
             const was_up = pl.up;
@@ -715,13 +729,18 @@ pub fn Pool(comptime E: type) type {
                 fields.deinit(p.gpa);
                 return p.abort(pl, x, error.OutOfMemory);
             };
+            if (!pl.answered) {
+                pl.answered = true;
+                pl.origin.fruitless = 0;
+                // Before the caller has it: a 421 is his to judge, and that word is the last.
+                p.sign(p.sign_ctx, &pl.origin.route, .answered);
+            }
             x.acquire();
             defer x.release();
             x.down.buf = buf;
             x.status = status;
             x.head = fields;
             x.ring();
-            pl.answered = true;
         }
 
         /// Early requests of a connection that is of no use for them: the server did not take early data, or the
@@ -748,7 +767,11 @@ pub fn Pool(comptime E: type) type {
                 x.acquire();
                 x.early_ok = false;
                 x.was_early = false;
-                if (pl.up) x.stage = .connected;
+                // Down from `sent`, so the caller has to look: he may have clocks again.
+                if (pl.up) {
+                    x.stage = if (o.current != null) .connected else if (o.dialing != 0) .dialing else .queued;
+                    x.ring();
+                }
                 x.release();
             }
             pl.served = false;

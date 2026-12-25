@@ -73,7 +73,7 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
   as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
-  If it had not answered any request, the next ones go over TCP for a while.
+  If it had not answered any request, the next ones go over TCP for a while. So they do after a 421.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe

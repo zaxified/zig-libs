@@ -267,6 +267,33 @@ pub const Early = struct {
     }
 };
 
+/// The one worker of a client stands still, so what callers put into its mailbox is not seen until `release`.
+pub const Hold = struct {
+    task: Group.Task = .{ .func = run },
+    state: std.atomic.Value(u32) = .init(0),
+
+    const Group = @FieldType(@import("client_engine.zig").Engine, "group");
+
+    /// In place.
+    pub fn begin(o: *Hold, h3: *client.Client) !void {
+        o.* = .{};
+        try testing.expect(h3.engine.user.group.post(0, &o.task));
+        try reached(&o.state, @as(u32, 1));
+    }
+
+    pub fn release(o: *Hold) !void {
+        o.state.store(2, .release);
+        try reached(&o.state, @as(u32, 3));
+    }
+
+    fn run(task: *Group.Task, _: *Group.Worker) void {
+        const o: *Hold = @fieldParentPtr("task", task);
+        o.state.store(1, .release);
+        while (o.state.load(.acquire) != 2) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        o.state.store(3, .release);
+    }
+};
+
 /// A client's connections have all ended. A ticket has come by then, if there is one.
 pub fn alone(h3: *client.Client) !void {
     try h.wait(h3, struct {
@@ -319,6 +346,8 @@ pub const Script = struct {
     pub const Peer = struct {
         s: *Script,
         spoiled: bool = false,
+        /// For what is said on this connection while another one is driven.
+        link: quicio.Link,
         carrier: Carrier,
         h3: session.Session(Carrier),
         closed: bool = false,
@@ -351,10 +380,10 @@ pub const Script = struct {
             return .{ .accept = .{ .tls = &a.s.tls } };
         }
 
-        pub fn open(a: *App, p: *Peer, c: *quic.Connection, _: *quicio.Link, _: ?*anyopaque) void {
+        pub fn open(a: *App, p: *Peer, c: *quic.Connection, link: *quicio.Link, _: ?*anyopaque) void {
             const s = a.s;
             const left = s.spoiled.load(.acquire);
-            p.* = .{ .s = s, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}), .spoiled = left != 0 };
+            p.* = .{ .s = s, .link = link.*, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}), .spoiled = left != 0 };
             if (left != 0) {
                 s.spoiled.store(left - 1, .release);
                 if (left == 1) s.config.streams.max_streams_bidi = streams;
