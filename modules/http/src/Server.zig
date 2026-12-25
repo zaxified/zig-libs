@@ -3457,8 +3457,8 @@ pub const Request = struct {
     /// how HTTP/2 and HTTP/3 ask for what `Upgrade` asks for over HTTP/1.1.
     /// `ResponseWriter.upgrade` accepts it. `method` is `.get`, with the path,
     /// the query and the host of the request; the head has no `Upgrade`,
-    /// `Connection` or `Sec-WebSocket-Key`. Null over HTTP/1.1, and for every
-    /// other request.
+    /// `Connection` or `Sec-WebSocket-Key`, and the body is empty. Null over
+    /// HTTP/1.1, and for every other request.
     connect_protocol: ?[]const u8 = null,
     /// True when the transport this server ended delivered the request as
     /// TLS / QUIC early data (0-RTT), which an attacker can replay (RFC 8470).
