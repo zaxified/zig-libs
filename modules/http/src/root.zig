@@ -274,6 +274,19 @@ pub const Method = enum {
         };
     }
 
+    /// Whether a client may send this request a second time when it does not
+    /// know what became of the first: `isIdempotent`, or the caller says so with
+    /// an `Idempotency-Key` or `X-Idempotency-Key` header, whatever its value
+    /// (Go's `isReplayable` reads the same two).
+    pub fn isRepeatable(m: Method, headers: []const Header) bool {
+        if (m.isIdempotent()) return true;
+        for (headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key") or
+                std.ascii.eqlIgnoreCase(h.name, "x-idempotency-key")) return true;
+        }
+        return false;
+    }
+
     /// The method a token names: an exact (case-sensitive) match of a
     /// standard name, `.other` for any other token. The caller checks
     /// that `tok` is a token (`h1.isToken`).
@@ -672,6 +685,7 @@ test {
     _ = @import("priority.zig");
     _ = @import("priority_test.zig");
     _ = @import("addresses_test.zig");
+    _ = @import("h1_once_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

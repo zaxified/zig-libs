@@ -502,8 +502,8 @@ pub const PoolOptions = struct {
     /// and origin-server default keep-alive timeouts (nginx/Apache
     /// commonly default to 60-75s), so a pooled connection is usually
     /// reaped by *us* before the peer would have closed it — the
-    /// transparent one-shot retry (see the module doc / `request`) is the
-    /// backstop for the remainder.
+    /// look at a connection before it is handed out and the one-shot retry
+    /// (see `request`) are the backstop for the remainder.
     idle_timeout_ms: u32 = 30_000,
     /// Cap on connections to one `(scheme, host, port)` origin — dialing,
     /// in use and idle together — Go's `Transport.MaxConnsPerHost`. 0
@@ -753,10 +753,14 @@ pub const Error = error{
     WriteFailed,
     ReadFailed,
     ConnectionClosed,
-    /// The HTTP/2 connection was lost with the request on it: all or part of it
-    /// was sent, no answer came, and its method is not idempotent
-    /// (`Method.isIdempotent`). The server may have acted on it, so it is not
-    /// sent again here; whether to is for the caller to say.
+    /// The connection was lost with the request on it: all or part of it was
+    /// sent, no answer came, and it may not be repeated (`Method.isRepeatable`:
+    /// a POST without an `Idempotency-Key`, say). The server may have acted on
+    /// it, so it is not sent again here; whether to is for the caller to say.
+    /// Over HTTP/1.1 only a connection from the pool ends so, since a request on
+    /// a new one is never sent again: it fails with what the connection did
+    /// (`ConnectionClosed`, `ReadFailed`, `WriteFailed`). So does a body from a
+    /// reader (`body_stream`, `Upload`) once some of it was taken.
     RequestLost,
     MalformedResponse,
     UnsupportedHttpVersion,
@@ -1398,6 +1402,11 @@ fn requestIntercepted(
 /// Perform a request, following redirects per `RequestOptions`. The returned
 /// `Response` owns a connection — read the body via `Response.reader` and
 /// always call `Response.deinit`.
+///
+/// A connection from the pool that fails before a response head is replaced by
+/// a new one, once, and the request sent again when nothing of it was written or
+/// it may be repeated (`Method.isRepeatable`); else `error.RequestLost`.
+///
 /// `error.InvalidOptions` when `init` got options no request can use: std's
 /// buffered reader asserts a non-empty buffer, and the idle reaper's batch is
 /// a fixed array of `Pool.max_reap_batch`.
@@ -1487,21 +1496,15 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         conn.interim = options.interim;
 
         const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
-            // Retry exactly once, and only when BOTH hold: (1) `conn` came
-            // from the pool (`reused`), so it might have gone stale while
-            // parked — a freshly dialed connection failing this way is a
-            // real, non-retryable backend problem; (2) `isStaleConnError`
-            // says the failure means nothing of this exchange reached the
-            // peer as a live request (see its doc for the exact boundary).
-            // We still hold the full request (method/url/headers and, on
-            // this in-memory-body path, `payload` itself) and can
-            // resend it byte-for-byte on a fresh connection. Not so a
-            // streamed body whose reader was read.
+            // Exactly once, and only when `judgeRetry` allows it. We still
+            // hold the full request (method/url/headers and, on this
+            // in-memory-body path, `payload` itself) and can resend it
+            // byte-for-byte on a fresh connection.
             //
             // `requestStreaming`/`Upload` deliberately get a narrower version
             // of this (only before any caller body byte is touched) — see
             // its doc comment for why a blanket retry is not safe there.
-            if (!reused or !isStaleConnError(err) or payload.started()) return err;
+            try judgeRetry(conn, reused, err, &payload, current_method, options.headers);
             // A retry is fresh work: it must not start on a budget that is
             // already spent. Without this, a `runBounded` deadline that fires
             // during the first attempt would be *absorbed* by the retry —
@@ -1692,7 +1695,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         conn.interim = options.interim;
 
         const head = c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade) catch |err| retry: {
-            if (!reused or !isStaleConnError(err) or payload.started()) return err;
+            try judgeRetry(conn, reused, err, &payload, current_method, options.headers);
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
@@ -2416,7 +2419,10 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         // Narrower than `request`'s retry: safe here ONLY because nothing
         // of the caller-driven body has been touched yet — just the fixed
         // request head, which we can regenerate byte-for-byte on a fresh
-        // connection. Once this function returns the `Upload` and the
+        // connection. `judgeRetry`'s rule about what the server may have does
+        // not come up, whatever the method: over h1 the write that failed is
+        // one of the head, so its end never left and the server has no request
+        // (h2 has judged it, `h2glue.failSent`). Once this function returns the `Upload` and the
         // caller starts writing/streaming the body through it, no further
         // retry is attempted anywhere in `Upload` (`writer`/`finish`): that
         // body may come from a non-seekable source (a pipe, a generator)
@@ -2963,6 +2969,11 @@ const Conn = struct {
     /// A body read ran past `body_read_timeout_ms` (`readFailure` says
     /// `Timeout`). Sticky: the connection is never pooled after it.
     read_timed_out: bool = false,
+    /// The socket took nothing of the request that this pooled h1 connection
+    /// was handed out for: set by `watchSend`, whose vtable on `sw.interface`
+    /// takes it back with the first write that succeeds, and itself off.
+    nothing_sent: bool = false,
+    sw_vtable: *const std.Io.Writer.VTable = undefined,
     /// Set when this plaintext connection goes to a forwarding proxy rather
     /// than the origin: requests on it carry an absolute-form target and
     /// the proxy's credentials. (A `CONNECT` tunnel leaves it null: inside
@@ -3066,6 +3077,41 @@ const Conn = struct {
         if (conn.read_timed_out) return error.Timeout;
         if (conn.sr.err) |err| if (err == error.Canceled) return error.Canceled;
         return error.ReadFailed;
+    }
+
+    fn watchSend(conn: *Conn) void {
+        if (conn.nothing_sent) return;
+        conn.nothing_sent = true;
+        conn.sw_vtable = conn.sw.interface.vtable;
+        conn.sw.interface.vtable = &watched_sw_vtable;
+    }
+
+    const watched_sw_vtable: std.Io.Writer.VTable = .{ .drain = watchedDrain, .sendFile = watchedSendFile };
+
+    /// A failed write took nothing (one `sendmsg`), so what counts is whether
+    /// one succeeded. `flush` may call this again after that.
+    fn watchedDrain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const conn = ofWriter(io_w);
+        const n = try conn.sw_vtable.drain(io_w, data, splat);
+        conn.sendSeen();
+        return n;
+    }
+
+    /// Only a body goes this way, and only once: counted as sent, come what may.
+    fn watchedSendFile(io_w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+        const conn = ofWriter(io_w);
+        conn.sendSeen();
+        return conn.sw_vtable.sendFile(io_w, file, limit);
+    }
+
+    fn ofWriter(io_w: *std.Io.Writer) *Conn {
+        const w: *net.Stream.Writer = @alignCast(@fieldParentPtr("interface", io_w));
+        return @alignCast(@fieldParentPtr("sw", w));
+    }
+
+    fn sendSeen(conn: *Conn) void {
+        conn.nothing_sent = false;
+        conn.sw.interface.vtable = conn.sw_vtable;
     }
 
     /// Put the stall limit on every socket read of this connection until
@@ -3509,7 +3555,7 @@ const h2glue = struct {
         var head: Rendered = try .init(conn, method, method_token, url, headers, plan, strip_sensitive, ask_gzip);
         defer head.deinit();
         begin(st);
-        const twice = method.isIdempotent();
+        const twice = method.isRepeatable(headers);
         // An empty or absent body: END_STREAM on the HEADERS frame.
         {
             var written = true;
@@ -3624,7 +3670,7 @@ const h2glue = struct {
             // again (`requestStreaming`), later that is no longer possible.
             .wait_sent = true,
             .written = &written,
-        }) catch |err| return failSent(st, err, method.isIdempotent() or !written);
+        }) catch |err| return failSent(st, err, method.isRepeatable(headers) or !written);
     }
 
     fn uploadWriter(conn: *Conn) *std.Io.Writer {
@@ -3793,8 +3839,8 @@ const h2glue = struct {
     }
 
     /// `fail` for a request without an answer. `again`: it may be made once more,
-    /// since nothing of it was sent or its method is idempotent (RFC 9110
-    /// §9.2.2). If not, a connection that is gone must not look like one that was
+    /// since nothing of it was sent or it may be repeated
+    /// (`Method.isRepeatable`). If not, a connection that is gone must not look like one that was
     /// dead before the request, which `isStaleConnError` has made again.
     fn failSent(st: *H2Stream, err: h2_client.Error, again: bool) Error {
         const e = fail(st, err);
@@ -4339,6 +4385,7 @@ fn checkoutConn(
                     continue;
                 }
                 reused.* = true;
+                conn.watchSend();
                 return conn;
             },
             .dial => |evicted| {
@@ -4559,14 +4606,26 @@ fn upgradeFields(gpa: std.mem.Allocator, up: Upgrade, headers: []const http.Head
 /// `error.HeadTooLarge`/`MalformedResponse`/`UnsupportedHttpVersion` are
 /// deliberately NOT included: those mean the peer *did* send real response
 /// bytes back (just broken/oversized ones) — a live peer misbehaving, not a
-/// stale connection, and redialing would not fix it. Nor is `RequestLost`: an
-/// HTTP/2 connection that others use too fails with requests on it that the
-/// server has.
+/// stale connection, and redialing would not fix it. Nor is `RequestLost`: the
+/// server may have that request.
 fn isStaleConnError(err: anyerror) bool {
     return switch (err) {
         error.WriteFailed, error.ConnectionClosed, error.ReadFailed => true,
         else => false,
     };
+}
+
+/// Whether a request that failed with `err` on `conn` goes out once more on a
+/// new connection; an error, the one for the caller, when not. It does when
+/// `conn` came from the pool (`reused`; a new connection that fails is a problem
+/// of the server), its transport failed before a response head
+/// (`isStaleConnError`), no streamed body was read, and the server cannot have
+/// the request or may get it twice (RFC 9110 §9.2.2).
+fn judgeRetry(conn: *const Conn, reused: bool, err: Error, payload: *const Payload, method: http.Method, headers: []const http.Header) Error!void {
+    if (!reused or !isStaleConnError(err) or payload.started()) return err;
+    // h2 has judged it: another error than `RequestLost` allows it.
+    if (conn.h2 != null or conn.nothing_sent or method.isRepeatable(headers)) return;
+    return error.RequestLost;
 }
 
 /// Milliseconds on the `awake` (monotonic) clock — the pool's only time
@@ -5293,7 +5352,7 @@ fn hasUnsolicited(conn: *Conn) bool {
 /// socket is read once, without waiting, when the connection leaves the pool.
 /// What arrives between this look and the request still meets the request, as
 /// it can with them. An `Io` that cannot bound a read answers true: a
-/// closed connection is then found by the request, and retried.
+/// closed connection is then found by the request, and `judgeRetry` decides.
 fn stillIdle(conn: *Conn) std.Io.Cancelable!bool {
     const io = conn.sr.io;
     const r = &conn.sr.interface;
@@ -11844,6 +11903,12 @@ fn streamedPost(c: *Client, url: []const u8) anyerror!u16 {
     return res.status;
 }
 
+fn keyedRequest(c: *Client, method: http.Method, url: []const u8, headers: []const http.Header) anyerror!u16 {
+    var res = try c.request(method, url, .{ .headers = headers });
+    defer res.deinit();
+    return res.status;
+}
+
 fn wholeRequest(c: *Client, method: http.Method, url: []const u8, body: ?[]const u8) anyerror!u16 {
     var res = try c.request(method, url, .{ .body = body });
     defer res.deinit();
@@ -11893,7 +11958,10 @@ test "http2: a request the server may have is not sent again when an upload besi
     defer testing.allocator.free(much);
     @memset(much, 'm');
     const Deaf = @import("h2_turns_test.zig").Deaf;
-    for ([_]http.Method{ .post, .get }) |method| {
+    for ([_]?http.Method{ .post, .get, null }) |m| {
+        const method = m orelse .post;
+        // null: a POST whose caller allows it.
+        const key: []const http.Header = if (m == null) &.{.{ .name = "Idempotency-Key", .value = "k" }} else &.{};
         var server: Deaf = undefined;
         try server.start(io);
         defer server.stop();
@@ -11904,14 +11972,14 @@ test "http2: a request the server may have is not sent again when an upload besi
         try primeH2c(&client, url);
         const sync = &client.pool.idle.items[0].conn.h2.?.sync;
         // The whole request is in its head, and the server has that.
-        var order = try io.concurrent(wholeRequest, .{ &client, method, url, null });
+        var order = try io.concurrent(keyedRequest, .{ &client, method, url, key });
         defer _ = order.cancel(io) catch {};
         try server.waitFirst();
         var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
         defer _ = up.cancel(io) catch {};
         try server.waitStuck(sync);
         try testing.expectError(error.Canceled, up.cancel(io));
-        if (method == .post) {
+        if (m == .post) {
             try testing.expectError(error.RequestLost, order.await(io));
             try testing.expectEqual(0, server.later.load(.acquire));
         } else {

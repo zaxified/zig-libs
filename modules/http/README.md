@@ -966,12 +966,13 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   (0 = unlimited, the default) caps an origin's connections -- dialing, in
   use and idle -- like Go's `MaxConnsPerHost`: a request at the cap takes
   the next connection released to the pool or dials when one closes,
-  waiting at most `total_timeout_ms` (`error.Timeout`). A server that sends
-  more than the response it owed loses the connection when the extra bytes
-  came with the response; ones that come later are not noticed (SPEC, Backlog).
-- **A request on an HTTP/2 connection that is lost** is made once more on a new
-  one when nothing of it was sent, the server refused it, or its method is
-  idempotent (`Method.isIdempotent`). Any other, a `POST` say, ends with
+  waiting at most `total_timeout_ms` (`error.Timeout`). An idle HTTP/1.1
+  connection that the server closed, or on which it sent more than the
+  response it owed, is not used again: the pool looks before it hands one out.
+- **A request on a pooled connection that is lost** (HTTP/2: on any) is made
+  once more on a new one when nothing of it was sent, the server refused it, or
+  it may be repeated (`Method.isRepeatable`): its method is idempotent, or it
+  has an `Idempotency-Key` header. Any other, a `POST` say, ends with
   `error.RequestLost`: the server may have acted on it. `h2_upstream.Pool`
   does the same.
 - **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
