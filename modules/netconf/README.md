@@ -1,6 +1,7 @@
 # netconf
 
-A **NETCONF client** (RFC 6241) over the sibling `ssh` module, in pure Zig — the full
+A **NETCONF client** (RFC 6241) over SSH (the sibling `ssh` module) or TLS, with Call
+Home, in pure Zig — the full
 RFC 6242 framing (both dialects), the `<hello>` capability exchange, every standard
 protocol operation, and typed `<rpc-reply>` / `<rpc-error>` parsing.
 
@@ -30,6 +31,13 @@ protocol operation, and typed `<rpc-reply>` / `<rpc-error>` parsing.
 - **Correlation** — `message-id` is allocated monotonically and every reply is checked
   against the outstanding request. A missing or mismatched id is `error.MessageIdMismatch`.
   Interleaved RFC 5277 notifications are queued, not mistaken for a reply.
+
+- **NETCONF over TLS** (RFC 7589) — `TlsTransport(Tls)` over a TLS client session;
+  the sibling `tlsclient.Client` fits, and no TLS library is a dependency of this module.
+- **Call Home** (RFC 8071) — a listener for devices that connect to us (ports 4334 SSH,
+  4335 TLS) with a cap on unfinished connections and a deadline per handshake, and the
+  only proof of who calls: a pinned host key, a pinned certificate or a name under a CA.
+  No trust on first use.
 
 XML is parsed with the sibling `xml` module (C14N-grade, DOCTYPE rejected by default, so
 XXE and billion-laughs are shut off) — this module contains no second XML parser.
@@ -211,6 +219,67 @@ correlation errors, so one `catch` covers a call. The interesting ones are
 `ChunkTooLarge` / `EmptyChunkedMessage` / `ExpectedChunkHeader` (hostile framing) and
 `error.DelimiterInPayload` (refusing to send a payload that would forge `]]>]]>`).
 
+## NETCONF over TLS
+
+The TLS handshake is the caller's; RFC 7589 wants mutual certificates and the server's
+name checked, so with `tlsclient`:
+
+```zig
+var keys: tlsclient.ClientKeyPair = undefined;
+try keys.fromPem(gpa, client_pem, client_key, null);
+var tls: tlsclient.Client = undefined;
+try tlsclient.Client.initInto(&tls, &net_reader.interface, &net_writer.interface, .{
+    .host = .{ .explicit = "device1.example" },   // SAN check, RFC 9525
+    .ca = .{ .bundle = bundle },
+    .client_auth = keys.clientAuth(),             // RFC 7589 mutual authentication
+    .read_buffer = &tls_in, .write_buffer = &tls_out,
+    .entropy = &entropy, .realtime_now = std.Io.Clock.real.now(io),
+});
+var adapter: netconf.TlsTransport(tlsclient.Client) = .init(&tls, &net_writer.interface);
+var c = try netconf.Client.init(gpa, adapter.transport(), .{});
+defer c.deinit();
+try c.hello();
+// ...
+try c.closeSession();
+try adapter.close(); // close_notify; the socket stays yours
+```
+
+Port 6513 (`callhome.netconf_tls_port`). A connection that ends without close_notify is
+`error.ReadFailed`, not an end of stream.
+
+## Call Home
+
+The device opens the TCP connection; we are still the SSH or TLS client.
+
+```zig
+const devices = [_]netconf.callhome.Device{
+    .{ .id = "core1", .proof = .{ .name = "core1.example" } },     // TLS, under the CA
+    .{ .id = "edge7", .proof = .{ .certificate = sha256_of_der } }, // TLS, pinned
+    .{ .id = "edge9", .proof = .{ .host_key = sha256_of_blob } },   // SSH
+};
+var listener = try netconf.callhome.Listener.init(io, address, .{}); // port 4334 or 4335
+defer listener.deinit(io);
+var incoming = try listener.accept(io);
+defer incoming.close(io);
+
+// TLS: a function of yours that makes the stream's reader and writer and calls
+const device = try netconf.callhome.connectTls(
+    tlsclient.Client, &tls, &net_reader.interface, &net_writer.interface, options, &devices);
+// SSH:
+var pin: netconf.callhome.HostKeyPin = try .init(&devices);
+var t = try ssh.transport.connect(&net_reader.interface, &net_writer.interface, gpa, .{ .verifier = pin.verifier() });
+```
+
+Run either through `incoming.run(io, timeout_ms, handshake, args)`, which bounds the whole
+handshake, and call `incoming.established()` after it. `accept` never waits for a peer to
+speak, so run each handshake on a task of its own; beyond `max_pending` unfinished ones a
+connection is closed and counted (`listener.refused()`).
+
+`connectTls` sets `host`, `verify_connection`, the session cache, ECH and
+`allow_truncation_attacks` itself and demands a client certificate. An unknown device is
+`error.TlsConnectionRejected`, before our certificate or any `<hello>` is sent. With
+`ca = .bundle` every certificate, a pinned one too, must chain to it.
+
 ## Verify
 
 ```sh
@@ -224,6 +293,9 @@ NETCONF_TEST_USER=admin NETCONF_TEST_PASSWORD=admin \
                                        #   run twice: chunked (:base:1.1) and end-of-message (:base:1.0)
 ```
 
+NETCONF over TLS and Call Home against OpenSSL's TLS stack (needs `openssl`, from the
+repository root): `python3 -I modules/netconf/tools/openssl_interop.py`.
+
 Note that OpenSSH alone does **not** provide a `netconf` subsystem — a NETCONF server
 (netopeer2, sysrepo, yuma123 `netconfd`, or a Python `netconf`/paramiko server) has to be
 running behind it. SPEC.md records exactly which server the live run was verified against
@@ -231,8 +303,8 @@ and which goldens come from which RFC section.
 
 ## Not provided
 
-No server side, no TLS transport or Call Home, no YANG model or XPath evaluation, no typed builders for `:partial-lock` or NMDA (reachable through `Rpc.raw`): SPEC *What is
-deliberately not done* gives the reasons and *Roadmap* the TLS / Call Home item.
+No server side (so no `cert-to-name`, RFC 7407), no YANG model or XPath evaluation, no typed builders for `:partial-lock` or NMDA (reachable through `Rpc.raw`): SPEC *What is
+deliberately not done* gives the reasons.
 
-Provenance: clean-room from RFC 6241 / RFC 6242 / RFC 5277. No third-party source was
+Provenance: clean-room from RFC 6241 / RFC 6242 / RFC 5277 / RFC 7589 / RFC 8071. No third-party source was
 ported or studied, so there is no `/NOTICE` entry — the RFC citations live in SPEC.md.

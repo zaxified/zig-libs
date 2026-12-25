@@ -26,14 +26,14 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
 | [ncclient/ncclient](https://github.com/ncclient/ncclient) — **reference** (client) | Python | Apache-2.0 | 744 | v0.7.1 (2026-03-15) | The de-facto scripting client (`manager.connect(...).get_config(...)`), on Paramiko + lxml; ships per-vendor device handlers *(inferred: its examples directory is organised by vendor, e.g. `examples/juniper`)*. This module: the standard RFC 6241 operations as typed builders, no vendor helpers, no connection manager (a caller drives `Client` over an `ssh` session). |
-| [CESNET/libnetconf2](https://github.com/CESNET/libnetconf2) | C | BSD-3-Clause | 225 | v4.4.10 (2026-06-22) | Client **and server** library; per its README NETCONF 1.0 and 1.1, over SSH (RFC 6242, libssh), over TLS (RFC 7589, OpenSSL), Call Home (RFC 8071), event notifications (RFC 5277), YANG-model-driven server config. This module: client only, SSH transport only. |
+| [CESNET/libnetconf2](https://github.com/CESNET/libnetconf2) | C | BSD-3-Clause | 225 | v4.4.10 (2026-06-22) | Client **and server** library; per its README NETCONF 1.0 and 1.1, over SSH (RFC 6242, libssh), over TLS (RFC 7589, OpenSSL), Call Home (RFC 8071), event notifications (RFC 5277), YANG-model-driven server config. This module: client only; SSH, TLS and Call Home. |
 | [nemith/netconf](https://github.com/nemith/netconf) | Go | BSD-2-Clause | 74 | v0.0.4 (2026-01-08) | Its README: "performant and complete" Go client, context-based, SSH transport (pluggable with `x/crypto/ssh`), typed `rpc` subpackage. Pre-1.0. |
 | [Juniper/go-netconf](https://github.com/Juniper/go-netconf) | Go | NOASSERTION (not read) | 262 | v0.3.1 (2025-04-17) | The older Go client; last push 2025-04 *(inferred: superseded by newer forks)*. |
 | [scrapli/scrapli_netconf](https://github.com/scrapli/scrapli_netconf) | Python | MIT | 101 | 2026.01.12 (2026-01-12) | Python client with platform (vendor) drivers *(inferred)*. |
 | [jiegec/netconf-rs](https://github.com/jiegec/netconf-rs) | Rust | MIT | 4 | push 2026-01-30 | Its description: "a rust library for NETCONF (RFC 6241)". Tiny; no leading Rust NETCONF crate found in a `netconf language:rust` search (best hit `mechubsec/rustnetconf`, MIT, 4 stars, a platform with YANG codegen — not comparable). |
 | [etnt/zinc](https://github.com/etnt/zinc) | Zig | MPL-2.0 | 0 | push 2025-01-25 | Its README: a NETCONF client CLI over TCP and SSH, NETCONF 1.0/1.1, hello / get-config with filter. The only Zig NETCONF client found; an application, not a library, and far narrower. |
 
-**Where we are ahead:** the only Zig NETCONF library found; RFC 6242 framing with both dialects and the hostile-input discipline, RFC 5277 notifications queued between reply and request, and typed builders for get, get-config, edit-config (all operations and test/error options), copy/delete-config, lock/unlock, commit incl. confirmed and persist, discard, validate, kill/close-session, create-subscription; XML via the sibling `xml` module with DOCTYPE refused · **Where we are behind:** no TLS transport or Call Home (libnetconf2), no server side, no vendor helpers (ncclient), no typed builder for `:partial-lock`, NMDA `get-data`/`edit-data` (all reachable through `Rpc.raw`), no out-of-order reply dispatcher (→ Backlog; see *What is deliberately not done*).
+**Where we are ahead:** the only Zig NETCONF library found; RFC 6242 framing with both dialects and the hostile-input discipline, RFC 5277 notifications queued between reply and request, and typed builders for get, get-config, edit-config (all operations and test/error options), copy/delete-config, lock/unlock, commit incl. confirmed and persist, discard, validate, kill/close-session, create-subscription; XML via the sibling `xml` module with DOCTYPE refused · **Where we are behind:** no server side (libnetconf2), no vendor helpers (ncclient), no typed builder for `:partial-lock`, NMDA `get-data`/`edit-data` (all reachable through `Rpc.raw`), no out-of-order reply dispatcher (→ Backlog; see *What is deliberately not done*).
 
 ## Design & invariants
 
@@ -223,6 +223,43 @@ when that is a datastore) emits `<with-defaults>` in the RFC 6243 namespace with
 `trim`, `explicit` or `report-all-tagged`, and `Client.send` requires `:with-defaults` (same option). The
 advertised `basic-mode` / `also-supported` parameters are not checked: the peer decides.
 
+## NETCONF over TLS and Call Home
+
+**A seam, not a dependency.** `TlsTransport(Tls)` takes any type with `reader`, `writer` and
+`end()` — the pattern of `sftp.ChannelStream` — so a user of NETCONF over SSH compiles no TLS
+library; `tlsclient` and `tlsserver` are test dependencies only. `connectTls` is generic over
+the client type for the same reason: it has to set the client's options itself. `x509` (name
+matching in a certificate) and `deadline` (the handshake's bound) are dependencies.
+
+**Invariants.**
+
+| Rule | Where it is held |
+|---|---|
+| No trust on first use: a caller is a `Device` of the list or is refused | `HostKeyPin`, `connectTls` |
+| A pin replaces the chain check only; the handshake signature is still verified | `ssh` and `tlsclient`; tested with the pinned certificate / key and another private key |
+| An unknown device learns nothing of ours: refused before SSH user authentication, before the TLS client Certificate (`verify_connection` runs after the server's CertificateVerify in TLS 1.3, at ServerHelloDone in TLS 1.2, both before the client's Certificate) and before `<hello>` | the hook's place in `tlsclient`; tested for TLS 1.3 (loopback) and 1.2 (OpenSSL, where the certificate would be in the clear) |
+| An empty list, a proof twice, or one certificate two entries match is an error | `checkDevices`, `matchCertificate` |
+| No session resumption on a call home (it would carry no proof) | `connectTls` |
+| Connections in the handshake are capped; a turned-away one is counted | `Listener` |
+| A silent or slow peer is dropped by the deadline over the whole handshake; without a concurrent task there is no unbounded fallback | `Incoming.run` |
+| End of stream only after close_notify; a cut connection is `ReadFailed` | `TlsTransport`, `tlsclient` |
+
+Not covered: the SSH handshake's own user authentication (the caller's), a NETCONF server role,
+`ch-ssh` / `ch-tls` YANG configuration of the device, and reconnect policy (RFC 8071 leaves it
+to the device).
+
+**What the tests show.** `tls_test.zig`, over loopback: our client against `tlsserver` with a
+required client certificate (RFC 7589 session, wrong name, cut stream, close_notify inside a
+message, socket shut down under a blocked read), call home with a pin and with a CA name, the
+refusals above, the listener's cap and deadline, and the SSH host key pin against `ssh`'s server.
+Both ends are this repository's, so these are not evidence of interoperability.
+
+**OpenSSL** (3.5.5, 2026-12-25): `tools/openssl_interop.py` puts a small NETCONF responder behind
+`openssl s_server` with required client certificates: a direct TLS 1.3 session, a TLS 1.2 call home
+with a pinned certificate, and a TLS 1.2 call home from an unlisted device, to which neither our
+certificate nor a `<hello>` goes. It anchors the TLS half only; the NETCONF bytes on the far side
+are the script's. No NETCONF-over-TLS or Call Home implementation (netopeer2, libnetconf2) was run.
+
 ## Verification
 
 `scripts/modtest netconf` (`zig build test-netconf`). The live tests in `client.zig` are gated on
@@ -363,9 +400,7 @@ What this module does **not** do, with the reason:
 * **Server side.** Client only. A `<hello>` *can* be written with a `<session-id>`
   (`capabilities.writeHello`) and the framer is symmetric, so a server is a small addition,
   but nothing here serves.
-* **Call Home (RFC 8071), NETCONF over TLS (RFC 7589), RESTCONF.** Only RFC 6242's
-  SSH subsystem transport is wired; the `Transport` seam takes anything, but no other
-  transport is implemented or tested.
+* **RESTCONF.** A different protocol.
 * **YANG.** No schema model, no validation, no `ietf-netconf-monitoring` beyond the
   schema list and `get-schema` (RFC 6022, *Schema discovery*), no XPath evaluation. Filters and `<config>` bodies are opaque XML fragments; a
   YANG layer belongs above this module, not inside it.
@@ -397,8 +432,10 @@ What this module does **not** do, with the reason:
 ## Backlog / deferred
 
 Open survey findings; *What is deliberately not done* is the prose list of what is not done.
-Nothing is open.
-
-## Roadmap
-
-- **NETCONF over TLS (RFC 7589) and Call Home (RFC 8071)** *(survey 2026-09-30)*. Provided by libnetconf2; used by devices managed by a controller that accepts inbound sessions. The `Transport` seam already takes any byte stream; the missing piece is TLS client-cert wiring from the `tlsclient` sibling and the reverse-connect listener. Effort: medium. Fits §2 (TLS is a sibling module, not a dependency of this one). Size: a new transport (TLS client-cert session over `tlsclient`, plus a listener for Call Home), weeks; needs `tlsclient`/`tlsserver` wiring and a TLS peer to test against.
+- **Interop with netopeer2 / libnetconf2** over TLS and Call Home. Not run: two attempts to
+  configure netopeer2 2.1.49 (container `sysrepo/sysrepo-netopeer2`) failed in `sysrepocfg` (an
+  enum value, then a replaced keystore that dropped the `genkey` its default SSH endpoint names;
+  a merge with `--edit` is the next thing to try). OpenSSL anchors the TLS half.
+- **`cert-to-name` (RFC 7407 § 2, RFC 7589 § 7)** — the user name a NETCONF *server* takes from
+  the client's certificate (specified, san-rfc822-name, san-dns-name, san-ip-address,
+  common-name, by fingerprint, in order). Comes with a server role, which the module does not have.

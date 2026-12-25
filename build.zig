@@ -276,7 +276,7 @@ pub const module_list = [_]Module{
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
     .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p256", "p384", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "sftp", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"ssh"} }, // SFTP version 3, client and server, over any byte stream; ssh (interop only): the channel under it, against a real sshd and OpenSSH's sftp
-    .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
+    .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml", "x509", "deadline" }, .test_deps = &.{ "testkit", "tlsclient", "tlsserver" }, .loopback = true }, // tlsclient, tlsserver (tests only): the two ends of NETCONF over TLS; the adapter is generic over the client
     .{ .name = "nftables", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "sort", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
