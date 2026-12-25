@@ -203,7 +203,7 @@ fn buildRatchet(spec: *const RatchetSpec, io: std.Io, out: *Ratchet) ImportError
             .ad = .{},
             .mkskipped = .empty,
             .skip_order = .empty,
-            .chains = std.mem.zeroes(@TypeOf(out.chains)),
+            .chains = comptime std.mem.zeroes(@TypeOf(out.chains)),
             .chain_count = 0,
         };
     } else {
@@ -216,7 +216,7 @@ fn buildRatchet(spec: *const RatchetSpec, io: std.Io, out: *Ratchet) ImportError
         out.chains[i].ck = c.ck;
         out.chains[i].n = c.n;
         out.chains[i].nkeys = c.nkeys;
-        out.chains[i].keys = std.mem.zeroes(@TypeOf(out.chains[i].keys));
+        out.chains[i].keys = comptime std.mem.zeroes(@TypeOf(out.chains[i].keys));
         for (c.keys[0..c.nkeys], 0..) |k, j| out.chains[i].keys[j] = .{ .n = k.n, .mk = k.mk };
     }
     out.chain_count = spec.nchains;
