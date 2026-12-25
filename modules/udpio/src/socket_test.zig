@@ -814,8 +814,9 @@ test "a batch built by hand with too few control buffers is cut, not overrun" {
     var datagrams: [4]root.Datagram = undefined;
     var controls: [1]root.Batch.Control = undefined;
     var buffer: [64]u8 = undefined;
-    const got = try rx.receive(io, .{ .datagrams = &datagrams, .controls = &controls, .buffer = &buffer }, patience);
-    try testing.expectEqual(@as(usize, 1), got.len);
+    const batch: root.Batch = .{ .datagrams = &datagrams, .controls = &controls, .buffer = &buffer };
+    try testing.expectEqual(@as(usize, 1), (try rx.receive(io, batch, patience)).len);
+    try testing.expectEqual(@as(usize, 1), (try rx.tryReceive(batch)).len);
 }
 
 test "a connected socket reports the peer's ICMP refusal by name" {
