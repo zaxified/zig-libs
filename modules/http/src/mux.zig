@@ -269,25 +269,30 @@ pub const Gate = struct {
     /// module's idiom (`h2_upstream.lockBlocking`, `Client.lockSpin`). No
     /// new synchronisation primitive is invented here.
     ///
-    /// **Held across a socket write** (`flushWire`, and the direct DATA
-    /// write in `sendDataFrames`, which spills `wire` first), on purpose: staging a
-    /// frame and putting it on the wire in one section is what keeps the
-    /// HPACK dynamic table in step with the bytes the peer actually sees
-    /// (invariant 1), and it makes `wire` FIFO for every producer
-    /// (invariant 2). A write that blocks on TCP backpressure therefore
-    /// stalls the connection — which it would anyway, since every reply we
-    /// could compute meanwhile would still be unsendable.
+    /// Frames are staged under it: encoding a field section and appending it to
+    /// `wire` in one section keeps the HPACK dynamic table in step with the
+    /// bytes the peer sees (invariant 1), and makes `wire` FIFO for every
+    /// producer (invariant 2).
     ///
     /// **Deliberately outside the lock:** the handler body (the entire
     /// point), `in.peekGreedy` in `pump` (so a running handler never blocks
-    /// the reading side), and `Writer.writeAll` out of `StreamBody`
-    /// (it re-enters `Framer`, which locks for itself).
+    /// the reading side), `Writer.writeAll` out of `StreamBody`
+    /// (it re-enters `Framer`, which locks for itself), and the socket write
+    /// (`leave`): a peer that takes nothing for a while stops whoever writes,
+    /// never the task that reads what the peer sends meanwhile.
     mu: std.atomic.Mutex = .unlocked,
     /// `opts.dispatcher != null`, hoisted: when false every `lock`/`unlock`
     /// is a no-op and the sequential path is exactly what it always was.
     threaded: bool = false,
     /// Handlers dispatched and not yet retired on THIS connection.
     inflight: u32 = 0,
+    /// Called by `unlock` in place of `release`, with the lock held: sends what
+    /// the section staged and lets go of the lock. For a session whose
+    /// handlers write the transport themselves (HTTP/2). Null: nothing to do.
+    leave: ?*const fn (g: *Gate) void = null,
+    /// Tasks inside `leave` with the lock let go. The session has to outlive
+    /// them as it does the handlers (`waitIdle`).
+    leaving: u32 = 0,
     /// A worker returned `.close`: stop dispatching and end the connection
     /// once the last handler is off it.
     closing: bool = false,
@@ -334,10 +339,9 @@ pub const Gate = struct {
         return .{ .threaded = true, .io = d.io, .stall_ms = d.stall_timeout_ms };
     }
 
-    /// Take `mu` (no-op on the sequential path). Yield-spin: this lock is
-    /// held across blocking writes, so a plain `spinLoopHint` spin could
-    /// starve the holder on a busy core — same reasoning, same shape as
-    /// `h2_upstream.lockBlocking`. With `Dispatcher.io` a contended lock
+    /// Take `mu` (no-op on the sequential path). Yield-spin: a plain
+    /// `spinLoopHint` spin could starve the holder on a busy core — same shape
+    /// as `h2_upstream.lockBlocking`. With `Dispatcher.io` a contended lock
     /// parks instead (`io_mu`), which is what fibers of one thread need.
     pub fn lock(g: *Gate) void {
         if (!g.threaded) return;
@@ -346,6 +350,13 @@ pub const Gate = struct {
     }
 
     pub fn unlock(g: *Gate) void {
+        if (!g.threaded) return;
+        if (g.leave) |leave| return leave(g);
+        g.release();
+    }
+
+    /// Let go of the lock and do nothing else.
+    pub fn release(g: *Gate) void {
         if (!g.threaded) return;
         if (g.io) |io| return g.io_mu.unlock(io);
         g.mu.unlock();
@@ -435,11 +446,11 @@ pub const Gate = struct {
         }
         g.lock();
         g.parked += 1;
-        g.unlock();
+        g.release();
         defer {
             g.lock();
             g.parked -= 1;
-            g.unlock();
+            g.release();
         }
         // Returns at once when `progress` already moved past `seen`; a
         // spurious or timed-out wake just sends the caller round its loop,
@@ -449,19 +460,19 @@ pub const Gate = struct {
         if (g.gone.load(.acquire)) return error.Closed;
     }
 
-    /// Wait until no handler runs. **Caller holds the lock**; it is released
+    /// Wait until no handler runs or sends. **Caller holds the lock**; it is released
     /// while waiting. Parks like `wait` (a retiring handler announces),
     /// uncancelable: the session must not be freed under a handler still
     /// running on it.
     pub fn waitIdle(g: *Gate) void {
         if (g.io) |io| {
-            while (g.inflight != 0) g.moved.waitUncancelable(io, &g.io_mu);
+            while (g.inflight + g.leaving != 0) g.moved.waitUncancelable(io, &g.io_mu);
             return;
         }
         g.parked += 1;
-        while (g.inflight != 0) {
+        while (g.inflight + g.leaving != 0) {
             const seen = g.ticket();
-            g.unlock();
+            g.release();
             futexIo().futexWaitUncancelable(u32, &g.progress.raw, seen);
             g.lock();
         }
@@ -1063,9 +1074,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///     run, or from what may be read without the gate;
 ///   * may copy a bounded number of octets and write what it has. It must not
 ///     wait for the peer's credit, wait on the gate, or call a handler or a
-///     hook. (HTTP/2 writes its socket with the gate held, because the order of
-///     HPACK blocks must be the order on the wire. A protocol with no such
-///     order needs no write here.);
+///     hook. A session that writes its transport from the tasks of handlers does
+///     it in `Gate.leave`, when the code here lets the gate go (HTTP/2);
 ///   * must not call back into this code, except `removeJob` from `refuse`.
 ///
 /// `Options.on_error`, `on_conn_state` and the handler run without the gate.
@@ -1081,7 +1091,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// has to be woken by the session itself, in the functions that stage them:
 /// `sendFields`, `sendData`, `sendEnd`, `sendAnswer`, `abort`, `stopReading`,
 /// `credit`, `released` and `refuse` are all called on the task of a handler.
-/// HTTP/2 writes its socket there and needs no wake.
+/// HTTP/2 writes its socket as such a task leaves the gate and needs no wake.
 ///
 /// ## The end of a connection
 ///
@@ -1191,8 +1201,8 @@ pub fn Mux(comptime Session: type) type {
             return s.gate.wait(seen, stall);
         }
 
-        /// The connection task leaves: no handler may still hold a `*Job`, the
-        /// `wire` or the socket writer when `deinit` frees them. `gone` first, so
+        /// The connection task leaves: no handler may still hold a `*Job` or the
+        /// socket writer, or be sending, when `deinit` frees them. `gone` first, so
         /// that one parked in `Gate.wait` stops waiting for a task that has left.
         pub fn drain(s: *Session) void {
             s.gate.gone.store(true, .release);
@@ -1470,9 +1480,9 @@ pub fn Mux(comptime Session: type) type {
                 fireConnState(s, .active);
                 const disp = serveJob(s, id, h.req_index);
                 // Everything that touches `s` outside the lock happens BEFORE
-                // `inflight` drops: the connection task's drain in `run` treats
-                // `inflight == 0` as "the Session may now be destroyed", and it
-                // can only observe that after the `unlock` below.
+                // `inflight` drops, or is counted in `Gate.leaving`: with both at 0
+                // the drain in `run` takes the Session for one that may be
+                // destroyed, and it can only observe that after the `unlock` below.
                 s.gpa.destroy(h);
                 fireConnState(s, .idle);
                 s.gate.lock();
@@ -2463,18 +2473,11 @@ pub fn Mux(comptime Session: type) type {
 
             /// **Invariant 1 — stateful HPACK.** The encoder's dynamic table is
             /// connection-global and every emitted block is an *edit* to it, so the
-            /// encode, the append to `wire` and the flush are ONE critical section.
+            /// encode and the append to `wire` are ONE critical section.
             /// Split them across two threads and each block is still individually
             /// well-formed while referring to a table state the peer never reached:
-            /// silent corruption of somebody else's headers, not a crash. (Splitting
-            /// only the flush out would be safe — `wire` stays FIFO — but is not
-            /// The flush belongs in the same section for a second, independent
-            /// reason (**invariant 2**): `flushWire` is itself a read-then-clear of
-            /// the shared `wire`, so two unlocked flushers can both observe the same
-            /// staged bytes and write them twice. ⚠ Measured: moving *only* the
-            /// flush out of this section did NOT fail the suite in a full run — the
-            /// window is a memcpy wide. Treat that as a known blind spot, not as
-            /// evidence the split is safe.
+            /// silent corruption of somebody else's headers, not a crash. (The
+            /// send is outside it: `Gate.leave`.)
             fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
                 f.s.gate.lock();
                 defer f.s.gate.unlock();

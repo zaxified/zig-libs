@@ -814,6 +814,15 @@ pub fn shouldSendCredit(unsent: usize, window: u32, avail: i64) bool {
     return avail <= 0 or unsent >= @as(u64, @intCast(avail));
 }
 
+/// DATA frames whose payloads stay where they are (`Connection.lendData`):
+/// each is to be written as its head and then its payload, in order.
+pub const LentData = struct {
+    frames: [4]Piece = undefined,
+    len: usize = 0,
+
+    pub const Piece = struct { head: [frame_header_len]u8, payload: []const u8 };
+};
+
 /// The RFC 9113 connection + stream state machine, transport-free.
 ///
 /// Receiving: feed raw bytes (any chunking) to `recv`; it buffers partial
@@ -1228,6 +1237,40 @@ pub const Connection = struct {
     ) WriteDataError!void {
         return c.dataFrames(WriterSink, .{ .w = w }, stream_id, data, end_stream);
     }
+
+    /// `sendData` without the copy, for a caller that writes later: the same
+    /// checks and accounting, and the frames in `lent` as their heads and
+    /// slices of `data`. Fails with `FrameTooLarge`, nothing charged, when
+    /// `data` takes more frames than `lent` has left.
+    pub fn lendData(
+        c: *Connection,
+        lent: *LentData,
+        stream_id: u31,
+        data: []const u8,
+        end_stream: bool,
+    ) SendError!void {
+        const before = lent.len;
+        errdefer lent.len = before;
+        return c.dataFrames(LentSink, .{ .lent = lent }, stream_id, data, end_stream);
+    }
+
+    const LentSink = struct {
+        lent: *LentData,
+
+        const SinkError = EncodeError;
+
+        fn frame(s: LentSink, stream_id: u31, chunk: []const u8, end_stream: bool) SinkError!void {
+            if (s.lent.len == s.lent.frames.len) return error.FrameTooLarge;
+            const h: FrameHeader = .{
+                .length = @intCast(chunk.len), // <= max_frag <= u32 max
+                .frame_type = .data,
+                .flags = if (end_stream) Flags.end_stream else 0,
+                .stream_id = stream_id,
+            };
+            s.lent.frames[s.lent.len] = .{ .head = try h.encode(), .payload = chunk };
+            s.lent.len += 1;
+        }
+    };
 
     /// Where `dataFrames` puts each frame: appended to a list (`sendData`).
     const ListSink = struct {

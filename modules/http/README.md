@@ -528,10 +528,11 @@ HEADERS frame is materialized into it once the body ends.
   so a peer sending 1-octet DATA frames gets O(bytes / 32 KiB) updates back,
   not two per frame. Below that the peer still has over half a window to
   send into.
-- **`Options.tls` with an `h2_dispatcher`: keep `write_timeout_ms` on.** While a write of such a connection waits for the
-  client, nothing is read from it. A client on one blocking thread that writes before it reads, with an HTTP/2 window
-  larger than the socket buffers, stops both sides; it is dropped after that time, and never without it. A client that
-  reads whatever its writes do (browsers, `http.Client`) is not affected.
+- **With an `h2_dispatcher` a write that waits for the client does not stop the reading**, over TLS too: a client on one
+  blocking thread that writes before it reads gets through. What the server owes such a client is bounded; one that asks on
+  and on and reads nothing is not read any more. Keep `write_timeout_ms` on: it is what ends such a connection. A tunnel
+  over HTTP/1.1 (`Server.Upgraded`) with `Options.tls`, read by one thread and written by another, is safe, but its reads
+  do wait for a write that waits.
 - **Concurrent handlers on OS threads (`h2_dispatcher` without `io`) park
   while they wait** for credit or for request body, and give up after
   `Dispatcher.stall_timeout_ms` (60 s, nginx's `send_timeout` /

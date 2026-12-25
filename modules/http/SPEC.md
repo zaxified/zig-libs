@@ -375,6 +375,25 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   ends the stream with RST_STREAM(CANCEL), a body read fails. Reference: nginx `send_timeout` /
   `client_body_timeout` (60 s between two successive operations, h2 streams included); Go `x/net/http2`'s
   per-stream write deadline resets with INTERNAL_ERROR, this module keeps CANCEL for every abandoned wait.
+- *Sending beside the reading (dispatcher only):* frames are staged under the session lock and sent outside it. Whoever leaves
+  the lock with frames staged sends them (`Gate.leave` → `Session.leaveHandler`), one task at a time: it swaps `wire` for an
+  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. The order on the wire is so the
+  order the frames were made in, which HPACK and the stream states need. A handler waits until its own frames are sent, so it
+  leaves at most 16 KiB behind. Its large DATA is not copied when nobody else is sending: up to four frames, 64 KiB, are
+  *lent* (`h2.LentData`), and it does not return before the send of them has, whether the stream was reset, the write failed
+  or the connection ended meanwhile. The connection's task never waits for a sender unless it owes more than 64 KiB
+  (`owner_backlog_max`). A failed send ends the connection (`broken`): a part of a frame may be on the wire. A second list
+  (`spare`) exists only while others stage during a send. Cost, from memory to memory with one thread for the handlers beside
+  the reading one (`bench-http -- h2`, best of six, 2026-12-25): `h2-get-w` 3.21 to 3.26 µs for a request (+2 %), `h2-large-w`
+  7.60 to 8.16 µs for 64 KiB in 16 writes (+7 %, two more turns of the lock for each write, no system call in it); without a
+  dispatcher `h2-get` and `h2-large` are unchanged. Go `x/net/http2` has one goroutine write and one read for each
+  connection; h2o and nghttp2 leave sending to one event loop.
+- *The same over TLS* (`tls_listener.Session.share`, called when h2 was negotiated and a dispatcher is set): records are sealed
+  under the connection's mutex into `queue` and sent outside it by the writing task, in the order of sealing; what the
+  reading task has to say (a KeyUpdate answer, an alert) joins the queue while a send is under way and goes straight out
+  otherwise. After a failed send no record follows. Cost: a copy of the sealed octets, and a list of up to about 80 KiB per
+  connection, grown by the longest flush. A connection without a dispatcher has neither. The write clock is the transport's,
+  so it counts from when the socket stops taking. HTTP/3 has no such write.
 - *WINDOW_UPDATE coalescing* (`Session.shouldSendCredit`): credit is sent once it is at least half the window
   (nghttp2 `nghttp2_should_send_window_update`, h2o's connection window) or at least the peer's remaining room
   (Go `x/net/http2` `inflow.add`, h2o's stream window); Go's extra 4 KiB floor is not taken (nghttp2 and h2o have
@@ -1017,12 +1036,15 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
-- **HTTP/2 over the TLS listener: send outside the lock** (2026-12-25). With `Options.tls` and an `h2_dispatcher` the
-  connection's lock (`tls_listener.Session.mutex`) is held while a send waits, and nothing is read meanwhile. A client on one
-  blocking thread that writes before it reads, and whose HTTP/2 window is larger than the socket buffers, can so stop both
-  sides: it is dropped after `write_timeout_ms`, and never with that at 0. Shape of the cure: a second output buffer that is
-  swapped in under the lock while the first is sent under a send lock of its own; about 34 KiB more for each connection with a
-  dispatcher. Go's `tls.Conn` has a lock for each direction and does not have this limit.
+- **A tunnel over HTTP/1.1 and TLS: a write that waits stops the reads** (2026-12-25). `Server.Upgraded` read by one thread
+  and written by another is free of a race (`tls_listener.Session.mutex`), but that lock is held while a send waits, so both
+  sides stop when the client writes and does not read meanwhile. `tls_listener.Session.share` is the cure and is called for
+  HTTP/2 with a dispatcher only: it costs a copy, which a tunnel of one thread need not pay. To call it, `Upgraded` needs a
+  way for the handler to say that it has two. Size: S.
+- **The connection's own task sends its small frames itself when nobody else is sending** (2026-12-25): acks and credit, tens
+  of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
+  It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
+  that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
 - **`ProxyHandler`: a WebSocket to an HTTP/2 backend** (2026-12-25). A client's `Upgrade: websocket` or extended CONNECT
   in front of an `.h2c`/`.h2` backend does not become an extended CONNECT there: the first goes on as a plain request,
   the second is answered 501. Design: `h2_upstream.RequestParts` gets `protocol: ?[]const u8`, passed to

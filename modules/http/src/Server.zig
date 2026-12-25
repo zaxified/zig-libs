@@ -1867,6 +1867,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         app_in = &t.app_in.reader;
         app_out = &t.app_out.writer;
         tls_h2 = if (alpn) |p| std.mem.eql(u8, p, http.alpn_h2) else false;
+        if (comptime tls_enabled) if (tls_h2 and o.h2_dispatcher != null) t.share();
     }
     defer if (tls_sess) |t| t.close();
 
