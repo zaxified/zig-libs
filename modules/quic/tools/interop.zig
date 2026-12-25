@@ -152,6 +152,8 @@ const Middle = struct {
     /// It has sent a Handshake packet.
     finished: bool = false,
     moved: bool = false,
+    /// `done_lost`: the socket of the address before. It hears what the server still sends there, and nobody else does.
+    old: ?net.Socket = null,
     stop: std.atomic.Value(bool) = .init(false),
     failed: ?anyerror = null,
 
@@ -175,8 +177,12 @@ const Middle = struct {
     fn work(m: *Middle) !void {
         var buf: [2048]u8 = undefined;
         while (!m.stop.load(.acquire)) {
-            var fds = [_]std.posix.pollfd{ .{ .fd = m.front.handle, .events = std.posix.POLL.IN, .revents = 0 }, .{ .fd = m.back.handle, .events = std.posix.POLL.IN, .revents = 0 } };
+            // A negative descriptor is one that `poll` leaves out.
+            const old = if (m.old) |*o| o.handle else -1;
+            var fds: [3]std.posix.pollfd = undefined;
+            for (&fds, [_]std.posix.fd_t{ m.front.handle, m.back.handle, old }) |*f, fd| f.* = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
             _ = try std.posix.poll(&fds, 20);
+            if (fds[2].revents != 0) m.note("server to the old port", (try m.old.?.receive(m.io, &buf)).data);
             if (fds[1].revents != 0) {
                 const d = try m.back.receive(m.io, &buf);
                 m.note("server", d.data);
@@ -205,7 +211,7 @@ const Middle = struct {
     fn forget(m: *Middle) !void {
         if (m.nat.host) m.host = m.host % 100 + 1;
         const next: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, m.host }, .port = 0 } };
-        m.back.close(m.io);
+        if (m.nat.done_lost) m.old = m.back else m.back.close(m.io);
         m.back = try next.bind(m.io, .{ .mode = .dgram });
         if (m.log.items.len != 0) m.log.print(std.heap.smp_allocator, "             from port {d}\n", .{m.back.address.getPort()}) catch {};
     }
@@ -540,6 +546,7 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
 
     var middle: Middle = undefined;
     var between: ?std.Thread = null;
+    var done_copies: usize = 0;
     if (case.nat) |nat| {
         middle = .{ .io = io, .nat = nat, .front = try any.bind(io, .{ .mode = .dgram }), .back = try any.bind(io, .{ .mode = .dgram }), .server = r.socket.address };
         between = try .spawn(.{}, Middle.run, .{&middle});
@@ -549,6 +556,8 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
         t.join();
         middle.front.close(io);
         middle.back.close(io);
+        if (middle.old) |*o| o.close(io);
+        if (case.nat.?.done_lost) std.debug.print("{s}     HANDSHAKE_DONE in {d} packets at once that were not acknowledged\n", .{ middle.log.items, done_copies });
         if (middle.failed) |e| std.debug.print("     the NAT: {t}\n", .{e});
         middle.log.deinit(std.heap.smp_allocator);
     };
@@ -577,7 +586,7 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
     const all = try arena.alloc(One, 4);
     var n: usize = 0;
     defer if (r.endpoint == null) for (all[0..n]) |*o| o.c.deinit();
-    errdefer if (between != null) {
+    errdefer if (between != null and !case.nat.?.done_lost) {
         const log = middle.log.items;
         if (log.len <= 6000) std.debug.print("{s}", .{log}) else std.debug.print("{s}\n     …\n{s}", .{ log[0..1500], log[log.len - 4500 ..] });
     };
@@ -609,6 +618,11 @@ fn runCase(io: Io, gpa: std.mem.Allocator, case: *const Case) !void {
     } else while (n < case.connections or !all[n - 1].c.finished()) {
         if (r.now() > deadline) return error.TooLate;
         try r.turn(all, &n, case);
+        if (n != 0) {
+            var copies: usize = 0;
+            for (all[n - 1].c.own_rows.items) |*x| copies += @intFromBool(x.handshake_done);
+            done_copies = @max(done_copies, copies);
+        }
         if (between != null and n != 0 and hasDone(all[n - 1].c)) middle.settled.store(true, .release);
     }
 
@@ -660,23 +674,30 @@ fn foreign(io: Io, gpa: std.mem.Allocator, nat: Case.Nat) !bool {
         between.join();
         middle.front.close(io);
         middle.back.close(io);
+        if (middle.old) |*o| o.close(io);
+        std.debug.print("{s}", .{middle.log.items});
         middle.log.deinit(std.heap.smp_allocator);
     }
     const got = try std.process.run(arena, io, .{ .argv = &.{ go_peer, "-client", try arena.print("127.0.0.1:{d}", .{middle.front.address.getPort()}), "-up", "100", "-down", "100" } });
     if (!middle.moved) return error.NothingWasLost;
+    std.debug.print("{s}", .{got.stdout});
     return std.mem.endsWith(u8, got.stdout, "ok\n");
 }
 
-fn measure(io: Io, gpa: std.mem.Allocator, times: usize) !void {
+fn measure(io: Io, gpa: std.mem.Allocator, times: usize, only: ?[]const u8) !void {
     for (&measures) |*case| {
+        if (only) |name| if (!std.mem.eql(u8, name, case.name)) continue;
         var ended: usize = 0;
         for (0..times) |i| {
             std.debug.print("{s}, {d} of {d}\n", .{ case.name, i + 1, times });
-            if (runCase(io, gpa, case)) |_| ended += 1 else |e| switch (e) {
-                // Everything arrived, though an address was given up on the way.
-                error.WrongPaths => ended += 1,
-                error.WrongClose, error.TooLate => {},
-                else => return e,
+            if (runCase(io, gpa, case)) |_| ended += 1 else |e| {
+                std.debug.print("     ended with {t}\n", .{e});
+                switch (e) {
+                    // Everything arrived, though an address was given up on the way.
+                    error.WrongPaths => ended += 1,
+                    error.WrongClose, error.TooLate => {},
+                    else => return e,
+                }
             }
         }
         std.debug.print("measured {s}: {d} of {d} transfers came to their end\n", .{ case.name, ended, times });
@@ -758,8 +779,8 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var failed: usize = 0;
     var ran: usize = 0;
-    if (args.len == 3 and std.mem.eql(u8, args[1], "measure")) {
-        try measure(init.io, init.gpa, try std.fmt.parseInt(usize, args[2], 10));
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "measure")) {
+        try measure(init.io, init.gpa, try std.fmt.parseInt(usize, args[2], 10), if (args.len > 3) args[3] else null);
         return 0;
     }
     const ngtcp2 = haveImage(init.io, init.gpa);
