@@ -394,6 +394,57 @@ test "handlers that block hold up neither the other requests of the connection n
     for (calls[0..3]) |*c| try testing.expectEqualStrings("late", c.body.items);
 }
 
+test "uploads that wait for a handler do not keep the rest of the running ones out" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, as_it_is);
+    defer r.deinit();
+    // Every handler the connection may have is at a body that has begun, and as many requests as
+    // the connection may have beside them bring theirs: together more than its window is.
+    const running = 8;
+    const waiting = 90;
+    var calls: [running + waiting]Call = undefined;
+    for (&calls, 0..) |*c, i| c.* = .{
+        .fields = h.request("POST", "/count"),
+        .upload = if (i < running) 1 else 100_000,
+        .hold_end = i < running,
+        .go = i < running,
+    };
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(running);
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            for (x.calls[running..]) |*c| c.go = true;
+        }
+    }.f);
+    // Until they have filled what there is to fill and stand still. Told so too early, this
+    // hides a defect, and fails nothing.
+    var filled: usize = 0;
+    while (true) {
+        try io.sleep(.fromMilliseconds(300), .awake);
+        const before = filled;
+        r.client.change(&v, &filled, struct {
+            fn f(sum: *usize, x: *Visit) void {
+                sum.* = 0;
+                for (x.calls[running..]) |*c| sum.* += c.sent;
+            }
+        }.f);
+        if (filled != 0 and filled == before) break;
+    }
+    r.client.change(&v, {}, struct {
+        fn f(_: void, x: *Visit) void {
+            for (x.calls[0..running]) |*c| {
+                c.upload = 400_000;
+                c.hold_end = false;
+            }
+        }
+    }.f);
+    // Long before `unread_timeout`, which would reject the waiting ones.
+    try r.client.join(&v);
+    for (&calls, 0..) |*c, i| try testing.expectEqualStrings(if (i < running) "400000 true -" else "100000 true -", c.body.items);
+}
+
 test "a connection has no more handlers than it may, and its other requests wait in it" {
     const narrow = struct {
         fn f(o: *serve.Options) void {

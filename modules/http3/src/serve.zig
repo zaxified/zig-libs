@@ -63,7 +63,11 @@ pub const Options = struct {
         /// A sign of life after so much silence. 0: none.
         keep_alive_ms: u32 = 0,
         /// How many octets of requests a client may be ahead of who reads them: one stream, and a whole
-        /// connection.
+        /// connection. The second is what one client can make the server hold, at once and for all its
+        /// requests together (beside `http.max_unread`). A stream begins with its share of it, the second
+        /// divided by `http.limits.max_streams_bidi` (16 MiB / 100 = 167 KiB), at most 256 KiB, and may
+        /// have more once its octets are read: so requests that wait for a handler never keep out the
+        /// octets of those that have one. For less memory lower the second or the number of streams.
         max_stream_window: u32 = 6 << 20,
         max_connection_window: u64 = 16 << 20,
         /// Unidirectional streams a client may have open at once, at least 3 (RFC 9114 section 6.2): HTTP/3 takes

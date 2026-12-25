@@ -174,6 +174,12 @@ flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRAC
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
 
+**What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`
+(16 MiB) in the transport, plus `http.max_unread` (1 MiB), at once and for all its requests together. Each request
+begins with an equal share of the first, `max_connection_window` / `http.limits.max_streams_bidi` (167 KiB, at most
+256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
+lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
+
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
 
