@@ -4,7 +4,7 @@
 (linked against the system glibc, which is the reference: `localtime_r`, `mktime`).
 It is not a test and runs in no lane.
 
-- Data: the pinned tzdata 2026a tree `.zig-cache/tz-gen/2026a/zoneinfo`
+- Data: the pinned tzdata 2026f tree `.zig-cache/tz-gen/2026f/zoneinfo`
   (`scripts/gen/tz-gen/fetch-and-build.sh`). Its path is passed in `<work dir>/tzdir.txt`
   and exported as `TZDIR`; the host's `/usr/share/zoneinfo` is another release and is
   never read. The driver aborts if a zone file is missing (glibc would fall back to UTC

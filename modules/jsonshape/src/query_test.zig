@@ -199,25 +199,46 @@ test "shape takes match and search, and keeps its permissive path" {
     try testing.expectError(error.InvalidPath, js.compile(a, "$.a-b c", null));
 }
 
-test "review: `^` anchors only as a branch's first atom, `$` only as its last (MED-5)" {
+test "`^` and `$` are characters in every position, never anchors" {
     var e = Env.init();
     defer e.deinit();
-    // Anchors, where the suite needs them.
-    try testing.expectEqual(1, try e.count("[\"ab\",\"xab\"]", "$[?search(@,'^ab')]"));
-    try testing.expectEqual(1, try e.count("[\"ab\",\"abx\"]", "$[?search(@,'ab$')]"));
-    try testing.expectEqual(1, try e.count("[\"\",\"a\"]", "$[?match(@,'^$')]"));
+    try testing.expectEqual(1, try e.count("[\"ab\",\"xab\",\"x^ab\"]", "$[?search(@,'^ab')]"));
+    try testing.expectEqual(1, try e.count("[\"ab\",\"abx\",\"ab$x\"]", "$[?search(@,'ab$')]"));
+    try testing.expectEqual(1, try e.count("[\"\",\"a\",\"^$\"]", "$[?match(@,'^$')]"));
     // In each branch, also inside a group.
-    try testing.expectEqual(2, try e.count("[\"x\",\"y\",\"zy\"]", "$[?match(@,'x|^y')]"));
-    try testing.expectEqual(1, try e.count("[\"y\",\"zy\"]", "$[?search(@,'(x|^y)')]"));
-    // Elsewhere they are characters: these could never match as anchors.
+    try testing.expectEqual(2, try e.count("[\"x\",\"y\",\"^y\"]", "$[?match(@,'x|^y')]"));
+    try testing.expectEqual(1, try e.count("[\"y\",\"z^y\"]", "$[?search(@,'(x|^y)')]"));
     try testing.expectEqual(1, try e.count("[\"a$b\",\"ab\"]", "$[?match(@,'a$b')]"));
     try testing.expectEqual(1, try e.count("[\"a^b\",\"ab\"]", "$[?match(@,'a^b')]"));
     try testing.expectEqual(1, try e.count("[\"$a\",\"a\"]", "$[?match(@,'$a')]"));
     try testing.expectEqual(1, try e.count("[\"^^a\",\"^a\",\"a\"]", "$[?match(@,'^^a')]"));
-    try testing.expectEqual(1, try e.count("[\"a$\",\"a\"]", "$[?match(@,'a$$')]"));
-    // A quantified one is an atom with a count, so a character.
+    try testing.expectEqual(1, try e.count("[\"a$$\",\"a$\",\"a\"]", "$[?match(@,'a$$')]"));
+    // Quantified too.
     try testing.expectEqual(1, try e.count("[\"$$\",\"\"]", "$[?match(@,'$+')]"));
     try testing.expectEqual(1, try e.count("[\"^^\",\"\"]", "$[?match(@,'^{2}')]"));
+}
+
+test "compile: no blanks inside the brackets of a compared query, elsewhere they stay" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "$[?@[ 0]==1]",     "$[?@[0 ]==1]",           "$[?1==@['a' ]]", "$[?1==$[\t'a']]",
+        "$[?@.b[ 0 ].a<1]", "$[?!(@['a']['b' ]==1)]",
+    }) |path| {
+        if (js.compile(a, path, null)) |_| {
+            std.debug.print("accepted {s}\n", .{path});
+            return error.TestExpectedError;
+        } else |e| try testing.expectEqual(error.InvalidPath, e);
+    }
+    for ([_][]const u8{
+        "$[?@[0]==1]",             "$[?@ [0] ['a'] == 1]", "$[ 0 , 1 ]",     "$[?@[ 0 ]]",
+        "$[?length(@[ 'a' ])==1]", "$[?count(@[ * ])==1]", "$[?@[?@[ 0 ]]]", "$[?@.a==length(@[ 0 ])]",
+        "$[?@[ 0 ] && @.a==1]",
+    }) |path| _ = js.compile(a, path, null) catch |e| {
+        std.debug.print("refused {s}\n", .{path});
+        return e;
+    };
 }
 
 test "strict: a wrong path is told apart from an empty result; off by default" {

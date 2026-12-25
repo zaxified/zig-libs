@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (encoder, data corruption):** a chunk that did not compress could be stored with more than 64 KiB in one LZMA2 stored chunk,
+  whose size field holds at most 64 KiB: a panic in safe builds, a corrupt stream in ReleaseFast. Such a chunk is now stored as two, and the
+  encoder keeps enough history for it with a dictionary under 64 KiB. Port of XZ Utils `bacd46762` (5.8.5, GHSA-vhhh-g38j-pr8q; 0BSD). Output
+  that was valid before is unchanged.
 - **2026-12-15** — **Fix:** the encoder panicked (integer overflow) in safe builds with a preset dictionary at least as long as the match finder's window (hundreds of KB); ReleaseFast was unaffected.
 - **2026-12-14** — **ADDITIVE + BEHAVIOURAL (decoder):** the RISC-V filter (id 0x0B, `Filter.riscv`) in `.xz` chains, both directions (it was `error.UnsupportedFilter`); preset dictionary for raw LZMA1 and LZMA2: `LzmaOptions.preset_dict` and `DecodeOptions.preset_dict` (`.xz` and `.lzma` give the new `error.PresetDictUnsupported`, added to `InitError` and `DecodeError`); sync-flush: `Encoder.syncFlush` and `StreamWriter.syncFlush` (LZMA2 and `.xz`; `error.FlushUnsupported` for LZMA1, `.lzma` and branch converters, the new `FlushError`); raw LZMA1 without the end marker: `Options.end_marker = false` (liblzma's `LZMA_FILTER_LZMA1EXT`). Output bytes of every existing option set are unchanged. Checked against liblzma 5.8.1 byte for byte (`interop-lzma -- --features`, 651 checks, `src/features_test.zig`, `featuresHarness` in the fuzz harness).
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the filters code (376/399, 23 eq); 23 tests in `src/mutation_filters_test.zig`; the dead `encoder.State.in_total` field removed.

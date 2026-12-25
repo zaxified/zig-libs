@@ -816,7 +816,7 @@ test "add: FAILURE is AgentFailure; a foreign certificate is refused before a by
         const other = testKey(0x24);
         const ob = try other.publicBlob(tt.allocator);
         defer tt.allocator.free(ob);
-        const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+        const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
         defer tt.allocator.free(cert);
         var r: std.Io.Reader = .fixed("");
         var w: std.Io.Writer = .fixed(&sent);
@@ -862,7 +862,7 @@ test "add: ssh-mldsa44-ed25519 as OpenSSH 10.6 encodes it (string pk(1344), stri
         const ca = testKey(0x27);
         const blob = try mk.publicBlob(tt.allocator);
         defer tt.allocator.free(blob);
-        const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+        const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
         defer tt.allocator.free(cert);
         var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
         var w: std.Io.Writer = .fixed(sent);
@@ -882,7 +882,7 @@ test "add: a certificate replaces the public fields (ed25519 keeps its public ke
     const ca = testKey(0x26);
     const blob = try key.publicBlob(tt.allocator);
     defer tt.allocator.free(blob);
-    const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer tt.allocator.free(cert);
     var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
     var sent: [2048]u8 = undefined;
@@ -902,7 +902,7 @@ test "add: a certificate replaces the public fields (ed25519 keeps its public ke
     const ek: userauth.AuthKey = .{ .ecdsa_p256 = kp };
     const eblob = try ek.publicBlob(tt.allocator);
     defer tt.allocator.free(eblob);
-    const ecert = try certs.sign(tt.allocator, try keys.PublicKey.parse(eblob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const ecert = try certs.sign(tt.allocator, try keys.PublicKey.parse(eblob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer tt.allocator.free(ecert);
     var er: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
     var ew: std.Io.Writer = .fixed(&sent);

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (data):** tzdata **2026f** instead of 2026a (signature checked, SHA-256 pinned). Changed answers: British
+  Columbia, Alberta, the Northwest Territories and Manitoba stay on one offset, Morocco is back at +00 from 2026-09-20, Cuba stays at -04,
+  the `EST5EDT` family has new pre-1966 history and abbreviations, and past fixes of the releases 2026b to 2026f.
+- **2026-12-25** — **Fix:** a POSIX TZ rule whose instant falls into the neighbouring UTC year (day 365 late in the evening west of Greenwich,
+  RFC 9636's DST all year `EST5EDT,0/0,J365/25`) was evaluated with the wrong year's rule for the first or last hours of the year. No
+  shipped zone has such a rule; a hand-built one or a parsed footer can. The same defect was fixed in jiff (#746).
+  The vectors for such strings now come from IANA tzcode instead of a glibc/Python/Go majority vote.
 - **2026-12-15** — **BEHAVIOURAL, not breaking:** a POSIX TZ footer with a `/` and no time after it (`M10.5.0/`) is refused, as tzcode, glibc,
   Go and Python do; it was read as 02:00. Found by the whole-module mutation run.
 - **2026-11-21** — **FEATURE:** consumer build option `-Dtz-zones=<names and Area/* prefixes>` (CONVENTIONS §4.2; default every zone, `-Dprofile=small` leaves it alone): `tz.zones`, `find` and `tz.full` hold only the listed zones, an unlisted one is `find == null`, an entry matching nothing is a compile error; `tz.zone_filter` and `tz.selectZones` are public. 378,264 -> 157,072 B in the size probe.

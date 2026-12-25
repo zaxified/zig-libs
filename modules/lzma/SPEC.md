@@ -26,7 +26,7 @@ own description or was measured as a black box.
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [XZ Utils / liblzma 5.8.1](https://tukaani.org/xz/) (Lasse Collin, Igor Pavlov) — **reference** | C | 0BSD (`COPYING` read; every file read carries `SPDX-License-Identifier: 0BSD`) | 1 688 | 5.8.4 (2026-09-09), push 2026-10-16 | The yardstick: this module's compressor output is checked byte for byte against it (`tools/interop.zig`), and its decoder against everything it writes. It has no `std.Io` interface, BCJ/delta/ARM64/RISC-V filters, multi-threaded and multi-block output, a preset dictionary, `.lz` input. |
+| [XZ Utils / liblzma 5.8.1](https://tukaani.org/xz/) (Lasse Collin, Igor Pavlov) — **reference** | C | 0BSD (`COPYING` read; every file read carries `SPDX-License-Identifier: 0BSD`) | 1 688 | 5.8.5 (2026-12-03) | The yardstick: this module's compressor output is checked byte for byte against it (`tools/interop.zig`), and its decoder against everything it writes. It has no `std.Io` interface, BCJ/delta/ARM64/RISC-V filters, multi-threaded and multi-block output, a preset dictionary, `.lz` input. |
 | [LZMA SDK](https://www.7-zip.org/sdk.html) (Igor Pavlov) / [7-Zip](https://github.com/ip7z/7zip) | C / C++ | public domain (SDK) / LGPL + BSD parts (7-Zip) | 4 208 (7-Zip) | push 2026-10-06 | The original LZMA. Its encoder is a different implementation (different match-finder, different bytes); its `.7z` container is not here. Source not read. |
 | [tukaani-project/xz-java](https://github.com/tukaani-project/xz-java) | Java | 0BSD | 80 | push 2026-10-15 | The Java port of the same design; not measured, source not read. |
 | [ulikunitz/xz](https://github.com/ulikunitz/xz) | Go | BSD-3-Clause | 560 | push 2026-10-10 | Go reader and writer for `.xz` / `.lzma`; own encoder, not liblzma's bytes (from its README; not measured). |
@@ -208,8 +208,8 @@ None claimed: the data is public. There is no secret in this module.
 - The optimal parser's tie-breaks and the LZMA2 chunk limits are verified against liblzma on the
   shapes above, not exhaustively; the output of an input outside them could differ in a path none
   of them reaches.
-- The encoder of liblzma 5.8.1 is the reference; releases 5.8.2-5.8.4 were not compared (the
-  system `xz` 5.8.3 gave identical bytes in the spot checks).
+- The encoder of liblzma 5.8.1 is the reference for the bytes; the fixes of 5.8.2 to 5.8.5 were read against this module on 2026-12-25 and the
+  one that applies (stored chunks over 64 KiB, 5.8.5) is ported.
 - No encoder mutation survivor is open since 2026-12-09: 283 and 288 (`helper2` limits) were the last two and are killed
   by `src/mutation_test.zig` (see *Survivor pass 2026-12-09*). They differ only where a depth-1 match finder misses a
   rep0 chain that is longer than `nice`. The 2026-12-08 pass closed the other four of the six left by the 2026-12-04

@@ -157,7 +157,7 @@ Provenance: `src/root.zig`, `src/posix.zig` and `src/types.zig` are original wor
 `src/tz_data.zig` (and `tz_data_full.zig`) is generated data — the UTC-offset transition tables and
 POSIX-TZ footer rule per zone (598 zones, transitions from 1970 onward),
 produced ahead of time by the `tz-gen` tool from the IANA Time Zone Database
-(tzdata 2026a release, <https://www.iana.org/time-zones>), which is in the
+(tzdata 2026f release, <https://www.iana.org/time-zones>), which is in the
 PUBLIC DOMAIN ("This file is in the public domain, so clarified as of
 2009-05-17 by Arthur David Olson"). Only UTC-offset transition data and
 POSIX-TZ footer rules are extracted — not the tz database's source code — and

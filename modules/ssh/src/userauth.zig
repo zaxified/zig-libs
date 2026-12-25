@@ -6483,7 +6483,7 @@ test "KeySigner: a certificate for another key is refused, a foreign algorithm i
     const other: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x43)) };
     const ob = try other.publicBlob(gpa);
     defer gpa.free(ob);
-    const other_cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const other_cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(other_cert);
     try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, other_cert));
     try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, "not a certificate"));
@@ -6527,7 +6527,7 @@ test "signerAlgorithms: rsa takes rsa-sha2-512 over -256 when server-sig-algs li
     try t.expectEqualStrings("rsa-sha2-256", signerAlgorithms(blob, only256).?.request);
     try t.expectEqualStrings("rsa-sha2-512", signerAlgorithms(blob, null).?.request);
     const ca: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x44)) };
-    const cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    const cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
     defer gpa.free(cert);
     const a = signerAlgorithms(cert, both).?;
     try t.expectEqualStrings("rsa-sha2-512-cert-v01@openssh.com", a.request);
