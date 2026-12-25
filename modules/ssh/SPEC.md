@@ -866,6 +866,13 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   refuses one outright. The client half is implemented.
 - The `CheckHostIP` second lookup by address (OpenSSH's default has been `no` since 8.5).
 
+## Failed negotiation
+
+A negotiation with no common algorithm closes the connection without
+SSH_MSG_DISCONNECT, as OpenSSH 10.2's `sshd` (measured 2026-12-25) and Go
+`x/crypto/ssh` v0.59 (read) do; RFC 4253 §7.1 asks for the disconnection, not
+for the message.
+
 ## Backlog / deferred
 
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
