@@ -25,8 +25,10 @@ pub const Options = struct {
     /// `.off`: the kernel spreads datagrams by addresses, and the workers hand over what is not theirs.
     /// So it is also where the kernel refuses the filter.
     steering: enum { auto, off } = .auto,
-    /// `SO_RCVBUF` and `SO_SNDBUF` of each socket. The kernel limits what it gives.
-    recv_buffer: ?u31 = null,
+    /// `SO_RCVBUF` and `SO_SNDBUF` of each socket; null keeps the system's default. The kernel gives no
+    /// more than `net.core.rmem_max` and `wmem_max` allow. Its default for receiving holds about a
+    /// hundred datagrams, which many clients that come at once overflow (`Stats.kernel_drops`).
+    recv_buffer: ?u31 = 4 << 20,
     send_buffer: ?u31 = null,
     /// `IPV6_V6ONLY`; null keeps the system's default.
     ip6_only: ?bool = null,

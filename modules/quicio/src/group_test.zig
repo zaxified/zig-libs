@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const quic = @import("quic");
 const root = @import("root.zig");
+const tlsclient = @import("tlsclient");
 const app = @import("test_app.zig");
 const Group = app.Group;
 const Peer = app.Peer;
@@ -24,6 +25,7 @@ fn missteer(g: *Group) !void {
 }
 
 test "steering: connections spread over the workers, and nothing has to be handed over" {
+    try app.needSteering();
     for ([_]quic.Address{ app.any4, app.any6 }) |address| {
         var p: Pair = .{};
         try p.init(.{ .address = address, .servers = 4, .clients = Pair.most });
@@ -48,6 +50,7 @@ test "steering: connections spread over the workers, and nothing has to be hande
 }
 
 test "hand-over: every packet at the wrong worker, and all arrives" {
+    try app.needSteering();
     var p: Pair = .{};
     try p.init(.{ .servers = 4, .clients = Pair.most });
     defer p.deinit();
@@ -57,10 +60,63 @@ test "hand-over: every packet at the wrong worker, and all arrives" {
     make(&jobs, &p, 200_000);
     try p.run(&jobs);
     try testing.expect(p.sum("handed_out") > jobs.len * 100);
-    try testing.expectEqual(p.sum("handed_out"), p.sum("handed_in") + p.sum("handed_lost"));
+    // The last ones may still be in a ring.
+    try p.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.sum("handed_out") == x.sum("handed_in") + x.sum("handed_lost");
+        }
+    }.f);
+}
+
+test "sessions: a client comes back to any worker, with 0-RTT and without, with a ClientHello of one datagram and of two" {
+    try app.needSteering();
+    const groups = [_][]const std.crypto.tls.NamedGroup{ &.{.x25519}, &.{ .x25519_ml_kem768, .x25519 } };
+    for (groups) |offered| for ([_]bool{ false, true }) |early| {
+        var sessions: app.Sessions = undefined;
+        try sessions.init();
+        defer sessions.deinit();
+        var p: Pair = .{};
+        try p.init(.{ .servers = 4, .clients = Pair.most });
+        defer p.deinit();
+        for (p.apps[0..4]) |*a| a.takeSessions(&sessions);
+        // The first flight has no connection ID of ours: its addresses take all of it to one worker.
+        try missteer(&p.server);
+        try p.start();
+        var kept: [24]tlsclient.Client.ClientSession = @splat(.{});
+        var caches: [kept.len]tlsclient.Client.SessionCache = undefined;
+        var tls: [kept.len]tlsclient.quic.Options = @splat(app.client_tls);
+        for (&caches, &kept, &tls) |*c, *k, *t| {
+            c.* = .init(k[0..1], null);
+            t.session_cache = c;
+            t.early_data = early;
+            t.groups = offered;
+            t.key_share_groups = offered[0..1];
+        }
+        defer for (&caches) |*c| c.deinit();
+        var jobs: [kept.len]Job = undefined;
+        for (0..3) |round| {
+            make(&jobs, &p, 8_000);
+            for (&jobs, &tls, &kept) |*j, *t, *k| {
+                j.tls = t;
+                j.session = k;
+            }
+            // From another port each time, so mostly to another worker.
+            for (&jobs, 0..) |*j, i| try testing.expect(p.client.post((i + round * 5) % p.clients, &j.task));
+            try p.wait(@as([]Job, &jobs), app.allOver);
+            for (&jobs) |*j| {
+                try testing.expectEqual(Job.State.over, j.state.load(.acquire));
+                try testing.expectEqual(j.octets, j.back);
+                if (round == 0) try testing.expect(!j.early and !j.early_refused);
+                // The first time a ticket is used.
+                if (round == 1) try testing.expectEqual(early, j.early);
+            }
+        }
+        try testing.expect(p.sum("handed_out") != 0);
+    };
 }
 
 test "hand-over: a ring that holds next to nothing loses datagrams, and recovery finds out" {
+    try app.needSteering();
     var p: Pair = .{};
     try p.init(.{ .servers = 2, .clients = 8, .handed = 2 });
     defer p.deinit();
@@ -84,6 +140,7 @@ test "without steering: all arrives" {
 }
 
 test "a worker whose App does not return: the others go on, its datagrams are dropped, and later all arrives" {
+    try app.needSteering();
     var p: Pair = .{};
     try p.init(.{ .servers = 4, .clients = Pair.most, .handed = 4 });
     defer p.deinit();
@@ -98,12 +155,18 @@ test "a worker whose App does not return: the others go on, its datagrams are dr
     make(&jobs, &p, 100_000);
     // Sixteen ports for four workers: at least one at the first two, but once in 65,000 runs.
     try p.begin(&jobs);
-    try p.wait(&p, struct {
-        fn f(x: *Pair) bool {
-            const n = x.goneAt(0) + x.goneAt(1);
-            return n >= 4 and n == x.opened(0) + x.opened(1);
+    // The clients say so: a server hears of the end only if the one datagram with it is not dropped too.
+    const Served = struct {
+        p: *const Pair,
+        jobs: []const Job,
+
+        fn all(x: @This()) bool {
+            var n: u32 = 0;
+            for (x.jobs) |*j| n += @intFromBool(j.state.load(.acquire) == .over);
+            return n >= 4 and n == x.p.opened(0) + x.p.opened(1);
         }
-    }.f);
+    };
+    try p.wait(Served{ .p = &p, .jobs = &jobs }, Served.all);
     for (p.apps[2..4]) |*a| a.gate.store(true, .release);
     try p.wait(@as([]Job, &jobs), app.allOver);
     for (&jobs) |*j| {

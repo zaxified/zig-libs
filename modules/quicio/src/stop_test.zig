@@ -285,8 +285,8 @@ test "a worker whose socket is broken ends the group, and wait says why" {
     for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
     try p.begin(&jobs);
     try p.wait(@as([]Job, &jobs), settled);
-    // The descriptor is no socket any more.
-    const other: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
+    // The descriptor is no socket any more, and says that there is something to read.
+    const other: linux.fd_t = @intCast(linux.eventfd(1, linux.EFD.CLOEXEC));
     defer _ = linux.close(other);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(other, p.server.workers[1].socket.net.handle)));
     p.server.workers[1].signal.ring();
@@ -334,6 +334,7 @@ const Spy = struct {
 };
 
 test "the end: nothing of what users sent is left in memory that is given back" {
+    try app.needSteering();
     var spy: Spy = .{ .child = testing.allocator };
     var apps: [2]Peer = undefined;
     for (&apps) |*x| try x.init();
@@ -348,10 +349,11 @@ test "the end: nothing of what users sent is left in memory that is given back" 
         defer g.deinit();
         try g.start();
         try p.client.start();
-        var jobs = [_]Job{.{ .remote = g.address(), .octets = 1000 }};
+        // More than fits beside the end of the handshake, in a datagram that is steered by its addresses.
+        var jobs = [_]Job{.{ .remote = g.address(), .octets = 10_000 }};
         try p.begin(&jobs);
         try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
-        try testing.expectEqual(@as(u64, 1000), jobs[0].back);
+        try testing.expectEqual(@as(u64, 10_000), jobs[0].back);
         try testing.expect(g.stats(0).handed_in + g.stats(1).handed_in != 0);
     }
     try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));

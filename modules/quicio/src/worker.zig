@@ -520,7 +520,7 @@ pub fn Worker(comptime App: type) type {
 
         fn decide(w: *Self, id: quic.endpoint.WaitingId, reply: *[quic.endpoint.max_reply]u8) void {
             const in = w.e.incoming(id) orelse return;
-            const decision: Decision = if (w.phase == .open) w.app.incoming(in) else .refuse;
+            const decision: Decision = if (w.takesNew()) w.app.incoming(in) else .refuse;
             switch (decision) {
                 .accept => |how| return w.accept(id, how),
                 .refuse => if (w.e.refuse(w.now, id, reply)) |t| w.answer(&t, reply),
@@ -547,6 +547,11 @@ pub fn Worker(comptime App: type) type {
             w.admit(entry, h, null);
         }
 
+        /// From the return of `stop` on it is no, though `phases` has not seen it yet.
+        fn takesNew(w: *const Self) bool {
+            return w.phase == .open and w.shared.stop_at.load(.acquire) == Shared.never;
+        }
+
         // ── connections ─────────────────────────────────────────────────────
 
         pub const Connect = struct {
@@ -562,7 +567,7 @@ pub fn Worker(comptime App: type) type {
         /// On this worker's thread: from a `Task` or a call of the App. `App.open` gets `arg`, inside
         /// this call.
         pub fn connect(w: *Self, o: Connect, arg: ?*anyopaque) (quic.endpoint.ConnectError || error{EntropyUnavailable})!void {
-            if (w.phase != .open or w.shared.stop_at.load(.acquire) != Shared.never) return error.Closing;
+            if (!w.takesNew()) return error.Closing;
             const entry = try w.gpa.create(Entry);
             errdefer w.gpa.destroy(entry);
             var tls = o.tls.*;

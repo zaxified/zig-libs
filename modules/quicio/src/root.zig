@@ -26,7 +26,7 @@ pub const meta = .{
     .role = .both,
     .concurrency = .threadsafe,
     .model_after = "quinn (Endpoint), quic-go (Transport)",
-    .deps = .{ "quic", "udpio", "lockfree", "tlsclient" },
+    .deps = .{ "quic", "udpio", "lockfree", "tlsclient", "tlsserver" },
 };
 
 test {

@@ -5,9 +5,11 @@
 
 const std = @import("std");
 const Io = std.Io;
+const linux = std.os.linux;
 const quic = @import("quic");
 const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
+const tlsresume = @import("tlsresume");
 const testkit = @import("testkit");
 const root = @import("root.zig");
 const testing = std.testing;
@@ -38,6 +40,11 @@ pub const Job = struct {
     leave: std.atomic.Value(bool) = .init(false),
     tls: *const tlsclient.quic.Options = &client_tls,
     config: ?*const quic.connection.Config = null,
+    /// Stay open until the session has come, for the next one.
+    session: ?*const tlsclient.Client.ClientSession = null,
+    /// The server took 0-RTT; it refused it.
+    early: bool = false,
+    early_refused: bool = false,
 
     state: std.atomic.Value(State) = .init(.waiting),
     /// Good from `.settled` on, until `.over`.
@@ -66,6 +73,8 @@ pub const Peer = struct {
     gate: std.atomic.Value(bool) = .init(true),
     /// Has something to do for ever.
     greedy: bool = false,
+    tickets: ?tlsserver.Tickets = null,
+    early: tlsserver.server.EarlyData = undefined,
     /// Never finishes with a connection.
     clings: bool = false,
     /// Every connection opened, and every `gone`.
@@ -86,6 +95,21 @@ pub const Peer = struct {
         try io.randomSecure(&seed);
         p.* = .{ .csprng = .init(seed) };
         p.tls = .{ .certificate = .{ .fixed = &certificate }, .alpn_protocols = &.{"echo"}, .random = p.csprng.random(), .quic = &.{ .transport_parameters = "" } };
+    }
+
+    /// Sessions, and 0-RTT, over what all workers share. Before the group starts.
+    pub fn takeSessions(p: *Peer, s: *Sessions) void {
+        p.tickets = .{ .ticketer = s.stek.ticketer(), .clock = .{ .ctx = s, .now_ms = Sessions.milliseconds } };
+        p.early = .{ .max_size = 0xffffffff, .replay = .{ .ctx = s, .admit = Sessions.admit } };
+        p.tls.tickets = &p.tickets.?;
+        p.tls.early_data = &p.early;
+        p.tls.quic = &early_mode;
+    }
+
+    pub fn notice(_: *Peer, s: *Conn, _: *Connection, n: quic.connection.Notice) void {
+        if (n == .connected) if (s.job) |j| {
+            j.early = n.connected.early;
+        };
     }
 
     pub fn incoming(p: *Peer, _: *const quic.endpoint.Incoming) root.Decision {
@@ -109,6 +133,11 @@ pub const Peer = struct {
         while (c.event()) |x| switch (x) {
             .stream_opened => |dir| while (c.acceptStream(dir) catch null) |id| {
                 s.id = id;
+            },
+            .early_data_rejected => if (s.job) |j| {
+                j.early_refused = true;
+                j.back = 0;
+                s.* = .{ .job = j, .link = s.link };
             },
             .closed => |why| {
                 if (s.job) |j| {
@@ -145,7 +174,7 @@ pub const Peer = struct {
     }
 
     fn ask(s: *Conn, j: *Job, c: *Connection) void {
-        if (c.state == .handshaking or c.isOver()) return;
+        if (c.state == .handshaking and !c.earlyData() or c.isOver()) return;
         const id = s.id orelse blk: {
             s.id = c.openStream(.bidi) catch return;
             j.state.store(.open, .release);
@@ -178,9 +207,43 @@ pub const Peer = struct {
             if (n == 0) break;
         }
         j.seen.store(j.want.load(.acquire), .release);
+        if (j.session) |x| if (x.ticket_len == 0) return;
         if (j.state.load(.monotonic) == .settled and (!j.stay or j.leave.load(.acquire))) c.close(0, "done");
     }
 };
+
+/// What the workers of a server share so that a client may come back to any of them.
+pub const Sessions = struct {
+    ring: tlsresume.stek.DefaultRing,
+    stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
+    strikes: tlsresume.replay.StrikeRegister,
+    lock: Io.Mutex = .init,
+
+    /// In place.
+    pub fn init(s: *Sessions) !void {
+        var secret: [32]u8 = undefined;
+        try io.randomSecure(&secret);
+        s.* = .{ .ring = .init(), .stek = .{ .ring = &s.ring }, .strikes = .init(testing.allocator, 1024, 3600 * 1000) };
+        s.ring.rotate(1, &secret, Io.Clock.real.now(io).toSeconds());
+    }
+
+    pub fn deinit(s: *Sessions) void {
+        s.strikes.deinit();
+    }
+
+    fn milliseconds(_: ?*anyopaque) i64 {
+        return Io.Clock.real.now(io).toMilliseconds();
+    }
+
+    fn admit(ctx: ?*anyopaque, ticket: []const u8, now_ms: i64) bool {
+        const s: *Sessions = @ptrCast(@alignCast(ctx.?));
+        s.lock.lockUncancelable(io);
+        defer s.lock.unlock(io);
+        return s.strikes.checkAndMark(ticket, now_ms) catch false;
+    }
+};
+
+const early_mode: tlsserver.server.Quic = .{ .transport_parameters = "", .accept_early = config.acceptEarly() };
 
 const chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
 const key: std.crypto.sign.Ed25519.SecretKey = std.crypto.sign.Ed25519.SecretKey.fromBytes(tlsserver.test_fixtures.ed25519_secret) catch unreachable;
@@ -212,11 +275,12 @@ pub fn make(g: *Group, gpa: std.mem.Allocator, apps: []Peer, o: root.Options) !v
     };
 }
 
-/// Until `done(ctx)`; after 20 seconds the state of the groups is printed, and it is an error.
+/// Until `done(ctx)`; after 20 seconds (`QUICIO_PATIENCE`) the state of the groups is printed, and it is an error.
 pub fn until(groups: []const *Group, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
     const began = Io.Clock.awake.now(io);
+    const patience = try size("QUICIO_PATIENCE", 20);
     while (!done(ctx)) {
-        if (began.durationTo(Io.Clock.awake.now(io)).toSeconds() >= 20) {
+        if (began.durationTo(Io.Clock.awake.now(io)).toSeconds() >= patience) {
             for (groups, 0..) |g, i| for (g.workers) |*w| std.debug.print(
                 "group {d} worker {d}: {t}, word {d}, ready {d}, held {d}, blocked {}, live {d}, stop_at {d}, now {d}\n{any}\n",
                 .{ i, w.index, w.phase, w.signal.word.load(.monotonic), w.e.ready.first, w.e.held.first, w.e.blocked, w.live, g.shared.stop_at.load(.monotonic), g.now(), w.stats() },
@@ -330,6 +394,18 @@ pub const Pair = struct {
         return p.apps[worker].gone_count.load(.acquire);
     }
 };
+
+/// Skips where a user-mode emulator stands before the kernel: it has no filter for a group of sockets.
+/// Known by another option it lacks and every kernel has, so that a defect here is no skip.
+pub fn needSteering() error{SkipZigTest}!void {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const on: u32 = 1;
+    const set = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, std.mem.asBytes(&on), 4);
+    if (linux.errno(set) == .NOPROTOOPT) return testkit.skip("a user-mode emulator lacks reuseport BPF", .{});
+}
 
 /// A size from the environment, for runs longer than a test's.
 pub fn size(comptime name: []const u8, default: u64) !u64 {

@@ -86,5 +86,6 @@ test "handover: from several threads nothing is lost that was taken, mixed up or
     for (threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), wrong);
     try testing.expectEqualSlices(u32, &m.sent, &got);
-    try testing.expect(got[0] != 0);
+    // One of them may have found it full every time; as many as it holds came through.
+    try testing.expect(got[0] + got[1] + got[2] >= 16);
 }

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — BEHAVIOURAL: `Options.recv_buffer` asks for 4 MiB, not for the system's default, which many clients
+  that come at once overflow. From the return of `stop` on no new client is taken, not from the worker's next turn on.
+  Tests of clients that come back to any worker, with and without 0-RTT. `tlsserver` is among the dependencies.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio`: 48 cases against quic-go and ngtcp2, as
   server and as client, and the endpoint of the QUIC interop runner (`tools/runner/`).
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests of groups of several workers, of their start and of their stop,
