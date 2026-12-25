@@ -972,7 +972,7 @@ test "encode: order == .eq and equal key bytes are the same thing, over float, d
         }
     }.f;
     var equal: usize = 0;
-    const trials: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 200_000 else 50_000;
+    const trials: usize = if (@import("testkit").longForm("DATAFRAME_FUZZ")) 200_000 else 50_000;
     for (0..trials) |_| {
         // A dyadic float with a random number of fractional bits: often a decimal states it.
         const bits = r.uintLessThan(u6, 54);

@@ -226,7 +226,7 @@ test "a connection under every type of frame with little or nonsense behind it" 
     // Every type with every length from both ends; the fill rotates, so each
     // type meets all five (every fill with each, with QUIC_FUZZ set). An attack
     // that closes the connection costs a new handshake.
-    const full = @import("testkit").getEnv("QUIC_FUZZ") != null;
+    const full = @import("testkit").longForm("QUIC_FUZZ");
     const fills = [_]u8{ 0, 1, 0x3f, 0x7f, 0xff };
     for (0..0x44) |t| for (fills, 0..) |fill, fi| for ([_]usize{ 0, 1, 2, 9, 40 }, 0..) |n, ni| for ([_]u1{ 0, 1 }) |from| {
         if (!full and fi != (t + ni + 2 * @as(usize, from)) % fills.len) continue;

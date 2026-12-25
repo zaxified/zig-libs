@@ -608,7 +608,6 @@ fn mix(r: *Rng, out: []u8) void {
     }
 }
 
-/// Fill `out` with the input of `case`.
 /// `cases[i]`, generated once per test binary and kept (from the page
 /// allocator, so no test reports it as a leak). For tests on one thread.
 pub fn cached(i: usize) error{OutOfMemory}![]const u8 {
@@ -621,6 +620,7 @@ pub fn cached(i: usize) error{OutOfMemory}![]const u8 {
 }
 var cache: [cases.len]?[]const u8 = @splat(null);
 
+/// Fill `out` with the input of `case`.
 pub fn generate(case: Case, out: []u8) void {
     std.debug.assert(out.len == case.len);
     var r: Rng = .{ .s = case.len *% 31 +% @backingInt(case.kind) +% case.seed *% 0xD1B54A32D192ED03 };

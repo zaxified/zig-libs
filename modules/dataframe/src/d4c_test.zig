@@ -156,7 +156,7 @@ test "d4c read_csv: typed second pass equals the cell path" {
     const rng = prng.random();
     var errors: usize = 0;
     var trial: usize = 0;
-    const trials: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 1200 else 400;
+    const trials: usize = if (@import("testkit").longForm("DATAFRAME_FUZZ")) 1200 else 400;
     while (trial < trials) : (trial += 1) {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

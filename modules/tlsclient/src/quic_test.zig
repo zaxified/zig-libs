@@ -509,7 +509,7 @@ test "quic: the first flight cut in two anywhere gives the same handshake" {
     // over the header and fixed fields and at the end, every 11th between (the
     // reassembly does not read what it has not got whole). Every octet with
     // TLSCLIENT_FUZZ set.
-    const every = @import("testkit").getEnv("TLSCLIENT_FUZZ") != null;
+    const every = @import("testkit").longForm("TLSCLIENT_FUZZ");
     var i: usize = 0;
     while (i <= g.sh.len) : (i += if (every or i < 80 or i + 40 > g.sh.len) 1 else 11) {
         var c: QuicClient = undefined;

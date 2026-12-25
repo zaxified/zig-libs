@@ -511,7 +511,7 @@ test "hand-built frames whose storage disagrees with the declared width never pa
         v.seen.deinit(testing.allocator);
     }
     var total: usize = 0;
-    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
+    const full = @import("testkit").longForm("DATAFRAME_FUZZ");
     for (widths) |ty| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
@@ -590,7 +590,7 @@ test "2^18 rows of all-max and all-min cells through the aggregates and cumulati
     const a = arena.allocator();
     // No accumulator of these widths needs more rows to leave its type; 2^18 with
     // DATAFRAME_FUZZ set.
-    const n: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 1 << 18 else 1 << 16;
+    const n: usize = if (@import("testkit").longForm("DATAFRAME_FUZZ")) 1 << 18 else 1 << 16;
     const ks = try a.alloc(i64, n);
     for (ks, 0..) |*k, i| k.* = @intCast(i & 1);
     var v: Viol = .{ .a = testing.allocator };

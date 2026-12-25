@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** test time. The slow test grids run a subset by default and whole with
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** test time. The slow test grids run a subset in Debug, and whole in an optimized build or with
   `ZSTD_LONG=1` (SPEC.md, Verification); the two `pub` functions added are test helpers.
 - **2026-12-25** — `example-apps/zstd-cli` follows the 1.6.0 command: `--patch-apply`, `--jobsize` and `--split`, `G` size suffixes, safer handling of
   output paths, the changed defaults and messages. Its smoke test compares with a `zstd` 1.6.0 binary.

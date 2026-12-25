@@ -182,7 +182,7 @@ test "w9 differential: generated inputs" {
     defer ar.deinit();
     const a = ar.allocator();
     const pieces = [_][]const u8{ "1", "-7", "2.5", "", "x", "\"q,r\"", "\"a\nb\"", "\"he said \"\"hi\"\"\"", "NA", "# c", "\"\"", " 4 " };
-    const trials: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 300 else 100;
+    const trials: usize = if (@import("testkit").longForm("DATAFRAME_FUZZ")) 300 else 100;
     for (0..trials) |_| {
         var text: std.ArrayList(u8) = .empty;
         if (rnd.boolean()) try text.appendSlice(a, "\xEF\xBB\xBF");

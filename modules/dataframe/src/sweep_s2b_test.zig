@@ -260,7 +260,7 @@ test "CsvChunkReader over hostile streams under every option never traps (sweep 
         .{ .columns = &.{"b"}, .enums = &.{.{ .name = "b", .categories = &.{"2"} }} },
     };
     const copt_sets = [_]cc.ChunkOptions{ .{}, .{ .schema = .per_chunk }, .{ .infer_rows = 1 }, .{ .infer_rows = 1 << 40 }, .{ .ignore_errors = true } };
-    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
+    const full = @import("testkit").longForm("DATAFRAME_FUZZ");
     for (inputs) |bytes| {
         for (sets) |o| {
             for (copt_sets, 0..) |co, ci| {
@@ -453,7 +453,7 @@ test "groupByDynamic over extreme instants under every option never traps (sweep
     const labels = [_]df.DynamicLabel{ .left, .right, .datapoint };
     const starts = [_]df.StartBy{ .window, .datapoint, .monday, .sunday };
     const origins = [_]?df.Origin{ null, .epoch, .start, .start_day, .end, .end_day };
-    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
+    const full = @import("testkit").longForm("DATAFRAME_FUZZ");
     for ([_]Frame{ f0, f1 }) |f| {
         // Every rule with every (start_by, origin); `closed` and `label` rotate over
         // those 24, so each of their values meets each start_by and each origin.

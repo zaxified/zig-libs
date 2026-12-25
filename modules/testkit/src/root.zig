@@ -149,6 +149,13 @@ pub fn getEnv(name: []const u8) ?[]const u8 {
     return std.process.Environ.getPosix(std.testing.environ, name);
 }
 
+/// Whether a test that thins its grid or its number of trials to be quick in
+/// an unoptimized build runs the whole of it: in every optimized build (what a
+/// full CI run is), and in Debug with the variable `name` set.
+pub fn longForm(name: []const u8) bool {
+    return builtin.mode != .debug or getEnv(name) != null;
+}
+
 /// Whether a skipping test may explain itself on stderr.
 ///
 /// Off by default, and that default is load-bearing: `zig build test` prints a
