@@ -267,7 +267,7 @@ test "a message's pending toss is not applied twice" {
 test "close bookkeeping" {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(5);
-    // 131: no pong after our own close.
+    // 131: a ping after our own close is still answered (RFC 6455 section 5.5.2).
     {
         var wire: std.Io.Writer.Allocating = .init(gpa);
         defer wire.deinit();
@@ -280,7 +280,7 @@ test "close bookkeeping" {
         try s.close(1000, "");
         try testing.expectEqual(@as(usize, 4), out.written().len);
         try testing.expectError(error.EndOfStream, s.readMessage());
-        try testing.expectEqual(@as(usize, 4), out.written().len);
+        try testing.expectEqualSlices(u8, "\x8a\x01p", out.written()[4..]);
     }
     // 133: no second close frame when the peer's close answers ours.
     {

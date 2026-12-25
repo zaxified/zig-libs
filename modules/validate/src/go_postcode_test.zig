@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! OFFLINE differential anchor for `validate.postcode`: every case in
-//! `go_postcode_vectors.zig` is a string go-playground/validator v10.30.5 judged
+//! `go_postcode_vectors.zig` is a string go-playground/validator v10.30.6 judged
 //! with `postcode_iso3166_alpha2=<country>` (validate.Var) and with
 //! `postcode_iso3166_alpha2_field=Country` (validate.Struct), over the regex of
 //! every country in its table (`tools/postcode_oracle.sh`, `tools/go_postcode/`).
@@ -159,4 +159,19 @@ test "postcode: countries() lists the table's codes once each, in order, and eve
         if (i > 0) try testing.expect(std.mem.order(u8, list[i - 1], cc) == .lt);
         try testing.expect(postcode.source(cc) != null);
     }
+}
+
+// Current national formats, and junk around codes whose patterns go left
+// partly unanchored before v10.30.6.
+test "postcode: KR, IL, TW, NG current codes; CR, GB, LI anchored as a whole" {
+    inline for (.{
+        .{ "KR", "04524" }, .{ "IL", "9414002" }, .{ "IL", "94140" },           .{ "TW", "100204" },
+        .{ "TW", "100" },   .{ "CR", "10101" },   .{ "GB", "BFPO 801" },        .{ "GB", "GIR 0AA" },
+        .{ "LI", "9490" },  .{ "NG", "100001" },  .{ "NG", "LA-10-A1B-CD-05" },
+    }) |t| try testing.expect(postcode.matches(t[0], t[1]));
+    inline for (.{
+        .{ "KR", "110-110" },  .{ "CR", "10101x" },    .{ "CR", "x100-1000" },
+        .{ "GB", "GIR 0AAx" }, .{ "GB", "xBFPO 801" }, .{ "GB", "BFPO 801x" },
+        .{ "LI", "9485x" },    .{ "LI", "x9490" },     .{ "TW", "1000000" },
+    }) |t| try testing.expect(!postcode.matches(t[0], t[1]));
 }

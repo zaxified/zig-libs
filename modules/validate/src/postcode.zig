@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Postcode checks per ISO 3166-1 alpha-2 country, the patterns of
 //! go-playground/validator's `postcode_iso3166_alpha2` and
-//! `postcode_iso3166_alpha2_field` (`postcode_regexes.go`, v10.30.5, MIT,
+//! `postcode_iso3166_alpha2_field` (`postcode_regexes.go`, v10.30.6, MIT,
 //! Copyright (c) 2015 Dean Karn), in `postcode_table.zig`.
 //!
 //! The patterns are compiled here at compile time, by a small compiler for
@@ -11,8 +11,8 @@
 //! `(?: )`, `|`, `?` `*` `+` `{n}` `{n,}` `{n,m}`, `^`, `$`) into a program for
 //! a Pike VM: linear time in the input, no backtracking, no allocation, a
 //! bounded stack. `matches` answers as Go's `regexp.MatchString` does, which
-//! is an UNANCHORED search: the patterns that carry no `^`/`$` on some
-//! alternative (GB, CR, LI) behave exactly as in Go, quirks included.
+//! is an UNANCHORED search: a pattern that carries no `^`/`$` on some
+//! alternative matches inside the string, as in Go (v10.30.6 has none).
 //!
 //! Nothing here is referenced by the rest of the module. A program that never
 //! names `validate.postcode` does not contain the table or the matcher.

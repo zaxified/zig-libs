@@ -413,6 +413,7 @@ the figures and is authoritative.
 
 ## Backlog / deferred
 
+None open.
 
 ## Roadmap
 

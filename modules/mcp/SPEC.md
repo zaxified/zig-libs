@@ -31,7 +31,7 @@ tree (`tools/go_bench`). Gap list R1–R14: every server-side item is built; the
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) — **reference** | TypeScript | MIT / Apache-2.0 per contribution (LICENSE: transition; API NOASSERTION) | 13.6k | 2.6.0 (2026-12-17) | Server + client packages, stdio and Streamable HTTP, auth helpers, framework middleware (Express, Fastify, Hono). Server feature set matched here (R1–R14); still beyond us: the client role, logging, the tasks extension, OAuth helpers (→ `mcp-http`/`aaa-gate`) — see *What is deliberately not done*. |
+| [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) — **reference** | TypeScript | MIT / Apache-2.0 per contribution (LICENSE: transition; API NOASSERTION) | 13.6k | 2.6.0 (2026-12-17; experimental tasks and events extensions) | Server + client packages, stdio and Streamable HTTP, auth helpers, framework middleware (Express, Fastify, Hono). Server feature set matched here (R1–R14); still beyond us: the client role, logging, the tasks extension, OAuth helpers (→ `mcp-http`/`aaa-gate`) — see *What is deliberately not done*. |
 | [modelcontextprotocol/python-sdk](https://github.com/modelcontextprotocol/python-sdk) | Python | MIT | 24.6k | v2.4.1 (2026-12-21) | Decorator-style `MCPServer`, full client, stdio / Streamable HTTP / SSE, `server/auth` package, OpenTelemetry middleware, Apps and Skills extensions. Our differential oracle client (`tools/sdk_oracle`). |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | Go | MIT / Apache-2.0 per contribution | 5.2k | v1.9.0 (2026-11-30) | Server + client, typed `AddTool` with schema inference, stdio/command/Streamable HTTP transports, OAuth extensions; 2026-07-28 down to 2024-11-05. The speed reference (jsonrpc2 goroutine per request); the figures are on the card's `**Performance:**` line. |
 | [modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) (`rmcp`) | Rust | MIT / Apache-2.0 per contribution | 4.0k | rmcp-v3.5.1 (2026-10-05) | Resources, sampling, elicitation, logging, completions, subscriptions, tasks, pagination, transports; the fastest implementation measured here (the card's `**Performance:**` line; it validates no schemas on that path). |
@@ -604,8 +604,8 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
 
 - **Logging** (`logging/setLevel`, `notifications/message`, a per-request `logLevel`): spec 2026-07-28 logging.mdx says
   "New implementations SHOULD NOT adopt it" (SEP-2577); stderr or OpenTelemetry instead.
-- **The tasks extension** (`io.modelcontextprotocol/tasks`): no SDK has it in core and the TypeScript SDK v2 removed
-  task interception.
+- **The tasks extension** (`io.modelcontextprotocol/tasks`, SEP-2663): an extension, outside the core protocol. The
+  earlier second reason (no SDK carries it) no longer holds, see Backlog.
 - **`includeContext`** and sampling `metadata`: sampling is deprecated (SEP-2577/2596). (Sampling-with-tools is built, 2026-12-16: see *Design notes by feature*.)
 - **Roots:** deprecated in 2026-07-28 and never implemented; `roots/list` is not offered as an input request.
 - **The client role** and host role.
@@ -631,12 +631,18 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
 
 ## Backlog / deferred
 
+- **Re-decide the tasks extension.** SEP-2663 is final and typescript-sdk 2.6.0 (2026-12-17) ships it as experimental
+  `ext/tasks` (a tool returns a task the client polls). Without it a long tool call here needs the request held open.
+  Size M.
+- **Events extension** (SEP-3415, final; typescript-sdk 2.6.0 experimental `ext/events`: `events/list`, `poll`,
+  `stream`, webhook `subscribe`; 2026-07-28 only). A server cannot offer event triggers without it. Size L.
+- **No item bound on elicitation multi-select answers.** python-sdk v2.4.1 caps a list value at 1000 items;
+  `ElicitationResult.parse` passes `content` through unchecked, so only the line length bounds it. The check belongs
+  there, on each array value of `content`. Size S.
+
 - *Decided 2026-12-16 (owner): goes with the mutation campaign, not a backlog item.* **Re-check two equivalence arguments** at the next whole-module mutation run: `compileText`'s `literalDepthOk` and
   `cancelInflight`'s `conformingId` guard are judged equivalent because `std.json` and `Stringify` are bounded by a
   buffer.
-- **Re-check the refusal of the Tasks extension.** It rests on the TypeScript SDK v2 having removed task interception; 2.6.0 (2026-12-17) has experimental Tasks (SEP 2782) and Events (SEP 3415). To decide: read the 2.6.0 notes and the extension text, then keep or lift the refusal in *What is deliberately not done*. Size: M. (audit 2026-12-25)
-- **URI template literal against a percent-encoded URI.** `src/uri_template.zig` matches literal text byte for byte, so a template with a non-ASCII literal does not match the encoded URI a client sends. typescript-sdk 2.6.0 (#3322) fixed it. Compare literals after percent-encoding normalisation. Size: S. (audit 2026-12-25)
-- **No item bound on a multi-select elicitation answer.** python-sdk v2.4.1 (2026-12-21) caps it at 1000; `ElicitationResult.parse` hands `content` through unchecked, bounded only by the message size. Decide whether the module should cap it. Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

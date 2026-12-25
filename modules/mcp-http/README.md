@@ -69,8 +69,8 @@ var transport: mcp_http.Transport = .{ .gpa = gpa, .server = &server, .auth = &a
 middleware of your own that stores an `mcp.AuthInfo` with `ctx.setTyped` works
 too: the transport passes it on.
 
-**DNS rebinding.** `Transport.allowed_origins` (exact match; a present but
-unlisted `Origin` gets 403, no `Origin` is allowed, empty accepts every origin)
+**DNS rebinding.** `Transport.allowed_origins` (ASCII case ignored; a present but
+unlisted or repeated `Origin` gets 403, no `Origin` is allowed, empty accepts every origin)
 and the `Host` half: `host_guard` (`http.HostGuard`) or, by default,
 `localhost_protection` — a request from a loopback peer with a non-loopback
 `Host` gets 403, as in the Go SDK.

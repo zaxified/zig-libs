@@ -180,7 +180,8 @@ that consumed any padding is refused. A 500-seed reach test of the `inflate` har
 pins it.
 
 **`Conn`.** `conn.zig`: `readMessage` loops `Connection.receive` over the reader's
-buffer (filling it on `.need_more`), answers a ping with its pong, answers the peer's close by
+buffer (filling it on `.need_more`), answers a ping with its pong (also after our own close, until the
+peer's close arrives, RFC 6455 §5.5.2; a failed write is ignored then), answers the peer's close by
 echoing its code and returns `error.Closed`, and answers any protocol error with
 `frame.closeCode`'s code before returning it. The returned payload borrows the reader's buffer
 (or `message_buf`) until the next call.
@@ -399,7 +400,6 @@ The bench binary installs `fastmem`'s `memset` and `memcpy`, as this collection'
   `payload + 14` bytes and reads one frame. Doing that here needs a read of an exact length into the reader's buffer,
   which `std.Io.Reader` does not offer (fills are greedy); a `Conn` over a raw stream instead of a `Reader` would.
   Blocked by that std interface; a rewrite of `conn.zig`'s input path is not worth it without a measured need.
-- **No Pong after our Close.** `Conn` (`src/conn.zig`) answers a Ping only while `close_sent` is false, but RFC 6455 5.5.2 requires a Pong unless a Close has already been received. coder/websocket v1.8.17 (2026-12-09, #609) fixed the same. Drop the `close_sent` condition and check that the connection event users document the same. Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

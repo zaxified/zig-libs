@@ -604,6 +604,15 @@ pub fn isDnsLabel(s: []const u8) bool {
     return true;
 }
 
+/// go-playground `hostname_label`: 1 to 63 letters, digits and hyphens, the
+/// hyphen neither first nor last.
+pub fn isHostnameLabel(s: []const u8) bool {
+    if (s.len == 0 or s.len > 63) return false;
+    if (s[0] == '-' or s[s.len - 1] == '-') return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    return true;
+}
+
 /// Go's `net.SplitHostPort`.
 fn splitHostPort(hp: []const u8) ?struct { host: []const u8, port: []const u8 } {
     const i = std.mem.findScalarLast(u8, hp, ':') orelse return null;
@@ -795,9 +804,13 @@ const grandfathered = [_][]const u8{
     "zh-min-nan", "zh-xiang",
 };
 
+const max_strict_variants = 64;
+
 /// A well-formed language tag: grandfathered, private use (`x-...`) or `langtag`.
 /// `strict` additionally takes a 2-3 letter primary language only (the 4 and
-/// 5-8 letter forms are reserved or unregistered).
+/// 5-8 letter forms are reserved or unregistered), and refuses a variant or an
+/// extension singleton that appears twice (RFC 5646 section 2.2.9), ignoring
+/// case. Strict mode also refuses more than `max_strict_variants` variants.
 pub fn isLanguageTag(s: []const u8, strict: bool) bool {
     var lower_buf: [64]u8 = undefined;
     if (s.len <= lower_buf.len) {
@@ -827,14 +840,29 @@ pub fn isLanguageTag(s: []const u8, strict: bool) bool {
     if (tok) |t| if ((t.len == 2 and allAlpha(t)) or (t.len == 3 and allDigits(t))) {
         tok = it.next();
     };
+    var variants: [max_strict_variants][]const u8 = undefined;
+    var n_variants: usize = 0;
     while (tok) |t| {
         const v5 = t.len >= 5 and t.len <= 8 and allAlnum(t);
         const v4 = t.len == 4 and std.ascii.isDigit(t[0]) and allAlnum(t);
         if (!v5 and !v4) break;
+        if (strict) {
+            // The cap bounds the quadratic scan on hostile input.
+            if (n_variants == variants.len) return false;
+            for (variants[0..n_variants]) |seen| if (std.ascii.eqlIgnoreCase(seen, t)) return false;
+            variants[n_variants] = t;
+            n_variants += 1;
+        }
         tok = it.next();
     }
+    var singletons: u36 = 0;
     while (tok) |t| {
         if (t.len != 1 or !std.ascii.isAlphanumeric(t[0]) or t[0] == 'x' or t[0] == 'X') break;
+        if (strict) {
+            const bit = @as(u36, 1) << @intCast(std.fmt.charToDigit(t[0], 36) catch unreachable);
+            if (singletons & bit != 0) return false;
+            singletons |= bit;
+        }
         tok = it.next();
         var n: usize = 0;
         while (tok) |e| {

@@ -151,3 +151,23 @@ test "btc_addr: a valid Base58Check of a payload other than version + 20 bytes i
         "1QXEx2ZQ9mEdvMSaVKHznFv6iZq2LQbDz8",
     });
 }
+
+// RFC 5646 section 2.2.9: a valid tag repeats no variant and no singleton.
+test "bcp47 strict: a repeated variant or extension singleton is refused, in any case" {
+    try expectAll(.bcp47_strict_language_tag, &.{
+        "de-CH-1901", "sl-rozaj-biske", "en-a-foo-b-foo", "en-a-foo-x-a-a", "en-x-rozaj-rozaj",
+    }, &.{ "de-DE-1901-1901", "sl-rozaj-biske-ROZAJ", "en-a-foo-a-bar", "en-a-foo-b-bar-A-baz" });
+    // Well-formedness alone allows both.
+    try expectAll(.bcp47_language_tag, &.{ "de-DE-1901-1901", "en-a-foo-a-bar" }, &.{});
+}
+
+test "bcp47 strict: variants past the cap are refused" {
+    var buf: [2 + 65 * 6]u8 = undefined;
+    @memcpy(buf[0..2], "en");
+    for (0..65) |i| _ = std.mem.print(buf[2 + i * 6 ..][0..6], "-v{d:0>4}", .{i}) catch unreachable;
+    try expectAll(.bcp47_strict_language_tag, &.{buf[0 .. 2 + 64 * 6]}, &.{&buf});
+}
+
+test "hostname_label: one label, hyphens inside only, at most 63" {
+    try expectAll(.hostname_label, &.{ "a", "1", "A-1", "xn--bcher-kva", @as([63]u8, @splat('a'))[0..] }, &.{ "", "-a", "a-", "a.b", "a_b", "a b", "\xc3\xa9", @as([64]u8, @splat('a'))[0..] });
+}

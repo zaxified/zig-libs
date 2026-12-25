@@ -45,7 +45,10 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   the last `n` calls or `n` time buckets (resilience4j's default) — `n` slots of 32 bytes inside
   the struct. Both have modes (`forceOpen` latch, `disable`, `reset`), half-open k of n, an
   `ignore` outcome, slow calls, a listener called outside the lock, `counts()`, and a
-  type-erased `handle()` for `Policy.breaker`. `Bulkhead` (semaphore-style, ≤ `max_concurrent`
+  type-erased `handle()` for `Policy.breaker`. A verdict belongs to the state generation
+  that admitted the call (`admit()`/`recordTicket()`, used by `run`): a slow call from before a
+  trip can neither close nor re-open a half-open breaker nor free its probe slot; the
+  ticketless `record` cannot make that distinction. `Bulkhead` (semaphore-style, ≤ `max_concurrent`
   in flight, `error.BulkheadFull` or a bounded poll-wait), `Retry` (pure `nextDelay` math —
   exponential, linear or a caller function + cap + jitter, no I/O; `nextDelayFrom` takes the random bits directly),
   `Deadline` (cooperative `expired()`/`remainingMs()`). `run(op, policy)` composes
@@ -159,7 +162,6 @@ card's Performance line carries the figures and is authoritative.
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* **Hedging / preemptive time limiter on top of `Io.Group`** — waits on `Io` cancellation; the module stays `Io`-free until then (see *What is deliberately not done*).
-- **A breaker scores a call admitted in an earlier state as a probe verdict.** `CircuitBreaker.record` (`src/root.zig`) has no admission generation: a slow call admitted while closed that reports during `half_open`, with probes outstanding, can close or re-open the breaker. failsafe-go v0.9.9 (2026-12-21, #148) fixed this. Carry a generation from admission (a returned ticket, or `run` and the handle holding it) and ignore older verdicts, keeping `onSuccess` / `onFailure` compatible. Size: M. (audit 2026-12-25)
 
 ## Anchoring
 

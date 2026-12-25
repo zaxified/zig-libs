@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Re-takes src/go_postcode_vectors.zig: go-playground/validator v10.30.5's verdicts
+# Re-takes src/go_postcode_vectors.zig: go-playground/validator v10.30.6's verdicts
 # on postcodes (see go_postcode/main.go). Needs go with the validator module in its
 # cache (GOPROXY=off), like the other Go oracles; frozen with go1.26.0.
 #
