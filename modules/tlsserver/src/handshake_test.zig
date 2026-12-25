@@ -586,18 +586,18 @@ test "tlsclient ↔ Server: KeyUpdate both ways, every suite" {
             _ = try server.write(m);
             try client.reader.readSliceAll(got[0..m.len]);
             try testing.expectEqualStrings(m, got[0..m.len]);
-            try testing.expect(client.key_update_pending);
+            try testing.expect(client.key_update_pending.load(.acquire));
             const c = try std.fmt.bufPrint(&msg, "cli{d}", .{i});
             try client.writer.writeAll(c);
             try client.writer.flush();
-            try testing.expect(!client.key_update_pending);
+            try testing.expect(!client.key_update_pending.load(.acquire));
             pipe.received.clearRetainingCapacity();
             try pipe.pump();
             if (pipe.failure) |f| return f;
             try testing.expectEqualStrings(c, pipe.received.items);
         }
         // The client turns its key over unasked: nothing comes back.
-        client.key_update_pending = true;
+        client.key_update_pending.store(true, .release);
         try client.writer.writeAll("last");
         try client.writer.flush();
         pipe.received.clearRetainingCapacity();
