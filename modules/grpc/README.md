@@ -104,7 +104,14 @@ defer s.deinit();
 - **Errors:** what goes wrong below gRPC is a status, with the reason in the message: `error.Unavailable`,
   "10.0.0.7:443: ConnectionRefused". While the client cannot connect a call fails like that at once, or waits with
   `.wait_for_ready = true`. `sendMessage` on a call that is over is `error.CallEnded`; `finish` says how it ended.
-- **Deadlines** cover the wait for a connection, every attempt and the pauses between them.
+- **Deadlines** cover the wait for a connection, every attempt, what the call sends and the pauses between. They hold
+  while another call of the same connection writes to a server that takes nothing. One thing may outlast a call's own
+  deadline: a piece of its message that is being written then is not cut in the middle, for the connection is other
+  calls' too. That takes at most `ClientOptions.write_timeout_ms` (20 s) for the whole message, not for each piece;
+  then the connection is ended.
+- **A send that is canceled or runs out of time** ends the call (CANCELLED, DEADLINE_EXCEEDED), in `Call` too: the
+  server may have a part of the message, and would read the next one as its rest. A send canceled while it still waits
+  for another send of the same call to end leaves the call as it is.
 - **Retries** follow gRFC A6: per method, with throttling and the server's pushback, never after the response has
   begun, at most five attempts. A call the server says it did not process (`REFUSED_STREAM`, or left out by GOAWAY)
   is sent again once without any policy.
