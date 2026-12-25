@@ -2784,6 +2784,10 @@ interop_take_one() {
     # hold the lane until the job is cancelled (interop-mqtt, 2026-10-07:
     # 22 minutes, and every program after it never ran).
     ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 ${wrap[@]+"${wrap[@]}"} zig build "interop-$m" "${EXTRA_ZIG_ARGS[@]}" ${prog_args[@]+"${prog_args[@]}"}
+    # A second program, for the module's client (http3).
+    if [[ -f "modules/$m/tools/interop_client.zig" ]]; then
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m-client" timeout -k 10 900 zig build "interop-$m-client" "${EXTRA_ZIG_ARGS[@]}"
+    fi
 }
 
 # The `modules` lane: every module compiled and tested in ONE optimize mode.

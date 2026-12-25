@@ -904,9 +904,13 @@ pub fn build(b: *std.Build) void {
         //
         // Discovered by existence, not declared in a table: a module either has
         // the file or does not, and a table would be a second place to forget.
-        if (moduleHasInterop(b, m.name)) {
+        // `tools/interop_client.zig` is a second one, for a module whose client and
+        // server are each run against others: step `interop-<m>-client`.
+        for ([_][]const u8{ "", "-client" }) |side| {
+            const program = b.fmt("modules/{s}/tools/interop{s}.zig", .{ m.name, if (side.len == 0) "" else "_client" });
+            if (side.len == 0 and !moduleHasInterop(b, m.name) or side.len != 0 and !configureExists(b, program)) continue;
             const interop_mod = b.createModule(.{
-                .root_source_file = b.path(b.fmt("modules/{s}/tools/interop.zig", .{m.name})),
+                .root_source_file = b.path(program),
                 .target = target,
                 .optimize = if (m.heavy) heavy_optimize else optimize,
             });
@@ -916,15 +920,15 @@ pub fn build(b: *std.Build) void {
             for (m.interop_deps) |dep| interop_mod.addImport(dep, mods.get(dep).?);
 
             const interop_exe = b.addExecutable(.{
-                .name = b.fmt("interop-{s}", .{m.name}),
+                .name = b.fmt("interop-{s}{s}", .{ m.name, side }),
                 .root_module = interop_mod,
                 .use_llvm = use_llvm,
             });
             const interop_run = b.addRunArtifact(interop_exe);
             interop_run.addPassthruArgs();
             const interop_one = b.step(
-                b.fmt("interop-{s}", .{m.name}),
-                b.fmt("Run the {s} interop program against a real foreign peer (needs that peer)", .{m.name}),
+                b.fmt("interop-{s}{s}", .{ m.name, side }),
+                b.fmt("Run the {s}{s} interop program against a real foreign peer (needs that peer)", .{ m.name, side }),
             );
             interop_one.dependOn(&interop_run.step);
             interop_all.dependOn(&interop_run.step);
@@ -941,8 +945,8 @@ pub fn build(b: *std.Build) void {
             // times or as another user (seglog's `tools/crash-dm/run.sh`,
             // under sudo, once per crash point). Reached only on request.
             const interop_install = b.step(
-                b.fmt("install-interop-{s}", .{m.name}),
-                b.fmt("Install the {s} interop program into zig-out/interop/", .{m.name}),
+                b.fmt("install-interop-{s}{s}", .{ m.name, side }),
+                b.fmt("Install the {s}{s} interop program into zig-out/interop/", .{ m.name, side }),
             );
             interop_install.dependOn(&b.addInstallArtifact(interop_exe, .{
                 .dest_dir = .{ .override = .{ .custom = "interop" } },

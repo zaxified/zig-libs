@@ -8,4 +8,7 @@ Nothing here is compiled into the module or its tests.
   hold a port of the loopback address and differ from run to run.
 - `interop.zig` — `http3.Server` against clients of others: `zig build interop-http3 -- [case… | -list]`. Its head says
   what it needs and how to get it.
-- `h3go/` — quic-go's HTTP/3 client (MIT, version and hashes in `go.sum`), started by `interop.zig` once for each case.
+- `interop_client.zig` — `http3.Client` behind `http.Client` against servers of others: `zig build interop-http3-client --
+  [case… | -list]`. Its head says the same.
+- `h3go/` — quic-go's HTTP/3 (MIT, version and hashes in `go.sum`), started once for each case: a client by `interop.zig`,
+  a server (`server.go`) by `interop_client.zig`.
