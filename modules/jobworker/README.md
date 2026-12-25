@@ -7,7 +7,7 @@ What a user of Sidekiq or Asynq calls "the server", in the process of the applic
 - **Model after:** Asynq v0.26 (server, scheduler, recoverer); Sidekiq and River for what users expect.
 - **Platform:** `posix` (through `jobqueue`), and an `Io` that gives concurrent tasks (`std.Io.Threaded` does).
 - **Role:** server. **Concurrency:** `threadsafe` (`Worker`); `Engine` is for one thread at a time.
-- **Deps:** `jobqueue`, `kv`.
+- **Deps:** `jobqueue`, `kv`, `tz`.
 
 ## Usage
 
@@ -22,7 +22,10 @@ const Mailer = struct {
 var worker: jobworker.Worker = try .init(gpa, io, &queue, .{
     .handlers = &.{.of("send_email", &mailer, Mailer.send)},
     .concurrency = 20,
-    .cron = &.{.{ .name = "report", .expr = "0 3 * * *", .job_type = "report" }},
+    .cron = &.{
+        .{ .name = "report", .expr = "0 3 * * *", .job_type = "report", .zone = .{ .named = tz.find("Europe/Prague").? } },
+        .{ .name = "poll", .expr = "@every 90s", .job_type = "poll" },
+    },
 });
 defer worker.deinit();
 const report = try worker.run(); // on this task, until worker.stop() from another
@@ -83,14 +86,54 @@ once more.
   `max_payload`) is passed over like a run that was made: one `cron` event with `.failed` for each such due time, no job,
   and everything else goes on. A static `payload` over the limit is refused by `addCron`. Only a failure of the store
   (or no memory) is `trouble`, which holds everything back and is tried again.
-- **Time zone:** the expression is read in UTC, shifted by the fixed `utc_offset_s`. Daylight saving is not known: an
-  entry for 03:00 in Prague with `3600` runs at 04:00 local time in summer.
+- **Expression:** five fields or an alias (`jobqueue.Cron`), or `@every <duration>`: `90s`, `15m`, `1h30m` (units h, m,
+  s, whole numbers, in that order, at least 1 s). An `@every` entry is due one period after it was first registered and
+  then on that grid: a restart neither shifts nor repeats a run. It has no time zone, and the time its job takes is not
+  added to the period (`.overlap = .skip` leaves out a run while the last one lives).
+- **Time zone:** `.utc` (default), `.{ .offset = 3600 }` (fixed, no daylight saving) or
+  `.{ .named = tz.find("Europe/Prague").? }`; see below.
 - **The wall clock steps back:** nothing fires twice; the entry waits until its last due time has passed again. If the
   last due time is more than 24 h ahead, the clock was wrong before: the entry starts anew from the time shown. This is
   noticed after a restart too. The old last due time is remembered: once the clock is past it again, the due times up to
   it are not run a second time. (Only one such time is remembered, the latest: after a clock that was far ahead, a
   second wrong step backwards can repeat runs.)
-- An entry with a changed `expr` or `utc_offset_s` starts anew.
+- An entry with a changed `expr` or `zone` (another zone name, another offset) starts anew. A newer zone database is
+  not a change: the entry goes on from its last due time under the new rules, so where the rules moved the current day,
+  one run can come again or be left out.
+
+## Changes of the clocks
+
+A named zone skips and repeats wall-clock times. Which of two rules an entry gets is told by its text: it **repeats** when
+its hour or minute field begins with `*` (`* * * * *`, `*/15 9 * * *`, `0 */2 * * *`, `@hourly`), otherwise it **names
+times of day** (`30 2 * * *`, `0,30 1 * * MON`, `@daily`, also `0 0-23 * * *`).
+
+| Over a change | names times of day | repeats |
+|---|---|---|
+| A skipped time (spring) | runs once, at the instant the clocks jump (02:30 in Prague runs at 03:00 CEST); several skipped times are one run | not run: the real hours go on, `*/15` every 15 minutes |
+| A repeated time (autumn) | runs at the first pass only | runs in both passes: every real hour, every real quarter |
+| A day that does not exist (Apia, 2011-12-30) | that day's run happens at the jump; the next one as usual, here 2 h 30 min later | nothing for it |
+
+So a daily job runs every calendar day once, never twice and never not at all; an hourly one runs once in every real
+hour (with a shift of half an hour, as on Lord Howe, a `0 * * * *` run has a neighbour 1 h 30 min or 30 min away: its
+minute is a wall-clock minute). The due time of a skipped run, as `payload_fn` and `Fired` show it, is the instant of
+the jump.
+
+What others do, from their documentation:
+
+| | skipped time | repeated time |
+|---|---|---|
+| this module | times of day: at the jump; repeating: not run | times of day: once; repeating: twice |
+| Vixie cron, cronie (`cron(8)`) | jobs at a specific time, or less than hourly, run at once after a jump under 3 h; more frequent ones by the new time | those are not run again |
+| robfig/cron v3 | "jobs scheduled during daylight-savings leap-ahead transitions will not be run" | not stated |
+| Quartz (Java FAQ and best practices) | not run | may run twice, and the two pages differ |
+| systemd `OnCalendar=` | not stated in `systemd.time(7)`; reported as not run | not stated |
+
+Vixie cron's limit of 3 h (a larger jump is a corrected clock) is not copied: a change of the zone is in the zone's
+rules, and a corrected system clock is the case "the wall clock steps back" above.
+
+**Size.** The module reads only the `*const tz.Zone` it is given and links no zone table of its own. `tz.find` refers to
+the whole table (about 213 KB in ReleaseSmall); a program that needs a few zones builds with
+`-Dtz-zones=Europe/Prague,America/New_York` (the option of module `tz`), and only those are in it.
 
 ## Shutdown
 
@@ -129,7 +172,7 @@ another.
 
 - Catching a panic, ending a handler by force, handlers in other processes.
 - Several processes on one store: `jobqueue`'s leases live in memory.
-- Named time zones, `@every`, seconds in a cron expression.
+- Seconds in a cron expression, `CRON_TZ=` inside the text (the zone is a field), per-type rate limits (see below).
 - A web page, a command line, middleware (wrap the function), rate limits (`ratelimit` in the handler and `job.snooze`).
 - The text of the last error in the store: `Event.finished.err` has it once.
 

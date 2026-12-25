@@ -10,10 +10,12 @@
 
 const std = @import("std");
 const jobqueue = @import("jobqueue");
+const when = @import("when.zig");
 const Allocator = std.mem.Allocator;
-const Cron = jobqueue.Cron;
 const Queue = jobqueue.Queue;
 const JobId = jobqueue.JobId;
+const Rule = when.Rule;
+const TimeZone = when.TimeZone;
 
 /// The most cron entries one worker takes.
 pub const max_entries: usize = 1024;
@@ -59,8 +61,11 @@ pub const CronEntry = struct {
     /// The identity of the entry across restarts: unique in the worker, 1 to
     /// `max_name_len` bytes.
     name: []const u8,
-    /// Five fields, see `jobqueue.Cron`. Another expression (or offset) under
-    /// the same name starts anew: its due times count from then on.
+    /// Five fields or an alias (see `jobqueue.Cron`), read in `zone`; or
+    /// `@every <duration>` (`90s`, `1h30m`): due one period after the entry
+    /// was first registered and then each period, on a grid that a restart
+    /// does not move. Another expression (or zone) under the same name starts
+    /// anew: its due times count from then on.
     expr: []const u8,
     job_type: []const u8,
     payload: []const u8 = "",
@@ -73,13 +78,19 @@ pub const CronEntry = struct {
     missed: Missed = .one,
     max_catch_up: u16 = 100,
     overlap: Overlap = .allow,
-    /// The expression is read in UTC plus this many seconds (3600 = UTC+1),
-    /// the whole year round: daylight saving is not known here.
-    utc_offset_s: i32 = 0,
+    /// The zone the expression is read in; `.utc` with `@every`. Over a
+    /// change of the clocks, an expression whose hour or minute field begins
+    /// with `*` follows real time (twice in a repeated hour, nothing for a
+    /// skipped one); any other one runs once for each of its wall-clock times:
+    /// at the first pass, and for a skipped time at the instant of the jump.
+    /// The zone's rules are not stored: a newer zone database moves the due
+    /// times from the last one on and the entry goes on.
+    zone: TimeZone = .utc,
 };
 
 pub const AddError = error{
-    /// The expression does not parse, or no date ever matches it.
+    /// The expression does not parse, or no date ever matches it, or an
+    /// `@every` period is zero or longer than `max_every_s`.
     InvalidCron,
     /// Empty or longer than `max_name_len`.
     InvalidName,
@@ -87,8 +98,11 @@ pub const AddError = error{
     DuplicateName,
     /// `max_entries` are there.
     TooManyEntries,
-    /// `utc_offset_s` is a day or more.
+    /// `zone.offset` is a day or more.
     InvalidOffset,
+    /// The name of `zone.named` is empty or longer than 255 bytes, or an
+    /// `@every` entry has a zone.
+    InvalidZone,
     /// `payload` is longer than the queue takes.
     PayloadTooLarge,
 };
@@ -119,7 +133,9 @@ pub const Fired = struct {
 const Entry = struct {
     arena: std.heap.ArenaAllocator.State,
     spec: CronEntry,
-    cron: Cron,
+    rule: Rule,
+    /// Where the grid of `@every` starts: the first registration.
+    anchor_ns: i64,
     /// Every due time up to and including this one is dealt with.
     last_ns: i64,
     last_job: u64 = 0,
@@ -134,37 +150,21 @@ const Entry = struct {
     dirty: bool = false,
     removed: bool = false,
 
-    fn offset(e: *const Entry) i64 {
-        return @as(i64, e.spec.utc_offset_s) * std.time.ns_per_s;
+    fn after(e: *const Entry, t: i64) ?i64 {
+        return e.rule.next(e.spec.zone, e.anchor_ns, t);
     }
 
-    fn after(e: *const Entry, t: i64) ?i64 {
-        const off = e.offset();
-        return (e.cron.next(t +| off) orelse return null) -| off;
+    /// The latest due time in (`after_ns`, `until_ns`], or null.
+    fn latestDue(e: *const Entry, after_ns: i64, until_ns: i64) ?i64 {
+        return e.rule.latest(e.spec.zone, e.anchor_ns, after_ns, until_ns);
     }
 };
 
-/// The latest due time in (`after_ns`, `until_ns`], or null. A bisection over
-/// whole minutes: about 25 calls of `Cron.next` for a gap of ten years.
-fn latestDue(e: *const Entry, after_ns: i64, until_ns: i64) ?i64 {
-    const first = e.after(after_ns) orelse return null;
-    if (first > until_ns) return null;
-    // Local minutes. `next` is strict and looks at whole minutes only.
-    const off = e.offset();
-    var lo = @divFloor(first +| off, std.time.ns_per_min) - 1; // next(lo) <= until
-    var hi = @divFloor(until_ns +| off, std.time.ns_per_min); // next(hi) > until
-    while (hi - lo > 1) {
-        const mid = lo + @divFloor(hi - lo, 2);
-        const n = e.after((mid *| std.time.ns_per_min) -| off);
-        if (n != null and n.? <= until_ns) lo = mid else hi = mid;
-    }
-    return e.after((lo *| std.time.ns_per_min) -| off);
-}
-
 const key_prefix = "w/cron/";
 const floor_prefix = "w/cron-floor/";
-const state_version: u8 = 1;
-const state_fixed = 1 + 8 + 8 + 4;
+const state_version: u8 = 2;
+const state_fixed = 1 + 8 + 8 + 8 + 1 + 4 + 1;
+const max_zone_name_len = 255;
 
 pub const Schedule = struct {
     entries: std.ArrayList(*Entry) = .empty,
@@ -198,11 +198,15 @@ pub const Schedule = struct {
     /// then missed ones too.
     pub fn add(s: *Schedule, gpa: Allocator, q: *Queue, spec: CronEntry, now_ns: i64) !void {
         if (spec.name.len == 0 or spec.name.len > max_name_len) return AddError.InvalidName;
-        if (@abs(spec.utc_offset_s) >= std.time.s_per_day) return AddError.InvalidOffset;
+        switch (spec.zone) {
+            .utc => {},
+            .offset => |o| if (@abs(o) >= std.time.s_per_day) return AddError.InvalidOffset,
+            .named => |z| if (z.name.len == 0 or z.name.len > max_zone_name_len) return AddError.InvalidZone,
+        }
         if (s.find(spec.name) != null) return AddError.DuplicateName;
         if (s.count() >= max_entries) return AddError.TooManyEntries;
-        const cron = try Cron.parse(spec.expr);
-        if (cron.next(0) == null) return AddError.InvalidCron;
+        const rule = try Rule.parse(spec.expr);
+        if (rule == .every and spec.zone != .utc) return AddError.InvalidZone;
         if (spec.job_type.len > jobqueue.max_field_len or spec.partition.len > jobqueue.max_field_len)
             return error.FieldTooLarge;
         if (spec.payload_fn == null and spec.payload.len > @min(q.opts.max_payload, std.math.maxInt(u32)))
@@ -220,7 +224,7 @@ pub const Schedule = struct {
         copy.job_type = try a.dupe(u8, spec.job_type);
         copy.payload = try a.dupe(u8, spec.payload);
         copy.partition = try a.dupe(u8, spec.partition);
-        e.* = .{ .arena = undefined, .spec = copy, .cron = cron, .last_ns = now_ns };
+        e.* = .{ .arena = undefined, .spec = copy, .rule = rule, .anchor_ns = now_ns, .last_ns = now_ns };
 
         const known = try load(gpa, q, e);
         // A floor without its state belongs to another expression: `store`
@@ -302,9 +306,9 @@ pub const Schedule = struct {
         var due = first;
         var dropped: ?i64 = null;
         switch (e.spec.missed) {
-            .one => due = latestDue(e, e.last_ns, now_ns).?,
+            .one => due = e.latestDue(e.last_ns, now_ns).?,
             .none => {
-                due = latestDue(e, e.last_ns, now_ns).?;
+                due = e.latestDue(e.last_ns, now_ns).?;
                 if (now_ns -| due >= none_tolerance_ns) {
                     try s.settle(gpa, q, e, due, e.last_job);
                     return .{ .name = e.spec.name, .due_ns = due, .what = .missed, .dropped_from_ns = first };
@@ -312,10 +316,10 @@ pub const Schedule = struct {
             },
             .all => if (first > e.catch_until_ns) {
                 // The oldest of the newest `max_catch_up`.
-                const latest = latestDue(e, e.last_ns, now_ns).?;
+                const latest = e.latestDue(e.last_ns, now_ns).?;
                 due = latest;
                 for (1..@max(1, e.spec.max_catch_up)) |_| {
-                    due = latestDue(e, e.last_ns, due - 1) orelse break;
+                    due = e.latestDue(e.last_ns, due - 1) orelse break;
                 }
                 e.catch_until_ns = latest;
             },
@@ -433,17 +437,38 @@ fn stateKey(buf: *[key_prefix.len + max_name_len]u8, name: []const u8) []const u
     return std.mem.print(buf, key_prefix ++ "{s}", .{name}) catch unreachable;
 }
 
-// [0] version, [1..9) last due i64 LE, [9..17) last job u64 LE, [17..21) offset
-// i32 LE, then the expression.
+// [0] version, [1..9) last due i64 LE, [9..17) last job u64 LE, [17..25) grid
+// anchor i64 LE, [25] zone kind, [26..30) offset i32 LE, [30] length of the
+// zone's name, then the name and the expression.
+
+/// The zone as it is stored: an offset of 0 is UTC.
+const Stored = struct {
+    kind: u8 = 0,
+    offset: i32 = 0,
+    name: []const u8 = "",
+
+    fn of(zone: TimeZone) Stored {
+        return switch (zone) {
+            .utc => .{},
+            .offset => |o| if (o == 0) .{} else .{ .kind = 1, .offset = o },
+            .named => |z| .{ .kind = 2, .name = z.name },
+        };
+    }
+};
 
 fn store(gpa: Allocator, q: *Queue, e: *Entry) !void {
-    const buf = try gpa.alloc(u8, state_fixed + e.spec.expr.len);
+    const z: Stored = .of(e.spec.zone);
+    const buf = try gpa.alloc(u8, state_fixed + z.name.len + e.spec.expr.len);
     defer gpa.free(buf);
     buf[0] = state_version;
     std.mem.writeInt(i64, buf[1..9], e.last_ns, .little);
     std.mem.writeInt(u64, buf[9..17], e.last_job, .little);
-    std.mem.writeInt(i32, buf[17..21], e.spec.utc_offset_s, .little);
-    @memcpy(buf[state_fixed..], e.spec.expr);
+    std.mem.writeInt(i64, buf[17..25], e.anchor_ns, .little);
+    buf[25] = z.kind;
+    std.mem.writeInt(i32, buf[26..30], z.offset, .little);
+    buf[30] = @intCast(z.name.len);
+    @memcpy(buf[state_fixed..][0..z.name.len], z.name);
+    @memcpy(buf[state_fixed + z.name.len ..], e.spec.expr);
     // A new floor before the state it goes with, a lifted one after it: a
     // crash between the two leaves a floor at or below the last due time.
     var fb: [floor_prefix.len + max_name_len]u8 = undefined;
@@ -462,7 +487,7 @@ fn store(gpa: Allocator, q: *Queue, e: *Entry) !void {
     e.dirty = false;
 }
 
-/// True when the store knows this entry with this expression and offset.
+/// True when the store knows this entry with this expression and zone.
 fn load(gpa: Allocator, q: *Queue, e: *Entry) !bool {
     var fb: [floor_prefix.len + max_name_len]u8 = undefined;
     if (try q.db.get(gpa, floorKey(&fb, e.spec.name))) |v| {
@@ -474,47 +499,15 @@ fn load(gpa: Allocator, q: *Queue, e: *Entry) !bool {
     const v = (try q.db.get(gpa, stateKey(&kb, e.spec.name))) orelse return false;
     defer gpa.free(v);
     if (v.len < state_fixed or v[0] != state_version) return error.CorruptRecord;
-    if (std.mem.readInt(i32, v[17..21], .little) != e.spec.utc_offset_s) return false;
-    if (!std.mem.eql(u8, v[state_fixed..], e.spec.expr)) return false;
+    const name_len: usize = v[30];
+    if (v.len - state_fixed < name_len) return error.CorruptRecord;
+    const z: Stored = .of(e.spec.zone);
+    if (v[25] != z.kind or std.mem.readInt(i32, v[26..30], .little) != z.offset) return false;
+    if (!std.mem.eql(u8, v[state_fixed..][0..name_len], z.name)) return false;
+    if (!std.mem.eql(u8, v[state_fixed + name_len ..], e.spec.expr)) return false;
+    e.anchor_ns = std.mem.readInt(i64, v[17..25], .little);
     e.last_ns = std.mem.readInt(i64, v[1..9], .little);
     e.last_job = std.mem.readInt(u64, v[9..17], .little);
     e.floor_ns = e.floor_stored;
     return true;
-}
-
-test "the latest due time by bisection is the one a walk finds" {
-    const exprs = [_][]const u8{ "* * * * *", "*/7 * * * *", "0 3 * * *", "15 14 1 * *", "0 0 * 1 *", "5 4 * * MON", "0 0 29 2 *", "59 23 31 12 *", "0 12 13 * FRI" };
-    var prng: std.Random.DefaultPrng = .init(7);
-    const r = prng.random();
-    const min = std.time.ns_per_min;
-    const hour = 60 * min;
-    const day = 24 * hour;
-    var found: usize = 0;
-    for (exprs) |x| for (0..60) |i| {
-        const cron = try Cron.parse(x);
-        const off: i64 = r.intRangeAtMost(i64, -14 * 60, 14 * 60) * min;
-        const span: i64 = switch (i % 3) {
-            0 => r.intRangeAtMost(i64, 0, 3 * hour),
-            1 => r.intRangeAtMost(i64, 0, 40 * day),
-            else => r.intRangeAtMost(i64, 0, 900 * day),
-        };
-        if (i % 3 == 2 and (x[0] == '*' and x.len == 9)) continue; // a million minutes
-        const from = 1_700_000_000 * std.time.ns_per_s + r.intRangeAtMost(i64, 0, 400 * day);
-        const e: Entry = .{
-            .arena = .init,
-            .spec = .{ .name = "", .expr = "", .job_type = "", .utc_offset_s = @intCast(@divExact(off, std.time.ns_per_s)) },
-            .cron = cron,
-            .last_ns = 0,
-        };
-        var want: ?i64 = null;
-        var t = from;
-        while (true) {
-            t = (cron.next(t + off) orelse break) - off;
-            if (t > from + span) break;
-            want = t;
-        }
-        try std.testing.expectEqual(want, latestDue(&e, from, from + span));
-        found += @intFromBool(want != null);
-    };
-    try std.testing.expect(found > 200);
 }

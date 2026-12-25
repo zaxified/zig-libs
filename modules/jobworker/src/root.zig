@@ -29,11 +29,12 @@ pub const meta = .{
     .role = .server,
     .concurrency = .threadsafe,
     .model_after = "Asynq v0.26 (server, scheduler, recoverer); Sidekiq and River for what users expect",
-    .deps = .{ "jobqueue", "kv" },
+    .deps = .{ "jobqueue", "kv", "tz" },
 };
 
 const engine = @import("engine.zig");
 const schedule = @import("schedule.zig");
+const when = @import("when.zig");
 const worker = @import("worker.zig");
 
 pub const Worker = worker.Worker;
@@ -59,6 +60,8 @@ pub const CancelResult = engine.CancelResult;
 pub const unlimited = engine.unlimited;
 
 pub const CronEntry = schedule.CronEntry;
+pub const TimeZone = when.TimeZone;
+pub const max_every_s = when.max_every_s;
 pub const AddCronError = schedule.AddError;
 pub const Missed = schedule.Missed;
 pub const Overlap = schedule.Overlap;
@@ -76,6 +79,8 @@ pub const compact = engine.compact;
 test {
     _ = engine;
     _ = schedule;
+    _ = when;
+    _ = @import("when_test.zig");
     _ = worker;
     _ = @import("engine_test.zig");
     _ = @import("schedule_test.zig");
