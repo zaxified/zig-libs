@@ -213,7 +213,7 @@ fn Run(comptime S: type) type {
                 const before = at.e.stats();
                 at.e.wake(h);
                 at.e.hold(h);
-                at.e.rearm(h);
+                at.e.rearm(h, null);
                 at.e.release(h);
                 if (!std.meta.eql(before, at.e.stats())) return error.StaleHandleDidSomething;
                 return;
@@ -236,7 +236,7 @@ fn Run(comptime S: type) type {
                 },
                 else => {
                     c.updateKeys();
-                    at.e.rearm(h);
+                    at.e.rearm(h, at.apps[h.index].due(c));
                 },
             }
         }

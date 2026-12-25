@@ -166,9 +166,9 @@ test "endpoint: a handle and an id name what they named, or nothing" {
     e.wake(h);
     e.hold(h);
     try testing.expect(e.next(r.t.now) == null and !e.blocked);
-    e.rearm(h);
+    e.rearm(h, null);
     try testing.expectEqual(@as(usize, 0), e.timers.len);
-    e.rearm(g);
+    e.rearm(g, null);
     try testing.expectEqual(@as(usize, 1), e.timers.len);
     try testing.expect(e.get(g) != null);
     for ([_]endpoint.Handle{ .{ .index = 1, .generation = 0 }, .{ .index = 2, .generation = 0 }, .{ .index = 0xffffffff, .generation = 0 } }) |x| try testing.expect(e.get(x) == null);
@@ -539,9 +539,9 @@ test "endpoint: a token used again gets no more than three times what came" {
         // Until its handshake has timed out and nothing more is said.
         while (e.get(x)) |c| {
             while (c.transmit(r.t.now, &out, 12)) |t| went += t.len;
-            e.rearm(x);
+            e.rearm(x, null);
             if (c.finished()) e.release(x) else r.t.now = @max(r.t.now, e.nextTimeout().?);
-            while (e.next(r.t.now)) |h| e.rearm(h);
+            while (e.next(r.t.now)) |h| e.rearm(h, null);
         }
         try testing.expect(went > came and went <= 3 * came);
     }

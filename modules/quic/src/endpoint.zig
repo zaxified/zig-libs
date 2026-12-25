@@ -1159,8 +1159,8 @@ pub const Endpoint = struct {
     // ── turns and timers ────────────────────────────────────────────────────
 
     /// Whose turn it is: a connection that got something, whose time has come (`handleTimeout` was
-    /// called), or that was `wake`d. The order is that in which they asked, so none waits for more than
-    /// one turn of each other one.
+    /// called), or the time its owner gave to `rearm`, or that was `wake`d. The order is that in which
+    /// they asked, so none waits for more than one turn of each other one.
     pub fn next(e: *Endpoint, now: Instant) ?Handle {
         e.settle();
         if (e.close_by) |by| e.close_told = by <= now;
@@ -1211,13 +1211,17 @@ pub const Endpoint = struct {
 
     /// At the end of each turn, and after a call of the connection outside of one: puts its time into
     /// the order, and looks for connection IDs it changed. One that is held has no time until its next
-    /// turn.
-    pub fn rearm(e: *Endpoint, h: Handle) void {
+    /// turn. `also` is when what runs over the connection wants a turn, whatever the connection's own time
+    /// is; `handleTimeout` is called for the connection's only. It replaces what the call before said, and
+    /// one that is over gives a turn at once: do what is due before you call.
+    pub fn rearm(e: *Endpoint, h: Handle, also: ?Instant) void {
         e.settle();
         const s = e.slotOf(h) orelse return;
         e.identify(h.index);
         if (s.list == .held) return;
-        if (s.c.?.nextTimeout()) |t| e.timers.set(h.index, t) else e.timers.remove(h.index);
+        const own = s.c.?.nextTimeout();
+        const first = if (own) |t| @min(t, also orelse t) else also;
+        if (first) |t| e.timers.set(h.index, t) else e.timers.remove(h.index);
     }
 
     /// When to call `next` if nothing comes before; 0, which is now, while a connection waits for its

@@ -60,7 +60,7 @@ while (e.next(now)) |h| {
     if (c.transmit(now, &buf, 16)) |t| {
         if (send(buf[0..t.len], t)) e.wake(h) else e.hold(h); // full: keep the batch, send it before `e.writable()`
     }
-    e.rearm(h);
+    e.rearm(h, null);
     if (c.finished()) e.release(h);
 }
 // 3. Wait for the socket, at most until `e.nextTimeout()`. When it was full and takes datagrams again: `e.writable()`.

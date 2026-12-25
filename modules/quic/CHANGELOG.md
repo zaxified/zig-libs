@@ -10,6 +10,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,
   and the handshake ended after `handshake_timeout_ms`. The same for a client whose certificate takes two packets. New:
   `Recovery.heldBack`, for owners of a `Recovery` to call when `mayTransmit` keeps something back.
+- **2026-12-24** — **Change**, `quic.Endpoint` (before its first release): `rearm` takes a second time, `also`, of what the
+  owner runs over the connection, or null. The earlier of the two is in the endpoint's one deadline.
 - **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release; found by review): 0-RTT packets that arrive before their
   ClientHello is whole count against `Config.retry_from` with all they may make a handshake hold; before, the datagram
   that completed the ClientHello had all of them read at once, past both limits. A token from NEW_TOKEN spares a client

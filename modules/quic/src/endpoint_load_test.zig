@@ -84,7 +84,7 @@ test "endpoint: turns come in the order they were asked for, and the busy wait w
     const due = e.next(least).?;
     try testing.expect(is_due[due.index]);
     try testing.expect((e.get(due).?.nextTimeout() orelse least + 1) > least);
-    e.rearm(due);
+    e.rearm(due, null);
     // It leaves the lists from anywhere: first, middle, last.
     for (h) |x| e.wake(x);
     for ([_]usize{ 1, 0, 3, 2 }) |i| r.t.hosts[1].workers[0].let(h[i]);
@@ -106,6 +106,64 @@ test "endpoint: of two whose time has come both have their turn, though the owne
     try testing.expect(e.nextTimeout() == null);
 }
 
+test "endpoint: what runs over a connection has a time of its own" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const e = r.t.hosts[1].workers[0].e;
+    var buf: [1]Handle = undefined;
+    const h = handles(e, &buf)[0];
+    const c = e.get(h).?;
+    const own = c.nextTimeout().?;
+    // The earlier of the two counts, and each call says it anew.
+    for ([_]?u64{ own + 5, null, own - 1000, own - 500, own }, [_]u64{ own, own, own - 1000, own - 500, own }) |also, first| {
+        e.rearm(h, also);
+        try testing.expectEqual(@as(?u64, first), e.nextTimeout());
+    }
+    // It gives a turn, one, and is not the connection's: that has nothing to see to yet.
+    e.rearm(h, own - 1000);
+    try testing.expect(e.next(own - 1001) == null);
+    try testing.expectEqual(h, e.next(own - 1000).?);
+    try testing.expectEqual(@as(?u64, own), c.nextTimeout());
+    try testing.expect(e.next(own - 1000) == null and e.nextTimeout() == null);
+    // One that is over gives a turn at once, and no other when the owner has seen to it.
+    e.rearm(h, own - 1001);
+    try testing.expectEqual(h, e.next(own - 1000).?);
+    e.rearm(h, own - 999);
+    try testing.expect(e.next(own - 1000) == null);
+    try testing.expectEqual(@as(?u64, own - 999), e.nextTimeout());
+    // One that is held has none, until its next turn.
+    e.hold(h);
+    e.rearm(h, own - 999);
+    try testing.expect(e.nextTimeout() == null and e.next(own - 999) == null);
+    e.writable();
+    try testing.expectEqual(h, e.next(own - 999).?);
+    e.rearm(h, own - 998);
+    try testing.expectEqual(@as(?u64, own - 998), e.nextTimeout());
+    // Both at once: the connection's is seen to.
+    e.rearm(h, own);
+    try testing.expectEqual(h, e.next(own).?);
+    try testing.expect((c.nextTimeout() orelse own + 1) > own);
+}
+
+test "endpoint: a connection that waits for nothing has the time of what runs over it" {
+    var r: Rig = try .init(.{ .server_connection = .{ .idle_timeout_ms = 0 }, .client_connection = .{ .idle_timeout_ms = 0 } });
+    defer r.deinit();
+    _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(10 * second);
+    const e = r.t.hosts[1].workers[0].e;
+    var buf: [1]Handle = undefined;
+    const h = handles(e, &buf)[0];
+    try testing.expect(e.get(h).?.nextTimeout() == null and e.nextTimeout() == null);
+    e.rearm(h, r.t.now + 7);
+    try testing.expectEqual(@as(?u64, r.t.now + 7), e.nextTimeout());
+    try testing.expectEqual(h, e.next(r.t.now + 7).?);
+    e.rearm(h, r.t.now + 9);
+    e.rearm(h, null);
+    try testing.expect(e.nextTimeout() == null);
+}
+
 test "endpoint: a full socket: those held come first and in order, and nobody spins" {
     var r: Rig = try .init(.{});
     defer r.deinit();
@@ -122,12 +180,12 @@ test "endpoint: a full socket: those held come first and in order, and nobody sp
     try testing.expectEqual(h[1], e.next(now).?);
     e.hold(h[1]);
     try testing.expectEqual(h[2], e.next(now).?);
-    e.rearm(h[2]);
+    e.rearm(h[2], null);
     // Nothing is ready: the driver sleeps until the timer of one that is not held.
     try testing.expectEqual(@as(?u64, @min(e.get(h[2]).?.nextTimeout().?, e.get(h[3]).?.nextTimeout().?)), e.nextTimeout());
     // Neither a wake, nor a rearm, nor a datagram, nor its own time gives one that is held a turn.
     e.wake(h[0]);
-    e.rearm(h[0]);
+    e.rearm(h[0], null);
     try testing.expectEqual(@as(usize, 2), e.timers.len);
     e.hold(h[0]);
     var chaff: [60]u8 = @splat(0x41);
@@ -141,10 +199,10 @@ test "endpoint: a full socket: those held come first and in order, and nobody sp
     try testing.expectEqual(@as(?u64, 0), e.nextTimeout());
     for (h[0..2]) |x| {
         try testing.expectEqual(x, e.next(now).?);
-        e.rearm(x);
+        e.rearm(x, null);
     }
     try testing.expectEqual(h[3], e.next(now).?);
-    e.rearm(h[3]);
+    e.rearm(h[3], null);
     try testing.expect(e.next(now) == null);
     // All held: only the socket can wake the driver, whatever the time.
     for (h) |x| e.wake(x);
@@ -203,7 +261,7 @@ const Half = struct {
             while (e.get(h).?.transmit(r.t.now, &out, 1)) |t| {
                 if (h == x.h) r.clientOf(x.number).receive(r.t.now, .{ .local = r.t.hosts[1].address, .remote = r.t.hosts[0].address, .bytes = out[0..t.len] });
             }
-            e.rearm(h);
+            e.rearm(h, null);
         }
     }
 
@@ -319,7 +377,7 @@ test "endpoint: what a handshake holds is known through all its timeouts" {
         try exact(e);
         var out: [1500]u8 = undefined;
         while (e.get(h).?.transmit(r.t.now, &out, 1)) |_| try exact(e);
-        e.rearm(h);
+        e.rearm(h, null);
         try exact(e);
     }
     try testing.expect(turns > 3);
@@ -845,7 +903,7 @@ test "endpoint: the time to close is a bound, whatever peers do" {
     while (e.next(r.t.now)) |h| {
         var out: [1500]u8 = undefined;
         while (e.get(h).?.transmit(r.t.now, &out, 1)) |_| {}
-        e.rearm(h);
+        e.rearm(h, null);
     }
     // It would wait longer than that for its peer.
     try testing.expectEqual(@as(?u64, by), e.nextTimeout());
@@ -858,7 +916,7 @@ test "endpoint: the time to close is a bound, whatever peers do" {
     try testing.expect(later > by);
     // The connection has a time of its own, and with it everything is over.
     const h = e.next(later).?;
-    e.rearm(h);
+    e.rearm(h, null);
     try testing.expect(e.get(h).?.finished() and e.nextTimeout() == null);
 }
 
@@ -872,7 +930,7 @@ test "endpoint: a connection that closes has its timer before the time to close"
     const h = e.next(r.t.now).?;
     var out: [1500]u8 = undefined;
     while (e.get(h).?.transmit(r.t.now, &out, 1)) |_| {}
-    e.rearm(h);
+    e.rearm(h, null);
     const t = e.get(h).?.nextTimeout().?;
     try testing.expect(t < r.t.now + 1000 * second);
     try testing.expectEqual(@as(?u64, t), e.nextTimeout());

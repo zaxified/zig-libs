@@ -709,8 +709,8 @@ One turn of a driver:
 2. For each batch that came: `receive` until null. A `reply` is sent, or lost if the socket is full; an `other_worker` goes to
    `receive` of that worker's endpoint, as the batch it is, `handed` included (its octets may be copied), or nowhere if that worker is no more; an `incoming` is decided, now or later.
 3. `next` until null, and for each connection it names: `get`; `notice`, the session, `event`; then, while the socket is full (`blocked`),
-   `hold`, and no `transmit`. Else **one** batch of `transmit`, and `wake` if there was one, or `hold` if the socket did not take it; then `rearm`.
-   When it is `finished` and its `closed` was taken: `release`.
+   `hold`, and no `transmit`. Else **one** batch of `transmit`, and `wake` if there was one, or `hold` if the socket did not take it; then `rearm`, with the
+   time at which what runs over the connection wants its next turn. When it is `finished` and its `closed` was taken: `release`.
 
 | Call | When | What it does not do |
 |---|---|---|
@@ -728,6 +728,10 @@ to the next call of the endpoint, `stats` included: whoever reads the numbers be
 
 **`accept` fails for ordinary reasons.** `Junk` (one forged datagram is enough), `Gone` and `TooMany` are what a server sees on any day, and must not end its
 loop; only `OutOfMemory` and `InvalidConfig` are for its owner to decide.
+
+**A second deadline.** A session has times of its own (a keep-alive, a limit for a request). `rearm(h, also)` puts the earlier of `also` and the connection's own into the order.
+When it comes, `next` names the connection; `handleTimeout` is called only if the connection's own has come. Each `rearm` replaces what the one before said, so a call outside of a turn has to say it
+again. A time that is over gives a turn at once: the owner does what is due and then gives the next, or `next` never comes to its null.
 
 **A full socket never makes the driver spin.** `hold` puts the connection at the end of a second list and takes its deadline away;
 until `writable` neither datagrams, nor its timer, nor `wake` give it a turn, and `nextTimeout` counts the others only: null when all

@@ -108,6 +108,12 @@ pub const App = struct {
     streams: [8]Stream = @splat(.{}),
     count: u8 = 0,
     held: ?*Held = null,
+
+    /// When it wants a turn, for `rearm`.
+    pub fn due(a: *const App, c: *const Connection) ?u64 {
+        const at = a.again_at orelse return null;
+        return if (c.isOver() or at == std.math.maxInt(u64)) null else at;
+    }
 };
 
 const Held = struct { entropy: [tlsclient.Client.Options.entropy_len]u8, options: tlsclient.quic.Options };
@@ -220,7 +226,7 @@ pub const Worker = struct {
             try t.send(&x, w.out[0..x.len]);
             w.e.wake(h);
         }
-        w.e.rearm(h);
+        w.e.rearm(h, a.due(c));
         if (c.finished()) w.let(h);
     }
 
@@ -351,7 +357,6 @@ pub const Worker = struct {
         a.round += 1;
         if (a.round < a.job.rounds) {
             a.again_at = t.now + a.job.pause;
-            try t.alarm(a.again_at.?, w, a.handle);
         } else {
             t.ends.items[a.number] = .done;
             if (a.job.stay) {
@@ -397,8 +402,6 @@ const Flight = struct {
     to: Address,
     ecn: quic.Ecn,
     bytes: []u8,
-    /// Not a datagram: a turn for this connection.
-    alarm: ?struct { w: *Worker, h: endpoint.Handle } = null,
 
     fn order(_: void, a: Flight, b: Flight) std.math.Order {
         return if (a.at != b.at) std.math.order(a.at, b.at) else std.math.order(a.seq, b.seq);
@@ -573,11 +576,6 @@ pub const Town = struct {
         try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = from, .to = to, .ecn = ecn, .bytes = own });
     }
 
-    fn alarm(t: *Town, at: u64, w: *Worker, h: endpoint.Handle) !void {
-        t.seq += 1;
-        try t.air.push(t.gpa, .{ .at = at, .seq = t.seq, .from = undefined, .to = undefined, .ecn = .not_ect, .bytes = &.{}, .alarm = .{ .w = w, .h = h } });
-    }
-
     fn hostAt(t: *Town, a: Address) ?*Host {
         for (t.hosts) |*h| if (h.address.eql(&a)) return h;
         return null;
@@ -601,10 +599,6 @@ pub const Town = struct {
             if (f.at > t.now) break;
             const first = t.air.pop().?;
             defer t.gpa.free(first.bytes);
-            if (first.alarm) |x| {
-                x.w.e.wake(x.h);
-                continue;
-            }
             const h = t.hostAt(first.to) orelse {
                 t.into_nothing += first.bytes.len;
                 continue;
@@ -615,7 +609,7 @@ pub const Town = struct {
             var n: usize = 1;
             while (n < 16) : (n += 1) {
                 const g = t.air.peek() orelse break;
-                if (g.at > t.now or g.alarm != null or !g.from.eql(&first.from) or !g.to.eql(&first.to) or g.bytes.len > first.bytes.len or g.ecn != first.ecn or g.bytes.len == 0) break;
+                if (g.at > t.now or !g.from.eql(&first.from) or !g.to.eql(&first.to) or g.bytes.len > first.bytes.len or g.ecn != first.ecn or g.bytes.len == 0) break;
                 const x = t.air.pop().?;
                 defer t.gpa.free(x.bytes);
                 if (!std.mem.eql(u8, x.bytes[0..@min(9, x.bytes.len)], first.bytes[0..@min(9, x.bytes.len)])) t.mixed_batches += 1;
