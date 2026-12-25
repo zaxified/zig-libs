@@ -212,7 +212,8 @@ pub const Download = struct {
         switch (answer.response) {
             .data => |data| {
                 if (data.len > c.missing) return error.NotOurs;
-                if (i == 0 and sink != null) {
+                // Not past what `hold` has kept of the same chunk.
+                if (i == 0 and sink != null and c.held.items.len == 0) {
                     if (!d.deliver(sink.?, data)) return;
                 } else {
                     // All of it at once: no growing while more comes.

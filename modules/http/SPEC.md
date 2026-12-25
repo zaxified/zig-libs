@@ -215,7 +215,15 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     nobody waits for that pile up past 64 KiB during a turn (a flood of PINGs from a peer that takes nothing) end the
     session, ENHANCE_YOUR_CALM.
   - *A failed write* ends the session: every waiting call is woken at once with `ConnectionClosed`, the sender gets
-    `WriteFailed`, and no octet follows, not even the rest of what was staged.
+    `WriteFailed`, and no octet follows, not even the rest of what was staged. The owner ends the transport
+    (`Sync.write_failed`): the task that reads it may wait for the answer to a request that was dropped with the rest.
+  - *What never left:* each stream knows the turn that has its head (`Pending.turn`). When the session breaks, what is
+    staged is dropped, so a head whose turn had not begun is known not to go out (`Session.neverSent`), and the request
+    can be made again whatever its method. A turn that had begun counts as seen, also when its write failed at once.
+    `Client.requestStreaming`, `h2_upstream.Pool.begin` and `beginStream` wait until the head is written
+    (`StreamOptions.wait_sent`), since later they could not make it again.
+  - *Sending for others* ends after two turns: then whoever has more credit or answers takes the next one
+    (`Sync.relief`). There is no order among the tasks that wait for a turn.
   - *A cancelation in a write* waits for the end of the turn if `Sync.timed_writes` says that somebody ends a
     write that lasts too long (`Sync.sending_since` is what to look at); no frame is cut, and the frames of others that
     are left go to the next sender. Without that promise it ends the write and with it the session, as a canceled write
@@ -1039,6 +1047,26 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
 - **Failure:** a stalled read is `error.ReadFailed` from `Response.reader()`, `Response.readFailure()` says `error.Timeout`
   (`Conn.read_timed_out`, checked before the parked `Canceled`), the connection is never pooled. A cancelation during the
   read is recorded in `sr.err` as std does and stays `error.Canceled`.
+
+## Addresses given by the caller (2026-12-25)
+
+`RequestOptions.addresses` (Go: a `Transport.DialContext` of one's own; reqwest `resolve_to_addrs`; curl `--resolve`).
+What differs from those, and why:
+
+- **Port:** the address's, 0 the URL's. An `IpAddress` carries one; dialing another silently would surprise.
+- **Pool:** the key stays the URL's origin, and each `Conn` made from a list keeps the address that answered
+  (`Conn.peer`, port filled in). `peerAllowed` is the whole rule: with a list the peer must be in it (address, port,
+  IPv6 zone), without one the connection must have no `peer`. It is applied to idle HTTP/1.1 connections, to shared
+  HTTP/2 ones, and to the one `max_conns_per_host` would hand over; an unusable one there is closed for its slot.
+  Go, reqwest and curl key the pool by name and would reuse; a pin would then hold for the first dial only.
+- **The other way round too:** a request without a list takes no pinned connection, so one caller's override does not
+  steer the requests of another on a shared client. A client that never sets the field pays nothing.
+- **Attempts:** one at a time in the given order, no delay and no racing (the client has none of its own for a list; std's
+  `HostName.connect` does that for a lookup). A TLS failure ends the request.
+- **Proxy:** refused (`InvalidOptions`), not ignored: the proxy resolves by itself. Judged once, on the first URL: the
+  proxy choice is the origin's, and no other origin gets the list.
+- **Round tripper:** `takes_addresses` is off by default, because a transport written before the field would drop the pin.
+- Not covered: `connectH2c` / `connectH2Over` (the caller names the host, or brings the transport).
 
 ## The seam for multiplexed protocols (`mux.zig`)
 

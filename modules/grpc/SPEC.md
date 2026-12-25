@@ -65,9 +65,12 @@ connections (`src/conn.zig`); its decisions are pure and tested as tables withou
   is gone, so that the goodbye of `close` has the same bound.
 - **A send that is cut ends the call** (`Exchange.cut`, `Call.send_cut`): the stream is reset, the call is not
   repeated, and later sends are errors. Nothing may follow a part of a message.
-- **What left the client** is judged by whether the session was asked to write the HEADERS
-  (`Attempt.wrote`), not by whether the write succeeded: a call lost with its connection after that needs a policy to
-  be repeated. Before it, nobody can have seen the call and it moves on its own.
+- **What left the client** is judged by whether the write that has the HEADERS had begun (`Attempt.wrote`,
+  `Call.never_sent`), not by whether it succeeded: a call lost with its connection after that needs a policy to
+  be repeated. Before it, also while they wait behind another call's write, nobody can have seen the call and it moves
+  on its own.
+- **Waits for `Client.changed` that can run out** look once more for all others before they end (`waitChanged`):
+  `std.Io.Condition` of 0.17.1 may let one that ran out take a wake-up of another waiter along.
 - **A connection that ended before it answered a call** counts as a failed dial, as long as its backoff has not
   passed: a server that accepts, says hello and hangs up is not dialed in a loop. One the client gave up itself,
   because its address left the list, counts nothing. New addresses are dialed at once: what the old ones came to is

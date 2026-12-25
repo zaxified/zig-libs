@@ -16,11 +16,22 @@ const RemoteError = @import("refusal.zig").RemoteError;
 /// functions to say; `DirectoryFs` is one answer. A client begins with
 /// `realpath(".")` as a rule.
 ///
-/// The functions are called one at a time, from `Server.feed`, and what they
-/// return may lie in the file system until the next call.
+/// The functions are called one at a time, and what they return may lie in the
+/// file system until the next call, unless `side_by_side` says otherwise.
 pub const FileSystem = struct {
     context: *anyopaque,
     vtable: *const VTable,
+    /// Lets `Server.serveParallel` call the functions from several tasks at
+    /// the same time. Still one at a time, so that a buffer for what they
+    /// return is enough, are
+    ///
+    /// - those that take a path, and `userName` and `groupName`;
+    /// - for one open file: `read` and `write` go beside each other where they
+    ///   are about different octets, and `read`, `fstat`, `fstatvfs` and
+    ///   `fsync` in any case; `close`, `fsetstat` and a `write` that appends
+    ///   go beside nothing;
+    /// - `nextEntry` and `closeDir` for one open directory.
+    side_by_side: bool = false,
 
     /// The refusals, by the names the client's side has for them. Version 3
     /// has no codes for `FileAlreadyExists` and `NoSpaceLeft`: they go out as
@@ -42,6 +53,18 @@ pub const FileSystem = struct {
         /// All of it or an error.
         write: ?*const fn (*anyopaque, file: Node, data: []const u8, offset: u64) Error!void = null,
         fstat: ?*const fn (*anyopaque, file: Node) Error!Attributes = null,
+        /// The same number for the same file, however often it is open. Asked
+        /// once, after `open`. With it, requests over different handles of one
+        /// file keep their order as well when served side by side; without
+        /// it, only those over one handle.
+        fileId: ?*const fn (*anyopaque, file: Node) u64 = null,
+        /// The same number for what a path leads to, `follow` as in `stat` or
+        /// not as in `lstat`; `NoSuchFile` when there is nothing. Goes with
+        /// `fileId`. An `open` that truncates and a `setstat` have to wait for
+        /// what was asked of the same file before; with this function they
+        /// wait for that alone, without it for all file data before them, and
+        /// so do `stat` and `lstat` for all WRITEs.
+        fileIdAt: ?*const fn (*anyopaque, path: []const u8, follow: bool) Error!u64 = null,
         fsetstat: ?*const fn (*anyopaque, file: Node, attributes: Attributes) Error!void = null,
 
         stat: ?*const fn (*anyopaque, path: []const u8) Error!Attributes = null,

@@ -41,7 +41,8 @@ const Node = FileSystem.Node;
 /// directory above it has moved up. Where others follow links, switch
 /// `Options.allow_symlinks` off; that does not mend links that are there.
 ///
-/// One owner. The value must stay where it is while its `fileSystem` is used.
+/// One session. The value must stay where it is while its `fileSystem` is used;
+/// with `Server.serveParallel` its allocator is used by several tasks.
 pub const DirectoryFs = struct {
     gpa: Allocator,
     io: Io,
@@ -92,7 +93,7 @@ pub const DirectoryFs = struct {
     }
 
     pub fn fileSystem(d: *DirectoryFs) FileSystem {
-        return .{ .context = d, .vtable = if (d.options.read_only) &reading else &writing };
+        return .{ .context = d, .vtable = if (d.options.read_only) &reading else &writing, .side_by_side = true };
     }
 
     const reading: FileSystem.VTable = if (!supported) .{} else .{
@@ -101,6 +102,8 @@ pub const DirectoryFs = struct {
         .read = read,
         .write = write,
         .fstat = fstat,
+        .fileId = fileId,
+        .fileIdAt = fileIdAt,
         .fsetstat = fsetstat,
         .stat = stat,
         .lstat = lstat,
@@ -314,7 +317,7 @@ pub const DirectoryFs = struct {
 
     // ── files ───────────────────────────────────────────────────────────────
 
-    const OpenFile = struct { file: Io.File, append: bool };
+    const OpenFile = struct { file: Io.File, append: bool, id: u64 };
 
     fn open(context: *anyopaque, path: []const u8, flags: wire.OpenFlags, attributes: Attributes) Error!Node {
         const d = self(context);
@@ -337,7 +340,8 @@ pub const DirectoryFs = struct {
                 if (d.openThere(dir, w.name, reads, writes or flags.truncate)) |file| {
                     errdefer file.close(d.io);
                     if (flags.truncate) file.setLength(d.io, 0) catch |err| return refused(err);
-                    node.* = .{ .file = file, .append = flags.append };
+                    const st = file.stat(d.io) catch |err| return refused(err);
+                    node.* = .{ .file = file, .append = flags.append, .id = idOf(st) };
                     return @intFromPtr(node);
                 } else |err| if (err != error.NoSuchFile or !flags.create) return err;
             }
@@ -351,7 +355,9 @@ pub const DirectoryFs = struct {
                 if (err == error.PathAlreadyExists and !only_new) continue;
                 return refused(err);
             };
-            node.* = .{ .file = file, .append = flags.append };
+            errdefer file.close(d.io);
+            const st = file.stat(d.io) catch |err| return refused(err);
+            node.* = .{ .file = file, .append = flags.append, .id = idOf(st) };
             return @intFromPtr(node);
         }
         return error.RemoteFailure;
@@ -371,6 +377,24 @@ pub const DirectoryFs = struct {
         const after = file.stat(d.io) catch |err| return refused(err);
         if (after.kind != .file) return error.RemoteFailure;
         return file;
+    }
+
+    /// Files of different mounts may have the same: they wait for each other
+    /// then, and nothing is wrong.
+    fn idOf(st: Io.File.Stat) u64 {
+        return @truncate(@as(u128, @bitCast(@as(i128, st.inode))));
+    }
+
+    fn fileId(_: *anyopaque, node: Node) u64 {
+        return openFile(node).id;
+    }
+
+    fn fileIdAt(context: *anyopaque, path: []const u8, follow: bool) Error!u64 {
+        const d = self(context);
+        var w: Walk = undefined;
+        try w.init(d, path, if (follow) .follow else .keep);
+        defer w.deinit();
+        return idOf(w.dir.?.statFile(d.io, w.name, .{ .follow_symlinks = false }) catch |err| return refused(err));
     }
 
     fn openFile(node: Node) *OpenFile {

@@ -114,7 +114,7 @@ defer s.deinit();
   for another send of the same call to end leaves the call as it is.
 - **Retries** follow gRFC A6: per method, with throttling and the server's pushback, never after the response has
   begun, at most five attempts. A call the server says it did not process (`REFUSED_STREAM`, or left out by GOAWAY)
-  is sent again once without any policy.
+  is sent again once without any policy, and one that never left the client as often as that happens.
 - **One call, two tasks:** one may send while another receives.
 - **Closing:** `close(grace_ms)` takes no new calls and lets the running ones end; `deinit` ends them at once
   (CANCELLED). Calls other tasks still hold stay valid until their own `deinit`.

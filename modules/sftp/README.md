@@ -29,7 +29,7 @@ dependencies.
   `FileReader` and `FileWriter` over it;
   `Server.feed` (octets in, answers out) and `Server.serve` (the loop).
 - **Platform:** any; `DirectoryFs` not Windows and WASI. **Role:** client and
-  server. **Concurrency:** one owner.
+  server. **Concurrency:** one owner; `Connection` for several tasks.
 
 ## Use
 
@@ -127,8 +127,31 @@ try server.serve(&stream.reader, &stream.writer); // until the client closes
 ```
 
 Any other pair of `Reader` and `Writer` will do; without them, hand
-`server.feed` octets as they come. One request is served at a time, and answers
-go out in the order of the requests.
+`server.feed` octets as they come. `serve` does one request at a time, and
+answers go out in the order of the requests.
+
+**Side by side.** `serve` is held up by whatever takes long, a READ from a slow
+disk for example. `serveParallel` goes on with the other requests meanwhile:
+
+```zig
+try server.serveParallel(io, &reader, &writer, .{}); // workers 8, requests 128, held 2 MiB
+```
+
+- What must keep its order keeps it: requests for one file take effect as they
+  came, except that READs and WRITEs of different parts run at once, and of
+  requests that name something one runs at a time.
+- One file never gets all the workers while another waits.
+- The bounds: `workers` tasks with 287 KiB of buffers each, `requests` taken in
+  and not done, `held` octets of them. After that the client waits.
+- `reader` and `writer` are used at the same time by different tasks. Two ends
+  of a socket or of pipes are fine; **a `ChannelStream` is not**: on an SSH
+  channel it is `SharedChannelStream`, see *Over SSH* below.
+- `gpa` must be good for several threads. `DirectoryFs` can do it; a
+  `FileSystem` of your own says `.side_by_side = true` when it can (what that
+  asks of it is written there), and `serveParallel` is `serve` until it does, or
+  when `io` has no tasks to give.
+- To end it from outside, cancel the task that called it. No worker is left
+  behind; open files are closed by `server.deinit()`.
 
 **Your own file system** is a `FileSystem`: a context and a table of functions
 with paths as the client sent them. A function you leave out is an operation
@@ -178,9 +201,65 @@ none. That goes for one READ without an answer too, even one that nobody wants
 any more (after a seek, or a download that was stopped): sending file data
 waits for all of them.
 
-**Several transfers at once**: `Session` with several `Download` and `Upload`
-values, each with its own `context`; `bothWays` in
-[`tools/interop.zig`](tools/interop.zig) is that loop.
+**Several transfers at once**: in several tasks, see *Several tasks*. In one
+task, `Session` with several `Download` and `Upload` values, each with its own
+`context`; `bothWays` in [`tools/interop.zig`](tools/interop.zig) is that loop.
+
+### Several tasks
+
+A `Client` is for one task. `Connection` lends one to each of several, over one
+stream:
+
+```zig
+var connection: sftp.Connection = undefined;
+try connection.init(gpa, io, &reader, &writer, .{});
+defer connection.deinit(); // after every release
+
+// in each task:
+const client = try connection.acquire();
+defer connection.release(client);
+_ = try client.downloadFile("remote/file", &sink.writer, .{});
+```
+
+- It is a `Client` like any other, with streams, listings and trees. A file that
+  one has opened another may use. `release` closes no files.
+- A task of the connection reads all the time, also when nobody has asked for
+  anything. So **a time limit on the reader also ends a silent connection**,
+  unless a task asks for something now and then (`realpath(".")`). The two
+  ends of the stream are used at the same time.
+- A task that is canceled while it waits for an answer gets `ReadFailed`, one
+  that waits for its turn to write `WriteFailed`; the others go on. What was
+  asked and is not wanted any more is dropped when it comes, and files opened by
+  it are closed, at the latest when the client has been released and another one
+  writes.
+- When the connection breaks everybody gets an error, now and from then on;
+  `connection.err` has the reason.
+- Who writes slowly, or not at all, to a peer that takes nothing holds up the
+  others that want to write. The bound for that is a time limit on the writer.
+- `gpa` must be good for several threads. An `io` without tasks is
+  `error.ConcurrencyUnavailable` from `init`; use a `Client` then.
+
+**Over SSH** the channel has to be shared too, since a connection of `ssh` has
+one owner. `SharedChannelStream` is `ChannelStream` with a lock and a task that
+sends, for a client and for a server:
+
+```zig
+var stream: sftp.SharedChannelStream(ssh.connection.Session) = undefined;
+try stream.init(gpa, io, &channel, &read_buffer, &write_buffer);
+// `connection` over &stream.reader and &stream.writer, or serveParallel
+try stream.finish(); // when they are done: the channel is yours again
+```
+
+Until `finish` nobody else may use the channel or its transport, or only with
+`stream.gate`. `finish` fails when a packet could not be taken in or sent whole:
+then the SSH connection is lost with it. On a server the stream answers global
+requests with a refusal meanwhile (`refuse_global_requests` of `ServerConn`), so
+that a client's keepalive gets its answer; other events wait for `next`.
+
+A peer that stops in the middle of a packet or of a key re-exchange holds up
+everybody, `Connection.deinit` and a cancelation too, which wait for the rest of
+it so that the SSH connection stays good; the bound for that is a time limit on
+the transport's reader, as above.
 
 ## Names from the server are data
 
@@ -214,8 +293,7 @@ send. Set `length` when that matters.
 
 ## Not provided
 
-Sharing one client between threads, `copy-data` and `statvfs` of a served directory,
-later drafts of the protocol. SPEC.md has the reasons and the plans.
+`copy-data` and `statvfs` of a served directory, later drafts of the protocol. SPEC.md has the reasons and the plans.
 
 Provenance: clean-room from draft-ietf-secsh-filexfer-02 and section 4 of
 OpenSSH's `PROTOCOL`. [pkg/sftp](https://github.com/pkg/sftp) (BSD-2-Clause) is

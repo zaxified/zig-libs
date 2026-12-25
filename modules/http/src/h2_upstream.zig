@@ -126,6 +126,7 @@ pub const RequestParts = struct {
 /// for `backend` — e.g. establish a TLS connection offering `http.alpn_offer`
 /// and, when ALPN negotiated "h2", `Client.connectH2Over` the plaintext
 /// stream. The pool owns the returned session and closes it via `.close()`.
+/// Set its `end_transport`, or a call may wait on a connection whose write failed.
 pub const Dialer = struct {
     ctx: ?*anyopaque = null,
     dialFn: *const fn (ctx: ?*anyopaque, backend: Backend) Client.Error!*Client.H2Session,
@@ -257,9 +258,11 @@ pub const Pool = struct {
 
     /// Open a stream for `parts` on `backend`'s shared session (dialing it if
     /// cold or retired), send HEADERS + body under flow control, and return a
-    /// `Call` to collect with `complete`. Retries once on a fresh session if
+    /// `Call` to collect with `complete`. Returns only when all of it is written.
+    /// Retries once on a fresh session if
     /// the send hits a dead connection (safe: nothing of the response has been
-    /// read yet, and the in-memory body can be resent verbatim).
+    /// read yet, and the in-memory body can be resent verbatim), unless that was
+    /// this task's own cancelation.
     pub fn begin(p: *Pool, backend: Backend, parts: RequestParts) Error!Call {
         var shared = try p.acquireShared(backend);
         const sid = p.send(shared, parts) catch |err| retry: {
@@ -269,8 +272,10 @@ pub const Pool = struct {
             }
             // Retire the dead session and try exactly once more, fresh.
             const entry = p.entryFor(backend).?;
+            const canceled = err == error.WriteFailed and shared.hs.writeCanceled();
             p.retire(entry, shared);
             p.releaseShared(shared);
+            if (canceled) return error.Canceled;
             shared = try p.acquireShared(backend);
             break :retry p.send(shared, parts) catch |err2| {
                 p.releaseShared(shared);
@@ -329,8 +334,10 @@ pub const Pool = struct {
                 return err;
             }
             const entry = p.entryFor(backend).?;
+            const canceled = err == error.WriteFailed and shared.hs.writeCanceled();
             p.retire(entry, shared);
             p.releaseShared(shared);
+            if (canceled) return error.Canceled;
             shared = try p.acquireShared(backend);
             break :retry p.open(shared, parts) catch |err2| {
                 p.releaseShared(shared);
@@ -479,6 +486,7 @@ pub const Pool = struct {
             .scheme = parts.scheme,
             .authority = parts.authority,
             .headers = parts.headers,
+            .wait_sent = true,
         });
     }
 
@@ -496,6 +504,7 @@ pub const Pool = struct {
             .authority = parts.authority,
             .headers = parts.headers,
             .body = parts.body,
+            .wait_sent = true,
         });
     }
 
@@ -575,6 +584,7 @@ pub const Pool = struct {
         errdefer hs.close();
         const shared = p.gpa.create(Shared) catch return error.OutOfMemory;
         shared.* = .{ .hs = hs, .sync = .init(p.io()), .refs = 2 }; // entry ref + this caller's ref
+        shared.sync.write_failed = .{ .ctx = hs, .func = Client.H2Session.writeFailed };
         hs.session.share(&shared.sync);
         lockSpin(&p.mutex);
         entry.current = shared;

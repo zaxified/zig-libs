@@ -231,7 +231,7 @@ pub const Channel = struct {
     pub fn read(self: *Channel, buf: []u8) Error!usize {
         while (self.in.items.len == self.in_head) {
             if (self.gotEof()) return 0;
-            try self.conn.pumpOne();
+            try self.conn.pumpPacket();
         }
         const avail = self.in.items[self.in_head..];
         const n = @min(avail.len, buf.len);
@@ -286,7 +286,7 @@ pub const Channel = struct {
                 return error.ChannelClosed;
             if (self.state.remote_window == 0) {
                 try t.flush();
-                try self.conn.pumpOne();
+                try self.conn.pumpPacket();
                 continue;
             }
             const limit = @min(@min(self.state.remote_max_packet, connection.max_send_chunk), self.state.remote_window);
@@ -345,7 +345,7 @@ pub const Channel = struct {
         if (!want_reply) return true;
         while (self.reply == null) {
             if (self.state.got_close) return error.ChannelClosed;
-            try self.conn.pumpOne();
+            try self.conn.pumpPacket();
         }
         return self.reply.?;
     }
@@ -405,6 +405,14 @@ pub const ServerConn = struct {
     seq: u64 = 0,
     next_id: u32 = 0,
     disconnected: bool = false,
+    /// Answer every global request with REQUEST_FAILURE as it comes, instead
+    /// of keeping it for `next`. For an application that calls no `next` for
+    /// a while, because it serves one channel: a client that sends
+    /// `keepalive@openssh.com` hangs up when nobody answers, and what is kept
+    /// is bounded (`Options.max_pending_events`). Without effect while an
+    /// earlier global request still waits for its reply: replies carry no
+    /// number and go out in order (RFC 4254 §4).
+    refuse_global_requests: bool = false,
     global_reply: ?bool = null,
     /// Why the last `openChannel` failed.
     last_open_failure: ?OpenFailure = null,
@@ -445,7 +453,7 @@ pub const ServerConn = struct {
         try self.finishCurrent();
         while (self.queue_head == self.queue.items.len) {
             if (self.disconnected) return .disconnected;
-            self.pumpOne() catch |e| {
+            self.pumpPacket() catch |e| {
                 if (self.disconnected) continue;
                 return e;
             };
@@ -510,7 +518,7 @@ pub const ServerConn = struct {
             try self.t.sendPacket(w.buffered());
         }
         while (ch.opening) {
-            self.pumpOne() catch |e| {
+            self.pumpPacket() catch |e| {
                 // Never confirmed: no event can name it yet.
                 if (ch.opening) self.dropChannel(ch);
                 return e;
@@ -536,7 +544,7 @@ pub const ServerConn = struct {
         self.global_reply = null;
         try self.t.sendPacket(w.buffered());
         if (!want_reply) return true;
-        while (self.global_reply == null) try self.pumpOne();
+        while (self.global_reply == null) try self.pumpPacket();
         return self.global_reply.?;
     }
 
@@ -578,6 +586,13 @@ pub const ServerConn = struct {
         return null;
     }
 
+    /// A global request given out or queued waits for its reply.
+    fn owesGlobalReply(self: *const ServerConn) bool {
+        if (self.current) |q| if (!self.answered and q.ev == .global_request and q.ev.global_request.want_reply) return true;
+        for (self.queue.items[self.queue_head..]) |q| if (q.ev == .global_request and q.ev.global_request.want_reply) return true;
+        return false;
+    }
+
     /// Queue `ev`, which points into `buf` (handed over, freed with it).
     fn enqueue(self: *ServerConn, ev: Event, buf: []u8) Error!void {
         errdefer self.gpa.free(buf);
@@ -586,16 +601,19 @@ pub const ServerConn = struct {
         try self.queue.append(self.gpa, .{ .ev = ev, .seq = self.seq, .buf = buf });
     }
 
-    /// Read and apply one packet.
-    fn pumpOne(self: *ServerConn) Error!void {
+    /// Read and apply one packet, one of the transport's own included
+    /// (`Transport.recvSome`): data goes to its channel, events are queued for
+    /// `next`. The seam for a caller that shares the connection under a lock.
+    // secret-api-ok: channel layer; it reaches the Transport only through recvSome, which runs under record_burn (readPacket), and holds no key material itself.
+    pub fn pumpPacket(self: *ServerConn) Error!void {
         if (self.disconnected) return error.ChannelClosed;
-        const pkt = self.t.recvPacket(self.scratch) catch |e| {
+        const pkt = self.t.recvSome(self.scratch) catch |e| {
             if (hungUp(e)) {
                 self.disconnected = true;
                 return error.ChannelClosed;
             }
             return e;
-        };
+        } orelse return;
         return self.dispatch(pkt.payload);
     }
 
@@ -610,6 +628,10 @@ pub const ServerConn = struct {
             .SSH_MSG_GLOBAL_REQUEST => {
                 const kind = try c.string();
                 const want_reply = try c.boolean();
+                if (self.refuse_global_requests and !self.owesGlobalReply()) {
+                    if (want_reply) try self.sendGlobalReply(false, "");
+                    return;
+                }
                 const buf = try self.gpa.dupe(u8, payload);
                 try self.enqueue(.{ .global_request = .{
                     .conn = self,
@@ -1174,6 +1196,29 @@ test "serverconn: data beyond the granted window or the maximum packet size is r
     }
 }
 
+test "serverconn: pumpPacket comes back after one packet and puts data where read finds it" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try openSession(a, 1, 1000, 1000),
+        try msg(a, &.{ty(.SSH_MSG_IGNORE)}),
+        try msg(a, &.{ ty(.SSH_MSG_CHANNEL_DATA), .{ .u = 0 }, .{ .s = "abc" } }),
+        try msg(a, &.{ ty(.SSH_MSG_CHANNEL_EOF), .{ .u = 0 } }),
+    }, .{});
+    const ch = try (try h.conn.next()).new_channel.accept();
+    try h.conn.pumpPacket();
+    try testing.expectEqualStrings("", ch.buffered());
+    try h.conn.pumpPacket();
+    try testing.expectEqualStrings("abc", ch.buffered());
+    try testing.expect(!ch.gotEof());
+    try h.conn.pumpPacket();
+    try testing.expect(ch.gotEof());
+    var buf: [9]u8 = undefined;
+    try testing.expectEqualStrings("abc", buf[0..try ch.read(&buf)]);
+    try testing.expectError(error.ChannelClosed, h.conn.pumpPacket());
+}
+
 test "serverconn: the window is granted back as the application reads, one adjust per half window" {
     var h = harness();
     defer h.deinit();
@@ -1637,4 +1682,40 @@ test "serverconn: answering a request sent without want_reply puts nothing on th
     const before = (try h.sent()).len;
     try req.reply(true, "");
     try testing.expectEqual(before, (try h.sent()).len);
+}
+
+test "serverconn: refuse_global_requests answers while nobody calls next, and never before an earlier one" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try openSession(a, 1, 1000, 1000),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "keepalive@openssh.com" }, .{ .b = 1 } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "no-reply-wanted" }, .{ .b = 0 } }),
+        try msg(a, &.{ ty(.SSH_MSG_CHANNEL_DATA), .{ .u = 0 }, .{ .s = "abc" } }),
+        // Not refused, and not answered yet when the last one comes.
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "tcpip-forward" }, .{ .b = 1 } }),
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "keepalive@openssh.com" }, .{ .b = 1 } }),
+    }, .{});
+    const ch = try (try h.conn.next()).new_channel.accept();
+    var buf: [3]u8 = undefined;
+    h.conn.refuse_global_requests = true;
+    try testing.expectEqual(@as(usize, 3), try ch.read(&buf));
+    h.conn.refuse_global_requests = false;
+    const out = try h.sent();
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try expectMsg(a, out[1], &.{ty(.SSH_MSG_REQUEST_FAILURE)});
+    try h.conn.pumpPacket();
+    h.conn.refuse_global_requests = true;
+    try h.conn.pumpPacket();
+    try testing.expectEqual(@as(usize, 2), (try h.sent()).len);
+    const kinds = [_][]const u8{ "tcpip-forward", "keepalive@openssh.com" };
+    var i: usize = 0;
+    while (i < kinds.len) switch (try h.conn.next()) {
+        .global_request => |q| {
+            try testing.expectEqualStrings(kinds[i], q.kind);
+            i += 1;
+        },
+        else => {},
+    };
 }

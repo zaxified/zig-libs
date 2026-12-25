@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `serverconn.ServerConn.refuse_global_requests` (off by default) answers global requests with
+  REQUEST_FAILURE as they come, for an application that serves one channel and calls no `next` meanwhile: a client with
+  `ServerAliveInterval` no longer hangs up. `next` is as before while it is off.
+- **2026-12-25** — **ADDITIVE:** `connection.Session.pumpPacket` and `serverconn.ServerConn.pumpPacket` read one packet and come back, also when it was
+  the transport's own (`pumpOnce` and `next` read on then), over the new `transport.Transport.recvSome` and `hasPending`. For a caller that shares a
+  connection between tasks under a lock and must not hold it while nothing comes. The transport itself stays single-owner.
 - **2026-12-25** — **BEHAVIOURAL:** after a key re-exchange fails with `error.KexFailed` the transport is dead: `sendPacket`,
   `sendPacketUnflushed`, `recvPacket` (queued packets too), `rekey` and `sendUnimplemented` return `error.KexFailed`, and only
   `sendDisconnect` still writes; before, a caller that went on was served under the old keys. New field `transport.Transport.dead`.

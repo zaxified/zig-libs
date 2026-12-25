@@ -637,7 +637,34 @@ pub const RequestOptions = struct {
     /// (`error.BadUrl`). Only with `.options` (`error.InvalidHeader`). A
     /// redirect is returned, not followed: it has no resource to lead from.
     whole_server: bool = false,
+    /// When not empty, the connection is made to these addresses in place of a
+    /// lookup of the URL's host: for a caller that resolved the name itself, or
+    /// that pins addresses it has checked (SSRF, DNS rebinding). Borrowed until
+    /// the call returns.
+    ///
+    ///   * Tried in this order, one at a time, the next when a TCP connect
+    ///     fails; at most `max_addresses` (16), the rest are not looked at.
+    ///     `Options.connect_timeout_ms` bounds all of them together. A TLS
+    ///     handshake that fails does not go on to the next.
+    ///   * The port is the address's; 0 means the URL's.
+    ///   * `Host`, `:authority`, SNI, the certificate check and the pool key
+    ///     are the URL's, as without it.
+    ///   * The pool: the request takes an idle or shared (HTTP/2) connection
+    ///     only if that one was made by such a list and its peer is in this
+    ///     one. A request without `addresses` takes none made with them.
+    ///   * A redirect to the same origin, a retry and a redial use them; a
+    ///     redirect to another origin is looked up as ever (gate it with
+    ///     `redirect_filter`).
+    ///   * With a proxy for the URL (`Options.proxy`): `error.InvalidOptions`,
+    ///     nothing is sent; the proxy would do its own lookup.
+    ///   * With `Options.round_tripper`: it gets them
+    ///     (`RoundTripRequest.addresses`); one without
+    ///     `RoundTripper.takes_addresses` makes this `error.InvalidOptions`.
+    addresses: []const net.IpAddress = &.{},
 };
+
+/// How many of `RequestOptions.addresses` are tried.
+pub const max_addresses = 16;
 
 /// Who is told of interim responses (`RequestOptions.interim`).
 pub const Interim = struct {
@@ -890,6 +917,10 @@ pub const RoundTripper = struct {
     /// to `deinit` (make it with `Client.synthetic`). Called on the request's
     /// task, concurrently for concurrent requests: `ctx` must be thread-safe.
     round_trip: *const fn (ctx: ?*anyopaque, c: *Client, req: RoundTripRequest) Error!Response,
+    /// It connects to `RoundTripRequest.addresses` when that is not empty.
+    /// Without this, a request with `RequestOptions.addresses` is refused
+    /// (`error.InvalidOptions`) rather than sent wherever a lookup says.
+    takes_addresses: bool = false,
 };
 
 /// One hop as the round tripper sees it. Slices are borrowed for the call.
@@ -922,6 +953,10 @@ pub const RoundTripRequest = struct {
     upgrade: ?Upgrade = null,
     /// `RequestOptions.interim`. A round tripper that ignores it drops them.
     interim: ?Interim = null,
+    /// `RequestOptions.addresses` for this hop: empty on another origin than
+    /// the first, at most `max_addresses`. Only a round tripper with
+    /// `RoundTripper.takes_addresses` sees a non-empty one.
+    addresses: []const net.IpAddress = &.{},
 };
 
 /// What `Client.synthetic` builds a `Response` from.
@@ -1147,6 +1182,8 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.upgrade) |up| try up.check(method, &options);
+    if (options.addresses.len != 0 and !rt.takes_addresses) return error.InvalidOptions;
+    try c.checkAddresses(url, &options);
     var payload: Payload = try .init(&options);
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
@@ -1172,6 +1209,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .body_read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
             .upgrade = options.upgrade,
             .interim = options.interim,
+            .addresses = hopAddresses(&options, original_url, url),
         });
         errdefer res.deinit();
         if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
@@ -1382,6 +1420,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.upgrade) |up| try up.check(method, &options);
+    try c.checkAddresses(url, &options);
     var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11): the caller's OWN destination is gated
     // too, not just a redirect target — before this, `redirect_filter`
@@ -1414,12 +1453,13 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
         const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
+        const to = hopAddresses(&options, original_url, url);
 
         var reused = false;
         var conn = if (options.upgrade != null)
-            try c.acquireUpgradable(url, &reused, deadline, true)
+            try c.acquireUpgradable(url, &reused, deadline, true, to)
         else
-            try c.acquireConn(url, &reused, deadline, h1_only);
+            try c.acquireConn(url, &reused, deadline, h1_only, to);
         // `owned` guards the errdefer below across the two places later in
         // this same iteration that explicitly `conn.destroy()` and then may
         // still return an error (the stale-connection retry's redial, and
@@ -1461,9 +1501,9 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             conn.destroy();
             owned = false;
             conn = if (options.upgrade != null)
-                try c.acquireUpgradable(url, &reused, deadline, false)
+                try c.acquireUpgradable(url, &reused, deadline, false, to)
             else
-                try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
+                try c.checkoutConn(url, &reused, deadline, false, h1_only, to, dialConn);
             owned = true;
             conn.interim = options.interim;
             break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
@@ -1520,6 +1560,46 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     }
 }
 
+/// `RequestOptions.addresses`, cut to `max_addresses`.
+fn firstAddresses(options: *const RequestOptions) []const net.IpAddress {
+    return options.addresses[0..@min(options.addresses.len, max_addresses)];
+}
+
+/// The addresses of the hop to `url`: those of the request while it stays on
+/// the first URL's origin.
+fn hopAddresses(options: *const RequestOptions, first: http.Url, url: http.Url) []const net.IpAddress {
+    return if (crossOrigin(first, url)) &.{} else firstAddresses(options);
+}
+
+/// `RequestOptions.addresses` and a proxy exclude each other. The proxy choice
+/// is the origin's, so judging the first URL covers every hop that takes them.
+fn checkAddresses(c: *Client, url: http.Url, options: *const RequestOptions) Error!void {
+    if (options.addresses.len != 0 and try c.proxyFor(url) != null) return error.InvalidOptions;
+}
+
+/// `a` as dialed for a URL with `port` (0 in `a` means that one).
+fn dialAddress(a: net.IpAddress, port: u16) net.IpAddress {
+    var out = a;
+    if (out.getPort() == 0) out.setPort(port);
+    return out;
+}
+
+/// Whether a pooled connection made to `peer` (null: by a lookup of the name,
+/// or through a proxy) may serve a request with the address list `to`. With a
+/// list, the peer has to be in it; without one, the connection must not have
+/// been made by one.
+fn peerAllowed(peer: ?net.IpAddress, to: []const net.IpAddress, port: u16) bool {
+    const p = peer orelse return to.len == 0;
+    for (to) |a| {
+        const d = dialAddress(a, port);
+        if (!p.eql(&d)) continue;
+        // `eql` leaves the zone out; fe80::1 on two links is two hosts.
+        if (p == .ip6 and p.ip6.interface.index != d.ip6.interface.index) continue;
+        return true;
+    }
+    return false;
+}
+
 /// A redirect hop from `https://` to `http://` the caller did not allow
 /// (`RequestOptions.allow_https_to_http_redirect`). `requestPlain` never
 /// needs it: it refuses `https://` on every hop already.
@@ -1562,6 +1642,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
     if (options.upgrade) |up| try up.check(method, &options);
+    try c.checkAddresses(url, &options);
     var payload: Payload = try .init(&options);
     // A1 G5 (extended 2026-09-11) — see `requestInner`'s identical gate.
     if (options.redirect_filter) |f| {
@@ -1580,9 +1661,10 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
         const strip_sensitive = crossOrigin(original_url, url);
         const plan = payload.plan();
         const ask_gzip = options.upgrade == null and c.requestsGzip(current_method, options.headers);
+        const to = hopAddresses(&options, original_url, url);
 
         var reused = false;
-        var conn = try c.acquireConnPlain(url, &reused, deadline);
+        var conn = try c.acquireConnPlain(url, &reused, deadline, to);
         // `owned` guards the errdefer below across the two places later in
         // this same iteration that explicitly `conn.destroy()` and then may
         // still return an error (the stale-connection retry's redial, and
@@ -1601,7 +1683,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             try c.checkDeadline(deadline);
             conn.destroy();
             owned = false;
-            conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
+            conn = try c.checkoutConn(url, &reused, deadline, false, false, to, dialPlain);
             owned = true;
             conn.interim = options.interim;
             break :retry try c.sendAndReadHead(conn, current_method, options.method_token, url, options.headers, plan, &payload, strip_sensitive, ask_gzip, options.upgrade);
@@ -2289,6 +2371,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     var url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    try c.checkAddresses(url, &options);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
@@ -2301,7 +2384,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     const deadline = c.totalDeadline();
     const h1_only = needsHttp1(options.headers);
     var reused = false;
-    var conn = try c.acquireConn(url, &reused, deadline, h1_only);
+    var conn = try c.acquireConn(url, &reused, deadline, h1_only, firstAddresses(&options));
     // See `requestInner`/`requestInnerPlain`'s `owned` doc comment: a bare
     // `errdefer conn.destroy()` would double-free if the redial below fails
     // (reproduced by the `requestInner` regression test — this site has the
@@ -2330,7 +2413,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         if (!reused or !isStaleConnError(mapped)) return mapped;
         conn.destroy();
         owned = false;
-        conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, dialConn);
+        conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, firstAddresses(&options), dialConn);
         owned = true;
         conn.interim = options.interim;
         c.writeUploadHead(conn, method, options.method_token, url, options.headers, plan, ask_gzip) catch |e|
@@ -2377,6 +2460,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    try c.checkAddresses(url, &options);
     if (options.redirect_filter) |rf| {
         if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
     }
@@ -2386,7 +2470,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
 
     const deadline = c.totalDeadline();
     var reused = false;
-    var conn = try c.acquireConnPlain(url, &reused, deadline);
+    var conn = try c.acquireConnPlain(url, &reused, deadline, firstAddresses(&options));
     // See `requestInnerPlain`'s `owned` doc comment: a bare
     // `errdefer conn.destroy()` would double-free if the redial below fails.
     var owned = true;
@@ -2401,7 +2485,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         if (!reused or !isStaleConnError(mapped)) return mapped;
         conn.destroy();
         owned = false;
-        conn = try c.checkoutConn(url, &reused, deadline, false, false, dialPlain);
+        conn = try c.checkoutConn(url, &reused, deadline, false, false, firstAddresses(&options), dialPlain);
         owned = true;
         conn.interim = options.interim;
         writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, options.method_token, url, options.headers, c.options.user_agent, plan, false, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
@@ -2593,6 +2677,12 @@ pub const H2Session = struct {
     owned: ?Owned,
     session: h2_client.Session,
     authority: []u8,
+    /// For a session over a caller-provided stream that several tasks share, as
+    /// those of an `h2_upstream.Pool`: ends that stream, so that a read of it
+    /// returns (`h2_client.Session.Sync.write_failed`, which also says when it is
+    /// called). Without it the task that reads hears of a write that failed only
+    /// when the server sends or closes.
+    end_transport: ?h2_client.Session.Sync.Hook = null,
 
     const Owned = struct {
         client: *Client,
@@ -2642,6 +2732,21 @@ pub const H2Session = struct {
         var opts = options;
         if (opts.authority == null) opts.authority = hs.authority;
         return hs.session.openStream(method, path, opts);
+    }
+
+    /// The `Sync.write_failed` of a shared session: `hs` is the context.
+    pub fn writeFailed(ctx: *anyopaque) void {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        if (hs.owned) |*o| {
+            o.stream.shutdown(o.client.io, .both) catch {};
+        } else if (hs.end_transport) |h| h.func(h.ctx);
+    }
+
+    /// Whether the write that failed did so for its task's cancelation. Known
+    /// for a socket of ours only.
+    pub fn writeCanceled(hs: *const H2Session) bool {
+        const o = if (hs.owned) |*o| o else return false;
+        return if (o.sw.err) |e| e == error.Canceled else false;
     }
 
     /// Graceful GOAWAY (best effort), close the socket when this client
@@ -2824,6 +2929,9 @@ const Conn = struct {
     /// read back when a completed response decides whether to return the
     /// connection to the pool (`Pool.release`'s key).
     origin: Origin,
+    /// The address of `RequestOptions.addresses` this connection was made to;
+    /// null when it was not made from such a list (`peerAllowed`).
+    peer: ?net.IpAddress = null,
     /// Whether the last response read on this connection left it eligible
     /// for reuse (no `Connection: close`, not an HTTP/1.0 response without
     /// explicit `keep-alive`, not a `101` upgrade) — set by `setupBody`.
@@ -3246,6 +3354,7 @@ const h2glue = struct {
         h.session.share(&h.sync);
         h.sync.read_canceled = .{ .ctx = conn, .func = readCanceled };
         h.sync.read_arm = .{ .ctx = conn, .func = armRead };
+        h.sync.write_failed = .{ .ctx = conn, .func = endTransport };
         conn.h2 = h;
     }
 
@@ -3255,6 +3364,12 @@ const h2glue = struct {
     fn armRead(ctx: *anyopaque) void {
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         if (conn.sr_vtable == null) conn.armBodyTimeout(0);
+    }
+
+    /// A write failed: whoever reads the socket for all hears of it now.
+    fn endTransport(ctx: *anyopaque) void {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        conn.stream.shutdown(conn.client.io, .both) catch {};
     }
 
     /// Give the exchange's stream its stall limit.
@@ -3482,6 +3597,9 @@ const h2glue = struct {
             .authority = head.authority,
             .headers = head.fields,
             .interim = conn.interim != null,
+            // Nothing of the body is taken yet: a head that never left is made
+            // again (`requestStreaming`), later that is no longer possible.
+            .wait_sent = true,
         }) catch |err| return fail(st, err);
     }
 
@@ -3897,9 +4015,9 @@ const Pool = struct {
     /// (an ordinary checkout); without it (a stale-connection retry, which
     /// wants a fresh dial) an idle one at the cap is evicted instead, so
     /// the retry never waits on a connection only it could have used.
-    fn checkout(p: *Pool, scheme: http.Url.Scheme, host: []const u8, port: u16, now_ms: i64, take_idle: bool, h1_only: bool) error{OutOfMemory}!Checkout {
+    fn checkout(p: *Pool, scheme: http.Url.Scheme, host: []const u8, port: u16, now_ms: i64, take_idle: bool, h1_only: bool, to: []const net.IpAddress) error{OutOfMemory}!Checkout {
         if (take_idle and p.options.enabled) {
-            if (p.acquire(scheme, host, port, now_ms, h1_only)) |conn| return .{ .idle = conn };
+            if (p.acquire(scheme, host, port, now_ms, h1_only, to)) |conn| return .{ .idle = conn };
         }
         const cap = p.options.max_conns_per_host;
         if (cap == 0) return .{ .dial = null };
@@ -3931,8 +4049,9 @@ const Pool = struct {
         }
         if (oldest) |idx| {
             const conn = p.idle.orderedRemove(idx).conn;
-            // An h2 connection is no use to a request that needs HTTP/1.1.
-            if (take_idle and !(h1_only and conn.h2 != null)) return .{ .idle = conn };
+            // An h2 connection is no use to a request that needs HTTP/1.1,
+            // and one made to another address none to this request.
+            if (take_idle and !(h1_only and conn.h2 != null) and peerAllowed(conn.peer, to, port)) return .{ .idle = conn };
             conn.holds_slot = false;
             return .{ .dial = conn };
         }
@@ -3975,7 +4094,7 @@ const Pool = struct {
     /// idle connections match the key, the most recently released one wins
     /// (keeps the warmest socket in play; older same-key idle connections
     /// simply age out via the timeout or a later cap eviction).
-    fn acquire(p: *Pool, scheme: http.Url.Scheme, host: []const u8, port: u16, now_ms: i64, h1_only: bool) ?*Conn {
+    fn acquire(p: *Pool, scheme: http.Url.Scheme, host: []const u8, port: u16, now_ms: i64, h1_only: bool, to: []const net.IpAddress) ?*Conn {
         var reap_buf: [max_reap_batch]*Conn = undefined;
         var reap_n: usize = 0;
         var found: ?*Conn = null;
@@ -3995,6 +4114,7 @@ const Pool = struct {
             var match_idx: ?usize = null;
             for (p.idle.items, 0..) |it, idx| {
                 if (h1_only and it.conn.h2 != null) continue;
+                if (!peerAllowed(it.conn.peer, to, port)) continue;
                 // An h2 connection that takes no new stream (dead, GOAWAY,
                 // at the server's limit) is passed by: the caller dials.
                 if (it.conn.h2) |h| if (!h2Accepts(h)) continue;
@@ -4109,14 +4229,14 @@ fn lockSpin(m: *std.atomic.Mutex) void {
 /// whether a subsequent write/read failure is eligible for the transparent
 /// one-shot retry (see `request`'s doc comment on that retry's safety
 /// boundary).
-fn acquireConn(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, h1_only: bool) Error!*Conn {
-    return c.checkoutConn(url, reused, deadline, true, h1_only, dialConn);
+fn acquireConn(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+    return c.checkoutConn(url, reused, deadline, true, h1_only, to, dialConn);
 }
 
 /// `acquireConn` for a request with `RequestOptions.upgrade`: an h2 connection
 /// (an exchange on it) whose server takes an extended CONNECT, else an HTTP/1.1
 /// one. `take_idle` as `checkoutConn` has it.
-fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, take_idle: bool) Error!*Conn {
+fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, take_idle: bool, to: []const net.IpAddress) Error!*Conn {
     const until = until: {
         const connecting = c.connectDeadline() orelse break :until deadline;
         const whole = deadline orelse break :until connecting;
@@ -4124,7 +4244,7 @@ fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io
     };
     var idle = take_idle;
     while (true) {
-        const conn = try c.checkoutConn(url, reused, deadline, idle, false, dialConn);
+        const conn = try c.checkoutConn(url, reused, deadline, idle, false, to, dialConn);
         if (conn.h2 == null) return conn;
         const offered = c.options.http2.?.vt.offers_connect(conn, until) catch |err| {
             conn.destroy();
@@ -4136,7 +4256,7 @@ fn acquireUpgradable(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io
         if (offered) return conn;
         // No stream was opened: the connection stays as it was.
         c.retire(conn);
-        return c.checkoutConn(url, reused, deadline, take_idle, true, dialConn);
+        return c.checkoutConn(url, reused, deadline, take_idle, true, to, dialConn);
     }
 }
 
@@ -4154,11 +4274,12 @@ fn checkoutConn(
     deadline: ?std.Io.Clock.Timestamp,
     take_idle: bool,
     h1_only: bool,
-    comptime dial: fn (*Client, http.Url, bool) Error!*Conn,
+    to: []const net.IpAddress,
+    comptime dial: fn (*Client, http.Url, bool, []const net.IpAddress) Error!*Conn,
 ) Error!*Conn {
     const p = &c.pool;
     while (true) {
-        switch (try p.checkout(url.scheme, url.host, url.port, c.nowMs(), take_idle, h1_only)) {
+        switch (try p.checkout(url.scheme, url.host, url.port, c.nowMs(), take_idle, h1_only, to)) {
             .idle => |conn| {
                 if (conn.h2 != null) {
                     // A shared h2 connection, still in the pool and pinned
@@ -4185,7 +4306,7 @@ fn checkoutConn(
                 if (evicted) |e| e.destroy();
                 reused.* = false;
                 const counted = p.options.max_conns_per_host != 0;
-                const conn = dial(c, url, h1_only) catch |err| {
+                const conn = dial(c, url, h1_only, to) catch |err| {
                     if (counted) {
                         var o: Origin = undefined;
                         o.set(url.scheme, url.port, url.host);
@@ -4246,9 +4367,9 @@ fn h2Exchange(c: *Client, phys: *Conn) Error!?*Conn {
 /// `dialPlain` (this path) or by `dialConn`'s dispatch (the TLS-capable
 /// path, which also plaintext-dials `.http` origins) — either way a
 /// plaintext connection, safe to hand back here.
-fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp) Error!*Conn {
+fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.Clock.Timestamp, to: []const net.IpAddress) Error!*Conn {
     if (url.scheme != .http) return error.UnsupportedScheme;
-    return c.checkoutConn(url, reused, deadline, true, false, dialPlain);
+    return c.checkoutConn(url, reused, deadline, true, false, to, dialPlain);
 }
 
 /// The body the current hop carries (`RequestOptions.body` / `body_stream`).
@@ -4423,9 +4544,9 @@ fn nowMs(c: *Client) i64 {
 /// `requestPlain`/`requestStreamingPlain`/`putFilePlain` do NOT call this —
 /// see `dialPlain`'s doc comment for the reachability argument.
 /// `h1_only` (`needsHttp1`): offer no h2 by ALPN.
-fn dialConn(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
-    if (url.scheme == .https) return c.dialTls(url, h1_only);
-    return c.dialPlain(url, h1_only);
+fn dialConn(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+    if (url.scheme == .https) return c.dialTls(url, h1_only, to);
+    return c.dialPlain(url, h1_only, to);
 }
 
 /// Dial a fresh plaintext (`http://`) connection: allocate the buffer slab,
@@ -4446,7 +4567,7 @@ fn dialConn(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
 /// TLS-side decl at all drops the reference. Mirrors `dialTls` structurally;
 /// keep the two in sync by hand if the shared parts (buffer accounting,
 /// `Conn` init, dial bookkeeping) change.
-fn dialPlain(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
+fn dialPlain(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
     _ = h1_only; // plaintext is always HTTP/1.1 (h2c is `connectH2c`)
     const o = &c.options;
     const io = c.io;
@@ -4468,7 +4589,9 @@ fn dialPlain(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
     const body_buf = slab[off..][0..body_scratch_len];
 
     const proxy = try c.proxyFor(url);
-    const stream = try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
+    // A list and a proxy never come together (`checkAddresses`).
+    var peer: ?net.IpAddress = null;
+    const stream = if (to.len != 0) try c.connectAddresses(to, url.port, &peer) else try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
     errdefer stream.close(io);
     _ = c.dial_count.fetchAdd(1, .monotonic);
 
@@ -4485,6 +4608,7 @@ fn dialPlain(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
         .origin = undefined,
         .keep_alive_eligible = false,
         .forward_proxy = proxy,
+        .peer = peer,
     };
     // Keyed by the origin even when it goes through a proxy: the proxy
     // choice is a pure function of the URL and the client's fixed options,
@@ -4551,7 +4675,7 @@ fn writeProxyAuthorization(w: *std.Io.Writer, ep: client_proxy.Endpoint) std.Io.
 /// Never called except through `dialConn`'s dispatch — see that decl and
 /// `dialPlain`'s doc comment for why that indirection matters for the
 /// plaintext-only entry points.
-fn dialTls(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
+fn dialTls(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
     const o = &c.options;
     const io = c.io;
     if (o.tls.verify == .strict) try c.ensureCaBundle();
@@ -4585,7 +4709,9 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
     const body_buf = slab[off..][0..body_scratch_len];
 
     const proxy = try c.proxyFor(url);
-    const stream = try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
+    // A list and a proxy never come together (`checkAddresses`).
+    var peer: ?net.IpAddress = null;
+    const stream = if (to.len != 0) try c.connectAddresses(to, url.port, &peer) else try c.connectStream(if (proxy) |ep| proxyUrl(ep) else url);
     errdefer stream.close(io);
     _ = c.dial_count.fetchAdd(1, .monotonic);
 
@@ -4601,6 +4727,7 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
         .body = .unset,
         .origin = undefined,
         .keep_alive_eligible = false,
+        .peer = peer,
     };
     conn.origin.set(url.scheme, url.port, url.host);
     // The stream reader/writer (and the TLS client pointing at them) must be
@@ -4681,6 +4808,31 @@ fn connectStream(c: *Client, url: http.Url) Error!net.Stream {
         error.ConcurrencyUnavailable => c.connectStreamBlocking(url),
         else => |e| e,
     };
+}
+
+/// `connectStream` for `RequestOptions.addresses`: the same bound over all of
+/// them. `peer` gets the address that answered.
+fn connectAddresses(c: *Client, to: []const net.IpAddress, port: u16, peer: *?net.IpAddress) Error!net.Stream {
+    const deadline = c.connectDeadline() orelse return c.connectAddressesBlocking(to, port, peer);
+    return runBounded(c.io, c.options.inline_blocking, deadline, connectAddressesBlocking, .{ c, to, port, peer }) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => c.connectAddressesBlocking(to, port, peer),
+        else => |e| e,
+    };
+}
+
+fn connectAddressesBlocking(c: *Client, to: []const net.IpAddress, port: u16, peer: *?net.IpAddress) Error!net.Stream {
+    var last: Error = error.ConnectFailed;
+    for (to) |a| {
+        const d = dialAddress(a, port);
+        if (d.connect(c.io, .{ .mode = .stream, .timeout = .none })) |stream| {
+            peer.* = d;
+            return stream;
+        } else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => last = mapConnectError(err),
+        }
+    }
+    return last;
 }
 
 fn connectStreamBlocking(c: *Client, url: http.Url) Error!net.Stream {
@@ -7997,9 +8149,9 @@ test "pool: max_idle_per_host and max_idle_total cap eviction (oldest first)" {
     {
         var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_idle_per_host = 2, .max_idle_total = 100 } });
         defer client.deinit();
-        const c0 = try client.dialConn(url, false);
-        const c1 = try client.dialConn(url, false);
-        const c2 = try client.dialConn(url, false);
+        const c0 = try client.dialConn(url, false, &.{});
+        const c1 = try client.dialConn(url, false, &.{});
+        const c2 = try client.dialConn(url, false, &.{});
         client.pool.release(c0, 100);
         client.pool.release(c1, 200);
         try testing.expectEqual(@as(usize, 2), client.poolIdleCount());
@@ -8011,9 +8163,9 @@ test "pool: max_idle_per_host and max_idle_total cap eviction (oldest first)" {
     {
         var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_idle_per_host = 100, .max_idle_total = 2 } });
         defer client.deinit();
-        const c0 = try client.dialConn(url, false);
-        const c1 = try client.dialConn(url, false);
-        const c2 = try client.dialConn(url, false);
+        const c0 = try client.dialConn(url, false, &.{});
+        const c1 = try client.dialConn(url, false, &.{});
+        const c2 = try client.dialConn(url, false, &.{});
         client.pool.release(c0, 100);
         client.pool.release(c1, 200);
         try testing.expectEqual(@as(usize, 2), client.poolIdleCount());
@@ -8039,7 +8191,7 @@ test "pool: idle_timeout_ms reaping via sweep" {
     var client = Client.init(io, testing.allocator, .{ .pool = .{ .idle_timeout_ms = 100 } });
     defer client.deinit();
 
-    const conn = try client.dialConn(url, false);
+    const conn = try client.dialConn(url, false, &.{});
     client.pool.release(conn, 0); // idle_since_ms = 0
     try testing.expectEqual(@as(usize, 1), client.poolIdleCount());
 
@@ -8079,12 +8231,12 @@ test "pool: concurrent acquire/release from many threads is leak-free and race-f
             // `acquire` — so there is never a concurrent touch of the same
             // `*Conn` from two threads; only the pool's own bookkeeping is
             // contended, which is exactly what this test exercises.
-            var conn = c.dialConn(u, false) catch return;
+            var conn = c.dialConn(u, false, &.{}) catch return;
             var now: i64 = @intCast(tid * 1_000_000);
             for (0..iters) |_| {
                 c.pool.release(conn, now);
                 now += 1;
-                conn = c.pool.acquire(u.scheme, u.host, u.port, now, false) orelse (c.dialConn(u, false) catch return);
+                conn = c.pool.acquire(u.scheme, u.host, u.port, now, false, &.{}) orelse (c.dialConn(u, false, &.{}) catch return);
             }
             conn.destroy();
         }
@@ -8125,26 +8277,26 @@ test "max_conns_per_host: at the cap a checkout waits, takes a pooled connection
     var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_conns_per_host = 2 } });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(url, &reused, null, false);
-    const b = try client.acquireConn(url, &reused, null, false);
+    const a = try client.acquireConn(url, &reused, null, false, &.{});
+    const b = try client.acquireConn(url, &reused, null, false, &.{});
     try testing.expect(a.holds_slot and b.holds_slot);
     try testing.expectEqual(@as(usize, 2), client.dialCount());
 
     // Third: nothing idle, no slot — the budget runs out, nothing dialed.
-    try testing.expectError(error.Timeout, client.acquireConn(url, &reused, deadlineIn(io, 30), false));
+    try testing.expectError(error.Timeout, client.acquireConn(url, &reused, deadlineIn(io, 30), false, &.{}));
     try testing.expectEqual(@as(usize, 2), client.dialCount());
     try testing.expectEqual(@as(u32, 0), client.pool.waiters.load(.monotonic));
 
     // A connection back in the pool is the third request's.
     client.pool.release(a, client.nowMs());
-    const c = try client.acquireConn(url, &reused, deadlineIn(io, 1000), false);
+    const c = try client.acquireConn(url, &reused, deadlineIn(io, 1000), false, &.{});
     try testing.expect(reused and c == a);
     try testing.expectEqual(@as(usize, 2), client.dialCount());
 
     // Another origin (port) has its own cap.
     var listener2, const other = try capTestListener(io);
     defer listener2.deinit(io);
-    const d = try client.acquireConn(other, &reused, deadlineIn(io, 1000), false);
+    const d = try client.acquireConn(other, &reused, deadlineIn(io, 1000), false, &.{});
     d.destroy();
 
     b.destroy();
@@ -8162,14 +8314,14 @@ test "max_conns_per_host: a parked waiter dials when a connection closes" {
     var client = Client.init(io, testing.allocator, .{ .pool = .{ .enabled = false, .max_conns_per_host = 1 } });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(url, &reused, null, false);
+    const a = try client.acquireConn(url, &reused, null, false, &.{});
 
     const Waiter = struct {
         got: ?*Conn = null,
         err: ?Error = null,
         fn run(w: *@This(), cl: *Client, u: http.Url) void {
             var r = false;
-            w.got = cl.acquireConn(u, &r, null, false) catch |e| {
+            w.got = cl.acquireConn(u, &r, null, false, &.{}) catch |e| {
                 w.err = e;
                 return;
             };
@@ -8202,16 +8354,16 @@ test "max_conns_per_host: a fresh redial at the cap evicts the origin's idle con
     var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_conns_per_host = 2 } });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(url, &reused, null, false);
-    const b = try client.acquireConn(url, &reused, null, false);
+    const a = try client.acquireConn(url, &reused, null, false, &.{});
+    const b = try client.acquireConn(url, &reused, null, false, &.{});
     client.pool.release(b, client.nowMs());
     // `a` went stale: the retry destroys it and wants a FRESH dial; even
     // with `b` idle that must not wait (and must not hand `b` out).
     a.destroy();
-    const a2 = try client.checkoutConn(url, &reused, deadlineIn(io, 1000), false, false, dialConn);
+    const a2 = try client.checkoutConn(url, &reused, deadlineIn(io, 1000), false, false, &.{}, dialConn);
     try testing.expect(!reused and a2 != b);
     // Now at the cap with `b` idle: the fresh dial takes over its slot.
-    const c = try client.checkoutConn(url, &reused, deadlineIn(io, 1000), false, false, dialConn);
+    const c = try client.checkoutConn(url, &reused, deadlineIn(io, 1000), false, false, &.{}, dialConn);
     try testing.expect(!reused);
     try testing.expectEqual(@as(usize, 0), client.poolIdleCount());
     try testing.expectEqual(@as(usize, 4), client.dialCount());
@@ -8232,7 +8384,7 @@ test "max_conns_per_host: a failed dial gives its slot back" {
     var client = Client.init(io, testing.allocator, .{ .pool = .{ .max_conns_per_host = 1 } });
     defer client.deinit();
     var reused = false;
-    for (0..3) |_| try testing.expectError(error.ConnectFailed, client.acquireConn(url, &reused, deadlineIn(io, 1000), false));
+    for (0..3) |_| try testing.expectError(error.ConnectFailed, client.acquireConn(url, &reused, deadlineIn(io, 1000), false, &.{}));
     try testing.expectEqual(@as(usize, 0), client.pool.slots.items.len);
 }
 
@@ -9423,7 +9575,7 @@ fn fuzzGunzip(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 /// in the pool.
 fn primeH2c(client: *Client, url_text: []const u8) !void {
     const url = try http.Url.parse(url_text);
-    const conn = try client.dialPlain(url, false);
+    const conn = try client.dialPlain(url, false, &.{});
     errdefer conn.destroy();
     try h2glue.start(conn);
     client.pool.release(conn, client.nowMs());
@@ -9853,7 +10005,7 @@ test "http2: at max_conns_per_host, a request that needs HTTP/1.1 evicts the idl
     // The origin's one slot: an h2 connection, idle in the pool.
     const url = try http.Url.parse(lb.url("/"));
     var reused = false;
-    const conn = try client.checkoutConn(url, &reused, null, true, false, dialPlain);
+    const conn = try client.checkoutConn(url, &reused, null, true, false, &.{}, dialPlain);
     try h2glue.start(conn);
     client.pool.release(conn, client.nowMs());
 
@@ -9879,7 +10031,7 @@ test "http2: a session that saw GOAWAY or broke is not reused" {
     defer client.deinit();
     const url = try http.Url.parse(lb.url("/"));
     for (0..3) |case| {
-        const conn = try client.dialPlain(url, false);
+        const conn = try client.dialPlain(url, false, &.{});
         defer conn.destroy();
         try h2glue.start(conn);
         const s = &conn.h2.?.session;
@@ -10467,15 +10619,15 @@ test "pool.checkout: at the cap without take_idle, the oldest idle connection OF
     var client = poolWaveClient(io, .{ .max_conns_per_host = 2 });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(ua, &reused, null, false);
-    const b = try client.acquireConn(ua, &reused, null, false);
-    const x = try client.acquireConn(ub, &reused, null, false);
+    const a = try client.acquireConn(ua, &reused, null, false, &.{});
+    const b = try client.acquireConn(ua, &reused, null, false, &.{});
+    const x = try client.acquireConn(ub, &reused, null, false, &.{});
     // `x` (another origin) is the oldest idle connection of all.
     client.pool.release(x, 50);
     client.pool.release(a, 100);
     client.pool.release(b, 200);
 
-    const r = try client.pool.checkout(.http, ua.host, ua.port, 300, false, false);
+    const r = try client.pool.checkout(.http, ua.host, ua.port, 300, false, false, &.{});
     try testing.expect(r == .dial);
     try testing.expect(r.dial.? == a); // not `x`, not `b`
     try testing.expect(!a.holds_slot);
@@ -10495,11 +10647,11 @@ test "pool.checkout: idle connections with the same age are evicted first-in fir
     var client = poolWaveClient(io, .{ .max_conns_per_host = 2 });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(ua, &reused, null, false);
-    const b = try client.acquireConn(ua, &reused, null, false);
+    const a = try client.acquireConn(ua, &reused, null, false, &.{});
+    const b = try client.acquireConn(ua, &reused, null, false, &.{});
     client.pool.release(a, 100);
     client.pool.release(b, 100);
-    const r = try client.pool.checkout(.http, ua.host, ua.port, 300, false, false);
+    const r = try client.pool.checkout(.http, ua.host, ua.port, 300, false, false, &.{});
     try testing.expect(r == .dial and r.dial.? == a);
     a.destroy();
 }
@@ -10516,12 +10668,12 @@ test "pool.checkout: with take_idle at the cap an idle HTTP/1.1 connection is ha
     var client = poolWaveClient(io, .{ .enabled = false, .max_conns_per_host = 1 });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(ua, &reused, null, true);
+    const a = try client.acquireConn(ua, &reused, null, true, &.{});
     client.pool.release(a, 100);
-    const r = try client.pool.checkout(.http, ua.host, ua.port, 200, true, true);
+    const r = try client.pool.checkout(.http, ua.host, ua.port, 200, true, true, &.{});
     try testing.expect(r == .idle and r.idle == a);
     client.pool.release(a, 100);
-    const r2 = try client.pool.checkout(.http, ua.host, ua.port, 200, false, true);
+    const r2 = try client.pool.checkout(.http, ua.host, ua.port, 200, false, true, &.{});
     try testing.expect(r2 == .dial and r2.dial.? == a);
     a.destroy();
 }
@@ -10538,8 +10690,8 @@ test "pool.freeSlot: gives back the slot of the connection's own origin" {
     var client = poolWaveClient(io, .{ .max_conns_per_host = 2 });
     defer client.deinit();
     var reused = false;
-    const a = try client.acquireConn(ua, &reused, null, false);
-    const b = try client.acquireConn(ub, &reused, null, false);
+    const a = try client.acquireConn(ua, &reused, null, false, &.{});
+    const b = try client.acquireConn(ub, &reused, null, false, &.{});
     try testing.expectEqual(@as(usize, 2), client.pool.slots.items.len);
     b.destroy(); // origin 2's slot goes, origin 1's stays
     try testing.expectEqual(@as(usize, 1), client.pool.slots.items.len);
@@ -10560,16 +10712,16 @@ test "pool.acquire: reaps idle connections past idle_timeout_ms of every origin,
 
     var client = poolWaveClient(io, .{ .idle_timeout_ms = 100, .max_idle_per_host = 10, .max_idle_total = 10 });
     defer client.deinit();
-    const c1 = try client.dialConn(ua, false);
-    const c2 = try client.dialConn(ua, false);
-    const c3 = try client.dialConn(ub, false);
-    const c4 = try client.dialConn(ub, false);
+    const c1 = try client.dialConn(ua, false, &.{});
+    const c2 = try client.dialConn(ua, false, &.{});
+    const c3 = try client.dialConn(ub, false, &.{});
+    const c4 = try client.dialConn(ub, false, &.{});
     client.pool.release(c1, 0); // age 1050: stale
     client.pool.release(c2, 1000); // age 50: fresh
     client.pool.release(c3, 0); // stale, another origin
     client.pool.release(c4, 950); // age 100: exactly the limit, not stale
 
-    const got = client.pool.acquire(.http, ua.host, ua.port, 1050, false);
+    const got = client.pool.acquire(.http, ua.host, ua.port, 1050, false, &.{});
     try testing.expect(got != null and got.? == c2);
     try testing.expectEqual(@as(usize, 1), client.pool.idle.items.len);
     try testing.expect(client.pool.idle.items[0].conn == c4);
@@ -10585,7 +10737,7 @@ test "pool.sweep: a connection exactly idle_timeout_ms old stays, one millisecon
 
     var client = poolWaveClient(io, .{ .idle_timeout_ms = 100 });
     defer client.deinit();
-    client.pool.release(try client.dialConn(ua, false), 0);
+    client.pool.release(try client.dialConn(ua, false, &.{}), 0);
     client.pool.sweep(100);
     try testing.expectEqual(@as(usize, 1), client.poolIdleCount());
     client.pool.sweep(101);
@@ -10605,17 +10757,17 @@ test "pool.release: the per-host cap counts only the connection's own origin, an
         // Another origin's idle connection must not count against this one's cap.
         var client = poolWaveClient(io, .{ .max_idle_per_host = 1, .max_idle_total = 10 });
         defer client.deinit();
-        client.pool.release(try client.dialConn(ub, false), 100);
-        client.pool.release(try client.dialConn(ua, false), 200);
+        client.pool.release(try client.dialConn(ub, false, &.{}), 100);
+        client.pool.release(try client.dialConn(ua, false, &.{}), 200);
         try testing.expectEqual(@as(usize, 2), client.poolIdleCount());
     }
     {
         // Per-host cap with equal ages: the first idle one is the one evicted.
         var client = poolWaveClient(io, .{ .max_idle_per_host = 2, .max_idle_total = 10 });
         defer client.deinit();
-        const a1 = try client.dialConn(ua, false);
-        const a2 = try client.dialConn(ua, false);
-        const a3 = try client.dialConn(ua, false);
+        const a1 = try client.dialConn(ua, false, &.{});
+        const a2 = try client.dialConn(ua, false, &.{});
+        const a3 = try client.dialConn(ua, false, &.{});
         client.pool.release(a1, 100);
         client.pool.release(a2, 100);
         client.pool.release(a3, 100);
@@ -10627,9 +10779,9 @@ test "pool.release: the per-host cap counts only the connection's own origin, an
         // Total cap with equal ages across origins: same rule.
         var client = poolWaveClient(io, .{ .max_idle_per_host = 10, .max_idle_total = 2 });
         defer client.deinit();
-        const a1 = try client.dialConn(ua, false);
-        const b1 = try client.dialConn(ub, false);
-        const a2 = try client.dialConn(ua, false);
+        const a1 = try client.dialConn(ua, false, &.{});
+        const b1 = try client.dialConn(ub, false, &.{});
+        const a2 = try client.dialConn(ua, false, &.{});
         client.pool.release(a1, 100);
         client.pool.release(b1, 100);
         client.pool.release(a2, 100);
@@ -10649,7 +10801,7 @@ test "pool.release: when the idle list cannot grow the connection is closed, not
     var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
     var client = Client.init(io, fa.allocator(), .{});
     defer client.deinit();
-    const conn = try client.dialConn(ua, false);
+    const conn = try client.dialConn(ua, false, &.{});
     fa.fail_index = fa.alloc_index; // the idle list's first growth fails
     client.pool.release(conn, 100);
     try testing.expectEqual(@as(usize, 0), client.poolIdleCount());
@@ -10667,14 +10819,14 @@ test "pool.release: wakes max_conns_per_host waiters only when a cap is configur
         var client = poolWaveClient(io, .{});
         defer client.deinit();
         const before = client.pool.epoch.raw;
-        client.pool.release(try client.dialConn(ua, false), 100);
+        client.pool.release(try client.dialConn(ua, false, &.{}), 100);
         try testing.expectEqual(before, client.pool.epoch.raw);
     }
     {
         var client = poolWaveClient(io, .{ .max_conns_per_host = 1 });
         defer client.deinit();
         var reused = false;
-        const c = try client.acquireConn(ua, &reused, null, false);
+        const c = try client.acquireConn(ua, &reused, null, false, &.{});
         const before = client.pool.epoch.raw;
         client.pool.release(c, 100);
         try testing.expect(client.pool.epoch.raw != before);
@@ -11640,6 +11792,58 @@ test "wave4: http2: a canceled head read surfaces Canceled, not ConnectionClosed
     try testing.expectError(error.Canceled, result);
 }
 
+fn streamedPost(c: *Client, url: []const u8) anyerror!u16 {
+    var up = try c.requestStreaming(.post, url, .{}, null);
+    up.writer().writeAll("body") catch |err| {
+        up.abort();
+        return err;
+    };
+    var res = try up.finish();
+    defer res.deinit();
+    return res.status;
+}
+
+fn wholeRequest(c: *Client, method: http.Method, url: []const u8, body: ?[]const u8) anyerror!u16 {
+    var res = try c.request(method, url, .{ .body = body });
+    defer res.deinit();
+    return res.status;
+}
+
+test "http2: requests that waited behind a canceled upload are made again, also without a limit of time" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Deaf = @import("h2_turns_test.zig").Deaf;
+    var server: Deaf = undefined;
+    try server.start(io);
+    defer server.stop();
+    var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 0 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try wave4Url(&url_buf, server.port());
+    try primeH2c(&client, url);
+    const sync = &client.pool.idle.items[0].conn.h2.?.sync;
+
+    const much = try testing.allocator.alloc(u8, 32 << 20);
+    defer testing.allocator.free(much);
+    @memset(much, 'm');
+    var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
+    defer _ = up.cancel(io) catch {};
+    try server.waitStuck(sync);
+    var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
+    defer _ = get.cancel(io) catch {};
+    var post = try io.concurrent(wholeRequest, .{ &client, .post, url, "body" });
+    defer _ = post.cancel(io) catch {};
+    var streamed = try io.concurrent(streamedPost, .{ &client, url });
+    defer _ = streamed.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(30), .awake); // until they wait
+    try testing.expectError(error.Canceled, up.cancel(io));
+    try server.waitLater(3);
+    for ([_]*std.Io.Future(anyerror!u16){ &get, &post, &streamed }) |f| try testing.expectEqual(200, try f.await(io));
+    try testing.expectEqual(1, server.first.load(.acquire));
+    try testing.expectEqual(3, server.later.load(.acquire));
+}
+
 /// Origin for the redial test: answers one request on the first connection
 /// (keep-alive) and hangs up with an RST, so the pooled connection is dead
 /// and the next write to it fails; then accepts the redial and stops reading
@@ -11768,14 +11972,14 @@ test "mutation 2026-11-28: http2: a pooled h2 connection that takes no stream is
     // Alive: the pool offers an exchange on it, which counts as a reuse.
     {
         var r0 = false;
-        const ex = try client.acquireConn(url, &r0, null, false);
+        const ex = try client.acquireConn(url, &r0, null, false, &.{});
         try testing.expect(r0);
         try testing.expect(ex.h2_stream != null);
         ex.destroy();
     }
     // Noted dead: the pool does not offer it.
     idle.h2.?.accepting.store(false, .release);
-    switch (try client.pool.checkout(url.scheme, url.host, url.port, client.nowMs(), true, false)) {
+    switch (try client.pool.checkout(url.scheme, url.host, url.port, client.nowMs(), true, false, &.{})) {
         .dial => |evicted| if (evicted) |e| e.destroy(),
         else => return error.TestUnexpectedResult,
     }
@@ -11784,7 +11988,7 @@ test "mutation 2026-11-28: http2: a pooled h2 connection that takes no stream is
     idle.h2.?.accepting.store(true, .release);
     idle.h2.?.session.goaway = .{ .last_stream_id = 0, .code = .no_error };
     var reused = true;
-    const fresh = try client.acquireConn(url, &reused, null, false);
+    const fresh = try client.acquireConn(url, &reused, null, false, &.{});
     defer fresh.destroy();
     try testing.expect(!reused);
     try testing.expectEqual(@as(usize, 2), client.dialCount());
@@ -12054,8 +12258,8 @@ test "wave6: http2: an Upload aborted before finish resets its stream, leaks not
 }
 
 /// `dialConn`'s h2 half over h2c prior knowledge, for `checkoutConn`.
-fn dialH2cForTest(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
-    const conn = try dialPlain(c, url, h1_only);
+fn dialH2cForTest(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+    const conn = try dialPlain(c, url, h1_only, to);
     errdefer conn.destroy();
     try h2glue.start(conn);
     return conn;
@@ -12078,7 +12282,7 @@ test "wave6: http2: open_stream failing on a freshly dialed connection tears the
         var client = Client.init(io, fa.allocator(), .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
         defer client.deinit();
         var reused = true;
-        if (client.checkoutConn(url, &reused, null, true, false, dialH2cForTest)) |ex| {
+        if (client.checkoutConn(url, &reused, null, true, false, &.{}, dialH2cForTest)) |ex| {
             defer ex.destroy();
             try testing.expect(ex.h2_stream != null);
             // Some allocation failures are absorbed (a fallback), so success
@@ -12097,8 +12301,8 @@ test "wave6: http2: open_stream failing on a freshly dialed connection tears the
 
 /// `dialH2cForTest`, then the session sees a GOAWAY before the first stream
 /// opens: `open_stream` declines on the fresh connection.
-fn dialH2cGoawayForTest(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
-    const conn = try dialH2cForTest(c, url, h1_only);
+fn dialH2cGoawayForTest(c: *Client, url: http.Url, h1_only: bool, to: []const net.IpAddress) Error!*Conn {
+    const conn = try dialH2cForTest(c, url, h1_only, to);
     conn.h2.?.session.goaway = .{ .last_stream_id = 0, .code = .no_error };
     return conn;
 }
@@ -12115,7 +12319,7 @@ test "wave6: http2: open_stream declining on a freshly dialed connection is Conn
     var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
     defer client.deinit();
     var reused = true;
-    try testing.expectError(error.ConnectionClosed, client.checkoutConn(url, &reused, null, true, false, dialH2cGoawayForTest));
+    try testing.expectError(error.ConnectionClosed, client.checkoutConn(url, &reused, null, true, false, &.{}, dialH2cGoawayForTest));
     try testing.expect(!reused);
     // The declined connection was not parked, and `testing.allocator` fails the
     // test if it was not freed.

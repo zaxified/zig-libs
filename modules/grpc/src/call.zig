@@ -320,8 +320,8 @@ pub const Attempt = struct {
     previous: u32 = 0,
     /// For the stream (`Session.setDeadline`).
     deadline: ?std.Io.Clock.Timestamp = null,
-    /// The session was asked to write the request's HEADERS, whatever became
-    /// of them. Never set back.
+    /// After an error: an octet of the request's HEADERS may have reached the
+    /// transport (`StreamOptions.written`).
     wrote: bool = false,
 };
 
@@ -382,12 +382,13 @@ pub fn startAttempt(ch: *Channel, path: []const u8, opts: CallOptions, attempt: 
 
     ch.lock();
     defer ch.unlock();
-    const sid = try openStream(ch.session, path, .{
+    const sid = try ch.session.openStream(.post, path, .{
         .scheme = ch.options.scheme,
         .authority = ch.authority,
         .headers = fields.items,
         .deadline = attempt.deadline,
-    }, attempt);
+        .written = &attempt.wrote,
+    });
     return .{
         .ch = ch,
         .sid = sid,
@@ -395,21 +396,6 @@ pub fn startAttempt(ch: *Channel, path: []const u8, opts: CallOptions, attempt: 
         .read_buf = read_buf,
         .de = .{ .max_recv_message_size = ch.options.max_recv_message_size },
         .failure_out = opts.failure,
-    };
-}
-
-fn openStream(session: *h2c.Session, path: []const u8, head: h2c.StreamOptions, attempt: *Attempt) Error!u31 {
-    // The two states in which the session refuses before it writes; asked
-    // here because the same errors also stand for a loss after it wrote.
-    if (session.broken) |e| return e;
-    if (session.goaway != null) return error.GoawayReceived;
-    return session.openStream(.post, path, head) catch |err| {
-        switch (err) {
-            // Every stream id is used up, or the head is not one HTTP can carry.
-            error.GoawayReceived, error.InvalidHeader => {},
-            else => attempt.wrote = true,
-        }
-        return err;
     };
 }
 
@@ -493,6 +479,9 @@ pub const Call = struct {
     status_message_owned: bool = false,
     /// The code of the RST_STREAM behind an `error.StreamReset`.
     reset_code: ?http.h2.ErrorCode = null,
+    /// The connection was lost, and nothing of the call had been given to it
+    /// (`Session.neverSent`).
+    never_sent: bool = false,
     /// A send ended with a part of a message out: nothing can follow it, and
     /// the call is over (`status`).
     send_cut: bool = false,
@@ -751,6 +740,7 @@ pub const Call = struct {
     /// `last_reset_code`.
     fn noteReset(c: *Call, err: h2c.Error) h2c.Error {
         if (err == error.StreamReset) c.reset_code = c.ch.session.last_reset_code;
+        if (c.ch.session.neverSent(c.sid)) c.never_sent = true;
         return err;
     }
 

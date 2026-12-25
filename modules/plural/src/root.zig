@@ -13,7 +13,7 @@ const localeid = @import("localeid");
 const cldr = @import("cldr_plurals.zig");
 
 pub const meta = .{
-    .doc = "CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 220 languages, decimals and compact exponents included, and the category of a range (1–2 days); table-driven, no allocation.",
+    .doc = "CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 225 languages, decimals and compact exponents included, and the category of a range (1–2 days); table-driven, no allocation.",
     .platform_note = "any",
     .targets = .{ .linux64, .windows },
     .platform = .any,

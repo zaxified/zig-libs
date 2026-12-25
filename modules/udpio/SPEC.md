@@ -30,8 +30,8 @@ Surveyed 2026-12-23 against quinn-udp 0.6.3 (MIT OR Apache-2.0), source read for
 | GSO refused (EIO, EINVAL): stop using it | done: the message goes plain (also on EMSGSIZE); GSO stays off after EIO, and after EINVAL only for segments of at most 1232 octets, which no MTU explains |
 | retry without `IP_TOS` on EINVAL (old kernels) | not done: no kernel this collection targets refuses it |
 | `EMSGSIZE` swallowed on send | not done: reported as `MessageOversize` |
-| receive timestamps (`SO_TIMESTAMPNS`) | backlog |
-| reading ICMP transport errors (`enable_transport_errors`) | backlog |
+| receive timestamps (`SO_TIMESTAMPNS`) | done (`timestamps`, software time only) |
+| reading ICMP transport errors (`enable_transport_errors`) | done (`recv_errors`, `takeErrors`: queued with destination, type, code and MTU, not only logged) |
 | macOS, Windows, BSD | not done: Linux only |
 
 Not in quinn-udp: `SO_REUSEPORT` binding, connection-id steering, the drop counter, `sendmmsg` where GSO is missing,
@@ -77,6 +77,12 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
 - **Steering and GRO:** a GSO batch, or datagrams GRO has coalesced, are steered once, by the first datagram. A peer
   that puts datagrams naming different sockets into one batch reaches one socket with all of them. A server routes
   every segment again after `receive` and hands the strays over.
+- **Error queue** (`recv_errors`, off by default). `IP_RECVERR` also makes the kernel report ICMP errors on an
+  unconnected socket, as a pending error that fails the next send or receive. That report may be of another datagram,
+  so `send`/`trySend` try again, 8 tries in all (an error of this datagram recurs; "too big" is tried only twice,
+  and may then be queued twice), and `receive` takes it and goes on (at most 8 a call). `std.Io.Threaded` cannot take such errors, so the socket
+  polls itself (`own_wait`). `POLLERR` stays up while the queue holds entries: `receive` answers it with an empty
+  slice instead of spinning inside, and a full send buffer waits 1 ms per round.
 - A group member that closes gives its index to the last member (`socket(7)`); tested.
 - A socket wrapped with `.syscalls = false` uses `std.Io` operations only, for simulated `Io`s and fiber runtimes.
 
@@ -107,9 +113,7 @@ that is not permitted.
 
 ## Backlog / deferred
 
-- **Receive timestamps** (`SO_TIMESTAMPNS`): a field of `Meta` and an option; needed for delay measurement.
-- **ICMP errors** (`IP_RECVERR` and the error queue): a caller that wants them for path MTU discovery. Deliberately
-  not on by default: the probe mode exists not to believe them.
+- **Hardware and transmit timestamps** (`SO_TIMESTAMPING`): only the software receive time is read.
 - **Send to several destinations in one system call** (`sendmmsg` over many `Outgoing`): a server with many
   connections pays one call per datagram run today.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.

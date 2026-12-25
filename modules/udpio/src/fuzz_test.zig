@@ -43,6 +43,7 @@ pub fn rawHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     @memcpy(shifted[shift..][0..n], bytes[0..n]);
     const a = root.decodeControl(bytes[0..n]);
     const b = root.decodeControl(shifted[shift..][0..n]);
+    try testing.expectEqualDeep(root.decodeError(bytes[0..n]), root.decodeError(shifted[shift..][0..n]));
     mark(.raw);
     if (a.malformed) mark(.malformed);
     if (!std.meta.eql(a, b)) return error.AlignmentChangedTheAnswer;
@@ -196,6 +197,7 @@ fn fuzzDecodeControl(_: void, smith: *std.testing.Smith) !void {
     var shifted: [257]u8 = undefined;
     @memcpy(shifted[1..][0..n], bytes[0..n]);
     try testing.expectEqualDeep(a, root.decodeControl(shifted[1..][0..n]));
+    try testing.expectEqualDeep(root.decodeError(bytes[0..n]), root.decodeError(shifted[1..][0..n]));
 }
 
 /// A header claiming the whole entry (`IP_TOS`, ECN 3), and one claiming more

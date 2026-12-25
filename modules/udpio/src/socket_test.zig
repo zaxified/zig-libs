@@ -1082,3 +1082,162 @@ test "steering: a socket without reuseport has no group to attach to" {
     try testing.expectError(error.OptionUnsupported, wrapped.attachCidSteering(.{}));
     try shared.attachCidSteering(.{});
 }
+
+test "timestamps: off by default, and the kernel's receive time when asked" {
+    var plain = try bind(any4, .{});
+    defer plain.close(io);
+    var stamped = try bind(any4, .{ .timestamps = true });
+    defer stamped.close(io);
+    var client = try bind(ip4(1, 0), .{});
+    defer client.close(io);
+    var area: Area(2, 64) = .{};
+
+    const before = Io.Clock.real.now(io).nanoseconds;
+    try client.send(io, .{ .to = &ip4(1, portOf(plain.address())), .data = "a" });
+    try testing.expectEqual(null, (try plain.receive(io, area.batch(), patience))[0].meta.timestamp);
+    try client.send(io, .{ .to = &ip4(1, portOf(stamped.address())), .data = "b" });
+    const d = (try stamped.receive(io, area.batch(), patience))[0];
+    const after = Io.Clock.real.now(io).nanoseconds;
+    // A second of slack each way: the wall clock may be slewed or stepped.
+    try testing.expect(d.meta.timestamp.?.nanoseconds >= before - std.time.ns_per_s);
+    try testing.expect(d.meta.timestamp.?.nanoseconds <= after + std.time.ns_per_s);
+    try testing.expect(!d.control_truncated);
+}
+
+/// A port of `ip` nothing is bound to (bound once, then closed).
+fn closedPort(ip: IpAddress) !IpAddress {
+    var s = try bind(ip, .{});
+    defer s.close(io);
+    return s.address();
+}
+
+test "errors: a closed port is queued with its destination, offender and ICMP code" {
+    var s = try bind(any4, .{ .recv_errors = true });
+    defer s.close(io);
+    const to = try closedPort(ip4(1, 0));
+    var area: Area(2, 64) = .{};
+    var out: [4]root.QueuedError = undefined;
+    try testing.expectEqual(@as(usize, 0), (try s.takeErrors(&out)).len);
+
+    try s.send(io, .{ .to = &to, .data = "x" });
+    // The report wakes the receive, which has no datagram to give.
+    try testing.expectEqual(@as(usize, 0), (try s.receive(io, area.batch(), patience)).len);
+    try testing.expectEqual(@as(usize, 0), (try s.tryReceive(area.batch())).len);
+    const got = try s.takeErrors(&out);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(linux.E.CONNREFUSED, got[0].errno);
+    try testing.expectEqual(root.ErrorOrigin.icmp, got[0].origin);
+    try testing.expectEqual(@as(u8, 3), got[0].icmp_type);
+    try testing.expectEqual(@as(u8, 3), got[0].icmp_code);
+    try testing.expectEqual(null, got[0].mtu);
+    try testing.expectEqualDeep(to, got[0].destination.?);
+    try testing.expectEqualDeep(ip4(1, 0), got[0].offender.?);
+    try testing.expectEqual(@as(usize, 0), (try s.takeErrors(&out)).len);
+    // Nothing is left to wake a receive.
+    try testing.expectError(error.Timeout, s.receive(io, area.batch(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(30) } }));
+}
+
+test "errors: IPv6, and the v4 half of a dual stack" {
+    const six = withPort(one6, portOf(try closedPort(one6)));
+    var s = try bind(any6, .{ .recv_errors = true, .ip6_only = false });
+    defer s.close(io);
+    var area: Area(2, 64) = .{};
+    var out: [2]root.QueuedError = undefined;
+
+    try s.send(io, .{ .to = &six, .data = "x" });
+    try testing.expectEqual(@as(usize, 0), (try s.receive(io, area.batch(), patience)).len);
+    var got = try s.takeErrors(&out);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(linux.E.CONNREFUSED, got[0].errno);
+    try testing.expectEqual(root.ErrorOrigin.icmp6, got[0].origin);
+    try testing.expectEqual(@as(u8, 1), got[0].icmp_type);
+    try testing.expectEqual(@as(u8, 4), got[0].icmp_code);
+    try testing.expectEqualDeep(six, got[0].destination.?);
+
+    const four = try closedPort(ip4(1, 0));
+    var mapped: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 };
+    try s.send(io, .{ .to = &.{ .ip6 = .{ .bytes = mapped, .port = portOf(four) } }, .data = "x" });
+    try testing.expectEqual(@as(usize, 0), (try s.receive(io, area.batch(), patience)).len);
+    got = try s.takeErrors(&out);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(linux.E.CONNREFUSED, got[0].errno);
+    try testing.expectEqualSlices(u8, &mapped, &got[0].destination.?.ip6.bytes);
+}
+
+test "errors: an earlier datagram's report does not fail the next send or receive" {
+    var peer = try bind(ip4(1, 0), .{});
+    defer peer.close(io);
+    var s = try bind(any4, .{ .recv_errors = true });
+    defer s.close(io);
+    const closed = try closedPort(ip4(1, 0));
+    const to = peer.address();
+    var area: Area(2, 64) = .{};
+    var out: [8]root.QueuedError = undefined;
+
+    for ([_]u16{ 0, 2 }) |segment_size| {
+        s.gso = false; // the segmented case goes through `sendmmsg`
+        try s.send(io, .{ .to = &closed, .data = "x" });
+        try s.send(io, .{ .to = &to, .data = "ping", .segment_size = segment_size });
+        const d = (try peer.receive(io, area.batch(), patience))[0];
+        try testing.expectEqualStrings(if (segment_size == 0) "ping" else "pi", d.data);
+        while ((try peer.tryReceive(area.batch())).len != 0) {}
+        _ = try s.takeErrors(&out);
+    }
+
+    // A datagram that is waiting is received although a report is pending.
+    try s.send(io, .{ .to = &closed, .data = "x" });
+    try peer.send(io, .{ .to = &ip4(1, portOf(s.address())), .data = "pong" });
+    try testing.expectEqualStrings("pong", (try s.receive(io, area.batch(), patience))[0].data);
+    try testing.expectEqual(@as(usize, 1), (try s.takeErrors(&out)).len);
+}
+
+test "errors: every errno a report can leave is sent past, eight tries in all" {
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{ .recv_errors = true, .gso = false });
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    const data: [30]u8 = @splat(1);
+    const messages = [_]root.Outgoing{
+        .{ .to = &to, .data = &data },
+        .{ .to = &to, .data = &data, .segment_size = 10 },
+    };
+    for (messages) |m| {
+        // `icmp_err_convert`, `icmpv6_err_convert`, time exceeded, parameter problem.
+        for ([_]linux.E{ .NETUNREACH, .HOSTUNREACH, .NOPROTOOPT, .CONNREFUSED, .OPNOTSUPP, .HOSTDOWN, .NONET, .PROTO, .ACCES }) |e| {
+            tx.report_fault = e;
+            tx.report_faults = 7;
+            try tx.send(io, m);
+            try testing.expectEqual(@as(u8, 0), tx.report_faults);
+        }
+        tx.report_fault = .CONNREFUSED;
+        tx.report_faults = 8;
+        try testing.expectError(error.ConnectionRefused, tx.send(io, m));
+        // "Too big" may be the datagram's own, and each try queues it: one more try only.
+        tx.report_fault = .MSGSIZE;
+        tx.report_faults = 1;
+        try tx.send(io, m);
+        tx.report_faults = 3;
+        try testing.expectError(error.MessageOversize, tx.send(io, m));
+        try testing.expectEqual(@as(u8, 1), tx.report_faults);
+        tx.report_faults = 0;
+    }
+}
+
+test "errors: without the option an unconnected socket hears nothing, and wrap finds the option" {
+    var s = try bind(any4, .{});
+    defer s.close(io);
+    const to = try closedPort(ip4(1, 0));
+    var out: [2]root.QueuedError = undefined;
+    try s.send(io, .{ .to = &to, .data = "x" });
+    try s.send(io, .{ .to = &to, .data = "x" });
+    try testing.expectEqual(@as(usize, 0), (try s.takeErrors(&out)).len);
+    try testing.expect(!Socket.wrap(s.net, .{}).errors);
+
+    var on = try bind(any4, .{ .recv_errors = true });
+    defer on.close(io);
+    const wrapped = Socket.wrap(on.net, .{});
+    try testing.expect(wrapped.errors and wrapped.own_wait);
+    const unused = Socket.wrap(on.net, .{ .syscalls = false });
+    try testing.expectError(error.OptionUnsupported, unused.takeErrors(&out));
+}

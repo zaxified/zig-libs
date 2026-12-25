@@ -75,6 +75,8 @@ const Fake = struct {
     /// Reads nothing after a request has begun, and lets the client send much.
     /// Never answers: the whole request can be in the read that brings its head.
     deaf: bool = false,
+    /// Only the first connections are.
+    deaf_links: usize = std.math.maxInt(usize),
     /// `deaf`, but it takes 32 KiB from the socket every 5 ms, unread.
     drip: bool = false,
     dripped: std.atomic.Value(usize) = .init(0),
@@ -195,7 +197,7 @@ const Fake = struct {
         var events: std.ArrayList(h2.Event) = .empty;
         defer events.deinit(gpa);
         while (true) {
-            while (f.deaf and f.requests() != 0) {
+            while (f.deaf and l.index < f.deaf_links and f.requests() != 0) {
                 if (f.stopping.load(.acquire)) return;
                 sleepMs(f.io(), 5);
                 if (f.drip) {
@@ -1259,6 +1261,47 @@ test "client: a server that takes nothing does not hold up the calls for ever" {
         try testing.expectError(error.Unavailable, call.finish());
         try testing.expect(std.mem.find(u8, call.statusMessage(), "took nothing") != null);
         try testing.expectError(error.Unavailable, other.finish());
+    }
+    try s.stop();
+}
+
+fn writes(s: *Side) bool {
+    const c = s.client;
+    c.mutex.lockUncancelable(s.io());
+    defer c.mutex.unlock(s.io());
+    return c.conns.items.len == 1 and c.conns.items[0].sync.sending_since.load(.acquire) != 0;
+}
+
+test "client: a call that never left is made again without a policy, one that did is not" {
+    var f: Fake = .{ .deaf = true, .deaf_links = 1, .script = &.{ .hold, .ok }, .settings = .{ .initial_window_size = 1 << 30 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{ .write_timeout_ms = 1000, .backoff = eager });
+    {
+        errdefer s.stop() catch {};
+        const much = try gpa.alloc(u8, 32 << 20);
+        defer gpa.free(much);
+        @memset(much, 'm');
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try eventually(s.io(), &f, Fake.sawOne);
+        var up = try s.io().concurrent(grpc.ClientCall.sendMessage, .{ &call, much, true });
+        defer up.cancel(s.io()) catch {};
+        errdefer s.client.close(0);
+        try eventually(s.io(), &s, writes);
+        sleepMs(s.io(), 100); // until it is stuck
+        var waits: Task = .{ .side = &s };
+        try waits.begin();
+        // The clock over the writes ends the connection.
+        try testing.expectError(error.CallEnded, up.await(s.io()));
+        try testing.expectError(error.Unavailable, call.finish());
+        try waits.end();
+        f.lock();
+        defer f.unlock();
+        try testing.expectEqual(2, f.seen.items.len);
+        try testing.expectEqual(1, f.seen.items[1].link);
+        try testing.expectEqual(null, f.seen.items[1].previous); // nobody saw an attempt before
     }
     try s.stop();
 }

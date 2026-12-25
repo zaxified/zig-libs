@@ -7,9 +7,12 @@
 
 const std = @import("std");
 const testing = std.testing;
+const http = @import("root.zig");
 const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
 const h2_client = @import("h2_client.zig");
+const h2_upstream = @import("h2_upstream.zig");
+const testkit = @import("testkit");
 const send_test = @import("h2_send_test.zig");
 const Pipe = send_test.Pipe;
 const patience_ms = send_test.patience_ms;
@@ -59,6 +62,7 @@ const Rig = struct {
         errdefer r.s.deinit();
         r.sync.timed_writes = timed;
         r.sync.own_reader = own_reader;
+        r.sync.write_failed = .{ .ctx = r, .func = endTransport };
         r.s.share(&r.sync);
         r.server = .init(gpa, .server, .{ .settings = .{ .initial_window_size = 1 << 30 } });
         r.wire = .empty;
@@ -112,6 +116,12 @@ const Rig = struct {
             r.io.sleep(.fromMilliseconds(1), .awake) catch return error.ReadFailed;
         }
         return r.to_client.reader.vtable.stream(&r.to_client.reader, w, limit);
+    }
+
+    /// The owner's part: a read of the transport returns.
+    fn endTransport(ctx: *anyopaque) void {
+        const r: *Rig = @ptrCast(@alignCast(ctx));
+        r.to_client.end(.closed);
     }
 
     /// The task of `Sync.own_reader`.
@@ -209,6 +219,18 @@ const Rig = struct {
         return .fromNow(r.io, .{ .raw = .fromMilliseconds(ms), .clock = .awake });
     }
 
+    /// Until a call reads the transport for all.
+    fn waitReading(r: *Rig) !void {
+        for (0..patience_ms) |_| {
+            r.sync.lock();
+            const reads = r.sync.reading;
+            r.sync.unlock();
+            if (reads) return;
+            try r.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
     /// One stream whose DATA is stuck in the pipe, as if the server read nothing.
     fn stick(r: *Rig, up: *Job) !void {
         try r.take();
@@ -231,12 +253,14 @@ const Rig = struct {
 /// What one call does on a task of its own.
 const Job = struct {
     id: u31,
-    does: enum { send, head, body } = .send,
+    does: enum { send, head, body, open } = .send,
     len: usize = long,
     rig: *Rig = undefined,
     future: ?std.Io.Future(void) = null,
     canceling: ?std.Io.Future(void) = null,
     err: ?Error = null,
+    /// `StreamOptions.written` of `open`.
+    written: bool = false,
     done: std.atomic.Value(bool) = .init(false),
 
     fn begin(j: *Job, r: *Rig) !void {
@@ -268,6 +292,7 @@ const Job = struct {
                 var one: [1]u8 = undefined;
                 while (try s.readBody(j.id, &one) != 0) {}
             },
+            .open => j.id = try s.openStream(.post, "/", .{ .authority = "t", .wait_sent = true, .written = &j.written }),
         }
     }
 
@@ -289,6 +314,12 @@ const Job = struct {
     }
 
     fn deinit(j: *Job) void {
+        // A test that failed before its server took all there is ends now, not
+        // when the pipe has no more patience.
+        if (!j.done.load(.acquire) and j.future != null) {
+            j.rig.to_client.end(.closed);
+            j.rig.to_server.end(.cut);
+        }
         // One task at a time may wait for `future`, and `done` comes before
         // the canceling one is through with it.
         if (j.canceling) |*c| return c.await(j.rig.io);
@@ -399,13 +430,7 @@ test "turns: a write that fails is the end for every call at once" {
         };
         defer for (&others) |*j| j.deinit();
         try others[0].begin(&r);
-        for (0..patience_ms) |_| {
-            r.sync.lock();
-            const reads = r.sync.reading;
-            r.sync.unlock();
-            if (reads) break;
-            try r.io.sleep(.fromMilliseconds(1), .awake);
-        }
+        try r.waitReading();
         for (others[1..]) |*j| try j.begin(&r);
         try r.io.sleep(.fromMilliseconds(20), .awake); // until they wait
         if (canceled) try up.cancel() else r.to_server.end(.fail);
@@ -416,8 +441,7 @@ test "turns: a write that fails is the end for every call at once" {
         try testing.expectEqual(@as(?Error, error.ConnectionClosed), others[1].err);
         try testing.expectEqual(@as(?Error, error.ConnectionClosed), others[2].err);
         try testing.expectEqual(0, r.to_server.after_failure);
-        // The one that reads is woken by its transport.
-        r.to_client.end(.closed);
+        // The one that reads is woken by its transport, which the owner ends.
         try others[0].wait();
         try testing.expectEqual(@as(?Error, error.ConnectionClosed), others[0].err);
         try testing.expectError(error.ConnectionClosed, r.open(null));
@@ -445,13 +469,7 @@ test "turns: a call whose own write is canceled hears of that, not of a lost con
         var reads: Job = .{ .id = id, .does = does };
         defer reads.deinit();
         try reads.begin(&r);
-        for (0..patience_ms) |_| {
-            r.sync.lock();
-            const there = r.sync.reading;
-            r.sync.unlock();
-            if (there) break;
-            try r.io.sleep(.fromMilliseconds(1), .awake);
-        }
+        try r.waitReading();
         try other.begin(&r);
         try r.server.sendPing(&r.wire, @splat('p'));
         try r.tell();
@@ -459,9 +477,287 @@ test "turns: a call whose own write is canceled hears of that, not of a lost con
         try reads.cancel();
         try reads.wait();
         try testing.expectEqual(@as(?Error, error.WriteFailed), reads.err);
-        r.to_client.end(.closed);
+        // It was the task that receives; one that sends on this stream was not
+        // canceled.
+        r.sync.lock();
+        const sent = r.s.sendData(id, "x", false);
+        r.sync.unlock();
+        try testing.expectError(error.ConnectionClosed, sent);
         try other.wait();
         try testing.expectEqual(@as(?Error, error.ConnectionClosed), other.err);
+    }
+}
+
+test "turns: a request that waited behind a write that failed was never sent, and its call hears of it" {
+    var r: Rig = undefined;
+    // As a pool of connections without a clock over its writes.
+    try r.start(false, false);
+    defer r.stop();
+    var up: Job = .{ .id = try r.open(null) };
+    defer up.deinit();
+    try r.stick(&up);
+    // One has opened, and reads for all; one is to return only when it is out.
+    var get: Job = .{ .id = try r.open(null), .does = .head };
+    defer get.deinit();
+    try get.begin(&r);
+    try r.waitReading();
+    var opens: Job = .{ .id = 0, .does = .open, .written = true };
+    defer opens.deinit();
+    try opens.begin(&r);
+    try r.io.sleep(.fromMilliseconds(20), .awake); // until it waits
+    try testing.expect(!opens.done.load(.acquire));
+    try up.cancel();
+    // The server says nothing and closes nothing.
+    for ([_]*Job{ &up, &get, &opens }) |j| try j.wait();
+    try testing.expectEqual(@as(?Error, error.WriteFailed), up.err);
+    try testing.expectEqual(@as(?Error, error.ConnectionClosed), get.err);
+    try testing.expectEqual(@as(?Error, error.ConnectionClosed), opens.err);
+    try testing.expect(!opens.written);
+    r.sync.lock();
+    defer r.sync.unlock();
+    try testing.expect(r.s.neverSent(get.id));
+    try testing.expect(!r.s.neverSent(up.id));
+    try testing.expect(!r.s.neverSent(77));
+    try testing.expectEqual(2, r.s.streams.count()); // that of `opens` is gone
+}
+
+test "turns: a head whose own write failed may have been seen, and one that waits for its turn is out when the call returns" {
+    for ([_]bool{ false, true }) |fails| {
+        var r: Rig = undefined;
+        try r.start(false, false);
+        defer r.stop();
+        try r.take();
+        r.to_server.mutex.lockUncancelable(r.io);
+        r.to_server.cap = 4;
+        r.to_server.mutex.unlock(r.io);
+        r.to_server.full.store(false, .release);
+        var opens: Job = .{ .id = 0, .does = .open };
+        defer opens.deinit();
+        try opens.begin(&r);
+        try r.to_server.waitFull();
+        if (fails) {
+            r.to_server.end(.fail);
+            try opens.wait();
+            try testing.expectEqual(@as(?Error, error.WriteFailed), opens.err);
+            try testing.expect(opens.written);
+        } else {
+            try testing.expect(!opens.done.load(.acquire));
+            try r.takeUntil(&opens.done);
+            try testing.expectEqual(null, opens.err);
+            try testing.expectEqual('H', r.seen.items[0].what);
+            try testing.expectEqual(opens.id, r.seen.items[0].id);
+        }
+    }
+}
+
+test "turns: a request told as never sent does not go out after all" {
+    // The connection is lost to a read while a write is under way and goes on.
+    var r: Rig = undefined;
+    try r.start(true, true);
+    defer r.stop();
+    try r.read();
+    var up: Job = .{ .id = try r.open(null) };
+    defer up.deinit();
+    try r.stick(&up);
+    var get: Job = .{ .id = try r.open(null), .does = .head };
+    defer get.deinit();
+    try get.begin(&r);
+    r.to_client.end(.closed);
+    try get.wait();
+    try testing.expectEqual(@as(?Error, error.ConnectionClosed), get.err);
+    r.sync.lock();
+    const never = r.s.neverSent(get.id);
+    r.sync.unlock();
+    try testing.expect(never);
+    try r.takeUntil(&up.done);
+    try r.take();
+    for (r.seen.items) |e| try testing.expect(e.id != get.id);
+}
+
+/// Takes one octet of a stream in each turn of sending, so that there is credit
+/// to send for as long as there are octets.
+const Trickle = struct {
+    r: *Rig,
+    id: u31,
+    until: *const std.atomic.Value(bool),
+    err: ?Error = null,
+
+    fn run(t: *Trickle) void {
+        const sy = &t.r.sync;
+        sy.lock();
+        defer sy.unlock();
+        var last: u64 = sy.taken - 1;
+        while (!t.until.load(.acquire)) {
+            if (sy.taken == last) {
+                sy.unlock();
+                defer sy.lock();
+                t.r.io.sleep(.fromMicroseconds(200), .awake) catch return;
+                continue;
+            }
+            last = sy.taken;
+            var one: [1]u8 = undefined;
+            const n = t.r.s.readBody(t.id, &one) catch |err| {
+                t.err = err;
+                return;
+            };
+            if (n == 0 or t.r.s.unreadLen(t.id) == 0) return;
+        }
+    }
+};
+
+test "turns: a sender does not send the credit of others for ever" {
+    var r: Rig = undefined;
+    try r.start(true, true);
+    defer r.stop();
+    const talks = try r.open(null);
+    var up: Job = .{ .id = try r.open(null), .len = 100 };
+    defer up.deinit();
+    try r.take();
+    try r.server.sendHeaders(&r.wire, talks, &ok, false);
+    try r.server.sendData(&r.wire, talks, &@as([200]u8, @splat('y')), false);
+    try r.tell();
+    r.sync.lock();
+    while (r.s.unreadLen(talks) == 0) try r.s.poll();
+    r.sync.unlock();
+    try r.take();
+    r.to_server.mutex.lockUncancelable(r.io);
+    r.to_server.cap = 4; // so that a turn takes some `take`s
+    r.to_server.mutex.unlock(r.io);
+    r.to_server.full.store(false, .release);
+    try up.begin(&r);
+    try r.to_server.waitFull();
+    var t: Trickle = .{ .r = &r, .id = talks, .until = &up.done };
+    var trickle = try r.io.concurrent(Trickle.run, .{&t});
+    const over = r.takeUntil(&up.done);
+    var gone: std.atomic.Value(bool) = .init(false);
+    var ends = try r.io.concurrent(awaitThen, .{ &trickle, r.io, &gone });
+    const rest = r.takeUntil(&gone);
+    if (rest) |_| {} else |_| r.to_server.end(.cut);
+    ends.await(r.io);
+    try over;
+    try rest;
+    try testing.expectEqual(null, up.err);
+    try testing.expectEqual(null, t.err);
+    r.sync.lock();
+    defer r.sync.unlock();
+    // 100 octets were its own turn; it took two for others.
+    try testing.expect(r.s.unreadLen(talks) > 180);
+    try testing.expectEqual(0, r.s.wire.items.len);
+    try testing.expectEqual(0, r.s.credit);
+}
+
+fn awaitThen(f: *std.Io.Future(void), io: std.Io, gone: *std.atomic.Value(bool)) void {
+    f.await(io);
+    gone.store(true, .release);
+}
+
+/// A transport during whose next write another call finds its stream reset.
+const Resets = struct {
+    out: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    s: *Session,
+    other: u31 = 0,
+    got: ?anyerror = null,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const x: *Resets = @alignCast(@fieldParentPtr("out", w));
+        if (x.other != 0) {
+            const id = x.other;
+            x.other = 0;
+            x.s.sync.?.lock();
+            defer x.s.sync.?.unlock();
+            _ = x.s.awaitHead(id) catch |err| {
+                x.got = err;
+            };
+        }
+        return std.Io.Writer.countSplat(data, splat);
+    }
+};
+
+test "turns: the code of a reset is that of the call's own stream" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    // SETTINGS, REFUSED_STREAM for stream 1, CANCEL for stream 3.
+    const answer = "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x07" ++
+        "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x08";
+    for ([_]bool{ false, true }) |body| {
+        var in: std.Io.Reader = .fixed(if (body) answer[0..9] ++ "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88" ++ answer[9..] else answer);
+        var s: Session = undefined;
+        var x: Resets = .{ .s = &s };
+        s = try .init(gpa, &in, &x.out, .{});
+        defer s.deinit();
+        var sync: Session.Sync = .init(threaded.io());
+        s.share(&sync);
+        sync.lock();
+        defer sync.unlock();
+        const mine = try s.openStream(.get, "/", .{ .authority = "t" });
+        x.other = 0;
+        const other = try s.openStream(.get, "/", .{ .authority = "t" });
+        try s.poll();
+        x.other = other;
+        try s.conn.sendPing(&s.wire, @splat(0)); // something is staged
+        if (body) {
+            var one: [1]u8 = undefined;
+            try testing.expectError(error.StreamReset, s.readBody(mine, &one));
+        } else try testing.expectError(error.StreamReset, s.awaitHead(mine));
+        try testing.expectEqual(@as(?anyerror, error.StreamReset), x.got);
+        try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), s.last_reset_code);
+    }
+}
+
+test "turns: a request there is no memory for leaves nothing behind, and sends what was left to it" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{});
+        var in: std.Io.Reader = .fixed("");
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var s: Session = try .init(failing.allocator(), &in, &out.writer, .{});
+        defer s.deinit();
+        var sync: Session.Sync = .init(threaded.io());
+        s.share(&sync);
+        sync.lock();
+        defer sync.unlock();
+        try s.conn.sendPing(&s.wire, @splat(0)); // left by a sender that saw this call wait
+        failing.fail_index = failing.alloc_index + i;
+        failing.resize_fail_index = failing.resize_index;
+        // Two blocks of frames, and an entry for the dynamic table.
+        const value: [20_000]u8 = @splat('v');
+        const headers = [_]http.Header{ .{ .name = "x-big", .value = &value }, .{ .name = "x-kept", .value = "once" } };
+        const first = s.openStream(.post, "/", .{ .authority = "t", .headers = &headers });
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (first) |_| {
+            try testing.expect(i > 5);
+            return;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(0, s.streams.count());
+        try testing.expectEqual(0, s.conn.streams.count());
+        try testing.expectEqual(0, s.wire.items.len);
+        // The server understands what comes next.
+        const id = try s.openStream(.post, "/", .{ .authority = "t", .headers = &headers });
+        var server: h2.Connection = .init(gpa, .server, .{});
+        defer server.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer events.deinit(gpa);
+        defer for (events.items) |*ev| ev.deinit(gpa);
+        try server.recv(out.written(), &wire, &events);
+        var pings: usize = 0;
+        for (events.items) |ev| switch (ev) {
+            .ping => pings += 1,
+            .headers => |h| {
+                try testing.expectEqual(id, h.stream_id);
+                const last = h.headers.fields[h.headers.fields.len - 1];
+                try testing.expectEqualStrings("x-kept", last.name);
+                try testing.expectEqualStrings("once", last.value);
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, pings);
     }
 }
 
@@ -607,6 +903,197 @@ test "turns: when the reader of a session is gone, so is the session" {
     r.reader = null;
     try waits.wait();
     try testing.expectEqual(@as(?Error, error.ConnectionClosed), waits.err);
+}
+
+/// A server over TCP that takes the first head of its first connection and
+/// nothing more, and never closes it. Later connections are answered: 200 to
+/// every request, over HTTP/2 or HTTP/1.1.
+pub const Deaf = struct {
+    io: std.Io,
+    listener: std.Io.net.Server,
+    tasks: std.Io.Group = .init,
+    /// Request heads seen on the first connection, and on later ones.
+    first: std.atomic.Value(u32) = .init(0),
+    later: std.atomic.Value(u32) = .init(0),
+
+    pub fn start(d: *Deaf, io: std.Io) !void {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        d.* = .{ .io = io, .listener = addr.listen(io, .{}) catch |err|
+            return testkit.loopbackSkip("loopback listen failed ({t})", .{err}) };
+        errdefer d.listener.deinit(io);
+        try d.tasks.concurrent(io, accept, .{d});
+    }
+
+    pub fn stop(d: *Deaf) void {
+        d.tasks.cancel(d.io);
+        d.listener.deinit(d.io);
+    }
+
+    pub fn port(d: *const Deaf) u16 {
+        return d.listener.socket.address.getPort();
+    }
+
+    fn accept(d: *Deaf) std.Io.Cancelable!void {
+        var deaf = true;
+        while (true) {
+            const stream = d.listener.accept(d.io) catch return;
+            d.tasks.concurrent(d.io, serve, .{ d, stream, deaf }) catch return stream.close(d.io);
+            deaf = false;
+        }
+    }
+
+    fn serve(d: *Deaf, stream: std.Io.net.Stream, deaf: bool) std.Io.Cancelable!void {
+        defer stream.close(d.io);
+        d.talk(stream, deaf) catch return;
+        if (deaf) while (true) try d.io.sleep(.fromSeconds(1), .awake);
+    }
+
+    fn talk(d: *Deaf, stream: std.Io.net.Stream, deaf: bool) !void {
+        var in_buf: [16 * 1024]u8 = undefined;
+        var r = stream.reader(d.io, &in_buf);
+        var w = stream.writer(d.io, &.{});
+        const in = &r.interface;
+        if ((try in.peekGreedy(4))[1] != 'R') { // not "PRI "
+            while (!std.mem.endsWith(u8, try in.takeDelimiterInclusive('\n'), "\r\n") or (try in.peek(2))[0] != '\r') {}
+            _ = d.later.fetchAdd(1, .acq_rel);
+            try w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            _ = try in.discardRemaining();
+            return;
+        }
+        var conn: h2.Connection = .init(gpa, .server, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+        defer conn.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer events.deinit(gpa);
+        try conn.sendPreface(&wire);
+        try conn.sendWindowUpdate(&wire, 0, 1 << 30);
+        while (true) {
+            try w.interface.writeAll(wire.items);
+            wire.clearRetainingCapacity();
+            const bytes = try in.peekGreedy(1);
+            defer events.clearRetainingCapacity();
+            defer for (events.items) |*ev| ev.deinit(gpa);
+            try conn.recv(bytes, &wire, &events);
+            in.toss(bytes.len);
+            for (events.items) |ev| {
+                const id, const end = switch (ev) {
+                    .headers => |h| .{ h.stream_id, h.end_stream },
+                    .data => |x| .{ x.stream_id, x.end_stream },
+                    else => continue,
+                };
+                if (ev == .headers) _ = (if (deaf) &d.first else &d.later).fetchAdd(1, .acq_rel);
+                if (deaf) return;
+                if (end) try conn.sendHeaders(&wire, id, &ok, true);
+            }
+        }
+    }
+
+    /// Until `n` requests have come over later connections.
+    pub fn waitLater(d: *Deaf, n: u32) !void {
+        for (0..patience_ms / 4) |_| {
+            if (d.later.load(.acquire) >= n) return;
+            try d.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// Until the client's writing on `sync` stands still: its socket is full.
+    pub fn waitStuck(d: *Deaf, sync: *Session.Sync) !void {
+        var last: u64 = 0;
+        var still: usize = 0;
+        for (0..patience_ms) |_| {
+            sync.lock();
+            const turn = if (sync.sending) sync.taken else 0;
+            sync.unlock();
+            still = if (turn != 0 and turn == last) still + 1 else 0;
+            last = turn;
+            if (still == 100) return;
+            try d.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+};
+
+const Calls = struct {
+    pool: *h2_upstream.Pool,
+    backend: h2_upstream.Backend,
+
+    const parts: h2_upstream.RequestParts = .{ .method = .get, .path = "/", .authority = "t" };
+
+    fn upload(c: *Calls, bytes: []const u8) anyerror!void {
+        var p = parts;
+        p.method = .post;
+        const call = try c.pool.beginStream(c.backend, p);
+        defer c.pool.finish(call);
+        try c.pool.sendBody(&call, bytes, true);
+    }
+
+    fn whole(c: *Calls, method: http.Method, body: ?[]const u8) anyerror!u16 {
+        var p = parts;
+        p.method = method;
+        p.body = body;
+        var res = try c.pool.roundtrip(c.backend, p);
+        defer res.deinit(gpa);
+        return res.status;
+    }
+
+    fn streamed(c: *Calls) anyerror!u16 {
+        var p = parts;
+        p.method = .post;
+        const call = try c.pool.beginStream(c.backend, p);
+        defer c.pool.finish(call);
+        try c.pool.sendBody(&call, "body", true);
+        return (try c.pool.awaitHead(&call)).status;
+    }
+};
+
+test "turns: h2_upstream.Pool makes the calls again that waited behind a canceled upload" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const much = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(much);
+    @memset(much, 'm');
+    for ([_]bool{ false, true }) |in_begin| {
+        var server: Deaf = undefined;
+        try server.start(io);
+        defer server.stop();
+        var client = @import("Client.zig").init(io, gpa, .{});
+        defer client.deinit();
+        var pool = h2_upstream.Pool.init(gpa, .{ .client = &client });
+        defer pool.deinit();
+        var c: Calls = .{ .pool = &pool, .backend = .{ .host = "127.0.0.1", .port = server.port() } };
+
+        var up = if (in_begin) try io.concurrent(uploadWhole, .{ &c, much }) else try io.concurrent(Calls.upload, .{ &c, much });
+        defer up.cancel(io) catch {};
+        for (0..patience_ms) |_| {
+            if (pool.liveSessionCount() == 1) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqual(1, pool.liveSessionCount());
+        const sync = &pool.entries.items[0].current.?.sync;
+        try server.waitStuck(sync);
+        var get = try io.concurrent(Calls.whole, .{ &c, .get, null });
+        defer _ = get.cancel(io) catch {};
+        var post = try io.concurrent(Calls.whole, .{ &c, .post, "body" });
+        defer _ = post.cancel(io) catch {};
+        var streamed = try io.concurrent(Calls.streamed, .{&c});
+        defer _ = streamed.cancel(io) catch {};
+        try io.sleep(.fromMilliseconds(30), .awake); // until they wait
+        const canceled = up.cancel(io);
+        try server.waitLater(3);
+        for ([_]*std.Io.Future(anyerror!u16){ &get, &post, &streamed }) |f| try testing.expectEqual(200, try f.await(io));
+        // Not a WriteFailed that `begin` would take for a dead connection.
+        try testing.expectError(if (in_begin) error.Canceled else error.WriteFailed, canceled);
+        try testing.expectEqual(2, pool.dialCount());
+        try testing.expectEqual(1, server.first.load(.acquire));
+        try testing.expectEqual(3, server.later.load(.acquire));
+    }
+}
+
+fn uploadWhole(c: *Calls, bytes: []const u8) anyerror!void {
+    _ = try c.whole(.post, bytes);
 }
 
 /// A transport that stages a PING, as another task would, during each of its
