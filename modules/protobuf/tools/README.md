@@ -63,20 +63,32 @@ silently stops comparing what you think it compares.
 ## The conformance suite (`interop.zig --testee`, `freeze_suite.py`)
 
 `conformance_testee.zig` is the program the official suite tests: `interop-protobuf --testee`, started by the suite's runner. It
-answers for `TestAllTypesProto3` (`../src/suite_proto3.zig`), binary and JSON, and skips everything else. Taken 2026-12-25 with
+answers for `TestAllTypesProto3` (`../src/suite_proto3.zig`), binary, JSON and text format, and skips everything else. Taken 2026-12-25 with
 the runner of protobuf v36.2 (commit `2c74169b34066ceb8ddb6b882fcb3fb32d737a55`):
 
 1. Build `conformance_test_runner` in a checkout of that tag (`cmake -Dprotobuf_BUILD_CONFORMANCE=ON`), or compile
    `conformance/*.cc` against installed libraries of the same version.
 2. `zig build install-interop-protobuf`, then
    `conformance_test_runner --enforce_recommended --maximum_edition 2023 --failure_list empty.txt
-   --text_format_failure_list empty.txt testee.sh`, `testee.sh` being `exec zig-out/interop/interop-protobuf --testee`
-   (the runner passes no arguments). Expected: 1503 successes, 0 failures.
-3. To freeze: let the FIRST process of the run write a record (`--testee --record record.bin`; the text format suite starts a
-   second one) and the runner print the name of each test: one `fprintf` in `ForkPipeRunner::RunTest`, the protocol does not
-   carry names. Then `python3 freeze_suite.py record.bin names.txt > ../src/testdata/suite_json.zig && zig fmt …`.
+   --text_format_failure_list text_failures.txt testee.sh`, `testee.sh` being `exec zig-out/interop/interop-protobuf --testee`
+   (the runner passes no arguments). Expected: SPEC.md, *Verification*. `text_failures.txt` is the list of named exceptions
+   there, one test name a line.
+3. To freeze: the runner starts one process for the binary and JSON suite and a second one for the text format suite. Give
+   each its own record (`--testee --record record.$$` in `testee.sh`) and make the runner print the name of each test: one
+   `fprintf` in `ForkPipeRunner::RunTest`, the protocol does not carry names. Then
+   `python3 freeze_suite.py json record.<first> names.txt > ../src/testdata/suite_json.zig`,
+   `python3 freeze_suite.py text record.<second> names.txt > ../src/testdata/suite_text.zig` and `zig fmt` both.
 
-Freeze only after a green run: the answers in the file are this module's own, and the suite is what vouches for them.
+Freeze only after a green run: the answers in the files are this module's own, and the suite is what vouches for them.
+
+## `gen_text_goldens.go` (2026-12-25)
+
+Recipe for `../src/testdata/text_goldens.zig`: what protobuf-go's `prototext` (v1.36.12, public API, `dynamicpb`) reads. With
+that version in a `go.mod`, and the descriptor set of the next section:
+
+    go run gen_text_goldens.go set.pb v1.36.12 > ../src/testdata/text_goldens.zig && zig fmt ...
+
+A new difference shows in `text_replay_test.zig`, which lists the intended ones.
 
 ## `gen_json_goldens.go` (2026-12-25)
 

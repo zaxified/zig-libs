@@ -72,7 +72,7 @@ fn genElem(comptime kind: pb.Kind, comptime E: type, comptime S: type, src: *S, 
 
 const GenError = Allocator.Error || pb.EncodeError;
 
-fn gen(comptime T: type, comptime S: type, src: *S, a: Allocator, depth: u8) GenError!T {
+pub fn gen(comptime T: type, comptime S: type, src: *S, a: Allocator, depth: u8) GenError!T {
     var v: T = .{};
     switch (comptime names.formOf(T)) {
         .timestamp => return .{ .seconds = src.valueRangeAtMost(i64, T.min_seconds, T.max_seconds), .nanos = genNanos(S, src) },
