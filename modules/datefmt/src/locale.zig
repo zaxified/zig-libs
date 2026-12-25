@@ -2416,6 +2416,22 @@ test "parseDateTimeLocale and isPartialDateTimeLocale: Czech date and time, ISO,
     }
 }
 
+test "parseDateTimeLocale: thin spaces between date, glue word and time" {
+    // yue's CLDR 49 glue is `{1}\u{2009}{0}`
+    const yue = try parseDateTimeLocale("2026/12/17\u{2009}下晝1:45", localeDates("yue").?, .{});
+    try testing.expectEqual(@as(u32, 17), yue.day);
+    try testing.expectEqual(@as(u32, 13), yue.hour);
+    // co glues with a word (`{1} 'à' {0}`): thin spaces around it, and after it
+    // where the time is left of it
+    const co = localeDates("co").?;
+    for ([_][]const u8{ "17/12/2026\u{2009}à\u{2009}14:30", "17/12/2026\u{2009}à\u{2009}14:30à\u{2009}" }) |text| {
+        const got = try parseDateTimeLocale(text, co, .{});
+        try testing.expectEqual(@as(u32, 17), got.day);
+        try testing.expectEqual(@as(u32, 14), got.hour);
+        try testing.expectEqual(@as(u32, 30), got.minute);
+    }
+}
+
 test "parseTimeLocale and parseDateTimeLocale are total on hostile input" {
     const cs = localeDates("cs").?;
     var prng = std.Random.DefaultPrng.init(0x7173);
