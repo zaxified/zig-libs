@@ -27,6 +27,7 @@ const cff = @import("cff.zig");
 const woff = @import("woff.zig");
 const layout = @import("layout.zig");
 const variation = @import("var.zig");
+const limit = @import("limit.zig");
 const kern = @import("kern.zig");
 
 pub const meta = .{
@@ -447,6 +448,11 @@ pub const Options = struct {
     /// are added, rounded, to the anchors, value records and ligature
     /// carets they vary.
     axes: []const AxisValue = &.{},
+    /// The most memory the call may hold at one time, its result included;
+    /// a font that needs more is `Malformed`. It bounds what a hostile font
+    /// can make the call take, whatever table it uses for it. The default is
+    /// far above what the largest real fonts need (`default_max_working_memory`).
+    max_working_memory: usize = default_max_working_memory,
 
     pub const Flavor = enum {
         /// An OpenType font file (`.ttf`, `.otf`), as embedded in a PDF.
@@ -463,6 +469,9 @@ pub const Options = struct {
     };
 };
 
+/// The default of `Options.max_working_memory` and `Kerning.Options`' own.
+pub const default_max_working_memory = limit.default;
+
 /// A table of the subset.
 const Table = struct { name: *const [4]u8, data: []const u8 };
 
@@ -472,6 +481,11 @@ const Table = struct { name: *const [4]u8, data: []const u8 };
 /// components in the order they were met. A CFF font becomes CID-keyed,
 /// CID = glyph id.
 pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Options) SubsetError![]u8 {
+    var held: limit.Limit = .{ .child = gpa, .left = opts.max_working_memory };
+    return subsetWithin(held.allocator(), font, set, opts) catch |e| if (held.hit) error.Malformed else e;
+}
+
+fn subsetWithin(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Options) SubsetError![]u8 {
     if (!opts.ignore_embedding and !font.embedding.allowsSubset()) return error.EmbeddingForbidden;
     if (font.variation == null and opts.axes.len > 0) return error.InvalidAxis;
     var all = try set.clone(gpa);
@@ -810,7 +824,7 @@ fn readComposite(arena: Allocator, data: []const u8) SubsetError!struct { []cons
 /// of `gvar` applied (fontTools' `_getCoordinatesAndControls`, then its
 /// instancer): the phantom points start where the glyph's box starts less
 /// its left side bearing and end an advance further.
-fn readVarGlyph(arena: Allocator, font: *const Font, v: *const variation.Tables, loc: *const variation.Location, old: u16, budget: *u64) SubsetError!VarGlyph {
+fn readVarGlyph(arena: Allocator, scratch: Allocator, font: *const Font, v: *const variation.Tables, loc: *const variation.Location, old: u16, budget: *u64) SubsetError!VarGlyph {
     const data = try font.outline(old);
     var g: VarGlyph = .{};
     var x_min: i32 = 0; // fontTools' for a glyph without outline bytes
@@ -843,7 +857,7 @@ fn readVarGlyph(arena: Allocator, font: *const Font, v: *const variation.Tables,
     const acc = try arena.alloc(f64, orig.items.len);
     @memset(acc, 0);
     if (v.gvar) |*gv| if (try variation.Store.ofGlyph(try gv.glyph(old))) |store|
-        try variation.apply(arena, store, gv.shared, v.axis_count, loc, .{ .point_count = n + 4, .width = 2, .orig = orig.items, .ends = ends.items }, acc, budget);
+        try variation.apply(scratch, store, gv.shared, v.axis_count, loc, .{ .point_count = n + 4, .width = 2, .orig = orig.items, .ends = ends.items }, acc, budget);
     const pts = try arena.alloc(f64, orig.items.len);
     for (pts, orig.items, acc) |*p, o, d| p.* = @as(f64, @floatFromInt(o)) + d;
     g.pts = pts[0 .. n * 2];
@@ -1012,7 +1026,14 @@ fn instanceGlyf(gpa: Allocator, arena: Allocator, font: *const Font, all: *Glyph
     // the points worked on: what the bytes read could ask for, and room for any real font
     var budget: u64 = (1 << 24) + 64 * (@as(u64, font.glyf.len) + if (v.gvar) |g| g.data.len else 0);
     const glyphs = try arena.alloc(VarGlyph, order.len);
-    for (glyphs, order) |*g, old| g.* = try readVarGlyph(arena, font, v, loc, old, &budget);
+    // what a glyph's tuples need goes with the glyph: many glyphs may name the
+    // same shared point numbers
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    for (glyphs, order) |*g, old| {
+        g.* = try readVarGlyph(arena, scratch.allocator(), font, v, loc, old, &budget);
+        _ = scratch.reset(.retain_capacity);
+    }
     var boxes: VarBoxes = .{ .glyphs = glyphs, .all = all, .arena = arena, .budget = &budget };
     const out: Instanced = .{
         .ends = try arena.alloc(u32, order.len + 1),
@@ -1673,6 +1694,8 @@ test {
     _ = @import("layout.zig");
     _ = @import("layout_test.zig");
     _ = @import("kern_test.zig");
+    _ = @import("limit.zig");
+    _ = @import("cost_test.zig");
     _ = @import("var.zig");
 }
 
@@ -2952,7 +2975,7 @@ fn varBoxesOf(arena: Allocator, f: *const Font, set: *const GlyphSet, budget: *u
     const v = &f.variation.?;
     const loc = try v.location(arena, &.{});
     const glyphs = try arena.alloc(VarGlyph, set.order.items.len);
-    for (glyphs, set.order.items) |*g, old| g.* = try readVarGlyph(arena, f, v, &loc, old, budget);
+    for (glyphs, set.order.items) |*g, old| g.* = try readVarGlyph(arena, arena, f, v, &loc, old, budget);
     return .{ .glyphs = glyphs, .all = set, .arena = arena, .budget = budget };
 }
 
@@ -3009,14 +3032,14 @@ test "a glyph's points spend the budget; outlines too short, cvt of an odd lengt
     const loc = try v.location(arena, &.{});
     // A's seven points and four phantom points, no variation data
     var budget: u64 = 100;
-    _ = try readVarGlyph(arena, &f, &v, &loc, 2, &budget);
+    _ = try readVarGlyph(arena, arena, &f, &v, &loc, 2, &budget);
     try testing.expectEqual(100 - 11, budget);
     // six bytes of outline: shorter than a glyph's header
     var g = f;
     g.long_loca = true;
     g.loca = &.{ 0, 0, 0, 0, 0, 0, 0, 6 };
     g.glyf = &.{ 0, 0, 0, 0, 0, 0 };
-    try testing.expectError(error.Malformed, readVarGlyph(arena, &g, &v, &loc, 0, &budget));
+    try testing.expectError(error.Malformed, readVarGlyph(arena, arena, &g, &v, &loc, 0, &budget));
     // a cvt of an odd length
     var c = f;
     c.cvt = f.cvt.?[0 .. f.cvt.?.len - 1];

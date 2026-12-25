@@ -80,6 +80,10 @@ pub const Scripts = union(enum) {
 pub const budget_steps: usize = 1 << 26;
 /// How deep contextual lookups may call each other in the closure.
 pub const max_nesting = 64;
+/// Feature indices all language systems of a table may list together, counted
+/// each time a script names one: many may name the same list, and each is
+/// kept, sorted and written. Real fonts list some thousands.
+pub const max_lang_features = 1 << 18;
 
 // ── reading ────────────────────────────────────────────────────────────────
 
@@ -1277,6 +1281,7 @@ fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     const set_count = try at(u16, d, count_at);
     // the classes a kept glyph of the coverage has, renumbered: the coverage walked once, a
     // step each (a walk of it for each kept glyph would be n^2 for a range of 65 535 glyphs)
+    try cx.step(1 + 0x10000 / 64);
     var reach = try Bits.initEmpty(cx.arena, 0x10000);
     var it = cov.iter();
     while (it.next()) |e| {
@@ -1812,15 +1817,22 @@ pub const Header = struct {
         if (cx.opts.location) |loc| try h.featureVariations(cx, t, loc);
         if (try link(t, 4)) |sl| {
             const n: usize = try at(u16, sl, 0);
+            var listed: usize = 0;
             for (0..n) |i| {
                 const s = try need(sl, 6 + i * 6);
                 var script: Script = .{ .tag = (try bytes(sl, 2 + i * 6, 4))[0..4].*, .default = null, .langs = .empty };
-                if (try link(s, 0)) |l| script.default = try .read(cx, l, h.features.items.len);
+                if (try link(s, 0)) |l| {
+                    script.default = try .read(cx, l, h.features.items.len);
+                    listed += script.default.?.features.items.len;
+                    if (listed > max_lang_features) return error.Malformed;
+                }
                 const m: usize = try at(u16, s, 2);
                 try cx.step(m + 1);
                 for (0..m) |k| {
                     var l: LangSys = try .read(cx, try need(s, 8 + k * 6), h.features.items.len);
                     l.tag = (try bytes(s, 4 + k * 6, 4))[0..4].*;
+                    listed += l.features.items.len;
+                    if (listed > max_lang_features) return error.Malformed;
                     try script.langs.append(cx.arena, l);
                 }
                 try h.scripts.append(cx.arena, script);
@@ -2151,8 +2163,41 @@ const Closure = struct {
         cl.n += 1;
     }
 
+    // The set operations. Each costs the words of the set, taken from the
+    // budget here so that no caller can forget it: a set of 65 535 glyphs is
+    // 1024 of them, and a lookup visit does several.
+
+    fn price(cl: *Closure, bit_length: usize) Error!void {
+        try cl.cx.step(1 + bit_length / 64);
+    }
+
+    fn newSet(cl: *Closure, bit_length: usize) Error!Bits {
+        try cl.price(bit_length);
+        return Bits.initEmpty(cl.gpa, bit_length);
+    }
+
     fn emptySet(cl: *Closure) Error!Bits {
-        return Bits.initEmpty(cl.gpa, cl.glyphs.bit_length);
+        return cl.newSet(cl.glyphs.bit_length);
+    }
+
+    fn copySet(cl: *Closure, s: *const Bits) Error!Bits {
+        try cl.price(s.bit_length);
+        return s.clone(cl.gpa);
+    }
+
+    fn unite(cl: *Closure, into: *Bits, s: *const Bits) Error!void {
+        try cl.price(s.bit_length);
+        into.setUnion(s.*);
+    }
+
+    fn isSubset(cl: *Closure, s: *const Bits, of: *const Bits) Error!bool {
+        try cl.price(s.bit_length);
+        return s.subsetOf(of.*);
+    }
+
+    fn clearSet(cl: *Closure, s: *Bits) Error!void {
+        try cl.price(s.bit_length);
+        s.unsetAll();
     }
 
     /// fontTools' `Lookup.closure_glyphs`, its memo included: a lookup is
@@ -2162,7 +2207,7 @@ const Closure = struct {
         var snapshot: ?Bits = null;
         defer if (snapshot) |*s| s.deinit(cl.gpa);
         const c: Cur = cur orelse blk: {
-            snapshot = try cl.glyphs.clone(cl.gpa);
+            snapshot = try cl.copySet(cl.glyphs);
             break :blk .{ .set = &snapshot.? };
         };
         const memo = &cl.memo[li];
@@ -2170,7 +2215,7 @@ const Closure = struct {
         const covered = &memo.covered.?;
         if (memo.count != cl.n) {
             memo.count = cl.n;
-            covered.unsetAll();
+            try cl.clearSet(covered);
         }
         switch (c) {
             .one => |g| {
@@ -2178,8 +2223,8 @@ const Closure = struct {
                 covered.set(g);
             },
             .set => |s| {
-                if (s.subsetOf(covered.*)) return;
-                covered.setUnion(s.*);
+                if (try cl.isSubset(s, covered)) return;
+                try cl.unite(covered, s);
             },
         }
         if (cl.depth == max_nesting) return error.Malformed;
@@ -2282,7 +2327,7 @@ const Closure = struct {
 
     /// Which classes of `cd` a glyph of the set has.
     fn presentClasses(cl: *Closure, cd: ClassDef) Error!Bits {
-        var present = try Bits.initEmpty(cl.gpa, 0x10000);
+        var present = try cl.newSet(0x10000);
         errdefer present.deinit(cl.gpa);
         var classed: usize = 0;
         var it = cd.iter();
@@ -2301,7 +2346,7 @@ const Closure = struct {
         if (class == 0) {
             switch (within) {
                 .one => |g| if (g < out.bit_length) out.set(g),
-                .set => |s| out.setUnion(s.*),
+                .set => |s| try cl.unite(&out, s),
             }
             var it = cd.iter();
             while (try it.next(&cl.cx)) |e| if (e.glyph < out.bit_length) out.unset(e.glyph);
@@ -2429,10 +2474,10 @@ const Closure = struct {
     /// to every glyph once a lookup before may have moved the places
     /// (fontTools' "chaos").
     fn nested(cl: *Closure, records: []const u8, input_len: usize, places: Places) Error!void {
-        // a record may apply a lookup to a set of glyphs, work that grows with
-        // the font; many rules and subtables may name the same records
-        try cl.cx.step((records.len / 4) * (1 + cl.glyphs.bit_length / 1024));
-        var chaos = try Bits.initEmpty(cl.gpa, input_len);
+        // many rules and subtables may name the same records; what a record
+        // does to a set of glyphs is priced by the set operations
+        try cl.cx.step(records.len / 4);
+        var chaos = try cl.newSet(input_len);
         defer chaos.deinit(cl.gpa);
         var chaos_from: usize = std.math.maxInt(usize);
         for (0..records.len / 4) |k| {

@@ -401,7 +401,7 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
     var data_pos: usize = store.serialized;
     var shared: std.ArrayList(u32) = .empty;
     var shared_all = false;
-    if (store.count & shared_points != 0) shared_all = try readPoints(arena, d, &data_pos, &shared);
+    if (store.count & shared_points != 0) shared_all = try readPoints(arena, d, &data_pos, &shared, budget);
     const deltas = try arena.alloc(f64, n * w);
     const touched = try arena.alloc(bool, n);
     var private: std.ArrayList(u32) = .empty;
@@ -437,7 +437,7 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
         var points = shared.items;
         if (flags & private_points != 0) {
             private.clearRetainingCapacity();
-            all = try readPoints(arena, tuple, &tp, &private);
+            all = try readPoints(arena, tuple, &tp, &private, budget);
             points = private.items;
         } else if (store.count & shared_points == 0) points = &.{}; // fontTools: no points
         const listed = if (all) n else points.len;
@@ -445,12 +445,17 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
         // take a byte for 64 of them, and 4095 tuples a glyph can name one run of them
         // and its factors are one an axis, a tuple of a shared peak taking four bytes:
         // the axes past what any real font has are paid for too
-        try spend(budget, @as(u64, listed) * w + (axis_count -| free_axes));
+        // `readPoints` has taken a step a listed point of the tuple's own list
+        const paid: u64 = if (flags & private_points != 0 and !all) listed else 0;
+        try spend(budget, @as(u64, listed) * w - paid + (axis_count -| free_axes));
         raw.clearRetainingCapacity();
         for (0..w) |_| try readDeltas(arena, tuple, &tp, listed, &raw);
 
         const f = factors(loc, TupleRegion{ .peak = peak, .inter = inter, .axes = axis_count }, scratch) orelse continue;
-        try spend(budget, n);
+        // the points, and the contours the untouched ones are inferred by: a glyph
+        // may have 32 767 of them for one point
+        // a contour is a walk of its own, worth some points
+        try spend(budget, n + if (target.orig != null) 4 * target.ends.len else 0);
         @memset(touched, false);
         for (0..listed) |k| {
             const p: usize = if (all) k else points[k];
@@ -483,8 +488,9 @@ pub fn spend(budget: *u64, n: u64) Error!void {
     budget.* -= n;
 }
 
-/// Packed point numbers; true for "all points".
-fn readPoints(gpa: Allocator, d: []const u8, pos: *usize, out: *std.ArrayList(u32)) (Error || Allocator.Error)!bool {
+/// Packed point numbers; true for "all points". A step a number: a glyph's
+/// shared list is read for each glyph that names its bytes.
+fn readPoints(gpa: Allocator, d: []const u8, pos: *usize, out: *std.ArrayList(u32), budget: *u64) (Error || Allocator.Error)!bool {
     var count: usize = try at(u8, d, pos.*);
     pos.* += 1;
     if (count & 0x80 != 0) {
@@ -499,6 +505,8 @@ fn readPoints(gpa: Allocator, d: []const u8, pos: *usize, out: *std.ArrayList(u3
         pos.* += 1;
         const run: usize = (head & 0x7f) + 1;
         const words = head & 0x80 != 0;
+        // the run may pass the count: the steps are those of the numbers up to it
+        try spend(budget, @min(run, count - out.items.len));
         try out.ensureUnusedCapacity(gpa, run);
         for (0..run) |_| {
             const step: u32 = if (words) try at(u16, d, pos.*) else try at(u8, d, pos.*);
@@ -938,6 +946,7 @@ test "shared and private point numbers, packed deltas, a store of one value per 
 }
 
 test "points and deltas: counts in two bytes, runs past the count, points past the glyph, damage" {
+    var steps: u64 = 1 << 20;
     const gpa = testing.allocator;
     var pts: std.ArrayList(u32) = .empty;
     defer pts.deinit(gpa);
@@ -949,20 +958,20 @@ test "points and deltas: counts in two bytes, runs past the count, points past t
     b[131] = 0x01;
     b[132], b[133] = .{ 1, 1 };
     var pos: usize = 0;
-    try testing.expect(!try readPoints(gpa, &b, &pos, &pts));
+    try testing.expect(!try readPoints(gpa, &b, &pos, &pts, &steps));
     try testing.expectEqual(130, pts.items.len);
     try testing.expectEqual(130, pts.items[129]);
     try testing.expectEqual(134, pos);
     // a run passes the count: kept whole, as fontTools keeps it
     pts.clearRetainingCapacity();
     pos = 0;
-    try testing.expect(!try readPoints(gpa, &.{ 1, 0x02, 4, 1, 1 }, &pos, &pts));
+    try testing.expect(!try readPoints(gpa, &.{ 1, 0x02, 4, 1, 1 }, &pos, &pts, &steps));
     try testing.expectEqualSlices(u32, &.{ 4, 5, 6 }, pts.items);
     pos = 0;
-    try testing.expect(try readPoints(gpa, &.{0}, &pos, &pts));
+    try testing.expect(try readPoints(gpa, &.{0}, &pos, &pts, &steps));
     pos = 0;
     pts.clearRetainingCapacity();
-    try testing.expectError(error.Malformed, readPoints(gpa, &.{ 2, 0x01, 4 }, &pos, &pts));
+    try testing.expectError(error.Malformed, readPoints(gpa, &.{ 2, 0x01, 4 }, &pos, &pts, &steps));
     // deltas: a run past the count, too few bytes
     var ds: std.ArrayList(i32) = .empty;
     defer ds.deinit(gpa);

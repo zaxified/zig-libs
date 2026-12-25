@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, fix** (`subset`, in the releases since tag `2026-12-23`): fonts of
+  130 to 280 KB cost 3 to 26 seconds or up to 4 GiB: a language system that many scripts name,
+  lookup visits that cloned a glyph set for one step, tuples of a glyph with 32 767 contours, shared
+  point numbers kept for every glyph naming them; hint removal took the square of a charstring's
+  length. All are priced now, and **every call has a cap on its working memory**
+  (`Options.max_working_memory`, `Kerning.Options.max_working_memory`, default 1 GiB; past it
+  `Malformed`). No font of this machine's 2767 is refused that was taken, and the outputs are the
+  same. `Kerning` (not released): `max_pair_regions` is now `max_pair_cost` (2^16, with the axes).
 - **2026-12-25** — **Fix** (`subset`, in the releases since tag `2026-12-23`): real fonts were
   `error.Malformed` (255 files of the Noto families Serif Devanagari, Serif Bengali, Looped Thai and
   Lao, Sans Arabic, Adlam Unjoined and Siddham) because a coverage of a context rule names a glyph

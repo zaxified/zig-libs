@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const layout = @import("layout.zig");
 const variation = @import("var.zig");
 const root = @import("root.zig");
+const limit = @import("limit.zig");
 
 const at = layout.at;
 const from = layout.from;
@@ -33,9 +34,11 @@ pub const max_subtables = 1024;
 /// Regions one variation delta of a kerning value may read; more is
 /// `Malformed`. Real fonts have some tens.
 pub const max_var_regions = 1024;
-/// Lookups times the regions of the largest item: what one pair of glyphs may
-/// cost in variation deltas (each lookup applies one pair). More is `Malformed`.
-pub const max_pair_regions = 1 << 14;
+/// Lookups times the regions of the largest item times the axes: what one pair
+/// of glyphs may cost in variation deltas (each lookup applies one pair). More
+/// is `Malformed`. A font of 13 axes, 4 kerning lookups and 500 regions has
+/// 26 000.
+pub const max_pair_cost = 1 << 16;
 
 /// Glyphs read and subtables tried by this thread's walks. Counted by test
 /// builds only.
@@ -52,6 +55,8 @@ pub const Options = struct {
     /// Language system tag (`"TRK "`); null, or one the script lacks, is the
     /// script's default.
     language: ?[4]u8 = null,
+    /// The most memory `init` may hold (`root.Options.max_working_memory`).
+    max_working_memory: usize = root.default_max_working_memory,
     /// The instance of a variable font, as `subset`'s `Options.axes`: values
     /// are the ones at that location, the default location when empty.
     axes: []const variation.AxisValue = &.{},
@@ -98,6 +103,14 @@ pub const Kerning = struct {
     const OldTable = struct { pairs: []const u8, override: bool };
 
     pub fn init(gpa: Allocator, font: *const root.Font, opts: Options) InitError!Kerning {
+        var held: limit.Limit = .{ .child = gpa, .left = opts.max_working_memory };
+        var k = initWithin(held.allocator(), font, opts) catch |e| return if (held.hit) error.Malformed else e;
+        // `held` ends here; what it handed out is `gpa`'s
+        k.arena.child_allocator = gpa;
+        return k;
+    }
+
+    fn initWithin(gpa: Allocator, font: *const root.Font, opts: Options) InitError!Kerning {
         var k: Kerning = .{ .arena = .init(gpa) };
         errdefer k.arena.deinit();
         const arena = k.arena.allocator();
@@ -199,7 +212,10 @@ pub const Kerning = struct {
             l.subtables = subtables;
             try lookups.append(arena, l);
         }
-        if (k.store) |s| if (lookups.items.len * @as(usize, s.most_region_indices) > max_pair_regions) return error.Malformed;
+        if (k.store) |s| {
+            const regions = lookups.items.len * @as(u64, s.most_region_indices);
+            if (regions * @max(1, k.location.coords.len) > max_pair_cost) return error.Malformed;
+        }
         k.lookups = lookups.items;
         return true;
     }

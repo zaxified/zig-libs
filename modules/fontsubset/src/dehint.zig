@@ -348,13 +348,31 @@ const Engine = struct {
     fn drop(e: *Engine, x: *Cs) Error![]const Tok {
         const h = x.hints.?;
         var p: std.ArrayList(Tok) = .empty;
-        try p.appendSlice(e.arena, x.toks.items);
+        // each deletion takes the two tokens before its index, the last first.
+        // Removed one at a time that is their number times the tokens: the list
+        // is built from its end instead, `tail` holding the part behind `cursor`
+        // back to front.
+        var tail: std.ArrayList(Tok) = .empty;
+        var cursor = x.toks.items.len;
         var k = h.deletions.items.len;
         while (k > 0) {
             k -= 1;
             const idx = h.deletions.items[k];
-            if (idx < 2 or idx > p.items.len) return error.Unsupported;
-            try p.replaceRange(e.arena, idx - 2, 2, &.{});
+            if (idx < 2 or idx > cursor + tail.items.len) return error.Unsupported;
+            while (cursor > idx) {
+                cursor -= 1;
+                try tail.append(e.arena, x.toks.items[cursor]);
+            }
+            const behind = idx -| cursor;
+            tail.shrinkRetainingCapacity(tail.items.len - behind);
+            cursor -= 2 - behind;
+        }
+        try p.ensureTotalCapacity(e.arena, cursor + tail.items.len);
+        p.appendSliceAssumeCapacity(x.toks.items[0..cursor]);
+        var t = tail.items.len;
+        while (t > 0) {
+            t -= 1;
+            p.appendAssumeCapacity(tail.items[t]);
         }
         if (h.has_hint) {
             if (h.deletions.items.len > 0 and h.last_hint > h.deletions.items[0]) return error.Unsupported;
@@ -376,15 +394,20 @@ const Engine = struct {
             }
         }
         if (h.has_hintmask) {
+            // in one pass: each hintmask goes with the bytes behind it
             var i: usize = 0;
+            var kept: usize = 0;
             while (i < p.items.len) {
                 if (p.items[i].kind == .op and (p.items[i].op == 19 or p.items[i].op == 20)) {
                     if (i + 1 >= p.items.len) return error.Unsupported;
-                    try p.replaceRange(e.arena, i, 2, &.{});
+                    i += 2;
                     continue;
                 }
+                p.items[kept] = p.items[i];
+                kept += 1;
                 i += 1;
             }
+            p.shrinkRetainingCapacity(kept);
         }
         if (p.items.len == 0) return error.Unsupported;
         return p.items;
