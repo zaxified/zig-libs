@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: builds for AVX-512 (`x86_64_v4`, `znver4`) left octets of the ChaCha20 header-protection
+  key below the 512-octet clearing of `HeaderKey.mask` (728 reached); they clear 1 KiB now. The number comes from
+  the frames in the disassembly, not from a measurement. Other builds are unchanged.
 - **2026-12-24** — Fix: ReleaseSmall (x86_64 and arm64) left header-protection key octets below the clearing of `HeaderKey.mask` (up to 1328 octets reached, 256 or 512 cleared); such builds now clear 1 KiB (AES) and 2 KiB (ChaCha20). Other builds are unchanged.
 - **2026-12-23** — **Performance:** `Protection.Keyed.seal` / `open` (and so `PacketKey.seal` / `open`) clear less stack behind each
   packet: 2 KiB on x86_64 and 3 KiB on arm64 instead of 4 KiB, with AES in hardware. The old number was a margin nobody had

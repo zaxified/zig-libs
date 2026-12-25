@@ -246,7 +246,7 @@ update, the header-protection masks, `seal`/`open`, `Keys.initInto`, `PacketKey.
 body dirtied (`src/burn.zig`: `burn.run`, with `kdf_burn` for derivations, `packet_burn` for the one-shot packet functions, `keyed_burn` for
 `Keyed.seal` / `open`, whose key is expanded already, and
 `mask_burn` / `mask_chacha_burn` for a mask from an expanded key: 256 B on AES hardware, 8 KiB on the software backend,
-512 B for ChaCha20);
+512 B for ChaCha20, more in a build for size and for AVX-512);
 `src/stackprobe_test.zig` goes red when a body outgrows its burn. `keyed_burn` is a measured number (the table is in `burn.zig`), and the
 test at the end of `protection.zig` holds it to 1.4 times the deepest octet left; `QUIC_CRYPTO_DEPTH=1` prints the depths. The caller's own copies (the traffic secret it
 holds, the `PacketKeys`, `Keyed`, `PacketKey`, `HeaderKey` or `Keys` it receives) are the caller's to wipe.
