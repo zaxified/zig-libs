@@ -5007,9 +5007,11 @@ test "topLevelId: string and integer ids, nothing else" {
 
 // ── the held session GET stream ─────────────────────────────────────────────
 
+/// `Connection: close`: the tests read to the end of the connection, which a
+/// server keeps open after an ended response until its read timeout (10 s).
 fn getWire(buf: []u8, sid: []const u8, last_event_id: ?u64) []const u8 {
-    if (last_event_id) |n| return std.mem.print(buf, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\nLast-Event-ID: {d}\r\n\r\n", .{ sid, n }) catch unreachable;
-    return std.mem.print(buf, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\n\r\n", .{sid}) catch unreachable;
+    if (last_event_id) |n| return std.mem.print(buf, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\nLast-Event-ID: {d}\r\nConnection: close\r\n\r\n", .{ sid, n }) catch unreachable;
+    return std.mem.print(buf, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\nConnection: close\r\n\r\n", .{sid}) catch unreachable;
 }
 
 const HeldGetRig = struct {
