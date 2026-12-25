@@ -168,6 +168,10 @@ not reject an option key containing `'` (U14: such a key, however it got into a 
 is written quoted rather than bare, so it cannot inject). Both carve-outs are narrow and rest on an
 earlier guarantee; widening the validator needs U14 and U18 re-read first.
 
+## Cancelation
+
+A cancel does not interrupt a `Store` file operation or a commit; it stays pending. The wait for another writer's lock is cancelable (`LockFailed`, request still pending).
+
 ## Threat model / out of scope
 Not security-sensitive; the hardening is denial-of-service and crash resistance on hostile config
 text — the input/line-length/item-count caps and the never-panic typed-error contract bound memory
