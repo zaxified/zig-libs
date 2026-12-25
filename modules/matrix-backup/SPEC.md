@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-sdk-crypto 0.20.0 `secret_storage`, `backups/keys`, `file_encryption/key_export`; vodozemac `pk_encryption` (surveyed 2026-12-12)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-13 (113/136, 23 eq) · src 3a1e539048440eaa
+**Audit:** review 2026-12-12 · mutation 2026-12-25 (116/140, 24 eq) · src 195942f3c5da8587
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_BACKUP_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: keys, passphrase and plaintext tainted) · panic 2026-12-13 (every pub function read against a hostile server's session data, descriptions, export files and recovery-key text, and against wrong calls: no `unreachable` or `.?` on file or server data, every length checked before it is used, passphrase and export work bounded by `Limits`; the two documented `@panic`s for a count of zero stay, as CONVENTIONS §8 allows for a caller-contract violation; nothing found)
 
@@ -73,6 +73,11 @@ Base64 is read with and without padding, written without (the export file: with)
 and the outer HMAC pad in the frame of `pbkdf2` itself; the two keyed states are computed under a clearing of their own now.
 
 **Mutation 2026-12-12** (whole module, schemata, ReleaseSafe and ReleaseFast): six gaps became tests (neighbours of the white space characters in a recovery key, first bit of a backup MAC, a broken storage description opened with the right recovery key, the exact line width of an export, other white space inside an export, heap copies wiped before they are freed), one redundant `memset` was removed. The 15 equivalent mutants each drop one wipe of a stack buffer inside `burn.run`, which overwrites the same stack afterwards.
+
+**Delta mutation 2026-12-25** (`pbkdf2.keyedStates`, the keyed states made one frame down under a clearing): 4 mutants, 3 killed, 1 equivalent,
+0 open. With the function back in the frame of `pbkdf2` (a build of its own) the arm64 ReleaseFast probe finds the padded password and the pad 412 to
+564 octets deep; an inner state without the key and an outer one without the pad fail the vectors. Equivalent: the clearing left
+out while the function stays out of line, because the SHA-512 of the rounds then runs over the same frame.
 
 ## What is deliberately not done
 

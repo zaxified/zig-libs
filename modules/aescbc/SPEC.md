@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go `crypto/cipher` CBC (1.26), RustCrypto `cbc` 0.2.1 + `cts` + `block-padding`, OpenSSL 3.5 EVP AES-CBC / AES-CBC-CTS (surveyed 2026-09-30; new releases re-read 2026-12-25, gaps closed 2026-10-16)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-09 (250/271, 21 eq) · src 6d24e04dbbd85906
+**Audit:** review 2026-08-06 · mutation 2026-12-25 (256/277, 21 eq) · src 9d118421710a81ac
 
 **Hardening:** fuzz 2026-10-16 (200,000-run budget per harness clean, AESCBC_FUZZ: cbc, padding, cts, stream) · ct 2026-10-18 on Zig 0.17.0 (ctgrind: all five unpadders, 1 in-file context each = the accept/reject verdict, 0 for unpadZero; the verdict goes through the `rejectIf` asm barrier since 0.17 split iso7816's into two jumps, see `root.zig` `rejectIf`) · panic 2026-10-30 (sweep + blind review: length sums saturate, in-place padding total (`placeMsg`); delta audit 8/9 + 1 eq)
 
@@ -217,6 +217,9 @@ Run with `scripts/modtest aescbc`; the deterministic fuzz drivers run as `AESCBC
   unpadders), an in-place copy in either direction, the zero fill of a byte that is overwritten right after (X9.23
   and ISO 10126), and four boundary variants that only route a block through the tail buffer or the single-block loop
   (streaming `update`, the wide decrypt loop). Wipes and burns belong to the stack probe.
+- **Delta mutation 2026-12-25** (the sizes of the clearings per build, `src/burn.zig`): 6 mutants, the old size of `cbc_burn` in x86_64
+  ReleaseSmall and in arm64 ReleaseFast, of `schedule_burn`, `update_burn`, `cts_burn` and `cts_keyed_burn` in x86_64 ReleaseSmall; 6 killed
+  by the dead-stack probe in that build, 0 open.
 - **Constant time:** the key schedule is `aesct`'s (table-free on std's software AES backend, std's own otherwise; AES-192 is `aes192`'s). ctgrind harness `src/ctgrind_harness.zig` over the five unpadders (one in-file context each, the accept/reject verdict the API returns anyway; 0 for `unpadZero`); rows in the card's Hardening line.
 - **Bench:** `zig build bench-aescbc` (`tools/bench.zig`, Go `crypto/cipher` and OpenSSL as foreign sides).
 
