@@ -360,7 +360,8 @@ pub const Client = struct {
             .interim = req.interim,
             .whole_server = whole_server,
         });
-        if (u.scheme == .https) {
+        // One of a 421 is not to be heard (RFC 7838 section 6).
+        if (u.scheme == .https and res.status != 421) {
             var alt: alt_svc.Field = .{};
             var it = res.head.iterate();
             while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "alt-svc")) alt.add(h.value);
@@ -420,10 +421,15 @@ const Trip = struct {
                 .head => {},
                 .elsewhere => |err| return .{ .elsewhere = err },
                 .unprocessed => |err| {
-                    if (!again or !t.repeatable()) return err;
-                    again = false;
-                    _ = c.repeated.fetchAdd(1, .monotonic);
-                    continue;
+                    if (again and t.repeatable()) {
+                        again = false;
+                        _ = c.repeated.fetchAdd(1, .monotonic);
+                        continue;
+                    }
+                    if (c.options.mode != .discover) return err;
+                    // A server that is about to go does that to every request.
+                    t.broke(x);
+                    return if (t.repeatable()) .{ .elsewhere = err } else err;
                 },
             }
             if (x.status == 425 and x.was_early) {
@@ -600,7 +606,12 @@ const Trip = struct {
             x.acquire();
             defer x.release();
             while (x.head == null) {
-                if (x.failure) |err| return if (x.unprocessed) .{ .unprocessed = err } else err;
+                if (x.failure) |err| {
+                    if (x.unprocessed) return .{ .unprocessed = err };
+                    // It may have been carried out, so it is not asked again. The next ones go another way.
+                    if (x.barren and c.options.mode == .discover) t.broke(x);
+                    return err;
+                }
                 // Taken back: it waits like any other, and the owner may need something of this thread.
                 if (x.stage != .sent) break;
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
@@ -617,8 +628,11 @@ const Trip = struct {
     fn toBeSent(t: *Trip, x: *Exchange) Error!?Attempt {
         const c = t.c;
         const falls_back = c.options.mode == .discover;
-        const connect_by = exchange.after(c.io, t.hc.options.connect_timeout_ms);
+        var connect_by = exchange.after(c.io, t.hc.options.connect_timeout_ms);
         var fall_at: ?Io.Timestamp = null;
+        // The time to fall back began when no connection might be made: that says nothing about the alternative.
+        var held = false;
+        var connected = false;
         x.acquire();
         defer x.release();
         while (x.stage != .sent) {
@@ -658,7 +672,19 @@ const Trip = struct {
                 x.poke();
                 continue;
             }
-            if (falls_back and fall_at == null and x.stage == .dialing) fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
+            if (x.stage == .connected) {
+                connected = true;
+            } else if (connected) {
+                // That one is gone, and another one has the time a new one has. But a tunnel has waited for the whole.
+                connected = false;
+                if (!x.tunnel) connect_by = exchange.after(c.io, t.hc.options.connect_timeout_ms);
+                fall_at = null;
+                held = false;
+            }
+            if (falls_back and fall_at == null and (x.stage == .dialing or x.stage == .held)) {
+                held = x.stage == .held;
+                fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
+            }
             var until = t.total;
             // While there is a connection, it is for the server to let the request in. A tunnel waits for its SETTINGS
             // too, and those belong to the connecting.
@@ -668,7 +694,7 @@ const Trip = struct {
                 x.poke();
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
                 // Before the lock is given up: a connection that comes up behind it says that it works after all.
-                if (falls_back and x.stage != .connected) t.broke(x);
+                if (falls_back and x.stage != .connected and !held) t.broke(x);
                 return .{ .elsewhere = error.Timeout };
             }
             try x.park(until);
@@ -754,11 +780,14 @@ const Trip = struct {
             if (std.mem.eql(u8, f.name, "alt-svc")) alt.add(f.value);
             if (std.mem.eql(u8, f.name, "age")) how_old = f.value;
         }
-        if (alt.said) |said| if (c.options.mode == .discover)
+        if (alt.said) |said| if (c.options.mode == .discover and x.status != 421)
             c.known.note(t.req.url.host, t.req.url.port, said, Client.age(how_old), c.now());
         const accepted = x.tunnel and x.status < 300;
         // Refused: an ordinary answer, and nothing more to say to it.
-        if (x.tunnel and !accepted) Exchange.endUpload(x);
+        if (x.tunnel and !accepted) {
+            x.read_timeout_ms = t.req.body_read_timeout_ms;
+            Exchange.endUpload(x);
+        }
         return t.hc.synthetic(.{
             .tunnel = if (accepted) x.tunnelEnds() else null,
             .status = x.status,

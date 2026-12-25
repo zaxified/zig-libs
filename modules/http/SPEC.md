@@ -503,6 +503,7 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   | a value that is not 0 or 1, or 0 after 1: PROTOCOL_ERROR of the connection (§3) | `h2.Connection.applySettings` | `SETTINGS_ENABLE_CONNECT_PROTOCOL…` |
   | `:protocol` with CONNECT only, once, a token, and then with `:scheme`, `:path` and an authority; else malformed. Off: always malformed (§4) | `mux.checkHead` | `mux: every form of :protocol` |
   | another protocol than `websocket`: 501 | `mux.checkHead` | the same |
+  | no body before the handler accepts: `Request.reader` is empty, as over HTTP/1.1, because the tunnel's octets have no limit of size or time | `mux` | `WebSocket over h2 (RFC 8441)…`, `http3`: `a WebSocket that is refused…` |
   | the handler sees `method == .get`, the path, the query and `Host`, checked and normalized as a GET's: it is one over HTTP/1.1, so routers, rules by method and logs hold on every protocol. `Request.connect_protocol` says what came | `mux.checkHead` | `WebSocket over h2 (RFC 8441)…` |
   | a 2xx the handler gave without `ResponseWriter.upgrade` would tell the client that a tunnel is open: 501 goes out instead, and nothing of the handler's body | `mux.Framer` | the same |
   | the handler returns: END_STREAM. It fails: CANCEL. The client resets: its reads and writes fail (§5) | `mux`, `h2_server` | `WebSocket over h2: a handler that fails…` |

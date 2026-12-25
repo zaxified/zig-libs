@@ -112,6 +112,8 @@ pub fn Pool(comptime E: type) type {
             /// The end was our wish.
             finished: bool = false,
             served: bool = false,
+            /// Some request had an answer.
+            answered: bool = false,
             idle_since: u64,
             cause: ?transport.Closed = null,
             sent_code: ?u62 = null,
@@ -325,6 +327,7 @@ pub fn Pool(comptime E: type) type {
         fn stall(p: *Self, o: *Origin) void {
             o.stalled = true;
             p.stalled = true;
+            tell(o, .held);
             var oldest: ?*Place = null;
             for (p.places.items) |pl| {
                 if (!pl.up or pl.streams.items.len != 0 or pl.origin.waiting.items.len != 0) continue;
@@ -338,14 +341,39 @@ pub fn Pool(comptime E: type) type {
                 break;
             };
             if (oldest) |pl| {
-                retire(pl);
+                p.leave(pl, error.ConnectionClosed);
                 pl.link.wake();
             }
         }
 
-        fn retire(pl: *Place) void {
+        /// `pl` takes no more requests, for whatever reason: the server's GOAWAY, its limit of streams at the end of
+        /// our patience, a session that takes nothing, its loss, room for another one. Every end of a connection that
+        /// was up comes through here, the first time it is known, and nothing else takes it from those who wait. They
+        /// get the next one, under the clocks a new connection has, or `err` if this was one too many in a row that
+        /// took nothing. A connection that never came up had nobody behind it: `gone` tries the next address.
+        fn leave(p: *Self, pl: *Place, err: Error) void {
             pl.retired = true;
-            if (pl.origin.current == pl) pl.origin.current = null;
+            const o = pl.origin;
+            // Of one that was not up, or came second, or left before.
+            if (o.current != pl) return;
+            o.current = null;
+            if (o.waiting.items.len == 0) {
+                o.fruitless = 0;
+                return;
+            }
+            o.fruitless = if (pl.served) 0 else o.fruitless + 1;
+            if (o.fruitless >= max_fruitless) {
+                o.fruitless = 0;
+                return p.giveUp(o, err);
+            }
+            for (o.waiting.items) |x| {
+                x.acquire();
+                defer x.release();
+                if (x.stage != .connected) continue;
+                x.stage = if (o.dialing != 0) .dialing else .queued;
+                x.ring();
+            }
+            p.pump(o);
         }
 
         /// Somebody there has no connection that is up: he waits, or went early with one that is still being made.
@@ -403,25 +431,18 @@ pub fn Pool(comptime E: type) type {
             }
             pl.streams.deinit(p.gpa);
             pl.h3.deinit();
-            if (o.current == pl) o.current = null;
             o.places -= 1;
             if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
-            var hopeless = false;
             if (!pl.up) {
                 o.dialing -= 1;
                 // Somebody who is not who he should be says more than another address where nobody is.
                 if (o.last_error != error.TlsFailed) o.last_error = err;
             } else {
                 _ = p.counts.open.fetchSub(1, .monotonic);
-                o.fruitless = if (pl.served or pl.finished) 0 else o.fruitless + 1;
-                hopeless = o.fruitless >= max_fruitless;
+                p.leave(pl, err);
             }
             const was_up = pl.up;
             p.gpa.destroy(pl);
-            if (hopeless) {
-                o.fruitless = 0;
-                p.giveUp(o, err);
-            }
             // The next address at once, whoever else is still being tried.
             if (!was_up and o.current == null and o.waiting.items.len != 0) p.dial(o) else p.pump(o);
             p.tidy(o);
@@ -482,7 +503,7 @@ pub fn Pool(comptime E: type) type {
                 else
                     pl.retired;
                 if (over and !pl.finished) {
-                    retire(pl);
+                    p.leave(pl, error.ConnectionClosed);
                     pl.finished = true;
                     pl.h3.close(&pl.carrier, code.no_error);
                     continue;
@@ -513,7 +534,8 @@ pub fn Pool(comptime E: type) type {
         /// Sends the requests that wait, as many as may go.
         fn fill(p: *Self, pl: *Place, now: u64) bool {
             const o = pl.origin;
-            if (pl.retired or pl.full or (pl.up and o.current != pl)) return false;
+            // Also no early ones while another connection is up.
+            if (pl.retired or pl.full or (o.current != pl and (pl.up or o.current != null))) return false;
             const early = pl.carrier.earlyData();
             if (!pl.up and !early) return false;
             var any = false;
@@ -552,8 +574,7 @@ pub fn Pool(comptime E: type) type {
                         },
                         error.GoingAway, error.Closed => {
                             x.release();
-                            retire(pl);
-                            p.pump(o);
+                            p.leave(pl, error.ConnectionClosed);
                             return true;
                         },
                         error.InvalidMessage => break :blk error.InvalidHeader,
@@ -601,7 +622,7 @@ pub fn Pool(comptime E: type) type {
             if (pl.streams.items.len == 0) {
                 pl.idle_since = p.engine.now();
                 // Somebody else waits for its place.
-                if (p.stalled and pl.origin.waiting.items.len == 0) retire(pl);
+                if (p.stalled and pl.origin.waiting.items.len == 0) p.leave(pl, error.ConnectionClosed);
             }
             x.place = null;
             x.letGo();
@@ -616,14 +637,10 @@ pub fn Pool(comptime E: type) type {
         }
 
         fn took(p: *Self, pl: *Place, event: H3.Event) void {
-            const o = pl.origin;
             switch (event) {
                 .settings, .delivered, .head_too_large => {},
                 .can_request => pl.full = false,
-                .goaway => {
-                    retire(pl);
-                    p.pump(o);
-                },
+                .goaway => p.leave(pl, error.ConnectionClosed),
                 .early_data_rejected => p.takeBack(pl, .leave),
                 .closed => |c| {
                     pl.cause = c.cause;
@@ -704,6 +721,7 @@ pub fn Pool(comptime E: type) type {
             x.status = status;
             x.head = fields;
             x.ring();
+            pl.answered = true;
         }
 
         /// Early requests of a connection that is of no use for them: the server did not take early data, or the
@@ -834,6 +852,7 @@ pub fn Pool(comptime E: type) type {
             while (pl.streams.pop()) |x| {
                 x.place = null;
                 x.acquire();
+                x.barren = !pl.answered;
                 x.rest = x.spill;
                 x.spill = .empty;
                 x.settling = false;

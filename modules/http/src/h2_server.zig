@@ -9782,6 +9782,9 @@ const TunnelHandler = struct {
     fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         const t: *TunnelHandler = @ptrCast(@alignCast(req.context.?));
         if (!std.mem.eql(u8, req.path, "/ws")) {
+            // As over HTTP/1.1 there is nothing to read, and nothing to wait for.
+            if (try req.reader().discardRemaining() != 0) return error.TunnelReadAsBody;
+            if (req.head.bodyLength() != .none) return error.TunnelWithLength;
             if (std.mem.eql(u8, req.path, "/no")) return rw.writeError(403, "no");
             try rw.setHeader("Content-Length", "5");
             return rw.writeAll("plain");
@@ -9830,7 +9833,8 @@ test "WebSocket over h2 (RFC 8441): a taken stream is a tunnel, a GET handler's 
     try peer.conn.sendData(&peer.wire, ws, "ping", false);
     // None of these ends its side: an answer must not wait for that.
     const plain = try peer.conn.startStream(&peer.wire, &extendedConnect("/plain", "WebSocket"), false);
-    const refused = try peer.conn.startStream(&peer.wire, &extendedConnect("/no", "websocket"), false);
+    const refused = try peer.conn.startStream(&peer.wire, &(extendedConnect("/no", "websocket") ++ .{hpack.Field{ .name = "content-length", .value = "3" }}), false);
+    try peer.conn.sendData(&peer.wire, refused, "abc", false);
     const unknown = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws", "connect-udp"), false);
     const bad = try peer.conn.startStream(&peer.wire, &(fieldsFor("GET", "/ws") ++ .{hpack.Field{ .name = ":protocol", .value = "websocket" }}), true);
     const get = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/get"), true);

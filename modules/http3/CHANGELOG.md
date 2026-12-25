@@ -12,6 +12,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   **Memory:** a client can have `max_connection_window` (16 MiB) of octets nobody reads lie at the server at once; before,
   that window had to be read open first. 0-RTT with a ticket of before the update is refused once, since the first window
   of a stream is smaller.
+- **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request could wait without an end when the connection it
+  waited for ended without taking it (a server that says GOAWAY at once), and a new connection was made each time. After
+  three it gets an error, or goes over TCP; between them its clocks run. Under discovery a server that rejects a request
+  twice, or ends its connection before any answer, is left alone for `broken_ms` (the rejected request goes over TCP if it
+  can be repeated); at the limit of connections a request falls back after `fallback_ms`; an `Alt-Svc` in a 421 is not
+  taken; and the answer that refuses a tunnel is read under `body_read_timeout_ms` again.
 - **2026-12-25** — Internal: the priority of RFC 9218 (type, parser, order) comes from `http.priority`, which HTTP/2 uses too.
   `transport.Priority` keeps its name and its form.
 - **2026-12-25** — **ADDED (client):** a request that goes over TCP takes `http.Client.RequestOptions.interim` and

@@ -1781,8 +1781,8 @@ pub fn Mux(comptime Session: type) type {
             };
             const authority = rh.authority;
             const content_length = rh.content_length;
-            const decode_gzip = rh.gzip;
             const tunnel = rh.connect_protocol != null;
+            const decode_gzip = rh.gzip and !tunnel;
 
             // ── synthesize the h1-shaped request the handler expects ────────
             // `Request.header`/`iterateHeaders` read a raw header block, so one
@@ -1888,7 +1888,9 @@ pub fn Mux(comptime Session: type) type {
                 .scratch = stream_scratch,
                 .bounded = !tunnel,
             });
-            var body: Server.RequestBody = if (streaming)
+            // A tunnel has no body, as over HTTP/1.1: its octets are `upgrade_in`'s, once the
+            // handler has accepted it. Read as a body they would have no limit at all.
+            var body: Server.RequestBody = if (streaming and !tunnel)
                 .{ .external = &sb.reader }
             else if (buffered_body.len != 0)
                 .{ .limited = .init(&body_inner, buffered_body.len, body_scratch) }
