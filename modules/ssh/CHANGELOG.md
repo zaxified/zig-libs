@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probes of the handshake look for the keys of the cipher in use, not for the whole
+  cipher state, whose unused part is undefined. Test only.
 - **2026-12-25** — **SECURITY, BEHAVIOURAL:** `certs.CertChecker` refuses a user or host certificate with no principals, or with an empty one
   (`error.PrincipalNotAllowed`): it used to stand for every user or host name. OpenSSH 10.3 and later and x/crypto do the same (CVE-2024-7594 is
   the case of a CA that signed such certificates by mistake). `certs.sign` refuses to issue one (`error.InvalidCertificate`), and `certs.Fields.principals`
