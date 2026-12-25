@@ -22,9 +22,17 @@ const Backend = struct {
     listener: *net.Server,
     /// Answer the upload.
     answer: std.Io.Event = .unset,
-    /// How long it takes nothing more after that.
-    pause_ms: i64,
+    then: Then,
     connections: std.atomic.Value(usize) = .init(0),
+
+    /// What it does with the rest of the upload after that.
+    const Then = enum {
+        /// Takes nothing for a while, then all at once.
+        pause,
+        /// Takes some all the time, 600 KiB a second at first: more than a second
+        /// passes until the write that stands there has room.
+        slow,
+    };
 
     fn run(b: *Backend) void {
         while (true) {
@@ -37,7 +45,7 @@ const Backend = struct {
 
     fn serve(b: *Backend, s: net.Stream) !void {
         const gpa = testing.allocator;
-        const rbuf = try gpa.alloc(u8, 1 << 20);
+        const rbuf = try gpa.alloc(u8, 30 << 10);
         defer gpa.free(rbuf);
         var sr = s.reader(b.io, rbuf);
         var sw = s.writer(b.io, &.{});
@@ -49,7 +57,12 @@ const Backend = struct {
         defer events.deinit(gpa);
         try conn.sendPreface(&wire);
         try conn.sendWindowUpdate(&wire, 0, 1 << 30);
+        var slow_steps: u32 = 0;
         while (true) {
+            if (slow_steps != 0) {
+                slow_steps -= 1;
+                try b.io.sleep(.fromMilliseconds(50), .awake);
+            }
             try sw.interface.writeAll(wire.items);
             wire.clearRetainingCapacity();
             const bytes = try sr.interface.peekGreedy(1);
@@ -81,7 +94,10 @@ const Backend = struct {
                 try conn.sendHeaders(&wire, id, &.{.{ .name = ":status", .value = "413" }}, true);
                 try sw.interface.writeAll(wire.items);
                 wire.clearRetainingCapacity();
-                try b.io.sleep(.fromMilliseconds(b.pause_ms), .awake);
+                switch (b.then) {
+                    .pause => try b.io.sleep(.fromMilliseconds(300), .awake),
+                    .slow => slow_steps = 60,
+                }
             }
         }
     }
@@ -107,13 +123,20 @@ fn status(r: *std.Io.Reader) !u16 {
 
 /// `prime`: dials the origin and leaves an HTTP/2 connection in the client's pool.
 pub fn run(prime: *const fn (client: *Client, url: []const u8) anyerror!void) !void {
+    try early(prime, .pause);
+    // Elsewhere nobody can tell what the socket's queue gives to the peer.
+    if (@import("builtin").os.tag == .linux) try early(prime, .slow);
+}
+
+fn early(prime: *const fn (client: *Client, url: []const u8) anyerror!void, then: Backend.Then) !void {
+    errdefer std.debug.print("the backend's way: {t}\n", .{then});
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("h2 backend listen failed ({t})", .{err});
-    var backend: Backend = .{ .io = io, .listener = &listener, .pause_ms = 300 };
+    var backend: Backend = .{ .io = io, .listener = &listener, .then = then };
     var backing = try io.concurrent(Backend.run, .{&backend});
     defer {
         backing.cancel(io);
@@ -161,7 +184,7 @@ pub fn run(prime: *const fn (client: *Client, url: []const u8) anyerror!void) !v
     var other_in = other.reader(io, &other_buf);
     var other_out = other.writer(io, &.{});
     // The upload's end, and what it does to the connection, is behind this.
-    try io.sleep(.fromMilliseconds(100), .awake);
+    try io.sleep(.fromMilliseconds(if (then == .pause) 100 else 1500), .awake);
     try other_out.interface.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
     try testing.expectEqual(200, try status(&other_in.interface));
     // With all trailers, which nobody announced.

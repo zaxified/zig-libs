@@ -597,11 +597,11 @@ pub const ProxyHandler = struct {
         };
         // Lines that the client had no room for: `Client.Options.max_head_bytes`.
         if (res.trailersTruncated() and rw.trailersSupported()) return self.relayFailed(rw, req, beside);
-        if (!rw.trailersSupported()) return;
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
-        const trailers = res.trailersAlloc(arena.allocator()) catch return self.relayFailed(rw, req, beside);
-        try self.relayTrailers(rw, req, trailers, beside);
+        const trailers = if (!rw.trailersSupported()) &.{} else res.trailersAlloc(arena.allocator()) catch
+            return self.relayFailed(rw, req, beside);
+        try self.endResponse(rw, req, trailers, beside);
     }
 
     /// The backend switched protocols: answer the client's upgrade with the
@@ -703,9 +703,15 @@ pub const ProxyHandler = struct {
     /// trailer section may have, and all of them where the response has none:
     /// with a `Content-Length`, without a body, to an HTTP/1.0 client. Any other
     /// that cannot go on breaks the response off, as the client could not tell.
-    fn relayTrailers(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, fields: []const http.Header, upload: ?*BodyUpload) anyerror!void {
-        if (fields.len == 0 or !rw.trailersSupported()) return;
-        rw.endWithTrailers(fields) catch return self.relayFailed(rw, req, upload);
+    fn endResponse(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, fields: []const http.Header, upload: ?*BodyUpload) anyerror!void {
+        if (fields.len != 0 and rw.trailersSupported())
+            rw.endWithTrailers(fields) catch return self.relayFailed(rw, req, upload);
+        // Only now is the upload stopped, and that may wait for the backend: an
+        // HTTP/1.1 client need not. Over HTTP/2 and HTTP/3 the end of the response
+        // leaves when the handler has returned.
+        if (upload == null or !upload.?.running() or rw.field_sink != null) return;
+        try rw.end();
+        try rw.out.flush();
     }
 
     /// Forward to an HTTP/2 (h2/h2c) backend through the shared
@@ -841,7 +847,7 @@ pub const ProxyHandler = struct {
         // names the backend announced in `Trailer` are declared before the
         // body, so the response goes out chunked with the section after it.
         // The fields follow when the body has ended, announced or not
-        // (`relayTrailers`).
+        // (`endResponse`).
         for (fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
         }
@@ -850,12 +856,11 @@ pub const ProxyHandler = struct {
         answer.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &answer.buf, .seek = 0, .end = 0 };
         defer if (answer.trailers) |*list| list.deinit(pool.gpa);
         try self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, pool.bodyAtHand(&call), &via_buf, up);
-        if (answer.trailers) |list| {
-            const trailers = try pool.gpa.alloc(http.Header, list.fields.len);
-            defer pool.gpa.free(trailers);
-            for (trailers, list.fields) |*to, f| to.* = .{ .name = f.name, .value = f.value };
-            try self.relayTrailers(rw, req, trailers, up);
-        }
+        const fields_after: []const hpack.Field = if (answer.trailers) |list| list.fields else &.{};
+        const trailers = try pool.gpa.alloc(http.Header, fields_after.len);
+        defer pool.gpa.free(trailers);
+        for (trailers, fields_after) |*to, f| to.* = .{ .name = f.name, .value = f.value };
+        try self.endResponse(rw, req, trailers, up);
     }
 
     /// The backend took the extended CONNECT: accept the client's WebSocket, 101
@@ -1241,10 +1246,6 @@ const BodyUpload = struct {
     result: std.atomic.Value(Result) = .init(.running),
     /// The client's body has been read to its end: the rest is quick.
     ending: std.atomic.Value(bool) = .init(false),
-    /// The task sends to the backend, which a cancelation may not cut short but
-    /// for want of another way (`stop`). Stored before `over` is loaded, which is
-    /// stored before this is: one of the two sees the other.
-    sending: std.atomic.Value(bool) = .init(false),
     /// `stop` has begun: nothing more goes to the backend.
     over: std.atomic.Value(bool) = .init(false),
     finished: std.Io.Event = .unset,
@@ -1280,9 +1281,6 @@ const BodyUpload = struct {
     /// Go's `maxWriteWaitBeforeConnReuse`: how long a body that was read to its
     /// end may take to leave once the answer is complete.
     const last_piece_ms = 50;
-    /// How long a write to an HTTP/2 backend may stand still once the answer is
-    /// complete, before the connection is given up.
-    const stuck_write_ms = 1000;
 
     fn start(u: *BodyUpload, req: *Server.Request, rw: *Server.ResponseWriter, client_io: std.Io, body: h1.RequestHead.BodyLength, to: To, limit: u64) void {
         u.* = .{
@@ -1349,8 +1347,7 @@ const BodyUpload = struct {
         const how = u.copy(true);
         // First why, then the cut that wakes the other task.
         u.result.store(how, .release);
-        if (how == .failed and u.maySend()) u.giveUp();
-        u.sending.store(false, .seq_cst);
+        if (how == .failed and !u.over.load(.acquire)) u.giveUp();
         u.finished.set(u.io);
         if (how != .whole or u.to != .h1) return;
         // `Client.Upload.finish` bounds the wait for the head from here on.
@@ -1366,12 +1363,6 @@ const BodyUpload = struct {
         };
     }
 
-    /// Before the task sends anything. False: it is not to.
-    fn maySend(u: *BodyUpload) bool {
-        u.sending.store(true, .seq_cst);
-        return !u.over.load(.seq_cst);
-    }
-
     /// Copy the body, piece by piece as it comes. `beside`: in a task of its own.
     fn copy(u: *BodyUpload, beside: bool) Result {
         while (true) {
@@ -1385,7 +1376,7 @@ const BodyUpload = struct {
             if (u.left) |*left| left.* -|= n;
         }
         u.ending.store(true, .release);
-        if (!u.maySend()) return .refused;
+        if (u.over.load(.acquire)) return .refused;
         switch (u.to) {
             .h1 => |up| {
                 if (!beside) return .sent;
@@ -1403,8 +1394,7 @@ const BodyUpload = struct {
         const piece = w.buffered();
         if (piece.len > u.budget) return error.TooLong;
         if (piece.len == 0) return 0;
-        if (!u.maySend()) return error.WriteFailed;
-        defer u.sending.store(false, .seq_cst);
+        if (u.over.load(.acquire)) return error.WriteFailed;
         switch (u.to) {
             .h1 => |up| {
                 try up.writer().writeAll(piece);
@@ -1430,17 +1420,16 @@ const BodyUpload = struct {
     /// The answer is over: so is the upload. Says how it stood until then. More
     /// than once is fine.
     ///
-    /// Bounded, whatever the two sides do. A wait for the client is canceled. A
-    /// write to an HTTP/1.1 backend ends with its connection. The connection to an
-    /// HTTP/2 backend is shared, and a canceled write would end it for all: so the
-    /// write has `stuck_write_ms` to end by itself, which it does when it waited for
-    /// the window of the stream, or when the backend takes anything at all. If not,
-    /// the connection is of no use to anybody, and the cancelation of the write
-    /// ends it (`Session.Sync.write_failed`).
+    /// Bounded, whatever the two sides do: all that the task may wait for ends with
+    /// its cancelation. A write to an HTTP/1.1 backend ends with its connection
+    /// before that. A connection over HTTP/2 is shared, whichever of `To` it is, and
+    /// its session sees to it: what the write had begun goes out, for as long as the
+    /// backend takes some of it, and the connection stays with the others. It is
+    /// ended when no octet left for a second (`h2_client.Session`).
     fn stop(u: *BodyUpload) Result {
         const was = u.result.load(.acquire);
         if (u.task) |*task| {
-            u.over.store(true, .seq_cst);
+            u.over.store(true, .release);
             u.answered.set(u.io);
             if (u.ending.load(.acquire)) u.waitFinished(last_piece_ms);
             if (!u.finished.isSet()) {
@@ -1449,8 +1438,6 @@ const BodyUpload = struct {
                     .h2 => |b| b.pool.cancelTunnel(b.call),
                 }
                 if (u.cut) |sink| if (sink.cut) |cut| cut(sink.ctx);
-                // `Client.Upload` may be a stream of a shared connection, too.
-                if (u.sending.load(.seq_cst)) u.waitFinished(stuck_write_ms);
             }
             task.cancel(u.io);
             u.task = null;

@@ -393,10 +393,12 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   to 256 KiB are read and dropped and the connection goes on, more closes it; over HTTP/2 and HTTP/3 the stream is reset
   behind the answer. A client whose body fails cuts the exchange (RST_STREAM CANCEL, or the closed connection), so the backend
   never takes a part for the whole; a backend that takes no more ends the upload only, its answer decides.
-  `BodyUpload.stop` ends in bounded time whatever the two sides do. A wait for the client is canceled at once. A write that goes over
-  HTTP/2, through the pool or through a `Client` with `Options.http2`, is left alone for up to 1 s behind the reset, since a canceled write is a frame cut in half and costs every
-  call on that connection; then it is canceled, which ends the connection (`Session.Sync.write_failed`), as a peer that took
-  nothing for so long holds all of them up anyway. A canceled handler does not wait.
+  `BodyUpload.stop` ends in bounded time whatever the two sides do. A wait for the client is canceled at once. A write to
+  an HTTP/1.1 backend ends with its connection. One that goes over HTTP/2, through the pool or through a `Client` with
+  `Options.http2`, is canceled as well, and the session sees to it that no frame is cut: the batch goes out while the backend
+  takes some of it, and the connection ends only when no octet left for 1 s (*Shared sessions*). So the proxy has no clock of
+  its own; one for the whole write took the connection of a slow backend from every call on it. An HTTP/1.1 client gets the
+  end of its answer before the upload is joined, another one behind it (Backlog).
   A canceled read may have taken octets of a framing line, a chunk's size or a trailer. They are lost, so the reader is of
   no use any more (`h1.ChunkedReader.line_cut`), and the server closes the connection instead of draining the body: read on,
   `40` without its `4` was a last chunk and the chunk's data the next request.
@@ -1239,6 +1241,11 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **`ProxyHandler`: the end of an answer over HTTP/2 and HTTP/3 waits for the end of the upload** (2026-12-25). The body of
+  an early answer is flushed at once; END_STREAM, and the trailers before it, leave when the handler has returned, and it
+  joins the upload first: up to 20 s behind a backend that takes the body slowly and has windows larger than the socket's
+  buffer. It takes a way to end the stream before the handler returns, in the framer of `mux.zig` (`finish` behind
+  `ResponseWriter.end` and a flush, once, with the request's body still being read by another task). Size: S-M.
 - **A tunnel over HTTP/1.1 and TLS: a write that waits stops the reads** (2026-12-25). `Server.Upgraded` read by one thread
   and written by another is free of a race (`tls_listener.Session.mutex`), but that lock is held while a send waits, so both
   sides stop when the client writes and does not read meanwhile. `tls_listener.Session.share` is the cure and is called for

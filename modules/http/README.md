@@ -768,10 +768,13 @@ fields that no trailer section may have (`Server.forbiddenTrailerName`), and the
 trailers of a response that has no such section (it has a `Content-Length` or no
 body, or the client speaks HTTP/1.0). Trailers of a request are dropped.
 
-A backend that takes nothing more holds nobody up once its answer is complete: over
-HTTP/1.1 its connection is closed, over HTTP/2 the stream is reset, and if even that
-cannot be sent within a second, the shared connection is given up. The other calls
-on it stood still as well.
+A backend that takes nothing more holds nobody up for long once its answer is complete:
+over HTTP/1.1 its connection is closed, over HTTP/2 the stream is reset behind the piece
+of the body that was on its way. The connection stays with the other calls for as long as
+the backend takes some of it, and is given up when no octet left for a second. Until then
+an HTTP/2 or HTTP/3 client, which has the body of the answer, waits for its end and its
+trailers: 20 s at most, behind a backend that is slow and has windows larger than the
+socket's buffer.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
