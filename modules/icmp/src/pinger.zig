@@ -163,6 +163,9 @@ pub const ReplyInfo = struct {
     ttl: ?u8 = null,
     /// Received TOS (v4) / traffic class (v6).
     tos: ?u8 = null,
+    /// The address the reply was sent to (`Socket.RecvInfo.dst`). Null on the
+    /// `std.Io` transport, which delivers no control messages.
+    dst: ?netaddr.Ip = null,
     /// ICMP Timestamp payload (icmp_timestamp mode only).
     ts: ?echo.TsData = null,
 };
@@ -1260,6 +1263,7 @@ pub const Pinger = struct {
                     .size = @intCast(@min(icmp_len, std.math.maxInt(u16))),
                     .ttl = info.ttl,
                     .tos = info.tos,
+                    .dst = info.dst,
                     .ts = r.ts,
                 };
 
@@ -2293,6 +2297,7 @@ const Capture = struct {
     last_id: TargetId = 0,
     last_probe: u16 = 0,
     last_rtt_ns: u64 = 0,
+    last_dst: ?netaddr.Ip = null,
 
     fn cb(ctx: ?*anyopaque, id: TargetId, probe: u16, outcome: Outcome) void {
         const self: *Capture = @ptrCast(@alignCast(ctx.?));
@@ -2302,6 +2307,7 @@ const Capture = struct {
                 self.last_id = id;
                 self.last_probe = probe;
                 self.last_rtt_ns = r.rtt_ns;
+                self.last_dst = r.dst;
             },
             else => self.others += 1,
         }
@@ -2342,6 +2348,31 @@ fn pingLoopbackVia(target: []const u8, io: ?std.Io) !void {
     // Plausible loopback RTT: below a second (and equal to the recorded stat).
     try std.testing.expect(cap.last_rtt_ns < std.time.ns_per_s);
     try std.testing.expectEqual(cap.last_rtt_ns, p.stats(id).last_ns);
+    // The reply came back to the address the probe went out from, which on
+    // loopback without a source bind is the target itself; `std.Io` sockets
+    // deliver no control messages.
+    if (io == null) {
+        try std.testing.expect(cap.last_dst.?.eql(netaddr.parseIp(target).?));
+    } else try std.testing.expectEqual(@as(?netaddr.Ip, null), cap.last_dst);
+}
+
+test "integration: the reply's destination is the bound source, not the target" {
+    var p = try Pinger.init(std.testing.allocator, .{
+        .retries = 0,
+        .timeout_ns = 2 * std.time.ns_per_s,
+        .interval_ns = 0,
+        .source4 = try Addr.parse("127.0.0.2"),
+    });
+    defer p.deinit();
+    const id = try p.addTarget("127.0.0.1");
+    var cap: Capture = .{};
+    p.setResultCallback(&cap, Capture.cb);
+    p.run() catch |e| switch (e) {
+        error.PermissionDenied, error.AddressFamilyUnsupported, error.SourceAddressBind => return error.SkipZigTest,
+        else => return e,
+    };
+    try std.testing.expect(p.stats(id).alive());
+    try std.testing.expect(cap.last_dst.?.eql(netaddr.parseIp("127.0.0.2").?));
 }
 
 test "integration: ping 127.0.0.1 replies with a plausible RTT" {

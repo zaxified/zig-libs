@@ -51,6 +51,10 @@ try cap.setPromisc(try rawsock.ifaceByName("eth0"), true);
 var buf: [2048]u8 = undefined;
 const frame = try cap.recv(&buf); // Frame{ bytes, wire_len, ifindex, src_hwaddr, ethertype, pkttype, vlan_tci, timestamp_ns }
 if (rawsock.EthHeader.parse(frame.bytes)) |eth| _ = .{ eth.dst, eth.src, eth.ethertype };
+// Losses: `packets` / `drops` of this socket since the last call, `if_drops`
+// the interface's own since `open` (needs `.iface`).
+const lost = try cap.stats();
+_ = .{ lost.drops, lost.if_drops };
 
 // Inject — a SOCK_DGRAM (cooked) socket; the kernel builds the Ethernet header.
 const idx = try rawsock.ifaceByName("eth0");

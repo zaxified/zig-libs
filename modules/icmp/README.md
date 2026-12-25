@@ -84,6 +84,8 @@ defer sock.close();
 - Extras carried over: ICMP timestamp probes (RFC 792, v4-only), TTL/TOS
   set + report, don't-fragment, fwmark, interface bind / outgoing-interface
   pktinfo, source binding, source-address checking.
+- `ReplyInfo.dst` is the address a reply was sent to (fping
+  `--print-reply-dst`): which local address answered on a multi-homed host.
 
 ## Tests
 

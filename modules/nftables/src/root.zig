@@ -1154,6 +1154,9 @@ pub const Set = struct {
     /// Merge adjacent/overlapping interval elements; serialized as
     /// `"auto-merge"`.
     auto_merge: ?bool = null,
+    /// Statements every element of the set carries (`"stmt"`, e.g.
+    /// `.{ .counter = … }` for a per-element counter).
+    stmt: []const Stmt = &.{},
 
     pub fn jsonStringify(self: Set, jw: anytype) JsonError!void {
         try jw.beginObject();
@@ -1184,6 +1187,10 @@ pub const Set = struct {
         if (self.auto_merge) |a| {
             try jw.objectField("auto-merge");
             try jw.write(a);
+        }
+        if (self.stmt.len > 0) {
+            try jw.objectField("stmt");
+            try jw.write(self.stmt);
         }
         try jw.endObject();
     }
@@ -1246,6 +1253,8 @@ pub const Map = struct {
     elem: []const Expr = &.{},
     timeout: ?u64 = null,
     size: ?u64 = null,
+    /// As `Set.stmt`.
+    stmt: []const Stmt = &.{},
 
     pub fn jsonStringify(self: Map, jw: anytype) JsonError!void {
         try writeFields(self, jw, .{ .key_type = "type", .value = "map" });
@@ -1817,6 +1826,25 @@ fn expectJson(expected: []const u8, v: anytype) !void {
     const got = try std.json.Stringify.valueAlloc(testing.allocator, v, .{});
     defer testing.allocator.free(got);
     try testing.expectEqualStrings(expected, got);
+}
+
+test "a set and a map declaration carry per-element statements, as nft 1.1.6 lists them" {
+    // `nft -j -f` accepted this shape and `nft -j list ruleset` answered with
+    // the same `"stmt"` array (in a network namespace, 2026-12-25).
+    const stmt: []const Stmt = &.{ .counter, .{ .limit = .{ .rate = 5, .burst = 5 } } };
+    try expectJson(
+        "{\"family\":\"ip\",\"table\":\"t\",\"name\":\"s\",\"type\":\"ipv4_addr\",\"stmt\":[{\"counter\":null},{\"limit\":{\"rate\":5,\"per\":\"second\",\"burst\":5}}]}",
+        Set{ .family = .ip, .table = "t", .name = "s", .elem_type = .ipv4_addr, .stmt = stmt },
+    );
+    try expectJson(
+        "{\"family\":\"ip\",\"table\":\"t\",\"name\":\"m\",\"type\":\"ipv4_addr\",\"map\":\"mark\",\"stmt\":[{\"counter\":null}]}",
+        Map{ .family = .ip, .table = "t", .name = "m", .key_type = .ipv4_addr, .value = .{ .value = .mark }, .stmt = &.{.counter} },
+    );
+    // No statements, no key.
+    try expectJson(
+        "{\"family\":\"ip\",\"table\":\"t\",\"name\":\"s\",\"type\":\"ipv4_addr\"}",
+        Set{ .family = .ip, .table = "t", .name = "s", .elem_type = .ipv4_addr },
+    );
 }
 
 /// Parse `json` back with std.json to prove it is well-formed.
