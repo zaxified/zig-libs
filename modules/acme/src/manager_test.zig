@@ -14,6 +14,8 @@ const Client = @import("Client.zig");
 const storage = @import("storage.zig");
 const jws = @import("jws.zig");
 const x509 = @import("x509.zig");
+const mldsa = @import("mldsa.zig");
+const SigningCa = @import("signing_ca_test.zig").SigningCa;
 const fx = @import("testdata/manager_fixtures.zig");
 
 const testing = std.testing;
@@ -60,6 +62,8 @@ const FakeIssuer = struct {
     /// Calls inside `issue` right now, and the most ever at once.
     in_flight: std.atomic.Value(u32) = .init(0),
     max_in_flight: std.atomic.Value(u32) = .init(0),
+    /// Run this allocator out of memory once a certificate is handed out.
+    starve: ?*testing.FailingAllocator = null,
 
     const Step = union(enum) {
         ok: struct { chain: []const u8, key: []const u8 },
@@ -101,7 +105,9 @@ const FakeIssuer = struct {
             .ok => |o| {
                 const chain = try gpa.dupe(u8, o.chain);
                 errdefer gpa.free(chain);
-                return .{ .chain_pem = chain, .key_pem = try gpa.dupe(u8, o.key), .not_after = 0 };
+                const key = try gpa.dupe(u8, o.key);
+                if (f.starve) |a| a.fail_index = a.alloc_index;
+                return .{ .chain_pem = chain, .key_pem = key, .not_after = 0 };
             },
             .fail => |fl| {
                 diag.note(fl.problem);
@@ -900,6 +906,121 @@ test "storage: a failed write still serves the certificate, and says so" {
     try testing.expectEqual(@as(usize, 1), f.rec.storage_failed);
     try expectServes(&m, "a.example", chainOf(fx.a1_crt));
     try testing.expectEqual(@as(usize, 0), f.mem.count());
+}
+
+// ── a check that could not be made ──────────────────────────────────────────
+
+test "could not look: no memory while the stored pair is checked orders nothing, and is tried again" {
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        try f.mem.storage().store("certificates/a.example.pem", fx.a1_key ++ "\n" ++ comptime chainOf(fx.a1_crt));
+        var fake: FakeIssuer = .{ .script = &.{} };
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var m = f.manager(opts());
+        m.gpa = failing.allocator();
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(a_names);
+        failing.fail_index = failing.alloc_index + k;
+        _ = m.maintain();
+        const starved = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expectEqual(@as(usize, 0), fake.calls);
+        if (f.rec.installed == 0) {
+            try testing.expectEqual(@as(usize, 1), f.rec.failed);
+            try testing.expect(f.rec.problemIs("no memory or no thread to check the stored certificate with"));
+            f.clock.t += 60;
+            _ = m.maintain();
+        }
+        try testing.expectEqual(@as(usize, 1), f.rec.installed);
+        try testing.expectEqual(@as(usize, 0), fake.calls);
+        if (!starved) break;
+    }
+    try testing.expect(k > 2);
+}
+
+test "could not look: no memory after an issuance keeps the certificate, no second order" {
+    var f: Fixture = undefined;
+    f.init(day0 + day);
+    defer f.deinit();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var fake: FakeIssuer = .{
+        .script = &.{.{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } }},
+        .starve = &failing,
+    };
+    var m = f.manager(opts());
+    m.gpa = failing.allocator();
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(a_names);
+    _ = m.maintain();
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+    try testing.expectEqual(@as(usize, 0), f.rec.installed);
+    try testing.expectEqual(@as(usize, 1), f.rec.failed);
+    // Not even the store had memory: the certificate is kept in the manager.
+    try testing.expectEqual(@as(usize, 0), f.mem.count());
+
+    f.clock.t += 60;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+    try testing.expectEqual(@as(usize, 1), f.rec.installed);
+    try testing.expectEqual(Manager.Event.Source.issued, f.rec.last_source.?);
+    try testing.expectEqual(@as(usize, 1), f.mem.count());
+    try expectServes(&m, "a.example", chainOf(fx.a1_crt));
+}
+
+test "could not look: no thread for an ML-DSA key, before and after an issuance, orders nothing more" {
+    const gpa = testing.allocator;
+    var kp: x509.MlDsaKeyPair = .{ .set = .ml_dsa_44, .seed = @splat(0x21) };
+    const csr = try x509.csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(csr);
+    var ca = try SigningCa.init(gpa, 7, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    const chain = try ca.issue(gpa, csr, day0, day0 + 90 * day);
+    defer gpa.free(chain);
+    const key = try x509.mlDsaPrivateKeyToPem(gpa, &kp);
+    defer gpa.free(key);
+    const pair = try std.mem.concat(gpa, u8, &.{ key, "\n", chain });
+    defer gpa.free(pair);
+    var o = opts();
+    o.trust_anchors = &.{ca.ca_der};
+    defer mldsa.test_refuse_threads = false;
+
+    for ([_]bool{ true, false }) |stored_before| {
+        var f: Fixture = undefined;
+        f.init(day0 + day);
+        defer f.deinit();
+        if (stored_before) try f.mem.storage().store("certificates/a.example.pem", pair);
+        var fake: FakeIssuer = .{ .script = &.{.{ .ok = .{ .chain = chain, .key = key } }} };
+        var m = f.manager(o);
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(&.{"a.example"});
+        const orders: usize = if (stored_before) 0 else 1;
+
+        mldsa.test_refuse_threads = true;
+        _ = m.maintain();
+        try testing.expectEqual(orders, fake.calls);
+        try testing.expectEqual(@as(usize, 0), f.rec.installed);
+        try testing.expectEqual(@as(usize, 1), f.rec.failed);
+        try testing.expectEqual(@as(usize, 1), f.mem.count());
+        // Still no thread: still no order.
+        f.clock.t += 60;
+        _ = m.maintain();
+        try testing.expectEqual(orders, fake.calls);
+        try testing.expectEqual(@as(usize, 2), f.rec.failed);
+
+        mldsa.test_refuse_threads = false;
+        f.clock.t += 120;
+        _ = m.maintain();
+        try testing.expectEqual(orders, fake.calls);
+        try testing.expectEqual(@as(usize, 1), f.rec.installed);
+        try expectServes(&m, "a.example", chain);
+    }
 }
 
 test "on-demand: without the option an unknown name gets nothing" {
