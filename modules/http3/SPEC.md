@@ -493,6 +493,8 @@ over TCP, as if it had not been early ("Sent or not").
   suites as tests of both sides (table below).
 - `serve_uni_test`: thirty streams of a reserved type one after another, ended or not, with requests before and after;
   seven that never say their type, what they make the server hold, and the eighth that waits; the option.
+- `client_trailer_test`: a trailer behind a body of a declared length, a reset or a late end in its place, and the one
+  wait of a stream that does not end (a simulated clock).
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
   transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
   encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.

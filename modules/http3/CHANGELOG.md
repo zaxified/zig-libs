@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix** (`Client`, not in a release yet): `Response.trailer` could answer null for a trailer that
+  was on its way, when the answer declared its length: the body ends with the last octet of that length, the
+  trailers come behind it. It now waits for the end of the stream, at most `body_read_timeout_ms` and once for a
+  response; with no such limit (the default) as long as the connection lives.
 - **2026-12-25** — **ADDED, BEHAVIOURAL** (`Server`): a client may have 8 unidirectional streams open at once instead
   of 3, settable as `serve.Options.connections.max_streams_uni` (under 3: `InvalidOptions`). Room for streams of
   reserved and extension types (RFC 9114 section 6.2).
