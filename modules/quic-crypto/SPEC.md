@@ -6,7 +6,7 @@
 
 **Scope:** core — rustls `quic` API and ngtcp2_crypto (surveyed 2026-09-30); raised from mvp 2026-09-30 with Retry integrity + QUIC v2
 
-**Audit:** review 2026-07-18 · mutation 2026-12-23 (195/206, 11 eq) · src 29cdf23d86bab7a5
+**Audit:** review 2026-07-18 · mutation 2026-12-25 (197/208, 11 eq) · src 483bd72660764394
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** not measured
@@ -375,6 +375,9 @@ to 4 KiB is killed there.
 **Delta mutation 2026-12-23 (`keyed_burn`).** 7 mutants, one ReleaseFast schemata build: the clearing behind `Keyed.seal` / `open`
 left out, or 1 KiB (below the measured depth), or `keyed_burn` for an AEAD that was not measured, and the constant of the depth test
 at 1.5 KiB. 7 killed, 0 open.
+
+**Delta mutation 2026-12-25** (`burn.mask_burn` and `burn.mask_chacha_burn` in x86_64 ReleaseSmall): 2 mutants, the old sizes in that build; 2
+killed by the dead-stack probe, 0 open. The AVX-512 size is computed from the frames and was not run: no machine with it here.
 
 ## Backlog / deferred
 
