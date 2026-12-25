@@ -248,7 +248,7 @@ fn pkcs8FromPem(out: *Es256.KeyPair, a: Allocator, text: []const u8) x509.KeyPem
     return x509.pkcs8PrivateKeyFromPem(out, a, text);
 }
 
-fn anyFromPem(out: *jws.AnyKeyPair, a: Allocator, text: []const u8) x509.KeyPemError!void {
+fn anyFromPem(out: *jws.AnyKeyPair, a: Allocator, text: []const u8) (x509.KeyPemError || jws.ThreadError)!void {
     return x509.privateKeyFromPem(out, a, text);
 }
 
@@ -333,7 +333,7 @@ test "STACKPROBE: Manager.checkPair leaves the stored key's scalar nowhere on th
             @memcpy(d_be_buf[0..b.len], &b);
             break :blk d_be_buf[0..b.len];
         },
-        .rs256 => return error.SkipZigTest,
+        .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => return error.SkipZigTest,
     };
     var d_le_buf: [66]u8 = undefined;
     const d_le = d_le_buf[0..d_be.len];

@@ -87,8 +87,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Refusals:** a problem of type `rateLimited` is `error.RateLimited` (never resent); every
   refusal records `Retry-After` (delay-seconds or HTTP-date) for `retryAfter()`. A `503` is resent
   (the CA did not act on it) up to `max_unavailable_retries` times when its wait is ≤ 30 s.
-- **ES256 / ES384 / ES512 JWS** signs every ACME request (JWK for new-account, then the account `kid`); the
-  replay nonce threads from each response's `Replay-Nonce`. The curve follows the key
+- **ES256 / ES384 / ES512, RS256 or ML-DSA JWS** signs every ACME request (JWK for new-account, then the account `kid`); the
+  replay nonce threads from each response's `Replay-Nonce`. The algorithm follows the key
   (`jws.Alg`; `AnyKeyPair` is what `Client` holds); the entry points are generic over the key type,
   so a P-256 caller's code is unchanged.
 - **Account lifecycle:** EAB is an HS256 inner JWS over the account JWK (`jws.signEab`,
@@ -166,7 +166,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 `Options.cert_key_alg` takes `.ml_dsa_44`, `.ml_dsa_65` or `.ml_dsa_87` (RFC 9881; documented choice
 `.ml_dsa_65`, never the default). It is `x509.CertKeyAlg`, not `jws.Alg`: the latter is the JWS algorithm of
-the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of this module).
+the ACCOUNT key (next section), chosen apart from it.
 
 - **Key.** `x509.MlDsaKeyPair` is the parameter set and the 32-byte seed. The expanded key (100+ KiB for ML-DSA-87)
   is derived from the seed inside a `noinline` frame that is burned afterwards, per use (public key, signature,
@@ -180,34 +180,101 @@ the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of
   (no seed) and every non-ML-DSA key. All through `keycodec` (constant-time base64, strict DER).
 - **Manager.** `checkPair`/`checkKey` accept an ML-DSA key PEM: the leaf SPKI must carry the same id-ml-dsa OID
   (parameters absent) and the public key the seed derives.
-- **Limits.** `revokeWithCertKey` does not take an ML-DSA key (a JWS under ML-DSA is not implemented): revoke with
-  the account key. Burn sizes are `jwt`'s (`mldsa_key_burn`, measured by `tlsserver`'s probe) plus the signer's, summed;
-  measured here since 2026-12-05 by `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): for ML-DSA-44/65/87 and
-  `MlDsaKeyPair.publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem` and `Manager.checkPair` there is no
-  seed needle and no residue below the burns, so `jwt`'s numbers are enough (the deepest frame, `csrDer` ML-DSA-87, dirties
-  1.57 MiB against its 1600 KiB burn). The probe shows a burn is sufficient, not that it is tight.
-  **Stack need:** the burns are real stack arrays — up to ~1.6 MiB for ML-DSA-87 signing (`csrDer`) and ~1.3 MiB
-  for the key check in `Manager.checkPair` — so a thread that obtains or checks an ML-DSA certificate needs about
-  2 MiB of stack (Linux's default 8 MiB main thread is fine; a small custom worker stack is not). The CSR is signed
-  and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify`
-  (OpenSSL 3.5.5) accepted it on 2026-12-05; open is a CSR whose outer
-  SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature covers the info only).
-- **Interop.** Pebble v2.10.1 answers `badCSR: Bad signature on CSR: x509: cannot verify signature: algorithm
-  unimplemented` (Go's `crypto/x509` has no ML-DSA): `tools/interop.zig` scenario `mldsa65` records that as the
-  expected outcome, so an `issued` after a Pebble upgrade is noticed. Not in the replay transcript. Let's Encrypt
-  staging is the next oracle once it offers ML-DSA leaves.
+- **Revocation.** `revokeWithCertKey` takes the `x509.MlDsaKeyPair` (since 2026-12-25; RFC 9964 JWS).
+- **Stack.** The CSR's public key and signature, the `both`-form check and the public key in `Manager.checkPair` run on
+  threads of their own since 2026-12-25 (next section; until then a caller needed about 2 MiB), so `csrDer`,
+  `mlDsaPrivateKeyFromPem` and `checkPair` can fail with `ThreadUnavailable`, and a stored certificate that could not be
+  checked for that reason is passed over like one that ran out of memory. Two things stay on the caller's stack: the
+  methods `MlDsaKeyPair.publicKey` and `sign` (up to 1.3 MiB, `burn.mldsa_burn`; more in an unoptimized build), and verification, which has no secret:
+  `parseCsrAnyKey` of an ML-DSA CSR and an issuer whose key is ML-DSA.
+- **Probes.** `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): what the threads run leaves no seed and nothing below the burn,
+  and the entry points leave no seed on the caller's stack. Into it `csrDer` reached 9 KiB, the PEM reader 37 KiB and
+  `jws.sign` 36 KiB (bound 128 KiB); `Manager.checkPair` 383 KiB (bound 512 KiB), the same with an ES256 leaf: that is the
+  chain verification of the `x509` module, not the key, so a caller of `checkPair` needs more than a caller of the rest
+  (1 MiB advised). x86_64, 2026-12-25; ReleaseSmall and aarch64 not measured since.
+- **Oracles.** The CSR is signed and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte
+  (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify` (OpenSSL 3.5.5) accepted it on
+  2026-12-05. Open: a CSR whose outer SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature
+  covers the info only).
+- **Interop.** Pebble v2.10.3 built with Go 1.27 issues ML-DSA leaves (2026-12-25: `tools/interop.zig` scenario `mldsa65`, in
+  the replay transcript, and `mldsa-lifecycle`, where an ML-DSA-44 certificate is revoked by its own key). v2.10.1
+  answered `badCSR`. Let's Encrypt staging is the next oracle once it offers ML-DSA leaves.
 - **An ML-DSA leaf under an ECDSA/RSA CA** (the realistic case) is verified through the `x509` module's subject-side fallback (2026-12-04: std cannot name the leaf's own key OID; the link is still checked whole). Tests: `Client.zig` "Manager over AcmeIssuer ... ML-DSA leaf", `signing_ca_test.zig` "SigningCa + checkPair: an ML-DSA leaf".
+
+### ML-DSA account keys (2026-12-25)
+
+`jws.Alg` has `.ml_dsa_44`, `.ml_dsa_65`, `.ml_dsa_87` (RFC 9964: JWS `alg` `ML-DSA-44` / `-65` / `-87`). Never a
+default: an account key authenticates requests as they are made, so a recording kept for later gives an attacker nothing.
+
+- **Key.** `jws.MlDsa65.KeyPair` (and `MlDsa44`, `MlDsa87`) holds the 32-byte seed and the public key. `AnyKeyPair`,
+  `AnyPublicKey`, `generateAnyKeyPair`, `Manager.loadOrCreateAccountKey`, `rolloverKey`, EAB and `revokeWithCertKey`
+  take it; `x509.privateKeyFromPem` and `ecPrivateKeyToPem` read and write the PKCS#8 seed form (`both` is read too).
+- **JWK.** `{"alg","kty":"AKP","pub"}`, in that (lexicographic) order; these are also the thumbprint's members (RFC 9964 § 6),
+  so the algorithm is part of the key authorization. `priv` is never written, and a JWS whose `jwk` carries it is
+  `MalformedJws`; a `jwk` whose own `alg` is absent or not the header's is `UnsupportedJws`.
+- **Signature.** Pure ML-DSA, empty context (RFC 9964 § 5), deterministic: no randomness is asked for, so there is
+  none to be bad. Side channels of std's signer: as for the CSR.
+- **Where it runs.** Expanding the seed and signing reach 220 to 585 KiB deep, and the burn over them is up to 1.3 MiB (table below), and an account key signs
+  every request, so both run on a thread started for the one operation and joined (`mldsa.onOwnStack`). The seed
+  goes there by pointer, nothing secret comes back, and the burn clears the thread's stack before it ends, not
+  the unmapping: a core dump sees the stack until then. Rejected: the caller's stack (every worker that renews would need
+  2 MiB, unlike with any other key), the expanded key on the heap (std's `newKeyFromSeed` returns it by value, so
+  the stack is needed anyway), asking how much stack is left (no portable answer).
+  - *Errors.* `OutOfMemory`: no memory for the stack. `ThreadUnavailable`: a thread limit (`RLIMIT_NPROC`, a cgroup's
+    `pids.max`) or kernel resources; with libc linked `pthread_create` answers `EAGAIN` for an unmappable stack
+    too, so there it is also `ThreadUnavailable`. Nothing was sent and the key is unchanged.
+  - *Not covered.* A sandbox that answers thread creation with `EPERM`: Zig 0.17.1's `std.Thread.spawn` declares it unreachable
+    (a panic in a safe build, undefined behaviour otherwise). `std.Io.Threaded` starts its workers the same way.
+  - *Cancelation.* The join is no cancelation point of `std.Io`. It lasts as long as the signature (milliseconds); a
+    cancel request takes effect at the next `Io` call.
+  - *Single-threaded builds* run it on the caller's stack: 2 MiB, 3 MiB in an unoptimized build.
+- **Cost.** One thread per signed request (a certificate takes about ten) and an expansion per signature.
+
+  Measured without the burn (`src/stackprobe4_test.zig`, ReleaseFast, x86_64, 2026-12-25), in KiB:
+
+  | Set | `both`-form check / public key | Sign from the seed | Burn | Thread's stack |
+  |---|--:|--:|--:|--:|
+  | ML-DSA-44 | 257 | 220 | 448 | 2496 |
+  | ML-DSA-65 | 355 | 358 | 704 | 2752 |
+  | ML-DSA-87 | 579 | 585 | 1280 | 3328 |
+
+  The burn over signing was 576 / 912 / 1600 KiB, the sum of the expansion's and the signer's; measured, signing goes no deeper
+  than the expansion, so both have the one burn. Not measured: ReleaseSmall, other CPUs; the 1.7 to 2.2 times are for them.
+
+  The stack is the burn plus 2 MiB (`stack_margin`): for the frames of an unoptimized build, which outgrow the burn (in
+  Debug the burn plus 512 KiB is not enough for every set), the frames above the burn, a signal handler of the program, and what
+  a C library takes from the same mapping (its guard page and the program's TLS block; std's own guard and TLS lie beside the stack). A
+  test runs all three sets with 512 KiB less, in whatever mode the tests are built. `jws.sign` itself
+  needs 36 KiB of the caller's stack, whatever the set; a test sends a request under an ML-DSA-87 key from a thread with 256 KiB.
+
+- **Who accepts such an account key** (checked 2026-12-25 in the sources and release notes, and see Interop):
+
+  | CA | Version | Account keys |
+  |---|---|---|
+  | Pebble | v2.10.3 (2026-11-11); v2.10.1 answers `malformed` (its JOSE library does not know `AKP`), not `badSignatureAlgorithm` | ML-DSA-44, -65, -87, when built with Go 1.27 or later |
+  | step-ca | v0.31.0 (2026-12-15) | ML-DSA-44, -65, -87, when built with Go 1.27 or later |
+  | Boulder | main branch, no release checked | its front end lists ML-DSA-44; its own comment leaves open whether the key policy behind it agrees |
+  | Let's Encrypt and other production CAs | | **not confirmed**: no announcement found, no request made |
+
+- **Oracles.** RFC 9964 Appendix A.1 (`src/testdata/rfc9964.zig`): from the published seed the module derives the published
+  `pub`, thumbprint and, byte for byte, the published signatures of all three sets. OpenSSL 3.5.5
+  (`pkeyutl -verify -rawin`) accepted the same signatures and refused an altered input, 2026-12-25.
+- **Interop** (2026-12-25, `tools/pebble.sh`, Pebble v2.10.3 built with go1.27.5, go-jose as its verifier): an account under each
+  of the three sets registered with EAB and got a certificate; one account went ES256 → ML-DSA-65 → ML-DSA-44 → ES384
+  with an order under each key.
 
 ## Cancelation
 
 `DirStorage` operations are not interrupted by a cancel; it stays pending. The one wait on another node (the directory guard in `tryLock`) is cancelable: it answers `StorageFailed` with the request still pending.
 
 ## Threat model / Limits
-- **Account-key custody is the security boundary** — whoever holds the ES256 account key controls
+- **Account-key custody is the security boundary** — whoever holds the account key controls
   the ACME account; the `Client` wipes its own copy in `deinit` (and the old key after a rollover),
   the caller stores and protects the original. An RS256 account key signs PKCS#1 v1.5 through `rsa`
   without base blinding (deterministic signatures, constant-time exponentiation per the `rsa` card):
   the CA, and anyone timing requests on path, sees one signature per request — prefer an EC key.
+- **`badSignatureAlgorithm` never changes the key by itself.** The CA's `algorithms` list reaches the caller
+  (`ProblemInfo.algorithms`); a client that followed it would let whoever answers choose the weakest key.
 - HTTP-01 proves control of port 80 for the domain; TLS-ALPN-01 proves control of port 443. A caller
   serving either proof on an attacker-influenced host would mis-issue — the caller must only run this
   for domains it controls.
@@ -280,7 +347,7 @@ the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of
 ## Verification
 
 Run: `scripts/modtest acme` (`zig build test-acme`) — all offline + loopback, no real CA is ever contacted by the
-test lane. The foreign-CA runs are `tools/pebble.sh` (live, Pebble v2.10.1 in `-strict` mode, outside the repository)
+test lane. The foreign-CA runs are `tools/pebble.sh` (live, Pebble v2.10.3 in `-strict` mode, outside the repository)
 and its offline replay inside the lane (see *Anchoring*); `zig build interop-acme` is the program they share
 (`tools/README.md`).
 
@@ -383,8 +450,7 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
 
 ## Backlog / deferred
 
-- **ML-DSA account keys.** acme.sh 3.1.x and instant-acme main (2026-12-11, 2026-11-18) support RFC 9964 AKP JWKs; `jws.Alg` is ES256/ES384/ES512/RS256. Deferred 2026-12-25, not started. What it takes: `jws.Alg`, `AnyPublicKey` and `AnyKeyPair` gain the ML-DSA arms (**BREAKING** for an exhaustive `switch`; `x509`'s OID and CSR switches need arms too, and `isEc` stops meaning "not RSA"), the AKP JWK and its thumbprint, account key PEM load and save in `Manager`, and JWS signing: 250-350 source lines (estimate). Proposed shape: the `AnyKeyPair` arms hold the seed-form `x509.MlDsaKeyPair`; account keys only. **Open choice:** every ACME request is signed, and the module's ML-DSA sign burn is 576 / 912 / 1600 KiB of the caller's stack for ML-DSA-44 / 65 / 87 (`burn.mldsa_sign_burn`): accept and document it, or measure a tighter one first. Which CA accepts such account keys today: not checked. Size: M. (audit 2026-12-25)
-- *BOUNCED (waits-external):* Waits for Let's Encrypt MTC issuance (February 2027). **NEXT: post-quantum certificates — Merkle Tree Certificates with ML-DSA** (PQ audit 2026-12-03, updated 2026-12-04): Let's Encrypt (letsencrypt.org/2026/12/03/crypto-algorithms) aims to offer MTCs (draft-ietf-plants-merkle-tree-certs-09, its ACME extensions section) to all subscribers in early February 2027 and asks ACME clients to start now on three things: certificate profiles (draft-ietf-acme-profiles, already here: `ObtainOptions.profile`), ML-DSA as a certificate-key algorithm, and fetching "landmark relative certificates". **DONE 2026-12-04: ML-DSA certificate keys** (`Options.cert_key_alg = .ml_dsa_44/65/87`, see § ML-DSA certificate keys; Pebble refuses the CSR, interop pending). To do: the MTC ACME extension and landmark fetch, the `Manager` keeping a classical and an MTC certificate side by side, and the serving side in `tlsserver`/`x509` (MTC verification and the TLS negotiation the draft defines, tracked there). Interop: Pebble or LE staging once either offers it; the profile names are not published yet. Same announcement, already done 2026-12-04: certificate keys default to P-384 / RSA-3072. *Re-checked 2026-12-09:* the draft is still -09; neither Pebble nor LE staging offers MTC issuance, so this stays NEXT.
+- *BOUNCED (waits-external):* Waits for Let's Encrypt MTC issuance (February 2027). **NEXT: post-quantum certificates — Merkle Tree Certificates with ML-DSA** (PQ audit 2026-12-03, updated 2026-12-04): Let's Encrypt (letsencrypt.org/2026/12/03/crypto-algorithms) aims to offer MTCs (draft-ietf-plants-merkle-tree-certs-09, its ACME extensions section) to all subscribers in early February 2027 and asks ACME clients to start now on three things: certificate profiles (draft-ietf-acme-profiles, already here: `ObtainOptions.profile`), ML-DSA as a certificate-key algorithm, and fetching "landmark relative certificates". **DONE 2026-12-04: ML-DSA certificate keys** (`Options.cert_key_alg = .ml_dsa_44/65/87`, see § ML-DSA certificate keys; Pebble v2.10.3 issues for one). To do: the MTC ACME extension and landmark fetch, the `Manager` keeping a classical and an MTC certificate side by side, and the serving side in `tlsserver`/`x509` (MTC verification and the TLS negotiation the draft defines, tracked there). Interop: Pebble or LE staging once either offers it; the profile names are not published yet. Same announcement, already done 2026-12-04: certificate keys default to P-384 / RSA-3072. *Re-checked 2026-12-09:* the draft is still -09; neither Pebble nor LE staging offers MTC issuance, so this stays NEXT.
 
 - *BOUNCED (waits-external):* **dns-persist-01** *(owner: backlog)*: draft-ietf-acme-dns-persist, lego only; wait for Pebble / a production CA.
 - *BOUNCED (other):* **A scheduled run against Let's Encrypt STAGING itself** (Boulder, a public name, port 80): out of scope for a
@@ -397,4 +463,4 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
-**What the tests actually contain.** RFC7515/7638 KATs+openssl fixtures EXTERNAL; and, since 2026-10-06, **Pebble** v2.10.1 (Let's Encrypt's ACME test CA, a foreign server run as a black-box binary) as the CA: `tools/pebble.sh` starts it in `-strict` mode with pebble-challtestsrv as its DNS and 5% of nonces rejected (15% until 2026-10-08: with the client's 3 retries that failed ~3% of interop runs on four rejections in a row), and `zig build interop-acme` (tools/interop.zig) runs the real client through six scenarios -- HTTP-01 for one name and for two, DNS-01 for a wildcard (TXT through challtestsrv), TLS-ALPN-01 (the module's validation certificate served by a Go TLS listener under `acme-tls/1`, so Pebble's validator reads the RFC 8737 extension this module encodes), a name whose A record points where nothing listens (must end `AuthorizationFailed` with Pebble's `connection` problem -- the negative control that Pebble really validates), and a name on Pebble's block list (`AcmeProblem`, `rejectedIdentifier`); every issued chain must verify up to Pebble's root and name every ordered domain. 6/6 on 2026-10-06. Since 2026-10-16 Pebble requires EAB for every account and a seventh scenario, `lifecycle`, runs one account through the `shortlived` profile (the leaf lifetime checked against the profile), ARI, a renewal with `replaces`, revocation by account and by certificate key, a contact update, rollover ES256 → ES384 with an order after it, the alternate chain to Pebble's second root (`PEBBLE_ALTERNATE_ROOTS=1`, verified against that root), and deactivation (the next order must be refused `unauthorized`): 12/12 steps, replayed offline too. Also since 2026-10-16: `rsa` (RS256 account + RSA-2048 certificate key), `ip-http01` and `ip-tlsalpn01` (127.0.0.1; the TLS-ALPN material is stored only under the reverse name, so Pebble's SNI is checked) — 9/9. A recording proxy (`tools/pebble_helper`, Go stdlib) froze Pebble's answers in `src/testdata/pebble_transcript.zig`; `src/pebble_replay_test.zig` serves them back to the client in the module's own lane, which must reach the same outcome, including the `badNonce` retries. Not anchored: nothing of the order flow is left to the mock CA alone; the mock CA tests stay as the JWS/CSR verifiers they are
+**What the tests actually contain.** RFC7515/7638 KATs+openssl fixtures EXTERNAL; and, since 2026-10-06, **Pebble**, v2.10.3 since 2026-12-25 (Let's Encrypt's ACME test CA, a foreign server run as a black-box binary) as the CA: `tools/pebble.sh` starts it in `-strict` mode with pebble-challtestsrv as its DNS and 5% of nonces rejected (15% until 2026-10-08: with the client's 3 retries that failed ~3% of interop runs on four rejections in a row), and `zig build interop-acme` (tools/interop.zig) runs the real client through six scenarios -- HTTP-01 for one name and for two, DNS-01 for a wildcard (TXT through challtestsrv), TLS-ALPN-01 (the module's validation certificate served by a Go TLS listener under `acme-tls/1`, so Pebble's validator reads the RFC 8737 extension this module encodes), a name whose A record points where nothing listens (must end `AuthorizationFailed` with Pebble's `connection` problem -- the negative control that Pebble really validates), and a name on Pebble's block list (`AcmeProblem`, `rejectedIdentifier`); every issued chain must verify up to Pebble's root and name every ordered domain. 6/6 on 2026-10-06. Since 2026-10-16 Pebble requires EAB for every account and a seventh scenario, `lifecycle`, runs one account through the `shortlived` profile (the leaf lifetime checked against the profile), ARI, a renewal with `replaces`, revocation by account and by certificate key, a contact update, rollover ES256 → ES384 with an order after it, the alternate chain to Pebble's second root (`PEBBLE_ALTERNATE_ROOTS=1`, verified against that root), and deactivation (the next order must be refused `unauthorized`): 12/12 steps, replayed offline too. Also since 2026-10-16: `rsa` (RS256 account + RSA-2048 certificate key), `ip-http01` and `ip-tlsalpn01` (127.0.0.1; the TLS-ALPN material is stored only under the reverse name, so Pebble's SNI is checked) — 9/9. A recording proxy (`tools/pebble_helper`, Go stdlib) froze Pebble's answers in `src/testdata/pebble_transcript.zig`; `src/pebble_replay_test.zig` serves them back to the client in the module's own lane, which must reach the same outcome, including the `badNonce` retries. Not anchored: nothing of the order flow is left to the mock CA alone; the mock CA tests stay as the JWS/CSR verifiers they are

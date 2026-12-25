@@ -335,14 +335,15 @@ echo "::group::interop: Pebble (acme)"
 # interop-acme step by name.
 if needs acme acmedns; then
 PEBBLE_DIR="$HOME/.local/share/zig-libs/oracle-bin/pebble"
-if built_from "$PEBBLE_DIR" "pebble v2.10.1"; then
-    echo "pebble: v2.10.1 (cached)"
+# Go 1.27 for this one build: Pebble takes ML-DSA keys only then.
+if built_from "$PEBBLE_DIR" "pebble v2.10.3 go1.27.5"; then
+    echo "pebble: v2.10.3 (cached)"
 else
-    GOBIN="$PEBBLE_DIR" \
-        go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.1 \
-        github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.1 >/dev/null 2>&1 \
-        && mark_built "$PEBBLE_DIR" "pebble v2.10.1" \
-        && echo "pebble: v2.10.1" || echo "pebble: install failed"
+    GOTOOLCHAIN=go1.27.5 GOBIN="$PEBBLE_DIR" \
+        go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 \
+        github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3 >/dev/null 2>&1 \
+        && mark_built "$PEBBLE_DIR" "pebble v2.10.3 go1.27.5" \
+        && echo "pebble: v2.10.3" || echo "pebble: install failed"
 fi
 else not_needed acme acmedns; fi
 echo "::endgroup::"

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: MIT
 
 //! JOSE building blocks for ACME: base64url (no padding), ES256 / ES384 /
-//! ES512 / RS256 JWS in the flattened JSON serialization (RFC 7515 §7.2.2),
-//! EC and RSA JWK rendering, the RFC 7638 JWK thumbprint and the RFC 8555
-//! §8.1 key authorization.
+//! ES512 / RS256 / ML-DSA (RFC 9964) JWS in the flattened JSON serialization
+//! (RFC 7515 §7.2.2), EC, RSA and AKP JWK rendering, the RFC 7638 JWK
+//! thumbprint and the RFC 8555 §8.1 key authorization.
 //!
 //! Everything here is pure and offline-testable: signing is deterministic
 //! (std's RFC 6979-style nonce derivation — `KeyPair.sign` with null noise;
-//! RSASSA-PKCS1-v1_5 is deterministic by construction), so the same key +
-//! header + payload always produce the same JWS.
+//! RSASSA-PKCS1-v1_5 is deterministic by construction; ML-DSA without hedge
+//! noise), so the same key + header + payload always produce the same JWS.
 //! `verifyFlattened` is the server-side half — used by the mock-ACME
 //! integration test to check every JWS the client sends.
 
 const std = @import("std");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
+const mldsa = @import("mldsa.zig");
 /// The `rsa` module, for `rsa.KeyPair` (RS256 keys are held by pointer).
 pub const rsa = @import("rsa");
 
@@ -33,64 +34,96 @@ pub const Es384 = @import("p384").EcdsaP384Sha384;
 /// burned signer.
 pub const Es512 = @import("p521").EcdsaP521Sha512;
 
+/// ML-DSA account keys (RFC 9964): `MlDsa65.KeyPair` is the 32-byte seed and the
+/// public key, `MlDsa65.PublicKey` the encoded public key. Expanding the seed
+/// and signing need up to 1.3 MiB of stack, so each runs on a thread of its
+/// own and can fail with a `ThreadError`; the caller's stack need is that of an
+/// ECDSA key (in a single-threaded build it is `burn.mldsa_burn`: 448 /
+/// 704 / 1280 KiB).
+pub const MlDsa44 = mldsa.Keys(.ml_dsa_44);
+pub const MlDsa65 = mldsa.Keys(.ml_dsa_65);
+pub const MlDsa87 = mldsa.Keys(.ml_dsa_87);
+pub const ThreadError = mldsa.ThreadError;
+
 /// The JWS algorithms an ACME account or certificate key can use here:
-/// ECDSA on P-256, P-384 and P-521, and RSASSA-PKCS1-v1_5 with SHA-256
-/// (RS256, RFC 7518 §3.3) over the `rsa` module.
+/// ECDSA on P-256, P-384 and P-521, RSASSA-PKCS1-v1_5 with SHA-256
+/// (RS256, RFC 7518 §3.3) over the `rsa` module, and ML-DSA (RFC 9964).
 pub const Alg = enum {
     es256,
     es384,
     es512,
     rs256,
+    ml_dsa_44,
+    ml_dsa_65,
+    ml_dsa_87,
 
-    /// The JOSE `alg` name (RFC 7518 §3.1).
+    /// The JOSE `alg` name (RFC 7518 §3.1, RFC 9964 §4).
     pub fn name(a: Alg) []const u8 {
         return switch (a) {
             .es256 => "ES256",
             .es384 => "ES384",
             .es512 => "ES512",
             .rs256 => "RS256",
+            .ml_dsa_44 => "ML-DSA-44",
+            .ml_dsa_65 => "ML-DSA-65",
+            .ml_dsa_87 => "ML-DSA-87",
         };
     }
 
-    /// True for the ECDSA algorithms — the ones `crv`, `coordLen` and
-    /// `sigLen` are defined for.
+    /// True for the ECDSA algorithms — the ones `crv` and `coordLen` are
+    /// defined for.
     pub fn isEc(a: Alg) bool {
-        return a != .rs256;
+        return a.crv() != null;
     }
 
-    /// The JWK `crv` (RFC 7518 §6.2.1.1); null for `.rs256`, which has no
-    /// curve.
+    /// The parameter set of an ML-DSA algorithm; null for the others.
+    pub fn mlDsa(a: Alg) ?mldsa.MlDsa {
+        return switch (a) {
+            .es256, .es384, .es512, .rs256 => null,
+            .ml_dsa_44 => .ml_dsa_44,
+            .ml_dsa_65 => .ml_dsa_65,
+            .ml_dsa_87 => .ml_dsa_87,
+        };
+    }
+
+    /// The JWK `crv` (RFC 7518 §6.2.1.1); null for RSA and ML-DSA, which have
+    /// no curve.
     pub fn crv(a: Alg) ?[]const u8 {
         return switch (a) {
             .es256 => "P-256",
             .es384 => "P-384",
             .es512 => "P-521",
-            .rs256 => null,
+            .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => null,
         };
     }
 
-    /// Octets of one affine coordinate, and of one scalar; null for `.rs256`.
+    /// Octets of one affine coordinate, and of one scalar; null for RSA and
+    /// ML-DSA.
     pub fn coordLen(a: Alg) ?usize {
         return switch (a) {
             .es256 => 32,
             .es384 => 48,
             .es512 => 66,
-            .rs256 => null,
+            .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => null,
         };
     }
 
-    /// Octets of an ECDSA JWS signature, `R ‖ S` (RFC 7518 §3.4); null for
-    /// `.rs256`, whose signature is as long as the key's modulus (RFC 7518
-    /// §3.3), so it depends on the key, not on the `Alg`.
+    /// Octets of a JWS signature: `R ‖ S` for ECDSA (RFC 7518 §3.4), the
+    /// FIPS 204 encoding for ML-DSA; null for `.rs256`, whose signature is as
+    /// long as the key's modulus (RFC 7518 §3.3), so it depends on the key, not
+    /// on the `Alg`.
     pub fn sigLen(a: Alg) ?usize {
-        return 2 * (a.coordLen() orelse return null);
+        return switch (a) {
+            .es256, .es384, .es512 => 2 * a.coordLen().?,
+            .rs256 => null,
+            .ml_dsa_44 => MlDsa44.signature_length,
+            .ml_dsa_65 => MlDsa65.signature_length,
+            .ml_dsa_87 => MlDsa87.signature_length,
+        };
     }
 
     pub fn fromName(s: []const u8) ?Alg {
-        if (std.mem.eql(u8, s, "ES256")) return .es256;
-        if (std.mem.eql(u8, s, "ES384")) return .es384;
-        if (std.mem.eql(u8, s, "ES512")) return .es512;
-        if (std.mem.eql(u8, s, "RS256")) return .rs256;
+        for (std.enums.values(Alg)) |a| if (std.mem.eql(u8, s, a.name())) return a;
         return null;
     }
 };
@@ -102,6 +135,9 @@ pub fn algOf(comptime T: type) Alg {
         Es384.KeyPair, Es384.PublicKey => .es384,
         Es512.KeyPair, Es512.PublicKey => .es512,
         rsa.KeyPair, rsa.PublicKey, rsa.VerifyKey => .rs256,
+        MlDsa44.KeyPair, MlDsa44.PublicKey => .ml_dsa_44,
+        MlDsa65.KeyPair, MlDsa65.PublicKey => .ml_dsa_65,
+        MlDsa87.KeyPair, MlDsa87.PublicKey => .ml_dsa_87,
         else => @compileError("not an acme key type: " ++ @typeName(T)),
     };
 }
@@ -140,6 +176,9 @@ pub const AnyPublicKey = union(Alg) {
     /// By value: a `rsa.VerifyKey` is the modulus and exponent only (a few KiB
     /// at most), without the key-generation constants of `rsa.PublicKey`.
     rs256: rsa.VerifyKey,
+    ml_dsa_44: MlDsa44.PublicKey,
+    ml_dsa_65: MlDsa65.PublicKey,
+    ml_dsa_87: MlDsa87.PublicKey,
 
     pub fn alg(k: AnyPublicKey) Alg {
         return std.meta.activeTag(k);
@@ -149,11 +188,11 @@ pub const AnyPublicKey = union(Alg) {
     pub const max_sec1_len = 133;
 
     /// `04 ‖ X ‖ Y` into `buf`; the returned slice is its prefix. EC keys only
-    /// (`alg().isEc()`): an RSA key has no point, and `.rs256` panics
+    /// (`alg().isEc()`): an RSA or ML-DSA key has no point and panics
     /// (`acme: AnyPublicKey.uncompressedSec1`).
     pub fn uncompressedSec1(k: AnyPublicKey, buf: *[max_sec1_len]u8) []const u8 {
         switch (k) {
-            .rs256 => @panic("acme: AnyPublicKey.uncompressedSec1: an RSA key has no EC point (check isEc first)"),
+            .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => @panic("acme: AnyPublicKey.uncompressedSec1: not an EC key (check isEc first)"),
             inline .es256, .es384, .es512 => |pk| {
                 const s = pk.toUncompressedSec1();
                 @memcpy(buf[0..s.len], &s);
@@ -165,6 +204,10 @@ pub const AnyPublicKey = union(Alg) {
     /// Same algorithm and same key (public data, so a plain comparison).
     pub fn eql(a: AnyPublicKey, b: AnyPublicKey) bool {
         if (a.alg() != b.alg()) return false;
+        switch (a) {
+            inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*k, tag| return std.mem.eql(u8, &k.bytes, &@field(b, @tagName(tag)).bytes),
+            else => {},
+        }
         if (a.alg() == .rs256) {
             var an: [rsa.max_modulus_len]u8 = undefined;
             var ae: [4]u8 = undefined;
@@ -180,8 +223,8 @@ pub const AnyPublicKey = union(Alg) {
     }
 };
 
-/// A key pair of any supported algorithm — what `Client` holds. An EC pair is
-/// held by value and holds a private key: wipe it with
+/// A key pair of any supported algorithm — what `Client` holds. An EC or
+/// ML-DSA pair is held by value and holds a private key: wipe it with
 /// `std.crypto.secureZero(u8, std.mem.asBytes(&k))`. An RSA pair is tens of KiB
 /// (`rsa.SecretKey`), so `rs256` BORROWS it: the caller keeps the
 /// `rsa.KeyPair` alive for as long as this value is used, and wipes that pair
@@ -192,6 +235,9 @@ pub const AnyKeyPair = union(Alg) {
     es384: Es384.KeyPair,
     es512: Es512.KeyPair,
     rs256: *const rsa.KeyPair,
+    ml_dsa_44: MlDsa44.KeyPair,
+    ml_dsa_65: MlDsa65.KeyPair,
+    ml_dsa_87: MlDsa87.KeyPair,
 
     pub fn alg(k: *const AnyKeyPair) Alg {
         return std.meta.activeTag(k.*);
@@ -204,6 +250,7 @@ pub const AnyKeyPair = union(Alg) {
             .es384 => |*kp| .{ .es384 = kp.public_key },
             .es512 => |*kp| .{ .es512 = kp.public_key },
             .rs256 => |kp| .{ .rs256 = kp.public_key.verifyKey() },
+            inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*kp, tag| @unionInit(AnyPublicKey, @tagName(tag), kp.public_key),
         };
     }
 };
@@ -217,6 +264,9 @@ pub fn anyPublic(pk: anytype) AnyPublicKey {
         Es512.PublicKey => .{ .es512 = pk },
         rsa.VerifyKey => .{ .rs256 = pk },
         rsa.PublicKey => .{ .rs256 = pk.verifyKey() },
+        MlDsa44.PublicKey => .{ .ml_dsa_44 = pk },
+        MlDsa65.PublicKey => .{ .ml_dsa_65 = pk },
+        MlDsa87.PublicKey => .{ .ml_dsa_87 = pk },
         else => @compileError("not an acme public key: " ++ @typeName(@TypeOf(pk))),
     };
 }
@@ -229,12 +279,15 @@ pub fn publicOfPair(key_pair: anytype) AnyPublicKey {
         Es384.KeyPair => .{ .es384 = key_pair.public_key },
         Es512.KeyPair => .{ .es512 = key_pair.public_key },
         rsa.KeyPair => .{ .rs256 = key_pair.public_key.verifyKey() },
+        MlDsa44.KeyPair => .{ .ml_dsa_44 = key_pair.public_key },
+        MlDsa65.KeyPair => .{ .ml_dsa_65 = key_pair.public_key },
+        MlDsa87.KeyPair => .{ .ml_dsa_87 = key_pair.public_key },
         else => @compileError("not an acme key pair: " ++ @typeName(@TypeOf(key_pair.*))),
     };
 }
 
-/// Copy the pair behind `key_pair` (a pointer to an EC pair, to an
-/// `rsa.KeyPair` or to an `AnyKeyPair`) into `out`. An EC copy is a second
+/// Copy the pair behind `key_pair` (a pointer to an EC or ML-DSA pair, to an
+/// `rsa.KeyPair` or to an `AnyKeyPair`) into `out`. The copy is a second
 /// resident private key: the caller wipes it. An RSA pair is NOT copied: `out`
 /// stores the pointer, so the `rsa.KeyPair` must outlive `out`.
 pub fn copyPairInto(out: *AnyKeyPair, key_pair: anytype) void {
@@ -244,6 +297,9 @@ pub fn copyPairInto(out: *AnyKeyPair, key_pair: anytype) void {
         Es384.KeyPair => out.* = .{ .es384 = key_pair.* },
         Es512.KeyPair => out.* = .{ .es512 = key_pair.* },
         rsa.KeyPair => out.* = .{ .rs256 = key_pair },
+        MlDsa44.KeyPair => out.* = .{ .ml_dsa_44 = key_pair.* },
+        MlDsa65.KeyPair => out.* = .{ .ml_dsa_65 = key_pair.* },
+        MlDsa87.KeyPair => out.* = .{ .ml_dsa_87 = key_pair.* },
         else => @compileError("not an acme key pair: " ++ @typeName(@TypeOf(key_pair.*))),
     }
 }
@@ -271,11 +327,26 @@ pub fn generateKeyPair(out: *KeyPair, io: std.Io) void {
     burn.stack(burn.key_burn);
 }
 
-/// `generateKeyPair` for a chosen curve, into an `AnyKeyPair` (ES384 / ES512
-/// account and certificate keys). Same entropy path and burn. EC algorithms
-/// only: `.rs256` is `UnsupportedAlgorithm` — an RSA key is too large to live in
-/// the union, so it is minted by `generateRsaKeyPair` into a pair the caller owns.
-pub fn generateAnyKeyPair(out: *AnyKeyPair, alg: Alg, io: std.Io) error{UnsupportedAlgorithm}!void {
+/// The account-key pair of an ML-DSA certificate-style key (`x509.MlDsaKeyPair`:
+/// set and seed) into `out`, zeroed on error. The public key is derived on a
+/// thread of its own.
+pub fn anyFromMlDsa(out: *AnyKeyPair, key: *const mldsa.KeyPair) ThreadError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    switch (key.set) {
+        inline else => |s| {
+            out.* = @unionInit(AnyKeyPair, @tagName(s), undefined);
+            try @field(out, @tagName(s)).generateDeterministicInto(&key.seed);
+        },
+    }
+}
+
+/// `generateKeyPair` for a chosen algorithm, into an `AnyKeyPair` (ES384, ES512
+/// and ML-DSA account keys, ES384 / ES512 certificate keys). Same entropy path
+/// and burn. `.rs256` is `UnsupportedAlgorithm` — an RSA key is too large to live
+/// in the union, so it is minted by `generateRsaKeyPair` into a pair the caller
+/// owns. A `ThreadError` comes with the ML-DSA algorithms only; `out` is zeroed
+/// then.
+pub fn generateAnyKeyPair(out: *AnyKeyPair, alg: Alg, io: std.Io) (error{UnsupportedAlgorithm} || ThreadError)!void {
     switch (alg) {
         .es256 => {
             out.* = .{ .es256 = undefined };
@@ -290,6 +361,13 @@ pub fn generateAnyKeyPair(out: *AnyKeyPair, alg: Alg, io: std.Io) error{Unsuppor
             generateKeyPairUnburned(Es512.KeyPair, &out.es512, io);
         },
         .rs256 => return error.UnsupportedAlgorithm, // needs generateRsaKeyPair
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => {
+            var key: mldsa.KeyPair = .{ .set = alg.mlDsa().?, .seed = undefined };
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+            entropy.fill(io, &key.seed);
+            burn.stack(burn.key_burn);
+            return anyFromMlDsa(out, &key);
+        },
     }
     burn.stack(burn.key_burn);
 }
@@ -378,28 +456,45 @@ fn canonicalJwkLen() usize {
     return "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"\",\"y\":\"\"}".len + 2 * 43;
 }
 
-/// Length of the longest canonical JWK: an RSA key of the `rsa` module's
-/// ceiling (`rsa.max_modulus_bits`, 8192 bits: a 1366-character `n`), which
-/// also covers 4096-bit keys (683 characters) and P-521 (88-character
-/// coordinates).
-pub const max_canonical_jwk_len = "{\"e\":\"\",\"kty\":\"RSA\",\"n\":\"\"}".len +
-    base64UrlLen(4) + base64UrlLen(rsa.max_modulus_len);
+/// Length of the longest canonical JWK: an ML-DSA-87 key (a 3456-character
+/// `pub`), which also covers an RSA key of the `rsa` module's ceiling
+/// (`rsa.max_modulus_bits`, 8192 bits: a 1366-character `n`) and P-521
+/// (88-character coordinates).
+pub const max_canonical_jwk_len = "{\"alg\":\"ML-DSA-87\",\"kty\":\"AKP\",\"pub\":\"\"}".len +
+    base64UrlLen(MlDsa87.PublicKey.encoded_length);
 
 comptime {
     const ec_max = "{\"crv\":\"P-521\",\"kty\":\"EC\",\"x\":\"\",\"y\":\"\"}".len + 2 * 88;
     std.debug.assert(max_canonical_jwk_len >= ec_max);
+    const rsa_max = "{\"e\":\"\",\"kty\":\"RSA\",\"n\":\"\"}".len + base64UrlLen(4) + base64UrlLen(rsa.max_modulus_len);
+    std.debug.assert(max_canonical_jwk_len >= rsa_max);
 }
 
 /// The canonical JWK of a public key (`Es256.PublicKey`, `Es384.PublicKey`,
-/// `Es512.PublicKey`, `rsa.VerifyKey`, `rsa.PublicKey` or `AnyPublicKey`):
+/// `Es512.PublicKey`, `rsa.VerifyKey`, `rsa.PublicKey`, `MlDsa65.PublicKey` and
+/// its siblings, or `AnyPublicKey`):
 /// required members only, in lexicographic order, no whitespace — the exact
 /// byte sequence RFC 7638 hashes. EC: `{"crv","kty":"EC","x","y"}`; RSA (RFC
 /// 7518 §6.3.1): `{"e","kty":"RSA","n"}` with `e` and `n` the unsigned
-/// big-endian bytes without leading zeros. `buf` must hold
+/// big-endian bytes without leading zeros; ML-DSA (RFC 9964 §6):
+/// `{"alg","kty":"AKP","pub"}`. `buf` must hold
 /// `max_canonical_jwk_len` bytes (`canonical_jwk_len` suffices for P-256); a
 /// shorter `buf` is `NoSpaceLeft`.
 pub fn canonicalJwk(buf: []u8, public_key: anytype) error{NoSpaceLeft}![]const u8 {
     const pk = anyPublic(public_key);
+    switch (pk) {
+        inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*k, tag| {
+            const head = comptime "{\"alg\":\"" ++ @as(Alg, tag).name() ++ "\",\"kty\":\"AKP\",\"pub\":\"";
+            const tail = "\"}";
+            const total = head.len + comptime base64UrlLen(k.bytes.len) + tail.len;
+            if (buf.len < total) return error.NoSpaceLeft;
+            @memcpy(buf[0..head.len], head);
+            _ = b64.Encoder.encode(buf[head.len .. total - tail.len], &k.bytes);
+            @memcpy(buf[total - tail.len .. total], tail);
+            return buf[0..total];
+        },
+        else => {},
+    }
     if (pk.alg() == .rs256) {
         var n_buf: [rsa.max_modulus_len]u8 = undefined;
         var e_buf: [4]u8 = undefined;
@@ -542,10 +637,9 @@ pub fn dns01TxtValueFromKeyAuthorization(key_auth: []const u8) [dns01_txt_len]u8
 
 // ── flattened-JSON JWS signing ──────────────────────────────────────────────
 
-/// The ACME protected header (RFC 8555 §6.2): `alg` follows the signing key
-/// (ES256, ES384 or ES512); `kid` null embeds the signer's `jwk` instead
-/// (newAccount / revoke-by-key / the inner JWS of a key rollover), any other
-/// POST carries the account URL as `kid`. `nonce` null omits the member (the
+/// The ACME protected header (RFC 8555 §6.2): `alg` follows the signing key;
+/// `kid` null embeds the signer's `jwk` instead (newAccount / revoke-by-key /
+/// the inner JWS of a key rollover), any other POST carries the account URL as `kid`. `nonce` null omits the member (the
 /// inner JWS of a key rollover MUST NOT carry one, RFC 8555 §7.3.5).
 pub const Header = struct {
     nonce: ?[]const u8,
@@ -553,13 +647,17 @@ pub const Header = struct {
     kid: ?[]const u8 = null,
 };
 
-pub const SignError = error{ OutOfMemory, SigningFailed };
+/// `ThreadUnavailable` comes with an ML-DSA key only (`ThreadError`): the system
+/// gave no thread to sign on.
+pub const SignError = error{ OutOfMemory, SigningFailed, ThreadUnavailable };
 
 /// Sign `payload` (raw bytes; "" for POST-as-GET) into a flattened JSON JWS
 /// (`{"protected","payload","signature"}`). `key_pair` is a pointer to an
 /// `Es256.KeyPair`, an `Es384.KeyPair`, an `Es512.KeyPair`, an `rsa.KeyPair`
 /// (RS256: RSASSA-PKCS1-v1_5 + SHA-256, deterministic, `rsa.signPkcs1v15` —
-/// whose private operation runs with base blinding off) or an `AnyKeyPair`.
+/// whose private operation runs with base blinding off), an `MlDsa44.KeyPair`,
+/// `MlDsa65.KeyPair` or `MlDsa87.KeyPair` (RFC 9964), an `x509.MlDsaKeyPair` (its
+/// public key is derived first) or an `AnyKeyPair`.
 /// Caller owns the returned JSON.
 pub fn sign(
     gpa: std.mem.Allocator,
@@ -569,9 +667,14 @@ pub fn sign(
 ) SignError![]u8 {
     if (comptime @TypeOf(key_pair.*) == AnyKeyPair) {
         return switch (key_pair.*) {
-            inline .es256, .es384, .es512 => |*kp| signTyped(gpa, kp, payload, header),
+            inline .es256, .es384, .es512, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*kp| signTyped(gpa, kp, payload, header),
             .rs256 => |kp| signTyped(gpa, kp, payload, header),
         };
+    } else if (comptime @TypeOf(key_pair.*) == mldsa.KeyPair) {
+        var any: AnyKeyPair = undefined;
+        try anyFromMlDsa(&any, key_pair);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&any));
+        return sign(gpa, &any, payload, header);
     } else {
         return signTyped(gpa, key_pair, payload, header);
     }
@@ -610,6 +713,7 @@ fn SignBody(comptime KP: type) type {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.WriteFailed => return error.OutOfMemory, // Allocating writer only fails on OOM
                 error.SigningFailed => return error.SigningFailed,
+                error.ThreadUnavailable => return error.ThreadUnavailable,
             };
             return out.toOwnedSlice();
         }
@@ -639,16 +743,21 @@ fn writeProtected(js: *std.json.Stringify, public_key: AnyPublicKey, header: Hea
     try js.endObject();
 }
 
-/// Longest JWS signature: an RSA modulus at the `rsa` module's ceiling (the
-/// EC signatures are at most 132 bytes).
-const max_sig_len = rsa.max_modulus_len;
+/// Longest JWS signature of a key type: an RSA modulus at the `rsa` module's
+/// ceiling, else the algorithm's one length.
+fn maxSigLen(comptime KP: type) comptime_int {
+    return algOf(KP).sigLen() orelse rsa.max_modulus_len;
+}
 
 /// The JWS signature over `input` (BASE64URL(protected) ‖ "." ‖ BASE64URL(payload)),
 /// into `out`: `r ‖ s` for ECDSA (64 / 96 / 132 bytes), the PKCS#1 v1.5 value
-/// for RS256 (one modulus length).
-fn signInput(comptime KP: type, key_pair: *const KP, input: []const u8, out: *[max_sig_len]u8) SignError![]const u8 {
+/// for RS256 (one modulus length), the FIPS 204 encoding for ML-DSA.
+fn signInput(comptime KP: type, key_pair: *const KP, input: []const u8, out: *[maxSigLen(KP)]u8) SignError![]const u8 {
     if (comptime KP == rsa.KeyPair) {
         return rsa.signPkcs1v15(&key_pair.secret_key, Sha256, input, out) catch return error.SigningFailed;
+    } else if (comptime algOf(KP).mlDsa() != null) {
+        try key_pair.sign(input, out);
+        return out;
     } else {
         const sig = key_pair.sign(input, null) catch return error.SigningFailed;
         const bytes = sig.toBytes(); // r ‖ s: 64 bytes (ES256), 96 (ES384) or 132 (ES512)
@@ -673,9 +782,9 @@ fn appendJws(
     // Signing input = BASE64URL(protected) ‖ "." ‖ BASE64URL(payload).
     const input = try std.mem.concat(gpa, u8, &.{ protected_b64, ".", payload_b64 });
     defer gpa.free(input);
-    var sig_buf: [max_sig_len]u8 = undefined;
+    var sig_buf: [maxSigLen(KP)]u8 = undefined;
     const sig_bytes = try signInput(KP, key_pair, input, &sig_buf);
-    var sig_b64_buf: [base64UrlLen(max_sig_len)]u8 = undefined;
+    var sig_b64_buf: [base64UrlLen(maxSigLen(KP))]u8 = undefined;
     const sig_b64 = b64.Encoder.encode(&sig_b64_buf, sig_bytes);
 
     try w.print(
@@ -870,6 +979,9 @@ const ProtectedJson = struct {
         y: []const u8 = "",
         n: []const u8 = "",
         e: []const u8 = "",
+        alg: []const u8 = "",
+        @"pub": []const u8 = "",
+        priv: ?std.json.Value = null,
     };
 };
 
@@ -913,12 +1025,15 @@ pub fn verifyFlattened(
     };
 }
 
-/// `verifyFlattened` for ES256, ES384, ES512 and RS256: the header's `alg`
-/// picks the curve (or RSA), the embedded jwk must be of that kind, and an
+/// `verifyFlattened` for every `Alg`: the header's `alg` picks the curve (or
+/// RSA, or the ML-DSA set), the embedded jwk must be of that kind, and an
 /// `expected_key` must be too. An RS256 key must have `rsa_min_bits` ..
 /// `rsa_max_bits` bits, its JWK `n` and `e` must carry no leading zero octet
 /// (RFC 7518 §6.3.1.1), and its signature must be exactly one modulus long
-/// (RFC 7518 §3.3).
+/// (RFC 7518 §3.3). An ML-DSA JWK must be `kty` `AKP` with the header's `alg`
+/// (required, RFC 9964 §3) and a `pub` of the set's length; one that carries
+/// `priv` is `MalformedJws` (it MUST NOT be in a public key). ML-DSA
+/// verification runs on the caller's stack (up to about 0.5 MiB).
 pub fn verifyFlattenedAny(
     gpa: std.mem.Allocator,
     jws_json: []const u8,
@@ -952,6 +1067,7 @@ pub fn verifyFlattenedAny(
     // long as the key's modulus, known only once the key is. So a length that
     // fits no ECDSA curve is refused here unless the header turns out to name
     // RS256 (decided below, at the same point in the error order as before).
+    // An ML-DSA signature has its set's one length.
     const ec_sig_len = sig_bytes.len == Alg.es256.sigLen().? or sig_bytes.len == Alg.es384.sigLen().? or
         sig_bytes.len == Alg.es512.sigLen().?;
 
@@ -962,7 +1078,8 @@ pub fn verifyFlattenedAny(
         else => return error.MalformedJws,
     };
     const alg = Alg.fromName(head.alg) orelse return if (ec_sig_len) error.UnsupportedJws else error.MalformedJws;
-    if (alg != .rs256 and !ec_sig_len) return error.MalformedJws;
+    if (alg.isEc() and !ec_sig_len) return error.MalformedJws;
+    if (alg.mlDsa() != null and sig_bytes.len != alg.sigLen().?) return error.MalformedJws;
     if ((head.kid == null) == (head.jwk == null)) return error.UnsupportedJws; // exactly one
 
     var jwk_key: ?AnyPublicKey = null;
@@ -970,6 +1087,13 @@ pub fn verifyFlattenedAny(
         if (alg == .rs256) {
             if (!std.mem.eql(u8, jwk.kty, "RSA")) return error.UnsupportedJws;
             jwk_key = rsaPublicKeyFromJwk(a, jwk.n, jwk.e) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.MalformedJws,
+            };
+        } else if (alg.mlDsa() != null) {
+            if (!std.mem.eql(u8, jwk.kty, "AKP") or !std.mem.eql(u8, jwk.alg, alg.name())) return error.UnsupportedJws;
+            if (jwk.priv != null) return error.MalformedJws;
+            jwk_key = mlDsaPublicKeyFromJwk(a, alg, jwk.@"pub") catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.MalformedJws,
             };
@@ -986,7 +1110,7 @@ pub fn verifyFlattenedAny(
     if (key.alg() != alg) return error.UnsupportedJws; // a key of another curve cannot verify it
     switch (key) {
         .rs256 => |*k| if (sig_bytes.len != k.mp.byteLen()) return error.MalformedJws, // RFC 7518 §3.3: one modulus
-        else => if (sig_bytes.len != alg.sigLen().?) return error.MalformedJws, // RFC 7518 §3.4: exactly R ‖ S
+        else => if (sig_bytes.len != alg.sigLen().?) return error.MalformedJws, // RFC 7518 §3.4: exactly R ‖ S; ML-DSA checked above
     }
 
     // Verify over the exact base64url text from the wire.
@@ -997,6 +1121,7 @@ pub fn verifyFlattenedAny(
         .es384 => |k| Es384.Signature.fromBytes(sig_bytes[0..96].*).verify(input, k) catch return error.BadSignature,
         .es512 => |k| Es512.Signature.fromBytes(sig_bytes[0..132].*).verify(input, k) catch return error.BadSignature,
         .rs256 => |*k| k.verifyPkcs1v15(Sha256, input, sig_bytes) catch return error.BadSignature,
+        inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*k| mldsa.verify(alg.mlDsa().?, &k.bytes, sig_bytes, input) catch return error.BadSignature,
     }
 
     return .{
@@ -1026,6 +1151,23 @@ fn rsaPublicKeyFromJwk(
     return .{ .rs256 = vk };
 }
 
+/// The ML-DSA public key of an AKP JWK's `pub` (RFC 9964 §3): base64url of the
+/// FIPS 204 encoding, of the set's length.
+fn mlDsaPublicKeyFromJwk(
+    scratch: std.mem.Allocator,
+    alg: Alg,
+    pub_b64: []const u8,
+) error{ OutOfMemory, InvalidBase64, InvalidKey }!AnyPublicKey {
+    const bytes = try base64UrlDecodeAlloc(scratch, pub_b64);
+    switch (alg.mlDsa() orelse return error.InvalidKey) {
+        inline else => |s| {
+            const n = mldsa.Keys(s).PublicKey.encoded_length;
+            if (bytes.len != n) return error.InvalidKey;
+            return @unionInit(AnyPublicKey, @tagName(s), .{ .bytes = bytes[0..n].* });
+        },
+    }
+}
+
 fn publicKeyFromCoords(
     scratch: std.mem.Allocator,
     alg: Alg,
@@ -1044,7 +1186,7 @@ fn publicKeyFromCoords(
         .es256 => .{ .es256 = Es256.PublicKey.fromSec1(sec1[0 .. 1 + 2 * n]) catch return error.InvalidKey },
         .es384 => .{ .es384 = Es384.PublicKey.fromSec1(sec1[0 .. 1 + 2 * n]) catch return error.InvalidKey },
         .es512 => .{ .es512 = Es512.PublicKey.fromSec1(sec1[0 .. 1 + 2 * n]) catch return error.InvalidKey },
-        .rs256 => unreachable, // callers use `rsaPublicKeyFromJwk` for RSA
+        .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => unreachable, // no coordinates: `coordLen` returned above
     };
 }
 
@@ -1929,8 +2071,9 @@ test "RS256: Alg and AnyPublicKey/AnyKeyPair bookkeeping" {
     var out2: AnyKeyPair = undefined;
     copyPairInto(&out2, &out);
     try testing.expectEqual(@intFromPtr(kp), @intFromPtr(out2.rs256));
-    // The union stays small: the RSA arm is a pointer.
-    try testing.expect(@sizeOf(AnyKeyPair) < 1024);
+    // The union stays small: the RSA arm is a pointer, an ML-DSA arm the seed
+    // and the public key (2592 bytes at most), not the expanded key.
+    try testing.expect(@sizeOf(AnyKeyPair) < 3 * 1024);
 }
 
 test "generateRsaKeyPair: refuses sizes other than 2048/3072/4096; one real 2048 key signs and verifies" {
