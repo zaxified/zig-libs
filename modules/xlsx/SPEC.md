@@ -127,14 +127,16 @@ undo in shared strings, dates with a time under a format that shows only a date 
 
 ### Shared formulas
 
-With `shift_shared_formulas` the reader keeps the text of each first cell (`si` indexes a list) and moves it to the
-cells that share the number, whether or not they lie in the first one's `ref`: the relative columns and rows by the
-distance between the cells (`src/formula.zig`). Texts in quotes, quoted sheet names, `[…]`, function, sheet and table
-names and names too large for a cell stay; a reference off the sheet is `#REF!`, a range with one end off it too. A
-sharing cell that comes before the first one keeps "". The bytes read and made are charged to
-`max_shared_formula_bytes`, which also bounds the list, so a number of 4 294 967 295 is a limit and not 100 GiB. The
-moved texts equal openpyxl 3.1.5 `Translator`'s on 600 made formulas (`tools/shared_formulas.py`); openpyxl raises off
-the sheet, so `#REF!` rests on the spreadsheets' own behaviour as documented, not on a run of one.
+With `shift_shared_formulas` the reader keeps the text of each first cell (found by `si` in a trie, 32 steps) and
+moves it to the cells that share the number, whether or not they lie in the first one's `ref`: the relative columns
+and rows by the distance between the cells (`src/formula.zig`). Texts in quotes, quoted sheet names, `[…]`, function,
+sheet and table names and names too large for a cell stay; a reference off the sheet is `#REF!`, a range with one end
+off it too. A sharing cell that comes before the first one keeps "". The bytes read and made are charged to
+`max_shared_formula_bytes`, the trie too; a large `si` costs what a small one does. A range of sheets (`Jan:Mar!A1`)
+is told from a cell before `:Name!` by the grid: a cell of it moves (Excel quotes sheet names that look like cells),
+and so does any cell-like word behind a `!`. The moved texts equal openpyxl 3.1.5 `Translator`'s on 600 made formulas
+(`tools/shared_formulas.py`); openpyxl raises off the sheet, so `#REF!` rests on the spreadsheets' own behaviour as
+documented, not on a run of one.
 
 ### zip64 for a large sheet
 

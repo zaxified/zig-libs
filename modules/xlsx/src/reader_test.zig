@@ -315,10 +315,27 @@ test "shared formulas: moved to each cell when asked" {
     gpa.free(got);
 }
 
-test "shared formulas: a number as large as they come is a limit, not memory" {
-    const rows = "<row><c><f t=\"shared\" si=\"4294967295\">A1</f></c></row>";
-    const d = try expectFail(error.LimitExceeded, &.{ package_rels, workbook_rels, workbook, sheet(rows) }, .{ .shift_shared_formulas = true });
-    try testing.expectEqual(xlsx.Limit.max_shared_formula_bytes, d.limit.?);
+test "shared formulas: any number costs the same, and two do not share" {
+    const gpa = testing.allocator;
+    const rows = "<row><c><f t=\"shared\" si=\"4294967295\">A1</f></c><c><f t=\"shared\" si=\"7000000\">B9</f></c></row>" ++
+        "<row><c><f t=\"shared\" si=\"4294967295\"/></c><c><f t=\"shared\" si=\"7000000\"/></c><c><f t=\"shared\" si=\"2147483647\"/></c></row>";
+    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
+    defer gpa.free(file);
+    var counting: Counting = .{ .child = gpa };
+    const got = try dump(counting.allocator(), file, .{ .shift_shared_formulas = true, .max_shared_formula_bytes = 2048 });
+    defer counting.allocator().free(got);
+    try testing.expectEqualStrings("1: A=-{A1#4294967295} B=-{B9#7000000}\n2: A=-{A2#4294967295} B=-{B10#7000000} C=-{#2147483647}\n", got);
+    // The reader's own buffers, not a table as long as the largest number.
+    try testing.expect(counting.peak < 1 << 20);
+}
+
+test "shared formulas: a cell before the one that names its row is moved for that row" {
+    const gpa = testing.allocator;
+    const rows = "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"0\">C1</f></c></row>" ++
+        "<row><c><f t=\"shared\" si=\"0\"/></c><c r=\"B5\"/></row>";
+    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
+    defer gpa.free(file);
+    try expectDumpWith(file, .{ .shift_shared_formulas = true }, "1: A=-{C1#0}\n5: A=-{C5#0} B=-\n");
 }
 
 test "a cell that is in another row than its row" {

@@ -783,9 +783,12 @@ pub const SheetReader = struct {
     keep: Keep,
     merged: std.ArrayList(cell.Range),
     links: std.ArrayList(ReadLink),
-    /// The first cells of the shared formulas, by their numbers; for
-    /// `shift_shared_formulas`, else empty.
-    masters: std.ArrayList(?Master),
+    /// The first cells of the shared formulas, for `shift_shared_formulas`.
+    masters: std.ArrayList(Master),
+    /// A binary trie of their numbers, node 0 the root: 32 steps to any of
+    /// them, whatever numbers a file picks. A child is a node, in the last
+    /// step a master's index and 1; 0 is none.
+    numbers: std.ArrayList([2]u32),
     master_texts: std.heap.ArenaAllocator,
     /// What is left of `max_shared_formula_bytes`.
     shared_left: usize,
@@ -810,6 +813,7 @@ pub const SheetReader = struct {
         s.merged = .empty;
         s.links = .empty;
         s.masters = .empty;
+        s.numbers = .empty;
         s.master_texts = .init(r.gpa);
         s.shared_left = o.max_shared_formula_bytes;
         errdefer s.release();
@@ -829,6 +833,7 @@ pub const SheetReader = struct {
         s.text.deinit();
         s.keep.arena.deinit();
         s.masters.deinit(s.book.gpa);
+        s.numbers.deinit(s.book.gpa);
         s.master_texts.deinit();
     }
 
@@ -944,6 +949,8 @@ pub const SheetReader = struct {
         }
         row.index = index orelse s.next_row;
         if (row.index >= o.max_rows) return p.over(.max_rows);
+        // Only now: a cell may stand before the one that says which row this is.
+        if (o.shift_shared_formulas) try s.shareFormulas(row.index);
         s.next_row = row.index + 1;
         if (!sorted) s.sortCells();
         row.cells = s.cells.items;
@@ -1030,7 +1037,7 @@ pub const SheetReader = struct {
                 try readString(p, &s.text);
                 inline_text = s.text.value();
             } else if (p.is(e.name, "f")) {
-                c.formula = try s.readFormula(e, row.* orelse s.next_row, c.col);
+                c.formula = try s.readFormula(e);
             } else try p.skip();
         }
         if (inline_text) |t| {
@@ -1040,8 +1047,7 @@ pub const SheetReader = struct {
         return c.col;
     }
 
-    /// `row` and `col` are the cell's, for a shared formula that is moved.
-    fn readFormula(s: *SheetReader, e: xml.reader.ElementStart, row: u32, col: u32) Error!Formula {
+    fn readFormula(s: *SheetReader, e: xml.reader.ElementStart) Error!Formula {
         var f: Formula = .{ .text = "" };
         if (e.attributes.len != 0) {
             const kind = e.attr("", "t") orelse "";
@@ -1051,9 +1057,6 @@ pub const SheetReader = struct {
         s.text.begin();
         try readContent(&s.part, &s.text);
         f.text = s.text.value();
-        if (f.shared) |n| if (s.book.options.shift_shared_formulas) {
-            if (f.text.len != 0) try s.keepMaster(n, .{ .text = f.text, .row = row, .col = col }) else f.text = try s.sharedText(n, row, col) orelse "";
-        };
         return f;
     }
 
@@ -1062,23 +1065,71 @@ pub const SheetReader = struct {
         s.shared_left -= bytes;
     }
 
+    /// Keep the first cells of the row's shared formulas and give the others
+    /// their texts, in the order of the file.
+    fn shareFormulas(s: *SheetReader, row: u32) Error!void {
+        for (s.cells.items) |*c| {
+            const f = if (c.formula) |*f| f else continue;
+            const n = f.shared orelse continue;
+            s.diagnostics.column = c.col;
+            if (f.text.len != 0) try s.keepMaster(n, .{ .text = f.text, .row = row, .col = c.col }) else f.text = try s.sharedText(n, row, c.col) orelse "";
+        }
+        s.diagnostics.column = null;
+    }
+
+    /// The master of number `n`, 1-based; 0 when there is none.
+    fn masterOf(s: *const SheetReader, n: u32) u32 {
+        if (s.numbers.items.len == 0) return 0;
+        var at: u32 = 0;
+        var bit: u6 = 32;
+        while (bit != 0) {
+            bit -= 1;
+            at = s.numbers.items[at][@as(u1, @truncate(n >> @intCast(bit)))];
+            if (at == 0) return 0;
+        }
+        return at;
+    }
+
     /// A later first cell of the same number replaces the earlier one.
     fn keepMaster(s: *SheetReader, n: u32, m: Master) Error!void {
-        const more = @as(usize, n) +| 1 -| s.masters.items.len;
-        if (more != 0) {
-            try s.charge(more *| @sizeOf(?Master));
-            try s.masters.appendNTimes(s.book.gpa, null, more);
-        }
-        try s.charge(m.text.len);
         var own = m;
+        try s.charge(m.text.len);
         own.text = try s.master_texts.allocator().dupe(u8, m.text);
-        s.masters.items[n] = own;
+        const found = s.masterOf(n);
+        if (found != 0) {
+            s.masters.items[found - 1] = own;
+            return;
+        }
+        const gpa = s.book.gpa;
+        if (s.numbers.items.len == 0) try s.addNode();
+        var at: u32 = 0;
+        var bit: u6 = 32;
+        while (bit != 0) {
+            bit -= 1;
+            const side: u1 = @truncate(n >> @intCast(bit));
+            if (bit == 0) {
+                try s.charge(@sizeOf(Master));
+                try s.masters.append(gpa, own);
+                s.numbers.items[at][side] = @intCast(s.masters.items.len);
+            } else if (s.numbers.items[at][side] == 0) {
+                const node = std.math.cast(u32, s.numbers.items.len) orelse return s.part.over(.max_shared_formula_bytes);
+                try s.addNode();
+                s.numbers.items[at][side] = node;
+                at = node;
+            } else at = s.numbers.items[at][side];
+        }
+    }
+
+    fn addNode(s: *SheetReader) Error!void {
+        try s.charge(@sizeOf([2]u32));
+        try s.numbers.append(s.book.gpa, .{ 0, 0 });
     }
 
     /// Null when the number's first cell has not come.
     fn sharedText(s: *SheetReader, n: u32, row: u32, col: u32) Error!?[]const u8 {
-        if (n >= s.masters.items.len) return null;
-        const m = s.masters.items[n] orelse return null;
+        const found = s.masterOf(n);
+        if (found == 0) return null;
+        const m = s.masters.items[found - 1];
         try s.charge(m.text.len);
         s.text.begin();
         const Sink = struct {

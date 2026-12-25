@@ -147,9 +147,12 @@ pub const Options = struct {
     /// moved to the cell (`Formula.text`). Off, its text is "" and only the
     /// first cell has one.
     shift_shared_formulas: bool = false,
-    /// With `shift_shared_formulas`, per sheet: the texts of the first cells,
-    /// and for each cell that shares one the text read and the text made. One
-    /// long formula shared by a million cells costs that many times its length.
+    /// With `shift_shared_formulas`, per sheet. Counted: the texts of the
+    /// first cells, their index (some 40 bytes each for numbers that follow one
+    /// another, at most 300), and for each cell that shares one the text read
+    /// and the text made. One long formula shared by a million cells costs that
+    /// many times its length. What is held can pass the figure by the spare room
+    /// of the lists, less than three times over.
     max_shared_formula_bytes: usize = 256 << 20,
 
     /// For files that strangers send to a server: a sheet of a few hundred
