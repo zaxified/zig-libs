@@ -374,7 +374,7 @@ test "autocorr of a constant series is null; of one holding a NaN it is NaN; ent
     try near(std.math.ln2, df.entropy(h.series("x").?, std.math.e, false).?);
     const z = try col1(a, &.{ f(0), f(0) });
     try near(0, df.entropy(z.series("x").?, std.math.e, false).?);
-    try testing.expect(df.entropy(z.series("x").?, std.math.e, true) == null);
+    try testing.expect(std.math.isNan(df.entropy(z.series("x").?, std.math.e, true).?));
 }
 
 test "extremeBy, nUnique, asof: NaN in `by`, the option, the sorted-search edge (d2 10488 10489 10491 10492 10495 10501 10506 10507 10508 10509)" {

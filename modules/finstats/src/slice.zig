@@ -842,14 +842,23 @@ pub fn downsideDeviation(xs: []const f64, mar: f64, ppy: f64) f64 {
 }
 
 /// Historical VaR, a loss as a positive number: -quantile(xs, 1 - confidence),
-/// linear interpolation. Empty: 0. NaN on non-finite input or a confidence outside
-/// [0, 1].
+/// linear interpolation. NaN marks a missing return and is skipped (empyrical
+/// `value_at_risk`). Empty: 0. NaN on an infinite value, on input with every
+/// value missing, or a confidence outside [0, 1].
 pub fn varHistoric(a: std.mem.Allocator, xs: []const f64, confidence: f64) Error!f64 {
-    if (!(confidence >= 0 and confidence <= 1) or !finiteAll(xs)) return std.math.nan(f64);
+    if (!(confidence >= 0 and confidence <= 1)) return std.math.nan(f64);
     if (xs.len == 0) return 0;
-    const s = try a.dupe(f64, xs);
+    const s = try a.alloc(f64, xs.len);
     defer a.free(s);
-    return -quantileSelect(s, 1 - confidence);
+    var n: usize = 0;
+    for (xs) |x| {
+        if (std.math.isNan(x)) continue;
+        if (!std.math.isFinite(x)) return std.math.nan(f64);
+        s[n] = x;
+        n += 1;
+    }
+    if (n == 0) return std.math.nan(f64);
+    return -quantileSelect(s[0..n], 1 - confidence);
 }
 
 /// Historical CVaR: the mean loss of the periods at or below the VaR quantile, a

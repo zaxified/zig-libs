@@ -501,4 +501,4 @@ some of them *(docs, inferred)*) — here such a session reads binary, which no 
 
 ## Backlog / deferred
 
-- **Type lookups are open to a schema ahead of `pg_catalog`.** The catalog queries in `src/registry.zig` name `pg_type`, `pg_proc`, `pg_enum`, `pg_attribute`, `pg_range` and the `=` operator unqualified, so a `search_path` with a schema that defines its own makes them fail or answer with its rows. rust-postgres 0.19.15 fixed the same. Qualify relations as `pg_catalog.x`, use `OPERATOR(pg_catalog.=)` and `pg_catalog` casts, check other internal catalog queries, and test with a shadowing schema. Size: S. (audit 2026-12-25)
+None open.

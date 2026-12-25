@@ -28,7 +28,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) — **reference** | Rust | MIT OR Apache-2.0 | 8.6k | crossbeam-0.8.5 (2026-09-05) | README: `epoch` (EBR), bounded MPMC `ArrayQueue`, unbounded `SegQueue`, work-stealing `deque`, MPMC channels. Generic over the payload type, with typed atomic pointers and a `Guard`-based pin API. |
+| [crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) — **reference** | Rust | MIT OR Apache-2.0 | 8.6k | crossbeam-0.8.5 (2026-09-05) | README: `epoch` (EBR), bounded MPMC `ArrayQueue`, unbounded `SegQueue`, work-stealing `deque`, MPMC channels. Generic over the payload type, with typed atomic pointers and a `Guard`-based pin API. `SegQueue::drain` (`8593c6ade`, main, read 2026-12-25; here `SegQueue.popExclusive`). |
 | [concurrencykit/ck](https://github.com/concurrencykit/ck) | C | NOASSERTION (BSD-style, *inferred*) | 2.7k | 0.7.2 (2024-03); push 2026-12-14 | README: `ck_epoch` and hazard pointers, SPSC/MPMC queues, Treiber stack, hash sets; the C reference for reclamation schemes. |
 | [facebook/folly](https://github.com/facebook/folly) | C++ | Apache-2.0 | 30.6k | v2026.09.28.00 | Large concurrency toolkit (MPMC queues, hazard pointers, RCU, concurrent maps) *(inferred from general knowledge, README not read)*. |
 | [Joseph-Matteo-Scorsone/Zig-LockFreeQueue](https://github.com/Joseph-Matteo-Scorsone/Zig-LockFreeQueue) | Zig | MIT | 11 | push 2025-06 | The Zig alternative: a Michael-Scott queue, generic over the payload and allocator-agnostic (README); no safe memory reclamation scheme is mentioned there. |
@@ -1020,7 +1020,6 @@ bench did not change it.
   `msqueue-*`, with an RMW on the flag). Four files per shape (`aarch64`/`riscv` × `rel-acq`/`relaxed`) plus the
   `run.sh` rows, each to be run for its verdict before it is committed.
 - *BOUNCED (hardware):* **Dynamic weak-memory stress on real ARM/RISC-V hardware** (§7) — needs the hardware.
-- **Bulk drain of `SegQueue` by its sole owner.** For freeing owned items before `deinit`. crossbeam main (2026-12-03) adds `drain` / `into_iter`; the public API of `src/segqueue.zig` is `init`, `deinit`, `push`, `pop`, `len`, `isEmpty`. Add a single-owner drain iterator that walks the segments without a CAS per element. Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

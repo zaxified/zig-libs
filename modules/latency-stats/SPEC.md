@@ -42,7 +42,7 @@ HdrHistogram. S2 re-survey 2026-11-02: the licence files of HdrHistogram_c, `hdr
 **Where we are ahead:** the only Zig implementation that offers both a zero-allocation, syscall-free probe accumulator
 (min/max/mean/population stddev/RFC 3550 jitter/loss, Welford-stable) and an HdrHistogram-style percentile type in
 pure Zig with a runtime-configured range (the other Zig histogram is comptime-sized, moment-free and by its own README
-incomplete); percentiles never under-report (`valueAtPercentile` = highest-equivalent bucket); clamping never drops a
+incomplete); percentiles never under-report (`valueAtPercentile` = highest-equivalent bucket; percentile 0 is the lowest value of the bucket, as HdrHistogram_c `main`, read 2026-12-25); clamping never drops a
 sample; tested against a sorted-array oracle at sigfigs 1-4. **Where we are behind:** no concurrent or interval recording, no auto-resize, no double-valued histogram, no V0/V1 reading, no interval-log text format (each rejected with a reason, see *What is deliberately not done*).
 
 ## Design & invariants
@@ -59,7 +59,7 @@ sample; tested against a sorted-array oracle at sigfigs 1-4. **Where we are behi
 - **Histogram guarantees:** any value in `[lowest, highest]` is resolved with bounded relative
   error `1 / 2^significant_bits`; `record`/`recordCount` are O(1) and never fail (out-of-range
   values clamp; only samples past a total of `maxInt(u64)` are not counted, see *Threat model*). `valueAtPercentile` returns the
-  *highest-equivalent* bucket value (never under-reports); `add` merges two same-config histograms.
+  *highest-equivalent* bucket value (never under-reports; percentile 0 returns the bucket's lowest); `add` merges two same-config histograms.
 - **Platform:** any (pure arithmetic; no I/O, no clock). **Concurrency:** single_owner — one
   `Accumulator`/`Histogram` per probe stream; not thread-safe. `compute()` folds a slice of `?u64`
   (null = loss) as a one-shot equivalent of the streaming path.
@@ -196,7 +196,7 @@ HdrHistogram implementations.
 
 ## Backlog / deferred
 
-- **Percentile 0 returns the bucket's highest value.** HdrHistogram_c 0.12.0 (2026-10-16, #175) returns the LOWEST equivalent value at percentile 0; `valueAtPercentile` (`src/root.zig`) returns the highest for every percentile. Return the lowest equivalent for 0 (negative and NaN clamped to 0 included) and say so in the doc comment. Size: S. (audit 2026-12-25)
+- **Packed (sparse) histogram: the refusal has a new fact against it.** The reference now ships it (HdrHistogram_c 0.12.0, 2026-10, #150): storage grows with the populated buckets, same V2 wire format (its figure: 1000 histograms of 10 buckets, 188 MB dense against 144 KB). *What is deliberately not done* refuses it as Go's legacy or tooling format; `Histogram` (`src/root.zig`) is dense. A `PackedHistogram` with the same index math and V2 encode and decode. Size: L. (audit 2026-12-25)
 - **Change the step of the linear iterator mid-iteration.** HdrHistogram_c 0.12.0 (#165) allows it, for coarser buckets in the tail; `iter.Linear` fixes the step at `init`. Add `setStep`. Size: S. (audit 2026-12-25)
 
 ## Anchoring

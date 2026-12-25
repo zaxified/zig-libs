@@ -58,7 +58,7 @@ Lists read from the installed packages by AST (ffn 1.3.0, empyrical-reloaded 0.5
 | Smart and adjusted: `autocorr_penalty`, `smart_sharpe`, `smart_sortino`, `sortino_sqrt2`, `smart_sortino_sqrt2`, `adjusted_sortino` | **new** |
 | Ratios: `serenity_index`, `common_sense_ratio`, `cpc_index`, `profit_ratio`, `win_loss_ratio`, `rar`, `exposure`, `outliers`, `remove_outliers`, `outlier_win_ratio`, `outlier_loss_ratio`, `pct_rank`, bias-corrected `skew` and `kurtosis` | **new**; `skewSample`, `kurtosisSample` beside the population `skewness`, `excessKurtosis` |
 | Against a benchmark: `information_ratio`, `treynor_ratio`, `greeks`, `rolling_greeks`, `alpha`, `capture`, `up_capture`, `down_capture`, `up_down_capture`, `roll_alpha_beta`, `roll_up_down_capture`, `roll_up_capture`, `roll_down_capture`, `up_alpha_beta`, `down_alpha_beta`, `excess_sharpe`, `batting_average`, `beta_fragility_heuristic` | **new** |
-| Tails: `gpd_risk_estimates`, CDaR, EWMA volatility, Hurst, Gaussian EVaR | **new**; the GPD fit is the exact constrained optimum, empyrical's `fmin` stops up to 6.7e-3 short (measured, on `gpdRiskEstimates`) |
+| Tails: `gpd_risk_estimates`, CDaR, EWMA volatility, Hurst, Gaussian EVaR | **new**; GPD on the excesses over the threshold as empyrical-reloaded `b057c73e6` (read 2026-12-25); our fit is the constrained optimum, not empyrical's `fmin` answer |
 | Resampling: `montecarlo`, `montecarlo_cagr`, `montecarlo_drawdown`, `montecarlo_sharpe`, `resample_returns` | **new**; distribution facts pinned, our PRNG differs. `montecarloSharpe` is quantstats' form (permutations, the first return of each path dropped: its spread is a leave-one-out spread), `montecarloSharpeBootstrap` the with-replacement spread |
 | Converters: `simple_returns`, `to_returns`, `to_log_returns`, `to_price_index`, `rebase`, `deannualize`, `to_excess_returns`, `winsorize`, `rescale`, `year_frac` | **new** |
 | Rolling: `rolling_sortino`, `rolling_cagr`, `rolling_max_drawdown`, `rolling_win_rate`, rf in the rolling Sharpe | **new**; `rollingApplyCtx` for a reducer with parameters |
@@ -310,8 +310,7 @@ function: it computes win rate, payoff, profit factor, Kelly and tail ratio) and
 
 ## Backlog / deferred
 
-- **The GPD tail fit uses raw losses instead of excesses.** `gpdRiskEstimates` (`src/calendar.zig`) fits `ys = l` for losses at or above the threshold and adds the threshold again in `gpdVarEs`, which inflates VaR and ES (about threefold in the audit's reading of the upstream fix), and takes the tail frequency over the negative returns only. empyrical-reloaded main (2026-12-14, b057c73e6, closes #142) fixed the reference we match. Fit `l - u` for `l > u`, pass the count of all finite returns, regenerate the oracle values against the fixed empyrical and correct the row in this file. Size: S. (audit 2026-12-25)
-- **`value_at_risk` with missing returns.** empyrical-reloaded 0.7.3 (2026-11-16) omits them; `varHistoric` (`src/slice.zig`) returns NaN for any non-finite element. Decide whether `varHistoric` and `cvarHistoric` skip NaN, else state the difference on the function. Size: S. (audit 2026-12-25)
+None open.
 
 ## Anchoring
 

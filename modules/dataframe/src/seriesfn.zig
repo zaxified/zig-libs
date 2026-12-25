@@ -161,19 +161,26 @@ pub fn autocorr(s: Series, lag: usize) ?f64 {
 }
 
 /// polars `entropy(base, normalize)`: `-sum(p log p)` over the present numbers, `p` the
-/// value over their sum when `normalize`, else the values themselves; null when there
-/// are none or (normalized) they sum to 0.
+/// value over their sum when `normalize`, else the values themselves (a zero term is 0).
+/// NaN for a NaN or negative value, and, normalizing, for a zero or infinite sum (so for
+/// no values at all; 0 unnormalized). Null when the cells present are not numbers.
 pub fn entropy(s: Series, base: f64, normalize: bool) ?f64 {
     var sum: f64 = 0;
     var n: usize = 0;
+    var present = false;
+    var negative = false;
     for (0..s.len) |i| {
         const v = s.get(i);
         if (isNullCell(v)) continue;
-        sum += v.asFloat() orelse continue;
+        present = true;
+        const x = v.asFloat() orelse continue;
+        negative = negative or x < 0;
+        sum += x;
         n += 1;
     }
-    if (n == 0 or (normalize and sum == 0)) return null;
-    if (std.math.isNan(sum)) return sum; // a NaN poisons the result (polars)
+    if (n == 0 and present) return null;
+    if (negative or std.math.isNan(sum)) return std.math.nan(f64);
+    if (normalize and (sum == 0 or std.math.isInf(sum))) return std.math.nan(f64);
     var h: f64 = 0;
     for (0..s.len) |i| {
         const v = s.get(i);

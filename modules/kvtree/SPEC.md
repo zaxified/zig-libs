@@ -136,6 +136,13 @@ cell is `(sep_len, right_child, sep)`, with `count` separators routing between
 sequence), `root`, the freelist head + count, `high_water` (next never-used
 page id), and a CRC32 over its fields.
 
+**Creation** writes the empty root (page 2), syncs, then writes both meta slots
+and syncs. A crash in between leaves a file of at most three pages whose bytes
+are all either zero or the ones creation writes, and `open` (not read-only)
+creates it anew. No store that holds an entry has that shape (a non-empty leaf
+differs from the empty one, anything else lies past page 2), and a shorter file
+with a byte of a meta in it is refused as cut.
+
 ## The Fable core (`core.zig`) — exactly what it is, and why it is irreducible
 
 Two correctness kernels, three functions. Each is the kind of bug a
@@ -427,7 +434,7 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Backlog / deferred
 
-- **A database whose first commit never finished cannot be reopened.** `initFresh` (`src/root.zig`) writes the empty root at page 2, then both meta slots, then syncs; a crash in between can leave a file of two pages or more with zeroed metas, and `open` then answers `NotAKvtreeFile` for ever. xitdb (2026-11-10) fixed this class. Treat a file whose meta slots are all zero and which holds no more than the fresh-init pages as unfinished creation and run `initFresh` again (keep the error when read-only), add crash-sweep cases over creation and correct the comment beside the size check. Size: S. (audit 2026-12-25)
+- **Readers in other processes beside a writer: the refusal has a new fact against it (owner decision).** redb 4.5.0 (2026-11-05), the other copy-on-write B-tree compared here, ships it: one writer with any number of read-only processes (byte-range locks). *What is deliberately not done* refuses it because bbolt's model is followed; `Options.read_only` (`src/root.zig`) takes a shared lock that excludes a writer. Ours would need a cross-process reader table feeding the reclaim gate. Size: L. (audit 2026-12-25)
 
 ## Anchoring
 
