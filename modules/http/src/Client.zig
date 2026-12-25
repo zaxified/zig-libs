@@ -1584,7 +1584,8 @@ pub const Response = struct {
     /// only once the body has been read to its end; null before and when
     /// there is none. An HTTP/1.1 trailer section shares `max_head_bytes`
     /// with the head: lines past it are dropped (`trailersTruncated`).
-    /// Valid until `deinit`.
+    /// Valid until `deinit`. Over HTTP/3 the call may wait for the end of the
+    /// stream, at most as long as one read of the body may.
     pub fn trailer(res: *const Response, name: []const u8) ?[]const u8 {
         if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailer(res.conn, name);
         if (res.conn.synthetic_body) |s| return switch (res.conn.body) {

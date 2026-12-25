@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 //! `http3.Client` behind `http.Client` against servers of others, over UDP on the loopback address: quic-go v0.60.0's
-//! HTTP/3 (`tools/h3go serve`), with Go's own server over TCP at the same port number, and ngtcp2's `wsslserver` with
-//! nghttp3 (its interop image, by digest). Needs `openssl`, Go with quic-go in its module cache, and podman with the
-//! image; it pulls nothing:
+//! HTTP/3 (`tools/h3go serve`), with Go's own server over TCP at the same port number, ngtcp2's `wsslserver` with
+//! nghttp3 (its interop image), nginx 1.29.3 (its own QUIC and HTTP/3) and Caddy 2.10.2 (quic-go), images by digest.
+//! Needs `openssl`, Go with quic-go in its module cache, and podman with the images; it pulls nothing:
 //!
 //!     (cd modules/http3/tools/h3go && GOPROXY=off go build -o "$OLDPWD/.zig-cache/interop-http3/h3go" .)
-//!     podman pull <image below>
+//!     podman pull <each image below>
 //!     zig build interop-http3-client -- [case… | -list]
 //!
 //! Each case has a server and a client of its own. Exit 1 if one fails.
@@ -20,6 +20,8 @@ const Allocator = std.mem.Allocator;
 const dir = ".zig-cache/interop-http3";
 const go_peer = dir ++ "/h3go";
 const image = "ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a";
+const nginx_image = "docker.io/library/nginx@sha256:667473807103639a0aca5b49534a216d2b64f0fb868aaa801f023da0cdd781c7";
+const caddy_image = "docker.io/library/caddy@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d";
 /// A server that is there longer is ended by podman itself, also when this program is no more.
 const patience_s = 40;
 
@@ -33,7 +35,7 @@ const Case = struct {
     /// Asks over TCP first, as somebody who knows nothing of the server.
     discover: bool = false,
     early: bool = false,
-    peer: enum { go, go_tcp_only, ngtcp2 } = .go,
+    peer: enum { go, go_tcp_only, ngtcp2, nginx, caddy } = .go,
 };
 
 const cases = [_]Case{
@@ -48,7 +50,9 @@ const cases = [_]Case{
     .{ .name = "goaway", .run = goaway },
     .{ .name = "discover", .run = discover, .discover = true },
     .{ .name = "fallback", .run = fallback, .discover = true, .peer = .go_tcp_only },
-    .{ .name = "ngtcp2", .run = ngtcp2, .peer = .ngtcp2 },
+    .{ .name = "ngtcp2", .run = files, .peer = .ngtcp2 },
+    .{ .name = "nginx", .run = files, .peer = .nginx },
+    .{ .name = "caddy", .run = files, .peer = .caddy },
 };
 
 const Lab = struct {
@@ -204,7 +208,8 @@ fn fallback(l: *Lab) !void {
     if (s.fallbacks != 1 or s.connections_opened != 0) return error.WrongFacts;
 }
 
-fn ngtcp2(l: *Lab) !void {
+/// Against a server of static files: `/large`, `/small`, and nothing else.
+fn files(l: *Lab) !void {
     try l.octets("/large", 3_000_000);
     for (0..3) |_| try l.want("/small", "from a file\n");
     var res = try l.client.request(.get, try l.url("/missing"), .{});
@@ -220,7 +225,7 @@ const Peer = struct {
 
     fn start(l: *Lab, c: *const Case) !Peer {
         const cwd = Io.Dir.cwd();
-        if (c.peer != .ngtcp2) {
+        if (c.peer == .go or c.peer == .go_tcp_only) {
             const all = [_][]const u8{ go_peer, "serve", dir ++ "/cert.pem", dir ++ "/key.pem", "tcp-only" };
             var child = try std.process.spawn(l.io, .{ .argv = all[0..if (c.peer == .go) 4 else 5], .stdin = .pipe, .stdout = .pipe });
             errdefer child.kill(l.io);
@@ -244,11 +249,56 @@ const Peer = struct {
         }
         const container = try l.arena.print("zl-http3-client-{d}", .{std.os.linux.getpid()});
         const here = try cwd.realPathFileAlloc(l.io, dir, l.arena);
-        const child = try std.process.spawn(l.io, .{ .stdout = .ignore, .stderr = .ignore, .argv = &.{
-            "podman",                                          "run",       "--rm",                                     "--pull=never",                      "--network=host",            "--name",         container,
-            try l.arena.print("--timeout={d}", .{patience_s}), "-v",        try l.arena.print("{s}:/work:ro", .{here}), "--entrypoint",                      "/usr/local/bin/wsslserver", image,            "-q",
-            "-d",                                              "/work/www", "127.0.0.1",                                try l.arena.print("{d}", .{l.port}), "/work/key.pem",             "/work/cert.pem",
-        } });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(l.arena, &.{
+            "podman", "run",     "--rm",                                            "--pull=never", "--network=host",
+            "--name", container, try l.arena.print("--timeout={d}", .{patience_s}), "-v",           try l.arena.print("{s}:/work:ro", .{here}),
+        });
+        const port = try l.arena.print("{d}", .{l.port});
+        switch (c.peer) {
+            .ngtcp2 => try argv.appendSlice(l.arena, &.{
+                "--entrypoint", "/usr/local/bin/wsslserver", image, "-q",            "-d",
+                "/work/www",    "127.0.0.1",                 port,  "/work/key.pem", "/work/cert.pem",
+            }),
+            .nginx => {
+                try cwd.writeFile(l.io, .{ .sub_path = dir ++ "/nginx.conf", .data = try l.arena.print(
+                    \\daemon off;
+                    \\pid /tmp/nginx.pid;
+                    \\error_log stderr;
+                    \\events {{}}
+                    \\http {{
+                    \\    access_log off;
+                    \\    server {{
+                    \\        listen 127.0.0.1:{s} quic reuseport;
+                    \\        ssl_certificate /work/cert.pem;
+                    \\        ssl_certificate_key /work/key.pem;
+                    \\        ssl_protocols TLSv1.3;
+                    \\        root /work/www;
+                    \\    }}
+                    \\}}
+                    \\
+                , .{port}) });
+                try argv.appendSlice(l.arena, &.{ nginx_image, "nginx", "-c", "/work/nginx.conf" });
+            },
+            .caddy => {
+                try cwd.writeFile(l.io, .{ .sub_path = dir ++ "/Caddyfile", .data = try l.arena.print(
+                    \\{{
+                    \\    admin off
+                    \\    auto_https off
+                    \\}}
+                    \\https://localhost:{s} {{
+                    \\    bind 127.0.0.1
+                    \\    tls /work/cert.pem /work/key.pem
+                    \\    root * /work/www
+                    \\    file_server
+                    \\}}
+                    \\
+                , .{port}) });
+                try argv.appendSlice(l.arena, &.{ caddy_image, "caddy", "run", "--config", "/work/Caddyfile", "--adapter", "caddyfile" });
+            },
+            .go, .go_tcp_only => unreachable,
+        }
+        const child = try std.process.spawn(l.io, .{ .stdout = .ignore, .stderr = .ignore, .argv = argv.items });
         return .{ .child = child, .container = container };
     }
 

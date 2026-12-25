@@ -51,12 +51,15 @@ test {
     _ = serve;
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = @import("serve_uni_test.zig");
     _ = client;
     _ = @import("carrier.zig");
     _ = @import("client_exchange.zig");
     _ = @import("client_test.zig");
     _ = @import("client_life_test.zig");
     _ = @import("client_find_test.zig");
+    _ = @import("client_trailer_test.zig");
+    _ = @import("client_uni_test.zig");
     _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");

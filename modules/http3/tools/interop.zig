@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 //! `http3.Server` against clients of others, over UDP on the loopback address: quic-go v0.60.0's HTTP/3
-//! (`tools/h3go`) and ngtcp2's `wsslclient` with nghttp3 (its interop image, by digest). The same handler
+//! (`tools/h3go`), ngtcp2's `wsslclient` with nghttp3 (its interop image) and curl (the image `alpine/curl-http3`; images by digest). The same handler
 //! answers HTTP/1.1 and HTTP/2 at the same port number, and one case asks for all three. Needs `openssl`, Go with
 //! quic-go in its module cache, and podman with the image; it pulls nothing:
 //!
 //!     (cd modules/http3/tools/h3go && GOPROXY=off go build -o "$OLDPWD/.zig-cache/interop-http3/h3go" .)
-//!     podman pull <image below>
+//!     podman pull <each image below>
 //!     zig build interop-http3 -- [case… | -list]
 //!
 //! The client compares each octet; here is counted what the server saw. Exit 1 if a case fails.
@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 const dir = ".zig-cache/interop-http3";
 const go_peer = dir ++ "/h3go";
 const image = "ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a";
+const curl_image = "docker.io/alpine/curl-http3@sha256:49bb1ade77c0ed9eb21e1b59fabc167665b2fb786c262c7e66c69409168255e8";
 /// A client that takes longer is ended: also when this program is no more, by podman itself.
 const patience_s = 40;
 
@@ -32,7 +33,7 @@ const Case = struct {
     requests: u64 = 1,
 };
 
-/// Each is a case of `h3go` by the same name; the last one is ngtcp2's.
+/// Each is a case of `h3go` by the same name; the last two are ngtcp2's and curl's.
 const cases = [_]Case{
     .{ .name = "get" },
     .{ .name = "large" },
@@ -45,6 +46,7 @@ const cases = [_]Case{
     .{ .name = "events" },
     .{ .name = "three" },
     .{ .name = "ngtcp2", .requests = 3 },
+    .{ .name = "curl", .requests = 3 },
 };
 
 fn octet(i: usize) u8 {
@@ -147,7 +149,7 @@ const Lab = struct {
         defer classic.shutdown();
 
         const port = quick.address().getPort();
-        if (std.mem.eql(u8, c.name, "ngtcp2")) try l.ngtcp2(port) else {
+        if (std.mem.eql(u8, c.name, "ngtcp2")) try l.ngtcp2(port) else if (std.mem.eql(u8, c.name, "curl")) try l.curl(port) else {
             const said = try l.peer(&.{ go_peer, try l.arena.print("127.0.0.1:{d}", .{port}), c.name });
             if (!std.mem.eql(u8, said, "ok\n")) return error.PeerDisagrees;
         }
@@ -180,6 +182,40 @@ const Lab = struct {
         const bytes = try cwd.readFileAlloc(l.io, dir ++ "/out/bytes?1000000", l.arena, .limited(1 << 24));
         if (bytes.len != 1_000_000) return error.FileDiffers;
         for (bytes, 0..) |b, i| if (b != octet(i)) return error.FileDiffers;
+    }
+
+    /// Three requests on a connection: a GET, a large one, and an upload of 1 MB.
+    fn curl(l: *Lab, port: u16) !void {
+        const cwd = Io.Dir.cwd();
+        try cwd.deleteTree(l.io, dir ++ "/out");
+        try cwd.createDirPath(l.io, dir ++ "/out");
+        const body = try l.arena.alloc(u8, 1_000_000);
+        for (body, 0..) |*b, i| b.* = octet(i);
+        try cwd.writeFile(l.io, .{ .sub_path = dir ++ "/out/body", .data = body });
+        const base = try l.arena.print("https://localhost:{d}", .{port});
+        const container = try l.arena.print("zl-http3-curl-{d}", .{std.os.linux.getpid()});
+        const said = try l.peer(&.{
+            "podman",              "run",                                           "--rm",                                                                                    "--pull=never",
+            "--network=host",      "--name",                                        container,                                                                                 try l.arena.print("--timeout={d}", .{patience_s}),
+            "--user=0",            "-v",                                            try l.arena.print("{s}:/out", .{try cwd.realPathFileAlloc(l.io, dir ++ "/out", l.arena)}), "--entrypoint=curl",
+            curl_image,            "--http3-only",                                  "-k",                                                                                      "-sS",
+            "--no-progress-meter", "-w",                                            "%{http_version} %{response_code}\n",                                                      "-o",
+            "/out/hello",          try l.arena.print("{s}/hello", .{base}),         "--next",                                                                                  "--http3-only",
+            "-k",                  "-w",                                            "%{http_version} %{response_code}\n",                                                      "-o",
+            "/out/bytes",          try l.arena.print("{s}/bytes?1000000", .{base}), "--next",                                                                                  "--http3-only",
+            "-k",                  "-w",                                            "%{http_version} %{response_code}\n",                                                      "-o",
+            "/out/count",          "--data-binary",                                 "@/out/body",                                                                              try l.arena.print("{s}/count", .{base}),
+        });
+        if (!std.mem.eql(u8, said, "3 200\n3 200\n3 200\n")) {
+            std.debug.print("     {s}\n", .{said});
+            return error.PeerDisagrees;
+        }
+        const hello = try cwd.readFileAlloc(l.io, dir ++ "/out/hello", l.arena, .limited(1 << 10));
+        if (!std.mem.eql(u8, hello, "hello h3")) return error.FileDiffers;
+        const bytes = try cwd.readFileAlloc(l.io, dir ++ "/out/bytes", l.arena, .limited(1 << 24));
+        if (!std.mem.eql(u8, bytes, body)) return error.FileDiffers;
+        const count = try cwd.readFileAlloc(l.io, dir ++ "/out/count", l.arena, .limited(1 << 10));
+        if (!std.mem.eql(u8, count, "1000000 true -")) return error.FileDiffers;
     }
 
     /// Runs a client of theirs to its end.

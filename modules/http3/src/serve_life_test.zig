@@ -128,6 +128,16 @@ const Rig = struct {
         try reached(&r.site.entered, n);
     }
 
+    /// As many handlers as that are running, now or soon.
+    fn running(r: *Rig, n: usize) !void {
+        const Want = struct { r: *Rig, n: usize };
+        try h.wait(Want{ .r = r, .n = n }, struct {
+            fn f(w: Want) bool {
+                return w.r.server.stats().running == w.n;
+            }
+        }.f);
+    }
+
     /// No connection, and no handler.
     fn empty(r: *Rig) !void {
         try h.wait(r, struct {
@@ -365,7 +375,8 @@ test "handlers that block hold up neither the other requests of the connection n
     defer v2.deinit();
     try r.client.run(&v2);
     try testing.expectEqual(@as(usize, 1 << 20), other[0].body.items.len);
-    try testing.expectEqual(@as(usize, 3), r.server.stats().running);
+    // The handler of the last answer may not have returned yet.
+    try r.running(3);
     r.site.open.store(true, .release);
     try r.client.join(&v);
     for (calls[0..3]) |*c| try testing.expectEqualStrings("late", c.body.items);
@@ -488,7 +499,8 @@ test "a client that goes silent is forgotten, and the handler that wrote to it e
         }
     }.f);
     // The other one waits for something else, and nobody can tell it.
-    try testing.expectEqual(@as(usize, 1), r.server.stats().running);
+    // The first one may still be on its way out.
+    try r.running(1);
     r.site.open.store(true, .release);
     try r.empty();
     r.client.frozen.store(false, .release);

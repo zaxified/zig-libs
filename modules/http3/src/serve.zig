@@ -66,6 +66,10 @@ pub const Options = struct {
         /// connection.
         max_stream_window: u32 = 6 << 20,
         max_connection_window: u64 = 16 << 20,
+        /// Unidirectional streams a client may have open at once, at least 3 (RFC 9114 section 6.2): HTTP/3 takes
+        /// three, and the rest is room for streams of types we do not know, which are refused (section 6.2 asks not
+        /// to be tight here). Each one more is state for one more stream that a client may make us hold.
+        max_streams_uni: u32 = 8,
     };
 
     /// Requests in the first flight of a client that comes back (0-RTT). Whoever records them can send them again:
@@ -201,7 +205,7 @@ pub const Server = struct {
     fn check(o: *const Options) error{InvalidOptions}!void {
         const h = &o.http;
         if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or
-            o.workers == 0 or o.workers > 256 or o.connections.max == 0) return error.InvalidOptions;
+            o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {
             if (d.max_concurrent_handlers == 0) return error.InvalidOptions;
         } else if (o.handlers.threads == 0 or o.handlers.per_connection == 0 or o.handlers.queued == 0) return error.InvalidOptions;

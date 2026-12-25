@@ -954,6 +954,25 @@ pub fn build(b: *std.Build) void {
             }).step);
         }
 
+        // http3 only: `tools/h3spec.zig` runs the h3spec conformance binary against its server
+        // (step `interop-h3spec`). Not part of `interop`: the binary is a download of its own.
+        if (std.mem.eql(u8, m.name, "http3")) {
+            const h3spec_mod = b.createModule(.{
+                .root_source_file = b.path("modules/http3/tools/h3spec.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            h3spec_mod.addImport(m.name, mod);
+            for (m.deps) |dep| h3spec_mod.addImport(dep, mods.get(dep).?);
+            for (m.test_deps) |dep| h3spec_mod.addImport(dep, mods.get(dep).?);
+            const h3spec_exe = b.addExecutable(.{ .name = "interop-h3spec", .root_module = h3spec_mod, .use_llvm = use_llvm });
+            const h3spec_run = b.addRunArtifact(h3spec_exe);
+            h3spec_run.addPassthruArgs();
+            h3spec_run.has_side_effects = true;
+            b.step("interop-h3spec", "Run h3spec 0.1.15 against http3.Server (needs the binary, see the program)").dependOn(&h3spec_run.step);
+            if (in_group) check_interop.dependOn(&h3spec_exe.step);
+        }
+
         // The live-network program, discovered by existence exactly like the
         // interop one. Its checks USED to be `test "live: …"` inside the
         // module; see `modules/dns/tools/live.zig`'s header for why a network

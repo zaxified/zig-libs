@@ -620,6 +620,9 @@ test "early data the server does not take, on a connection that takes nothing at
     defer p.deinit();
     try p.expect(200, "ok");
     try ch.alone(&p.h3);
+    // The server may still have the end of that connection to take in; frozen in the middle of it, its one thread
+    // would never read the next client's first packet, and the replay guard would not be asked.
+    try ch.reached(&p.script.forgotten, @as(u32, 1));
     p.script.turnAway();
     p.script.frozen.store(true, .release);
     // It goes early, and is the first in line again when that was for nothing: then the addresses are asked of it.

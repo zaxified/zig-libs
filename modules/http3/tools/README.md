@@ -10,5 +10,7 @@ Nothing here is compiled into the module or its tests.
   what it needs and how to get it.
 - `interop_client.zig` — `http3.Client` behind `http.Client` against servers of others: `zig build interop-http3-client --
   [case… | -list]`. Its head says the same.
+- `h3spec.zig` — h3spec 0.1.15 (BSD-3, the release binary, pinned by SHA-256) against `http3.Server`:
+  `zig build interop-h3spec [-- --match <text>]`. Its head says how to get it.
 - `h3go/` — quic-go's HTTP/3 (MIT, version and hashes in `go.sum`), started once for each case: a client by `interop.zig`,
   a server (`server.go`) by `interop_client.zig`.
