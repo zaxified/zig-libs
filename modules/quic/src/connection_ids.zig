@@ -217,6 +217,18 @@ pub const Remote = struct {
         return r.slots[r.lowest(false) orelse return null].seq;
     }
 
+    /// The number the path in use should go on with, so that what was given up can be forgotten: those numbers are
+    /// remembered until every lower one has gone too, and the lowest is often the one in use, which nothing else ever
+    /// retires. Null while there is room for all in use, and while it cannot be: the peer has given no unused one, or
+    /// has not acknowledged so many retirements that a `retire_prior_to` of its might find no place for its own.
+    pub fn renewal(r: *const Remote) ?u62 {
+        if (r.gone_count + max_remote < max_gone or r.gone_count == max_gone) return null;
+        var under_way: usize = 0;
+        for (&r.retiring) |*x| under_way += @intFromBool(x.state != .free);
+        if (under_way + max_remote >= max_retiring) return null;
+        return r.slots[r.lowest(false) orelse return null].seq;
+    }
+
     /// Packets go to the one with this number from now on. False: it is not there (any more).
     pub fn use(r: *Remote, seq: u62) bool {
         for (&r.slots, 0..) |*s, i| if (s.used and s.seq == seq) {
@@ -232,11 +244,15 @@ pub const Remote = struct {
     pub fn giveUp(r: *Remote, seq: u62) bool {
         for (&r.slots) |*s| if (s.used and s.seq == seq) {
             std.debug.assert(s != &r.slots[r.current]);
-            if (r.gone_count == max_gone or !r.retire(seq)) return false;
+            // The lowest one needs no place.
+            const lowest_of_all = seq == r.retired_below;
+            if ((!lowest_of_all and r.gone_count == max_gone) or !r.retire(seq)) return false;
             s.used = false;
-            r.gone[r.gone_count] = seq;
-            r.gone_count += 1;
-            r.raise(r.retired_below);
+            if (!lowest_of_all) {
+                r.gone[r.gone_count] = seq;
+                r.gone_count += 1;
+            }
+            r.raise(if (lowest_of_all) seq +| 1 else r.retired_below);
             return true;
         };
         return true;

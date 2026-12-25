@@ -399,6 +399,7 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
             const before = c.remote_ids.slots[c.remote_ids.current].seq;
             if (c.remote_ids.onNew(x)) |code| return c.fail(code, frame_type);
             if (x.retire_prior_to != 0) paths.idsChanged(c, before);
+            paths.renew(c);
         },
         .retire_connection_id => |seq| {
             if (c.local_ids.retire(seq, used) catch return c.fail(.protocol_violation, frame_type)) countRetirement(c);

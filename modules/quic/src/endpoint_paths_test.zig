@@ -110,6 +110,44 @@ test "endpoint: while a new address is not proved, a reset is good from it and f
     }
 }
 
+test "endpoint: after moves that came to nothing a reset is good with the token of the connection ID taken instead, and no other" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const n = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const e = r.server();
+    const c = only(e);
+    // The first connection ID of a client has no token. From here on there is one.
+    moveOver(&r, 0, n);
+    try r.t.run(second);
+    try testing.expect(c.stats.paths_validated == 1 and c.side_paths == null);
+    const rows = e.routes.len;
+    const old = connection_paths.resetSource(c, false).?;
+    const before: [16]u8 = old.token.*;
+    const home = old.remote.*;
+    const first = c.remote_ids.slots[c.remote_ids.current].seq;
+    for (0..4) |_| {
+        moveOver(&r, 0, n);
+        // Its datagram has arrived, and nothing else. Then it is at home again.
+        try r.t.run(12 * ms);
+        try testing.expect(!c.path.remote.eql(&home));
+        r.t.hosts[1].outside = home;
+        speak(&r, n);
+        try r.t.run(second);
+        try testing.expect(c.path.remote.eql(&home) and c.side_paths == null);
+        try auditAll(&r);
+    }
+    try testing.expect(c.remote_ids.slots[c.remote_ids.current].seq != first and c.remote_ids.gone_count == 0);
+    try testing.expectEqual(rows, e.routes.len);
+    var buf: [60]u8 = undefined;
+    try testing.expect(r.hit(e, home, resetOf(&buf, &before)).? == .reply);
+    try testing.expectEqual(connection.State.confirmed, c.state);
+    const now: [16]u8 = connection_paths.resetSource(c, false).?.token.*;
+    try testing.expect(r.hit(e, home, resetOf(&buf, &now)) == null);
+    try testing.expectEqual(connection.State.draining, c.state);
+    try auditAll(&r);
+}
+
 test "endpoint: the first Initial of a client that has moved on opens nothing when it comes late" {
     for ([_]bool{ false, true }) |proved| {
         var r: Rig = try .init(.{});

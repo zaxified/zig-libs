@@ -273,6 +273,24 @@ pub fn idsChanged(c: *Connection, before: u62) void {
     c.paths_changed +%= 1;
 }
 
+/// Before there is no room to remember more connection IDs given up, a path that is proved goes on with one that no
+/// packet went to yet (§9.5), and gives its own up (`Remote.renewal`). Twice at most: one that came late may have a number
+/// below the one in use.
+pub fn renew(c: *Connection) void {
+    if (c.state != .confirmed or !c.path.validated or c.validation.ends_at != null) return;
+    for (0..2) |_| {
+        const seq = c.remote_ids.renewal() orelse return;
+        const before = inUse(c);
+        // An address that only probed may have it too, and stays as long as it likes: it goes along, as in `idsChanged`.
+        if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
+            if (p.theirs == before) p.theirs = seq;
+        };
+        _ = c.remote_ids.use(seq);
+        giveUp(c, before);
+        c.paths_changed +%= 1;
+    }
+}
+
 // ── from path to path ───────────────────────────────────────────────────────
 
 fn inUse(c: *const Connection) u62 {
@@ -447,7 +465,7 @@ fn back(c: *Connection) void {
     freeIfEmpty(c);
     changed(c, same);
     c.validation = .{};
-    if (!c.path.validated) begin(c);
+    if (c.path.validated) renew(c) else begin(c);
 }
 
 /// `same`: only the port of the peer is another one.
@@ -547,6 +565,7 @@ fn succeeded(c: *Connection) void {
         freeIfEmpty(c);
         c.paths_changed +%= 1;
     }
+    renew(c);
 }
 
 /// Nobody answers there (§9.3.2).

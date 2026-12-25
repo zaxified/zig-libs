@@ -13,6 +13,7 @@ const rigmod = @import("sim/rig.zig");
 const frame = @import("frame.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
+const ids = @import("connection_ids.zig");
 const unit = @import("connection_unit_test.zig");
 const Bench = unit.Bench;
 const Connection = connection.Connection;
@@ -313,6 +314,141 @@ test "paths: who sends copies from a new address each time gets no more time by 
         try d.wait(500 * ms);
         try testing.expect(s.stats.paths_validated == 1 and at(s, port(100)));
     }
+}
+
+test "paths: an address that only probed, with the connection ID in use, does not keep it from being changed" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    const question: frame.Frame = .{ .path_challenge = @splat(7) };
+    try say(d, port(9), &.{question}, 1200);
+    try d.settle();
+    const first = s.remote_ids.slots[s.remote_ids.current].seq;
+    const i = for (&s.side_paths.?.slots, 0..) |*slot, i| {
+        if (slot.*) |*p| if (p.remote.eql(&port(9))) break i;
+    } else return error.NotKnown;
+    try testing.expectEqual(first, s.side_paths.?.slots[i].?.theirs);
+    for (0..20) |k| {
+        try change(d);
+        try say(d, host(@intCast(k)), &.{.ping}, 1200);
+        try testing.expect(at(s, host(@intCast(k))));
+        _ = try silence(d);
+        try testing.expect(at(s, home));
+        d.client().ping_owed = true;
+        try d.wait(100 * ms);
+        // It is there all the time, and what is said to it carries one that is in use.
+        try testing.expectEqual(s.remote_ids.slots[s.remote_ids.current].seq, s.side_paths.?.slots[i].?.theirs);
+        try expectSideIds(s);
+    }
+    try testing.expect(s.remote_ids.slots[s.remote_ids.current].seq != first);
+    try say(d, port(9), &.{question}, 1200);
+    try testing.expectEqual(port(9), s.transmit(d.now, &d.out, 10).?.remote);
+    try testing.expectEqual(@as(u64, 0), s.stats.paths_refused);
+}
+
+test "paths: a hundred moves that fail, each with a connection ID of its own, and then one that does not" {
+    // With as many connection IDs as we take, and with two.
+    for ([_]u62{ ids.max_remote, 2 }) |given| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        d.client().peer_active_cids = given;
+        for (0..100) |i| {
+            try change(d);
+            const a = host(@intCast(i));
+            const taken = s.remote_ids.spare().?;
+            try say(d, a, &.{.ping}, 1200);
+            try testing.expect(at(s, a) and s.remote_ids.slots[s.remote_ids.current].seq == taken);
+            _ = try silence(d);
+            try testing.expect(at(s, home) and s.path.validated);
+            // Never one that went to that address.
+            try testing.expect(s.remote_ids.cidOf(taken) == null);
+            d.client().ping_owed = true;
+            try d.wait(100 * ms);
+            try testing.expect(s.state == .confirmed and d.client().state == .confirmed);
+            try testing.expect(s.remote_ids.gone_count < ids.max_gone - 2);
+        }
+        try change(d);
+        d.outside = host(101);
+        d.client().ping_owed = true;
+        try d.settle();
+        try testing.expect(at(s, host(101)) and s.path.validated);
+        try testing.expectEqual(@as(u64, 0), s.stats.paths_refused + s.stats.glitches + d.client().stats.glitches);
+        try testing.expectEqual(@as(u64, 100), s.stats.paths_failed);
+        try expectSideIds(s);
+    }
+}
+
+test "paths: a peer that acknowledges no retirement is not followed any more, and nothing else happens to it" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    // It gives connection IDs, one after the other, says it has moved each time, and nothing we say arrives.
+    const r = &d.client().remote_ids;
+    const here = r.slots[r.current].seq;
+    const there = r.spare().?;
+    var next: u62 = ids.max_remote;
+    for (0..40) |i| {
+        for (&s.remote_ids.slots) |*x| if (!x.used) {
+            try testing.expect(r.use(here));
+            try give(d, next, 0);
+            next += 1;
+            break;
+        };
+        try testing.expect(r.use(there));
+        try say(d, host(@intCast(i)), &.{.ping}, 1200);
+        if (s.validation.ends_at != null) _ = try silence(d);
+        try testing.expect(!s.isOver() and at(s, home));
+    }
+    try testing.expectEqual(@as(usize, ids.max_retiring - 1), retiring(s));
+    try testing.expectEqual(@as(u64, ids.max_retiring - 1), s.stats.paths_followed);
+    try testing.expectEqual(@as(u64, 41 - ids.max_retiring), s.stats.paths_refused);
+}
+
+/// The peer gives a connection ID, and retires those below `under`.
+fn give(d: *Duo, sequence: u62, under: u62) !void {
+    const cid: [8]u8 = @splat(@intCast(100 + sequence));
+    try say(d, home, &.{.{ .new_connection_id = .{ .sequence = sequence, .retire_prior_to = under, .cid = &cid, .reset_token = @splat(@intCast(100 + sequence)) } }}, 0);
+}
+
+fn retiring(c: *const Connection) usize {
+    var n: usize = 0;
+    for (&c.remote_ids.retiring) |*x| n += @intFromBool(x.state != .free);
+    return n;
+}
+
+test "paths: with half of the retirements not acknowledged the peer may retire everything it has given" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    unit.drain(s);
+    const r = &d.client().remote_ids;
+    const here = r.slots[r.current].seq;
+    const there = r.spare().?;
+    var next: u62 = ids.max_remote;
+    for (0..ids.max_retiring - ids.max_remote) |i| {
+        try testing.expect(r.use(there));
+        try say(d, host(@intCast(i)), &.{.ping}, 1200);
+        try testing.expect(at(s, host(@intCast(i))));
+        _ = try silence(d);
+        try testing.expect(r.use(here));
+        // All places are taken again.
+        try give(d, next, 0);
+        next += 1;
+    }
+    try testing.expectEqual(@as(usize, ids.max_retiring - ids.max_remote), retiring(s));
+    for (&s.remote_ids.slots) |*x| try testing.expect(x.used);
+    // The path in use has kept its connection ID, though the list of those given up is half full.
+    try testing.expectEqual(@as(u62, 0), s.remote_ids.slots[s.remote_ids.current].seq);
+    try give(d, next, next);
+    try testing.expect(!s.isOver() and at(s, home));
+    try testing.expectEqual(next, s.remote_ids.slots[s.remote_ids.current].seq);
+    try testing.expectEqual(@as(usize, ids.max_retiring), retiring(s));
+    try expectOnePath(s);
 }
 
 test "paths: a spoofed address gets no more than three times what came from it" {
