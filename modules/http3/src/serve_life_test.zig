@@ -3,6 +3,7 @@
 //! `Server` over loopback: what bodies, handlers and clients do that are long, slow, or gone.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const testing = std.testing;
 const http = @import("http");
 const tlsserver = @import("tlsserver");
@@ -739,7 +740,9 @@ test "connections that die under running handlers are freed behind the last of t
             }
             var calls: [32][4]Call = undefined;
             var visits: [calls.len]Visit = undefined;
-            for (0..4) |round| {
+            // A Debug run: one round with a pause and the last one, without.
+            const rounds: usize = if (testkit.longForm("HTTP3_FUZZ")) 4 else 2;
+            for (0..rounds) |round| {
                 r.site.open.store(false, .release);
                 const before = r.site.entered.load(.acquire);
                 for (&visits, &calls, 0..) |*v, *own, i| {
@@ -754,7 +757,7 @@ test "connections that die under running handlers are freed behind the last of t
                 defer for (&visits) |*v| v.deinit();
                 for (&visits) |*v| try v.client.send(v);
                 try reached(&r.site.entered, before + 16);
-                const last = stops and round == 3;
+                const last = stops and round == rounds - 1;
                 // All of them go at once, while handlers wait, write and read.
                 if (last) r.server.stop(.{ .grace_ns = 0 }) else for (&visits) |*v| v.client.change(v, {}, struct {
                     fn f(_: void, x: *Visit) void {
