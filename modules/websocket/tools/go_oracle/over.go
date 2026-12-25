@@ -170,9 +170,20 @@ func (connect asUpgrade) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// halves waits in Close for the server's end, as `ended` does over HTTP/3: x/net
+// writes what it was given on a goroutine of its own, and the process exits
+// right behind Close.
 type halves struct {
-	io.Reader
-	io.WriteCloser
+	io.ReadCloser
+	up io.WriteCloser
+}
+
+func (h halves) Write(p []byte) (int, error) { return h.up.Write(p) }
+func (h halves) Close() error {
+	h.up.Close()
+	time.AfterFunc(2*time.Second, func() { h.ReadCloser.Close() })
+	io.Copy(io.Discard, h.ReadCloser)
+	return nil
 }
 
 func overH2(r *http.Request) (*http.Response, io.ReadWriteCloser, error) {
