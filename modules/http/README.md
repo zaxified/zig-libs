@@ -70,7 +70,14 @@ _ = res.status; // u16
 _ = res.header("content-type");
 _ = try res.reader().streamRemaining(some_writer); // no full-body buffering
 
-// Streaming request body (unknown length → chunked)
+// Streaming request body, pulled from a reader (null length → chunked)
+var res3 = try client.request(.put, url, .{ .body_stream = .{ .reader = &file_reader.interface, .length = size } });
+defer res3.deinit();
+// It can be sent once: a 307/308 is returned instead of followed, and nothing
+// is retried after the first read. The reader failing, or ending before
+// `length`, is `error.RequestBodyFailed`; the server never sees a whole body.
+
+// Streaming request body, pushed by the caller (unknown length → chunked)
 var up = try client.requestStreaming(.put, url, .{}, null);
 try up.writer().writeAll(part1); // … as much as you like
 var res2 = try up.finish();
@@ -104,7 +111,8 @@ var client = http.Client.init(io, gpa, .{ .interceptors = &list });
 retries included. `requestStreaming*`/`putFile*` are not intercepted (a
 streamed body cannot be replayed); the list is borrowed for the client's
 lifetime; do not call `request` on the same client from inside an
-interceptor. Bearer-token and tracing interceptors exist as test-only
+interceptor. A retry of a request with `body_stream` must set a new reader
+first. Bearer-token and tracing interceptors exist as test-only
 examples in `src/interceptor_test.zig`, not as module API.
 
 ### No network: round tripper and synthetic responses
@@ -113,12 +121,19 @@ examples in `src/interceptor_test.zig`, not as module API.
 `request`/`requestPlain` (redirects included) instead of a connection, and
 `client.synthetic(.{ .status = 200, .headers = ..., .body = "..." })` builds
 the `Response` for it, or for an interceptor that answers by itself. Tests and
-in-process backends need no socket (`src/roundtrip_test.zig`).
+in-process backends need no socket (`src/roundtrip_test.zig`). `.proto` is what
+`Response.proto` then says (`.http3` for a transport of that kind).
+
+A streamed request body arrives as `RoundTripRequest.stream`
+(`RequestOptions.body_stream`, and the file of `putFile*`); send it with
+`stream.streamTo(writer)`. **`requestStreaming*` goes to the network even when a
+round tripper is set.**
 
 A download need not sit in memory: give `synthetic` a `stream` instead of
 `body`. The body is read as the caller reads the `Response`; `length` (null =
-until the reader ends), `trailer` and `close` are optional, and `close` runs
-exactly once, also when the body is abandoned or `synthetic` fails.
+until the reader ends), `trailer`, `failure` (why the reader failed, e.g.
+`error.Canceled`) and `close` are optional, and `close` runs exactly once, also
+when the body is abandoned or `synthetic` fails.
 
 ```zig
 return client.synthetic(.{
@@ -214,9 +229,13 @@ s.release(sid);
 - **Receive-side flow control follows consumption, not arrival**: the
   WINDOW_UPDATE for an octet (§6.9) is sent when `readBody` hands it to the
   caller, so "credit outstanding" means "buffer space actually free". A
-  caller that stops reading applies real backpressure to the peer (and, on
-  the shared connection window, to the other streams — §6.9 head-of-line
-  blocking, which is what backpressure over one connection *is*).
+  caller that stops reading applies real backpressure to the peer, on its own
+  stream: the window of the connection is larger
+  (`h2_client.Options.connection_window`, 1 GiB as in Go's transport), so the
+  other streams go on. A session keeps at most one stream window unread
+  (65 535 octets, `Options.settings.initial_window_size`) for each open
+  request; `connection_window = 65_535` makes that the bound of the whole
+  connection, at the price that one unread response stops all of them.
 - **Send-side**: `sendData` blocks until every octet is away, reading the
   connection for grants when the peer's window is shut; `sendDataPartial`
   is the non-blocking variant and returns the count it accepted, which Zig
@@ -380,9 +399,9 @@ Authority-form is refused for every other method, and `CONNECT *`,
 through (recorded in the Go oracle's divergence table).
 
 On the client, `RequestOptions.method_token` names the method sent for
-`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go); `QUERY`
-keeps method and body on 301 and 302 (RFC 10008). The
-client does not send CONNECT itself (`Options.proxy` builds its tunnels).
+`.other`; a 301/302/303 turns it into GET, a 307/308 keeps it (Go). `.query`
+(RFC 10008: safe and idempotent as GET, with a body) keeps method and body on
+301 and 302. The client does not send CONNECT itself (`Options.proxy` builds its tunnels).
 The reverse proxy relays any extension method and answers CONNECT 501.
 A CONNECT the handler does not take over (`tunnel`, `upgrade`) closes the
 HTTP/1.1 connection, and no 2xx to CONNECT carries `Content-Length` or
@@ -469,7 +488,7 @@ INTERNAL_ERROR (h1 kills the connection in the same situation).
 **Request bodies are buffered until END_STREAM by default, and stream
 per-route on opt-in** (`Options.h2_stream_request`). The default is not
 laziness. Two answers this server gives *before* a handler runs — 413 for a
-body over `max_body_bytes`, 400 for a `content-length` that disagrees with
+body over `max_body_bytes`, a reset for a `content-length` that disagrees with
 the DATA total (RFC 9113 §8.1.1) — both need the whole body first, and h1
 only manages them because it knows the length up front. Opting a route in
 trades those two pre-dispatch answers for h1's actual behavior:
@@ -485,9 +504,9 @@ fn streamUploads(_: ?*anyopaque, p: http.Server.H2RequestPreview) bool {
 
 On such a route the handler is dispatched when the HEADERS arrive and
 `req.reader()` yields DATA as it lands (blocking only when nothing has
-arrived, ending only at END_STREAM). Both checks survive as read failures
-rather than disappearing: over `max_body_bytes` still answers 413, and a
-`content-length` mismatch fails the read. `req.trailer()` /
+arrived, ending only at END_STREAM). Both checks stay: over `max_body_bytes`
+the read fails and the answer is 413, and a `content-length` mismatch resets
+the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
 HEADERS frame is materialized into it once the body ends.
 
@@ -564,6 +583,15 @@ HEADERS frame is materialized into it once the body ends.
   `Server.BodyLimit` (Go `MaxBytesReader`: a per-handler cap below
   `max_body_bytes`, a declared length over it refused before `100 Continue`,
   the connection closed after it trips).
+- **Interim responses:** `rw.sendInterim(103, &.{.{ .name = "Link", .value =
+  "</app.css>; rel=preload; as=style" }})` sends Early Hints (RFC 8297) at once,
+  while the handler still works on the answer; `rw.sendInterim(100, &.{})`
+  invites the body before the first read does. HTTP/1.1, HTTP/2 and HTTP/3; an
+  HTTP/1.0 client gets none. At most `ResponseWriter.max_interim` (4) per
+  response, none after the final head (`error.HeadersSent`), no 101 (that is
+  `upgrade`) and no `Content-Length`, `Transfer-Encoding` or connection field.
+  It writes to the client, so it may block as `flush` does. `ProxyHandler`
+  does not pass on the interim responses of a backend.
 - **More of Go's `net/http`, held to Go by the oracle:** `http.serveContent(req,
   rw, bytes, .{ .etag, .last_modified, .content_type })` (Go `ServeContent` for
   an in-memory representation: preconditions → 412/304, `If-Range`, one range →

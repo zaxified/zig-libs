@@ -55,9 +55,10 @@ framing mode inside `ResponseWriter` — were rejected as, respectively, two eng
 protocol branch through the type every h1 handler runs through. The cost: a handler failing after
 part of the body is on the wire gets RST_STREAM(INTERNAL_ERROR), not a rewritten 500. Request bodies
 buffer to END_STREAM by default and stream per-route via `Options.h2_stream_request`
-(`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and 400
-(§8.1.1 content-length vs DATA total) both need the whole body, and both survive on the streaming
-surface as read failures. **Receive-window policy is surface-dependent and must be:** buffered
+(`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and the reset
+for §8.1.1 (content-length vs DATA total) both need the whole body. On the streaming surface the first is a
+failed read, the second a reset by the connection's task as the octets arrive (`mux`: `takeBody`, `takeEnd`),
+whether or not the handler reads. **Receive-window policy is surface-dependent and must be:** buffered
 bodies credit WINDOW_UPDATE on *arrival* (consumption-based crediting would withhold the credit the
 peer needs to send the END_STREAM the dispatch waits for → deadlock above the initial window; memory
 is bounded by `max_body_bytes` instead), streaming bodies on *consumption* (same policy and argument
@@ -95,8 +96,9 @@ silent drop. **Trailer field policy is deny-list ∧ allow-list:** the RFC 9110 
 connection-specific ones, `Cookie`/`Set-Cookie` and any `:`-prefixed pseudo-header) is rejected
 unconditionally, *and* a field must have been advertised in `Trailer` first — arbitrary
 handler-chosen trailers are a request-smuggling and cache-poisoning vector because intermediaries
-treat trailers inconsistently. Incoming h2 trailer blocks containing pseudo-headers are dropped
-whole (§8.1 malformed; a late `:status`/`:path` is an override primitive). Never-panic: malformed
+treat trailers inconsistently. An h2 request whose trailer section has a pseudo-header, a field that
+breaks §8.2.1, a connection-specific one or `te` is malformed: RST_STREAM(PROTOCOL_ERROR), and a
+handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). Never-panic: malformed
 requests are typed errors → 400/413/414/431/500; handler errors/panics become a clean 500.
 Foundational module: `router`, `dns` (DoH),
 `rdap`, `acme`, `mcp-http`, and the whole REST/API cluster sit on it. Original work of the zig-libs
@@ -268,6 +270,13 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   `body.checkMediaType` is Go's strict `mime.ParseMediaType` verdict. Hard failures (body over cap, broken
   multipart, missing boundary) are errors, not Go's half-filled form; no temp files (the whole multipart body
   must fit `max_multipart_bytes`); a `;` stays a byte and quoted-printable parts are not decoded.
+- *Interim responses (2026-12-25):* `ResponseWriter.sendInterim` writes a 1xx head of its own (103, or 100 by hand)
+  ahead of the final one and leaves the writer's status and headers alone. Go merges the two (`WriteHeader(103)`
+  sends the header map as it is and keeps it); here the fields are an argument, so what is hinted is not sent again
+  by accident. Over HTTP/1.1 text, elsewhere `Session.sendInterim` of the protocol. HTTP/2 flushes at once, because
+  without a dispatcher the handler runs on the task that would flush. HTTP/3 stages it with the rest of the
+  stream, counts it as staged, and leaves out one that is larger than the client's field section limit. Four per
+  response: clients bound them too, and none is lost by hinting more fields in one.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
   before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel (*Design notes by feature*). h1 CONNECT is authority-form
@@ -276,8 +285,10 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   (`tunnel`, `upgrade`) closes the h1 connection, a refused one included, and no 2xx to CONNECT carries
   `Content-Length` or `Transfer-Encoding` on any protocol; over h1 a body written without `tunnel` follows the head
   unframed. Client:
-  `RequestOptions.method_token` for `.other` (a 301-303 rewrites it to GET, as Go, except that `QUERY` keeps method
-  and body on 301 and 302, RFC 10008 §2.5), `.connect` refused. The
+  `RequestOptions.method_token` for `.other` (a 301-303 rewrites it to GET, as Go), `.connect` refused. `QUERY` is
+  `Method.query` (2026-12-25; also as `.other` with the token) and keeps method and body on 301 and 302 (RFC 10008
+  §2.5). Two of Go's rules that name the safe methods stay as they are and take it for an unknown one:
+  `CrossOriginProtection` checks it, and `http.conditional` answers a match of `If-None-Match` with 412. The
   reverse proxy relays the token and answers CONNECT 501. RFC 9112 §3.2.3/§3.2.4 forms Go dispatches anyway
   (`GET x:443`, `PURGE *`, `CONNECT *` …) are refused.
 - *Upgrade and tunnels:* `ResponseWriter.upgrade`; `Request.upgraded` (Go `Hijack`: the connection's
@@ -436,10 +447,17 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (a `Response` that owns no connection).
 - *Round tripper* (Go's `http.Client.Transport`): `Client.Options.round_tripper` answers every hop of `request` /
   `requestPlain` (the first request and each redirect followed, with the client's redirect rules, gates and
-  `max_redirects`) instead of a connection, with `RoundTripRequest{method, method_token, url, headers, body}`; the pool,
+  `max_redirects`) instead of a connection, with `RoundTripRequest{method, method_token, url, headers, body, stream}`; the pool,
   proxies, TLS, `http2` and `decompress` are bypassed and the response is returned as built. `Client.synthetic`
   builds the `Response` (status, reason, headers, body copied; `Content-Length` added; no body for 204/304). OkHttp's
-  network interceptors are this seam: a per-hop replacement of the transport, here not a wrapper around it.
+  network interceptors are this seam: a per-hop replacement of the transport, here not a wrapper around it. `putFile*`
+  use it too, one hop as over the network; `requestStreaming*` do not (backlog).
+- *Streamed request body (2026-12-25):* `RequestOptions.body_stream: RequestBody{reader, length}` is Go's `Request.Body`
+  with `ContentLength`: the exchange pulls it, over HTTP/1.1, HTTP/2 or a round tripper. It can be read once, and there is
+  no `GetBody`, so a redirect that keeps the body is returned (Go does the same without `GetBody`) and a dead pooled
+  connection is retried only while nothing was read. An interceptor that proceeds twice with the same reader is refused:
+  the rest of a half-read stream of unknown length would pass for a body. The caller's reader has its own error,
+  `RequestBodyFailed`, because `ReadFailed` is what a broken connection reports.
 - *h2 via ALPN:* `Client.Options.http2 = .alpn()` (a function pointer like `decompress`, so a client without it
   links no h2 code). Every `https://` dial offers `h2`,`http/1.1`; when the server picks h2 the exchange runs as a
   stream on that connection — redirects, streaming, `decompress`, the cookie jar, `max_conns_per_host` and the
@@ -449,9 +467,19 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   `MalformedResponse`. `Response.proto()`, `Response.trailer`, `error.StreamReset`; a body closed early resets the
   stream (CANCEL) and pools the connection, as Go. A request asking to upgrade dials without h2. One exchange per
   connection (multiplexing: *Backlog*).
+- *`h2_client` holds no credit back (2026-12-25):* what the caller took of a body is a WINDOW_UPDATE for stream and
+  connection at once, whatever its size, so there is nothing that a response left unread could leave waiting, as there
+  was in `h2_server`. 
+- *The connection's receive window of `h2_client` (2026-12-25)* is `Options.connection_window`, 1 GiB, sent in one write
+  with SETTINGS. It was 65 535, no more than one stream's, on purpose (2026-07-30): a larger one was thought to move
+  unbounded growth from one window to the other. It does not, since each stream is still held to its own window until its
+  octets are taken: the bound was 65 535 octets in all and is 65 535 for each open request. The price of the old one
+  was that a response nobody reads stopped all others, which through `ProxyHandler` over a shared backend
+  connection let one client hold up everybody. Go's transport does the same (1 GiB, and 4 MiB for a stream).
 - *`h2_client` validates response fields:* a final response head whose field has an uppercase or non-token name or
   a CR/LF/NUL value is a stream error (RST_STREAM PROTOCOL_ERROR, RFC 9113 §8.1.1/§8.2.1) and the waiting call
-  fails `MalformedResponse`; an invalid trailer block is dropped like one with a pseudo-header.
+  fails `MalformedResponse`. A trailer section with such a field or a pseudo-header, or without END_STREAM, does the
+  same to the response it ends (2026-12-25; it was dropped).
 - *Transparent gzip:* `Client.Options.decompress = .gzip(max_bytes)` (null = off; `max_bytes` a decoded-size cap
   Go lacks; a function pointer because a runtime flag cost every client +23 KB in the size probe, this +1 KB).
   Go's rules for asking (no caller `Accept-Encoding`, no `Range`, not HEAD) and for decoding (`Content-Encoding:
@@ -505,8 +533,8 @@ Hardened for direct internet exposure (no reverse proxy required):
   `:authority`. A violation is a malformed request: RST_STREAM(PROTOCOL_ERROR), no response
   head. `:path` then gets the h1 path guard verbatim (`Server.checkOriginPath` /
   `normalizePathInto`: 414 over the cap, 400 on NUL/`%00`, dot-segments collapsed so `..` cannot
-  walk a route prefix, `*` outside OPTIONS → 400). A trailer block failing §8.2.1 is dropped
-  whole, like one carrying a pseudo-header. **The outbound side has the same rule:** `Client`
+  walk a route prefix, `*` outside OPTIONS → 400). A trailer section failing §8.2.1 resets the
+  stream the same way. **The outbound side has the same rule:** `Client`
   refuses a header it cannot write as one line (`error.InvalidHeader`) and `Url.parse` a URL
   with a byte a URI cannot hold (`BadUrl`), both before any dial; `h2_client` likewise
   (`InvalidHeader`, nothing framed). Measured end to end before the fix (2026-09-04, A1 G1): an
@@ -889,6 +917,7 @@ What an HTTP/3 session has to give:
 
 - an owner task that never waits: it hands arrivals over (`admit`, `takeBody`, `takeTrailers`, `dropJob`), announces them,
   and carries off what handlers staged. `Mux` never makes it wait; handlers wait in `Gate`;
+- `sendInterim` for a 1xx head, none or several before `sendFields`; not a response yet, so nothing else changes;
 - `sendFields` / `sendData` / `sendEnd` that stage a bounded amount and say how much (a short write is normal), QPACK
   encoding included; no order between streams is assumed;
 - `abort`, `refuse`, `stopReading`, `overCap` as RESET_STREAM / STOP_SENDING with its own codes. An abort may lose octets
@@ -912,7 +941,18 @@ whether its end comes with its head is up to the network. Nobody reads the rest,
 (H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
 the octets and gives their window back: the connection's always, the stream's until `max_body_bytes` is used up; from
 there the peer waits, and the response goes on. When the response ends first, RST_STREAM(NO_ERROR) follows (RFC 9113
-section 8.1). There is no `body_timeout` over HTTP/2, for such a request as for any other.
+section 8.1). `Limits.body_timeout` does not hold for such a request: nothing of it is kept, and to end its stream would end the
+response.
+
+**Two clocks of `h2_server`** (2026-12-25), with the meaning they have in `http3`: `Limits.body_timeout` for a body the
+server collects and that brings nothing (reset with CANCEL), and `Limits.unread_timeout` for octets nobody takes while they
+keep the connection's window shut (CANCEL for a running handler, REFUSED_STREAM for a request that waits for one). Both
+60 s, 0 for none. HTTP/3 can be stricter about the second only where a transport holds the streams apart; HTTP/2 has one
+window for all of them, so one handler that never reads stops every upload of the connection. Its octets are given back at
+the reset, not when the handler returns; the memory (one window at most) stays until then. The owner of a connection waits
+in a read, so it looks at the clocks after each batch the peer sent: while nothing arrives, only the transport's read
+timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
+that comes whole costs no clock read.
 
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
@@ -937,9 +977,9 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
-- **`ProxyHandler` over h2 sends an absolute-form target as `:path`.** With no `rewrite` hook, `forwardH2`
-  (`src/proxy.zig`) passes `req.target`, so `GET http://host/x` goes on with the whole URI where the h1 path sends
-  `req.path` (RFC 9113 §8.3.1 wants path and query). Found by reading 2026-12-25, not reproduced. Size: S.
+- **`OPTIONS *` through `ProxyHandler` to an HTTP/1.1 backend is a 502** (2026-12-25, reproduced): the client has no
+  way to send `*` as the target, only a URL. Over h2 it goes on. `OPTIONS http://host` goes on as `/` there, where
+  RFC 9112 §3.2.4 wants `*`. Needs an option of the client's request, kept off the redirects. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
@@ -949,31 +989,27 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
   Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
   (audit 2026-12-25)
-- **A pseudo-header in a trailer section over HTTP/2 is dropped** (2026-12-23): RFC 9113 section 8.1 calls such a request
-  malformed, so it should be a stream error (PROTOCOL_ERROR). `http3` does that already.
-- **No clock on an HTTP/2 request body** (2026-12-23): `h2_server` has no counterpart to `body_timeout`. A request whose
-  body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
-  or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The
-  same for a response left open whose request never ends.
+- **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
+  `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
+  timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.
+- **A body that ended together with the connection reads as failed** (2026-12-25, LOW): over `mux` with a dispatcher, a
+  handler that waits for its body when END_STREAM and the end of the connection arrive at once gets `error.ReadFailed`,
+  because `Gate.wait` reports the connection first. Nobody is left to read the answer.
 - **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
-- **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
-  `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
-- **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a
-  receive window of memory for as long as it runs. The owner of a connection can bound it (`Job.owed` with the gate held,
-  then `dropJob`); see "Received octets that nobody reads" at `mux.Mux`.
+- **`ProxyHandler` drops the interim responses of a backend** (2026-12-25): RFC 9110 section 15.2 wants a proxy to forward
+  them (a 100 it asked for itself excepted), and Go's `ReverseProxy` does. `Client` and `h2_client` read past them, so a
+  hook on both is needed; `ResponseWriter.sendInterim` is there for the other side. Size: S.
 - **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
   the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
   the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the
   TLS stream.
-- **A streamed synthetic body cannot say it was canceled** (2026-12-23): `SyntheticBody.reader` reports
-  `error.ReadFailed` only, so a `RoundTripper` over its own transport cannot surface `error.Canceled` from a body read.
-- **`Client.Proto` has no HTTP/3 member** (2026-12-23): a synthetic response says `.http1_1`.
-- **Public types HTTP/3 will still have to change** (2026-12-23): `RoundTripRequest.body` is a slice and `round_tripper`
-  does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no streamed upload and `ProxyHandler`
-  cannot use it.
+- **`requestStreaming*` over a round tripper** (2026-12-23): its body is pushed by the caller (`Upload.writer`), a round
+  tripper pulls one (`RoundTripRequest.stream`), so the call goes to the network even when `round_tripper` is set. For the
+  HTTP/3 client to settle: a pushed upload needs a transport interface of its own (open, writer, finish, abort), which is
+  also what `ProxyHandler` would use to forward over it.
 
 ## Anchoring
 

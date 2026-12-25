@@ -57,6 +57,7 @@ try api.use(.{ .run = requireAuth });   // gates every response under "/api",
 try api.get("/things/:id", thing);      // including 404/405/auto-OPTIONS/redirect
 try (try r.with(&.{audit})).post("/admin", admin); // middleware for one route
 try r.mount("/v2", &v2_router);         // a built router under a prefix
+try r.query("/search", search);         // QUERY (RFC 10008): safe as GET, with a body
 try r.any("/hook", webhook);            // every standard method (not `.other`)
 // extension methods (`.other`) need an explicit `add(.other, ...)` route and are never named in `Allow`
 

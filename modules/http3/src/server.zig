@@ -163,6 +163,8 @@ pub fn ServerConnection(comptime T: type) type {
             id: u62,
 
             // ── guarded by the gate ─────────────────────────────────────────
+            /// Interim heads in the form of `pack`, one behind the other.
+            interim: std.ArrayList(u8) = .empty,
             /// The head in the form of `pack`, `head_len` octets of it, then body octets.
             staged: std.ArrayList(u8) = .empty,
             head_len: usize = 0,
@@ -189,6 +191,7 @@ pub fn ServerConnection(comptime T: type) type {
             // ── the owner's ─────────────────────────────────────────────────
             /// What was staged and goes out now; `sent` octets of it have.
             sending: std.ArrayList(u8) = .empty,
+            send_interim: std.ArrayList(u8) = .empty,
             sent: usize = 0,
             send_head: usize = 0,
             send_tail: std.ArrayList(u8) = .empty,
@@ -223,7 +226,7 @@ pub fn ServerConnection(comptime T: type) type {
             told_gone: bool = false,
 
             fn deinit(o: *Out, gpa: Allocator) void {
-                for ([_]*std.ArrayList(u8){ &o.staged, &o.tail, &o.sending, &o.send_tail }) |b| wipe.release(gpa, b);
+                for ([_]*std.ArrayList(u8){ &o.interim, &o.staged, &o.tail, &o.send_interim, &o.sending, &o.send_tail }) |b| wipe.release(gpa, b);
             }
 
             fn waits(o: *const Out) bool {
@@ -232,7 +235,7 @@ pub fn ServerConnection(comptime T: type) type {
 
             /// Something is left to give to the session.
             fn pending(o: *const Out) bool {
-                return !o.over and !o.fin_given and (o.waits() or o.send_tail.items.len != 0 or o.send_fin);
+                return !o.over and !o.fin_given and (o.waits() or o.send_interim.items.len != 0 or o.send_tail.items.len != 0 or o.send_fin);
             }
         };
 
@@ -479,20 +482,29 @@ pub fn ServerConnection(comptime T: type) type {
                 },
                 .trailers => |x| {
                     var list = toHpack(x.fields);
-                    c.gate.lock();
-                    defer c.gate.unlock();
-                    if (c.jobs.getPtr(@backingInt(x.id))) |job| {
-                        Core.takeTrailers(c, job, &list);
-                    } else list.deinit(c.gpa);
-                    if (c.find(@backingInt(x.id))) |o| o.last_in = c.now;
+                    const ok = ok: {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        if (c.jobs.getPtr(@backingInt(x.id))) |job| break :ok Core.takeTrailers(c, job, &list);
+                        list.deinit(c.gpa);
+                        break :ok true;
+                    };
+                    const o = c.find(@backingInt(x.id)) orelse return;
+                    o.last_in = c.now;
+                    // The session checks more than `takeTrailers` does, so this is only its contract.
+                    if (!ok) c.giveUp(q, o, code.message_error);
                 },
                 .end => |id| if (c.find(@backingInt(id))) |o| {
                     o.read_over = true;
-                    c.gate.lock();
-                    defer c.gate.unlock();
-                    if (c.jobs.getPtr(o.id)) |job| job.complete = true;
-                    c.dispatch_due = true;
-                    c.moved = true;
+                    const ok = ok: {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        c.dispatch_due = true;
+                        c.moved = true;
+                        break :ok if (c.jobs.getPtr(o.id)) |job| Core.takeEnd(job) else true;
+                    };
+                    // As above: the session counted the octets already.
+                    if (!ok) c.giveUp(q, o, code.message_error);
                 },
                 .writable => |id| if (c.find(@backingInt(id))) |o| {
                     o.blocked = false;
@@ -598,6 +610,7 @@ pub fn ServerConnection(comptime T: type) type {
             o.read_over = true;
             o.taken = 0;
             o.unread_since = null;
+            wipe.release(c.gpa, &o.send_interim);
             wipe.release(c.gpa, &o.sending);
             wipe.release(c.gpa, &o.send_tail);
             o.sent = 0;
@@ -625,7 +638,8 @@ pub fn ServerConnection(comptime T: type) type {
         fn end(c: *Self, o: *Out) void {
             o.ended = true;
             o.dirty = false;
-            const staged = o.staged.items.len + o.tail.items.len;
+            const staged = o.interim.items.len + o.staged.items.len + o.tail.items.len;
+            wipe.release(c.gpa, &o.interim);
             wipe.release(c.gpa, &o.staged);
             wipe.release(c.gpa, &o.tail);
             c.unhold(o, staged);
@@ -661,9 +675,10 @@ pub fn ServerConnection(comptime T: type) type {
                 o.stop_reading = o.stop_reading or o.stop;
                 o.stop = false;
                 // What goes out now goes first.
-                if (o.waits() or o.send_tail.items.len != 0) continue;
+                if (o.waits() or o.send_interim.items.len != 0 or o.send_tail.items.len != 0) continue;
                 any = true;
                 o.dirty = false;
+                std.mem.swap(std.ArrayList(u8), &o.interim, &o.send_interim);
                 std.mem.swap(std.ArrayList(u8), &o.staged, &o.sending);
                 std.mem.swap(std.ArrayList(u8), &o.tail, &o.send_tail);
                 o.send_head = o.head_len;
@@ -759,6 +774,21 @@ pub fn ServerConnection(comptime T: type) type {
 
         fn sendOne(c: *Self, q: *T, o: *Out, budget: *usize) void {
             const sid: transport.StreamId = @fromBackingInt(o.id);
+            var early: []const u8 = o.send_interim.items;
+            if (early.len != 0) {
+                while (early.len != 0) {
+                    const one = early[0..firstHead(early)];
+                    var fields: [max_head_fields]qpack.Field = undefined;
+                    c.session.sendHead(q, sid, unpack(one, &fields), false, c.now) catch |err| switch (err) {
+                        error.FieldSectionTooLarge => {}, // the peer does without it
+                        else => return c.refused(q, o, err),
+                    };
+                    early = early[one.len..];
+                }
+                o.taken += o.send_interim.items.len;
+                budget.* -|= o.send_interim.items.len;
+                wipe.release(c.gpa, &o.send_interim);
+            }
             if (o.send_head != 0) {
                 const alone = o.sending.items.len == o.send_head;
                 const last = alone and o.send_fin and o.send_tail.items.len == 0;
@@ -867,7 +897,8 @@ pub fn ServerConnection(comptime T: type) type {
                         job.owed += n;
                         c.unread_total += n;
                     }
-                    Core.takeBody(c, job, scratch[0..n]);
+                    // False is for more octets than declared, which the session does not hand out.
+                    if (!Core.takeBody(c, job, scratch[0..n])) c.fail(o, code.message_error);
                     if (job.over_cap) c.dispatch_due = true;
                     c.moved = true;
                 }
@@ -1203,6 +1234,18 @@ pub fn ServerConnection(comptime T: type) type {
             return .ok;
         }
 
+        pub fn sendInterim(c: *Self, id: StreamId, fields: []const hpack.Field) mux.Sent {
+            if (c.gate.gone.load(.acquire)) return .closed;
+            const o = c.find(id) orelse return .gone;
+            if (o.ended) return .gone;
+            c.stageFields(o, &o.interim, fields, 0) catch {
+                c.fail(o, code.internal_error);
+                return .gone;
+            };
+            c.mark();
+            return .ok;
+        }
+
         pub fn sendData(c: *Self, id: StreamId, bytes: []const u8, last: bool) mux.Taken {
             if (c.gate.gone.load(.acquire)) return .closed;
             const o = c.find(id) orelse return .gone;
@@ -1365,6 +1408,17 @@ fn unpack(bytes: []const u8, out: *[max_head_fields]qpack.Field) []const qpack.F
         at += 8 + name.len + value.len;
     }
     return out[0..n];
+}
+
+/// Octets of the first of the heads in `bytes`: up to the next `:status`.
+fn firstHead(bytes: []const u8) usize {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const name_len = std.mem.readInt(u32, bytes[at..][0..4], .little) & ~@as(u32, sensitive_bit);
+        if (at != 0 and bytes[at + 8] == ':') break;
+        at += 8 + name_len + std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+    }
+    return at;
 }
 
 /// Belongs to requests (RFC 9114 section 4.2).

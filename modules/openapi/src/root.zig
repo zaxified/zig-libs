@@ -34,9 +34,9 @@
 //! Documented choices (matching FastAPI's generated-spec shape):
 //! - Only registered routes are emitted — the implicit HEAD→GET auto-route
 //!   and the 404/405 fallbacks are dispatch behavior, not operations.
-//! - CONNECT and extension-method (`.other`) routes are not emitted: an
-//!   OpenAPI 3.1 Path Item has no field for them (3.2's
-//!   `additionalOperations` would).
+//! - CONNECT, QUERY and extension-method (`.other`) routes are not emitted: an
+//!   OpenAPI 3.1 Path Item has no field for them (3.2 has `query` and
+//!   `additionalOperations`).
 //! - Path params always get `required: true` + `schema: {type: "string"}`
 //!   (router captures are raw path bytes) unless `RouteExtra.path_parameters`
 //!   declares a schema / description for the name. A `{name:re}` constraint is
@@ -627,10 +627,10 @@ pub const Generator = struct {
             // merge.
             inline for (@typeInfo(http.Method).@"enum".field_values) |fv| {
                 const method: http.Method = @fromBackingInt(@intCast(fv));
-                // An OpenAPI 3.1 Path Item names eight methods; CONNECT and
-                // an extension method (`.other`) are not among them, so
+                // An OpenAPI 3.1 Path Item names eight methods; CONNECT, QUERY
+                // and an extension method (`.other`) are not among them, so
                 // their routes stay out of the document.
-                if (comptime method == .connect or method == .other) continue;
+                if (comptime method == .connect or method == .query or method == .other) continue;
                 var match: ?usize = null;
                 for (group.items) |i| {
                     if (rs[i].method == method) {
@@ -2527,11 +2527,12 @@ test "generate: method grouping is deterministic (enum order, not registration o
         "}}}", json);
 }
 
-test "generate: TRACE is an operation; CONNECT and extension-method routes are left out" {
+test "generate: TRACE is an operation; CONNECT, QUERY and extension-method routes are left out" {
     var r = router.Router.init(testing.allocator);
     defer r.deinit();
     try r.add(.other, "/thing", hOk);
     try r.add(.connect, "/thing", hOk);
+    try r.query("/thing", hOk);
     try r.add(.trace, "/thing", hOk);
     const json = try Generator.build(testing.allocator, &r, .{ .title = "T", .version = "1" });
     defer testing.allocator.free(json);

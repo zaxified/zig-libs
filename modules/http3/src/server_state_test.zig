@@ -1190,6 +1190,74 @@ test "a head the peer said it does not take is told to the application" {
     }
 }
 
+test "interim heads: one the peer does not take is left out, all that are staged go before the answer" {
+    const T = struct {
+        const big: [200]u8 = @splat('l');
+
+        fn handler(_: *Request, rw: *ResponseWriter) anyerror!void {
+            for ([_][]const u8{ "1", &big, "2", "3" }) |v| try rw.sendInterim(103, &.{.{ .name = "Link", .value = v }});
+            try rw.writeAll("ok");
+        }
+    };
+    inline for (both) |Tr| {
+        var r: Rig(Tr) = undefined;
+        var client = patient;
+        client.max_field_section_size = 160;
+        try r.init(.{ .options = .{ .handler = T.handler }, .client = client });
+        defer r.deinit();
+        const id = try r.request(&get, true);
+        try r.run();
+        try testing.expectEqualStrings(
+            ":status: 103\nlink: 1\n:status: 103\nlink: 2\n:status: 103\nlink: 3\n:status: 200\ncontent-length: 2\n",
+            r.seen(id).fields.items,
+        );
+        try testing.expectEqualStrings("ok", r.seen(id).body.items);
+        try testing.expect(r.seen(id).ended);
+        try r.empty();
+    }
+}
+
+test "interim heads: the client has them while the handler still works, and a reset frees them" {
+    const T = struct {
+        fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+            const p = Probe.of(req);
+            try rw.sendInterim(103, &.{.{ .name = "Link", .value = "1" }});
+            _ = p.entered.fetchAdd(1, .release);
+            while (!p.go.load(.acquire)) std.Thread.yield() catch {};
+            rw.sendInterim(103, &.{}) catch {
+                _ = p.failed.fetchAdd(1, .release);
+            };
+            try rw.writeAll("ok");
+        }
+    };
+    inline for (both) |Tr| for ([_]bool{ false, true }) |reset| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var o = p.options();
+        o.handler = T.handler;
+        var r: Rig(Tr) = undefined;
+        try r.init(.{ .options = o, .client = patient, .threads = true });
+        defer r.deinit();
+        defer p.go.store(true, .release);
+        const id = try r.request(&get, true);
+        try r.until(&p.entered, 1);
+        const waits: harness.Watchdog = .start();
+        while (r.seen(id).fields.items.len == 0) {
+            try r.within(&waits);
+            if (!try r.turn()) std.Thread.yield() catch {};
+        }
+        try testing.expectEqualStrings(":status: 103\nlink: 1\n", r.seen(id).fields.items);
+        if (reset) {
+            r.h.ses(.client).abort(r.h.t(.client), id, code.request_cancelled);
+            for (0..20) |_| _ = try r.turn();
+        }
+        p.go.store(true, .release);
+        try r.run();
+        try testing.expectEqual(@as(u32, @intFromBool(reset)), p.failed.load(.acquire));
+        try r.empty();
+    };
+}
+
 // ── the end of the connection ───────────────────────────────────────────────
 
 test "a drain: two GOAWAYs, what runs finishes, then the close" {

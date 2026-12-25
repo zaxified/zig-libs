@@ -463,7 +463,10 @@ pub const ProxyHandler = struct {
         }
         if (self.config.rewrite) |hook| {
             hook.func(hook.ctx, &pr) catch |e| return self.fail(rw, req, e, 502);
-            if (!originForm(pr.path, pr.query)) return self.fail(rw, req, error.BadOutboundRequest, 502);
+            // `*` is no path, but what an OPTIONS came with may stay (h2
+            // only: the h1 client sends no such target).
+            const whole_server = req.method == .options and std.mem.eql(u8, pr.path, "*") and pr.query.len == 0;
+            if (!whole_server and !originForm(pr.path, pr.query)) return self.fail(rw, req, error.BadOutboundRequest, 502);
         }
         // A request that may be a replay says so to the backend, which can
         // then refuse it with 425 (RFC 8470 section 5.1: an intermediary that
@@ -618,14 +621,18 @@ pub const ProxyHandler = struct {
         pr.headers.del("connection");
         pr.headers.del("upgrade");
 
-        // Origin-form target: the raw inbound target unless a hook rewrote it.
+        // `:path` (RFC 9113 §8.3.1): the raw inbound target unless a hook
+        // rewrote it, or it is not what the path was routed as: an
+        // absolute-form one (its scheme and authority do not belong here), or
+        // one whose dot segments were resolved, as on the h1 path.
         var target_buf: [max_url_len]u8 = undefined;
-        // A target whose dot segments routing resolved goes on resolved, as
-        // on the h1 path.
-        const resolved = req.target.len != 0 and req.target[0] == '/' and
-            !std.mem.eql(u8, req.target[0 .. std.mem.findScalar(u8, req.target, '?') orelse req.target.len], req.path);
-        const target = if (self.config.rewrite == null and !resolved)
+        const routed = std.mem.eql(u8, req.target[0 .. std.mem.findScalar(u8, req.target, '?') orelse req.target.len], req.path);
+        const target = if (self.config.rewrite != null)
+            buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502)
+        else if (routed)
             (if (req.target.len == 0) "/" else req.target)
+        else if (req.method == .options and namesNoPath(req.target))
+            "*"
         else
             buildTarget(&target_buf, pr.path, pr.query) catch return self.fail(rw, req, error.BadOutboundRequest, 502);
 
@@ -997,6 +1004,14 @@ fn originForm(path: []const u8, query: []const u8) bool {
         if (c <= 0x20 or c == 0x7f or c == '#') return false;
     };
     return true;
+}
+
+/// Whether an absolute-form target ends with its authority. For OPTIONS that
+/// asks about the server as a whole, which `*` says in a request without
+/// scheme and authority (RFC 9112 §3.2.4, RFC 9113 §8.3.1).
+fn namesNoPath(target: []const u8) bool {
+    const at = std.mem.find(u8, target, "://") orelse return false;
+    return std.mem.findAny(u8, target[at + 3 ..], "/?") == null;
 }
 
 /// Whether the path of `target` has a segment that is `.` or `..` once `%2e`
@@ -3068,6 +3083,158 @@ const RawH2Server = struct {
     }
 };
 
+/// An HTTP/2 backend whose first response is `long` octets, sent as fast as the
+/// windows take them and before anything of the second one, which has two.
+const GreedyH2Server = struct {
+    io: std.Io,
+    listener: *net.Server,
+    const long = 200_000;
+
+    fn run(b: *GreedyH2Server) void {
+        b.serve() catch {};
+    }
+
+    fn serve(b: *GreedyH2Server) !void {
+        const gpa = testing.allocator;
+        const s = try b.listener.accept(b.io);
+        defer s.close(b.io);
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = s.reader(b.io, &rbuf);
+        var sw = s.writer(b.io, &wbuf);
+        var conn: h2.Connection = .init(gpa, .server, .{});
+        defer conn.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer events.deinit(gpa);
+        const filler: [1024]u8 = @splat('x');
+        var left = [_]usize{ long, 2 };
+        var ids: [2]u31 = undefined;
+        var asked: usize = 0;
+        try conn.sendPreface(&wire);
+        while (true) {
+            for (ids[0..asked], left[0..asked]) |id, *n| while (n.* != 0) {
+                const window = @min(conn.conn_send_window, conn.stream(id).?.send_window);
+                const now: usize = @min(n.*, filler.len, @as(usize, @intCast(@max(0, window))));
+                if (now == 0) break;
+                n.* -= now;
+                try conn.sendData(&wire, id, filler[0..now], n.* == 0);
+            };
+            try sw.interface.writeAll(wire.items);
+            try sw.interface.flush();
+            wire.clearRetainingCapacity();
+            _ = try sr.interface.peekGreedy(1);
+            const bytes = sr.interface.buffered();
+            try conn.recv(bytes, &wire, &events);
+            sr.interface.toss(bytes.len);
+            for (events.items) |*ev| {
+                if (ev.* == .headers and asked != ids.len) {
+                    ids[asked] = ev.headers.stream_id;
+                    asked += 1;
+                    try conn.sendHeaders(&wire, ev.headers.stream_id, &.{.{ .name = ":status", .value = "200" }}, false);
+                }
+                ev.deinit(gpa);
+            }
+            events.clearRetainingCapacity();
+        }
+    }
+};
+
+/// A client that takes nothing of its response before `go`.
+const IdleClient = struct {
+    context: *ProxyHandler,
+    stuck: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    got: usize = 0,
+    buf: [1024]u8 = undefined,
+    out: std.Io.Writer = undefined,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const c: *IdleClient = @alignCast(@fieldParentPtr("out", w));
+        c.stuck.store(true, .release);
+        while (!c.go.load(.acquire)) std.Thread.yield() catch {};
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| n += d.len;
+        n += data[data.len - 1].len * splat;
+        c.got += w.end + n;
+        w.end = 0;
+        return n;
+    }
+
+    fn run(c: *IdleClient) void {
+        c.out = .{ .vtable = &.{ .drain = drain }, .buffer = &c.buf };
+        var in: std.Io.Reader = .fixed("GET /long HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        var head_buf: [1024]u8 = undefined;
+        var request_body_buf: [256]u8 = undefined;
+        var response_body_buf: [1024]u8 = undefined;
+        var chunk_buf: [1024]u8 = undefined;
+        var trailer_buf: [256]u8 = undefined;
+        Server.serveStream(.{ .handler = ProxyHandler.handler, .context = c.context }, &in, &c.out, .{
+            .head = &head_buf,
+            .request_body = &request_body_buf,
+            .response_body = &response_body_buf,
+            .chunk = &chunk_buf,
+            .trailers = &trailer_buf,
+        });
+    }
+};
+
+test "proxy h2: a client that does not read its response does not hold up the others on the connection" {
+    const T = struct {
+        fn other(ph: *ProxyHandler, done: *std.atomic.Value(bool), rec: *anyerror!httptest.Recording) void {
+            rec.* = httptest.record(testing.allocator, .{ .handler = ProxyHandler.handler, .context = ph }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", .{});
+            done.store(true, .release);
+        }
+        /// False: not within 20 s.
+        fn comes(io: std.Io, flag: *std.atomic.Value(bool)) bool {
+            const until = std.Io.Clock.awake.now(io).toNanoseconds() + 20 * std.time.ns_per_s;
+            while (!flag.load(.acquire)) {
+                if (std.Io.Clock.awake.now(io).toNanoseconds() > until) return false;
+                std.Thread.yield() catch {};
+            }
+            return true;
+        }
+    };
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("h2 backend listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    var backend: GreedyH2Server = .{ .io = io, .listener = &listener };
+    const bt = try std.Thread.spawn(.{}, GreedyH2Server.run, .{&backend});
+    defer bt.join();
+    var proxy_client = Client.init(io, gpa, .{});
+    defer proxy_client.deinit();
+    var pool = h2_upstream.Pool.init(gpa, .{ .client = &proxy_client });
+    defer pool.deinit(); // closes the connection: the backend's loop ends
+    var ph = try ProxyHandler.init(.{
+        .client = &proxy_client,
+        .h2_upstream = &pool,
+        .backend = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort(), .protocol = .h2c },
+    });
+
+    var idle: IdleClient = .{ .context = &ph };
+    const it = try std.Thread.spawn(.{}, IdleClient.run, .{&idle});
+    const stuck = T.comes(io, &idle.stuck);
+    var done: std.atomic.Value(bool) = .init(false);
+    var rec: anyerror!httptest.Recording = undefined;
+    const ot = try std.Thread.spawn(.{}, T.other, .{ &ph, &done, &rec });
+    const served = T.comes(io, &done);
+    idle.go.store(true, .release);
+    it.join();
+    ot.join();
+    var other = try rec;
+    defer other.deinit();
+    try testing.expect(stuck);
+    try testing.expect(served);
+    try testing.expectEqualStrings("xx", (try other.only()).body);
+    try testing.expect(idle.got > GreedyH2Server.long);
+    try testing.expectEqual(@as(usize, 1), pool.dialCount());
+}
+
 fn plainH2Dial(ctx: ?*anyopaque, backend: h2_upstream.Backend) Client.Error!*Client.H2Session {
     const c: *Client = @ptrCast(@alignCast(ctx.?));
     return c.connectH2c(backend.host, backend.port, .{});
@@ -3431,4 +3598,35 @@ test "proxy h2: plain dot segments are forwarded resolved, as on the h1 path" {
     defer out.rec.deinit();
     try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
     try testing.expect(std.mem.find(u8, out.seenBytes(), ":path: /a/c/d?x=..\n") != null);
+}
+
+test "proxy h2: an absolute-form target goes on as path and query, `*` stays `*`" {
+    for ([_]struct { line: []const u8, path: []const u8, rewrite: ?Rewrite = null }{
+        .{ .line = "GET http://t/x", .path = "/x" },
+        .{ .line = "GET HTTPS://t/a/b?q=1&r", .path = "/a/b?q=1&r" },
+        .{ .line = "GET http://t/a/../b", .path = "/b" },
+        .{ .line = "GET http://t?q=1", .path = "/?q=1" },
+        .{ .line = "OPTIONS *", .path = "*" },
+        .{ .line = "OPTIONS http://t/", .path = "/" },
+        .{ .line = "OPTIONS http://t?q", .path = "/?q" },
+        // RFC 9112 section 3.2.4: no path and no query is the server as a whole.
+        .{ .line = "OPTIONS http://t", .path = "*" },
+        .{ .line = "GET http://t", .path = "/" },
+        // A hook that does not touch the target.
+        .{ .line = "OPTIONS *", .path = "*", .rewrite = .{ .func = dropEarlyData } },
+        .{ .line = "GET http://t/x?q", .path = "/x?q", .rewrite = .{ .func = dropEarlyData } },
+        .{ .line = "OPTIONS *", .path = "/rewritten?q=1", .rewrite = .{ .func = hookRewritePath } },
+    }) |case| {
+        errdefer std.debug.print("line {s}\n", .{case.line});
+        var wire_buf: [128]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "{s} HTTP/1.1\r\nHost: t\r\n\r\n", .{case.line});
+        var out: HopOut = .{};
+        try h2Hop(&out, .{ .wire = wire, .rewrite = case.rewrite });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+        var want_buf: [64]u8 = undefined;
+        const want = try std.mem.print(&want_buf, ":path: {s}\n", .{case.path});
+        errdefer std.debug.print("seen {s}\n", .{out.seenBytes()});
+        try testing.expect(std.mem.find(u8, out.seenBytes(), want) != null);
+    }
 }

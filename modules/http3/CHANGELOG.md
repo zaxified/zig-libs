@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED:** a handler's `ResponseWriter.sendInterim` (`103 Early Hints`, `100 Continue`) goes out ahead
+  of the response. One that is larger than the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is left out.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.mux`, which now counts a streamed body against its
+  declared `content-length` as well. The requests of `http.mux_scenarios` have more of them with a length that is wrong,
+  and run over HTTP/1.1 too.
+- **2026-12-25** — **BEHAVIOURAL (fix):** a request whose head does not come within `head_timeout` is reset with
+  H3_REQUEST_REJECTED, not H3_REQUEST_CANCELLED: no application has seen it, and the client may send it again
+  (RFC 9114 section 4.1.1).
 - **2026-12-23** — **BUG FIX:** a client was told the end of a request twice, as `reset` or `end` and then as
   `failed`, when a GOAWAY that did not take the request came behind that end while the request was still being sent.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the server that wait for a thread give up after

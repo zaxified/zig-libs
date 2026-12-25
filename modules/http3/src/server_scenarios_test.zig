@@ -15,17 +15,6 @@ const Field = harness.Field;
 const F = http.hpack.Field;
 const Rig = harness.Rig;
 
-/// Where this server differs from what the scenario has for HTTP/3.
-fn want(sc: scenarios.Scenario) []const u8 {
-    const strict = [_][]const u8{
-        // RFC 9114 section 4.3: malformed, and the session looks before the core does. HTTP/2 here
-        // drops such a field.
-        "a trailer that is no trailer is dropped",
-    };
-    for (strict) |name| if (std.mem.eql(u8, sc.name, name)) return "reset malformed";
-    return sc.want_h3 orelse sc.want;
-}
-
 fn toFields(arena: std.mem.Allocator, fields: []const F) ![]Field {
     const out = try arena.alloc(Field, fields.len);
     for (fields, out) |f, *o| o.* = .{ .name = f.name, .value = f.value };
@@ -96,8 +85,11 @@ fn over(comptime T: type, arena: std.mem.Allocator, sc: scenarios.Scenario, prob
     // Also of a request that never ends nothing is kept once it is answered.
     if (!sc.open) try r.empty();
     const x = r.seen(id);
+    const heads = x.fields.items[0..x.head_len];
+    const final = std.mem.findLast(u8, heads, ":status: ") orelse 0;
     return (scenarios.Answer{
-        .head = try fromLines(arena, x.fields.items[0..x.head_len]),
+        .interim = try fromLines(arena, heads[0..final]),
+        .head = try fromLines(arena, heads[final..]),
         // How much came before a reset is a matter of timing.
         .body = if (x.reset == null) x.body.items else "",
         .trailers = try fromLines(arena, x.fields.items[x.head_len..]),
@@ -120,7 +112,7 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
     const arena = arena_state.allocator();
     inline for (harness.both) |T| for (scenarios.scenarios) |sc| for ([_]?std.Io{ null, testing.io }) |io| {
         errdefer std.debug.print("scenario: {s}, parking {}, {s}\n", .{ sc.name, io != null, @typeName(T) });
-        const expected = want(sc);
+        const expected = sc.want_h3 orelse sc.want;
         const malformed = std.mem.eql(u8, expected, "reset malformed");
         var probe: scenarios.Probe = .{};
         const got = try over(T, arena, sc, &probe, io, malformed);
@@ -134,7 +126,7 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
         const leaves = sc.handler == &scenarios.handlers.leavesOpen;
         const other = try scenarios.overH2(arena, sc, &probe_h2, if (leaves) null else io, !leaves);
         if (sc.want_h3 == null and !malformed and cut == null) try testing.expectEqualStrings(withoutStop(sc, expected, other), withoutStop(sc, expected, got));
-        if (malformed) continue;
+        if (malformed or sc.hookVaries()) continue;
         try testing.expectEqual(probe_h2.errors.load(.monotonic), probe.errors.load(.monotonic));
         try testing.expectEqual(probe_h2.status.load(.monotonic), probe.status.load(.monotonic));
     };

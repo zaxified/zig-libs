@@ -174,6 +174,16 @@ pub const Options = struct {
     /// buffer until OOM. null = unlimited. `readBody` streams and is not
     /// subject to it.
     max_response_body_bytes: ?u64 = 64 << 20,
+    /// Octets of response bodies the server may have on the way to us, or that
+    /// wait here to be read, on all streams together: the connection's receive
+    /// window (§6.9.1), announced right behind SETTINGS. The protocol starts it
+    /// at 65 535 and cannot make it smaller, so a lower value means that.
+    ///
+    /// One stream is held to `settings.initial_window_size` whatever this says,
+    /// so what a session keeps unread is at most that for each open request.
+    /// With 65 535 it is as much for all of them, and one response nobody reads
+    /// can hold up every other one on the connection. Go's transport has 1 GiB.
+    connection_window: u32 = 1 << 30,
 };
 
 /// The request *head* — everything `openStream` needs. `RequestOptions`
@@ -315,6 +325,22 @@ const Pending = struct {
         return p.body.items[p.read_pos..];
     }
 
+    /// Forget the octets before `read_pos`, once they are at least half of the
+    /// buffer: what moves is then never longer than what was read. Waiting for
+    /// the reader to catch up is not enough, it may never do.
+    fn reclaim(p: *Pending) void {
+        const rest = p.body.items.len - p.read_pos;
+        if (p.read_pos < rest) return;
+        p.dropRead();
+    }
+
+    fn dropRead(p: *Pending) void {
+        const rest = p.unread().len;
+        std.mem.copyForwards(u8, p.body.items[0..rest], p.unread());
+        p.body.shrinkRetainingCapacity(rest);
+        p.read_pos = 0;
+    }
+
     fn deinit(p: *Pending, gpa: Allocator) void {
         if (p.headers) |*hl| hl.deinit(gpa);
         if (p.trailers) |*hl| hl.deinit(gpa);
@@ -445,6 +471,8 @@ pub const Session = struct {
         };
         errdefer s.deinit();
         try s.conn.sendPreface(&s.wire);
+        const more = @min(options.connection_window, h2.max_window_size) -| h2.default_initial_window_size;
+        if (more != 0) s.conn.sendWindowUpdate(&s.wire, 0, @intCast(more)) catch return error.OutOfMemory;
         s.flushWire() catch return error.WriteFailed;
         return s;
     }
@@ -714,13 +742,13 @@ pub const Session = struct {
     /// makes "credit outstanding" mean "buffer space actually free", which
     /// is the property §5.2 exists to give.
     ///
-    /// The price is that a caller who stops reading eventually stalls the
-    /// shared connection window and with it the other streams (§6.9
-    /// head-of-line blocking). That is not a bug to be engineered away by
-    /// granting the connection window early — early grants would only move
-    /// the unbounded growth from one window to the other. It is the
-    /// peer-visible consequence of not reading, which is what backpressure
-    /// is.
+    /// A caller who stops reading shuts the window of this stream and no other:
+    /// the connection's window is larger (`Options.connection_window`), and the
+    /// streams' own windows bound what is held, one window for each open
+    /// request. Until 2026-12-25 the connection's window was no larger than one
+    /// stream's, so that one response left unread stopped all of them; a larger
+    /// one is no early credit, since it promises nothing a stream's window does
+    /// not hold back.
     ///
     /// Two corollaries this implementation honours: octets we *discard*
     /// (data for a reset or already-released stream) are credited back
@@ -756,12 +784,7 @@ pub const Session = struct {
         const n = @min(buf.len, src.len);
         @memcpy(buf[0..n], src[0..n]);
         p.read_pos += n;
-        // Fully drained: reclaim the buffer instead of letting a long
-        // download accumulate behind the cursor.
-        if (p.read_pos == p.body.items.len) {
-            p.body.clearRetainingCapacity();
-            p.read_pos = 0;
-        }
+        p.reclaim();
         s.grantConsumed(sid, n);
         return n;
     }
@@ -835,6 +858,7 @@ pub const Session = struct {
     pub fn awaitResponseCapped(s: *Session, stream_id: u31, max_body: ?u64) Error!Response {
         const head = try s.awaitHead(stream_id);
         const status = head.status;
+        s.streams.getPtr(stream_id).?.dropRead(); // `readBody` had that
         // Consume in place: the per-stream buffer *is* the accumulator, so
         // this costs no copy — only the read cursor advances, which is what
         // grants the window credit back.
@@ -901,6 +925,10 @@ pub const Session = struct {
         var seen: u32 = 0;
         while (true) {
             const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
+            if (p.malformed) { // its trailer section
+                s.dropStream(sid);
+                return error.MalformedResponse;
+            }
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -1082,24 +1110,20 @@ pub const Session = struct {
                             // see them raw either. Same recovery as a
                             // refused push: RST_STREAM, later DATA discarded.
                             hd.headers.deinit(s.gpa);
-                            p.malformed = true;
-                            p.rst = .protocol_error;
-                            s.conn.sendRstStream(&s.wire, hd.stream_id, .protocol_error) catch {};
+                            s.refuseResponse(p, hd.stream_id);
                         } else {
                             p.headers = hd.headers; // ownership moves
                         }
                     } else if (p.trailers == null and hd.end_stream and !containsPseudoHeader(hd.headers) and fieldsValid(hd.headers)) {
-                        // The trailer section (§8.1). A trailer block that
-                        // carries pseudo-header fields is malformed by the
-                        // same section, and a `:status` arriving after the
-                        // real one is a response-override primitive — such
-                        // a block is dropped rather than surfaced. So is one
-                        // without END_STREAM: trailers end the stream (§8.1;
-                        // the server-side check in `h2` is role-bound because
-                        // a client's response may carry 1xx heads first).
-                        p.trailers = hd.headers; // ownership moves
+                        p.trailers = hd.headers; // the trailer section (§8.1); ownership moves
                     } else {
-                        hd.headers.deinit(s.gpa); // malformed or a third block
+                        // Pseudo-header fields (a second `:status` would override
+                        // the one the caller acts on), an invalid field, or a
+                        // block that does not end the stream: malformed as the
+                        // head would be (§8.1, §8.1.1). `h2` checks the last only
+                        // for a server, because 1xx heads may come first here.
+                        hd.headers.deinit(s.gpa);
+                        s.refuseResponse(p, hd.stream_id);
                     }
                     if (hd.end_stream and !p.malformed) p.end = true;
                 },
@@ -1151,6 +1175,15 @@ pub const Session = struct {
                 else => {},
             }
         }
+    }
+
+    /// The response on `sid` is malformed (§8.1.1): a stream error. Whoever
+    /// waits for it gets `error.MalformedResponse`; what still comes for it is
+    /// discarded.
+    fn refuseResponse(s: *Session, p: *Pending, sid: u31) void {
+        p.malformed = true;
+        p.rst = .protocol_error;
+        s.conn.sendRstStream(&s.wire, sid, .protocol_error) catch {};
     }
 
     /// Latch a connection-scoped failure; every later call repeats it.
@@ -1756,84 +1789,106 @@ test "h2 client: readBody on a stream whose head was invalid is MalformedRespons
     try testing.expectError(error.MalformedResponse, s.readBody(sid, &rbuf));
 }
 
-test "h2 client: a trailer block with an invalid field is dropped like one with a pseudo-header; a valid one is kept" {
+test "h2 client: a trailer section that is malformed fails the response (§8.1.1)" {
     const gpa = testing.allocator;
-    const cases = [_]struct { field: hpack.Field, kept: bool }{
-        .{ .field = .{ .name = "X-Upper", .value = "v" }, .kept = false },
-        .{ .field = .{ .name = "x-checksum", .value = "a\nb" }, .kept = false },
-        .{ .field = .{ .name = "x-checksum", .value = "deadbeef" }, .kept = true },
+    const cases = [_]struct { fields: []const hpack.Field, end: bool = true, ok: bool = false }{
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "deadbeef" }}, .ok = true },
+        .{ .fields = &.{.{ .name = "X-Upper", .value = "v" }} },
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "a\nb" }} },
+        // A second `:status`, the override this guard is for.
+        .{ .fields = &.{ .{ .name = ":status", .value = "500" }, .{ .name = "x-checksum", .value = "deadbeef" } } },
+        // An interim head behind the final one, and trailers that do not end the stream.
+        .{ .fields = &.{.{ .name = ":status", .value = "103" }}, .end = false },
+        .{ .fields = &.{.{ .name = "x-checksum", .value = "deadbeef" }}, .end = false },
     };
-    for (cases) |c| {
+    for (cases, 0..) |c, i| for ([_]enum { collect, read, head_first }{ .collect, .read, .head_first }) |how| {
+        errdefer std.debug.print("case {d}, {t}\n", .{ i, how });
         var in: Reader = .fixed("");
         var out_buf: [8192]u8 = undefined;
         var out: Writer = .fixed(&out_buf);
         var s: Session = try .init(gpa, &in, &out, .{});
         defer s.deinit();
-        const sid = try s.request(.get, "/t", .{ .authority = "t" });
-        var srv: ScriptedServer = try .init(out.buffered());
-        defer srv.deinit();
+        // Its request is still being sent, so the stream is open and can be reset.
+        const sid = try s.openStream(.post, "/t", .{ .authority = "t" });
+        const other = try s.request(.get, "/o", .{ .authority = "t" });
+        var peer: Peer = try .init(&out);
+        defer peer.deinit();
+        const srv = &peer.srv;
         try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
         try srv.conn.sendData(&srv.wire, sid, "hello", false);
-        try srv.conn.sendHeaders(&srv.wire, sid, &.{c.field}, true);
-        in = .fixed(srv.wire.items);
-        var res = try s.awaitResponse(sid);
+        var rbuf: [16]u8 = undefined;
+        if (how != .collect) {
+            try peer.toClient(&in);
+            try testing.expectEqual(@as(u16, 200), (try s.awaitHead(sid)).status);
+            if (how == .read) try testing.expectEqualStrings("hello", rbuf[0..try s.readBody(sid, &rbuf)]);
+        }
+        try srv.conn.sendHeaders(&srv.wire, sid, c.fields, c.end);
+        if (!c.end) try srv.conn.sendData(&srv.wire, sid, "more", true);
+        try srv.conn.sendHeaders(&srv.wire, other, &ok_fields, false);
+        try srv.conn.sendData(&srv.wire, other, "fine", true);
+        try peer.toClient(&in);
+        if (c.ok) {
+            if (how == .read) {
+                try testing.expectEqual(@as(usize, 0), try s.readBody(sid, &rbuf));
+                try testing.expect(s.trailers(sid) != null);
+                s.release(sid);
+            } else {
+                var res = try s.awaitResponse(sid);
+                defer res.deinit(gpa);
+                try testing.expectEqualStrings("hello", res.body);
+                try testing.expectEqualStrings("deadbeef", res.trailer("x-checksum").?);
+            }
+        } else {
+            if (how == .read)
+                try testing.expectError(error.MalformedResponse, s.readBody(sid, &rbuf))
+            else
+                try testing.expectError(error.MalformedResponse, s.awaitResponse(sid));
+            try testing.expectError(error.UnknownStream, s.readBody(sid, &rbuf));
+        }
+        var res = try s.awaitResponse(other);
         defer res.deinit(gpa);
-        try testing.expectEqualStrings("hello", res.body);
-        try testing.expectEqual(c.kept, res.trailers != null);
+        try testing.expectEqualStrings("fine", res.body);
+        try peer.fromClient(&out);
+        if (!c.ok) try testing.expect(peer.sawReset(sid, .protocol_error));
+        // Whatever was read, dropped or came late: the window is whole.
+        try testing.expectEqual(@as(i64, (Options{}).connection_window), srv.conn.conn_send_window);
+    };
+}
+
+test "h2 client: a download goes on beside a response nobody reads that holds the rest of the window" {
+    const gpa = testing.allocator;
+    const w: usize = h2.default_initial_window_size;
+    const mine = 20_000; // the server's threshold for a WINDOW_UPDATE is above that
+    var in: Reader = .fixed("");
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{ .connection_window = 0 }); // 65 535, no more than a stream
+    defer s.deinit();
+    const idle = try s.request(.get, "/idle", .{ .authority = "t" });
+    const sid = try s.request(.get, "/big", .{ .authority = "t" });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    const conn = &peer.srv.conn;
+    const filler: [w]u8 = @splat('x');
+    try conn.sendHeaders(&peer.srv.wire, sid, &ok_fields, false);
+    try conn.sendData(&peer.srv.wire, sid, filler[0..mine], false);
+    try peer.toClient(&in);
+    var rbuf: [mine]u8 = undefined;
+    var got: usize = 0;
+    while (got < mine) got += try s.readBody(sid, &rbuf);
+    // Now the other one takes all but what was read, and stays unread.
+    try conn.sendHeaders(&peer.srv.wire, idle, &ok_fields, false);
+    try conn.sendData(&peer.srv.wire, idle, filler[0 .. w - mine], false);
+    for (0..10) |round| {
+        try peer.fromClient(&out);
+        try testing.expectEqual(@as(i64, mine), conn.conn_send_window);
+        try conn.sendData(&peer.srv.wire, sid, filler[0..mine], round == 9);
+        try peer.toClient(&in);
+        got = 0;
+        while (got < mine) got += try s.readBody(sid, &rbuf);
     }
-}
-
-test "h2 client: a trailer block carrying pseudo-headers is dropped (§8.1)" {
-    const gpa = testing.allocator;
-    var in: Reader = .fixed("");
-    var out_buf: [8192]u8 = undefined;
-    var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
-    defer s.deinit();
-
-    const sid = try s.request(.get, "/t", .{ .authority = "t" });
-    var srv: ScriptedServer = try .init(out.buffered());
-    defer srv.deinit();
-    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
-    try srv.conn.sendData(&srv.wire, sid, "hello", false);
-    // A second `:status` after the real one — the override this guard is for.
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{
-        .{ .name = ":status", .value = "500" },
-        .{ .name = "x-checksum", .value = "deadbeef" },
-    }, true);
-    in = .fixed(srv.wire.items);
-
-    var res = try s.awaitResponse(sid);
-    defer res.deinit(gpa);
-    // The real status stands and the whole malformed block is gone.
-    try testing.expectEqual(@as(u16, 200), res.status);
-    try testing.expect(res.trailers == null);
-    try testing.expectEqualStrings("hello", res.body);
-}
-
-test "h2 client: a second HEADERS without END_STREAM is not taken as trailers (§8.1, 2026-11-07)" {
-    const gpa = testing.allocator;
-    var in: Reader = .fixed("");
-    var out_buf: [8192]u8 = undefined;
-    var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
-    defer s.deinit();
-
-    const sid = try s.request(.get, "/t", .{ .authority = "t" });
-    var srv: ScriptedServer = try .init(out.buffered());
-    defer srv.deinit();
-    try srv.conn.sendHeaders(&srv.wire, sid, &ok_fields, false);
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = "x-early", .value = "1" }}, false);
-    try srv.conn.sendData(&srv.wire, sid, "hello", false);
-    try srv.conn.sendHeaders(&srv.wire, sid, &.{.{ .name = "x-checksum", .value = "abc" }}, true);
-    in = .fixed(srv.wire.items);
-
-    var res = try s.awaitResponse(sid);
-    defer res.deinit(gpa);
-    try testing.expectEqual(@as(u16, 200), res.status);
-    try testing.expect(res.trailer("x-early") == null);
-    try testing.expectEqualStrings("abc", res.trailer("x-checksum").?);
-    try testing.expectEqualStrings("hello", res.body);
+    try testing.expectEqual(@as(usize, 0), try s.readBody(sid, &rbuf));
+    try testing.expectEqual(w - mine, s.unreadLen(idle));
 }
 
 test "h2 client: server RST_STREAM fails that request; other streams continue (offline)" {
@@ -1940,7 +1995,7 @@ test "h2 client: response spanning many DATA frames replenishes flow control (of
     // Every received octet was granted back: the connection receive window
     // is back at its initial value (§6.9 reconciliation).
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (Options{}).connection_window),
         s.conn.conn_recv_window,
     );
     // …and the staged WINDOW_UPDATEs landed in the transport.
@@ -2245,7 +2300,7 @@ test "h2 client: WINDOW_UPDATE is owed on consumption, not on arrival (§5.2/§6
     var in: Reader = .fixed("");
     var out_buf: [16384]u8 = undefined;
     var out: Writer = .fixed(&out_buf);
-    var s: Session = try .init(gpa, &in, &out, .{});
+    var s: Session = try .init(gpa, &in, &out, .{ .connection_window = 0 }); // 65 535, no more than a stream
     defer s.deinit();
 
     const sid = try s.request(.get, "/big", .{ .authority = "t" });
@@ -2307,6 +2362,155 @@ test "h2 client: WINDOW_UPDATE is owed on consumption, not on arrival (§5.2/§6
     }
     try testing.expectEqual(w + rbuf.len, total);
     s.release(sid);
+}
+
+test "h2 client: the connection's window goes out in one write with SETTINGS" {
+    const Sink = struct {
+        writes: u32 = 0,
+        got: [128]u8 = undefined,
+        len: usize = 0,
+        w: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+        fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const k: *@This() = @alignCast(@fieldParentPtr("w", w));
+            std.debug.assert(data.len == 1 and splat == 1);
+            k.writes += 1;
+            @memcpy(k.got[k.len..][0..data[0].len], data[0]);
+            k.len += data[0].len;
+            return data[0].len;
+        }
+    };
+    const gpa = testing.allocator;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(gpa);
+    try plain.appendSlice(gpa, h2.preface);
+    try h2.encodeSettings(gpa, &plain, (Options{}).settings);
+    for ([_]struct { u32, u32 }{
+        .{ (Options{}).connection_window, (1 << 30) - 65_535 },
+        .{ 0, 0 },
+        .{ 65_535, 0 },
+        .{ 65_536, 1 },
+        .{ std.math.maxInt(u32), (1 << 31) - 1 - 65_535 },
+    }) |c| {
+        var in: Reader = .fixed("");
+        var sink: Sink = .{};
+        var s: Session = try .init(gpa, &in, &sink.w, .{ .connection_window = c[0] });
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 1), sink.writes);
+        const got = sink.got[0..sink.len];
+        try testing.expect(std.mem.startsWith(u8, got, plain.items));
+        const rest = got[plain.items.len..];
+        try testing.expectEqual(@as(usize, if (c[1] == 0) 0 else 13), rest.len);
+        if (c[1] == 0) continue;
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 4, 8, 0, 0, 0, 0, 0 }, rest[0..9]);
+        try testing.expectEqual(c[1], std.mem.readInt(u32, rest[9..13], .big));
+    }
+}
+
+test "h2 client: what is kept unread is one window for each request, whatever the server sends" {
+    const gpa = testing.allocator;
+    const w = h2.default_initial_window_size;
+    const n = 6;
+    var in: Reader = .fixed("");
+    var out_buf: [16384]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{});
+    defer s.deinit();
+    var ids: [n]u31 = undefined;
+    for (&ids) |*id| id.* = try s.request(.get, "/", .{ .authority = "t" });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    const conn = &peer.srv.conn;
+    const wire = &peer.srv.wire;
+    const filler: [w]u8 = @splat('x');
+    // Each stream to the end of its window: 200 octets of padding a frame in the first two.
+    for (ids, 0..) |id, i| {
+        try conn.sendHeaders(wire, id, &ok_fields, false);
+        if (i > 1) {
+            try conn.sendData(wire, id, &filler, false);
+            continue;
+        }
+        const st = conn.streams.getPtr(id).?;
+        while (st.send_window != 0) {
+            const len: usize = @intCast(@min(1000, st.send_window));
+            const pad: u8 = if (len > 201) 200 else 0;
+            try h2.encodeData(gpa, wire, id, filler[0 .. len - if (pad == 0) 0 else @as(usize, pad) + 1], .{ .pad = if (pad == 0) null else pad });
+            st.send_window -= @intCast(len);
+            conn.conn_send_window -= @intCast(len);
+        }
+    }
+    try peer.toClient(&in);
+    _ = try s.awaitHead(ids[n - 1]);
+    var held: usize = 0;
+    for (ids) |id| {
+        try testing.expect(s.unreadLen(id) <= w);
+        held += s.unreadLen(id);
+    }
+    try testing.expect(held <= n * @as(usize, w));
+    try testing.expectEqual((n - 2) * @as(usize, w), held - s.unreadLen(ids[0]) - s.unreadLen(ids[1]));
+    // Padding is consumed where it stands: what the two do not hold, they were given back.
+    try peer.fromClient(&out);
+    // Two are canceled. What comes for them, and for one released, is kept nowhere.
+    s.cancel(ids[2], .cancel);
+    s.cancel(ids[3], .cancel);
+    s.release(ids[4]);
+    for (0..40) |_| for (ids[2..5]) |id| {
+        try h2.encodeData(gpa, wire, id, filler[0..16_384], .{});
+        conn.conn_send_window -= 16_384;
+    };
+    try h2.encodePing(gpa, wire, @splat(0), false);
+    try peer.toClient(&in);
+    try s.pump();
+    for (ids[2..5]) |id| try testing.expectEqual(@as(usize, 0), s.unreadLen(id));
+    try testing.expectEqual(@as(usize, 3), s.streams.count());
+    try peer.fromClient(&out);
+    // Once the rest is dropped as well, the connection's window is whole.
+    for ([_]usize{ 0, 1, 5 }) |i| s.cancel(ids[i], .cancel);
+    try peer.fromClient(&out);
+    try testing.expectEqual(s.conn.conn_recv_window + s.conn.conn_pad_owed, @as(i64, (Options{}).connection_window));
+    try testing.expectEqual(s.conn.conn_recv_window, conn.conn_send_window);
+}
+
+test "h2 client: a reader that never catches up does not make the buffer grow with the body" {
+    const gpa = testing.allocator;
+    const w = h2.default_initial_window_size;
+    var in: Reader = .fixed("");
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var s: Session = try .init(gpa, &in, &out.writer, .{});
+    defer s.deinit();
+    const sid = try s.request(.get, "/big", .{ .authority = "t" });
+    var peer: Peer = try .init(&out.writer);
+    defer peer.deinit();
+    var pattern: [w + 251]u8 = undefined;
+    for (&pattern, 0..) |*b, i| b.* = @intCast(i % 251);
+    try peer.srv.conn.sendHeaders(&peer.srv.wire, sid, &ok_fields, false);
+    try peer.srv.conn.sendData(&peer.srv.wire, sid, pattern[0..w], false);
+    try peer.toClient(&in);
+    var sent: usize = w;
+    var read: usize = 0;
+    var most: usize = 0;
+    var rbuf: [5000]u8 = undefined;
+    for (0..200) |_| {
+        const n = try s.readBody(sid, &rbuf);
+        try testing.expectEqualSlices(u8, pattern[read % 251 ..][0..n], rbuf[0..n]);
+        read += n;
+        most = @max(most, s.streams.getPtr(sid).?.body.items.len);
+        // The server fills the window up again before the next read.
+        try peer.fromClient(&out.writer);
+        try peer.srv.conn.sendData(&peer.srv.wire, sid, pattern[sent % 251 ..][0..n], false);
+        sent += n;
+        try peer.toClient(&in);
+        try s.pump();
+    }
+    try testing.expect(most <= 3 * @as(usize, w));
+    // Collecting what is left gives that, not what was read before.
+    try peer.srv.conn.sendData(&peer.srv.wire, sid, "", true);
+    try peer.toClient(&in);
+    var res = try s.awaitResponse(sid);
+    defer res.deinit(gpa);
+    try testing.expectEqual(sent - read, res.body.len);
+    try testing.expectEqualSlices(u8, pattern[read % 251 ..][0..1000], res.body[0..1000]);
 }
 
 test "h2 client: a peer that shuts the send window mid-body, then reopens it (offline)" {
@@ -2460,7 +2664,7 @@ test "h2 client: cancel resets the stream and returns the unread octets' credit 
     // window permanently and the connection eventually stalls for good. All
     // 4 KiB are accounted for — 1 KiB by consumption, 3 KiB by the drop —
     // so the peer's connection window is whole again.
-    const w: i64 = h2.default_initial_window_size;
+    const w: i64 = (Options{}).connection_window;
     try testing.expectEqual(w, peer.srv.conn.conn_send_window);
     // Not on the stream window: only what the caller actually READ was ever
     // granted there — the 3 KiB it walked away from were credited back on
@@ -2509,7 +2713,7 @@ test "h2 client: DATA for a stream we no longer hold is credited immediately (of
     // Every octet the peer sent is back in its connection window.
     try peer.fromClient(&out);
     try testing.expectEqual(
-        @as(i64, h2.default_initial_window_size),
+        @as(i64, (Options{}).connection_window),
         peer.srv.conn.conn_send_window,
     );
 }

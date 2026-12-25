@@ -60,12 +60,12 @@
 //! *Request bodies* are buffered until END_STREAM by default and stream
 //! per-route on opt-in (`Options.stream_request`). The default is not
 //! laziness: the two answers this server gives *before* a handler runs —
-//! 413 over `max_body_bytes`, 400 for a `content-length` disagreeing with
+//! 413 over `max_body_bytes`, a reset for a `content-length` disagreeing with
 //! the DATA total (§8.1.1) — both need the whole body, and h1 has the same
 //! answers only because it knows the length up front. Opting in trades them
 //! for h1's actual behavior (the handler starts at HEADERS and reads DATA as
-//! it lands; both checks survive as read failures) on the routes that want
-//! it. `StreamBody` implements it; `Session.onData` documents why the
+//! it lands; the cap is then a failed read, the length still a reset) on the
+//! routes that want it. `StreamBody` implements it; `Session.onData` documents why the
 //! §6.9 window credit is returned on ARRIVAL for buffered bodies and on
 //! CONSUMPTION for streaming ones, and why either policy on the other
 //! surface is a bug.
@@ -423,6 +423,25 @@ pub const Limits = struct {
     /// empty DATA/unknown) before GOAWAY(ENHANCE_YOUR_CALM); any new
     /// request stream or productive DATA resets it.
     max_unproductive_frames: u32 = 1024,
+    /// How long a request whose body the server collects may bring no octet of
+    /// it and not its end, waiting trailers included. Then its stream is reset
+    /// (CANCEL). The clock of `http3`'s `Limits.body_timeout`: a body that a
+    /// handler reads waits by the dispatcher's rules (`stall_timeout_ms`, or
+    /// the embedder's cancelation) instead. 0: for ever. In nanoseconds.
+    ///
+    /// This one and `unread_timeout` are looked at when the connection brings
+    /// something. One that brings nothing at all is ended by the read timeout
+    /// of its transport (`Server.Options.read_timeout_ms`), not by them.
+    body_timeout: u64 = 60 * std.time.ns_per_s,
+    /// How long a handler that reads its body may take none of it, or a
+    /// request may wait for a handler, while octets of it are unread and the
+    /// connection's receive window is shut: nothing with a body comes in then,
+    /// on any stream. The first is reset with CANCEL and its octets given back
+    /// to the window, the second with REFUSED_STREAM and may be sent again.
+    /// While the window is open a handler may leave octets unread for as long
+    /// as it likes. As `http3`'s `Options.unread_timeout`. 0: for ever. In
+    /// nanoseconds.
+    unread_timeout: u64 = 60 * std.time.ns_per_s,
 };
 
 /// Serve HTTP/2 requests from `in`, responding on `out`, until the peer
@@ -635,6 +654,8 @@ const Session = struct {
     /// Connection-level credit returned by the handlers/discards but not yet
     /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
     conn_unsent: usize = 0,
+    /// How often the connection's receive window was opened.
+    opened: u32 = 0,
     /// Request streams in flight, in arrival order (served in that order).
     ///
     /// A job STAYS here while its handler runs — the streaming surfaces need
@@ -957,6 +978,7 @@ const Session = struct {
             const res = s.conn.recv(chunk, &s.wire, &s.events);
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents();
+            s.clocks();
             s.flushWire() catch return error.Closed;
             if (res) |_| {
                 return;
@@ -1002,14 +1024,16 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            core.takeTrailers(s, job, &hd.headers);
-            if (hd.end_stream) job.complete = true;
+            if (!core.takeTrailers(s, job, &hd.headers) or (hd.end_stream and !core.takeEnd(job)))
+                s.malformed(hd.stream_id);
             return;
         }
         if (s.openResponse(hd.stream_id)) |open| {
-            // Trailers nobody waits for any more.
+            // Trailers nobody waits for any more, but the request has to be
+            // well-formed to its end.
+            const ok = mux.trailerBlockIsValid(hd.headers);
             hd.headers.deinit(s.gpa);
-            if (hd.end_stream) _ = s.restCounted(open, 0, true);
+            if (!ok) s.resetOpen(open) else if (hd.end_stream) _ = s.restCounted(open, 0, true);
             return;
         }
         // After our GOAWAY, a stream above its last-stream-id is one we said
@@ -1085,12 +1109,24 @@ const Session = struct {
             return;
         };
         job.owed += d.data.len;
-        if (d.end_stream) job.complete = true;
+        job.pieces +%= @intFromBool(d.data.len != 0);
+        const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
+        if (!whole) return s.malformed(d.stream_id);
         // Streaming is consumption-driven: `StreamBody` returns this credit when
         // the handler actually takes the octets. Buffered is arrival-driven
         // (see above). Padding octets are the layer's own business.
-        if (!job.streaming) s.credit(d.stream_id, d.data.len);
-        core.takeBody(s, job, d.data);
+        // While nobody reads them the octets still shrink the connection's
+        // window, and what others gave back and was too little to tell then may
+        // be all the room there is now.
+        if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
+    }
+
+    /// The request breaks the rules after its head: a stream error (§8.1.1). A
+    /// handler at the body sees its read fail, never an end the request did not
+    /// have.
+    fn malformed(s: *Session, id: u31) void {
+        _ = s.abort(id, .malformed);
+        core.dropJob(s, id);
     }
 
     fn openResponse(s: *Session, id: u31) ?*OpenResponse {
@@ -1112,20 +1148,25 @@ const Session = struct {
         return s.grantRest(open);
     }
 
-    /// Holds what still comes to the declared length, as `StreamBody` does for a
-    /// handler (§8.1.1). False: the stream was reset for it, `open` is gone.
+    /// Holds what still comes to the declared length, as `mux` does while a
+    /// handler reads (§8.1.1). False: the stream was reset for it, `open` is gone.
     fn restCounted(s: *Session, open: *OpenResponse, n: usize, end: bool) bool {
         if (end) open.incomplete = false;
         const left = open.remaining orelse return true;
         if (n > left or (end and n != left)) {
-            const id = open.id;
-            s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
-            s.stageWire() catch {};
-            s.detachedReset(id);
+            s.resetOpen(open);
             return false;
         }
         open.remaining = left - n;
         return true;
+    }
+
+    /// The request of a response left open is malformed. `open` is gone.
+    fn resetOpen(s: *Session, open: *OpenResponse) void {
+        const id = open.id;
+        s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
+        s.stageWire() catch {};
+        s.detachedReset(id);
     }
 
     fn grantRest(s: *Session, open: *OpenResponse) bool {
@@ -1171,10 +1212,16 @@ const Session = struct {
     fn creditConn(s: *Session, n: usize) bool {
         if (n == 0) return false;
         s.conn_unsent += n;
+        return s.offerConn();
+    }
+
+    /// Stage what the connection is owed back, if it is worth a frame by now.
+    fn offerConn(s: *Session) bool {
         if (!shouldSendCredit(s.conn_unsent, h2.default_initial_window_size, s.conn.conn_recv_window))
             return false;
         s.grant(0, s.conn_unsent);
         s.conn_unsent = 0;
+        s.opened +%= 1;
         return true;
     }
 
@@ -1244,6 +1291,57 @@ const Session = struct {
         return false;
     }
 
+    /// What time brings about (`Limits.body_timeout`, `unread_timeout`), after
+    /// each batch of the peer's. **Caller holds the lock.**
+    fn clocks(s: *Session) void {
+        var now: ?u64 = null;
+        var i: usize = 0;
+        while (i < s.jobs.count()) {
+            const job = &s.jobs.values()[i];
+            const clock = s.clockOf(job) orelse {
+                job.since = null;
+                i += 1;
+                continue;
+            };
+            const t = now orelse @as(u64, @intCast(std.Io.Clock.awake.now(s.gate.io orelse Gate.futexIo()).nanoseconds));
+            now = t;
+            if (job.since == null or job.mark != clock.mark) {
+                job.since = t;
+                job.mark = clock.mark;
+            }
+            if (t - job.since.? < clock.limit) {
+                i += 1;
+                continue;
+            }
+            // Either way this one has no clock any more, or is gone: `i` stays.
+            const id: u31 = @intCast(job.id);
+            if (job.streaming and !job.dispatched) {
+                s.refuse(id); // no handler has seen it: it may be sent again
+                continue;
+            }
+            _ = s.abort(id, .canceled);
+            core.dropJob(s, id);
+            // The handler may stay stuck elsewhere. The others get the window
+            // now, and it can take nothing of its octets any more.
+            if (s.jobs.getPtr(id)) |left| s.credit(id, left.owed);
+        }
+    }
+
+    const Clock = struct { limit: u64, mark: u32 };
+
+    /// The clock `job` is under: how long it may run, and a number that is
+    /// another one as soon as it starts again.
+    fn clockOf(s: *const Session, job: *const Job) ?Clock {
+        const l = &s.opts.limits;
+        if (job.rst or job.over_cap) return null;
+        if (!job.streaming) {
+            if (job.complete or l.body_timeout == 0) return null;
+            return .{ .limit = l.body_timeout, .mark = job.pieces };
+        }
+        if (job.owed == 0 or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
+        return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
+    }
+
     // ── the response side: one engine, streaming ────────────────────────────────
 
     // ── the request side: the incremental body ──────────────────────────────────
@@ -1261,6 +1359,14 @@ const Session = struct {
         };
         s.stageWire() catch return .closed;
         return .ok;
+    }
+
+    /// An interim head. The handler goes on working behind it, on this very task
+    /// without a dispatcher, so it does not wait for company.
+    pub fn sendInterim(s: *Session, id: u31, fields: []const hpack.Field) Sent {
+        const sent = s.sendFields(id, fields, false);
+        if (sent == .ok) s.flushWire() catch return .closed;
+        return sent;
     }
 
     /// Body octets, as many as both windows allow (the layer splits frames per
@@ -3314,62 +3420,40 @@ test "h2: incoming request trailers reach the handler (§8.1 read side)" {
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
-test "h2: a request trailer block with pseudo-headers is dropped, not surfaced" {
-    // §8.1 forbids pseudo-headers in a trailer section, and a late
-    // `:path`/`:method` would be a routing-override primitive — the whole
-    // block is refused rather than filtered field by field.
+test "h2: a request trailer section that breaks the rules makes the request malformed (§8.1, §8.2)" {
+    // Pseudo-header fields have no place in it, and a late `:path` would be a
+    // routing override; the fields are re-serialized into `Request.trailer`'s
+    // CRLF form, so a CR/LF in a value is an injection. The handler never sees
+    // such a request, and the connection goes on.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
     try peer.conn.sendPreface(&peer.wire);
-    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid, &.{
-        .{ .name = "x-checksum", .value = "deadbeef" },
+    const bad = [_]hpack.Field{
         .{ .name = ":path", .value = "/admin" },
-    }, true);
-
-    var out_buf: [8192]u8 = undefined;
-    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-
-    const c = peer.resp(sid);
-    try testing.expectEqual(@as(u16, 200), c.status);
-    // Nothing from that block reached the handler — not even the innocent
-    // field that shared it.
-    try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-    // …and the stream still completed normally (END_STREAM was honored).
-    try testing.expect(c.end);
-}
-
-test "h2: a request trailer block with a §8.2.1-invalid field is dropped whole, like one with a pseudo-header" {
-    // The trailer block is re-serialized into `Request.trailer`'s CRLF form
-    // exactly as the header block is, so a CR/LF in a trailer value is the
-    // same injection one stage later — and an uppercase or non-token name
-    // is malformed by the same section.
-    const gpa = testing.allocator;
-    var peer: TestPeer = .init(gpa, .{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const sid_crlf = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid_crlf, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid_crlf, &.{
-        .{ .name = "x-checksum", .value = "deadbeef\r\nx-injected: yes" },
-    }, true);
-    const sid_name = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid_name, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid_name, &.{
+        .{ .name = "", .value = "v" },
+        .{ .name = "x-a", .value = "deadbeef\r\nx-injected: yes" },
         .{ .name = "X-Checksum", .value = "deadbeef" },
-    }, true);
-
+        .{ .name = "connection", .value = "close" },
+        .{ .name = "te", .value = "gzip" },
+    };
+    var sids: [bad.len + 1]u31 = undefined;
+    for (&sids, 0..) |*sid, i| {
+        sid.* = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
+        try peer.conn.sendData(&peer.wire, sid.*, "Wikipedia", false);
+        const good: hpack.Field = .{ .name = "x-checksum", .value = "deadbeef" };
+        try peer.conn.sendHeaders(&peer.wire, sid.*, if (i < bad.len) &.{ good, bad[i] } else &.{good}, true);
+    }
     var out_buf: [8192]u8 = undefined;
     try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-
-    for ([_]u31{ sid_crlf, sid_name }) |sid| {
+    for (bad, sids[0..bad.len]) |f, sid| {
+        errdefer std.debug.print("trailer '{s}'\n", .{f.name});
         const c = peer.resp(sid);
-        try testing.expectEqual(@as(u16, 200), c.status);
-        try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-        try testing.expect(c.end);
+        try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), c.rst);
+        try testing.expectEqual(@as(u16, 0), c.status);
     }
+    try testing.expectEqualStrings("trailer=deadbeef count=1", peer.resp(sids[bad.len]).body.items);
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
 // ── incremental request body (Options.stream_request) ───────────────────────
@@ -3581,10 +3665,8 @@ test "h2 streaming request: max_body_bytes → 413, the connection survives" {
 }
 
 test "h2 streaming request: content-length disagreeing with the DATA total fails the stream" {
-    // §8.1.1. The buffered surface answers 400 before the handler runs; the
-    // streaming surface cannot know the total up front, so the rule is
-    // enforced by the body reader — exactly where h1's ContentLengthReader
-    // enforces it.
+    // §8.1.1. The streaming surface cannot know the total up front, so the rule
+    // is enforced as the octets arrive.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
@@ -3601,10 +3683,7 @@ test "h2 streaming request: content-length disagreeing with the DATA total fails
     var out_buf: [4096]u8 = undefined;
     try runOffline(&peer, streamOpts(), &out_buf);
 
-    // The read failed and nothing had been sent, so it surfaces as a status
-    // rather than a reset. (500, not 400: the handler is what failed, and by
-    // then the choice of status is no longer the framing layer's to make.)
-    try testing.expectEqual(@as(u16, 500), peer.resp(sid).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid).rst);
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
@@ -6056,28 +6135,6 @@ test "mutation run 2: §8.2.1 edges — 'A' and 'Z' in a name, SP/HTAB at either
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
-test "mutation run 2: a request trailer block with an empty field name is dropped, not indexed" {
-    // HPACK frames names by length, so an empty one decodes fine; the
-    // pseudo-header test must look at the length before the first byte.
-    const gpa = testing.allocator;
-    var peer: TestPeer = .init(gpa, .{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid, &.{
-        .{ .name = "x-checksum", .value = "deadbeef" },
-        .{ .name = "", .value = "v" },
-    }, true);
-    var out_buf: [8192]u8 = undefined;
-    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-    const c = peer.resp(sid);
-    try testing.expectEqual(@as(u16, 200), c.status);
-    try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-    try testing.expect(c.end);
-    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
-}
-
 fn connSpecificHandler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     try rw.setHeader("Keep-Alive", "timeout=5");
     try rw.setHeader("Upgrade", "websocket");
@@ -6104,6 +6161,30 @@ test "mutation run 2: connection-specific response fields a handler sets never r
             return err;
         };
     }
+}
+
+test "h2: hints are on the wire while the handler, on the connection's own task, still works" {
+    const gpa = testing.allocator;
+    const T = struct {
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const out: *Writer = @ptrCast(@alignCast(req.context.?));
+            const before = out.end;
+            try rw.sendInterim(103, &.{.{ .name = "Link", .value = "</a.css>" }});
+            try testing.expect(out.end > before + 9);
+            try rw.writeAll("ok");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/x"), true);
+    var in: Reader = .fixed(peer.wire.items);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{ .handler = T.handler, .context = &out }, &in, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+    try testing.expectEqualStrings("ok", peer.resp(sid).body.items);
 }
 
 test "mutation run 2: detach — a push of exactly the writable credit goes out, close forgets the stream, an unknown id is StreamGone" {
@@ -7194,7 +7275,7 @@ test "mutation run 2: streaming body — exactly max_body_bytes is fine; more DA
     opts.max_body_bytes = 8;
     try runOffline(&peer, opts, &out_buf);
     try testing.expectEqualStrings("streamed 8 in 1 reads trailer=none", peer.resp(sid_exact).body.items);
-    try testing.expectEqual(@as(u16, 500), peer.resp(sid_over).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid_over).rst);
 }
 
 test "mutation run 2: a request `te` other than trailers is malformed (§8.2.2); `te: trailers` serves" {
@@ -9297,7 +9378,7 @@ test "seam: a streamed body without memory fails the read and says nothing to th
     const job = s.jobs.getPtr(id).?;
     job.streaming = true;
     s.gpa = testing.failing_allocator;
-    Session.core.takeBody(&s, job, "body");
+    _ = Session.core.takeBody(&s, job, "body");
     s.gpa = gpa;
     try testing.expect(job.rst);
     try testing.expectEqual(before, out.written().len);
