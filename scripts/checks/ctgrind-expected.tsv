@@ -1677,6 +1677,9 @@ tlsserver	ReleaseFast	app	1	7	0cd7ecbc982f1652	ded7de421ed83ff8
 # field (TicketFields.parse) and the ticket's transport compared with this connection's
 # (Resumable.accepts) — ticket metadata, class (a). Outputs re-pinned (recordings recaptured).
 # 2026-11-01 — ticket 77 -> 78: +1 tlsresume psk.zig `checkContext` (`context.len > 255` guard of HKDF-Expand-Label, 277f16a0 no-panic sweep) on the decrypted ticket's ticket_nonce length -- class (a), ticket metadata (the nonce length into HKDF-Expand-Label is already listed above).
+# 2026-12-25 — ticket 78 -> 81: +3 in TicketFields.parse, read with valgrind's stacks: the decrypted ticket's format octet
+# now also names an X.509 leaf (7, 8), which has eight octets of notAfter more -- the format, the length of the tail and
+# whether a leaf is there at all; class (a), ticket metadata.
 tlsserver	ReleaseFast	ticket	1	81	0cd7ecbc982f1652	915935a402728fb8
 # 2026-10-22 — ech 384: the recorded Go ECH sessions (go-ech, go-ech-hrr) up to the first
 # flight with the ECH private key tainted. Read by stack (--stacks): 1 context below hpke is
@@ -1723,6 +1726,7 @@ quic-crypto	ReleaseFast	suite	1	14	e30382e7d2c4e460	04006e4878eac596
 # 2026-12-24, keys 11 -> 9: `KeyRing.opensAlone` calls the code under `open` too, and the compiler no longer makes
 # copies of it for one caller, each with contexts of its own. The same two places: headerprot.remove, the AEAD verdict.
 quic	ReleaseFast	keys	1	9	442c31e332cd0752	43cf36f9aca3ad79
+# 2026-12-25 — path: output re-pinned (native and portable), counts as before: the connection now searches for a larger datagram, so the two ends send other packets than when it was pinned.
 quic	ReleaseFast	path	1	3	0c7e7c5ee1212485	5c592264dcde539a
 # quic endpoint (2026-12-24): an endpoint whose keys for tokens and stateless resets are tainted: a reset, a Retry, the
 # client's answer, the same spoiled, and both kinds of token alone under both keys. In-file 4, none a branch on a key:
