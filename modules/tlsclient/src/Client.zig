@@ -120,8 +120,9 @@ session_generation: u64 = 0,
 handshake_time_ms: i64 = 0,
 /// zig-libs tlsclient: a KeyUpdate of ours is due before the next record --
 /// the server asked (update_requested) or `write_seq` reached
-/// `key_update_after`.
-key_update_pending: bool = false,
+/// `key_update_after`. Atomic: on a connection shared by two threads the
+/// reading one sets it while the writing one seals.
+key_update_pending: std.atomic.Value(bool) = .init(false),
 
 pub const ReadError = error{
     /// The alert description will be stored in `alert`.
@@ -3785,13 +3786,20 @@ fn prepareCiphertextRecord(
                     };
                     // zig-libs tlsclient: a due KeyUpdate goes first, under
                     // the current key; the record after it uses the next.
-                    if (c.write_seq >= key_update_after) c.key_update_pending = true;
-                    if (c.key_update_pending) {
+                    // The request is taken BEFORE the KeyUpdate is sealed: one
+                    // that arrives meanwhile stays set and is answered by
+                    // the next record.
+                    const asked = c.key_update_pending.swap(false, .acq_rel);
+                    if (asked or c.write_seq >= key_update_after) {
                         const ku_len = tls.record_header_len + 4 + 1 + 1 + P.AEAD.tag_length;
-                        if (ciphertext_buf.len - ciphertext_end < ku_len + overhead_len + 1) return .{
-                            .ciphertext_end = ciphertext_end,
-                            .cleartext_len = bytes_i,
-                        };
+                        if (ciphertext_buf.len - ciphertext_end < ku_len + overhead_len + 1) {
+                            // Not sent: still due.
+                            c.key_update_pending.store(true, .release);
+                            return .{
+                                .ciphertext_end = ciphertext_end,
+                                .cleartext_len = bytes_i,
+                            };
+                        }
                         ciphertext_end += sealRecord13(P, pv, c.write_seq, ciphertext_buf[ciphertext_end..], &.{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, @backingInt(tls.KeyUpdateRequest.update_not_requested) }, .handshake);
                         // RFC 8446 §7.2 (`tls13.keyschedule`, in place).
                         KS.nextApplicationTrafficSecret(P.Hkdf, &pv.client_secret, &pv.client_secret);
@@ -3803,7 +3811,6 @@ fn prepareCiphertextRecord(
                         });
                         KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &pv.client_key, &pv.client_iv, &pv.client_secret);
                         c.write_seq = 0;
-                        c.key_update_pending = false;
                         continue; // re-size the content against the space left
                     }
 
@@ -4098,7 +4105,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                             // switch keys only then. std switched at once and sent
                             // nothing, so the server kept our old key and refused
                             // our next record (bad_record_mac).
-                            .update_requested => c.key_update_pending = true,
+                            .update_requested => c.key_update_pending.store(true, .release),
                             .update_not_requested => {},
                             _ => return failRead(c, error.TlsIllegalParameter),
                         }
@@ -5537,7 +5544,7 @@ test "mutation 2026-12-05: a KeyUpdate logs the next traffic secret of its own d
     var next_server: [32]u8 = undefined;
     testExpandLabel(&@as([32]u8, @splat(2)), "traffic upd", "", &next_server);
     // Client direction: a due KeyUpdate goes out before the next record.
-    c.key_update_pending = true;
+    c.key_update_pending.store(true, .release);
     try c.writer.writeAll("x");
     try c.writer.flush();
     var next_client: [32]u8 = undefined;
@@ -5545,6 +5552,48 @@ test "mutation 2026-12-05: a KeyUpdate logs the next traffic secret of its own d
     var want: [2 * 160]u8 = undefined;
     const text = std.fmt.bufPrint(&want, "SERVER_TRAFFIC_SECRET_0 {s} {x}\nCLIENT_TRAFFIC_SECRET_0 {s} {x}\n", .{ rnd_hex, next_server, rnd_hex, next_client }) catch unreachable;
     try std.testing.expectEqualStrings(text, log_w.written());
+}
+
+test "KeyUpdate: a request that arrives while ours is being sealed is answered by the next record" {
+    // The key log is written after the KeyUpdate is sealed and before the next
+    // record: a writer there stands for the reading thread.
+    const Arriving = struct {
+        writer: Writer = .{ .vtable = &.{ .drain = noteDrain }, .buffer = &.{} },
+        client: *Client = undefined,
+        armed: bool = true,
+        lines: usize = 0,
+
+        fn noteDrain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            if (self.armed) {
+                self.armed = false;
+                self.client.key_update_pending.store(true, .release);
+            }
+            for (data, 0..) |d, i| {
+                const times = if (i == data.len - 1) splat else 1;
+                self.lines += times * mem.count(u8, d, "\n");
+            }
+            return Writer.countSplat(data, splat);
+        }
+    };
+    var arriving: Arriving = .{};
+    var key_log: SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = @splat(9), .writer = &arriving.writer };
+    var input: Reader = .fixed("");
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var dw: Writer.Discarding = .init(&out_buf);
+    var read_buf: [max_ciphertext_len]u8 = undefined;
+    var write_buf: [64]u8 = undefined;
+    var c = testAppClient(&input, &dw.writer, &write_buf, &read_buf);
+    c.ssl_key_log = &key_log;
+    arriving.client = &c;
+
+    c.key_update_pending.store(true, .release);
+    try c.writer.writeAll("x");
+    try c.writer.flush();
+    // Ours, the one that answers the request made meanwhile, then the data.
+    try std.testing.expectEqual(@as(usize, 2), arriving.lines);
+    try std.testing.expectEqual(@as(u64, 1), c.write_seq);
+    try std.testing.expect(!c.key_update_pending.load(.acquire));
 }
 
 test "init: a realtime_now outside i64 milliseconds is RealtimeInvalid (sweep 2026-10-28)" {
