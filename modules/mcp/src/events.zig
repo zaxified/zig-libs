@@ -142,6 +142,7 @@ pub const Check = struct {
 
     /// Add one event (its slices must live until the answer is written, as
     /// what is on `arena` does).
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn add(self: *Check, ev: Event) error{OutOfMemory}!void {
         try self.events.append(self.arena, ev);
     }
@@ -580,6 +581,7 @@ pub const Events = struct {
 
     /// Offer an event type. On a running server follow it with
     /// `Server.notifyEventsListChanged`.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn addType(self: *Events, def: EventType) AddError!void {
         if (def.name.len == 0 or !(def.poll or def.push)) return error.InvalidEventType;
         if (def.check != null and def.select != null) return error.InvalidEventType;
@@ -618,6 +620,7 @@ pub const Events = struct {
     /// `events/list` again. To change a schema in a way old subscribers cannot
     /// follow, remove the type with the matching reason and add it anew.
     /// Whether there was one.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn removeType(self: *Events, sink: root.PushSink, name: []const u8, why: RemoveReason) bool {
         const t = self.findType(name) orelse return false;
         const pe: ProtocolError = switch (why) {
@@ -673,6 +676,7 @@ pub const Events = struct {
     /// An event of an emit-fed type happened: keep it for polls and write it to
     /// every open stream whose subscriber `select` accepts. Returns how many
     /// streams it was written to; one without room gets it later.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn emit(self: *Events, sink: root.PushSink, name: []const u8, ev: Event) EmitError!usize {
         const t = self.findType(name) orelse return error.UnknownEventType;
         if (t.def.check != null) return error.NotEmitFed;
@@ -730,6 +734,7 @@ pub const Events = struct {
     /// `notifications/events/terminated`, a poll lease answers its next poll
     /// with it. A type without subscribe hooks has no lease: refuse its polls
     /// in `authorize`. Returns how many were ended.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn terminate(self: *Events, sink: root.PushSink, name: []const u8, pe: ProtocolError, which: ?u64) error{OutOfMemory}!usize {
         const t = self.findType(name) orelse return 0;
         var n: usize = 0;
@@ -762,6 +767,7 @@ pub const Events = struct {
     /// between: with many streams or large events one call does a part (about
     /// 1 MiB of events or 16 checks, and never less than one stream) and the
     /// next goes on from there. See `attach` for what does not happen without it.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn tick(self: *Events, sink: root.PushSink) u32 {
         const at = self.timeOf(.steady);
         self.expireLeases(at);
@@ -931,6 +937,7 @@ pub const Events = struct {
     /// Answer `events/stream`: null = the stream is open, its first
     /// notifications are on `out`, and the request stays unanswered until it
     /// ends; otherwise the refusal. For `Server`, not for applications.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn openStream(self: *Events, arena: std.mem.Allocator, out: *std.Io.Writer, id_json: []const u8, params: ?Value, peer: u64, auth: ?*const root.AuthInfo) error{ OutOfMemory, WriteFailed }!?ProtocolError {
         const at = self.timeOf(.steady);
         const req = switch (try self.admit(arena, params, .push, auth)) {
@@ -1001,6 +1008,7 @@ pub const Events = struct {
     /// Drop one stream of `peer` and copy its request id (JSON text) into
     /// `buf`, for the final answer; null when none is left. For
     /// `Server.endSubscriptions`.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn takeStream(self: *Events, peer: u64, buf: *[128]u8) ?[]const u8 {
         for (self.subs.items, 0..) |s, i| {
             if (s.kind != .stream or s.kind.stream.peer != peer) continue;
@@ -1014,6 +1022,7 @@ pub const Events = struct {
     }
 
     /// The peer has gone, and its streams with it. For `Server.forgetPeer`.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn forgetPeer(self: *Events, peer: u64) void {
         var i: usize = self.subs.items.len;
         while (i > 0) {
@@ -1025,6 +1034,7 @@ pub const Events = struct {
 
     /// The `events` member of `events/list` for the types `start..end`, without
     /// those that offer nothing here. For `Server`.
+    // secret-api-ok: `Event.key` is a routing key for `EventType.select`, no cryptographic one.
     pub fn writeTypes(self: *const Events, jw: *std.json.Stringify, start: usize, end: usize) std.Io.Writer.Error!void {
         const push = self.offersPush();
         try jw.objectField("events");
