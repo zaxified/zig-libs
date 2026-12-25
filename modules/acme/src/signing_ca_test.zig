@@ -373,11 +373,12 @@ test "checkPair: a leaf whose SPKI names another OID, or carries parameters, is 
         try d.seq(&.{try d.oid(x509.mlDsaOid(.ml_dsa_44))}),
         try d.seq(&.{ oid65, try d.tlv(0x05, &.{}) }),
     };
-    for (bad_algs, 0..) |alg, i| {
+    // The second one is refused as a certificate already: ML-DSA has no parameters.
+    for (bad_algs, [_]anyerror{ error.KeyMismatch, error.MalformedChain }, 0..) |alg, want, i| {
         errdefer std.debug.print("bad alg {d}\n", .{i});
         const bad_pem = try pemChain(gpa, try withSpkiAlg(d, &ca, leaf_der, alg), ca.ca_pem);
         defer gpa.free(bad_pem);
-        try testing.expectError(error.KeyMismatch, Manager.checkPair(gpa, &.{"a.example"}, bad_pem, key_pem, t, &.{ca.ca_der}));
+        try testing.expectError(want, Manager.checkPair(gpa, &.{"a.example"}, bad_pem, key_pem, t, &.{ca.ca_der}));
     }
 }
 

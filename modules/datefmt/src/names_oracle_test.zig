@@ -4,7 +4,7 @@
 //! in the case ICU wrote them and in upper and lower case, each with the date
 //! ICU's `SimpleDateFormat.parse` reads from it. The table is made by
 //! `tools/icu_names_oracle.sh`; no ICU runs here. `parseLocale` must give ICU's
-//! date for every row (the four disagreements of 2026-12-21 are fixed: stand-alone
+//! date for every row (ICU 79.1, CLDR 49: 7420 rows; the four disagreements of 2026-12-21 are fixed: stand-alone
 //! abbreviated weekdays, punctuation after the weekday, Turkic `I`, decomposed Greek capitals).
 
 const std = @import("std");
@@ -45,7 +45,7 @@ test "parseLocale reads month and weekday names the way ICU does (frozen oracle 
         }
     }
     try testing.expect(locales >= 60);
-    try testing.expect(rows >= 7_435);
+    try testing.expect(rows >= 7_420);
     try testing.expectEqual(@as(usize, 0), bad);
 }
 

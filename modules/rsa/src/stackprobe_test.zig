@@ -20,7 +20,7 @@ const rsa = @import("root.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Shake256 = std.crypto.hash.sha3.Shake256;
 
-const WINDOW = 512 * 1024;
+const WINDOW = 768 * 1024; // more than `key_burn` in a build for size, or the residue rule sees nothing
 const LEAK = 128;
 const W = 16; // needle window
 

@@ -524,6 +524,49 @@ pub fn checkComment(comment: []const u8) FormatError!void {
     if (containsNewline(comment)) return error.EmbeddedNewline;
 }
 
+/// The longest comments, without their line prefix, that minisign 2.0.1
+/// writes itself (`COMMENTMAXBYTES` 1024 and `TRUSTEDCOMMENTMAXBYTES` 8192
+/// minus the prefix and two bytes). It reads each comment line into a buffer
+/// of those sizes and refuses a file whose line does not fit (its reader takes
+/// one byte more than these, minisign 0.12), so a longer comment gives a file
+/// minisign cannot read. The writers and parsers here do
+/// not apply these limits; `checkReferenceComments` does.
+pub const reference_max_untrusted_comment_len = 1024 - (untrusted_comment_prefix.len + 1) - 2;
+pub const reference_max_trusted_comment_len = 8192 - (trusted_comment_prefix.len + 1) - 2;
+
+pub const ReferenceCommentError = error{ CommentTooLong, EmbeddedNewline, UnprintableComment };
+
+/// Whether minisign reads a file carrying these comments: an opt-in check,
+/// before writing or after parsing. `trusted` is null for a key file. The
+/// untrusted comment is refused for its length, a `\r` or `\n` inside it
+/// (`EmbeddedNewline`) and a NUL; the trusted one for its length and whatever
+/// `isPrintableComment` refuses.
+pub fn checkReferenceComments(untrusted: []const u8, trusted: ?[]const u8) ReferenceCommentError!void {
+    if (untrusted.len > reference_max_untrusted_comment_len) return error.CommentTooLong;
+    if (containsNewline(untrusted)) return error.EmbeddedNewline;
+    if (std.mem.findScalar(u8, untrusted, 0) != null) return error.UnprintableComment;
+    const t = trusted orelse return;
+    if (t.len > reference_max_trusted_comment_len) return error.CommentTooLong;
+    if (containsNewline(t)) return error.EmbeddedNewline;
+    if (!isPrintableComment(t)) return error.UnprintableComment;
+}
+
+test "checkReferenceComments: the reference's limits and characters" {
+    try std.testing.expectEqual(1002, reference_max_untrusted_comment_len);
+    try std.testing.expectEqual(8172, reference_max_trusted_comment_len);
+    var long: [8173]u8 = @splat('a');
+    try checkReferenceComments(long[0..1002], long[0..8172]);
+    try checkReferenceComments("", null);
+    try checkReferenceComments("tab\t and \x1b stay: not checked", "tab\t ok");
+    try std.testing.expectError(error.CommentTooLong, checkReferenceComments(long[0..1003], null));
+    try std.testing.expectError(error.CommentTooLong, checkReferenceComments("u", long[0..8173]));
+    try std.testing.expectError(error.EmbeddedNewline, checkReferenceComments("a\rb", null));
+    try std.testing.expectError(error.EmbeddedNewline, checkReferenceComments("a\nb", "t"));
+    try std.testing.expectError(error.EmbeddedNewline, checkReferenceComments("u", "a\rb"));
+    try std.testing.expectError(error.UnprintableComment, checkReferenceComments("a\x00b", null));
+    try std.testing.expectError(error.UnprintableComment, checkReferenceComments("u", "a\x1bb"));
+}
+
 pub fn writePublicKeyFile(w: *std.Io.Writer, untrusted_comment: []const u8, key: RawPublicKey) !void {
     try checkComment(untrusted_comment);
     try w.print("{s}{s}\n", .{ untrusted_comment_prefix, untrusted_comment });
@@ -1914,6 +1957,7 @@ test {
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
+    _ = @import("slh_stackprobe_test.zig");
     _ = @import("blake2b.zig");
     _ = @import("slh.zig");
     _ = @import("slh_vectors.zig");

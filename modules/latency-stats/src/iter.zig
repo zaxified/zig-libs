@@ -62,10 +62,12 @@ fn take(h: *const Histogram, idx: *usize, hi: u64) u64 {
 
 /// Intervals `[0, step-1]`, `[step, 2*step-1]`, ... up to the one holding the
 /// largest recorded value. Empty intervals are yielded (count 0). `step == 0`
-/// is treated as 1.
+/// is treated as 1. `setStep` changes the width while walking.
 pub const Linear = struct {
     h: *const Histogram,
     step: u64,
+    /// Set by `setStep`, taken over after the next interval.
+    later: ?u64 = null,
     lo: u64 = 0,
     idx: usize = 0,
     cum: u64 = 0,
@@ -75,6 +77,14 @@ pub const Linear = struct {
         return .{ .h = h, .step = @max(step, 1), .done = h.total_count == 0 };
     }
 
+    /// Change the width of the intervals, for coarser buckets in the tail.
+    /// As HdrHistogram_c 0.12.0 (`hdr_iter_linear_set_value_units_per_bucket`):
+    /// the next interval was laid out when the last one was returned and keeps
+    /// its width; the ones after it have the new one. 0 is treated as 1.
+    pub fn setStep(self: *Linear, step: u64) void {
+        self.later = @max(step, 1);
+    }
+
     pub fn next(self: *Linear) ?Bin {
         if (self.done) return null;
         const hi = if (self.lo > maxU - (self.step - 1)) maxU else self.lo + (self.step - 1);
@@ -82,6 +92,10 @@ pub const Linear = struct {
         self.cum +|= c;
         const bin: Bin = .{ .lowest = self.lo, .highest = hi, .count = c, .cumulative = self.cum };
         if (hi == maxU or hi >= self.h.max_value) self.done = true else self.lo = hi + 1;
+        if (self.later) |s| {
+            self.step = s;
+            self.later = null;
+        }
         return bin;
     }
 };
@@ -217,6 +231,34 @@ test "linear: exact ramp splits into equal tenths, last bin ends the walk" {
     }
     try testing.expectEqual(@as(usize, 11), bins);
     try testing.expect(it.next() == null);
+}
+
+test "linear setStep: the laid-out interval keeps its width, as in HdrHistogram_c" {
+    // HdrHistogram_c 0.12.0, test_linear_iter_set_value_units_per_bucket: values
+    // 1..100000, step 100, set to 1000 after the second interval; the
+    // boundaries are 100, 200, 300, 1300, 2300.
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1000000 });
+    defer h.deinit();
+    var v: u64 = 1;
+    while (v <= 100000) : (v += 1) h.record(v);
+    var it = h.linear(100);
+    const ends = [_]u64{ 100, 200, 300, 1300, 2300 };
+    var steps: usize = 0;
+    var total: u64 = 0;
+    while (it.next()) |b| : (steps += 1) {
+        total += b.count;
+        if (steps < ends.len) try testing.expectEqual(ends[steps] - 1, b.highest);
+        if (steps == 1) it.setStep(1000);
+    }
+    try testing.expectEqual(@as(u64, 100000), total);
+
+    // Before the first interval, and twice between two: the last call wins, 0 is 1.
+    var early = h.linear(10);
+    early.setStep(50);
+    early.setStep(0);
+    try testing.expectEqual(@as(u64, 9), early.next().?.highest);
+    try testing.expectEqual(@as(u64, 10), early.next().?.highest);
+    try testing.expectEqual(@as(u64, 11), early.next().?.highest);
 }
 
 test "linear step 0 behaves as 1; empty histogram yields nothing" {

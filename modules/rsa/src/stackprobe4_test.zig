@@ -88,7 +88,7 @@ test "STACKPROBE: opensshDecryptSection leaves no AES key, schedule or keystream
 
 // ---- fromOpenSSH (mutation 2026-11-25: its own key_burn, now that it calls the unburned decryptor) ----
 
-const Pk = sp.Probe(.{ .window = 512 * 1024, .max_windows = 1 << 17 });
+const Pk = sp.Probe(.{ .window = 768 * 1024, .max_windows = 1 << 17 });
 
 const katHex = @import("testkit").hex.literal;
 

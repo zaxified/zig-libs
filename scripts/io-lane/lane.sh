@@ -24,7 +24,8 @@ link() { # link <dir> <out> <skip>...: symlink every entry but the skipped ones
 
 setup() {
   local zig lib
-  zig=$(dirname "$(readlink -f "$(command -v zig)")") lib=$out/lib
+  # Ask the compiler: `zig` on PATH may be a wrapper that lives somewhere else.
+  zig=$(dirname "$(zig env | sed -n 's/^ *\.lib_dir = "\(.*\)",$/\1/p')") lib=$out/lib
   if [ ! -d "$out/src" ]; then git clone -q --depth 1 --branch "$zio_tag" "$zio_url" "$out/src"; fi
   if [ "$(git -C "$out/src" rev-parse HEAD)" != "$zio_pin" ]; then
     echo "io-lane: $out/src is not at the pin $zio_pin" >&2

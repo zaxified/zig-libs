@@ -69,6 +69,24 @@ pub const Options = struct {
     /// Start the child with an empty signal mask (Go's `os/exec`, Rust's
     /// `Command`) instead of the spawning thread's current one.
     reset_signal_mask: bool = true,
+    /// `setsid(2)` in the child.
+    setsid: bool = false,
+    /// `umask(2)` in the child (the clone shares no `CLONE_FS`, so the
+    /// parent's mask is untouched).
+    umask: ?u32 = null,
+    /// `prctl(PR_SET_PDEATHSIG)` in the child, after the credential changes.
+    /// 0 and numbers above the last signal are refused (`error.Unexpected`).
+    parent_death_signal: ?u8 = null,
+    /// The pid the child must still see as its parent when it has set
+    /// `parent_death_signal`; null = the calling process. For tests only.
+    expected_parent: ?posix.pid_t = null,
+    /// `prctl(PR_SET_NO_NEW_PRIVS)` in the child.
+    no_new_privs: bool = false,
+    /// `landlock_restrict_self` in the child on this ruleset (the caller's
+    /// descriptor, which the child does not pass on unless it is in `pass_fds`).
+    landlock_ruleset_fd: ?posix.fd_t = null,
+    /// Its flags; non-zero without a ruleset is `error.Unexpected`.
+    landlock_restrict_flags: u32 = 0,
     /// Where to store a pidfd for the child (`CLONE_PIDFD`, Linux 5.2): taken
     /// atomically with the clone, so it names this very process and no other
     /// whatever happens to the pid. Set to -1 when the kernel has none; the
@@ -96,6 +114,7 @@ const ChildErr = enum(u32) {
     sym_link_loop,
     bad_path_name,
     resource_limit,
+    operation_unsupported,
     invalid_user_id,
     invalid_process_group_id,
     process_already_exec,
@@ -119,6 +138,7 @@ const ChildErr = enum(u32) {
             .sym_link_loop => error.SymLinkLoop,
             .bad_path_name => error.BadPathName,
             .resource_limit => error.ResourceLimitReached,
+            .operation_unsupported => error.OperationUnsupported,
             .invalid_user_id => error.InvalidUserId,
             .invalid_process_group_id => error.InvalidProcessGroupId,
             .process_already_exec => error.ProcessAlreadyExec,
@@ -145,6 +165,18 @@ const ChildArgs = struct {
     pgid: ?posix.pid_t,
     old_mask: linux.sigset_t,
     reset_signal_mask: bool,
+    setsid: bool,
+    umask: ?u32,
+    parent_death_signal: ?u8,
+    /// Read by the parent before the clone.
+    parent_pid: posix.pid_t,
+    no_new_privs: bool,
+    /// The parent's copy of the ruleset descriptor (CLOEXEC, above every
+    /// number the steps before it touch); -1 = none.
+    ruleset_fd: posix.fd_t,
+    /// The caller's descriptor, to be closed on exec; -1 = leave it.
+    ruleset_cloexec: posix.fd_t,
+    restrict_flags: u32,
 };
 
 /// The kernel's `struct sigaction` for rt_sigaction on x86_64 and aarch64
@@ -169,6 +201,10 @@ const child_stack_size = 64 * 1024;
 pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
     comptime std.debug.assert(supported);
     if (opts.argv.len == 0) return error.FileNotFound;
+    if (opts.parent_death_signal) |s| {
+        if (s == 0 or s >= linux.NSIG) return error.Unexpected;
+    }
+    if (opts.landlock_ruleset_fd == null and opts.landlock_restrict_flags != 0) return error.Unexpected;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -222,6 +258,14 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
         .pgid = opts.pgid,
         .old_mask = linux.sigfillset(), // overwritten below; never garbage
         .reset_signal_mask = opts.reset_signal_mask,
+        .setsid = opts.setsid,
+        .umask = opts.umask,
+        .parent_death_signal = opts.parent_death_signal,
+        .parent_pid = opts.expected_parent orelse linux.getpid(),
+        .no_new_privs = opts.no_new_privs,
+        .ruleset_fd = -1,
+        .ruleset_cloexec = -1,
+        .restrict_flags = opts.landlock_restrict_flags,
     };
     for ([_]Stdio{ opts.stdin, opts.stdout, opts.stderr }, 0..) |s, i| switch (s) {
         .inherit => {},
@@ -235,6 +279,25 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
             } else args.stdio_src[i] = fd;
         },
     };
+
+    // The child gets its own copy of the ruleset descriptor, above the stdio
+    // targets and above every `pass_fds` number, so no step before the
+    // restriction can put something else there.
+    defer if (args.ruleset_fd >= 0) closeFd(args.ruleset_fd);
+    if (opts.landlock_ruleset_fd) |fd| {
+        var min: posix.fd_t = 3;
+        var listed = false;
+        for (opts.pass_fds) |p| {
+            min = @max(min, p +| 1);
+            if (p == fd) listed = true;
+        }
+        args.ruleset_fd = try dupCloexecAbove(fd, min);
+        // The caller's own descriptor must not reach the program unasked. One
+        // of 0..2 that a stdio setting replaces or closes is not ours to mark.
+        const replaced = fd < 3 and fd >= 0 and
+            (args.stdio_close[@intCast(fd)] or args.stdio_src[@intCast(fd)] >= 0);
+        if (!listed and !replaced) args.ruleset_cloexec = fd;
+    }
 
     // The error pipe; its write end must not be one of 0..2 either.
     var ep: [2]posix.fd_t = undefined;
@@ -399,6 +462,11 @@ fn childMain(arg: usize) callconv(.c) u8 {
         }
     }
 
+    // A new session before anything that depends on it. The child of a clone
+    // is never a group leader, so EPERM cannot happen.
+    if (a.setsid and linux.errno(linux.setsid()) != .SUCCESS) bail(a, .unexpected);
+    if (a.umask) |m| _ = linux.syscall1(.umask, m);
+
     if (a.gid) |gid| switch (linux.errno(linux.setregid(gid, gid))) {
         .SUCCESS => {},
         .AGAIN => bail(a, .resource_limit),
@@ -420,6 +488,43 @@ fn childMain(arg: usize) callconv(.c) u8 {
         .PERM => bail(a, .permission_denied),
         else => bail(a, .unexpected),
     };
+
+    // After setregid/setreuid: a change of credentials clears the signal
+    // (prctl(2)). Then the check for a parent that died before the prctl:
+    // nothing would signal us for it any more, so the program must not start.
+    // The parent's pid was read before the clone, because a subreaper (not
+    // only pid 1) may adopt us. 0 is a parent outside our pid namespace (it
+    // unshared one for its children) and says nothing. There is then nobody
+    // left to read the error.
+    if (a.parent_death_signal) |s| {
+        const set = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), s, 0, 0, 0);
+        if (linux.errno(set) != .SUCCESS) bail(a, .unexpected);
+        const ppid = linux.getppid();
+        if (ppid != a.parent_pid and ppid != 0) bail(a, .unexpected);
+    }
+
+    // no_new_privs first: without it (or CAP_SYS_ADMIN) the kernel refuses
+    // the restriction. Both after the credential changes, which need the
+    // privileges these take away, and after every step the ruleset could deny.
+    if (a.no_new_privs) {
+        const set = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+        if (linux.errno(set) != .SUCCESS) bail(a, .unexpected);
+    }
+    if (a.ruleset_fd >= 0) {
+        if (a.ruleset_cloexec >= 0 and
+            linux.errno(linux.fcntl(a.ruleset_cloexec, linux.F.SETFD, linux.FD_CLOEXEC)) != .SUCCESS)
+        {
+            bail(a, .unexpected);
+        }
+        const rc = linux.syscall2(.landlock_restrict_self, @as(u32, @bitCast(a.ruleset_fd)), a.restrict_flags);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .PERM => bail(a, .permission_denied),
+            .NOSYS, .OPNOTSUPP => bail(a, .operation_unsupported),
+            .@"2BIG" => bail(a, .resource_limit),
+            else => bail(a, .unexpected),
+        }
+    }
 
     // The exec'd program starts with an empty mask unless the caller asked to
     // pass the spawning thread's mask on (a blocked SIGTERM would otherwise
@@ -526,7 +631,21 @@ test "ChildErr.toError: every code reaches the error of its own name" {
     try testing.expectError(error.InvalidUserId, @as(Error!void, ChildErr.invalid_user_id.toError()));
     try testing.expectError(error.InvalidProcessGroupId, @as(Error!void, ChildErr.invalid_process_group_id.toError()));
     try testing.expectError(error.ProcessAlreadyExec, @as(Error!void, ChildErr.process_already_exec.toError()));
+    try testing.expectError(error.OperationUnsupported, @as(Error!void, ChildErr.operation_unsupported.toError()));
     try testing.expectError(error.Unexpected, @as(Error!void, ChildErr.unexpected.toError()));
+}
+
+test "spawn: a parent that is not the expected one any more: the program does not start" {
+    if (!supported) return error.SkipZigTest;
+    const base: Options = .{ .argv = &.{"true"}, .env = bj_env, .search_path = "/usr/bin:/bin", .parent_death_signal = 15 };
+    try bjSpawnErr(base);
+    var opts = base;
+    opts.expected_parent = 1;
+    if (linux.getpid() == 1) return error.SkipZigTest;
+    try testing.expectError(error.Unexpected, bjSpawnErr(opts));
+    // Without the signal nothing is checked.
+    opts.parent_death_signal = null;
+    try bjSpawnErr(opts);
 }
 
 test "execErr: the errnos of execve(2) map to the codes of the same meaning" {
@@ -729,4 +848,109 @@ test "spawn: a signal the parent ignores stays ignored in the child (execve(2))"
     const st = bjStatus(pid);
     try testing.expect(linux.W.IFEXITED(st));
     try testing.expectEqual(@as(u32, 7), linux.W.EXITSTATUS(st));
+}
+
+/// An execute-only ruleset over `/`, built with raw system calls
+/// (linux/landlock.h); null when the kernel has no Landlock.
+fn bjRuleset() ?posix.fd_t {
+    const handled: u64 = 1; // execute
+    const rc = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const root = linux.open("/", .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(root) != .SUCCESS) return null;
+    defer _ = linux.close(@intCast(root));
+    const rule: extern struct { access: u64 align(1), fd: i32 align(1) } = .{ .access = 1, .fd = @intCast(root) };
+    if (linux.errno(linux.syscall4(.landlock_add_rule, rc, 1, @intFromPtr(&rule), 0)) != .SUCCESS) return null;
+    return @intCast(rc);
+}
+
+const bj_confined: Options = .{ .argv = &.{"true"}, .env = bj_env, .search_path = "/usr/bin:/bin", .no_new_privs = true };
+
+test "spawn: the parent's copy of the ruleset is closed again" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = rs;
+    const open_before = bjOpenFds();
+    for (0..4) |_| try bjSpawnErr(opts);
+    try testing.expectEqual(open_before, bjOpenFds());
+}
+
+test "spawn: the ruleset copy is not put on a free pass_fds number or a free stdio number" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = rs;
+
+    // `free` is the lowest free number: a copy made without regard to
+    // `pass_fds` would land there, have CLOEXEC cleared as a listed descriptor
+    // and reach the program.
+    const free = try dupCloexecAbove(rs, 3);
+    closeFd(free);
+    var script_buf: [96]u8 = undefined;
+    const script = try std.mem.print(&script_buf, "! readlink /proc/self/fd/{d} | grep -q landlock", .{free});
+    opts.argv = &.{ "sh", "-c", script };
+    opts.pass_fds = &.{free};
+    const passed = try spawn(testing.allocator, opts);
+    try testing.expectEqual(@as(u32, 0), bjStatus(passed));
+    opts.pass_fds = &.{};
+    opts.argv = bj_confined.argv;
+
+    // With the parent's stdin closed, fd 0 is the lowest number of all.
+    const saved = try dupCloexecAbove(0, 3);
+    defer {
+        _ = linux.dup2(saved, 0);
+        closeFd(saved);
+    }
+    closeFd(0);
+    opts.stdin = .ignore;
+    try bjSpawnErr(opts);
+}
+
+test "spawn: a stdio setting on the ruleset's own number is left as it is" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    const saved = try dupCloexecAbove(0, 3);
+    defer {
+        _ = linux.dup2(saved, 0);
+        closeFd(saved);
+    }
+    _ = linux.dup2(rs, 0);
+    var opts = bj_confined;
+    opts.landlock_ruleset_fd = 0;
+    // Closed: there is nothing to mark afterwards.
+    opts.stdin = .close;
+    try bjSpawnErr(opts);
+    // Replaced: the program must get its /dev/null on fd 0, not a closed one.
+    opts.stdin = .ignore;
+    // `$(...)` in a shell with fd 0 closed would get the pipe there.
+    opts.argv = &.{ "sh", "-c", "test \"$(readlink /proc/$$/fd/0)\" = /dev/null" };
+    const pid = try spawn(testing.allocator, opts);
+    try testing.expectEqual(@as(u32, 0), bjStatus(pid));
+}
+
+test "spawn: a seventeenth ruleset is ResourceLimitReached (landlock(7): 16 layers)" {
+    if (!supported) return error.SkipZigTest;
+    const rs = bjRuleset() orelse return error.SkipZigTest;
+    defer closeFd(rs);
+    // The layers are stacked in a forked child, never in the test runner.
+    const rc = linux.fork();
+    try testing.expectEqual(posix.E.SUCCESS, linux.errno(rc));
+    if (rc == 0) {
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) linux.exit(2);
+        for (0..16) |_| {
+            const r = linux.syscall2(.landlock_restrict_self, @as(u32, @bitCast(rs)), 0);
+            if (linux.errno(r) != .SUCCESS) linux.exit(3);
+        }
+        var opts = bj_confined;
+        opts.landlock_ruleset_fd = rs;
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
+        if (spawn(fba.allocator(), opts)) |_| linux.exit(4) else |e| if (e != error.ResourceLimitReached) linux.exit(5);
+        linux.exit(0);
+    }
+    try testing.expectEqual(@as(u32, 0), bjStatus(@intCast(rc)));
 }

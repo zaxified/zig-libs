@@ -159,9 +159,7 @@ can be opened. Run: `zig build test-icmp`.
 
 ## Backlog / deferred
 
-- **The address a reply was sent to** (fping `--print-reply-dst`): `RecvInfo` / `ReplyInfo` carry no
-  destination address. Needs IP_PKTINFO / IPV6_RECVPKTINFO on the receive socket and one more cmsg in
-  `parseControl`; matters on a multi-homed prober. Ref: fping 5.6 (#461, #521). Size S.
+Nothing open.
 
 ## Anchoring
 

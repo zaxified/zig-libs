@@ -176,6 +176,13 @@ registry has `Summary` (`Registry.summary`, `summaryVec`), callback series
 `ProcessCollector`) and per-series removal (`Vec.delete`/`reset`,
 `Registry.unregister`); see `SPEC.md` *Design notes by feature*.
 
+`ProcessCollector` writes client_golang's `process_*` set. With
+`.cgroup_cpu = true` (set before `register`) it also reports how often and how
+long the process's cgroup (v2) was CPU-throttled:
+`process_cgroup_cpu_throttled_periods_total` and
+`process_cgroup_cpu_throttled_seconds_total`, the kernel's own counts from
+`cpu.stat`. Without the cpu controller they have no sample.
+
 Deviations from client_golang (noted in doc comments):
 
 - **Counters are integer-valued** (`u64` `inc`/`add`) — monotonic and never

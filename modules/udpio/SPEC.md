@@ -6,7 +6,7 @@
 
 **Scope:** core — quinn-udp 0.6.3 (surveyed 2026-12-23)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (138/147, 9 eq) · src aba41a6dd556a642
+**Audit:** review 2026-12-23 · mutation 2026-12-25 (141/150, 9 eq) · src a25c6cf722df75da
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret · panic 2026-12-23 (every send, receive and wait path read against hostile lengths, control messages and errno values: no panic site; flags set on `net.handle` after `wrap` are documented as out of contract)
 
@@ -60,6 +60,8 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   waits for it with `poll(2)` and `io.checkCancel` instead. The check is at `wrap`, not per call: per wait it cost up
   to a third of the receive side's CPU. Each slot has its own equal share of the caller's buffer;
   `std`'s `receiveManyTimeout` packs messages into one buffer and would truncate a GRO run.
+- `tryReceive` is that `recvmmsg` alone, for a caller that waits on more than one socket with its own `poll(2)`. It goes
+  through no `std.Io`, so it is no cancelation point.
 - `trySend` never waits and counts what left; `send` is `trySend` plus the wait. A multi-destination batch is not
   offered.
 - `send` calls `sendmsg`/`sendmmsg` itself: `std.Io`'s send treats EINVAL as a programmer bug and has no name for EIO,
@@ -97,6 +99,8 @@ without the offload is not reproduced on loopback: it is forced by the seam.
 killed, 9 equivalent, none open. The equivalent ones change only the number or kind of waiting and batching system
 calls, or add a branch whose other arm gives the same answer (the port check of `trySend` against the kernel's EINVAL,
 for one).
+
+**Mutation 2026-12-25** (delta, 3 mutants over `tryReceive`, ReleaseSafe): 3 killed, none open.
 
 Tests that need an interface MTU run in a forked child with its own user and network namespace and skip by name where
 that is not permitted.

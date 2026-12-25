@@ -142,6 +142,8 @@ MODULES = {
             "REG_RULE_ATTR": "ATTR",
             "DfsRegion": "DFS",
             "RegType": "REGDOM_TYPE",
+            "TimeoutReason": "TIMEOUT",
+            "RadarEvent": "RADAR",
         },
         "member_aliases": {
             "ifnamsiz": "IFNAMSIZ",
@@ -249,6 +251,8 @@ MODULES = {
             "/usr/include/linux/fib_rules.h",
             "/usr/include/linux/veth.h",
             "/usr/include/linux/if_ether.h",
+            # 2026-12-25 (address labels): IFAL_*.
+            "/usr/include/linux/if_addrlabel.h",
         ],
         "prefixes": [""],
         "namespace_aliases": {"RuleAction": "FR_ACT"},
@@ -268,7 +272,8 @@ MODULES = {
         # `ifnamsiz` DOES resolve, against `if.h`'s `IFNAMSIZ`). If this
         # number grows, something stopped being checked.
         # 11: `infinite_lft` is INFINITY_LIFE_TIME from the kernel-internal net/addrconf.h, not in a UAPI header.
-        "unresolved_budget": 11,
+        # 12: `ifaddrlblmsg_len` = sizeof(struct ifaddrlblmsg).
+        "unresolved_budget": 12,
     },
     "genetlink": {
         # Audit finding F9: genetlink owns `GENL_ID_CTRL`, `CTRL_CMD_*` and

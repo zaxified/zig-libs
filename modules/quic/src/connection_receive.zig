@@ -465,6 +465,7 @@ fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
             c.glitches(@max(c.tickets, connection.free_tickets) - @max(before, connection.free_tickets));
         }
         if (c.tls) |t| {
+            if (level == .application) t.elapsed(c.now - c.created);
             const p = t.feed(level, r.bytes, &Sink{ .c = c }) catch return c.fail(.internal_error, crypto_frame);
             const n = r.bytes.len;
             progress(c, p);

@@ -6,7 +6,7 @@
 
 **Scope:** parity — iw 6.17, mdlayher/wifi v0.10.0, rust-netlink/wl-nl80211 (surveyed 2026-11-07; every substantial feature of `iw` that has a request/reply wire shape, and every feature of the Go and Rust libraries that a client of the wire needs, is built or rejected with a reason, see "Compared with"; AP, P2P, TDLS, WoWLAN, CQM, key management and raw MLME are rejected there; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-05 (582/597, 15 eq) · src ada6c6c613b34b0a
+**Audit:** review 2026-10-04 · mutation 2026-12-25 (597/612, 15 eq) · src c2ac1431bc39ab41
 
 **Hardening:** fuzz 2026-11-07 (200,000-run budget per harness clean, NL80211_FUZZ; the wiphy corpus carries HT/VHT/HE, interface-combination and EXT_FEATURES seeds, REACH `capabilities`) · ct n/a — wifi netlink queries (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: dump/wiphy/reg ceilings → `TooManyEntries`/`TooManyMessages`, indexed channel lookup, DUMP_INTR and one-bad-record exits drain to DONE, EventSocket drops a malformed datagram; delta audit 29/29)
 
@@ -33,9 +33,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; S2 re-survey 2026-11-07. Licences 
 | [MarekMracna/zig-netlink-wifi](https://github.com/MarekMracna/zig-netlink-wifi) | Zig | AGPL-3.0 | 0 | push 2025-11-09 | Its description: "Experiments with netlink and IEEE 802.11 in Zig". AGPL: source not read. |
 | Zig `std` | Zig | MIT | — | Zig 0.16.0 | No nl80211. *(inferred)* |
 
-**Verdict per survey gap** (survey date 2026-11-07). *Built from the survey:* PMK from a passphrase (`connect.pmkFromPassphrase`, IEEE 802.11i Annex H.4 vectors); HT and VHT capability words with named accessors plus A-MPDU parameters and MCS sets, HE MAC/PHY/MCS bytes per interface-type group (`caps`, `Band.ht_caps`/`vht_caps`/`heSets`); interface combinations (`Wiphy.ifaceCombinations`); the extended-feature bitmap (`Wiphy.hasExtFeature`); the BSS Load element (`ie.BssLoad`, standard and Cisco forms); `RELOAD_REGDB`; radio RTS/fragmentation threshold, retry limits and coverage class; monitor flags, 4addr and MAC on interface add/set; scheduled scan start/stop (SSIDs, channels, match SSIDs); IBSS and mesh join/leave. *Already built before:* interfaces, stations with HT/VHT/HE/EHT rate decoding, scan, connect/disconnect (open, WEP, WPA with a PMK), survey, regulatory get/set, channel and tx power, interface add/del/type, power save, event socket. *Rejected, with the reasons in *What is deliberately not done*:* key management, raw MLME and the PMKSA cache; AP mode; P2P, TDLS, WoWLAN, coalesce, CQM, offchannel and management-frame TX/RX, vendor commands; mesh configuration (`MESHCONF_*`) and IBSS/mesh security; `iw event` pretty-printing. *Deferred, open in *Backlog / deferred*:* HE/EHT capability *bit* decoding (needs a capture from an HE radio).
+**Verdict per survey gap** (survey date 2026-11-07). *Built from the survey:* PMK from a passphrase (`connect.pmkFromPassphrase`, IEEE 802.11i Annex H.4 vectors); HT and VHT capability words with named accessors plus A-MPDU parameters and MCS sets, HE MAC/PHY/MCS bytes, the HE 6 GHz word and the EHT MAC/PHY/MCS/PPE bytes per interface-type group (`caps`, `Band.ht_caps`/`vht_caps`/`heSets`); interface combinations (`Wiphy.ifaceCombinations`); the extended-feature bitmap (`Wiphy.hasExtFeature`); the BSS Load element (`ie.BssLoad`, standard and Cisco forms); `RELOAD_REGDB`; radio RTS/fragmentation threshold, retry limits and coverage class; monitor flags, 4addr and MAC on interface add/set; scheduled scan start/stop (SSIDs, channels, match SSIDs); IBSS and mesh join/leave. *Already built before:* interfaces, stations with HT/VHT/HE/EHT rate decoding, scan, connect/disconnect (open, WEP, WPA with a PMK), survey, regulatory get/set, channel and tx power, interface add/del/type, power save, event socket. *Rejected, with the reasons in *What is deliberately not done*:* key management, raw MLME and the PMKSA cache; AP mode; P2P, TDLS, WoWLAN, coalesce, CQM, offchannel and management-frame TX/RX, vendor commands; mesh configuration (`MESHCONF_*`) and IBSS/mesh security; `iw event` pretty-printing. *Deferred, open in *Backlog / deferred*:* HE/EHT capability *bit* decoding (needs a capture from an HE radio).
 
-**Where we are ahead:** the only typed pure-Zig nl80211 client we found, request bytes pinned to a real `iw` 6.17 on Linux 7.0 (36 goldens); a decode about 10–14× faster than mdlayher/wifi on the bench corpus (no allocation per message); hostile-IE hardening (a malformed element cannot downgrade a BSS to `.open`); dumps that never return an interrupted or capped table as complete; scan trigger/results, connect/disconnect, regulatory, survey, sched scan, IBSS/mesh and a multicast `EventSocket` in one API; the capability decoders checked against a real radio's capture. **Where we are behind:** the rejected families above (AP, P2P, TDLS, WoWLAN, CQM, keys, raw MLME, HE bit decoding), regulatory event decoding.
+**Where we are ahead:** the only typed pure-Zig nl80211 client we found, request bytes pinned to a real `iw` 6.17 on Linux 7.0 (36 goldens); a decode about 10–14× faster than mdlayher/wifi on the bench corpus (no allocation per message); hostile-IE hardening (a malformed element cannot downgrade a BSS to `.open`); dumps that never return an interrupted or capped table as complete; scan trigger/results, connect/disconnect, regulatory, survey, sched scan, IBSS/mesh and a multicast `EventSocket` in one API; the capability decoders checked against a real radio's capture. **Where we are behind:** the rejected families above (AP, P2P, TDLS, WoWLAN, CQM, keys, raw MLME, HE bit decoding).
 
 ## Verification
 
@@ -270,6 +270,7 @@ Every live test prints `SKIPPED: …` and passes when there is no radio, no
 cfg80211, or no privilege, so a run on a machine without Wi-Fi never fails.
 - **Delta mutation 2026-11-25:** 78 mutants over the changes since 2026-11-15; 76 killed, 2 unobservable (both need an injected `resolveMcastGroups`).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+- **Delta mutation 2026-12-25** (HE 6 GHz and EHT capability fields, the CONNECT timeout reason, radar and regulatory events): 15 mutants, 15 killed, two of them only after the tests compared the content of the EHT MCS and PPE fields.
 
 ## 2. Design invariants
 
@@ -315,8 +316,9 @@ Ordering hazard, documented at both ends: **subscribe before triggering**, or
 the completion event can fire in the gap and be lost.
 
 **Events are typed** (`Event.kind()`): scan complete/aborted, scheduled-scan results/stopped, `CONNECT`, `ROAM`,
-`DISCONNECT`, `NEW_STATION`, `DEL_STATION`; any other command is `.other` with its number. A CONNECT/ROAM carries the BSSID
-(`mac`), `status_code`, `timed_out` and the association request/response elements (`req_ie`, `resp_ie`), a DISCONNECT the
+`DISCONNECT`, `NEW_STATION`, `DEL_STATION`, `regulatory_change` (`REG_CHANGE`, `WIPHY_REG_CHANGE`; group `regulatory`) and `radar`
+(`RADAR_DETECT`: `radar_event` and `freq_mhz`; group `mlme`); any other command is `.other` with its number. A CONNECT/ROAM carries the BSSID
+(`mac`), `status_code`, `timed_out` with `timeout_reason` (which step: scan, authentication, association) and the association request/response elements (`req_ie`, `resp_ie`), a DISCONNECT the
 `reason_code`, `disconnected_by_ap` (who started it, the way `iw event` prints "(by AP)" / "(local choice)") and its elements
 (`ie`), a NEW_STATION its statistics (`station`, the dump's decoder; a malformed nest costs the statistics, not the event).
 `Event.connectSucceeded` is `iw`'s "connected to": status 0 and no timeout. Element blobs are **copied** into the event
@@ -454,9 +456,6 @@ attribution.
   and carried unchanged; named bit accessors need either a capture from an HE/EHT radio (this host's iwlwifi is 802.11ac, so a
   table built from memory could not be checked against anything) or a permissive source for the bit layout (IEEE 802.11ax/be is
   paywalled; the kernel's `ieee80211.h` is GPL-2.0 and was not read).
-- **EHT (Wi-Fi 7) and HE 6 GHz capabilities per interface type.** For anyone listing what a Wi-Fi 6E or 7 radio supports. wl-nl80211 v1.0.0-rc1 (2026-12-02) decodes `NL80211_BAND_IFTYPE_ATTR_EHT_CAP_MAC` / `PHY` / `MCS_SET` / `PPE` and `HE_6GHZ_CAPA`; our `BAND_IFTYPE_ATTR` (`src/uapi.zig`) ends at `HE_CAP_PPE` and `feedHeSets` (`src/wiphy.zig`) ignores the rest. Carry them as bytes next to `HeCaps`, accepting every MCS/NSS set size the kernel sends. Named per-bit accessors stay parked (below). Size: S. (audit 2026-12-25)
-- **CONNECT and MLME timeout reason.** wl-nl80211 v1.0.0-rc1 (2026-12-02) reports `NL80211_ATTR_TIMEOUT_REASON`; `parseEvent` (`src/client.zig`) keeps only the `timed_out` flag, so a caller cannot tell which step timed out. Add an optional `timeout_reason` to `Event`. Size: S. (audit 2026-12-25)
-- **Radar and regulatory events classified.** For an access point or monitor on DFS channels. wl-nl80211 main (2026-12-08) classifies them; `Event.Kind` (`src/client.zig`) has neither, so `REG_CHANGE` and radar events arrive as `.other`. Add kinds for regulatory change (also `WIPHY_REG_CHANGE`) and radar, with the radar event value and frequency. Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

@@ -24,6 +24,8 @@ const base_ms: i64 = 1_797_984_000 * 1000;
 pub const World = struct {
     gpa: std.mem.Allocator,
     now_ms: i64 = base_ms,
+    /// The monotonic time of those who share one: the wall clock is `now_ms` and this.
+    since: ?*const u64 = null,
     chain: [1][]const u8,
     ed: std.crypto.sign.Ed25519.SecretKey,
     ck: tlsserver.CertifiedKey,
@@ -110,9 +112,13 @@ pub const World = struct {
         return (try pair.sign(message, null)).toBytes();
     }
 
+    pub fn wallClock(w: *const World) i64 {
+        return w.now_ms + if (w.since) |t| @as(i64, @intCast(t.* / std.time.ns_per_ms)) else 0;
+    }
+
     fn clock(ctx: ?*anyopaque) i64 {
         const w: *World = @ptrCast(@alignCast(ctx.?));
-        return w.now_ms;
+        return w.wallClock();
     }
 };
 
@@ -127,6 +133,8 @@ pub const Setup = struct {
     sessions: bool = false,
     /// Client: offer 0-RTT. Server: issue tickets that allow it and take it.
     early: bool = false,
+    /// Client: `realtime_now` is 0, and no certificate is checked, which needs a date.
+    no_wall_clock: bool = false,
     /// Server.
     tickets: bool = false,
     client_auth: bool = false,
@@ -177,6 +185,7 @@ pub const Subject = struct {
 
     pub const Held = struct {
         setup: Setup,
+        began_ms: i64,
         entropy: [tlsclient.Client.Options.entropy_len]u8,
         client_auth: tlsserver.ClientAuth,
         quic_cfg: tlsserver.server.Quic,
@@ -190,6 +199,7 @@ pub const Subject = struct {
         const held = try gpa.create(Held);
         errdefer gpa.destroy(held);
         held.setup = setup.*;
+        held.began_ms = w.wallClock();
         var prng: std.Random.DefaultPrng = .init(s.seed *% 2 +% @backingInt(s.side));
         const random = prng.random();
         random.bytes(&held.entropy);
@@ -208,10 +218,10 @@ pub const Subject = struct {
         const tls: quic.connection.Tls = if (s.side == .client) blk: {
             held.options = .{
                 .host = .{ .explicit = "localhost" },
-                .ca = .self_signed,
+                .ca = if (setup.no_wall_clock) .no_verification else .self_signed,
                 .alpn_protocols = &.{"sim"},
                 .transport_parameters = "",
-                .realtime_now = .{ .nanoseconds = @as(i96, w.now_ms) * std.time.ns_per_ms },
+                .realtime_now = .{ .nanoseconds = if (setup.no_wall_clock) 0 else @as(i96, held.began_ms) * std.time.ns_per_ms },
                 .entropy = &held.entropy,
                 .session_cache = if (setup.sessions) &w.cache else null,
                 .early_data = setup.early,
@@ -271,6 +281,8 @@ pub const Subject = struct {
         }
         const x = &s.c.stats;
         w.sizes[@backingInt(s.c.side)] = .{ .size = s.c.max_datagram, .probes = x.mtu_probes, .lost = x.mtu_probes_lost, .black_holes = x.mtu_black_holes };
+        // The next connection of this world is a later one.
+        w.now_ms = @max(w.now_ms, s.held.began_ms + @as(i64, @intCast((s.c.now - s.c.created) / std.time.ns_per_ms)));
         s.c.deinit();
         s.gpa.destroy(s.c);
         s.pool.deinit();

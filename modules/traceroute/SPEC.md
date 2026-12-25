@@ -6,7 +6,7 @@
 
 **Scope:** parity — Linux traceroute(8) 2.1.6 / mtr: ICMP, UDP and TCP methods, parallel probes, flow-stable (Paris) probes, RFC 4950 / 5837 extensions, unprivileged paths, continuous mode with mtr's statistics (surveyed 2026-11-02, gaps R0–R7 closed 2026-11-02; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-11-02 · mutation 2026-12-04 (971/1098, 127 eq) · src 4640404e76c853cf
+**Audit:** review 2026-11-02 · mutation 2026-12-04 (971/1098, 127 eq) · src 1edc37a2912a1b42
 
 **Hardening:** fuzz 2026-11-02 (`TRACEROUTE_FUZZ=200000`, 50k seeds per harness clean, ReleaseSafe, incl. the new `traceroute-window` and `traceroute-udp-answers`) · ct n/a — traceroute probes (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: error-queue drain stops the POLLERR busy-spin, `Hop.stats` streaming, saturating deadline; delta audit 13/14 + 1 eq)
 
@@ -394,6 +394,7 @@ Run with `scripts/modtest traceroute` (`zig build test-traceroute`).
 - **No-panic sweep:** `src/sweep_test.zig`.
 - **Constant time:** n/a — traceroute probes.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Source re-pin 2026-12-25 (no run, `4640404e76c853cf` → `1edc37a2912a1b42`):** `root.zig` gained a doc comment on `Options.iface` and a live test for IPv6 link-local destinations; no production line changed.
 - **Mutation run (2026-11-27, whole module):** 1098 mutants over the pure logic and the offline-reachable
   guards of `LinuxTransport` (the live-socket wrappers `trace`, `LiveMtr`, `LiveMtrSet` and the socket setup
   are not mutated), 971 killed (13 by hang), 100 equivalent, 27 unobservable (socket flags, setsockopt/bind
@@ -405,7 +406,7 @@ Run with `scripts/modtest traceroute` (`zig build test-traceroute`).
 
 ## Backlog / deferred
 
-- **IPv6 link-local destinations.** For tracing or probing an `fe80::` neighbour. mtr main (2026-12-23, title only, GPL) added it. Every `sockaddr_in6` in `src/root.zig` is built with `scope_id = 0` and `netaddr.Ip` carries no zone, and `Options.iface` is not enough for `connect`/`sendto`. Accept a scope id (or `netaddr.ZonedIp`) and pass it into each of them. Size: S. (audit 2026-12-25)
+Nothing open.
 
 ## Anchoring
 

@@ -83,4 +83,6 @@ None.
 
 ## Backlog / deferred
 
-None.
+- **parentLocales of CLDR 49** (2026-12-25; the table here is CLDR 46's, while `datefmt` and `numparse` are on 49). CLDR 49 adds
+  17 (`suz_Sunu` and `en_` with GS, CZ, EE, ES, FR, GE, HU, IT, LT, LV, NO, PL, PT, RO, SK, UA) and drops `ht` to `fr_HT`. Each added name
+  has rows of its own in those two tables, so nothing reads wrong there today. Size S.

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** documented that `EncodeOptions.threads = 0` does not read a cgroup's CPU or memory limit (XZ Utils 5.8.5 does); a caller in a limited container passes the number.
 - **2026-12-25** — **Fix (encoder, data corruption):** a chunk that did not compress could be stored with more than 64 KiB in one LZMA2 stored chunk,
   whose size field holds at most 64 KiB: a panic in safe builds, a corrupt stream in ReleaseFast. Such a chunk is now stored as two, and the
   encoder keeps enough history for it with a dictionary under 64 KiB. Port of XZ Utils `bacd46762` (5.8.5, GHSA-vhhh-g38j-pr8q; 0BSD). Output

@@ -45,6 +45,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `forgetPath` take the place of `openPath`, `usePath` and `Sent.path`, and the path that was left lies in memory of the caller. An idle connection is 240 octets smaller.
 - **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is
   nothing new. It could end the connection with CONNECTION_ID_LIMIT_ERROR.
+- **2026-12-25** — **ADDITIVE:** `Notice.connected` has `resumed`: whether the handshake took up the session of a ticket, at
+  both ends, also when 0-RTT was refused or not asked for.
+- **2026-12-25** — **Fix**, `quic.Connection` (before its first release; found against ngtcp2 and quic-go): a client dates a
+  ticket by its arrival: `realtime_now` plus the time since `init`. Before, every ticket had the time of `init`, so the
+  next ClientHello said too great an age, and a server refused 0-RTT when the ticket had come later than it tolerates.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the tests of `quic.Endpoint` compile for 32-bit targets.
 - **2026-12-24** — **Fix**, `quic.Connection` (before its first release): handshake data that waits for the congestion window
   while nothing of its packet number space is in flight has a probe timer, and goes out as a probe. Before, a server

@@ -6892,6 +6892,34 @@ test "dhGexKex (client): x is never zero, and a server f of 1 is refused" {
     try t.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 2 }, init_pkt.payload[1..]);
 }
 
+test "dhGroupKex (client): the exponent comes from the entropy source and is never zero" {
+    const t = std.testing;
+    var sent: [3][4 + 1 + group14_prime.len]u8 = undefined;
+    var sent_len: [3]usize = undefined;
+    var vt: std.Io.VTable = undefined;
+    const sources = [_]Entropy{ .{ .io = zeroEntropyIo(&vt) }, .os, .os };
+    for (sources, &sent, &sent_len) |entropy, *e, *len| {
+        var r: std.Io.Reader = .fixed(""); // no answer: only KEXDH_INIT is looked at
+        var out: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        var none: CipherState = .plaintext;
+        var kr: KexResult = .{};
+        if (dhGroupKex(&kr, &r, &w, .single(&none), entropy, "I_C", "I_S", "V_C", "V_S", unreachable_policy, "diffie-hellman-group14-sha256", "ssh-ed25519")) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        var wire: std.Io.Reader = .fixed(w.buffered());
+        var rc: CipherState = .plaintext;
+        var rbuf: [1024]u8 = undefined;
+        const pkt = try readPacket(&wire, &rc, &rbuf);
+        try t.expectEqual(@backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT), pkt.payload[0]);
+        len.* = pkt.payload.len - 1;
+        @memcpy(e[0..len.*], pkt.payload[1..]);
+    }
+    // All-zero entropy makes x = 1, so e = g = 2 (never g^0 = 1).
+    try t.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 2 }, sent[0][0..sent_len[0]]);
+    try t.expect(!std.mem.eql(u8, sent[1][0..sent_len[1]], sent[2][0..sent_len[2]]));
+}
+
 test "mlkem768x25519Kex (client): a reply under another message number is KexFailed, even at the right length" {
     var payload_buf: [mlkem_sreply_len + 128]u8 = undefined;
     var pw: std.Io.Writer = .fixed(&payload_buf);

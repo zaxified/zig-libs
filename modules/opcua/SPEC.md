@@ -6,7 +6,7 @@
 
 **Scope:** mvp — open62541 v1.5.8 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-23 (1058/1140, 82 eq) · src 91a359937396f3cc
+**Audit:** review 2026-10-06 · mutation 2026-12-25 (1061/1144, 83 eq) · src f5bca068031a417c
 
 **Hardening:** fuzz 2026-10-10 (OPCUA_FUZZ: `opcua-session` / `opcua-secure` — a recorded client conversation, SecurityPolicy None resp. Basic256Sha256 SignAndEncrypt, replayed with one chunk damaged / dropped / duplicated / swapped / replaced — clean at `.scale` 16 = 12,500 runs each, a rig per run; the DER harness and `fuzzConnection` are unchanged) · ct 2026-10-10 (ctgrind: channel nonces through deriveKeys 0; keys + body through sign/encrypt and decrypt/verify 14 in-file = the HMAC verdict and post-MAC padding/length handling) · panic 2026-12-22 (all eight source files, both roles: use after free in CreateSession / CreateSubscription and two double frees fixed, caller-contract asserts and unreachables are errors, clock and configuration arithmetic cannot trap)
 **Performance:** not measured
@@ -451,6 +451,10 @@ run at once finds the port taken and skips loudly instead of failing.
   (2.9–64 KB deep, above every burn) — `server.zig` bound `config.security` by value (`const sec = …security.?`,
   `const cfg = ctx.srv.config`, `checkPeerCertificate(sec: SecurityConfig)`, `revise*(cfg: Config)`), each a copy of
   the server's RSA key in a frame `tick` leaves behind; all now pointers, 0 windows.
+  2026-12-25: two calls had been left, `endpointOffers` and `applicationDescription`, whose `Config` a build for size
+  (ReleaseSmall) does copy: the whole key, 50 KB deep, after an OPN or a FindServers. The server asks by pointer; a test
+  names the three public functions that pass a value with the key in it (these two and `Server.init`), whose copies lie
+  in the caller's frame, and fails at a fourth. The probed session asks for the servers and the endpoints as well.
 - **Mutation:** the optimised-build probes alone see the wipes of freed key material (`Allocator.free` poisons the block
   in Debug and ReleaseSafe); those mutants are argued UNOBSERVABLE, not tested.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
@@ -523,6 +527,11 @@ Server side, deliberately out of scope for this part — each is a Bad status, n
 **What the tests actually contain.** P-SHA256/AES KAT EXTERNAL; binary framing self round-trip; open62541 interop skips if unreachable
 
 **Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 7 mutants, 6 killed, 1 equivalent. The equivalent one differs only where the original panics.
+
+**Delta mutation 2026-12-25** (`listOffers` and `describe`, which replace two calls that passed the server's `Config` by value): 4 mutants, 3 killed,
+1 equivalent, 0 open. The OpenSecureChannel call as it was (a build of its own, x86_64 ReleaseSmall) is red in the dead-stack probe; an endpoint
+matched without its mode or without its policy fails the tests. Equivalent: the FindServers call as it was, which this compiler
+passes by reference: its program has no copy of the 31 944 octets.
 
 ## Backlog / deferred
 

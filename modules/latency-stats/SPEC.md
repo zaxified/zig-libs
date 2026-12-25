@@ -72,7 +72,7 @@ sample; tested against a sorted-array oracle at sigfigs 1-4. **Where we are behi
   power of two and when the total runs out mid-run). An `addCorrected` that corrects while merging
   is not provided (see *What is deliberately not done*): a caller iterates `recorded()` and calls
   `recordCorrectedCount` with the representative value it wants.
-- **Distribution iterators** (`iter.zig`): `recorded()`, `linear(step)`, `logarithmic(first, base)`
+- **Distribution iterators** (`iter.zig`): `recorded()`, `linear(step)` (`setStep` mid-walk, one interval late as in HdrHistogram_c 0.12.0), `logarithmic(first, base)`
   and `percentiles(ticks_per_half_distance)`. Each is a plain value with `next()`, lazy,
   allocation-free and total over any argument (a nonsense step or base falls back to a default).
   An interval iterator attributes a counts slot to the interval containing the slot's smallest
@@ -197,7 +197,6 @@ HdrHistogram implementations.
 ## Backlog / deferred
 
 - **Packed (sparse) histogram: the refusal has a new fact against it.** The reference now ships it (HdrHistogram_c 0.12.0, 2026-10, #150): storage grows with the populated buckets, same V2 wire format (its figure: 1000 histograms of 10 buckets, 188 MB dense against 144 KB). *What is deliberately not done* refuses it as Go's legacy or tooling format; `Histogram` (`src/root.zig`) is dense. A `PackedHistogram` with the same index math and V2 encode and decode. Size: L. (audit 2026-12-25)
-- **Change the step of the linear iterator mid-iteration.** HdrHistogram_c 0.12.0 (#165) allows it, for coarser buckets in the tail; `iter.Linear` fixes the step at `init`. Add `setStep`. Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

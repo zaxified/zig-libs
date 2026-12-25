@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** empty tables are initialized from a constant instead of through
+  a stack frame of `std.mem.zeroes`, which in a build for size left stack addresses (no secret) below the clearing.
 - **2026-12-22** — **FIX, SECURITY (peer-reachable):** A peer could make a session with `evict_oldest` crash,
   or write out of bounds in ReleaseFast, when its state was saved. Affected: tags 2026-12-07 to 2026-12-19.
   With `evict_oldest`, a peer that came back to a ratchet key it had used before left `skip_order` longer than

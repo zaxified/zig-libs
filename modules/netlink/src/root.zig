@@ -418,6 +418,28 @@ pub const IFLA_CARRIER: u16 = 33;
 pub const IFLA_LINK_NETNSID: u16 = 37;
 pub const IFLA_MIN_MTU: u16 = 50;
 pub const IFLA_MAX_MTU: u16 = 51;
+/// Nest of link properties; the one property is `IFLA_ALT_IFNAME`.
+pub const IFLA_PROP_LIST: u16 = 52;
+pub const IFLA_ALT_IFNAME: u16 = 53;
+/// `ALTIFNAMSIZ` (linux/if.h): an alternative name with its NUL.
+pub const altifnamsiz = 128;
+
+/// Add / delete a link property (`ip link property add|del`; Linux 5.5).
+pub const RTM_NEWLINKPROP: u16 = 108;
+pub const RTM_DELLINKPROP: u16 = 109;
+
+/// IPv6 address labels (`ip addrlabel`), source address selection (RFC 6724).
+pub const RTM_NEWADDRLABEL: u16 = 72;
+pub const RTM_DELADDRLABEL: u16 = 73;
+pub const RTM_GETADDRLABEL: u16 = 74;
+/// `struct ifaddrlblmsg` (linux/if_addrlabel.h): u8 family, u8 reserved,
+/// u8 prefixlen, u8 flags, u32 index, u32 seq.
+pub const ifaddrlblmsg_len = 12;
+/// `IFAL_*` (linux/if_addrlabel.h).
+pub const IFAL = struct {
+    pub const ADDRESS: u16 = 1;
+    pub const LABEL: u16 = 2;
+};
 
 /// `IF_OPER_*` (linux/if.h) — what `ip link` prints as `state …`.
 pub const IF_OPER = struct {
@@ -578,8 +600,25 @@ pub const Link = struct {
     /// ip6tnl, vti/vti6, xfrm, bareudp, netkit and can links; `.none`
     /// for other kinds (a "vlan" keeps `vlan_id`/`vlan_protocol`).
     info: ext.KindInfo = .none,
+    /// The `IFLA_ALT_IFNAME`s of `IFLA_PROP_LIST`, each followed by a NUL; see
+    /// `altNames`.
+    alt_buf: [alt_buf_len]u8 = @splat(0),
+    alt_len: u8 = 0,
+    /// How many alternative names the kernel reported: more than `altNames`
+    /// yields when they do not all fit `alt_buf`.
+    alt_count: u16 = 0,
 
     pub const kind_max = 24;
+    /// Room for one alternative name of any length, or several short ones.
+    pub const alt_buf_len = altifnamsiz;
+
+    /// The alternative names (`ip link`'s `altname` lines), in kernel order.
+    /// A name that does not fit what is left of `alt_buf` is skipped, never
+    /// cut; `alt_count` still counts it. `Socket.linkByName` finds a link by
+    /// any of them, stored here or not.
+    pub fn altNames(l: *const Link) std.mem.TokenIterator(u8, .scalar) {
+        return std.mem.tokenizeScalar(u8, l.alt_buf[0..l.alt_len], 0);
+    }
 
     /// Interface name ("lo", "eth0", …).
     pub fn name(l: *const Link) []const u8 {
@@ -653,6 +692,28 @@ pub const Address = struct {
     pub fn label(a: *const Address) []const u8 {
         return a.label_buf[0..a.label_len];
     }
+};
+
+/// One entry of the IPv6 address label table (RTM_GETADDRLABEL → struct
+/// ifaddrlblmsg + IFAL_* attrs).
+pub const AddrLabel = struct {
+    /// AF.INET6.
+    family: u8,
+    prefix: [16]u8,
+    prefixlen: u8,
+    /// Interface the entry is limited to; 0 = every interface.
+    ifindex: u32,
+    label: u32,
+};
+
+/// An entry to add or delete with `Socket.addrLabelAdd` / `addrLabelDel`.
+pub const AddrLabelSpec = struct {
+    prefix: [16]u8,
+    prefixlen: u8,
+    /// The kernel refuses 0xffffffff. A delete matches on prefix, length and
+    /// interface only.
+    label: u32,
+    ifindex: u32 = 0,
 };
 
 /// One routing-table entry (RTM_GETROUTE → struct rtmsg + RTA_* attrs).
@@ -825,6 +886,22 @@ pub fn parseLink(payload: []const u8) codec.Error!?Link {
         IFLA_NUM_RX_QUEUES => l.num_rx_queues = a.asU32() catch l.num_rx_queues,
         IFLA_MIN_MTU => l.min_mtu = a.asU32() catch l.min_mtu,
         IFLA_MAX_MTU => l.max_mtu = a.asU32() catch l.max_mtu,
+        // Extra detail: a malformed list ends it, it never fails the record.
+        IFLA_PROP_LIST => {
+            var pi = a.nested();
+            while (pi.next() catch null) |pa| {
+                if (pa.type != IFLA_ALT_IFNAME) continue;
+                const s = pa.asString();
+                if (s.len == 0) continue;
+                l.alt_count +|= 1;
+                const used: usize = l.alt_len;
+                if (s.len < l.alt_buf.len - used) {
+                    @memcpy(l.alt_buf[used..][0..s.len], s);
+                    l.alt_buf[used + s.len] = 0;
+                    l.alt_len = @intCast(used + s.len + 1);
+                }
+            }
+        },
         IFLA_PROMISCUITY => l.promiscuity = a.asU32() catch l.promiscuity,
         IFLA_CARRIER => if (a.asU8()) |v| {
             l.carrier = v != 0;
@@ -880,6 +957,29 @@ pub fn parseLink(payload: []const u8) codec.Error!?Link {
         else => {},
     };
     return l;
+}
+
+/// Parse an RTM_NEWADDRLABEL payload (struct ifaddrlblmsg + IFAL_*).
+/// Returns null for an entry without a 16-byte prefix or without a label.
+pub fn parseAddrLabel(payload: []const u8) codec.Error!?AddrLabel {
+    if (payload.len < ifaddrlblmsg_len) return error.Truncated;
+    var prefix: ?[16]u8 = null;
+    var label: ?u32 = null;
+    var it: codec.AttrIterator = .{ .buf = payload[ifaddrlblmsg_len..] };
+    while (try it.next()) |a| switch (a.type) {
+        IFAL.ADDRESS => if (a.data.len == 16) {
+            prefix = a.data[0..16].*;
+        },
+        IFAL.LABEL => label = try a.asU32(),
+        else => {},
+    };
+    return .{
+        .family = payload[0],
+        .prefix = prefix orelse return null,
+        .prefixlen = payload[2],
+        .ifindex = std.mem.readInt(u32, payload[4..8], native_endian),
+        .label = label orelse return null,
+    };
 }
 
 /// Parse an RTM_NEWADDR payload (struct ifaddrmsg + IFA_* attributes).
@@ -1247,6 +1347,11 @@ fn matchNexthop(n: Nexthop, f: Filter) bool {
 
 fn matchRule(r: Rule, f: Filter) bool {
     if (f.family) |fam| if (r.family != fam) return false;
+    return true;
+}
+
+fn matchAddrLabel(l: AddrLabel, f: Filter) bool {
+    if (f.family) |fam| if (l.family != fam) return false;
     return true;
 }
 
@@ -1785,6 +1890,10 @@ fn checkName(s: []const u8) BuildError!void {
     if (s.len == 0 or s.len >= ifnamsiz) return error.InvalidName;
 }
 
+fn checkAltName(s: []const u8) BuildError!void {
+    if (s.len == 0 or s.len >= altifnamsiz or std.mem.findScalar(u8, s, 0) != null) return error.InvalidName;
+}
+
 fn checkLinkAddr(s: []const u8) BuildError!void {
     if (s.len == 0 or s.len > 32) return error.InvalidLinkAddress;
 }
@@ -2132,12 +2241,47 @@ fn buildRouteGetRequest(gpa: std.mem.Allocator, seq: u32, spec: RouteLookup) Bui
 /// Build the single-link lookup (`ip link show dev NAME`): `RTM_GETLINK`
 /// without `NLM_F_DUMP`, by `ifindex` (when non-zero) or by `IFLA_IFNAME`.
 fn buildLinkGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]const u8) BuildError![]u8 {
-    if (name) |n| try checkName(n);
+    if (name) |n| try checkAltName(n);
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
     const hdr = try codec.appendHeader(gpa, &list, RTM_GETLINK, codec.NLM_F_REQUEST, seq, 0);
     try appendIfinfomsg(gpa, &list, ifindex, 0, 0);
-    if (name) |n| try appendAttrStringChecked(gpa, &list, ifla_ifname, n);
+    // The kernel resolves an alternative name given as IFLA_IFNAME too, but
+    // IFLA_IFNAME is limited to IFNAMSIZ; `ip` switches on the length as well.
+    if (name) |n| try appendAttrStringChecked(gpa, &list, if (n.len < ifnamsiz) ifla_ifname else IFLA_ALT_IFNAME, n);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// Build an `RTM_NEWLINKPROP` / `RTM_DELLINKPROP` request for one alternative
+/// name: nlmsghdr | ifinfomsg | IFLA_PROP_LIST { IFLA_ALT_IFNAME }.
+fn buildAltNameRequest(gpa: std.mem.Allocator, seq: u32, msg_type: u16, flags: u16, ifindex: u32, name: []const u8) BuildError![]u8 {
+    try checkAltName(name);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_type, flags, seq, 0);
+    try appendIfinfomsg(gpa, &list, ifindex, 0, 0);
+    const nest = try codec.nestBegin(gpa, &list, IFLA_PROP_LIST | codec.NLA_F_NESTED);
+    try appendAttrStringChecked(gpa, &list, IFLA_ALT_IFNAME, name);
+    try codec.nestEnd(&list, nest);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// Build an `RTM_NEWADDRLABEL` / `RTM_DELADDRLABEL` request: nlmsghdr |
+/// ifaddrlblmsg | IFAL_LABEL | IFAL_ADDRESS (the order `ip addrlabel` sends).
+fn buildAddrLabelRequest(gpa: std.mem.Allocator, seq: u32, msg_type: u16, flags: u16, spec: AddrLabelSpec) BuildError![]u8 {
+    if (spec.prefixlen > 128) return error.InvalidPrefixLength;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_type, flags, seq, 0);
+    var fixed: [ifaddrlblmsg_len]u8 = @splat(0);
+    fixed[0] = AF.INET6;
+    fixed[2] = spec.prefixlen;
+    std.mem.writeInt(u32, fixed[4..8], spec.ifindex, native_endian);
+    try codec.appendPadded(gpa, &list, &fixed);
+    try codec.appendAttrU32(gpa, &list, IFAL.LABEL, spec.label);
+    try appendAttrChecked(gpa, &list, IFAL.ADDRESS, &spec.prefix);
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
 }
@@ -2308,6 +2452,8 @@ pub const builders = struct {
     pub const neighbor = buildNeighborRequest;
     pub const routeGet = buildRouteGetRequest;
     pub const linkGet = buildLinkGetRequest;
+    pub const altName = buildAltNameRequest;
+    pub const addrLabel = buildAddrLabelRequest;
     pub const linkVfGet = buildLinkVfGetRequest;
 };
 
@@ -2760,6 +2906,53 @@ pub const Socket = struct {
         return self.writeOp(try buildLinkSetRequest(self.gpa, self.nextSeq(), ifindex, change));
     }
 
+    /// Give an interface one more name (`ip link property add dev X altname
+    /// NAME`, `RTM_NEWLINKPROP`; Linux 5.5), up to 127 bytes. `error.Exists`
+    /// when some link already has the name.
+    pub fn linkAltNameAdd(self: *Socket, ifindex: u32, name: []const u8) WriteError!void {
+        return self.writeOp(try buildAltNameRequest(
+            self.gpa,
+            self.nextSeq(),
+            RTM_NEWLINKPROP,
+            codec.NLM_F_REQUEST | codec.NLM_F_ACK | codec.NLM_F_EXCL | codec.NLM_F_CREATE | codec.NLM_F_APPEND,
+            ifindex,
+            name,
+        ));
+    }
+
+    /// Take an alternative name away (`RTM_DELLINKPROP`).
+    pub fn linkAltNameDel(self: *Socket, ifindex: u32, name: []const u8) WriteError!void {
+        return self.writeOp(try buildAltNameRequest(
+            self.gpa,
+            self.nextSeq(),
+            RTM_DELLINKPROP,
+            codec.NLM_F_REQUEST | codec.NLM_F_ACK,
+            ifindex,
+            name,
+        ));
+    }
+
+    /// Dump the IPv6 address label table (`ip addrlabel list`).
+    pub fn addrLabels(self: *Socket) DumpError![]AddrLabel {
+        return self.dump(AddrLabel, parseAddrLabel, matchAddrLabel, RTM_GETADDRLABEL, RTM_NEWADDRLABEL, ifaddrlblmsg_len, .{ .family = AF.INET6 });
+    }
+
+    /// Add an address label (`ip addrlabel add prefix P/N label L [dev X]`).
+    pub fn addrLabelAdd(self: *Socket, spec: AddrLabelSpec, opts: Create) WriteError!void {
+        return self.writeOp(try buildAddrLabelRequest(self.gpa, self.nextSeq(), RTM_NEWADDRLABEL, opts.flags(), spec));
+    }
+
+    /// Delete an address label (`ip addrlabel del`).
+    pub fn addrLabelDel(self: *Socket, spec: AddrLabelSpec) WriteError!void {
+        return self.writeOp(try buildAddrLabelRequest(
+            self.gpa,
+            self.nextSeq(),
+            RTM_DELADDRLABEL,
+            codec.NLM_F_REQUEST | codec.NLM_F_ACK,
+            spec,
+        ));
+    }
+
     /// Admin-up an interface — `linkSet(ifindex, .{ .up = true })`.
     pub fn linkUp(self: *Socket, ifindex: u32) WriteError!void {
         return self.linkSet(ifindex, .{ .up = true });
@@ -2811,8 +3004,9 @@ pub const Socket = struct {
         return self.getOp(Route, parseRoute, try buildRouteGetRequest(self.gpa, self.nextSeq(), spec), RTM_NEWROUTE);
     }
 
-    /// One link by name (`ip link show dev NAME`) without dumping them all;
-    /// `error.NoSuchDevice` when there is none.
+    /// One link by name or alternative name (`ip link show dev NAME`, up to
+    /// 127 bytes) without dumping them all; `error.NoSuchDevice` when there is
+    /// none.
     pub fn linkByName(self: *Socket, name: []const u8) LookupError!Link {
         return self.getOp(Link, parseLink, try buildLinkGetRequest(self.gpa, self.nextSeq(), 0, name), RTM_NEWLINK);
     }
@@ -7537,7 +7731,8 @@ test "routeGet/linkByName: the lookups are plain requests, not dumps" {
     try testing.expectEqual(@as(usize, codec.header_len + ifinfomsg_len), li.len);
     try testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, li[codec.header_len + 4 ..][0..4], native_endian));
     try testing.expectError(error.InvalidName, buildLinkGetRequest(gpa, 4, 0, ""));
-    try testing.expectError(error.InvalidName, buildLinkGetRequest(gpa, 4, 0, "0123456789abcdef"));
+    const n128: [altifnamsiz]u8 = @splat('n'); // a link is found by an alternative name of up to 127 bytes
+    try testing.expectError(error.InvalidName, buildLinkGetRequest(gpa, 4, 0, &n128));
 }
 
 test "linkAdd: vxlan keeps its lower device in its own data, macvlan at the top level" {
@@ -9007,7 +9202,11 @@ test "builders: degenerate specs are errors or values, never a panic (review swe
     try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = &n16, .kind = "dummy" }));
     try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = "x", .kind = &n16 }));
     try testing.expectError(error.InvalidName, buildRuleRequest(gpa, 1, RTM_NEWRULE, f, .{ .family = AF.INET, .iifname = &n16 }));
-    try testing.expectError(error.InvalidName, buildLinkGetRequest(gpa, 1, 0, &n16));
+    // The lookup also takes an alternative name: 127 is its limit.
+    const n127: [altifnamsiz - 1]u8 = @splat('n');
+    const n128: [altifnamsiz]u8 = @splat('n');
+    gpa.free(try buildLinkGetRequest(gpa, 1, 0, &n127));
+    try testing.expectError(error.InvalidName, buildLinkGetRequest(gpa, 1, 0, &n128));
 
     // Hop weights 0 and 257, a hop with nothing in it, hop lists past the limit.
     const dst: []const u8 = &.{ 10, 0, 0, 0 };
@@ -9885,4 +10084,148 @@ test "mutation 2026-12-15: collectBucket maps a payload shorter than nhmsg to Ma
     defer out.deinit(testing.allocator);
     try testing.expectError(error.MalformedReply, collectBucket(testing.allocator, &out, "\x00\x00\x00"));
     try testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+// ── link alternative names and address labels (2026-12-25) ──────────────────
+// Request and reply bytes captured with `strace -xx` from iproute2 6.19.0 in
+// `unshare -rn`; `nlmsg_seq` is normalised to 1.
+
+test "altname: add and delete requests are byte-equal to ip link property" {
+    if (native_endian != .little) return error.SkipZigTest; // golden bytes are LE
+    const gpa = testing.allocator;
+    const long = "alt-one-long-name-0123456789";
+    const add = try buildAltNameRequest(gpa, 1, RTM_NEWLINKPROP, codec.NLM_F_REQUEST | codec.NLM_F_ACK | codec.NLM_F_EXCL | codec.NLM_F_CREATE | codec.NLM_F_APPEND, 2, long);
+    defer gpa.free(add);
+    try testing.expectEqualSlices(u8, "\x48\x00\x00\x00\x6c\x00\x05\x0e\x01\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x28\x00\x34\x80\x21\x00\x35\x00" ++ long ++ "\x00\x00\x00\x00", add);
+
+    const del = try buildAltNameRequest(gpa, 1, RTM_DELLINKPROP, codec.NLM_F_REQUEST | codec.NLM_F_ACK, 2, "alt2");
+    defer gpa.free(del);
+    try testing.expectEqualSlices(u8, "\x30\x00\x00\x00\x6d\x00\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x10\x00\x34\x80\x09\x00\x35\x00alt2\x00\x00\x00\x00", del);
+
+    const max: [altifnamsiz]u8 = @splat('a');
+    const ok = try buildAltNameRequest(gpa, 1, RTM_DELLINKPROP, 0, 2, max[0 .. altifnamsiz - 1]);
+    gpa.free(ok);
+    for ([_][]const u8{ "", &max, "a\x00b" }) |bad|
+        try testing.expectError(error.InvalidName, buildAltNameRequest(gpa, 1, RTM_DELLINKPROP, 0, 2, bad));
+}
+
+test "linkByName: a name past IFNAMSIZ goes as IFLA_ALT_IFNAME" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const long = "alt-one-long-name-0123456789";
+    const req = try buildLinkGetRequest(gpa, 1, 0, long);
+    defer gpa.free(req);
+    try testing.expectEqualSlices(u8, "\x21\x00\x35\x00" ++ long ++ "\x00\x00\x00\x00", req[32..]);
+
+    // 15 bytes is still an IFLA_IFNAME, 16 is not.
+    const at = try buildLinkGetRequest(gpa, 1, 0, "abcdefghijklmno");
+    defer gpa.free(at);
+    try testing.expectEqual(IFLA_IFNAME, std.mem.readInt(u16, at[34..36], native_endian));
+    const past = try buildLinkGetRequest(gpa, 1, 0, "abcdefghijklmnop");
+    defer gpa.free(past);
+    try testing.expectEqual(IFLA_ALT_IFNAME, std.mem.readInt(u16, past[34..36], native_endian));
+}
+
+test "parseLink: alternative names of IFLA_PROP_LIST" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const long = "alt-one-long-name-0123456789";
+    const head = "\x00\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x07\x00\x03\x00d0\x00\x00";
+    const msg = head ++ "\x34\x00\x34\x80" ++ "\x21\x00\x35\x00" ++ long ++ "\x00\x00\x00\x00" ++ "\x09\x00\x35\x00alt2\x00\x00\x00\x00";
+    const l = (try parseLink(msg)).?;
+    try testing.expectEqual(@as(u16, 2), l.alt_count);
+    var it = l.altNames();
+    try testing.expectEqualStrings(long, it.next().?);
+    try testing.expectEqualStrings("alt2", it.next().?);
+    try testing.expect(it.next() == null);
+    try testing.expectEqualStrings("d0", l.name());
+
+    const none = (try parseLink(head)).?;
+    try testing.expectEqual(@as(u16, 0), none.alt_count);
+    var none_it = none.altNames();
+    try testing.expect(none_it.next() == null);
+
+    // A name that does not fit what is left is skipped whole and counted; a
+    // shorter one after it is still stored. A broken list ends quietly.
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, head);
+    const nest = try codec.nestBegin(gpa, &list, IFLA_PROP_LIST | codec.NLA_F_NESTED);
+    const full: [altifnamsiz - 1]u8 = @splat('f');
+    try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, "\x00");
+    try codec.appendAttr(gpa, &list, IFLA_IFNAME, "not-an-altname\x00"); // another property
+    try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..100] ++ "\x00");
+    try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..27] ++ "\x00"); // exactly one byte too long
+    try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..26] ++ "\x00"); // fills the buffer
+    try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, "z\x00");
+    try list.appendSlice(gpa, "\x02\x00\x35\x00");
+    try codec.nestEnd(&list, nest);
+    const m = (try parseLink(list.items)).?;
+    try testing.expectEqual(@as(u16, 4), m.alt_count);
+    var mit = m.altNames();
+    try testing.expectEqual(@as(usize, 100), mit.next().?.len);
+    try testing.expectEqual(@as(usize, 26), mit.next().?.len);
+    try testing.expect(mit.next() == null);
+    try testing.expectEqual(@as(u8, Link.alt_buf_len), m.alt_len);
+}
+
+test "addrlabel: requests are byte-equal to ip addrlabel, replies decode" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const spec: AddrLabelSpec = .{ .prefix = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([12]u8, @splat(0)), .prefixlen = 32, .label = 99, .ifindex = 2 };
+    const body = "\x0a\x00\x20\x00\x02\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x08\x00\x02\x00\x63\x00\x00\x00" ++
+        "\x14\x00\x01\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const add = try buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, (Create{}).flags(), spec);
+    defer gpa.free(add);
+    try testing.expectEqualSlices(u8, "\x38\x00\x00\x00\x48\x00\x05\x06\x01\x00\x00\x00\x00\x00\x00\x00" ++ body, add);
+    const del = try buildAddrLabelRequest(gpa, 1, RTM_DELADDRLABEL, codec.NLM_F_REQUEST | codec.NLM_F_ACK, spec);
+    defer gpa.free(del);
+    try testing.expectEqualSlices(u8, "\x38\x00\x00\x00\x49\x00\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00" ++ body, del);
+
+    var bad = spec;
+    bad.prefixlen = 129;
+    try testing.expectError(error.InvalidPrefixLength, buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, 0, bad));
+    bad.prefixlen = 128;
+    gpa.free(try buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, 0, bad));
+
+    const got = (try parseAddrLabel(body)).?;
+    try testing.expectEqual(@as(u8, 10), got.family);
+    try testing.expectEqualSlices(u8, &spec.prefix, &got.prefix);
+    try testing.expectEqual(@as(u8, 32), got.prefixlen);
+    try testing.expectEqual(@as(u32, 2), got.ifindex);
+    try testing.expectEqual(@as(u32, 99), got.label);
+    try testing.expect(matchAddrLabel(got, .{}));
+    try testing.expect(matchAddrLabel(got, .{ .family = AF.INET6 }));
+    try testing.expect(!matchAddrLabel(got, .{ .family = AF.INET }));
+
+    try testing.expectError(error.Truncated, parseAddrLabel(body[0 .. ifaddrlblmsg_len - 1]));
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len]));
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0 .. ifaddrlblmsg_len + 8])); // label only
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len] ++ body[ifaddrlblmsg_len + 8 ..])); // address only
+    try testing.expectError(error.BadLength, parseAddrLabel(body[0..ifaddrlblmsg_len] ++ "\x06\x00\x02\x00\x63\x00\x00\x00"));
+    // An address that is not 16 bytes is no prefix, longer or shorter.
+    const label_attr = body[ifaddrlblmsg_len..][0..8];
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len] ++ label_attr ++ "\x15\x00\x01\x00" ++ "0123456789abcdefg" ++ "\x00\x00\x00"));
+}
+
+test "addrLabelAdd: a refused request is answered, not ignored" {
+    var nl = Socket.open(testing.allocator) catch |err| switch (err) {
+        error.AccessDenied, error.ProtocolNotSupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer nl.close();
+    try nl.setRecvTimeout(1000);
+    // The kernel accepts the label 0xffffffff from nobody, so nothing changes
+    // even with CAP_NET_ADMIN (without it the answer is EPERM).
+    const spec: AddrLabelSpec = .{ .prefix = @splat(0), .prefixlen = 128, .label = std.math.maxInt(u32) };
+    if (nl.addrLabelAdd(spec, .{})) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.AccessDenied, error.InvalidRequest => {},
+        else => return err,
+    }
 }

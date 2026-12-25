@@ -227,8 +227,9 @@ pub const Event = union(enum) {
 /// What whoever drives the connection wants to know, beside what the streams' user does. One slot
 /// each: a newer one replaces one not yet taken.
 pub const Notice = union(enum) {
-    /// The peer is authenticated. `early`: 0-RTT was accepted.
-    connected: struct { alpn: []const u8, early: bool },
+    /// The peer is authenticated. `resumed`: by the session of a ticket, so without a certificate.
+    /// `early`: 0-RTT was accepted, which takes a session.
+    connected: struct { alpn: []const u8, resumed: bool, early: bool },
     handshake_confirmed,
     /// Server: the certificate key is elsewhere; see `signatureRequest`.
     signature_needed,
@@ -329,6 +330,7 @@ const Facts = struct {
     alpn: []const u8 = "",
     server_name: []const u8 = "",
     certificate: []const u8 = "",
+    resumed: bool = false,
 };
 
 const Bucket = struct {
@@ -627,7 +629,7 @@ pub const Connection = struct {
         const parts = [3][]const u8{ t.alpn() orelse "", t.serverName() orelse "", t.peerCertificate() orelse "" };
         const text = try std.mem.concat(c.gpa, u8, &parts);
         const name = parts[0].len + parts[1].len;
-        c.facts = .{ .text = text, .alpn = text[0..parts[0].len], .server_name = text[parts[0].len..name], .certificate = text[name..] };
+        c.facts = .{ .text = text, .alpn = text[0..parts[0].len], .server_name = text[parts[0].len..name], .certificate = text[name..], .resumed = t.resumed() };
     }
 
     pub fn dropKept(c: *Connection) void {
@@ -848,7 +850,7 @@ pub const Connection = struct {
         }
         if (c.notices.connected) {
             c.notices.connected = false;
-            return .{ .connected = .{ .alpn = c.alpn(), .early = c.early == .accepted } };
+            return .{ .connected = .{ .alpn = c.alpn(), .resumed = c.facts.resumed, .early = c.early == .accepted } };
         }
         if (c.notices.confirmed) {
             c.notices.confirmed = false;

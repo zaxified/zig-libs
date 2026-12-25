@@ -407,7 +407,7 @@ pub const ClientCredentials = struct {
     /// Frees `certificate_der` (the only heap-owned field — `private_key`/
     /// `public_key` are plain value types, same as everywhere else in the
     /// `rsa` module).
-    pub fn deinit(self: ClientCredentials, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *const ClientCredentials, allocator: std.mem.Allocator) void {
         allocator.free(self.certificate_der);
     }
 };

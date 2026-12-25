@@ -67,6 +67,7 @@ pub const CMD = struct {
     pub const GET_POWER_SAVE: u8 = 62;
     pub const GET_PROTOCOL_FEATURES: u8 = 95;
     pub const RELOAD_REGDB: u8 = 126;
+    pub const RADAR_DETECT: u8 = 94;
     pub const WIPHY_REG_CHANGE: u8 = 113;
 };
 
@@ -145,6 +146,8 @@ pub const ATTR = struct {
     pub const FEATURE_FLAGS: u16 = 143;
     pub const DFS_REGION: u16 = 146;
     pub const WDEV: u16 = 153;
+    pub const RADAR_EVENT: u16 = 168;
+    pub const TIMEOUT_REASON: u16 = 248;
     pub const SCAN_FLAGS: u16 = 158;
     pub const CHANNEL_WIDTH: u16 = 159;
     pub const CENTER_FREQ1: u16 = 160;
@@ -380,6 +383,12 @@ pub const BAND_IFTYPE_ATTR = struct {
     pub const HE_CAP_PHY: u16 = 3;
     pub const HE_CAP_MCS_SET: u16 = 4;
     pub const HE_CAP_PPE: u16 = 5;
+    pub const HE_6GHZ_CAPA: u16 = 6;
+    pub const VENDOR_ELEMS: u16 = 7;
+    pub const EHT_CAP_MAC: u16 = 8;
+    pub const EHT_CAP_PHY: u16 = 9;
+    pub const EHT_CAP_MCS_SET: u16 = 10;
+    pub const EHT_CAP_PPE: u16 = 11;
 };
 
 /// enum nl80211_ext_feature_index — bit numbers in `ATTR.EXT_FEATURES`
@@ -483,6 +492,31 @@ pub const mcast_group = struct {
 // ── enums ──────────────────────────────────────────────────────────────────
 
 /// enum nl80211_iftype.
+/// enum nl80211_timeout_reason: which step of a CONNECT timed out.
+pub const TimeoutReason = enum(u32) {
+    unspecified = 0,
+    /// Scan (AP discovery).
+    scan = 1,
+    auth = 2,
+    assoc = 3,
+    _,
+};
+
+/// enum nl80211_radar_event (DFS).
+pub const RadarEvent = enum(u32) {
+    /// Radar detected: the channel is unusable now.
+    detected = 0,
+    /// Channel Availability Check finished: the channel is available.
+    cac_finished = 1,
+    cac_aborted = 2,
+    /// The Non-Occupancy Period is over.
+    nop_finished = 3,
+    /// The CAC of a channel not in use has expired.
+    pre_cac_expired = 4,
+    cac_started = 5,
+    _,
+};
+
 pub const Iftype = enum(u32) {
     unspecified = 0,
     adhoc = 1,

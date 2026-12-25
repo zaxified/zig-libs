@@ -275,6 +275,13 @@ Bench: `zig build bench-lzma -Djcc-safe` (`tools/bench.zig` against liblzma, see
 presets 1, 6 and 9); the card's Performance line carries the figures. The decoder's design is under *Wire format /
 algorithm*.
 
+## `threads = 0` and cgroup limits
+
+`threads = 0` is `std.Thread.getCpuCount` (Linux: `sched_getaffinity`), so a cpuset limits it and a cgroup v2 `cpu.max`
+quota does not. XZ Utils 5.8.5 (a38dc905e) caps its default thread count by `cpu.max` and its memory limit by
+`memory.max`. Decided 2026-12-25: documented, not capped. The encoder takes no `Io`, the output bytes do not depend on
+the thread count, and only a caller that asks for `0` is affected (the default is 1); such a caller knows its limits.
+
 ## Backlog / deferred
 
 - **Prefetch of the next position's hash buckets in the match finders.** XZ Utils 5.8.5 (2026-12-03, commits
@@ -282,7 +289,4 @@ algorithm*.
   the reference version. The output bytes must not change. Size: S, value: middle. (audit 2026-12-25)
 - **x86 BCJ filter, the rewritten loop.** XZ Utils 5.8.5 (e6a312654): same transform, simpler and faster; `filters.zig` has
   the older LZMA SDK shape. Goldens stay byte-identical; measure the x86 chain. Size: S, value: low. (audit 2026-12-25)
-- **`threads = 0` and a cgroup's CPU limit.** XZ Utils 5.8.5 (a38dc905e) caps the thread count by cgroup v2 `cpu.max` and
-  the memory by `memory.max`; the encoder takes `std.Thread.getCpuCount`. Cap it, or document that a caller in a
-  container passes `threads`. Size: S, value: low. (audit 2026-12-25)
 

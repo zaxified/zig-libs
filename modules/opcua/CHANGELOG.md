@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX, SECURITY (dead stack):** a server with `Config.security` left a copy of its RSA
+  private key on the stack after an OpenSecureChannel or a FindServers request: `endpointOffers` and
+  `applicationDescription` take the whole `Config` by value, and the server called them. Affected: ReleaseSmall
+  builds (x86_64 and arm64), tags 2026-08-14 to 2026-12-23. Readable only by who can read the memory of the process (a core dump, another bug). The server asks by pointer now; the two
+  public functions still take a `Config` by value, and `Server.init` returns one: those copies lie in the
+  caller's frame. `ClientCredentials.deinit` takes a pointer (**CONSUMER-VISIBLE**: only a call through a
+  function pointer notices).
 - **2026-12-23** — Fix: what the no-panic sweep had left open. `NodeStore.addNode` leaked on `OutOfMemory`; `addReference` leaked and could add one half of a reference pair; the server leaked a queued value when collecting notifications ran out of memory; the client leaked what it had decoded of a malformed `Publish` / `Republish` notification. A 65537th namespace in `addNamespace` and an index past `count` in `ReadAtTimeDetails.reqTime` are now a `@panic` in every build mode (undefined behaviour in ReleaseFast before). Doc comments: decode into an arena, the credentials a secured mode needs, the reader's buffer, the recursion of `encodeDiagnosticInfo`.
 - **2026-12-22** — **FIX, SECURITY, BEHAVIOURAL (no-panic sweep, server side):** A client without credentials
   could make the server use and free memory that it had already freed. Affected: tags 2026-08-15 to

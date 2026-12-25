@@ -466,11 +466,13 @@ test "STACKPROBE noise (wave 9): no key, DH or HKDF residue on the dead stack af
 // suite (`burn.Sizes`, from `state.stack_bytes`), so this part checks the
 // sizing itself, on every std suite plus a P-384 adapter: (1) each std
 // primitive dirties no more than `stack_bytes` claims; (2) each burned entry
-// point's dirty depth stays within its burn. (2) cannot tell zeros the burn
-// wrote from bytes the body wrote, so it compares depths: the burn starts
+// point leaves nothing below its burn. (2) compares depths: the burn starts
 // `burn_offset` below the region top (calibrated with a known burn under the
-// same step/shim frames) and the body may not reach more than `burn_slack`
-// below its end — the entry point's own frame sits between the two.
+// same step/shim frames) and the deepest octet that is neither paint nor zero may
+// not lie more than `burn_slack` below its end — the entry point's own frame sits
+// between the two. Zeros do not count: `chachapoly` and `aesgcm` clear their own
+// frames, and that clearing may end deeper than this module's (`aesgcm` 6 KiB in
+// arm64 ReleaseSmall, where this check took it for a body that had outgrown 5 KiB).
 
 const aesgcm = @import("aesgcm");
 const mlkem = @import("mlkem");
@@ -530,7 +532,6 @@ const AesUndeclared = struct {
 };
 
 var cal_offset: usize = 0;
-var chachapoly_depth: usize = 0;
 noinline fn calBody() void {
     var x: [64]u8 = undefined;
     std.mem.doNotOptimizeAway(&x);
@@ -669,13 +670,9 @@ fn Coverage(comptime S: type) type {
             if (verbose) std.debug.print("  {s}: burns cipher {d} hkdf {d} init {d} hs {d}\n", .{ name, B.cipher, B.hkdf, B.init, B.hs });
             for (cov_steps) |st| {
                 measure(st.call);
-                const d = dirtyDepth();
-                // `chachapoly` zeroes its own tree (its own probe checks
-                // that), so under a cipher step the deepest bytes are its
-                // burn, not this module's.
-                const own = if (st.burn == B.cipher and S.AeadCipher == noise.ChaCha20Poly1305) @max(st.burn, chachapoly_depth) else st.burn;
-                const limit = cal_offset + own + burn_slack;
-                if (verbose or d > limit) std.debug.print("    {s:<22} dirty {d} B, burn {d} B, limit {d} B{s}\n", .{ st.name, d, st.burn, limit, if (d > limit) "  OUTGROWN" else "" });
+                const d = leftDepth();
+                const limit = cal_offset + st.burn + burn_slack;
+                if (verbose or d > limit) std.debug.print("    {s:<22} left {d} B deep, burn {d} B, limit {d} B{s}\n", .{ st.name, d, st.burn, limit, if (d > limit) "  OUTGROWN" else "" });
                 if (d > limit) over += 1;
                 for (kem_needles.slice()) |nd| {
                     const h = countIn(&nd.bytes);
@@ -704,9 +701,14 @@ fn primitiveDepthNonZero(call: *const fn () void) usize {
     calibrating = true;
     defer calibrating = false;
     measure(call);
+    return leftDepth() -| cal_offset;
+}
+
+/// Depth of the deepest octet of the last snapshot that is neither paint nor zero.
+fn leftDepth() usize {
     var i: usize = 0;
     while (i < WINDOW and (snap[i] == 0xC7 or snap[i] == 0)) : (i += 1) {}
-    return (WINDOW - i) -| cal_offset;
+    return WINDOW - i;
 }
 
 fn DhDepth(comptime D: type) type {
@@ -782,7 +784,6 @@ test "STACKPROBE noise: std primitives dirty no more stack than state.stack_byte
 test "STACKPROBE noise: every burned entry point stays within its burn, on every std suite, a P-384 DH and the HFS suites (with KEM-secret needles)" {
     try skipUnlessOptimized();
     calibrate();
-    chachapoly_depth = primitiveDepth(AeadDepth(noise.ChaCha20Poly1305).dec);
     if (verbose) std.debug.print("\n=== STACKPROBE noise burn sizes ({t}), burn offset {d} B ===\n", .{ builtin.mode, cal_offset });
     var over: usize = 0;
     inline for (.{ chachapolyType(), StdChaCha, Aes256Gcm }) |A| {
