@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const grpc = @import("grpc");
+const protobuf = @import("protobuf");
 
 pub fn main() !void {
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
@@ -74,6 +75,25 @@ pub fn main() !void {
         error.Unavailable => std.debug.print("transient failure, would retry\n", .{}),
         else => return err,
     };
+
+    // ── a client ─────────────────────────────────────────────────────────
+    // `Client` connects when a call needs it. Nobody listens on this port, so
+    // the call fails, with a status and the reason; a real one gets a reply.
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const Hello = struct {
+        name: []const u8 = "",
+        pub const pb_fields = .{ .name = protobuf.Field{ .number = 1, .kind = .string } };
+    };
+    const client: *grpc.Client = try .init(gpa, threaded.io(), "127.0.0.1:1", .{});
+    defer client.deinit();
+    var failure: grpc.Failure = .{};
+    defer failure.deinit(gpa);
+    if (client.unary(Hello, Hello, "/demo.Greeter/Hello", .{ .name = "zig" }, .{ .failure = &failure })) |_| {
+        return error.UnexpectedServer;
+    } else |err| {
+        std.debug.print("no server: {t} ({s})\n", .{ err, failure.message });
+    }
 }
 
 fn reportRpc(status: grpc.Status) grpc.StatusError!void {

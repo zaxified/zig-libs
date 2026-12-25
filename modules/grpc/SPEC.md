@@ -22,9 +22,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [grpc/grpc-go](https://github.com/grpc/grpc-go) — **reference** *(with the C-core `grpc/grpc` as the behavioural yardstick; source of both not read, Apache-2.0)* | Go | Apache-2.0 | 23.1k | v1.84.0 (2026-09-17) | All four call shapes, interceptors, gzip compression, retries/hedging, name resolvers and load balancing, keepalive, health/reflection/channelz services, TLS, `status-details`. Here: four call shapes and the protocol core only. |
+| [grpc/grpc-go](https://github.com/grpc/grpc-go) — **reference** *(with the C-core `grpc/grpc` as the behavioural yardstick; grpc-go's client was looked up where the documents leave a choice, nothing ported; Apache-2.0)* | Go | Apache-2.0 | 23.1k | v1.84.0 (2026-09-17) | All four call shapes, interceptors, gzip compression, retries/hedging, name resolvers and load balancing, keepalive, health/reflection/channelz services, TLS, `status-details`. Here: no hedging, no JSON service config, no xDS, no reflection or channelz. |
 | [grpc/grpc](https://github.com/grpc/grpc) (C-core, C++/Python/…) | C++ | Apache-2.0 | 45.4k | v1.84.0 (2026-09-11) | The wire-behaviour reference; this module is checked live against its Python `grpcio` in both directions. |
-| [hyperium/tonic](https://github.com/hyperium/tonic) | Rust | MIT | 12.5k | push 2026-09-29; latest GitHub release `tonic-web-v0.14.6` (2026-05-07) | Codegen from `.proto`, interceptors, gzip/zstd compression, TLS, load balancing, health/reflection crates, tonic-web. Here: no codegen (a Zig struct with `pb_fields`), no TLS bundled (BYO, like `http`). *(features from memory of the README: inferred)* |
+| [hyperium/tonic](https://github.com/hyperium/tonic) | Rust | MIT | 12.5k | push 2026-09-29; latest GitHub release `tonic-web-v0.14.6` (2026-05-07) | Codegen from `.proto`, interceptors, gzip/zstd compression, TLS, load balancing, health/reflection crates, tonic-web. Here: no codegen (a Zig struct with `pb_fields`), TLS bundled for `Client` only. *(features from memory of the README: inferred)* |
 | [grpc/grpc-web](https://github.com/grpc/grpc-web) | JavaScript | Apache-2.0 | 9.3k | 2.1.1 (2026-08-27) | Browser transport of the same LPM envelope — not implemented here (`grpc.frame` is the reusable half). |
 | [ziglana/gRPC-zig](https://github.com/ziglana/gRPC-zig) | Zig | Unlicense | 146 | push 2026-02-16 | Zig gRPC client+server; its README (read) lists TLS, gzip/deflate compression, JWT auth and built-in health checks; whether it interoperates with a real gRPC peer is not stated there and was not verified here (source not read). |
 | [hendriknielaender/zRPC](https://github.com/hendriknielaender/zRPC) | Zig | MIT | 22 | push 2024-09-17 (stale) | Zig wrapper over the C-core library — links C. |
@@ -36,8 +36,9 @@ Zig `std` has no gRPC.
 against Python `grpcio` (recorded replay plus live oracle); offline frame-level tests for the
 Trailers-Only vs Trailers distinction; a decoded-size bound on every message (declared length
 never sizes an allocation), pure Zig with no C core, typed struct messages with no codegen step.
-**Where we are behind:** no retries, name resolution/load balancing, per-message (stream-wrapping) interceptors,
-keepalive, a typed `google.rpc.Status`, and no reflection service (the standard
+**Where we are behind:** no hedging, no JSON service config, one balancer of each kind (`pick_first` without
+happy eyeballs, `round_robin`), no enforcement of PINGs or connection age on the server, no per-message
+(stream-wrapping) interceptors, a typed `google.rpc.Status`, and no reflection service (the standard
 `grpc.health.v1` health service is provided, `src/health.zig`); the server is sequential per connection unless the application sets `Router.pool` (a `HandlerPool`) or installs the `http` dispatcher itself.
 
 See [README.md](README.md) for what this module is and how to use it.
@@ -46,6 +47,30 @@ Reference: the published [`grpc-over-http2`](https://github.com/grpc/grpc/blob/m
 protocol specification, plus [`doc/compression.md`](https://github.com/grpc/grpc/blob/master/doc/compression.md)
 for the server's answer to an encoding it cannot undo. Clean-room; the Python `grpcio` package is
 used only as a black-box test oracle. `Provenance:` see README.
+
+## The client
+
+`Channel` (`src/call.zig`) is policy over one session somebody else owns. `Client` (`src/client.zig`) owns
+connections (`src/conn.zig`); its decisions are pure and tested as tables without a socket: `src/retry.zig`
+(service config, A6, both backoffs) and `src/target.zig`.
+
+- **One task for each connection** dials and then stays the session's only reader
+  (`h2_client.Session.poll`), so GOAWAY, a PING of the server and the end of the connection are seen without a call.
+  READY means that the server's SETTINGS came, over TLS that ALPN `h2` was chosen before.
+- **Locks:** a session's (`Session.Sync`), held while a frame is written, before the client's. Nobody writes to a
+  socket holding the client's.
+- **Writes are not canceled** in the middle: the writer is one call's task, the connection everybody's. Their bound
+  is `write_timeout_ms`: the watch task shuts down a socket that took nothing for so long, which needs no lock.
+- **What left the client** is judged by whether the session was asked to write the HEADERS
+  (`Attempt.wrote`), not by whether the write succeeded: a call lost with its connection after that needs a policy to
+  be repeated. Before it, nobody can have seen the call and it moves on its own.
+- **A connection that ended before it answered a call** counts as a failed dial, as long as its backoff has not
+  passed: a server that accepts, says hello and hangs up is not dialed in a loop.
+- **Metadata of a `ClientCall` are copies** made under the session's lock, so they outlive a reset of the stream and
+  the connection.
+- **The resolver says where, never who:** addresses never reach `:authority` or the certificate check.
+- **Moving a call:** the messages sent are kept until the response's head arrives. The task that finds the attempt
+  dead moves it; a send of the other task waits meanwhile, and its message goes with the kept ones.
 
 ## The server
 
@@ -387,6 +412,12 @@ third-party h2 peer the `http` module's client *and server* have faced: preface,
 flow control, DATA framing, trailer sections and the incremental request-body surface are all
 being validated against a stack that has never seen our code.
 
+**The second anchor** is grpc-go, for what a `Client` does around the calls: `tools/interop_client.zig`
+(`zig build interop-grpc-client`) runs it against a grpc-go server (TLS, a stream limit, retries counted by the server,
+connections ended by age while calls run, a graceful stop, a restart on the same port, the server's PINGs, being
+turned away for too many of ours) and a grpc-go client with a retry policy against this module's server. Offline,
+`src/client_test.zig` has a server that does to each request what the test's script says.
+
 **What the suite is built to catch.**
 
 - *Consistent-in-both-halves wire mistakes* (a little-endian length, the compressed flag after the
@@ -437,10 +468,9 @@ Each item is refused with its reason here; the ones that are open work are also 
 - **Message compression other than `gzip` and `deflate`** (`snappy`, `zstd`): grpc-go and the C
   core register gzip by default and the rest are opt-in codecs on both sides; an unknown
   `grpc-encoding` is `UNIMPLEMENTED` with `grpc-accept-encoding`.
-- **Retries and hedging** (`grpc-retry-pushback-ms`, the service-config retry policy). Retry
-  policy needs a channel that owns its connection lifecycle; this one borrows a session.
-- **Name resolution and load balancing.** A channel here is one HTTP/2 connection the caller
-  opened. Multi-address channels are a client-architecture feature, not a protocol one.
+- **Retries, name resolution and load balancing in `Channel`.** A channel is one HTTP/2 connection the caller
+  opened; `Client` is the type that owns connections and has them.
+- **xDS.** A control plane's protocol with its own schemas; `Client.updateAddresses` is where one would plug in.
 - **A typed `google.rpc.Status` with `Any` details.** `grpc-status-details-bin` is carried as raw bytes
   (`ServerCall.setStatusDetails`, `Failure.details`); building and reading the `Any` entries is the
   caller's (`protobuf` deliberately does not implement `Any`).
@@ -471,13 +501,29 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 **Source re-pin 2026-12-23 (no run, `b7fcf9dbc57193f9` → `d60a7f08bb4febfe`):** comments only; no mutated line changed behaviour.
 
+## Known defect
+
+**Calls that wait for a handler can hold up the ones that have one** (found 2026-12-25 with grpc-go). A connection
+that carries more concurrent calls with bodies than it has handlers can stand still until the client's deadline
+or `http`'s `unread_timeout` (60 s): without `Router.pool`, where handlers run one after another, in both runs tried;
+with 8 handlers for a connection in one of three; with 100 in none of three. Request bodies are streamed, so `http`'s h2 server gives the connection's window
+(65 535 octets) back only for what a handler has read; the octets of waiting calls stay in it (read from the code and
+the credit granted, not measured on the server). The mend is in `http`. Until then: `HandlerPool.Options.per_connection`
+and `global_cap` no smaller than the calls a client has open at once. Reproduced by
+`zig build interop-grpc-client -- few-handlers`.
+
 ## Backlog / deferred
 
-Nothing is open.
+- **Hedging** (`hedgingPolicy` of gRFC A6): several attempts of one call at once; `ClientCall` has one at a time.
+- **Service config as JSON** (`service_config.md`), as DNS TXT records or a control plane send it: here it is a
+  Zig value.
+- **Happy eyeballs** (gRFC A61, RFC 8305) for `pick_first`: it tries the addresses one after another, each with its own
+  connect timeout, so a first address that swallows packets costs 20 s.
+- **A transport of the caller's** for `Client` (a `unix:` socket, a proxy, a tunnel) and an idle timeout that lets a
+  connection without calls go.
+- **The server's half of keepalive** (gRFC A8, A9), which belongs to `http`'s h2 server: refuse a client with
+  too many PINGs (`too_many_pings`), PING a silent client, end a connection by its age with a grace.
 
 ## Roadmap
 
-Reasons for each are under *What is deliberately not done*; the first four are what a typical grpc-go/tonic user hits in ordinary use.
-
-- **Retries/hedging, name resolution and load balancing, keepalive** — client-architecture features; medium to large each. Fit §2: yes, but they need a channel that owns its connections (and keepalive needs a PING API on `http.h2_client.Session`, which it does not have).
-  Project size: a channel that owns its connections plus a PING API on `http.h2_client.Session` (weeks); needs that channel type first.
+Nothing beyond the backlog.

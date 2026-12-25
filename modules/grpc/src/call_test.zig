@@ -1482,3 +1482,29 @@ test "mutBJ: readHead is idempotent: a second call on a Trailers-Only response n
     try testing.expectEqual(grpc.Status.permission_denied, call.status.?);
     try testing.expectEqualStrings("no entry", call.statusMessage());
 }
+
+test "initial metadata of a call whose stream was reset is gone, not freed memory" {
+    const gpa = testing.allocator;
+    const fx = try Fx.init(gpa, .{});
+    defer fx.deinit();
+    var call = try fx.ch.start("/s/m", .{});
+    defer call.deinit();
+    try call.sendMessage("", true);
+    var peer = try Peer.init(fx.clientBytes());
+    defer peer.deinit();
+    try peer.conn.sendHeaders(&peer.wire, 1, &.{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "content-type", .value = "application/grpc" },
+        .{ .name = "x-note", .value = "kept while the stream lives" },
+    }, false);
+    fx.reply(peer.wire.items);
+    try call.readHead();
+    try testing.expectEqualStrings("kept while the stream lives", call.metadataValue("x-note").?);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendRstStream(&peer.wire, 1, .internal_error);
+    fx.reply(peer.wire.items);
+    try testing.expectError(error.StreamReset, call.receive());
+    // The session dropped the stream and its fields with it.
+    try testing.expect(call.metadataValue("x-note") == null);
+    try testing.expect(call.initialMetadata() == null);
+}
