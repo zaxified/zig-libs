@@ -267,12 +267,18 @@ pub const NackOptions = struct {
     /// Explicit requeue backoff (wall ns). null = the exponential policy
     /// (`Options.backoff_*`, optionally jittered by `Options.random`).
     backoff_ns: ?u64 = null,
+    /// Dead-letter the job now, whatever attempts it has left (Asynq's
+    /// `SkipRetry`): for a failure that another try cannot mend. The attempt
+    /// is counted as for any `nack`, so `DeadLetter.attempts` says how many
+    /// there really were.
+    dead_letter: bool = false,
 };
 
 /// `Queue.release` options.
 pub const ReleaseOptions = struct {
     /// Wall-clock delay (ns) before the job is visible again. 0 = at once,
-    /// with its schedule unchanged (nothing is written to storage).
+    /// with its schedule unchanged (nothing is written to storage, unless
+    /// `Queue.chargeAttempt` was called for the lease).
     delay_ns: u64 = 0,
 };
 
@@ -294,6 +300,14 @@ pub const Options = struct {
     /// `[0, computed]`). null = deterministic (no jitter) — Debug and
     /// ReleaseFast agree.
     random: ?std.Random = null,
+    /// Options of the underlying store, passed to `kv.Db.open` as they are.
+    /// None of them has to stay the same between two opens: the files say
+    /// themselves how they are laid out. Two of them change what this module
+    /// promises: with a `sync` other than `.always` a returned `enqueue` or
+    /// `ack` may be lost in a crash, and a `read_only` store refuses every
+    /// mutation (`error.AccessDenied`). A smaller `max_file_size` gives
+    /// `kv.Db.merge` sealed files to work on, beside the writers.
+    store: kv.Options = .{},
 };
 
 /// Largest `job_type` / `partition` accepted.
@@ -352,6 +366,9 @@ const Job = struct {
     unique_key: []u8 = &.{},
     /// Wall ns at which the key lapses; 0 = held until the job is removed.
     unique_until_ns: i64 = 0,
+    /// The stored record is ahead of `attempts` and `state`: it already says
+    /// that the attempt in progress failed (`Queue.chargeAttempt`).
+    charged: bool = false,
 };
 
 const meta_key = "m/next_id";
@@ -503,7 +520,7 @@ pub const Queue = struct {
     pub fn open(gpa: Allocator, store: kv.Storage, path: []const u8, options: Options) !Queue {
         var self = Queue{
             .gpa = gpa,
-            .db = try kv.Db.open(gpa, store, path, .{}),
+            .db = try kv.Db.open(gpa, store, path, options.store),
             .opts = options,
             .wall = options.wall_clock,
             .mono = options.mono_clock,
@@ -668,7 +685,55 @@ pub const Queue = struct {
         };
     }
 
+    /// The next wall time (ns) at which a scheduled job (a delay, a `run_at`, a
+    /// backoff) becomes visible, or null when none is scheduled: how long a
+    /// worker may sleep once `dequeue` has nothing for it.
+    ///
+    /// Exact for the jobs the last `dequeue` found not yet due; a cancelled
+    /// one does not count. After a `dequeue` that returned null the value is
+    /// later than the wall time that call read, so sleeping until it is no busy
+    /// loop. Jobs already visible are not in it: without a `dequeue` before it
+    /// the value may lie in the past, and a visible job that `exclude`,
+    /// `weights` or `partition` held back does not show.
+    pub fn nextRunAt(self: *Queue) ?i64 {
+        while (self.pending.peek()) |top| {
+            if (self.jobs.contains(top.id)) return top.run_at_ns;
+            _ = self.pending.pop(); // cancelled while scheduled: a tombstone
+        }
+        return null;
+    }
+
     // ── ack / nack ────────────────────────────────────────────────────────────
+
+    /// Count the attempt in progress before it runs: the stored record says
+    /// from now on what a failure would leave (one attempt more, dead-lettered
+    /// if it was the last one), so a job that takes the whole process down
+    /// with it is not handed out for ever as attempt 1. Without this call a
+    /// lease leaves no trace on disk and a crash costs the job nothing.
+    ///
+    /// Call it after `dequeue` and before the work. Whatever ends the lease
+    /// then writes what really happened: `ack` deletes the job, `nack` and an
+    /// expired lease count this attempt once, `release` puts the old count back
+    /// (it writes even without a delay). In memory nothing changes: `status` is
+    /// `.leased` and `Lease.attempt` stays right. One durable write; a second
+    /// call for the same lease does nothing.
+    ///
+    /// On an error the job is still leased and unchanged: `release` it and do
+    /// not start the work. `error.StaleLease` as for `ack`.
+    pub fn chargeAttempt(self: *Queue, lease: Lease) !void {
+        const id = try self.validate(lease);
+        const job = self.jobs.get(id).?;
+        if (job.charged) return;
+        const attempts, const state = .{ job.attempts, job.state };
+        defer {
+            job.attempts = attempts;
+            job.state = state;
+        }
+        job.attempts += 1;
+        if (job.attempts >= job.max_attempts) job.state = .dead;
+        try self.persistJob(job);
+        job.charged = true;
+    }
 
     /// Mark the leased job done: a durable `kv.delete`. It never reappears.
     pub fn ack(self: *Queue, lease: Lease) !void {
@@ -680,12 +745,13 @@ pub const Queue = struct {
     }
 
     /// Fail the leased job: increment its attempt count and requeue with
-    /// backoff, or dead-letter it once `max_attempts` is reached.
+    /// backoff, or dead-letter it once `max_attempts` is reached (at once with
+    /// `opts.dead_letter`).
     pub fn nack(self: *Queue, lease: Lease, opts: NackOptions) !void {
         const id = try self.validate(lease);
         const job = self.jobs.get(id).?;
         const backoff = opts.backoff_ns orelse self.computeBackoff(job.attempts + 1);
-        try self.expireLease(id, backoff);
+        try self.expireLease(id, backoff, opts.dead_letter);
     }
 
     /// Hand the lease back without counting an attempt: the job returns to
@@ -701,7 +767,8 @@ pub const Queue = struct {
     /// Durable as `nack`'s requeue is: with `delay_ns > 0` the new schedule
     /// is persisted before the index changes (a storage error leaves the job
     /// leased and unchanged); with 0 the stored record already says what a
-    /// reopen must see — ready, same attempts — so nothing is written. The
+    /// reopen must see — ready, same attempts — so nothing is written, unless
+    /// `chargeAttempt` had counted the attempt: then the old count is. The
     /// lease is consumed: it, `ack`, `nack` and `extendLease` on it are
     /// `error.StaleLease` afterwards, as for any lease no longer current.
     pub fn release(self: *Queue, lease: Lease, opts: ReleaseOptions) !void {
@@ -709,15 +776,16 @@ pub const Queue = struct {
         const job = self.jobs.get(id).?;
         // Reserved first, so the commit after the durable write cannot fail.
         try self.reserveReady();
-        if (opts.delay_ns != 0) {
+        if (opts.delay_ns != 0 or job.charged) {
             const saved_run_at = job.run_at_ns;
-            job.run_at_ns = addNs(self.wall.now(), opts.delay_ns);
+            if (opts.delay_ns != 0) job.run_at_ns = addNs(self.wall.now(), opts.delay_ns);
             self.persistJob(job) catch |e| {
                 job.run_at_ns = saved_run_at;
                 return e;
             };
         }
         _ = self.leased.remove(id);
+        job.charged = false;
         job.lease_epoch +%= 1; // invalidate the released lease
         self.commitReady(job);
     }
@@ -810,7 +878,7 @@ pub const Queue = struct {
         while (it.next()) |e| {
             if (e.value_ptr.* <= now) try expired.append(self.gpa, e.key_ptr.*);
         }
-        for (expired.items) |id| try self.expireLease(id, 0);
+        for (expired.items) |id| try self.expireLease(id, 0, false);
         return expired.items.len;
     }
 
@@ -1028,7 +1096,7 @@ pub const Queue = struct {
     /// bumping the attempt count and either requeuing (with `backoff_ns`
     /// wall-visibility delay) or dead-lettering. Persists before mutating the
     /// index; a storage error leaves the job leased and unchanged.
-    fn expireLease(self: *Queue, id: u64, backoff_ns: u64) !void {
+    fn expireLease(self: *Queue, id: u64, backoff_ns: u64, dead_letter: bool) !void {
         const job = self.jobs.get(id).?;
         // Reserve index slots up front so the post-persist commit cannot fail.
         // A requeued job re-enters through `pending` exactly like a fresh one,
@@ -1042,7 +1110,7 @@ pub const Queue = struct {
         const saved_run_at = job.run_at_ns;
 
         job.attempts += 1;
-        if (job.attempts >= job.max_attempts) {
+        if (dead_letter or job.attempts >= job.max_attempts) {
             job.state = .dead;
         } else {
             job.run_at_ns = addNs(self.wall.now(), backoff_ns);
@@ -1055,6 +1123,7 @@ pub const Queue = struct {
         };
 
         _ = self.leased.remove(id);
+        job.charged = false;
         job.lease_epoch +%= 1; // invalidate the just-consumed lease
         if (job.state == .dead) {
             self.dlq.putAssumeCapacity(id, {});
@@ -3222,4 +3291,243 @@ test "hash flooding: partitions and unique keys that collide do not make enqueue
     for (keys) |*k| _ = try q.enqueue("t", "p", .{ .partition = k, .unique_key = k });
     try std.testing.expectEqual(@as(usize, n), q.readyCount());
     try std.testing.expect(keyedhash.test_compares < 20 * n);
+}
+
+/// `n` ops of the store since the last call: what a queue call wrote.
+fn opsSince(h: *Harness, mark: *usize) usize {
+    defer mark.* = h.sim.ops_seen;
+    return h.sim.ops_seen - mark.*;
+}
+
+test "chargeAttempt: a crash counts the attempt, and the last one dead-letters the job" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const id = id: {
+        var q = try h.openQueue();
+        defer q.close();
+        break :id try q.enqueue("boom", "p", .{ .max_attempts = 3, .priority = .high, .partition = "x" });
+    };
+    for (1..4) |attempt| {
+        var q = try h.openQueue();
+        defer q.close();
+        try testing.expectEqual(@as(?Status, .ready), q.status(id));
+        const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try testing.expectEqual(@as(u32, @intCast(attempt)), lease.attempt);
+        try q.chargeAttempt(lease);
+        // In memory it is still the running attempt, the last one too.
+        try testing.expectEqual(@as(?Status, .leased), q.status(id));
+        try testing.expectEqual(@as(usize, 0), q.deadLetterCount());
+        // A second call writes nothing.
+        var mark = h.sim.ops_seen;
+        try q.chargeAttempt(lease);
+        try testing.expectEqual(@as(usize, 0), opsSince(&h, &mark));
+        // The process dies here: nothing unsynced survives.
+        h.sim.ops_until_crash = 0;
+        try testing.expectError(error.Crashed, q.enqueue("t", "", .{}));
+        h.sim.reboot();
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?Status, .dead), q.status(id));
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms })) == null);
+    const dl = try q.deadLetterList(testing.allocator);
+    defer Queue.freeDeadLetterList(testing.allocator, dl);
+    try testing.expectEqual(@as(u32, 3), dl[0].attempts);
+}
+
+test "chargeAttempt: whatever ends the lease counts the attempt once, durably" {
+    const End = enum { ack, nack, dead_letter, release, release_delay, reap };
+    for (std.enums.values(End)) |end| {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var stale: Lease = undefined;
+        const id = id: {
+            var q = try h.openQueue();
+            defer q.close();
+            const id = try q.enqueue("t", "p", .{ .max_attempts = 4, .unique_key = "k" });
+            // One attempt already behind it, so that a count put back is not just 0.
+            try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0 });
+            const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+            try testing.expectEqual(@as(u32, 2), lease.attempt);
+            try q.chargeAttempt(lease);
+            var mark = h.sim.ops_seen;
+            switch (end) {
+                .ack => try q.ack(lease),
+                .nack => try q.nack(lease, .{ .backoff_ns = 0 }),
+                .dead_letter => try q.nack(lease, .{ .dead_letter = true }),
+                .release => try q.release(lease, .{}),
+                .release_delay => try q.release(lease, .{ .delay_ns = 5 }),
+                .reap => {
+                    h.mono.advance(2 * one_ms);
+                    try testing.expectEqual(@as(usize, 1), try q.reapExpiredLeases());
+                },
+            }
+            try testing.expect(opsSince(&h, &mark) != 0);
+            try testing.expectError(Error.StaleLease, q.chargeAttempt(lease));
+            stale = lease;
+            break :id id;
+        };
+        h.wall.advance(10);
+        var q = try h.openQueue();
+        defer q.close();
+        try testing.expectError(Error.StaleLease, q.chargeAttempt(stale));
+        const next: ?u32 = switch (end) {
+            .ack, .dead_letter => null,
+            .nack, .reap => 3,
+            .release, .release_delay => 2,
+        };
+        try testing.expectEqual(@as(?Status, switch (end) {
+            .ack => null,
+            .dead_letter => .dead,
+            else => .ready,
+        }), q.status(id));
+        const lease = try q.dequeue(.{ .visibility_timeout_ns = one_ms });
+        try testing.expectEqual(next, if (lease) |l| l.attempt else null);
+        // The next lease of the same queue starts uncharged: without a charge
+        // of its own a plain release writes nothing again.
+        if (lease) |l| {
+            var mark = h.sim.ops_seen;
+            try q.release(l, .{});
+            try testing.expectEqual(@as(usize, 0), opsSince(&h, &mark));
+        }
+    }
+}
+
+test "chargeAttempt: in the same queue the charge ends with its lease" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    _ = try q.enqueue("t", "p", .{ .max_attempts = 9 });
+    for ([_]bool{ true, false }) |by_nack| {
+        const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try q.chargeAttempt(lease);
+        if (by_nack) try q.nack(lease, .{ .backoff_ns = 0 }) else try q.release(lease, .{});
+        const again = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try testing.expectEqual(@as(u32, 2), again.attempt);
+        var mark = h.sim.ops_seen;
+        try q.release(again, .{});
+        try testing.expectEqual(@as(usize, 0), opsSince(&h, &mark));
+    }
+}
+
+test "chargeAttempt: a storage failure leaves the job leased and unchanged" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const id = id: {
+        var q = try h.openQueue();
+        defer q.close();
+        const id = try q.enqueue("t", "p", .{ .max_attempts = 1 });
+        const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        h.sim.ops_until_crash = 0;
+        try testing.expectError(error.Crashed, q.chargeAttempt(lease));
+        try testing.expectEqual(@as(?Status, .leased), q.status(id));
+        try testing.expectEqual(@as(usize, 0), q.deadLetterCount());
+        // Not charged, so giving it back writes nothing and works.
+        try q.release(lease, .{});
+        try testing.expectEqual(@as(?Status, .ready), q.status(id));
+        break :id id;
+    };
+    h.sim.reboot();
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?Status, .ready), q.status(id));
+    try testing.expectEqual(@as(u32, 1), (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?.attempt);
+}
+
+test "nack dead_letter: dead at once with the real attempt count, and requeueDead brings it back" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const id = id: {
+        var q = try h.openQueue();
+        defer q.close();
+        const id = try q.enqueue("t", "p", .{ .max_attempts = 5 });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0 });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0, .dead_letter = true });
+        try testing.expectEqual(@as(?Status, .dead), q.status(id));
+        break :id id;
+    };
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?Status, .dead), q.status(id));
+    const dl = try q.deadLetterList(testing.allocator);
+    defer Queue.freeDeadLetterList(testing.allocator, dl);
+    try testing.expectEqual(@as(u32, 2), dl[0].attempts);
+    try testing.expect(try q.requeueDead(id, .{}));
+    try testing.expectEqual(@as(u32, 1), (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?.attempt);
+}
+
+test "nextRunAt: the earliest scheduled job, never a cancelled one, never the past after an empty dequeue" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?i64, null), q.nextRunAt());
+
+    const base = h.wall.ns;
+    const first = try q.enqueue("t", "1", .{ .run_at = base + 10 });
+    const second = try q.enqueue("t", "2", .{ .run_at = base + 20 });
+    _ = try q.enqueue("t", "3", .{ .run_at = base + 30 });
+    try testing.expectEqual(@as(?i64, base + 10), q.nextRunAt());
+    // Tombstones: both cancelled entries are dropped, not reported.
+    try testing.expect(try q.cancel(first));
+    try testing.expect(try q.cancel(second));
+    try testing.expectEqual(@as(?i64, base + 30), q.nextRunAt());
+
+    // A visible job is not a scheduled one once a dequeue has looked.
+    _ = try q.enqueue("t", "now", .{ .partition = "held" });
+    try testing.expectEqual(@as(?i64, base), q.nextRunAt());
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms, .exclude = &.{"held"} })) == null);
+    try testing.expectEqual(@as(?i64, base + 30), q.nextRunAt());
+
+    h.wall.ns = base + 30;
+    const three = (try q.dequeue(.{ .visibility_timeout_ns = one_ms, .partition = "" })).?;
+    try testing.expectEqual(@as(?i64, null), q.nextRunAt());
+    try q.nack(three, .{ .backoff_ns = 7 });
+    try testing.expectEqual(@as(?i64, base + 37), q.nextRunAt());
+}
+
+test "Options.store reaches the store: a small max_file_size splits the log, and a reopen without it reads all" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try Queue.open(testing.allocator, h.sim.storage(), "jq", .{
+            .wall_clock = h.wall.clock(),
+            .mono_clock = h.mono.clock(),
+            .store = .{ .max_file_size = 256 },
+        });
+        defer q.close();
+        for (0..10) |_| _ = try q.enqueue("t", "0123456789", .{});
+        const files = try q.db.fileStats(testing.allocator);
+        defer testing.allocator.free(files);
+        try testing.expect(files.len > 1);
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 10), q.readyCount());
+}
+
+test "keys outside j/ and m/ are the caller's: a reopen keeps them and ignores them" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "p", .{});
+        try q.db.put("w/cron/nightly", "state");
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
+    const v = (try q.db.get(testing.allocator, "w/cron/nightly")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("state", v);
 }
