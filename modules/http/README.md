@@ -86,6 +86,11 @@ defer res2.deinit();
 // otherwise the writer or `finish` fails with `error.WriteFailed`.
 ```
 
+`finish` ends the body and then reads the response. To read the response while the
+body is still being sent, over HTTP/1.1 or HTTP/2, `up.beside(&buffer)` parts the
+two: one task writes the body and calls `end`, another one calls `answer`; the
+documentation of `Upload.beside` says which call belongs to which task.
+
 ### Addresses given by the caller
 
 `RequestOptions.addresses` is where the connection goes in place of a lookup of
@@ -454,6 +459,8 @@ try rw.setTrailer("X-Rows", rows_str);
   **and** it must have been advertised (`error.TrailerNotDeclared`).
   Arbitrary handler-chosen trailers are a request-smuggling / cache-poisoning
   vector — intermediaries treat trailers inconsistently.
+- **`setUnannouncedTrailer`** is for a trailer whose name nobody knew before the
+  head went out, `grpc-status` for one: the same rules without the second gate.
 - **Nothing is dropped silently.** A response that cannot carry a trailer
   section — HTTP/1.0 peer, declared `Content-Length`, HEAD/1xx/204/304 —
   fails with `error.TrailersUnsupported` at set time (check
@@ -731,10 +738,24 @@ the backend accepts passes through, and so does a WebSocket that came over
 HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): an
 HTTP/1.1 backend sees the upgrade, an `.h2c`/`.h2` one an extended CONNECT, if it
 offers it (else **502**). The interim responses of a backend (103 Early Hints) go
-on, and `OPTIONS *` reaches it as `*`. The request body is sent whole before the
-response is looked at: a request that goes on in both directions at once, such as a
-bidirectional gRPC call whose client waits for an answer before it sends more,
-stands still until a timeout.
+on, and `OPTIONS *` reaches it as `*`.
+
+Request body and response go side by side, so a bidirectional gRPC call works, and
+an answer may come before the body is through (a 413, say): it goes to the client at
+once, and when it is complete the backend gets no more of the body. While the body
+is on its way every piece of the response is flushed. The head of a stream (a
+response of undeclared length, `text/event-stream`) goes on when it comes, before
+its body; when the backend fails after that, the response breaks off.
+
+The body beside the response needs the socket server (`Request.io`) for HTTP/1.1
+clients and an `h2_dispatcher` for HTTP/2 ones; without
+a dispatcher an HTTP/2 request's body is sent whole first, and a client that waits
+for an answer before it sends more stands still until a timeout. A two-way call that
+is quiet for long also needs the timeouts of server, client and pool set for it, and
+one that says much needs room: `Server.Options.max_body_bytes` (1 MiB) counts all of
+its request, `Config.h2_max_body_bytes` (8 MiB) each direction to an HTTP/2 backend.
+Trailers of a response go on (with `grpc-status`, which nobody announces, where the
+response can carry them); trailers of a request are dropped.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});

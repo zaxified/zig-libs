@@ -326,7 +326,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
 - *`ProxyHandler` and what a backend may say beside a plain answer (2026-12-25):* interim responses go on, without their
   hop-by-hop fields, `Content-Length` and `Alt-Svc`. Every 100 stays behind (RFC 9110 §15.2 excepts the one a proxy asked
   for; this one reads the request body itself and has invited it), and so does what `sendInterim` refuses, the fifth above
-  all. They wait for the end of the request's body, because the answer is read after it is sent. `OPTIONS *` goes on as `*` over every version
+  all. `OPTIONS *` goes on as `*` over every version
   (`Client.RequestOptions.whole_server`), and `OPTIONS http://host` means the same (RFC 9112 §3.2.4).
   A WebSocket goes between any two versions. To an `.h2c`/`.h2` backend it is an extended CONNECT (RFC 8441) on the
   shared connection: the client's `Sec-WebSocket-Key` stays here and is answered here, for a 2xx; one that is missing or
@@ -335,6 +335,25 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   order, and the backend has `h2_tunnel_grace_ms` for its last words before the stream is reset; to an HTTP/1.1 backend both
   directions end at once. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
   §8.6) and goes on as a plain request.
+- *`ProxyHandler`, body and answer side by side (`BodyUpload`, 2026-12-25):* the request's body goes to the backend in a task
+  of its own on `Request.io`, the answer stays with the handler, so either side may wait for the other (bidirectional gRPC),
+  and an answer may come first. While the body is on its way the answer's head goes out at once and every read of its body is
+  flushed. A complete answer ends the upload, as in Go (`ReverseProxy` returns, the transport gives the request up) and nginx:
+  the stream to an HTTP/2 backend is reset, an HTTP/1.1 connection closed and never used again; a body already read to its end
+  has 50 ms to leave (Go's `maxWriteWaitBeforeConnReuse`). What the client still sends is the server's affair: over HTTP/1.1 up
+  to 256 KiB are read and dropped and the connection goes on, more closes it; over HTTP/2 and HTTP/3 the stream is reset
+  behind the answer. A client whose body fails cuts the exchange (RST_STREAM CANCEL, or the closed connection), so the backend
+  never takes a part for the whole; a backend that takes no more ends the upload only, its answer decides.
+  `Client.Options.total_timeout_ms` bounds the wait for an HTTP/1.1 backend's head from the end of the body on, as before.
+  In order as before, body first: over HTTP/2 without a dispatcher and without an `Io` (Backlog), and for a body of at most
+  8 KiB of known length that has arrived whole, where nobody can wait for anybody (no task for the common small POST).
+  Where every read is flushed the head goes out at once without an upload, too, unless the backend's body came with it or
+  there is none (one write for the ordinary answer); a backend that fails behind it breaks the response off, over HTTP/1.1
+  by the closed connection inside the chunked body, over HTTP/2 and HTTP/3 by a reset stream.
+  Nothing is retried once a head went out with a body to follow. Trailers of a request are dropped, as by Go and nginx.
+  Trailers of an answer go on, from an HTTP/2 backend also those it did not announce (gRPC's `grpc-status`), where the
+  client's response has a trailer section. `TE: trailers` goes on to an HTTP/2 backend (as in Go), and the length of a known
+  body as `content-length`, `0` for a POST, PUT or PATCH without one.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
   before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel, or `Options.h2_websocket` a WebSocket (*Design notes by feature*). h1 CONNECT is authority-form
@@ -1171,12 +1190,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
   It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
   that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
-- **`ProxyHandler` sends the whole request body before it looks at the response** (2026-12-25), so a request in both
-  directions at once (a bidirectional gRPC call) stands still until a timeout once its client waits for an answer. The cure
-  is a task for the body, as `splice` has one, and an answer that may come first and end the upload. Size: M.
-- **`ProxyHandler` does not tell an HTTP/2 backend the length of a request body it knows.** The body is whole and its end is
-  told, but a backend that wants a `content-length` (411, or a limit checked before the body) does not see one. Go's
-  transport sends it. Add it to the outbound fields when `bodyLength()` is `.known`. Size: S. (2026-12-25)
 - **A canceled upload ends the connection it writes to** (2026-12-25), in `Client`'s pool and in `h2_upstream.Pool`, when
   the cancelation meets a write that stands still: a frame is cut there, and nobody has a clock that would end the write
   if it were left to go on, so the task that cancels could wait for ever. The other calls of the connection fail or go
@@ -1195,6 +1208,13 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **A canceled call with nobody beside it writes its reset without a clock** (2026-12-25; `Client`'s pool,
   `h2_upstream.Pool`): on a socket that is full to the brim that write waits as long as the peer likes. Only a limit of
   time for a write cures it (`Sync.timed_writes`, as in the `grpc` client). Size: S once the transport has one.
+- **`ProxyHandler` over HTTP/2 without a dispatcher sends the whole request body first** (2026-12-25), so a request in both
+  directions at once stands still there until a timeout. Body and response both read the client's connection on its one
+  task; two tasks would need the session's lock, which is what a dispatcher brings. An `h2_dispatcher` is the answer for a
+  proxy; this would be a loop in `mux` that waits for either. Size: L.
+- **An early answer over HTTP/1.1 to a client that still has more than 256 KiB to send may be lost** (2026-12-25): the server
+  closes the connection with octets unread, and the reset that causes can overtake the answer. True for every handler that
+  answers without reading. HTTP/2 connections end with `lingerClose`; HTTP/1.1 ones could too, as in nginx and Go. Size: S.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)

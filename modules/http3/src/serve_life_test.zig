@@ -77,6 +77,11 @@ const Site = struct {
             try rw.commitHead();
             return s.wait();
         }
+        if (is(req, "/broken")) {
+            try rw.commitHead();
+            s.wait();
+            return error.Broken;
+        }
         if (is(req, "/events")) {
             try rw.setHeader("content-type", "text/event-stream");
             for ([_][]const u8{ "data: one\n\n", "data: two\n\n" }) |event| {
@@ -261,6 +266,49 @@ test "a head by itself: the client has it while the handler still works" {
         try testing.expectEqual(Call.End.whole, c.end);
         try testing.expectEqual(@as(usize, 0), c.body.items.len);
     }
+}
+
+test "ProxyHandler: the head of a backend's answer goes on before its body, and a failure behind it resets the stream" {
+    var site: Site = .{};
+    var backend: http.Server = .init(io, testing.allocator, .{ .handler = Site.handler, .context = &site });
+    defer backend.deinit();
+    try backend.bind();
+    const thread: std.Thread = try .spawn(.{}, struct {
+        fn run(s: *http.Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&backend});
+    defer thread.join();
+    defer backend.shutdown();
+    var client: http.Client = .init(io, testing.allocator, .{});
+    defer client.deinit();
+    var proxy: http.proxy.ProxyHandler = try .init(.{
+        .client = &client,
+        .backend = .{ .host = "127.0.0.1", .port = backend.boundAddress().getPort() },
+    });
+    var front: serve.Server = undefined;
+    try h.begin(&front, testing.allocator, h.plain(http.proxy.ProxyHandler.handler, &proxy));
+    defer front.deinit();
+    // Before the front waits for its handlers.
+    defer site.open.store(true, .release);
+    var visitor: Client = undefined;
+    try visitor.init(.{ .ip4 = .loopback(0) });
+    defer visitor.deinit();
+    var calls = [_]Call{ .{ .fields = h.request("GET", "/head") }, .{ .fields = h.request("GET", "/broken") } };
+    var v: Visit = .{ .client = &visitor, .remote = front.address(), .calls = &calls };
+    defer v.deinit();
+    try visitor.send(&v);
+    try visitor.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            for (x.calls) |*c| if (std.mem.find(u8, c.text.items, ":status: 200\n") == null) return false;
+            return true;
+        }
+    }.f);
+    try testing.expectEqual(@as(u32, 0), site.left.load(.acquire));
+    site.open.store(true, .release);
+    try visitor.join(&v);
+    try testing.expectEqual(Call.End.whole, calls[0].end);
+    try testing.expectEqual(Call.End.reset, calls[1].end);
 }
 
 /// What a client can decode of a gzip body that may go on.

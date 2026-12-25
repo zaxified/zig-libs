@@ -416,6 +416,20 @@ pub const Pool = struct {
         };
     }
 
+    /// `awaitHead` with a head of the caller's own (`headers.deinit(gpa)`): for one
+    /// task that waits while another sends the body, since a send that finds no
+    /// memory resets the stream, and a borrowed head goes with it.
+    pub fn awaitHeadOwned(p: *Pool, call: *const Call, gpa: Allocator) Error!h2_client.Head {
+        const shared = call.shared;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        const head = shared.hs.session.awaitHead(call.sid) catch |err| {
+            if (isDeadSession(err)) p.retireLocked(call);
+            return err;
+        };
+        return .{ .status = head.status, .headers = try dupeFields(gpa, head.headers.fields) };
+    }
+
     /// Up to `buf.len` octets of the response body; 0 once it is complete
     /// (`trailers` is final then).
     pub fn readBody(p: *Pool, call: *const Call, buf: []u8) Error!usize {
@@ -426,6 +440,18 @@ pub const Pool = struct {
             if (isDeadSession(err)) p.retireLocked(call);
             return err;
         };
+    }
+
+    /// Whether `readBody` returns at once: octets are here, or the end, or a
+    /// failure is known.
+    pub fn bodyAtHand(p: *Pool, call: *const Call) bool {
+        _ = p;
+        const shared = call.shared;
+        shared.sync.lock();
+        defer shared.sync.unlock();
+        const s = &shared.hs.session;
+        const st = s.streams.getPtr(call.sid) orelse return true;
+        return s.unreadLen(call.sid) != 0 or st.end or st.malformed or st.rst != null or s.broken != null;
     }
 
     /// The response trailer section once the body is complete, else null;
@@ -638,6 +664,23 @@ pub const Pool = struct {
         }
     }
 };
+
+/// A copy as `hpack.Decoder` makes one: a list and one block of text.
+fn dupeFields(gpa: Allocator, fields: []const hpack.Field) Allocator.Error!hpack.HeaderList {
+    var len: usize = 1; // an empty block would say that every string stands alone
+    for (fields) |f| len += f.name.len + f.value.len;
+    const mine = try gpa.dupe(hpack.Field, fields);
+    errdefer gpa.free(mine);
+    const text = try gpa.alloc(u8, len);
+    text[len - 1] = 0;
+    var at: usize = 0;
+    for (mine) |*f| for ([_]*[]const u8{ &f.name, &f.value }) |s| {
+        @memcpy(text[at..][0..s.len], s.*);
+        s.* = text[at..][0..s.len];
+        at += s.len;
+    };
+    return .{ .fields = mine, .storage = text };
+}
 
 /// A stream/await error meaning the connection itself is dead — the next
 /// request must dial fresh. A lone `StreamReset` leaves the session usable
