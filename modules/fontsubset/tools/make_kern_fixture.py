@@ -59,7 +59,8 @@ lookup classes useExtension {
     lookupflag IgnoreMarks;
     pos @LEFT @LOW -40;
     subtable;
-    # the first subtable already covers "T o": this -999 must lose
+    # a glyph pair goes to its own format 1 subtable, ahead of the class
+    # pairs: for "T o" this -999 wins over their -40, which is not added
     pos T o -999;
     pos V period -90;
     pos @LEFT [comma] -25;
