@@ -161,7 +161,8 @@ A probe (`src/stackprobe_test.zig`, ReleaseFast only) runs a full `XXpsk3` hands
 the dead stack below each entry point for needles: both static and both ephemeral private keys, raw and as X25519
 clamps them, `ee`/`es`/`se`, the PSK, every HKDF `temp_key`, `ck` and `k` after each `MixKey`, the `MixKeyAndHash`
 output, both transport keys, plus a control needle (a zero is readable only next to the negative and positive
-controls). Every probed call must leave no residue.
+controls). Every probed call must leave no residue. The probes run in ReleaseSmall as well (2026-12-25), where the
+sizes of std's X25519 and ChaChaPoly in `state.stack_bytes` are larger.
 
 What is burned (`src/burn.zig`, one frame down, then volatile vector stores): the three keyed
 `CipherState` calls, `SymmetricState.mixKey`/`mixKeyAndHash`/`split`, `HandshakeState.init`/
