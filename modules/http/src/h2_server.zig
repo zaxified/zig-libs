@@ -60,12 +60,12 @@
 //! *Request bodies* are buffered until END_STREAM by default and stream
 //! per-route on opt-in (`Options.stream_request`). The default is not
 //! laziness: the two answers this server gives *before* a handler runs —
-//! 413 over `max_body_bytes`, 400 for a `content-length` disagreeing with
+//! 413 over `max_body_bytes`, a reset for a `content-length` disagreeing with
 //! the DATA total (§8.1.1) — both need the whole body, and h1 has the same
 //! answers only because it knows the length up front. Opting in trades them
 //! for h1's actual behavior (the handler starts at HEADERS and reads DATA as
-//! it lands; both checks survive as read failures) on the routes that want
-//! it. `StreamBody` implements it; `Session.onData` documents why the
+//! it lands; the cap is then a failed read, the length still a reset) on the
+//! routes that want it. `StreamBody` implements it; `Session.onData` documents why the
 //! §6.9 window credit is returned on ARRIVAL for buffered bodies and on
 //! CONSUMPTION for streaming ones, and why either policy on the other
 //! surface is a bug.
@@ -1024,14 +1024,8 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            if (!core.takeTrailers(s, job, &hd.headers)) {
-                // §8.1.1: a stream error. A handler at the body sees its read
-                // fail, never an end the request did not have.
-                _ = s.abort(hd.stream_id, .malformed);
-                core.dropJob(s, hd.stream_id);
-                return;
-            }
-            if (hd.end_stream) job.complete = true;
+            if (!core.takeTrailers(s, job, &hd.headers) or (hd.end_stream and !core.takeEnd(job)))
+                s.malformed(hd.stream_id);
             return;
         }
         if (s.openResponse(hd.stream_id)) |open| {
@@ -1116,7 +1110,8 @@ const Session = struct {
         };
         job.owed += d.data.len;
         job.pieces +%= @intFromBool(d.data.len != 0);
-        if (d.end_stream) job.complete = true;
+        const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
+        if (!whole) return s.malformed(d.stream_id);
         // Streaming is consumption-driven: `StreamBody` returns this credit when
         // the handler actually takes the octets. Buffered is arrival-driven
         // (see above). Padding octets are the layer's own business.
@@ -1124,7 +1119,14 @@ const Session = struct {
         // window, and what others gave back and was too little to tell then may
         // be all the room there is now.
         if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
-        core.takeBody(s, job, d.data);
+    }
+
+    /// The request breaks the rules after its head: a stream error (§8.1.1). A
+    /// handler at the body sees its read fail, never an end the request did not
+    /// have.
+    fn malformed(s: *Session, id: u31) void {
+        _ = s.abort(id, .malformed);
+        core.dropJob(s, id);
     }
 
     fn openResponse(s: *Session, id: u31) ?*OpenResponse {
@@ -1146,8 +1148,8 @@ const Session = struct {
         return s.grantRest(open);
     }
 
-    /// Holds what still comes to the declared length, as `StreamBody` does for a
-    /// handler (§8.1.1). False: the stream was reset for it, `open` is gone.
+    /// Holds what still comes to the declared length, as `mux` does while a
+    /// handler reads (§8.1.1). False: the stream was reset for it, `open` is gone.
     fn restCounted(s: *Session, open: *OpenResponse, n: usize, end: bool) bool {
         if (end) open.incomplete = false;
         const left = open.remaining orelse return true;
@@ -3655,10 +3657,8 @@ test "h2 streaming request: max_body_bytes → 413, the connection survives" {
 }
 
 test "h2 streaming request: content-length disagreeing with the DATA total fails the stream" {
-    // §8.1.1. The buffered surface answers 400 before the handler runs; the
-    // streaming surface cannot know the total up front, so the rule is
-    // enforced by the body reader — exactly where h1's ContentLengthReader
-    // enforces it.
+    // §8.1.1. The streaming surface cannot know the total up front, so the rule
+    // is enforced as the octets arrive.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
@@ -3675,10 +3675,7 @@ test "h2 streaming request: content-length disagreeing with the DATA total fails
     var out_buf: [4096]u8 = undefined;
     try runOffline(&peer, streamOpts(), &out_buf);
 
-    // The read failed and nothing had been sent, so it surfaces as a status
-    // rather than a reset. (500, not 400: the handler is what failed, and by
-    // then the choice of status is no longer the framing layer's to make.)
-    try testing.expectEqual(@as(u16, 500), peer.resp(sid).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid).rst);
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
@@ -7246,7 +7243,7 @@ test "mutation run 2: streaming body — exactly max_body_bytes is fine; more DA
     opts.max_body_bytes = 8;
     try runOffline(&peer, opts, &out_buf);
     try testing.expectEqualStrings("streamed 8 in 1 reads trailer=none", peer.resp(sid_exact).body.items);
-    try testing.expectEqual(@as(u16, 500), peer.resp(sid_over).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid_over).rst);
 }
 
 test "mutation run 2: a request `te` other than trailers is malformed (§8.2.2); `te: trailers` serves" {
@@ -9349,7 +9346,7 @@ test "seam: a streamed body without memory fails the read and says nothing to th
     const job = s.jobs.getPtr(id).?;
     job.streaming = true;
     s.gpa = testing.failing_allocator;
-    Session.core.takeBody(&s, job, "body");
+    _ = Session.core.takeBody(&s, job, "body");
     s.gpa = gpa;
     try testing.expect(job.rst);
     try testing.expectEqual(before, out.written().len);

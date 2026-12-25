@@ -501,6 +501,10 @@ pub const Job = struct {
     mark: u32 = 0,
     /// Pieces of the body that arrived.
     pieces: u32 = 0,
+    /// Octets a declared `content-length` still has to bring (§8.1.1), counted
+    /// as they arrive. Null: none was declared, or the body is collected, whose
+    /// total `checkHead` compares.
+    remaining: ?u64 = null,
 
     /// Mark the stream dead under its handler and tell a watching one.
     /// **Caller holds the session lock.**
@@ -747,10 +751,9 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         for ([_][]const u8{ "http", "https" }) |sc|
             if (std.ascii.eqlIgnoreCase(scheme.?, sc)) return .malformed;
     }
-    // §8.1.1: a content-length must match the actual DATA total. On the
-    // streaming surface the total is not known yet — nothing has been
-    // received — so `StreamBody` enforces the same rule as it reads,
-    // which is also how the h1 `ContentLengthReader` does it.
+    // §8.1.1: a content-length must match the actual DATA total. A streamed
+    // body has none yet: `takeBody` and `takeEnd` hold it to the same rule as
+    // it arrives.
     if (content_length) |n| if (opts.body_len) |len| {
         if (n != len) return .malformed;
     };
@@ -975,7 +978,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// ## Who runs what
 ///
 /// The **owner** is the task that reads the connection. It calls `admit`,
-/// `takeTrailers`, `takeBody`, `dropJob`, `dispatchReady` and, when it leaves,
+/// `takeTrailers`, `takeBody`, `takeEnd`, `dropJob`, `dispatchReady` and, when it leaves,
 /// `drain`. Without a dispatcher it also runs the handlers (`takeReady`,
 /// `serveJob`, `finishJob`), and only then may `Session.pump` be called.
 /// With one, handlers run on other tasks. **A call may block the task of a
@@ -987,8 +990,9 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///     request away;
 ///   * body octets: add them to `Job.owed`; for a job that is not `streaming`
 ///     call `credit` at once (nobody else will); then `takeBody`;
-///   * trailers: `takeTrailers`, and `abort` with `.malformed`, then `dropJob`,
-///     if it says false; the end of the request: `Job.complete`;
+///   * trailers: `takeTrailers`; the end of the request: `takeEnd`;
+///   * if one of these three says false, the request is malformed: `abort` with
+///     `.malformed`, then `dropJob`;
 ///   * a stream the peer gave up: `dropJob`. One the owner gives up: `abort`,
 ///     then `dropJob`, which puts nothing on the wire;
 ///   * then `gate.announce`, and `dispatchReady`.
@@ -1197,7 +1201,17 @@ pub fn Mux(comptime Session: type) type {
                 .complete = how.complete,
                 .streaming = streaming,
                 .early_data = how.early_data,
+                .remaining = if (streaming) declaredLength(headers.fields) else null,
             });
+        }
+
+        /// What the body of a request has to come to. A tunnel's has no length
+        /// (RFC 9110 §9.3.6). A value that is none is `checkHead`'s to refuse.
+        fn declaredLength(fields: []const hpack.Field) ?u64 {
+            if (isConnectFields(fields)) return null;
+            for (fields) |f| if (std.mem.eql(u8, f.name, "content-length"))
+                return h1.parseContentLengthStrict(f.value) catch null;
+            return null;
         }
 
         /// The request's trailer section arrived. Takes `list` over. False: it
@@ -1215,9 +1229,21 @@ pub fn Mux(comptime Session: type) type {
             return true;
         }
 
-        /// Body octets of a request arrived.
-        pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) void {
+        /// The request ends here. False: its body is shorter than declared, the
+        /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
+        pub fn takeEnd(job: *Job) bool {
+            job.complete = true;
+            return (job.remaining orelse 0) == 0;
+        }
+
+        /// Body octets of a request arrived. False: they are more than declared,
+        /// the request is malformed.
+        pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) bool {
             if (job.streaming) {
+                if (job.remaining) |left| {
+                    if (bytes.len > left) return false;
+                    job.remaining = left - bytes.len;
+                }
                 zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
                     // Overloaded. The window has not been re-advertised, so
                     // dropping is safe accounting-wise; fail the read instead of
@@ -1228,9 +1254,9 @@ pub fn Mux(comptime Session: type) type {
                     // says nothing here: the only word it has ends the response.)
                     if (!Session.inline_handlers) s.stopReading(@intCast(job.id));
                 };
-                return;
+                return true;
             }
-            if (job.over_cap or job.dispatched) return; // shedding / already handed over
+            if (job.over_cap or job.dispatched) return true; // shedding / already handed over
             if (s.opts.max_body_bytes) |max| {
                 // A1 http F2: this used to compare only `job`'s OWN bytes to
                 // `max`, so the cap was per-STREAM — with
@@ -1246,12 +1272,13 @@ pub fn Mux(comptime Session: type) type {
                 // check is gone rather than kept alongside a stricter one.
                 if (totalBufferedBodyBytes(s) + bytes.len > max) {
                     job.over_cap = true;
-                    return;
+                    return true;
                 }
             }
             zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
                 job.over_cap = true; // overloaded: shed like an over-limit body
             };
+            return true;
         }
 
         /// Sum of buffered (non-streaming) request-body bytes across every job
@@ -1466,8 +1493,7 @@ pub fn Mux(comptime Session: type) type {
         /// already dead), in which case the caller finishes the response
         /// normally. The request may still be arriving: whether its end came
         /// with the head is the network's doing, not the handler's. The rest of
-        /// it is thrown away. `body`: what the handler left of the body cap and of the
-        /// declared length.
+        /// it is thrown away. `body`: what the handler left of the body cap.
         fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId, body: *const StreamBody) bool {
             {
                 s.gate.lock();
@@ -1492,7 +1518,7 @@ pub fn Mux(comptime Session: type) type {
             const rest: Rest = .{
                 .incomplete = !job.complete,
                 .allowed = if (body.budget) |left| left -| unread else null,
-                .remaining = if (body.remaining) |left| left -| unread else null,
+                .remaining = job.remaining,
             };
             if (!s.detach(id, rest)) return false;
             if (rest.incomplete and !Session.inline_handlers) s.stopReading(id);
@@ -1568,6 +1594,7 @@ pub fn Mux(comptime Session: type) type {
             // not, and is re-derived under `mu` at every later use.
             const req_headers = job.headers;
             const over_cap = job.over_cap;
+            const short = job.complete and (job.remaining orelse 0) != 0; // the head ended it
             // Buffered surface only: the whole body is already in, and nothing
             // appends to a dispatched buffered job (`onData` guards on it), so
             // this slice is stable for the handler's lifetime.
@@ -1582,6 +1609,8 @@ pub fn Mux(comptime Session: type) type {
                 defer s.gate.unlock();
                 return s.overCap(id);
             }
+
+            if (short) return protocolError(s, id);
 
             var arena_state = std.heap.ArenaAllocator.init(s.gpa);
             defer arena_state.deinit();
@@ -1701,7 +1730,6 @@ pub fn Mux(comptime Session: type) type {
             cut += s.opts.response_buffer_size;
             const framer_buf = slab[cut..][0..framer_buf_len];
             var sb: StreamBody = .init(s, id, arena, .{
-                .content_length = content_length,
                 .budget = s.opts.max_body_bytes,
                 .buffer = body_scratch,
                 .scratch = stream_scratch,
@@ -2464,8 +2492,6 @@ pub fn Mux(comptime Session: type) type {
             /// `iterateTrailers` are the same surface on both protocols.
             req: ?*Server.Request = null,
             trailers_done: bool = false,
-            /// Declared `content-length` still owed (§8.1.1); null = none declared.
-            remaining: ?u64,
             /// `max_body_bytes` still allowed; null = unlimited.
             budget: ?u64,
             /// The cap was crossed — `serveJob` answers 413 rather than 500.
@@ -2479,7 +2505,6 @@ pub fn Mux(comptime Session: type) type {
             reader: Reader,
 
             const InitOptions = struct {
-                content_length: ?u64,
                 budget: ?u64,
                 buffer: []u8,
                 scratch: []u8,
@@ -2490,7 +2515,6 @@ pub fn Mux(comptime Session: type) type {
                     .s = s,
                     .id = id,
                     .arena = arena,
-                    .remaining = opts.content_length,
                     .budget = opts.budget,
                     .scratch = opts.scratch,
                     .reader = .{
@@ -2529,11 +2553,6 @@ pub fn Mux(comptime Session: type) type {
                                 if (n > left) break :blk .exceeded;
                                 b.budget = left - n;
                             }
-                            if (b.remaining) |rem| {
-                                // §8.1.1: more DATA than the declared content-length.
-                                if (n > rem) break :blk .fail;
-                                b.remaining = rem - n;
-                            }
                             @memcpy(b.scratch[0..n], src[0..n]);
                             break :blk .copied;
                         }
@@ -2542,10 +2561,6 @@ pub fn Mux(comptime Session: type) type {
                         // landed.
                         if (job.complete) {
                             b.materializeTrailers();
-                            if (b.remaining) |rem| {
-                                // §8.1.1: fewer DATA octets than the declared length.
-                                if (rem != 0) break :blk .fail;
-                            }
                             break :blk .eof;
                         }
                         break :blk .wait;

@@ -55,9 +55,10 @@ framing mode inside `ResponseWriter` — were rejected as, respectively, two eng
 protocol branch through the type every h1 handler runs through. The cost: a handler failing after
 part of the body is on the wire gets RST_STREAM(INTERNAL_ERROR), not a rewritten 500. Request bodies
 buffer to END_STREAM by default and stream per-route via `Options.h2_stream_request`
-(`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and 400
-(§8.1.1 content-length vs DATA total) both need the whole body, and both survive on the streaming
-surface as read failures. **Receive-window policy is surface-dependent and must be:** buffered
+(`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and the reset
+for §8.1.1 (content-length vs DATA total) both need the whole body. On the streaming surface the first is a
+failed read, the second a reset by the connection's task as the octets arrive (`mux`: `takeBody`, `takeEnd`),
+whether or not the handler reads. **Receive-window policy is surface-dependent and must be:** buffered
 bodies credit WINDOW_UPDATE on *arrival* (consumption-based crediting would withhold the credit the
 peer needs to send the END_STREAM the dispatch waits for → deadlock above the initial window; memory
 is bounded by `max_body_bytes` instead), streaming bodies on *consumption* (same policy and argument

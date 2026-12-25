@@ -142,9 +142,15 @@ const Conn = struct {
         job.owed += bytes.len;
         if (!job.streaming) s.credit(id, bytes.len);
         if (s.starved) |f| f.fail_index = f.alloc_index;
-        core.takeBody(s, job, bytes);
+        const whole = core.takeBody(s, job, bytes);
         if (s.starved) |f| f.fail_index = std.math.maxInt(usize);
+        if (!whole) s.malformed(id);
         s.gate.announce();
+    }
+
+    fn malformed(s: *Conn, id: StreamId) void {
+        _ = s.abort(id, .malformed);
+        core.dropJob(s, id);
     }
 
     fn finish(s: *Conn, id: StreamId, trailers: []const F) !void {
@@ -154,12 +160,11 @@ const Conn = struct {
         if (trailers.len != 0) {
             var list: hpack.HeaderList = .{ .fields = try copyFields(s.gpa, trailers) };
             if (!core.takeTrailers(s, job, &list)) {
-                _ = s.abort(id, .malformed);
-                core.dropJob(s, id);
+                s.malformed(id);
                 return s.gate.announce();
             }
         }
-        job.complete = true;
+        if (!core.takeEnd(job)) s.malformed(id);
         s.gate.announce();
     }
 
@@ -472,6 +477,22 @@ test "mux: a request reads the same over HTTP/2 and over the second protocol" {
         try testing.expectEqual(p2.errors.load(.monotonic), p3.errors.load(.monotonic));
         try testing.expectEqual(p2.status.load(.monotonic), p3.status.load(.monotonic));
     };
+}
+
+test "mux: a request reads the same over HTTP/1.1" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (scenarios) |sc| {
+        errdefer std.debug.print("scenario: {s}\n", .{sc.name});
+        const want = switch (sc.h1) {
+            .same => sc.want,
+            .want => |w| w,
+            .none => continue,
+        };
+        var p: Probe = .{};
+        try testing.expectEqualStrings(want, try shared.overH1(arena, sc, &p));
+    }
 }
 
 // ── handlers that wait ──────────────────────────────────────────────────────

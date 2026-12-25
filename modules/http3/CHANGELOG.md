@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.mux`, which now counts a streamed body against its
+  declared `content-length` as well. The requests of `http.mux_scenarios` have more of them with a length that is wrong,
+  and run over HTTP/1.1 too.
 - **2026-12-25** — **BEHAVIOURAL (fix):** a request whose head does not come within `head_timeout` is reset with
   H3_REQUEST_REJECTED, not H3_REQUEST_CANCELLED: no application has seen it, and the client may send it again
   (RFC 9114 section 4.1.1).

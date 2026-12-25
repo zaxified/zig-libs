@@ -15,17 +15,6 @@ const Field = harness.Field;
 const F = http.hpack.Field;
 const Rig = harness.Rig;
 
-/// Where this server differs from what the scenario has for HTTP/3.
-fn want(sc: scenarios.Scenario) []const u8 {
-    const strict = [_][]const u8{
-        // RFC 9114 section 4.3: malformed, and the session looks before the core does. HTTP/2 here
-        // drops such a field.
-        "a trailer that is no trailer is dropped",
-    };
-    for (strict) |name| if (std.mem.eql(u8, sc.name, name)) return "reset malformed";
-    return sc.want_h3 orelse sc.want;
-}
-
 fn toFields(arena: std.mem.Allocator, fields: []const F) ![]Field {
     const out = try arena.alloc(Field, fields.len);
     for (fields, out) |f, *o| o.* = .{ .name = f.name, .value = f.value };
@@ -120,7 +109,7 @@ test "scenarios: a request reads over HTTP/3 as over HTTP/2" {
     const arena = arena_state.allocator();
     inline for (harness.both) |T| for (scenarios.scenarios) |sc| for ([_]?std.Io{ null, testing.io }) |io| {
         errdefer std.debug.print("scenario: {s}, parking {}, {s}\n", .{ sc.name, io != null, @typeName(T) });
-        const expected = want(sc);
+        const expected = sc.want_h3 orelse sc.want;
         const malformed = std.mem.eql(u8, expected, "reset malformed");
         var probe: scenarios.Probe = .{};
         const got = try over(T, arena, sc, &probe, io, malformed);

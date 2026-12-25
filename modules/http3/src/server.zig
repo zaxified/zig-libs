@@ -493,11 +493,15 @@ pub fn ServerConnection(comptime T: type) type {
                 },
                 .end => |id| if (c.find(@backingInt(id))) |o| {
                     o.read_over = true;
-                    c.gate.lock();
-                    defer c.gate.unlock();
-                    if (c.jobs.getPtr(o.id)) |job| job.complete = true;
-                    c.dispatch_due = true;
-                    c.moved = true;
+                    const ok = ok: {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        c.dispatch_due = true;
+                        c.moved = true;
+                        break :ok if (c.jobs.getPtr(o.id)) |job| Core.takeEnd(job) else true;
+                    };
+                    // As above: the session counted the octets already.
+                    if (!ok) c.giveUp(q, o, code.message_error);
                 },
                 .writable => |id| if (c.find(@backingInt(id))) |o| {
                     o.blocked = false;
@@ -872,7 +876,8 @@ pub fn ServerConnection(comptime T: type) type {
                         job.owed += n;
                         c.unread_total += n;
                     }
-                    Core.takeBody(c, job, scratch[0..n]);
+                    // False is for more octets than declared, which the session does not hand out.
+                    if (!Core.takeBody(c, job, scratch[0..n])) c.fail(o, code.message_error);
                     if (job.over_cap) c.dispatch_due = true;
                     c.moved = true;
                 }

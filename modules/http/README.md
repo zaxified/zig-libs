@@ -469,7 +469,7 @@ INTERNAL_ERROR (h1 kills the connection in the same situation).
 **Request bodies are buffered until END_STREAM by default, and stream
 per-route on opt-in** (`Options.h2_stream_request`). The default is not
 laziness. Two answers this server gives *before* a handler runs — 413 for a
-body over `max_body_bytes`, 400 for a `content-length` that disagrees with
+body over `max_body_bytes`, a reset for a `content-length` that disagrees with
 the DATA total (RFC 9113 §8.1.1) — both need the whole body first, and h1
 only manages them because it knows the length up front. Opting a route in
 trades those two pre-dispatch answers for h1's actual behavior:
@@ -485,9 +485,9 @@ fn streamUploads(_: ?*anyopaque, p: http.Server.H2RequestPreview) bool {
 
 On such a route the handler is dispatched when the HEADERS arrive and
 `req.reader()` yields DATA as it lands (blocking only when nothing has
-arrived, ending only at END_STREAM). Both checks survive as read failures
-rather than disappearing: over `max_body_bytes` still answers 413, and a
-`content-length` mismatch fails the read. `req.trailer()` /
+arrived, ending only at END_STREAM). Both checks stay: over `max_body_bytes`
+the read fails and the answer is 413, and a `content-length` mismatch resets
+the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
 HEADERS frame is materialized into it once the body ends.
 
