@@ -453,6 +453,33 @@ test "symlinks switched off: none is made, neither by a hard link" {
     try c.remove("l2");
 }
 
+test "the served directory keeps its mode and owner; an absolute link text stays on the host" {
+    if (no_directory_fs) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.init(.{ .change_owner = true }, .{});
+    defer b.deinit();
+    const c = &b.client;
+    const root = b.fs.root;
+    try root.createDir(io, "d", .default_dir);
+    try root.symLink(io, ".", "self", .{});
+    const before = (try c.stat("/")).permissions;
+    for ([_][]const u8{ "/", "", ".", "..", "d/..", "self" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        try testing.expectError(error.PermissionDenied, c.setstat(path, .{ .permissions = 0 }));
+        try testing.expectError(error.PermissionDenied, c.setstat(path, .{ .owner = .{ .uid = 1, .gid = 1 } }));
+    }
+    try testing.expectEqual(before, (try c.stat("/")).permissions);
+    // A directory below it is the client's.
+    try c.setstat("d", .{ .permissions = 0o750 });
+    try testing.expectEqual(@as(?u32, 0o040750), (try c.stat("d")).permissions);
+
+    const absolute = try b.tmp.dir.realPathFileAlloc(io, "secret", gpa);
+    defer gpa.free(absolute);
+    try root.symLink(io, absolute, "abs", .{});
+    try testing.expectError(error.PermissionDenied, c.readlink(gpa, "abs"));
+    try testing.expectEqual(wire.Attributes.Kind.symlink, (try c.lstat("abs")).kind());
+}
+
 /// `std.testing.io` with a hand in it: right before a chosen call of a chosen
 /// kind, something else happens to the directory.
 const Meddler = struct {

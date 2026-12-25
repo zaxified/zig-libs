@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
+  to set permissions or owner of the served directory itself, and `readlink` of
+  a link with an absolute text.
 - **2026-12-25** — **Behavioural:** `Client.readDir` returns `UnexpectedAnswer`
   for a third NAME packet in a row with nothing but `.` and `..`; before, a
   server could hold it, `walk` and `removeAll` for ever.

@@ -91,7 +91,9 @@ set `.allow_symlinks = false`: the client then makes no link, neither with
 `symlink` nor as a hard link to one. Links that are there already stay and can
 still be moved with their directory, so it helps only where the tree starts
 without them. Only regular files are opened. Setuid, setgid and
-sticky bits and changes of the owner are off unless you allow them. On Windows
+sticky bits and changes of the owner are off unless you allow them. The mode and owner of the served
+directory itself cannot be changed, and `readlink` of an absolute link is
+`PermissionDenied`, so no path of the host is told. On Windows
 and WASI `init` returns `UnsupportedPlatform`. It does not replace a user of
 its own for the process, and it does not limit how much a client may store:
 quotas are the file system's.

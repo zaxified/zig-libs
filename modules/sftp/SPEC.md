@@ -141,7 +141,10 @@ served directory, since a directory's own `..` may have moved.
 
 - An absolute target, or one that climbs above the served directory, is
   `PermissionDenied`, even when it would come back in. `..` in the client's own
-  path stops at `/`.
+  path stops at `/`. `readlink` of an absolute link (one that was there before)
+  is refused too: its text is a path of the host.
+- The mode and the owner of the served directory itself cannot be set; a
+  session that took its rights away would shut out all later ones.
 - `symlink` makes only links whose text cannot lead out from where they are
   made, and `rename`, `posix-rename` and `hardlink` of a link apply the same
   rule at the new place (`PermissionDenied`, for a link that was there before
@@ -160,7 +163,9 @@ served directory, since a directory's own `..` may have moved.
   names; a directory moved into itself under another spelling, where case does
   not count). `std.Io` takes that for a bug of the program: a FAILURE for the
   client in an optimized build, a panic in Debug. Serve such a directory from
-  an optimized build.
+  an optimized build. The same EINVAL can reach two sessions on one directory:
+  the check that a directory does not move into itself looks at the names as
+  they were walked, and the other session may move one before the rename.
 
 ## Limits and refusals
 

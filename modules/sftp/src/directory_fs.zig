@@ -463,6 +463,10 @@ pub const DirectoryFs = struct {
         defer w.deinit();
         const dir = w.dir.?;
         if (a.owner != null and !d.options.change_owner) return error.PermissionDenied;
+        // The served directory is the host's: with its mode gone, no later
+        // session could do anything.
+        if (w.done_len == 0 and std.mem.eql(u8, w.name, ".") and (a.owner != null or a.permissions != null))
+            return error.PermissionDenied;
         if (a.size) |size| {
             const file = try d.openThere(dir, w.name, false, true);
             defer file.close(d.io);
@@ -684,6 +688,8 @@ pub const DirectoryFs = struct {
         try w.init(d, path, .keep);
         defer w.deinit();
         const n = w.dir.?.readLink(d.io, w.name, &d.text) catch |err| return refused(err);
+        // A link of the host's: the text is one of the host's paths.
+        if (n != 0 and d.text[0] == '/') return error.PermissionDenied;
         return d.text[0..n];
     }
 
