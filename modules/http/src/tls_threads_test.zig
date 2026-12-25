@@ -234,3 +234,28 @@ test "h2 over TLS: a client that takes nothing is dropped after the write timeou
     }
     try testing.expect(gave_up.load(.acquire));
 }
+
+test "upgrade over https and HTTP/1.1: a flush of the writer itself reaches the server" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.start(.{ .handler = echo });
+    defer r.stop();
+    var client = Client.init(r.threaded.io(), testing.allocator, .{ .tls = .{ .verify = .insecure_no_verify } });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{r.server.boundAddress().getPort()});
+    var res = try client.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+    const up = res.upgraded().?;
+    up.setReadTimeout(10_000);
+    // Short, and longer than a record.
+    const long: [20_000]u8 = @splat('w');
+    for ([_][]const u8{ "hello", &long }) |word| {
+        try up.writer().writeAll(word);
+        try up.writer().flush();
+        var got: [long.len]u8 = undefined;
+        try up.reader().readSliceAll(got[0..word.len]);
+        try testing.expectEqualStrings(word, got[0..word.len]);
+    }
+}
