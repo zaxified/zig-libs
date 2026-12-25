@@ -224,7 +224,8 @@ pub const StreamOptions = struct {
     /// (`Session.neverSent`).
     wait_sent: bool = false,
     /// Set when this fails: whether an octet of the request may have reached
-    /// the transport. False: it can be made again, whatever its method.
+    /// the transport, and the server has not said that it will not look at it
+    /// (`error.StreamRefused`). False: it can be made again, whatever its method.
     written: ?*bool = null,
 };
 
@@ -247,9 +248,11 @@ pub const RequestOptions = struct {
     interim: bool = false,
     /// `StreamOptions.wait_sent`.
     wait_sent: bool = false,
+    /// `StreamOptions.written`, for the body as well.
+    written: ?*bool = null,
 
     fn head(o: RequestOptions) StreamOptions {
-        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token, .interim = o.interim, .wait_sent = o.wait_sent };
+        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token, .interim = o.interim, .wait_sent = o.wait_sent, .written = o.written };
     }
 };
 
@@ -682,7 +685,11 @@ pub const Session = struct {
     ) Error!u31 {
         const body = options.body orelse "";
         const sid = try s.open(method, path, options.head(), body.len == 0);
-        if (body.len != 0) try s.sendData(sid, body, true);
+        if (body.len != 0) s.sendData(sid, body, true) catch |err| {
+            if (options.written) |w| w.* = err != error.StreamRefused and !s.neverSent(sid);
+            s.cancel(sid, .cancel); // nobody has its id
+            return err;
+        };
         return sid;
     }
 
@@ -719,7 +726,7 @@ pub const Session = struct {
         return s.conn.remote_settings.enable_connect_protocol;
     }
 
-    /// Shared by both: build the §8.3 request form and start the stream.
+    /// Shared by both.
     fn open(
         s: *Session,
         method: http.Method,
@@ -730,8 +737,18 @@ pub const Session = struct {
         if (options.written) |w| w.* = false;
         if (s.broken) |e| return e;
         if (s.goaway != null) return error.GoawayReceived;
-        // This call may wait below, and be the one others leave their frames to.
-        errdefer if (s.sync != null) s.flushWire() catch {};
+        // This call may wait, and be the one others leave their frames to.
+        return s.openOr(method, path, options, end_stream) catch |err| s.leave(err);
+    }
+
+    /// Build the §8.3 request form and start the stream.
+    fn openOr(
+        s: *Session,
+        method: http.Method,
+        path: []const u8,
+        options: StreamOptions,
+        end_stream: bool,
+    ) Error!u31 {
 
         // §8.2.1 / §8.3.1 on the way OUT, to the same predicates the h1
         // request line and `h2_server` apply on the way in — see
@@ -819,8 +836,8 @@ pub const Session = struct {
         });
         s.own += s.wire.items.len - staged;
         (if (options.wait_sent and s.sync != null) s.awaitSent(sid) else s.flushWire()) catch |err| {
-            if (options.written) |w| w.* = !s.neverSent(sid);
-            s.cancel(sid, .cancel); // nobody has its id
+            if (options.written) |w| w.* = err != error.StreamRefused and !s.neverSent(sid);
+            s.giveUp(sid, err); // nobody has its id
             return err;
         };
         return sid;
@@ -873,7 +890,7 @@ pub const Session = struct {
             return n;
         }
         return s.sendShared(sid, bytes, end_stream) catch |err| {
-            if (err == error.Canceled or err == error.OutOfMemory) s.cancel(sid, .cancel);
+            if (err == error.Canceled or err == error.OutOfMemory) s.giveUp(sid, err);
             return err;
         };
     }
@@ -885,9 +902,8 @@ pub const Session = struct {
         if (s.broken) |e| return e;
         const until = try s.untilDeadline(sid);
         if (s.wire.items.len >= staged_max) {
-            errdefer s.flushWire() catch {};
             if (sy.sending) {
-                try s.awaitTurn(until);
+                s.awaitTurn(until) catch |err| return s.leave(err);
                 try s.flushWire();
             } else try s.takeTurns(awakeMs(sy.io));
             return 0;
@@ -979,8 +995,10 @@ pub const Session = struct {
     /// takes nothing. Credit is not among them, it is added up.
     const control_max = 64 * 1024;
     /// Turns a task takes for others after its own, if none of them waits: then
-    /// the next one with credit or answers to send has to (`flushMore`).
+    /// the next one with credit to send has to, if a turn ends while it waits
+    /// for that, this long (`flushMore`).
     const turns_beside = 2;
+    const relief_ms = 5;
 
     /// Whether there is something to send.
     fn hasStaged(s: *const Session) bool {
@@ -1010,16 +1028,56 @@ pub const Session = struct {
         if (sy.waiting == 0) try s.takeTurns(awakeMs(sy.io));
     }
 
-    /// `flushWire` for the calls that have more to send again and again, as long
-    /// as the peer does: a reader's credit, the answers to what was read. The
-    /// task that sends does not go on for them for ever (`Sync.relief`).
-    fn flushMore(s: *Session, until: ?std.Io.Clock.Timestamp) Error!void {
+    /// `flushWire` for credit, of which a reader has more again and again. The
+    /// task that sends does not go on for it for ever: once it has done enough
+    /// (`Sync.relief`) this waits for the end of the turn, to take the next one.
+    /// But `relief_ms` at most, then the credit is left to the sender after all:
+    /// the caller has octets that arrived, and nobody may read meanwhile, which
+    /// a server that is held in a write of its own waits for before it takes
+    /// anything of ours.
+    fn flushMore(s: *Session) Error!void {
         const sy = s.sync orelse return s.flushWire();
-        if (!sy.sending or !sy.relief or sy.waiting != 0 or !s.hasStaged() or s.broken != null) return s.flushWire();
-        const canceled = if (s.awaitTurn(until)) |_| false else |_| true;
-        // The frames are sent all the same, and the next wait hears of it.
-        defer if (canceled) sy.io.recancel();
+        if (sy.sending and sy.relief and sy.waiting == 0 and s.hasStaged() and s.broken == null) {
+            // Not a wait to be canceled in: that would use the cancelation up,
+            // and nothing would end the write that may follow.
+            const was = sy.io.swapCancelProtection(.blocked);
+            defer _ = sy.io.swapCancelProtection(was);
+            const until: std.Io.Clock.Timestamp = .fromNow(sy.io, .{ .raw = .fromMilliseconds(relief_ms), .clock = .awake });
+            s.awaitTurn(until) catch {};
+            // A wait whose time is over may take a wake-up along that was meant
+            // for another one (`std.Io.Condition`, 0.17.1).
+            if (until.durationFromNow(sy.io).raw.nanoseconds <= 0) sy.turned.broadcast(sy.io);
+        }
         return s.flushWire();
+    }
+
+    /// Before a task goes that had its wait for others canceled: what is staged
+    /// may have been left to it. Whoever else waits sends it. This task writes
+    /// only when there is nobody: its cancelation is used up, and without
+    /// `Sync.timed_writes` nothing would end a write that the peer does not take.
+    fn leaveStaged(s: *Session) void {
+        const sy = s.sync.?;
+        if (sy.sending or sy.waiting != 0 or !s.hasStaged()) return;
+        if (sy.following == 0) return s.flushWire() catch {};
+        sy.progress.broadcast(sy.io);
+    }
+
+    /// For a call that may have waited, and fails with `err`: see that what is
+    /// staged goes out.
+    fn leave(s: *Session, err: Error) Error {
+        if (s.sync != null) {
+            if (err == error.Canceled) s.leaveStaged() else s.flushWire() catch {};
+        }
+        return err;
+    }
+
+    /// The reset of a stream whose sending call failed with `err`.
+    fn giveUp(s: *Session, sid: u31, err: Error) void {
+        if (err != error.Canceled or s.sync == null) return s.cancel(sid, .cancel);
+        s.stageReset(sid, .cancel);
+        s.forget(sid);
+        s.leaveStaged();
+        s.wakeAll();
     }
 
     /// Send what is staged, and what others stage meanwhile and do not wait
@@ -1049,14 +1107,19 @@ pub const Session = struct {
 
     /// Until all that is staged now is sent, by this task or another.
     fn awaitSent(s: *Session, sid: u31) Error!void {
+        // Who gives up may have been the one to send for others.
+        return s.awaitSentOr(sid) catch |err| s.leave(err);
+    }
+
+    fn awaitSentOr(s: *Session, sid: u31) Error!void {
         const sy = s.sync.?;
         const mine = sy.taken;
-        // Who gives up may have been the one to send for others.
-        errdefer s.flushWire() catch {};
         while (sy.sent <= mine) {
             if (s.broken) |e| return e;
             // Given up by another task: the frames go out, ahead of its reset.
-            if (!s.streams.contains(sid)) return error.UnknownStream;
+            const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
+            // The server will not look at them (§6.8).
+            if (p.refused) return error.StreamRefused;
             const until = try s.untilDeadline(sid);
             if (!sy.sending) return s.takeTurns(awakeMs(sy.io));
             try s.awaitTurn(until);
@@ -1299,10 +1362,13 @@ pub const Session = struct {
     ///
     /// On a session that broke it only drops the state.
     pub fn cancel(s: *Session, sid: u31, code: h2.ErrorCode) void {
-        const p = s.streams.getPtr(sid) orelse return;
-        // One that is reset already is not reset again (§5.4.2).
-        if (s.broken == null and p.rst == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
+        if (!s.streams.contains(sid)) return;
+        s.stageReset(sid, code);
         s.dropStream(sid); // also returns the unread octets' §6.9 credit
+        s.wakeAll();
+    }
+
+    fn wakeAll(s: *Session) void {
         const sy = s.sync orelse return;
         sy.turned.broadcast(sy.io);
         sy.progress.broadcast(sy.io);
@@ -1494,12 +1560,11 @@ pub const Session = struct {
     fn grantConsumed(s: *Session, sid: u31, n: usize) void {
         if (n == 0) return;
         const stream_open = if (s.streams.getPtr(sid)) |p| !p.end and p.rst == null else false;
-        const until = if (s.streams.getPtr(sid)) |p| p.deadline else null;
         s.grant(0, n);
         // A stream that already ended, or was reset, will never be sent more DATA; credit
         // on it would be dead weight (and the peer may have closed it).
         if (stream_open) s.grant(sid, n);
-        s.flushMore(until) catch {};
+        s.flushMore() catch {};
     }
 
     /// Stage WINDOW_UPDATE(s) worth `n` octets for `id` (0 = connection).
@@ -1565,8 +1630,7 @@ pub const Session = struct {
                 woken catch |err| switch (err) {
                     error.Timeout => {},
                     error.Canceled => {
-                        // It may have been left to this task to send.
-                        s.flushWire() catch {};
+                        s.leaveStaged();
                         return error.Canceled;
                     },
                 };
@@ -1589,7 +1653,8 @@ pub const Session = struct {
             // the latched failure, or to become the next reader. Before
             // the answers go out, which may take its time.
             sy.progress.broadcast(sy.io);
-            const answered = s.flushMore(until);
+            // Never a wait for the task that writes: nobody would read then.
+            const answered = s.flushWire();
             try folded;
             return answered;
         }
@@ -1758,6 +1823,8 @@ pub const Session = struct {
                             if (!p.end) p.refused = true;
                         }
                     }
+                    // Of those that wait for a turn too (`awaitSent`).
+                    if (s.sync) |sy| sy.turned.broadcast(sy.io);
                 },
                 .push_promise => |*pp| {
                     // We do not surface pushes; refuse the promised stream
@@ -1827,7 +1894,18 @@ pub const Session = struct {
         }
     }
 
+    /// One that is reset already is not reset again (§5.4.2).
+    fn stageReset(s: *Session, sid: u31, code: h2.ErrorCode) void {
+        const p = s.streams.getPtr(sid) orelse return;
+        if (s.broken == null and p.rst == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
+    }
+
     fn dropStream(s: *Session, id: u31) void {
+        s.forget(id);
+        s.flushWire() catch {};
+    }
+
+    fn forget(s: *Session, id: u31) void {
         if (s.streams.fetchOrderedRemove(id)) |kv| {
             var p = kv.value;
             // Octets received but never consumed are being thrown away now;
@@ -1835,7 +1913,6 @@ pub const Session = struct {
             // window shrinks by that much for the rest of the connection
             // (§6.9.1). Stream-level credit is moot — the stream is gone.
             s.grant(0, p.unread().len);
-            s.flushWire() catch {};
             p.deinit(s.gpa);
         }
     }

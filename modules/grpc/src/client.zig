@@ -277,6 +277,12 @@ pub const Client = struct {
         c.changed.broadcast(c.io);
     }
 
+    fn isClosing(c: *Client) bool {
+        c.lock();
+        defer c.unlock();
+        return c.closing;
+    }
+
     /// Leave IDLE now instead of at the first call.
     pub fn connect(c: *Client) void {
         c.lock();
@@ -299,7 +305,10 @@ pub const Client = struct {
         while (true) {
             const now = c.stateNow();
             if (now != from) return now;
-            try c.waitChanged(until);
+            c.waitChanged(until) catch |err| {
+                const last = c.stateNow();
+                return if (err == error.Timeout and last != from) last else err;
+            };
         }
     }
 
@@ -895,8 +904,13 @@ pub const Client = struct {
     /// take a wake-up along that a broadcast meant for another waiter
     /// (`std.Io.Condition`, 0.17.1); so all of them look once more.
     fn waitChanged(c: *Client, until: Io.Timeout) Io.Condition.WaitTimeoutError!void {
+        const at = until.toDeadline(c.io);
         errdefer c.changed.broadcast(c.io);
-        return c.changed.waitTimeout(c.io, &c.mutex, until);
+        try c.changed.waitTimeout(c.io, &c.mutex, at);
+        // One that took another's along returns like any that was woken; but it
+        // does so only when its time was over. Told as such: two that wait on
+        // would wake each other for ever.
+        if (at == .deadline and at.deadline.durationFromNow(c.io).raw.nanoseconds <= 0) return error.Timeout;
     }
 
     fn waitMs(c: *Client, ms: i64) Io.Cancelable!void {
@@ -1579,6 +1593,11 @@ const Exchange = struct {
                 f.message = @errorName(err);
             },
         }
+        // A server may answer the GOAWAY of `close` by refusing the call.
+        if (o.reached == .refused and c.isClosing()) {
+            o.status = .cancelled;
+            f.message = "the client was closed";
+        }
         // The server watches the same deadline, and its RST_STREAM may be here
         // first.
         if (late) o.status = .deadline_exceeded;
@@ -1692,4 +1711,44 @@ pub fn ClientStream(comptime Req: type, comptime Rep: type) type {
             return s.call.sendMessage(bytes, end);
         }
     };
+}
+
+test "a wait whose time is over gives a wake-up on that was meant for another" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Waits = struct {
+        client: Client,
+        changed: bool = false,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn long(w: *@This()) void {
+            w.client.mutex.lockUncancelable(w.client.io);
+            defer w.client.mutex.unlock(w.client.io);
+            while (!w.changed) w.client.waitChanged(.none) catch return;
+            w.done.store(true, .release);
+        }
+    };
+    var w: Waits = .{ .client = undefined };
+    w.client.io = io;
+    w.client.mutex = .init;
+    w.client.changed = .init;
+    var long = try io.concurrent(Waits.long, .{&w});
+    defer long.cancel(io);
+    while (w.client.changed.state.load(.acquire).waiters != 1) try io.sleep(.fromMilliseconds(1), .awake);
+
+    w.client.mutex.lockUncancelable(io);
+    // Told, and this task takes the wake-up: one that its time is over for finds
+    // the signal of a broadcast and is not told from the one it was for.
+    w.changed = true;
+    _ = w.client.changed.state.fetchAdd(.{ .waiters = 1, .signals = 1 }, .acq_rel);
+    const took = w.client.waitChanged(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } });
+    w.client.mutex.unlock(io);
+    try testing.expectError(error.Timeout, took);
+    for (0..5_000) |_| {
+        if (w.done.load(.acquire)) return;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
 }

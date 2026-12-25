@@ -969,6 +969,11 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   waiting at most `total_timeout_ms` (`error.Timeout`). A server that sends
   more than the response it owed loses the connection when the extra bytes
   came with the response; ones that come later are not noticed (SPEC, Backlog).
+- **A request on an HTTP/2 connection that is lost** is made once more on a new
+  one when nothing of it was sent, the server refused it, or its method is
+  idempotent (`Method.isIdempotent`). Any other, a `POST` say, ends with
+  `error.RequestLost`: the server may have acted on it. `h2_upstream.Pool`
+  does the same.
 - **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
   the client frees and what a finished exchange left in a connection that
   stays open (tokens, cookies, login bodies, TLS keys). Off by default; your

@@ -126,7 +126,8 @@ pub const RequestParts = struct {
 /// for `backend` — e.g. establish a TLS connection offering `http.alpn_offer`
 /// and, when ALPN negotiated "h2", `Client.connectH2Over` the plaintext
 /// stream. The pool owns the returned session and closes it via `.close()`.
-/// Set its `end_transport`, or a call may wait on a connection whose write failed.
+/// Set its `end_transport`, or a call may wait on a connection whose write
+/// failed, and `write_canceled`, or one that was canceled may be made again.
 pub const Dialer = struct {
     ctx: ?*anyopaque = null,
     dialFn: *const fn (ctx: ?*anyopaque, backend: Backend) Client.Error!*Client.H2Session,
@@ -259,30 +260,39 @@ pub const Pool = struct {
     /// Open a stream for `parts` on `backend`'s shared session (dialing it if
     /// cold or retired), send HEADERS + body under flow control, and return a
     /// `Call` to collect with `complete`. Returns only when all of it is written.
-    /// Retries once on a fresh session if
-    /// the send hits a dead connection (safe: nothing of the response has been
-    /// read yet, and the in-memory body can be resent verbatim), unless that was
-    /// this task's own cancelation.
+    /// When the connection turns out to be dead, a request of which nothing was
+    /// sent, or whose method is idempotent (`Method.isIdempotent`), goes out once
+    /// more on a new one; any other fails with `error.RequestLost`, since the
+    /// backend may have acted on it. Not after this task's own cancelation, which
+    /// is `error.Canceled`.
     pub fn begin(p: *Pool, backend: Backend, parts: RequestParts) Error!Call {
-        var shared = try p.acquireShared(backend);
-        const sid = p.send(shared, parts) catch |err| retry: {
-            if (!isDeadSession(err)) {
-                p.releaseShared(shared);
-                return err;
-            }
-            // Retire the dead session and try exactly once more, fresh.
+        return p.start(backend, parts, send);
+    }
+
+    fn start(p: *Pool, backend: Backend, parts: RequestParts, comptime how: fn (*Pool, *Shared, RequestParts, *bool) Error!u31) Error!Call {
+        var second = false;
+        while (true) : (second = true) {
+            const shared = try p.acquireShared(backend);
             const entry = p.entryFor(backend).?;
-            const canceled = err == error.WriteFailed and shared.hs.writeCanceled();
-            p.retire(entry, shared);
-            p.releaseShared(shared);
-            if (canceled) return error.Canceled;
-            shared = try p.acquireShared(backend);
-            break :retry p.send(shared, parts) catch |err2| {
-                p.releaseShared(shared);
-                return err2;
+            var written = true;
+            const err = if (how(p, shared, parts, &written)) |sid| return .{
+                .entry = entry,
+                .shared = shared,
+                .sid = sid,
+                .max_body = parts.max_response_body_bytes,
+            } else |err| err;
+            // The next request dials.
+            if (isDeadSession(err)) p.retire(entry, shared);
+            defer p.releaseShared(shared);
+            if (!isDeadSession(err)) return err;
+            // That was this task's own cancelation: it goes no further.
+            if (err == error.WriteFailed and shared.hs.writeCanceled()) return error.Canceled;
+            if (written and !parts.method.isIdempotent()) return switch (err) {
+                error.ConnectionClosed, error.WriteFailed => error.RequestLost,
+                else => err,
             };
-        };
-        return .{ .entry = p.entryFor(backend).?, .shared = shared, .sid = sid, .max_body = parts.max_response_body_bytes };
+            if (second) return err;
+        }
     }
 
     /// Collect the response for a `Call` (blocks, pumping the shared
@@ -293,6 +303,8 @@ pub const Pool = struct {
         const shared = call.shared;
         shared.sync.lock();
         const res = shared.hs.session.awaitResponseCapped(call.sid, call.max_body orelse shared.hs.session.max_response_body_bytes);
+        // Canceled, or without memory: the backend hears that nobody waits.
+        if (res) |_| {} else |_| shared.hs.session.cancel(call.sid, .cancel);
         // A connection-scoped death (or a latched GOAWAY) retires the session
         // so the next request re-dials; a lone stream reset does not.
         const broken = shared.hs.session.broken != null or shared.hs.session.goaway != null;
@@ -325,26 +337,9 @@ pub const Pool = struct {
     // may be followed by `awaitHead`/`readBody`/`finish` too.
 
     /// Open a stream for `parts` (its `body` ignored) whose request body
-    /// follows in `sendBody`; retried once on a fresh session like `begin`.
+    /// follows in `sendBody`; made again by the same rule as in `begin`.
     pub fn beginStream(p: *Pool, backend: Backend, parts: RequestParts) Error!Call {
-        var shared = try p.acquireShared(backend);
-        const sid = p.open(shared, parts) catch |err| retry: {
-            if (!isDeadSession(err)) {
-                p.releaseShared(shared);
-                return err;
-            }
-            const entry = p.entryFor(backend).?;
-            const canceled = err == error.WriteFailed and shared.hs.writeCanceled();
-            p.retire(entry, shared);
-            p.releaseShared(shared);
-            if (canceled) return error.Canceled;
-            shared = try p.acquireShared(backend);
-            break :retry p.open(shared, parts) catch |err2| {
-                p.releaseShared(shared);
-                return err2;
-            };
-        };
-        return .{ .entry = p.entryFor(backend).?, .shared = shared, .sid = sid, .max_body = parts.max_response_body_bytes };
+        return p.start(backend, parts, open);
     }
 
     /// Send `bytes` of the request body (blocking under §5.2 flow control);
@@ -470,13 +465,14 @@ pub const Pool = struct {
     }
 
     /// HEADERS without END_STREAM for `parts` on `shared`.
-    fn open(p: *Pool, shared: *Shared, parts: RequestParts) Error!u31 {
+    fn open(p: *Pool, shared: *Shared, parts: RequestParts, written: *bool) Error!u31 {
         shared.sync.lock();
         defer shared.sync.unlock();
         if (parts.protocol.len != 0) {
             // A new connection has not said yet what it offers.
             const ms = p.options.client.options.connect_timeout_ms;
             const until: ?std.Io.Clock.Timestamp = if (ms == 0) null else .fromNow(p.io(), .{ .raw = .fromMilliseconds(ms), .clock = .awake });
+            written.* = false;
             if (!try shared.hs.session.offersConnect(until)) return error.ConnectNotOffered;
         }
         return shared.hs.openStream(parts.method, parts.path, .{
@@ -487,13 +483,14 @@ pub const Pool = struct {
             .authority = parts.authority,
             .headers = parts.headers,
             .wait_sent = true,
+            .written = written,
         });
     }
 
     // ── internals ────────────────────────────────────────────────────────────
 
     /// Send HEADERS (+ body) for `parts` on `shared` under its I/O lock.
-    fn send(p: *Pool, shared: *Shared, parts: RequestParts) Error!u31 {
+    fn send(p: *Pool, shared: *Shared, parts: RequestParts, written: *bool) Error!u31 {
         _ = p;
         shared.sync.lock();
         defer shared.sync.unlock();
@@ -504,7 +501,9 @@ pub const Pool = struct {
             .authority = parts.authority,
             .headers = parts.headers,
             .body = parts.body,
-            .wait_sent = true,
+            // A body is waited for, and the head goes ahead of it.
+            .wait_sent = if (parts.body) |b| b.len == 0 else true,
+            .written = written,
         });
     }
 
