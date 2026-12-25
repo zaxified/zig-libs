@@ -255,3 +255,97 @@ test "@every: the text, and a grid from its anchor" {
     try testing.expectEqual(@as(?i64, null), rule.latest(.utc, a, a + 30 * s_ns, a + 39 * s_ns));
     try testing.expectEqual(@as(?i64, null), rule.next(.utc, a, std.math.maxInt(i64) - 1));
 }
+
+/// UTC seconds of the next `n` due times of a six-field expression.
+fn expectSecondDues(zone: TimeZone, expr: []const u8, from: i64, want: []const i64) !void {
+    const rule = try Rule.parseSeconds(expr);
+    var t = from * s_ns;
+    for (want) |w| {
+        t = rule.next(zone, 0, t).?;
+        testing.expectEqual(w * s_ns, t) catch |err| {
+            std.debug.print("expression '{s}', expected {d}, found {d}\n", .{ expr, w, @divFloor(t, s_ns) });
+            return err;
+        };
+    }
+}
+
+test "seconds: six fields, the syntax of the minute field, aliases at second 0" {
+    const noon = utc(2026, 5, 1, 12, 0);
+    try expectSecondDues(.utc, "*/20 * * * * *", noon, &.{ noon + 20, noon + 40, noon + 60, noon + 80 });
+    try expectSecondDues(.utc, "5,30-31 2 * * * *", noon, &.{ noon + 125, noon + 150, noon + 151, noon + 3600 + 125 });
+    try expectSecondDues(.utc, "59 59 23 31 12 *", noon, &.{ utc(2027, 1, 1, 0, 0) - 1, utc(2028, 1, 1, 0, 0) - 1 });
+    try expectSecondDues(.utc, " ?\t* * * * * ", noon, &.{ noon + 1, noon + 2 });
+    try expectSecondDues(.utc, "@hourly", noon, &.{noon + 3600});
+    // From inside a second, from the last second of a minute, and before 1970.
+    const rule = try Rule.parseSeconds("10 * * * * *");
+    try testing.expectEqual(@as(?i64, (noon + 10) * s_ns), rule.next(.utc, 0, (noon + 9) * s_ns + 999_999_999));
+    try testing.expectEqual(@as(?i64, (noon + 70) * s_ns), rule.next(.utc, 0, (noon + 10) * s_ns));
+    try testing.expectEqual(@as(?i64, (noon + 70) * s_ns), rule.next(.utc, 0, (noon + 59) * s_ns));
+    try testing.expectEqual(@as(?i64, 10 * s_ns), rule.next(.utc, 0, -1));
+    try testing.expectEqual(@as(?i64, null), rule.next(.utc, 0, std.math.maxInt(i64) - 1));
+    // An offset moves the wall clock.
+    try expectSecondDues(.{ .offset = -90 }, "0 0 12 * * *", noon, &.{noon + 90});
+    try testing.expectEqual(@as(?i64, (noon + 70) * s_ns), rule.latest(.utc, 0, noon * s_ns, (noon + 100) * s_ns));
+    try testing.expectEqual((try Rule.parse("@every 90s")).every, (try Rule.parseSeconds("@every 90s")).every);
+    // The star test reads the hour and minute fields, not the seconds.
+    try testing.expect(!(try Rule.parseSeconds("* 30 2 * * *")).cron.repeating);
+    try testing.expect((try Rule.parseSeconds("0 * 2 * * *")).cron.repeating);
+    var long: [600]u8 = undefined;
+    for (&long, 0..) |*c, i| c.* = if (i % 2 == 0) '1' else ',';
+    var w: std.Io.Writer = .fixed(&long);
+    w.end = 591;
+    try w.writeAll(" * * * *");
+    for ([_][]const u8{ "", "0", "* * * * *", "* * * * * * *", "60 * * * * *", "x * * * * *", "0 @daily", "0 0 0 31 2 *", &long }) |e|
+        try testing.expectError(error.InvalidCron, Rule.parseSeconds(e));
+    try testing.expectError(error.InvalidCron, Rule.parse("0 * * * * *"));
+}
+
+test "seconds: the rules of a change of the clocks hold" {
+    const z = named("Europe/Prague");
+    // 02:00 CET becomes 03:00 CEST at 01:00 UTC: a skipped time runs once, at
+    // the jump, however many of its seconds match.
+    try expectSecondDues(z, "15,45 30 2 * * *", utc(2026, 3, 28, 12, 0), &.{ utc(2026, 3, 29, 1, 0), utc(2026, 3, 30, 0, 30) + 15 });
+    // 03:00 CEST becomes 02:00 CET at 01:00 UTC: a time of day once, at its
+    // first pass; a repeating entry in both.
+    try expectSecondDues(z, "15,45 30 2 * * *", utc(2026, 10, 24, 12, 0), &.{
+        utc(2026, 10, 25, 0, 30) + 15, utc(2026, 10, 25, 0, 30) + 45, utc(2026, 10, 26, 1, 30) + 15,
+    });
+    try expectSecondDues(z, "59 59 * * * *", utc(2026, 10, 25, 0, 0), &.{
+        utc(2026, 10, 25, 1, 0) - 1, utc(2026, 10, 25, 2, 0) - 1, utc(2026, 10, 25, 3, 0) - 1,
+    });
+}
+
+test "seconds: next agrees with a walk over every second around a change" {
+    const z = named("Europe/Prague");
+    for ([_]i64{ utc(2026, 3, 29, 0, 0), utc(2026, 10, 25, 0, 0) }) |mid| {
+        for ([_][]const u8{ "*/7 * * * * *", "30 59 1,2 * * *", "0,59 0,59 2,3 * * *", "13 */17 * * * *" }) |x| {
+            const rule = try Rule.parseSeconds(x);
+            const c = rule.cron;
+            var t = (mid - 3600) * s_ns;
+            var shown: i64 = mid - 7200 + tz.offsetAt(z.named, mid - 7200).off;
+            var prev: i64 = tz.offsetAt(z.named, mid - 7200).off;
+            var u = mid - 7199;
+            while (u <= mid + 3 * 3600) : (u += 1) {
+                const off: i64 = tz.offsetAt(z.named, u).off;
+                const wall = u + off;
+                const hit = struct {
+                    fn of(cr: jobqueue.Cron, secs: u64, at: i64) bool {
+                        return matches(cr, at) and secs & (@as(u64, 1) << @intCast(@mod(at, 60))) != 0;
+                    }
+                }.of;
+                var due = hit(c.cron, c.seconds, wall) and (c.repeating or wall > shown);
+                if (!c.repeating and off > prev) {
+                    var m = u + prev;
+                    while (m < wall) : (m += 1) due = due or hit(c.cron, c.seconds, m);
+                }
+                if (due and u > mid - 3600) {
+                    t = rule.next(z, 0, t).?;
+                    try testing.expectEqual(u * s_ns, t);
+                }
+                shown = @max(shown, wall);
+                prev = off;
+            }
+            try testing.expect(rule.next(z, 0, t).? > (mid + 3 * 3600) * s_ns);
+        }
+    }
+}

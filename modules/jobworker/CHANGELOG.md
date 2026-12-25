@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE (before the first release): `CronEntry.seconds`, a cron expression of six fields with the
+  seconds first. Five-field expressions are read as before.
 - **2026-12-25** — ADDITIVE (before the first release): `Handler.rate` (`Rate`: starts per period with a burst), the
   queue's jobs of a type over its rate are left in it. Every failed attempt now stores the error's name with the job
   (`DeadLetter.last_error`), which makes its record one that an older build of `jobqueue` cannot read.

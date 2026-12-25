@@ -443,7 +443,74 @@ pub const Log = struct {
         const t = (std.math.log10(v.toFloat()) - low) / range;
         return l.from + t * (l.to - l.from);
     }
+
+    /// The value at position `x` (d3 `log.invert`): `10` to the power as far
+    /// along the two logarithms as `x` is along `from`..`to`, rounded half away
+    /// from zero to `opts.places` decimal places; null there means 12
+    /// significant digits (no more than 12 places), about what a float holds.
+    /// The two ends come back exactly. Equal ends are `lo` everywhere; a scale
+    /// of no length (`from == to`) is the geometric middle of the ends.
+    ///
+    /// `error.NotPositive` for an end of zero or less, `error.NotFinite` for an
+    /// `x` that is not a number (or a scale with such a position), and
+    /// `error.Overflow` for a value outside a `Decimal`.
+    pub fn invert(l: Log, x: f64, opts: Invert) error{ NotPositive, NotFinite, Overflow }!Decimal {
+        if (l.lo.raw <= 0 or l.hi.raw <= 0) return error.NotPositive;
+        if (std.math.isNan(x)) return error.NotFinite;
+        var t: f64 = 0.5;
+        if (l.from != l.to) t = (x - l.from) / (l.to - l.from);
+        if (std.math.isNan(t)) return error.NotFinite;
+        if (opts.clamp) t = @min(@max(t, 0), 1);
+        if (!std.math.isFinite(t)) return error.NotFinite;
+        if (l.lo.raw == l.hi.raw or t == 0) return rounded(l.lo, opts.places);
+        if (t == 1) return rounded(l.hi, opts.places);
+        const low = std.math.log10(l.lo.toFloat());
+        const high = std.math.log10(l.hi.toFloat());
+        const v = std.math.pow(f64, 10, low + t * (high - low));
+        if (!std.math.isFinite(v)) return error.Overflow;
+        const one = pow10(places_of_raw);
+        if (opts.places) |p| return along(0, one, v, pow10(@intCast(places_of_raw - @min(p, places_of_raw))));
+        const full = try along(0, one, v, 1);
+        const e = if (full.raw > 0) exponentOf(full.raw) else 0;
+        if (e < significant) return full;
+        return along(0, one, v, pow10(e - (significant - 1)));
+    }
 };
+
+/// Digits of a logarithmic `invert` with no places asked.
+const significant = 12;
+
+/// An end of a scale, to `places` places when some are asked.
+fn rounded(v: Decimal, places: ?u8) error{Overflow}!Decimal {
+    const p = places orelse return v;
+    // `v` itself, taken `0` along no range.
+    return along(v.raw, 0, 0, pow10(@intCast(places_of_raw - @min(p, places_of_raw))));
+}
+
+/// The ends of a logarithmic scale widened to whole powers of ten.
+pub const LogNice = struct { lo: Decimal, hi: Decimal };
+
+/// The nice ends of a logarithmic scale (d3 `scaleLog().nice()`, base 10): the
+/// smaller end down to a power of ten, the greater one up; an end that is one
+/// stays. Ends given upside down stay so. Exact: no end moves a decade by
+/// rounding. `error.NotPositive` for an end of zero or less, `error.Overflow`
+/// when the next power of ten is outside a `Decimal`.
+pub fn logNice(lo: Decimal, hi: Decimal) error{ NotPositive, Overflow }!LogNice {
+    if (lo.raw <= 0 or hi.raw <= 0) return error.NotPositive;
+    const reversed = hi.raw < lo.raw;
+    const least = if (reversed) hi.raw else lo.raw;
+    const great = if (reversed) lo.raw else hi.raw;
+    const down = pow10(exponentOf(least));
+    var up = pow10(exponentOf(great));
+    if (up < great) {
+        const next = @mulWithOverflow(up, 10);
+        if (next[1] != 0) return error.Overflow;
+        up = next[0];
+    }
+    const a: Decimal = .{ .raw = down };
+    const b: Decimal = .{ .raw = up };
+    return if (reversed) .{ .lo = b, .hi = a } else .{ .lo = a, .hi = b };
+}
 
 /// The ticks of a logarithmic axis, every one exact. Made by `logTicks`.
 pub const LogTicks = struct {

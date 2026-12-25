@@ -67,6 +67,11 @@ pub const CronEntry = struct {
     /// does not move. Another expression (or zone) under the same name starts
     /// anew: its due times count from then on.
     expr: []const u8,
+    /// `expr` has six fields, seconds first (0 to 59, as the minute field is
+    /// written): `*/10 * * * * *`, `0 30 2 * * *`. Aliases and `@every` are as
+    /// without it. Over a change of the clocks the hour and minute fields
+    /// still decide which rule holds.
+    seconds: bool = false,
     job_type: []const u8,
     payload: []const u8 = "",
     /// Non-null: builds the payload of each run in place of `payload`.
@@ -205,7 +210,7 @@ pub const Schedule = struct {
         }
         if (s.find(spec.name) != null) return AddError.DuplicateName;
         if (s.count() >= max_entries) return AddError.TooManyEntries;
-        const rule = try Rule.parse(spec.expr);
+        const rule = if (spec.seconds) try Rule.parseSeconds(spec.expr) else try Rule.parse(spec.expr);
         if (rule == .every and spec.zone != .utc) return AddError.InvalidZone;
         if (spec.job_type.len > jobqueue.max_field_len or spec.partition.len > jobqueue.max_field_len)
             return error.FieldTooLarge;
