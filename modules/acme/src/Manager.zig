@@ -480,16 +480,26 @@ const Entry = struct {
     /// Set after a failure or while another node holds the lock: the next
     /// attempt, overriding the renewal schedule. 0 = none.
     retry_at: i64 = 0,
+    /// `renewAt`: issue a new certificate from this time on, whatever the
+    /// schedule says. Cleared by the certificate that answers it.
+    force_at: ?i64 = null,
+    /// Counts `renewAt` calls, so a request made while a certificate was
+    /// being obtained is not cleared by it.
+    force_gen: u32 = 0,
     /// A step (maintain or on-demand) is working on it outside the lock.
     busy: bool = false,
     /// `unmanage`d while busy: freed when the step finishes.
     removed: bool = false,
     visited_round: u64 = 0,
 
+    fn forced(e: *const Entry, t: i64) bool {
+        return if (e.force_at) |at| t >= at else false;
+    }
+
     fn dueAt(e: *const Entry) i64 {
         if (e.retry_at != 0) return e.retry_at;
         if (e.cert == null) return 0;
-        const due = @min(e.renew_at, e.ari_at orelse std.math.maxInt(i64));
+        const due = @min(e.renew_at, e.ari_at orelse std.math.maxInt(i64), e.force_at orelse std.math.maxInt(i64));
         return if (e.ocsp_at != 0) @min(due, e.ocsp_at) else due;
     }
 };
@@ -542,6 +552,34 @@ fn addEntry(m: *Manager, names: []const []const u8, on_demand: bool) Error!*Entr
     for (owned) |n| m.by_name.putAssumeCapacityNoClobber(n, e);
     m.entries.appendAssumeCapacity(e);
     return e;
+}
+
+/// Renew the certificate that covers `name` (any of its names as `manage`
+/// was given them, case and a trailing dot aside) from `not_before` on (epoch
+/// seconds; null: now), whatever its own schedule and the CA's ARI window
+/// say: after a key compromise or a CA notice. `maintain`/`run` does the
+/// work; a failed attempt is retried with the usual back-off until a new
+/// certificate is there. A later call replaces the time. The request lives in
+/// memory only: it is lost with the manager. False when no such name.
+///
+/// The stored certificate being replaced is not taken back from storage. In a
+/// fleet, a newer one another node stored satisfies the request, but the other
+/// nodes pick it up on their own schedules: call this on each.
+pub fn renewAt(m: *Manager, name: []const u8, not_before: ?i64) bool {
+    var lower_buf: [255]u8 = undefined;
+    const trimmed = std.mem.trimEnd(u8, name, ".");
+    if (trimmed.len == 0 or trimmed.len > lower_buf.len) return false;
+    const lower = std.ascii.lowerString(&lower_buf, trimmed);
+    const t = m.now();
+    m.mutex.lockUncancelable(m.io);
+    defer m.mutex.unlock(m.io);
+    const e = m.by_name.get(lower) orelse return false;
+    e.force_at = not_before orelse t;
+    e.force_gen +%= 1;
+    // Asked for now: a back-off from earlier failures does not hold it up.
+    if (e.force_at.? <= t and !e.busy) e.retry_at = 0;
+    m.wake.store(true, .release);
+    return true;
 }
 
 /// Stop managing the certificate whose first name is `name` (case-insensitive,
@@ -733,7 +771,10 @@ fn finishStep(m: *Manager, e: *Entry) void {
 
 /// The work for one due entry (it is busy; we are outside the lock).
 fn step(m: *Manager, e: *Entry, t: i64) void {
-    const needs_cert = e.cert == null or t >= e.renew_at or e.retry_at != 0;
+    m.mutex.lockUncancelable(m.io);
+    const forced = e.forced(t);
+    m.mutex.unlock(m.io);
+    const needs_cert = e.cert == null or t >= e.renew_at or e.retry_at != 0 or forced;
     if (needs_cert) return m.obtain(e, t);
     if (e.ari_at) |at| if (at <= t) m.pollAri(e, t);
     if (e.ocsp_at != 0 and e.ocsp_at <= t) m.refreshOcsp(e, t);
@@ -741,7 +782,10 @@ fn step(m: *Manager, e: *Entry, t: i64) void {
 
 /// Load from storage, else (under the fleet lock) issue.
 fn obtain(m: *Manager, e: *Entry, t: i64) void {
-    if (m.adoptStored(e, t)) return;
+    m.mutex.lockUncancelable(m.io);
+    const gen = e.force_gen;
+    m.mutex.unlock(m.io);
+    if (m.adoptStored(e, t, gen)) return;
 
     var lock_buf: [storage_mod.max_key_len]u8 = undefined;
     const lock_name = std.mem.print(&lock_buf, "issue/{s}", .{e.stem["certificates/".len..]}) catch unreachable;
@@ -759,13 +803,13 @@ fn obtain(m: *Manager, e: *Entry, t: i64) void {
     }
     defer m.options.storage.unlock(lock_name, m.nodeId());
     // The other node may have finished between our first look and the lock.
-    if (m.adoptStored(e, t)) return;
-    m.issue(e, t);
+    if (m.adoptStored(e, t, gen)) return;
+    m.issue(e, t, gen);
 }
 
 /// Install the stored certificate when it is usable and newer than the
 /// current one; true when nothing more is needed now.
-fn adoptStored(m: *Manager, e: *Entry, t: i64) bool {
+fn adoptStored(m: *Manager, e: *Entry, t: i64, gen: u32) bool {
     const blob = m.options.storage.load(m.gpa, m.keyOf(e, ".pem").slice()) catch return false;
     defer {
         std.crypto.secureZero(u8, blob);
@@ -775,6 +819,7 @@ fn adoptStored(m: *Manager, e: *Entry, t: i64) bool {
     const split = x509.pemBlockStart(blob, "CERTIFICATE") orelse return false;
     const leaf = checkPair(m.gpa, e.names, blob[split..], blob[0..split], t, m.options.trust_anchors) catch return false;
     // Newer = issued later (a shorter-lived replacement still counts).
+    const had = e.cert != null;
     if (e.cert) |ct| if (leaf.not_before <= ct.not_before) return false;
     const chain_pem = m.gpa.dupe(u8, blob[split..]) catch return false;
     const key_pem = m.gpa.dupe(u8, blob[0..split]) catch {
@@ -784,6 +829,12 @@ fn adoptStored(m: *Manager, e: *Entry, t: i64) bool {
     m.install(e, .{ .chain_pem = chain_pem, .key_pem = key_pem, .not_before = leaf.not_before, .not_after = leaf.not_after }, t, .storage, null);
     m.mutex.lockUncancelable(m.io);
     defer m.mutex.unlock(m.io);
+    if (e.forced(t)) {
+        // The first load may be the very certificate to be replaced; only a
+        // newer one than the one held answers the request.
+        if (!had) return false;
+        if (e.force_gen == gen) e.force_at = null;
+    }
     return t < e.renew_at;
 }
 
@@ -803,7 +854,7 @@ fn keyOf(m: *const Manager, e: *const Entry, ext: []const u8) KeyBuf {
 }
 
 /// Ask the issuers in policy order; the first verified result wins.
-fn issue(m: *Manager, e: *Entry, t: i64) void {
+fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
     var order_buf: [max_issuers]usize = undefined;
     m.mutex.lockUncancelable(m.io);
     const count = m.issuers.items.len;
@@ -856,6 +907,9 @@ fn issue(m: *Manager, e: *Entry, t: i64) void {
         // storage failure does not stop serving what was just issued, but it
         // is reported: the next start would have to order again.
         const stored = m.storePair(e, got.key_pem, got.chain_pem);
+        m.mutex.lockUncancelable(m.io);
+        if (e.forced(t) and e.force_gen == gen) e.force_at = null;
+        m.mutex.unlock(m.io);
         m.install(e, .{ .chain_pem = got.chain_pem, .key_pem = got.key_pem, .not_before = leaf.not_before, .not_after = leaf.not_after }, t, .issued, iss.name);
         if (!stored) m.emit(&.{ .storage_failed = .{ .names = namesView(e) } });
         return;
@@ -997,6 +1051,13 @@ fn pollAri(m: *Manager, e: *Entry, t: i64) void {
             }
             continue;
         };
+        // RFC 9773 §4.2: the end is after the start. A window that is not
+        // says nothing: a failed poll, the schedule stays.
+        if (w.end <= w.start) {
+            unsupported = false;
+            if (w.retry_after_s) |ra| retry_after = @max(retry_after orelse 0, ra);
+            continue;
+        }
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
         if (w.start != e.ari_start or w.end != e.ari_end) {
