@@ -86,6 +86,29 @@ defer res2.deinit();
 // otherwise the writer or `finish` fails with `error.WriteFailed`.
 ```
 
+### Addresses given by the caller
+
+`RequestOptions.addresses` is where the connection goes in place of a lookup of
+the URL's host, for a caller that has resolved the name already or that checked
+the addresses and must not have them looked up again (SSRF, DNS rebinding):
+
+```zig
+const ip = try std.Io.net.IpAddress.parse("203.0.113.7", 0); // port 0: the URL's
+var res = try client.request(.get, "https://example.com/", .{ .addresses = &.{ip} });
+```
+
+`Host`, SNI, the certificate check and `:authority` stay the URL's. The list is
+tried in order, at most 16 entries, all within `connect_timeout_ms`; only a
+failed TCP connect goes on to the next, and an address that never answers can
+use the whole timeout. A port in an address is used as it is. A pooled or shared
+HTTP/2 connection is taken only if its peer is in the request's list, and a
+request without a list never takes one made with a list. A redirect to the same
+origin keeps the list; one to another origin is looked up, so a caller that
+judges destinations needs `redirect_filter` too (or `follow_redirects = false`).
+With a proxy for the URL, or a `round_tripper` without `takes_addresses`, the
+request fails with `error.InvalidOptions` (`http3.Client` does not take them
+yet).
+
 ### Interceptors (auth, retry, tracing)
 
 `Client.Options.interceptors` wraps every `request`/`requestPlain` the way a
