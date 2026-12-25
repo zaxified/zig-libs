@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** documented that `Sink` over a caller's writer loses a cancel of the calling task that the writer consumed (it arrives as `WriteFailed`, which `log` swallows), and why the write is not protected: the writer may never return.
 - **2026-12-25** — **FIX:** `RotatingFile` in a canceled task lost the line, and through `interface()` lost the cancel request too (`WriteFailed`). `write` and the writer now run with cancelation blocked; the request stays pending.
 - **2026-12-23** — **BEHAVIOURAL:** `entryFromRequest` takes the protocol from `Request.protocol`: an HTTP/3 request is logged as `HTTP/3.0`, not `HTTP/1.1`. A caller that builds a `Request` of its own for HTTP/2 sets `.protocol = .h2`; `head.http2` alone is no longer read.
 - **2026-12-14** — ADDED (additive): typed values in `Entry.extra`. `Field` gained `typed: ?Field.Typed = null` (`int`/`uint`/`float`/`boolean`; constructors `Field.int/uint/float/boolean`) and `value` is now defaulted, so `.{ .key, .value }` compiles and writes the same bytes. JSON Lines writes a typed value unquoted (`"bytes_cached":512`); logfmt and `%{key}x` print its plain text; NaN/+Inf/-Inf are the strings `"NaN"`, `"+Inf"`, `"-Inf"` (zerolog's choice). New `extraText`, `Field.text`, `Field.max_text_len`; `extraValue` returns null for a typed field. No existing line changes.

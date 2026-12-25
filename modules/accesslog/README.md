@@ -204,7 +204,10 @@ sink.log(accesslog.entryFromRequest(req, res, &addr_buf, .{ .timestamp_ns = now_
 
 Pass `.io` when the writer blocks in an `Io` that runs several tasks per thread (a waiting call
 then parks instead of spinning). No `deinit`: when no `log` call is running, everything has been
-written and flushed. Write errors are swallowed — the log never fails a request.
+written and flushed. Write errors are swallowed — the log never fails a request. That includes
+a cancel of the calling task that stopped the writer: `Writer` reports it as `WriteFailed`, so
+over a writer that blocks in an `Io` the request can be lost. `RotatingFile` blocks cancelation
+while it writes a line.
 
 ## Never block on the log — `AsyncSink`
 
