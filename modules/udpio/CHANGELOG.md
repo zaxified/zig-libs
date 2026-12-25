@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Socket.tryReceive` and `TryReceiveError`: a receive
+  that never waits, for a caller that sleeps on more than this socket.
 - **2026-12-23** — Changes to the module before its first release (ADDITIVE):
   `trySend`, `TrySendError`, `SockAddr`, `ConnectionRefused` in the send and
   receive errors. `receive` no longer reaches std's `unreachable` on a

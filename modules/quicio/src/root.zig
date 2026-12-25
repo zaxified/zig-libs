@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+
+//! QUIC over UDP sockets: workers that share a port, each with its thread, its socket and its
+//! `quic.Endpoint`, and an App of the caller that is asked when something happens. See README.md.
+
+const group = @import("group.zig");
+const worker = @import("worker.zig");
+
+pub const Group = group.Group;
+pub const Options = group.Options;
+pub const StopOptions = group.StopOptions;
+pub const InitError = group.InitError;
+pub const RunError = worker.RunError;
+pub const Decision = worker.Decision;
+pub const Turn = worker.Turn;
+pub const Link = worker.Link;
+pub const Stats = worker.Stats;
+
+pub const meta = .{
+    // The module catalog's one-line entry. This IS the source of truth:
+    // README.md's table is rendered from it by `zig build gen-catalog`.
+    .doc = "QUIC over UDP sockets — runs `quic.Endpoint` on several threads that share a port: steering by connection ID, hand-over between workers, GSO, GRO and ECN, wake-ups from any thread, graceful stop",
+    .platform_note = "Linux",
+    .targets = .{.linux64},
+    .platform = .linux,
+    .role = .both,
+    .concurrency = .threadsafe,
+    .model_after = "quinn (Endpoint), quic-go (Transport)",
+    .deps = .{ "quic", "udpio", "lockfree", "tlsclient", "tlsserver" },
+};
+
+test {
+    _ = @import("signal.zig");
+    _ = @import("handover.zig");
+    _ = group;
+    _ = worker;
+    _ = @import("arrive_test.zig");
+    _ = @import("echo_test.zig");
+    _ = @import("group_test.zig");
+    _ = @import("stop_test.zig");
+    _ = @import("netns_test.zig");
+}

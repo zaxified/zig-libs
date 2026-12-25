@@ -84,7 +84,7 @@ test "conn: notices, then streams, in the order a session needs" {
     try d.connect();
     const n = c.notice().?;
     try testing.expectEqualStrings("sim", n.connected.alpn);
-    try testing.expect(!n.connected.early);
+    try testing.expect(!n.connected.resumed and !n.connected.early);
     try testing.expect(c.notice().? == .handshake_confirmed);
     try testing.expect(c.notice() == null);
     // For each direction with a limit above 0, asked for before or not.
@@ -93,7 +93,7 @@ test "conn: notices, then streams, in the order a session needs" {
     // Once more for the one asked for too early.
     try testing.expectEqual(quic.Dir.bidi, c.event().?.streams_available);
     try testing.expect(c.event() == null);
-    try testing.expect(s.notice().? == .connected and s.notice().? == .handshake_confirmed);
+    try testing.expect(!s.notice().?.connected.resumed and s.notice().? == .handshake_confirmed);
     try testing.expectEqual(quic.Dir.bidi, s.event().?.streams_available);
     try testing.expectEqualStrings("localhost", s.serverName());
     try testing.expectEqualStrings("sim", s.alpn());
@@ -1215,17 +1215,60 @@ pub fn resumed(first: Setup, second: Setup) !Bench {
     s.early = true;
     var b: Bench = try .connected(c, s);
     errdefer b.deinit();
-    const w = b.w;
-    b.d.deinit();
-    // For `deinit` if this fails.
-    errdefer b.d.init(testing.allocator, .{ .client = .{ .world = w } }) catch unreachable;
-    c.world = w;
     s = second;
-    s.world = w;
     s.tickets = true;
     s.early = true;
-    try b.d.init(testing.allocator, .{ .seed = 2, .client = c, .server = s });
+    try reconnect(&b, c, s);
     return b;
+}
+
+/// Two new ends in the same world: the client has the session of the last ones.
+fn reconnect(b: *Bench, client: Setup, server: Setup) !void {
+    var c = client;
+    c.world = b.w;
+    var s = server;
+    s.world = b.w;
+    b.d.deinit();
+    // For `deinit` if this fails.
+    errdefer b.d.init(testing.allocator, .{ .client = .{ .world = b.w } }) catch unreachable;
+    try b.d.init(testing.allocator, .{ .seed = 2, .client = c, .server = s });
+}
+
+test "conn: the age of a ticket counts from its arrival, however long after the start" {
+    const Case = struct { late_s: u32, clock: bool };
+    for ([_]Case{ .{ .late_s = 0, .clock = true }, .{ .late_s = 5, .clock = true }, .{ .late_s = 600, .clock = true }, .{ .late_s = 600, .clock = false } }) |case| {
+        var c = plain;
+        c.sessions = true;
+        c.early = true;
+        c.no_wall_clock = !case.clock;
+        c.config.handshake_timeout_ms = 0;
+        c.config.idle_timeout_ms = 0;
+        var s = c;
+        s.sessions = false;
+        s.tickets = true;
+        var b: Bench = try .init(c, s);
+        defer b.deinit();
+        const start = b.w.now_ms;
+        _ = try b.d.send(0);
+        try b.d.deliver(1);
+        _ = try b.d.send(1);
+        try b.d.deliver(0);
+        // The client's Finished is on its way for so long, and the tickets answer it.
+        _ = try b.d.send(0);
+        b.d.now += @as(u64, case.late_s) * std.time.ns_per_s;
+        b.w.now_ms += @as(i64, case.late_s) * 1000;
+        try b.d.settle();
+        try testing.expect(b.w.sessions[0].usable);
+        // With no wall clock there is no age: 0 now, as at the start of the next connection.
+        try testing.expectEqual(if (case.clock) start + @as(i64, case.late_s) * 1000 else 0, b.w.sessions[0].received_ms);
+        b.w.now_ms += 3000;
+        try reconnect(&b, c, s);
+        _ = try b.d.send(0);
+        try b.d.deliver(1);
+        // What the ClientHello says, less what the server counts.
+        try testing.expectEqual(@as(?i64, if (case.clock) 0 else -3), b.d.server().tls.?.engine.server.tls.ticketAgeSkew());
+        try testing.expect(b.d.server().earlyData());
+    }
 }
 
 test "conn: 0-RTT data is read before the handshake is over, by a server that says so" {
@@ -1258,7 +1301,10 @@ test "conn: 0-RTT data is read before the handshake is over, by a server that sa
     try testing.expectEqualStrings("answer", (try c.peek(id)).bytes);
     try d.connect();
     try testing.expect(!s.earlyData() and s.early == .accepted);
-    try testing.expect(c.notice().?.connected.early and s.notice().?.connected.early);
+    for ([_]*Connection{ c, s }) |x| {
+        const n = x.notice().?.connected;
+        try testing.expect(n.resumed and n.early);
+    }
     // The limits of a client are known once.
     while (s.event()) |e| try testing.expect(e != .streams_available);
     // Three PTO after the first 1-RTT packet the keys go.
@@ -1305,7 +1351,11 @@ test "conn: 0-RTT refused: every stream is gone, the ids start again, limits are
     const id = try request(d, 5000);
     try d.connect();
     try testing.expect(c.early == .rejected and d.server().early == .none);
-    try testing.expect(!c.notice().?.connected.early);
+    // The session was taken up all the same.
+    for ([_]*Connection{ c, d.server() }) |x| {
+        const n = x.notice().?.connected;
+        try testing.expect(n.resumed and !n.early);
+    }
     try testing.expect(c.event().? == .early_data_rejected);
     try testing.expectError(error.UnknownStream, c.peek(id));
     try testing.expectEqual(quic.Dir.bidi, c.event().?.streams_available);
@@ -1315,6 +1365,21 @@ test "conn: 0-RTT refused: every stream is gone, the ids start again, limits are
     try testing.expectEqual(@as(u64, 0), c.inspect().bytes_in_flight);
     for (0..6) |_| _ = try c.openStream(.bidi);
     try testing.expectError(error.StreamLimit, c.openStream(.bidi));
+}
+
+test "conn: a ticket the server cannot open is a whole handshake, and both ends say so" {
+    var b: Bench = try resumed(plain, plain);
+    defer b.deinit();
+    const d = b.d;
+    try testing.expect(d.client().early == .offered);
+    b.w.ring = .init();
+    b.w.ring.rotate(1, &@as([32]u8, @splat(0x34)), @divTrunc(b.w.now_ms, 1000));
+    try d.connect();
+    for ([_]*Connection{ d.client(), d.server() }) |x| {
+        const n = x.notice().?.connected;
+        try testing.expect(!n.resumed and !n.early);
+    }
+    try testing.expect(d.client().early == .rejected);
 }
 
 test "conn: a server that accepts 0-RTT may not allow less than it did" {
