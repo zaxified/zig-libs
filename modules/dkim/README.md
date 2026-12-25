@@ -56,13 +56,16 @@ fn txt(context: ?*anyopaque, name: []const u8, buf: []u8) dkim.Answer {
 }
 ```
 
-Two or more TXT records at a name are answered `none`.
+Two or more TXT records at a name are answered `none`. With the
+[`mailauth`](../mailauth/README.md) module one lookup serves SPF, DMARC and this module:
+`mailauth.Lookup.forDkim`.
 
 ### What the caller still has to judge
 
 - **`domain` is not the sender.** A pass says that `d=` signed the message. Comparing it with
-  the domain of the `From` address (DMARC alignment) is the caller's; this module does not parse
-  addresses. `Verification.from` is the value of the `From` field when there is exactly one.
+  the domain of the `From` address (DMARC alignment) is the work of the
+  [`mailauth`](../mailauth/README.md) module; this one does not parse addresses.
+  `Verification.from` is the value of the `From` field when there is exactly one.
 - **`testing`** (the record has `t=y`): RFC 6376 asks that such a message be treated as unsigned,
   whatever `status` says.
 - Which signed headers you require (`Result.signed_headers`), and how old a signature may be
