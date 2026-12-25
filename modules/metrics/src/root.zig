@@ -1853,6 +1853,7 @@ test "cgroupV2Path: the 0:: line, the root group, and paths leading out of the m
     try testing.expect(cgroupV2Path("0::/../../x\n") == null);
     try testing.expect(cgroupV2Path("0::/a/..\n") == null);
     try testing.expect(cgroupV2Path("") == null);
+    try testing.expect(cgroupV2Path("0:cpu:/a\n") == null);
 }
 
 test "parseCpuStat: the kernel's file, a group without the cpu controller, damage" {
@@ -1863,6 +1864,26 @@ test "parseCpuStat: the kernel's file, a group without the cpu controller, damag
     try testing.expect(bare.nr_throttled == null and bare.throttled_usec == null);
     const bad = parseCpuStat("nr_throttled\nnr_throttled x\nthrottled_usec -1\n");
     try testing.expect(bad.nr_throttled == null and bad.throttled_usec == null);
+}
+
+test "ProcessCollector cgroup_cpu off leaves the two names to the application" {
+    var pc: ProcessCollector = .{ .gpa = testing.allocator, .io = testing.io };
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    try pc.register(&reg, "");
+    _ = try reg.counter("process_cgroup_cpu_throttled_periods_total", "Mine.", &.{});
+    _ = try reg.counter("process_cgroup_cpu_throttled_seconds_total", "Mine.", &.{});
+}
+
+test "OpenMetrics: a histogram without bounds keeps its sum and count" {
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    const h = try reg.histogram("h", "H.", &.{}, &.{});
+    h.observe(2.5);
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try reg.writeOpenMetrics(&aw.writer);
+    try testing.expect(std.mem.find(u8, aw.written(), "h_sum 2.5\nh_count 1\n") != null);
 }
 
 test "ProcessCollector cgroup_cpu: throttling samples from the group's cpu.stat, only when asked for" {

@@ -1389,3 +1389,13 @@ test "match: non-ASCII and pct-encoded literals compare in percent-encoded form"
     const vars = (try q.match(a, "x://%C5%BE?k=v")).?;
     try std.testing.expectEqualStrings("v", vars[0].value.string);
 }
+
+// The last triplet of a URI, ending it, with a letter as its second digit.
+test "match: a lower-case triplet at the end of the URI is normalised" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try Template.parse(a, "x://{id}/ê");
+    const vars = (try t.match(a, "x://1/%c3%aa")).?;
+    try std.testing.expectEqualStrings("1", vars[0].value.string);
+}

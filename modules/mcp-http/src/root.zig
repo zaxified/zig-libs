@@ -6311,3 +6311,63 @@ test "post keep-alive: comments reach the client while the tool is still running
     while (!slow_saw_cancel.load(.acquire) and waited < 4000) : (waited += 2) sleepMs(io, 2);
     try testing.expect(slow_saw_cancel.load(.acquire));
 }
+
+test "post keep-alive: the ticker orders itself with the events and stops at once" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    // An hour: nothing is ever written, and `stop` must not wait for it.
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, undefined, &buf); // a held response writes nothing
+    defer adapter.deinit();
+    adapter.hold_lone_response = true;
+    var ticker: Ticker = undefined;
+    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    try testing.expectEqual(@as(?*Ticker, &ticker), adapter.ticker);
+    ticker.last_write = .{ .nanoseconds = 0 };
+    try adapter.emitLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    // An event restarts the silence.
+    try testing.expect(ticker.last_write.nanoseconds > 0);
+    ticker.stop();
+    try testing.expectEqual(@as(?*Ticker, null), adapter.ticker);
+    ticker.stop(); // idempotent
+}
+
+/// A handler that runs the ticker over a stream written to "in the future".
+fn recentlyWrittenHandler(_: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 10 } };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, res, &buf);
+    defer adapter.deinit();
+    var ticker: Ticker = undefined;
+    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    defer ticker.stop();
+    ticker.mutex.lockUncancelable(testing.io);
+    ticker.last_write = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(3600));
+    ticker.mutex.unlock(testing.io);
+    sleepMs(testing.io, 100);
+    ticker.stop();
+    try res.writer().writeAll(if (adapter.started) "commented" else "silent");
+}
+
+test "post keep-alive: a stream written to within the interval gets no comment" {
+    var in: Reader = .fixed("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    var out_buf: [1024]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var head_buf: [1024]u8 = undefined;
+    var request_body_buf: [64]u8 = undefined;
+    var response_body_buf: [256]u8 = undefined;
+    var chunk_buf: [256]u8 = undefined;
+    http.Server.serveStream(.{ .handler = recentlyWrittenHandler, .server_name = null }, &in, &out, .{
+        .head = &head_buf,
+        .request_body = &request_body_buf,
+        .response_body = &response_body_buf,
+        .chunk = &chunk_buf,
+    });
+    try testing.expect(std.mem.endsWith(u8, out.buffered(), "silent"));
+    try testing.expect(std.mem.find(u8, out.buffered(), "keep-alive\n\n") == null);
+}
