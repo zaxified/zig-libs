@@ -3159,7 +3159,8 @@ const H2Stream = struct {
     /// The response body was read to END_STREAM.
     done: bool = false,
     /// Why the stream's last read or write failed (`Response.readFailure`).
-    failure: ?Error = null,
+    /// Atomic: one task reads a tunnel while another writes it.
+    failure: Failure = .{},
     /// The response body (`Conn.BodyState.h2`), buffered in `Conn.body_buf`.
     body: std.Io.Reader,
     /// An `Upload`'s request body as DATA frames, buffered in
@@ -3170,6 +3171,20 @@ const H2Stream = struct {
     /// The buffers of `body` and `upload` when the exchange is a tunnel, where
     /// both are in use at once.
     tunnel_buf: []u8 = &.{},
+
+    const Failure = struct {
+        /// `@intFromError`; 0 is no error's number.
+        code: std.atomic.Value(u16) = .init(0),
+
+        fn set(f: *Failure, why: ?Error) void {
+            f.code.store(if (why) |e| @intCast(@intFromError(e)) else 0, .release);
+        }
+
+        fn get(f: *const Failure) ?Error {
+            const code = f.code.load(.acquire);
+            return if (code == 0) null else @errorCast(@errorFromInt(code));
+        }
+    };
 };
 
 /// The h2 half of `Client`, reached only through `Http2.alpn`'s function
@@ -3440,7 +3455,7 @@ const h2glue = struct {
     fn begin(st: *H2Stream) void {
         st.done = false;
         st.wiped = false;
-        st.failure = null;
+        st.failure.set(null);
         st.upload.end = 0;
         st.upload_left = null;
     }
@@ -3471,8 +3486,8 @@ const h2glue = struct {
 
     fn finishUpload(conn: *Conn) Error!h1.ResponseHead {
         const st = conn.h2_stream.?;
-        if (st.failure) |f| return f;
-        st.upload.flush() catch return st.failure orelse error.WriteFailed;
+        if (st.failure.get()) |f| return f;
+        st.upload.flush() catch return st.failure.get() orelse error.WriteFailed;
         if ((st.upload_left orelse 0) != 0) return error.WriteFailed; // short body
         {
             st.shared.sync.lock();
@@ -3503,11 +3518,11 @@ const h2glue = struct {
 
     fn drained(conn: *const Conn) bool {
         const st = conn.h2_stream.?;
-        return st.done and st.failure == null;
+        return st.done and st.failure.get() == null;
     }
 
     fn readFailure(conn: *const Conn) ?Error {
-        return conn.h2_stream.?.failure;
+        return conn.h2_stream.?.failure.get();
     }
 
     fn trailer(conn: *const Conn, name: []const u8) ?[]const u8 {
@@ -3569,7 +3584,7 @@ const h2glue = struct {
             defer list.deinit(h.session.gpa);
             const status = std.fmt.parseInt(u16, list.fields[0].value, 10) catch 0;
             const head = headFromFields(status, list.fields, st.conn.head_buf) catch |err| {
-                st.failure = err;
+                st.failure.set(err);
                 return err;
             };
             // Without the lock: the caller may take its time.
@@ -3579,7 +3594,7 @@ const h2glue = struct {
         defer unlock(h);
         const head = h.session.awaitHead(st.sid.?) catch |err| return fail(st, err);
         return headFromFields(head.status, head.headers.fields, st.conn.head_buf) catch |err| {
-            st.failure = err;
+            st.failure.set(err);
             return err;
         };
     }
@@ -3622,7 +3637,7 @@ const h2glue = struct {
 
     fn fail(st: *H2Stream, err: h2_client.Error) Error {
         const e = mapError(st.shared.conn, err);
-        st.failure = e;
+        st.failure.set(e);
         return e;
     }
 
@@ -3661,7 +3676,7 @@ const h2glue = struct {
 
     fn bodyStream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const h: *H2Stream = @alignCast(@fieldParentPtr("body", r));
-        if (h.failure != null) return error.ReadFailed;
+        if (h.failure.get() != null) return error.ReadFailed;
         if (h.done) return error.EndOfStream;
         const dest = limit.slice(try w.writableSliceGreedy(1));
         if (dest.len == 0) return 0;
@@ -3669,7 +3684,7 @@ const h2glue = struct {
         const got = h.shared.session.readBody(h.sid.?, dest);
         unlock(h.shared);
         const n = got catch |err| {
-            h.failure = mapError(h.shared.conn, err);
+            h.failure.set(mapError(h.shared.conn, err));
             return error.ReadFailed;
         };
         if (n == 0) {
@@ -3711,7 +3726,7 @@ const h2glue = struct {
         h.shared.sync.lock();
         defer unlock(h.shared);
         h.shared.session.sendData(h.sid.?, bytes, false) catch |err| {
-            h.failure = mapError(h.shared.conn, err);
+            h.failure.set(mapError(h.shared.conn, err));
             return error.WriteFailed;
         };
     }
