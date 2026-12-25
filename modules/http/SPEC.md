@@ -1010,9 +1010,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
   tripper pulls one (`RoundTripRequest.stream`), so the call goes to the network even when `round_tripper` is set. For the
   HTTP/3 client to settle: a pushed upload needs a transport interface of its own (open, writer, finish, abort), which is
   also what `ProxyHandler` would use to forward over it.
-- **`requestStreaming*` and `putFile*` do not ask `RequestOptions.redirect_filter`** (found 2026-12-25): its text promises
-  a call before every dial, `request` makes it for the first one too, and these connect without it and without a word.
-  Over a round tripper `putFile*` ask it. Wanted: the same check there, `error.RedirectRefused`.
 
 ## Anchoring
 

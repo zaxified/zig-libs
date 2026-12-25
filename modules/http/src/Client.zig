@@ -2050,6 +2050,9 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
     const url = try http.Url.parse(url_text);
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    if (options.redirect_filter) |rf| {
+        if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
+    }
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -2131,6 +2134,9 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
     if (url.scheme != .http) return error.UnsupportedScheme;
     try validateHeaders(options.headers);
     try validateMethod(method, options.method_token);
+    if (options.redirect_filter) |rf| {
+        if (!rf.allow(rf.ctx, url, url)) return error.RedirectRefused;
+    }
     const plan: BodyPlan = if (content_length) |n| .{ .content_length = n } else .chunked;
     const ask_gzip = c.requestsGzip(method, options.headers);
 
@@ -3834,8 +3840,6 @@ fn acquireConnPlain(c: *Client, url: http.Url, reused: *bool, deadline: ?std.Io.
     return c.checkoutConn(url, reused, deadline, true, false, dialPlain);
 }
 
-/// Write the request head + optional in-memory body, flush, and read back
-/// the response head — one full h1 exchange on an already-acquired `conn`.
 /// The body the current hop carries (`RequestOptions.body` / `body_stream`).
 const Payload = union(enum) {
     none,
@@ -3905,6 +3909,8 @@ fn sendStreamed(
     return up.finishHead();
 }
 
+/// Write the request head and the body, flush, and read back the response head:
+/// one full exchange on an already-acquired `conn`.
 /// Factored out of `request`'s hop loop so the stale-pooled-connection retry
 /// there can attempt it twice against two different connections without
 /// duplicating the write/flush/read sequence.
@@ -6766,6 +6772,34 @@ test "request: redirect_filter also gates the very FIRST dial, no redirect invol
     try testing.expectError(error.RedirectRefused, client.requestPlain(.get, "http://127.0.0.1:1/", .{ .redirect_filter = filter }));
     try testing.expectEqual(@as(usize, 0), client.dialCount());
     try testing.expectEqual(@as(usize, 1), rec.calls);
+}
+
+test "requestStreaming, putFile: redirect_filter is asked before the dial" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var client = Client.init(io, testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer client.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "secret" });
+
+    // Port 1: a dial would be `ConnectFailed`.
+    const url = "http://127.0.0.1:1/";
+    for (0..4) |i| for ([_]bool{ true, false }) |refuse| {
+        errdefer std.debug.print("call {d}, refuse {}\n", .{ i, refuse });
+        var rec: RecordingFilter = .{ .verdict = true, .refuse_first = refuse };
+        const o: RequestOptions = .{ .redirect_filter = .{ .ctx = &rec, .allow = RecordingFilter.allow } };
+        const err = switch (i) {
+            0 => if (client.requestStreaming(.post, url, o, 6)) |_| error.TestUnexpectedResult else |e| e,
+            1 => if (client.requestStreamingPlain(.post, url, o, null)) |_| error.TestUnexpectedResult else |e| e,
+            2 => if (client.putFile(url, tmp.dir, "f", o)) |_| error.TestUnexpectedResult else |e| e,
+            else => if (client.putFilePlain(url, tmp.dir, "f", o)) |_| error.TestUnexpectedResult else |e| e,
+        };
+        try testing.expectEqual(if (refuse) @as(anyerror, error.RedirectRefused) else error.ConnectFailed, err);
+        try testing.expectEqual(@as(usize, 1), rec.calls);
+        try testing.expectEqualStrings("127.0.0.1", rec.to_host_buf[0..rec.to_host_len]);
+    };
 }
 
 fn redirectToPortOneHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
