@@ -11,7 +11,8 @@
 //! wiped and never read again — exactly the dead store an optimiser may
 //! delete — and after the function returns a scan of the stack at that depth
 //! looks for the secret. Measured at ReleaseFast: `secureZero` 0/5, plain
-//! `@memset` (audit mutant M10) 5/5, a no-op (M11) 5/5.
+//! `@memset` (audit mutant M10) 5/5, a no-op (M11) 5/5. The same in ReleaseSmall and on
+//! arm64 since 2026-12-25 (`fill`).
 //!
 //! Method as `p256`'s `stackprobe_test.zig`(the
 //! earlier "scan a local buffer at the call's depth" form was blind to the top
@@ -106,20 +107,32 @@ fn scan(needle: []const u8) usize {
     return hits;
 }
 
-/// The volatile writes keep `text` in memory; after `wipe` nothing reads it,
-/// so a zeroing the optimiser may drop leaves the secret behind.
+/// Put the secret into `text`, one octet at a time. `&secret`, not `secret`: a
+/// loop over the array by value is a loop over a copy of it, and in a build for
+/// size that copy stays in the caller's frame, where `wipe` cannot know of it
+/// (ReleaseSmall, x86_64 and arm64, 2026-12-25: this probe found its own copy, 5/5).
+/// Volatile alone does not keep `text` in one piece either: arm64 ReleaseFast gave each
+/// octet a stack slot of its own and the scan found nothing, wiped or not.
+/// Its address handed to `doNotOptimizeAway` does. The store after that
+/// is still a dead one, which the optimiser may delete.
+inline fn fill(text: *[sb.base64_sk_len]u8) void {
+    const p: [*]volatile u8 = text;
+    for (&secret, 0..) |*b, i| p[i] = b.*;
+    std.mem.doNotOptimizeAway(text);
+}
+
+/// After `wipe` nothing reads `text`, so a zeroing the optimiser may drop leaves
+/// the secret behind.
 noinline fn holdThenWipe() void {
     var text: [sb.base64_sk_len]u8 = undefined;
-    const p: [*]volatile u8 = @ptrCast(&text);
-    for (secret, 0..) |b, i| p[i] = b;
+    fill(&text);
     sb.wipe(&text);
 }
 
 /// Positive control: the same buffer, not wiped.
 noinline fn holdNoWipe() void {
     var text: [sb.base64_sk_len]u8 = undefined;
-    const p: [*]volatile u8 = @ptrCast(&text);
-    for (secret, 0..) |b, i| p[i] = b;
+    fill(&text);
 }
 
 /// Negative control: public data only, same depth.

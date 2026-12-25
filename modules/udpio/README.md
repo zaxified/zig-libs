@@ -60,6 +60,7 @@ workers (`zig build run-example-udpio`).
 - **`receive` waits through `std.Io`**, except on a socket that `wrap` found
   non-blocking, with `SO_RCVTIMEO` or connected, which it polls itself (the
   thread blocks). `wrap` looks once: do not set these on `net.handle` later.
+  **`tryReceive` never waits**: it returns what has arrived, possibly nothing.
 - **Send errors are per datagram.** Port 0, a broadcast or multicast address as
   the source (`meta.local` is the address the request was sent to, so it may be
   one), an interface that is gone: drop the reply and go on.

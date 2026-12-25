@@ -126,10 +126,38 @@ test "STACKPROBE: no session key residue after transport.connectInto" {
     }
     conn_fba = .init(&conn_heap);
 
-    _ = try P.run("connectInto", connectOnce, .{ &conn, conn_fba.allocator() }, &[_][]const u8{
-        std.mem.asBytes(&conn.read_cipher),
-        std.mem.asBytes(&conn.write_cipher),
-    }, .{});
+    try connectOnce(&conn, conn_fba.allocator()); // the ciphers `cipherKeys` looks at
+    var keys: [4][]const u8 = undefined;
+    _ = try P.run("connectInto", connectOnce, .{ &conn, conn_fba.allocator() }, cipherKeys(&conn, &keys), .{});
+}
+
+/// The keys of both directions of `t`. Not the whole `CipherState`: what a smaller
+/// variant leaves of the union is undefined, and undefined octets on the stack are no leak.
+pub fn cipherKeys(t: *const transport.Transport, out: *[4][]const u8) []const []const u8 {
+    var n: usize = 0;
+    for ([_]*const transport.CipherState{ &t.read_cipher, &t.write_cipher }) |c| switch (c.*) {
+        .none => {},
+        .chacha20_poly1305 => |*st| {
+            out[n..][0..2].* = .{ &st.key_main, &st.key_header };
+            n += 2;
+        },
+        .aes_ctr_hmac => |*st| {
+            const key_len: usize = switch (st.key_bits) {
+                .aes128 => 16,
+                .aes192, .tdes => 24,
+                .aes256 => 32,
+            };
+            out[n..][0..2].* = .{ st.enc_key[0..key_len], st.mac_key[0..st.mac.keyLen()] };
+            n += 2;
+        },
+        .aes_gcm => |*st| {
+            out[n] = switch (st.ctx) {
+                inline else => |*ctx| std.mem.asBytes(ctx),
+            };
+            n += 1;
+        },
+    };
+    return out[0..n];
 }
 
 // ── server.serverHandshake, by replay ────────────────────────────────────────
@@ -292,10 +320,8 @@ test "STACKPROBE: no session key residue after server.serverHandshake" {
     // The replay is the exchange the transcript recorded (else the probe
     // would measure an early failure).
     try serverOnce(&srv_t, rp_fba.allocator());
-    _ = try P.run("serverHandshake", serverOnce, .{ &srv_t, rp_fba.allocator() }, &[_][]const u8{
-        std.mem.asBytes(&srv_t.read_cipher),
-        std.mem.asBytes(&srv_t.write_cipher),
-    }, .{});
+    var keys: [4][]const u8 = undefined;
+    _ = try P.run("serverHandshake", serverOnce, .{ &srv_t, rp_fba.allocator() }, cipherKeys(&srv_t, &keys), .{});
 }
 
 /// `serverHandshake` up to the end of its initial KEX round: the version
@@ -324,10 +350,8 @@ test "STACKPROBE: no session key residue after server.serverKexRound (the initia
     try setupReplay();
     rp_fba = .init(&rp_heap);
     try serverRoundOnce(&srv_t, rp_fba.allocator());
-    _ = try P.run("serverKexRound", serverRoundOnce, .{ &srv_t, rp_fba.allocator() }, &[_][]const u8{
-        std.mem.asBytes(&srv_t.read_cipher),
-        std.mem.asBytes(&srv_t.write_cipher),
-    }, .{});
+    var keys: [4][]const u8 = undefined;
+    _ = try P.run("serverKexRound", serverRoundOnce, .{ &srv_t, rp_fba.allocator() }, cipherKeys(&srv_t, &keys), .{});
 }
 
 test "server KEX round: a peer's out-of-order CHANNEL_DATA read into the round's scratch is wiped with it" {

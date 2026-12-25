@@ -7,6 +7,7 @@
 //! bytes (`std`'s pbkdf2 is the oracle in the tests).
 
 const std = @import("std");
+const burn = @import("burn.zig");
 
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha512;
@@ -20,15 +21,13 @@ pub fn pbkdf2(dk: []u8, password: []const u8, salt: []const u8, rounds: u32) Err
     if (rounds < 1) return error.WeakParameters;
     if (dk.len / mac_length >= std.math.maxInt(u32)) return error.OutputTooLong;
 
-    var keyed = Hmac.init(password);
-    var inner = keyed.hash; // after the inner pad
-    var outer = Sha512.init(.{});
-    outer.update(&keyed.o_key_pad);
+    var inner: Sha512 = undefined;
+    var outer: Sha512 = undefined;
     defer {
-        std.crypto.secureZero(u8, std.mem.asBytes(&keyed));
         std.crypto.secureZero(u8, std.mem.asBytes(&inner));
         std.crypto.secureZero(u8, std.mem.asBytes(&outer));
     }
+    burn.run(burn.secret_burn, void, keyedStates, .{ &inner, &outer, password });
 
     var offset: usize = 0;
     while (offset < dk.len) : (offset += mac_length) {
@@ -65,6 +64,17 @@ pub fn pbkdf2(dk: []u8, password: []const u8, salt: []const u8, rounds: u32) Err
         const out = dk[offset..];
         @memcpy(out[0..@min(out.len, mac_length)], acc[0..@min(out.len, mac_length)]);
     }
+}
+
+/// The SHA-512 states after the inner and the outer key pad. Under a burn of its own:
+/// `std`'s `Hmac.init` leaves the padded password and both pads in its frame, and where it was
+/// inlined (arm64 ReleaseFast) that was the frame of `pbkdf2`, where no wipe could name them
+/// (the whole password and the outer pad, 2026-12-25).
+fn keyedStates(inner: *Sha512, outer: *Sha512, password: []const u8) void {
+    const keyed = Hmac.init(password);
+    inner.* = keyed.hash;
+    outer.* = Sha512.init(.{});
+    outer.update(&keyed.o_key_pad);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────

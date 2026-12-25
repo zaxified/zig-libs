@@ -42,7 +42,7 @@ never reaches the resolver in either mode.
 - **Deps:** `netaddr` (target address parse/format, incl. `[v6]:port`),
   `latency-stats` (per-target min/avg/max/loss), `clock` (the monotonic read).
 
-Layers: `probeTcp` — one connect attempt → `Result { kind, rtt_ns, errno, err_name, addr }` (`addr`: the address that answered, for `up` and `refused`; `LiveConnector` knows it only for an IP literal);
+Layers: `probeTcp` — one connect attempt → `Result { kind, rtt_ns, errno, err_name, addr, resolve_ns }` (`resolve_ns`: the time of the name lookup, apart from the connect; `PosixConnector` only; `addr`: the address that answered, for `up` and `refused`; `LiveConnector` knows it only for an IP literal);
 `probeTarget` — N reps of one target → aggregated min/avg/max/loss;
 `probeMany` — fan out a target list with bounded concurrency, order-stable; the batch is bounded
 (`max_targets`, `max_repetitions`, `max_workers` and `max_attempts` = targets × count, over which it is

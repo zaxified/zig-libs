@@ -119,7 +119,7 @@ pub fn parseGroupedNumber(s: []const u8, thousands_sep: u8, decimal_sep: u8) ?De
 pub const Grouping = cldr.Grouping;
 
 /// What `parse` accepts. Every separator is a UTF-8 slice, so the space-like
-/// separators of CLDR (U+00A0 in cs/ru/pl, U+202F in fr, `’` in de_CH) work.
+/// separators of CLDR (U+00A0 in cs/ru/pl, U+202F in fr, `’` if set by hand) work.
 /// Start from `locale("cs")` etc. and override fields, or fill it in by hand.
 pub const Options = struct {
     group_sep: []const u8 = ",",
@@ -135,6 +135,13 @@ pub const Options = struct {
     /// freely. CLDR (and Babel's strict mode) accept only the locale's own.
     /// One number still has to use ONE spelling throughout.
     lenient_spaces: bool = false,
+    /// Also accept both `'` (U+0027) and `’` (U+2019) as the group separator
+    /// when `group_sep` is one of them. CLDR 49 writes `'` in de_CH, de_LI,
+    /// en_CH, it_CH and gsw, which had `’` before, and in fr_CH; keyboards
+    /// and older output give either. CLDR's lenient parsing and ICU treat them as equal,
+    /// the default here (and Babel's strict mode) accepts only the locale's
+    /// own. One number still has to use ONE spelling throughout.
+    lenient_apostrophes: bool = false,
     /// Refuse a number without any group separator (`"1234,5"`). The legacy
     /// `parseGroupedNumber` behaves as if this were true.
     require_grouping: bool = false,
@@ -196,8 +203,8 @@ fn findRow(name: []const u8) ?*const cldr.Row {
     return null;
 }
 
-/// CLDR number symbols of every locale identifier Babel 2.17 knows (1066;
-/// CLDR 46): group and decimal separator and grouping, with Latin digits —
+/// CLDR number symbols of every locale identifier Babel 2.19 knows (1147;
+/// CLDR 49): group and decimal separator and grouping, with Latin digits —
 /// the `numbering_system='latn'` reading of Babel's `parse_decimal`. Read off
 /// Babel's data by `tools/babel-oracle.py --gen-table` into
 /// `src/cldr_locales.zig`. `name` is a locale name, BCP 47 or POSIX (`en`,
@@ -212,7 +219,7 @@ pub fn locale(name: []const u8) ?Options {
 
 /// Like `locale`, but with the locale's own default numbering system: its
 /// digits (`zero`) and its group/decimal symbols (`ar_EG` → Arabic-Indic digits,
-/// `٬` and `٫`). For the 954 locales whose default is Latin this equals `locale`.
+/// `٬` and `٫`). For the 1033 locales whose default is Latin this equals `locale`.
 pub fn localeNative(name: []const u8) ?Options {
     const r = resolve(name) orelse return null;
     return .{
@@ -225,6 +232,13 @@ pub fn localeNative(name: []const u8) ?Options {
 }
 
 const space_likes = [_][]const u8{ " ", "\u{00A0}", "\u{202F}", "\u{2009}" };
+
+const apostrophes = [_][]const u8{ "'", "\u{2019}" };
+
+fn isApostrophe(s: []const u8) bool {
+    for (apostrophes) |a| if (std.mem.eql(u8, s, a)) return true;
+    return false;
+}
 
 fn isSpaceLike(s: []const u8) bool {
     for (space_likes) |sp| if (std.mem.eql(u8, s, sp)) return true;
@@ -526,12 +540,18 @@ fn scanDigits(body: []const u8, i: *usize, zero: u21, buf: *[max_digits]u8, n: *
 
 /// The group separator spelling that starts at `body[i]`, if any: the
 /// configured one, or (with `lenient_spaces`) any space-like one when the
-/// configured separator is space-like itself.
+/// configured separator is space-like itself, or (with `lenient_apostrophes`)
+/// either apostrophe when it is one, never the decimal separator.
 fn sepAt(body: []const u8, i: usize, opts: Options) ?[]const u8 {
     const rest = body[i..];
     if (std.mem.startsWith(u8, rest, opts.group_sep)) return opts.group_sep;
     if (opts.lenient_spaces and isSpaceLike(opts.group_sep)) {
         for (space_likes) |sp| if (std.mem.startsWith(u8, rest, sp)) return sp;
+    }
+    if (opts.lenient_apostrophes and isApostrophe(opts.group_sep)) {
+        for (apostrophes) |a| {
+            if (std.mem.startsWith(u8, rest, a) and !std.mem.eql(u8, a, opts.decimal_sep)) return a;
+        }
     }
     return null;
 }
@@ -1163,19 +1183,19 @@ test "format: differential against Babel's format_decimal, and parse reads every
 }
 
 test "minimumGroupingDigits: CLDR's value by the locale's parents, the same with native digits" {
-    // values from CLDR 46 common/main; es_419 and pt_AO set theirs back to 1
+    // values from CLDR 49 common/main; es_419 and pt_AO set theirs back to 1
     const Case = struct { []const u8, u8 };
     for ([_]Case{
-        .{ "en", 1 },    .{ "cs", 1 },    .{ "de_AT", 1 }, .{ "pl", 2 },    .{ "pl_PL", 2 }, .{ "es", 2 }, .{ "es_ES", 2 }, .{ "es_419", 1 },
-        .{ "es_MX", 1 }, .{ "pt", 1 },    .{ "pt_PT", 2 }, .{ "pt_MZ", 2 }, .{ "pt_AO", 1 }, .{ "it", 2 }, .{ "it-CH", 2 }, .{ "hu", 2 },
-        .{ "ru", 1 },    .{ "ru_UA", 2 }, .{ "ee", 3 },    .{ "ar_EG", 1 },
+        .{ "en", 1 },    .{ "cs", 1 },    .{ "de_AT", 1 }, .{ "pl", 2 },    .{ "pl_PL", 2 }, .{ "es", 2 },    .{ "es_ES", 2 }, .{ "es_419", 1 },
+        .{ "es_MX", 1 }, .{ "pt", 1 },    .{ "pt_PT", 2 }, .{ "pt_MZ", 2 }, .{ "pt_AO", 1 }, .{ "it", 2 },    .{ "it-CH", 2 }, .{ "hu", 2 },
+        .{ "ru", 1 },    .{ "ru_UA", 2 }, .{ "ee", 3 },    .{ "ar_EG", 1 }, .{ "hy", 2 },    .{ "hy_AM", 2 },
     }) |c| {
         try testing.expectEqual(c[1], locale(c[0]).?.min_grouping);
         try testing.expectEqual(c[1], localeNative(c[0]).?.min_grouping);
     }
     var n: usize = 0;
     for (cldr.rows) |r| n += @intFromBool(r.min_grouping != 1);
-    try testing.expectEqual(@as(usize, 50), n);
+    try testing.expectEqual(@as(usize, 52), n);
     var buf: [32]u8 = undefined;
     const ee = locale("ee").?;
     try testing.expectEqualStrings("12345", try formatted(&buf, try Decimal.fromInt(12345), ee, .{}));
@@ -1263,7 +1283,7 @@ test "locale: CLDR table lookup" {
     try testing.expectEqualStrings(",", de.decimal_sep);
     try testing.expectEqual(Grouping.western, de.grouping);
     try testing.expectEqualStrings("\u{202F}", locale("fr").?.group_sep);
-    try testing.expectEqualStrings("\u{2019}", locale("de_CH").?.group_sep);
+    try testing.expectEqualStrings("'", locale("de_CH").?.group_sep);
     try testing.expectEqual(Grouping.indian, locale("en_IN").?.grouping);
     // Case-insensitive, `-` and `_` alike.
     try testing.expectEqualStrings(locale("zh_Hant_TW").?.group_sep, locale("ZH-hant-tw").?.group_sep);
@@ -1292,10 +1312,10 @@ test "locale: CLDR table lookup" {
     try testing.expectEqualStrings(",", locale("ar_EG").?.group_sep);
     try testing.expectEqual(@as(u21, '0'), locale("ar_EG").?.zero);
     try testing.expectEqual(@as(u21, '0'), localeNative("de").?.zero);
-    // Grouping kinds present in CLDR 46 / Babel 2.17: 1010 / 53 / 2 / 1.
+    // Grouping kinds present in CLDR 49 / Babel 2.19: 1088 / 56 / 2 / 1.
     var counts = [_]usize{ 0, 0, 0, 0 };
     for (cldr.rows) |r| counts[@backingInt(r.grouping)] += 1;
-    try testing.expectEqual([_]usize{ 1010, 53, 2, 1 }, counts);
+    try testing.expectEqual([_]usize{ 1088, 56, 2, 1 }, counts);
 }
 
 test "parse: native digits (ungrouped agree with Babel; grouped are ours alone)" {
@@ -1373,10 +1393,10 @@ test "parse: groups of two (.two) and no grouping (.none)" {
 }
 
 test "parse: CLDR space-like and apostrophe separators" {
-    // cs groups with U+00A0, fr with U+202F, de_CH with U+2019 (CLDR).
+    // cs groups with U+00A0, fr with U+202F, de_CH with U+0027 (CLDR 49).
     try expectParse("1234567.89", "1\u{00A0}234\u{00A0}567,89", locale("cs").?);
     try expectParse("1234.5", "1\u{202F}234,5", locale("fr").?);
-    try expectParse("1234.5", "1\u{2019}234.5", locale("de_CH").?);
+    try expectParse("1234.5", "1'234.5", locale("de_CH").?);
     // Strict CLDR: a plain space is not cs's separator ...
     try expectParse(null, "1 234,5", locale("cs").?);
     // ... unless lenient_spaces, and then still one spelling per number.
@@ -1389,6 +1409,52 @@ test "parse: CLDR space-like and apostrophe separators" {
     var de = locale("de").?;
     de.lenient_spaces = true;
     try expectParse(null, "1 234,5", de);
+}
+
+test "parse: lenient_apostrophes reads either apostrophe, one per number" {
+    const names = [_][]const u8{ "de_CH", "de_LI", "en_CH", "fr_CH", "it_CH", "gsw", "gsw_CH", "gsw_FR", "gsw_LI" };
+    for (names) |name| {
+        var o = locale(name).?;
+        try testing.expectEqualStrings("'", o.group_sep);
+        const point = o.decimal_sep;
+        var buf: [64]u8 = undefined;
+        const typed = try std.mem.print(&buf, "1\u{2019}234\u{2019}567{s}5", .{point});
+        // The default is the locale's own spelling only.
+        try testing.expect(parse(typed, o) == null);
+        o.lenient_apostrophes = true;
+        try expectParse("1234567.5", typed, o);
+        try expectParse("1234567", "1'234'567", o);
+        try expectParse(null, "1'234\u{2019}567", o);
+        try expectParse(null, "1\u{2019}234'567", o);
+    }
+    // The other way round: a separator set to U+2019 by hand reads U+0027.
+    var old: Options = .{ .group_sep = "\u{2019}" };
+    try expectParse(null, "1'234", old);
+    old.lenient_apostrophes = true;
+    try expectParse("1234", "1'234", old);
+    try expectParse("1234", "1\u{2019}234", old);
+    // A locale with another separator is not widened.
+    var en = locale("en").?;
+    en.lenient_apostrophes = true;
+    try expectParse(null, "1'234", en);
+    try expectParse(null, "1\u{2019}234", en);
+    // lenient_spaces and lenient_apostrophes do not widen each other.
+    var ch = locale("de_CH").?;
+    ch.lenient_spaces = true;
+    ch.lenient_apostrophes = true;
+    try expectParse(null, "1 234", ch);
+    // The other apostrophe as the decimal separator stays the decimal separator.
+    const odd: Options = .{ .group_sep = "'", .decimal_sep = "\u{2019}", .lenient_apostrophes = true };
+    try expectParse("1.5", "1\u{2019}5", odd);
+    // parsePrefix and isPartial take the same spellings.
+    ch = locale("de_CH").?;
+    try testing.expectEqual(@as(usize, 1), parsePrefix("1\u{2019}234 CHF", ch).?.len);
+    try testing.expect(!isPartial("1\u{2019}2", ch));
+    ch.lenient_apostrophes = true;
+    const m = parsePrefix("1\u{2019}234 CHF", ch).?;
+    try testing.expectEqual(@as(usize, 7), m.len);
+    try testing.expectEqual((try Decimal.fromInt(1234)).raw, m.value.raw);
+    try testing.expect(isPartial("1\u{2019}2", ch));
 }
 
 test "parse: Indian grouping" {
@@ -1634,9 +1700,11 @@ test "locale: CLDR parentLocales decide before a shorter name (mutation 2026-12-
     try t.expectEqualStrings(localeNative("es_419").?.group_sep, localeNative("es-JP").?.group_sep);
     // pt_FR → pt_PT (a no-break space groups), not pt
     try t.expectEqualStrings(locale("pt_PT").?.group_sep, locale("pt_FR").?.group_sep);
-    // ht has no row of its own: CLDR sends it to fr_HT
-    try t.expectEqualStrings(locale("fr_HT").?.group_sep, locale("ht").?.group_sep);
-    try t.expectEqualStrings(localeNative("fr_HT").?.decimal_sep, localeNative("ht_HT").?.decimal_sep);
+    // ht has its own row since CLDR 49 (U+00A0 groups, fr_HT: U+202F): a row
+    // comes before the parent
+    try t.expectEqualStrings("\u{A0}", locale("ht").?.group_sep);
+    try t.expectEqualStrings("\u{202F}", locale("fr_HT").?.group_sep);
+    try t.expectEqualStrings("\u{A0}", localeNative("ht_HT").?.group_sep);
     // ky_Arab ends at root, so it does not take ky's data
     try t.expectEqual(@as(?Options, null), locale("ky_Arab"));
     try t.expectEqual(@as(?Options, null), localeNative("ky-Arab"));

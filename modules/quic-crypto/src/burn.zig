@@ -84,7 +84,20 @@ pub const mask_burn = if (soft_aes) 8 * 1024 else if (builtin.mode == .small) 10
 ///
 /// Built for size the body reaches further: 912 octets on x86_64 and 1328 on
 /// arm64 (ReleaseSmall, 2026-12-24), so both masks clear more there.
-pub const mask_chacha_burn = if (builtin.mode == .small) 2 * 1024 else 512;
+///
+/// With AVX-512 std's block function keeps four copies of its state, the key
+/// among them, in 64-octet registers it spills: the frames reach 728 octets
+/// and the deepest copy of the key ends below 520 (ReleaseFast
+/// `-Dcpu=znver4`, 2026-12-25). Computed from the frames in the
+/// disassembly, not measured: no machine here runs that code. 1.4 times.
+pub const mask_chacha_burn = if (builtin.mode == .small)
+    2 * 1024
+else if (avx512)
+    1024
+else
+    512;
+
+const avx512 = builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .avx512f);
 
 /// std compiled its software AES backend (bitsliced rounds, packed keys in the
 /// context; the same test as `aesct.soft_backend`).

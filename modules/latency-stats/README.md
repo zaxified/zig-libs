@@ -70,7 +70,7 @@ Beyond that:
 
 ```zig
 h.recordCorrected(rtt_ns, expected_interval_ns); // coordinated-omission correction
-var it = h.percentiles(5);                       // also recorded() / linear(step) / logarithmic(first, base)
+var it = h.percentiles(5);                       // also recorded() / linear(step) (setStep) / logarithmic(first, base)
 while (it.next()) |t| print("{d} {d}\n", .{ t.percentile, t.value });
 
 var total = ls.Accumulator.init();

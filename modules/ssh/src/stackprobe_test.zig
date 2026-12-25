@@ -1112,8 +1112,8 @@ test "STACKPROBE: no ephemeral secret, shared secret or traffic key on the dead 
         if (peer_err) |e| return e;
         var n: Needles = .{};
         try kexNeedles(&n, .mlkem, role, &rec_me, &rec_peer);
-        n.addImage("read cipher", std.mem.asBytes(&hs_t.read_cipher));
-        n.addImage("write cipher", std.mem.asBytes(&hs_t.write_cipher));
+        var keys: [4][]const u8 = undefined;
+        for (@import("stackprobe2_test.zig").cipherKeys(&hs_t, &keys)) |k| n.addImage("cipher key", k);
         controlNeedle(&n);
         n.sort();
         bad += try runProbe(hsLabel(role), callHandshake, &n);

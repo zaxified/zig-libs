@@ -23,7 +23,7 @@ Five independent steps, weakest-precondition first:
 4. **Landlock** — an unprivileged filesystem **allow-list** (kernel ≥ 5.13):
    `init()` handles every filesystem right (deny by default), `allowPath`
    grants what each tree may be used for, `restrict_self` enforces. Opt-in on
-   top: TCP **port** rules (`allowPort`, ABI 4+), IPC **scopes** (no signal or
+   top: TCP (ABI 4+) and UDP (ABI 10+) **port** rules (`allowPort`), IPC **scopes** (no signal or
    abstract-UNIX connect out of the domain, ABI 6+), and `TSYNC` for a process
    that already has threads (ABI 8+). ABI version is negotiated; a too-old
    kernel returns a typed error, and what could not be enforced is readable on
@@ -92,11 +92,16 @@ if (sandbox.landlockAbiVersion()) |_| {
 
 // 4b. Files AND TCP ports AND IPC scopes. Network rights are opt-in: a
 //     server that dials out must allowPort every remote port it uses.
+//     ⚠ From ABI 10 (Linux 7.3) `.everything` handles UDP too: without the
+//     two UDP lines below the process cannot resolve names any more. To leave
+//     UDP open, handle `access_net.tcp` instead.
 var strict = try sandbox.Landlock.initWith(.everything);
 defer strict.deinit();
 try strict.allowPath("/var/www", sandbox.Landlock.access.read_only);
 try strict.allowPort(443, sandbox.Landlock.access_net.connect_tcp); // upstream
 try strict.allowPort(53, sandbox.Landlock.access_net.connect_tcp);  // DNS over TCP
+try strict.allowPort(53, sandbox.Landlock.access_net.connect_send_udp); // DNS
+try strict.allowPort(0, sandbox.Landlock.access_net.bind_udp); // its source port
 if (strict.handled_net == 0) log.warn("kernel < ABI 4: TCP ports not restricted", .{});
 try strict.restrictSelfAllThreads(); // ABI 8+: every thread; error below it
 
@@ -163,13 +168,19 @@ component (`error.PathIsSymlink`) — resolve it yourself if that is what you
 mean. The handled mask is intersected with what the running ABI supports, so
 the same code degrades cleanly across kernels.
 
-`Landlock.access_net` (`bind_tcp`, `connect_tcp`) and `Landlock.scope`
+`Landlock.access_net` (`bind_tcp`, `connect_tcp`, and from ABI 10 `bind_udp`,
+`connect_send_udp`; the sets `tcp`, `udp`, `all`) and `Landlock.scope`
 (`abstract_unix_socket`, `signal`) are **opt-in** through `initWith(.{ .net =
 …, .scoped = … })` or `initWith(.everything)`: `init()` handles files only,
 because handling TCP without granting the ports a server dials out to would
 break it on every kernel with ABI 4+. `allowPort(port, rights)` grants a local
-port for `bind_tcp` (port 0 = an ephemeral port) and a remote port for
-`connect_tcp`; on a kernel below ABI 4 it is a no-op, since nothing is
+port for a `bind_*` right (port 0 = an ephemeral port) and a remote port for a
+`connect_*` one. With both UDP rights handled, the first `connect` or send of an
+unbound socket also needs `bind_udp` on port 0. ABI 10 also has quiet objects
+(`Handled.quiet`, `quietPath`, `quietPort`: denials not audit-logged, nothing
+granted) and ABI 11 `RestrictFlags.no_new_privs`, which sets no-new-privs with
+the restriction (below 11 it is `error.NoNewPrivsRequired` unless the thread has
+it already). On a kernel below ABI 4 it is a no-op, since nothing is
 restricted there, and `handled_net` / `scoped` read 0 so the caller can log or
 refuse. `restrictSelfWith(.{ … })` passes the ABI 7 audit-logging flags
 (dropped on older kernels — they only change logging) and `tsync` (ABI 8),
@@ -379,7 +390,7 @@ sudo zig build test-sandbox                     # adds the priv-drop tests
 
 Linux only (no `pledge`/`unveil`, no Capsicum, by design). Not built: seccomp
 `TRACE` action, `SECCOMP_IOCTL_NOTIF_SET_FLAGS`, x32 rules and secondary ABIs other than i386 on
-x86-64, Landlock UDP rights and the other ABI 10+ additions. `FS_RESOLVE_UNIX`
-(ABI 9) is in `access.all`, masked off below ABI 9, so `initExact(.everything)`
-there is `PartiallySupported`. See SPEC.md *What is deliberately not done* and
+x86-64, `LANDLOCK_CREATE_RULESET_ERRATA`. `FS_RESOLVE_UNIX` (ABI 9) is in
+`access.all` and the UDP rights (ABI 10) are in `access_net.all`, each masked off
+below its ABI, so `initExact(.everything)` there is `PartiallySupported`. See SPEC.md *What is deliberately not done* and
 *Backlog / deferred*.

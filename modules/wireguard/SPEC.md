@@ -6,7 +6,7 @@
 
 **Scope:** parity — configuration plane: wg(8) + wgctrl-go (netlink, the userspace protocol, the configuration file, listing); data plane: boringtun `noise::Tunn` / wireguard-go's per-peer state machine, sans-IO. The TUN + UDP daemon is deliberately not here (surveyed 2026-11-02; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-05 (656/764, 108 eq) · src e9ea2a801c86237a
+**Audit:** review 2026-09-02 · mutation 2026-12-25 (658/767, 109 eq) · src a3e22b82188e80c6
 
 **Hardening:** fuzz 2026-11-03 (`WIREGUARD_FUZZ=200000 scripts/modtest wireguard -Doptimize=ReleaseSafe`, clean over all seven harnesses incl. the new `wireguard-conf`, `wireguard-uapi` (200,000 each), `wireguard-tunnel` (÷32, mac1 computed, so `peekInitiation`, `acceptInitiation` and `consumeResponse` are reached: REACH peek_bad_static, accept_bad_timestamp, accept_ok, response_forged, data_forged) and `wireguard-tunnel-sim` (÷64)) · ct 2026-11-03 (`ctgrind.sh --check wireguard`: key base64 and hex codecs, the whole handshake, seal/open, cookies, `Tunnel`; 1/1/4/1/0/9 in-file, every one a verdict or the inner IP header, none on a key byte) · panic 2026-11-03 (the GR sweep of 2026-10-30, extended over `Tunnel`, `conf`, `uapi`, `peekInitiation`, `listDevices`; GR: sweep + 2 blind reviews: second deriveTransportKeys from the wiped chaining key (HIGH, public keys) and role mismatch → checked panics, replayed initiation on a used handshake → AlreadyStarted, CookieChecker.wipe zero-key cookies, response receiver index checked before DH, cookie reply replay, kernel reply loops bounded (TooManyMessages, interrupted dumps restarted), linear peer merge; delta audit 45/45 + 34/34)
 
@@ -110,6 +110,9 @@ per reply (those limits as text are about 2.9 MB), lines of 512 bytes. `conf.Opt
 - **Delta audit 2026-12-04 (src since the 2026-11-20 whole-module run, base 9635e527a):** test-only. The root-gated live test creates its link over rtnetlink (`TestLink`) instead of running `ip`, and `stackprobe_test.zig` gained a probe; no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Source re-pin 2026-12-08 (no run):** the only change under `src/` since the audit's src hash is a comment, `// burn-arms-ok:` above `Tunnel.decapsulate` (the dead-stack gate `check-secret-api`, back in CI that day). No code line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
+- **Delta mutation 2026-12-25** (`conf.sync`'s clearing in builds for size, `stampMac2` and `computeMac2From`): 3 mutants, 2 killed, 1 equivalent,
+  0 open. The old 4 KiB is red in x86_64 ReleaseSmall; zeros under a cookie fail the mac2 test. Equivalent: the cookie by value inside
+  `stampMac2`, whose copy lies under the clearing of the handshake message that calls it (also in a build of its own).
 
 ## Performance
 
@@ -365,8 +368,10 @@ Burned (`burn.cp_burn`, 4 KiB, bodies one frame down): `CookieChecker.init`/
 `initWithSecret`/`refresh`/`cookieFor`/`checkMac2`/`createReplyWithNonce` (`createReply` and `admit`
 only call these), `PeerCookie.consumeReply`, `keyFromBase64Into`, `buildSetRequests`/`...From`,
 `DeviceParser.feed`/`finishInto`. `Rm` goes in by `*const`, the checker and the cookie come out
-through `out`. `PeerCookie.current`, `Handshake.computeMac2` and `createInitiation`
-with a cookie measured 0 before and are left as they were (cookie by value).
+through `out`. `PeerCookie.current` and `createInitiation` with a cookie measured 0 before and are left as they
+were. `Handshake.computeMac2` takes the cookie by value: a build for size keeps that copy in the caller's frame
+(2026-12-25), which nothing here can clear; `computeMac2From` takes a pointer, and the messages use it.
+`conf.sync` clears `burn.sync_burn` (8 KiB in a build for size).
 Heap: `buildSetRequests` builds in a `wipealloc.WipingAllocator` (the shared `wipealloc` module: `free` and every shrink zero
 what they release, a growing `remap` is refused so the caller's alloc + copy + free path wipes the old
 block); `SetRequests.deinit` zeroes `buf` before freeing; `Device.deinit` and `DeviceParser.deinit`

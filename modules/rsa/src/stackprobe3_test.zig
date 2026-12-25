@@ -15,7 +15,7 @@ const rsa = @import("root.zig");
 const sp = @import("testkit").stackprobe;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-const P = sp.Probe(.{ .window = 512 * 1024, .max_windows = 1 << 17 });
+const P = sp.Probe(.{ .window = 768 * 1024, .max_windows = 1 << 17 });
 
 /// The module's own 2048-bit KAT key (public in this repository, as in `stackprobe_test.zig`).
 const kat_p = hexLit("cd91a6496cfb79576c073ddea09edc423deebdaa3b103017d00572ebb61b1a05b9e7340239fd8019790b76ec74233842f786d620f80362ca455e6c0b26859db9e5c50d71c551759ffd2ef2facc98c10d6c2e8e0662a5d25a0d847c4fc54a062fc4bb75c552ae1cdef197916cd81c4dd102f314a8a4eb8c73c5c6b3e85c40a11d");
@@ -208,6 +208,46 @@ test "STACKPROBE: generateWith leaves no residue below its burn" {
     // The primes exist only inside the call, so the residue rule is the check here.
     _ = try P.run("generateWith", genWith, .{&kp}, &.{}, .{});
     kp.secret_key.deinit();
+}
+
+// ── the public operation over a secret message ────────────────────────────────
+
+/// Draws the OAEP seed in the clear, so that the probe knows the encoded block.
+const FixedSeed = struct {
+    const seed: [32]u8 = "\x9b\x31\xe7\x04\x5c\xd8\x26\xaf\x70\x13\xfa\x8e\x42\xb5\x69\x1d\xc3\x57\x0f\xe4\x98\x2a\x7b\xd1\x36\x85\xec\x4f\x02\xa9\x5e\x77".*;
+    fn fill(_: *anyopaque, buf: []u8) void {
+        @memcpy(buf, seed[0..buf.len]);
+    }
+    fn random() std.Random {
+        return .{ .ptr = @constCast(&seed), .fillFn = fill };
+    }
+};
+const oaep_msg = "0c7e51b2a94f6d38e0"; // not in the pattern of anything else here
+var oaep_em: [256]u8 = undefined;
+var oaep_em_le: [256]u8 = undefined;
+
+fn encOaep(pk: *const rsa.PublicKey, o: []u8) ![]u8 {
+    return rsa.encryptOaep(pk.*, Sha256, FixedSeed.random(), oaep_msg, "", o);
+}
+fn encRaw(pk: *const rsa.PublicKey, o: *[256]u8) !void {
+    o.* = try rsa.rsaep(256, oaep_em, pk.*);
+}
+
+test "STACKPROBE: OAEP encryption and rsaep leave no message, seed or encoded block on the dead stack" {
+    try sp.skipUnlessOptimized();
+    var key: rsa.SecretKey = undefined;
+    try rsa.SecretKey.fromPrimes(&key, &kat_p, &kat_q, &kat_e);
+    defer key.deinit();
+    const pk = try rsa.PublicKey.fromBytes(&kat_n, &kat_e);
+    var c: [256]u8 = undefined;
+    _ = try encOaep(&pk, &c);
+    oaep_em = try rsa.rsadpCrt(256, c, &key);
+    oaep_em_le = oaep_em;
+    std.mem.reverse(u8, &oaep_em_le); // as the limbs hold it
+    // DB = lHash || zeros || 01 || M before the mask: M is the part of it that is secret.
+    _ = try P.run("encryptOaep", encOaep, .{ &pk, &out }, &.{ oaep_msg, &FixedSeed.seed, &oaep_em, &oaep_em_le }, .{});
+    // `rsaep` takes the block by value: the copy in `encRaw`'s frame is that caller's, so no needles here.
+    _ = try P.run("rsaep", encRaw, .{ &pk, &c }, &.{}, .{});
 }
 
 // ── second pass: the raw primitives, the blinded OAEP decryptors, generate ──

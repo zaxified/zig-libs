@@ -157,6 +157,8 @@ try zw.addEntry("lib.so", so_bytes, .{ .method = .store, .align_stored = 4096 })
 zw.comment = "built 2026-10-20";
 
 // Extraction with a zip-slip guard, a total-size cap and a symlink policy.
+// A link already below `dest_dir` is refused (`ZipUnsafeSymlink`), not followed;
+// entries extracted before the refused one stay.
 try zipstream.extractAll(&archive, io, dest_dir, .{ .symlinks = .skip, .max_total = 1 << 32 });
 ```
 

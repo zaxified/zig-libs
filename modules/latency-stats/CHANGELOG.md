@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `iter.Linear.setStep` changes the interval width while walking, for coarser buckets in the tail (HdrHistogram_c 0.12.0): the interval already laid out keeps its width.
 - **2026-12-25** — **BEHAVIOURAL:** `valueAtPercentile(0)` (also NaN or a negative percentile) returns the lowest value of the minimum's bucket, as HdrHistogram_c does, not its highest.
 - **2026-11-15** — **NEW:** `medianWith(samples: []u64, pick: enum { lower, upper }) ?u64`: `median` with the even-count middle chosen explicitly (`.upper` = element `n / 2` of the sorted order); `median` is unchanged and equals `.lower`.
 - **2026-11-15** — **NEW:** `median(samples: []u64) ?u64`: exact median by in-place introselect (not a full sort), null when empty, lower middle for an even count (consumer request 2026-11-15). Allocation-free.

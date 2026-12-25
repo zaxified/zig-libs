@@ -419,7 +419,7 @@ fn formatConfigBody(w: *std.Io.Writer, cfg: *const Config) std.Io.Writer.Error!v
 /// with the device and the rest always sent, so the device ends as `wg syncconf` leaves
 /// it, on the last one's values (`tools/interop.zig` D6).
 pub fn sync(gpa: Allocator, current: *const Device, desired: *const Config, out: *ParsedConfig) error{OutOfMemory}!void {
-    return burn.run(burn.cp_burn, error{OutOfMemory}!void, syncBody, .{ gpa, current, desired, out });
+    return burn.run(burn.sync_burn, error{OutOfMemory}!void, syncBody, .{ gpa, current, desired, out });
 }
 
 fn syncBody(gpa: Allocator, current: *const Device, desired: *const Config, out: *ParsedConfig) error{OutOfMemory}!void {

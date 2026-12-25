@@ -98,7 +98,12 @@ That decision requires, per RFC 5280 — and `verifyChain` implements all of it:
 - Strict AlgorithmIdentifier: an OID and at most one parameters element. PKCS#1
   v1.5 RSA and ECDSA signature algorithms take NULL or absent parameters, as
   Go's `crypto/x509` (ECDSA NULL: golang/go 97fc06af0); anything else is
-  `CertificateSignatureAlgorithmUnsupported`.
+  `CertificateSignatureAlgorithmUnsupported`. The subject public key's
+  algorithm (since 2026-12-25): rsaEncryption has exactly NULL, Ed25519, ML-DSA
+  and SLH-DSA have none, RSASSA-PSS (which Go does not read) none or a SEQUENCE
+  (RFC 4055 §3.1), EC the curve OID; anything else is
+  `CertificateFieldHasWrongDataType`. Not checked by `safe.spkiOf`, which names
+  a key and reports the parameters it found.
 - Distrust: `Options.distrusted_spki` (SHA-256 of the SubjectPublicKeyInfo)
   removes intermediates and anchors from the search, so another path, e.g. a
   cross-signed one, can still be found. The leaf is not checked against it.
@@ -586,9 +591,6 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 ## Backlog / deferred
 
-- **Parameters of public-key algorithm identifiers.** Go refuses parameters on an Ed25519 key and any but NULL on
-  rsaEncryption; `chain.zig` checks the signature algorithms (since 2026-12-25) but reads past those of the subject's key, of
-  Ed25519, ML-DSA and SLH-DSA alike. Refuse them, with a vector for each. Size: S. (audit 2026-12-25)
 - **Composite ML-DSA signatures and keys (RFC 10073, 2026-11).** `algorithm.zig` names ML-DSA and SLH-DSA
   only, so a certificate with a composite OID is refused. Add the composite OIDs here and in `keycodec` once a
   reference implementation (OpenSSL or Go) ships them, so there is something to test against. Size: large.

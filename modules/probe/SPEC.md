@@ -259,7 +259,7 @@ probing, banner grabbing, TLS/protocol handshakes, port-range sweeping, IPv6 zon
   non-cancelled repetitions) and every sample field, `canceledCount`, `reachable` and every statistic is
   compared. Reach (all must be hit): up, up without RTT, refused, timeout, canceled, error, app-rejected, a
   target whose every repetition was cancelled, an unreachable target, and the `probeMany` path.
-- **Not hermetically testable** (kernel edges and DNS): resolution time charged to the budget, an `.up` after
+- **Not hermetically testable** (kernel edges and DNS): a slow lookup charged to the budget, an `.up` after
   the deadline, a `.timeout` carrying `ETIMEDOUT` (~127 s), a synchronous connect success/`EINTR`/
   `ECONNREFUSED` (loopback always gives `EINPROGRESS`), a failing non-canceled `.system` lookup and the
   8-address cap (need DNS), a cancel between `lookup()` and the queue read, `monoNs` on a failing
@@ -275,8 +275,7 @@ probing, banner grabbing, TLS/protocol handshakes, port-range sweeping, IPv6 zon
 
 ## Backlog / deferred
 
-- **Name resolution time in `Result`** (`resolve_ns`): measured and charged to the budget but not
-  returned, so a slow lookup cannot be told from a slow connect. Ref: tcping (#45). Size S.
+Nothing open.
 
 ## Anchoring
 

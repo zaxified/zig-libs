@@ -1157,8 +1157,15 @@ pub const ExtractOptions = struct {
     /// Replace what is already at an entry's name; by default that is an error
     /// (`error.PathAlreadyExists`). The name is deleted and created anew, so a
     /// symlink or hard link there is replaced and its target stays untouched.
-    /// Symlinked parent directories in the destination are still followed.
     overwrite: bool = false,
+    /// Follow symlinked directories found below the destination. By default a
+    /// symbolic link (on Windows, also a junction) standing where an entry
+    /// needs a directory is refused with `ZipUnsafeSymlink`, whether it leads
+    /// outside the destination or not (bsdtar refuses both too). Set this only
+    /// for a destination nobody else could have put a link into: a link then
+    /// takes the entry wherever it points. The destination itself may be, or
+    /// lie behind, a symlink either way.
+    follow_parent_symlinks: bool = false,
     /// Restore Unix permission bits / the modification time when the entry
     /// carries them.
     restore_mode: bool = true,
@@ -1180,7 +1187,12 @@ pub const ExtractError = error{ ZipUnsafeSymlink, ZipExtractTooLarge };
 /// Every name passes `isSafeEntryName` first (`ZipUnsafeEntryName`: no
 /// absolute path, drive, or `..` segment — "zip slip"); parent directories
 /// are created; directory entries are honoured when the archive lists them
-/// (`Options.list_directories`). Stops at the first error.
+/// (`Options.list_directories`). Stops at the first error; what was extracted
+/// before it stays, as do the directories already created.
+///
+/// Below `dir`, every component of a name is opened without following a link
+/// and the next one relative to that handle, so a link swapped in while this
+/// runs is refused too (see `ExtractOptions.follow_parent_symlinks`).
 pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractOptions) !void {
     var total: u64 = 0;
     const window = try archive.alloc.alloc(u8, std.compress.flate.max_window_len);
@@ -1190,10 +1202,19 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
     for (archive.entries.items) |*e| {
         if (!isSafeEntryNameOpts(e.name, .{ .windows = opts.windows_names })) return Error.ZipUnsafeEntryName;
         if (e.is_directory) {
-            try dir.createDirPath(io, std.mem.trimEnd(u8, e.name, "/"));
+            const path = std.mem.trimEnd(u8, e.name, "/");
+            const made = try openBeneath(io, dir, path, opts.follow_parent_symlinks);
+            if (made.handle != dir.handle) made.close(io);
             continue;
         }
-        if (std.fs.path.dirnamePosix(e.name)) |parent| try dir.createDirPath(io, parent);
+        // Where the entry goes: `name` relative to `parent`.
+        var parent = dir;
+        var name = e.name;
+        if (std.fs.path.dirnamePosix(e.name)) |dirs| {
+            parent = try openBeneath(io, dir, dirs, opts.follow_parent_symlinks);
+            name = std.fs.path.basenamePosix(e.name);
+        }
+        defer if (parent.handle != dir.handle) parent.close(io);
         if (e.isSymlink()) {
             switch (opts.symlinks) {
                 .skip => continue,
@@ -1208,10 +1229,10 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
             const n = try er.reader().readSliceShort(&tbuf);
             const target = tbuf[0..n];
             if (!isSafeEntryNameOpts(target, .{ .windows = opts.windows_names })) return ExtractError.ZipUnsafeSymlink;
-            dir.symLink(io, target, e.name, .{}) catch |err| switch (err) {
+            parent.symLink(io, target, name, .{}) catch |err| switch (err) {
                 error.PathAlreadyExists => if (opts.overwrite) {
-                    try dir.deleteFile(io, e.name);
-                    try dir.symLink(io, target, e.name, .{});
+                    try parent.deleteFile(io, name);
+                    try parent.symLink(io, target, name, .{});
                 } else return err,
                 else => return err,
             };
@@ -1223,10 +1244,10 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
         try er.open(archive, e, window, .{ .max_output = opts.max_entry, .password = opts.password });
         defer er.deinit();
         // Always exclusive: opening an existing name would follow a symlink.
-        var file = dir.createFile(io, e.name, .{ .exclusive = true }) catch |err| switch (err) {
+        var file = parent.createFile(io, name, .{ .exclusive = true }) catch |err| switch (err) {
             error.PathAlreadyExists => if (opts.overwrite) replaced: {
-                try dir.deleteFile(io, e.name);
-                break :replaced try dir.createFile(io, e.name, .{ .exclusive = true });
+                try parent.deleteFile(io, name);
+                break :replaced try parent.createFile(io, name, .{ .exclusive = true });
             } else return err,
             else => return err,
         };
@@ -1234,7 +1255,7 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
         var fw = file.writer(io, wbuf);
         // A failed stream (CRC, AES auth, max_entry, I/O) must not leave attacker-chosen
         // partial content behind under the entry's name (sweep R-ZS-7).
-        errdefer dir.deleteFile(io, e.name) catch {};
+        errdefer parent.deleteFile(io, name) catch {};
         _ = try er.reader().streamRemaining(&fw.interface);
         try fw.interface.flush();
         if (opts.restore_mode) if (e.mode) |m| {
@@ -1245,6 +1266,49 @@ pub fn extractAll(archive: *Archive, io: std.Io, dir: std.Io.Dir, opts: ExtractO
             try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(@as(i96, t) * std.time.ns_per_s) } });
         };
     }
+}
+
+/// Open the directory `path` below `root`, creating what is missing, one
+/// component at a time, and unless `follow` never through a link. `path` has passed
+/// `isSafeEntryName`. The result is `root` itself when `path` names no
+/// component; anything else the caller closes.
+fn openBeneath(io: std.Io, root: std.Io.Dir, path: []const u8, follow: bool) !std.Io.Dir {
+    var cur = root;
+    errdefer if (cur.handle != root.handle) cur.close(io);
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        const next = openChild(io, cur, part, follow) catch |err| switch (err) {
+            error.FileNotFound => made: {
+                cur.createDir(io, part, .default_dir) catch |e| switch (e) {
+                    error.PathAlreadyExists => {},
+                    else => return e,
+                };
+                break :made try openChild(io, cur, part, follow);
+            },
+            else => return err,
+        };
+        if (cur.handle != root.handle) cur.close(io);
+        cur = next;
+    }
+    return cur;
+}
+
+fn openChild(io: std.Io, parent: std.Io.Dir, name: []const u8, follow: bool) !std.Io.Dir {
+    if (follow) return parent.openDir(io, name, .{});
+    const child = parent.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        // What a link gives here differs by system; a plain file in the way
+        // gives the same, so look.
+        error.NotDir, error.SymLinkLoop => {
+            const st = try parent.statFile(io, name, .{ .follow_symlinks = false });
+            return if (st.kind == .sym_link) ExtractError.ZipUnsafeSymlink else err;
+        },
+        else => return err,
+    };
+    errdefer child.close(io);
+    // Windows opens a junction or a directory link itself rather than failing.
+    if ((try child.stat(io)).kind != .directory) return ExtractError.ZipUnsafeSymlink;
+    return child;
 }
 
 /// Zip-slip guard for an extraction contract. `zipstream` is a streaming

@@ -42,20 +42,36 @@ pub noinline fn stack(comptime n: usize) void {
 /// (`…Unburned`) and burns once.
 pub const private_op_burn = 160 * 1024;
 
+/// The public operation over a secret message: `encryptOaep`, `encryptOaepH`,
+/// `rsaep`. The message, the OAEP block and the seed went through the operands
+/// of the modular power and stayed there (2026-12-25); only the block buffer
+/// was wiped. Verification runs the same power without it: all public there.
+/// OAEP encryption reaches 54 KiB in every optimized build (x86_64 ReleaseFast
+/// and ReleaseSmall, 2026-12-25), 37 of them the one frame of montint's
+/// `powPublic`, which holds the locals of every key size; 80 KiB is 1.5 times
+/// that and costs 1.3 µs, 7 % of a 2048-bit encryption. This shrinks when
+/// `powPublic` gets a function per key size (montint SPEC, Backlog).
+pub const public_op_burn = 80 * 1024;
+
 /// Key loading and generation (`fromPrimes` and everything routed through it,
 /// `generate`, the encrypted exports). `fromPrimes` alone dirtied 325 KiB at
 /// the 8192-bit cap (2026-10-14: STACKPROBE residue 232–277 KiB deep under
-/// the old 200 KiB burn); at 384 KiB every probed call is clean. ~8 µs of
-/// zeroing, once per key.
-pub const key_burn = 384 * 1024;
+/// the old 200 KiB burn). The deepest path is `fromPkcs8Encrypted`; octets
+/// reached (2026-12-25, 384 KiB cleared until then):
+///
+///     x86_64  ReleaseFast   364 479
+///     x86_64  ReleaseSmall  403 775   key octets 5 KiB below the clearing
+///     arm64   ReleaseSmall  402 212   the same
+///
+/// ~11 µs of zeroing, once per key.
+pub const key_burn = if (small) 560 * 1024 else 512 * 1024;
 
 /// The encrypted-PEM loaders (`fromPemEncrypted`, `fromPemEncryptedLimited`):
 /// the key-loading body plus the decoded `PemBlock` (its `max_pem_der_len`
-/// buffer) and the by-value `SecretKey` result on the way up. They dirtied
-/// 428.6 KiB in ReleaseFast (2026-11-26 coverage sweep, `stackprobe3_test.zig`:
-/// 15.7 KiB of residue below `key_burn` with password/key needles in it).
-/// 512 KiB leaves ~19 % headroom.
-pub const pem_key_burn = 512 * 1024;
+/// buffer) and the by-value `SecretKey` result on the way up. Octets reached,
+/// x86_64 (2026-12-25): ReleaseFast 429 343 (as on 2026-11-26), ReleaseSmall
+/// 468 703.
+pub const pem_key_burn = if (small) 656 * 1024 else 512 * 1024;
 
 /// The secret-key serializers (`toPkcs1Der`, `toPkcs8Der`, `toPem`): the
 /// limbs of `d`, `dP`, `dQ`, `qInv` pass through `elemFromFf` results and
@@ -75,9 +91,13 @@ pub const kdf_burn = 32 * 1024;
 /// 4 KiB leaves 3.5× headroom. On std's software AES backend the AES-256
 /// contexts (packed keys) and the bitsliced CTR/CBC batches left needles
 /// 13.2..25.7 KiB deep (ReleaseFast `-Dcpu=x86_64`, 2026-12-08, after the
-/// schedule moved to `aesct`), so 32 KiB there.
-pub const section_burn = if (soft_aes) 32 * 1024 else 4 * 1024;
+/// schedule moved to `aesct`), so 32 KiB there. A build for size keeps the
+/// derived key and the contexts apart: `opensshDecryptSection` left octets of
+/// the key schedule below 4 KiB in arm64 ReleaseSmall (2026-12-25), 8 KiB there.
+pub const section_burn = if (soft_aes) 32 * 1024 else if (small) 8 * 1024 else 4 * 1024;
 
 /// std compiled its software AES backend (bitsliced rounds, packed keys in the
 /// context; the same test as `aesct.soft_backend`).
 const soft_aes = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
+const builtin = @import("builtin");
+const small = builtin.mode == .small;

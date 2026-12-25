@@ -115,6 +115,21 @@ pub const ReceiveError = net.Socket.ReceiveTimeoutError || error{
     ConnectionRefused,
 };
 
+/// What `tryReceive` can say: one that waits for nothing cannot time out or be
+/// canceled.
+pub const TryReceiveError = DrainError || error{
+    /// A socket wrapped with `.syscalls = false` has no way not to wait.
+    OptionUnsupported,
+};
+
+const DrainError = error{
+    SystemResources,
+    NetworkDown,
+    /// As in `ReceiveError`.
+    ConnectionRefused,
+    Unexpected,
+};
+
 pub const SteerError = error{ AccessDenied, OptionUnsupported, Unexpected };
 
 /// One received message: with GRO it is a run of datagrams from one peer.
@@ -339,6 +354,16 @@ pub const Socket = struct {
         return b.datagrams[0 .. 1 + (s.drain(b, 1) catch 0)];
     }
 
+    /// `receive` without waiting: what has arrived, in the filled start of
+    /// `batch.datagrams`, empty when nothing has. For a caller that waits
+    /// itself, for more than this socket.
+    pub fn tryReceive(s: *const Socket, batch: Batch) TryReceiveError![]Datagram {
+        if (!s.syscalls) return error.OptionUnsupported;
+        // As in `receive`.
+        const b: Batch = .init(batch.datagrams, batch.controls, batch.buffer);
+        return b.datagrams[0..try s.drain(b, 0)];
+    }
+
     /// Whether `std.Io` must not be the one to wait on this descriptor.
     fn needsOwnWait(handle: linux.fd_t) bool {
         const flags = linux.fcntl(handle, linux.F.GETFL, 0);
@@ -379,7 +404,7 @@ pub const Socket = struct {
 
     /// Fills the slots from `first` on with what is queued, without waiting;
     /// returns how many.
-    fn drain(s: *const Socket, batch: Batch, first: usize) ReceiveError!usize {
+    fn drain(s: *const Socket, batch: Batch, first: usize) DrainError!usize {
         const count = batch.datagrams.len - first;
         if (count == 0) return 0;
         var headers: [batch_max]linux.mmsghdr = undefined;

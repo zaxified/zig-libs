@@ -438,8 +438,18 @@ const b64_enc = std.base64.standard.Encoder;
 ///
 /// `random` supplies the content key, the IV and the OAEP seed and MUST be cryptographically secure. GCM IVs are
 /// 12 random bytes per message and CBC IVs 16, as the XML-Enc 1.1 formats prescribe; CBC padding is XML-Enc's
-/// (random bytes, last byte the count). The content key is wiped before return.
+/// (random bytes, last byte the count). The content key is wiped before return, with the stack below this call.
 pub fn encryptData(
+    alloc: std.mem.Allocator,
+    plaintext: []const u8,
+    key: EncryptKey,
+    random: std.Random,
+    options: EncryptOptions,
+) EncryptError![]u8 {
+    return burn.run(burn.encrypt_burn, EncryptError![]u8, encryptDataBody, .{ alloc, plaintext, key, random, options });
+}
+
+fn encryptDataBody(
     alloc: std.mem.Allocator,
     plaintext: []const u8,
     key: EncryptKey,

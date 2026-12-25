@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 4.0 RSA and Go `crypto/rsa` + the `crypto/x509` RSA key codecs: PKCS#1 v1.5 and PSS sign/verify (run-time hash, prehashed digests, PSS salt recovery, decoupled MGF1), OAEP, key generation, PKCS#1/PKCS#8/SPKI/PEM read and write including encrypted PKCS#8 (PBES2/PBKDF2/AES-CBC), OpenSSH private keys, moduli up to 8192 bits (surveyed 2026-09-30 and 2026-10-14, gaps closed 2026-10-14); RSAES-PKCS1-v1_5, multi-prime keys, scrypt/PBES1/legacy-PEM encryption and > 8192-bit moduli are out (see "What is deliberately not done")
 
-**Audit:** review 2026-11-13 · mutation 2026-12-16 (299/359, 60 eq) · src 04aa32ec2e479e20
+**Audit:** review 2026-11-13 · mutation 2026-12-25 (304/365, 61 eq) · src acfc6c8706a79c65
 
 **Hardening:** fuzz 2026-10-09 (8 x 25,000 seeds per harness clean, RSA_FUZZ) · ct 2026-11-17 (ctgrind; private-key PEM rows `pemenc` 0 / `pemdec` 2 added) · panic 2026-10-30 (sweep + blind review: e ≥ 2^32 private keys rejected (were catch unreachable on every private op), nested-SPKI recursion removed, short modulus_len primitives → error, PSS/byteLen/modinverse asserts → errors; delta audit 19/20 + 1 eq)
 
@@ -197,9 +197,12 @@ before it dispatches); a PBKDF2 salt given as `otherSource` is `UnsupportedEncry
 `KdfRoundsTooLarge`), as Go's `x/crypto/ssh` does (`maxRounds = 1 << 11`; OpenSSH sets no bound); without a cap a hostile
 file with `rounds = 2^32-1` pins the KDF for minutes.
 
-**Stack burn.** Each private-key operation runs its body once under one burn of `burn.private_op_burn` (160 KiB, above the
-measured call depth at every key size); key loading burns `burn.key_burn` (384 KiB). The public wrappers call the inner
-`…Unburned` body, so nested calls do not burn at every level.
+**Stack burn.** Each private-key operation runs its body once under one burn of `burn.private_op_burn` (160 KiB, above
+the measured call depth at every key size); key loading burns `burn.key_burn` (512 KiB; 560 KiB in a build for size,
+whose frames reach further). OAEP encryption and `rsaep` burn `burn.public_op_burn` (80 KiB) behind the message, so an
+encryption needs 88 KiB of stack below the call (89 508 to 90 212 octets, 2026-12-25, x86_64 and arm64, ReleaseSmall
+and ReleaseFast; 60 KiB before the clearing): mind it on small fibre stacks. The public wrappers call the inner
+`…Unburned` body, so nested calls do not burn at every level. There is no PKCS#1 v1.5 encryption.
 
 ## Threat model / out of scope
 
@@ -300,6 +303,9 @@ PublicKey.fromBytes does" covers both the default and the escape floor.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 - **Delta audit 2026-12-08 (the `aesct` adoption in `opensshDecryptSectionUnburned` and the soft-backend `section_burn`):** 8 mutants over the two `aesct` contexts (`initEnc` in the CTR arm, `initDec` in the CBC arm, each with its `secureZero` defer), the wrapper's `burn.stack(section_burn)` and the `soft_aes` size choice. 4 killed, 4 equivalent or unobservable, 0 open. Burn mutants run in a ReleaseFast schemata build (`stackAt` switch inside the callee, kit README section 5), native and `-Dcpu=x86_64`, against the existing `stackprobe4_test.zig`: the dropped wrapper burn and a burn cut to an eighth die on both backends, a halved burn on the software backend (16 KiB against needles 13..25.7 KiB deep; on AES-NI 2 KiB still covers the shallow frame), the negated `soft_aes` (comptime, one software build: a 4 KiB burn leaves residue). Equivalent: the two ctx wipes (every caller burns the frame afterwards: the wrapper `section_burn`, `fromOpenSSH`'s `key_burn`; the context sits inside that range); the two `aesct` -> std `init` swaps are unobservable (byte-identical schedule; only the S-box indexing posture differs, and no ctgrind row covers the OpenSSH decrypt). No new test was needed. Table: wave-2 `daudit/rsa-verdicts.tsv`.
 - **Delta mutation 2026-12-16** (2016cf405: `decryptPkcs1v15NoFail`, moved here from xmlenc, and `Unburned`): 30 mutants: 27 killed, 1 equivalent (25: `good != 0` for `good == 1`, `good` is an AND of 0/1 octets), 2 unobservable (27: the burn skipped, 28: the `em_buf` wipe; a ReleaseFast stack probe with an injected burn would see them), 0 open. New test from the RFC 8017 §7.2.2 frame: one wrong octet at the leading position, the first and the last octet of PS is refused with an all-zero message, exactly sized buffers are enough, a representative >= n and a modulus shorter than 11 octets are `DecryptionError`, `.csprng` blinding draws from the generator.
+- **Delta mutation 2026-12-25** (the sizes of `burn.key_burn`, `burn.pem_key_burn` and `burn.section_burn` in builds for size, the clearing behind
+  OAEP encryption and `rsaep`): 6 mutants; 5 killed by the dead-stack probes, 1 equivalent (the old
+  size of one clearing covers the depth measured; the new one is margin only), 0 open.
 
 ## Performance
 

@@ -828,13 +828,21 @@ pub const Handshake = struct {
     /// `MAC(cookie, msg_bytes_before_mac2)` if `cookie` is a currently-valid
     /// cookie received from this peer, else an all-zero mac2 (per protocol,
     /// only computed under load after receiving a `CookieReply`).
+    ///
+    /// `cookie` comes by value: the copy lies in the caller's frame, which nothing here can clear.
+    /// `computeMac2From` takes it by pointer.
     pub fn computeMac2(
         self: *const Handshake,
         msg_bytes_before_mac2: []const u8,
         cookie: [16]u8,
     ) noise.Mac {
+        return self.computeMac2From(msg_bytes_before_mac2, &cookie);
+    }
+
+    /// `computeMac2` that reads the cookie where it is and leaves no copy of it on the stack.
+    pub fn computeMac2From(self: *const Handshake, msg_bytes_before_mac2: []const u8, cookie: *const [16]u8) noise.Mac {
         _ = self;
-        return noise.keyedMac(&cookie, msg_bytes_before_mac2);
+        return noise.keyedMac(cookie, msg_bytes_before_mac2);
     }
 
     /// The mac2 field of a message we are building: `computeMac2` under the
@@ -842,8 +850,8 @@ pub const Handshake = struct {
     /// hold none. This is the ONE place the two cases are decided, so no
     /// message-building path can forget either half.
     fn stampMac2(self: *const Handshake, msg_bytes_before_mac2: []const u8) noise.Mac {
-        const cookie = self.cookie orelse return @splat(0);
-        return self.computeMac2(msg_bytes_before_mac2, cookie);
+        const cookie = if (self.cookie) |*c| c else return @splat(0);
+        return self.computeMac2From(msg_bytes_before_mac2, cookie);
     }
 };
 

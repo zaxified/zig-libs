@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX, SECURITY (dead stack):** `encryptData` left the whole content key on the stack
+  after the call: the content cipher took it by value, and a build for size kept that copy. Affected:
+  ReleaseSmall builds (x86_64 and arm64), tags 2026-11-25 to 2026-12-23. Readable only by who can read the memory of the process (a core dump, another bug). `encryptData` now
+  clears the stack below it, as `decryptData` does (96 KiB).
 - **2026-12-16** — **SECURITY (timing hardening):** `rsa-oaep`, `rsa-oaep-mgf1p` and `rsa-1_5` no longer branch on the padding verdict before the content pass: the decoy CEK (keyed on the raw RSA block, unchanged) is always derived and picked by a mask behind an empty-asm barrier (`pickRsaCek`); the `if (!r.ok)` ran one SHA-256 on the reject side only. Same results and errors. ctgrind counts unchanged (the one remaining branch on `ok` is `decryptData`'s final verdict after the content pass).
   Affected: tags 2026-09-19 to 2026-12-16.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** `rsa-1_5` unpadding now calls `rsa.decryptPkcs1v15NoFail` (the constant-time code moved to `rsa`, shared with `jwe`); behaviour and the `TEETH` tests are unchanged, the mask-helper test moved with the helpers.

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** empty tables are initialized from a constant instead of through
+  a stack frame of `std.mem.zeroes`, which in a build for size left stack addresses (no secret) below the clearing.
 - **2026-12-10** — Delta audit of the pickle importers (tests and harness only, no behaviour change): mutation of `legacy.zig`, `pickle_env.zig` and the expanded-key paths (194 mutants, 162 killed, 32 equivalent or unobservable, none open; card 511/585); new `src/legacy_audit_test.zig` and `pickle_env` tests (every importer refusal on the real fixtures with one field edited, imported-state and wipe checks); fuzz harness `olm-import` (libolm, vodozemac JSON and encrypted importers, 13 reach labels); ctgrind target `import` (26 in-file contexts, none an olm branch on a key). No defect found.
 - **2026-12-09** — **Changed (unreleased API):** `Account.expandedKeyPair(e)` is now `Account.expandedKeyPairInto(e, out)`: the result goes through `out` (the secret-API rule, `check-secret-api`: a `KeyPair` is never returned by value), although its seed half is all zero.
 

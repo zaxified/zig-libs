@@ -1,0 +1,38 @@
+# quicio — changelog
+
+Newest first. See the root [`CHANGELOG.md`](../../CHANGELOG.md) for which
+release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
+
+## Unreleased
+
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests for what the second set of mutants survived: wakes and the turn at
+  a stop of connections that rest, a worker that breaks with connections held and one peer out of reach, buffer sizes; the keys in memory after the end.
+- **2026-12-25** — **Fix** (before its first release): a group on port 0 with several workers could get the port of another
+  group of the same user, whose packets then went to both. The first socket is bound alone and shares the port afterwards.
+- **2026-12-25** — BEHAVIOURAL, found by mutants. A worker that cannot go on tells each peer: it stopped at the first send that
+  failed. While a failed receive is waited out, a socket with an error does not keep the worker from sleep. `Stats.sends`
+  counts sends of which the socket took something, answers without a connection among them; `Stats.truncated` is gone, for a
+  slot holds any datagram. Tests of shares, failing sockets, unwelcome clients and what the group fills in.
+- **2026-12-25** — **Fix** (before its first release): a client that comes back milliseconds after its ticket came resumes.
+  `Worker.connect` gave `quic` the time its turn had begun and the present wall clock, so the ticket was dated ahead.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio` has two cases more: our client gets its ticket three
+  seconds after it began, and comes back with 0-RTT.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the key-update cases of `zig build interop-quicio` fail if we do not begin
+  the update; quic-go makes one by itself, which counted before.
+- **2026-12-25** — BREAKING: `Turn.wait` carries a time, or null: when the App wants a turn if nothing happens before.
+- **2026-12-25** — BEHAVIOURAL, from two reviews. The hand-over between workers could lose its slabs for good when a thread was
+  preempted at the wrong place, until nothing was handed over any more: fixed. `connect` reaches an IPv4 peer from a
+  dual-stack socket, and gives `AddressFamilyUnsupported` for one the socket never reaches. `init` refuses a port another
+  group has. A task that `deinit` runs may post to other workers. Tasks have a share of each turn. A finished connection is
+  `gone` after one more turn even if the App does not say `.done`.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** README, SPEC with measured numbers, an example, and
+  `zig build bench-quicio`.
+- **2026-12-25** — BEHAVIOURAL: `Options.recv_buffer` asks for 4 MiB, not for the system's default, which many clients
+  that come at once overflow. From the return of `stop` on no new client is taken, not from the worker's next turn on.
+  Tests of clients that come back to any worker, with and without 0-RTT. `tlsserver` is among the dependencies.
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-quicio`: 48 cases against quic-go and ngtcp2, as
+  server and as client, and the endpoint of the QUIC interop runner (`tools/runner/`).
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests of groups of several workers, of their start and of their stop,
+  and two seams that exist in test builds only.
+- **2026-12-25** — New module (ADDITIVE): `Group`, workers that run `quic.Endpoint` over UDP sockets, each with a
+  thread, a socket and an App of the caller; steering by connection ID, hand-over between workers, stop with a grace.

@@ -75,6 +75,10 @@ fn hashName(comptime T: type) []const u8 {
 // its own, `pub const noise_stack_bytes = 12 * 1024;`; without it the burn
 // assumes `unknown_*_stack`. The `std` values are upper bounds checked by
 // `stackprobe_test.zig` (red when a std release outgrows them).
+//
+// A build for size keeps more on the stack (ReleaseSmall, 2026-12-25, x86_64 /
+// arm64 Cortex-A72): X25519 2616 / 2392 B, std ChaChaPoly 1360 / 1968 B. The
+// hashes and AES-256-GCM stay within the sizes of the other builds.
 
 /// Assumed for a DH that declares no `noise_stack_bytes`: over three times
 /// std's P-384 (`mul` dirties 11.3 KiB, ReleaseFast 2026-10-09). Burned once
@@ -90,10 +94,12 @@ const unknown_hash_stack = 4 * 1024;
 /// 28 KiB burn).
 const unknown_kem_stack = 64 * 1024;
 
+const small = @import("builtin").mode == .small;
+
 pub const stack_bytes = struct {
     pub fn dh(comptime T: type) usize {
         if (@hasDecl(T, "noise_stack_bytes")) return T.noise_stack_bytes;
-        if (T == std.crypto.dh.X25519) return 2048;
+        if (T == std.crypto.dh.X25519) return if (small) 3072 else 2048;
         return unknown_dh_stack;
     }
 
@@ -102,7 +108,7 @@ pub const stack_bytes = struct {
     pub fn cipher(comptime T: type) usize {
         if (@hasDecl(T, "noise_stack_bytes")) return T.noise_stack_bytes;
         if (T == chachapoly.ChaCha20Poly1305) return 0;
-        if (T == std.crypto.aead.chacha_poly.ChaCha20Poly1305) return 1024;
+        if (T == std.crypto.aead.chacha_poly.ChaCha20Poly1305) return if (small) 2048 else 1024;
         if (T == aesgcm.Aes256Gcm or T == std.crypto.aead.aes_gcm.Aes256Gcm) return 2048;
         return unknown_cipher_stack;
     }

@@ -774,6 +774,15 @@ pub const Transport = struct {
     /// `on_full` is always `.end_stream`). Default: neither, as the
     /// reference SDKs.
     listen_hold: http.Server.Hold.Options = .{},
+    /// Keep an idle SSE response of a POSTed request open with comment lines
+    /// (`: keep-alive`), so an intermediary does not cut a long tool call that
+    /// reports no progress (the Go SDK's `StreamKeepAlive`). Null (the
+    /// default): off. The first comment commits the response: from then on the
+    /// status is 200 and the stream is SSE, so a 2026-07-28 error that would
+    /// have had its own status arrives as an event. Requests only, never a
+    /// notification or a client's response; a held `subscriptions/listen` has
+    /// `listen_hold` instead, and the `application/json` mode sends nothing.
+    post_keepalive: ?PostKeepAlive = null,
     /// With `sessions`: hold the session's `GET` stream open over a real
     /// connection (`http.Server.Hold`), as the reference SDKs do, so
     /// server-initiated messages reach the client at once; `listen_queue_bytes`
@@ -785,6 +794,16 @@ pub const Transport = struct {
     hold_get: bool = true,
 
     pub const StreamMode = enum { auto, off };
+
+    /// See `post_keepalive`.
+    pub const PostKeepAlive = struct {
+        /// Runs the per-request ticker (`io.concurrent`; where that is
+        /// unavailable the request is served without comments). Must be able
+        /// to use the server's socket, so normally the server's own `io`.
+        io: std.Io,
+        /// Silence on the stream after which a comment is written.
+        interval_ms: u32 = 30_000,
+    };
 
     /// The `mcp.PushSink` for `mcp.Server.notifyListChanged` /
     /// `notifyResourceUpdated`: a held listen's peer writes SSE events on its
@@ -1442,12 +1461,16 @@ fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer:
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     defer adapter.deinit();
     adapter.track_ok_response = minted != null;
+    var ticker: Ticker = undefined;
+    ticker.start(t, &adapter, body);
+    defer ticker.stop();
 
     t.lock.acquire();
     const rc = t.server.handleMessageAs(body, &adapter.writer, peer, ctx.getTyped(mcp.AuthInfo));
     t.lock.release();
     adapter.writer.flush() catch {}; // drain any bytes still buffered
     adapter.finish(); // emit a trailing partial line (defensive; mcp ends with \n)
+    ticker.stop(); // before `adapter.started` is read
     if (minted) |sid| {
         if (std.meta.isError(rc) or !adapter.saw_ok_response) releaseMinted(t, sid);
     }
@@ -1574,6 +1597,9 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     adapter.hold_lone_response = true;
     defer adapter.deinit();
+    var ticker: Ticker = undefined;
+    ticker.start(t, &adapter, body);
+    defer ticker.stop();
 
     t.lock.acquire();
     // See `modernJsonResponse`: a client gone before the call started.
@@ -1585,6 +1611,7 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
     t.lock.release();
     adapter.writer.flush() catch {};
     adapter.finish();
+    ticker.stop(); // the tail writes to the response itself
     return modernStreamTail(t, ctx, &adapter, rc);
 }
 
@@ -1749,6 +1776,8 @@ const SseAdapter = struct {
     /// session only then (`streamResponse`).
     track_ok_response: bool = false,
     saw_ok_response: bool = false,
+    /// Set while a `Ticker` shares the response with this adapter.
+    ticker: ?*Ticker = null,
 
     fn init(gpa: std.mem.Allocator, rw: *http.Server.ResponseWriter, buffer: []u8) SseAdapter {
         return .{
@@ -1792,6 +1821,11 @@ const SseAdapter = struct {
     fn emitLine(self: *SseAdapter, line: []const u8) std.Io.Writer.Error!void {
         const trimmed = std.mem.trimEnd(u8, line, "\r"); // tolerate CRLF
         if (trimmed.len == 0) return; // never seen from mcp, but skip blanks
+        if (self.ticker) |k| k.mutex.lockUncancelable(k.io);
+        defer if (self.ticker) |k| {
+            k.last_write = std.Io.Clock.awake.now(k.io);
+            k.mutex.unlock(k.io);
+        };
         if (self.hold_lone_response and !self.started) {
             if (self.held == null and isResponse(self.gpa, trimmed)) {
                 self.held = self.gpa.dupe(u8, trimmed) catch return error.WriteFailed;
@@ -1828,6 +1862,80 @@ const SseAdapter = struct {
     fn finish(self: *SseAdapter) void {
         const rest = std.mem.trimEnd(u8, self.pending.items, "\r\n");
         if (rest.len != 0) self.emitLine(rest) catch {};
+    }
+};
+
+/// The `Transport.post_keepalive` task of one POST: writes a comment on the
+/// adapter's stream whenever it has been silent for the interval. `mutex`
+/// orders it with the request thread's events; nothing else touches the
+/// response until `stop`.
+const Ticker = struct {
+    io: std.Io,
+    interval: std.Io.Duration,
+    adapter: *SseAdapter,
+    mutex: std.Io.Mutex,
+    done: std.Io.Event,
+    last_write: std.Io.Timestamp,
+    task: ?std.Io.Future(void),
+
+    /// A no-op unless configured and `body` is a request (it has an id and is
+    /// not a response): anything else is answered 202 with no stream.
+    fn start(k: *Ticker, t: *const Transport, adapter: *SseAdapter, body: []const u8) void {
+        k.task = null;
+        const ka = t.post_keepalive orelse return;
+        var arena_state = std.heap.ArenaAllocator.init(t.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (topLevelId(arena, body) == null or modern.isResponseLine(arena, body)) return;
+        k.* = .{
+            .io = ka.io,
+            .interval = .fromMilliseconds(@max(ka.interval_ms, 1)),
+            .adapter = adapter,
+            .mutex = .init,
+            .done = .unset,
+            .last_write = std.Io.Clock.awake.now(ka.io),
+            .task = null,
+        };
+        adapter.ticker = k;
+        k.task = ka.io.concurrent(run, .{k}) catch {
+            adapter.ticker = null;
+            return;
+        };
+    }
+
+    /// Idempotent. On return the task has ended.
+    fn stop(k: *Ticker) void {
+        if (k.task) |*task| {
+            k.done.set(k.io);
+            task.await(k.io);
+            k.task = null;
+            k.adapter.ticker = null;
+        }
+    }
+
+    fn run(k: *Ticker) void {
+        var wait = k.interval;
+        while (true) {
+            k.done.waitTimeout(k.io, .{ .duration = .{ .raw = wait, .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+            if (k.done.isSet()) return;
+            k.mutex.lockUncancelable(k.io);
+            defer k.mutex.unlock(k.io);
+            const silent = k.last_write.durationTo(std.Io.Clock.awake.now(k.io));
+            if (silent.nanoseconds < k.interval.nanoseconds) {
+                wait = .fromNanoseconds(k.interval.nanoseconds - silent.nanoseconds);
+                continue;
+            }
+            // A response held back for `application/json` is the answer: a
+            // comment now would commit the stream under it.
+            if (k.adapter.held != null) return;
+            if (!k.adapter.started) k.adapter.startStream() catch return;
+            k.adapter.es.comment("keep-alive") catch return; // the peer is gone
+            k.last_write = std.Io.Clock.awake.now(k.io);
+            wait = k.interval;
+        }
     }
 };
 
@@ -6070,4 +6178,196 @@ test "mutation 2026-11-27: closing one of two overlapping tools/call with the sa
     try waitFor(io, @as(usize, 0), pairDone);
     try testing.expect(!pair_saw_cancel[0].load(.acquire));
     streams[0].close(io);
+}
+
+// ── keep-alive comments on a POST response stream ──────────────────────────
+
+const sse_accept = "Accept: application/json, text/event-stream\r\n";
+
+/// A transport lock that sleeps, to keep a request silent before dispatch
+/// (`acquire_ms`) or between the response and the ticker's end (`release_ms`).
+const SlowLock = struct {
+    acquire_ms: u32 = 0,
+    release_ms: u32 = 0,
+    fn lock(ctx: ?*anyopaque) void {
+        const self: *SlowLock = @ptrCast(@alignCast(ctx.?));
+        if (self.acquire_ms != 0) sleepMs(testing.io, self.acquire_ms);
+    }
+    fn unlock(ctx: ?*anyopaque) void {
+        const self: *SlowLock = @ptrCast(@alignCast(ctx.?));
+        if (self.release_ms != 0) sleepMs(testing.io, self.release_ms);
+    }
+    fn iface(self: *SlowLock) Lock {
+        return .{ .ctx = self, .lockFn = lock, .unlockFn = unlock };
+    }
+};
+
+/// One request through a transport with `slow` as its lock and the ticker at
+/// `interval_ms` (null: off).
+fn keepAliveWire(slow: *SlowLock, interval_ms: ?u32, wire: []const u8, out: []u8) ![]const u8 {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = slow.iface() };
+    if (interval_ms) |ms| transport.post_keepalive = .{ .io = testing.io, .interval_ms = ms };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    return runWire(&r, wire, out);
+}
+
+const echo_call = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}";
+
+test "post keep-alive: a silent request gets comments before its response; off by default" {
+    var out: [8192]u8 = undefined;
+    var slow: SlowLock = .{ .acquire_ms = 200 };
+
+    const got = try keepAliveWire(&slow, 10, postHeaders(sse_accept, echo_call), &out);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+    try testing.expect(std.mem.find(u8, got, "text/event-stream") != null);
+    const beat = std.mem.find(u8, got, ": keep-alive\n\n") orelse return error.NoComment;
+    const data = std.mem.find(u8, got, "data: {") orelse return error.NoResponse;
+    try testing.expect(beat < data);
+
+    const off = try keepAliveWire(&slow, null, postHeaders(sse_accept, echo_call), &out);
+    try testing.expect(std.mem.find(u8, off, "keep-alive\n\n") == null);
+    try testing.expect(std.mem.find(u8, off, "data: {") != null);
+
+    // `application/json` mode has no stream to keep alive.
+    const json = try keepAliveWire(&slow, 10, postHeaders("", echo_call), &out);
+    try testing.expect(std.mem.find(u8, json, "Content-Type: application/json") != null);
+    try testing.expect(std.mem.find(u8, json, "keep-alive\n\n") == null);
+}
+
+test "post keep-alive: a notification and a client's response stay 202" {
+    var out: [8192]u8 = undefined;
+    var slow: SlowLock = .{ .acquire_ms = 100 };
+    for ([_][]const u8{
+        postHeaders(sse_accept, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"),
+        postHeaders(sse_accept, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}"),
+    }) |wire| {
+        const got = try keepAliveWire(&slow, 5, wire, &out);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 202"));
+        try testing.expect(std.mem.find(u8, got, "keep-alive\n\n") == null);
+    }
+}
+
+test "post keep-alive 2026-07-28: a comment commits the stream; a response already made does not get one" {
+    var out: [8192]u8 = undefined;
+    const wire = postHeaders(sse_accept ++ modern_call_headers, modern_call_body);
+
+    var before: SlowLock = .{ .acquire_ms = 200 };
+    const got = try keepAliveWire(&before, 10, wire, &out);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+    const beat = std.mem.find(u8, got, ": keep-alive\n\n") orelse return error.NoComment;
+    const data = std.mem.find(u8, got, "data: {") orelse return error.NoResponse;
+    try testing.expect(beat < data);
+
+    // The lone response is held for `application/json`; the ticker, due while
+    // the lock is being released, must leave it that way.
+    var after: SlowLock = .{ .release_ms = 1500 };
+    const late = try keepAliveWire(&after, 500, wire, &out);
+    try testing.expect(std.mem.find(u8, late, "Content-Type: application/json") != null);
+    try testing.expect(std.mem.find(u8, late, "text/event-stream\r\n\r\n") == null);
+    try testing.expect(std.mem.find(u8, late, "keep-alive\n\n") == null);
+}
+
+test "post keep-alive: comments reach the client while the tool is still running" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
+    var transport = Transport{ .gpa = gpa, .server = &server };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    var live: Live = undefined;
+    if (!try live.start(&r)) return error.SkipZigTest;
+    defer live.stop();
+    const io = live.io();
+    transport.post_keepalive = .{ .io = io, .interval_ms = 10 };
+
+    slow_started.store(false, .release);
+    slow_saw_cancel.store(false, .release);
+    var wire_buf: [1024]u8 = undefined;
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"slow\",\"arguments\":{}," ++ modern_meta ++ "}}";
+    const wire = try std.mem.print(&wire_buf, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++ sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: slow\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    const stream = try live.connect();
+    try sendAll(io, stream, wire);
+
+    // The tool runs until cancelled, and reports nothing: every byte after
+    // the head is a comment. Two of them, then the client leaves.
+    var rbuf: [512]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var beats: usize = 0;
+    while (beats < 2) {
+        const line = try sr.interface.takeDelimiterInclusive('\n');
+        try testing.expect(std.mem.find(u8, line, "data:") == null);
+        if (std.mem.startsWith(u8, line, ": keep-alive")) beats += 1;
+    }
+    try testing.expect(!slow_saw_cancel.load(.acquire));
+    stream.close(io);
+    var waited: u32 = 0;
+    while (!slow_saw_cancel.load(.acquire) and waited < 4000) : (waited += 2) sleepMs(io, 2);
+    try testing.expect(slow_saw_cancel.load(.acquire));
+}
+
+test "post keep-alive: the ticker orders itself with the events and stops at once" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    // An hour: nothing is ever written, and `stop` must not wait for it.
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 3_600_000 } };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, undefined, &buf); // a held response writes nothing
+    defer adapter.deinit();
+    adapter.hold_lone_response = true;
+    var ticker: Ticker = undefined;
+    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    try testing.expectEqual(@as(?*Ticker, &ticker), adapter.ticker);
+    ticker.last_write = .{ .nanoseconds = 0 };
+    try adapter.emitLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    // An event restarts the silence.
+    try testing.expect(ticker.last_write.nanoseconds > 0);
+    ticker.stop();
+    try testing.expectEqual(@as(?*Ticker, null), adapter.ticker);
+    ticker.stop(); // idempotent
+}
+
+/// A handler that runs the ticker over a stream written to "in the future".
+fn recentlyWrittenHandler(_: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    const transport: Transport = .{ .gpa = gpa, .server = &server, .post_keepalive = .{ .io = testing.io, .interval_ms = 10 } };
+    var buf: [64]u8 = undefined;
+    var adapter = SseAdapter.init(gpa, res, &buf);
+    defer adapter.deinit();
+    var ticker: Ticker = undefined;
+    ticker.start(&transport, &adapter, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    defer ticker.stop();
+    ticker.mutex.lockUncancelable(testing.io);
+    ticker.last_write = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(3600));
+    ticker.mutex.unlock(testing.io);
+    sleepMs(testing.io, 100);
+    ticker.stop();
+    try res.writer().writeAll(if (adapter.started) "commented" else "silent");
+}
+
+test "post keep-alive: a stream written to within the interval gets no comment" {
+    var in: Reader = .fixed("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    var out_buf: [1024]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var head_buf: [1024]u8 = undefined;
+    var request_body_buf: [64]u8 = undefined;
+    var response_body_buf: [256]u8 = undefined;
+    var chunk_buf: [256]u8 = undefined;
+    http.Server.serveStream(.{ .handler = recentlyWrittenHandler, .server_name = null }, &in, &out, .{
+        .head = &head_buf,
+        .request_body = &request_body_buf,
+        .response_body = &response_body_buf,
+        .chunk = &chunk_buf,
+    });
+    try testing.expect(std.mem.endsWith(u8, out.buffered(), "silent"));
+    try testing.expect(std.mem.find(u8, out.buffered(), "keep-alive\n\n") == null);
 }

@@ -189,12 +189,25 @@ zip-slip archive.
   records, directories (`addDirectory`: trailing `/`, mode 040755; read with `list_directories`), symlinks
   (`Entry.isSymlink`, `addSymlink`; the content is the link target).
 - **Extraction.** `extractAll(archive, io, dir, ExtractOptions)` is where zip-slip bites: every name passes
-  `isSafeEntryNameOpts` first (`ZipUnsafeEntryName`), parent directories are created, an existing name is an error
+  `isSafeEntryNameOpts` first (`ZipUnsafeEntryName`), parent directories are created (below the destination no link is
+  followed, see *Links in the destination*), an existing name is an error
   unless `overwrite` (which deletes the name and creates it anew, exclusively: a symlink or hard link there is replaced,
   never written through; the new file does not inherit the old one's permissions), the declared sizes may not pass `max_total` (4 GiB, `ZipExtractTooLarge`) nor `max_entry` (1 GiB, `ZipEntryTooLarge`),
   symlinks are skipped by default (`create`: relative target without `..`; `refuse`: `ZipUnsafeSymlink`), mode and
   mtime are restored by default with the setuid/setgid/sticky bits masked off unless `restore_special_bits` (Info-ZIP
   `unzip -K`), and a file whose stream fails (CRC, AES, cap, I/O) is removed, never left under the entry's name.
+- **Links in the destination** (2026-12-25). The name gate reads names, not the disk: a symlink already standing below
+  `dir` (the archive cannot make one that escapes, its targets are relative and without `..`) took the entry elsewhere: `createDirPath` followed it wherever it was not the last directory of the name
+  (there it gave `NotDir`).
+  By default each directory component is opened with `follow_symlinks = false` relative to the previous handle, a
+  missing one created relative to it, and the handle checked to be a directory (Windows opens a junction itself);
+  anything that is a link ends the extraction with `ZipUnsafeSymlink`, also a link that stays inside `dir`, as
+  bsdtar (`ARCHIVE_EXTRACT_SECURE_SYMLINKS`, libarchive 3.8.1) does; libarchive as a library, Python 3.14.4
+  `extractall` and Info-ZIP `unzip` 6.00 follow. No step is a check by path followed by an open by path, so a link
+  put there meanwhile is refused too. The entry's own name is created exclusively: a link there is never written
+  through (`PathAlreadyExists`, or replaced with `overwrite`). `dir` itself may be or lie behind a link.
+  `follow_parent_symlinks = true` turns the walk off. A refusal leaves what was extracted before it, directories
+  included. Junctions on Windows: not run.
 - **Windows name rules.** `isSafeEntryNameOpts(name, .{ .windows })` and `ExtractOptions.windows_names` refuse a `:`
   anywhere and any segment whose base name (cut at the first `.`/`:`, trailing spaces trimmed, ASCII case-insensitive)
   is `CON PRN AUX NUL COM1-9 LPT1-9` (also with the superscript digits) `CONIN$ CONOUT$`. Default: on only when built
@@ -323,9 +336,6 @@ Deflate and never writes):
 
 ## Backlog / deferred
 
-- **`extractAll` follows a symlinked parent directory that already exists in the destination** (`dest/sub -> /elsewhere`
-  puts `sub/x` there). The archive cannot create such a link (targets are relative, without `..`); only a destination
-  somebody else prepared has it. Closing it needs a per-component no-follow walk or `openat2` `RESOLVE_BENEATH`.
 - **`FileSource.init` says `ZipBadCentralDirectory` when the file's size cannot be read** (`stat` failed: closed, no
   permission, canceled): a trouble of the file is taken for a damaged archive. `ReadFailed` is what the reads of the same
   source give.

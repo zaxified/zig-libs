@@ -500,8 +500,19 @@ pub fn secureEndpointFor(
 /// pair? The gate every `OpenSecureChannel` passes through, so that what a
 /// client read out of `GetEndpoints` is exactly what it can use — no more
 /// (an unadvertised mode is refused) and no less.
+///
+/// `config` comes by value, with the server's private key inside: the server
+/// itself asks `listOffers`.
 pub fn endpointOffers(config: Config, policy_uri: []const u8, mode: services.MessageSecurityMode) bool {
-    for (config.endpoints) |ep| {
+    return listOffers(config.endpoints, policy_uri, mode);
+}
+
+/// `endpointOffers` on the endpoints alone. A build for size does copy a
+/// `Config` passed by value: 31 944 octets into the frame of `dispatch`, the
+/// RSA private key (`security`) with them, and nothing cleared them there
+/// (x86_64 ReleaseSmall, stack probe, 2026-12-25).
+fn listOffers(endpoints: []const services.EndpointDescription, policy_uri: []const u8, mode: services.MessageSecurityMode) bool {
+    for (endpoints) |ep| {
         const uri = ep.security_policy_uri orelse continue;
         if (ep.security_mode == mode and std.mem.eql(u8, uri, policy_uri)) return true;
     }
@@ -524,6 +535,12 @@ fn userTokenPolicy(config: *const Config, policy_id: []const u8) ?services.UserT
 /// The `ApplicationDescription` matching a `Config` — handy when building the
 /// endpoint list before the `Server` exists.
 pub fn applicationDescription(config: Config, discovery_urls: ?[]const ?[]const u8) services.ApplicationDescription {
+    return describe(&config, discovery_urls);
+}
+
+/// `applicationDescription` by pointer: `Config` holds the server's private
+/// key (see `listOffers`).
+fn describe(config: *const Config, discovery_urls: ?[]const ?[]const u8) services.ApplicationDescription {
     return .{
         .application_uri = config.application_uri,
         .product_uri = config.product_uri,
@@ -861,6 +878,10 @@ pub const Server = struct {
     next_monitored_item_id: u32 = 1,
     next_continuation_handle: u32 = 1,
 
+    /// With `config.security` the result holds the server's RSA private key.
+    /// It and `config` lie in the caller's frame, where this module cannot
+    /// clear them: keep the `Server` where the key may stay (static memory,
+    /// the heap), and wipe what else held the key.
     pub fn init(allocator: std.mem.Allocator, store: *nodestore.NodeStore, config: Config, random: std.Random) Server {
         return .{ .allocator = allocator, .config = config, .store = store, .random = random };
     }
@@ -2090,7 +2111,7 @@ pub const Connection = struct {
             // list is the authority**"), `endpointOffers` ("The gate every
             // `OpenSecureChannel` passes through") and SPEC's "only advertised
             // modes are usable" row — and the gate simply was not on this path.
-            if (!endpointOffers(ctx.srv.config, services.security_policy_none_uri, .none)) {
+            if (!listOffers(ctx.srv.config.endpoints, services.security_policy_none_uri, .none)) {
                 try sendFault(ctx, status.bad_security_policy_rejected);
                 return;
             }
@@ -2105,7 +2126,7 @@ pub const Connection = struct {
             }
             // GetEndpoints is the contract: a mode no endpoint advertises is
             // not on offer, however well the crypto would have worked.
-            if (!endpointOffers(ctx.srv.config, policy.uri(), request.security_mode)) {
+            if (!listOffers(ctx.srv.config.endpoints, policy.uri(), request.security_mode)) {
                 try c.fail(ctx.out, status.bad_security_mode_rejected, "no endpoint offers this SecurityPolicy/SecurityMode pair");
                 return;
             }
@@ -2256,7 +2277,7 @@ pub const Connection = struct {
         ctx.request_handle = request.request_header.request_handle;
         const urls = try ctx.arena.alloc(?[]const u8, ctx.srv.config.endpoints.len);
         for (ctx.srv.config.endpoints, 0..) |ep, i| urls[i] = ep.endpoint_url;
-        const app = applicationDescription(ctx.srv.config, urls);
+        const app = describe(&ctx.srv.config, urls);
         const servers = try ctx.arena.alloc(services.ApplicationDescription, 1);
         servers[0] = app;
         try sendResponse(ctx, services.type_id.find_servers_response, services.FindServersResponse, .{
@@ -9671,6 +9692,45 @@ fn words(comptime n: usize, vals: [n]u32) [4 * n]u8 {
     var out: [4 * n]u8 = undefined;
     for (vals, 0..) |v, i| std.mem.writeInt(u32, out[4 * i ..][0..4], v, .little);
     return out;
+}
+
+/// Does a value of `T` hold an RSA private key itself (not behind a pointer)?
+fn holdsPrivateKey(comptime T: type) bool {
+    if (T == @FieldType(security.Credentials, "private_key")) return true;
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (holdsPrivateKey(F)) break true;
+        } else false,
+        .optional => |o| holdsPrivateKey(o.child),
+        .error_union => |e| holdsPrivateKey(e.payload),
+        else => false,
+    };
+}
+
+test "no public function takes or returns the private key by value, but for the three that say so" {
+    @setEvalBranchQuota(100_000);
+    comptime std.debug.assert(holdsPrivateKey(Config) and holdsPrivateKey(?Server) and !holdsPrivateKey(Connection));
+    const known = [_][]const u8{ "init", "endpointOffers", "applicationDescription" };
+    var seen: usize = 0;
+    inline for (.{ @This(), Server, Connection, Session, security, security.Credentials }) |Container| {
+        inline for (@typeInfo(Container).@"struct".decl_names) |name| {
+            const D = @TypeOf(@field(Container, name));
+            if (@typeInfo(D) != .@"fn") continue;
+            const f = @typeInfo(D).@"fn";
+            const by_value = comptime for (f.param_types) |P| {
+                if (P != null and holdsPrivateKey(P.?)) break true;
+            } else f.return_type != null and holdsPrivateKey(f.return_type.?);
+            if (!by_value) continue;
+            seen += 1;
+            for (known) |k| {
+                if (std.mem.eql(u8, k, name)) break;
+            } else {
+                std.debug.print("{s} passes the private key by value\n", .{name});
+                return error.PrivateKeyByValue;
+            }
+        }
+    }
+    try testing.expectEqual(known.len, seen);
 }
 
 test "endpointOffers: policy and mode must both match an advertised endpoint" {
