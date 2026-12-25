@@ -335,6 +335,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   `Client.Options.total_timeout_ms` bounds the wait for an HTTP/1.1 backend's head from the end of the body on, as before.
   In order as before, body first: over HTTP/2 without a dispatcher and without an `Io` (Backlog), and for a body of at most
   8 KiB of known length that has arrived whole, where nobody can wait for anybody (no task for the common small POST).
+  Where every read is flushed the head goes out at once without an upload, too, unless the backend's body came with it or
+  there is none (one write for the ordinary answer); a backend that fails behind it breaks the response off, over HTTP/1.1
+  by the closed connection inside the chunked body, over HTTP/2 and HTTP/3 by a reset stream.
   Nothing is retried once a head went out with a body to follow. Trailers of a request are dropped, as by Go and nginx.
   Trailers of an answer go on, from an HTTP/2 backend also those it did not announce (gRPC's `grpc-status`), where the
   client's response has a trailer section. `TE: trailers` goes on to an HTTP/2 backend (as in Go), and the length of a known

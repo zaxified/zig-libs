@@ -743,8 +743,12 @@ on, and `OPTIONS *` reaches it as `*`.
 Request body and response go side by side, so a bidirectional gRPC call works, and
 an answer may come before the body is through (a 413, say): it goes to the client at
 once, and when it is complete the backend gets no more of the body. While the body
-is on its way every piece of the response is flushed. This needs the socket server
-(`Request.io`) for HTTP/1.1 clients and an `h2_dispatcher` for HTTP/2 ones; without
+is on its way every piece of the response is flushed. The head of a stream (a
+response of undeclared length, `text/event-stream`) goes on when it comes, before
+its body; when the backend fails after that, the response breaks off.
+
+The body beside the response needs the socket server (`Request.io`) for HTTP/1.1
+clients and an `h2_dispatcher` for HTTP/2 ones; without
 a dispatcher an HTTP/2 request's body is sent whole first, and a client that waits
 for an answer before it sends more stands still until a timeout. A two-way call that
 is quiet for long also needs the timeouts of server, client and pool set for it, and
