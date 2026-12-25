@@ -355,6 +355,13 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   to 256 KiB are read and dropped and the connection goes on, more closes it; over HTTP/2 and HTTP/3 the stream is reset
   behind the answer. A client whose body fails cuts the exchange (RST_STREAM CANCEL, or the closed connection), so the backend
   never takes a part for the whole; a backend that takes no more ends the upload only, its answer decides.
+  `BodyUpload.stop` ends in bounded time whatever the two sides do. A wait for the client is canceled at once. A write to an
+  HTTP/2 backend is left alone for up to 1 s behind the reset, since a canceled write is a frame cut in half and costs every
+  call on that connection; then it is canceled, which ends the connection (`Session.Sync.write_failed`), as a peer that took
+  nothing for so long holds all of them up anyway. A canceled handler does not wait.
+  A canceled read may have taken octets of a framing line, a chunk's size or a trailer. They are lost, so the reader is of
+  no use any more (`h1.ChunkedReader.line_cut`), and the server closes the connection instead of draining the body: read on,
+  `40` without its `4` was a last chunk and the chunk's data the next request.
   `Client.Options.total_timeout_ms` bounds the wait for an HTTP/1.1 backend's head from the end of the body on, as before.
   In order as before, body first: over HTTP/2 without a dispatcher and without an `Io` (Backlog), and for a body of at most
   8 KiB of known length that has arrived whole, where nobody can wait for anybody (no task for the common small POST).
