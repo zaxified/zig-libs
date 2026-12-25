@@ -1,0 +1,11 @@
+dkim — provenance note
+
+`modules/dkim` is written from RFC 6376, RFC 8301 and RFC 8463. The source of
+`github.com/emersion/go-msgauth` v0.7.2 (`dkim/`, MIT) was read for behaviour
+and API scope; nothing was copied. `mail-auth` (Rust, Apache-2.0 OR MIT) was
+named as a second reference; its documentation only. `dkimpy` 1.1.8 (BSD-like)
+is run as a black-box oracle by `tools/peer.py`.
+
+The test messages and keys of `src/testdata_rfc8463.eml`,
+`src/testdata_rfc8463_key.pem` and `src/vectors_test.zig` are quoted from
+RFC 8463 and RFC 6376 (IETF Trust, TLP 5.0 §3.c.iii).

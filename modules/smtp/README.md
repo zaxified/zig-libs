@@ -253,7 +253,7 @@ independent MIME parser cross-check was done.
 
 ## Not provided
 
-No TLS of its own (STARTTLS is a seam), no server side, no DKIM signing, no SASL beyond PLAIN, LOGIN,
+No TLS of its own (STARTTLS is a seam), no server side, no DKIM signing (the [`dkim`](../dkim/README.md) module does it; attach its signature as a `verbatim` header), no SASL beyond PLAIN, LOGIN,
 XOAUTH2, OAUTHBEARER and SCRAM-SHA-256, no message parsing; SPEC.md *What is deliberately not done*
 has the reasons and *Backlog / deferred* what is planned.
 
