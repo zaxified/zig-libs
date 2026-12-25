@@ -136,7 +136,8 @@ no clock (`now`), nothing global. DKIM is the `dkim` module; its results are an 
   (`dkim.parts.tags.instanceAt`); `i` is lower case. In the two tag lists a comment with a `;` in it
   still breaks the list.
 - `header.b` (RFC 6008 §4): the shortest beginning of at least 8 characters that no other reported
-  signature shares; a signature that is not base64 has none.
+  signature shares, 512 at the most (two that differ later look alike); a signature that is not base64
+  has none.
 - `smtp.remote-ip` is written when the caller gives the address; `header.oldest-pass` never, since the
   oldest signature is not looked for.
 

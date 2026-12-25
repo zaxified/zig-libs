@@ -64,10 +64,11 @@ pub const Options = struct {
         keep_alive_ms: u32 = 0,
         /// How many octets of requests a client may be ahead of who reads them: one stream, and a whole
         /// connection. The second is what one client can make the server hold, at once and for all its
-        /// requests together (beside `http.max_unread`). A stream begins with its share of it, the second
-        /// divided by `http.limits.max_streams_bidi` (16 MiB / 100 = 167 KiB), at most 256 KiB, and may
-        /// have more once its octets are read: so requests that wait for a handler never keep out the
-        /// octets of those that have one. For less memory lower the second or the number of streams.
+        /// requests together (beside `http.max_unread`). A stream begins with its share of it, seven eighths
+        /// of the second divided by `http.limits.max_streams_bidi` (14 MiB / 100 = 143 KiB), at most 256 KiB,
+        /// and may have more once its octets are read: so requests that wait for a handler never keep out the
+        /// octets of those that have one. For less memory lower the second or the number of streams. A
+        /// share of less than an octet is `InvalidOptions`.
         max_stream_window: u32 = 6 << 20,
         max_connection_window: u64 = 16 << 20,
         /// Unidirectional streams a client may have open at once, at least 3 (RFC 9114 section 6.2): HTTP/3 takes
@@ -243,8 +244,8 @@ pub const Server = struct {
     }
 
     /// Until the server has stopped, because of `stop` or of the error, and no handler runs any more. A
-    /// handler that never returns keeps it waiting: nobody can end a thread from outside. One thread;
-    /// again is allowed.
+    /// handler that never returns keeps it waiting: nobody can end a thread from outside. It joins threads, so it
+    /// is no cancelation point of `std.Io`: `stop` ends it. One thread; again is allowed.
     pub fn wait(s: *Server) error{NetworkFailed}!void {
         switch (s.engine) {
             inline else => |*e| return e.wait(),

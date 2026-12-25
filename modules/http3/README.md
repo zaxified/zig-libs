@@ -73,7 +73,7 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
   as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
-  If it had not answered any request, the next ones go over TCP for a while.
+  If it had not answered any request, the next ones go over TCP for a while. So they do after a 421.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
@@ -181,7 +181,7 @@ tickets for this process; servers that share ticket keys need a common `early_da
 
 **What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`
 (16 MiB) in the transport, plus `http.max_unread` (1 MiB), at once and for all its requests together. Each request
-begins with an equal share of the first, `max_connection_window` / `http.limits.max_streams_bidi` (167 KiB, at most
+begins with an equal share of seven eighths of the first, divided by `http.limits.max_streams_bidi` (143 KiB, at most
 256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
 lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 

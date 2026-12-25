@@ -1133,6 +1133,11 @@ fn acceptKey(key: *const [24]u8) [28]u8 {
 /// down (Go: the first copier to finish ends the exchange), but for the orderly
 /// end of the client in front of an HTTP/2 backend (`H2Tunnel.end`). The client
 /// to backend direction runs in a task of its own.
+///
+/// A cancelation ends it and goes no further. No one after it would need it: an
+/// upgraded HTTP/1.1 connection ends with the handler, and over HTTP/2 or HTTP/3 a
+/// tunnel's handler has a task of its own. Handed on (`Io.recancel`), it would meet
+/// the backend's connection next, which other requests share.
 fn splice(io: std.Io, front: Server.Upgraded, back: anytype) void {
     const B = Splice(@TypeOf(back));
     var group: std.Io.Group = .init;

@@ -454,6 +454,36 @@ fn logHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     const want = drawWant(S, src);
     const l: cs.Log = .{ .lo = .{ .raw = a }, .hi = .{ .raw = b }, .from = 0, .to = 100 };
     if (l.pos(.{ .raw = drawRaw(S, src) })) |y| try ensure(a > 0 and b > 0 and !std.math.isNan(y));
+    const x: f64 = @floatFromInt(src.valueRangeAtMost(i16, -50, 150));
+    const clamp = src.value(bool);
+    if (l.invert(x, .{ .clamp = clamp })) |v| {
+        try ensure(a > 0 and b > 0);
+        // Held between the ends: inside them but for the last digits of a float.
+        if (clamp) {
+            const low = @min(a, b);
+            const high = @max(a, b);
+            try ensure(v.raw >= low - @divTrunc(low, 10_000_000_000) - 1);
+            try ensure(v.raw <= high +| @divTrunc(high, 10_000_000_000) +| 1);
+            driver.hit("log-invert");
+        }
+    } else |err| switch (err) {
+        error.NotPositive => try ensure(a <= 0 or b <= 0),
+        error.Overflow => try ensure(!clamp or @max(a, b) > std.math.maxInt(i128) / 2),
+        error.NotFinite => try ensure(false),
+    }
+    if (cs.logNice(.{ .raw = a }, .{ .raw = b })) |n| {
+        try ensure(a > 0 and b > 0);
+        try ensure(@min(n.lo.raw, n.hi.raw) <= @min(a, b) and @max(n.lo.raw, n.hi.raw) >= @max(a, b));
+        for ([_]i128{ n.lo.raw, n.hi.raw }) |end| {
+            var rest = end;
+            while (@rem(rest, 10) == 0) rest = @divExact(rest, 10);
+            try ensure(rest == 1);
+        }
+        driver.hit("log-nice");
+    } else |err| switch (err) {
+        error.NotPositive => try ensure(a <= 0 or b <= 0),
+        error.Overflow => try ensure(@max(a, b) > pow10(38)),
+    }
     const t = cs.logTicks(.{ .raw = a }, .{ .raw = b }, want) catch |err| {
         try ensure(err == error.NotPositive and (a <= 0 or b <= 0));
         return;

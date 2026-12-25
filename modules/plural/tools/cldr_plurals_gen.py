@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """CLDR plural rules and goldens for `plural`.
 
-    python3 -I cldr_plurals_gen.py <dir> --fetch    download CLDR 46 plurals.xml, ordinals.xml, pluralRanges.xml into <dir>
+    python3 -I cldr_plurals_gen.py <dir> --fetch    download CLDR 49 plurals.xml, ordinals.xml, pluralRanges.xml into <dir>
     python3 -I cldr_plurals_gen.py <dir> --table    write src/cldr_plurals.zig
     python3 -I cldr_plurals_gen.py <dir> --check    exit 1 when a committed file is stale
     python3 -I cldr_plurals_gen.py <dir> --samples  write src/testdata/cldr_samples.txt
@@ -25,7 +25,7 @@ from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src")
-RELEASE = "46"
+RELEASE = "49"
 URL = f"https://raw.githubusercontent.com/unicode-org/cldr/release-{RELEASE}/common/supplemental/"
 KINDS = (("cardinal", "plurals.xml"), ("ordinal", "ordinals.xml"))
 RANGES = "pluralRanges.xml"

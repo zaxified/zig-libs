@@ -93,7 +93,9 @@ once more.
   and everything else goes on. A static `payload` over the limit is refused by `addCron`. Only a failure of the store
   (or no memory) is `trouble`, which holds everything back and is tried again.
 - **Expression:** five fields or an alias (`jobqueue.Cron`), or `@every <duration>`: `90s`, `15m`, `1h30m` (units h, m,
-  s, whole numbers, in that order, at least 1 s). An `@every` entry is due one period after it was first registered and
+  s, whole numbers, in that order, at least 1 s). With `.seconds = true` the expression has six fields, seconds first
+  (`*/10 * * * * *`), as robfig/cron's `cron.Seconds`; the rules for a change of the clocks still go by the hour and
+  minute fields, and a skipped time runs once at the jump however many of its seconds match. An `@every` entry is due one period after it was first registered and
   then on that grid: a restart neither shifts nor repeats a run. It has no time zone, and the time its job takes is not
   added to the period (`.overlap = .skip` leaves out a run while the last one lives).
 - **Time zone:** `.utc` (default), `.{ .offset = 3600 }` (fixed, no daylight saving) or
@@ -178,7 +180,7 @@ another.
 
 - Catching a panic, ending a handler by force, handlers in other processes.
 - Several processes on one store: `jobqueue`'s leases live in memory.
-- Seconds in a cron expression, `CRON_TZ=` inside the text (the zone is a field); one rate over several types.
+- `CRON_TZ=` inside the text (the zone is a field); one rate over several types.
 - A web page, a command line, middleware (wrap the function), a rate per customer or other key (`ratelimit` in the handler and `job.snooze`).
 
 ## Verification

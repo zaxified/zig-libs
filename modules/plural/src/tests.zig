@@ -135,6 +135,7 @@ test "Babel's categories in every locale it has" {
         const r = plural.rules(locale);
         for ([_][]const u8{ "cardinal", "ordinal" }) |kind| {
             const letters = cols.next().?;
+            if (changedSinceBabel(locale, kind)) continue;
             var it = std.mem.tokenizeScalar(u8, numbers, ' ');
             for (letters) |letter| {
                 const n = it.next().?;
@@ -155,6 +156,45 @@ test "Babel's categories in every locale it has" {
         }
     }
     try testing.expect(compared > 300);
+}
+
+/// Babel 2.17 is older than CLDR 49: the languages whose rules changed in between,
+/// per kind. `cldr_samples.txt` and "the rules CLDR 49 changed" cover them.
+fn changedSinceBabel(locale: []const u8, kind: []const u8) bool {
+    const changed = if (std.mem.eql(u8, kind, "cardinal"))
+        [_][]const u8{ "gl", "vi", "cv", "ie", "kok", "sgs", "tg" }
+    else
+        [_][]const u8{ "af", "bg", "es", "scn", "cv", "ie", "kok" };
+    var it = std.mem.splitScalar(u8, locale, '_');
+    const language = it.first();
+    for (changed) |c| if (std.mem.eql(u8, c, language)) return true;
+    return false;
+}
+
+test "the rules CLDR 49 changed" {
+    // by hand from the rule text of release 49
+    const gl = plural.rules("gl").?;
+    try testing.expectEqual(.many, gl.cardinal(num("1000000")));
+    try testing.expectEqual(.many, gl.cardinal(num("1c6")));
+    try testing.expectEqual(.other, gl.cardinal(num("1000001")));
+    try testing.expectEqual(.one, gl.cardinal(num("1")));
+    const vi = plural.rules("vi").?;
+    try testing.expectEqual(.one, vi.cardinal(num("0")));
+    try testing.expectEqual(.one, vi.cardinal(num("0.5")));
+    try testing.expectEqual(.one, vi.cardinal(num("1.0")));
+    try testing.expectEqual(.other, vi.cardinal(num("2")));
+    try testing.expectEqual(.other, vi.selectRange(.one, .other));
+    const cases = .{
+        .{ "af", "1", Category.other },   .{ "af", "2", Category.few },     .{ "af", "19", Category.few },
+        .{ "af", "20", Category.other },  .{ "bg", "1", Category.one },     .{ "bg", "2", Category.two },
+        .{ "bg", "3", Category.few },     .{ "bg", "5", Category.other },   .{ "bg", "11", Category.other },
+        .{ "es", "1", Category.one },     .{ "es", "3", Category.one },     .{ "es", "13", Category.one },
+        .{ "es", "11", Category.other },  .{ "es", "2", Category.other },   .{ "scn", "85", Category.many },
+        .{ "scn", "899", Category.many }, .{ "scn", "90", Category.other },
+    };
+    inline for (cases) |c| try testing.expectEqual(c[2], plural.rules(c[0]).?.ordinal(num(c[1])));
+    for ([_][]const u8{ "cv", "ie", "kok", "kok_Latn", "sgs", "tg" }) |name|
+        try testing.expectEqualStrings(name, plural.rules(name).?.name());
 }
 
 test "Czech and English by hand" {
@@ -205,7 +245,7 @@ test "categories of a language" {
 
 test "ranges: Intl.PluralRules.selectRange in every locale it was asked" {
     // tools/plural_ranges_oracle.js; its locales are those whose rules and ranges
-    // CLDR 45 (Bun's ICU 75) and CLDR 46 agree on
+    // CLDR 45 (Bun's ICU 75) and CLDR 49 agree on
     var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/intl_ranges.txt"), '\n');
     try testing.expect(std.mem.startsWith(u8, lines.next().?, "# Intl.PluralRules.selectRange, ICU "));
     var compared: usize = 0;

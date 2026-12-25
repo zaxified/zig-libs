@@ -174,7 +174,7 @@ pub const Engine = struct {
                 .connections = n.max,
                 .idle = @as(u64, n.idle_ms) * std.time.ns_per_ms,
                 .limits = setup.limits,
-            }, App.nudge, a, setup.up, setup.up_ctx);
+            }, App.nudge, a, setup.sign, setup.sign_ctx);
         }
         // One socket for both families where the system has IPv6.
         e.listen(io, .{ .ip6 = .unspecified(0) }, false, o) catch |err| switch (err) {

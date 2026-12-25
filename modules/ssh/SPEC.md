@@ -275,6 +275,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   USERAUTH_SUCCESS (`userauth_done`), where `sshd` refuses a re-exchange; elsewhere `error.KexFailed`.
   OpenSSH (`packet.c`, 2026-12-25) logs the message and goes on waiting for the KEXINIT, queueing
   what it has to send; our exchange is synchronous, so waiting would block the call.
+  A re-exchange that ends in `KexFailed` kills the transport (`Transport.dead`): sending, receiving
+  (queued packets too) and `rekey` keep returning it, only `sendDisconnect` still writes. DISCONNECT
+  instead of the peer's KEXINIT is `PeerDisconnected`, not a packet to queue.
 - **Channel flow control is real, not decorative** (RFC 4254 §5.2). Each side tracks the peer's
   remaining window and its own; a sender never emits more than `min(peer window, peer maximum
   packet size, max_send_chunk)` in one packet and blocks for SSH_MSG_CHANNEL_WINDOW_ADJUST when the

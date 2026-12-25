@@ -251,7 +251,7 @@ Known limits a consumer relies on:
   `parseLocale` reads back every style of every locale on twelve dates (51 168 texts), Czech input as people type it
   (and refusals), and is total on 20 000 hostile texts; hand-derived tests pin the pattern writer's quoting, year padding and refused fields, the ISO and separator edges, the digit and year limits and the month/weekday ambiguity (br, co). `--check-table` regenerates the table in memory and fails when
   the file differs.
-- **Name oracle:** `tools/icu_names_oracle.sh` (container, ICU through PyICU) writes `src/testdata/icu_names_golden.txt`; the
+- **Name oracle:** `tools/icu_names_oracle.sh` (container, ICU 79.1 release binaries through PyICU 2.17) writes `src/testdata/icu_names_golden.txt`; the
   replay is `src/names_oracle_test.zig` (all 7435 rows agree; the four gaps it found are closed, § Backlog).
   With `--sets` it writes `src/testdata/icu_name_sets_golden.txt`: the names themselves (`DateFormatSymbols`, months and
   weekdays, both contexts, both widths, 82 languages, 656 sets), which `monthName` and `dayName` must equal. Neither the texts
@@ -267,7 +267,8 @@ Known limits a consumer relies on:
   `skipGlue` (text after an earlier split that starts with U+2009 has a later split right after it, with the same head
   and tail). The rest of the change since the last run is the generated table, doc comments and tests.
 - **CLDR 49 (2026-12-25).** Table, `babel_dates_golden.txt` and the two ICU name goldens (now ICU 79.1, PyICU 2.17,
-  `tools/icu_names_oracle.py` run directly against the ICU release binaries, not the container wrapper) regenerated; Babel 2.19.0. Checked against the CLDR 49
+  `tools/icu_names_oracle.py` run directly against the ICU release binaries; the container wrapper does the same
+  since later that day and reproduces them byte for byte) regenerated; Babel 2.19.0. Checked against the CLDR 49
   XML itself (`common/main` of `cldr-common-49.zip` plus `cldr-exemplars-delta-49.zip`, resolved by an own LDML reader, not
   Babel): all 576 changed values of the old locales equal the XML. 17 unchanged values differ, as before, because Babel
   takes `draft` or `alt="variant"` entries (la day names, pt and om_KE era names). Babel 2.19 reads two-digit years
@@ -356,9 +357,6 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 - **Re-run bench-datefmt against current jiff before the next card update** (jiff #803 to #806, titles read
   2026-12-25, speed up date arithmetic, ISO week conversion, RFC 2822 and civil parsing; the card's fastest row is
   1.18× jiff 0.2.38 on `fmt_imf`). Size S.
-- **`tools/icu_names_oracle.sh` still runs Debian's ICU 76.1** (CLDR 46). The goldens of 2026-12-25 come from
-  `icu_names_oracle.py` over the ICU 79.1 release binaries and PyICU 2.17, so the wrapper as it is would bring the old names back.
-  It needs an image with ICU 79. Size S.
 - ~~**No external oracle for month/weekday/era NAME parsing (review 2026-12-17).**~~ **Done 2026-12-21:** `tools/icu_names_oracle.sh`
   (labelled Debian container, python3-icu, ICU 76.1 `SimpleDateFormat.parse`; PostgreSQL's `to_date` was ruled out: it reads
   English names only and ignores `TM` on input) writes `src/testdata/icu_names_golden.txt` (7435 texts, 82 locales: month and

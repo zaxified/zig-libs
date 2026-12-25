@@ -158,6 +158,5 @@ No test bounds measured time from above.
 ## Backlog / deferred
 
 - **Leases across processes**, with a heartbeat: waits for `jobqueue`.
-- **Seconds in a cron expression.**
 - **A survey** against Sidekiq, Asynq, River and apalis (`SURVEY-PLAYBOOK.md`), the mutation run and the measured rate of
   jobs per second.

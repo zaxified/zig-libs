@@ -146,6 +146,7 @@ test {
     _ = @import("stackprobe3_test.zig");
     _ = @import("stackprobe4_test.zig");
     _ = @import("mldsa.zig");
+    _ = @import("ownstack.zig");
     _ = @import("mldsa_test.zig");
     _ = @import("wave2_test.zig");
     _ = @import("wipe_test.zig");

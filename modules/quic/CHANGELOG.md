@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED:** `quic.connection.Config.streams.say_blocked` (default true, as before): off, the connection does not
+  send DATA_BLOCKED and STREAM_DATA_BLOCKED. For tests of a receiver, which must not depend on them. `flow.zig` says what
+  the first windows of streams that nobody reads may sum up to: 7/8 of `max_data`.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for their run time: the no-panic frame sweep rotates the fill octet instead of taking the product (all in an optimized build and with `QUIC_FUZZ`), the path-shrink test keeps two of three sizes, the second receive-buffer pass runs 150 seeds.
 - **2026-12-25** — **ADDED:** `quic.Connection.keepAlive(on)`: while it is on, a silent peer is asked with a PING within a
   third of the idle timeout, whatever `Config.keep_alive_ms` says.

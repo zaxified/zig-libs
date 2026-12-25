@@ -10,6 +10,8 @@ const testkit = @import("testkit");
 const tlsserver = @import("tlsserver");
 const grpc = @import("root.zig");
 const findField = @import("call.zig").findField;
+const client_mod = @import("client.zig");
+const conn_mod = @import("conn.zig");
 
 const h2 = http.h2;
 const Io = std.Io;
@@ -55,6 +57,8 @@ const Action = union(enum) {
     hold,
     /// Head and one message, no end.
     begin,
+    /// OK at once, whatever is still to come; no RST_STREAM behind it.
+    early,
     /// OK and the messages after GOAWAY, which counts this stream in.
     last,
 };
@@ -71,6 +75,13 @@ const Fake = struct {
     /// Reads nothing after a request has begun, and lets the client send much.
     /// Never answers: the whole request can be in the read that brings its head.
     deaf: bool = false,
+    /// `deaf`, but it takes 32 KiB from the socket every 5 ms, unread.
+    drip: bool = false,
+    dripped: std.atomic.Value(usize) = .init(0),
+    /// Gives no credit for DATA of a stream.
+    stingy: bool = false,
+    /// DATA frames that said nothing.
+    empties: usize = 0,
     pings: std.atomic.Value(u32) = .init(0),
     mutex: Io.Mutex = .init,
     seen: std.ArrayList(Seen) = .empty,
@@ -186,7 +197,12 @@ const Fake = struct {
         while (true) {
             while (f.deaf and f.requests() != 0) {
                 if (f.stopping.load(.acquire)) return;
-                sleepMs(f.io(), 2);
+                sleepMs(f.io(), 5);
+                if (f.drip) {
+                    const some = (r.interface.peekGreedy(1) catch return).len;
+                    r.interface.toss(some);
+                    _ = f.dripped.fetchAdd(some, .acq_rel);
+                }
             }
             const got = r.interface.peekGreedy(1) catch break;
             f.lock();
@@ -232,10 +248,11 @@ const Fake = struct {
                 try f.act(s);
             },
             .data => |d| {
+                if (d.data.len == 0 and !d.end_stream) f.empties += 1;
                 try l.conn.sendWindowUpdate(&l.wire, 0, @intCast(@max(1, d.data.len)));
                 const s = f.find(l, d.stream_id) orelse return;
                 try s.body.appendSlice(gpa, d.data);
-                if (!d.end_stream and !s.done) try l.conn.sendWindowUpdate(&l.wire, d.stream_id, @intCast(@max(1, d.data.len)));
+                if (!f.stingy and !d.end_stream and !s.done) try l.conn.sendWindowUpdate(&l.wire, d.stream_id, @intCast(@max(1, d.data.len)));
                 if (d.end_stream) s.ended = true;
                 try f.act(s);
             },
@@ -271,6 +288,7 @@ const Fake = struct {
                 s.action = .hold;
                 return;
             },
+            .early => try l.conn.sendHeaders(w, s.sid, &(head ++ .{h2Field("grpc-status", "0")}), true),
             .fail => |fl| {
                 var num: [4]u8 = undefined;
                 const status = try std.mem.print(&num, "{d}", .{@backingInt(fl.status)});
@@ -308,11 +326,20 @@ const Fake = struct {
         f.flush(f.conns.items[s.link]);
     }
 
-    fn goaway(f: *Fake, link: usize, last: u31, code: h2.ErrorCode) void {
+    /// Credit for request `n`.
+    fn grant(f: *Fake, n: usize, octets: u31) void {
+        f.lock();
+        defer f.unlock();
+        const l = f.conns.items[f.seen.items[n].link];
+        l.conn.sendWindowUpdate(&l.wire, f.seen.items[n].sid, octets) catch {};
+        f.flush(l);
+    }
+
+    fn goaway(f: *Fake, link: usize, last: u31, code: h2.ErrorCode, debug: []const u8) void {
         f.lock();
         defer f.unlock();
         const l = f.conns.items[link];
-        h2.encodeGoaway(gpa, &l.wire, last, code, "") catch {};
+        h2.encodeGoaway(gpa, &l.wire, last, code, debug) catch {};
         f.flush(l);
     }
 
@@ -338,6 +365,25 @@ const Fake = struct {
 
     fn pinged(f: *Fake) bool {
         return f.pings.load(.acquire) >= 3;
+    }
+
+    fn firstEnded(f: *Fake) bool {
+        f.lock();
+        defer f.unlock();
+        return f.seen.items[0].ended;
+    }
+
+    /// Five octets of a prefix, five of a message.
+    fn firstHasTen(f: *Fake) bool {
+        f.lock();
+        defer f.unlock();
+        return f.seen.items.len != 0 and f.seen.items[0].body.items.len == 10;
+    }
+
+    fn noStreams(f: *Fake) bool {
+        f.lock();
+        defer f.unlock();
+        return f.conns.items[0].conn.streams.count() == 0;
     }
 
     fn firstClosed(f: *Fake) bool {
@@ -492,6 +538,7 @@ const Task = struct {
     options: grpc.ClientCallOptions = .{},
     failure: grpc.Failure = .{},
     future: Io.Future(anyerror!void) = undefined,
+    done: std.atomic.Value(bool) = .init(false),
 
     fn begin(t: *Task) !void {
         t.options.failure = &t.failure;
@@ -499,7 +546,12 @@ const Task = struct {
     }
 
     fn run(t: *Task) anyerror!void {
+        defer t.done.store(true, .release);
         return t.side.echo("task", t.options);
+    }
+
+    fn isDone(t: *Task) bool {
+        return t.done.load(.acquire);
     }
 
     fn end(t: *Task) anyerror!void {
@@ -605,7 +657,7 @@ test "client: GOAWAY sends new calls to a new connection and lets the old one fi
         var open = true;
         errdefer if (open) first.cancel() catch {};
         try eventually(s.io(), &f, Fake.sawOne);
-        f.goaway(0, 1, .no_error);
+        f.goaway(0, 1, .no_error, "");
         try eventually(s.io(), &s, leftReady);
         try s.echo("second", .{});
         try testing.expectEqual(2, f.accepted());
@@ -844,8 +896,9 @@ test "client: an address that left the list gets no new call, a running one ends
 /// A resolver by script.
 const Names = struct {
     address: grpc.Address = undefined,
-    asked: std.atomic.Value(u32) = .init(0),
-    fail: u32 = 0,
+    /// Times it knew the name.
+    given: std.atomic.Value(u32) = .init(0),
+    fails: std.atomic.Value(bool) = .init(false),
     blocks: bool = false,
 
     fn resolver(n: *Names) grpc.Resolver {
@@ -854,15 +907,15 @@ const Names = struct {
 
     fn resolve(ctx: ?*anyopaque, io: Io, arena: std.mem.Allocator, host: []const u8, port: u16) grpc.ResolveError![]const grpc.Address {
         const n: *Names = @ptrCast(@alignCast(ctx.?));
-        const nth = n.asked.fetchAdd(1, .acq_rel);
         if (n.blocks) while (true) try io.sleep(.fromSeconds(1000), .awake);
         std.debug.assert(std.mem.eql(u8, host, "echo.test") and port == 7);
-        if (nth < n.fail) return error.UnknownHostName;
+        if (n.fails.load(.acquire)) return error.UnknownHostName;
+        _ = n.given.fetchAdd(1, .acq_rel);
         return arena.dupe(grpc.Address, &.{n.address});
     }
 
-    fn askedThrice(n: *Names) bool {
-        return n.asked.load(.acquire) >= 3;
+    fn givenTwice(n: *Names) bool {
+        return n.given.load(.acquire) >= 2;
     }
 };
 
@@ -870,14 +923,16 @@ test "client: a name is resolved, again after a loss, and never replaces the aut
     var f: Fake = .{ .script = &.{.hang_up} };
     try f.start();
     defer f.stop();
-    var names: Names = .{ .address = f.address, .fail = 1 };
+    var names: Names = .{ .address = f.address, .fails = .init(true) };
     var s: Side = undefined;
     try s.start("dns:///echo.test:7", .{ .resolver = names.resolver(), .backoff = eager, .min_resolve_interval_ms = 0 });
     {
         errdefer s.stop() catch {};
+        // It fails until the call is over: the client asks again by itself.
         try expectFailure(.unavailable, "echo.test: UnknownHostName", &s, .{});
+        names.fails.store(false, .release);
         try expectFailure(.unavailable, "the connection was lost", &s, .{ .wait_for_ready = true });
-        try eventually(s.io(), &names, Names.askedThrice);
+        try eventually(s.io(), &names, Names.givenTwice);
         try s.echo("x", .{});
         for (f.seen.items) |*r| try testing.expectEqualStrings("echo.test:7", std.mem.sliceTo(&r.authority, 0));
     }
@@ -1164,21 +1219,24 @@ test "client: without a call there is no PING, unless it is permitted" {
 }
 
 test "client: a server that calls the PINGs too many gets half of them" {
-    var f: Fake = .{};
-    try f.start();
-    defer f.stop();
-    var s: Side = undefined;
-    try s.to(&.{f.address}, .{ .keepalive = .{ .time_ms = 15_000 } });
-    {
-        errdefer s.stop() catch {};
-        try s.echo("x", .{});
-        f.goaway(0, 1, .enhance_your_calm);
-        try eventually(s.io(), &s, leftReady);
-        try testing.expectEqual(30_000, s.client.keepalive_ms);
-        try s.echo("x", .{});
-        try testing.expectEqual(2, f.accepted());
+    // A8 wants both, the code and the words; the code alone is said of other things too.
+    for ([_][]const u8{ "too_many_pings", "", "too_many_headers" }, [_]u64{ 30_000, 15_000, 15_000 }) |debug, want| {
+        var f: Fake = .{};
+        try f.start();
+        defer f.stop();
+        var s: Side = undefined;
+        try s.to(&.{f.address}, .{ .keepalive = .{ .time_ms = 15_000 } });
+        {
+            errdefer s.stop() catch {};
+            try s.echo("x", .{});
+            f.goaway(0, 1, .enhance_your_calm, debug);
+            try eventually(s.io(), &s, leftReady);
+            try testing.expectEqual(want, s.client.keepalive_ms);
+            try s.echo("x", .{});
+            try testing.expectEqual(2, f.accepted());
+        }
+        try s.stop();
     }
-    try s.stop();
 }
 
 test "client: a server that takes nothing does not hold up the calls for ever" {
@@ -1201,6 +1259,454 @@ test "client: a server that takes nothing does not hold up the calls for ever" {
         try testing.expectError(error.Unavailable, call.finish());
         try testing.expect(std.mem.find(u8, call.statusMessage(), "took nothing") != null);
         try testing.expectError(error.Unavailable, other.finish());
+    }
+    try s.stop();
+}
+
+// ── calls beside others on one connection ───────────────────────────────────
+
+test "client: deadline and cancelation hold from the first octet of a connection on" {
+    // The connection is handed out before its own task reads for the first time.
+    client_mod.late_reader_ms = 150;
+    defer client_mod.late_reader_ms = 0;
+    var f: Fake = .{ .script = &.{ .hold, .hold, .hold } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        var late: Task = .{ .side = &s, .options = .{ .timeout = .fromMillis(30) } };
+        try late.begin();
+        const in_time = eventually(s.io(), &late, Task.isDone);
+        const err = if (in_time) |_| late.end() else |_| late.cancel();
+        try in_time;
+        try testing.expectError(error.DeadlineExceeded, err);
+    }
+    try s.stop();
+
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        var given_up: Task = .{ .side = &s };
+        var stays: Task = .{ .side = &s };
+        try given_up.begin();
+        try eventually(s.io(), &f, Fake.sawTwo);
+        try stays.begin();
+        var open = true;
+        errdefer if (open) stays.cancel() catch {};
+        for (0..patience_ms) |_| {
+            if (f.requests() == 3) break;
+            sleepMs(s.io(), 1);
+        }
+        try testing.expectError(error.Canceled, given_up.cancel());
+        f.answer(2, .ok);
+        open = false;
+        try stays.end();
+        try testing.expectEqual(2, f.accepted());
+    }
+    try s.stop();
+}
+
+test "client: while one call's message is stuck others keep their deadline, their cancelation and their answer" {
+    var f: Fake = .{ .deaf = true, .settings = .{ .initial_window_size = 1 << 30 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    // The clock over the writes is not what saves them.
+    try s.to(&.{f.address}, .{ .write_timeout_ms = 10 * patience_ms });
+    {
+        errdefer s.stop() catch {};
+        const much = try gpa.alloc(u8, 32 << 20);
+        defer gpa.free(much);
+        @memset(much, 'm');
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try eventually(s.io(), &f, Fake.sawOne);
+        // The server's reads stop with the request it has seen; this one it has
+        // not, but its answer comes.
+        var answered = try s.client.start("/s.S/M", .{});
+        defer answered.deinit();
+        var up = try s.io().concurrent(grpc.ClientCall.sendMessage, .{ &call, much, true });
+        defer up.cancel(s.io()) catch {};
+        errdefer s.client.close(0);
+        sleepMs(s.io(), 100); // until it is stuck; earlier is no failure
+
+        try expectFailure(.deadline_exceeded, "", &s, .{ .timeout = .fromMillis(50) });
+        var given_up: Task = .{ .side = &s };
+        try given_up.begin();
+        sleepMs(s.io(), 20);
+        try testing.expectError(error.Canceled, given_up.cancel());
+        {
+            f.lock();
+            defer f.unlock();
+            const l = f.conns.items[0];
+            try h2.encodeRstStream(gpa, &l.wire, answered.x.call.sid, .internal_error);
+            f.flush(l);
+        }
+        try testing.expectError(error.Internal, answered.finish());
+
+        // Nor is anybody held who closes the client.
+        s.client.close(0);
+        try testing.expectError(error.CallEnded, up.await(s.io()));
+        try testing.expectError(error.Cancelled, call.finish());
+    }
+    try s.stop();
+}
+
+test "client: a message to a slow server ends at the call's deadline, not when all of it is taken" {
+    var f: Fake = .{ .deaf = true, .drip = true, .settings = .{ .initial_window_size = 1 << 30 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        const much = try gpa.alloc(u8, 48 << 20);
+        defer gpa.free(much);
+        @memset(much, 'm');
+        var call = try s.client.start("/s.S/M", .{ .timeout = .fromMillis(100) });
+        defer call.deinit();
+        try testing.expectError(error.CallEnded, call.sendMessage(much, true));
+        // It says nothing of time: with the clock per write the server had to
+        // take all but what the sockets hold.
+        try testing.expect(f.dripped.load(.acquire) < much.len / 2);
+        try testing.expectError(error.DeadlineExceeded, call.finish());
+    }
+    try s.stop();
+}
+
+test "client: a send canceled in its message ends the call, in time and for good" {
+    // A part of the message is out. What followed would be read as its rest.
+    var f: Fake = .{ .script = &.{.hold}, .settings = .{ .initial_window_size = 10 }, .stingy = true };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{ .service_config = thrice });
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        var sending = try s.io().concurrent(grpc.ClientCall.sendMessage, .{ &call, "AAAAAAAAAAAA", false });
+        const there = eventually(s.io(), &f, Fake.firstHasTen);
+        try testing.expectError(error.Canceled, sending.cancel(s.io()));
+        try there;
+        f.grant(0, 1000);
+        try testing.expectError(error.CallEnded, call.sendMessage("BBBB", true));
+        try testing.expectError(error.CallEnded, call.closeSend());
+        try testing.expectError(error.Cancelled, call.finish());
+        try testing.expectEqual(grpc.Status.cancelled, call.status().?);
+        try eventually(s.io(), &f, Fake.firstReset);
+        try testing.expectEqualStrings("\x00\x00\x00\x00\x0cAAAAA", f.seen.items[0].body.items);
+        try testing.expectEqual(1, f.requests()); // and no other attempt has it
+    }
+    try s.stop();
+}
+
+test "client: a send canceled before anything of its message is out leaves the call alone" {
+    var f: Fake = .{ .script = &.{.hold}, .settings = .{ .initial_window_size = 10 }, .stingy = true };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        var first = try s.io().concurrent(grpc.ClientCall.sendMessage, .{ &call, "AAAAAAAAAAAA", false });
+        defer first.cancel(s.io()) catch {};
+        try eventually(s.io(), &f, Fake.firstHasTen);
+        var second = try s.io().concurrent(grpc.ClientCall.sendMessage, .{ &call, "BBBB", false });
+        sleepMs(s.io(), 20); // behind the first one; earlier is no failure
+        try testing.expectError(error.Canceled, second.cancel(s.io()));
+        f.grant(0, 1000);
+        try first.await(s.io());
+        try call.sendMessage("CC", true);
+        try eventually(s.io(), &f, Fake.firstEnded);
+        try testing.expectEqualStrings("\x00\x00\x00\x00\x0cAAAAAAAAAAAA\x00\x00\x00\x00\x02CC", f.seen.items[0].body.items);
+        f.answer(0, .early);
+        try call.finish();
+    }
+    try s.stop();
+}
+
+test "call: a send cut by a cancelation or the deadline ends the call" {
+    for ([_]bool{ false, true }) |canceled| {
+        var f: Fake = .{ .script = &.{ .early, .hold }, .settings = .{ .initial_window_size = 10 }, .stingy = true };
+        try f.start();
+        defer f.stop();
+        var s: Side = undefined;
+        try s.to(&.{f.address}, .{});
+        {
+            errdefer s.stop() catch {};
+            {
+                var first = try s.client.start("/s.S/M", .{});
+                defer first.deinit();
+                try first.finish();
+            }
+            const conn = s.client.conns.items[0];
+            var call = try conn.channel.start("/s.S/M", .{});
+            defer call.deinit();
+            if (!canceled) {
+                conn.sync.lock();
+                defer conn.sync.unlock();
+                conn.session.setDeadline(call.sid, .fromNow(s.io(), .{ .raw = .fromMilliseconds(50), .clock = .awake }));
+            }
+            var sending = try s.io().concurrent(grpc.Call.sendMessage, .{ &call, "AAAAAAAAAAAA", false });
+            if (canceled) {
+                try eventually(s.io(), &f, Fake.sawTwo);
+                sleepMs(s.io(), 20); // until the window is shut
+                try testing.expectError(error.Canceled, sending.cancel(s.io()));
+            } else try testing.expectError(error.Timeout, sending.await(s.io()));
+            f.grant(1, 1000);
+            try testing.expectError(error.SendClosed, call.sendMessage("BBBB", true));
+            try testing.expectError(error.SendClosed, call.closeSend());
+            const want: grpc.Status = if (canceled) .cancelled else .deadline_exceeded;
+            try testing.expectError(grpc.statusToError(want), call.readHead());
+            try testing.expectEqual(null, try call.receive());
+            try testing.expectError(grpc.statusToError(want), call.finish());
+            // The connection is as good as before.
+            try testing.expectEqual(0, s.client.conns.items[0].session.conn.streams.count());
+        }
+        try s.stop();
+    }
+}
+
+test "client: a response that ends before the request leaves no stream behind" {
+    // The limit is three; none of the five resets comes from the server.
+    var f: Fake = .{ .script = &@as([5]Action, @splat(.early)), .settings = .{ .max_concurrent_streams = 3 } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        for (0..5) |_| {
+            var call = try s.client.start("/s.S/M", .{ .timeout = .fromMillis(patience_ms) });
+            defer call.deinit();
+            try call.finish();
+        }
+        try eventually(s.io(), &f, Fake.noStreams);
+        try testing.expectEqual(1, f.accepted());
+    }
+    try s.stop();
+}
+
+test "client: the end of a request needs no window, also not one below zero" {
+    var f: Fake = .{ .script = &.{ .hold, .ok }, .settings = .{ .initial_window_size = 100 }, .stingy = true };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{});
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try call.sendMessage("01234", false);
+        try eventually(s.io(), &f, Fake.firstHasTen);
+        {
+            f.lock();
+            defer f.unlock();
+            const l = f.conns.items[0];
+            try h2.encodeSettings(gpa, &l.wire, .{ .initial_window_size = 0 });
+            f.flush(l);
+        }
+        // Behind the SETTINGS on the wire, so they are folded when it is back.
+        {
+            var next = try s.client.start("/s.S/M", .{});
+            defer next.deinit();
+            try next.closeSend();
+            try next.finish();
+        }
+        var ending = try s.io().concurrent(grpc.ClientCall.closeSend, .{&call});
+        const ended = eventually(s.io(), &f, Fake.firstEnded);
+        const err = if (ended) |_| ending.await(s.io()) else |_| ending.cancel(s.io());
+        try ended;
+        try err;
+        try testing.expectEqual(0, f.empties);
+        f.answer(0, .early);
+        try call.finish();
+    }
+    try s.stop();
+}
+
+test "client: the metadata of a failed attempt are not the call's" {
+    var f: Fake = .{ .script = &.{ .{ .fail = .{ .status = .unavailable } }, .hang_up } };
+    try f.start();
+    defer f.stop();
+    var s: Side = undefined;
+    try s.to(&.{f.address}, .{ .backoff = eager, .service_config = policy(.{ .max_attempts = 2, .initial_backoff_ms = 1, .max_backoff_ms = 1, .retryable = &.{.unavailable} }) });
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try testing.expectError(error.Unavailable, call.finish());
+        try testing.expectEqual(2, f.requests());
+        try testing.expectEqual(null, call.initialMetadata());
+        try testing.expectEqual(null, call.metadataValue("grpc-message"));
+        try testing.expect(std.mem.find(u8, call.statusMessage(), "connection was lost") != null);
+    }
+    try s.stop();
+    // Of an attempt the call gives up on they are.
+    var g: Fake = .{ .script = &.{.{ .fail = .{ .status = .aborted } }} };
+    try g.start();
+    defer g.stop();
+    try s.to(&.{g.address}, .{ .service_config = thrice });
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try testing.expectError(error.Aborted, call.finish());
+        try testing.expectEqualStrings("of the head", call.metadataValue("x-note").?);
+    }
+    try s.stop();
+}
+
+// ── addresses that change, and an Io or an allocator that gives nothing ─────
+
+test "client: new addresses are dialed at once, whatever became of the old ones" {
+    var f: Fake = .{};
+    try f.start();
+    defer f.stop();
+    // It takes connections, in the backlog, and never says a word.
+    var mute_io: Io.Threaded = .init(gpa, .{});
+    defer mute_io.deinit();
+    const any: grpc.Address = .{ .ip4 = .loopback(0) };
+    var mute = any.listen(mute_io.io(), .{}) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer mute.deinit(mute_io.io());
+
+    const Old = enum { refused, dialing, lost_by_us };
+    for ([_]grpc.Balancing{ .pick_first, .round_robin }) |balancing| for ([_]Old{ .refused, .dialing, .lost_by_us }) |old| {
+        var held: Fake = .{ .script = &.{.hold} };
+        try held.start();
+        defer held.stop();
+        const before: grpc.Address = switch (old) {
+            .refused => .{ .ip4 = .loopback(1) },
+            .dialing => mute.socket.address,
+            .lost_by_us => held.address,
+        };
+        var s: Side = undefined;
+        try s.to(&.{before}, .{ .balancing = balancing, .backoff = .{ .base_ms = 10 * patience_ms, .max_ms = 10 * patience_ms, .min_connect_timeout_ms = 10 * patience_ms } });
+        {
+            errdefer s.stop() catch {};
+            const options: grpc.ClientCallOptions = .{ .wait_for_ready = true, .timeout = .fromMillis(patience_ms) };
+            var running: Task = .{ .side = &s, .options = options };
+            if (old == .refused) try expectFailure(.unavailable, "ConnectionRefused", &s, .{});
+            try running.begin();
+            var open = true;
+            errdefer if (open) running.cancel() catch {};
+            if (old == .lost_by_us)
+                try eventually(s.io(), &held, Fake.sawOne)
+            else
+                sleepMs(s.io(), 20); // into the wait; earlier is no failure
+            try s.client.updateAddresses(&.{f.address});
+            if (old == .lost_by_us) {
+                try s.echo("new", options);
+                open = false;
+                try testing.expectError(error.Canceled, running.cancel());
+            } else {
+                open = false;
+                try running.end();
+            }
+        }
+        try s.stop();
+    };
+}
+
+test "client: an Io without a task to give is asked again, not without a pause" {
+    var few: Io.Threaded = .init(gpa, .{ .concurrent_limit = .nothing });
+    defer few.deinit();
+    var f: Fake = .{};
+    try f.start();
+    defer f.stop();
+    const Caller = struct {
+        fn run(c: *Client, ms: u32, err: *?anyerror) void {
+            var failure: grpc.Failure = .{};
+            defer failure.deinit(gpa);
+            var reply = c.unary(Text, Text, "/s.S/M", .{ .text = "x" }, .{ .wait_for_ready = true, .timeout = .fromMillis(ms), .failure = &failure }) catch |e| {
+                err.* = e;
+                return;
+            };
+            reply.deinit();
+        }
+    };
+    const c = try Client.init(gpa, few.io(), "test.invalid:1", .{ .addresses = &.{f.address}, .backoff = .{ .base_ms = 40, .max_ms = 40, .jitter = 0 } });
+    var errs: [2]?anyerror = @splat(null);
+    const began = conn_mod.nowMs(f.io());
+    {
+        var threads: [2]std.Thread = undefined;
+        for (&threads, &errs) |*t, *e| t.* = try std.Thread.spawn(.{}, Caller.run, .{ c, 200, e });
+        for (&threads) |*t| t.join();
+    }
+    for (errs) |e| try testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), e);
+    const tries = c.no_task_failures;
+    const room = @divTrunc(conn_mod.nowMs(f.io()) - began, 40) + 2; // the pauses are of 40 ms
+    // Once it has one, the call that waits gets its connection.
+    var err: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Caller.run, .{ c, patience_ms, &err });
+    sleepMs(f.io(), 60);
+    {
+        few.mutex.lockUncancelable(few.io());
+        defer few.mutex.unlock(few.io());
+        few.concurrent_limit = .unlimited;
+    }
+    thread.join();
+    c.deinit();
+    try testing.expect(tries >= 1 and tries <= room);
+    try testing.expectEqual(null, err);
+}
+
+/// Gives nothing while `fail` is set.
+const Tight = struct {
+    fail: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(t: *Tight) std.mem.Allocator {
+        return .{ .ptr = t, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn fails(ctx: *anyopaque) bool {
+        const t: *Tight = @ptrCast(@alignCast(ctx));
+        return t.fail.load(.acquire);
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return if (fails(ctx)) null else gpa.rawAlloc(n, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return !fails(ctx) and gpa.rawResize(m, a, n, ra);
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return if (fails(ctx)) null else gpa.rawRemap(m, a, n, ra);
+    }
+
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        gpa.rawFree(m, a, ra);
+    }
+};
+
+test "client: without memory between two attempts the call still ends with a status" {
+    var f: Fake = .{ .script = &.{.hold} };
+    try f.start();
+    defer f.stop();
+    var tight: Tight = .{};
+    var s: Side = undefined;
+    s.threaded = .init(gpa, .{});
+    s.client = try .init(tight.allocator(), s.threaded.io(), "test.invalid:1", .{ .addresses = &.{f.address}, .backoff = .{ .base_ms = 300 }, .service_config = thrice });
+    {
+        errdefer s.stop() catch {};
+        var call = try s.client.start("/s.S/M", .{});
+        defer call.deinit();
+        try eventually(s.io(), &f, Fake.sawOne);
+        tight.fail.store(true, .release);
+        while (call.x.arena.allocator().create(u8)) |_| {} else |_| {} // what it has left
+        f.answer(0, .hang_up);
+        const first = call.receive();
+        tight.fail.store(false, .release);
+        try testing.expectError(error.Unavailable, first);
+        try testing.expectEqual(grpc.Status.unavailable, call.status().?);
+        try testing.expectError(error.Unavailable, call.receive());
     }
     try s.stop();
 }

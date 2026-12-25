@@ -38,6 +38,9 @@ const px = chartscale.Band.initRound(months, left, right, 0.2, 0.1, 0.5);
 const log_y: chartscale.Log = .{ .lo = low, .hi = high, .from = bottom, .to = top };
 const marks = try chartscale.logTicks(low, high, 10);
 for (0..marks.count()) |i| line(log_y.pos(marks.at(@intCast(i))).?, marks.places(@intCast(i)));
+// Its ends on whole powers of ten, and a position back to a value.
+const decades = try chartscale.logNice(low, high);
+const u = try log_y.invert(mouse_y, .{ .clamp = true }); // 12 significant digits
 
 // Hours and minutes. Null: the range asks for days (`dateStep`).
 if (try chartscale.clockStep(start, end, 6, .minute)) |every| {

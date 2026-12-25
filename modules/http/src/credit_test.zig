@@ -7,7 +7,8 @@
 //!
 //! The client is a script that keeps to the windows. It runs where the server
 //! reads, on one task with it (or with its handlers as coroutines), so a run is
-//! a function of its script, and "nobody can go on" is seen, not timed.
+//! a function of its script, and "nobody can go on" is seen, not timed. All but the
+//! one with `Unread`, where a send that waits needs a thread of its own.
 
 const std = @import("std");
 const testing = std.testing;
@@ -34,6 +35,8 @@ const Call = struct {
     ends: bool = true,
     /// RST_STREAM instead, once no more than this is left.
     reset_at: ?usize = null,
+    /// Its `content-length`, if it tells one.
+    length: ?usize = null,
 
     id: u31 = 0,
     sent: usize = 0,
@@ -171,12 +174,15 @@ const Client = struct {
     fn openNext(c: *Client) !void {
         const call = &c.calls[c.opened];
         c.opened += 1;
-        call.id = try c.conn.startStream(&c.wire, &[_]hpack.Field{
+        var digits: [20]u8 = undefined;
+        const fields = [_]hpack.Field{
             .{ .name = ":method", .value = "POST" },
             .{ .name = ":scheme", .value = "http" },
             .{ .name = ":authority", .value = "t" },
             .{ .name = ":path", .value = call.path },
-        }, call.left == 0 and call.ends and call.reset_at == null);
+            .{ .name = "content-length", .value = try std.mem.print(&digits, "{d}", .{call.length orelse 0}) },
+        };
+        call.id = try c.conn.startStream(&c.wire, fields[0..if (call.length == null) 4 else 5], call.left == 0 and call.ends and call.reset_at == null);
         call.closed = call.left == 0 and call.ends and call.reset_at == null;
     }
 
@@ -521,6 +527,260 @@ test "credit: octets for a request that is answered, reset or refused come back,
     try testing.expectEqual(@as(h2.ErrorCode, .no_error), c.goaway orelse .no_error);
     try testing.expect(c.least > window / 3);
     try testing.expect(held.most < window);
+}
+
+/// A handler with something else to do than to read its body, until it is told to go.
+const Busy = struct {
+    co: *Coroutines,
+    /// 1: go.
+    gate: u32 = 0,
+
+    fn run(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
+        const b: *Busy = @ptrCast(@alignCast(req.context.?));
+        // Over the limit of the body: the read fails, and the handler goes on all the same.
+        if (std.mem.eql(u8, req.path, "/capped")) try testing.expectError(error.ReadFailed, req.reader().discardAll(window));
+        b.co.io().futexWaitUncancelable(u32, &b.gate, 0);
+    }
+
+    fn release(b: *Busy) void {
+        b.gate = 1;
+        b.co.io().futexWake(u32, &b.gate, 1);
+    }
+};
+
+test "credit: with max_unread, a request given up under a handler that does not read leaves the window to the others" {
+    const gpa = testing.allocator;
+    const buffer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(buffer);
+    const Way = enum { stays, reset, malformed, broken, capped };
+    const T = struct {
+        var way: Way = undefined;
+        var busy: *Busy = undefined;
+        /// Whether the client may send again while the handler still runs.
+        var open: bool = undefined;
+
+        fn act(c: *Client) anyerror!void {
+            // The connection waits for its handler before `ended` is looked at.
+            errdefer busy.release();
+            try c.take();
+            c.turn += 1;
+            const call = &c.calls[0];
+            switch (c.turn) {
+                1 => {
+                    try c.openNext();
+                    for (0..5) |_| _ = try c.sendOne(call);
+                    try testing.expectEqual(@as(i64, 0), c.conn.conn_send_window);
+                },
+                2 => switch (way) {
+                    // Something, or the client is at its end.
+                    .stays, .capped => try c.conn.sendPing(&c.wire, "is it so".*),
+                    .reset => try c.conn.sendRstStream(&c.wire, call.id, .cancel),
+                    // Shorter than declared.
+                    .malformed => try c.conn.sendData(&c.wire, call.id, "", true),
+                    // An error of this stream alone, found by the layer below: a WINDOW_UPDATE of 0.
+                    .broken => try c.wire.appendSlice(c.gpa, "\x00\x00\x04\x08\x00" ++ "\x00\x00\x00\x01" ++ "\x00\x00\x00\x00"),
+                },
+                // The clocks run after each batch of the client's.
+                3...6 => {
+                    try c.conn.sendPing(&c.wire, "is it so".*);
+                    try testing.io.sleep(.fromMilliseconds(3), .awake);
+                },
+                7 => {
+                    open = c.conn.conn_send_window > 0;
+                    busy.release();
+                    try c.conn.sendPing(&c.wire, "is it so".*);
+                },
+                else => {},
+            }
+        }
+    };
+    for ([_]struct { way: Way, clock: bool, open: bool }{
+        // Nothing ends it, as documented for `unread_timeout` 0.
+        .{ .way = .stays, .clock = false, .open = false },
+        .{ .way = .stays, .clock = true, .open = true },
+        // Given up: the others wait for no clock.
+        .{ .way = .reset, .clock = false, .open = true },
+        .{ .way = .malformed, .clock = false, .open = true },
+        .{ .way = .broken, .clock = false, .open = true },
+        // Its handler may still answer, so it is not given up: the clock runs.
+        .{ .way = .capped, .clock = false, .open = false },
+        .{ .way = .capped, .clock = true, .open = true },
+    }) |x| {
+        errdefer std.debug.print("{t}, clock {}: the window is open: {}\n", .{ x.way, x.clock, T.open });
+        T.open = false;
+        T.way = x.way;
+        var calls = [_]Call{.{ .path = if (x.way == .capped) "/capped" else "/", .left = window + 1, .ends = false, .length = window + 1 }};
+        var c: Client = undefined;
+        try c.init(gpa, &calls, buffer);
+        defer c.deinit();
+        c.act = T.act;
+        var co: Coroutines = undefined;
+        co.init(gpa);
+        defer co.deinit();
+        c.co = &co;
+        var busy: Busy = .{ .co = &co };
+        T.busy = &busy;
+        h2_server.serve(gpa, .{
+            .handler = Busy.run,
+            .context = &busy,
+            .stream_request = streams,
+            .max_body_bytes = if (x.way == .capped) 1000 else null,
+            .limits = .{ .max_unread = 0, .unread_timeout = if (x.clock) std.time.ns_per_ms else 0 },
+            .dispatcher = .{ .ctx = &co, .spawn = Coroutines.spawn, .io = co.io(), .max_concurrent_handlers = 4 },
+        }, &c.reader, &c.from_server.writer);
+        co.settle();
+        try testing.expectEqual(@as(?anyerror, error.EndOfStream), c.ended);
+        try testing.expectEqual(x.open, T.open);
+    }
+}
+
+/// A connection whose client reads the server's first frames, then nothing, and
+/// writes all the same.
+const Unread = struct {
+    const io = testing.io;
+    const downloads = 12;
+
+    m: std.Io.Mutex = .init,
+    to_server: std.ArrayList(u8) = .empty,
+    /// What it still reads: less than a part of an answer, so that the first send of
+    /// one waits, and all other handlers stage behind it.
+    room: std.atomic.Value(usize) = .init(4096),
+    cut: std.atomic.Value(bool) = .init(false),
+    in: Reader,
+    out: Writer,
+    answer: []const u8,
+    /// Handlers that are at their answer.
+    answering: std.atomic.Value(u32) = .init(0),
+    threads: [downloads + 1]std.Thread = undefined,
+    n: usize = 0,
+
+    fn nap() void {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn put(u: *Unread, octets: []const u8) Writer.Error!void {
+        const room = u.room.load(.monotonic);
+        u.room.store(room -| octets.len, .release);
+        if (octets.len <= room) return;
+        while (!u.cut.load(.acquire)) nap();
+        return error.WriteFailed;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const u: *Unread = @alignCast(@fieldParentPtr("out", w));
+        for (data[0 .. data.len - 1]) |d| try u.put(d);
+        for (0..splat) |_| try u.put(data[data.len - 1]);
+        return Writer.countSplat(data, splat);
+    }
+
+    fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const u: *Unread = @alignCast(@fieldParentPtr("in", r));
+        while (true) : (nap()) {
+            u.m.lockUncancelable(io);
+            defer u.m.unlock(io);
+            const there = limit.minInt(u.to_server.items.len);
+            if (there != 0) {
+                const n = try w.write(u.to_server.items[0..there]);
+                u.to_server.replaceRangeAssumeCapacity(0, n, "");
+                return n;
+            }
+            if (u.cut.load(.acquire)) return error.EndOfStream;
+        }
+    }
+
+    fn say(u: *Unread, wire: *std.ArrayList(u8)) !void {
+        u.m.lockUncancelable(io);
+        defer u.m.unlock(io);
+        try u.to_server.appendSlice(testing.allocator, wire.items);
+        wire.clearRetainingCapacity();
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: h2_server.Task) bool {
+        const u: *Unread = @ptrCast(@alignCast(ctx.?));
+        u.threads[u.n] = std.Thread.spawn(.{}, run, .{task}) catch return false;
+        u.n += 1;
+        return true;
+    }
+
+    fn run(task: h2_server.Task) void {
+        task.func(task.ctx);
+    }
+
+    fn large(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const u: *Unread = @ptrCast(@alignCast(req.context.?));
+        // All heads are out before the first send waits: a handler stages no more
+        // while its own is on the way.
+        try rw.writeAll("b");
+        try rw.flush();
+        _ = u.answering.fetchAdd(1, .release);
+        while (u.answering.load(.acquire) < downloads and !u.cut.load(.acquire)) nap();
+        try rw.writeAll(u.answer);
+    }
+
+    fn serve(u: *Unread) void {
+        h2_server.serveStream(std.heap.smp_allocator, &u.in, &u.out, null, .{
+            .handler = large,
+            .context = u,
+            .dispatcher = .{ .ctx = u, .spawn = spawn, .max_concurrent_handlers = 32 },
+        });
+    }
+
+    fn until(u: *Unread, comptime done: fn (*Unread) bool) !void {
+        const began = std.Io.Clock.awake.now(io);
+        while (!done(u)) : (nap()) {
+            if (began.durationTo(std.Io.Clock.awake.now(io)).toSeconds() >= 10) return error.Stuck;
+        }
+    }
+
+    fn stuck(u: *Unread) bool {
+        return u.room.load(.acquire) == 0 and u.answering.load(.acquire) == downloads;
+    }
+
+    fn heard(u: *Unread) bool {
+        u.m.lockUncancelable(io);
+        defer u.m.unlock(io);
+        return u.to_server.items.len == 0;
+    }
+};
+
+test "credit: a client that reads nothing of many large answers is still read" {
+    const gpa = testing.allocator;
+    const answer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(answer);
+    @memset(answer, 'b');
+    var buffer: [4096]u8 = undefined;
+    var u: Unread = .{
+        .in = .{ .vtable = &.{ .stream = Unread.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+        .out = .{ .vtable = &.{ .drain = Unread.drain }, .buffer = &.{} },
+        .answer = answer,
+    };
+    defer u.to_server.deinit(gpa);
+    var conn: h2.Connection = .init(gpa, .client, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try conn.sendPreface(&wire);
+    try conn.sendWindowUpdate(&wire, 0, 1 << 30);
+    const get = [_]hpack.Field{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "http" }, .{ .name = ":authority", .value = "t" }, .{ .name = ":path", .value = "/" } };
+    for (0..Unread.downloads) |_| _ = try conn.startStream(&wire, &get, true);
+    try u.say(&wire);
+
+    const serving = try std.Thread.spawn(.{}, Unread.serve, .{&u});
+    defer {
+        u.cut.store(true, .release);
+        serving.join();
+        for (u.threads[0..u.n]) |t| t.join();
+    }
+    // One send waits for the client, and behind it the other handlers stage what
+    // they may. Too short a while hides a defect, and fails nothing.
+    try u.until(Unread.stuck);
+    for (0..50) |_| Unread.nap();
+    const post = [_]hpack.Field{ .{ .name = ":method", .value = "POST" }, get[1], get[2], get[3] };
+    const up = try conn.startStream(&wire, &post, false);
+    const part: [60_000]u8 = @splat('u');
+    try conn.sendData(&wire, up, &part, true);
+    try u.say(&wire);
+    try u.until(Unread.heard);
 }
 
 test "credit: random requests: the window of the connection comes back once for every octet and is never shut" {

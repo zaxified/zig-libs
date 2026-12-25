@@ -7,14 +7,15 @@
 // Output: a `#` header naming the ICU version, then `locale<TAB>start<TAB>end<TAB>result`,
 // where start and end are numbers (up to two per cardinal category of the
 // locale) and result is the category of the range. The Zig test parses both ends
-// and compares `Rules.cardinalRange`. Locales whose rules or ranges differ between
-// CLDR 45 (the oracle's data) and CLDR 46 (ours) are left out.
+// and compares `Rules.cardinalRange`. Locales whose cardinal rules or ranges differ
+// between CLDR 45 (the oracle's data) and CLDR 49 (ours) are left out.
 const fs = require("fs");
 const src = fs.readFileSync(__dirname + "/../src/cldr_plurals.zig", "utf8");
 const names = [...src.matchAll(/\.name = "([^"]+)"/g)].map((m) => m[1]);
 // CLDR 45 -> 46 changed: scn (moved between rule sets and range sets), csw, lld (new rule
-// membership), blo and ksh (rules moved).
-const skip = new Set(["scn", "csw", "lld", "blo", "ksh"]);
+// membership), blo and ksh (rules moved). 46 -> 49: gl and vi (new cardinal categories),
+// and the new locales cv, ie, kok, kok_Latn, sgs, tg.
+const skip = new Set(["scn", "csw", "lld", "blo", "ksh", "gl", "vi", "cv", "ie", "kok", "kok_Latn", "sgs", "tg"]);
 const numbers = [];
 for (let i = 0; i <= 30; i++) numbers.push(i);
 numbers.push(100, 101, 102, 111, 112, 1000000, 0.5, 1.5, 2.5, 10.5);

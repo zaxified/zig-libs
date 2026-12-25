@@ -91,7 +91,7 @@ pub const Signature = struct {
     }
 };
 
-pub const InitError = error{
+pub const InitError = Allocator.Error || error{
     InvalidDomain,
     InvalidSelector,
     /// `identity` has no `@`, or its domain is not `domain` or below it.
@@ -141,13 +141,14 @@ pub const Signer = struct {
     cr: bool = false,
 
     pub fn init(gpa: Allocator, options: SignOptions) InitError!Signer {
-        var scratch: [32 * 1024]u8 = undefined;
-        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const domain_ascii = aLabels(fixed.allocator(), options.idna, options.domain) orelse return error.InvalidDomain;
-        if (aLabels(fixed.allocator(), options.idna, options.selector) == null) return error.InvalidSelector;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const domain_ascii = try aLabels(a, options.idna, options.domain) orelse return error.InvalidDomain;
+        if (try aLabels(a, options.idna, options.selector) == null) return error.InvalidSelector;
         if (options.identity) |identity| {
             const at = std.mem.findScalarLast(u8, identity, '@') orelse return error.InvalidIdentity;
-            const domain = aLabels(fixed.allocator(), options.idna, identity[at + 1 ..]) orelse return error.InvalidIdentity;
+            const domain = try aLabels(a, options.idna, identity[at + 1 ..]) orelse return error.InvalidIdentity;
             if (!tags.isSameOrSubdomain(domain, domain_ascii)) return error.InvalidIdentity;
         }
         for (options.copied_headers) |name| {
@@ -316,13 +317,16 @@ pub const Signer = struct {
 };
 
 /// The ASCII form of a name for `d=` and `s=`; null when it is none.
-fn aLabels(gpa: Allocator, idna: ?ToAscii, name: []const u8) ?[]const u8 {
+fn aLabels(gpa: Allocator, idna: ?ToAscii, name: []const u8) Allocator.Error!?[]const u8 {
     for (name) |c| {
         if (c >= 0x80) break;
     } else return if (tags.isDomainName(name)) name else null;
     const convert = idna orelse return null;
     if (!std.unicode.utf8ValidateSlice(name)) return null;
-    const ascii = convert(gpa, name) catch return null;
+    const ascii = convert(gpa, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDomain => return null,
+    };
     return if (tags.isDomainName(ascii)) ascii else null;
 }
 
