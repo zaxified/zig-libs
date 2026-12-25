@@ -345,6 +345,12 @@ ahead, the number that is left out, one of another space) and changes nothing.
   window limits the sender.
 - A probe timeout counts from the later of the last ack-eliciting packet and the last probe timeout *of its space*;
   the pseudo-code knows only the first and would fire again at once if the probe could not leave.
+- What asks for an ACK and is held back by the window or the pacer, with nothing of its space in flight, has a probe
+  timer from then on (`Recovery.heldBack`), and the probe goes past the window (§7.5). The pseudo-code has a timer only
+  for what is in flight. A server that answers 0-RTT fills the window with 1-RTT packets the client cannot read
+  before it has the whole ServerHello; if one of two Initial packets was lost, the window shrank and the other half
+  waited for a window that nothing could open again, until the handshake's time was over. With a post-quantum key share,
+  whose ServerHello takes two datagrams, 9 of 10,000 simulated towns ended so.
 - A client keeps a timer also with nothing but 0-RTT under way; the pseudo-code has none then, and a lost first
   flight could leave both sides waiting.
 - Numbers left out do not count as overtaking for the packet threshold.
@@ -633,6 +639,11 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   connection IDs and tokens, and a server flight of five datagrams. 10 010 seeds, 1.14 million datagrams, 31 s
   (ReleaseSafe): 2,503 with 0-RTT accepted, 840 rejected, every invariant of the rig after every event. The default test
   run has 12 seeds a profile.
+- **Losses, all of them:** a handshake with post-quantum key shares, so of two datagrams from each end, and more data at both ends than the first
+  window; each single datagram lost in turn, then each two neighbours, from either end; plain, with 0-RTT that the server answers before the
+  handshake is over, with a client certificate of three packets, and each of these with a Retry. 420 handshakes, over after 1.1 s at the latest, which is one probe
+  timeout of 999 ms and the way there and back. Without `Recovery.heldBack` it is red, and so are two tests of the step itself, one for each end: a
+  server whose client is silent sends no more than two datagrams for each probe timeout, each time after twice the wait, and three times what came in all.
 - **Attacks:** every script of `sim/scripts.zig` runs against a connection of either side; the bounds of the table one by
   one in `connection_unit_test.zig`. Each goes red when its bound is taken out (mutation, below).
 - **Against quic-go v0.60.0** over loopback UDP (`tools/interop.zig`, 18 cases, both roles): 3 MB each way, key updates of

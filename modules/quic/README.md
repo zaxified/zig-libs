@@ -221,7 +221,8 @@ switch (r.mayTransmit(now)) {
         try r.packetSent(gpa, now, .application, .{ .number = pn, .size = size, .ack_eliciting = true, .ecn = ecn, .record = id });
         // ... only now hand it to the socket.
     },
-    .congested, .paced => {},
+    // What waits in a space with nothing in flight has a probe timer from now on.
+    .congested, .paced => r.heldBack(now, .application),
 }
 // An ACK frame arrived. `handler` has onAcked, onLost and onDropped(space, packet, record).
 _ = try r.ackReceived(gpa, now, .application, &ack, &handler);
