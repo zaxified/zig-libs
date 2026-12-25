@@ -6,7 +6,7 @@
 
 **Scope:** parity — iw 6.17, mdlayher/wifi v0.10.0, rust-netlink/wl-nl80211 (surveyed 2026-11-07; every substantial feature of `iw` that has a request/reply wire shape, and every feature of the Go and Rust libraries that a client of the wire needs, is built or rejected with a reason, see "Compared with"; AP, P2P, TDLS, WoWLAN, CQM, key management and raw MLME are rejected there; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-05 (582/597, 15 eq) · src ada6c6c613b34b0a
+**Audit:** review 2026-10-04 · mutation 2026-12-25 (597/612, 15 eq) · src c2ac1431bc39ab41
 
 **Hardening:** fuzz 2026-11-07 (200,000-run budget per harness clean, NL80211_FUZZ; the wiphy corpus carries HT/VHT/HE, interface-combination and EXT_FEATURES seeds, REACH `capabilities`) · ct n/a — wifi netlink queries (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: dump/wiphy/reg ceilings → `TooManyEntries`/`TooManyMessages`, indexed channel lookup, DUMP_INTR and one-bad-record exits drain to DONE, EventSocket drops a malformed datagram; delta audit 29/29)
 
@@ -270,6 +270,7 @@ Every live test prints `SKIPPED: …` and passes when there is no radio, no
 cfg80211, or no privilege, so a run on a machine without Wi-Fi never fails.
 - **Delta mutation 2026-11-25:** 78 mutants over the changes since 2026-11-15; 76 killed, 2 unobservable (both need an injected `resolveMcastGroups`).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+- **Delta mutation 2026-12-25** (HE 6 GHz and EHT capability fields, the CONNECT timeout reason, radar and regulatory events): 15 mutants, 15 killed, two of them only after the tests compared the content of the EHT MCS and PPE fields.
 
 ## 2. Design invariants
 
