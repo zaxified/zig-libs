@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — on 15 inputs whose validity the RFC 3339 §5.6 / RFC 5322 §3.3 grammar decides, ours answers as the grammar on every one, while humantime 2.4.0 departs on 2 (accepts an empty fraction `37.Z`, refuses the lower-case `t`/`z` the RFC allows), jiff 0.2.38 on 4 (accepts a `+24:00` offset, a time without seconds, zone `UTC`; refuses a 10-digit fraction) and chrono 0.4.45 on 1 (refuses the trailing CFWS RFC 5322 allows); outside the count, the leap second `:60` the crates take as `:59` is refused by design (test `lead: RFC 3339 / RFC 5322 grammar …`; `tools/rust_fast_bench --probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-23 (1664/1785, 121 eq) · src 6441ef11edba4a8f
+**Audit:** review 2026-11-07 · mutation 2026-12-25 (1666/1789, 123 eq) · src 027d87f08b1cfef8
 
 **Hardening:** fuzz 2026-10-25 (400,000 runs clean, DATEFMT_FUZZ; reach on every label) · ct n/a — date formatting (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; `isoWeek`, `isoWeekday` and `diffInYears` total at the i32/i64 edges)
 
@@ -262,6 +262,10 @@ Known limits a consumer relies on:
   locales ICU 76.1 has (CLDR 46, as Babel 2.17): 4043 of 6952 sets equal before, 6882 after; the other 70 are in gaa, kab, lij,
   nds, oc, prg and szl, where Babel has names and ICU another form (probably CLDR's draft entries, which ICU leaves out; not checked in the XML).
 - **Source re-pin 2026-12-23 (no run, `4e38fffb9adf7272` → `6441ef11edba4a8f`):** the change under `src/` is the regenerated table and the choice of the name set in `dayName`; each of its four outcomes is compared with ICU, so no mutant was run. The counts and their date are unchanged.
+- **Delta mutation 2026-12-25 (U+2009 in `skipGlue`, `glueTrimmed`, `splitsAt`, `trimSeparatorsEnd`):** 4 mutants,
+  2 killed, 2 equivalent, 0 open. Equivalent: `trimSeparatorsEnd` (both readers of the head skip U+2009 themselves) and
+  `skipGlue` (text after an earlier split that starts with U+2009 has a later split right after it, with the same head
+  and tail). The rest of the change since the last run is the generated table, doc comments and tests.
 - **CLDR 49 (2026-12-25).** Table, `babel_dates_golden.txt` and the two ICU name goldens (now ICU 79.1, PyICU 2.17,
   `tools/icu_names_oracle.py` run directly against the ICU release binaries, not the container wrapper) regenerated; Babel 2.19.0. Checked against the CLDR 49
   XML itself (`common/main` of `cldr-common-49.zip` plus `cldr-exemplars-delta-49.zip`, resolved by an own LDML reader, not
