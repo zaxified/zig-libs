@@ -17,6 +17,8 @@ const Meta = control.Meta;
 const SockAddr = control.SockAddr;
 const Outgoing = control.Outgoing;
 const QueuedError = control.QueuedError;
+const Queued = control.Queued;
+const sof = control.sof;
 
 /// Most datagrams one `receive` returns and one system call carries.
 pub const batch_max = 64;
@@ -65,6 +67,18 @@ pub const Options = struct {
     /// - `receive` polls (see there), and returns at once while the queue holds
     ///   anything: take the errors, or it spins.
     recv_errors: bool = false,
+    /// Allow `Outgoing.tx_timestamp` (`SO_TIMESTAMPING`): when a marked
+    /// message left is queued for `takeQueued`. Only marked messages are
+    /// stamped, so only the sender decides how much is queued. While on,
+    /// `receive` polls and returns at once (empty) while the queue holds
+    /// anything, as with `recv_errors`; entries are charged to the receive
+    /// buffer: take them.
+    tx_timestamps: bool = false,
+    /// Report when the network card received each datagram
+    /// (`Meta.hardware_timestamp`). The card has to be told to stamp by
+    /// somebody with the privilege (`SIOCSHWTSTAMP`); without that nothing is
+    /// reported.
+    rx_hardware_timestamps: bool = false,
     /// `SO_RCVBUF` / `SO_SNDBUF`; the kernel doubles the value and caps it at
     /// `net.core.rmem_max` / `wmem_max`.
     recv_buffer: ?u31 = null,
@@ -156,6 +170,18 @@ pub const TakeErrorsError = error{
     Unexpected,
 };
 
+/// What `sendMany` and `trySendMany` did.
+pub const Sent = struct {
+    /// Messages that left whole, from the start of the slice.
+    count: usize,
+    /// Octets of `messages[count]` that left: whole segments of a message with
+    /// `segment_size`, else 0.
+    part: usize = 0,
+    /// Why `messages[count]` did not (all of it) leave; null when every message
+    /// considered did.
+    err: ?TrySendError = null,
+};
+
 /// One received message: with GRO it is a run of datagrams from one peer.
 pub const Datagram = struct {
     from: IpAddress,
@@ -231,6 +257,8 @@ pub const Socket = struct {
     own_wait: bool = false,
     /// `Options.recv_errors`.
     errors: bool = false,
+    /// `Options.tx_timestamps`.
+    stamps: bool = false,
     /// Test seam: the errno the next `report_faults` send calls answer, as a
     /// pending ICMP report does.
     report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
@@ -263,14 +291,17 @@ pub const Socket = struct {
         const errors = opts.syscalls and
             (getOption(socket.handle, linux.SOL.IP, linux.IP.RECVERR) == 1 or
                 getOption(socket.handle, linux.SOL.IPV6, linux.IPV6.RECVERR) == 1);
+        const stamps = opts.syscalls and
+            (getOption(socket.handle, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD) orelse 0) & sof.opt_id != 0;
         return .{
             .net = socket,
             .gso = opts.syscalls and hasSegment(socket.handle),
             .gro = opts.syscalls and getOption(socket.handle, linux.IPPROTO.UDP, linux.UDP.GRO) == 1,
             .drop_counter = opts.syscalls and getOption(socket.handle, linux.SOL.SOCKET, linux.SO.RXQ_OVFL) == 1,
             .syscalls = opts.syscalls,
-            .own_wait = errors or (opts.syscalls and needsOwnWait(socket.handle)),
+            .own_wait = errors or stamps or (opts.syscalls and needsOwnWait(socket.handle)),
             .errors = errors,
+            .stamps = stamps,
         };
     }
 
@@ -314,6 +345,12 @@ pub const Socket = struct {
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_PROBE);
         }
         if (opts.timestamps) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 1);
+        var stamping: u32 = 0;
+        // Reporting only: a message asks for its own stamp.
+        if (opts.tx_timestamps)
+            stamping |= sof.software | sof.raw_hardware | sof.opt_id | sof.opt_tsonly | sof.opt_tx_swhw;
+        if (opts.rx_hardware_timestamps) stamping |= sof.rx_hardware | sof.raw_hardware;
+        if (stamping != 0) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, stamping);
         if (opts.recv_errors) {
             try setOption(fd, linux.SOL.IP, linux.IP.RECVERR, 1);
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 1);
@@ -347,8 +384,9 @@ pub const Socket = struct {
             .drop_counter = drop_counter,
             .syscalls = true,
             // `std.Io.Threaded` has no name for an ICMP refusal.
-            .own_wait = opts.recv_errors,
+            .own_wait = opts.recv_errors or opts.tx_timestamps,
             .errors = opts.recv_errors,
+            .stamps = opts.tx_timestamps,
         };
     }
 
@@ -409,40 +447,72 @@ pub const Socket = struct {
     }
 
     /// Takes what the error queue holds, oldest first, into the start of `out`,
-    /// without waiting; empty when nothing is queued. Only `recv_errors` queues
-    /// anything. Call again while `out` comes back full.
+    /// without waiting; empty when nothing is queued: error reports
+    /// (`recv_errors`) and transmit timestamps (`tx_timestamps`). Call again
+    /// while `out` comes back full.
+    pub fn takeQueued(s: *const Socket, out: []Queued) TakeErrorsError![]Queued {
+        if (!s.syscalls) return error.OptionUnsupported;
+        var n: usize = 0;
+        // Bounded: an entry that is neither takes a turn and no slot.
+        var turns: usize = out.len +| 8;
+        while (n < out.len and turns != 0) : (turns -= 1) {
+            switch (try s.dequeue()) {
+                .empty => break,
+                .skipped => {},
+                .entry => |entry| {
+                    out[n] = entry;
+                    n += 1;
+                },
+            }
+        }
+        return out[0..n];
+    }
+
+    /// `takeQueued` for the errors alone: transmit timestamps met on the way
+    /// are DISCARDED. A socket with `tx_timestamps` uses `takeQueued`.
     pub fn takeErrors(s: *const Socket, out: []QueuedError) TakeErrorsError![]QueuedError {
         if (!s.syscalls) return error.OptionUnsupported;
         var n: usize = 0;
-        // Bounded: an entry that is no error (a transmit timestamp somebody
-        // else asked for) takes a turn and no slot.
-        var turns: usize = out.len +| 8;
+        var turns: usize = out.len +| batch_max;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            var name: SockAddr = undefined;
-            var ancillary: control.ReceiveControl align(linux.cmsg_align) = undefined;
-            var header: linux.msghdr = .{
-                .name = &name.any,
-                .namelen = @sizeOf(SockAddr),
-                .iov = undefined,
-                .iovlen = 0,
-                .control = &ancillary,
-                .controllen = ancillary.len,
-                .flags = 0,
-            };
-            const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => break,
-                .NOBUFS, .NOMEM => return error.SystemResources,
-                else => return error.Unexpected,
+            switch (try s.dequeue()) {
+                .empty => break,
+                .skipped => {},
+                .entry => |entry| switch (entry) {
+                    .report => |report| {
+                        out[n] = report;
+                        n += 1;
+                    },
+                    .sent => {},
+                },
             }
-            var queued = control.decodeError(ancillary[0..header.controllen]) orelse continue;
-            if (header.namelen != 0) queued.destination = name.get();
-            out[n] = queued;
-            n += 1;
         }
         return out[0..n];
+    }
+
+    fn dequeue(s: *const Socket) TakeErrorsError!union(enum) { empty, skipped, entry: Queued } {
+        var name: SockAddr = undefined;
+        var ancillary: control.ReceiveControl align(linux.cmsg_align) = undefined;
+        var header: linux.msghdr = .{
+            .name = &name.any,
+            .namelen = @sizeOf(SockAddr),
+            .iov = undefined,
+            .iovlen = 0,
+            .control = &ancillary,
+            .controllen = ancillary.len,
+            .flags = 0,
+        };
+        const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => return .skipped,
+            .AGAIN => return .empty,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        var entry = control.decodeQueued(ancillary[0..header.controllen]) orelse return .skipped;
+        if (entry == .report and header.namelen != 0) entry.report.destination = name.get();
+        return .{ .entry = entry };
     }
 
     /// Whether the error queue (or a pending socket error) wants attention.
@@ -487,7 +557,7 @@ pub const Socket = struct {
                 .NOMEM => return error.SystemResources,
                 else => return error.Unexpected,
             }
-            if (s.errors and fds[0].revents & linux.POLL.ERR != 0) {
+            if ((s.errors or s.stamps) and fds[0].revents & linux.POLL.ERR != 0) {
                 // The drain takes the pending socket error; what stays is
                 // the queue, which the caller has to empty.
                 const taken = try s.drain(batch, 0);
@@ -566,8 +636,7 @@ pub const Socket = struct {
     /// `sendmsg` with `encodeControl`, or wraps the socket with
     /// `.syscalls = false`.
     pub fn send(s: *Socket, io: Io, m: Outgoing) SendError!void {
-        // The kernel answers EINVAL, which `std.Io` takes for a bug.
-        if (m.to.getPort() == 0) return error.Rejected;
+        try s.admit(m);
         if (!s.syscalls) return s.sendThroughIo(io, m);
         var rest = m;
         while (true) {
@@ -591,7 +660,7 @@ pub const Socket = struct {
     /// partial send the count is returned, and the next call meets the cause if
     /// it is still there.
     pub fn trySend(s: *Socket, m: Outgoing) TrySendError!usize {
-        if (m.to.getPort() == 0) return error.Rejected;
+        try s.admit(m);
         if (!s.syscalls) return error.OptionUnsupported;
         const size: usize = m.segment_size;
         const segmented = size != 0 and m.data.len > size;
@@ -631,6 +700,149 @@ pub const Socket = struct {
         // MTU: EIO is the device, and every path carries 1232 octets.
         if (refused == .IO or (refused == .INVAL and size <= 1232)) s.gso = false;
         return sent + plain;
+    }
+
+    /// What no send path takes.
+    fn admit(s: *const Socket, m: Outgoing) error{Rejected}!void {
+        // The kernel answers EINVAL to port 0, which `std.Io` takes for a bug.
+        if (m.to.getPort() == 0) return error.Rejected;
+        // Nothing would be there to say it, or `receive` could not cope.
+        if (m.tx_timestamp != null and !s.stamps) return error.Rejected;
+    }
+
+    /// Sends `messages`, each to its own destination, with as few system calls
+    /// as they allow (`sendmmsg`, up to `batch_max` a call), waiting for room
+    /// as `send` does. It stops at the first message that fails: `Sent.err`
+    /// says why and concerns `messages[Sent.count]` alone, as an error of
+    /// `send` does. Drop that one and call again with `messages[count + 1..]`;
+    /// none after it has been tried. `error.Canceled` leaves what did not go.
+    pub fn sendMany(s: *Socket, io: Io, messages: []const Outgoing) Sent {
+        var done: usize = 0;
+        var part: usize = 0;
+        while (done < messages.len) {
+            if (!s.syscalls) {
+                s.send(io, messages[done]) catch |err| return .{ .count = done, .err = err };
+                done += 1;
+                continue;
+            }
+            var failed: TrySendError = undefined;
+            if (part == 0) {
+                const r = s.trySendMany(messages[done..]);
+                done += r.count;
+                part = r.part;
+                failed = r.err orelse continue;
+            } else {
+                // The rest of a message the buffer cut.
+                var rest = messages[done];
+                rest.data = rest.data[part..];
+                if (s.trySend(rest)) |n| {
+                    part += n;
+                    if (part == messages[done].data.len) {
+                        done += 1;
+                        part = 0;
+                    }
+                    continue;
+                } else |err| failed = err;
+            }
+            if (failed != error.WouldBlock) return .{ .count = done, .part = part, .err = failed };
+            s.waitWritable(io) catch |err| return .{ .count = done, .part = part, .err = err };
+        }
+        return .{ .count = done };
+    }
+
+    /// `sendMany` without waiting, and of at most `batch_max` messages: with
+    /// `err` null, `count` is `@min(messages.len, batch_max)`. A full send
+    /// buffer is `error.WouldBlock` in `err`: call again with what is left,
+    /// `messages[count].data[part..]` first.
+    pub fn trySendMany(s: *Socket, messages: []const Outgoing) Sent {
+        const all = messages[0..@min(messages.len, batch_max)];
+        if (all.len == 0) return .{ .count = 0 };
+        if (!s.syscalls) return .{ .count = 0, .err = error.OptionUnsupported };
+        var headers: [batch_max]linux.mmsghdr = undefined;
+        var names: [batch_max]SockAddr = undefined;
+        var vectors: [batch_max]std.posix.iovec = undefined;
+        var buffers: [batch_max]control.SendControl align(linux.cmsg_align) = undefined;
+        var done: usize = 0;
+        var retry: Retry = .{};
+        while (done < all.len) {
+            // The run from `done` on that goes as one `sendmmsg`.
+            var n: usize = 0;
+            var refused: ?TrySendError = null;
+            while (done + n < all.len and s.whole(all[done + n])) : (n += 1) {
+                const m = all[done + n];
+                s.admit(m) catch |err| {
+                    refused = err;
+                    break;
+                };
+                // A control buffer is a multiple of the alignment long.
+                const ancillary = control.encodeControl(@alignCast(&buffers[n]), m) catch |err| {
+                    refused = err;
+                    break;
+                };
+                const name_len = names[n].set(m.to.*);
+                vectors[n] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
+                headers[n] = .{ .len = 0, .hdr = .{
+                    .name = &names[n].any,
+                    .namelen = name_len,
+                    .iov = vectors[n..][0..1],
+                    .iovlen = 1,
+                    .control = if (ancillary.len == 0) null else @constCast(ancillary.ptr),
+                    .controllen = ancillary.len,
+                    .flags = 0,
+                } };
+            }
+            if (n != 0) {
+                const m = all[done];
+                const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
+                var rc: usize = 0;
+                var e: linux.E = undefined;
+                if (s.injectReport()) |fault| {
+                    e = fault;
+                } else if (s.injectAgain()) {
+                    e = .AGAIN;
+                } else if (s.injectGso(segmented)) |fault| {
+                    e = fault;
+                } else {
+                    rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+                    e = linux.errno(rc);
+                }
+                switch (e) {
+                    // `rc` of the `n` went. Why the next did not is not said
+                    // (`sendmmsg(2)`): it is first now and says it itself.
+                    .SUCCESS => {
+                        done += rc;
+                        retry = .{};
+                        continue;
+                    },
+                    .INTR => continue,
+                    else => {
+                        if (s.errors and retry.again(e)) continue;
+                        // GSO refused: `trySend` below falls back.
+                        if (!(segmented and (e == .INVAL or e == .IO or e == .MSGSIZE)))
+                            return .{ .count = done, .err = if (e == .AGAIN) error.WouldBlock else sendErrno(e) };
+                    },
+                }
+            } else if (refused) |err| return .{ .count = done, .err = err };
+            // One that has to be split.
+            const m = all[done];
+            var part: usize = 0;
+            while (part < m.data.len) {
+                var rest = m;
+                rest.data = m.data[part..];
+                part += s.trySend(rest) catch |err| return .{ .count = done, .part = part, .err = err };
+            }
+            done += 1;
+            retry = .{};
+        }
+        return .{ .count = done };
+    }
+
+    /// Whether `m` is one `sendmsg`: no segments, or segments GSO takes.
+    fn whole(s: *const Socket, m: Outgoing) bool {
+        const size: usize = m.segment_size;
+        if (size == 0 or m.data.len <= size) return true;
+        const per_call = @max(1, @min(segments_max, payload_max / size));
+        return s.gso and per_call > 1 and m.data.len <= per_call * size;
     }
 
     /// One `sendmsg`; the errno, never EINTR.
@@ -763,7 +975,7 @@ pub const Socket = struct {
                 .SUCCESS => if (rc != 0) {
                     // A queued error raises POLLERR whether or not there is
                     // room: do not spin on it.
-                    if (s.errors and fds[0].revents & linux.POLL.OUT == 0) try io.sleep(.fromMilliseconds(1), .awake);
+                    if ((s.errors or s.stamps) and fds[0].revents & linux.POLL.OUT == 0) try io.sleep(.fromMilliseconds(1), .awake);
                     return;
                 },
                 .INTR => {},

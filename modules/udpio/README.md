@@ -10,9 +10,12 @@ A UDP socket with what a datagram protocol (QUIC, DTLS, DNS, syslog) needs and
 - ECN read and written per datagram;
 - GSO (`UDP_SEGMENT`) on send, with a fallback to one message per segment, and
   GRO on receive;
-- batched receive (`recvmmsg`) and send (`sendmmsg`);
+- batched receive (`recvmmsg`) and send (`sendmmsg`), also to many
+  destinations in one call (`sendMany`);
 - "don't fragment, don't believe ICMP" (`IP_PMTUDISC_PROBE`), buffer sizes, the
   kernel's drop counter;
+- when a marked datagram left (`tx_timestamps`, `takeQueued`), and the network
+  card's receive time (`rx_hardware_timestamps`; not tested on hardware);
 - the kernel's receive time per datagram (`timestamps`) and the socket's error
   queue (`recv_errors`, `takeErrors`): ICMP and local errors with their
   destination, ICMP type and code and, for "too big", the MTU;
@@ -72,6 +75,13 @@ workers (`zig build run-example-udpio`).
   time, and the queue is charged to the receive buffer, so arriving datagrams are
   lost in time. ICMP can be forged by anybody who guesses the flow: treat a
   queued error as a hint.
+- **`sendMany`** takes a slice of `Outgoing` and stops at the first that
+  fails: `Sent.count` left, `Sent.err` is about the next one. Drop it and call
+  again with the rest.
+- **Transmit timestamps** are asked per message (`.tx_timestamp = .{ .id = n }`,
+  an id needs Linux 6.13; `.{}` gets the kernel's count) on a socket bound with
+  `tx_timestamps`, and read with `takeQueued`. A queued one makes `receive`
+  return empty at once until taken.
 - **Send errors are per datagram.** Port 0, a broadcast or multicast address as
   the source (`meta.local` is the address the request was sent to, so it may be
   one), an interface that is gone: drop the reply and go on.

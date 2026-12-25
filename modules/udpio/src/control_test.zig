@@ -273,3 +273,35 @@ test "decode: a timestamp needs both words and a sane fraction" {
         try testing.expectEqual(null, control.decodeControl(b[0..n]).timestamp);
     }
 }
+
+// No card here stamps: the hardware forms are pinned on literal octets.
+test "decode: hardware receive time, and a transmit timestamp of either source" {
+    var b: [control.receive_control_len]u8 = undefined;
+    var ts: [48]u8 = @splat(0);
+    std.mem.writeInt(i64, ts[32..40], 5, .native);
+    std.mem.writeInt(i64, ts[40..48], 9, .native);
+    var n = put(&b, 0, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, &ts);
+    try testing.expectEqual(@as(i96, 5_000_000_009), control.decodeControl(b[0..n]).hardware_timestamp.?.nanoseconds);
+    try testing.expectEqual(null, control.decodeControl(b[0..n]).timestamp);
+    try testing.expectEqual(null, control.decodeQueued(b[0..n]));
+
+    // `sock_extended_err`: ENOMSG, origin 4, `ee_info` 0 (sent), `ee_data` the id.
+    var ee: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, ee[0..4], @backingInt(linux.E.NOMSG), .native);
+    ee[4] = 4;
+    std.mem.writeInt(u32, ee[12..16], 77, .native);
+    n = put(&b, n, linux.SOL.IP, linux.IP.RECVERR, &ee);
+    const sent = control.decodeQueued(b[0..n]).?.sent;
+    try testing.expectEqual(@as(u32, 77), sent.id);
+    try testing.expectEqual(.hardware, sent.source);
+    try testing.expectEqual(@as(i96, 5_000_000_009), sent.time.nanoseconds);
+    try testing.expectEqual(null, control.decodeError(b[0..n]));
+    // Another moment than "sent" was not asked for, and no time is no stamp.
+    std.mem.writeInt(u32, ee[8..12], 1, .native);
+    n = put(&b, 0, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, &ts);
+    n = put(&b, n, linux.SOL.IP, linux.IP.RECVERR, &ee);
+    try testing.expectEqual(null, control.decodeQueued(b[0..n]));
+    std.mem.writeInt(u32, ee[8..12], 0, .native);
+    n = put(&b, 0, linux.SOL.IP, linux.IP.RECVERR, &ee);
+    try testing.expectEqual(null, control.decodeQueued(b[0..n]));
+}
