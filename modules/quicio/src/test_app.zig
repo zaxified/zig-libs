@@ -359,6 +359,18 @@ pub fn until(groups: []const *Group, ctx: anytype, comptime done: fn (@TypeOf(ct
     }
 }
 
+/// Until no worker has had a turn for a tenth of a second.
+pub fn quiet(g: *Group) !void {
+    var before: u64 = 0;
+    while (true) {
+        var turns: u64 = 0;
+        for (0..g.workers.len) |i| turns += g.stats(i).turns;
+        if (turns == before) return;
+        before = turns;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+}
+
 pub fn allOver(jobs: []Job) bool {
     for (jobs) |*j| switch (j.state.load(.acquire)) {
         .over, .wrong, .refused => {},

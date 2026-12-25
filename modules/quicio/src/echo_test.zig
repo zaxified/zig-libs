@@ -77,6 +77,8 @@ fn wakeOne(p: *Pair, callback: bool) !void {
             return x.state.load(.acquire) == .settled;
         }
     }.f);
+    // What is still under way would give it a turn too.
+    try app.quiet(&p.client);
     j.leave.store(true, .release);
     if (callback) @TypeOf(j.link).wakeOpaque(&j.link) else j.link.wake();
     try p.wait(@as([]Job, (&j)[0..1]), app.allOver);

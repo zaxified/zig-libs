@@ -129,6 +129,8 @@ test "stop with a grace: what goes on may end, nobody new comes, and the end is 
             return x.all() >= x.n;
         }
     };
+    // Nothing of the beginning is left that would give them a turn.
+    try app.quiet(&p.server);
     const before = (Turns{ .p = &p }).all();
     p.server.stop(.{ .grace_ns = 3600 * second });
     try testing.expect(p.server.draining());
@@ -544,11 +546,22 @@ test "a worker that may not wait any more closes its connections, also when its 
         }
         try testing.expectError(error.WaitRefused, p.server.wait());
         hold.go.store(true, .release);
+        // One of them cannot be reached, and the others hear of it.
+        try p.wait(@as([]Job, &jobs), struct {
+            fn f(x: []Job) bool {
+                var n: usize = 0;
+                for (x) |*j| n += @intFromBool(j.state.load(.acquire) == .over);
+                return n == x.len - 1;
+            }
+        }.f);
+        p.client.stop(.{});
         try p.wait(@as([]Job, &jobs), app.allOver);
-        for (&jobs) |*j| {
-            try testing.expectEqual(.peer, j.closed.?);
+        var told: usize = 0;
+        for (&jobs) |*j| if (j.closed.? == .peer) {
+            told += 1;
             try testing.expectEqual(@as(u62, 7), j.code);
-        }
+        };
+        try testing.expectEqual(jobs.len - 1, told);
     }
 }
 
@@ -558,7 +571,13 @@ const Fill = struct {
 
     fn f(t: *Group.Task, w: *Group.Worker) void {
         const x: *Fill = @fieldParentPtr("task", t);
-        w.e.blocked = x.full;
+        var n: usize = 0;
+        for (w.entries) |slot| if (slot) |entry| {
+            // To the one in the middle nothing can be sent: one more is behind it in every order.
+            if (n == 1) w.e.get(entry.h).?.path.remote = .{ .ip6 = .loopback(9) };
+            n += 1;
+            if (x.full) w.e.hold(entry.h);
+        };
     }
 };
 
@@ -586,7 +605,11 @@ const Spy = struct {
 
     fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
         const s: *Spy = @ptrCast(@alignCast(ctx));
-        if (std.mem.find(u8, m, app.pattern[600..632]) != null) _ = s.seen.fetchAdd(1, .monotonic);
+        // Whatever part of it a packet had, and a later one did not cover.
+        var at: usize = 0;
+        while (at < 10_000) : (at += 250) if (std.mem.find(u8, m, app.pattern[at..][0..32]) != null) {
+            _ = s.seen.fetchAdd(1, .monotonic);
+        };
         s.child.rawFree(m, a, ra);
     }
 };

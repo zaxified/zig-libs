@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const linux = std.os.linux;
 const quic = @import("quic");
 const root = @import("root.zig");
 const handover_test = @import("handover_test.zig");
@@ -403,6 +404,8 @@ test "what the group fills in for each worker, and the keys it is given" {
         var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true) };
         o.endpoint.worker = 5;
         o.endpoint.workers = 7;
+        o.recv_buffer = 8192;
+        o.send_buffer = 16384;
         if (given) o.endpoint.keys = .{ .token = &token, .reset = &reset };
         const before = std.Io.Clock.real.now(app.io).toSeconds();
         try app.make(&g, testing.allocator, apps[0..n], o);
@@ -411,6 +414,13 @@ test "what the group fills in for each worker, and the keys it is given" {
         for (g.workers, 0..) |*w, i| {
             const c = &w.cfg;
             try testing.expectEqual(i, w.index);
+            // The kernel doubles what it is asked for.
+            for ([_]u32{ linux.SO.RCVBUF, linux.SO.SNDBUF }, [_]u32{ 16384, 32768 }) |option, size| {
+                var got: u32 = 0;
+                var len: linux.socklen_t = 4;
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(w.socket.net.handle, linux.SOL.SOCKET, option, std.mem.asBytes(&got), &len)));
+                try testing.expectEqual(size, got);
+            }
             try testing.expectEqual(i, c.worker);
             try testing.expectEqual(n, c.workers);
             try testing.expect(before <= c.unix_at_zero and c.unix_at_zero <= after);

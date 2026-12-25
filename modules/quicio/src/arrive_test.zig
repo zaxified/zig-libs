@@ -15,6 +15,7 @@ const Peer = app.Peer;
 const Pair = app.Pair;
 const Job = app.Job;
 const io = app.io;
+const quiet = app.quiet;
 
 /// A task that runs in every turn of a worker, and has the most that arrived in one.
 const Ledger = struct {
@@ -169,15 +170,6 @@ fn settled(jobs: []Job) bool {
     return true;
 }
 
-/// Until the worker has had no turn for a tenth of a second.
-fn quiet(g: *Group) !void {
-    var before: u64 = 0;
-    while (g.stats(0).turns != before) {
-        before = g.stats(0).turns;
-        try io.sleep(.fromMilliseconds(100), .awake);
-    }
-}
-
 test "a share of each turn: connections that take long have it one by one" {
     var p: Pair = .{};
     try p.init(.{});
@@ -243,14 +235,41 @@ test "a full socket: who has a turn meanwhile has another when there is room, al
     }
 }
 
+/// `testing.io`, but a microsecond passes whenever somebody asks for the time, and never else.
+const Slowed = struct {
+    var vtable: Io.VTable = undefined;
+    var t: std.atomic.Value(u64) = .init(std.time.ns_per_s);
+
+    fn make() Io {
+        vtable = io.vtable.*;
+        vtable.now = now;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn now(ctx: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        if (clock != .awake) return io.vtable.now(ctx, clock);
+        return .{ .nanoseconds = t.fetchAdd(std.time.ns_per_us, .monotonic) };
+    }
+};
+
 test "a worker that is rung in every turn still looks at its socket" {
+    var peer: Peer = undefined;
+    try peer.init();
+    peer.restless = true;
     var p: Pair = .{};
     try p.init(.{});
     defer p.deinit();
-    p.apps[0].restless = true;
-    try p.start();
-    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 100_000 }};
-    try p.run(&jobs);
+    var g: Group = undefined;
+    // On a real clock a turn is interrupted sooner or later, takes its millisecond, and so looks again.
+    // The end must not wait for it.
+    try g.init(testing.allocator, Slowed.make(), (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true), .close_ns = 0 });
+    defer g.deinit();
+    try g.start();
+    try p.client.start();
+    var jobs = [_]Job{.{ .remote = g.address(), .octets = 1000 }};
+    try p.begin(&jobs);
+    try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
+    try testing.expectEqual(@as(u64, 1000), jobs[0].back);
 }
 
 test "receives that fail: tried again every 10 ms, a good one makes up for them, and after a hundred it is over" {

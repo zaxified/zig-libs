@@ -151,13 +151,14 @@ pub fn Group(comptime App: type) type {
                 e.worker = if (together) @intCast(i) else 0;
                 try w.init(gpa, &g.shared, g.workers, app, &setup);
                 made += 1;
-                if (!together or i != 0) continue;
+                if (!together) continue;
                 // Shared only from here on. A port that is shared when it is bound may be one that others of
                 // the same user share already, also if the kernel chose it, and one filter would steer
                 // for both.
                 const on: u32 = 1;
                 _ = linux.setsockopt(w.socket.net.handle, linux.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&on), 4);
-                // The others take it. If it could not be shared, their `bind` says so.
+                // The others take it, and for them this is done again and changes nothing. If it could not be
+                // shared, their `bind` says so.
                 setup.address = w.socket.address();
                 setup.socket.reuse_port = true;
             }
