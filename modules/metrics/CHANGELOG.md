@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE (opt-in, default output unchanged):** `ProcessCollector.cgroup_cpu` adds `process_cgroup_cpu_throttled_periods_total` and `process_cgroup_cpu_throttled_seconds_total` from the cgroup v2 `cpu.stat` of the process (`cgroup_root`, default `/sys/fs/cgroup`).
 - **2026-12-25** — **BEHAVIOURAL:** the OpenMetrics exposition omits `_sum` and `_count` for a histogram with a negative bucket bound (OpenMetrics 1.0 forbids them). The text format is unchanged.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the set that refuses a collector's sample given
   twice hashes label values under a secret key (`keyedhash`, a new dependency). A family's own

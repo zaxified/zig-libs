@@ -272,9 +272,6 @@ network policy) rather than gating the whole router with `.all`.
 
 - **Idle-series TTL on vectors.** client_golang has an opt-in expiry swept at scrape (commits of 2026-10-23, not in a
   release yet); here only explicit delete and reset. Label sets fed from traffic otherwise live until the cap. Size M.
-- **cgroup v2 CPU throttling in `ProcessCollector`** (VictoriaMetrics/metrics v1.45.0, `nr_throttled` and
-  `throttled_usec` from `cpu.stat`). The collector writes client_golang's `process_*` set exactly and reads only
-  `/proc`, so this needs an opt-in and a reader of the process's cgroup directory. Size S.
 - **OpenMetrics 2.0 exposition.** client_golang and client_python have it as experimental; wait for the final
   specification. Size M.
 - **A keyed family index: measured 2026-12-23, left out.** `Family.index` with a context that holds a per-family

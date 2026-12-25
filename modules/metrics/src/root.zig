@@ -1709,6 +1709,16 @@ pub const ProcessCollector = struct {
     ref: procnet.ProcRef = .self,
     /// Boot time (`/proc/stat` `btime`), read once by `register`.
     btime: u64 = 0,
+    /// Also report the CPU throttling of the process's cgroup (v2), from
+    /// `cpu.stat`: `process_cgroup_cpu_throttled_periods_total`
+    /// (`nr_throttled`) and `process_cgroup_cpu_throttled_seconds_total`
+    /// (`throttled_usec`; the name VictoriaMetrics/metrics uses), both as the
+    /// kernel counts them, for the whole cgroup. Not part of client_golang's
+    /// set, so off by default; set it before `register`. Without a cgroup v2
+    /// entry, or without the cpu controller, the two have no sample.
+    cgroup_cpu: bool = false,
+    /// Where cgroup v2 is mounted, read only with `cgroup_cpu`.
+    cgroup_root: []const u8 = "/sys/fs/cgroup",
 
     const base = [_]struct { []const u8, []const u8, Kind }{
         .{ "process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", .counter },
@@ -1721,6 +1731,14 @@ pub const ProcessCollector = struct {
         .{ "process_virtual_memory_bytes", "Virtual memory size in bytes.", .gauge },
         .{ "process_virtual_memory_max_bytes", "Maximum amount of virtual memory available in bytes.", .gauge },
     };
+    /// Registered after `base`, with `cgroup_cpu` only.
+    const cgroup = [_]struct { []const u8, []const u8, Kind }{
+        .{ "process_cgroup_cpu_throttled_periods_total", "Number of CPU enforcement periods in which the cgroup was throttled.", .counter },
+        .{ "process_cgroup_cpu_throttled_seconds_total", "Total time the cgroup was throttled in seconds.", .counter },
+    };
+    const all = base ++ cgroup;
+    const cg_periods = base.len;
+    const cg_seconds = base.len + 1;
     const cpu = 0;
     const max_fds = 1;
     const net_rx = 2;
@@ -1739,16 +1757,17 @@ pub const ProcessCollector = struct {
             defer st.deinit(pc.gpa);
             pc.btime = st.btime; // 0 when /proc/stat is unreadable: no start-time sample then
         } else |err| return err;
-        var bufs: [base.len][128]u8 = undefined;
-        var descs: [base.len]Desc = undefined;
-        for (base, &descs, &bufs) |b, *d, *buf| {
+        var bufs: [all.len][128]u8 = undefined;
+        var descs: [all.len]Desc = undefined;
+        const n: usize = if (pc.cgroup_cpu) all.len else base.len;
+        for (all[0..n], descs[0..n], bufs[0..n]) |b, *d, *buf| {
             const name = if (namespace.len == 0)
                 b[0]
             else
                 std.mem.print(buf, "{s}_{s}", .{ namespace, b[0] }) catch return error.InvalidName;
             d.* = .{ .name = name, .help = b[1], .kind = b[2] };
         }
-        return r.registerCollector(&descs, .{ .ctx = pc, .collect = collect });
+        return r.registerCollector(descs[0..n], .{ .ctx = pc, .collect = collect });
     }
 
     fn collect(ctx: ?*anyopaque, sink: *Sink) anyerror!void {
@@ -1775,8 +1794,111 @@ pub const ProcessCollector = struct {
             try sink.gauge(vsize, &.{}, @floatFromInt(s.vsize));
         }
         if (limits) |l| try sink.gauge(vsize_max, &.{}, if (l.maxAddressSpace()) |v| @floatFromInt(v) else unlimited);
+        if (pc.cgroup_cpu) try pc.collectCgroup(sink);
+    }
+
+    fn collectCgroup(pc: *ProcessCollector, sink: *Sink) Sink.Error!void {
+        var pb: [64]u8 = undefined;
+        const proc_path = pc.ref.path(&pb, "cgroup") orelse return;
+        var cg_buf: [8192]u8 = undefined;
+        const cg = procnet.readVirtualFileInto(pc.io, proc_path, &cg_buf) orelse return;
+        const rel = cgroupV2Path(cg) orelse return;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const stat_path = std.mem.print(&path_buf, "{s}{s}/cpu.stat", .{ pc.cgroup_root, rel }) catch return;
+        var stat_buf: [4096]u8 = undefined;
+        const stat = parseCpuStat(procnet.readVirtualFileInto(pc.io, stat_path, &stat_buf) orelse return);
+        if (stat.nr_throttled) |v| try sink.counter(cg_periods, &.{}, @floatFromInt(v));
+        if (stat.throttled_usec) |v| try sink.counter(cg_seconds, &.{}, @as(f64, @floatFromInt(v)) / 1e6);
     }
 };
+
+/// The path of the cgroup v2 entry (`0::<path>`) of a `/proc/<pid>/cgroup`
+/// file, without a trailing `/`. Null when there is none, or when it leads
+/// out of the mount (`/..`, what a process outside the reader's cgroup
+/// namespace is shown).
+fn cgroupV2Path(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "0::/")) continue;
+        const path = std.mem.trimEnd(u8, line[3..], "/");
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
+        return path;
+    }
+    return null;
+}
+
+const CpuStat = struct { nr_throttled: ?u64 = null, throttled_usec: ?u64 = null };
+
+/// The two throttling fields of a cgroup v2 `cpu.stat`; a missing or
+/// unreadable one stays null.
+fn parseCpuStat(text: []const u8) CpuStat {
+    var out: CpuStat = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const space = std.mem.findScalar(u8, line, ' ') orelse continue;
+        const value = std.fmt.parseInt(u64, line[space + 1 ..], 10) catch continue;
+        const key = line[0..space];
+        if (std.mem.eql(u8, key, "nr_throttled")) out.nr_throttled = value;
+        if (std.mem.eql(u8, key, "throttled_usec")) out.throttled_usec = value;
+    }
+    return out;
+}
+
+test "cgroupV2Path: the 0:: line, the root group, and paths leading out of the mount" {
+    try testing.expectEqualStrings("/a/b.scope", cgroupV2Path("12:cpu:/x\n0::/a/b.scope\n").?);
+    try testing.expectEqualStrings("", cgroupV2Path("0::/\n").?);
+    try testing.expectEqualStrings("/a..b", cgroupV2Path("0::/a..b").?);
+    try testing.expect(cgroupV2Path("3:cpu,cpuacct:/a\n") == null);
+    try testing.expect(cgroupV2Path("0::/../../x\n") == null);
+    try testing.expect(cgroupV2Path("0::/a/..\n") == null);
+    try testing.expect(cgroupV2Path("") == null);
+}
+
+test "parseCpuStat: the kernel's file, a group without the cpu controller, damage" {
+    const full = parseCpuStat("usage_usec 9\nnr_periods 7\nnr_throttled 3\nthrottled_usec 2500000\nnr_bursts 0\n");
+    try testing.expectEqual(@as(?u64, 3), full.nr_throttled);
+    try testing.expectEqual(@as(?u64, 2500000), full.throttled_usec);
+    const bare = parseCpuStat("usage_usec 9\nuser_usec 4\nsystem_usec 5\n");
+    try testing.expect(bare.nr_throttled == null and bare.throttled_usec == null);
+    const bad = parseCpuStat("nr_throttled\nnr_throttled x\nthrottled_usec -1\n");
+    try testing.expect(bad.nr_throttled == null and bad.throttled_usec == null);
+}
+
+test "ProcessCollector cgroup_cpu: throttling samples from the group's cpu.stat, only when asked for" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var cg_buf: [8192]u8 = undefined;
+    const cg = procnet.readVirtualFileInto(io, "/proc/self/cgroup", &cg_buf) orelse return error.SkipZigTest;
+    const rel = cgroupV2Path(cg) orelse return error.SkipZigTest;
+
+    // A tree of our own in place of /sys/fs/cgroup, with known numbers.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sub = try std.mem.print(&dir_buf, "root{s}", .{rel});
+    try tmp.dir.createDirPath(io, sub);
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.mem.print(&file_buf, "{s}/cpu.stat", .{sub});
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "nr_periods 7\nnr_throttled 3\nthrottled_usec 2500000\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.mem.print(&root_buf, ".zig-cache/tmp/{s}/root", .{tmp.sub_path});
+
+    for ([_]bool{ true, false }) |on| {
+        var pc: ProcessCollector = .{ .gpa = gpa, .io = io, .cgroup_cpu = on, .cgroup_root = root };
+        var reg = Registry.init(gpa);
+        defer reg.deinit();
+        try pc.register(&reg, "app");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try reg.writeText(&aw.writer);
+        const got = aw.written();
+        try testing.expectEqual(on, std.mem.find(u8, got, "# TYPE app_process_cgroup_cpu_throttled_periods_total counter\napp_process_cgroup_cpu_throttled_periods_total 3\n") != null);
+        try testing.expectEqual(on, std.mem.find(u8, got, "# TYPE app_process_cgroup_cpu_throttled_seconds_total counter\napp_process_cgroup_cpu_throttled_seconds_total 2.5\n") != null);
+        try testing.expectEqual(on, std.mem.find(u8, got, "cgroup") != null);
+        try testing.expect(std.mem.find(u8, got, "app_process_cpu_seconds_total ") != null);
+    }
+}
 
 /// A handle to one registered family, for the request path: `with` finds
 /// (or creates) the series for a label-value tuple with one hash lookup
