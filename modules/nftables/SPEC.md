@@ -293,10 +293,6 @@ Capture-derived facts recorded as tests rather than byte goldens: the set dataty
 ## Backlog / deferred
 
 - *BOUNCED (hardware):* **Non-x86 goldens** (wait: hardware). The captures are little-endian; every golden test skips on a big-endian host (netlink's host-endian header fields would differ). The wire layer itself is endian-explicit and would need a big-endian capture to be pinned; no big-endian machine is available here.
-- **Statements on a JSON set or map declaration** (`"stmt"`, e.g. a per-element counter): the native
-  path has them, the JSON `Set`/`Map` does not. Check against `nft -c -j`. Ref: nftables-rs
-  `045887373`. Size S.
-
 ## Anchoring
 
 **Anchor grade:** class A · oracle EXTERNAL
