@@ -315,10 +315,10 @@ pub const Client = struct {
         const looked_up = r.pin().len == 0;
         const at_most: alt_svc.Why = switch (what) {
             .up => |address| blk: {
-                if (looked_up) if (address) |a| c.history.worked(r.key, a);
+                if (looked_up) if (address) |a| c.history.worked(r.key, a, c.now());
                 break :blk .late;
             },
-            .unreached => |a| return if (looked_up) c.history.failed(r.key, a),
+            .useless => |a| return if (looked_up) c.history.failed(r.key, a),
             .answered => .failed,
         };
         if (!looked_up) return c.known.worksAt(r.name(), r.name_port, r.pin(), at_most);
@@ -527,6 +527,7 @@ const Trip = struct {
                 _ = c.repeated.fetchAdd(1, .monotonic);
                 continue;
             }
+            if (x.status == 421 and x.route.pin().len == 0) c.history.forget(x.route.key);
             if (x.status == 421 and c.options.mode == .discover) {
                 // RFC 7838 section 6: whoever is there does not speak for this origin, though the origin's next answer
                 // may well name him again.
@@ -776,12 +777,14 @@ const Trip = struct {
                 x.release();
                 var found: [exchange.max_addresses]exchange.Address = undefined;
                 const n = t.lookup(x.route.host(), x.route.port, &found, exchange.earlier(connect_by, t.total));
-                if (n) |count| {
-                    if (t.req.addresses.len == 0) c.history.arrange(x.route.key, found[0..count]);
-                } else |_| {}
+                const trial = if (n) |count|
+                    t.req.addresses.len == 0 and c.history.arrange(x.route.key, found[0..count], c.now())
+                else |_|
+                    false;
                 x.acquire();
                 if (n) |count| {
                     x.address_count = count;
+                    x.trial = trial;
                     @memcpy(x.addresses[0..count], found[0..count]);
                     x.lookup_error = null;
                 } else |err| {

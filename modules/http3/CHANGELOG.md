@@ -19,12 +19,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   a second lookup of the addresses. A place it names need not have the name of a host (`_8443._https.a.example`). Off by default, and
   then nothing changes. New: `client.Options.HttpsRecords`,
   `client.HttpsAnswer`. `dns` is a dependency of the tests alone.
-- **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn, the address that answered last in front** (RFC 8305). The addresses of a name
-  are sorted by RFC 6724 and tried with the families taking turns, where they were tried as the lookup gave them, all of one family
-  first; the attempts that lost are closed as soon as one address is up, where they went on until their time was over; and the addresses
-  not tried yet are tried also when the request has gone over TCP meanwhile, unless another request needs their place at the limit of
-  connections. A server that has an IPv6 address and does not answer there is reached 250 ms later than before the first time, and at once
-  from then on, with early data where that is on. New dependency: `netaddr`.
+- **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn, for ten minutes the address that answered last in front** (RFC 8305, RFC 6555
+  section 4.2). The addresses of a name are sorted by RFC 6724 and tried with the families taking turns, where they were tried as the
+  lookup gave them, all of one family first; the attempts that lost are closed as soon as one address is up, where they went on until
+  their time was over; and the addresses not tried yet are tried also when the request has gone over TCP meanwhile, unless another
+  request needs their place at the limit of connections. A server that has an IPv6 address and does not answer there is reached 250 ms
+  later than before once in ten minutes, and at once in between, with early data where that is on. New dependency: `netaddr`.
 - **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request that was canceled, or whose time was over, before
   the thread of the connections had seen it kept every later request to the same origin from getting a connection, until the
   client's end. Also: an alternative that answered 421 is left alone for `broken_ms`, where the origin's next answer over

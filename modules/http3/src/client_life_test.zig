@@ -49,6 +49,14 @@ const Pair = struct {
         p.script.deinit();
     }
 
+    /// Places of which an address goes first.
+    fn remembered(p: *Pair) usize {
+        const m = &p.h3.history;
+        m.lock.lockUncancelable(io);
+        defer m.lock.unlock(io);
+        return m.used;
+    }
+
     fn url(p: *Pair) []const u8 {
         return ch.urlOf(&p.buf, p.script.port(), "/");
     }
@@ -759,15 +767,53 @@ test "a name whose first address is dead: the next connection begins with the on
         }
     };
     Own.tls = &t.tls;
-    var r: Rig = undefined;
-    try r.initOver(io, early_bird, .{}, Own.f);
-    defer r.deinit();
-    try r.expect("/early", "false");
-    for (1..4) |n| {
-        try r.quiet();
-        try r.expect("/early", "true");
-        try testing.expectEqual(n, r.h3.stats().resumed);
-        try testing.expectEqual(n, r.h3.stats().early);
+    for ([_]bool{ false, true }) |over| {
+        errdefer std.debug.print("time over: {}\n", .{over});
+        var r: Rig = undefined;
+        try r.initOver(io, early_bird, .{}, Own.f);
+        defer r.deinit();
+        // Then the dead one is tried first each time, but the ticket is not for it.
+        if (over) r.h3.history.term_ns = 0;
+        try r.expect("/early", "false");
+        for (1..4) |n| {
+            try r.quiet();
+            try r.expect("/early", "true");
+            try testing.expectEqual(n, r.h3.stats().resumed);
+            try testing.expectEqual(n, r.h3.stats().early);
+        }
+    }
+}
+
+test "an address where a connection comes up and is of no use does not go first again" {
+    const On = struct {
+        fn busy(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "503", "later");
+        }
+        fn stranger(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "421", "not me");
+        }
+        fn close(p: *Script.Peer, _: transport.StreamId, _: u32) void {
+            p.h3.close(&p.carrier, code.no_error);
+        }
+    };
+    // That it answers is all that counts: a 503 may be the same everywhere.
+    const Case = struct { on: @FieldType(Script, "on"), stays: bool = false, spoiled: bool = false };
+    for ([_]Case{ .{ .on = On.busy, .stays = true }, .{ .on = On.stranger }, .{ .on = On.close }, .{ .on = On.busy, .spoiled = true } }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var p: Pair = undefined;
+        try p.init(case.on, ch.plain, .{});
+        defer p.deinit();
+        if (case.spoiled) p.script.spoil(std.math.maxInt(u32), .goaway);
+        if (p.http.request(.get, p.url(), .{})) |answer| {
+            var res = answer;
+            res.deinit();
+        } else |_| {}
+        try testing.expectEqual(@as(u64, if (case.spoiled) 3 else 1), p.h3.stats().connections_opened);
+        if (case.stays) try testing.expectEqual(1, p.remembered()) else try h.wait(&p, struct {
+            fn f(x: *Pair) bool {
+                return x.remembered() == 0;
+            }
+        }.f);
     }
 }
 
@@ -845,20 +891,12 @@ test "an early request to a server that is no more fails when its connection doe
     }
     // There is a ticket, and it is good for early data.
     try testing.expectEqual(1, p.h3.stats().early);
-    const remembered = struct {
-        fn f(x: *Pair) u32 {
-            const m = &x.h3.history;
-            m.lock.lockUncancelable(io);
-            defer m.lock.unlock(io);
-            return @intCast(m.used);
-        }
-    }.f;
-    try testing.expectEqual(1, remembered(&p));
+    try testing.expectEqual(1, p.remembered());
     p.script.frozen.store(true, .release);
     try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
     try testing.expectEqual(0, p.h3.stats().waiting);
     // Nor does the next connection begin there.
-    try testing.expectEqual(0, remembered(&p));
+    try testing.expectEqual(0, p.remembered());
 }
 
 test "what cannot be is refused at the start, and http3_only has no other way" {
