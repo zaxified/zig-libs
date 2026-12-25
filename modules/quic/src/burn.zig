@@ -31,7 +31,9 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 }
 
 /// Copying a secret and calling into `quic-crypto`, which burns its own depth: once per level and
-/// per key update. Margin, not a measured depth.
+/// per key update. Margin, not a measured depth: in x86_64 ReleaseFast the stack probe stays green
+/// without this one and without `mask_burn` (2026-12-25), since the frames here hold pointers only
+/// and `quic-crypto` clears what is below. Without its clearings the probe is red.
 pub const secret_burn = 1024;
 
 /// One header-protection mask, computed and applied: per packet, so tight.

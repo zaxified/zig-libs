@@ -1157,6 +1157,8 @@ fn reduceWide(m: Modulus, x: Uint) Fe {
     return m.reduce(xx);
 }
 
+/// The public operation with `std.crypto.ff`'s range check: the tests' second opinion on `publicOpMont`. No entry
+/// point uses it since 2026-12-25 (ff passes its 8192-bit integers by value, so it reached 54 KiB of stack).
 fn publicOp(pk: PublicKey, in: []const u8, out: []u8) PrimitiveError!void {
     const m = Fe.fromBytes(pk.n, in, .big) catch return error.MessageRepresentativeOutOfRange;
     // Public exponent -> variable-time square-and-multiply on montint's fast
@@ -1173,8 +1175,9 @@ fn publicOp(pk: PublicKey, in: []const u8, out: []u8) PrimitiveError!void {
 
 /// RSAVP1 / RSAEP straight on the montint modulus: `in` must be `< n`
 /// (`elemFromBytesBE` refuses it otherwise — the same verdict `Fe.fromBytes`
-/// gives `publicOp`), then a variable-time `in^e mod n`. Everything here is
-/// public. `out.len == byteLen(n)`.
+/// gives `publicOp`), then `in^e mod n`, variable-time in the public `e`
+/// alone. A verifier's `in` is public; an encryptor's is not, and it clears
+/// the stack behind this call. `out.len == byteLen(n)`.
 fn publicOpMont(mp: *const MontParams, e: u32, in: []const u8, out: []u8) PrimitiveError!void {
     const c = mp.elemFromBytesBE(in) catch return error.MessageRepresentativeOutOfRange;
     var eb: [4]u8 = undefined;
@@ -1506,19 +1509,26 @@ fn privateOpCrtPtr(sk: *const SecretKey, in: []const u8, out: []u8, blinding: Bl
 /// a value below `k` (here and in `rsavp1`, `rsadp`, `rsadpCrt`,
 /// `rsadpCrtBlinded`, `rsasp1`) is `error.MessageRepresentativeOutOfRange`,
 /// a larger one left-pads.
+/// `m` is by value: the copy in the caller's frame is the caller's to wipe; the copies below this call are cleared.
 pub fn rsaep(comptime modulus_len: usize, m: [modulus_len]u8, pk: PublicKey) PrimitiveError![modulus_len]u8 {
+    const r = rsaepUnburned(modulus_len, m, pk);
+    burn.stack(burn.public_op_burn);
+    return r;
+}
+
+noinline fn rsaepUnburned(comptime modulus_len: usize, m: [modulus_len]u8, pk: PublicKey) PrimitiveError![modulus_len]u8 {
     comptime std.debug.assert(modulus_len <= max_modulus_len);
     // Sweep RS-2: a result buffer shorter than the modulus cannot hold the value.
     if (modulus_len < pk.n_mont.byteLen()) return error.MessageRepresentativeOutOfRange;
     var out: [modulus_len]u8 = undefined;
-    try publicOp(pk, &m, &out);
+    try publicOpMont(&pk.n_mont, pk.publicExponent(), &m, &out);
     return out;
 }
 
 /// RSAVP1: identical math to `rsaep` (RFC 8017 §5.2.2), the verification
 /// primitive. Kept as a separate name for spec-fidelity / call-site clarity.
 pub fn rsavp1(comptime modulus_len: usize, s: [modulus_len]u8, pk: PublicKey) PrimitiveError![modulus_len]u8 {
-    return rsaep(modulus_len, s, pk);
+    return rsaepUnburned(modulus_len, s, pk); // everything here is public
 }
 
 /// RSADP: m = c^d mod n (RFC 8017 §5.1.2, form (1) — non-CRT), the decryption
@@ -1914,6 +1924,8 @@ pub const EncryptOaepError = error{ MessageTooLong, BufferTooSmall };
 /// ciphertext subslice. `msg` is bounded by `k - 2*Hash.digest_length - 2`
 /// (§7.1.1 step 1.b).
 ///
+/// Needs 88 KiB of stack: it clears what the message may have reached (SPEC).
+///
 /// Uses a single `Hash` for both the label digest (`lHash`) and MGF1; a thin
 /// wrapper over `encryptOaepH` with `LabelHash == MgfHash == Hash`.
 pub fn encryptOaep(pk: PublicKey, comptime Hash: type, random: std.Random, msg: []const u8, label: []const u8, out: []u8) EncryptOaepError![]u8 {
@@ -1937,6 +1949,12 @@ pub fn encryptOaep(pk: PublicKey, comptime Hash: type, random: std.Random, msg: 
 /// on `encryptOaep`: the two entry points carry the same requirement, and
 /// only one of them used to say so.)
 pub fn encryptOaepH(pk: PublicKey, comptime LabelHash: type, comptime MgfHash: type, random: std.Random, msg: []const u8, label: []const u8, out: []u8) EncryptOaepError![]u8 {
+    const r = encryptOaepHUnburned(pk, LabelHash, MgfHash, random, msg, label, out);
+    burn.stack(burn.public_op_burn);
+    return r;
+}
+
+noinline fn encryptOaepHUnburned(pk: PublicKey, comptime LabelHash: type, comptime MgfHash: type, random: std.Random, msg: []const u8, label: []const u8, out: []u8) EncryptOaepError![]u8 {
     const h_len = LabelHash.digest_length;
     const k = byteLen(pk.n.bits());
     if (out.len < k) return error.BufferTooSmall;
@@ -1970,7 +1988,7 @@ pub fn encryptOaepH(pk: PublicKey, comptime LabelHash: type, comptime MgfHash: t
     // step 3: RSAEP. EM starts with 0x00, so OS2IP(EM) < n by construction
     // (k = byteLen(n) and n's top byte is nonzero) — the range check cannot
     // fire.
-    publicOp(pk, em, out[0..k]) catch unreachable;
+    publicOpMont(&pk.n_mont, pk.publicExponent(), em, out[0..k]) catch unreachable;
     return out[0..k];
 }
 

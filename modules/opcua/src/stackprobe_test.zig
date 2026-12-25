@@ -469,6 +469,7 @@ const ServerSide = struct {
             .random = prng.random(),
         } }, &channel);
         key_img = std.mem.asBytes(&channel.io.security.?.keys.?).*;
+        try discover(&channel, url);
         var session: root.Session = undefined;
         try createSessionW(&channel, &session);
         try activateAs(&session, .anonymous);
@@ -493,6 +494,25 @@ const ServerSide = struct {
         sub.deinit();
         try session.close(true);
         try channel.close();
+    }
+
+    /// The discovery services, whose handlers read the server's `Config` (`describe`, the endpoint list).
+    fn discover(channel: *root.SecureChannel, url: []const u8) !void {
+        const id = services.type_id;
+        const found = try services.Channel.call(&channel.io, .message, id.find_servers_request, services.FindServersRequest, .{
+            .request_header = channel.io.nextRequestHeader(services.null_node_id, 10_000),
+            .endpoint_url = url,
+            .locale_ids = null,
+            .server_uris = null,
+        }, services.encodeFindServersRequest, services.FindServersResponse, id.find_servers_response, services.decodeFindServersResponse, services.result_fns.find_servers);
+        services.freeFindServersResponse(gpa, found);
+        const offered = try services.Channel.call(&channel.io, .message, id.get_endpoints_request, services.GetEndpointsRequest, .{
+            .request_header = channel.io.nextRequestHeader(services.null_node_id, 10_000),
+            .endpoint_url = url,
+            .locale_ids = null,
+            .profile_uris = null,
+        }, services.encodeGetEndpointsRequest, services.GetEndpointsResponse, id.get_endpoints_response, services.decodeGetEndpointsResponse, services.result_fns.get_endpoints);
+        services.freeGetEndpointsResponse(gpa, offered);
     }
 };
 

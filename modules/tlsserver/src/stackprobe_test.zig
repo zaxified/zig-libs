@@ -23,19 +23,30 @@ fn fill(out: []u8, label: []const u8) void {
     for (out, 0..) |*b, i| b.* = h[i % 32] ^ @as(u8, @truncate(i / 32));
 }
 
+/// The AEAD key state `prot` holds. Not the whole union: what a smaller variant leaves
+/// of it is undefined, and undefined octets on the stack are no leak.
+fn keyState() []const u8 {
+    return switch (prot.aead) {
+        .chacha => |*key| key,
+        inline .aes128, .aes256 => |*ctx| switch (ctx.impl) {
+            inline else => |*impl| std.mem.asBytes(impl),
+        },
+    };
+}
+
 // `prot.iv` (12 bytes) is not a needle: it is shorter than the 16-byte window,
 // so listing it only made the probe warn; the key state and secret cover it.
 fn probeSuite(comptime label: []const u8, suite: record.CipherSuite) !void {
     const secret: []const u8 = if (suite == .aes_256_gcm_sha384) &secret48 else &secret32;
-    prot.wipe(); // no stale key state from the previous suite in the needles
-    _ = try P.run(label ++ " init", record.Protection.init, .{ &prot, suite, secret }, &[_][]const u8{ secret, std.mem.asBytes(&prot.aead) }, .{});
+    try record.Protection.init(&prot, suite, secret); // the variant `keyState` looks at
+    _ = try P.run(label ++ " init", record.Protection.init, .{ &prot, suite, secret }, &[_][]const u8{ secret, keyState() }, .{});
     for ([_]usize{ 32, record.max_plaintext_len }) |len| {
         fill(buf[record.header_len..][0..len], "record probe content");
         prot.seq = 0;
-        _ = try P.run(label ++ " seal", record.Protection.seal, .{ &prot, &buf, len, .application_data, 0 }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{});
+        _ = try P.run(label ++ " seal", record.Protection.seal, .{ &prot, &buf, len, .application_data, 0 }, &[_][]const u8{keyState()}, .{});
         rec_len = record.header_len + len + 1 + record.tag_len;
         prot.seq = 0;
-        _ = try P.run(label ++ " open", record.Protection.open, .{ &prot, buf[0..rec_len] }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{});
+        _ = try P.run(label ++ " open", record.Protection.open, .{ &prot, buf[0..rec_len] }, &[_][]const u8{keyState()}, .{});
     }
 }
 
@@ -56,10 +67,10 @@ test "STACKPROBE: with burn_records off the record entry points leave residue (t
     prot.burn_records = false;
     fill(buf[record.header_len..][0..32], "record probe content");
     prot.seq = 0;
-    try std.testing.expectError(error.DeadStackResidue, P.run("seal, burn off (expected to fail)", record.Protection.seal, .{ &prot, &buf, 32, .application_data, 0 }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{ .quiet = true }));
+    try std.testing.expectError(error.DeadStackResidue, P.run("seal, burn off (expected to fail)", record.Protection.seal, .{ &prot, &buf, 32, .application_data, 0 }, &[_][]const u8{keyState()}, .{ .quiet = true }));
     prot.burn_records = true;
     prot.seq = 0;
-    _ = try P.run("seal, burn on", record.Protection.seal, .{ &prot, &buf, 32, .application_data, 0 }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{});
+    _ = try P.run("seal, burn on", record.Protection.seal, .{ &prot, &buf, 32, .application_data, 0 }, &[_][]const u8{keyState()}, .{});
 
     // The same for `open` (it decrypts in place: reseal before each probe).
     const open_len = record.header_len + 32 + 1 + record.tag_len;
@@ -67,12 +78,12 @@ test "STACKPROBE: with burn_records off the record entry points leave residue (t
     _ = try record.Protection.seal(&prot, &buf, 32, .application_data, 0);
     prot.burn_records = false;
     prot.seq = 0;
-    try std.testing.expectError(error.DeadStackResidue, P.run("open, burn off (expected to fail)", record.Protection.open, .{ &prot, buf[0..open_len] }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{ .quiet = true }));
+    try std.testing.expectError(error.DeadStackResidue, P.run("open, burn off (expected to fail)", record.Protection.open, .{ &prot, buf[0..open_len] }, &[_][]const u8{keyState()}, .{ .quiet = true }));
     prot.burn_records = true;
     prot.seq = 0;
     _ = try record.Protection.seal(&prot, &buf, 32, .application_data, 0);
     prot.seq = 0;
-    _ = try P.run("open, burn on", record.Protection.open, .{ &prot, buf[0..open_len] }, &[_][]const u8{std.mem.asBytes(&prot.aead)}, .{});
+    _ = try P.run("open, burn on", record.Protection.open, .{ &prot, buf[0..open_len] }, &[_][]const u8{keyState()}, .{});
 }
 
 // ── the key and IV derived from a traffic secret (wave 2 of the 2026-11-06 mutation run) ──

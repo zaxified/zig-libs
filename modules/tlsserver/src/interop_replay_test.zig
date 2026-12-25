@@ -855,11 +855,25 @@ test "STACKPROBE: no secret residue after a recorded handshake (full, hybrid, HR
         // unburned steps (public data: its chain, its signature, the
         // transcript hash), whose verifier frames reach far below the
         // burns: needles only there.
-        const expect: sp.Expect = if (comptime std.mem.startsWith(u8, name, "mtls")) .{ .residue = false } else .{};
-        _ = try PHs.run(name, Connection.handshake, .{&h.conn}, &[_][]const u8{
+        const mtls = comptime std.mem.startsWith(u8, name, "mtls");
+        // In a build for size `Server.findShare`'s frame reaches below the
+        // burn: its two zeroed bitsets of the groups the client named, and at
+        // their end the length of the client's share, an octet on x86_64 and
+        // seven on arm64. Public, and the rule takes the zeros for a burn, so
+        // here fewer octets than one needle window are let through. To see
+        // them again: with `.residue = true` here the probe prints their depth,
+        // and a debugger's watchpoint at that address stops in `findShare`
+        // (x86_64, 2026-12-25: `share.len`, 0x20, 60932 octets deep).
+        const small = @import("builtin").mode == .small;
+        const expect: sp.Expect = .{ .residue = !mtls and !small };
+        const r = try PHs.run(name, Connection.handshake, .{&h.conn}, &[_][]const u8{
             &keys.p256.bytes,             &keys.p384.bytes,             &keys.ed.bytes,
             &s.client_application_secret, &s.server_application_secret, &s.exporter_master_secret,
         }, expect);
+        if (small and !mtls and r.residue_bytes >= 16) {
+            std.debug.print("{s}: {d} octets down to {d} below the burn\n", .{ name, r.residue_bytes, r.residue_deepest });
+            return error.DeadStackResidue;
+        }
         try testing.expect(s.isConnected());
     }
 }

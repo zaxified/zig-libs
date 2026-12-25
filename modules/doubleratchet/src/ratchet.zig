@@ -504,8 +504,10 @@ pub fn Session(comptime suite: Suite) type {
         chains: [n_chains]Chain,
         chain_count: u32,
 
+        /// `comptime`: at run time a build for size makes the table in the nested frames of
+        /// `std.mem.zeroes`, up to 19 KiB below the caller, past what the callers clear.
         fn emptyChains() [n_chains]Chain {
-            return std.mem.zeroes([n_chains]Chain);
+            return comptime std.mem.zeroes([n_chains]Chain);
         }
 
         /// Alice's side (spec `RatchetInitAlice`): she already knows Bob's
@@ -672,7 +674,7 @@ pub fn Session(comptime suite: Suite) type {
                 .chain_count = 0,
             };
             if (is_chains) {
-                out.chains[0] = .{ .dh = remote_ratchet_pub, .ck = ck.*, .n = 0, .nkeys = 0, .keys = std.mem.zeroes([n_keys]ChainKey) };
+                out.chains[0] = .{ .dh = remote_ratchet_pub, .ck = ck.*, .n = 0, .nkeys = 0, .keys = comptime std.mem.zeroes([n_keys]ChainKey) };
                 out.chain_count = 1;
             }
         }
@@ -917,7 +919,7 @@ pub fn Session(comptime suite: Suite) type {
             var work: Scalars = .from(self);
             defer work.zeroize();
             try dhRatchet(suite.kdf_rk_info, &work, header.dh, io);
-            var w: Chain = std.mem.zeroes(Chain);
+            var w: Chain = comptime std.mem.zeroes(Chain);
             defer w.zeroize();
             w.dh = header.dh;
             w.ck = work.ckr.?;

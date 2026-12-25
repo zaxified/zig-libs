@@ -14,6 +14,7 @@ const rsa = @import("rsa");
 const aeskw = @import("aeskw");
 const root = @import("root.zig");
 const sp = @import("testkit").stackprobe;
+const burn = @import("burn.zig");
 
 // Window above the 64 KiB burn and `rsa`'s own 200 KiB private-op burn.
 const P = sp.Probe(.{ .window = 512 * 1024 });
@@ -170,28 +171,28 @@ test "STACKPROBE: no RSA private-key residue after any decryption entry point" {
 const jwe = @import("jwe");
 const P256 = std.crypto.ecc.P256;
 
-/// The encrypt side's random draws, in the order `encryptData` makes them for a GCM content and an ECDH-ES key:
-/// the content key, the IV, the ephemeral scalar. Fixed, so the probe knows every secret in advance; the counter
-/// wraps, so each of the probe's repeated calls draws the same three.
+/// The encrypt side's random draws: first the content key, then the IV (and the padding of a CBC content), last, if the
+/// key delivery draws at all, 32 octets: the ephemeral scalar or the OAEP seed. Fixed, so the probe knows every secret in
+/// advance; `encryptFixed` starts each of the probe's repeated calls from the first draw.
 const FixedDraws = struct {
     var n: usize = 0;
     const cek: [32]u8 = fillBytes(32, 0x4D);
-    const iv: [12]u8 = fillBytes(12, 0x19);
-    const eph: [32]u8 = fillBytes(32, 0x07); // top byte 0x07 < the group order's, so canonical
+    const iv: [16]u8 = fillBytes(16, 0x19);
+    const last: [32]u8 = fillBytes(32, 0x07); // top byte 0x07 < the group order's, so canonical
     fn fill(_: *anyopaque, buf: []u8) void {
-        const src: []const u8 = switch (n % 3) {
-            0 => &cek,
-            1 => &iv,
-            else => &eph,
-        };
-        std.debug.assert(src.len == buf.len);
-        @memcpy(buf, src);
+        const src: []const u8 = if (n == 0) &cek else if (buf.len == last.len) &last else &iv;
+        @memcpy(buf, src[0..buf.len]);
         n += 1;
     }
     fn random() std.Random {
         return .{ .ptr = undefined, .fillFn = fill };
     }
 };
+
+fn encryptFixed(a: std.mem.Allocator, key: root.EncryptKey, options: root.EncryptOptions) root.EncryptError![]u8 {
+    FixedDraws.n = 0;
+    return root.encryptData(a, assertion, key, FixedDraws.random(), options);
+}
 
 const ecdh_kdf_id = "probe-kdf-id";
 const ecdh_party_u = "PU-probe";
@@ -218,7 +219,7 @@ test "STACKPROBE: no ECDH-ES residue (static and ephemeral scalar, shared secret
 
     // What the module must not leave behind, recomputed from the fixed draws: Z = the ephemeral scalar times the
     // recipient's public key, KEK = SHA-256(counter || Z || OtherInfo) (ConcatKDF, one round for 32 bytes).
-    const eph_priv: jwe.ecdhes.PrivateKey = .{ .p256 = FixedDraws.eph };
+    const eph_priv: jwe.ecdhes.PrivateKey = .{ .p256 = FixedDraws.last };
     const z = try jwe.ecdhes.deriveZ(&eph_priv, ec_recipient.public, &ec_z);
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&.{ 0, 0, 0, 1 });
@@ -226,18 +227,38 @@ test "STACKPROBE: no ECDH-ES residue (static and ephemeral scalar, shared secret
     h.update(ecdh_kdf_id ++ ecdh_party_u ++ ecdh_party_v);
     h.final(&ec_kek);
 
-    FixedDraws.n = 0;
-    const src = try root.encryptData(a, assertion, .{ .ecdh_es = params }, FixedDraws.random(), .{});
+    const src = try encryptFixed(a, .{ .ecdh_es = params }, .{});
     ec_doc = try xml.parse(a, src, .{});
 
-    const needles = &[_][]const u8{ &FixedDraws.eph, z, &ec_kek, &FixedDraws.cek, &ec_recipient.private.p256 };
+    const needles = &[_][]const u8{ &FixedDraws.last, z, &ec_kek, &FixedDraws.cek, &ec_recipient.private.p256 };
 
     // Decryption: one-shot, burned (`burn.decrypt_burn`); the burn must cover the ECDH arm too.
     const ec_sk: root.EcPrivateKey = ec_recipient.private;
     const rec = try P.run("decryptData ecdh-es", root.decryptData, .{ a, ec_doc.root, undefined, .{ .ec_private_key = &ec_sk } }, needles, .{});
     _ = rec;
 
-    // Encryption has no burn of its own; its dead stack is only checked for the three ECDH secrets and the CEK.
-    FixedDraws.n = 0;
-    _ = try P.run("encryptData ecdh-es", root.encryptData, .{ a, assertion, .{ .ecdh_es = params }, FixedDraws.random(), .{} }, needles, .{ .burn = false, .residue = false });
+    // Encryption (`burn.encrypt_burn`): each key delivery. The clearing of `aesgcm` or `rsa` below it is a zero run as
+    // well, so the length is pinned to the module's own.
+    // 192 bits and a CBC content take other branches of the content step.
+    inline for (.{ root.ContentEnc.aes256_gcm, root.ContentEnc.aes192_gcm, root.ContentEnc.aes256_cbc }) |content| {
+        const r = try P.run("encryptData ecdh-es " ++ @tagName(content), encryptFixed, .{ a, .{ .ecdh_es = params }, .{ .content = content } }, needles, .{});
+        try std.testing.expect(r.burn_len >= burn.encrypt_burn);
+    }
+}
+
+test "STACKPROBE: no content key, KEK or OAEP block after encryptData under a key wrap and under RSA-OAEP" {
+    try sp.skipUnlessOptimized();
+    const a = std.heap.page_allocator;
+    const kw = try P.run("encryptData kw-aes256", encryptFixed, .{ a, .{ .aes_kw = &kek }, .{} }, &.{ &FixedDraws.cek, &kek }, .{});
+    try std.testing.expect(kw.burn_len >= burn.encrypt_burn);
+
+    var prng = std.Random.DefaultPrng.init(0x5A_11_E0_DF);
+    try rsa.generate(&kp, prng.random(), 1024, 65537);
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    FixedDraws.n = 1; // the next draw is the seed
+    var wrapped_buf: [128]u8 = undefined;
+    _ = try rsa.encryptOaepH(kp.public_key, Sha256, Sha256, FixedDraws.random(), &FixedDraws.cek, "", &wrapped_buf);
+    oaep_em = try rsa.rsadpCrt(128, wrapped_buf, &kp.secret_key);
+    const oaep = try P.run("encryptData rsa-oaep", encryptFixed, .{ a, .{ .rsa_oaep = .{ .key = kp.public_key } }, .{} }, &.{ &FixedDraws.cek, &FixedDraws.last, &oaep_em }, .{});
+    try std.testing.expect(oaep.burn_len >= burn.encrypt_burn);
 }

@@ -38,3 +38,11 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// pass. One-shot, RSA-class: a first guess, the coordinator measures the real
 /// depth in ReleaseFast.
 pub const decrypt_burn = 64 * 1024;
+
+/// `encryptData`: the content cipher, the key transport and what lies between them.
+/// It had none until 2026-12-25: std's and `aesgcm`'s AEADs take the key by value, and in a build
+/// for size that copy of the content key stayed in the frame, whole, under a wipe that cannot name it.
+///
+/// The deepest path is RSA-OAEP, whose modular power is one large frame: 66 002 octets below this call in a
+/// build for size (x86_64, 2026-12-25), about as much in ReleaseFast. 96 KiB is 1.45 times that, ~2 µs.
+pub const encrypt_burn = 96 * 1024;
