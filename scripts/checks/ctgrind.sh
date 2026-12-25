@@ -2732,7 +2732,12 @@ while IFS=$'\t' read -r am amode avg ataint atarget atotal _ _ aun aacc _ alog a
         echo "FAIL $am/$amode/$atarget: untainted control reported $atotal contexts, expected $exp_ctrl" >&2
         fail=1
     fi
-    if [[ "$avg" == "false" && "$atotal" != "$exp_trap" ]]; then
+    # memcheck stops at 1000 contexts, and which of them it still counts there
+    # is not the same in every run: one source gave 999 and 1000 (matrix-crypto
+    # receive, 2026-12-24 and -25). At the cap the number says only "at the
+    # cap", so there 990 and more are one value. The claim rows stay exact.
+    if [[ "$avg" == "false" && "$atotal" != "$exp_trap" ]] &&
+        ! ((exp_trap >= 990 && atotal >= 990)); then
         echo "FAIL $am/$amode/$atarget: no-fvalgrind trap reported $atotal contexts, expected $exp_trap" >&2
         fail=1
     fi
