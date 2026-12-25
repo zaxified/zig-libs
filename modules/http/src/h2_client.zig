@@ -118,7 +118,9 @@ pub const Error = error{
     SendClosed,
     /// Transport EOF/failure before the stream completed.
     ConnectionClosed,
-    /// The response is missing a valid `:status` pseudo-header (§8.3.2).
+    /// The response is missing a valid `:status` pseudo-header (§8.3.2), has a
+    /// field HTTP cannot carry, or a body that is not as long as its
+    /// `content-length` says (§8.1.1; the octets that came are read first).
     MalformedResponse,
     /// The request head cannot be sent as the fields it claims to be: a
     /// `:path` that is not a request-target (whitespace, a control byte, a
@@ -333,6 +335,17 @@ const Pending = struct {
     /// valid (RFC 9113 §8.2.1): the stream was reset with PROTOCOL_ERROR and
     /// the head dropped; the waiting call fails with `MalformedResponse`.
     malformed: bool = false,
+    /// What the request was says something of the response's length: one to
+    /// HEAD has no body, one that opened a tunnel (extended CONNECT) no end
+    /// that a `content-length` could tell.
+    kind: enum { plain, head, tunnel } = .plain,
+    /// Octets the final head's `content-length` still promises; null when it
+    /// promises none.
+    owed: ?u64 = null,
+    /// The body was not as long as its head said (RFC 9113 §8.1.1), and the
+    /// stream was reset for it: `body` has what is right of it, and
+    /// `MalformedResponse` follows where the end would.
+    cut: bool = false,
     /// `Session.setStallLimit`: ms a body wait may see nothing at all on this
     /// stream (0 = none).
     stall_ms: u32 = 0,
@@ -361,6 +374,21 @@ const Pending = struct {
         @memmove(p.body.items[0..rest], p.unread()); // `copyForwards` goes octet by octet
         p.body.shrinkRetainingCapacity(rest);
         p.read_pos = 0;
+    }
+
+    /// The final head is here: how long a body it promises (§8.1.1, RFC 9110
+    /// §8.6).
+    fn promise(p: *Pending, status: u16, list: hpack.HeaderList) void {
+        switch (p.kind) {
+            .plain => {},
+            .head => return,
+            .tunnel => if (status >= 200 and status < 300) return,
+        }
+        if (status == 204 or status == 304) return;
+        for (list.fields) |f| if (std.mem.eql(u8, f.name, "content-length")) {
+            p.owed = h1.parseContentLengthStrict(f.value) catch unreachable; // `fieldsValid`
+            return;
+        };
     }
 
     fn deinit(p: *Pending, gpa: Allocator) void {
@@ -659,7 +687,11 @@ pub const Session = struct {
                 // A freshly opened client stream is always writable.
                 else => return s.fail(error.ProtocolError),
             };
-        s.streams.put(s.gpa, sid, .{ .send_end = end_stream, .keep_interim = options.interim }) catch return error.OutOfMemory;
+        s.streams.put(s.gpa, sid, .{
+            .send_end = end_stream,
+            .keep_interim = options.interim,
+            .kind = if (extended) .tunnel else if (std.mem.eql(u8, method_token, "HEAD")) .head else .plain,
+        }) catch return error.OutOfMemory;
         s.flushWire() catch return s.fail(error.WriteFailed);
         return sid;
     }
@@ -812,6 +844,10 @@ pub const Session = struct {
     /// must account for data it discards, or the connection window leaks);
     /// and the stream-level grant is skipped once the stream has ended,
     /// where more credit would be pointless.
+    ///
+    /// A body that is not as long as its `content-length` says is no whole one
+    /// (§8.1.1): the octets that are right are handed over, then the read fails
+    /// `error.MalformedResponse` in place of the end.
     ///
     /// `readBody` hands the bytes to the caller and drops them from the
     /// session, so it and `awaitResponse` are alternatives on one stream,
@@ -1042,9 +1078,10 @@ pub const Session = struct {
             // as on HTTP/1.1. The body still ends in an error, never in an end.
             if (p.read_pos < p.body.items.len) return true;
             if (p.rst) |code| {
-                s.last_reset_code = code;
+                const cut = p.cut;
+                if (!cut) s.last_reset_code = code;
                 s.dropStream(sid);
-                return error.StreamReset;
+                return if (cut) error.MalformedResponse else error.StreamReset;
             }
             if (p.refused) {
                 s.dropStream(sid);
@@ -1081,9 +1118,9 @@ pub const Session = struct {
     /// has taken them (§6.9). See `readBody` for why this is on consumption.
     fn grantConsumed(s: *Session, sid: u31, n: usize) void {
         if (n == 0) return;
-        const stream_open = if (s.streams.getPtr(sid)) |p| !p.end else false;
+        const stream_open = if (s.streams.getPtr(sid)) |p| !p.end and p.rst == null else false;
         s.grant(0, n);
-        // A stream that already ended will never be sent more DATA; credit
+        // A stream that already ended, or was reset, will never be sent more DATA; credit
         // on it would be dead weight (and the peer may have closed it).
         if (stream_open) s.grant(sid, n);
         s.flushWire() catch {};
@@ -1207,7 +1244,7 @@ pub const Session = struct {
                         continue;
                     };
                     p.activity +%= 1;
-                    if (p.malformed) {
+                    if (p.malformed or p.cut) {
                         hd.headers.deinit(s.gpa); // the stream is already reset
                         continue;
                     }
@@ -1235,6 +1272,18 @@ pub const Session = struct {
                             s.refuseResponse(p, hd.stream_id);
                         } else {
                             p.headers = hd.headers; // ownership moves
+                            p.promise(st, hd.headers);
+                            // DATA ahead of the head counts too.
+                            if (p.owed) |*owed| {
+                                const right: usize = @intCast(@min(p.body.items.len, owed.*));
+                                const over = p.body.items.len - right;
+                                owed.* -= right;
+                                if (over != 0) {
+                                    p.body.shrinkRetainingCapacity(right);
+                                    s.grant(0, over);
+                                    s.cutBody(p, hd.stream_id);
+                                }
+                            }
                         }
                     } else if (p.trailers == null and hd.end_stream and !containsPseudoHeader(hd.headers) and fieldsValid(hd.headers)) {
                         p.trailers = hd.headers; // the trailer section (§8.1); ownership moves
@@ -1247,7 +1296,7 @@ pub const Session = struct {
                         hd.headers.deinit(s.gpa);
                         s.refuseResponse(p, hd.stream_id);
                     }
-                    if (hd.end_stream and !p.malformed) p.end = true;
+                    if (hd.end_stream and !p.malformed and !p.cut) s.endBody(p, hd.stream_id);
                 },
                 .data => |d| {
                     // NO window replenishment here: arrival is not
@@ -1256,19 +1305,24 @@ pub const Session = struct {
                     // them (`grantConsumed`, called from `readBody` /
                     // `awaitResponse`) — see `readBody`'s doc comment.
                     const held = held: {
-                        const p = s.streams.getPtr(d.stream_id) orelse break :held false;
-                        if (p.rst != null) break :held false; // stream already dead
-                        try p.body.appendSlice(s.gpa, d.data);
+                        const p = s.streams.getPtr(d.stream_id) orelse break :held 0;
+                        if (p.rst != null) break :held 0; // stream already dead
+                        const right: usize = @intCast(@min(d.data.len, p.owed orelse d.data.len));
+                        try p.body.appendSlice(s.gpa, d.data[0..right]);
                         p.activity +%= 1;
-                        if (d.end_stream) p.end = true;
-                        break :held true;
+                        if (p.owed) |*owed| owed.* -= right;
+                        if (right != d.data.len) {
+                            s.cutBody(p, d.stream_id); // past its `content-length`
+                        } else if (d.end_stream) s.endBody(p, d.stream_id);
+                        break :held right;
                     };
                     // …with one exception: octets we do NOT hold (unknown,
-                    // collected or reset stream) are discarded right here,
+                    // collected or reset stream, or more than the head
+                    // promised) are discarded right here,
                     // so their connection-level credit is free immediately.
                     // §6.9.1 — a receiver must account for data it discards
                     // or the connection window leaks shut.
-                    if (!held) s.grant(0, d.data.len);
+                    s.grant(0, d.data.len - held);
                 },
                 .stream_reset => |r| {
                     if (s.streams.getPtr(r.stream_id)) |p| {
@@ -1305,6 +1359,23 @@ pub const Session = struct {
     fn refuseResponse(s: *Session, p: *Pending, sid: u31) void {
         p.malformed = true;
         p.rst = .protocol_error;
+        s.conn.sendRstStream(&s.wire, sid, .protocol_error) catch {};
+    }
+
+    /// END_STREAM on `sid`: the body is whole, unless its head promised more.
+    fn endBody(s: *Session, p: *Pending, sid: u31) void {
+        if (p.owed) |owed| if (owed != 0) return s.cutBody(p, sid);
+        p.end = true;
+    }
+
+    /// The body of `sid` is not as long as its `content-length` says: a stream
+    /// error, told where the body would end (`Pending.cut`).
+    fn cutBody(s: *Session, p: *Pending, sid: u31) void {
+        p.cut = true;
+        p.rst = .protocol_error;
+        // Of a response that has no end.
+        if (p.trailers) |*hl| hl.deinit(s.gpa);
+        p.trailers = null;
         s.conn.sendRstStream(&s.wire, sid, .protocol_error) catch {};
     }
 
