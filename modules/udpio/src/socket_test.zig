@@ -1155,11 +1155,14 @@ test "many: a bad message stops there, and the rest goes in the next call" {
     var sizes: [4]usize = undefined;
     _ = try drainInto(&rx, &area, &out, 2, &sizes);
 
-    // A family the source cannot go to.
+    // A family the source cannot go to, and a stamp on a socket without them.
     const six: IpAddress = .{ .ip6 = .loopback(9) };
     r = tx.trySendMany(&.{ .{ .to = &to, .data = "d" }, .{ .to = &to, .data = "e", .source = six } });
     try testing.expectEqual(@as(usize, 1), r.count);
     try testing.expectEqual(error.AddressFamilyMismatch, r.err.?);
+    r = tx.trySendMany(&.{.{ .to = &to, .data = "f", .tx_timestamp = .{} }});
+    try testing.expectEqual(error.Rejected, r.err.?);
+    try testing.expectError(error.Rejected, tx.send(io, .{ .to = &to, .data = "f", .tx_timestamp = .{} }));
 
     // EAGAIN is reported by the one, waited out by the other; a report is sent past.
     tx.again_faults = 1;
@@ -1183,6 +1186,74 @@ test "many: a bad message stops there, and the rest goes in the next call" {
     var wrapped = Socket.wrap(tx.net, .{ .syscalls = false });
     try testing.expectEqual(@as(usize, 1), wrapped.sendMany(io, messages[0..1]).count);
     try testing.expectEqual(error.OptionUnsupported, wrapped.trySendMany(messages[0..1]).err.?);
+}
+
+test "transmit timestamps: only of marked messages, with the id asked" {
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{ .tx_timestamps = true, .recv_errors = true });
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    var out: [8]root.Queued = undefined;
+    var area: Area(4, 64) = .{};
+
+    const before = Io.Clock.real.now(io).nanoseconds;
+    try tx.send(io, .{ .to = &to, .data = "unmarked" });
+    try testing.expectEqual(@as(usize, 0), (try tx.takeQueued(&out)).len);
+    try tx.send(io, .{ .to = &to, .data = "first", .tx_timestamp = .{} });
+    try tx.send(io, .{ .to = &to, .data = "second", .tx_timestamp = .{} });
+    var got = try tx.takeQueued(&out);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    const after = Io.Clock.real.now(io).nanoseconds;
+    for (got) |q| {
+        try testing.expectEqual(.software, q.sent.source);
+        try testing.expect(q.sent.time.nanoseconds >= before - std.time.ns_per_s);
+        try testing.expect(q.sent.time.nanoseconds <= after + std.time.ns_per_s);
+    }
+    // The kernel's own count goes up by one for each stamped message.
+    try testing.expectEqual(got[0].sent.id +% 1, got[1].sent.id);
+
+    tx.send(io, .{ .to = &to, .data = "named", .tx_timestamp = .{ .id = 4_000_000_000 } }) catch |err| switch (err) {
+        error.Rejected => return testkit.skip("no SCM_TS_OPT_ID (Linux 6.13)", .{}),
+        else => return err,
+    };
+    got = try tx.takeQueued(&out);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(@as(u32, 4_000_000_000), got[0].sent.id);
+
+    // A GSO message: the kernel may make one entry of it, or one a segment.
+    var data: [3000]u8 = @splat(1);
+    try tx.send(io, .{ .to = &to, .data = &data, .segment_size = 1000, .tx_timestamp = .{ .id = 7 } });
+    got = try tx.takeQueued(&out);
+    try testing.expect(got.len >= 1);
+    for (got) |q| try testing.expectEqual(@as(u32, 7), q.sent.id);
+
+    // A stamp wakes `receive` with nothing, at once; taken, it waits again.
+    try tx.send(io, .{ .to = &to, .data = "wake", .tx_timestamp = .{ .id = 8 } });
+    try testing.expectEqual(@as(usize, 0), (try tx.receive(io, area.batch(), patience)).len);
+    // `takeErrors` discards stamps and reports none.
+    var errors: [4]root.QueuedError = undefined;
+    try testing.expectEqual(@as(usize, 0), (try tx.takeErrors(&errors)).len);
+    try testing.expectError(error.Timeout, tx.receive(io, area.batch(), .{ .duration = .{ .raw = .fromMilliseconds(30), .clock = .awake } }));
+
+    // An error and a stamp in one queue stay what they are.
+    const closed = try closedPort(ip4(1, 0));
+    try tx.send(io, .{ .to = &closed, .data = "x", .tx_timestamp = .{ .id = 9 } });
+    got = try tx.takeQueued(&out);
+    var stamps: usize = 0;
+    var reports: usize = 0;
+    for (got) |q| switch (q) {
+        .sent => stamps += 1,
+        .report => |e| {
+            reports += 1;
+            try testing.expectEqual(linux.E.CONNREFUSED, e.errno);
+        },
+    };
+    try testing.expectEqual(@as(usize, 1), stamps);
+    try testing.expectEqual(@as(usize, 1), reports);
+
+    const again = Socket.wrap(tx.net, .{});
+    try testing.expect(again.stamps and again.own_wait);
 }
 
 /// A port of `ip` nothing is bound to (bound once, then closed).

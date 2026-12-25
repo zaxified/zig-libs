@@ -54,6 +54,10 @@ pub const decodeControl = control.decodeControl;
 pub const decodeError = control.decodeError;
 pub const QueuedError = control.QueuedError;
 pub const ErrorOrigin = control.ErrorOrigin;
+pub const Queued = control.Queued;
+pub const TxRequest = control.TxRequest;
+pub const TxTimestamp = control.TxTimestamp;
+pub const decodeQueued = control.decodeQueued;
 
 pub const Steering = steer.Steering;
 pub const Instruction = steer.Instruction;

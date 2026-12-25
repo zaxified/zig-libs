@@ -17,6 +17,8 @@ const Meta = control.Meta;
 const SockAddr = control.SockAddr;
 const Outgoing = control.Outgoing;
 const QueuedError = control.QueuedError;
+const Queued = control.Queued;
+const sof = control.sof;
 
 /// Most datagrams one `receive` returns and one system call carries.
 pub const batch_max = 64;
@@ -65,6 +67,18 @@ pub const Options = struct {
     /// - `receive` polls (see there), and returns at once while the queue holds
     ///   anything: take the errors, or it spins.
     recv_errors: bool = false,
+    /// Allow `Outgoing.tx_timestamp` (`SO_TIMESTAMPING`): when a marked
+    /// message left is queued for `takeQueued`. Only marked messages are
+    /// stamped, so only the sender decides how much is queued. While on,
+    /// `receive` polls and returns at once (empty) while the queue holds
+    /// anything, as with `recv_errors`; entries are charged to the receive
+    /// buffer: take them.
+    tx_timestamps: bool = false,
+    /// Report when the network card received each datagram
+    /// (`Meta.hardware_timestamp`). The card has to be told to stamp by
+    /// somebody with the privilege (`SIOCSHWTSTAMP`); without that nothing is
+    /// reported.
+    rx_hardware_timestamps: bool = false,
     /// `SO_RCVBUF` / `SO_SNDBUF`; the kernel doubles the value and caps it at
     /// `net.core.rmem_max` / `wmem_max`.
     recv_buffer: ?u31 = null,
@@ -243,6 +257,8 @@ pub const Socket = struct {
     own_wait: bool = false,
     /// `Options.recv_errors`.
     errors: bool = false,
+    /// `Options.tx_timestamps`.
+    stamps: bool = false,
     /// Test seam: the errno the next `report_faults` send calls answer, as a
     /// pending ICMP report does.
     report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
@@ -275,14 +291,17 @@ pub const Socket = struct {
         const errors = opts.syscalls and
             (getOption(socket.handle, linux.SOL.IP, linux.IP.RECVERR) == 1 or
                 getOption(socket.handle, linux.SOL.IPV6, linux.IPV6.RECVERR) == 1);
+        const stamps = opts.syscalls and
+            (getOption(socket.handle, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD) orelse 0) & sof.opt_id != 0;
         return .{
             .net = socket,
             .gso = opts.syscalls and hasSegment(socket.handle),
             .gro = opts.syscalls and getOption(socket.handle, linux.IPPROTO.UDP, linux.UDP.GRO) == 1,
             .drop_counter = opts.syscalls and getOption(socket.handle, linux.SOL.SOCKET, linux.SO.RXQ_OVFL) == 1,
             .syscalls = opts.syscalls,
-            .own_wait = errors or (opts.syscalls and needsOwnWait(socket.handle)),
+            .own_wait = errors or stamps or (opts.syscalls and needsOwnWait(socket.handle)),
             .errors = errors,
+            .stamps = stamps,
         };
     }
 
@@ -326,6 +345,12 @@ pub const Socket = struct {
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_PROBE);
         }
         if (opts.timestamps) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 1);
+        var stamping: u32 = 0;
+        // Reporting only: a message asks for its own stamp.
+        if (opts.tx_timestamps)
+            stamping |= sof.software | sof.raw_hardware | sof.opt_id | sof.opt_tsonly | sof.opt_tx_swhw;
+        if (opts.rx_hardware_timestamps) stamping |= sof.rx_hardware | sof.raw_hardware;
+        if (stamping != 0) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, stamping);
         if (opts.recv_errors) {
             try setOption(fd, linux.SOL.IP, linux.IP.RECVERR, 1);
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 1);
@@ -359,8 +384,9 @@ pub const Socket = struct {
             .drop_counter = drop_counter,
             .syscalls = true,
             // `std.Io.Threaded` has no name for an ICMP refusal.
-            .own_wait = opts.recv_errors,
+            .own_wait = opts.recv_errors or opts.tx_timestamps,
             .errors = opts.recv_errors,
+            .stamps = opts.tx_timestamps,
         };
     }
 
@@ -421,40 +447,72 @@ pub const Socket = struct {
     }
 
     /// Takes what the error queue holds, oldest first, into the start of `out`,
-    /// without waiting; empty when nothing is queued. Only `recv_errors` queues
-    /// anything. Call again while `out` comes back full.
+    /// without waiting; empty when nothing is queued: error reports
+    /// (`recv_errors`) and transmit timestamps (`tx_timestamps`). Call again
+    /// while `out` comes back full.
+    pub fn takeQueued(s: *const Socket, out: []Queued) TakeErrorsError![]Queued {
+        if (!s.syscalls) return error.OptionUnsupported;
+        var n: usize = 0;
+        // Bounded: an entry that is neither takes a turn and no slot.
+        var turns: usize = out.len +| 8;
+        while (n < out.len and turns != 0) : (turns -= 1) {
+            switch (try s.dequeue()) {
+                .empty => break,
+                .skipped => {},
+                .entry => |entry| {
+                    out[n] = entry;
+                    n += 1;
+                },
+            }
+        }
+        return out[0..n];
+    }
+
+    /// `takeQueued` for the errors alone: transmit timestamps met on the way
+    /// are DISCARDED. A socket with `tx_timestamps` uses `takeQueued`.
     pub fn takeErrors(s: *const Socket, out: []QueuedError) TakeErrorsError![]QueuedError {
         if (!s.syscalls) return error.OptionUnsupported;
         var n: usize = 0;
-        // Bounded: an entry that is no error (a transmit timestamp somebody
-        // else asked for) takes a turn and no slot.
-        var turns: usize = out.len +| 8;
+        var turns: usize = out.len +| batch_max;
         while (n < out.len and turns != 0) : (turns -= 1) {
-            var name: SockAddr = undefined;
-            var ancillary: control.ReceiveControl align(linux.cmsg_align) = undefined;
-            var header: linux.msghdr = .{
-                .name = &name.any,
-                .namelen = @sizeOf(SockAddr),
-                .iov = undefined,
-                .iovlen = 0,
-                .control = &ancillary,
-                .controllen = ancillary.len,
-                .flags = 0,
-            };
-            const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => break,
-                .NOBUFS, .NOMEM => return error.SystemResources,
-                else => return error.Unexpected,
+            switch (try s.dequeue()) {
+                .empty => break,
+                .skipped => {},
+                .entry => |entry| switch (entry) {
+                    .report => |report| {
+                        out[n] = report;
+                        n += 1;
+                    },
+                    .sent => {},
+                },
             }
-            var queued = control.decodeError(ancillary[0..header.controllen]) orelse continue;
-            if (header.namelen != 0) queued.destination = name.get();
-            out[n] = queued;
-            n += 1;
         }
         return out[0..n];
+    }
+
+    fn dequeue(s: *const Socket) TakeErrorsError!union(enum) { empty, skipped, entry: Queued } {
+        var name: SockAddr = undefined;
+        var ancillary: control.ReceiveControl align(linux.cmsg_align) = undefined;
+        var header: linux.msghdr = .{
+            .name = &name.any,
+            .namelen = @sizeOf(SockAddr),
+            .iov = undefined,
+            .iovlen = 0,
+            .control = &ancillary,
+            .controllen = ancillary.len,
+            .flags = 0,
+        };
+        const rc = linux.recvmsg(s.net.handle, &header, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => return .skipped,
+            .AGAIN => return .empty,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        var entry = control.decodeQueued(ancillary[0..header.controllen]) orelse return .skipped;
+        if (entry == .report and header.namelen != 0) entry.report.destination = name.get();
+        return .{ .entry = entry };
     }
 
     /// Whether the error queue (or a pending socket error) wants attention.
@@ -499,7 +557,7 @@ pub const Socket = struct {
                 .NOMEM => return error.SystemResources,
                 else => return error.Unexpected,
             }
-            if (s.errors and fds[0].revents & linux.POLL.ERR != 0) {
+            if ((s.errors or s.stamps) and fds[0].revents & linux.POLL.ERR != 0) {
                 // The drain takes the pending socket error; what stays is
                 // the queue, which the caller has to empty.
                 const taken = try s.drain(batch, 0);
@@ -645,9 +703,11 @@ pub const Socket = struct {
     }
 
     /// What no send path takes.
-    fn admit(_: *const Socket, m: Outgoing) error{Rejected}!void {
+    fn admit(s: *const Socket, m: Outgoing) error{Rejected}!void {
         // The kernel answers EINVAL to port 0, which `std.Io` takes for a bug.
         if (m.to.getPort() == 0) return error.Rejected;
+        // Nothing would be there to say it, or `receive` could not cope.
+        if (m.tx_timestamp != null and !s.stamps) return error.Rejected;
     }
 
     /// Sends `messages`, each to its own destination, with as few system calls
@@ -915,7 +975,7 @@ pub const Socket = struct {
                 .SUCCESS => if (rc != 0) {
                     // A queued error raises POLLERR whether or not there is
                     // room: do not spin on it.
-                    if (s.errors and fds[0].revents & linux.POLL.OUT == 0) try io.sleep(.fromMilliseconds(1), .awake);
+                    if ((s.errors or s.stamps) and fds[0].revents & linux.POLL.OUT == 0) try io.sleep(.fromMilliseconds(1), .awake);
                     return;
                 },
                 .INTR => {},

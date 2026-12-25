@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: transmit timestamps (`Options.tx_timestamps`,
+  `Outgoing.tx_timestamp`, `TxRequest`, `TxTimestamp`, `Socket.takeQueued`,
+  `Queued`, `decodeQueued`) and hardware receive time
+  (`Options.rx_hardware_timestamps`, `Meta.hardware_timestamp`; not tested on
+  hardware). `receive_control_len` is 320, `send_control_len` 144.
 - **2026-12-25** — ADDITIVE: `Socket.sendMany` and `trySendMany` with `Sent`:
   many `Outgoing`, each to its own destination, in one `sendmmsg`.
 - **2026-12-25** — ADDITIVE: receive timestamps and the error queue: `Options.timestamps` and `Meta.timestamp`
