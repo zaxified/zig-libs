@@ -260,11 +260,15 @@ test "CsvChunkReader over hostile streams under every option never traps (sweep 
         .{ .columns = &.{"b"}, .enums = &.{.{ .name = "b", .categories = &.{"2"} }} },
     };
     const copt_sets = [_]cc.ChunkOptions{ .{}, .{ .schema = .per_chunk }, .{ .infer_rows = 1 }, .{ .infer_rows = 1 << 40 }, .{ .ignore_errors = true } };
+    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
     for (inputs) |bytes| {
         for (sets) |o| {
-            for (copt_sets) |co| {
-                for ([_]usize{ 1, 2, 1 << 40 }) |n| {
-                    for ([_]usize{ 1, 3, 0 }) |step| {
+            for (copt_sets, 0..) |co, ci| {
+                for ([_]usize{ 1, 2, 1 << 40 }, 0..) |n, ni| {
+                    for ([_]usize{ 1, 3, 0 }, 0..) |step, si| {
+                        // One step for each (chunk options, rows), rotating; all
+                        // three with DATAFRAME_FUZZ set.
+                        if (!full and si != (ci + ni) % 3) continue;
                         var slow: Slow = undefined;
                         slow.init(bytes, step);
                         var rd = cc.CsvChunkReader.init(testing.allocator, &slow.interface, o, co) catch continue;
@@ -449,17 +453,28 @@ test "groupByDynamic over extreme instants under every option never traps (sweep
     const labels = [_]df.DynamicLabel{ .left, .right, .datapoint };
     const starts = [_]df.StartBy{ .window, .datapoint, .monday, .sunday };
     const origins = [_]?df.Origin{ null, .epoch, .start, .start_day, .end, .end_day };
+    const full = @import("testkit").getEnv("DATAFRAME_FUZZ") != null;
     for ([_]Frame{ f0, f1 }) |f| {
-        for (rules) |r| for (closed) |c| for (labels) |l| for (starts) |sb| for (origins) |o| {
-            _ = loop.reset(.retain_capacity);
-            _ = df.groupByDynamic(loop.allocator(), f, .{ .index = "t", .rule = r, .closed = c, .label = l, .start_by = sb, .origin = o, .include_boundaries = true, .by = &.{"g"}, .aggs = &aggs }) catch {};
+        // Every rule with every (start_by, origin); `closed` and `label` rotate over
+        // those 24, so each of their values meets each start_by and each origin.
+        // With DATAFRAME_FUZZ set, the whole product.
+        for (rules) |r| for (starts, 0..) |sb, si| for (origins, 0..) |o, oi| {
+            for (closed, 0..) |c, ci| for (labels, 0..) |l, li| {
+                if (!full and (ci != (oi + si) % closed.len or li != (oi + 2 * si) % labels.len)) continue;
+                _ = loop.reset(.retain_capacity);
+                _ = df.groupByDynamic(loop.allocator(), f, .{ .index = "t", .rule = r, .closed = c, .label = l, .start_by = sb, .origin = o, .include_boundaries = true, .by = &.{"g"}, .aggs = &aggs }) catch {};
+            };
         };
-        for ([_][]const u8{ "1us", "1h", "1d", "1w", "1mo", "1y", "7d", "-1d", "0s", "1ns", "9223372036854775807us" }) |every| {
-            for ([_]?[]const u8{ null, "1y", "1us", "0s", "-1d" }) |period| for ([_]?[]const u8{ null, "-1d", "1y", "1ns" }) |offset| {
+        for ([_][]const u8{ "1us", "1h", "1d", "1w", "1mo", "1y", "7d", "-1d", "0s", "1ns", "9223372036854775807us" }, 0..) |every, ei| {
+            for ([_]?[]const u8{ null, "1y", "1us", "0s", "-1d" }, 0..) |period, pi| for ([_]?[]const u8{ null, "-1d", "1y", "1ns" }, 0..) |offset, oi| {
+                // One offset for each (every, period), rotating, so every pair of
+                // the three meets; the product with DATAFRAME_FUZZ set.
+                if (!full and oi != (ei + pi) % 4) continue;
                 _ = loop.reset(.retain_capacity);
                 _ = df.groupByDynamic(loop.allocator(), f, .{ .index = "t", .every = every, .period = period, .offset = offset, .aggs = &aggs, .closed = .both }) catch {};
-                _ = df.groupByDynamic(loop.allocator(), f, .{ .index = "t", .every = every, .aggs = &aggs }) catch {};
             };
+            _ = loop.reset(.retain_capacity);
+            _ = df.groupByDynamic(loop.allocator(), f, .{ .index = "t", .every = every, .aggs = &aggs }) catch {};
             _ = df.upsample(loop.allocator(), f, .{ .time = "t", .every = every }) catch {};
         }
         for ([_]df.InterpolateSpec{
@@ -496,10 +511,13 @@ test "describe, quantiles, cut and the value verbs over extreme columns never tr
         for ([_][]const f64{ &.{}, &.{ 0, 0.5, 1 }, &.{nan}, &.{inf}, &.{ -0.0, 1e-300 } }) |qs| {
             for ([_]df.Interpolation{ .linear, .lower, .higher, .midpoint, .nearest, .equiprobable }) |ip| _ = df.quantiles(a, f, .{ .qs = qs, .interpolation = ip, .cols = &.{ "x", "k", "t" } }) catch {};
         }
-        for ([_][]const f64{ &.{}, &.{ 0, 1 }, &.{ nan, 1 }, &.{ -inf, inf }, &.{ 1e300, 1e301 }, &.{ 0, 0 }, &.{ 1, 0 } }) |edges| {
-            for ([_]bool{ false, true }) |right| for ([_]u8{ 0, 3, 20, 255 }) |p| {
-                _ = df.cut(a, f, .{ .col = "x", .out = "bin", .edges = edges, .right = right, .include_lowest = right, .interval_labels = true, .precision = p, .break_out = "br" }) catch {};
-            };
+        // `cut` and `valueCounts` read no time column: once is enough.
+        if (zone == null) {
+            for ([_][]const f64{ &.{}, &.{ 0, 1 }, &.{ nan, 1 }, &.{ -inf, inf }, &.{ 1e300, 1e301 }, &.{ 0, 0 }, &.{ 1, 0 } }) |edges| {
+                for ([_]bool{ false, true }) |right| for ([_]u8{ 0, 3, 20, 255 }) |p| {
+                    _ = df.cut(a, f, .{ .col = "x", .out = "bin", .edges = edges, .right = right, .include_lowest = right, .interval_labels = true, .precision = p, .break_out = "br" }) catch {};
+                };
+            }
         }
         for ([_]usize{ 0, 1, 3, 4096, 1 << 20, (1 << 20) + 1, std.math.maxInt(usize) }) |bins| {
             _ = df.cut(a, f, .{ .col = "x", .out = "bin", .bins = bins, .interval_labels = true }) catch {};
@@ -509,10 +527,12 @@ test "describe, quantiles, cut and the value verbs over extreme columns never tr
         }
         _ = df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ 0, 0.5, 1 }, .break_out = "b" }) catch {};
         _ = df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ nan, 2 } }) catch {};
-        for ([_]bool{ false, true }) |nm| for ([_]bool{ false, true }) |so| for ([_]bool{ false, true }) |asc| for ([_]bool{ false, true }) |km| {
-            _ = df.valueCounts(a, f, .{ .cols = &.{"g"}, .normalize = nm, .sort = so, .ascending = asc, .keep_missing = km }) catch {};
-            _ = df.valueCounts(a, f, .{ .cols = &.{ "g", "k", "x" }, .normalize = nm, .sort = so, .ascending = asc, .keep_missing = km }) catch {};
-        };
+        if (zone == null) {
+            for ([_]bool{ false, true }) |nm| for ([_]bool{ false, true }) |so| for ([_]bool{ false, true }) |asc| for ([_]bool{ false, true }) |km| {
+                _ = df.valueCounts(a, f, .{ .cols = &.{"g"}, .normalize = nm, .sort = so, .ascending = asc, .keep_missing = km }) catch {};
+                _ = df.valueCounts(a, f, .{ .cols = &.{ "g", "k", "x" }, .normalize = nm, .sort = so, .ascending = asc, .keep_missing = km }) catch {};
+            };
+        }
         _ = df.ohlc(a, f, .{ .group_by = &.{"g"}, .value_col = "x", .prefix = "p" }) catch {};
         for ([_]?usize{ null, 0, 1, std.math.maxInt(usize) }) |lim| {
             _ = df.fillna(a, f, .{ .value = .{ .int = 7 }, .limit = lim }) catch {};

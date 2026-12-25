@@ -2987,7 +2987,7 @@ test "fuzz harness: the generators emit all eight widths with their edges" {
 
 test "fuzz harness: the generators reach every Expr arm, Unary op and WindowOp" {
     resetReach();
-    for (0..20000) |seed| {
+    for (0..5000) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: driver.Rng = .{ .r = prng.random() };
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

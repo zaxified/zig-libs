@@ -972,7 +972,8 @@ test "encode: order == .eq and equal key bytes are the same thing, over float, d
         }
     }.f;
     var equal: usize = 0;
-    for (0..200_000) |_| {
+    const trials: usize = if (@import("testkit").getEnv("DATAFRAME_FUZZ") != null) 200_000 else 50_000;
+    for (0..trials) |_| {
         // A dyadic float with a random number of fractional bits: often a decimal states it.
         const bits = r.uintLessThan(u6, 54);
         const frac = r.uintLessThan(u6, 14);
@@ -993,7 +994,7 @@ test "encode: order == .eq and equal key bytes are the same thing, over float, d
         try check(a, &x, &y, i_v, .{ .decimal = @as(i128, i_v.int) * ds.decimal_scale });
         try check(a, &x, &y, i_v, .{ .float = @floatFromInt(i_v.int) });
     }
-    try testing.expect(equal > 10_000); // the property was exercised, not vacuous
+    try testing.expect(equal > trials / 20); // the property was exercised, not vacuous
     // Beyond i64 and beyond 2^53 significand.
     const two63 = @as(i128, 1) << 63;
     try check(a, &x, &y, .{ .float = 0x1p63 }, .{ .decimal = two63 * ds.decimal_scale });
