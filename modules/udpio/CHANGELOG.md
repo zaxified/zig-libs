@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Socket.sendMany` and `trySendMany` with `Sent`:
+  many `Outgoing`, each to its own destination, in one `sendmmsg`.
 - **2026-12-25** — ADDITIVE: receive timestamps and the error queue: `Options.timestamps` and `Meta.timestamp`
   (`SO_TIMESTAMPNS`); `Options.recv_errors` and `Socket.takeErrors`
   (`IP_RECVERR`/`IPV6_RECVERR`, the error queue), `QueuedError`, `ErrorOrigin`,

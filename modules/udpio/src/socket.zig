@@ -156,6 +156,18 @@ pub const TakeErrorsError = error{
     Unexpected,
 };
 
+/// What `sendMany` and `trySendMany` did.
+pub const Sent = struct {
+    /// Messages that left whole, from the start of the slice.
+    count: usize,
+    /// Octets of `messages[count]` that left: whole segments of a message with
+    /// `segment_size`, else 0.
+    part: usize = 0,
+    /// Why `messages[count]` did not (all of it) leave; null when every message
+    /// considered did.
+    err: ?TrySendError = null,
+};
+
 /// One received message: with GRO it is a run of datagrams from one peer.
 pub const Datagram = struct {
     from: IpAddress,
@@ -566,8 +578,7 @@ pub const Socket = struct {
     /// `sendmsg` with `encodeControl`, or wraps the socket with
     /// `.syscalls = false`.
     pub fn send(s: *Socket, io: Io, m: Outgoing) SendError!void {
-        // The kernel answers EINVAL, which `std.Io` takes for a bug.
-        if (m.to.getPort() == 0) return error.Rejected;
+        try s.admit(m);
         if (!s.syscalls) return s.sendThroughIo(io, m);
         var rest = m;
         while (true) {
@@ -591,7 +602,7 @@ pub const Socket = struct {
     /// partial send the count is returned, and the next call meets the cause if
     /// it is still there.
     pub fn trySend(s: *Socket, m: Outgoing) TrySendError!usize {
-        if (m.to.getPort() == 0) return error.Rejected;
+        try s.admit(m);
         if (!s.syscalls) return error.OptionUnsupported;
         const size: usize = m.segment_size;
         const segmented = size != 0 and m.data.len > size;
@@ -631,6 +642,147 @@ pub const Socket = struct {
         // MTU: EIO is the device, and every path carries 1232 octets.
         if (refused == .IO or (refused == .INVAL and size <= 1232)) s.gso = false;
         return sent + plain;
+    }
+
+    /// What no send path takes.
+    fn admit(_: *const Socket, m: Outgoing) error{Rejected}!void {
+        // The kernel answers EINVAL to port 0, which `std.Io` takes for a bug.
+        if (m.to.getPort() == 0) return error.Rejected;
+    }
+
+    /// Sends `messages`, each to its own destination, with as few system calls
+    /// as they allow (`sendmmsg`, up to `batch_max` a call), waiting for room
+    /// as `send` does. It stops at the first message that fails: `Sent.err`
+    /// says why and concerns `messages[Sent.count]` alone, as an error of
+    /// `send` does. Drop that one and call again with `messages[count + 1..]`;
+    /// none after it has been tried. `error.Canceled` leaves what did not go.
+    pub fn sendMany(s: *Socket, io: Io, messages: []const Outgoing) Sent {
+        var done: usize = 0;
+        var part: usize = 0;
+        while (done < messages.len) {
+            if (!s.syscalls) {
+                s.send(io, messages[done]) catch |err| return .{ .count = done, .err = err };
+                done += 1;
+                continue;
+            }
+            var failed: TrySendError = undefined;
+            if (part == 0) {
+                const r = s.trySendMany(messages[done..]);
+                done += r.count;
+                part = r.part;
+                failed = r.err orelse continue;
+            } else {
+                // The rest of a message the buffer cut.
+                var rest = messages[done];
+                rest.data = rest.data[part..];
+                if (s.trySend(rest)) |n| {
+                    part += n;
+                    if (part == messages[done].data.len) {
+                        done += 1;
+                        part = 0;
+                    }
+                    continue;
+                } else |err| failed = err;
+            }
+            if (failed != error.WouldBlock) return .{ .count = done, .part = part, .err = failed };
+            s.waitWritable(io) catch |err| return .{ .count = done, .part = part, .err = err };
+        }
+        return .{ .count = done };
+    }
+
+    /// `sendMany` without waiting, and of at most `batch_max` messages: with
+    /// `err` null, `count` is `@min(messages.len, batch_max)`. A full send
+    /// buffer is `error.WouldBlock` in `err`: call again with what is left,
+    /// `messages[count].data[part..]` first.
+    pub fn trySendMany(s: *Socket, messages: []const Outgoing) Sent {
+        const all = messages[0..@min(messages.len, batch_max)];
+        if (all.len == 0) return .{ .count = 0 };
+        if (!s.syscalls) return .{ .count = 0, .err = error.OptionUnsupported };
+        var headers: [batch_max]linux.mmsghdr = undefined;
+        var names: [batch_max]SockAddr = undefined;
+        var vectors: [batch_max]std.posix.iovec = undefined;
+        var buffers: [batch_max]control.SendControl align(linux.cmsg_align) = undefined;
+        var done: usize = 0;
+        var retry: Retry = .{};
+        while (done < all.len) {
+            // The run from `done` on that goes as one `sendmmsg`.
+            var n: usize = 0;
+            var refused: ?TrySendError = null;
+            while (done + n < all.len and s.whole(all[done + n])) : (n += 1) {
+                const m = all[done + n];
+                s.admit(m) catch |err| {
+                    refused = err;
+                    break;
+                };
+                // A control buffer is a multiple of the alignment long.
+                const ancillary = control.encodeControl(@alignCast(&buffers[n]), m) catch |err| {
+                    refused = err;
+                    break;
+                };
+                const name_len = names[n].set(m.to.*);
+                vectors[n] = .{ .base = @constCast(m.data.ptr), .len = m.data.len };
+                headers[n] = .{ .len = 0, .hdr = .{
+                    .name = &names[n].any,
+                    .namelen = name_len,
+                    .iov = vectors[n..][0..1],
+                    .iovlen = 1,
+                    .control = if (ancillary.len == 0) null else @constCast(ancillary.ptr),
+                    .controllen = ancillary.len,
+                    .flags = 0,
+                } };
+            }
+            if (n != 0) {
+                const m = all[done];
+                const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
+                var rc: usize = 0;
+                var e: linux.E = undefined;
+                if (s.injectReport()) |fault| {
+                    e = fault;
+                } else if (s.injectAgain()) {
+                    e = .AGAIN;
+                } else if (s.injectGso(segmented)) |fault| {
+                    e = fault;
+                } else {
+                    rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+                    e = linux.errno(rc);
+                }
+                switch (e) {
+                    // `rc` of the `n` went. Why the next did not is not said
+                    // (`sendmmsg(2)`): it is first now and says it itself.
+                    .SUCCESS => {
+                        done += rc;
+                        retry = .{};
+                        continue;
+                    },
+                    .INTR => continue,
+                    else => {
+                        if (s.errors and retry.again(e)) continue;
+                        // GSO refused: `trySend` below falls back.
+                        if (!(segmented and (e == .INVAL or e == .IO or e == .MSGSIZE)))
+                            return .{ .count = done, .err = if (e == .AGAIN) error.WouldBlock else sendErrno(e) };
+                    },
+                }
+            } else if (refused) |err| return .{ .count = done, .err = err };
+            // One that has to be split.
+            const m = all[done];
+            var part: usize = 0;
+            while (part < m.data.len) {
+                var rest = m;
+                rest.data = m.data[part..];
+                part += s.trySend(rest) catch |err| return .{ .count = done, .part = part, .err = err };
+            }
+            done += 1;
+            retry = .{};
+        }
+        return .{ .count = done };
+    }
+
+    /// Whether `m` is one `sendmsg`: no segments, or segments GSO takes.
+    fn whole(s: *const Socket, m: Outgoing) bool {
+        const size: usize = m.segment_size;
+        if (size == 0 or m.data.len <= size) return true;
+        const per_call = @max(1, @min(segments_max, payload_max / size));
+        return s.gso and per_call > 1 and m.data.len <= per_call * size;
     }
 
     /// One `sendmsg`; the errno, never EINTR.

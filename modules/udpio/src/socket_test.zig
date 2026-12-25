@@ -1104,6 +1104,87 @@ test "timestamps: off by default, and the kernel's receive time when asked" {
     try testing.expect(!d.control_truncated);
 }
 
+test "many: each message to its own destination, segments and all" {
+    var a = try bind(ip4(1, 0), roomy);
+    defer a.close(io);
+    var b = try bind(ip4(1, 0), roomy);
+    defer b.close(io);
+    for ([_]bool{ true, false }) |gso| {
+        var tx = try bind(ip4(1, 0), .{ .gso = gso });
+        defer tx.close(io);
+        const to_a = ip4(1, portOf(a.address()));
+        const to_b = ip4(1, portOf(b.address()));
+        var data: [70_000]u8 = undefined;
+        fill(&data);
+        const messages = [_]root.Outgoing{
+            .{ .to = &to_a, .data = "one" },
+            .{ .to = &to_b, .data = data[0..3000], .segment_size = 1000 },
+            .{ .to = &to_a, .data = data[0..70_000], .segment_size = 1000 },
+            .{ .to = &to_b, .data = "four" },
+        };
+        const r = tx.sendMany(io, &messages);
+        try testing.expectEqual(@as(usize, 4), r.count);
+        try testing.expectEqual(null, r.err);
+        var area: Area(64, 2048) = .{};
+        var out: [100_000]u8 = undefined;
+        var sizes: [128]usize = undefined;
+        _ = try drainInto(&a, &area, &out, 3 + 70_000, &sizes);
+        _ = try drainInto(&b, &area, &out, 3000 + 4, &sizes);
+    }
+}
+
+test "many: a bad message stops there, and the rest goes in the next call" {
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{ .recv_errors = true });
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    const none = ip4(1, 0);
+    const messages = [_]root.Outgoing{
+        .{ .to = &to, .data = "a" },
+        .{ .to = &none, .data = "b" },
+        .{ .to = &to, .data = "c" },
+    };
+    var r = tx.sendMany(io, &messages);
+    try testing.expectEqual(@as(usize, 1), r.count);
+    try testing.expectEqual(error.Rejected, r.err.?);
+    r = tx.sendMany(io, messages[2..]);
+    try testing.expectEqual(@as(usize, 1), r.count);
+    var area: Area(4, 64) = .{};
+    var out: [16]u8 = undefined;
+    var sizes: [4]usize = undefined;
+    _ = try drainInto(&rx, &area, &out, 2, &sizes);
+
+    // A family the source cannot go to.
+    const six: IpAddress = .{ .ip6 = .loopback(9) };
+    r = tx.trySendMany(&.{ .{ .to = &to, .data = "d" }, .{ .to = &to, .data = "e", .source = six } });
+    try testing.expectEqual(@as(usize, 1), r.count);
+    try testing.expectEqual(error.AddressFamilyMismatch, r.err.?);
+
+    // EAGAIN is reported by the one, waited out by the other; a report is sent past.
+    tx.again_faults = 1;
+    r = tx.trySendMany(messages[0..1]);
+    try testing.expectEqual(error.WouldBlock, r.err.?);
+    tx.again_faults = 1;
+    try testing.expectEqual(null, tx.sendMany(io, messages[0..1]).err);
+    tx.report_faults = 7;
+    try testing.expectEqual(null, tx.sendMany(io, messages[0..1]).err);
+    tx.report_faults = 8;
+    try testing.expectEqual(error.ConnectionRefused, tx.sendMany(io, messages[0..1]).err.?);
+
+    // More than one call of `batch_max`.
+    var many: [root.batch_max + 6]root.Outgoing = @splat(.{ .to = &to, .data = "g" });
+    r = tx.trySendMany(&many);
+    try testing.expectEqual(@as(usize, root.batch_max), r.count);
+    try testing.expectEqual(null, r.err);
+    try testing.expectEqual(many.len, tx.sendMany(io, &many).count);
+    try testing.expectEqual(@as(usize, 0), tx.sendMany(io, &.{}).count);
+
+    var wrapped = Socket.wrap(tx.net, .{ .syscalls = false });
+    try testing.expectEqual(@as(usize, 1), wrapped.sendMany(io, messages[0..1]).count);
+    try testing.expectEqual(error.OptionUnsupported, wrapped.trySendMany(messages[0..1]).err.?);
+}
+
 /// A port of `ip` nothing is bound to (bound once, then closed).
 fn closedPort(ip: IpAddress) !IpAddress {
     var s = try bind(ip, .{});

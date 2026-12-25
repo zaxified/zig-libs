@@ -35,6 +35,7 @@ pub const ReceiveError = socket.ReceiveError;
 pub const TryReceiveError = socket.TryReceiveError;
 pub const SteerError = socket.SteerError;
 pub const TakeErrorsError = socket.TakeErrorsError;
+pub const Sent = socket.Sent;
 pub const batch_max = socket.batch_max;
 pub const segments_max = socket.segments_max;
 pub const payload_max = socket.payload_max;
