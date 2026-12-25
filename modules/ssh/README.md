@@ -123,6 +123,10 @@ const ssh = @import("ssh");
 // `@revoked`); `knownhosts.FixedHostKey` pins one key; or write your own
 // `{ ctx, verifyFn }` (`HostKeyInfo.key_blob` does NOT outlive the call).
 var policy: ssh.knownhosts.KnownHosts = .{ .text = known_hosts_text };
+// A server with several host keys: ask first for the types the file has, with
+// `knownhosts.preferKnown(&buf, known_hosts_text, host, port, names)` as
+// `Transport.algorithms.host_keys` (`Transport.init` + `clientHandshake`;
+// `connect` offers the default order).
 var failure: ssh.transport.HostKeyFailure = undefined;
 var t = ssh.transport.connect(&reader, &writer, gpa, .{
     .verifier = policy.verifier(),

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `knownhosts.preferKnown` puts the host-key algorithms `known_hosts` can vouch for at the head of a client's list
+  (OpenSSH's ordering, Go's `KeyError.Want` use), so a server with several keys shows one the file knows.
 - **2026-12-25** — **ADDITIVE:** the key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042), client and server, not offered
   unless `Algorithms.kex` names them (`transport.optional_kex_algorithms`, part of `supported_kex_algorithms`). New `transport.MlkemNist`,
   `mlkemNistKex`, `mlkemNistSharedK`, `mlkemNistExchangeHash`, `server.mlkemNistKexServer`. Checked live against russh 0.67.1 in both roles

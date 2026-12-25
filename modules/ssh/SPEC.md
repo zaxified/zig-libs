@@ -864,7 +864,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   SSH_MSG_USERAUTH_PASSWD_CHANGEREQ and refuses a change request as a wrong password: `sshd` does the
   same (`auth2-passwd.c` logs "password change not supported" and fails the attempt) and Go's server
   refuses one outright. The client half is implemented.
-- Go's `KeyError.Want` host-key-algorithm preference and the `CheckHostIP` second lookup by address.
+- The `CheckHostIP` second lookup by address (OpenSSH's default has been `no` since 8.5).
 
 ## Backlog / deferred
 
