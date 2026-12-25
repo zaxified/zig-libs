@@ -8,12 +8,13 @@
 //!
 //! Expanding a seed and signing take up to 1.3 MiB of stack (`burn.mldsa_burn`),
 //! so everything the module does with such a key runs on a thread of its own
-//! (`onOwnStack`) and a caller needs no more stack than for an ECDSA key. The two
+//! (`ownstack.onOwnStack`) and a caller needs no more stack than for an ECDSA key. The two
 //! methods of `KeyPair` are the exception: they run where they are called.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const burn = @import("burn.zig");
+const ownstack = @import("ownstack.zig");
 
 /// The ML-DSA parameter sets (the `x509` module's enum: ML-DSA-44, -65, -87).
 pub const MlDsa = @import("x509").MlDsa;
@@ -100,7 +101,7 @@ pub fn Keys(comptime s: MlDsa) type {
             public_key: PublicKey,
 
             /// The pair of `seed` into `out` (zeroed on error). The expansion
-            /// runs on a thread of its own (`onOwnStack`).
+            /// runs on a thread of its own (`ownstack.onOwnStack`).
             pub fn generateDeterministicInto(out: *@This(), seed: *const [seed_len]u8) ThreadError!void {
                 errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
                 out.seed = seed.*;
@@ -108,7 +109,7 @@ pub fn Keys(comptime s: MlDsa) type {
             }
 
             /// Sign `msg` (pure ML-DSA, empty context as RFC 9964 §5 requires,
-            /// deterministic) into `out`, on a thread of its own (`onOwnStack`).
+            /// deterministic) into `out`, on a thread of its own (`ownstack.onOwnStack`).
             pub fn sign(kp: *const @This(), msg: []const u8, out: *[signature_length]u8) (ThreadError || error{SigningFailed})!void {
                 return signOwnStack(s, &kp.seed, msg, out);
             }
@@ -118,15 +119,7 @@ pub fn Keys(comptime s: MlDsa) type {
 
 // ── where the deep frames go ────────────────────────────────────────────────
 
-pub const ThreadError = error{
-    /// No memory for the thread's stack.
-    OutOfMemory,
-    /// The system gave no thread: a thread or process limit (RLIMIT_NPROC,
-    /// a cgroup's pids.max), or kernel resources. With libc linked a stack that
-    /// could not be mapped is reported here too (`pthread_create` says EAGAIN
-    /// for both).
-    ThreadUnavailable,
-};
+pub const ThreadError = ownstack.ThreadError;
 
 /// Room beyond the burn on the thread's stack: the deeper frames of an
 /// unoptimized build (they outgrow the burn, which is measured in optimized
@@ -148,7 +141,7 @@ pub fn publicOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, out: *[publi
             publicBurned(s, sd, pk);
         }
     };
-    return onOwnStack(stackSize(s), void, Job.run, .{ seed, out });
+    return ownstack.onOwnStack(stackSize(s), void, Job.run, .{ seed, out });
 }
 
 /// `signBurned` on a thread of its own.
@@ -158,7 +151,7 @@ pub fn signOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, msg: []const u
             return signBurned(s, sd, m, o);
         }
     };
-    const r = try onOwnStack(stackSize(s), error{SigningFailed}!void, Job.run, .{ seed, msg, out });
+    const r = try ownstack.onOwnStack(stackSize(s), error{SigningFailed}!void, Job.run, .{ seed, msg, out });
     return r;
 }
 
@@ -169,53 +162,7 @@ pub fn matchesOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, expanded: [
             return matchesBurned(s, sd, e);
         }
     };
-    return onOwnStack(stackSize(s), bool, Job.run, .{ seed, expanded });
-}
-
-/// Run `f(args)` on a thread started for it, and wait for it. `args` and `R`
-/// hold pointers and public values, never a secret by value: they pass through
-/// this frame and the thread's. An error means `f` has not run. The wait is no
-/// cancelation point of `std.Io`: it lasts as long as `f` does (a few
-/// milliseconds), and a cancel request is seen at the next `Io` call.
-///
-/// A single-threaded build has no threads: there `f` runs on the caller's
-/// stack, which must hold `f`'s burn.
-///
-/// Not covered: a sandbox that answers the thread's creation with EPERM. Zig
-/// 0.17.1's `std.Thread.spawn` takes that for impossible (a panic in a safe
-/// build, undefined behaviour otherwise), as it does under `std.Io.Threaded`.
-pub fn onOwnStack(comptime stack_size: usize, comptime R: type, comptime f: anytype, args: anytype) ThreadError!R {
-    if (builtin.is_test and test_refuse_threads) return error.ThreadUnavailable;
-    if (builtin.single_threaded) return @call(.never_inline, f, args);
-    const Job = struct {
-        args: @TypeOf(args),
-        result: R,
-
-        fn run(j: *@This()) void {
-            j.result = @call(.never_inline, f, j.args);
-        }
-    };
-    var job: Job = .{ .args = args, .result = undefined };
-    const thread = std.Thread.spawn(.{ .stack_size = stack_size }, Job.run, .{&job}) catch |err| return threadError(err);
-    thread.join();
-    return job.result;
-}
-
-/// Tests only: `onOwnStack` answers as if the system gave no thread.
-pub var test_refuse_threads: bool = false;
-
-fn threadError(err: std.Thread.SpawnError) ThreadError {
-    return switch (err) {
-        error.OutOfMemory, error.LockedMemoryLimitExceeded => error.OutOfMemory,
-        error.ThreadQuotaExceeded, error.SystemResources, error.Unexpected => error.ThreadUnavailable,
-    };
-}
-
-test "threadError: missing memory and a refused thread are told apart" {
-    try std.testing.expectEqual(error.OutOfMemory, threadError(error.OutOfMemory));
-    try std.testing.expectEqual(error.OutOfMemory, threadError(error.LockedMemoryLimitExceeded));
-    try std.testing.expectEqual(error.ThreadUnavailable, threadError(error.ThreadQuotaExceeded));
-    try std.testing.expectEqual(error.ThreadUnavailable, threadError(error.SystemResources));
+    return ownstack.onOwnStack(stackSize(s), bool, Job.run, .{ seed, expanded });
 }
 
 // ── the std calls, burned ───────────────────────────────────────────────────

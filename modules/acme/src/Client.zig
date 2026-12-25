@@ -1078,7 +1078,11 @@ pub fn obtainWith(c: *Client, domains: []const []const u8, opts: ObtainOptions) 
         .rs256 => {
             const kp = try c.gpa.create(rsa.KeyPair);
             rsa_pair = kp;
-            jws.generateRsaKeyPair(kp, c.options.cert_rsa_bits, c.io) catch unreachable; // bits checked above
+            jws.generateRsaKeyPairOwnStack(kp, c.options.cert_rsa_bits, c.io) catch |err| switch (err) {
+                error.InvalidBits => unreachable, // checked above
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ThreadUnavailable => return error.ThreadUnavailable,
+            };
             cert_key = .{ .rs256 = kp };
         },
         .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |alg| {

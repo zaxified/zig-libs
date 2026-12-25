@@ -10,6 +10,7 @@
 //! than the deepest burn (1280 KiB). ReleaseFast / ReleaseSmall only.
 
 const std = @import("std");
+const rsa = @import("rsa");
 const x509 = @import("x509.zig");
 const Manager = @import("Manager.zig");
 const jws = @import("jws.zig");
@@ -119,6 +120,20 @@ test "STACKPROBE: Manager.checkPair of an ECDSA certificate reaches as deep as o
     const chain = try ca.issue(gpa, try x509.csrDer(gpa, &key, domains), 1767225600, 1769817600);
     const anchors: []const []const u8 = &.{ca.ca_der};
     try shallow("checkPair es256", try P.run("Manager.checkPair es256", checkPairP, .{ gpa, chain, pem, anchors }, &.{}, .{ .burn = false, .residue = false }), 128);
+}
+
+fn checkPairRsaP(a: std.mem.Allocator, chain: []const u8, key: []const u8) CheckRet {
+    return Manager.checkPair(a, &.{"r.example"}, chain, key, 1768000000, &.{});
+}
+
+test "STACKPROBE: checkPair of an RSA certificate loads the key off the caller's stack" {
+    try sp.skipUnlessOptimized();
+    const rfx = @import("testdata/manager_fixtures_rsa.zig");
+    const chain = rfx.rsa_crt ++ "\n" ++ rfx.ca_pem ++ "\n";
+    // The load runs on a thread of its own: depth only.
+    heap_fba = .init(&heap_buf);
+    const gpa = heap_fba.allocator();
+    try shallow("checkPair rsa", try P.run("Manager.checkPair rsa", checkPairRsaP, .{ gpa, chain, rfx.rsa_key_pkcs8 }, &.{}, .{ .burn = false, .residue = false }), 128);
 }
 
 test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" {

@@ -46,6 +46,7 @@ pub const Es512 = jws.Es512;
 
 const jws = @import("jws.zig");
 const mldsa = @import("mldsa.zig");
+const ownstack = @import("ownstack.zig");
 const netaddr = @import("netaddr");
 const Alg = jws.Alg;
 
@@ -186,16 +187,28 @@ pub fn csrDerWith(gpa: Allocator, key_pair: anytype, domains: []const []const u8
     } else if (comptime @TypeOf(key_pair.*) == jws.AnyKeyPair) {
         return switch (key_pair.*) {
             inline .es256, .es384, .es512 => |*kp| csrDerTyped(gpa, kp, domains, extra),
-            .rs256 => |kp| csrDerTyped(gpa, kp, domains, extra),
+            .rs256 => |kp| csrDerRsa(gpa, kp, domains, extra),
             inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*kp| blk: {
                 var ml: MlDsaKeyPair = .{ .set = @TypeOf(kp.*).param_set, .seed = kp.seed };
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
                 break :blk csrDerMlDsa(gpa, &ml, domains, extra);
             },
         };
+    } else if (comptime @TypeOf(key_pair.*) == rsa.KeyPair) {
+        return csrDerRsa(gpa, key_pair, domains, extra);
     } else {
         return csrDerTyped(gpa, key_pair, domains, extra);
     }
+}
+
+/// An RSA key signs on a thread of its own, as an ML-DSA one does.
+fn csrDerRsa(gpa: Allocator, key_pair: *const rsa.KeyPair, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
+    const r = try ownstack.onOwnStack(ownstack.rsa_stack_size, CsrError![]u8, csrDerRsaThread, .{ gpa, key_pair, domains, extra });
+    return r;
+}
+
+fn csrDerRsaThread(gpa: Allocator, key_pair: *const rsa.KeyPair, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
+    return csrDerTyped(gpa, key_pair, domains, extra);
 }
 
 fn csrDerTyped(gpa: Allocator, key_pair: anytype, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
@@ -1172,6 +1185,8 @@ pub fn rsaPrivateKeyToPem(gpa: Allocator, key_pair: *const rsa.KeyPair) error{Ou
 /// inconsistent (`openssl rsa -check` fails) are `MalformedKey` too. The pair
 /// goes into `out` (zeroed on error). `rsa`'s PEM decoder is std's base64
 /// (not constant-time) into a stack block that `rsa` burns afterwards.
+/// Runs on the calling thread and needs about 513 KiB of its stack (ReleaseFast,
+/// x86_64; see `rsa`).
 pub fn rsaPrivateKeyFromPem(out: *rsa.KeyPair, text: []const u8) KeyPemError!void {
     const r = rsaKeyFromPemUnburned(out, text);
     burn.stack(burn.key_burn);
