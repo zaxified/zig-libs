@@ -1017,6 +1017,12 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
+- **HTTP/2 over the TLS listener: send outside the lock** (2026-12-25). With `Options.tls` and an `h2_dispatcher` the
+  connection's lock (`tls_listener.Session.mutex`) is held while a send waits, and nothing is read meanwhile. A client on one
+  blocking thread that writes before it reads, and whose HTTP/2 window is larger than the socket buffers, can so stop both
+  sides: it is dropped after `write_timeout_ms`, and never with that at 0. Shape of the cure: a second output buffer that is
+  swapped in under the lock while the first is sent under a send lock of its own; about 34 KiB more for each connection with a
+  dispatcher. Go's `tls.Conn` has a lock for each direction and does not have this limit.
 - **`ProxyHandler`: a WebSocket to an HTTP/2 backend** (2026-12-25). A client's `Upgrade: websocket` or extended CONNECT
   in front of an `.h2c`/`.h2` backend does not become an extended CONNECT there: the first goes on as a plain request,
   the second is answered 501. Design: `h2_upstream.RequestParts` gets `protocol: ?[]const u8`, passed to

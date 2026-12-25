@@ -693,6 +693,11 @@ pub const Options = struct {
     max_h2c_connection_ms: u32 = 4 * std.time.ms_per_hour,
     /// Max time a single write may stall because the peer stopped reading
     /// (slow-read attack), per socket write; 0 = no timeout.
+    ///
+    /// Leave it on with `tls` and an `h2_dispatcher`: while a write of such a
+    /// connection waits, nothing is read from it, and a client on one
+    /// blocking thread that writes before it reads (its HTTP/2 window larger
+    /// than the socket buffers) is ended by this limit alone.
     write_timeout_ms: u32 = 10_000,
     /// Per-connection read buffer; also bounds a single request head line.
     read_buffer_size: usize = 16 * 1024,
