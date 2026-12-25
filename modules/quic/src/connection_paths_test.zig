@@ -976,6 +976,43 @@ fn begunUnproved(d: *Duo) !void {
     try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
 }
 
+test "paths: no memory while the questions to two addresses go out" {
+    var went_on: usize = 0;
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        if (k == 100) return error.StillNoMemory;
+        var tight: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var b: Bench = undefined;
+        b.w = try .create(testing.allocator);
+        defer b.w.destroy();
+        b.d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(b.d);
+        const d = b.d;
+        try d.init(testing.allocator, .{ .client = .{ .world = b.w }, .allocators = .{ null, tight.allocator() } });
+        defer d.deinit();
+        try d.connect();
+        const s = d.server();
+        d.outside = host(0);
+        try say(d, host(0), &.{.ping}, 1200);
+        try testing.expect(s.path.ask and s.side_paths.?.slots[s.side_paths.?.fallback.?].?.ask);
+        tight.fail_index = tight.alloc_index + k;
+        try testing.expect(s.transmit(d.now, &d.out, 0) == null);
+        _ = try d.send(1);
+        tight.fail_index = std.math.maxInt(usize);
+        // Over with a word, or as if nothing had been.
+        if (s.isOver()) try testing.expectEqual(@as(?quic.TransportError, .internal_error), d.fault(1)) else {
+            went_on += 1;
+            try testing.expect(s.path.asked == 1);
+            d.client().ping_owed = true;
+            try d.settle();
+            try testing.expect(at(s, host(0)) and s.path.validated);
+            try expectOnePath(s);
+        }
+        if (!tight.has_induced_failure) break;
+    }
+    try testing.expect(went_on != 0);
+}
+
 test "paths: without any address that was proved it is over when the last one does not answer" {
     for ([_]bool{ false, true }) |moves| {
         var b = try heard(null);

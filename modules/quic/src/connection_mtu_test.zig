@@ -121,6 +121,107 @@ test "mtu: a connection begins with 1200 octets, and the first larger datagram t
     try testing.expectEqual(@as(usize, 1452), s.transmit(d.now, &d.out, 4).?.segment_size);
 }
 
+test "mtu: a probe timeout of the handshake stops no search" {
+    var b: Bench = try .init(wide, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    _ = try d.send(0);
+    d.now += 5 * ms;
+    try d.deliver(1);
+    _ = try d.send(1);
+    d.now += 5 * ms;
+    try d.deliver(0);
+    _ = try d.send(0);
+    // The client's last word is on its way. The server's probe timeout comes first, and one of two datagrams has left.
+    d.now = s.nextTimeout().?;
+    s.handleTimeout(d.now);
+    try testing.expect(s.probes[0] | s.probes[1] != 0);
+    _ = s.transmit(d.now, &d.out, 1).?;
+    try testing.expect(s.probes[0] | s.probes[1] != 0);
+    try d.deliver(1);
+    try d.wait(2 * second);
+    try testing.expect(s.state == .confirmed and s.probes[0] | s.probes[1] == 0);
+    const id = try busy(d);
+    try flow(d, id, 65535, 4);
+    try testing.expect(s.stats.mtu_probes == 1 and s.max_datagram == 1452);
+}
+
+// Whichever of the first eight datagrams are lost. The timers fire, then everything leaves, then everything arrives: the
+// order in which a probe is owed for longest.
+test "mtu: after no handshake with losses a probe is owed for good" {
+    for ([_]bool{ false, true }) |long| {
+        var done: usize = 0;
+        for (0..256) |pattern| {
+            var b: Bench = try .init(.{ .world = undefined, .long_chain = long }, null);
+            defer b.deinit();
+            const d = b.d;
+            var n: u5 = 0;
+            for (0..40) |_| {
+                for ([_]u1{ 0, 1 }) |from| {
+                    _ = try d.send(from);
+                    const q = &d.queue[from ^ 1];
+                    var i: usize = 0;
+                    while (i < q.items.len) {
+                        const lost = n < 8 and pattern >> @intCast(n) & 1 != 0;
+                        n +|= 1;
+                        if (lost) d.gpa.free(q.orderedRemove(i).bytes) else i += 1;
+                    }
+                    d.now += 5 * ms;
+                    try d.deliver(from ^ 1);
+                }
+                if (d.client().state == .confirmed and d.server().state == .confirmed) break;
+                var next: ?u64 = null;
+                for (&d.ends) |*e| if (e.c.nextTimeout()) |t| {
+                    next = @min(t, next orelse t);
+                };
+                d.now = @max(d.now, next orelse break);
+                for (&d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= d.now) e.c.handleTimeout(d.now);
+            }
+            if (d.client().state != .confirmed or d.server().state != .confirmed) continue;
+            done += 1;
+            for (&d.ends) |*e| try testing.expectEqual(@as(usize, 0), e.c.probes[0] | e.c.probes[1]);
+        }
+        try testing.expect(done > 200);
+    }
+}
+
+test "mtu: no memory while a probe goes out" {
+    var went_on: usize = 0;
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        if (k == 100) return error.StillNoMemory;
+        var tight: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var b: Bench = undefined;
+        b.w = try .create(testing.allocator);
+        defer b.w.destroy();
+        b.d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(b.d);
+        const d = b.d;
+        try d.init(testing.allocator, .{ .client = .{ .world = b.w, .config = wide.config }, .allocators = .{ null, tight.allocator() } });
+        defer d.deinit();
+        try d.connect();
+        const s = d.server();
+        const id = try busy(d);
+        try put(d, s.transmit(d.now, &d.out, 4).?);
+        try testing.expect(mtu.due(s) != null);
+        tight.fail_index = tight.alloc_index + k;
+        try testing.expect(s.transmit(d.now, &d.out, 0) == null and s.stats.mtu_probes == 0);
+        _ = try d.send(1);
+        tight.fail_index = std.math.maxInt(usize);
+        if (s.isOver()) try testing.expectEqual(@as(?quic.TransportError, .internal_error), d.fault(1)) else {
+            went_on += 1;
+            try flow(d, id, 65535, 4);
+            try testing.expect(s.max_datagram == 1452);
+        }
+        if (!tight.has_induced_failure) {
+            try testing.expect(s.stats.mtu_probes == 1);
+            break;
+        }
+    }
+    try testing.expect(went_on != 0);
+}
+
 test "mtu: every size a path may carry is found, to the step below it, with few probes" {
     for ([_]u16{ 1452, 8952 }) |ceiling| for ([_]usize{ 1200, 1231, 1232, 1391, 1392, 1419, 1420, 1443, 1444, 1451, 1452, 1471, 1472, 1500, 4095, 4096, 8951, 8952, 9000 }) |carries| {
         var x = wide;

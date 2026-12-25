@@ -826,6 +826,8 @@ pub const Connection = struct {
         c.keys.discard(level);
         c.recovery.discardSpace(c.gpa, c.now, space, &Settled{ .c = c, .discarding = true }) catch c.fail(.internal_error, null);
         if (c.cryptoOf(space)) |s| s.deinit(c.pool);
+        // Nothing is sent there any more that would pay it off, and `transmit` looks for no larger size while one is owed.
+        c.probes[@backingInt(space)] = 0;
     }
 
     // ── notices and events ──────────────────────────────────────────────────

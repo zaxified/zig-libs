@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by review): after a lost datagram in the handshake no size of
+  datagrams above 1200 octets was ever looked for: a probe still owed for Initial or Handshake packets, whose keys are gone, stood in the way.
+  `transmit` with `max_datagrams = 0` gives nothing; it could give a single probe or an answer to another address.
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release): a server whose client has a new address and waits in silence always asks
   it, as long as three times what came pays for a challenge. A challenge that the congestion window held back lost its octets to an ACK and
   the probe timeout with them; session tickets filled the datagram that was meant for it; the address where the connection began had to pay for

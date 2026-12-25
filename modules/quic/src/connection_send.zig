@@ -36,6 +36,7 @@ const small_rest = 64;
 const silent_most = 16;
 
 pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Transmit {
+    if (max_datagrams == 0) return null;
     switch (c.state) {
         .finished, .draining => return null,
         .closing => return closing(c, out),
