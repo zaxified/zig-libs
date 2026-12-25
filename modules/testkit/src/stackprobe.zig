@@ -135,7 +135,35 @@ pub const Expect = struct {
     /// is expected to fail (a lane treats stderr from a passing test as a
     /// failure).
     quiet: bool = false,
+    /// Do not say that a secret gave no needle window: for a probe called
+    /// many times whose secrets are zeros until they are there.
+    blind_ok: bool = false,
 };
+
+/// Where in `secrets` the octets at `at` come from, and how many of them
+/// agree; null when fewer than `w` do.
+fn originOf(snapshot: []const u8, at: usize, secrets: []const []const u8, w: usize) ?struct { secret: usize, from: usize, len: usize } {
+    if (snapshot.len - at < w) return null;
+    for (secrets, 0..) |s, k| {
+        const from = std.mem.find(u8, s, snapshot[at..][0..w]) orelse continue;
+        var n = w;
+        while (from + n < s.len and at + n < snapshot.len and s[from + n] == snapshot[at + n]) n += 1;
+        return .{ .secret = k, .from = from, .len = n };
+    }
+    return null;
+}
+
+test "originOf: the secret, its octets and their number" {
+    const secrets = [_][]const u8{ "0123456789abcdef", "ghijklmnopqrstuvwxyz" };
+    const snapshot = "....klmnopqr....";
+    const h = originOf(snapshot, 4, &secrets, 4).?;
+    try std.testing.expectEqual(@as(usize, 1), h.secret);
+    try std.testing.expectEqual(@as(usize, 4), h.from);
+    try std.testing.expectEqual(@as(usize, 8), h.len);
+    try std.testing.expect(originOf(snapshot, 3, &secrets, 4) == null);
+    try std.testing.expect(originOf(snapshot, 9, &secrets, 4) == null); // three octets are too few
+    try std.testing.expect(originOf(snapshot, 13, &secrets, 4) == null); // the end of the snapshot
+}
 
 /// The residue rule alone, over a snapshot another probe took: `snapshot[0]`
 /// is the DEEPEST byte of the measured region and the last byte its top, the
@@ -373,6 +401,24 @@ pub fn Probe(comptime cfg: Config) type {
             return r;
         }
 
+        /// Which octets of which secret the snapshot holds and how deep, so
+        /// that a red run says it, also where nobody can repeat it. The
+        /// first 8 of them.
+        fn sayNeedles(label: []const u8, secrets: []const []const u8) void {
+            var said: usize = 0;
+            var i: usize = 0;
+            while (i + W <= WINDOW and said < 8) {
+                const h = originOf(&snap, i, secrets, W);
+                if (!isNeedle(std.mem.readInt(Win, snap[i..][0..W], .little)) or h == null) {
+                    i += 1;
+                    continue;
+                }
+                std.debug.print("    STACKPROBE {s}: {d} B deep: octets {d}..{d} of secret {d} ({d} B)\n", .{ label, depthOf(i), h.?.from, h.?.from + h.?.len, h.?.secret, secrets[h.?.secret].len });
+                said += 1;
+                i += h.?.len;
+            }
+        }
+
         // ── controls ──────────────────────────────────────────────────────
 
         var leak_src: [64]u8 = undefined;
@@ -491,13 +537,15 @@ pub fn Probe(comptime cfg: Config) type {
                     if (s.len != 0 and n_win == before and !overflow) unprobed += 1;
                 }
                 sortNeedles();
-                total.add(analyse());
+                const r = analyse();
+                if (r.needle_hits != 0 and !expect.quiet) sayNeedles(label, secrets);
+                total.add(r);
                 total.unprobed_secrets = unprobed;
             }
             // Not an error (yet): 287 files call `run`, and which of them pass
             // a short or low-entropy secret is unmeasured. A silent pass of
             // the needle check is the defect; saying so is the first step.
-            if (total.unprobed_secrets != 0 and !expect.quiet)
+            if (total.unprobed_secrets != 0 and !expect.quiet and !expect.blind_ok)
                 std.debug.print("STACKPROBE {s}: {d} secret(s) too short or too uniform for a {d}-byte needle window; the needle check cannot see them\n", .{ label, total.unprobed_secrets, W });
             if (overflow) {
                 if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
@@ -669,6 +717,7 @@ pub fn Probe(comptime cfg: Config) type {
                     if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s} ({t}): the worker's stack was dirtied only as deep as an idle gap ({d} B): the call ran nothing on the worker ===\n", .{ label, builtin.mode, idle_depth });
                     return error.WorkerDidNotRun;
                 }
+                if (r.needle_hits != 0 and !expect.quiet) sayNeedles(label, secrets);
                 total.add(r);
             }
             if (worker_failed) return error.WorkerChanged;
