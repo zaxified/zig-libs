@@ -155,6 +155,8 @@ pub const IFLA_GRE = struct {
     pub const ENCAP_SPORT: u16 = 16;
     pub const ENCAP_DPORT: u16 = 17;
     pub const COLLECT_METADATA: u16 = 18;
+    pub const IGNORE_DF: u16 = 19;
+    pub const FWMARK: u16 = 20;
     pub const ERSPAN_INDEX: u16 = 21;
     pub const ERSPAN_VER: u16 = 22;
     pub const ERSPAN_DIR: u16 = 23;
@@ -994,6 +996,11 @@ pub const Gre = struct {
     ikey: ?u32 = null,
     okey: ?u32 = null,
     pmtudisc: ?bool = null,
+    /// `ignore-df`: send a packet that has DF set even when it is larger than
+    /// the tunnel MTU. The kernel accepts it only with `pmtudisc = false`.
+    ignore_df: ?bool = null,
+    /// `fwmark`: the mark of the encapsulated packets, for policy routing.
+    fwmark: ?u32 = null,
     /// `seq`: sequence numbers in both directions (`GRE_SEQ` in both flag words).
     seq: bool = false,
     /// `encap fou|gue …`.
@@ -1144,6 +1151,8 @@ pub fn encodeGre(gpa: Allocator, list: *std.ArrayList(u8), g: Gre, link: ?u32) B
     if (g.ttl) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.TTL, v);
     if (g.tos) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.TOS, v);
     if (g.pmtudisc) |v| try putBool(gpa, list, IFLA_GRE.PMTUDISC, v);
+    if (g.ignore_df) |v| try putBool(gpa, list, IFLA_GRE.IGNORE_DF, v);
+    if (g.fwmark) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE.FWMARK, v);
     if (g.erspan) |o| try encodeErspan(gpa, list, o);
     if (g.encap) |e| try encodeEncap(gpa, list, e, IFLA_GRE);
     if (g.collect_metadata) try put(gpa, list, IFLA_GRE.COLLECT_METADATA, &.{});
@@ -1500,6 +1509,9 @@ pub const GreInfo = struct {
     iflags: u16 = 0,
     oflags: u16 = 0,
     pmtudisc: bool = false,
+    ignore_df: bool = false,
+    /// 0 = no mark.
+    fwmark: u32 = 0,
     encap: TunnelEncapInfo = .{},
     collect_metadata: bool = false,
     /// Set on an erspan device.
@@ -1791,6 +1803,8 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             IFLA_GRE.TTL => v.ttl = try a.asU8(),
             IFLA_GRE.TOS => v.tos = try a.asU8(),
             IFLA_GRE.PMTUDISC => v.pmtudisc = try readBool(a),
+            IFLA_GRE.IGNORE_DF => v.ignore_df = try readBool(a),
+            IFLA_GRE.FWMARK => v.fwmark = try a.asU32(),
             IFLA_GRE.ENCAP_TYPE => v.encap.kind = try a.asU16(),
             IFLA_GRE.ENCAP_FLAGS => v.encap.flags = try a.asU16(),
             IFLA_GRE.ENCAP_SPORT => v.encap.sport = try a.asBe16(),

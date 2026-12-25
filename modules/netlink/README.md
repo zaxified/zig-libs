@@ -134,8 +134,15 @@ try nl.nexthopAdd(.{ .id = 3, .group = &.{ .{ .id = 1 }, .{ .id = 2, .weight = 4
 try nl.routeAdd(.{ .dst = &.{ 10, 98, 0, 0 }, .dst_prefixlen = 24, .nhid = 3 }, .{});
 const via = try nl.routeGet(.{ .dst = &.{ 10, 20, 0, 77 } });   // ip route get
 const l = try nl.linkByName("eth0");                           // no full dump
+try nl.linkAltNameAdd(l.index, "uplink-to-the-core-switch");     // ip link property add
+var alt = (try nl.linkByName("uplink-to-the-core-switch")).altNames(); // while (alt.next()) |name| …
+const doc_net = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([12]u8, @splat(0));
+try nl.addrLabelAdd(.{ .prefix = doc_net, .prefixlen = 32, .label = 99 }, .{}); // ip addrlabel add
+const labels = try nl.addrLabels();                            // free with gpa.free
 try nl.linkAdd(.{ .name = "vx0", .kind = "vxlan", .parent = a,
     .kind_data = .{ .vxlan = .{ .vni = 42, .port = 4789 } } }, .{});
+try nl.linkAdd(.{ .name = "gre1", .kind = "gre", .kind_data = .{ .gre = .{ .remote = &.{ 10, 0, 0, 2 },
+    .pmtudisc = false, .ignore_df = true, .fwmark = 42 } } }, .{});
 // l.info is .vxlan / .macvlan / .ipvlan / .vrf / .bond / .bridge / .gre / .iptun / .geneve
 //        / .ip6gre / .ip6tnl / .vti / .xfrm / .bareudp / .netkit / .can
 ```

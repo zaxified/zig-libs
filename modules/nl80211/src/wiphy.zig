@@ -554,6 +554,40 @@ fn feedHeSets(bb: *BandBuilder, nest: []const u8) Error!void {
                 @memcpy(h.mcs_set[0..a.data.len], a.data);
                 h.mcs_len = @intCast(a.data.len);
             },
+            uapi.BAND_IFTYPE_ATTR.HE_6GHZ_CAPA => {
+                if (a.data.len != 2) return error.BadLength;
+                h.he_6ghz_capa = std.mem.readInt(u16, a.data[0..2], .little);
+            },
+            uapi.BAND_IFTYPE_ATTR.EHT_CAP_MAC => {
+                if (a.data.len != 2) return error.BadLength;
+                if (h.eht == null) h.eht = .{};
+                h.eht.?.mac = a.data[0..2].*;
+            },
+            uapi.BAND_IFTYPE_ATTR.EHT_CAP_PHY => {
+                if (a.data.len != 9) return error.BadLength;
+                if (h.eht == null) h.eht = .{};
+                h.eht.?.phy = a.data[0..9].*;
+            },
+            // The two variable fields: every length is taken. One longer than
+            // the format allows is left out rather than cut or failing the dump.
+            uapi.BAND_IFTYPE_ATTR.EHT_CAP_MCS_SET => {
+                if (h.eht == null) h.eht = .{};
+                const e = &h.eht.?;
+                if (a.data.len <= e.mcs_set.len) {
+                    e.mcs_set = @splat(0);
+                    @memcpy(e.mcs_set[0..a.data.len], a.data);
+                    e.mcs_len = @intCast(a.data.len);
+                }
+            },
+            uapi.BAND_IFTYPE_ATTR.EHT_CAP_PPE => {
+                if (h.eht == null) h.eht = .{};
+                const e = &h.eht.?;
+                if (a.data.len <= e.ppe.len) {
+                    e.ppe = @splat(0);
+                    @memcpy(e.ppe[0..a.data.len], a.data);
+                    e.ppe_len = @intCast(a.data.len);
+                }
+            },
             else => {},
         };
     }
@@ -1381,4 +1415,80 @@ test "an interface-type number past 31 in the supported-iftypes nest is ignored,
     defer freeAll(gpa, list);
     try testing.expect(list[0].supportsIftype(.station));
     try testing.expect(!list[0].supportsIftype(.ap));
+}
+
+test "band iftype data: HE 6 GHz capability and the EHT fields" {
+    const gpa = testing.allocator;
+    const A = uapi.BAND_IFTYPE_ATTR;
+    var m: std.ArrayList(u8) = .empty;
+    defer m.deinit(gpa);
+    const long: [70]u8 = @splat(0x5a);
+    const Field = struct { t: u16, d: []const u8 };
+    const feed = struct {
+        fn run(g: std.mem.Allocator, list: *std.ArrayList(u8), bb: *BandBuilder, fields: []const Field) !void {
+            list.clearRetainingCapacity();
+            const e = try codec.nestBegin(g, list, 0);
+            for (fields) |f| try codec.appendAttr(g, list, f.t, f.d);
+            try codec.nestEnd(list, e);
+            try feedHeSets(bb, list.items);
+        }
+    }.run;
+
+    {
+        var bb: BandBuilder = .{ .index = 3 };
+        try feed(gpa, &m, &bb, &.{});
+        try testing.expect(bb.he_buf[0].he_6ghz_capa == null and bb.he_buf[0].eht == null);
+        try feed(gpa, &m, &bb, &.{
+            .{ .t = A.HE_6GHZ_CAPA, .d = &.{ 0x34, 0x12 } },
+            .{ .t = A.EHT_CAP_MAC, .d = &.{ 1, 2 } },
+            .{ .t = A.EHT_CAP_PHY, .d = &.{ 3, 4, 5, 6, 7, 8, 9, 10, 11 } },
+            .{ .t = A.EHT_CAP_MCS_SET, .d = &.{ 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29 } },
+            .{ .t = A.EHT_CAP_PPE, .d = long[0..capdefs.EhtCaps.max_ppe] },
+        });
+        const h = bb.he_buf[0];
+        try testing.expectEqual(@as(?u16, 0x1234), h.he_6ghz_capa);
+        const e = h.eht.?;
+        try testing.expectEqualSlices(u8, &.{ 1, 2 }, &e.mac);
+        try testing.expectEqualSlices(u8, &.{ 3, 4, 5, 6, 7, 8, 9, 10, 11 }, &e.phy);
+        try testing.expectEqualSlices(u8, &.{ 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29 }, e.mcsSet());
+        try testing.expectEqual(@as(usize, capdefs.EhtCaps.max_ppe), e.ppeThresholds().len);
+
+        // A shorter set replaces the longer one with nothing left behind.
+        try feed(gpa, &m, &bb, &.{.{ .t = A.EHT_CAP_MCS_SET, .d = &.{ 9, 9, 9, 9 } }});
+        try testing.expectEqualSlices(u8, &.{ 9, 9, 9, 9 }, bb.he_buf[0].eht.?.mcsSet());
+        try testing.expectEqual(@as(u8, 0), bb.he_buf[0].eht.?.mcs_set[4]);
+        try testing.expectEqualSlices(u8, &.{ 1, 2 }, &bb.he_buf[0].eht.?.mac);
+    }
+    // Each attribute alone makes the set EHT; the longest sizes fit, one past
+    // them is left out without failing.
+    for ([_]Field{
+        .{ .t = A.EHT_CAP_MAC, .d = long[0..2] },
+        .{ .t = A.EHT_CAP_PHY, .d = long[0..9] },
+        .{ .t = A.EHT_CAP_MCS_SET, .d = long[0..capdefs.EhtCaps.max_mcs] },
+        .{ .t = A.EHT_CAP_PPE, .d = long[0..1] },
+    }) |f| {
+        var bb: BandBuilder = .{ .index = 3 };
+        try feed(gpa, &m, &bb, &.{f});
+        const e = bb.he_buf[0].eht.?;
+        if (f.t == A.EHT_CAP_MCS_SET) try testing.expectEqualSlices(u8, f.d, e.mcsSet());
+        if (f.t == A.EHT_CAP_PPE) try testing.expectEqualSlices(u8, f.d, e.ppeThresholds());
+    }
+    for ([_]Field{
+        .{ .t = A.EHT_CAP_MCS_SET, .d = long[0 .. capdefs.EhtCaps.max_mcs + 1] },
+        .{ .t = A.EHT_CAP_PPE, .d = long[0 .. capdefs.EhtCaps.max_ppe + 1] },
+    }) |f| {
+        var bb: BandBuilder = .{ .index = 3 };
+        try feed(gpa, &m, &bb, &.{f});
+        try testing.expectEqual(@as(u8, 0), bb.he_buf[0].eht.?.mcs_len);
+        try testing.expectEqual(@as(u8, 0), bb.he_buf[0].eht.?.ppe_len);
+    }
+    for ([_]Field{
+        .{ .t = A.HE_6GHZ_CAPA, .d = long[0..1] },
+        .{ .t = A.HE_6GHZ_CAPA, .d = long[0..3] },
+        .{ .t = A.EHT_CAP_MAC, .d = long[0..3] },
+        .{ .t = A.EHT_CAP_PHY, .d = long[0..8] },
+    }) |f| {
+        var bb: BandBuilder = .{ .index = 3 };
+        try testing.expectError(error.BadLength, feed(gpa, &m, &bb, &.{f}));
+    }
 }
