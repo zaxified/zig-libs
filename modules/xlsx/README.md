@@ -84,7 +84,9 @@ An import and an export together: [example/main.zig](example/main.zig).
 - **`misfit`** marks what is not what the cell says it is: a text where a number, a boolean or a day is declared. A
   style the file does not have is not marked: the cell is read without one, so a day under it is a plain number.
 - **Formulas** are not computed: `value` is what the program that saved the file saw. A shared formula is a number and
-  the text in its first cell. A cell with a formula and no value is `.empty`: the file was never recalculated.
+  the text in its first cell; `ReadOptions.shift_shared_formulas` gives every cell that shares it the text moved to its
+  place (`#REF!` off the sheet), within `max_shared_formula_bytes`. A cell with a formula and no value is `.empty`:
+  the file was never recalculated.
 - **A sheet whose XML may pass 4 GiB** needs `SheetOptions.zip64` when it is added; else `Sheet.finish` answers
   `ZipWriteTooLarge` after the whole sheet was written.
 - **Rows and cells without a place** follow the one before. Cells come by column, rows as the file has them.
@@ -135,7 +137,7 @@ An import and an export together: [example/main.zig](example/main.zig).
 
 Writing: shared strings, charts, images, merged cells, data validation, conditional formatting, protection, print
 setup, Excel tables, document properties, themes. Reading: comments, tables, defined names, charts, pictures, column
-widths, colours and other looks; shifting a shared formula to its cell; evaluating anything. `.xls`, `.xlsb`, `.ods`,
+widths, colours and other looks; evaluating anything. `.xls`, `.xlsb`, `.ods`,
 encryption. See [SPEC.md](SPEC.md).
 
 ## Verify

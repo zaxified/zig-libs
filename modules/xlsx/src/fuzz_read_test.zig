@@ -443,6 +443,8 @@ pub fn partsTarget(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
 /// `bytes_for_each` byte of the file.
 fn readAll(gpa: Allocator, src: anytype, file: []const u8, bytes_for_each: usize) !void {
     var options: xlsx.ReadOptions = .{ .time_unit = pick(xlsx.TimeUnit, src, &.{ .second, .millisecond, .microsecond }) };
+    options.shift_shared_formulas = chance(src, 2);
+    if (chance(src, 6)) options.max_shared_formula_bytes = src.index(200);
     if (chance(src, 6)) {
         options.max_text = src.index(12);
         options.max_row_bytes = src.index(40);
