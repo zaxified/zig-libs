@@ -19,6 +19,7 @@
 //! small hostile table cannot make a subset cost much.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const Bits = std.DynamicBitSetUnmanaged;
@@ -46,6 +47,8 @@ pub const default_features = [_]*const [4]u8{
 pub const Options = struct {
     /// Pixel-size device tables and anchor points (fontTools' `hinting`).
     hinting: bool = true,
+    /// The most octets `subset` may write of subtables, every pass counted.
+    write_limit: usize = std.math.maxInt(usize),
     /// A variable font's instance: `FeatureVariations` applied there and the
     /// GDEF item variation store's deltas added to anchors, value records and
     /// ligature carets, as fontTools' instancer does with every axis pinned.
@@ -84,6 +87,10 @@ pub const max_nesting = 64;
 /// each time a script names one: many may name the same list, and each is
 /// kept, sorted and written. Real fonts list some thousands.
 pub const max_lang_features = 1 << 18;
+/// Lookup indices all features of a table may list together, those of the
+/// feature variations included: many feature records may name one list, and
+/// each is kept, gathered and sorted. Real fonts list some thousands.
+pub const max_feature_lookups = 1 << 18;
 
 // ── reading ────────────────────────────────────────────────────────────────
 
@@ -144,6 +151,8 @@ pub const Cx = struct {
     /// How many glyphs `map` keeps.
     kept_count: usize = 0,
     budget: usize = budget_steps,
+    /// Octets the subtables may still write, all passes together (`Options.write_limit`).
+    write_left: usize = std.math.maxInt(usize),
     /// Left for the variation deltas of device tables (`Ivs.cost`).
     delta_budget: u64 = variation.delta_budget_steps,
     opts: Options = .{},
@@ -166,6 +175,7 @@ pub const Cx = struct {
     }
 
     pub fn step(cx: *Cx, n: usize) Error!void {
+        if (builtin.is_test) variation.test_work +|= n;
         if (cx.budget < n) return error.Malformed;
         cx.budget -= n;
     }
@@ -1668,6 +1678,13 @@ fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) Error!bool {
         8 => try context(cx, d, w, true),
         else => return error.Malformed,
     };
+    // what is written is bounded by the source, not by the steps alone: many
+    // subtables of one run of bytes may each write all of it, and the result
+    // is compressed for the web at a second a megabyte
+    const written = if (kept) w.mark().buf - start.buf else 0;
+    if (written > cx.write_left) return error.Malformed;
+    cx.write_left -= written;
+    if (builtin.is_test) variation.test_work +|= written;
     if (!kept) w.reset(start);
     return kept;
 }
@@ -1720,8 +1737,9 @@ const LangSys = struct {
         if (l.req != no_feature and l.req >= feature_count) return error.Malformed;
         const n: usize = try at(u16, t, 4);
         // a language system takes memory of its own, and many scripts may name
-        // the same ones
-        try cx.step(16 + n);
+        // the same ones; its features are subset, remapped, gathered, sorted
+        // and written after, a few passes over each
+        try cx.step(16 + 4 * n);
         for (0..n) |i| {
             const f = try at(u16, t, 6 + i * 2);
             if (f >= feature_count) return error.Malformed;
@@ -1799,6 +1817,7 @@ pub const Header = struct {
         var h: Header = .{ .gsub = gsub, .list = try link(t, 8) };
         const lookups = try lookupCount(h.list);
         for (0..lookups) |i| try h.lookups.append(cx.arena, @intCast(i));
+        var listed_lookups: usize = 0;
         if (try link(t, 6)) |fl| {
             const n: usize = try at(u16, fl, 0);
             for (0..n) |i| {
@@ -1806,6 +1825,8 @@ pub const Header = struct {
                 var feature: Feature = .{ .tag = (try bytes(fl, 2 + i * 6, 4))[0..4].*, .lookups = .empty };
                 const m: usize = try at(u16, f, 2);
                 try cx.step(m + 1);
+                listed_lookups += m;
+                if (listed_lookups > max_feature_lookups) return error.Malformed;
                 for (0..m) |k| {
                     const li = try at(u16, f, 4 + k * 2);
                     if (li >= lookups) return error.Malformed;
@@ -1814,7 +1835,7 @@ pub const Header = struct {
                 try h.features.append(cx.arena, feature);
             }
         }
-        if (cx.opts.location) |loc| try h.featureVariations(cx, t, loc);
+        if (cx.opts.location) |loc| try h.featureVariations(cx, t, loc, listed_lookups);
         if (try link(t, 4)) |sl| {
             const n: usize = try at(u16, sl, 0);
             var listed: usize = 0;
@@ -1849,7 +1870,8 @@ pub const Header = struct {
     /// to the first that fails, as fontTools reads them (an axis past the
     /// font's refuses the table), and the chosen record's substitutions are
     /// read whole.
-    fn featureVariations(h: *Header, cx: *Cx, t: []const u8, loc: *const variation.Location) Error!void {
+    fn featureVariations(h: *Header, cx: *Cx, t: []const u8, loc: *const variation.Location, listed: usize) Error!void {
+        var listed_lookups = listed;
         if (try at(u16, t, 2) == 0) return; // version 1.0 has none
         const off = try at(u32, t, 10);
         if (off == 0) return;
@@ -1891,6 +1913,8 @@ pub const Header = struct {
             const alt = try from32(subst, try at(u32, subst, 8 + k * 6));
             const count: usize = try at(u16, alt, 2);
             try cx.step(count + 1);
+            listed_lookups += count;
+            if (listed_lookups > max_feature_lookups) return error.Malformed;
             var lookups: std.ArrayList(u16) = .empty;
             for (0..count) |j| {
                 const li = try at(u16, alt, 4 + j * 2);
@@ -2588,7 +2612,7 @@ pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, opts: Options, 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cx: Cx = .{ .arena = arena, .map = map, .opts = opts, .budget = budget };
+    var cx: Cx = .{ .arena = arena, .map = map, .opts = opts, .budget = budget, .write_left = opts.write_limit };
     for (map) |n| cx.kept_count += @intFromBool(n != none);
     if (opts.location) |loc| if (t.gdef) |d| {
         cx.store = try gdefStore(d, loc.coords.len);

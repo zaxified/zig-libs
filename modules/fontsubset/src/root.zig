@@ -503,6 +503,9 @@ fn subsetWithin(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: O
         .location = if (loc) |*l| l else null,
         .features = opts.layout_features,
         .scripts = opts.layout_scripts,
+        // the layout tables are written in up to four passes; those of a real
+        // font are no longer than the source's
+        .write_limit = (16 *| font.directory.data.len) +| (4 << 20),
     };
     if (web and opts.layout) {
         const dir = font.directory;
@@ -628,6 +631,10 @@ fn subsetWithin(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: O
     const sfnt = try writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
     if (opts.flavor == .sfnt) return sfnt;
     defer gpa.free(sfnt);
+    // WOFF compresses at about a second a megabyte, so what goes into it is
+    // bounded by the font it came from: a subset of a real font is no longer
+    // than its source, and a few hundred kilobytes must not buy seconds
+    if (sfnt.len > (4 *| font.directory.data.len) +| (1 << 20)) return error.Malformed;
     return if (opts.flavor == .woff2) woff.woff2(gpa, sfnt, opts.woff2_hmtx) else woff.woff1(gpa, sfnt);
 }
 
@@ -935,6 +942,9 @@ const VarBoxes = struct {
                     const child_at = out.items.len;
                     try cx.flatten(cx.all.get(c.glyph).?, depth + 1, out);
                     const child = out.items[child_at..];
+                    // the part's points are walked again at every level above
+                    // them, to be transformed and placed
+                    try variation.spend(cx.budget, child.len / 2);
                     const m = matrixOf(c);
                     if (c.flags & flag_args_xy == 0) {
                         if (m) |t| transform(child, t);
@@ -1696,6 +1706,7 @@ test {
     _ = @import("kern_test.zig");
     _ = @import("limit.zig");
     _ = @import("cost_test.zig");
+    _ = @import("cost_search_test.zig");
     _ = @import("var.zig");
 }
 
@@ -3129,6 +3140,29 @@ test "sweep: a tangle of composites is paid for from the budget, empty leaves an
             try testing.expect(budget < 1000); // it was paid for
         } else try testing.expectError(error.Malformed, boxes.box(0, 0));
     }
+}
+
+test "a composite pays for the points it moves at every level" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var set: GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for (1..4) |g| _ = try set.add(gpa, @intCast(g));
+    var glyphs: [4]VarGlyph = undefined;
+    for (glyphs[0..3], 0..) |*g, i| {
+        const c: Comp = .{ .flags = flag_args_xy | flag_scale, .glyph = @intCast(i + 1), .args = .{ 0, 0 }, .transform = &.{ 0x40, 0 } };
+        g.* = .{ .kind = .composite, .contours = -1, .comps = try arena.dupe(Comp, &.{c}), .pts = &.{ 0, 0 } };
+    }
+    const points: [2000]f64 = @splat(0);
+    glyphs[3] = .{ .kind = .simple, .contours = 1, .pts = &points };
+    var budget: u64 = 1 << 20;
+    var boxes: VarBoxes = .{ .glyphs = &glyphs, .all = &set, .arena = arena, .budget = &budget };
+    var out: std.ArrayList(f64) = .empty;
+    try boxes.flatten(0, 0, &out);
+    // 1000 points drawn once, then moved by each of the 3 levels above
+    try testing.expectEqual(1000 + 3 * (2 + 1000), (1 << 20) - budget);
 }
 
 test "sweep: format 12 groups that lie over each other are refused, not walked once each" {

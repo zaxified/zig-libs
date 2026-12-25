@@ -203,6 +203,8 @@ pub fn otRound(v: f64) f64 {
 pub const max_shared_region_indices = 1 << 16;
 /// What the deltas of one table's records may cost (`Ivs.cost`).
 pub const delta_budget_steps: u64 = 1 << 28;
+/// Steps a call took from all its budgets (test builds; `cost_search_test.zig`).
+pub threadlocal var test_work: u64 = 0;
 /// Region indices `Ivs.read` walked (tests).
 pub threadlocal var test_steps: usize = 0;
 
@@ -409,6 +411,10 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
     const scratch = try arena.alloc(f64, axis_count);
     var pos = store.headers;
     for (0..store.count & 0x0fff) |_| {
+        // every tuple costs something before anything in it is known: its header
+        // and the factors of its region, one an axis, even when it lists no point
+        // or its region lacks the location
+        try spend(budget, 1 + axis_count / 8);
         const size: usize = try at(u16, d, pos);
         const flags = try at(u16, d, pos + 2);
         pos += 4;
@@ -484,6 +490,7 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
 
 /// Takes `n` steps from `budget`; `Malformed` when it does not hold them.
 pub fn spend(budget: *u64, n: u64) Error!void {
+    if (builtin.is_test) test_work +|= n;
     if (n > budget.*) return error.Malformed;
     budget.* -= n;
 }
@@ -1252,10 +1259,10 @@ test "sweep: tuples that do not count at the location are paid for from the budg
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var acc: [4]f64 = @splat(0);
-    // three tuples of four points: twelve steps, read and skipped
-    var budget: u64 = 11;
+    // three tuples of four points: a step a tuple and four a tuple, read and skipped
+    var budget: u64 = 14;
     try testing.expectError(error.Malformed, apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget));
-    budget = 12;
+    budget = 15;
     try apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget);
     try testing.expectEqual(0, budget);
     try testing.expectEqualSlices(f64, &.{ 0, 0, 0, 0 }, &acc);
@@ -1283,7 +1290,8 @@ test "sweep: a tuple's own points are paid for, a step a point and value" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var acc: [8]f64 = @splat(0);
-    for ([_]u64{ 8, 7 }, [_]bool{ true, false }) |steps, ok| {
+    // two tuples: a step each, and two points of two values each
+    for ([_]u64{ 10, 9 }, [_]bool{ true, false }) |steps, ok| {
         var budget = steps;
         const got = apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 2 }, &acc, &budget);
         if (ok) {

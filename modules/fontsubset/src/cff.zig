@@ -12,6 +12,8 @@
 //! written just before it, the whole INDEX is kept as it is.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const variation = @import("var.zig");
 const Allocator = std.mem.Allocator;
 const dehint = @import("dehint.zig");
 
@@ -492,6 +494,7 @@ const Analysis = struct {
             r.ops += 1;
             if (r.ops > max_ops or a.ops_left == 0) return error.Malformed;
             a.ops_left -= 1;
+            if (builtin.is_test) variation.test_work +|= 1;
             const b = cs[pos];
             if (b >= 32 or b == 28) {
                 const len, const v = try t2Number(cs[pos..]);
@@ -1430,6 +1433,19 @@ test "hinting off drops the stems and hint masks and nothing else" {
         const dropped = try subsetGlyph(&u, .{ .hinting = false }, case.in, &.{}, &.{});
         defer gpa.free(dropped);
         try testing.expectEqualSlices(u8, case.out, dropped);
+    }
+}
+
+test "hinting off drops calls that stand next to each other" {
+    const gpa = testing.allocator;
+    // the width, a stem, two calls of a subroutine that only hints, a mask
+    const glyph = [_]u8{ 150, 149, 159, 1, 32, 10, 32, 10, 19, 0x80, 139, 139, 21, 14 };
+    for ([_]bool{ false, true }) |desubroutinize| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        const out = try subsetGlyph(&t, .{ .hinting = false, .desubroutinize = desubroutinize }, &glyph, &.{&.{ 149, 159, 1, 11 }}, &.{});
+        defer gpa.free(out);
+        try testing.expectEqualSlices(u8, &.{ 150, 139, 139, 21, 14 }, out);
     }
 }
 

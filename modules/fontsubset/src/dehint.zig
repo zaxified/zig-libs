@@ -23,6 +23,8 @@
 //! (`run` answers null). Desubroutinizing such a charstring is refused.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const variation = @import("var.zig");
 const Allocator = std.mem.Allocator;
 const cff = @import("cff.zig");
 
@@ -207,6 +209,7 @@ const Engine = struct {
             r.ops += 1;
             if (r.ops > cff.max_ops or e.ops_left == 0) return error.Malformed;
             e.ops_left -= 1;
+            if (builtin.is_test) variation.test_work +|= 1;
             switch (t.kind) {
                 .number => {
                     if (r.sp == cff.max_stack) return error.Malformed;
