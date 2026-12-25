@@ -926,7 +926,8 @@ test "spawn: a stdio setting on the ruleset's own number is left as it is" {
     try bjSpawnErr(opts);
     // Replaced: the program must get its /dev/null on fd 0, not a closed one.
     opts.stdin = .ignore;
-    opts.argv = &.{ "sh", "-c", "exec test -e /proc/self/fd/0" };
+    // `$(...)` in a shell with fd 0 closed would get the pipe there.
+    opts.argv = &.{ "sh", "-c", "test \"$(readlink /proc/$$/fd/0)\" = /dev/null" };
     const pid = try spawn(testing.allocator, opts);
     try testing.expectEqual(@as(u32, 0), bjStatus(pid));
 }
