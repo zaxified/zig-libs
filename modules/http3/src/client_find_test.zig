@@ -56,6 +56,8 @@ const Origin = struct {
         errdefer o.stopServer();
         var inner = tcp;
         inner.tls = .{ .verify = .insecure_no_verify };
+        // A stall of a loaded machine is not a hang: only the budget of the whole request tells one.
+        inner.connect_timeout_ms = 20_000;
         o.tcp = .init(io, gpa, inner);
         errdefer o.tcp.deinit();
         var c = options;
