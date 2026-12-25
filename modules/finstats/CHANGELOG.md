@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the two `xirrPrecise` clamp tests count Newton steps (work budget passed to a private function) instead of running the full `max_xirr_work` in a forked child against a wall-clock limit, which failed on a loaded machine.
 - **2026-12-25** — **BEHAVIOURAL:** `varHistoric` (and with it `cvarHistoric`) skips NaN returns as missing, as empyrical does, instead of returning NaN. An infinite value, or nothing but NaN, is still NaN.
 - **2026-12-25** — **Fix, BEHAVIOURAL:** `gpdRiskEstimates` fitted the generalized Pareto distribution to the raw losses and added the threshold again, inflating VaR and ES. It now fits the excesses over the threshold (strictly above it), `var_p` is a probability over all returns, `gpdVarEs` takes the count of all returns (was: of losses), and there are five zeros when no estimate is possible (empyrical-reloaded `b057c73e6`).
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** tests only. Whole-module mutation run (1405 mutants, 1273 killed, 132 equivalent or unobservable, none open); the new `src/mutation_test.zig` (81 tests) pins the guards and operators the earlier tests did not observe (`xirrPrecise` Newton step and bracket exits, `gpdRiskEstimates` thresholds, `distOf` percentile positions, the `periodStats` / `tradeStats` wiring, non-finite input handling across `slice`, `calendar` and `ratios`).

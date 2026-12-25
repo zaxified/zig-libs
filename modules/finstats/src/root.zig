@@ -270,6 +270,7 @@ test {
     // External anchor: reference values from pyxirr, scipy, numpy, pandas and
     // empyrical-reloaded (tools/oracle.py).
     _ = @import("oracle_test.zig");
+    _ = slice; // the tests of its private parts
     _ = @import("sweep_test.zig");
     // Period statistics vs empyrical / ffn / quantstats; twrDaily and Brinson
     // against independent models (tools/oracle.py, tools/attrib_model.py).

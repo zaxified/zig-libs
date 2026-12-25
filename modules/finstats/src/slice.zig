@@ -11,6 +11,7 @@
 //! input, as it does for every other undefined statistic. Nothing panics.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core.zig");
 const mean = core.mean;
 const stdSample = core.stdSample;
@@ -730,15 +731,35 @@ pub fn xirrPrecise(
     opening: Opening,
     opts: PreciseOpts,
 ) XirrError!f64 {
+    return xirrPreciseWithin(a, dates, flows, values, opening, opts, max_xirr_work);
+}
+
+/// What the last `xirrPreciseWithin` of this thread was given and did. Written
+/// by test builds only; the tests read it instead of timing the call.
+threadlocal var newton_trace: struct { work: usize = 0, steps: usize = 0 } = .{};
+
+/// `xirrPrecise` with the work budget as a parameter, so a test can reach the
+/// clamp with a fraction of `max_xirr_work`.
+fn xirrPreciseWithin(
+    a: std.mem.Allocator,
+    dates: []const []const u8,
+    flows: []const f64,
+    values: []const f64,
+    opening: Opening,
+    opts: PreciseOpts,
+    npv_terms_max: usize,
+) XirrError!f64 {
     var cfs = try buildCashflows(a, dates, flows, values, opening);
     defer cfs.deinit(a);
     const base = cfs.items[0].t;
     if (!core.bracketHasRoot(cfs.items, base, bracket_lo, bracket_hi)) return error.XirrNoRoot;
     newton: {
         var r: f64 = opts.initial_guess;
-        const work_steps = @max(10, max_xirr_work / cfs.items.len);
+        const work_steps = @max(10, npv_terms_max / cfs.items.len);
         const budget = @min(opts.max_newton_iter, max_newton_iter_cap, work_steps);
+        if (builtin.is_test) newton_trace = .{ .work = npv_terms_max };
         for (0..budget) |_| {
+            if (builtin.is_test) newton_trace.steps += 1;
             const f = core.npv(cfs.items, base, r);
             // NPV alone only when no rate width is asked for: |NPV| is absolute, and on
             // tiny cashflows the first guess would pass it without any work done.
@@ -1647,7 +1668,7 @@ pub const resampleReturns = calendar.resampleReturns;
 
 const overfit = @import("overfit.zig");
 pub const max_combinations = overfit.max_combinations;
-pub const max_work = overfit.max_work;
+pub const work_budget = overfit.work_budget;
 pub const max_cells = overfit.max_cells;
 pub const sharpePerPeriod = overfit.sharpePerPeriod;
 pub const OverfitDetail = overfit.Detail;
@@ -1660,3 +1681,52 @@ pub const Shape = factor.Shape;
 pub const Attribution = factor.Attribution;
 pub const computeExposures = factor.computeExposures;
 pub const perfAttrib = factor.perfAttrib;
+
+// ── tests of private parts ──────────────────────────────────────────────────
+
+test "xirrPrecise: an unbounded max_newton_iter is clamped, the call ends with the bisection answer (sweep FI6)" {
+    // tol 0 and no rate_tol: Newton can never declare convergence, so it takes
+    // every step it is allowed.
+    const r = try xirrPrecise(std.testing.allocator, &.{ "2024-01-01", "2025-01-01" }, &.{ 100, 0 }, &.{ 100, 110 }, .none, .{
+        .tol = 0,
+        .rate_tol = null,
+        .max_newton_iter = std.math.maxInt(usize),
+    });
+    try std.testing.expect(r > 0.09 and r < 0.11);
+    try std.testing.expectEqual(max_newton_iter_cap, newton_trace.steps);
+    // and the public function hands down the public budget
+    try std.testing.expectEqual(max_xirr_work, newton_trace.work);
+}
+
+test "xirrPrecise: Newton steps x cashflows is bounded by the work budget (sweep FI13)" {
+    try std.testing.expectEqual(@as(usize, 1 << 26), max_xirr_work);
+    const a = std.testing.allocator;
+    // 1000 flows and the terminal value: 1001 cashflows.
+    const n = 1000;
+    var dates: [n][]const u8 = undefined;
+    var flows: [n]f64 = @splat(1);
+    var values: [n]f64 = @splat(0);
+    const cycle = [_][]const u8{ "2024-01-01", "2024-07-01", "2024-12-31" };
+    for (&dates, 0..) |*d, i| d.* = cycle[i % 3];
+    dates[n - 1] = "2025-12-31";
+    values[n - 1] = 1.2 * @as(f64, n);
+    const never: PreciseOpts = .{ .tol = 0, .rate_tol = null, .max_newton_iter = 10_000 };
+
+    const cases = [_]struct { work: usize, steps: usize }{
+        .{ .work = 25 * (n + 1), .steps = 25 },
+        .{ .work = 25 * (n + 1) - 1, .steps = 24 },
+        // the floor: never below 10 steps
+        .{ .work = 9 * (n + 1), .steps = 10 },
+        .{ .work = 0, .steps = 10 },
+    };
+    for (cases) |c| {
+        const r = try xirrPreciseWithin(a, &dates, &flows, &values, .none, never, c.work);
+        try std.testing.expect(std.math.isFinite(r));
+        try std.testing.expectEqual(c.steps, newton_trace.steps);
+    }
+    // the caller's own limit still wins below the work budget
+    var few = never;
+    few.max_newton_iter = 7;
+    _ = try xirrPreciseWithin(a, &dates, &flows, &values, .none, few, 25 * (n + 1));
+    try std.testing.expectEqual(@as(usize, 7), newton_trace.steps);
+}
