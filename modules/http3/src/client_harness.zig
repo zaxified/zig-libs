@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MIT
+
+//! Test only: `Client` behind `http.Client` over loopback, against `Server`, and against `Script`: a server that does
+//! what no good one does.
+
+const std = @import("std");
+const testing = std.testing;
+const http = @import("http");
+const quic = @import("quic");
+const quicio = @import("quicio");
+const tlsserver = @import("tlsserver");
+const testkit = @import("testkit");
+const serve = @import("serve.zig");
+const client = @import("client.zig");
+const session = @import("session.zig");
+const transport = @import("transport.zig");
+const code = @import("error_code.zig");
+const h = @import("serve_harness.zig");
+const Carrier = @import("carrier.zig").Carrier;
+
+const io = testing.io;
+const gpa = testing.allocator;
+const Request = http.Server.Request;
+const ResponseWriter = http.Server.ResponseWriter;
+
+/// The server's certificate signs itself.
+pub const plain: client.Options = .{ .mode = .http3_only, .tls = .{ .trust = .self_signed } };
+
+/// What a handler and its test tell each other.
+pub const Site = struct {
+    /// Handlers that wait go on.
+    open: std.atomic.Value(bool) = .init(false),
+    entered: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+    /// Octets handed to the response, and taken from the request.
+    wrote: std.atomic.Value(usize) = .init(0),
+    read: std.atomic.Value(usize) = .init(0),
+
+    pub const big = 3 << 20;
+
+    fn wait(s: *Site) void {
+        while (!s.open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    pub fn streams(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
+        return true;
+    }
+
+    pub fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const s: *Site = @ptrCast(@alignCast(req.context.?));
+        _ = s.entered.fetchAdd(1, .acq_rel);
+        errdefer _ = s.failed.fetchAdd(1, .acq_rel);
+        const path = std.mem.sliceTo(req.path, '?');
+        const is = struct {
+            fn f(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.f;
+        if (is(path, "/hello")) return rw.writeAll("Hello over HTTP/3\n");
+        if (is(path, "/early")) return rw.writer().print("{}", .{req.early_data});
+        if (is(path, "/slow")) {
+            s.wait();
+            return rw.writeAll("late");
+        }
+        if (is(path, "/echo-head")) {
+            try rw.setHeader("content-type", "text/plain");
+            const w = rw.writer();
+            try w.print("{s} {s} {s}\n", .{ req.method_token, req.path, @tagName(req.protocol) });
+            var it = req.iterateHeaders();
+            while (it.next()) |f| try w.print("{s}: {s}\n", .{ f.name, f.value });
+            return;
+        }
+        if (is(path, "/count")) {
+            var n: usize = 0;
+            var right = true;
+            while (true) {
+                var buf: [3000]u8 = undefined;
+                const got = try req.reader().readSliceShort(&buf);
+                for (buf[0..got], n..) |b, i| right = right and b == h.octet(i);
+                n += got;
+                s.read.store(n, .release);
+                if (got < buf.len) break;
+            }
+            return rw.writer().print("{d} {}", .{ n, right });
+        }
+        if (is(path, "/big") or is(path, "/endless")) {
+            var i: usize = 0;
+            while (i < big or is(path, "/endless")) {
+                var part: [4096]u8 = undefined;
+                for (&part, i..) |*b, at| b.* = h.octet(at);
+                try rw.writeAll(&part);
+                i += part.len;
+                s.wrote.store(i, .release);
+            }
+            return;
+        }
+        if (is(path, "/halves")) {
+            try rw.sendInterim(103, &.{.{ .name = "link", .value = "</style.css>; rel=preload" }});
+            try rw.declareTrailer("x-sum");
+            try rw.writeAll("first,");
+            try rw.flush();
+            s.wait();
+            try rw.writeAll("second");
+            return rw.setTrailer("x-sum", "12");
+        }
+        if (is(path, "/too-large")) {
+            rw.setStatus(413);
+            return rw.writeAll("enough");
+        }
+        if (is(path, "/move")) {
+            rw.setStatus(302);
+            try rw.setHeader("set-cookie", "seen=1");
+            return rw.setHeader("location", "/echo-head?moved");
+        }
+        rw.setStatus(404);
+    }
+};
+
+/// A server, and `http.Client` over HTTP/3 to it.
+pub const Rig = struct {
+    site: Site = .{},
+    server: serve.Server = undefined,
+    h3: client.Client = undefined,
+    http: http.Client = undefined,
+    url_buf: [96]u8 = undefined,
+
+    /// In place. `tweak(*serve.Options)` may change the server.
+    pub fn init(r: *Rig, options: client.Options, outer: http.Client.Options, comptime tweak: ?fn (*serve.Options) void) !void {
+        r.* = .{};
+        var o = h.plain(Site.handler, &r.site);
+        o.http.stream_request = Site.streams;
+        o.http.max_body_bytes = null;
+        if (tweak) |f| f(&o);
+        try h.begin(&r.server, gpa, o);
+        errdefer r.server.deinit();
+        try r.h3.init(gpa, io, options);
+        r.http = .init(io, gpa, with(outer, &r.h3));
+    }
+
+    pub fn with(outer: http.Client.Options, h3: *client.Client) http.Client.Options {
+        var o = outer;
+        o.round_tripper = h3.roundTripper();
+        return o;
+    }
+
+    pub fn deinit(r: *Rig) void {
+        r.site.open.store(true, .release);
+        r.http.deinit();
+        r.h3.deinit();
+        r.server.deinit();
+    }
+
+    /// Of a path at the server. Good until the next one.
+    pub fn url(r: *Rig, path: []const u8) []const u8 {
+        return urlOf(&r.url_buf, r.server.address().getPort(), path);
+    }
+
+    /// The whole answer to a GET.
+    pub fn get(r: *Rig, path: []const u8) ![]u8 {
+        var buf: [96]u8 = undefined;
+        var res = try r.http.request(.get, urlOf(&buf, r.server.address().getPort(), path), .{});
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        try testing.expectEqual(.http3, res.proto());
+        return res.readAllAlloc(gpa, 16 << 20);
+    }
+
+    pub fn expect(r: *Rig, path: []const u8, body: []const u8) !void {
+        const got = try r.get(path);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(body, got);
+    }
+
+    pub fn entered(r: *Rig, n: u32) !void {
+        try reached(&r.site.entered, n);
+    }
+
+    /// The server has no connection any more.
+    pub fn quiet(r: *Rig) !void {
+        try h.wait(r, struct {
+            fn f(x: *Rig) bool {
+                return x.server.stats().connections == 0;
+            }
+        }.f);
+    }
+};
+
+pub fn urlOf(buf: []u8, port: u16, path: []const u8) []const u8 {
+    return std.mem.print(buf, "https://localhost:{d}{s}", .{ port, path }) catch unreachable;
+}
+
+/// Until a counter is there.
+pub fn reached(word: anytype, n: anytype) !void {
+    const Ctx = struct { word: @TypeOf(word), n: @TypeOf(word.raw) };
+    try h.wait(Ctx{ .word = word, .n = n }, struct {
+        fn f(c: Ctx) bool {
+            return c.word.load(.acquire) >= c.n;
+        }
+    }.f);
+}
+
+/// The body is as `octet` has it, `n` of them.
+pub fn expectOctets(r: *std.Io.Reader, n: usize) !void {
+    var i: usize = 0;
+    while (i < n) {
+        var buf: [5000]u8 = undefined;
+        const got = try r.readSliceShort(buf[0..@min(buf.len, n - i)]);
+        try testing.expect(got != 0);
+        for (buf[0..got], i..) |b, at| if (b != h.octet(at)) return error.WrongOctet;
+        i += got;
+    }
+}
+
+/// `n` octets as `octet` has them, for a body.
+pub const Octets = struct {
+    left: usize,
+    at: usize = 0,
+    /// It breaks after so many.
+    fails_at: usize = std.math.maxInt(usize),
+    reader: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const o: *Octets = @alignCast(@fieldParentPtr("reader", r));
+        if (o.at >= o.fails_at) return error.ReadFailed;
+        if (o.left == 0) return error.EndOfStream;
+        var buf: [1000]u8 = undefined;
+        const part = limit.slice(buf[0..@min(buf.len, o.left)]);
+        for (part, o.at..) |*b, i| b.* = h.octet(i);
+        const n = try w.write(part);
+        o.at += n;
+        o.left -= n;
+        return n;
+    }
+};
+
+/// A server that answers each request as a function says, on the thread that drives it.
+pub const Script = struct {
+    on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void,
+    requests: std.atomic.Value(u32) = .init(0),
+    connections: std.atomic.Value(u32) = .init(0),
+    /// PINGs and the like: what came at all.
+    came: std.atomic.Value(u32) = .init(0),
+    /// Resets of requests, and the last code.
+    resets: std.atomic.Value(u32) = .init(0),
+    reset_code: std.atomic.Value(u64) = .init(0),
+    /// It stands still: it neither reads nor answers.
+    frozen: std.atomic.Value(bool) = .init(false),
+    tls: tlsserver.Config = undefined,
+    random: std.Random.DefaultCsprng = undefined,
+    config: quic.connection.Config = .{},
+    apps: [1]App = undefined,
+    group: Group = undefined,
+
+    const Group = quicio.Group(App);
+
+    pub const Peer = struct {
+        s: *Script,
+        carrier: Carrier,
+        h3: session.Session(Carrier),
+        closed: bool = false,
+
+        pub fn head(p: *Peer, id: transport.StreamId, comptime status: []const u8, end: bool) void {
+            p.h3.sendHead(&p.carrier, id, &.{.{ .name = ":status", .value = status }}, end, p.s.group.now()) catch |err| std.debug.panic("script: {t}", .{err});
+        }
+
+        pub fn data(p: *Peer, id: transport.StreamId, bytes: []const u8, end: bool) void {
+            const n = p.h3.sendData(&p.carrier, id, bytes, end, p.s.group.now()) catch |err| std.debug.panic("script: {t}", .{err});
+            std.debug.assert(n == bytes.len);
+        }
+
+        pub fn say(p: *Peer, id: transport.StreamId, comptime status: []const u8, body: []const u8) void {
+            p.head(id, status, false);
+            p.data(id, body, true);
+        }
+
+        pub fn reset(p: *Peer, id: transport.StreamId, why: u62) void {
+            p.h3.abort(&p.carrier, id, why);
+        }
+    };
+
+    const App = struct {
+        s: *Script,
+
+        pub const Conn = Peer;
+
+        pub fn incoming(a: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
+            return .{ .accept = .{ .tls = &a.s.tls } };
+        }
+
+        pub fn open(a: *App, p: *Peer, c: *quic.Connection, _: *quicio.Link, _: ?*anyopaque) void {
+            p.* = .{ .s = a.s, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}) };
+            _ = a.s.connections.fetchAdd(1, .acq_rel);
+        }
+
+        pub fn drive(a: *App, p: *Peer, _: *quic.Connection, now: quic.Instant) quicio.Turn {
+            const s = a.s;
+            _ = s.came.fetchAdd(1, .acq_rel);
+            while (s.frozen.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+            while (true) {
+                var any = false;
+                while (p.carrier.event()) |e| {
+                    any = true;
+                    p.h3.handle(&p.carrier, e, now);
+                }
+                while (p.h3.next(&p.carrier, now)) |e| {
+                    any = true;
+                    switch (e) {
+                        .head => |x| {
+                            var fields = x.fields;
+                            fields.deinit(gpa);
+                            s.on(p, x.id, s.requests.fetchAdd(1, .acq_rel));
+                        },
+                        .reset => |x| {
+                            s.reset_code.store(x.code, .release);
+                            _ = s.resets.fetchAdd(1, .acq_rel);
+                        },
+                        .body => |id| {
+                            var buf: [4096]u8 = undefined;
+                            while (p.h3.readBody(&p.carrier, id, &buf, now) catch 0 != 0) {}
+                        },
+                        .trailers => |x| {
+                            var fields = x.fields;
+                            fields.deinit(gpa);
+                        },
+                        .closed => p.closed = true,
+                        else => {},
+                    }
+                }
+                if (p.closed) return .done;
+                if (!any) return .{ .wait = p.h3.nextDeadline(now) };
+            }
+        }
+
+        pub fn gone(_: *App, p: *Peer) void {
+            p.h3.deinit();
+        }
+    };
+
+    /// In place.
+    pub fn init(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void) !void {
+        s.* = .{ .on = on };
+        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        try io.randomSecure(&seed);
+        s.random = .init(seed);
+        s.tls = h.server_tls;
+        s.tls.random = s.random.random();
+        s.tls.alpn_protocols = &.{"h3"};
+        s.tls.quic = &quic_tls;
+        s.apps[0] = .{ .s = s };
+        s.group.init(gpa, io, &s.apps, .{
+            .address = .{ .ip4 = .loopback(0) },
+            .endpoint = .{ .connection = &s.config, .server = true, .max_connections = 64, .unix_at_zero = 0 },
+            .close_code = code.no_error,
+        }) catch |err| return switch (err) {
+            error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no loopback: {t}", .{err}),
+            else => err,
+        };
+        errdefer s.group.deinit();
+        try s.group.start();
+    }
+
+    const quic_tls: tlsserver.server.Quic = .{ .transport_parameters = "" };
+
+    pub fn deinit(s: *Script) void {
+        s.frozen.store(false, .release);
+        s.group.deinit();
+    }
+
+    pub fn port(s: *const Script) u16 {
+        return s.group.address().getPort();
+    }
+};

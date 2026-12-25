@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT
+
+//! The engine of a client whose transport runs in this process: `quicio` moves the datagrams, `quic` is the
+//! connection. Of the client this file alone knows them. One App for each worker, with a pool of its own; which
+//! worker has a request says the hash of its route, so all requests of one route meet.
+
+const std = @import("std");
+const quic = @import("quic");
+const quicio = @import("quicio");
+const tlsclient = @import("tlsclient");
+const client = @import("client.zig");
+const pool = @import("client_pool.zig");
+const exchange = @import("client_exchange.zig");
+const code = @import("error_code.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Address = exchange.Address;
+
+const Group = quicio.Group(App);
+const Pool = pool.Pool(Driver);
+
+/// What `Pool` wants of an engine, for one worker.
+const Driver = struct {
+    engine: *Engine,
+    /// Of the worker, on whose thread the pool calls.
+    index: u16,
+
+    pub const Carrier = @import("carrier.zig").Carrier;
+    pub const Link = quicio.Link;
+
+    pub fn connect(d: *Driver, place: *Pool.Place, address: Address) pool.ConnectError!void {
+        const e = d.engine;
+        var tls = e.tls;
+        // The origin, also when it is an alternative that is connected to (RFC 7838 section 2.1).
+        tls.host = .{ .explicit = place.origin.route.name() };
+        d.worker().connect(.{ .remote = address, .tls = &tls, .config = &e.config }, place) catch |err| return switch (err) {
+            error.TooMany => error.TooMany,
+            error.Closing => error.Closing,
+            error.OutOfMemory => error.OutOfMemory,
+            error.EntropyUnavailable => error.EntropyUnavailable,
+            error.AddressFamilyUnsupported, error.InvalidConfig, error.AddressInUse => error.Unreachable,
+        };
+    }
+
+    pub fn now(d: *Driver) u64 {
+        return d.engine.group.now();
+    }
+
+    fn worker(d: *Driver) *Group.Worker {
+        return &d.engine.group.workers[d.index];
+    }
+};
+
+const App = struct {
+    driver: Driver,
+    pool: Pool,
+    looker: Group.Task = .{ .func = look },
+    /// `looker` is on its way.
+    asked: std.atomic.Value(bool) = .init(false),
+
+    pub const Conn = *Pool.Place;
+
+    pub fn incoming(_: *App, _: *const quic.endpoint.Incoming) quicio.Decision {
+        return .ignore;
+    }
+
+    pub fn open(_: *App, conn: *Conn, c: *quic.Connection, link: *quicio.Link, arg: ?*anyopaque) void {
+        const place: *Pool.Place = @ptrCast(@alignCast(arg.?));
+        place.carrier = .{ .c = c };
+        place.link = link.*;
+        conn.* = place;
+    }
+
+    pub fn notice(a: *App, conn: *Conn, _: *quic.Connection, n: quic.connection.Notice) void {
+        if (n == .connected) a.pool.connected(conn.*, n.connected.resumed, n.connected.early);
+    }
+
+    pub fn drive(a: *App, conn: *Conn, _: *quic.Connection, now: quic.Instant) quicio.Turn {
+        return switch (a.pool.drive(conn.*, now)) {
+            .again => .again,
+            .wait => |at| .{ .wait = at },
+            .done => .done,
+        };
+    }
+
+    pub fn gone(a: *App, conn: *Conn) void {
+        a.pool.gone(conn.*);
+    }
+
+    /// `Mailbox.nudge`. Any thread. When the worker has left, `Pool.finish` sees to it.
+    fn nudge(ctx: *anyopaque) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        if (!a.asked.swap(true, .acq_rel)) _ = a.driver.engine.group.post(a.driver.index, &a.looker);
+    }
+
+    fn look(task: *Group.Task, _: *Group.Worker) void {
+        const a: *App = @fieldParentPtr("looker", task);
+        // Before the mailbox is emptied: who comes behind this look asks for another one.
+        _ = a.asked.swap(false, .acq_rel);
+        a.pool.look();
+    }
+};
+
+pub const Engine = struct {
+    gpa: Allocator,
+    apps: []App,
+    config: quic.connection.Config,
+    /// What every connection starts with, but for the name.
+    tls: tlsclient.quic.Options,
+    group: Group,
+
+    /// In place.
+    pub fn init(e: *Engine, gpa: Allocator, io: Io, setup: *const client.Setup) client.InitError!void {
+        const o = setup.options;
+        const n = &o.connections;
+        e.* = .{
+            .gpa = gpa,
+            .apps = try gpa.alloc(App, o.workers),
+            .config = .{
+                .idle_timeout_ms = n.silence_ms,
+                .handshake_timeout_ms = n.handshake_ms,
+                .keep_alive_ms = n.keep_alive_ms,
+            },
+            .tls = .{
+                .host = undefined,
+                .ca = setup.ca,
+                .anchors = o.tls.anchors,
+                .alpn_protocols = &.{"h3"},
+                .transport_parameters = "",
+                .client_auth = o.tls.client_auth,
+                .client_auth_select = o.tls.client_auth_select,
+                .session_cache = setup.sessions,
+                .early_data = o.tls.early_data,
+                // The driver fills them in.
+                .realtime_now = undefined,
+                .entropy = undefined,
+            },
+            .group = undefined,
+        };
+        errdefer gpa.free(e.apps);
+        const s = &e.config.streams;
+        s.max_stream_window = n.max_stream_window;
+        s.stream_data_bidi_local = @min(s.stream_data_bidi_local, n.max_stream_window);
+        s.max_data_window = n.max_connection_window;
+        s.max_data = @min(s.max_data, n.max_connection_window);
+
+        for (e.apps, 0..) |*a, i| {
+            a.* = .{ .driver = .{ .engine = e, .index = @intCast(i) }, .pool = undefined };
+            a.pool = .init(gpa, io, &a.driver, .{
+                .connections = n.max,
+                .idle = @as(u64, n.idle_ms) * std.time.ns_per_ms,
+                .limits = setup.limits,
+            }, App.nudge, a, setup.up, setup.up_ctx);
+        }
+        // One socket for both families where the system has IPv6.
+        e.listen(io, .{ .ip6 = .unspecified(0) }, false, o) catch |err| switch (err) {
+            error.AddressFamilyUnsupported, error.AddressUnavailable, error.OptionUnsupported => try narrow(e.listen(io, .{ .ip4 = .unspecified(0) }, null, o)),
+            else => |x| try narrow(@as(quicio.InitError!void, x)),
+        };
+    }
+
+    fn listen(e: *Engine, io: Io, address: Address, ip6_only: ?bool, o: *const client.Options) quicio.InitError!void {
+        return e.group.init(e.gpa, io, e.apps, .{
+            .address = address,
+            .endpoint = .{ .connection = &e.config, .server = false, .max_connections = o.connections.max, .unix_at_zero = 0 },
+            .shared_port = false,
+            .recv_buffer = o.engine.user.receive_buffer,
+            .send_buffer = o.engine.user.send_buffer,
+            .ip6_only = ip6_only,
+            .close_code = code.no_error,
+        });
+    }
+
+    fn narrow(r: quicio.InitError!void) client.InitError!void {
+        return r catch |err| switch (err) {
+            error.InvalidConfig => error.InvalidOptions,
+            error.OptionUnsupported, error.AddressInUse => error.Unexpected,
+            else => |x| x,
+        };
+    }
+
+    pub fn start(e: *Engine) error{ OutOfMemory, SystemResources, Unexpected }!void {
+        e.group.start() catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unexpected, error.AlreadyStarted => error.Unexpected,
+            else => error.SystemResources,
+        };
+    }
+
+    /// Whose mailbox takes requests of this route.
+    pub fn mailbox(e: *Engine, key: []const u8) *exchange.Mailbox {
+        const i = if (e.apps.len == 1) 0 else std.hash.Wyhash.hash(0, key) % e.apps.len;
+        return &e.apps[@intCast(i)].pool.mailbox;
+    }
+
+    /// Everything under way ends, and nothing begins any more. When it returns, no exchange is the engine's.
+    pub fn finish(e: *Engine) void {
+        e.group.stop(.{});
+        // Its error is that of each request, too.
+        e.group.wait() catch {};
+        for (e.apps) |*a| a.pool.finish();
+    }
+
+    /// After `finish`, when no thread is in `Mailbox.put` any more.
+    pub fn deinit(e: *Engine) void {
+        e.group.deinit();
+        e.gpa.free(e.apps);
+        e.* = undefined;
+    }
+
+    pub fn counts(e: *const Engine) client.Stats {
+        var s: client.Stats = .{};
+        for (e.apps) |*a| {
+            const c = &a.pool.counts;
+            s.connections += c.open.load(.monotonic);
+            s.connections_opened += c.opened.load(.monotonic);
+            s.resumed += c.resumed.load(.monotonic);
+            s.early += c.early.load(.monotonic);
+        }
+        return s;
+    }
+};

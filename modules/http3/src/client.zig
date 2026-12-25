@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: MIT
+
+//! A client for HTTP/3 behind `http.Client`: `Client.roundTripper` for its option of that name. Redirects,
+//! cookies, decompression, interceptors and the filter of destinations are `http.Client`'s, as for the protocols over
+//! TCP; what is here is one hop.
+//!
+//! The caller's thread builds the request, looks up names, feeds the body and reads the answer (this file,
+//! `client_exchange.zig`). Connections are driven by a thread of their own (`client_pool.zig`), and who carries
+//! their octets is the engine's; there is one, `client_engine.zig`. Nothing here knows how a connection comes to
+//! be: an engine of the kernel's is one more member of `Options.Engine` and `Client.engine`.
+
+const std = @import("std");
+const http = @import("http");
+const qpack = @import("qpack");
+const tlsclient = @import("tlsclient");
+const deadline = @import("deadline");
+const session = @import("session.zig");
+const alt_svc = @import("alt_svc.zig");
+const exchange = @import("client_exchange.zig");
+const UserEngine = @import("client_engine.zig").Engine;
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Exchange = exchange.Exchange;
+const Error = http.Client.Error;
+const Response = http.Client.Response;
+const Request = http.Client.RoundTripRequest;
+
+pub const Options = struct {
+    mode: Mode,
+    tls: Tls = .{},
+    connections: Connections = .{},
+    /// Requests that may wait for a connection or for a free stream. The next one goes over TCP, or fails with
+    /// `error.ConnectFailed` where there is no TCP.
+    max_waiting: u32 = 1024,
+    /// Octets of a request's body that wait for the connection, and of an answer's that wait for the reader. Behind
+    /// them the windows of the connection (`Connections`) hold more.
+    buffer: u32 = 64 << 10,
+    discovery: Discovery = .{},
+    /// What the server may cost. `stuck_reader` is not read here: how long a body lies unread is the caller's affair.
+    limits: session.Limits = .{},
+    /// Threads that drive connections, 1 to 256. One is enough for most.
+    workers: u16 = 1,
+    engine: Engine = .{ .user = .{} },
+
+    pub const Mode = union(enum) {
+        /// HTTP/3 to every host. `http://`, and a URL that `http.Client.Options.proxy` sends through a proxy,
+        /// are errors (`UnsupportedScheme`, `BadProxy`): there is no way for them.
+        http3_only,
+        /// HTTP/3 where an origin has offered it (`Alt-Svc`), and this client, over TCP, for everything else:
+        /// the first request to an origin, `http://`, what goes through a proxy, a request that asks for an upgrade,
+        /// and when HTTP/3 does not come about. Borrowed until `deinit`, and used from every thread that asks.
+        ///
+        /// Its own options hold for what it carries: time limits, trust, proxy, HTTP/2, decompression. It must have
+        /// neither a round tripper (this one would call itself) nor a cookie jar (the outer client has that):
+        /// `InvalidOptions`. A `total_timeout_ms` of its own counts beside the outer one's.
+        discover: *http.Client,
+    };
+
+    pub const Tls = struct {
+        trust: Trust = .system,
+        /// More roots, DER, beside a bundle.
+        anchors: []const []const u8 = &.{},
+        /// The client's certificate, for servers that ask for one.
+        client_auth: ?tlsclient.Client.ClientAuth = null,
+        client_auth_select: ?tlsclient.Client.ClientAuthSelect = null,
+        /// Where tickets are kept, to come back without a full handshake. Null: `tickets` of the client's own. One that is shared
+        /// with other threads needs its `lock`.
+        sessions: ?*tlsclient.Client.SessionCache = null,
+        /// 0: none are kept.
+        tickets: u16 = 16,
+        /// Requests of a safe method without a body may go before the handshake is done, to a server that was visited
+        /// before. **Whoever records them can send them again** (RFC 8470), so it is off unless asked for.
+        early_data: bool = false,
+    };
+
+    pub const Trust = union(enum) {
+        /// The roots of the system, read once.
+        system,
+        /// These, borrowed until `deinit`; `http.Client.Options.shared_ca` may name the same.
+        bundle: *http.Client.CaBundle,
+        /// Any certificate that signs itself. For tests.
+        self_signed,
+        /// Anybody. For tests.
+        insecure,
+    };
+
+    pub const Connections = struct {
+        /// Of each worker. One idle for longest makes room for a new one.
+        max: u32 = 256,
+        /// How long a connection stays that has nothing to do.
+        idle_ms: u32 = 30_000,
+        /// Silence after which the server counts as gone (0: never). The server's own limit holds too.
+        silence_ms: u32 = 30_000,
+        /// A sign of life after so much silence of the server, also while an answer is under way. It keeps the way open
+        /// through a NAT, and tells a server whose octets no longer arrive where the client is now. 0: none.
+        keep_alive_ms: u32 = 10_000,
+        /// Until the server has shown who it is.
+        handshake_ms: u32 = 10_000,
+        /// How many octets a server may be ahead of who reads them: of one answer, and of a whole connection.
+        max_stream_window: u32 = 6 << 20,
+        max_connection_window: u64 = 16 << 20,
+    };
+
+    pub const Discovery = struct {
+        /// How long a request waits for a new connection of HTTP/3 before it goes over TCP; the lookup of the name does
+        /// not count. The connection goes on being made, for later requests.
+        fallback_ms: u32 = 300,
+        /// How long an alternative that did not work is left alone. One that answers late is used again at once.
+        broken_ms: u32 = 300_000,
+        /// Origins whose offers are remembered.
+        max_origins: u32 = 256,
+    };
+
+    pub const Engine = union(enum) {
+        /// The transport runs in this process, over UDP sockets.
+        user: struct {
+            /// Asked of the system for each worker's socket; null keeps its default.
+            receive_buffer: ?u31 = 4 << 20,
+            send_buffer: ?u31 = null,
+        },
+    };
+};
+
+pub const InitError = error{
+    /// What contradicts itself, or is out of range.
+    InvalidOptions,
+    OutOfMemory,
+    EntropyUnavailable,
+    AccessDenied,
+    AddressUnavailable,
+    AddressFamilyUnsupported,
+    /// No socket, or no thread.
+    SystemResources,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    Unexpected,
+};
+
+/// Counts since the start; `connections` and `waiting` are how it stands now.
+pub const Stats = struct {
+    connections: u64 = 0,
+    connections_opened: u64 = 0,
+    /// With the ticket of an earlier connection, and with requests the server took before the handshake was done.
+    resumed: u64 = 0,
+    early: u64 = 0,
+    waiting: u64 = 0,
+    /// Answers over HTTP/3.
+    answered: u64 = 0,
+    /// Requests that were to go over HTTP/3 and went over TCP.
+    fallbacks: u64 = 0,
+    /// Sent once more: the server had not begun with it, or wanted it after the handshake (425).
+    repeated: u64 = 0,
+};
+
+/// What an engine is given. Everything in it outlives the engine.
+pub const Setup = struct {
+    options: *const Options,
+    ca: @FieldType(tlsclient.quic.Options, "ca"),
+    sessions: ?*tlsclient.Client.SessionCache,
+    limits: session.Limits,
+    /// A connection for this route is up. Called on the engine's threads.
+    up_ctx: *anyopaque,
+    up: *const fn (ctx: *anyopaque, route: *const exchange.Route) void,
+};
+
+pub const Client = struct {
+    gpa: Allocator,
+    io: Io,
+    options: Options,
+    roots: http.Client.CaBundle = .{},
+    tickets: []tlsclient.Client.ClientSession,
+    tickets_lock: Io.Mutex = .init,
+    sessions: tlsclient.Client.SessionCache,
+    known: alt_svc.Cache,
+    /// Calls that are in here.
+    inside: std.atomic.Value(u32) = .init(0),
+    closing: std.atomic.Value(bool) = .init(false),
+    waiting: std.atomic.Value(u32) = .init(0),
+    answered: std.atomic.Value(u64) = .init(0),
+    fallbacks: std.atomic.Value(u64) = .init(0),
+    repeated: std.atomic.Value(u64) = .init(0),
+    engine: union(enum) { user: UserEngine },
+
+    /// In place, and never moved: `c` is used by its threads, which are running when this returns. `gpa` has to be safe for
+    /// threads. After an error nothing is left.
+    pub fn init(c: *Client, gpa: Allocator, io: Io, options: Options) InitError!void {
+        try check(&options);
+        const tickets = try gpa.alloc(tlsclient.Client.ClientSession, if (options.tls.sessions == null) options.tls.tickets else 0);
+        errdefer gpa.free(tickets);
+        const known: alt_svc.Cache = try .init(gpa, io, options.discovery.max_origins, @as(u64, options.discovery.broken_ms) * std.time.ns_per_ms);
+        c.* = .{
+            .gpa = gpa,
+            .io = io,
+            .options = options,
+            .tickets = tickets,
+            .sessions = undefined,
+            .known = known,
+            .engine = .{ .user = undefined },
+        };
+        errdefer c.known.deinit();
+        c.sessions = .init(tickets, .{ .io = io, .mutex = &c.tickets_lock });
+        var limits = options.limits;
+        limits.stuck_reader = 0;
+        try c.engine.user.init(gpa, io, &.{
+            .options = &c.options,
+            .ca = switch (options.tls.trust) {
+                .system => c.rootsOf(&c.roots),
+                .bundle => |b| c.rootsOf(b),
+                .self_signed => .self_signed,
+                .insecure => .no_verification,
+            },
+            .sessions = options.tls.sessions orelse if (tickets.len != 0) &c.sessions else null,
+            .limits = limits,
+            .up_ctx = c,
+            .up = isUp,
+        });
+        errdefer {
+            c.engine.user.finish();
+            c.engine.user.deinit();
+        }
+        try c.engine.user.start();
+    }
+
+    fn check(o: *const Options) error{InvalidOptions}!void {
+        const n = &o.connections;
+        if (o.workers == 0 or o.workers > 256 or o.buffer == 0 or n.max == 0 or n.max_stream_window == 0 or
+            n.max_connection_window == 0) return error.InvalidOptions;
+        if (o.mode == .discover) {
+            const tcp = &o.mode.discover.options;
+            if (tcp.round_tripper != null or tcp.cookie_jar != null) return error.InvalidOptions;
+        }
+    }
+
+    fn rootsOf(c: *Client, b: *http.Client.CaBundle) @FieldType(tlsclient.quic.Options, "ca") {
+        return .{ .bundle = .{ .gpa = c.gpa, .io = c.io, .lock = &b.lock, .bundle = &b.bundle } };
+    }
+
+    /// Requests under way fail, except for those over TCP, which are waited for. No new one may come. A `Response` over
+    /// HTTP/3 that is still open gives what it has, then `error.ConnectionClosed`; it may be closed later.
+    pub fn deinit(c: *Client) void {
+        c.closing.store(true, .seq_cst);
+        c.engine.user.finish();
+        while (true) {
+            const n = c.inside.load(.acquire);
+            if (n == 0) break;
+            c.io.futexWaitUncancelable(u32, &c.inside.raw, n);
+        }
+        c.engine.user.deinit();
+        c.known.deinit();
+        c.sessions.deinit();
+        c.gpa.free(c.tickets);
+        c.roots.deinit(c.gpa);
+        c.* = undefined;
+    }
+
+    /// For `http.Client.Options.round_tripper`. Any number of clients may have it.
+    pub fn roundTripper(c: *Client) http.Client.RoundTripper {
+        return .{ .ctx = c, .round_trip = roundTrip };
+    }
+
+    /// What an origin says in `alt-svc`, for a caller that knows it from elsewhere, or remembers it from the last time.
+    pub fn learn(c: *Client, origin: http.Url, value: []const u8) void {
+        if (origin.scheme == .https) c.known.learn(origin.host, origin.port, value, 0, c.now());
+    }
+
+    pub fn stats(c: *const Client) Stats {
+        var s = c.engine.user.counts();
+        s.waiting = c.waiting.load(.monotonic);
+        s.answered = c.answered.load(.monotonic);
+        s.fallbacks = c.fallbacks.load(.monotonic);
+        s.repeated = c.repeated.load(.monotonic);
+        return s;
+    }
+
+    fn now(c: *const Client) u64 {
+        return @intCast(@max(0, Io.Clock.awake.now(c.io).nanoseconds));
+    }
+
+    fn isUp(ctx: *anyopaque, r: *const exchange.Route) void {
+        const c: *Client = @ptrCast(@alignCast(ctx));
+        c.known.works(r.name(), r.name_port, r.host(), r.port);
+    }
+
+    fn enter(c: *Client) bool {
+        _ = c.inside.fetchAdd(1, .seq_cst);
+        if (!c.closing.load(.seq_cst)) return true;
+        c.leave();
+        return false;
+    }
+
+    fn leave(c: *Client) void {
+        // The last access: whoever waits in `deinit` may go on from here.
+        const io = c.io;
+        const word = &c.inside.raw;
+        if (c.inside.fetchSub(1, .acq_rel) == 1) io.futexWake(u32, word, 1);
+    }
+
+    fn roundTrip(ctx: ?*anyopaque, hc: *http.Client, req: Request) Error!Response {
+        const c: *Client = @ptrCast(@alignCast(ctx.?));
+        if (!c.enter()) return error.ConnectionClosed;
+        defer c.leave();
+        const proxied = try hc.options.proxy.forUrl(req.url) != null;
+        const upgrade = has(req.headers, "upgrade");
+        var trip: Trip = .{ .c = c, .hc = hc, .req = req, .total = exchange.after(c.io, hc.options.total_timeout_ms) };
+        const tcp = switch (c.options.mode) {
+            .http3_only => {
+                if (req.url.scheme != .https) return error.UnsupportedScheme;
+                if (proxied) return error.BadProxy;
+                // Nothing of HTTP/3 corresponds to it (RFC 9114 section 4.5).
+                if (upgrade) return error.InvalidHeader;
+                return switch (try trip.run(req.url.host, req.url.port, false)) {
+                    .answer => |r| r,
+                    .elsewhere => |err| err,
+                };
+            },
+            .discover => |tcp| tcp,
+        };
+        const tcp_proxied = try tcp.options.proxy.forUrl(req.url) != null;
+        // The outer client's proxy would be passed by without a word.
+        if (proxied and !tcp_proxied) return error.BadProxy;
+        if (req.url.scheme != .https or tcp_proxied or upgrade) return c.overTcp(tcp, &req);
+        const alt = c.known.get(req.url.host, req.url.port, c.now()) orelse return c.overTcp(tcp, &req);
+        const moved = alt.port != req.url.port or !std.ascii.eqlIgnoreCase(alt.host(), req.url.host);
+        if (moved) if (req.redirect_filter) |f| {
+            var to = req.url;
+            to.host = alt.host();
+            to.port = alt.port;
+            // Before anything is known of it, its addresses included.
+            if (!f.allow(f.ctx, req.url, to)) return c.overTcp(tcp, &req);
+        };
+        switch (try trip.run(alt.host(), alt.port, moved)) {
+            .answer => |r| return r,
+            .elsewhere => {
+                _ = c.fallbacks.fetchAdd(1, .monotonic);
+                return c.overTcp(tcp, &req);
+            },
+        }
+    }
+
+    fn overTcp(c: *Client, tcp: *http.Client, req: *const Request) Error!Response {
+        const u = &req.url;
+        const v6 = std.mem.findScalar(u8, u.host, ':') != null;
+        const text = try c.gpa.print("{t}://{s}{s}{s}:{d}{s}{s}{s}", .{
+            u.scheme, if (v6) "[" else "",               u.host,  if (v6) "]" else "", u.port,
+            u.path,   if (u.query.len != 0) "?" else "", u.query,
+        });
+        defer c.gpa.free(text);
+        const res = try tcp.request(req.method, text, .{
+            .headers = req.headers,
+            .body = req.body,
+            .body_stream = req.stream,
+            // The outer client follows it, and has asked the filter about this URL.
+            .follow_redirects = false,
+            .method_token = req.method_token,
+            .body_read_timeout_ms = req.body_read_timeout_ms,
+        });
+        if (u.scheme == .https) {
+            var it = res.head.iterate();
+            while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "alt-svc")) {
+                c.known.learn(u.host, u.port, h.value, age(res.head.header("age")), c.now());
+                break;
+            };
+        }
+        return res;
+    }
+
+    fn age(text: ?[]const u8) u64 {
+        return std.fmt.parseInt(u32, text orelse return 0, 10) catch 0;
+    }
+
+    fn has(headers: []const http.Header, name: []const u8) bool {
+        for (headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return true;
+        return false;
+    }
+};
+
+/// One hop, on the caller's thread.
+const Trip = struct {
+    c: *Client,
+    hc: *http.Client,
+    req: Request,
+    /// `http.Client` holds to it too, where its `Io` lets it.
+    total: ?Io.Timestamp,
+
+    const Outcome = union(enum) {
+        answer: Response,
+        /// No way over HTTP/3, for this reason. Nothing was sent.
+        elsewhere: Error,
+    };
+
+    /// What became of one attempt.
+    const Attempt = union(enum) {
+        /// There is an answer: `Exchange.head`.
+        head,
+        elsewhere: Error,
+        /// The server did not begin with it.
+        unprocessed: Error,
+    };
+
+    fn run(t: *Trip, host: []const u8, port: u16, moved: bool) Error!Outcome {
+        const c = t.c;
+        switch (c.options.tls.trust) {
+            .system => try c.roots.load(c.gpa, c.io),
+            .bundle => |b| try b.load(c.gpa, c.io),
+            .self_signed, .insecure => {},
+        }
+        var early = c.options.tls.early_data and t.req.body == null and t.req.stream == null and safe(t.req.method);
+        var again = true;
+        while (true) {
+            const asked_gzip = t.asksGzip();
+            const x = try t.make(host, port, moved, early, asked_gzip);
+            var mine = true;
+            defer if (mine) x.drop();
+            switch (try t.follow(x)) {
+                .head => {},
+                .elsewhere => |err| return .{ .elsewhere = err },
+                .unprocessed => |err| {
+                    if (!again or !t.repeatable()) return err;
+                    again = false;
+                    _ = c.repeated.fetchAdd(1, .monotonic);
+                    continue;
+                },
+            }
+            if (x.status == 425 and x.was_early) {
+                // RFC 8470 section 5.2.
+                early = false;
+                _ = c.repeated.fetchAdd(1, .monotonic);
+                continue;
+            }
+            if (x.status == 421 and c.options.mode == .discover) {
+                // RFC 7838 section 6: whoever is there does not speak for this origin.
+                c.known.forget(t.req.url.host, t.req.url.port);
+                if (t.repeatable()) return .{ .elsewhere = error.ConnectFailed };
+            }
+            _ = c.answered.fetchAdd(1, .monotonic);
+            mine = false;
+            return .{ .answer = try t.respond(x, asked_gzip) };
+        }
+    }
+
+    /// RFC 9110 section 9.2.1, and QUERY.
+    fn safe(m: http.Method) bool {
+        return switch (m) {
+            .get, .head, .options, .trace, .query => true,
+            .post, .put, .delete, .patch, .connect, .other => false,
+        };
+    }
+
+    /// Whether the body can be sent once more.
+    fn repeatable(t: *const Trip) bool {
+        return t.req.stream == null;
+    }
+
+    /// As the client does over TCP: only if the caller says nothing about it and wants no part of the body.
+    fn asksGzip(t: *const Trip) bool {
+        return t.hc.options.decompress != null and t.req.method != .head and
+            !Client.has(t.req.headers, "accept-encoding") and !Client.has(t.req.headers, "range");
+    }
+
+    /// The exchange with everything the owner needs. One reference is the owner's from `submit` on.
+    fn make(t: *Trip, host: []const u8, port: u16, moved: bool, early: bool, asked_gzip: bool) Error!*Exchange {
+        const c = t.c;
+        const req = &t.req;
+        const u = &req.url;
+        const x = try c.gpa.create(Exchange);
+        // The owner's reference is not given yet.
+        x.* = .{
+            .gpa = c.gpa,
+            .io = c.io,
+            .refs = .init(1),
+            .early_ok = early,
+            .wipe = t.hc.options.wipe_buffers,
+            .buffer = c.options.buffer,
+            .read_timeout_ms = req.body_read_timeout_ms,
+        };
+        errdefer x.unref();
+        const length: ?u64 = if (req.stream) |s| s.length else if (req.body) |b| b.len else null;
+        x.has_body = req.stream != null and length != 0 or req.body != null and req.body.?.len != 0;
+        if (x.has_body) x.up.buf = try c.gpa.alloc(u8, @intCast(@min(c.options.buffer, length orelse c.options.buffer)));
+
+        const agent = t.hc.options.user_agent;
+        var need: usize = 256 + 2 * u.host.len + 3 * host.len + u.path.len + u.query.len + agent.len + req.method_token.len;
+        for (req.headers) |h| need += h.name.len + h.value.len;
+        x.text = try c.gpa.alloc(u8, need);
+        var text: Text = .{ .free = x.text };
+        const fields = try c.gpa.alloc(qpack.Field, req.headers.len + 9);
+        errdefer c.gpa.free(fields);
+        var list: std.ArrayList(qpack.Field) = .initBuffer(fields);
+
+        const name = text.lower(u.host);
+        x.route = .{ .key = undefined, .name_len = @intCast(name.len), .name_port = u.port, .port = port };
+        _ = text.print(":{d}>", .{u.port});
+        _ = text.lower(host);
+        _ = text.print(":{d}", .{port});
+        x.route.key = x.text[0 .. x.text.len - text.free.len];
+
+        var own_host: ?[]const u8 = null;
+        for (req.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+            own_host = trim(h.value);
+        };
+        list.appendAssumeCapacity(.{ .name = ":method", .value = if (req.method == .other) text.copy(req.method_token) else req.method.token() });
+        list.appendAssumeCapacity(.{ .name = ":scheme", .value = "https" });
+        list.appendAssumeCapacity(.{ .name = ":authority", .value = if (own_host) |h| text.copy(h) else authority(&text, u.host, u.port, u.port == 443) });
+        list.appendAssumeCapacity(.{ .name = ":path", .value = text.print("{s}{s}{s}", .{ u.path, if (u.query.len != 0) "?" else "", u.query }) });
+        if (agent.len != 0 and !Client.has(req.headers, "user-agent"))
+            list.appendAssumeCapacity(.{ .name = "user-agent", .value = text.copy(agent) });
+        if (!Client.has(req.headers, "accept-encoding"))
+            list.appendAssumeCapacity(.{ .name = "accept-encoding", .value = if (asked_gzip) "gzip" else "identity" });
+        if (length) |n| list.appendAssumeCapacity(.{ .name = "content-length", .value = text.print("{d}", .{n}) });
+        // RFC 7838 section 5.
+        if (moved) list.appendAssumeCapacity(.{ .name = "alt-used", .value = authority(&text, host, port, false) });
+        for (req.headers) |h| {
+            if (managed(h)) continue;
+            list.appendAssumeCapacity(.{ .name = text.lower(h.name), .value = text.copy(trim(h.value)) });
+        }
+        for (list.items) |*f| f.sensitive = qpack.isDefaultSensitive(f.*);
+        x.fields = fields;
+        // What is freed is `fields`; what is sent is as many as there are.
+        if (list.items.len != fields.len) x.fields = c.gpa.realloc(fields, list.items.len) catch |err| {
+            x.fields = &.{};
+            return err;
+        };
+        return x;
+    }
+
+    fn trim(v: []const u8) []const u8 {
+        return std.mem.trim(u8, v, " \t");
+    }
+
+    /// Fields that say how HTTP/1.1 carries a message have no place here (RFC 9114 section 4.2), and those that
+    /// `make` writes itself.
+    fn managed(h: http.Header) bool {
+        const names = [_][]const u8{ "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "content-length", "host" };
+        for (names) |n| if (std.ascii.eqlIgnoreCase(h.name, n)) return true;
+        return std.ascii.eqlIgnoreCase(h.name, "te") and !std.ascii.eqlIgnoreCase(trim(h.value), "trailers");
+    }
+
+    fn authority(text: *Text, host: []const u8, port: u16, short: bool) []const u8 {
+        const v6 = std.mem.findScalar(u8, host, ':') != null;
+        const open = if (v6) "[" else "";
+        const close = if (v6) "]" else "";
+        return if (short) text.print("{s}{s}{s}", .{ open, host, close }) else text.print("{s}{s}{s}:{d}", .{ open, host, close, port });
+    }
+
+    /// Texts, one behind the other in a buffer that was measured before.
+    const Text = struct {
+        free: []u8,
+
+        fn copy(t: *Text, s: []const u8) []const u8 {
+            defer t.free = t.free[s.len..];
+            @memcpy(t.free[0..s.len], s);
+            return t.free[0..s.len];
+        }
+
+        fn lower(t: *Text, s: []const u8) []const u8 {
+            defer t.free = t.free[s.len..];
+            return std.ascii.lowerString(t.free, s);
+        }
+
+        fn print(t: *Text, comptime format: []const u8, args: anytype) []const u8 {
+            const s = std.mem.print(t.free, format, args) catch unreachable;
+            t.free = t.free[s.len..];
+            return s;
+        }
+    };
+
+    /// From the mailbox to the head of the answer. The caller drops `x` in every case.
+    fn follow(t: *Trip, x: *Exchange) Error!Attempt {
+        const c = t.c;
+        if (c.waiting.fetchAdd(1, .monotonic) >= c.options.max_waiting) {
+            _ = c.waiting.fetchSub(1, .monotonic);
+            return .{ .elsewhere = error.ConnectFailed };
+        }
+        {
+            defer _ = c.waiting.fetchSub(1, .monotonic);
+            _ = x.refs.fetchAdd(1, .monotonic);
+            if (!x.submit(c.engine.user.mailbox(x.route.key))) return error.ConnectionClosed;
+            if (try t.toBeSent(x)) |a| return a;
+        }
+        if (x.has_body) try t.feed(x);
+        x.acquire();
+        defer x.release();
+        while (x.head == null) {
+            if (x.failure) |err| return if (x.unprocessed) .{ .unprocessed = err } else err;
+            if (exchange.passed(c.io, t.total)) return error.Timeout;
+            try x.park(t.total);
+        }
+        return .head;
+    }
+
+    /// Until the head of the request is out: null. Else nothing was sent, and nothing will be.
+    fn toBeSent(t: *Trip, x: *Exchange) Error!?Attempt {
+        const c = t.c;
+        const falls_back = c.options.mode == .discover;
+        const connect_by = exchange.after(c.io, t.hc.options.connect_timeout_ms);
+        var fall_at: ?Io.Timestamp = null;
+        x.acquire();
+        defer x.release();
+        while (x.stage != .sent) {
+            if (x.failure) |err| {
+                if (falls_back) t.broke(x);
+                return .{ .elsewhere = err };
+            }
+            if (x.wants_addresses) {
+                x.wants_addresses = false;
+                x.release();
+                var found: [exchange.max_addresses]exchange.Address = undefined;
+                const n = t.lookup(x.route.host(), x.route.port, &found, exchange.earlier(connect_by, t.total));
+                x.acquire();
+                if (n) |count| {
+                    x.address_count = count;
+                    @memcpy(x.addresses[0..count], found[0..count]);
+                    x.lookup_error = null;
+                } else |err| {
+                    // How this caller's time ran out is no answer for the others who wait.
+                    if (err == error.Canceled or err == error.Timeout) {
+                        x.quit = true;
+                        x.poke();
+                        if (err == error.Canceled) return err;
+                        return .{ .elsewhere = err };
+                    }
+                    x.address_count = 0;
+                    x.lookup_error = err;
+                }
+                x.resolved = true;
+                x.poke();
+                continue;
+            }
+            if (falls_back and fall_at == null and x.stage == .dialing) fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
+            var until = t.total;
+            // While there is a connection, it is for the server to let the request in.
+            if (x.stage != .connected) until = exchange.earlier(until, exchange.earlier(connect_by, fall_at));
+            if (exchange.passed(c.io, until)) {
+                x.quit = true;
+                x.poke();
+                if (exchange.passed(c.io, t.total)) return error.Timeout;
+                // Before the lock is given up: a connection that comes up behind it says that it works after all.
+                if (falls_back) t.broke(x);
+                return .{ .elsewhere = error.Timeout };
+            }
+            try x.park(until);
+        }
+        return null;
+    }
+
+    fn broke(t: *Trip, x: *Exchange) void {
+        const u = &t.req.url;
+        t.c.known.broke(u.host, u.port, x.route.host(), x.route.port, t.c.now());
+    }
+
+    fn lookup(t: *Trip, host: []const u8, port: u16, out: *[exchange.max_addresses]exchange.Address, until: ?Io.Timestamp) Error!u8 {
+        if (Io.net.IpAddress.parse(host, port)) |a| {
+            out[0] = a;
+            return 1;
+        } else |_| {}
+        const name = Io.net.HostName.init(host) catch return error.UnknownHostName;
+        const io = t.c.io;
+        // On this thread: it may be confined, and others are not.
+        if (t.hc.options.inline_blocking) return ask(io, name, port, out);
+        const at: ?Io.Clock.Timestamp = if (until) |u| .{ .raw = u, .clock = .awake } else null;
+        return deadline.run(io, at, ask, .{ io, name, port, out }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => ask(io, name, port, out),
+            else => |e| e,
+        };
+    }
+
+    fn ask(io: Io, name: Io.net.HostName, port: u16, out: *[exchange.max_addresses]exchange.Address) Error!u8 {
+        // `lookup` must not block on it; a hosts file may have many lines for a name.
+        var buf: [256]Io.net.HostName.LookupResult = undefined;
+        var results: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+        name.lookup(io, &results, .{ .port = port }) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.UnknownHostName, error.NoAddressReturned => error.UnknownHostName,
+            else => error.ConnectFailed,
+        };
+        var n: u8 = 0;
+        while (results.getOneUncancelable(io)) |r| switch (r) {
+            .address => |a| if (n < out.len) {
+                out[n] = a;
+                n += 1;
+            },
+            .canonical_name => {},
+        } else |_| {}
+        return if (n == 0) error.UnknownHostName else n;
+    }
+
+    /// Sends the body. When the server wants no more of it, or has answered, that is no error.
+    fn feed(t: *Trip, x: *Exchange) Error!void {
+        var up: exchange.Upload = .{ .x = x, .until = t.total };
+        const whole = blk: {
+            if (t.req.stream) |s| {
+                s.streamTo(&up.writer) catch |err| {
+                    if (err == error.RequestBodyFailed) return error.RequestBodyFailed;
+                    break :blk false;
+                };
+            } else up.writer.writeAll(t.req.body.?) catch break :blk false;
+            break :blk true;
+        };
+        if (up.why) |err| return err;
+        x.acquire();
+        defer x.release();
+        // Else what is left of it is given up; the answer stays.
+        if (whole) x.up_end = true else x.quit = x.down_end;
+        x.poke();
+    }
+
+    /// The answer as `http.Client` hands it on. `x` is its own from here on.
+    fn respond(t: *Trip, x: *Exchange, asked_gzip: bool) Error!Response {
+        const c = t.c;
+        // Written once, before the caller was woken.
+        const fields = x.head.?.fields[1..];
+        const headers = c.gpa.alloc(http.Header, fields.len) catch |err| {
+            x.drop();
+            return err;
+        };
+        defer c.gpa.free(headers);
+        var alt: ?[]const u8 = null;
+        var how_old: ?[]const u8 = null;
+        for (headers, fields) |*h, f| {
+            h.* = .{ .name = f.name, .value = f.value };
+            if (alt == null and std.mem.eql(u8, f.name, "alt-svc")) alt = f.value;
+            if (std.mem.eql(u8, f.name, "age")) how_old = f.value;
+        }
+        if (alt) |v| if (c.options.mode == .discover)
+            c.known.learn(t.req.url.host, t.req.url.port, v, Client.age(how_old), c.now());
+        return t.hc.synthetic(.{
+            .status = x.status,
+            .headers = headers,
+            .stream = x.body(),
+            .decompress = asked_gzip,
+            .proto = .http3,
+        }) catch |err| switch (err) {
+            // That word is for what the caller of a request gives.
+            error.InvalidHeader => error.MalformedResponse,
+            else => err,
+        };
+    }
+};

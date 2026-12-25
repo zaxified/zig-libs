@@ -19,6 +19,9 @@ pub const serve = @import("serve.zig");
 pub const Server = serve.Server;
 pub const altSvc = serve.altSvc;
 pub const alt_svc_len = serve.alt_svc_len;
+/// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.
+pub const client = @import("client.zig");
+pub const Client = client.Client;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
@@ -29,7 +32,7 @@ pub const meta = .{
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume" },
+    .deps = .{ "quic", "qpack", "http", "quicio", "workerpool", "tlsserver", "tlsresume", "tlsclient", "deadline" },
 };
 
 test {
@@ -48,6 +51,11 @@ test {
     _ = serve;
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
+    _ = client;
+    _ = @import("carrier.zig");
+    _ = @import("client_exchange.zig");
+    _ = @import("client_test.zig");
+    _ = @import("alt_svc.zig");
     _ = @import("frame.zig");
     _ = @import("settings.zig");
     _ = @import("priority.zig");

@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED:** `Client`: HTTP/3 behind `http.Client` (`Client.roundTripper` for its `Options.round_tripper`),
+  one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
+  by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only
+  a session or the server compiles neither the client nor these.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the transport over a connection of `quic` moved to `carrier.zig`,
   unchanged, so that a client can share it.
 - **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,

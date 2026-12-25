@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MIT
+
+//! One request of a client and its answer, between the thread that asks and the one that drives connections
+//! (its OWNER). Both hold a reference; the lock is held for moments, and nobody waits with it.
+//!
+//! The caller waits at `bell`, which the owner rings when something it may wait for has changed. The owner waits
+//! at nothing: the caller puts the exchange into the owner's `Mailbox`, once however much has changed.
+//!
+//! **What was sent is what was sent.** The owner sends the head under the lock and says so (`Stage.sent`). A caller
+//! that sets `quit` before that knows that nothing has left and nothing will, so it may ask elsewhere.
+
+const std = @import("std");
+const http = @import("http");
+const qpack = @import("qpack");
+const transport = @import("transport.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+pub const Error = http.Client.Error;
+pub const Field = qpack.Field;
+pub const HeaderList = qpack.HeaderList;
+pub const Address = transport.Address;
+
+/// Addresses of one name that are tried.
+pub const max_addresses = 16;
+
+/// Octets that one side puts in and the other takes out. What was handed out stays where it is until it is given back.
+pub const Ring = struct {
+    buf: []u8 = &.{},
+    at: usize = 0,
+    len: usize = 0,
+
+    /// The octets that came first, as many as lie side by side.
+    pub fn readable(r: *const Ring) []const u8 {
+        return r.buf[r.at..][0..@min(r.len, r.buf.len - r.at)];
+    }
+
+    pub fn consume(r: *Ring, n: usize) void {
+        std.debug.assert(n <= r.len);
+        r.at += n;
+        if (r.at >= r.buf.len) r.at -= r.buf.len;
+        r.len -= n;
+    }
+
+    /// Room, as much as lies side by side.
+    pub fn writable(r: *const Ring) []u8 {
+        if (r.len == r.buf.len) return &.{};
+        const end = r.at + r.len;
+        return if (end < r.buf.len) r.buf[end..] else r.buf[end - r.buf.len .. r.at];
+    }
+
+    pub fn produce(r: *Ring, n: usize) void {
+        std.debug.assert(n <= r.buf.len - r.len);
+        r.len += n;
+    }
+
+    pub fn full(r: *const Ring) bool {
+        return r.len == r.buf.len;
+    }
+};
+
+/// Exchanges of which the owner has to look at. Any thread puts in.
+pub const Mailbox = struct {
+    io: Io,
+    lock: Io.Mutex = .init,
+    first: ?*Exchange = null,
+    last: ?*Exchange = null,
+    closed: bool = false,
+    ctx: *anyopaque,
+    /// Has the owner look here, soon. Any thread, without the mailbox's lock.
+    nudge: *const fn (ctx: *anyopaque) void,
+
+    fn put(m: *Mailbox, x: *Exchange) bool {
+        {
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            if (m.closed) return false;
+            x.next = null;
+            if (m.last) |l| l.next = x else m.first = x;
+            m.last = x;
+        }
+        m.nudge(m.ctx);
+        return true;
+    }
+
+    /// The owner: all of them, linked by `next`, first come first. `close`: no more come.
+    pub fn takeAll(m: *Mailbox, close: bool) ?*Exchange {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        if (close) m.closed = true;
+        defer {
+            m.first = null;
+            m.last = null;
+        }
+        return m.first;
+    }
+};
+
+/// Where a request goes.
+pub const Route = struct {
+    /// "name:port>host:port", lower case. Requests with the same one share a connection.
+    key: []const u8,
+    name_len: u16,
+    /// Of the origin.
+    name_port: u16,
+    /// To connect to.
+    port: u16,
+
+    /// Who has to be there: what the certificate is for.
+    pub fn name(r: *const Route) []const u8 {
+        return r.key[0..r.name_len];
+    }
+
+    /// Whose addresses are asked for: the origin's, or an alternative's (RFC 7838).
+    pub fn host(r: *const Route) []const u8 {
+        const at = std.mem.findScalarPos(u8, r.key, r.name_len, '>').? + 1;
+        return r.key[at..std.mem.findScalarLast(u8, r.key, ':').?];
+    }
+};
+
+pub const Stage = enum {
+    /// Nothing is known of a connection.
+    queued,
+    /// One is being made.
+    dialing,
+    /// There is one, or was; the request waits for its turn.
+    connected,
+    /// The head is out.
+    sent,
+};
+
+pub const Exchange = struct {
+    gpa: Allocator,
+    io: Io,
+    refs: std.atomic.Value(u8) = .init(2),
+    lock: Io.Mutex = .init,
+    bell: std.atomic.Value(u32) = .init(0),
+    /// The caller waits, or is about to.
+    parked: bool = false,
+
+    // ── the request: written before the owner sees it
+    /// Every text of `route` and `fields`.
+    text: []u8 = &.{},
+    route: Route = undefined,
+    fields: []const Field = &.{},
+    has_body: bool = false,
+    /// It may be sent before the handshake is done, where anybody who records it can send it again.
+    early_ok: bool = false,
+    /// What went through its memory is zeroed.
+    wipe: bool = false,
+    /// The largest buffer for the body of the answer.
+    buffer: u32 = 64 << 10,
+
+    // ── the caller's word, under the lock
+    /// It wants no more. Nothing is sent that is not sent.
+    quit: bool = false,
+    up: Ring = .{},
+    up_end: bool = false,
+    addresses: [max_addresses]Address = undefined,
+    address_count: u8 = 0,
+    /// `addresses` is answered, with `lookup_error` if that is set.
+    resolved: bool = false,
+    lookup_error: ?Error = null,
+
+    // ── the owner's word, under the lock
+    stage: Stage = .queued,
+    /// The owner needs addresses of `route.host`, and asks this caller.
+    wants_addresses: bool = false,
+    was_early: bool = false,
+    /// The server wants no more of the body.
+    up_closed: bool = false,
+    status: u16 = 0,
+    head: ?HeaderList = null,
+    down: Ring = .{},
+    /// What came whole together with the end of the connection, behind `down`.
+    rest: std.ArrayList(u8) = .empty,
+    rest_at: usize = 0,
+    /// More of `rest` is on its way: neither `down_end` nor `failure` counts yet.
+    settling: bool = false,
+    down_end: bool = false,
+    /// `down` is full and the owner stopped.
+    down_blocked: bool = false,
+    trailers: ?HeaderList = null,
+    failure: ?Error = null,
+    /// The server said that it did nothing for this request (RFC 9114 section 4.1.1).
+    unprocessed: bool = false,
+
+    // ── the mailbox: under the lock
+    /// Null: the owner has let go.
+    box: ?*Mailbox = null,
+    /// It lies in there.
+    posted: bool = false,
+    /// The mailbox's.
+    next: ?*Exchange = null,
+
+    // ── the owner's
+    /// Where it waits, and the connection it is on.
+    origin: ?*anyopaque = null,
+    place: ?*anyopaque = null,
+    id: transport.StreamId = undefined,
+    dirty: bool = false,
+    up_done: bool = false,
+    body_ready: bool = false,
+    ended: bool = false,
+    interim_heads: u8 = 0,
+    spill: std.ArrayList(u8) = .empty,
+
+    // ── the caller's
+    reader: Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+    /// How long one read may wait. 0: for ever.
+    read_timeout_ms: u32 = 0,
+    read_error: ?Error = null,
+
+    pub fn unref(x: *Exchange) void {
+        if (x.refs.fetchSub(1, .acq_rel) != 1) return;
+        const gpa = x.gpa;
+        const bufs = [_][]u8{ x.text, x.up.buf, x.down.buf, x.rest.allocatedSlice(), x.spill.allocatedSlice() };
+        for (bufs) |b| {
+            if (x.wipe) std.crypto.secureZero(u8, b);
+            gpa.free(b);
+        }
+        gpa.free(x.fields);
+        if (x.head) |*h| h.deinit(gpa);
+        if (x.trailers) |*t| t.deinit(gpa);
+        gpa.destroy(x);
+    }
+
+    pub fn acquire(x: *Exchange) void {
+        x.lock.lockUncancelable(x.io);
+    }
+
+    pub fn release(x: *Exchange) void {
+        x.lock.unlock(x.io);
+    }
+
+    // ── the owner's side ────────────────────────────────────────────────
+
+    /// Something changed. Under the lock.
+    pub fn ring(x: *Exchange) void {
+        if (!x.parked) return;
+        x.parked = false;
+        _ = x.bell.fetchAdd(1, .release);
+        x.io.futexWake(u32, &x.bell.raw, 1);
+    }
+
+    /// Under the lock. The first one counts, and none after the end.
+    pub fn fail(x: *Exchange, err: Error) void {
+        if (x.failure != null or x.down_end) return;
+        x.failure = err;
+        x.ring();
+    }
+
+    /// The owner lets go; `x` may be gone when this returns. Not under the lock.
+    pub fn letGo(x: *Exchange) void {
+        x.acquire();
+        x.box = null;
+        const posted = x.posted;
+        x.release();
+        // Else `took` does it, which still finds it in the mailbox.
+        if (!posted) x.unref();
+    }
+
+    /// The owner took it out of the mailbox. False: it had let go before, and `x` may be gone.
+    pub fn took(x: *Exchange) bool {
+        x.acquire();
+        x.posted = false;
+        const gone = x.box == null;
+        x.release();
+        if (gone) x.unref();
+        return !gone;
+    }
+
+    // ── the caller's side ───────────────────────────────────────────────
+
+    /// Hands it to its owner. False: that one is no more, and has no reference.
+    pub fn submit(x: *Exchange, box: *Mailbox) bool {
+        x.acquire();
+        x.box = box;
+        x.poke();
+        const taken = x.posted;
+        if (!taken) x.box = null;
+        x.release();
+        if (!taken) x.unref();
+        return taken;
+    }
+
+    /// Has the owner look. Under the lock, in which the owner lets go: so its mailbox is there.
+    pub fn poke(x: *Exchange) void {
+        const box = x.box orelse return;
+        if (!x.posted) x.posted = box.put(x);
+    }
+
+    /// Until the owner rings, or `until`; it may also return for nothing. Under the lock, which it gives up meanwhile.
+    pub fn park(x: *Exchange, until: ?Io.Timestamp) Io.Cancelable!void {
+        x.parked = true;
+        const seen = x.bell.load(.acquire);
+        x.release();
+        defer x.acquire();
+        return x.io.futexWaitTimeout(u32, &x.bell.raw, seen, if (until) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else .none);
+    }
+
+    /// The caller wants no more of it, and gives up its reference.
+    pub fn drop(x: *Exchange) void {
+        x.acquire();
+        if (x.box != null) {
+            x.quit = true;
+            x.poke();
+        }
+        x.release();
+        x.unref();
+    }
+
+    /// The caller's reader of the body of the answer.
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const x: *Exchange = @alignCast(@fieldParentPtr("reader", r));
+        if (limit == .nothing) return 0;
+        x.acquire();
+        defer x.release();
+        const until: ?Io.Timestamp = after(x.io, x.read_timeout_ms);
+        while (true) {
+            const first = x.down.readable();
+            if (first.len != 0) {
+                const part = limit.sliceConst(first);
+                // The owner only appends meanwhile.
+                x.release();
+                const wrote = w.write(part);
+                x.acquire();
+                const n = try wrote;
+                x.down.consume(n);
+                if (x.down_blocked and x.down.len <= x.down.buf.len / 2) {
+                    x.down_blocked = false;
+                    x.poke();
+                }
+                return n;
+            }
+            if (!x.settling) {
+                const more = x.rest.items[x.rest_at..];
+                if (more.len != 0) {
+                    // Nobody touches it any more.
+                    x.release();
+                    const wrote = w.write(limit.sliceConst(more));
+                    x.acquire();
+                    const n = try wrote;
+                    x.rest_at += n;
+                    return n;
+                }
+                if (x.down_end) return error.EndOfStream;
+                if (x.failure) |err| return x.failRead(err);
+            }
+            if (passed(x.io, until)) return x.failRead(error.Timeout);
+            x.park(until) catch return x.failRead(error.Canceled);
+        }
+    }
+
+    fn failRead(x: *Exchange, err: Error) error{ReadFailed} {
+        if (x.read_error == null) x.read_error = err;
+        return error.ReadFailed;
+    }
+
+    /// For `http.Client.synthetic`. The caller's reference is the response's.
+    pub fn body(x: *Exchange) http.Client.SyntheticBody {
+        return .{ .reader = &x.reader, .ctx = x, .close = close, .failure = whyFailed, .trailer = trailer };
+    }
+
+    fn close(ctx: ?*anyopaque) void {
+        drop(@ptrCast(@alignCast(ctx.?)));
+    }
+
+    fn whyFailed(ctx: ?*anyopaque) ?Error {
+        const x: *Exchange = @ptrCast(@alignCast(ctx.?));
+        return x.read_error;
+    }
+
+    fn trailer(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const x: *Exchange = @ptrCast(@alignCast(ctx.?));
+        x.acquire();
+        defer x.release();
+        // They do not change once they are here.
+        const list = x.trailers orelse return null;
+        for (list.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
+        return null;
+    }
+};
+
+/// What a caller writes the body of its request to. Nothing is buffered in front of the ring.
+pub const Upload = struct {
+    x: *Exchange,
+    until: ?Io.Timestamp,
+    writer: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    /// Why it failed; null: the exchange itself knows, or the server wants no more.
+    why: ?Error = null,
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const u: *Upload = @alignCast(@fieldParentPtr("writer", w));
+        var total: usize = 0;
+        for (data, 1..) |part, i| {
+            for (0..if (i == data.len) splat else 1) |_| {
+                try u.put(part);
+                total += part.len;
+            }
+        }
+        return total;
+    }
+
+    fn put(u: *Upload, bytes: []const u8) Io.Writer.Error!void {
+        const x = u.x;
+        var left = bytes;
+        x.acquire();
+        defer x.release();
+        while (left.len != 0) {
+            // An answer that is whole needs no more of the question.
+            if (x.failure != null or x.up_closed or x.down_end) return error.WriteFailed;
+            const room = x.up.writable();
+            if (room.len == 0) {
+                if (passed(x.io, u.until)) {
+                    u.why = error.Timeout;
+                    return error.WriteFailed;
+                }
+                x.park(u.until) catch {
+                    u.why = error.Canceled;
+                    return error.WriteFailed;
+                };
+                continue;
+            }
+            const n = @min(room.len, left.len);
+            @memcpy(room[0..n], left[0..n]);
+            left = left[n..];
+            x.up.produce(n);
+            x.poke();
+        }
+    }
+};
+
+/// A moment `ms` from now, or null for 0.
+pub fn after(io: Io, ms: u64) ?Io.Timestamp {
+    if (ms == 0) return null;
+    // A hundred years are for ever.
+    const capped: i96 = @min(ms, 100 * 365 * std.time.ms_per_day);
+    return .{ .nanoseconds = Io.Clock.awake.now(io).nanoseconds + capped * std.time.ns_per_ms };
+}
+
+pub fn passed(io: Io, at: ?Io.Timestamp) bool {
+    return if (at) |t| Io.Clock.awake.now(io).nanoseconds >= t.nanoseconds else false;
+}
+
+pub fn earlier(a: ?Io.Timestamp, b: ?Io.Timestamp) ?Io.Timestamp {
+    const x = a orelse return b;
+    const y = b orelse return a;
+    return if (x.nanoseconds < y.nanoseconds) x else y;
+}
+
+test Ring {
+    const testing = std.testing;
+    var buf: [5]u8 = undefined;
+    var r: Ring = .{ .buf = &buf };
+    try testing.expectEqual(0, r.readable().len);
+    try testing.expectEqual(5, r.writable().len);
+    @memcpy(r.writable()[0..4], "abcd");
+    r.produce(4);
+    try testing.expectEqualStrings("abcd", r.readable());
+    r.consume(3);
+    try testing.expectEqual(1, r.writable().len);
+    r.writable()[0] = 'e';
+    r.produce(1);
+    try testing.expectEqual(3, r.writable().len);
+    @memcpy(r.writable(), "fgh");
+    r.produce(3);
+    try testing.expect(r.full());
+    try testing.expectEqual(0, r.writable().len);
+    try testing.expectEqualStrings("de", r.readable());
+    r.consume(2);
+    try testing.expectEqualStrings("fgh", r.readable());
+    r.consume(3);
+    try testing.expectEqual(0, r.len);
+    const none: Ring = .{};
+    try testing.expectEqual(0, none.readable().len + none.writable().len);
+}

@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: MIT
+
+//! The connections of a client, for one thread: which exchange goes on which connection, when one is made and
+//! when it ends. It knows neither sockets nor who else has threads: `E` makes connections and moves their octets.
+//!
+//! `E` declares `Carrier`, a transport as `transport.zig` wants it, `Link` with `wake(*const Link) void`, which
+//! has `drive` called for that connection, `connect(*E, *Place, Address) ConnectError!void`, which fills in
+//! `Place.carrier` and `Place.link`, and `now(*E) u64`.
+//!
+//! One connection for each `Route.key`. Of several addresses the first that answers wins: the next one is tried
+//! after a quarter of a second, or at once when one has failed.
+
+const std = @import("std");
+const session = @import("session.zig");
+const transport = @import("transport.zig");
+const code = @import("error_code.zig");
+const exchange = @import("client_exchange.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Exchange = exchange.Exchange;
+const Error = exchange.Error;
+const Address = exchange.Address;
+const ms = std.time.ns_per_ms;
+
+/// Between two addresses of one name (RFC 8305 section 5).
+const stagger = 250 * ms;
+/// Connections in a row that took no request before the requests that wait are given up.
+const max_fruitless = 3;
+/// Interim responses to one request, as `http.Client` takes them.
+const max_interim_heads = 8;
+/// Turns of one connection before the others are looked at.
+const max_rounds = 16;
+
+pub const ConnectError = error{ TooMany, Unreachable, EntropyUnavailable, OutOfMemory, Closing };
+
+pub const Settings = struct {
+    /// Connections at once.
+    connections: u32,
+    /// How long one stays that has nothing to do.
+    idle: u64,
+    limits: session.Limits,
+};
+
+/// What happened since the start. The pool's thread writes, any may read.
+pub const Counts = struct {
+    open: std.atomic.Value(u64) = .init(0),
+    opened: std.atomic.Value(u64) = .init(0),
+    resumed: std.atomic.Value(u64) = .init(0),
+    early: std.atomic.Value(u64) = .init(0),
+
+    fn add(c: *std.atomic.Value(u64)) void {
+        _ = c.fetchAdd(1, .monotonic);
+    }
+};
+
+/// What `drive` wants: another turn, or to sleep until something happens or it is that time, or to be rid of it.
+pub const Turn = union(enum) { again, wait: ?u64, done };
+
+pub fn Pool(comptime E: type) type {
+    transport.assertTransport(E.Carrier);
+    return struct {
+        const Self = @This();
+        const H3 = session.Session(E.Carrier);
+
+        gpa: Allocator,
+        engine: *E,
+        settings: Settings,
+        mailbox: exchange.Mailbox,
+        origins: std.ArrayList(*Origin) = .empty,
+        places: std.ArrayList(*Place) = .empty,
+        /// Some origin waits for a connection of another one to end.
+        stalled: bool = false,
+        counts: Counts = .{},
+        /// A connection for `route` is up.
+        up_ctx: *anyopaque,
+        up: *const fn (ctx: *anyopaque, route: *const exchange.Route) void,
+
+        const Origin = struct {
+            route: exchange.Route,
+            waiting: std.ArrayList(*Exchange) = .empty,
+            /// The connection that takes requests.
+            current: ?*Place = null,
+            /// Connections being made, and all there are.
+            dialing: u8 = 0,
+            places: u32 = 0,
+            /// Who was asked for addresses.
+            asked: ?*Exchange = null,
+            addresses: [exchange.max_addresses]Address = undefined,
+            count: u8 = 0,
+            at: u8 = 0,
+            next_dial: ?u64 = null,
+            stalled: bool = false,
+            fruitless: u8 = 0,
+            last_error: Error = error.ConnectFailed,
+        };
+
+        /// One connection.
+        pub const Place = struct {
+            // `E.connect` fills these in.
+            carrier: E.Carrier = undefined,
+            link: E.Link = undefined,
+
+            origin: *Origin,
+            h3: H3,
+            streams: std.ArrayList(*Exchange) = .empty,
+            up: bool = false,
+            /// It takes no more requests.
+            retired: bool = false,
+            /// The server's limit is reached.
+            full: bool = false,
+            /// The end was our wish.
+            finished: bool = false,
+            served: bool = false,
+            idle_since: u64,
+            cause: ?transport.Closed = null,
+            sent_code: ?u62 = null,
+        };
+
+        pub fn init(gpa: Allocator, io: Io, engine: *E, settings: Settings, nudge: *const fn (*anyopaque) void, nudge_ctx: *anyopaque, up: *const fn (*anyopaque, *const exchange.Route) void, up_ctx: *anyopaque) Self {
+            return .{
+                .gpa = gpa,
+                .engine = engine,
+                .settings = settings,
+                .mailbox = .{ .io = io, .ctx = nudge_ctx, .nudge = nudge },
+                .up = up,
+                .up_ctx = up_ctx,
+            };
+        }
+
+        /// When no connection is left and none will come: whoever still waits is told, and nobody comes any more.
+        pub fn finish(p: *Self) void {
+            std.debug.assert(p.places.items.len == 0);
+            var next = p.mailbox.takeAll(true);
+            while (next) |x| {
+                next = x.next;
+                if (!x.took() or x.origin != null) continue;
+                giveBack(x, error.ConnectionClosed);
+            }
+            while (p.origins.items.len != 0) {
+                const o = p.origins.items[p.origins.items.len - 1];
+                p.giveUp(o, error.ConnectionClosed);
+                p.tidy(o);
+            }
+            p.origins.deinit(p.gpa);
+            p.places.deinit(p.gpa);
+        }
+
+        fn giveBack(x: *Exchange, err: Error) void {
+            x.acquire();
+            x.fail(err);
+            x.release();
+            x.letGo();
+        }
+
+        // ── what callers want ───────────────────────────────────────────────
+
+        /// Somebody put exchanges into the mailbox.
+        pub fn look(p: *Self) void {
+            var next = p.mailbox.takeAll(false);
+            while (next) |x| {
+                next = x.next;
+                if (!x.took()) continue;
+                if (x.place) |at| {
+                    const pl: *Place = @ptrCast(@alignCast(at));
+                    x.dirty = true;
+                    pl.link.wake();
+                } else if (x.origin) |at| {
+                    p.waiterSaid(@ptrCast(@alignCast(at)), x);
+                } else p.admit(x) catch |err| giveBack(x, err);
+            }
+        }
+
+        fn admit(p: *Self, x: *Exchange) Allocator.Error!void {
+            const o = for (p.origins.items) |o| {
+                if (std.mem.eql(u8, o.route.key, x.route.key)) break o;
+            } else blk: {
+                try p.origins.ensureUnusedCapacity(p.gpa, 1);
+                const o = try p.gpa.create(Origin);
+                errdefer p.gpa.destroy(o);
+                o.* = .{ .route = x.route };
+                o.route.key = try p.gpa.dupe(u8, x.route.key);
+                p.origins.appendAssumeCapacity(o);
+                break :blk o;
+            };
+            defer p.tidy(o);
+            try o.waiting.append(p.gpa, x);
+            x.origin = o;
+            if (o.dialing != 0) tell(o, .dialing);
+            if (o.current != null) tell(o, .connected);
+            p.pump(o);
+        }
+
+        /// One that waits has an answer, or has had enough.
+        fn waiterSaid(p: *Self, o: *Origin, x: *Exchange) void {
+            defer p.tidy(o);
+            x.acquire();
+            const quit = x.quit;
+            const answered = o.asked == x and x.resolved;
+            const err = x.lookup_error;
+            const count = x.address_count;
+            if (answered) {
+                x.resolved = false;
+                @memcpy(o.addresses[0..count], x.addresses[0..count]);
+            }
+            x.release();
+            if (quit) remove(o, x);
+            if (o.asked == x and (answered or quit)) {
+                o.asked = null;
+                if (answered) {
+                    if (err) |e| return p.giveUp(o, e);
+                    o.count = count;
+                    o.at = 0;
+                }
+            }
+            p.pump(o);
+        }
+
+        fn remove(o: *Origin, x: *Exchange) void {
+            const i = std.mem.findScalar(*Exchange, o.waiting.items, x) orelse return;
+            _ = o.waiting.orderedRemove(i);
+            x.origin = null;
+            x.letGo();
+        }
+
+        fn tell(o: *Origin, stage: exchange.Stage) void {
+            for (o.waiting.items) |x| {
+                x.acquire();
+                defer x.release();
+                if (@backingInt(x.stage) >= @backingInt(stage)) continue;
+                x.stage = stage;
+                x.ring();
+            }
+        }
+
+        /// Everybody who waits there is told `err`, and what is known of its addresses is forgotten.
+        fn giveUp(p: *Self, o: *Origin, err: Error) void {
+            _ = p;
+            o.count = 0;
+            o.at = 0;
+            o.asked = null;
+            o.next_dial = null;
+            while (o.waiting.pop()) |x| {
+                x.origin = null;
+                giveBack(x, err);
+            }
+        }
+
+        fn tidy(p: *Self, o: *Origin) void {
+            if (o.waiting.items.len != 0 or o.places != 0) return;
+            const i = std.mem.findScalar(*Origin, p.origins.items, o) orelse return;
+            _ = p.origins.swapRemove(i);
+            o.waiting.deinit(p.gpa);
+            p.gpa.free(o.route.key);
+            p.gpa.destroy(o);
+        }
+
+        // ── connections ─────────────────────────────────────────────────────
+
+        /// Sees to it that somebody serves who waits. Requests are sent in `drive` alone.
+        fn pump(p: *Self, o: *Origin) void {
+            if (o.waiting.items.len == 0) return;
+            if (o.current) |pl| return pl.link.wake();
+            if (o.dialing == 0) return p.dial(o);
+            // One of them may take early data.
+            for (p.places.items) |pl| if (pl.origin == o and !pl.up) pl.link.wake();
+        }
+
+        fn dial(p: *Self, o: *Origin) void {
+            o.next_dial = null;
+            while (true) {
+                if (o.count == 0) return ask(o);
+                if (o.at == o.count) {
+                    if (o.dialing == 0) p.giveUp(o, o.last_error);
+                    return;
+                }
+                if (p.places.items.len >= p.settings.connections) return p.stall(o);
+                const at = o.at;
+                p.connect(o, &o.addresses[at]) catch |err| switch (err) {
+                    error.Unreachable => {
+                        o.at += 1;
+                        o.last_error = error.ConnectFailed;
+                        continue;
+                    },
+                    error.TooMany => return p.stall(o),
+                    error.Closing => return p.giveUp(o, error.ConnectionClosed),
+                    error.OutOfMemory => return p.giveUp(o, error.OutOfMemory),
+                    error.EntropyUnavailable => return p.giveUp(o, error.EntropyUnavailable),
+                };
+                o.at += 1;
+                if (o.at < o.count) o.next_dial = p.engine.now() + stagger;
+                tell(o, .dialing);
+                return;
+            }
+        }
+
+        fn connect(p: *Self, o: *Origin, address: *const Address) ConnectError!void {
+            try p.places.ensureUnusedCapacity(p.gpa, 1);
+            const pl = try p.gpa.create(Place);
+            errdefer p.gpa.destroy(pl);
+            pl.* = .{ .origin = o, .h3 = .init(p.gpa, .client, p.settings.limits), .idle_since = p.engine.now() };
+            errdefer pl.h3.deinit();
+            try p.engine.connect(pl, address.*);
+            p.places.appendAssumeCapacity(pl);
+            o.places += 1;
+            o.dialing += 1;
+            pl.link.wake();
+        }
+
+        /// The first one that waits looks up the name: that blocks, and this thread must not.
+        fn ask(o: *Origin) void {
+            if (o.asked != null) return;
+            const x = o.waiting.items[0];
+            o.asked = x;
+            x.acquire();
+            defer x.release();
+            x.resolved = false;
+            x.wants_addresses = true;
+            x.ring();
+        }
+
+        /// There are as many as may be. The one that was idle for longest goes; when it has gone it is `o`'s turn.
+        fn stall(p: *Self, o: *Origin) void {
+            o.stalled = true;
+            p.stalled = true;
+            var oldest: ?*Place = null;
+            for (p.places.items) |pl| {
+                if (!pl.up or pl.streams.items.len != 0 or pl.origin.waiting.items.len != 0) continue;
+                // One is on its way.
+                if (pl.retired) return;
+                if (oldest == null or pl.idle_since < oldest.?.idle_since) oldest = pl;
+            }
+            if (oldest) |pl| {
+                retire(pl);
+                pl.link.wake();
+            }
+        }
+
+        fn retire(pl: *Place) void {
+            pl.retired = true;
+            if (pl.origin.current == pl) pl.origin.current = null;
+        }
+
+        /// The server is who it should be.
+        pub fn connected(p: *Self, pl: *Place, resumed: bool, early: bool) void {
+            const o = pl.origin;
+            pl.up = true;
+            pl.full = false;
+            pl.idle_since = p.engine.now();
+            o.dialing -= 1;
+            Counts.add(&p.counts.opened);
+            Counts.add(&p.counts.open);
+            if (resumed) Counts.add(&p.counts.resumed);
+            if (early) Counts.add(&p.counts.early);
+            if (o.current == null) {
+                o.current = pl;
+                // The next connection asks for the addresses anew.
+                o.count = 0;
+                o.at = 0;
+                o.next_dial = null;
+                tell(o, .connected);
+            } else pl.retired = true;
+            // After `tell`: who gave up before that has said by now that it does not work.
+            p.up(p.up_ctx, &o.route);
+        }
+
+        /// The connection is no more. The last call for it.
+        pub fn gone(p: *Self, pl: *Place) void {
+            const o = pl.origin;
+            const err = endOf(pl);
+            for (pl.streams.items) |x| {
+                x.place = null;
+                giveBack(x, err);
+            }
+            pl.streams.deinit(p.gpa);
+            pl.h3.deinit();
+            if (o.current == pl) o.current = null;
+            o.places -= 1;
+            if (std.mem.findScalar(*Place, p.places.items, pl)) |i| _ = p.places.swapRemove(i);
+            var hopeless = false;
+            if (!pl.up) {
+                o.dialing -= 1;
+                o.last_error = err;
+            } else {
+                _ = p.counts.open.fetchSub(1, .monotonic);
+                o.fruitless = if (pl.served or pl.finished) 0 else o.fruitless + 1;
+                hopeless = o.fruitless >= max_fruitless;
+            }
+            const was_up = pl.up;
+            p.gpa.destroy(pl);
+            if (hopeless) {
+                o.fruitless = 0;
+                p.giveUp(o, err);
+            }
+            // The next address at once, whoever else is still being tried.
+            if (!was_up and o.current == null and o.waiting.items.len != 0) p.dial(o) else p.pump(o);
+            p.tidy(o);
+            if (p.stalled) p.unstall();
+        }
+
+        fn unstall(p: *Self) void {
+            p.stalled = false;
+            var i = p.origins.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (i >= p.origins.items.len) continue;
+                const o = p.origins.items[i];
+                if (!o.stalled) continue;
+                o.stalled = false;
+                p.pump(o);
+                p.tidy(o);
+            }
+        }
+
+        fn endOf(pl: *const Place) Error {
+            // The session found something in what the server said that HTTP/3 does not allow.
+            if (pl.sent_code) |c| if (c != code.no_error and pl.up) return error.MalformedResponse;
+            return switch (pl.cause orelse .unknown) {
+                // An alert of TLS (RFC 9001 section 4.8).
+                .transport => |c| if (c >= 0x100 and c <= 0x1ff) error.TlsFailed else if (pl.up) error.ConnectionClosed else error.ConnectFailed,
+                .lost => if (pl.up) error.ConnectionClosed else error.Timeout,
+                .local, .application, .unknown => if (pl.up) error.ConnectionClosed else error.ConnectFailed,
+            };
+        }
+
+        // ── one turn of a connection ────────────────────────────────────────
+
+        pub fn drive(p: *Self, pl: *Place, now: u64) Turn {
+            const o = pl.origin;
+            if (!pl.up) if (o.next_dial) |at| if (now >= at) {
+                o.next_dial = null;
+                if (o.waiting.items.len != 0 and o.current == null) p.dial(o);
+            };
+            for (0..max_rounds) |_| {
+                var any = p.listen(pl, now);
+                if (pl.cause != null) {
+                    p.salvage(pl, now);
+                    return .done;
+                }
+                any = p.fill(pl, now) or any;
+                var i = pl.streams.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const x = pl.streams.items[i];
+                    if (!x.dirty) continue;
+                    x.dirty = false;
+                    any = p.step(pl, x, now) or any;
+                }
+                if (any) continue;
+                if (pl.up and pl.streams.items.len == 0 and !pl.finished and
+                    (pl.retired or now >= pl.idle_since +| p.settings.idle))
+                {
+                    retire(pl);
+                    pl.finished = true;
+                    pl.h3.close(&pl.carrier, code.no_error);
+                    continue;
+                }
+                var at = pl.h3.nextDeadline(now);
+                if (pl.up and pl.streams.items.len == 0) at = @min(at orelse std.math.maxInt(u64), pl.idle_since +| p.settings.idle);
+                if (!pl.up) if (o.next_dial) |t| {
+                    at = @min(at orelse t, t);
+                };
+                return .{ .wait = at };
+            }
+            return .again;
+        }
+
+        fn listen(p: *Self, pl: *Place, now: u64) bool {
+            var any = false;
+            while (pl.carrier.event()) |e| {
+                any = true;
+                pl.h3.handle(&pl.carrier, e, now);
+            }
+            while (pl.h3.next(&pl.carrier, now)) |e| {
+                any = true;
+                p.took(pl, e);
+            }
+            return any;
+        }
+
+        /// Sends the requests that wait, as many as may go.
+        fn fill(p: *Self, pl: *Place, now: u64) bool {
+            const o = pl.origin;
+            if (pl.retired or pl.full or (pl.up and o.current != pl)) return false;
+            const early = pl.carrier.earlyData();
+            if (!pl.up and !early) return false;
+            var any = false;
+            var i: usize = 0;
+            while (i < o.waiting.items.len) {
+                const x = o.waiting.items[i];
+                x.acquire();
+                if (x.quit) {
+                    x.release();
+                    if (o.asked == x) o.asked = null;
+                    remove(o, x);
+                    continue;
+                }
+                if (!pl.up and !x.early_ok) {
+                    x.release();
+                    i += 1;
+                    continue;
+                }
+                const err: ?Error = blk: {
+                    pl.streams.ensureUnusedCapacity(p.gpa, 1) catch break :blk error.OutOfMemory;
+                    x.id = pl.h3.request(&pl.carrier, x.fields, !x.has_body, now) catch |err| switch (err) {
+                        error.StreamLimit => {
+                            pl.full = true;
+                            x.release();
+                            return any;
+                        },
+                        error.GoingAway, error.Closed => {
+                            x.release();
+                            retire(pl);
+                            p.pump(o);
+                            return true;
+                        },
+                        error.InvalidMessage => break :blk error.InvalidHeader,
+                        error.FieldSectionTooLarge => break :blk error.HeadTooLarge,
+                        error.OutOfMemory => break :blk error.OutOfMemory,
+                    };
+                    break :blk null;
+                };
+                any = true;
+                if (o.asked == x) o.asked = null;
+                _ = o.waiting.orderedRemove(i);
+                x.origin = null;
+                if (err) |e| {
+                    x.fail(e);
+                    x.release();
+                    x.letGo();
+                    continue;
+                }
+                x.stage = .sent;
+                x.was_early = early;
+                x.wants_addresses = false;
+                x.ring();
+                x.release();
+                x.place = pl;
+                x.up_done = !x.has_body;
+                x.dirty = x.has_body;
+                pl.streams.appendAssumeCapacity(x);
+                pl.served = true;
+            }
+            return any;
+        }
+
+        fn find(pl: *Place, id: transport.StreamId) ?*Exchange {
+            for (pl.streams.items) |x| if (x.id == id) return x;
+            return null;
+        }
+
+        /// Nothing more comes and nothing more goes.
+        fn detach(p: *Self, pl: *Place, x: *Exchange) void {
+            // `salvage` does it for all of them.
+            if (pl.cause != null) return;
+            const i = std.mem.findScalar(*Exchange, pl.streams.items, x) orelse return;
+            _ = pl.streams.swapRemove(i);
+            if (pl.streams.items.len == 0) pl.idle_since = p.engine.now();
+            x.place = null;
+            x.letGo();
+        }
+
+        fn abort(p: *Self, pl: *Place, x: *Exchange, err: Error) void {
+            pl.h3.abort(&pl.carrier, x.id, code.request_cancelled);
+            x.acquire();
+            x.fail(err);
+            x.release();
+            p.detach(pl, x);
+        }
+
+        fn took(p: *Self, pl: *Place, event: H3.Event) void {
+            const o = pl.origin;
+            switch (event) {
+                .settings, .delivered, .head_too_large => {},
+                .can_request => pl.full = false,
+                .goaway => {
+                    retire(pl);
+                    p.pump(o);
+                },
+                .early_data_rejected => p.takeBack(pl),
+                .closed => |c| {
+                    pl.cause = c.cause;
+                    pl.sent_code = c.code;
+                },
+                .head => |h| p.answer(pl, h.id, h.fields),
+                .body => |id| if (find(pl, id)) |x| {
+                    x.body_ready = true;
+                    x.dirty = true;
+                },
+                .writable => |id| if (find(pl, id)) |x| {
+                    x.dirty = true;
+                },
+                .trailers => |t| {
+                    var fields = t.fields;
+                    const x = find(pl, t.id) orelse return fields.deinit(p.gpa);
+                    x.acquire();
+                    defer x.release();
+                    if (x.trailers == null) x.trailers = fields else fields.deinit(p.gpa);
+                },
+                .end => |id| if (find(pl, id)) |x| {
+                    x.acquire();
+                    if (x.failure == null) x.down_end = true;
+                    x.ring();
+                    x.release();
+                    x.ended = true;
+                    if (x.up_done) p.detach(pl, x);
+                },
+                .stopped => |s| if (find(pl, s.id)) |x| {
+                    x.acquire();
+                    x.up_closed = true;
+                    x.ring();
+                    x.release();
+                    x.up_done = true;
+                    if (x.ended) p.detach(pl, x);
+                },
+                .read_abandoned => |s| if (find(pl, s.id)) |x| p.abort(pl, x, error.ReadFailed),
+                .reset, .failed => |s| if (find(pl, s.id)) |x| {
+                    x.acquire();
+                    if (s.code == code.request_rejected) x.unprocessed = true;
+                    x.fail(switch (s.code) {
+                        code.message_error => error.MalformedResponse,
+                        code.excessive_load => if (x.head == null) error.HeadTooLarge else error.StreamReset,
+                        else => error.StreamReset,
+                    });
+                    x.release();
+                    if (!x.up_done) pl.h3.abort(&pl.carrier, x.id, code.request_cancelled);
+                    p.detach(pl, x);
+                },
+            }
+        }
+
+        fn answer(p: *Self, pl: *Place, id: transport.StreamId, list: exchange.HeaderList) void {
+            var fields = list;
+            const x = find(pl, id) orelse return fields.deinit(p.gpa);
+            // The session has checked it: three digits, in front.
+            const status = std.fmt.parseInt(u16, fields.fields[0].value, 10) catch unreachable;
+            if (status < 200) {
+                fields.deinit(p.gpa);
+                x.interim_heads += 1;
+                if (x.interim_heads > max_interim_heads) p.abort(pl, x, error.MalformedResponse);
+                return;
+            }
+            var length: u64 = x.buffer;
+            for (fields.fields) |f| if (std.mem.eql(u8, f.name, "content-length")) {
+                length = @min(length, std.fmt.parseInt(u64, f.value, 10) catch length);
+            };
+            const buf = p.gpa.alloc(u8, @intCast(@max(length, 1))) catch {
+                fields.deinit(p.gpa);
+                return p.abort(pl, x, error.OutOfMemory);
+            };
+            x.acquire();
+            defer x.release();
+            x.down.buf = buf;
+            x.status = status;
+            x.head = fields;
+            x.ring();
+        }
+
+        /// The server did not take early data: as if nothing had been sent. Nothing with a body goes early.
+        fn takeBack(p: *Self, pl: *Place) void {
+            const o = pl.origin;
+            while (pl.streams.pop()) |x| {
+                x.place = null;
+                o.waiting.insert(p.gpa, 0, x) catch {
+                    giveBack(x, error.OutOfMemory);
+                    continue;
+                };
+                x.origin = o;
+                x.acquire();
+                x.early_ok = false;
+                x.was_early = false;
+                x.stage = .connected;
+                x.release();
+            }
+            pl.full = false;
+        }
+
+        /// Moves octets of one exchange both ways, as many as go. True: something has moved.
+        fn step(p: *Self, pl: *Place, x: *Exchange, now: u64) bool {
+            const q = &pl.carrier;
+            var any = false;
+            x.acquire();
+            if (x.quit) {
+                x.release();
+                pl.h3.abort(q, x.id, code.request_cancelled);
+                p.detach(pl, x);
+                return true;
+            }
+            while (!x.up_done) {
+                const part = x.up.readable();
+                const last = x.up_end and part.len == x.up.len;
+                if (part.len == 0 and !last) break;
+                // A frame that was announced is owed, and is not cut: what lies there only grows.
+                const n = pl.h3.sendData(q, x.id, part, last, now) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        x.release();
+                        p.abort(pl, x, error.OutOfMemory);
+                        return true;
+                    },
+                    else => {
+                        // `.stopped` or the end of the connection says the rest.
+                        x.up_closed = true;
+                        x.up_done = true;
+                        x.ring();
+                        any = true;
+                        break;
+                    },
+                };
+                x.up.consume(n);
+                if (n != 0) {
+                    any = true;
+                    x.ring();
+                }
+                if (n < part.len) break;
+                if (last) {
+                    any = true;
+                    x.up_done = true;
+                }
+            }
+            while (x.body_ready) {
+                const room = x.down.writable();
+                if (room.len == 0) {
+                    x.down_blocked = true;
+                    break;
+                }
+                const n = pl.h3.readBody(q, x.id, room, now) catch 0;
+                // It may have an end to report also when it gave nothing.
+                any = true;
+                if (n == 0) {
+                    x.body_ready = false;
+                    break;
+                }
+                x.down.produce(n);
+                x.ring();
+            }
+            const over = x.up_done and x.ended;
+            x.release();
+            if (over) p.detach(pl, x);
+            return any;
+        }
+
+        /// The connection is over. Answers that came with its end are there to be read, but not for long: they go
+        /// behind what their callers have. No more than the windows can have come.
+        fn salvage(p: *Self, pl: *Place, now: u64) void {
+            for (pl.streams.items) |x| {
+                x.acquire();
+                x.settling = true;
+                x.release();
+            }
+            var again = true;
+            while (again) {
+                again = false;
+                for (pl.streams.items) |x| {
+                    if (!x.body_ready) continue;
+                    x.body_ready = false;
+                    again = true;
+                    while (true) {
+                        x.spill.ensureUnusedCapacity(p.gpa, 16 << 10) catch {
+                            x.acquire();
+                            x.fail(error.OutOfMemory);
+                            x.release();
+                            break;
+                        };
+                        const n = pl.h3.readBody(&pl.carrier, x.id, x.spill.unusedCapacitySlice(), now) catch 0;
+                        if (n == 0) break;
+                        x.spill.items.len += n;
+                    }
+                }
+                _ = p.listen(pl, now);
+            }
+            const err = endOf(pl);
+            while (pl.streams.pop()) |x| {
+                x.place = null;
+                x.acquire();
+                x.rest = x.spill;
+                x.spill = .empty;
+                x.settling = false;
+                x.fail(err);
+                x.ring();
+                x.release();
+                x.letGo();
+            }
+        }
+    };
+}
