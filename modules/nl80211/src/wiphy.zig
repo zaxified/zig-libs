@@ -1469,7 +1469,9 @@ test "band iftype data: HE 6 GHz capability and the EHT fields" {
     }) |f| {
         var bb: BandBuilder = .{ .index = 3 };
         try feed(gpa, &m, &bb, &.{f});
-        try testing.expect(bb.he_buf[0].eht != null);
+        const e = bb.he_buf[0].eht.?;
+        if (f.t == A.EHT_CAP_MCS_SET) try testing.expectEqualSlices(u8, f.d, e.mcsSet());
+        if (f.t == A.EHT_CAP_PPE) try testing.expectEqualSlices(u8, f.d, e.ppeThresholds());
     }
     for ([_]Field{
         .{ .t = A.EHT_CAP_MCS_SET, .d = long[0 .. capdefs.EhtCaps.max_mcs + 1] },

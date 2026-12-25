@@ -10158,6 +10158,7 @@ test "parseLink: alternative names of IFLA_PROP_LIST" {
     const nest = try codec.nestBegin(gpa, &list, IFLA_PROP_LIST | codec.NLA_F_NESTED);
     const full: [altifnamsiz - 1]u8 = @splat('f');
     try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, "\x00");
+    try codec.appendAttr(gpa, &list, IFLA_IFNAME, "not-an-altname\x00"); // another property
     try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..100] ++ "\x00");
     try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..27] ++ "\x00"); // exactly one byte too long
     try codec.appendAttr(gpa, &list, IFLA_ALT_IFNAME, full[0..26] ++ "\x00"); // fills the buffer
@@ -10208,4 +10209,23 @@ test "addrlabel: requests are byte-equal to ip addrlabel, replies decode" {
     try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0 .. ifaddrlblmsg_len + 8])); // label only
     try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len] ++ body[ifaddrlblmsg_len + 8 ..])); // address only
     try testing.expectError(error.BadLength, parseAddrLabel(body[0..ifaddrlblmsg_len] ++ "\x06\x00\x02\x00\x63\x00\x00\x00"));
+    // An address that is not 16 bytes is no prefix, longer or shorter.
+    const label_attr = body[ifaddrlblmsg_len..][0..8];
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len] ++ label_attr ++ "\x15\x00\x01\x00" ++ "0123456789abcdefg" ++ "\x00\x00\x00"));
+}
+
+test "addrLabelAdd: a refused request is answered, not ignored" {
+    var nl = Socket.open(testing.allocator) catch |err| switch (err) {
+        error.AccessDenied, error.ProtocolNotSupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer nl.close();
+    try nl.setRecvTimeout(1000);
+    // The kernel accepts the label 0xffffffff from nobody, so nothing changes
+    // even with CAP_NET_ADMIN (without it the answer is EPERM).
+    const spec: AddrLabelSpec = .{ .prefix = @splat(0), .prefixlen = 128, .label = std.math.maxInt(u32) };
+    if (nl.addrLabelAdd(spec, .{})) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.AccessDenied, error.InvalidRequest => {},
+        else => return err,
+    }
 }
