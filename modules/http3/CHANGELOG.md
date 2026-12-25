@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix, server): `Options.http.compression` alone compresses.** It did nothing, without a word, unless
+  `gzip_scratch` was set as well, which nobody used. Whoever set only the first now sends gzip to clients that accept it, as
+  `http.Server` does.
 - **2026-12-25** — **BUG FIX (`Client`): interim responses (103 Early Hints) reach `http.Client.RequestOptions.interim`** over HTTP/3, too, as over
   HTTP/1.1 and HTTP/2, where they were dropped without a word.
 - **2026-12-25** — **ADDED (`Client`): discovery by DNS** (HTTPS records, RFC 9460). With `Discovery.https_records`, a function

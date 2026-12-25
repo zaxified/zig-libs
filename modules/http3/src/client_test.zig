@@ -306,10 +306,9 @@ test "redirects and cookies are those of http.Client" {
 test "gzip is asked for and undone as over TCP" {
     var r: Rig = undefined;
     try r.init(ch.plain, .{ .decompress = .gzip(1 << 20) }, struct {
-        var scratch: http.gzip.Scratch = undefined;
         fn f(o: *serve.Options) void {
+            // Alone, as for `http.Server`.
             o.http.compression = .{};
-            o.http.gzip_scratch = &scratch;
         }
     }.f);
     defer r.deinit();

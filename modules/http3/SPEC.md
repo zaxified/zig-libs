@@ -815,8 +815,6 @@ over a kernel's QUIC sockets has to answer these.
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
   to three public servers with ReleaseSafe, 2026-12-25).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
-- **Server: `http.compression` needs `http.gzip_scratch` set too**, though with a pool of handlers every response brings its
-  own: with the first alone nothing is compressed, and nobody says so (2026-12-25).
 - **A bound for one client address**, and a hook that sees a client before its connection is accepted.
 - **A least rate for answers.** A client that takes one octet every 59 s keeps a thread of the pool.
 - **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
