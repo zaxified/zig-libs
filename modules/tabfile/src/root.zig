@@ -131,7 +131,9 @@ pub const Value = union(enum) {
             /// A quote of a text file that was never closed, or that closed
             /// only lines further down. After one that never closed, the later
             /// lines of the field it began come back as rows of their own, and
-            /// nothing marks them.
+            /// nothing marks them. One that closed further down is seen when
+            /// the record is then not as wide as the table; a record of just
+            /// its width is read as a text with line breaks.
             unclosed_quote,
         };
     };

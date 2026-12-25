@@ -64,7 +64,12 @@ a window. **Not now:** `.ods`, fixed-width text.
   inside a range, or a range of whole columns, is own row; a single cell with a fixed row is a constant; other sheets
   and texts are skipped), or a first text among `total_captions` in a row that is not full. Only a data row is marked.
 - **Quoted line breaks:** read as recognition reads them, whatever the field count. A record over several lines that is
-  short of the table, with a field holding a line break and the delimiter, has that field `bad` (`unclosed_quote`).
+  not as wide as the table (short of it, or with a filled field beyond it), with a field holding a line break and the
+  delimiter, has that field `bad` (`unclosed_quote`).
+- **A stray quote that closes where a text could, leaving a record as wide as the table** (`1;"x;2` / `3;y";4` in a
+  table of three) is read as that text, and nothing is marked (decided 2026-12-25): it is valid CSV. DuckDB 2.0.0 and
+  polars 2.1.0 read it the same way. No rule on the record alone is right clearly more often than wrong: a text whose
+  every line has as many delimiters as a row (an address of two lines in a comma file) looks exactly like it.
 - **Why not `csvstream.sniff`:** it reads a file that is a table from its first line; an export has preambles, footers
   and decimal commas, and the header may be named by the caller.
 
@@ -147,8 +152,5 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 - Windows: opening a file another program holds was not tried.
 
 ## Backlog / deferred
-
-- **A stray quote that leaves a record as wide as the table or wider** joins its lines without a mark; only a short
-  record is told apart from a real quoted line break.
 
 - **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.

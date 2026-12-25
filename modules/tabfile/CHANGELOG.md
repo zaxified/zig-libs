@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — BEHAVIOURAL: a record over several lines with a filled field beyond the table's width marks a field
+  that holds a line break and the delimiter `unclosed_quote`, as a short record does. One exactly as wide as the table is
+  read as a text, by decision (`SPEC.md`).
 - **2026-12-25** — BEHAVIOURAL: a header one field short of the records under it gets an empty caption: in front (a
   column of row names), or at the end when every record ends in an empty field. Without names or `header`, such a line
   of texts over a record with values is now the header (`guess`); it was a row of data.

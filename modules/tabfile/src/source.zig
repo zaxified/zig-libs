@@ -401,8 +401,12 @@ pub const Source = struct {
                 s.cells.items[fields.len - 1] = .{ .bad = .{ .why = .unclosed_quote, .raw = fields[fields.len - 1] } };
             }
             // One that closed lines further down has swallowed rows: the record
-            // is short and a field holds what separates fields and records.
-            if (rec.spanned and fields.len < s.layout.columns) for (fields, 0..) |f, i| {
+            // is not the table's width and a field holds what separates fields
+            // and records. Empty fields at the end are not width: a delimiter
+            // at the end of a line is common.
+            var filled = fields.len;
+            while (filled != 0 and fields[filled - 1].len == 0) filled -= 1;
+            if (rec.spanned and (fields.len < s.layout.columns or filled > s.layout.columns)) for (fields, 0..) |f, i| {
                 if (std.mem.findScalar(u8, f, '\n') != null and std.mem.findScalar(u8, f, d) != null) {
                     s.cells.items[i] = .{ .bad = .{ .why = .unclosed_quote, .raw = f } };
                 }

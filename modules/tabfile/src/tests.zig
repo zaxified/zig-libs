@@ -623,6 +623,10 @@ test "text: a quoted line break in a record that is not as wide as the table" {
     try expectFile(&f, "a;b;c\n1;\"x\ny\"\n2;p;q\n", o, "1 header:a|b|c\n2:1|x\ny|\n4:2|p|q\n");
     // a trailing delimiter in the data row only
     try expectFile(&f, "a;b;c\n1;\"x\ny\";2;\n3;4;5\n", o, "1 header:a|b|c\n2:1|x\ny|2|\n4:3|4|5\n");
+    // wider than the table by filled fields: a stray quote too
+    try expectFile(&f, "a;b;c\n1;2;\"x\n3;4\";5\n6;7;8\n", o, "1 header:a|b|c\n2:1|2|!unclosed_quote x\n3;4|5\n4:6|7|8\n");
+    // as wide as the table: not told apart from a text of two lines
+    try expectFile(&f, "a;b;c\n1;\"x;2\n3;y\";4\n5;6;7\n", o, "1 header:a|b|c\n2:1|x;2\n3;y|4\n4:5|6|7\n");
     // a stray quote that closed two lines down took rows with it
     try expectFile(&f, "a;b;c\n1;\"2\n3;4;5\n6\"\n8;9;10\n", o, "1 header:a|b|c\n2:1|!unclosed_quote 2\n3;4;5\n6|\n5:8|9|10\n");
 }
