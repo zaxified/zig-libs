@@ -52,17 +52,26 @@ fn numOf(v: Value) ?f64 {
 /// `_safe_key.__lt__`: the natural order where the types compare, the type
 /// names otherwise.
 fn keyLess(a: Value, b: Value) bool {
-    if (a == .string and b == .string) return std.mem.lessThan(u8, a.string.bytes, b.string.bytes);
-    if (numOf(a)) |x| if (numOf(b)) |y| return x < y;
+    return keyOrder(a, b, 0) == .lt;
+}
+
+/// One walk per pair of items (two `<` calls a level doubled the work at every
+/// level of nested tuples), capped: past `max_value_depth` the keys tie, and
+/// `srepr` then refuses them.
+fn keyOrder(a: Value, b: Value, depth: usize) std.math.Order {
+    if (depth > value.max_value_depth) return .eq;
+    if (a == .string and b == .string) return std.mem.order(u8, a.string.bytes, b.string.bytes);
+    if (numOf(a)) |x| if (numOf(b)) |y|
+        return if (x < y) .lt else if (y < x) .gt else .eq;
     if (a == .tuple and b == .tuple) {
         for (a.tuple, 0..) |e, i| {
-            if (i >= b.tuple.len) return false;
-            if (keyLess(e, b.tuple[i])) return true;
-            if (keyLess(b.tuple[i], e)) return false;
+            if (i >= b.tuple.len) return .gt;
+            const o = keyOrder(e, b.tuple[i], depth + 1);
+            if (o != .eq) return o;
         }
-        return a.tuple.len < b.tuple.len;
+        return std.math.order(a.tuple.len, b.tuple.len);
     }
-    return std.mem.lessThan(u8, typeName(a), typeName(b));
+    return std.mem.order(u8, typeName(a), typeName(b));
 }
 
 fn sortedPairs(arena: std.mem.Allocator, pairs: []const value.Pair) Error![]value.Pair {
@@ -77,7 +86,7 @@ fn sortedPairs(arena: std.mem.Allocator, pairs: []const value.Pair) Error![]valu
 
 /// `PrettyPrinter._safe_repr` with `sort_dicts`.
 fn srepr(arena: std.mem.Allocator, v: Value, depth: usize) Error![]const u8 {
-    if (depth > 64) return error.OutOfRange;
+    if (depth > value.max_value_depth) return error.OutOfRange;
     switch (v) {
         .list, .tuple => |items| {
             var out: std.ArrayList(u8) = .empty;

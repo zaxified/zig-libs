@@ -1848,11 +1848,11 @@ const Renderer = struct {
                 return cs[i];
             },
             .map => |m| {
-                for (m.pairs) |p| if (value.valueEql(p.key, idx)) return p.value;
+                for (m.pairs) |p| if (try value.valueEql(p.key, idx)) return p.value;
                 return .{ .undef = .{ .name = "key" } };
             },
             .namespace => |ns| {
-                for (ns.pairs.items) |p| if (value.valueEql(p.key, idx)) return p.value;
+                for (ns.pairs.items) |p| if (try value.valueEql(p.key, idx)) return p.value;
                 return .{ .undef = .{ .name = "key" } };
             },
             .loop => |l| {
@@ -1917,7 +1917,7 @@ const Renderer = struct {
                 l.last_changed = now;
                 if (prev == null) return .{ .boolean = true };
                 if (prev.?.len != now.len) return .{ .boolean = true };
-                for (prev.?, now) |a, b| if (!value.valueEql(a, b)) return .{ .boolean = true };
+                for (prev.?, now) |a, b| if (!try value.valueEql(a, b)) return .{ .boolean = true };
                 return .{ .boolean = false };
             }
         }

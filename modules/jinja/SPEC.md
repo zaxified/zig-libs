@@ -646,11 +646,15 @@ template size is not limited; only depth is.
 It bounds the **syntax** tree, and nothing else. The depth of a `Value` is a
 separate quantity: a template can build one at render time
 (`{% set ns.v = [ns.v] %}` in a loop) and a caller can hand one in as context
-(`valueFromJson` over nested JSON). The three walkers over a value —
-`strTo`/`reprTo`, `tojson`'s `jsonWrite`, and `fromJson` itself — recursed over
-that depth with nothing stopping them, and 70 000 levels from a 103-byte
-template was a SIGSEGV in ReleaseFast. `value.max_value_depth` (256) bounds all
-three as `error.OutOfRange`.
+(`valueFromJson` over nested JSON). Every walker over a value recurses over
+that depth, so every one stops at `value.max_value_depth` (256) with
+`error.OutOfRange` (Python raises `RecursionError`): `strTo`/`reprTo`, `tojson`,
+`pprint` (its text and its sorting of keys), `valueEql` (so `==`, `in`, the list
+and mapping methods, `loop.changed`), the ordering operators, `unique`'s hash,
+the step budget's weighing, `valueFrom` and `valueFromJson`. 70 000 levels from a
+103-byte template were a SIGSEGV in ReleaseFast through the first of these
+(2026-09) and through comparison (2026-12-25). A new function that recurses over
+a `Value` takes the same limit. Freeing does not recurse (one arena).
 
 Escaping is a policy the caller sets, not a guess: with `autoescape = false` the
 module never escapes anything, and with it on the safe bit is the only way to
@@ -842,8 +846,10 @@ Nothing open.
 Every pub entry point (`Environment.compile`/`render`/`renderAlloc`, the loader, `valueFrom`, every filter,
 test and string method reached from a template) was read for `assert`/`unreachable` on template or context data,
 unchecked casts, input-driven allocation or recursion without a cap, and time that grows faster than the input.
-None of the first three exists on a reachable path (`pySlice`, `range`, `**`, `round`, `int(base)`, `batch`,
-`center`, `indent`, `lipsum` and the lexer scans are all bounded or checked). Five MED findings of the last kind
+None of the first three was found on a reachable path (`pySlice`, `range`, `**`, `round`, `int(base)`, `batch`,
+`center`, `indent`, `lipsum` and the lexer scans are all bounded or checked). **Wrong about recursion, corrected
+2026-12-25:** value comparison, ordering, `unique`'s hash, `pprint`'s key sorting and `valueFrom` recursed over a
+value's depth with no cap, and a template could overflow the stack with them (§8, CHANGELOG). Five MED findings of the last kind
 were fixed; the first is shown by a test that never finished before the fix (pre-fix runs: the filtered suite
 hit a 900 s limit, the repeat test a 90 s one; after the fix the whole suite takes ~12 s). Sizes are chosen so the
 old code took minutes, no test bounds a time from above.
