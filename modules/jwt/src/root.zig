@@ -35,7 +35,11 @@
 //! ID-token RP-side acceptance (`acceptIdToken`/`acceptIdTokenJwks`/
 //! `acceptIdTokenProvider`, OIDC Core §3.1.3.7) layered on the SAME
 //! `verify`/`Provider` machinery P2-P5 already built — no duplicated crypto.
-//! DPoP (RFC 9449) is DEFERRED; see SPEC.md.
+//!
+//! `dpop` (RFC 9449) binds tokens to a key the client holds: proofs for the
+//! client, their verifier for the token endpoint and the resource server, and
+//! `dpop.Guard`, the sibling of `ResourceServer`. The Bearer path does not
+//! change: a `Guard` or `ResourceServer` here does not look at `cnf`.
 //!
 //! Opt-in on top: `VerifiedCache` (`cache.zig`) remembers tokens that
 //! verified until their `exp` — keyed by a MAC of the exact bytes and the
@@ -199,7 +203,7 @@ const b64ct = @import("b64ct");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "JWT/JWS + OIDC resource-server validator — parse/claims/verify (HS/ES/EdDSA/RSA and post-quantum ML-DSA per RFC 9964, alg-confusion-safe), JWKS-by-kid incl. kty:AKP, OIDC discovery, plus a router Bearer middleware",
+    .doc = "JWT/JWS + OIDC resource-server validator — parse/claims/verify (HS/ES/EdDSA/RSA and post-quantum ML-DSA per RFC 9964, alg-confusion-safe), JWKS-by-kid incl. kty:AKP, OIDC discovery, DPoP (RFC 9449) client and server, plus router Bearer and DPoP middleware",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -208,7 +212,7 @@ pub const meta = .{
     .platform = .any, // pure logic over the Fetcher seam; HttpFetcher uses `http`
     .role = .both, // P6 = a `router` middleware guarding routes (server); P7 = an OAuth2/OIDC client building auth/token requests and accepting ID Tokens (relying party).
     .concurrency = .reentrant, // except Provider — one mutable cache, external sync (inject ResourceServer.lock under a threaded server); VerifiedCache is internally synchronized
-    .model_after = "RFC 7515 (JWS) + RFC 7519 (JWT) + RFC 7518 (JWA) verify incl. RS256 (RSASSA-PKCS1-v1_5, RFC 8017) + RFC 7517 (JWK/JWKS key sets), RFC 8725 hardening + OpenID Connect Discovery 1.0 / RFC 8414 (issuer metadata -> jwks_uri/authorization_endpoint/token_endpoint) with cached, rotation-aware Provider; RFC 6750 Bearer resource-server middleware; RFC 7636 PKCE + OIDC Core 1.0 §3.1 authorization code flow + §3.1.3.7 ID Token validation; OAuth2/OIDC resource server AND relying party",
+    .model_after = "RFC 7515 (JWS) + RFC 7519 (JWT) + RFC 7518 (JWA) verify incl. RS256 (RSASSA-PKCS1-v1_5, RFC 8017) + RFC 7517 (JWK/JWKS key sets), RFC 8725 hardening + OpenID Connect Discovery 1.0 / RFC 8414 (issuer metadata -> jwks_uri/authorization_endpoint/token_endpoint) with cached, rotation-aware Provider; RFC 6750 Bearer resource-server middleware; RFC 7636 PKCE + OIDC Core 1.0 §3.1 authorization code flow + §3.1.3.7 ID Token validation; OAuth2/OIDC resource server AND relying party; RFC 9449 DPoP + RFC 7638 thumbprints",
     .deps = .{ "jsontext", "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, // keycodec: PEM/PKCS#8/SEC1/SPKI keys (`PrivateKey.fromPem`, `Key.fromPem`); sha2: HS256/384/512 compression; p384: ES384 (std's P-384 is 2.8-4.2x golang-jwt); p521: ES512 (std has no P-521); p256 supplies the fast ES256 curve (byte-exact to std.crypto.sign.ecdsa.EcdsaP256Sha256); rsa: RS*/PS* verify and sign; ct25519: the comb behind EdDSA signing
 };
 
@@ -318,6 +322,15 @@ pub const Header = struct {
     /// this library implements no JWS extension, that set is empty today and
     /// any `crit` token fails closed.
     crit: ?[]const []const u8 = null,
+    /// The whole header object; see `param`.
+    raw: std.json.Value = .null,
+
+    /// Any header parameter by name (`jwk`, `x5t#S256`, …), or null. As
+    /// untrusted as the rest until `verify`, and afterwards a key found here
+    /// still proves only that its holder signed.
+    pub fn param(h: Header, name: []const u8) ?std.json.Value {
+        return if (h.raw == .object) h.raw.object.get(name) else null;
+    }
 };
 
 /// Header parameter names this implementation both **understands and
@@ -565,6 +578,7 @@ pub fn parse(gpa: std.mem.Allocator, token: []const u8) ParseError!ParsedToken {
         .kid = try optionalString(header_obj, "kid"),
         .cty = try optionalString(header_obj, "cty"),
         .crit = try extractCrit(arena, header_obj),
+        .raw = header_val,
     };
 
     // Payload / claims.
@@ -1013,6 +1027,9 @@ pub const VerifiedCache = cache_mod.VerifiedCache;
 pub const VerifiedCacheConfig = cache_mod.Config;
 const cache_mod = @import("cache.zig");
 
+/// Demonstrating Proof of Possession (RFC 9449), client and server.
+pub const dpop = @import("dpop.zig");
+
 /// Errors from the one-call `parseAndVerify`.
 pub const ParseAndVerifyError = ParseError || VerifyError || ValidateError;
 
@@ -1435,6 +1452,9 @@ const JwkFailure = error{
     PrivFromNetwork,
 };
 
+/// Errors from `jwkFromValue`.
+pub const JwkError = JwkFailure || error{OutOfMemory};
+
 fn skipReason(err: JwkFailure) JwkSkipReason {
     return switch (err) {
         error.NotAnObject => .not_an_object,
@@ -1453,12 +1473,14 @@ fn skipReason(err: JwkFailure) JwkSkipReason {
 }
 
 /// Convert one `keys` array element into a `Jwk` (RFC 7517 §4 members +
-/// RFC 7518 §6 / RFC 8037 §2 key material).
-fn jwkFromValue(
+/// RFC 7518 §6 / RFC 8037 §2 key material). The result borrows `arena` and
+/// `val`. `.network` for any key that came from outside: it refuses `oct` and
+/// the private members `d` and `priv`.
+pub fn jwkFromValue(
     arena: std.mem.Allocator,
     val: std.json.Value,
     source: JwkSource,
-) (JwkFailure || error{OutOfMemory})!Jwk {
+) JwkError!Jwk {
     if (val != .object) return error.NotAnObject;
     const obj = val.object;
 
@@ -2348,6 +2370,11 @@ pub const Protect = enum {
     /// Only mutations (POST/PUT/PATCH/DELETE) are gated; GET/HEAD/OPTIONS stay
     /// open (no token, no `Identity`).
     mutations,
+
+    /// Whether a request with method `m` needs a token.
+    pub fn covers(p: Protect, m: http.Method) bool {
+        return p == .all or resourceMethodMutating(m);
+    }
 };
 
 /// What the middleware attaches to `ctx.data` for admitted requests. It
@@ -2636,11 +2663,7 @@ fn resourceDeny(
 fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
     const rs: *ResourceServer = @ptrCast(@alignCast(state.?));
 
-    const in_scope = switch (rs.protect) {
-        .all => true,
-        .mutations => resourceMethodMutating(ctx.req.method),
-    };
-    if (!in_scope) return next.run(ctx);
+    if (!rs.protect.covers(ctx.req.method)) return next.run(ctx);
 
     const token = resourceBearerToken(ctx.req) orelse
         return resourceDeny(ctx, 401, rs.challenge_missing, "Unauthorized\n");
@@ -3007,7 +3030,17 @@ pub const Guard = struct {
         req: *const http.Server.Request,
     ) AuthError!AuthContext {
         const token = resourceBearerToken(req) orelse return error.MissingToken;
+        var ctx = try g.verifyToken(tok_gpa, token);
+        errdefer ctx.deinit();
+        try requireAllScopes(ctx.claims(), g.required_scopes);
+        return ctx;
+    }
 
+    /// `authenticate` without the request and without the scopes: a token the
+    /// caller took from elsewhere (`dpop.Guard`: another scheme) is checked for
+    /// signature, claims and `at+jwt`. Fails with `InvalidToken` or
+    /// `OutOfMemory` only.
+    pub fn verifyToken(g: *Guard, tok_gpa: std.mem.Allocator, token: []const u8) AuthError!AuthContext {
         const now_s = g.clock.now();
         const verify_result = switch (g.source) {
             .provider => |p| blk: {
@@ -3027,10 +3060,6 @@ pub const Guard = struct {
 
         if (g.require_at_jwt_typ and !isAtJwtTyp(verified.header.typ))
             return error.InvalidToken;
-
-        for (g.required_scopes) |need| {
-            if (!scopeGranted(verified.claims, need)) return error.InsufficientScope;
-        }
 
         return .{ .token = verified };
     }
@@ -3062,10 +3091,6 @@ pub const Guard = struct {
 // the SAME `verify`/`Provider` machinery Parts 2-5 already built — no
 // duplicated crypto, no new dependency (still std-only over what P1-P6
 // already import).
-//
-// DPoP (RFC 9449, proof-of-possession access tokens) is explicitly DEFERRED
-// — it needs client-held key management and a per-request proof JWT, a
-// materially bigger and separable feature; see SPEC.md.
 
 /// RFC 7636 §4.2: the `code_challenge_method`.
 pub const ChallengeMethod = enum {
@@ -3214,6 +3239,9 @@ pub const AuthorizationRequest = struct {
     code_challenge: []const u8,
     /// From the same `Pkce`'s `.method`.
     code_challenge_method: ChallengeMethod,
+    /// RFC 9449 §10: the thumbprint (`dpop.thumbprint`) of the key the token
+    /// request will prove, so that the code is useless without it.
+    dpop_jkt: ?[]const u8 = null,
 };
 
 pub const BuildRequestError = error{OutOfMemory};
@@ -3244,6 +3272,7 @@ pub fn buildAuthorizationUrl(
     try appendUrlEncodedField(gpa, &buf, &first, "nonce", req.nonce);
     try appendUrlEncodedField(gpa, &buf, &first, "code_challenge", req.code_challenge);
     try appendUrlEncodedField(gpa, &buf, &first, "code_challenge_method", req.code_challenge_method.wireName());
+    if (req.dpop_jkt) |jkt| try appendUrlEncodedField(gpa, &buf, &first, "dpop_jkt", jkt);
     return buf.toOwnedSlice(gpa);
 }
 
@@ -5001,6 +5030,9 @@ test {
     _ = @import("encode.zig");
     _ = @import("pem_test.zig");
     _ = @import("cache.zig");
+    _ = @import("dpop.zig");
+    _ = @import("dpop_test.zig");
+    _ = @import("dpop_oracle_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("go_oracle_test.zig");

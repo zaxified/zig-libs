@@ -51,13 +51,18 @@ method/url/headers/body for your HTTP client) + response parser
 (`acceptIdToken`/`acceptIdTokenJwks`/`acceptIdTokenProvider`, OIDC Core
 §3.1.3.7: `iss`/`aud`/`azp`/`exp`/`nbf` + mandatory `nonce` match) — all
 layered on the SAME `verify`/`Provider` machinery above, no duplicated
-crypto. DPoP (RFC 9449) is a documented DEFER (see SPEC.md).
+crypto.
+
+**`dpop`** (RFC 9449) binds a token to a key the client holds, for all three
+parties: proofs for the client, their check for the token endpoint and the
+resource server, and a `router` middleware beside the Bearer one. See
+"DPoP" below.
 
 Provenance: clean-room from RFC 7515 (JWS), RFC 7517 (JWK), RFC 7519 (JWT),
 RFC 7518 (JWA), RFC 8037 (EdDSA in JOSE), RFC 8017 (PKCS #1 v2.2), RFC 8725
 (JWT Best Current Practices), OpenID Connect Discovery 1.0 / RFC 8414 (issuer
 metadata, `Provider`), RFC 6750 (Bearer resource-server middleware), RFC 6749
-(OAuth 2.0) and RFC 7636 (PKCE). No third-party JWT source consulted or
+(OAuth 2.0), RFC 7636 (PKCE), RFC 9449 (DPoP) and RFC 7638 (JWK thumbprint). No third-party JWT source consulted or
 copied.
 
 - **Model after:** RFC 7515 (JWS) + RFC 7519 (JWT) + RFC 7518 (JWA) verify
@@ -195,6 +200,13 @@ ID-token acceptance).
 | `acceptIdToken(gpa, id_token, key, IdTokenOptions) IdTokenError!ParsedToken` | RP-side ID Token acceptance (OIDC Core §3.1.3.7) over a direct `Key` — reuses `parseAndVerify`, then enforces `azp` (multi-`aud`) + mandatory `nonce` match |
 | `acceptIdTokenJwks(gpa, id_token, jwks, IdTokenOptions) IdTokenError!ParsedToken` | same, over a `JwkSet` — reuses `parseVerifyJwks` |
 | `acceptIdTokenProvider(provider, gpa, id_token, now_s, IdTokenProviderOptions) !ParsedToken` | same, over the turnkey `Provider` — reuses `Provider.verify` (issuer enforced automatically) |
+| `Header.param(name)` / `jwkFromValue(arena, value, source)` | any header parameter by name; one JWK as a `Jwk` |
+| `dpop.createProof(gpa, io, SigningKey, ProofOptions) ![]u8` | client: the `DPoP` field for one request; `authorizationValue`, `responseNonce`, `challengeWantsNonce`, `oauthErrorWantsNonce`, `NonceJar`, `generateEs256` / `generateEd25519` |
+| `dpop.thumbprint(SigningKey) ![43]u8` | RFC 7638: `cnf.jkt`, and `AuthorizationRequest.dpop_jkt` |
+| `dpop.Verifier.init(Options)` / `.verify(gpa, Request, now_s) VerifyError!Proof` | every check of RFC 9449 §4.3 and the replay check; `oauthErrorCode(err)` for the answer |
+| `dpop.MemoryReplayStore` / `dpop.ReplayStore` | used proofs: bounded and in this process, or an interface to a shared store |
+| `dpop.StatelessNonces` | server nonces without a table |
+| `dpop.Guard` | access token and proof of a whole request: `authenticate`, `middleware()`; `boundThumbprint(claims)`, `writeChallenge` |
 
 `Options`: `now_s` (REQUIRED — caller-supplied seconds since epoch, no
 hidden clock, same injected-time rule as `resilience`/`probe`), `leeway_s`
@@ -383,6 +395,65 @@ It returns exactly what `parseVerifyJwks` followed by `derive` would:
 `derive` must be a pure function of the token; derive steps that differ need
 separate cache instances. Nothing in the module uses the cache on its own;
 `Provider`, `Guard` and `ResourceServer` are unchanged.
+
+### DPoP
+
+A resource server on `router`; the access token's own policy is a `jwt.Guard`:
+
+```zig
+var tokens = try jwt.Guard.init(gpa, .{
+    .provider = &provider,
+    .claim_opts = .{ .audience = .{ .required = "https://api.example.com" } },
+});
+defer tokens.deinit();
+var used: jwt.dpop.MemoryReplayStore = try .init(gpa, io, 100_000);
+defer used.deinit();
+const proofs: jwt.dpop.Verifier = try .init(.{ .replay = .{ .store = used.store() } });
+var guard = try jwt.dpop.Guard.init(gpa, .{
+    .tokens = &tokens,
+    .verifier = &proofs,
+    .origin = "https://api.example.com", // what clients call this server
+});
+defer guard.deinit();
+try my_router.use(guard.middleware()); // then `jwt.identityOf(ctx)` as usual
+```
+
+- **`origin` is yours to state.** A proof names the URL the client used. Behind
+  a proxy the server does not see it, and `Host` and `X-Forwarded-*` are the
+  sender's to choose, so none of them is read. A path prefix the proxy strips
+  belongs into `origin`; a server with several names needs a guard for each.
+- **`Bearer` is refused** unless `.bearer = .unbound_tokens`, and even then a
+  token with `cnf.jkt` is not accepted that way. `jwt.ResourceServer` and
+  `jwt.Guard` alone do NOT look at `cnf`: put `dpop.Guard` in front of any
+  route that may see bound tokens.
+- **The replay store has no default.** `MemoryReplayStore` refuses with 503 when
+  it is full of proofs that are still good; it never forgets one. Its capacity
+  is peak requests per second times 90 s (`max_age_s` + `max_future_s`).
+  Several processes behind one origin need a shared store: `ReplayStore` is one
+  function (in Redis, `SET id 1 NX EXAT expires`).
+- **Nonces** are optional: `.nonces = &stateless` makes the client ask first and
+  bounds how long a proof can be made ahead.
+- An authorization server calls `Verifier.verify` with `.binding = .none` at the
+  token endpoint, puts `Proof.jkt` into the token as `cnf.jkt`, and answers a
+  failure with 400 and `oauthErrorCode(err)`. For a refresh token of a public
+  client and for `dpop_jkt` it passes `.binding = .{ .key = jkt }`.
+
+A client makes a new proof for each request, retries included:
+
+```zig
+const proof = try jwt.dpop.createProof(gpa, io, .{ .es256 = &key }, .{
+    .method = "GET",
+    .url = url,
+    .now_s = now_seconds,
+    .access_token = access_token,
+    .nonce = jar.get(url, &nonce_buf), // `jar: jwt.dpop.NonceJar`
+});
+```
+
+`jar.observe(url, &response.head)` after every answer keeps the server's newest
+nonce; on a 401 whose `WWW-Authenticate` passes `challengeWantsNonce`, send the
+request once more. Generating a key is a helper; storing it is yours. The whole
+exchange is in `example/main.zig`.
 
 ## Semantics notes
 

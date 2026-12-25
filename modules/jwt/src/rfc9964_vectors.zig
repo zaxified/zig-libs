@@ -24,7 +24,7 @@ const testing = std.testing;
 const jwt = @import("root.zig");
 
 /// One published (public key, signed token) pair.
-const Vector = struct {
+pub const Vector = struct {
     /// The `alg` of both the JWK and the JWS protected header.
     alg: []const u8,
     /// The JWK's `kid`, which the JWS header references.
@@ -39,7 +39,7 @@ const Vector = struct {
     sig_len: usize,
 };
 
-const vectors = [_]Vector{
+pub const vectors = [_]Vector{
     .{
         .alg = "ML-DSA-44",
         .kid = "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o",
