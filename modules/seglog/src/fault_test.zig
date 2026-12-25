@@ -713,11 +713,19 @@ fn sweepEveryModel(comptime S: type) !void {
     try testing.expect(cut_total > 0);
 }
 
+/// The whole grid of the sweeps that thin it in a Debug run: in optimized
+/// builds, or with `SEGLOG_FUZZ`.
+fn longSweep() bool {
+    return @import("builtin").mode != .debug or testing.environ.getPosix("SEGLOG_FUZZ") != null;
+}
+
 /// Returns the holes the reorder model punched.
 fn sweepReorder(comptime S: type) !usize {
     const total = try S.countSideEffects();
     var holes: usize = 0;
-    for ([_]u64{ 1, 2, 3, 5, 8 }) |seed| {
+    // A Debug run draws two reorderings of each crash point, the long one five.
+    const seeds = [_]u64{ 1, 2, 3, 5, 8 };
+    for (seeds[0..if (longSweep()) seeds.len else 2]) |seed| {
         var point: usize = 0;
         while (point < total) : (point += 1) {
             var sim = SimStorage.init(gpa);
@@ -739,9 +747,13 @@ fn sweepReorder(comptime S: type) !usize {
 fn sweepInsideRecovery(comptime S: type) !void {
     const total = try S.countSideEffects();
     var recovery_crashes: usize = 0;
-    for ([_]CrashMode{ .lose_unsynced, .torn_tail }) |mode| {
+    // Both crash models at every first crash point in the long form; a Debug
+    // run takes them in turn, so each point is still crashed and recovered.
+    const long = longSweep();
+    for ([_]CrashMode{ .lose_unsynced, .torn_tail }, 0..) |mode, m| {
         var point: usize = 0;
         while (point < total) : (point += 1) {
+            if (!long and point % 2 != m) continue;
             // Crash the recovery at its 0th, 1st, 2nd … side effect until it
             // gets through without one.
             var second: usize = 0;
@@ -773,7 +785,7 @@ fn sweepInsideRecovery(comptime S: type) !void {
     }
     // Teeth: recovery really was interrupted, and more than once per first
     // crash on average, or this sweep reached nothing the first one did not.
-    try testing.expect(recovery_crashes > 2 * total);
+    try testing.expect(recovery_crashes > (if (long) 2 * total else total));
 }
 
 test "the workload is sane: no-op steps do no I/O, and a clean run verifies" {

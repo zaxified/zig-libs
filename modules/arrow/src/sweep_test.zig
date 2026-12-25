@@ -3,7 +3,8 @@
 //! The no-panic sweep of the public readers (CONVENTIONS section 8): every
 //! reading entry point -- `readStream`, `readFile`, `openFile` with `readBatch`
 //! / `readAll` -- over EVERY single-byte damage of a set of valid inputs,
-//! checked and lossy. The property is only "an error or a
+//! checked and lossy (a Debug build tries one damage value per position; optimized
+//! builds, or `ARROW_FUZZ`, all three). The property is only "an error or a
 //! frame, never a panic, a hang or a leak": the testing allocator and the
 //! safety checks of the test build do the judging. The inputs are frames this
 //! module wrote (every column type of the sample frame, stream and file,
@@ -14,6 +15,7 @@
 //! this is the exhaustive single-byte half.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const stream = @import("stream.zig");
 const st = @import("stream_test.zig");
 
@@ -39,6 +41,7 @@ test "no-panic sweep: every readable entry point over every single-byte damage o
     defer frame_arena.deinit();
     const frame = try st.sampleFrame(frame_arena.allocator());
 
+    const long = testkit.longForm("ARROW_FUZZ");
     var inputs: usize = 0;
     var reads: usize = 0;
     var oks: usize = 0;
@@ -57,7 +60,13 @@ test "no-panic sweep: every readable entry point over every single-byte damage o
                 for ([2][2]usize{ .{ 0, head }, .{ tail_from, bytes.len } }) |range| {
                     for (range[0]..range[1]) |pos| {
                         const orig = bytes[pos];
-                        for (damage) |d| {
+                        // Every damage value in the long form, else one per
+                        // position and input: every position of every input is
+                        // still damaged, and the twelve inputs share their
+                        // framing, so the values rotate over it.
+                        var one: [1]u8 = .{damage[(pos + inputs) % damage.len]};
+                        if (one[0] == orig) one[0] = damage[(pos + inputs + 1) % damage.len];
+                        for (if (long) &damage else &one) |d| {
                             if (d == orig) continue;
                             work[pos] = d;
                             readAll(testing.allocator, work, file, .{});
