@@ -40,10 +40,13 @@ pub const Job = struct {
     leave: std.atomic.Value(bool) = .init(false),
     tls: *const tlsclient.quic.Options = &client_tls,
     config: ?*const quic.connection.Config = null,
+    version: quic.Version = .v1,
+    given_up: ?quic.Version = null,
     /// Stay open until the session has come, for the next one.
     session: ?*const tlsclient.Client.ClientSession = null,
     /// How old the worker's turn is when it connects.
     late_ms: u32 = 0,
+    retried: bool = false,
     resumed: bool = false,
     /// The server took 0-RTT; it refused it.
     early: bool = false,
@@ -67,13 +70,14 @@ pub const Job = struct {
     err: ?Group.Worker.ConnectError = null,
     /// The peer's address as the App sees it.
     shown: ?quic.Address = null,
+    config_seen: ?struct { quic.Version, ?quic.Version } = null,
 
     pub const State = enum(u8) { waiting, open, settled, over, wrong, refused };
 
     fn begin(t: *Group.Task, w: *Group.Worker) void {
         const j: *Job = @fieldParentPtr("task", t);
         if (j.late_ms != 0) testing.io.sleep(.fromMilliseconds(j.late_ms), .awake) catch {};
-        w.connect(.{ .remote = j.remote, .tls = j.tls, .config = j.config }, j) catch |err| {
+        w.connect(.{ .remote = j.remote, .tls = j.tls, .config = j.config, .version = j.version, .given_up = j.given_up }, j) catch |err| {
             j.err = err;
             j.state.store(.refused, .release);
         };
@@ -83,7 +87,12 @@ pub const Job = struct {
 pub const Peer = struct {
     csprng: std.Random.DefaultCsprng = undefined,
     tls: tlsserver.Config = undefined,
-    decision: enum { accept, refuse, retry, ignore } = .accept,
+    decision: enum { accept, refuse, retry, ignore, accept_broken } = .accept,
+    /// Called before the decision, and in each turn.
+    trap: ?*const fn (*Peer) void = null,
+    drive_trap: ?*const fn (*Peer) void = null,
+    /// Has finished with each connection as soon as the handshake is done.
+    quits: bool = false,
     fail_open: bool = false,
     /// False: `drive` does not return, as an App must not do.
     gate: std.atomic.Value(bool) = .init(true),
@@ -98,7 +107,14 @@ pub const Peer = struct {
     opened: std.atomic.Value(u32) = .init(0),
     /// The address of the last one that was opened.
     shown: ?quic.Address = null,
+    shown_local: ?quic.Address = null,
+    /// Wakes itself in each turn.
+    restless: bool = false,
+    turns: std.atomic.Value(u32) = .init(0),
     gone_count: std.atomic.Value(u32) = .init(0),
+    /// Of the connections that are over: packets that came twice, and paths on which ECN works.
+    duplicates: std.atomic.Value(u64) = .init(0),
+    ecn_capable: std.atomic.Value(u32) = .init(0),
 
     pub const Conn = struct {
         job: ?*Job,
@@ -125,18 +141,24 @@ pub const Peer = struct {
         p.tls.quic = &early_mode;
     }
 
-    pub fn notice(_: *Peer, s: *Conn, _: *Connection, n: quic.connection.Notice) void {
+    pub fn notice(_: *Peer, s: *Conn, c: *Connection, n: quic.connection.Notice) void {
         if (n == .connected) if (s.job) |j| {
+            j.retried = c.retry_scid != null;
             j.resumed = n.connected.resumed;
             j.early = n.connected.early;
         };
     }
 
-    pub fn incoming(p: *Peer, _: *const quic.endpoint.Incoming) root.Decision {
+    pub fn incoming(p: *Peer, in: *const quic.endpoint.Incoming) root.Decision {
+        if (p.trap) |f| f(p);
         return switch (p.decision) {
             .accept => .{ .accept = .{ .tls = &p.tls } },
             .refuse => .refuse,
-            .retry => .retry,
+            .retry => if (in.validated == .no) .retry else .{ .accept = .{ .tls = &p.tls } },
+            .accept_broken => blk: {
+                p.tls.quic = null;
+                break :blk .{ .accept = .{ .tls = &p.tls } };
+            },
             .ignore => .ignore,
         };
     }
@@ -147,13 +169,19 @@ pub const Peer = struct {
         if (s.job) |j| {
             j.link = l.*;
             j.shown = c.path.remote;
+            j.config_seen = .{ c.version, c.given_up };
         }
         p.shown = c.path.remote;
+        p.shown_local = c.path.local;
         _ = p.opened.fetchAdd(1, .release);
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, now: quic.Instant) root.Turn {
         while (!p.gate.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        _ = p.turns.fetchAdd(1, .release);
+        if (p.drive_trap) |f| f(p);
+        if (p.quits and c.state != .handshaking) return .done;
+        if (p.restless) s.link.wake();
         while (c.event()) |x| switch (x) {
             .stream_opened => |dir| while (c.acceptStream(dir) catch null) |id| {
                 s.id = id;
@@ -164,6 +192,8 @@ pub const Peer = struct {
                 s.* = .{ .job = j, .link = s.link };
             },
             .closed => |why| {
+                _ = p.duplicates.fetchAdd(c.stats.dropped_duplicate, .release);
+                _ = p.ecn_capable.fetchAdd(@intFromBool(c.recovery.path().ecn.state == .capable), .release);
                 if (s.job) |j| {
                     j.closed = why;
                     j.code = switch (why) {
@@ -432,6 +462,13 @@ pub const Pair = struct {
         return p.apps[worker].gone_count.load(.acquire);
     }
 };
+
+/// How many descriptors of this process are open.
+pub fn descriptors() usize {
+    var n: usize = 0;
+    for (0..1024) |fd| n += @intFromBool(linux.errno(linux.fcntl(@intCast(fd), linux.F.GETFD, 0)) == .SUCCESS);
+    return n;
+}
 
 /// Skips where a user-mode emulator stands before the kernel: it has no filter for a group of sockets.
 /// Known by another option it lacks and every kernel has, so that a defect here is no skip.

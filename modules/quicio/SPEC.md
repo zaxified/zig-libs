@@ -84,7 +84,7 @@ of them comes first, and in both orders the worker has another turn. What is lef
 
 ## Start and stop
 
-`init` draws the keys, binds in the order of the workers (the first one resolves port 0; the filter is attached once),
+`init` draws the keys, binds in the order of the workers (the first one resolves port 0; each asks for the filter, which is one for all),
 and makes endpoints and signals; `start` makes the threads. A failure at any step gives back all before it. Datagrams that
 come between the two wait in the kernel.
 
@@ -113,13 +113,12 @@ A connection that is finished holds its place until the App says `.done`, or for
 |---|---|
 | no way to the peer, refused, too large for the way (`EMSGSIZE`), no memory in the kernel | the batch is lost as on a network and counted (`lost`, `oversize`); recovery sends again |
 | the socket is full | the rest is kept, connections are held |
-| a failed receive | counted; if nobody knows the error, the socket is not listened to for 10 ms |
-| a datagram cut short | dropped, counted |
+| a failed receive | counted; unless it is about something sent, the socket is not listened to for 10 ms |
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
 | `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
 | another socket has the port, that of another group too | `init`: `AddressInUse`, found by one socket that does not ask to share. Two that start at the same moment can still miss each other, and what comes later and shares is not seen |
-| `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells its peers, the whole group closes, `wait` returns the error |
+| `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells each of its peers, whatever became of the send to another; the whole group closes, `wait` returns the error |
 
 ## Limits
 
@@ -221,9 +220,12 @@ dropped.
   then all slabs are counted), IPv4 peers of a dual-stack socket on both ways, 200 connections at once (`QUICIO_CONNECTIONS`), 5 MB each way (`QUICIO_OCTETS`), 20,000 wakes
   between which the worker sleeps (`QUICIO_WAKES`), deadlines of the App on silent connections. Every wait of a test ends by state, or after 20 s with the state of all
   workers.
+- **What arrives**: the shares of a turn, in number and in time; receives that fail, a hundred in a row and fewer; what the
+  kernel dropped; clients that are ignored, sent a Retry, junk, or not to be accepted, after each of which the endpoint is
+  asked whether a place is still taken; a full socket, also when what it had not taken is lost.
 - **Start and stop**: each step of the start fails once and nothing is left; stop under load, twice, before the start,
   without a wait; tasks that post tasks while `deinit` runs them; a socket that breaks, also of a worker that waits for the
-  others already; what clients sent is searched in every block given back.
+  others already; a worker that may not wait any more, with a full socket and without; what clients sent is searched in every block given back.
 - **A private network namespace**: a full socket (a slow `tbf` queue: loopback itself never fills a send buffer), loss and
   reordering by `netem`. These skip by name where namespaces are not permitted.
 - **Foreign implementations** (`zig build interop-quicio`): 50 cases against quic-go v0.60.0 and ngtcp2 (wolfSSL, its

@@ -8,6 +8,7 @@ const testing = std.testing;
 const linux = std.os.linux;
 const quic = @import("quic");
 const root = @import("root.zig");
+const testkit = @import("testkit");
 const app = @import("test_app.zig");
 const Group = app.Group;
 const Peer = app.Peer;
@@ -30,15 +31,19 @@ test "start: a step that fails gives everything back" {
     var apps: [2]Peer = undefined;
     for (&apps) |*x| try x.init();
     defer Group.Worker.fail_step = 0;
+    const descriptors = app.descriptors();
     var steps: u32 = 1;
     while (true) : (steps += 1) {
         Group.Worker.fail_step = steps;
         var g: Group = undefined;
         app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) }) catch |err| {
             try testing.expectEqual(error.SystemResources, err);
+            try testing.expectEqual(descriptors, app.descriptors());
             continue;
         };
+        try testing.expect(app.descriptors() != descriptors);
         g.deinit();
+        try testing.expectEqual(descriptors, app.descriptors());
         break;
     }
     // Two for each worker, and none was left over.
@@ -114,8 +119,21 @@ test "stop with a grace: what goes on may end, nobody new comes, and the end is 
     try p.begin(&jobs);
     try p.wait(@as([]Job, &jobs), settled);
     try testing.expect(!p.server.draining());
+    const Turns = struct {
+        p: *Pair,
+        n: usize = 0,
+        fn all(x: @This()) u32 {
+            return x.p.apps[0].turns.load(.acquire) + x.p.apps[1].turns.load(.acquire);
+        }
+        fn each(x: @This()) bool {
+            return x.all() >= x.n;
+        }
+    };
+    const before = (Turns{ .p = &p }).all();
     p.server.stop(.{ .grace_ns = 3600 * second });
     try testing.expect(p.server.draining());
+    // Nothing else happens here, and each App hears of it.
+    try p.wait(Turns{ .p = &p, .n = before + jobs.len }, Turns.each);
     var late = [_]Job{.{ .remote = p.server.address(), .octets = 1 }};
     try p.begin(&late);
     try p.wait(@as([]Job, &late), app.allOver);
@@ -169,6 +187,29 @@ test "an App that says nothing more after the end of a connection: its Conn is g
             }
         }.f);
     }
+}
+
+const Later = struct {
+    g: *Group,
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    fn f(l: *Later) void {
+        app.io.sleep(.fromMilliseconds(30), .awake) catch {};
+        l.stopped.store(true, .release);
+        l.g.stop(.{});
+    }
+};
+
+test "wait: not before the threads have ended" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2 });
+    defer p.deinit();
+    try p.start();
+    var l: Later = .{ .g = &p.server };
+    const t = try std.Thread.spawn(.{}, Later.f, .{&l});
+    defer t.join();
+    try p.server.wait();
+    try testing.expect(l.stopped.load(.acquire) and left(&p.server));
 }
 
 test "stop before the start: the threads end by themselves" {
@@ -456,6 +497,71 @@ test "a worker whose socket is broken ends the group, and wait says why" {
     try testing.expectEqual(p.opened(0), told);
 }
 
+/// Holds a worker until `go`.
+const Hold = struct {
+    task: Group.Task = .{ .func = f },
+    there: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    fn f(t: *Group.Task, _: *Group.Worker) void {
+        const h: *Hold = @fieldParentPtr("task", t);
+        h.there.store(true, .release);
+        while (!h.go.load(.acquire)) app.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn standing(h: *Hold) bool {
+        return h.there.load(.acquire);
+    }
+};
+
+test "a worker that may not wait any more closes its connections, also when its socket was full" {
+    for ([_]bool{ false, true }) |full| {
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        try p.start();
+        var jobs: [3]Job = undefined;
+        for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 100, .stay = true };
+        try p.begin(&jobs);
+        try p.wait(@as([]Job, &jobs), settled);
+        // The limit is the process's, so the clients must not wait either until it is as before.
+        var hold: Hold = .{};
+        defer hold.go.store(true, .release);
+        try testing.expect(p.client.post(0, &hold.task));
+        try p.wait(&hold, Hold.standing);
+        var old: linux.rlimit = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &old)));
+        {
+            // ppoll takes no more descriptors than a process may have.
+            const one: linux.rlimit = .{ .cur = 1, .max = old.max };
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &one)));
+            defer _ = linux.setrlimit(.NOFILE, &old);
+            var fds: [2]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+            if (linux.errno(linux.poll(&fds, fds.len, 0)) != .INVAL) return testkit.skip("the limit on descriptors does not reach the kernel", .{});
+            var fill: Fill = .{ .full = full };
+            try testing.expect(p.server.post(0, &fill.task));
+            try p.wait(&p.server, left);
+        }
+        try testing.expectError(error.WaitRefused, p.server.wait());
+        hold.go.store(true, .release);
+        try p.wait(@as([]Job, &jobs), app.allOver);
+        for (&jobs) |*j| {
+            try testing.expectEqual(.peer, j.closed.?);
+            try testing.expectEqual(@as(u62, 7), j.code);
+        }
+    }
+}
+
+const Fill = struct {
+    task: Group.Task = .{ .func = f },
+    full: bool,
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const x: *Fill = @fieldParentPtr("task", t);
+        w.e.blocked = x.full;
+    }
+};
+
 /// Every block given back is searched for what a client has sent.
 const Spy = struct {
     child: std.mem.Allocator,
@@ -486,27 +592,29 @@ const Spy = struct {
 };
 
 test "the end: nothing of what users sent is left in memory that is given back" {
-    try app.needSteering();
-    var spy: Spy = .{ .child = testing.allocator };
-    var apps: [2]Peer = undefined;
-    for (&apps) |*x| try x.init();
-    var g: Group = undefined;
-    try app.make(&g, spy.allocator(), &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
-    // Each packet passes through the slots of one worker and the slabs of the other.
-    try g.workers[0].socket.attachCidSteering(.{ .xor = g.workers[0].cfg.cid_mask ^ 1 });
-    var p: Pair = .{};
-    try p.init(.{});
-    defer p.deinit();
-    {
-        defer g.deinit();
-        try g.start();
-        try p.client.start();
-        // More than fits beside the end of the handshake, in a datagram that is steered by its addresses.
-        var jobs = [_]Job{.{ .remote = g.address(), .octets = 10_000 }};
-        try p.begin(&jobs);
-        try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
-        try testing.expectEqual(@as(u64, 10_000), jobs[0].back);
-        try testing.expect(g.stats(0).handed_in + g.stats(1).handed_in != 0);
+    // In the slots of one worker; then each packet passes through those of one and the slabs of the other.
+    for ([_]usize{ 1, 2 }) |workers| {
+        if (workers == 2) try app.needSteering();
+        var spy: Spy = .{ .child = testing.allocator };
+        var apps: [2]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        try app.make(&g, spy.allocator(), apps[0..workers], .{ .address = app.any4, .endpoint = app.endpoint(true) });
+        if (workers == 2) try g.workers[0].socket.attachCidSteering(.{ .xor = g.workers[0].cfg.cid_mask ^ 1 });
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        {
+            defer g.deinit();
+            try g.start();
+            try p.client.start();
+            // More than fits beside the end of the handshake, in a datagram that is steered by its addresses.
+            var jobs = [_]Job{.{ .remote = g.address(), .octets = 10_000 }};
+            try p.begin(&jobs);
+            try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
+            try testing.expectEqual(@as(u64, 10_000), jobs[0].back);
+            if (workers == 2) try testing.expect(g.stats(0).handed_in + g.stats(1).handed_in != 0);
+        }
+        try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));
     }
-    try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));
 }

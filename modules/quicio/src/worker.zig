@@ -93,7 +93,7 @@ pub const Stats = struct {
     /// System calls that brought something, and what they brought: a GRO run is one message.
     receives: u64 = 0,
     messages: u64 = 0,
-    /// Sends that took everything, those that found the socket full, and batches lost to an error.
+    /// Sends of which the socket took something, those that found it full, and batches lost to an error.
     sends: u64 = 0,
     full: u64 = 0,
     lost: u64 = 0,
@@ -101,8 +101,6 @@ pub const Stats = struct {
     oversize: u64 = 0,
     /// Answers without a connection that the socket did not take.
     replies_lost: u64 = 0,
-    /// Messages cut short by the kernel: dropped.
-    truncated: u64 = 0,
     receive_errors: u64 = 0,
     /// Datagrams the kernel dropped because the socket's buffer was full.
     kernel_drops: u64 = 0,
@@ -149,7 +147,7 @@ pub const Setup = struct {
     index: u8,
     address: Address,
     socket: udpio.Options,
-    /// Octet the group steers by, for the first worker of a group that is steered.
+    /// Octet the group steers by; null: not steered.
     steer: ?u8,
     endpoint: quic.endpoint.Config,
     receive_slots: u16,
@@ -170,7 +168,7 @@ pub fn Worker(comptime App: type) type {
         socket: udpio.Socket,
         /// The socket's address is a wildcard: each send names the address it leaves from.
         wildcard: bool,
-        /// The kernel takes the filter: asked of the first worker for the group.
+        /// The kernel took the filter, which is one for the whole group.
         steered: bool,
         reach: Reach,
         signal: Signal,
@@ -336,9 +334,7 @@ pub fn Worker(comptime App: type) type {
 
         /// What is left goes: tasks, connections, the endpoint, and what users sent.
         fn leave(w: *Self) void {
-            w.phase = .leaving;
             runAll(w, w.todo);
-            w.todo = null;
             runAll(w, w.tasks.close());
             for (w.entries) |*slot| if (slot.*) |entry| {
                 if (!entry.done) w.app.gone(&entry.conn);
@@ -356,15 +352,14 @@ pub fn Worker(comptime App: type) type {
             w.ringAll();
         }
 
-        /// This worker cannot go on: a CONNECTION_CLOSE to each peer, if the socket still takes it.
+        /// This worker cannot go on: a CONNECTION_CLOSE to each peer, if the socket still takes it. An error
+        /// may be about one of them only.
         fn farewell(w: *Self) void {
-            w.kept = null;
             w.e.writable();
             w.e.close(w.now, 0, w.shared.close_code, w.shared.close_reason);
             while (w.e.next(w.now)) |h| {
                 const c = w.e.get(h) orelse continue;
-                const t = c.transmit(w.now, w.out, 1) orelse continue;
-                if (w.send(&t, w.out[0..t.len])) |_| {} else |_| return;
+                if (c.transmit(w.now, w.out, 1)) |t| _ = w.send(&t, w.out[0..t.len]) catch {};
             }
         }
 
@@ -404,8 +399,9 @@ pub fn Worker(comptime App: type) type {
                 w.phase = .leaving;
                 w.arrive();
             }
-            // Until then what arrives here for the others goes on to them.
-            return w.phase == .leaving and s.arrived.load(.acquire) >= s.entered.load(.acquire);
+            // Until then what arrives here for the others goes on to them. This one has not arrived before
+            // `.leaving`, but has entered.
+            return s.arrived.load(.acquire) >= s.entered.load(.acquire);
         }
 
         fn sleep(w: *Self) RunError!void {
@@ -421,13 +417,15 @@ pub fn Worker(comptime App: type) type {
             const deaf = now < w.deaf_until;
             if (deaf) until = @min(until orelse Shared.never, w.deaf_until);
             const left: ?u64 = if (until) |t| t -| now else null;
+            // Also if somebody rings again and again: what arrives has its turn.
             w.look = true;
-            if (left == 0 or !w.signal.fallAsleep()) return;
+            if (!w.signal.fallAsleep()) return;
             w.count("sleeps", 1);
             const in: i16 = if (deaf) 0 else linux.POLL.IN;
-            const room: i16 = if (w.e.blocked) linux.POLL.OUT else 0;
+            const events = in | if (w.e.blocked) @as(i16, linux.POLL.OUT) else 0;
             var fds = [2]linux.pollfd{
-                .{ .fd = w.socket.net.handle, .events = in | room, .revents = 0 },
+                // An error is reported whether asked for or not: then there would be no sleep.
+                .{ .fd = if (events == 0) -1 else w.socket.net.handle, .events = events, .revents = 0 },
                 .{ .fd = w.signal.fd, .events = linux.POLL.IN, .revents = 0 },
             };
             var ts: linux.timespec = undefined;
@@ -439,7 +437,6 @@ pub fn Worker(comptime App: type) type {
                 .NOMEM => return w.shared.io.sleep(.fromMilliseconds(1), .awake) catch {},
                 else => return error.WaitRefused,
             }
-            if (fds[0].revents & linux.POLL.NVAL != 0) return error.SocketFailed;
             if (fds[1].revents != 0) w.signal.drain();
             w.look = deaf or fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0;
         }
@@ -454,7 +451,6 @@ pub fn Worker(comptime App: type) type {
                 const t = w.todo orelse return false;
                 if (n == 0) began = w.shared.now() else if (n >= share or w.shared.now() -| began >= share_ns) return true;
                 w.todo = t.next;
-                t.next = null;
                 t.func(t, w);
             }
         }
@@ -463,26 +459,28 @@ pub fn Worker(comptime App: type) type {
             var next = first;
             while (next) |t| {
                 next = t.next;
-                t.next = null;
                 t.func(t, w);
             }
         }
 
         // ── what arrives ────────────────────────────────────────────────────
 
-        /// True: there is more.
-        fn arrivals(w: *Self) RunError!bool {
-            var n: usize = 0;
-            if (w.handover) |*h| while (h.front()) |x| {
-                if (n >= share) break;
-                var batch = x;
+        /// What others handed over. True: there is more.
+        fn handed(w: *Self) bool {
+            const h = if (w.handover) |*x| x else return false;
+            for (0..share) |_| {
+                var batch = h.front() orelse return false;
                 w.count("handed_in", 1);
                 w.take(&batch);
                 h.done();
-                n += 1;
-            };
-            const more_handed = n >= share;
-            n = 0;
+            }
+            return true;
+        }
+
+        /// True: there is more.
+        fn arrivals(w: *Self) RunError!bool {
+            const more_handed = w.handed();
+            var n: usize = 0;
             while (true) {
                 if (w.got.len == 0) {
                     if (!w.look or w.now < w.deaf_until) return more_handed;
@@ -507,7 +505,6 @@ pub fn Worker(comptime App: type) type {
 
         fn receiveFailed(w: *Self, err: udpio.TryReceiveError) RunError!void {
             w.count("receive_errors", 1);
-            w.look = false;
             switch (err) {
                 // An ICMP message about something sent; the socket is well.
                 error.ConnectionRefused => return,
@@ -523,7 +520,6 @@ pub fn Worker(comptime App: type) type {
 
         fn message(w: *Self, d: *const udpio.Datagram) void {
             if (d.meta.drops) |x| store(&w.counts.kernel_drops, x);
-            if (d.truncated) return w.count("truncated", 1);
             var local = d.meta.local orelse w.socket.address();
             local.setPort(w.socket.address().getPort());
             var batch: Batch = .{
@@ -583,7 +579,7 @@ pub fn Worker(comptime App: type) type {
 
         /// From the return of `stop` on it is no, though `phases` has not seen it yet.
         fn takesNew(w: *const Self) bool {
-            return w.phase == .open and w.shared.stop_at.load(.acquire) == Shared.never;
+            return w.shared.stop_at.load(.acquire) == Shared.never;
         }
 
         // ── connections ─────────────────────────────────────────────────────
@@ -687,7 +683,7 @@ pub fn Worker(comptime App: type) type {
                 }
             }
             if (entry.done) {
-                if (!c.isOver()) c.close(0, "");
+                c.close(0, "");
                 while (c.event()) |_| {}
                 if (c.finished()) return w.release(entry);
             }
@@ -710,6 +706,8 @@ pub fn Worker(comptime App: type) type {
 
         /// False: the socket is full, and the rest is kept.
         fn sendBatch(w: *Self, t: *const Transmit) bool {
+            // The rest would be overwritten.
+            std.debug.assert(w.kept == null);
             const n = w.send(t, w.out[0..t.len]) catch |err| switch (err) {
                 error.WouldBlock => 0,
                 else => {
@@ -717,10 +715,7 @@ pub fn Worker(comptime App: type) type {
                     return true;
                 },
             };
-            if (n == t.len) {
-                w.count("sends", 1);
-                return true;
-            }
+            if (n == t.len) return true;
             w.count("full", 1);
             w.kept = .{ .t = t.*, .at = n };
             return false;
@@ -737,7 +732,6 @@ pub fn Worker(comptime App: type) type {
                 },
             };
             if (k.at < k.t.len) return;
-            w.count("sends", 1);
             w.kept = null;
             w.e.writable();
         }
@@ -753,13 +747,15 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn send(w: *Self, t: *const Transmit, bytes: []const u8) udpio.TrySendError!usize {
-            return w.socket.trySend(.{
+            const n = try w.socket.trySend(.{
                 .to = &t.remote,
                 .data = bytes,
                 .segment_size = t.segment_size,
                 .source = if (w.wildcard and !isWildcard(&t.local)) t.local else null,
                 .ecn = @fromBackingInt(@backingInt(t.ecn)),
             });
+            w.count("sends", 1);
+            return n;
         }
 
         // ── counts ──────────────────────────────────────────────────────────
@@ -811,7 +807,8 @@ const Reach = enum {
         var only: u32 = 1;
         var len: linux.socklen_t = @sizeOf(u32);
         _ = linux.getsockopt(s.net.handle, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&only), &len);
-        return if (only == 0 and std.mem.allEqual(u8, &a.bytes, 0)) .both else .ip6;
+        // The kernel says 1 for each that has a single IPv6 address, whatever it was told.
+        return if (only == 0) .both else .ip6;
     }
 
     /// The address as the socket has it for what comes from there, or null.

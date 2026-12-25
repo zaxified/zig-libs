@@ -34,6 +34,7 @@ test {
     _ = @import("handover.zig");
     _ = group;
     _ = worker;
+    _ = @import("arrive_test.zig");
     _ = @import("echo_test.zig");
     _ = @import("group_test.zig");
     _ = @import("stop_test.zig");

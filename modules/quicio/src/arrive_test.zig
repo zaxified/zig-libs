@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT
+
+//! What arrives at a worker: its share of a turn, errors of the socket, and clients that are not simply
+//! accepted.
+
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const linux = std.os.linux;
+const quic = @import("quic");
+const udpio = @import("udpio");
+const app = @import("test_app.zig");
+const Group = app.Group;
+const Peer = app.Peer;
+const Pair = app.Pair;
+const Job = app.Job;
+const io = app.io;
+
+/// A task that runs in every turn of a worker, and has the most that arrived in one.
+const Ledger = struct {
+    task: Group.Task = .{ .func = f },
+    g: *Group,
+    turn: u64 = 0,
+    seen: [2]u64 = @splat(0),
+    most: [2]u64 = @splat(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const l: *Ledger = @fieldParentPtr("task", t);
+        if (w.counts.turns != l.turn) {
+            l.turn = w.counts.turns;
+            for (&l.seen, &l.most, [2]u64{ w.counts.handed_in, w.counts.messages }) |*seen, *most, now| {
+                most.* = @max(most.*, now - seen.*);
+                seen.* = now;
+            }
+        }
+        if (l.stop.load(.acquire) or !l.g.post(w.index, t)) l.stopped.store(true, .release);
+    }
+
+    fn end(l: *Ledger) !void {
+        l.stop.store(true, .release);
+        try app.until(&.{l.g}, l, struct {
+            fn f(x: *Ledger) bool {
+                return x.stopped.load(.acquire);
+            }
+        }.f);
+    }
+};
+
+const Count = struct {
+    g: *Group,
+    what: enum { handed_in, messages, receive_errors, junk },
+    n: u64,
+
+    fn reached(c: Count) bool {
+        const s = c.g.stats(0);
+        return switch (c.what) {
+            inline else => |x| @field(s, @tagName(x)) >= c.n,
+        };
+    }
+};
+
+fn sender() !udpio.Socket {
+    return .bind(io, app.any4, .{});
+}
+
+test "a share of each turn: what others hand over" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2 });
+    defer p.deinit();
+    var x = "x".*;
+    const batch: quic.endpoint.Batch = .{ .local = p.server.address(), .remote = p.client.address(), .bytes = &x };
+    for (0..200) |_| try testing.expect(p.server.workers[0].handover.?.push(&batch));
+    var l: Ledger = .{ .g = &p.server };
+    try testing.expect(p.server.post(0, &l.task));
+    try p.server.start();
+    try p.wait(Count{ .g = &p.server, .what = .handed_in, .n = 200 }, Count.reached);
+    try l.end();
+    try testing.expectEqual(@as(u64, 64), l.most[0]);
+}
+
+test "a share of each turn: what the socket has, datagrams alone and runs of them" {
+    for ([_]bool{ false, true }) |runs| {
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        const s = &p.server.workers[0].socket;
+        var tx = try sender();
+        defer tx.close(io);
+        if (runs and !(s.gro and tx.gso)) continue;
+        const data: [1000]u8 = @splat('x');
+        const to = p.server.address();
+        // All before the first turn.
+        const sends: usize = if (runs) 20 else 200;
+        for (0..sends) |_| try tx.send(io, .{ .to = &to, .data = data[0..if (runs) 1000 else 1], .segment_size = if (runs) 100 else 0 });
+        var l: Ledger = .{ .g = &p.server };
+        try testing.expect(p.server.post(0, &l.task));
+        try p.server.start();
+        try p.wait(Count{ .g = &p.server, .what = .messages, .n = sends }, Count.reached);
+        try l.end();
+        try testing.expectEqual(sends, p.server.stats(0).messages);
+        // Seven runs of ten are the first that are more than a share; four are taken from the socket at once.
+        try testing.expect(l.most[1] <= @as(u64, if (runs) 8 else 64));
+    }
+}
+
+/// The turns of the first worker in which a client was decided about.
+const Slow = struct {
+    var worker: *Group.Worker = undefined;
+    var turns: [4]u64 = undefined;
+    var n: usize = 0;
+
+    fn trap(_: *Peer) void {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+        if (n < turns.len) turns[n] = worker.counts.turns;
+        n += 1;
+    }
+};
+
+test "a share of each turn: clients whose decision takes long come one by one" {
+    var p: Pair = .{};
+    try p.init(.{ .clients = Slow.turns.len });
+    defer p.deinit();
+    Slow.worker = &p.server.workers[0];
+    Slow.n = 0;
+    p.apps[0].trap = Slow.trap;
+    try p.client.start();
+    var jobs: [Slow.turns.len]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 10 };
+    try p.begin(&jobs);
+    try p.wait(&p.client, struct {
+        fn f(g: *Group) bool {
+            for (0..g.workers.len) |i| if (g.stats(i).sends == 0) return false;
+            return true;
+        }
+    }.f);
+    try p.server.start();
+    try p.wait(@as([]Job, &jobs), app.allOver);
+    for (Slow.turns[1..], Slow.turns[0 .. Slow.turns.len - 1]) |later, before| try testing.expect(later > before);
+}
+
+/// The turns of a worker in which connections were driven.
+const Driven = struct {
+    task: Group.Task = .{ .func = f },
+
+    var worker: ?*Group.Worker = null;
+    var turns: [6]u64 = undefined;
+    var n: usize = 0;
+
+    /// From here on each connection takes its time, and all of them have something to do.
+    fn f(_: *Group.Task, w: *Group.Worker) void {
+        n = 0;
+        worker = w;
+        w.app.drive_trap = trap;
+        for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
+    }
+
+    fn trap(p: *Peer) void {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+        if (n < turns.len) turns[n] = worker.?.counts.turns;
+        n += 1;
+        if (n == turns.len) p.drive_trap = null;
+    }
+};
+
+fn settled(jobs: []Job) bool {
+    for (jobs) |*j| if (j.state.load(.acquire) != .settled) return false;
+    return true;
+}
+
+/// Until the worker has had no turn for a tenth of a second.
+fn quiet(g: *Group) !void {
+    var before: u64 = 0;
+    while (g.stats(0).turns != before) {
+        before = g.stats(0).turns;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+}
+
+test "a share of each turn: connections that take long have it one by one" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    var jobs: [Driven.turns.len]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 10, .stay = true };
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), settled);
+    try quiet(&p.server);
+    var x: Driven = .{};
+    const before = p.apps[0].turns.load(.acquire);
+    try testing.expect(p.server.post(0, &x.task));
+    try p.wait(&p, struct {
+        fn f(_: *Pair) bool {
+            return @atomicLoad(usize, &Driven.n, .acquire) >= Driven.turns.len;
+        }
+    }.f);
+    try testing.expect(p.apps[0].turns.load(.acquire) >= before + jobs.len);
+    for (Driven.turns[1..], Driven.turns[0 .. Driven.turns.len - 1]) |later, earlier| try testing.expect(later > earlier);
+}
+
+/// The socket was full, and this is what it had not taken.
+const Rest = struct {
+    task: Group.Task = .{ .func = f },
+    to: quic.Address,
+    len: usize,
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const x: *Rest = @fieldParentPtr("task", t);
+        @memset(w.out[0..x.len], 0);
+        w.kept = .{ .t = .{ .local = w.socket.address(), .remote = x.to, .ecn = .not_ect, .len = x.len, .segment_size = 0 }, .at = 0 };
+        w.e.blocked = true;
+        for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
+    }
+};
+
+test "a full socket: who has a turn meanwhile has another when there is room, also when the rest is lost" {
+    // The second is larger than any UDP datagram.
+    for ([_]usize{ 1, 65520 }) |len| {
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        try p.start();
+        var jobs: [3]Job = undefined;
+        for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 10, .stay = true };
+        try p.begin(&jobs);
+        try p.wait(@as([]Job, &jobs), settled);
+        try quiet(&p.server);
+        const before = p.apps[0].turns.load(.acquire);
+        var x: Rest = .{ .to = p.client.address(), .len = len };
+        try testing.expect(p.server.post(0, &x.task));
+        // Nothing else would give them one: they rest.
+        const Turns = struct { a: *Peer, n: u32 };
+        try p.wait(Turns{ .a = &p.apps[0], .n = before + 2 * @as(u32, jobs.len) }, struct {
+            fn f(c: Turns) bool {
+                return c.a.turns.load(.acquire) >= c.n;
+            }
+        }.f);
+        const s = p.server.stats(0);
+        try testing.expectEqual(@as(u64, @intFromBool(len != 1)), s.lost);
+        try testing.expectEqual(s.lost, s.oversize);
+    }
+}
+
+test "a worker that is rung in every turn still looks at its socket" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    p.apps[0].restless = true;
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 100_000 }};
+    try p.run(&jobs);
+}
+
+test "receives that fail: tried again every 10 ms, a good one makes up for them, and after a hundred it is over" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    const fd = p.server.workers[0].socket.net.handle;
+    const good: linux.fd_t = @intCast(linux.dup(fd));
+    defer _ = linux.close(good);
+    // Receives fail on it with an error no UDP socket has, and it always says that something is there.
+    const bad: linux.fd_t = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(bad);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(bad, fd)));
+    const sleeps = p.server.stats(0).sleeps;
+    p.server.workers[0].signal.ring();
+    // Nothing else wakes it.
+    try p.wait(Count{ .g = &p.server, .what = .receive_errors, .n = 60 }, Count.reached);
+    try testing.expect(p.server.stats(0).sleeps - sleeps < 1000);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(good, fd)));
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1000 }};
+    try p.run(&jobs);
+    const before = p.server.stats(0).receive_errors;
+    const began = Io.Clock.awake.now(io);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(bad, fd)));
+    // Whoever rings does not make it try sooner.
+    try p.wait(&p.server, struct {
+        fn f(g: *Group) bool {
+            g.workers[0].signal.ring();
+            return @atomicLoad(@TypeOf(g.workers[0].phase), &g.workers[0].phase, .acquire) == .left;
+        }
+    }.f);
+    try testing.expect(began.durationTo(Io.Clock.awake.now(io)).toMilliseconds() >= 900);
+    try testing.expectEqual(before + 100, p.server.stats(0).receive_errors);
+    try testing.expectError(error.SocketFailed, p.server.wait());
+}
+
+test "datagrams the kernel had no room for are counted" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    const s = &p.server.workers[0].socket;
+    if (!s.drop_counter) return @import("testkit").skip("this kernel does not count what it drops", .{});
+    const small: u32 = 1;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(s.net.handle, linux.SOL.SOCKET, linux.SO.RCVBUF, std.mem.asBytes(&small), 4)));
+    var tx = try sender();
+    defer tx.close(io);
+    const to = p.server.address();
+    const data: [1000]u8 = @splat('x');
+    for (0..50) |_| try tx.send(io, .{ .to = &to, .data = &data });
+    try p.server.start();
+    // The count comes with a later datagram that is taken.
+    for (0..5000) |_| {
+        if (p.server.stats(0).kernel_drops != 0) break;
+        try tx.send(io, .{ .to = &to, .data = &data });
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(p.server.stats(0).kernel_drops != 0);
+}
+
+/// The endpoint's counts, asked for on its worker.
+const Probe = struct {
+    task: Group.Task = .{ .func = f },
+    stats: quic.endpoint.Stats = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const x: *Probe = @fieldParentPtr("task", t);
+        x.stats = w.endpointStats();
+        x.done.store(true, .release);
+    }
+
+    fn ask(g: *Group) !quic.endpoint.Stats {
+        var x: Probe = .{};
+        try testing.expect(g.post(0, &x.task));
+        // It is on this stack: no way out before it is done.
+        while (!x.done.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        return x.stats;
+    }
+};
+
+test "a client that is sent a Retry comes back with it" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    p.apps[0].decision = .retry;
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1000 }};
+    try p.run(&jobs);
+    try testing.expect(jobs[0].retried);
+    try testing.expectEqual(@as(u32, 1), p.opened(0));
+    // Where it was reached, with the port: what the connection compares.
+    try testing.expect(p.apps[0].shown_local.?.eql(&p.server.address()));
+}
+
+test "a client that is not answered, or that cannot be accepted, has no place any more" {
+    for ([_]@FieldType(Peer, "decision"){ .ignore, .accept_broken }) |decision| {
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        p.apps[0].decision = decision;
+        try p.start();
+        var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 1 }};
+        try p.begin(&jobs);
+        try p.wait(Count{ .g = &p.server, .what = .messages, .n = 1 }, Count.reached);
+        const s = try Probe.ask(&p.server);
+        try testing.expectEqual(@as(u32, 0), s.waiting + s.connections);
+        try testing.expectEqual(decision == .accept_broken, p.server.stats(0).invalid_config != 0);
+        p.client.stop(.{});
+        try p.wait(@as([]Job, &jobs), app.allOver);
+    }
+}
+
+test "what looks like a client and is none" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    // An Initial of version 1 with a Destination Connection ID of 8 octets, nothing else, and no packet in it.
+    var datagram: [1200]u8 = @splat(0x5a);
+    @memcpy(datagram[0..18], &[_]u8{ 0xc3, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x44, 0x9e });
+    var tx = try sender();
+    defer tx.close(io);
+    const to = p.server.address();
+    try tx.send(io, .{ .to = &to, .data = &datagram });
+    try p.wait(Count{ .g = &p.server, .what = .junk, .n = 1 }, Count.reached);
+    const s = try Probe.ask(&p.server);
+    try testing.expectEqual(@as(u32, 0), s.waiting + s.connections);
+    try testing.expectEqual(@as(u32, 0), p.opened(0));
+}
+
+/// `testing.io`, but it remembers where the last secret octets went, and what they were.
+const Recorder = struct {
+    var vtable: Io.VTable = undefined;
+    var at: [*]const volatile u8 = undefined;
+    var copy: [256]u8 = undefined;
+    var len: usize = 0;
+
+    fn make() Io {
+        vtable = io.vtable.*;
+        vtable.randomSecure = randomSecure;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn randomSecure(ctx: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
+        try io.vtable.randomSecure(ctx, buffer);
+        at = buffer.ptr;
+        len = @min(buffer.len, copy.len);
+        @memcpy(copy[0..len], buffer[0..len]);
+    }
+};
+
+const Entropy = struct {
+    task: Group.Task = .{ .func = f },
+    to: quic.Address,
+    still: usize = 0,
+    used: bool = false,
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const x: *Entropy = @fieldParentPtr("task", t);
+        Recorder.len = 0;
+        w.connect(.{ .remote = x.to, .tls = &app.client_tls }, null) catch {};
+        // The frame `connect` had is as it left it.
+        for (Recorder.copy[0..Recorder.len], 0..) |c, i| x.still += @intFromBool(Recorder.at[i] == c);
+        for (w.entries) |slot| if (slot) |entry| {
+            const random = w.e.get(entry.h).?.tls.?.engine.client.tls.client_random;
+            x.used = std.mem.eql(u8, &random, Recorder.copy[0..random.len]);
+        };
+    }
+};
+
+test "connect draws the entropy of each connection, and leaves nothing of it on the stack" {
+    var peer: Peer = undefined;
+    try peer.init();
+    var g: Group = undefined;
+    try g.init(testing.allocator, Recorder.make(), (&peer)[0..1], .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    // A group that connects to itself; its first turn is enough.
+    var x: Entropy = .{ .to = g.address() };
+    {
+        defer g.deinit();
+        try testing.expect(g.post(0, &x.task));
+        try g.start();
+        while (g.stats(0).sleeps == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(Recorder.len != 0 and x.used);
+    // A few are the same by chance.
+    try testing.expect(x.still < Recorder.len / 2);
+}

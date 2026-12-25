@@ -29,11 +29,26 @@ test "echo: over IPv4 and IPv6, with and without batches" {
             .{ .remote = p.server.address(), .octets = 1 },
             .{ .remote = p.server.address(), .octets = 0 },
         };
+        for ([_]*Group{ &p.server, &p.client }) |g| {
+            // One worker needs no steering, and batches are as they were asked for.
+            try testing.expect(!g.steered());
+            if (!batches) try testing.expect(!g.workers[0].socket.gro and !g.workers[0].socket.gso);
+        }
         try p.run(&jobs);
         for (&jobs) |*j| try testing.expectEqual(.local, j.closed.?);
-        const s = p.server.stats(0);
-        try testing.expectEqual(@as(u64, 0), s.lost + s.truncated + s.handed_out + s.receive_errors);
+        for ([_]*Group{ &p.server, &p.client }) |g| {
+            const s = g.stats(0);
+            try testing.expectEqual(@as(u64, 0), s.lost + s.full + s.handed_out + s.receive_errors);
+            try testing.expect(s.sends != 0 and s.receives != 0);
+        }
         try testing.expectEqual(@as(u32, 3), p.opened(0));
+        try p.wait(&p, struct {
+            fn f(x: *Pair) bool {
+                return x.goneAt(0) == 3;
+            }
+        }.f);
+        // The marks of both ways arrive, and are counted by the other end. One without data is too short.
+        for ([_]*Peer{ &p.apps[0], &p.apps[Pair.most] }) |a| try testing.expect(a.ecn_capable.load(.acquire) != 0);
     };
 }
 
@@ -46,11 +61,15 @@ test "echo: a socket on every address answers from the one that was asked" {
     try p.run(&jobs);
 }
 
-test "wake: a connection that rests is reached from another thread" {
+test "wake: a connection that rests is reached from another thread, also through a callback" {
     var p: Pair = .{};
     try p.init(.{});
     defer p.deinit();
     try p.start();
+    for ([_]bool{ false, true }) |callback| try wakeOne(&p, callback);
+}
+
+fn wakeOne(p: *Pair, callback: bool) !void {
     var j: Job = .{ .remote = p.server.address(), .octets = 10, .stay = true };
     try testing.expect(p.client.post(0, &j.task));
     try p.wait(&j, struct {
@@ -59,7 +78,7 @@ test "wake: a connection that rests is reached from another thread" {
         }
     }.f);
     j.leave.store(true, .release);
-    j.link.wake();
+    if (callback) @TypeOf(j.link).wakeOpaque(&j.link) else j.link.wake();
     try p.wait(@as([]Job, (&j)[0..1]), app.allOver);
     try testing.expectEqual(Job.State.over, j.state.load(.acquire));
 }
@@ -76,6 +95,33 @@ test "clients that are refused, sent back once, or whose Conn cannot be filled i
     try testing.expectEqual(.peer, refused[0].closed.?);
     try testing.expectEqual(@as(u62, 2), refused[0].code);
     try testing.expectEqual(@as(u32, 0), p.apps[0].opened.load(.monotonic));
+}
+
+test "an App that has finished with a connection that is open: it is gone at once, and the peer hears code 0" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    p.apps[0].quits = true;
+    try p.start();
+    var j = [_]Job{.{ .remote = p.server.address(), .octets = 1, .stay = true, .code = 99 }};
+    try p.begin(&j);
+    try p.wait(@as([]Job, &j), app.allOver);
+    try testing.expectEqual(.peer, j[0].closed.?);
+    try testing.expectEqual(@as(u62, 0), j[0].code);
+    try testing.expectEqual(@as(u32, 1), p.opened(0));
+    try testing.expectEqual(@as(u32, 1), p.goneAt(0));
+}
+
+test "connect: the version, and the one given up before, are the connection's" {
+    var p: Pair = .{};
+    try p.init(.{});
+    defer p.deinit();
+    try p.start();
+    var j = [_]Job{.{ .remote = p.server.address(), .octets = 1, .version = .v2, .given_up = .v1 }};
+    try p.begin(&j);
+    try p.wait(@as([]Job, &j), app.allOver);
+    try testing.expectEqual(quic.Version.v2, j[0].config_seen.?[0]);
+    try testing.expectEqual(@as(?quic.Version, .v1), j[0].config_seen.?[1]);
 }
 
 test "open fails: the client hears of it, nothing else is called, and the next one is served" {

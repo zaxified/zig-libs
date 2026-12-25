@@ -48,6 +48,12 @@ test "handover: failures of the allocator leave nothing behind" {
     }.f, .{});
 }
 
+test "slabs: of none there is none" {
+    var s: Slabs = try .init(testing.allocator, 0);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u32, null), s.pop());
+}
+
 test "slabs: a pop that slept while the slab on top went and came back does not succeed" {
     var s: Slabs = try .init(testing.allocator, 3);
     defer s.deinit(testing.allocator);
@@ -64,6 +70,37 @@ test "slabs: a pop that slept while the slab on top went and came back does not 
     s.push(1);
     try testing.expectEqual(@as(?u32, 1), s.pop());
     try testing.expectEqual(@as(?u32, null), s.pop());
+}
+
+const Grab = struct {
+    s: *Slabs,
+    go: *std.atomic.Value(bool),
+    got: u32 = 0,
+
+    fn f(g: *Grab) void {
+        while (!g.go.load(.acquire)) std.atomic.spinLoopHint();
+        for (0..16) |_| g.got += @intFromBool(g.s.pop() != null);
+    }
+};
+
+test "slabs: as long as one is free nobody is refused, however many ask at once" {
+    for (0..200) |_| {
+        var s: Slabs = try .init(testing.allocator, 4 * 16);
+        defer s.deinit(testing.allocator);
+        var go: std.atomic.Value(bool) = .init(false);
+        var grabs: [4]Grab = @splat(.{ .s = &s, .go = &go });
+        var threads: [4]std.Thread = undefined;
+        var n: usize = 0;
+        {
+            defer for (threads[0..n]) |t| t.join();
+            defer go.store(true, .release);
+            for (&threads, &grabs) |*t, *g| {
+                t.* = try std.Thread.spawn(.{}, Grab.f, .{g});
+                n += 1;
+            }
+        }
+        for (&grabs) |*g| try testing.expectEqual(@as(u32, 16), g.got);
+    }
 }
 
 /// All that are free, each once. Nobody else uses it.

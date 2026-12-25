@@ -392,6 +392,34 @@ test "a second group on a port that is taken hears of it" {
     b.deinit();
 }
 
+test "what the group fills in for each worker, and the keys it is given" {
+    const Key = @typeInfo(@typeInfo(@FieldType(quic.endpoint.Config.Keys, "token")).optional.child).pointer.child;
+    const token: Key = @splat(1);
+    const reset: Key = @splat(2);
+    var apps: [3]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    for ([_]usize{ 1, 3 }) |n| for ([_]bool{ true, false }) |given| {
+        var g: Group = undefined;
+        var o: root.Options = .{ .address = app.any4, .endpoint = app.endpoint(true) };
+        o.endpoint.worker = 5;
+        o.endpoint.workers = 7;
+        if (given) o.endpoint.keys = .{ .token = &token, .reset = &reset };
+        const before = std.Io.Clock.real.now(app.io).toSeconds();
+        try app.make(&g, testing.allocator, apps[0..n], o);
+        defer g.deinit();
+        const after = std.Io.Clock.real.now(app.io).toSeconds();
+        for (g.workers, 0..) |*w, i| {
+            const c = &w.cfg;
+            try testing.expectEqual(i, w.index);
+            try testing.expectEqual(i, c.worker);
+            try testing.expectEqual(n, c.workers);
+            try testing.expect(before <= c.unix_at_zero and c.unix_at_zero <= after);
+            try testing.expectEqual(if (given) &token else &g.keys.token, c.keys.token.?);
+            try testing.expectEqual(if (given) &reset else &g.keys.reset, c.keys.reset.?);
+        }
+    };
+}
+
 test "ports of their own: each worker has one, nothing is steered, and a fixed port is refused" {
     var apps: [3]Peer = undefined;
     for (&apps) |*x| try x.init();

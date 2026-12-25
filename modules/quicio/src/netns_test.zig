@@ -75,6 +75,8 @@ fn fullSocket() anyerror!void {
             try testing.expect(g.stats(0).full != 0);
             try testing.expectEqual(@as(u64, 0), g.stats(0).lost);
         }
+        // The rest of a batch goes on where it was cut.
+        for ([_]usize{ 0, Pair.most }) |i| try testing.expectEqual(@as(u64, 0), p.apps[i].duplicates.load(.acquire));
     }
 }
 

@@ -146,7 +146,6 @@ pub fn Group(comptime App: type) type {
             e.unix_at_zero = Io.Clock.real.now(io).toSeconds();
             if (e.keys.token == null) e.keys.token = &g.keys.token;
             if (e.keys.reset == null) e.keys.reset = &g.keys.reset;
-            e.worker = 0;
             e.workers = if (together) @intCast(n) else 1;
             e.cid_mask = mask[0];
 
@@ -154,13 +153,11 @@ pub fn Group(comptime App: type) type {
             errdefer for (g.workers[0..made]) |*w| w.deinit();
             for (g.workers, apps, 0..) |*w, *app, i| {
                 setup.index = @intCast(i);
-                if (together) e.worker = @intCast(i);
+                e.worker = if (together) @intCast(i) else 0;
                 try w.init(gpa, &g.shared, g.workers, app, &setup);
                 made += 1;
-                if (!together) continue;
-                // The others take the port the first one got; the filter is there once for all.
-                setup.address = w.socket.address();
-                setup.steer = null;
+                // The others take the port the first one got.
+                if (together) setup.address = w.socket.address();
             }
         }
 
