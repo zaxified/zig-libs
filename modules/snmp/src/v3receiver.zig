@@ -328,6 +328,8 @@ pub const ReceiveError = v3.DecodeError || usm.DecodeError || error{
     MessageTooLarge,
 };
 
+/// About 256 KiB (four message buffers) and returned by value: keep it in
+/// static or heap storage where stacks are small. One task at a time.
 pub const V3Receiver = struct {
     users: []const ReceiverUser,
     cache: []EngineSlot,
@@ -345,6 +347,8 @@ pub const V3Receiver = struct {
     pub const Options = struct {
         /// The user table; borrowed. Call `flush` after changing it (cached
         /// keys are found by the user's position).
+        /// The first entry whose name and engine id fit is the user: put an
+        /// entry bound to an engine before one of the same name for any engine.
         users: []const ReceiverUser,
         /// Memory for trap senders; borrowed, at least one slot.
         cache: []EngineSlot,
