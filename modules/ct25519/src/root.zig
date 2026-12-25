@@ -1969,6 +1969,57 @@ pub fn verifyEd25519Dalek(sig: [64]u8, msg: []const u8, pk: [32]u8) Ed25519Verif
     r.clearCofactor().rejectIdentity() catch return error.SignatureVerificationFailed;
 }
 
+/// What `verifyEd25519Zip215` can answer.
+pub const Ed25519Zip215Error = std.crypto.errors.NonCanonicalError ||
+    std.crypto.errors.EncodingError ||
+    std.crypto.errors.SignatureVerificationError;
+
+/// Ed25519 verification under the ZIP-215 rules (zcash/zips, BSD-2-Clause;
+/// the acceptance set of ed25519-zebra and of consensus systems that follow
+/// it): `A` and `R` may be non-canonical encodings (`y >= p`, or `x = 0` with
+/// the sign bit set) and of any order, `S < L`, and the cofactored equation
+/// `[8][S]B = [8]R + [8][k]A` with `k` over the bytes as given. Looser than
+/// `verifyEd25519Strict`, so use it only where the protocol specifies it.
+/// Variable time: every input is public.
+pub fn verifyEd25519Zip215(sig: [64]u8, msg: []const u8, pk: [32]u8) Ed25519Zip215Error!void {
+    const r: [32]u8 = sig[0..32].*;
+    const s: [32]u8 = sig[32..64].*;
+    try Edwards25519.scalar.rejectNonCanonical(s);
+    const a = try decodeZip215(pk);
+    const r_point = try decodeZip215(r);
+    var h = std.crypto.hash.sha2.Sha512.init(.{});
+    h.update(&r);
+    h.update(&pk);
+    h.update(msg);
+    var hram64: [64]u8 = undefined;
+    h.final(&hram64);
+    const hram = Edwards25519.scalar.reduce64(hram64);
+
+    // [8S]B - [k]([8]A) - [8]R = identity. std's double-base multiplication
+    // refuses a low-order point, so a low-order A (its [8]A is the identity)
+    // drops out of the sum.
+    const a8 = a.clearCofactor();
+    const low_order = isIdentityPoint(a8);
+    const second = if (low_order) Edwards25519.basePoint else a8.neg();
+    const second_scalar: [32]u8 = if (low_order) @splat(0) else hram;
+    const sum = Edwards25519.basePoint.mulDoubleBasePublic(Edwards25519.scalar.mul8(s), second, second_scalar) catch
+        unreachable; // both points are the base point or of prime order
+    if (!isIdentityPoint(sum.sub(r_point.clearCofactor()))) return error.SignatureVerificationFailed;
+}
+
+fn isIdentityPoint(p: Edwards25519) bool {
+    return p.x.isZero() and p.y.equivalent(p.z);
+}
+
+/// ZIP-215 point decoding: std's (which already takes `y >= p`), except that
+/// `x = 0` with the sign bit set is accepted too.
+fn decodeZip215(bytes: [32]u8) std.crypto.errors.EncodingError!Edwards25519 {
+    var unsigned = bytes;
+    unsigned[31] &= 0x7f;
+    const p = try Edwards25519.fromBytes(unsigned); // the even-x root
+    return if (bytes[31] >> 7 != 0) p.neg() else p;
+}
+
 /// The part of `verifyStrict` after the hash — std's own arithmetic.
 fn verifyTailStd(a: Edwards25519, r: [32]u8, s: [32]u8, hram: [32]u8) Ed25519VerifyError!void {
     const expected_r = try Edwards25519.fromBytes(r);
@@ -3012,6 +3063,59 @@ test "mulMulti (Edwards): bit-exact vs std's variable-time Edwards25519.mulMulti
             try testing.expectEqualSlices(u8, &want.toBytes(), &mulMulti(&ss, &ps).toBytes());
         }
     }
+}
+
+test "verifyEd25519Zip215: the 196 small-order cases of ed25519-zebra's test set are all valid" {
+    // tests/small_order.rs of ed25519-zebra (MIT OR Apache-2.0): A and R over the
+    // 8 canonical torsion encodings and the 6 low-order non-canonical ones,
+    // S = 0, message "Zcash"; all 196 are valid under ZIP-215.
+    const generator = try Edwards25519.fromBytes(hex32("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"));
+    var encodings: [14][32]u8 = undefined;
+    var point = Edwards25519.identityElement;
+    for (encodings[0..8]) |*e| {
+        e.* = point.toBytes();
+        point = point.add(generator);
+    }
+    encodings[8] = hex32("0100000000000000000000000000000000000000000000000000000000000080");
+    encodings[9] = hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    encodings[10] = hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    encodings[11] = hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    encodings[12] = hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    encodings[13] = hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    for (encodings[0..8], 0..) |e, i| for (encodings[0..i]) |f| try testing.expect(!std.mem.eql(u8, &e, &f));
+
+    var strict_refused: usize = 0;
+    for (encodings) |a| for (encodings) |r| {
+        const sig: [64]u8 = r ++ @as([32]u8, @splat(0));
+        try verifyEd25519Zip215(sig, "Zcash", a);
+        verifyEd25519Strict(sig, "Zcash", a) catch {
+            strict_refused += 1;
+        };
+    };
+    try testing.expectEqual(@as(usize, 196), strict_refused);
+}
+
+test "verifyEd25519Zip215: honest signatures, a changed message, S not below L, an undecodable point" {
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(11));
+    const pk = kp.public_key.toBytes();
+    const sig = (try kp.sign("message", null)).toBytes();
+    try verifyEd25519Zip215(sig, "message", pk);
+    try testing.expectError(error.SignatureVerificationFailed, verifyEd25519Zip215(sig, "messagf", pk));
+
+    // S + L satisfies the equation but not the range.
+    const order = hex32("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    var big = sig;
+    var carry: u16 = 0;
+    for (big[32..], order) |*b, l| {
+        const sum = @as(u16, b.*) + l + carry;
+        b.* = @truncate(sum);
+        carry = sum >> 8;
+    }
+    try testing.expectError(error.NonCanonical, verifyEd25519Zip215(big, "message", pk));
+
+    // y = 2 is not on the curve.
+    const off_curve = hex32("0200000000000000000000000000000000000000000000000000000000000000");
+    try testing.expectError(error.InvalidEncoding, verifyEd25519Zip215(sig, "message", off_curve));
 }
 
 test "mulMulti (Edwards): one term equals mul; zero terms are the identity; no error set" {

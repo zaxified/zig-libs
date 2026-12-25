@@ -293,9 +293,26 @@ pub fn checkHygiene(
         while (try later.next()) |other| {
             if (std.mem.eql(u8, entry.oid, other.oid)) return error.DuplicateExtension;
         }
+        try checkValueTiling(entry.oid, entry.value);
         if (!entry.critical) continue;
         if (oidIn(entry.oid, &handled_critical_oids) or oidIn(entry.oid, extra_ok)) continue;
         return error.UnhandledCriticalExtension;
+    }
+}
+
+/// The extensions whose value this module reads: the extnValue holds exactly
+/// one element, and a nameConstraints value is well formed
+/// (`parseNameConstraints`). Checked for every certificate on the path, the
+/// leaf included, whose values path building would not otherwise all parse.
+fn checkValueTiling(oid: []const u8, value: []const u8) IterateError!void {
+    if (oid.len != 3 or oid[0] != 0x55 or oid[1] != 0x1d) return;
+    switch (oid[2]) {
+        0x0f, 0x11, 0x13, 0x25 => {
+            const e = try parseElement(value, 0);
+            if (e.slice.end != value.len) return error.CertificateFieldHasInvalidLength;
+        },
+        0x1e => _ = try parseNameConstraints(value),
+        else => {},
     }
 }
 
@@ -326,6 +343,7 @@ pub const ParseBasicConstraintsError = der.Element.ParseError || error{
 pub fn parseBasicConstraints(value: []const u8) ParseBasicConstraintsError!BasicConstraints {
     const seq = try parseElement(value, 0);
     if (seq.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+    if (seq.slice.end != value.len) return error.CertificateFieldHasInvalidLength;
     if (seq.slice.start >= seq.slice.end) return .{};
 
     var result: BasicConstraints = .{};
@@ -388,6 +406,7 @@ pub const ParseKeyUsageError = der.Element.ParseError || error{
 pub fn parseKeyUsage(value: []const u8) ParseKeyUsageError!KeyUsage {
     const bs = try parseElement(value, 0);
     if (bs.identifier.tag != .bitstring) return error.CertificateFieldHasWrongDataType;
+    if (bs.slice.end != value.len) return error.CertificateFieldHasInvalidLength;
     const content = value[bs.slice.start..bs.slice.end];
     if (content.len == 0) return error.CertificateHasInvalidBitString;
     const unused_bits = content[0];
@@ -479,6 +498,7 @@ pub const ParseExtKeyUsageError = der.Element.ParseError || error{CertificateFie
 pub fn parseExtKeyUsage(value: []const u8) ParseExtKeyUsageError!ExtKeyUsageIterator {
     const seq = try parseElement(value, 0);
     if (seq.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+    if (seq.slice.end != value.len) return error.CertificateFieldHasInvalidLength;
     return .{ .bytes = value, .pos = seq.slice.start, .end = seq.slice.end };
 }
 
@@ -557,22 +577,33 @@ pub const ParseNameConstraintsError = der.Element.ParseError || error{Certificat
 
 /// `value` is the extnValue OCTET STRING content: `NameConstraints ::=
 /// SEQUENCE { permittedSubtrees [0] GeneralSubtrees OPTIONAL, excludedSubtrees
-/// [1] GeneralSubtrees OPTIONAL }`.
+/// [1] GeneralSubtrees OPTIONAL }`. As Go's `crypto/x509`: at least one of the
+/// two, each in order and at most once, each non-empty (`SIZE (1..MAX)`), and
+/// no other member and nothing after the SEQUENCE.
 pub fn parseNameConstraints(value: []const u8) ParseNameConstraintsError!NameConstraints {
     const seq = try parseElement(value, 0);
     if (seq.identifier.tag != .sequence) return error.CertificateFieldHasWrongDataType;
+    if (seq.slice.end != value.len) return error.CertificateFieldHasInvalidLength;
 
     var result: NameConstraints = .{};
     var pos = seq.slice.start;
     while (pos < seq.slice.end) {
         const elem = try parseElement(value, pos);
+        if (elem.slice.end > seq.slice.end or elem.slice.start >= elem.slice.end) return error.CertificateFieldHasInvalidLength;
         pos = elem.slice.end;
         switch (@as(u8, @bitCast(elem.identifier))) {
-            0xa0 => result.permitted = value[elem.slice.start..elem.slice.end], // [0] EXPLICIT/constructed
-            0xa1 => result.excluded = value[elem.slice.start..elem.slice.end], // [1]
-            else => {},
+            0xa0 => { // [0] permittedSubtrees, constructed
+                if (result.permitted != null or result.excluded != null) return error.CertificateFieldHasWrongDataType;
+                result.permitted = value[elem.slice.start..elem.slice.end];
+            },
+            0xa1 => { // [1] excludedSubtrees
+                if (result.excluded != null) return error.CertificateFieldHasWrongDataType;
+                result.excluded = value[elem.slice.start..elem.slice.end];
+            },
+            else => return error.CertificateFieldHasWrongDataType,
         }
     }
+    if (result.permitted == null and result.excluded == null) return error.CertificateFieldHasInvalidLength;
     return result;
 }
 

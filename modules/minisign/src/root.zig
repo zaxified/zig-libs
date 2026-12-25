@@ -44,6 +44,10 @@
 //! `std.crypto.pwhash.scrypt.Params.fromLimits` (this module reuses it
 //! as-is; nothing is re-derived).
 //!
+//! Verification is strict (cofactorless, `verifyStrict`). minisign 2.0's
+//! SLH-DSA-SHA2-128s format ("SL", its default for new keys) is `slh`, in
+//! `slh.zig`; the functions of this file are Ed25519 only.
+//!
 //! **std recon (0.16.0)**: every primitive is already in std and used
 //! directly — `std.crypto.sign.Ed25519` (KeyPair/Signature, deterministic
 //! signing via `noise = null`, and its raw 64-byte `SecretKey` layout
@@ -79,6 +83,9 @@ const b64ct = @import("b64ct").standard;
 const burn = @import("burn.zig");
 const wipealloc = @import("wipealloc");
 
+/// SLH-DSA-SHA2-128s keys and signatures (minisign 2.0, algorithm "SL").
+pub const slh = @import("slh.zig");
+
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
@@ -94,9 +101,10 @@ pub const meta = .{
     .model_after = "jedisct1/minisign (C reference, ISC) + jedisct1/zig-minisign (ISC)",
     // entropy: the Ed25519 seed in `KeyPair.generate` — the only secret this
     // module mints. b64ct: the base64 text of an unencrypted secret key IS the
-    // key. Everything else is std: std.crypto.sign.Ed25519,
-    // std.crypto.hash.blake2, std.crypto.pwhash.scrypt.
-    .deps = .{ "entropy", "b64ct", "wipealloc" },
+    // key. slhdsa: the SLH-DSA-SHA2-128s primitive (`slh.zig`). Everything else
+    // is std: std.crypto.sign.Ed25519, std.crypto.hash.blake2,
+    // std.crypto.pwhash.scrypt.
+    .deps = .{ "entropy", "b64ct", "wipealloc", "slhdsa" },
 };
 
 // ── field sizes (all format facts from minisign.h) ──────────────────────────
@@ -284,7 +292,7 @@ pub const RawSecretKey = struct {
 /// Constant-time (`b64ct`) for every key and signature alike: for an unencrypted
 /// secret key (kdf_alg none) the base64 text IS the raw Ed25519 secret key, and
 /// std's table codec indexes its alphabet by each secret character/sextet.
-fn Base64Codec(comptime wire_length: usize) type {
+pub fn Base64Codec(comptime wire_length: usize) type {
     return struct {
         pub const encoded_length = b64ct.encodedLen(wire_length);
 
@@ -347,7 +355,7 @@ fn trimCr(line: []const u8) []const u8 {
     return line;
 }
 
-fn nextLine(it: *std.mem.SplitIterator(u8, .scalar)) FormatError![]const u8 {
+pub fn nextLine(it: *std.mem.SplitIterator(u8, .scalar)) FormatError![]const u8 {
     const raw = it.next() orelse return error.MissingLine;
     return trimCr(raw);
 }
@@ -412,21 +420,29 @@ pub const ParsedPublicKey = struct {
 /// Parse a 2-line public key file (`untrusted comment: ...` + base64). The
 /// returned comment is a slice into `text` — valid as long as `text` lives.
 pub fn parsePublicKeyFile(text: []const u8) FormatError!ParsedPublicKey {
+    return parsePublicKeyFileAlg(text, sig_alg_legacy);
+}
+
+/// `parsePublicKeyFile` for the key algorithm `alg` (module-internal; `slh`).
+pub fn parsePublicKeyFileAlg(text: []const u8, alg: [2]u8) FormatError!ParsedPublicKey {
     var it = std.mem.splitScalar(u8, text, '\n');
     const comment_line = try nextLine(&it);
     if (!std.mem.startsWith(u8, comment_line, untrusted_comment_prefix))
         return error.MissingUntrustedCommentPrefix;
     const b64_line = try nextLine(&it);
-    const key = RawPublicKey.fromBytes(try PublicKeyCodec.decode(b64_line));
-    if (!std.mem.eql(u8, &key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
+    const key = try parsePublicKeyBase64Alg(b64_line, alg);
     return .{ .untrusted_comment = comment_line[untrusted_comment_prefix.len..], .key = key };
 }
 
 /// Parse the compact `-P <base64>` inline public key form (no comment
 /// framing, just the base64 struct).
 pub fn parsePublicKeyBase64(text: []const u8) FormatError!RawPublicKey {
+    return parsePublicKeyBase64Alg(text, sig_alg_legacy);
+}
+
+pub fn parsePublicKeyBase64Alg(text: []const u8, alg: [2]u8) FormatError!RawPublicKey {
     const key = RawPublicKey.fromBytes(try PublicKeyCodec.decode(text));
-    if (!std.mem.eql(u8, &key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
+    if (!std.mem.eql(u8, &key.sig_alg, &alg)) return error.UnsupportedAlgorithm;
     return key;
 }
 
@@ -440,10 +456,10 @@ pub const ParsedSecretKey = struct {
 /// it is zeroed and the comment is empty. The body runs one frame down and the
 /// stack it dirtied is burned.
 pub fn parseSecretKeyFile(out: *ParsedSecretKey, text: []const u8) FormatError!void {
-    return burn.run(burn.codec_burn, FormatError!void, parseSecretKeyFileBody, .{ out, text });
+    return burn.run(burn.codec_burn, FormatError!void, parseSecretKeyFileBody, .{ out, text, sig_alg_legacy });
 }
 
-fn parseSecretKeyFileBody(out: *ParsedSecretKey, text: []const u8) FormatError!void {
+pub fn parseSecretKeyFileBody(out: *ParsedSecretKey, text: []const u8, alg: [2]u8) FormatError!void {
     errdefer {
         out.untrusted_comment = "";
         std.crypto.secureZero(u8, std.mem.asBytes(&out.key));
@@ -457,7 +473,7 @@ fn parseSecretKeyFileBody(out: *ParsedSecretKey, text: []const u8) FormatError!v
     defer std.crypto.secureZero(u8, &wire);
     try SecretKeyCodec.decodeInto(&wire, b64_line);
     RawSecretKey.fromBytes(&out.key, &wire);
-    if (!std.mem.eql(u8, &out.key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
+    if (!std.mem.eql(u8, &out.key.sig_alg, &alg)) return error.UnsupportedAlgorithm;
     if (!std.mem.eql(u8, &out.key.chk_alg, &chk_alg_blake2b)) return error.UnsupportedAlgorithm;
     if (!std.mem.eql(u8, &out.key.kdf_alg, &kdf_alg_scrypt) and !std.mem.eql(u8, &out.key.kdf_alg, &kdf_alg_none))
         return error.UnsupportedAlgorithm;
@@ -504,7 +520,7 @@ pub fn parseSignatureFile(text: []const u8) FormatError!ParsedSignature {
 
 // ── writers (encode side) ────────────────────────────────────────────────────
 
-fn checkComment(comment: []const u8) FormatError!void {
+pub fn checkComment(comment: []const u8) FormatError!void {
     if (containsNewline(comment)) return error.EmbeddedNewline;
 }
 
@@ -561,7 +577,7 @@ pub fn formatKeyId(key_number: [key_number_length]u8) [16]u8 {
 
 // ── checksum ──────────────────────────────────────────────────────────────────
 
-fn computeChecksum(
+pub fn computeChecksum(
     out: *[checksum_length]u8,
     sig_alg: [2]u8,
     key_number: [key_number_length]u8,
@@ -688,21 +704,35 @@ fn sealSecretKeyBody(
     ops_limit: u64,
     mem_limit: usize,
 ) SealSecretKeyError!void {
+    var plain_sk = key_pair.ed25519.secret_key.toBytes();
+    defer std.crypto.secureZero(u8, &plain_sk);
+    return sealBytes(allocator, out, sig_alg_legacy, key_pair.key_number, &plain_sk, password, salt, ops_limit, mem_limit);
+}
+
+/// The sealing of a 64-byte secret key of algorithm `sig_alg` (module-internal;
+/// `slh`). The caller runs it inside a burned frame and wipes `plain_sk`.
+pub fn sealBytes(
+    allocator: std.mem.Allocator,
+    out: *RawSecretKey,
+    sig_alg: [2]u8,
+    plain_key_number: [key_number_length]u8,
+    plain_sk: *const [secret_key_length]u8,
+    password: []const u8,
+    salt: [salt_length]u8,
+    ops_limit: u64,
+    mem_limit: usize,
+) SealSecretKeyError!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     // Sweep REV-MS-2: never write a key `openSecretKey` refuses under its default caps
     // (and never ask scrypt for the cost of a hostile file: huge ops with small mem
     // gives p up to 2^27, a ~137 GB allocation).
     if (ops_limit > ops_limit_sensitive) return error.OpsLimitTooLarge;
     if (mem_limit > mem_limit_sensitive) return error.MemLimitTooLarge;
-    const plain_key_number = key_pair.key_number;
-    // CONVENTIONS §2.1 Z1: our own copies of the plaintext secret key, its
-    // checksum, and the scrypt keystream that encrypts them. Every `defer` is
-    // registered before the fallible `kdf` call so no error path skips one.
-    var plain_sk = key_pair.ed25519.secret_key.toBytes();
-    defer std.crypto.secureZero(u8, &plain_sk);
+    // CONVENTIONS §2.1 Z1: our own copies of the checksum and the scrypt
+    // keystream. Every `defer` is registered before the fallible `kdf` call.
     var plain_chk: [checksum_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &plain_chk);
-    computeChecksum(&plain_chk, sig_alg_legacy, plain_key_number, plain_sk);
+    computeChecksum(&plain_chk, sig_alg, plain_key_number, plain_sk.*);
 
     // sweep MS-2: `fromLimits` asserts `mem_limit >= 1024` (it takes
     // `log2(mem_limit / 1024)`); a caller-chosen smaller cost is a weak-parameter
@@ -714,7 +744,7 @@ fn sealSecretKeyBody(
     var wipe: wipealloc.WipingAllocator = .{ .child = allocator };
     try std.crypto.pwhash.scrypt.kdf(wipe.allocator(), &stream, password, &salt, params);
 
-    out.sig_alg = sig_alg_legacy;
+    out.sig_alg = sig_alg;
     out.kdf_alg = kdf_alg_scrypt;
     out.chk_alg = chk_alg_blake2b;
     out.salt = salt;
@@ -767,7 +797,7 @@ pub const OpenSecretKeyError = error{
     OpsLimitTooLarge,
 };
 
-const OpenError = OpenSecretKeyError || std.crypto.pwhash.KdfError ||
+pub const OpenError = OpenSecretKeyError || std.crypto.pwhash.KdfError ||
     std.crypto.errors.NonCanonicalError || std.crypto.errors.EncodingError ||
     std.crypto.errors.IdentityElementError;
 
@@ -825,16 +855,50 @@ fn openSecretKeyBody(
 ) OpenError!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     if (!std.mem.eql(u8, &raw.sig_alg, &sig_alg_legacy)) return error.UnsupportedSignatureAlgorithm;
-    if (!std.mem.eql(u8, &raw.chk_alg, &chk_alg_blake2b)) return error.UnsupportedChecksumAlgorithm;
 
-    var key_number = raw.key_number;
+    var key_number: [key_number_length]u8 = undefined;
     // CONVENTIONS §2.1 Z1 — the recovered plaintext secret key. The `defer`
     // wipes this frame's copy; `out` carries the key to the caller.
-    var sk_bytes = raw.secret_key;
+    var sk_bytes: [secret_key_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &sk_bytes);
+    try unlockBytes(allocator, raw, password, limits, false, &key_number, &sk_bytes);
+
+    // Sweep REV-MS-1: the public half must be the seed's. std checks this in
+    // `fromSecretKey` only when runtime safety is on, and an unencrypted file has no
+    // checksum, so check here in every build mode (public data, no constant time needed).
+    // The pair derived from the seed IS the key once its public half matches, so it
+    // replaces `fromSecretKey` (one scalar multiplication, not two).
+    var ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(sk_bytes[0..32].*);
+    defer std.crypto.secureZero(u8, &ed25519.secret_key.bytes);
+    if (!std.crypto.timing_safe.eql([32]u8, ed25519.public_key.bytes, sk_bytes[32..64].*)) return error.NonCanonical;
+    out.* = .{ .key_number = key_number, .ed25519 = ed25519 };
+}
+
+/// Recover the key number and the 64-byte secret key of `raw` (module-internal;
+/// `slh`), after the caller checked `raw.sig_alg`. `check_plain` verifies the
+/// checksum of an unencrypted file too (SLH-DSA; Ed25519 files carry none). The
+/// caller runs it inside a burned frame and wipes `sk_out`.
+pub fn unlockBytes(
+    allocator: std.mem.Allocator,
+    raw: *const RawSecretKey,
+    password: ?[]const u8,
+    limits: SecretKeyLimits,
+    check_plain: bool,
+    key_number_out: *[key_number_length]u8,
+    sk_out: *[secret_key_length]u8,
+) OpenError!void {
+    if (!std.mem.eql(u8, &raw.chk_alg, &chk_alg_blake2b)) return error.UnsupportedChecksumAlgorithm;
+    var computed_chk: [checksum_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &computed_chk);
 
     if (std.mem.eql(u8, &raw.kdf_alg, &kdf_alg_none)) {
-        // Plaintext; chk intentionally unchecked (see module doc comment).
+        if (check_plain) {
+            computeChecksum(&computed_chk, raw.sig_alg, raw.key_number, raw.secret_key);
+            if (!std.crypto.timing_safe.eql([checksum_length]u8, computed_chk, raw.checksum))
+                return error.WrongPassword;
+        }
+        key_number_out.* = raw.key_number;
+        sk_out.* = raw.secret_key;
     } else if (std.mem.eql(u8, &raw.kdf_alg, &kdf_alg_scrypt)) {
         if (raw.ops_limit > limits.max_ops_limit) return error.OpsLimitTooLarge;
         if (raw.mem_limit > limits.max_mem_limit) return error.MemLimitTooLarge;
@@ -856,25 +920,13 @@ fn openSecretKeyBody(
         for (&plain_sk, 0..) |*b, i| b.* = raw.secret_key[i] ^ stream[key_number_length + i];
         for (&plain_chk, 0..) |*b, i| b.* = raw.checksum[i] ^ stream[key_number_length + secret_key_length + i];
 
-        var computed_chk: [checksum_length]u8 = undefined;
-        defer std.crypto.secureZero(u8, &computed_chk);
         computeChecksum(&computed_chk, raw.sig_alg, plain_key_number, plain_sk);
         if (!std.crypto.timing_safe.eql([checksum_length]u8, computed_chk, plain_chk))
             return error.WrongPassword;
 
-        key_number = plain_key_number;
-        sk_bytes = plain_sk;
+        key_number_out.* = plain_key_number;
+        sk_out.* = plain_sk;
     } else return error.UnsupportedKdf;
-
-    // Sweep REV-MS-1: the public half must be the seed's. std checks this in
-    // `fromSecretKey` only when runtime safety is on, and an unencrypted file has no
-    // checksum, so check here in every build mode (public data, no constant time needed).
-    // The pair derived from the seed IS the key once its public half matches, so it
-    // replaces `fromSecretKey` (one scalar multiplication, not two).
-    var ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(sk_bytes[0..32].*);
-    defer std.crypto.secureZero(u8, &ed25519.secret_key.bytes);
-    if (!std.crypto.timing_safe.eql([32]u8, ed25519.public_key.bytes, sk_bytes[32..64].*)) return error.NonCanonical;
-    out.* = .{ .key_number = key_number, .ed25519 = ed25519 };
 }
 
 // ── message signing / verification ───────────────────────────────────────────
@@ -925,6 +977,7 @@ pub const VerifyMessageError = error{KeyIdMismatch} || error{UnsupportedAlgorith
 /// id too (a mismatched id is `error.KeyIdMismatch`, distinct from a bad
 /// signature).
 pub fn verifyMessage(public_key: RawPublicKey, message: []const u8, sig: RawSignature) VerifyMessageError!void {
+    if (!std.mem.eql(u8, &public_key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
     if (!std.mem.eql(u8, &sig.key_number, &public_key.key_number)) return error.KeyIdMismatch;
     const algorithm = Algorithm.fromTag(sig.sig_alg) orelse return error.UnsupportedAlgorithm;
     const pk = try std.crypto.sign.Ed25519.PublicKey.fromBytes(public_key.key);
@@ -933,7 +986,7 @@ pub fn verifyMessage(public_key: RawPublicKey, message: []const u8, sig: RawSign
         .legacy => message,
         .prehashed => &prehash(message),
     };
-    try signature.verify(signed_bytes, pk);
+    try signature.verifyStrict(signed_bytes, pk);
 }
 
 /// Sign the trusted comment: a second, ordinary deterministic Ed25519
@@ -964,13 +1017,14 @@ pub fn verifyTrustedComment(
     trusted_comment: []const u8,
     global_signature: [signature_length]u8,
 ) !void {
+    if (!std.mem.eql(u8, &public_key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
     const buf = try allocator.alloc(u8, signature_length + trusted_comment.len);
     defer allocator.free(buf);
     @memcpy(buf[0..signature_length], &signature.signature);
     @memcpy(buf[signature_length..], trusted_comment);
     const pk = try std.crypto.sign.Ed25519.PublicKey.fromBytes(public_key.key);
     const sig = std.crypto.sign.Ed25519.Signature.fromBytes(global_signature);
-    try sig.verify(buf, pk);
+    try sig.verifyStrict(buf, pk);
 }
 
 pub const SignedFile = struct {
@@ -1011,10 +1065,11 @@ pub fn signDigest(key_pair: *const KeyPair, digest: [prehash_length]u8) !RawSign
 /// content.
 pub fn verifyDigest(public_key: RawPublicKey, digest: [prehash_length]u8, sig: RawSignature) VerifyMessageError!void {
     if (!std.mem.eql(u8, &sig.key_number, &public_key.key_number)) return error.KeyIdMismatch;
+    if (!std.mem.eql(u8, &public_key.sig_alg, &sig_alg_legacy)) return error.UnsupportedAlgorithm;
     if (!std.mem.eql(u8, &sig.sig_alg, &sig_alg_prehashed)) return error.UnsupportedAlgorithm;
     const pk = try std.crypto.sign.Ed25519.PublicKey.fromBytes(public_key.key);
     const signature = std.crypto.sign.Ed25519.Signature.fromBytes(sig.signature);
-    try signature.verify(&digest, pk);
+    try signature.verifyStrict(&digest, pk);
 }
 
 /// `signFile`'s streaming counterpart: sign a precomputed digest, then the
@@ -1853,6 +1908,8 @@ test {
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
     _ = @import("blake2b.zig");
+    _ = @import("slh.zig");
+    _ = @import("slh_vectors.zig");
     _ = @import("sweep_test.zig");
 }
 
@@ -2087,4 +2144,70 @@ test "verifyFile checks the message as well as the trusted comment" {
     var bad_tc = parsed;
     bad_tc.trusted_comment = "tc2";
     try std.testing.expectError(error.SignatureVerificationFailed, verifyFile(gpa, pk, "the message", bad_tc));
+}
+
+const Ed25519Curve = std.crypto.ecc.Edwards25519;
+
+/// An Ed25519 signature over `message` whose R carries a point of order 8
+/// added: `s` is computed for that R, so the cofactored equation holds and the
+/// cofactorless one does not ("Taming the many EdDSAs", CHES 2020, case 4).
+fn torsionedSignature(seed: [32]u8, message: []const u8) !struct { pk: [32]u8, sig: [64]u8 } {
+    const scalar = Ed25519Curve.scalar;
+    var h: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(&seed, &h, .{});
+    var a = h[0..32].*;
+    Ed25519Curve.scalar.clamp(&a);
+    const pk = (try Ed25519Curve.basePoint.mul(a)).toBytes();
+    // A point of order 8 (libsodium's small-order list).
+    var torsion_bytes: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&torsion_bytes, "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
+    const torsion = try Ed25519Curve.fromBytes(torsion_bytes);
+    const r_scalar: [32]u8 = scalar.reduce64(@splat(0x42));
+    const r = (try Ed25519Curve.basePoint.mul(r_scalar)).add(torsion).toBytes();
+    var hasher = std.crypto.hash.sha2.Sha512.init(.{});
+    hasher.update(&r);
+    hasher.update(&pk);
+    hasher.update(message);
+    var k: [64]u8 = undefined;
+    hasher.final(&k);
+    const s = scalar.mulAdd(scalar.reduce64(k), a, r_scalar);
+    return .{ .pk = pk, .sig = r ++ s };
+}
+
+test "verification is cofactorless: a small-order component the cofactored check accepts is refused" {
+    const gpa = std.testing.allocator;
+    const Ed = std.crypto.sign.Ed25519;
+    // The message layer: std's published "cofactored vs cofactorless" vector
+    // (std/crypto/25519/ed25519.zig).
+    var msg: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&msg, "65643235353139766563746f72732033");
+    var pk_bytes: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&pk_bytes, "86e72f5c2a7215151059aa151c0ee6f8e2155d301402f35d7498f078629a8f79");
+    var sig_bytes: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig_bytes, "fa9dde274f4820efb19a890f8ba2d8791710a4303ceef4aedf9dddc4e81a1f11701a598b9a02ae60505dd0c2938a1a0c2d6ffd4676cfb49125b19e9cb358da06");
+    try Ed.Signature.fromBytes(sig_bytes).verify(&msg, try Ed.PublicKey.fromBytes(pk_bytes));
+    const published_pk: RawPublicKey = .{ .sig_alg = sig_alg_legacy, .key_number = @splat(1), .key = pk_bytes };
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyMessage(published_pk, &msg, .{
+        .sig_alg = sig_alg_legacy,
+        .key_number = @splat(1),
+        .signature = sig_bytes,
+    }));
+
+    // The prehashed and the trusted-comment layers, on signatures built the same way.
+    const digest: [prehash_length]u8 = @splat(0x5a);
+    const d = try torsionedSignature(@splat(3), &digest);
+    try Ed.Signature.fromBytes(d.sig).verify(&digest, try Ed.PublicKey.fromBytes(d.pk));
+    const d_pk: RawPublicKey = .{ .sig_alg = sig_alg_legacy, .key_number = @splat(1), .key = d.pk };
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyDigest(d_pk, digest, .{
+        .sig_alg = sig_alg_prehashed,
+        .key_number = @splat(1),
+        .signature = d.sig,
+    }));
+
+    const raw: RawSignature = .{ .sig_alg = sig_alg_prehashed, .key_number = @splat(1), .signature = @splat(9) };
+    const signed = raw.signature ++ "comment".*;
+    const g = try torsionedSignature(@splat(4), &signed);
+    try Ed.Signature.fromBytes(g.sig).verify(&signed, try Ed.PublicKey.fromBytes(g.pk));
+    const g_pk: RawPublicKey = .{ .sig_alg = sig_alg_legacy, .key_number = @splat(1), .key = g.pk };
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyTrustedComment(gpa, g_pk, raw, "comment", g.sig));
 }
