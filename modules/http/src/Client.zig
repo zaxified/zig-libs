@@ -3740,7 +3740,7 @@ const h2glue = struct {
     }
 
     fn uploadAnswer(conn: *Conn) Error!h1.ResponseHead {
-        return awaitHead(conn.h2_stream.?);
+        return awaitHead(conn.h2_stream.?, true); // as `finishUpload`
     }
 
     /// Frame the response body: none after a HEAD or when the HEADERS frame
