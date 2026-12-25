@@ -36,10 +36,10 @@ pub const Es512 = @import("p521").EcdsaP521Sha512;
 
 /// ML-DSA account keys (RFC 9964): `MlDsa65.KeyPair` is the 32-byte seed and the
 /// public key, `MlDsa65.PublicKey` the encoded public key. Expanding the seed
-/// and signing need up to 1.6 MiB of stack, so each runs on a thread of its
+/// and signing need up to 1.3 MiB of stack, so each runs on a thread of its
 /// own and can fail with a `ThreadError`; the caller's stack need is that of an
-/// ECDSA key (in a single-threaded build it is `burn.mldsa_sign_burn`: 576 /
-/// 912 / 1600 KiB).
+/// ECDSA key (in a single-threaded build it is `burn.mldsa_burn`: 448 /
+/// 704 / 1280 KiB).
 pub const MlDsa44 = mldsa.Keys(.ml_dsa_44);
 pub const MlDsa65 = mldsa.Keys(.ml_dsa_65);
 pub const MlDsa87 = mldsa.Keys(.ml_dsa_87);

@@ -181,17 +181,21 @@ the ACCOUNT key (next section), chosen apart from it.
 - **Manager.** `checkPair`/`checkKey` accept an ML-DSA key PEM: the leaf SPKI must carry the same id-ml-dsa OID
   (parameters absent) and the public key the seed derives.
 - **Revocation.** `revokeWithCertKey` takes the `x509.MlDsaKeyPair` (since 2026-12-25; RFC 9964 JWS).
-- **Limits.** Burn sizes are `jwt`'s (`mldsa_key_burn`, measured by `tlsserver`'s probe) plus the signer's, summed;
-  measured here since 2026-12-05 by `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): for ML-DSA-44/65/87 and
-  `MlDsaKeyPair.publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem` and `Manager.checkPair` there is no
-  seed needle and no residue below the burns, so `jwt`'s numbers are enough (the deepest frame, `csrDer` ML-DSA-87, dirties
-  1.57 MiB against its 1600 KiB burn). The probe shows a burn is sufficient, not that it is tight.
-  **Stack need:** the burns are real stack arrays — up to ~1.6 MiB for ML-DSA-87 signing (`csrDer`) and ~1.3 MiB
-  for the key check in `Manager.checkPair` — so a thread that obtains or checks an ML-DSA certificate needs about
-  2 MiB of stack (Linux's default 8 MiB main thread is fine; a small custom worker stack is not). The CSR is signed
-  and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify`
-  (OpenSSL 3.5.5) accepted it on 2026-12-05; open is a CSR whose outer
-  SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature covers the info only).
+- **Stack.** The CSR's public key and signature, the `both`-form check and the public key in `Manager.checkPair` run on
+  threads of their own since 2026-12-25 (next section; until then a caller needed about 2 MiB), so `csrDer`,
+  `mlDsaPrivateKeyFromPem` and `checkPair` can fail with `ThreadUnavailable`, and a stored certificate that could not be
+  checked for that reason is passed over like one that ran out of memory. Two things stay on the caller's stack: the
+  methods `MlDsaKeyPair.publicKey` and `sign` (up to 1.3 MiB, `burn.mldsa_burn`; more in an unoptimized build), and verification, which has no secret:
+  `parseCsrAnyKey` of an ML-DSA CSR and an issuer whose key is ML-DSA.
+- **Probes.** `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): what the threads run leaves no seed and nothing below the burn,
+  and the entry points leave no seed on the caller's stack. Into it `csrDer` reached 9 KiB, the PEM reader 37 KiB and
+  `jws.sign` 36 KiB (bound 128 KiB); `Manager.checkPair` 383 KiB (bound 512 KiB), the same with an ES256 leaf: that is the
+  chain verification of the `x509` module, not the key, so a caller of `checkPair` needs more than a caller of the rest
+  (1 MiB advised). x86_64, 2026-12-25; ReleaseSmall and aarch64 not measured since.
+- **Oracles.** The CSR is signed and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte
+  (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify` (OpenSSL 3.5.5) accepted it on
+  2026-12-05. Open: a CSR whose outer SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature
+  covers the info only).
 - **Interop.** Pebble v2.10.3 built with Go 1.27 issues ML-DSA leaves (2026-12-25: `tools/interop.zig` scenario `mldsa65`, in
   the replay transcript, and `mldsa-lifecycle`, where an ML-DSA-44 certificate is revoked by its own key). v2.10.1
   answered `badCSR`. Let's Encrypt staging is the next oracle once it offers ML-DSA leaves.
@@ -210,7 +214,7 @@ default: an account key authenticates requests as they are made, so a recording 
   `MalformedJws`; a `jwk` whose own `alg` is absent or not the header's is `UnsupportedJws`.
 - **Signature.** Pure ML-DSA, empty context (RFC 9964 § 5), deterministic: no randomness is asked for, so there is
   none to be bad. Side channels of std's signer: as for the CSR.
-- **Where it runs.** Expanding the seed and signing reach 220 to 585 KiB deep, and the burn over them is up to 1.6 MiB (table below), and an account key signs
+- **Where it runs.** Expanding the seed and signing reach 220 to 585 KiB deep, and the burn over them is up to 1.3 MiB (table below), and an account key signs
   every request, so both run on a thread started for the one operation and joined (`mldsa.onOwnStack`). The seed
   goes there by pointer, nothing secret comes back, and the burn clears the thread's stack before it ends, not
   the unmapping: a core dump sees the stack until then. Rejected: the caller's stack (every worker that renews would need
@@ -223,20 +227,24 @@ default: an account key authenticates requests as they are made, so a recording 
     (a panic in a safe build, undefined behaviour otherwise). `std.Io.Threaded` starts its workers the same way.
   - *Cancelation.* The join is no cancelation point of `std.Io`. It lasts as long as the signature (milliseconds); a
     cancel request takes effect at the next `Io` call.
-  - *Single-threaded builds* run it on the caller's stack: 2 MiB.
+  - *Single-threaded builds* run it on the caller's stack: 2 MiB, 3 MiB in an unoptimized build.
 - **Cost.** One thread per signed request (a certificate takes about ten) and an expansion per signature.
 
   Measured without the burn (`src/stackprobe4_test.zig`, ReleaseFast, x86_64, 2026-12-25), in KiB:
 
-  | Set | `both`-form check / public key | Sign from the seed | Sign burn | Thread's stack |
+  | Set | `both`-form check / public key | Sign from the seed | Burn | Thread's stack |
   |---|--:|--:|--:|--:|
-  | ML-DSA-44 | 257 | 220 | 576 | 1600 |
-  | ML-DSA-65 | 355 | 358 | 912 | 1936 |
-  | ML-DSA-87 | 579 | 585 | 1600 | 2624 |
+  | ML-DSA-44 | 257 | 220 | 448 | 2496 |
+  | ML-DSA-65 | 355 | 358 | 704 | 2752 |
+  | ML-DSA-87 | 579 | 585 | 1280 | 3328 |
 
-  The stack is the burn plus 1 MiB (`stack_margin`): for the frames above the burn, a signal handler of the program, and what
+  The burn over signing was 576 / 912 / 1600 KiB, the sum of the expansion's and the signer's; measured, signing goes no deeper
+  than the expansion, so both have the one burn. Not measured: ReleaseSmall, other CPUs; the 1.7 to 2.2 times are for them.
+
+  The stack is the burn plus 2 MiB (`stack_margin`): for the frames of an unoptimized build, which outgrow the burn (in
+  Debug the burn plus 512 KiB is not enough for every set), the frames above the burn, a signal handler of the program, and what
   a C library takes from the same mapping (its guard page and the program's TLS block; std's own guard and TLS lie beside the stack). A
-  test runs all three sets with 512 KiB less, in whatever mode the tests are built (Debug frames are deeper). `jws.sign` itself
+  test runs all three sets with 512 KiB less, in whatever mode the tests are built. `jws.sign` itself
   needs 36 KiB of the caller's stack, whatever the set; a test sends a request under an ML-DSA-87 key from a thread with 256 KiB.
 
 - **Who accepts such an account key** (checked 2026-12-25 in the sources and release notes, and see Interop):

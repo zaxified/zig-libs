@@ -140,7 +140,8 @@ pub fn isValidWildcardDomain(name: []const u8) bool {
 
 // ── PKCS#10 CSR ─────────────────────────────────────────────────────────────
 
-pub const CsrError = error{ OutOfMemory, ValueTooLarge, InvalidDomain, SigningFailed, DuplicateExtension };
+/// `ThreadUnavailable` comes with an ML-DSA key only (`jws.ThreadError`).
+pub const CsrError = error{ OutOfMemory, ValueTooLarge, InvalidDomain, SigningFailed, DuplicateExtension, ThreadUnavailable };
 
 /// One extra X.509 extension for the CSR's extensionRequest (`csrDerWith`),
 /// e.g. `must_staple`. The CA decides which it copies into the certificate.
@@ -374,7 +375,8 @@ pub fn mlDsaOid(set: MlDsa) []const u8 {
     return mlDsaKeycodecAlg(set).oidBytes();
 }
 
-/// A `PKCS#10` CSR signed with an ML-DSA key (see `csrDer`).
+/// A `PKCS#10` CSR signed with an ML-DSA key (see `csrDer`). The key works on
+/// threads of its own (`mldsa.onOwnStack`).
 fn csrDerMlDsa(gpa: Allocator, kp: *const MlDsaKeyPair, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
     try checkCsrInput(domains, extra);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -384,17 +386,34 @@ fn csrDerMlDsa(gpa: Allocator, kp: *const MlDsaKeyPair, domains: []const []const
     var pk_buf: [MlDsaKeyPair.max_public_len]u8 = undefined;
     const spki = try d.seq(&.{
         try d.seq(&.{try d.oid(mlDsaOid(kp.set))}), // parameters MUST be absent (RFC 9881 §2)
-        try d.bitString(kp.publicKey(&pk_buf)),
+        try d.bitString(try mlDsaPublic(kp, &pk_buf)),
     });
     const info = try csrInfo(d, spki, domains, extra);
     var sig_buf: [MlDsaKeyPair.max_signature_len]u8 = undefined;
-    const sig = kp.sign(info, &sig_buf) catch return error.SigningFailed;
+    const sig: []const u8 = switch (kp.set) {
+        inline else => |s| blk: {
+            const out = sig_buf[0..comptime mldsa.signatureLen(s)];
+            try mldsa.signOwnStack(s, &kp.seed, info, out);
+            break :blk out;
+        },
+    };
     const csr = try d.seq(&.{
         info,
         try d.seq(&.{try d.oid(mlDsaOid(kp.set))}),
         try d.bitString(sig),
     });
     return gpa.dupe(u8, csr);
+}
+
+/// `kp.publicKey` on a thread of its own instead of the caller's stack.
+pub fn mlDsaPublic(kp: *const MlDsaKeyPair, out: *[MlDsaKeyPair.max_public_len]u8) jws.ThreadError![]const u8 {
+    switch (kp.set) {
+        inline else => |s| {
+            const n = comptime mldsa.publicLen(s);
+            try mldsa.publicOwnStack(s, &kp.seed, out[0..n]);
+            return out[0..n];
+        },
+    }
 }
 
 /// Serialize an ML-DSA key as a PKCS#8 `PRIVATE KEY` PEM in the seed form
@@ -425,9 +444,10 @@ noinline fn mlDsaSeedToPem(gpa: Allocator, set: MlDsa, seed: *const [mldsa.seed_
 /// other blocks before it are skipped): the `seed` form, or OpenSSL's `both`
 /// form with the expanded key checked against the one the seed derives. The
 /// `expandedKey`-only form is `MalformedKey` (no seed to keep; every issuing
-/// tool writes seed or both), as is any key that is not ML-DSA. `out` is
-/// zeroed on error.
-pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) KeyPemError!void {
+/// tool writes seed or both), as is any key that is not ML-DSA. The check of the
+/// `both` form derives the key on a thread of its own, the one source of a
+/// `jws.ThreadError` here. `out` is zeroed on error.
+pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) (KeyPemError || jws.ThreadError)!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     const block = (keycodec.pem.find(text, "PRIVATE KEY") catch return error.InvalidPem) orelse return error.MissingPemBlock;
     if (block.isEncrypted()) return error.InvalidPem;
@@ -445,7 +465,7 @@ pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) KeyPemError!
     if (form == .expanded or k.secret.len != 32) return error.MalformedKey;
     out.* = .{ .set = set, .seed = k.secret[0..32].* };
     if (form == .both) switch (set) {
-        inline else => |s| if (!mldsa.expandedMatches(s, &out.seed, k.expanded)) return error.MalformedKey,
+        inline else => |s| if (!try mldsa.matchesOwnStack(s, &out.seed, k.expanded)) return error.MalformedKey,
     };
     burn.stack(burn.pem_read_burn);
 }
@@ -1261,7 +1281,10 @@ pub fn privateKeyFromPem(out: *jws.AnyKeyPair, gpa: Allocator, text: []const u8)
             error.MalformedKey, error.InvalidPem => {
                 var ml: MlDsaKeyPair = undefined;
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
-                mlDsaPrivateKeyFromPem(&ml, text) catch return err; // not an ML-DSA key: the EC reader's error stands
+                mlDsaPrivateKeyFromPem(&ml, text) catch |ml_err| return switch (ml_err) {
+                    error.OutOfMemory, error.ThreadUnavailable => |e| e,
+                    else => err, // not an ML-DSA key: the EC reader's error stands
+                };
                 return jws.anyFromMlDsa(out, &ml);
             },
             else => err,

@@ -1098,6 +1098,7 @@ pub fn obtainWith(c: *Client, domains: []const []const u8, opts: ObtainOptions) 
         error.InvalidDomain => return error.InvalidDomain,
         error.DuplicateExtension => return error.InvalidCsr,
         error.SigningFailed, error.ValueTooLarge => return error.SigningFailed,
+        error.ThreadUnavailable => return error.ThreadUnavailable,
     };
     defer c.gpa.free(csr_der);
 
@@ -8686,7 +8687,7 @@ test "ML-DSA account key: a request from a thread with a 256 KiB stack" {
     var lab: Lab = undefined;
     try lab.start(true);
     defer lab.stop();
-    // The deepest set: its burn alone is six times the thread's stack.
+    // The deepest set: its burn alone is five times the thread's stack.
     var account_key = labKey(jws.MlDsa87, 150);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
     const Run = struct {
@@ -8706,4 +8707,71 @@ test "ML-DSA account key: a request from a thread with a 256 KiB stack" {
     if (r.err) |err| return err;
     try testing.expectEqual(@as(usize, 1), lab.mock.contact_count);
     try lab.expectClean();
+}
+
+test "ML-DSA certificate key: the CSR and the PEM readers from a 256 KiB stack, checkPair from 1 MiB" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ca = try signing_ca.SigningCa.init(gpa, 7, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    const Run = struct {
+        csr: []const u8,
+        chain: []const u8,
+        anchor: []const u8,
+        both_pem: []const u8,
+        err: ?anyerror = null,
+
+        fn start(r: *@This(), part: *const fn (*@This()) void) void {
+            part(r);
+        }
+
+        fn runKey(r: *@This()) void {
+            r.keyWork() catch |err| {
+                r.err = err;
+            };
+        }
+
+        fn runCheck(r: *@This()) void {
+            r.checkWork() catch |err| {
+                r.err = err;
+            };
+        }
+
+        fn keyWork(r: *@This()) !void {
+            var key: x509.MlDsaKeyPair = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+            try x509.mlDsaPrivateKeyFromPem(&key, r.both_pem);
+            const csr = try x509.csrDer(testing.allocator, &key, &.{"example.org"});
+            defer testing.allocator.free(csr);
+            // Deterministic: the request the chain was issued for.
+            try testing.expectEqualSlices(u8, r.csr, csr);
+        }
+
+        // Its chain verification needs about 400 KiB with any kind of key.
+        fn checkWork(r: *@This()) !void {
+            _ = try @import("Manager.zig").checkPair(testing.allocator, &.{"example.org"}, r.chain, r.both_pem, 1768000000, &.{r.anchor});
+        }
+    };
+    const key_seed: [32]u8 = @splat(151);
+    var expanded = x509.MlDsa.ml_dsa_87.Impl().newKeyFromSeed(&key_seed).sk.toBytes();
+    defer std.crypto.secureZero(u8, &expanded);
+    var buf: [keycodec.max_private_der_len * 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    // The test CA verifies the request, on this thread's stack.
+    const csr = try x509.csrDer(gpa, &x509.MlDsaKeyPair{ .set = .ml_dsa_87, .seed = key_seed }, &.{"example.org"});
+    defer gpa.free(csr);
+    const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
+    defer gpa.free(chain);
+    var r: Run = .{ .csr = csr, .chain = chain, .anchor = ca.ca_der, .both_pem = try keycodec.writePrivateKeyPem(&buf, .{
+        .algorithm = .ml_dsa_87,
+        .encoding = .pkcs8,
+        .secret = &key_seed,
+        .expanded = &expanded,
+        .pq_form = .both,
+    }) };
+    for ([_]struct { usize, *const fn (*Run) void }{ .{ 256, Run.runKey }, .{ 1024, Run.runCheck } }) |part| {
+        const t = try std.Thread.spawn(.{ .stack_size = part[0] * 1024 }, Run.start, .{ &r, part[1] });
+        t.join();
+        if (r.err) |err| return err;
+    }
 }

@@ -889,6 +889,7 @@ fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
                 error.KeyMismatch => "issued certificate does not match its key",
                 error.NameNotCovered => "issued certificate does not cover every name",
                 error.Expired => "issued certificate is not valid now",
+                error.OutOfMemory, error.ThreadUnavailable => "no memory or no thread to check the issued certificate with",
                 else => "issued chain does not verify",
             });
             freeIssued(m.gpa, &got);
@@ -1183,9 +1184,9 @@ fn emit(m: *Manager, event: *const Event) void {
 /// whose issuance failed is remembered for its back-off only; every new
 /// on-demand name drops the expired failed ones first, so the set stays
 /// bounded without `maintain`. The whole issuance (key generation, signing,
-/// CSR; `burn` scrubs 8-32 KiB of stack per step) runs on the calling thread:
-/// give a handshake worker at least 128 KiB of stack (an estimate from the
-/// scrub sizes, measured: no). (Two allocations per
+/// CSR, and `checkPair` of the result) runs on the calling thread: give a
+/// handshake worker at least 1 MiB of stack (`checkPair` alone reached 383 KiB,
+/// with any kind of key; ReleaseFast, x86_64). (Two allocations per
 /// call; a server with a certificate store of its own installs from
 /// `Options.on_event` instead and asks here only for on-demand names.)
 pub fn certificate(m: *Manager, gpa: Allocator, sni: []const u8) error{OutOfMemory}!?Material {
@@ -1491,6 +1492,9 @@ pub const CheckError = error{
     NameNotCovered,
     /// The key PEM does not parse, or is not the leaf's key.
     KeyMismatch,
+    /// Nothing was found wrong: an ML-DSA key is derived on a thread of its own,
+    /// and the system gave none (`jws.ThreadError`).
+    ThreadUnavailable,
 };
 
 pub const LeafValidity = struct { not_before: i64, not_after: i64 };
@@ -1499,7 +1503,10 @@ pub const LeafValidity = struct { not_before: i64, not_after: i64 };
 /// `chain_pem` (leaf first) verifies under RFC 5280 at time `t` to
 /// `trust_anchors` (DER; empty: the chain's topmost certificate), with the
 /// serverAuth purpose; every one of `names` is covered by the leaf; and
-/// `key_pem` (EC, RSA or ML-DSA) is the leaf's key.
+/// `key_pem` (EC, RSA or ML-DSA) is the leaf's key. An ML-DSA public key is
+/// derived on a thread of its own; an ML-DSA signature of an issuer is verified on
+/// the caller's stack. Give the caller 1 MiB of stack: the chain verification
+/// reached 383 KiB with an EC and with an ML-DSA leaf (ReleaseFast, x86_64).
 pub fn checkPair(
     gpa: Allocator,
     names: []const []const u8,
@@ -1579,9 +1586,12 @@ fn checkKey(gpa: Allocator, leaf: []const u8, key_pem: []const u8) CheckError!vo
     if (x509.mlDsaPrivateKeyFromPem(&ml, key_pem)) {
         var pk_buf: [x509.MlDsaKeyPair.max_public_len]u8 = undefined;
         if (!spki.algorithmIs(x509.mlDsaOid(ml.set)) or spki.parameters != null) return error.KeyMismatch;
-        if (!std.mem.eql(u8, ml.publicKey(&pk_buf), spki.key_bits)) return error.KeyMismatch;
+        if (!std.mem.eql(u8, try x509.mlDsaPublic(&ml, &pk_buf), spki.key_bits)) return error.KeyMismatch;
         return;
-    } else |_| {} // not an ML-DSA key: the EC and RSA readers below decide
+    } else |err| switch (err) {
+        error.OutOfMemory, error.ThreadUnavailable => |e| return e,
+        else => {},
+    } // not an ML-DSA key: the EC and RSA readers below decide
     var pair: jws.AnyKeyPair = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
     x509.privateKeyFromPem(&pair, gpa, key_pem) catch |err| switch (err) {

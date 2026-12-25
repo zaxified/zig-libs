@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! Dead-stack probes (`testkit.stackprobe`) for the ML-DSA certificate-key
-//! entry points, whose burns (`burn.mldsa_key_burn`, `burn.mldsa_sign_burn`)
-//! were borrowed from `jwt` until this file measured them in this module
-//! (2026-12-05): `MlDsaKeyPair.publicKey`, `x509.csrDer`,
-//! `x509.generateMlDsaKeyPair`, `x509.mlDsaPrivateKeyFromPem` and
-//! `Manager.checkPair` over ML-DSA-44/65/87. The window (3 MiB) is larger than
-//! the deepest burn (1600 KiB). ReleaseFast / ReleaseSmall only.
+//! Dead-stack probes (`testkit.stackprobe`) for the ML-DSA keys. The deep work
+//! runs on threads of its own, whose stacks a probe on the caller's side cannot
+//! see, so there are two kinds: what a thread runs (`mldsa.publicBurned`,
+//! `signBurned`, `matchesBurned`), called here directly, is held to its burn
+//! (`burn.mldsa_burn`); the entry points (`x509.csrDer`, `jws.sign`,
+//! `Manager.checkPair`, the PEM reader, …) are held to leaving no seed on the
+//! caller's stack and to not reaching deep into it. The window (3 MiB) is larger
+//! than the deepest burn (1280 KiB). ReleaseFast / ReleaseSmall only.
 
 const std = @import("std");
 const x509 = @import("x509.zig");
@@ -53,7 +54,7 @@ fn csrP(gpa: std.mem.Allocator, k: *const x509.MlDsaKeyPair, names: []const []co
     return x509.csrDer(gpa, k, names);
 }
 
-fn fromPemP(out: *x509.MlDsaKeyPair, text: []const u8) x509.KeyPemError!void {
+fn fromPemP(out: *x509.MlDsaKeyPair, text: []const u8) (x509.KeyPemError || jws.ThreadError)!void {
     return x509.mlDsaPrivateKeyFromPem(out, text);
 }
 
@@ -76,7 +77,8 @@ test "STACKPROBE: ML-DSA certificate-key entry points leave no seed residue" {
 
         heap_fba = .init(&heap_buf);
         const gpa = heap_fba.allocator();
-        _ = try P.run("x509.csrDer " ++ name, csrP, .{ gpa, &kp, domains }, secrets, .{});
+        // Its burns are on the threads: needles only, and the depth.
+        try shallow("csrDer " ++ name, try P.run("x509.csrDer " ++ name, csrP, .{ gpa, &kp, domains }, secrets, .{ .burn = false, .residue = false }), 128);
 
         var minted: x509.MlDsaKeyPair = undefined;
         _ = try P.run("x509.generateMlDsaKeyPair " ++ name, x509.generateMlDsaKeyPair, .{ &minted, set, io }, secrets, .{});
@@ -92,8 +94,30 @@ test "STACKPROBE: ML-DSA certificate-key entry points leave no seed residue" {
         const csr = try x509.csrDer(gpa, &kp, domains);
         const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
         const anchors: []const []const u8 = &.{ca.ca_der};
-        _ = try P.run("Manager.checkPair " ++ name, checkPairP, .{ gpa, chain, pem, anchors }, secrets, .{ .burn = false, .residue = false });
+        // The `x509` module's chain verification is the deep part, not the key.
+        try shallow("checkPair " ++ name, try P.run("Manager.checkPair " ++ name, checkPairP, .{ gpa, chain, pem, anchors }, secrets, .{ .burn = false, .residue = false }), 512);
     }
+}
+
+/// An entry point whose deep work runs elsewhere reaches at most `kib` KiB down the
+/// caller's stack: what the documentation promises.
+fn shallow(what: []const u8, r: sp.Report, kib: usize) !void {
+    errdefer std.debug.print("{s}: {d} B of the caller's stack\n", .{ what, r.dirty_depth });
+    try std.testing.expect(r.dirty_depth != 0 and r.dirty_depth <= kib * 1024);
+}
+
+test "STACKPROBE: Manager.checkPair of an ECDSA certificate reaches as deep as of an ML-DSA one" {
+    try sp.skipUnlessOptimized();
+    var key: jws.Es256.KeyPair = undefined;
+    std.crypto.hash.sha2.Sha256.hash("acme probe4 ec", &cur_seed, .{});
+    try jws.Es256.KeyPair.generateDeterministicInto(&key, &cur_seed);
+    heap_fba = .init(&heap_buf);
+    const gpa = heap_fba.allocator();
+    var ca = try signing_ca.SigningCa.init(gpa, 7, 1735689600, 2051222400);
+    const pem = try x509.ecPrivateKeyToPem(gpa, &key);
+    const chain = try ca.issue(gpa, try x509.csrDer(gpa, &key, domains), 1767225600, 1769817600);
+    const anchors: []const []const u8 = &.{ca.ca_der};
+    try shallow("checkPair es256", try P.run("Manager.checkPair es256", checkPairP, .{ gpa, chain, pem, anchors }, &.{}, .{ .burn = false, .residue = false }), 512);
 }
 
 test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" {
@@ -104,8 +128,7 @@ test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" 
         const keys = set.Impl().newKeyFromSeed(&cur_seed);
         var sk = keys.sk.toBytes();
         // OpenSSL's `both` form: the reader also derives the expanded key
-        // from the seed and compares (`bothMatches`), the deepest frames of
-        // the three forms.
+        // from the seed and compares (`matchesBurned`, on its own thread: probed below).
         var buf: [keycodec.max_private_der_len * 2]u8 = undefined;
         const pem = try keycodec.writePrivateKeyPem(&buf, .{
             .algorithm = switch (set) {
@@ -120,7 +143,13 @@ test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" 
         });
         const secrets = &[_][]const u8{ &cur_seed, &sk };
         var loaded: x509.MlDsaKeyPair = undefined;
-        _ = try P.run("x509.mlDsaPrivateKeyFromPem both " ++ name, fromPemP, .{ &loaded, pem }, secrets, .{});
+        try shallow("PEM both " ++ name, try P.run("x509.mlDsaPrivateKeyFromPem both " ++ name, fromPemP, .{ &loaded, pem }, secrets, .{}), 128);
+        const Own = struct {
+            fn matches(seed: *const [mldsa.seed_len]u8, expanded: []const u8) bool {
+                return mldsa.matchesBurned(set, seed, expanded);
+            }
+        };
+        _ = try P.run("mldsa.matchesBurned " ++ name, Own.matches, .{ &cur_seed, &sk }, secrets, .{});
         try std.testing.expectEqualSlices(u8, &cur_seed, &loaded.seed);
     }
 }
@@ -162,16 +191,15 @@ test "STACKPROBE: ML-DSA depth without the burn fits the burn and the own thread
         const sign = try depthOf("sign " ++ name, Ops.sign, .{ &cur_seed, "message", sig_buf[0..Impl.Signature.encoded_length] });
         // ReleaseFast 2026-12-25, key / sign: 263583 / 225279 B (44),
         // 363071 / 366959 B (65), 592735 / 599471 B (87).
-        const key_burn = @field(burn.mldsa_key_burn, name);
-        const sign_burn = @field(burn.mldsa_sign_burn, name);
+        const size = @field(burn.mldsa_burn, name);
         const stack = mldsa.stackSize(set);
-        errdefer std.debug.print("{s} ({t}): key {d} B of burn {d}, sign {d} B of burn {d}, thread stack {d}\n", .{ name, @import("builtin").mode, key, key_burn, sign, sign_burn, stack });
-        try std.testing.expect(key <= key_burn and sign <= sign_burn);
-        try std.testing.expect(@max(key_burn, sign_burn) + 1024 * 1024 <= stack);
+        errdefer std.debug.print("{s} ({t}): key {d} B, sign {d} B, burn {d}, thread stack {d}\n", .{ name, @import("builtin").mode, key, sign, size, stack });
+        try std.testing.expect(@max(key, sign) <= size);
+        try std.testing.expect(size + 1024 * 1024 <= stack);
     }
 }
 
-test "STACKPROBE: signing with an ML-DSA account key leaves no seed residue, on its own thread's stack or the caller's" {
+test "STACKPROBE: ML-DSA signing leaves no seed residue, on its own thread's stack or the caller's" {
     try sp.skipUnlessOptimized();
     inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
         const name = @tagName(set);
@@ -197,6 +225,7 @@ test "STACKPROBE: signing with an ML-DSA account key leaves no seed residue, on 
         // ReleaseFast 2026-12-25: 33023 and 35935 B, the same for the three sets.
         const a = try P.run("jws.sign " ++ name, jwsSignP, .{ gpa, &any_key }, secrets, .{ .burn = false, .residue = false });
         const b = try P.run("jws.sign seed form " ++ name, jwsSignSeedP, .{ gpa, &kp }, secrets, .{ .burn = false, .residue = false });
-        try std.testing.expect(@max(a.dirty_depth, b.dirty_depth) <= 128 * 1024);
+        try shallow("jws.sign " ++ name, a, 128);
+        try shallow("jws.sign seed form " ++ name, b, 128);
     }
 }

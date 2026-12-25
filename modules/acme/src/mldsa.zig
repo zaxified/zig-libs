@@ -6,10 +6,10 @@
 //! Both keep the 32-byte seed; the expanded key exists only inside a burned
 //! frame. The signature algorithm is std's.
 //!
-//! Expanding a seed and signing take up to 1.6 MiB of stack (`burn.zig`). An
-//! account key signs every request, so its operations run on a thread of
-//! their own (`onOwnStack`) and the caller needs no more stack than for an
-//! ECDSA key.
+//! Expanding a seed and signing take up to 1.3 MiB of stack (`burn.mldsa_burn`),
+//! so everything the module does with such a key runs on a thread of its own
+//! (`onOwnStack`) and a caller needs no more stack than for an ECDSA key. The two
+//! methods of `KeyPair` are the exception: they run where they are called.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -48,7 +48,7 @@ pub const KeyPair = struct {
 
     /// The encoded public key (FIPS 204 `pkEncode`, what RFC 9881 puts in the
     /// SubjectPublicKeyInfo BIT STRING), written to the front of `out`. Runs on
-    /// the caller's stack (`burn.mldsa_key_burn`: 448 / 704 / 1280 KiB).
+    /// the caller's stack (`burn.mldsa_burn`: 448 / 704 / 1280 KiB).
     pub fn publicKey(kp: *const KeyPair, out: *[max_public_len]u8) []const u8 {
         switch (kp.set) {
             inline else => |s| {
@@ -62,7 +62,7 @@ pub const KeyPair = struct {
     /// Sign `msg` (pure ML-DSA, empty context, deterministic: the hedge noise
     /// is omitted because a certificate request is signed once and verified by
     /// whoever reads it). The signature goes to the front of `out`. Runs on the
-    /// caller's stack (`burn.mldsa_sign_burn`: 576 / 912 / 1600 KiB).
+    /// caller's stack (`burn.mldsa_burn`: 448 / 704 / 1280 KiB).
     pub fn sign(kp: *const KeyPair, msg: []const u8, out: *[max_signature_len]u8) error{SigningFailed}![]const u8 {
         switch (kp.set) {
             inline else => |s| {
@@ -104,24 +104,13 @@ pub fn Keys(comptime s: MlDsa) type {
             pub fn generateDeterministicInto(out: *@This(), seed: *const [seed_len]u8) ThreadError!void {
                 errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
                 out.seed = seed.*;
-                const Job = struct {
-                    fn run(sd: *const [seed_len]u8, pk: *[publicLen(s)]u8) void {
-                        publicBurned(s, sd, pk);
-                    }
-                };
-                try onOwnStack(stackSize(s), void, Job.run, .{ &out.seed, &out.public_key.bytes });
+                try publicOwnStack(s, &out.seed, &out.public_key.bytes);
             }
 
             /// Sign `msg` (pure ML-DSA, empty context as RFC 9964 §5 requires,
             /// deterministic) into `out`, on a thread of its own (`onOwnStack`).
             pub fn sign(kp: *const @This(), msg: []const u8, out: *[signature_length]u8) (ThreadError || error{SigningFailed})!void {
-                const Job = struct {
-                    fn run(sd: *const [seed_len]u8, m: []const u8, o: *[signature_length]u8) error{SigningFailed}!void {
-                        return signBurned(s, sd, m, o);
-                    }
-                };
-                const r = try onOwnStack(stackSize(s), error{SigningFailed}!void, Job.run, .{ &kp.seed, msg, out });
-                return r;
+                return signOwnStack(s, &kp.seed, msg, out);
             }
         };
     };
@@ -139,15 +128,48 @@ pub const ThreadError = error{
     ThreadUnavailable,
 };
 
-/// Room above the burn on the thread's stack: the frames between the thread's
-/// entry and the burn, a signal handler of the program, and what the C library
-/// takes from the same mapping (its guard page and the program's TLS block).
-const stack_margin = 1024 * 1024;
+/// Room beyond the burn on the thread's stack: the deeper frames of an
+/// unoptimized build (they outgrow the burn, which is measured in optimized
+/// ones), the frames between the thread's entry and the burn, a signal handler of
+/// the program, and what the C library takes from the same mapping (its guard page
+/// and the program's TLS block).
+const stack_margin = 2 * 1024 * 1024;
 
 /// Stack of the thread one operation runs on. Address space only: pages that
 /// are never touched are never backed.
 pub fn stackSize(comptime s: MlDsa) usize {
-    return keyOrSignBurn(s, .sign) + stack_margin;
+    return burnOf(s) + stack_margin;
+}
+
+/// `publicBurned` on a thread of its own.
+pub fn publicOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, out: *[publicLen(s)]u8) ThreadError!void {
+    const Job = struct {
+        fn run(sd: *const [seed_len]u8, pk: *[publicLen(s)]u8) void {
+            publicBurned(s, sd, pk);
+        }
+    };
+    return onOwnStack(stackSize(s), void, Job.run, .{ seed, out });
+}
+
+/// `signBurned` on a thread of its own.
+pub fn signOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, msg: []const u8, out: *[signatureLen(s)]u8) (ThreadError || error{SigningFailed})!void {
+    const Job = struct {
+        fn run(sd: *const [seed_len]u8, m: []const u8, o: *[signatureLen(s)]u8) error{SigningFailed}!void {
+            return signBurned(s, sd, m, o);
+        }
+    };
+    const r = try onOwnStack(stackSize(s), error{SigningFailed}!void, Job.run, .{ seed, msg, out });
+    return r;
+}
+
+/// `matchesBurned` on a thread of its own.
+pub fn matchesOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, expanded: []const u8) ThreadError!bool {
+    const Job = struct {
+        fn run(sd: *const [seed_len]u8, e: []const u8) bool {
+            return matchesBurned(s, sd, e);
+        }
+    };
+    return onOwnStack(stackSize(s), bool, Job.run, .{ seed, expanded });
 }
 
 /// Run `f(args)` on a thread started for it, and wait for it. `args` and `R`
@@ -194,24 +216,23 @@ test "threadError: missing memory and a refused thread are told apart" {
 
 // ── the std calls, burned ───────────────────────────────────────────────────
 
-fn keyOrSignBurn(comptime s: MlDsa, comptime what: enum { key, sign }) usize {
-    const table = if (what == .key) burn.mldsa_key_burn else burn.mldsa_sign_burn;
-    return @field(table, @tagName(s));
+fn burnOf(comptime s: MlDsa) usize {
+    return @field(burn.mldsa_burn, @tagName(s));
 }
 
 /// The public key of `seed`, its frames zeroed.
 pub fn publicBurned(comptime s: MlDsa, seed: *const [seed_len]u8, out: *[publicLen(s)]u8) void {
-    burn.run(keyOrSignBurn(s, .key), void, Ops(s).publicKey, .{ seed, out });
+    burn.run(burnOf(s), void, Ops(s).publicKey, .{ seed, out });
 }
 
 /// A deterministic signature over `msg` with the empty context, its frames zeroed.
 pub fn signBurned(comptime s: MlDsa, seed: *const [seed_len]u8, msg: []const u8, out: *[signatureLen(s)]u8) error{SigningFailed}!void {
-    return burn.run(keyOrSignBurn(s, .sign), error{SigningFailed}!void, Ops(s).sign, .{ seed, msg, out });
+    return burn.run(burnOf(s), error{SigningFailed}!void, Ops(s).sign, .{ seed, msg, out });
 }
 
 /// The `both` form's expanded key is the one `seed` derives.
-pub fn expandedMatches(comptime s: MlDsa, seed: *const [seed_len]u8, expanded: []const u8) bool {
-    return burn.run(keyOrSignBurn(s, .key), bool, Ops(s).bothMatches, .{ seed, expanded });
+pub fn matchesBurned(comptime s: MlDsa, seed: *const [seed_len]u8, expanded: []const u8) bool {
+    return burn.run(burnOf(s), bool, Ops(s).bothMatches, .{ seed, expanded });
 }
 
 /// The std ML-DSA calls for one parameter set, each in a frame of its own so

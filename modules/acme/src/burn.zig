@@ -67,18 +67,11 @@ pub const pem_read_burn = 16 * 1024 + 4 * 1024;
 /// the real depth.
 pub const sign_burn = 32 * 1024;
 
-/// ML-DSA (RFC 9881 certificate keys): expanding a seed into the key pair
-/// (`x509.MlDsaKeyPair.publicKey`, `mlDsaPrivateKeyFromPem`) leaves the matrix
-/// and the secret vectors in the body's frame. Sizes copied from `jwt`'s
-/// `mldsa_key_burn` (itself measured by `tlsserver`'s stack probe for the same
-/// std calls, 2026-10-21). Per parameter set, because a burn deeper than the
-/// body is stack the caller may not have. Probed in this module since 2026-12-05
-/// (`stackprobe4_test.zig`): no residue below them. See SPEC § ML-DSA certificate keys.
-pub const mldsa_key_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, .ml_dsa_87 = 1280 * 1024 };
-
-/// ML-DSA signing from a seed (`x509.csrDer`): the key expansion above and then
-/// the streaming signer, which `jwt` measured at 96.6 / 166.2 / 262.9 KiB
-/// (ReleaseFast). The key pair lives in the body's frame while the signer's
-/// frames sit below it, so the burn is the SUM (rounded), the safe side of an
-/// unmeasured combination.
-pub const mldsa_sign_burn = .{ .ml_dsa_44 = 576 * 1024, .ml_dsa_65 = 912 * 1024, .ml_dsa_87 = 1600 * 1024 };
+/// ML-DSA: expanding a seed (public key, the `both`-form check) and signing from
+/// a seed, both in one body whose frame holds the key pair (`mldsa.Ops`). They
+/// reach the same depth: measured in this module without the burn, 257 / 358 /
+/// 585 KiB (`stackprobe4_test.zig`, ReleaseFast, x86_64, 2026-12-25), so this is
+/// 1.7 to 2.2 times that, for the builds that were not measured. The numbers are those
+/// `jwt` and `tlsserver` use for the expansion. Until 2026-12-25 signing had
+/// 576 / 912 / 1600 KiB, a sum of two depths that are not reached at once.
+pub const mldsa_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, .ml_dsa_87 = 1280 * 1024 };
