@@ -91,7 +91,7 @@ const Box = struct {
 
     fn serve(box: *Box) !void {
         const io = testing.io;
-        const gpa = std.heap.page_allocator;
+        const gpa = std.heap.page_allocator; // global-alloc-ok: a test's server thread, testing.allocator belongs to the test
         if (box.call) |port| {
             const addr = try net.IpAddress.parse("127.0.0.1", port);
             box.stream = try addr.connect(io, .{ .mode = .stream });
@@ -611,7 +611,7 @@ const SshBox = struct {
         var out: [64 * 1024]u8 = undefined;
         var sr = stream.reader(io, &in);
         var sw = stream.writer(io, &out);
-        var t = try ssh.server.accept(&sr.interface, &sw.interface, std.heap.page_allocator, .{
+        var t = try ssh.server.accept(&sr.interface, &sw.interface, std.heap.page_allocator, .{ // global-alloc-ok: a test's server thread
             .host_keys = &.{box.host_key},
         });
         t.deinit();

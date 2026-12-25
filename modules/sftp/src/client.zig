@@ -359,7 +359,7 @@ pub const Client = struct {
     fn neverCallsBack(sink: *const Writer) bool {
         const known = [_]*const Writer.VTable{
             Writer.fixed(&.{}).vtable,
-            Writer.Allocating.init(std.heap.page_allocator).writer.vtable,
+            Writer.Allocating.init(std.heap.page_allocator).writer.vtable, // global-alloc-ok: only the address of its vtable is taken, nothing is allocated
             std.Io.File.Writer.initInterface(&.{}).vtable,
         };
         return std.mem.findScalar(*const Writer.VTable, &known, sink.vtable) != null;

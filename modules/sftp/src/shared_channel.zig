@@ -98,7 +98,8 @@ pub fn SharedChannelStream(comptime Channel: type) type {
         sender: Io.Future(void) = undefined,
 
         const Self = @This();
-        const serves = @hasDecl(Channel, "read");
+        /// Only a client's `Session` has the transport itself.
+        const serves = !@hasField(Channel, "t");
 
         /// Who sends data waits while so many octets have not been sent.
         const enough_unsent = 256 * 1024;

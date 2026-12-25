@@ -497,7 +497,7 @@ fn tmpfs(source: [*:0]const u8, dir: [*:0]const u8) !void {
 }
 
 fn childFixture(dir: [*:0]const u8) !void {
-    const gpa = std.heap.page_allocator;
+    const gpa = std.heap.page_allocator; // global-alloc-ok: a test's forked child, which ends with _exit
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     try ok(linux.chdir(dir));

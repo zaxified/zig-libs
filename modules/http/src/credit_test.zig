@@ -718,7 +718,7 @@ const Unread = struct {
     }
 
     fn serve(u: *Unread) void {
-        h2_server.serveStream(std.heap.smp_allocator, &u.in, &u.out, null, .{
+        h2_server.serveStream(std.heap.smp_allocator, &u.in, &u.out, null, .{ // global-alloc-ok: a test's server, used from several threads
             .handler = large,
             .context = u,
             .dispatcher = .{ .ctx = u, .spawn = spawn, .max_concurrent_handlers = 32 },
