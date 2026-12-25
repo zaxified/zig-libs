@@ -35,6 +35,8 @@ pub const Server = struct {
     bad_octet: ?u64 = null,
     /// READDIR gives this many names at a time.
     names_at_once: usize = 100,
+    /// NAME answers that hold `.` alone, before the listing begins.
+    dots_first: usize = 0,
     /// Closes the stream instead of the answer number so and so.
     closes_after: usize = std.math.maxInt(usize),
     answered: usize = 0,
@@ -59,7 +61,7 @@ pub const Server = struct {
         mode: u32,
         gone: bool = false,
     };
-    const Open = struct { node: usize, listed: usize = 0 };
+    const Open = struct { node: usize, listed: usize = 0, dots: usize = 0 };
 
     pub fn init(gpa: Allocator, read_buffer: []u8) Server {
         return .{
@@ -249,6 +251,11 @@ pub const Server = struct {
                 var entries: std.ArrayList(wire.Entry) = .empty;
                 defer entries.deinit(s.gpa);
                 const from = o.listed;
+                if (o.dots < s.dots_first) {
+                    o.dots += 1;
+                    var dot: [64]u8 = undefined;
+                    return s.reply(id, .{ .names = try .encode(&dot, &.{.{ .name = "." }}) });
+                }
                 while (o.listed < s.nodes.items.len and o.listed - from < s.names_at_once) : (o.listed += 1) {
                     const n = &s.nodes.items[o.listed];
                     try entries.append(s.gpa, .{ .name = n.name, .long_name = "?", .attributes = attributes(n) });

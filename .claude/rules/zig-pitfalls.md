@@ -53,3 +53,8 @@ macOS) and riscv64; x86-64 expands it (chartscale, full CI 2026-12-23: one such 
 lane or `check-<m>` can see it). `@divFloor`, `*` and `/` on `i256`/`u512` are fine. Reduce to 128 bits first. A NEW module with
 wide integers or inline asm: before it is merged, run its tests for arm64 once:
 `zig build test-<m> -Doptimize=ReleaseSafe -Dtarget=aarch64-linux -fqemu` (needs `qemu-aarch64`).
+
+## `std.Io.Threaded` has public calls that only panic (0.17.1)
+
+`Dir.setFileOwner`, `connect` with a `timeout`, `net.Interface.name`; on Windows `Dir.setPermissions`, `setFilePermissions` and
+`setTimestamps`. They compile, then `@panic("TODO implement …")`. Before a new std.Io call: `rg 'TODO implement' <lib>/std/Io/Threaded.zig`.

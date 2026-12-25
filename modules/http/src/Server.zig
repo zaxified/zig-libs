@@ -901,7 +901,8 @@ pub const Options = struct {
     /// `h2_dispatcher`.
     h2_websocket: bool = false,
     /// Send the responses of an HTTP/2 connection in the order its client asks
-    /// for (RFC 9218): see `h2_server.Options.priorities`.
+    /// for (RFC 9218): see `h2_server.Options.priorities`. A response waits for
+    /// the more urgent ones for as long as those move, without a clock of its own.
     h2_priorities: bool = false,
     /// Run HTTP/2 handlers on a caller-supplied bounded worker pool instead
     /// of on the connection's own task (only meaningful with `enable_h2c`,

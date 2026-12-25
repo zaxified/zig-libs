@@ -18,6 +18,7 @@
 //! key's halves agree, and the key belongs to the leaf.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const delegated = @import("delegated.zig");
 const keycodec = @import("keycodec");
 const rsa = @import("rsa");
@@ -413,8 +414,14 @@ test "every key form openssl writes loads and matches its certificate" {
 }
 
 test "the key and the leaf must belong together" {
-    // Every certificate against every other kind's key.
-    for (key_vectors.cases) |c| for (key_vectors.cases) |k| {
+    // Every certificate against every other kind's key; a Debug run takes
+    // two keys for each certificate (every key is still tried against two certificates),
+    // optimized builds or `TLSSERVER_FUZZ` the whole square.
+    const long = testkit.longForm("TLSSERVER_FUZZ");
+    const n = key_vectors.cases.len;
+    for (key_vectors.cases, 0..) |c, i| for (key_vectors.cases, 0..) |k, j| {
+        const step = (j + n - i) % n;
+        if (!long and step != 1 and step != n / 2) continue;
         if (std.mem.eql(u8, c.cert_pem, k.cert_pem)) continue;
         var pair: CertKeyPair = undefined;
         errdefer std.debug.print("cert {s} key {s}\n", .{ c.name, k.name });

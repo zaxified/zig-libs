@@ -1493,7 +1493,9 @@ const Renderer = struct {
             if (input == .string) try self.chargeBytes(input.string.bytes.len);
             return;
         };
-        try self.chargeDeep(input, false);
+        // These two match the items against each other.
+        const compares = std.mem.eql(u8, name, "unique") or std.mem.eql(u8, name, "groupby");
+        try self.chargeDeep(input, compares);
         try self.chargeArgs(args, true);
     }
 

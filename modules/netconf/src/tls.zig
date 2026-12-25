@@ -34,6 +34,11 @@ const TransportError = client.TransportError;
 /// Owns nothing. Not thread-safe, like the session under it: to stop a read
 /// blocked in another thread, shut the socket down; the read then fails.
 ///
+/// There is no bounded wait here: `read` blocks until the peer sends, so
+/// `Options.max_idle_reads` never applies. Against a peer that stalls, run
+/// `hello` and each call under `deadline.run` with `net_reader` and
+/// `net_writer` set, or shut the socket down.
+///
 /// The end of the stream is `error.EndOfStream` only after the peer's
 /// close_notify. A TCP connection that ends without one is `error.ReadFailed`
 /// (with `tlsclient`, `read_err` says `TlsConnectionTruncated`).
