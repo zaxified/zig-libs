@@ -215,6 +215,38 @@ pub const Spec = struct {
     /// caller to report to: the program is then not started. `0` and numbers
     /// above 64 are `error.Unexpected`, before anything is spawned.
     parent_death_signal: ?u8 = null,
+    /// Set no-new-privs on the child before it execs (`PR_SET_NO_NEW_PRIVS`):
+    /// no `execve` from then on gains privileges by setuid, setgid or file
+    /// capabilities. Cannot be undone, and its children inherit it.
+    ///
+    /// This and `landlock_ruleset_fd` are Linux x86-64/aarch64 only, like
+    /// `setsid`: on the `std.process.spawn` path `error.OperationUnsupported`.
+    no_new_privs: bool = false,
+    /// Confine the child with a Landlock ruleset the caller built (the `fd` of
+    /// `sandbox.Ruleset`, or of `landlock_create_ruleset`): the child calls
+    /// `landlock_restrict_self` on it just before `execve`, after its cwd,
+    /// descriptors and user are set up. The parent is not restricted. The
+    /// descriptor stays the caller's (one ruleset serves many spawns) and is
+    /// not passed to the program unless it is listed in `pass_fds`, whether or
+    /// not it has `FD_CLOEXEC`.
+    ///
+    /// Without `CAP_SYS_ADMIN` the kernel wants `no_new_privs`; without either
+    /// the spawn is `error.PermissionDenied`: nothing is set unasked. What the
+    /// ruleset handles and does not grant, the program cannot do, its own
+    /// start included: no execute right on the program, on its interpreter or
+    /// on the dynamic loader is `error.AccessDenied` from the spawn; a library
+    /// or file it cannot open after that is the program's own failure, in its
+    /// exit status and stderr. Under `rlimit` the program that starts is
+    /// `/bin/sh`, so the ruleset must let that run too.
+    ///
+    /// No Landlock in the kernel: `error.OperationUnsupported`; 16 rulesets
+    /// already stacked: `error.ResourceLimitReached`; a descriptor that is not
+    /// a ruleset, or flags the kernel does not know: `error.Unexpected`.
+    landlock_ruleset_fd: ?std.posix.fd_t = null,
+    /// `LANDLOCK_RESTRICT_SELF_*` flags for that call
+    /// (`@bitCast(sandbox.Ruleset.RestrictFlags{ ... })`). Non-zero without a
+    /// ruleset is `error.Unexpected`.
+    landlock_restrict_flags: u32 = 0,
     /// Parent descriptors the child keeps open across `exec` under the SAME
     /// descriptor number (Python's `pass_fds`). Implemented by std's
     /// `SpawnOptions.inherit_files`, which clears `FD_CLOEXEC` on the fd in
@@ -1017,7 +1049,8 @@ fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child
 
 /// Whether `spec` asks for something only `vfork_spawn` can do.
 fn needsOwnSpawner(spec: Spec) bool {
-    return spec.setsid or spec.umask != null or spec.parent_death_signal != null;
+    return spec.setsid or spec.umask != null or spec.parent_death_signal != null or
+        spec.no_new_privs or spec.landlock_ruleset_fd != null or spec.landlock_restrict_flags != 0;
 }
 
 /// Whether the child leads a process group of its own.
@@ -1088,6 +1121,9 @@ fn spawnVfork(
         .setsid = spec.setsid,
         .umask = spec.umask,
         .parent_death_signal = spec.parent_death_signal,
+        .no_new_privs = spec.no_new_privs,
+        .landlock_ruleset_fd = spec.landlock_ruleset_fd,
+        .landlock_restrict_flags = spec.landlock_restrict_flags,
     });
     pidfds.add(pid, pidfd);
     return .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
@@ -4649,12 +4685,195 @@ test "Spec: what std's spawner cannot do is an error there, never ignored" {
         .{ .argv = argv, .setsid = true },
         .{ .argv = argv, .umask = 0o077 },
         .{ .argv = argv, .parent_death_signal = 9 },
+        .{ .argv = argv, .no_new_privs = true },
+        .{ .argv = argv, .landlock_ruleset_fd = 0 },
+        .{ .argv = argv, .landlock_restrict_flags = 1 },
     }) |spec| {
         try testing.expectError(error.OperationUnsupported, run(testing.allocator, io, spec, ""));
     }
     var plain = try run(testing.allocator, io, .{ .argv = argv }, "");
     defer plain.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 0), plain.term.exited);
+}
+
+// ── no_new_privs and Landlock ───────────────────────────────────────────────
+
+// The ruleset is built with raw system calls (linux/landlock.h): execute is
+// bit 0, read_file bit 2, read_dir bit 3, a path rule is type 1.
+const ll_exec_read: u64 = 1 << 0 | 1 << 2 | 1 << 3;
+
+const LlPathBeneath = extern struct {
+    allowed_access: u64 align(1),
+    parent_fd: i32 align(1),
+};
+
+/// A ruleset handling execute and reading, granting both beneath `allow`;
+/// null when the kernel has no Landlock.
+fn llRuleset(allow: []const [*:0]const u8) !?std.posix.fd_t {
+    const linux = std.os.linux;
+    const handled: u64 = ll_exec_read;
+    const rc = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOSYS, .OPNOTSUPP => return null,
+        else => return error.RulesetFailed,
+    }
+    const fd: std.posix.fd_t = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    for (allow) |path| {
+        const dir = linux.open(path, .{ .PATH = true, .CLOEXEC = true }, 0);
+        // A system without one of the usual trees (/lib64) simply lacks it.
+        if (linux.errno(dir) == .NOENT) continue;
+        if (linux.errno(dir) != .SUCCESS) return error.RulesetFailed;
+        defer _ = linux.close(@intCast(dir));
+        const rule: LlPathBeneath = .{ .allowed_access = ll_exec_read, .parent_fd = @intCast(dir) };
+        var added = linux.syscall4(.landlock_add_rule, rc, 1, @intFromPtr(&rule), 0);
+        // A rule on a file may not carry the directory right (EINVAL).
+        if (linux.errno(added) == .INVAL) {
+            const file_rule: LlPathBeneath = .{ .allowed_access = 1 << 0 | 1 << 2, .parent_fd = @intCast(dir) };
+            added = linux.syscall4(.landlock_add_rule, rc, 1, @intFromPtr(&file_rule), 0);
+        }
+        if (linux.errno(added) != .SUCCESS) return error.RulesetFailed;
+    }
+    return fd;
+}
+
+const ll_system = [_][*:0]const u8{ "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache" };
+
+fn procStatusNoNewPrivs(spec: Spec) !u8 {
+    var out = try run(testing.allocator, testing.io, spec, "");
+    defer out.deinit(testing.allocator);
+    const at = std.mem.find(u8, out.stdout, "NoNewPrivs:") orelse return error.TestUnexpectedResult;
+    return std.mem.trim(u8, out.stdout[at + "NoNewPrivs:".len ..], " \t\n")[0];
+}
+
+test "Spec.no_new_privs: the child has it, the parent does not get it" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const before = linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0);
+    const argv: []const []const u8 = &.{ "grep", "NoNewPrivs", "/proc/self/status" };
+    try testing.expectEqual(@as(u8, '1'), try procStatusNoNewPrivs(.{ .argv = argv, .no_new_privs = true }));
+    if (before == 0) try testing.expectEqual(@as(u8, '0'), try procStatusNoNewPrivs(.{ .argv = argv }));
+    try testing.expectEqual(before, linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0));
+}
+
+test "Spec.landlock_ruleset_fd: the child reads the granted directory and no other; the parent is not confined" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "yes");
+    try tmp.dir.createDirPath(io, "no");
+    try tmp.dir.writeFile(io, .{ .sub_path = "yes/f", .data = "granted\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "no/f", .data = "secret\n" });
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base = pb[0..try tmp.dir.realPath(io, &pb)];
+    var yes_buf: [std.Io.Dir.max_path_bytes + 8]u8 = undefined;
+    const yes = try std.mem.printSentinel(&yes_buf, "{s}/yes", .{base}, 0);
+    const rs = try llRuleset(&(ll_system ++ .{yes.ptr})) orelse return error.SkipZigTest;
+    defer _ = linux.close(rs);
+    const argv: []const []const u8 = &.{ "sh", "-c", "cat yes/f; cat no/f" };
+
+    var out = try run(testing.allocator, io, .{ .argv = argv, .cwd = base, .no_new_privs = true, .landlock_ruleset_fd = rs }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("granted\n", out.stdout);
+    try testing.expect(out.term.exited != 0);
+    try testing.expect(std.mem.find(u8, out.stderr, "Permission denied") != null);
+
+    var free = try run(testing.allocator, io, .{ .argv = argv, .cwd = base }, "");
+    defer free.deinit(testing.allocator);
+    try testing.expectEqualStrings("granted\nsecret\n", free.stdout);
+    var f = try tmp.dir.openFile(io, "no/f", .{});
+    f.close(io);
+
+    // The kernel refuses the restriction without no_new_privs or CAP_SYS_ADMIN.
+    if (linux.geteuid() != 0 and linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0) == 0) {
+        try testing.expectError(error.PermissionDenied, run(testing.allocator, io, .{ .argv = &.{"true"}, .landlock_ruleset_fd = rs }, ""));
+    }
+}
+
+test "Spec.landlock_ruleset_fd: a program the ruleset does not let execute is AccessDenied from the spawn" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const rs = try llRuleset(&.{}) orelse return error.SkipZigTest;
+    defer _ = std.os.linux.close(rs);
+    for ([_][]const u8{ "true", "/bin/true" }) |prog| {
+        try testing.expectError(error.AccessDenied, run(testing.allocator, testing.io, .{ .argv = &.{prog}, .no_new_privs = true, .landlock_ruleset_fd = rs }, ""));
+    }
+}
+
+/// Whether the child has descriptor `fd` open (`test` only stats it).
+fn childHasFd(spec: Spec, fd: std.posix.fd_t) !bool {
+    var buf: [64]u8 = undefined;
+    const script = try std.mem.print(&buf, "test -e /proc/self/fd/{d}", .{fd});
+    var s = spec;
+    s.argv = &.{ "sh", "-c", script };
+    var out = try run(testing.allocator, testing.io, s, "");
+    defer out.deinit(testing.allocator);
+    return out.term.exited == 0;
+}
+
+test "Spec.landlock_ruleset_fd: the descriptor reaches the program only when pass_fds lists it" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const rs = try llRuleset(&ll_system) orelse return error.SkipZigTest;
+    defer _ = linux.close(rs);
+    // A copy without FD_CLOEXEC, as a caller might hand in.
+    const rc = linux.fcntl(rs, linux.F.DUPFD, 100);
+    try testing.expectEqual(std.posix.E.SUCCESS, linux.errno(rc));
+    const open_fd: std.posix.fd_t = @intCast(rc);
+    defer _ = linux.close(open_fd);
+    const base: Spec = .{ .argv = &.{}, .no_new_privs = true, .landlock_ruleset_fd = open_fd };
+
+    try testing.expect(try childHasFd(.{ .argv = &.{} }, open_fd)); // the control
+    try testing.expect(!try childHasFd(base, open_fd));
+    var listed = base;
+    listed.pass_fds = &.{.{ .handle = open_fd, .flags = .{ .nonblocking = false } }};
+    try testing.expect(try childHasFd(listed, open_fd));
+    // The parent's descriptor is as it was.
+    try testing.expectEqual(@as(usize, 0), linux.fcntl(open_fd, linux.F.GETFD, 0));
+}
+
+test "Spec.landlock_ruleset_fd: a ruleset sitting on a stdio number still applies" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const rs = try llRuleset(&.{}) orelse return error.SkipZigTest;
+    defer _ = linux.close(rs);
+    const saved = linux.fcntl(0, linux.F.DUPFD_CLOEXEC, 3);
+    if (linux.errno(saved) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        _ = linux.dup2(@intCast(saved), 0);
+        _ = linux.close(@intCast(saved));
+    }
+    try testing.expectEqual(std.posix.E.SUCCESS, linux.errno(linux.dup2(rs, 0)));
+    // stdin `.ignore` puts /dev/null on fd 0 before the restriction: the
+    // ruleset in use must be another descriptor. It grants nothing.
+    try testing.expectError(error.AccessDenied, run(testing.allocator, testing.io, .{ .argv = &.{"true"}, .no_new_privs = true, .landlock_ruleset_fd = 0 }, ""));
+    // And inherited as stdin it is not handed on.
+    const all = try llRuleset(&ll_system) orelse return error.SkipZigTest;
+    defer _ = linux.close(all);
+    try testing.expectEqual(std.posix.E.SUCCESS, linux.errno(linux.dup2(all, 0)));
+    try testing.expect(!try childHasFd(.{ .argv = &.{}, .stdin = .inherit, .no_new_privs = true, .landlock_ruleset_fd = 0 }, 0));
+}
+
+test "Spec.landlock_ruleset_fd: what is not a ruleset, and flags, are errors of the spawn" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const rs = try llRuleset(&ll_system) orelse return error.SkipZigTest;
+    defer _ = linux.close(rs);
+    const null_fd = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
+    try testing.expectEqual(std.posix.E.SUCCESS, linux.errno(null_fd));
+    defer _ = linux.close(@intCast(null_fd));
+    const argv: []const []const u8 = &.{"true"};
+    for ([_]Spec{
+        .{ .argv = argv, .no_new_privs = true, .landlock_ruleset_fd = @intCast(null_fd) },
+        .{ .argv = argv, .no_new_privs = true, .landlock_ruleset_fd = -1 },
+        .{ .argv = argv, .no_new_privs = true, .landlock_ruleset_fd = 9999 },
+        .{ .argv = argv, .no_new_privs = true, .landlock_ruleset_fd = rs, .landlock_restrict_flags = 1 << 31 },
+        .{ .argv = argv, .landlock_restrict_flags = 1 },
+    }) |spec| {
+        try testing.expectError(error.Unexpected, run(testing.allocator, testing.io, spec, ""));
+    }
 }
 
 // ── pidfd signalling ────────────────────────────────────────────────────────

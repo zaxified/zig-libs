@@ -186,6 +186,31 @@ no-zombie and stable-fd-count invariants. Deliberate differences carry a
   x86-64/aarch64; on the `std.process.spawn` path they are
   `error.OperationUnsupported`. The parent death signal follows the spawning
   THREAD, not the process.
+- **Confinement.** `Spec.no_new_privs` and `Spec.landlock_ruleset_fd` (with
+  `landlock_restrict_flags`) confine the child only, on the same targets. The
+  ruleset is the caller's, for example from the `sandbox` module. This child may
+  read one directory, besides what it needs to start:
+
+  ```zig
+  const sandbox = @import("sandbox");
+  var rs = try sandbox.Ruleset.init(); // every filesystem right is denied
+  defer rs.deinit();
+  const run_it = sandbox.Ruleset.access.execute | sandbox.Ruleset.access.read_only;
+  try rs.allowPath("/usr", run_it); // the program, its loader and libraries
+  try rs.allowPath("/etc/ld.so.cache", sandbox.Ruleset.access.read_file);
+  try rs.allowPath("/srv/data", sandbox.Ruleset.access.read_only);
+
+  var out = try procrun.run(gpa, io, .{
+      .argv = &.{ "/usr/bin/cat", "/srv/data/report.txt" },
+      .no_new_privs = true,
+      .landlock_ruleset_fd = rs.fd,
+  }, "");
+  defer out.deinit(gpa);
+  ```
+
+  Without the execute right on the program or its loader the spawn is
+  `error.AccessDenied`; a library it may not read is the program's own failure.
+  Check `rs.handled` on an old kernel: a right it does not list is not enforced.
 - **Results.** `Output.core_dumped` and `Output.rusage` come from
   `run`/`runTimeout`; `waitTolerantExit` is `waitTolerant` returning them.
   `Output.timed_out` and `Output.grace_expired` report a deadline and an

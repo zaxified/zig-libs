@@ -80,6 +80,13 @@ pub const Options = struct {
     /// The pid the child must still see as its parent when it has set
     /// `parent_death_signal`; null = the calling process. For tests only.
     expected_parent: ?posix.pid_t = null,
+    /// `prctl(PR_SET_NO_NEW_PRIVS)` in the child.
+    no_new_privs: bool = false,
+    /// `landlock_restrict_self` in the child on this ruleset (the caller's
+    /// descriptor, which the child does not pass on unless it is in `pass_fds`).
+    landlock_ruleset_fd: ?posix.fd_t = null,
+    /// Its flags; non-zero without a ruleset is `error.Unexpected`.
+    landlock_restrict_flags: u32 = 0,
     /// Where to store a pidfd for the child (`CLONE_PIDFD`, Linux 5.2): taken
     /// atomically with the clone, so it names this very process and no other
     /// whatever happens to the pid. Set to -1 when the kernel has none; the
@@ -107,6 +114,7 @@ const ChildErr = enum(u32) {
     sym_link_loop,
     bad_path_name,
     resource_limit,
+    operation_unsupported,
     invalid_user_id,
     invalid_process_group_id,
     process_already_exec,
@@ -130,6 +138,7 @@ const ChildErr = enum(u32) {
             .sym_link_loop => error.SymLinkLoop,
             .bad_path_name => error.BadPathName,
             .resource_limit => error.ResourceLimitReached,
+            .operation_unsupported => error.OperationUnsupported,
             .invalid_user_id => error.InvalidUserId,
             .invalid_process_group_id => error.InvalidProcessGroupId,
             .process_already_exec => error.ProcessAlreadyExec,
@@ -161,6 +170,13 @@ const ChildArgs = struct {
     parent_death_signal: ?u8,
     /// Read by the parent before the clone.
     parent_pid: posix.pid_t,
+    no_new_privs: bool,
+    /// The parent's copy of the ruleset descriptor (CLOEXEC, above every
+    /// number the steps before it touch); -1 = none.
+    ruleset_fd: posix.fd_t,
+    /// The caller's descriptor, to be closed on exec; -1 = leave it.
+    ruleset_cloexec: posix.fd_t,
+    restrict_flags: u32,
 };
 
 /// The kernel's `struct sigaction` for rt_sigaction on x86_64 and aarch64
@@ -188,6 +204,7 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
     if (opts.parent_death_signal) |s| {
         if (s == 0 or s >= linux.NSIG) return error.Unexpected;
     }
+    if (opts.landlock_ruleset_fd == null and opts.landlock_restrict_flags != 0) return error.Unexpected;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -245,6 +262,10 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
         .umask = opts.umask,
         .parent_death_signal = opts.parent_death_signal,
         .parent_pid = opts.expected_parent orelse linux.getpid(),
+        .no_new_privs = opts.no_new_privs,
+        .ruleset_fd = -1,
+        .ruleset_cloexec = -1,
+        .restrict_flags = opts.landlock_restrict_flags,
     };
     for ([_]Stdio{ opts.stdin, opts.stdout, opts.stderr }, 0..) |s, i| switch (s) {
         .inherit => {},
@@ -258,6 +279,25 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
             } else args.stdio_src[i] = fd;
         },
     };
+
+    // The child gets its own copy of the ruleset descriptor, above the stdio
+    // targets and above every `pass_fds` number, so no step before the
+    // restriction can put something else there.
+    defer if (args.ruleset_fd >= 0) closeFd(args.ruleset_fd);
+    if (opts.landlock_ruleset_fd) |fd| {
+        var min: posix.fd_t = 3;
+        var listed = false;
+        for (opts.pass_fds) |p| {
+            min = @max(min, p +| 1);
+            if (p == fd) listed = true;
+        }
+        args.ruleset_fd = try dupCloexecAbove(fd, min);
+        // The caller's own descriptor must not reach the program unasked. One
+        // of 0..2 that a stdio setting replaces or closes is not ours to mark.
+        const replaced = fd < 3 and fd >= 0 and
+            (args.stdio_close[@intCast(fd)] or args.stdio_src[@intCast(fd)] >= 0);
+        if (!listed and !replaced) args.ruleset_cloexec = fd;
+    }
 
     // The error pipe; its write end must not be one of 0..2 either.
     var ep: [2]posix.fd_t = undefined;
@@ -463,6 +503,29 @@ fn childMain(arg: usize) callconv(.c) u8 {
         if (ppid != a.parent_pid and ppid != 0) bail(a, .unexpected);
     }
 
+    // no_new_privs first: without it (or CAP_SYS_ADMIN) the kernel refuses
+    // the restriction. Both after the credential changes, which need the
+    // privileges these take away, and after every step the ruleset could deny.
+    if (a.no_new_privs) {
+        const set = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+        if (linux.errno(set) != .SUCCESS) bail(a, .unexpected);
+    }
+    if (a.ruleset_fd >= 0) {
+        if (a.ruleset_cloexec >= 0 and
+            linux.errno(linux.fcntl(a.ruleset_cloexec, linux.F.SETFD, linux.FD_CLOEXEC)) != .SUCCESS)
+        {
+            bail(a, .unexpected);
+        }
+        const rc = linux.syscall2(.landlock_restrict_self, @as(u32, @bitCast(a.ruleset_fd)), a.restrict_flags);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .PERM => bail(a, .permission_denied),
+            .NOSYS, .OPNOTSUPP => bail(a, .operation_unsupported),
+            .@"2BIG" => bail(a, .resource_limit),
+            else => bail(a, .unexpected),
+        }
+    }
+
     // The exec'd program starts with an empty mask unless the caller asked to
     // pass the spawning thread's mask on (a blocked SIGTERM would otherwise
     // stay pending in the child and only SIGKILL could stop it).
@@ -568,6 +631,7 @@ test "ChildErr.toError: every code reaches the error of its own name" {
     try testing.expectError(error.InvalidUserId, @as(Error!void, ChildErr.invalid_user_id.toError()));
     try testing.expectError(error.InvalidProcessGroupId, @as(Error!void, ChildErr.invalid_process_group_id.toError()));
     try testing.expectError(error.ProcessAlreadyExec, @as(Error!void, ChildErr.process_already_exec.toError()));
+    try testing.expectError(error.OperationUnsupported, @as(Error!void, ChildErr.operation_unsupported.toError()));
     try testing.expectError(error.Unexpected, @as(Error!void, ChildErr.unexpected.toError()));
 }
 
