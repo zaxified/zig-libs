@@ -10300,6 +10300,56 @@ test "WebSocket over h2: a handler that fails cancels its stream, a client that 
     try testing.expectEqual(null, peer.goaway);
 }
 
+test "WebSocket over h2: an upgrade that fails leaves the response as it was" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const H = struct {
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.setHeaderStatic("X-Upper", "1");
+            // No room for that name in lower case.
+            const v: [Server.header_copy_bytes]u8 = @splat('v');
+            var n = v.len;
+            while (true) : (n -= 1) if (rw.setHeader("x", v[0..n])) |_| break else |_| {};
+            try testing.expectError(error.WriteFailed, rw.upgrade("websocket"));
+            try testing.expect(!rw.headSent() and rw.status == 200);
+            try rw.flush();
+            try testing.expectError(error.WriteFailed, rw.upgrade("websocket"));
+            if (std.mem.eql(u8, req.path, "/fails")) return error.Boom;
+            if (std.mem.eql(u8, req.path, "/head")) return rw.commitHead() catch {};
+            if (std.mem.eql(u8, req.path, "/other")) {
+                try rw.reset();
+                return rw.writeError(403, "no");
+            }
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    var ids: [4]u31 = undefined;
+    for (&ids, [_][]const u8{ "/fails", "/head", "/", "/other" }) |*id, path|
+        id.* = try peer.conn.startStream(&peer.wire, &extendedConnect(path, "websocket"), false);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var sr: StagedReader = .init(threaded.io(), &.{
+        .{ .bytes = peer.wire.items },
+        .{ .counter = &fw.data_bytes, .at_least = 3 * "Internal Server Error\n".len + "no".len, .bytes = "" },
+    }, &rbuf);
+    var pd = try PoolDispatcher.init(gpa, threaded.io(), 4, 8);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = H.handler, .websocket = true, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try peer.feed(fw.buf.items);
+    for (ids[0..3]) |id| {
+        try testing.expectEqual(@as(u16, 500), peer.resp(id).status);
+        try testing.expectEqual(null, peer.resp(id).header("x"));
+    }
+    try testing.expectEqual(@as(u16, 403), peer.resp(ids[3]).status);
+    try testing.expectEqual(null, peer.goaway);
+}
+
 test "WebSocket over h2: a peer that is quiet is asked, one that does not answer is closed; without a WebSocket nobody is asked" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});

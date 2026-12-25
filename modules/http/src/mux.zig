@@ -2305,7 +2305,7 @@ pub fn Mux(comptime Session: type) type {
             /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
             /// text is produced or parsed anywhere on the way.
             fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .cut = sinkCut };
+                return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone, .interim = sinkInterim, .commit = sinkCommit, .tunnel = sinkTunnel, .undo = sinkUndo, .cut = sinkCut };
             }
 
             fn sinkCommit(ctx: *anyopaque) void {
@@ -2318,6 +2318,12 @@ pub fn Mux(comptime Session: type) type {
                 const f: *Framer = @ptrCast(@alignCast(ctx));
                 std.debug.assert(f.asks_tunnel);
                 f.tunnel = true;
+            }
+
+            fn sinkUndo(ctx: *anyopaque) void {
+                const f: *Framer = @ptrCast(@alignCast(ctx));
+                f.fields.shrinkRetainingCapacity(1); // `:status`
+                f.tunnel = false;
             }
 
             fn sinkCut(ctx: *anyopaque) void {
@@ -2432,8 +2438,7 @@ pub fn Mux(comptime Session: type) type {
                 // Without a body octet so far. A mere flush has no head to send then:
                 // nothing is lost if the response turns into an error yet.
                 if ((f.tunnel or f.committed) and !f.headers_sent) {
-                    if (f.dead) return error.WriteFailed;
-                    std.debug.assert(f.head_done);
+                    if (f.dead or !f.head_done) return error.WriteFailed;
                     try f.sendHead(false);
                     if (f.tunnel) {
                         f.s.gate.lock();
@@ -2697,6 +2702,7 @@ pub fn Mux(comptime Session: type) type {
                     }
                     return respondError(f.s, f.id, 500);
                 }
+                if (!f.head_done) return respondError(f.s, f.id, 500);
                 const has_trailers = f.trailers.items.len != 0;
                 var ended = false;
                 if (!f.headers_sent) {

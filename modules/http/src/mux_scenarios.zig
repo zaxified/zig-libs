@@ -292,6 +292,23 @@ pub const handlers = struct {
         rw.detach();
     }
 
+    /// Ends the response by itself; what it writes behind that is not taken.
+    pub fn writesOn(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.writeAll("x");
+        if (std.mem.eql(u8, req.path, "/pieces")) try rw.flush();
+        try rw.end();
+        try rw.end();
+        rw.writeAll("more") catch {};
+        try testing.expectError(error.WriteFailed, rw.flush());
+    }
+
+    /// Goes on as if its own `end` had worked.
+    pub fn endsShort(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.setHeader("Content-Length", "9");
+        try rw.writeAll("x");
+        rw.end() catch {};
+    }
+
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.commitHead();
         _ = try req.reader().streamRemaining(rw.writer());
@@ -436,6 +453,9 @@ pub const scenarios = [_]Scenario{
     .{ .name = "HEAD, left open before its head", .fields = head("HEAD", "/?open", &.{}), .handler = handlers.leavesUnbegun, .want = ":status=200 x-name=v | end" },
     .{ .name = "compressed, left open", .fields = get("/?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding content-encoding=gzip | \x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03JI,I\xb4R0\xe4\xe2\x02\x08 \x80\x00\x03\x00\xce\xcdxT\x09\x00\x00\x00 | end" },
     .{ .name = "left open before it could be compressed", .fields = get("/early?open", &.{gzip_too}), .handler = handlers.events, .set = set.compress, .want = ":status=200 content-type=text/event-stream vary=Accept-Encoding | data: 1\n\n | end", .h1 = .none },
+    .{ .name = "octets behind the end", .fields = get("/", &.{}), .handler = handlers.writesOn, .want = ":status=200 content-length=1 | x | end" },
+    .{ .name = "octets behind the end of one in pieces", .fields = get("/pieces", &.{}), .handler = handlers.writesOn, .want = ":status=200 | x | end" },
+    .{ .name = "an end that failed", .fields = get("/", &.{}), .handler = handlers.endsShort, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
     .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
     .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
     .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },

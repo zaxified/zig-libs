@@ -4346,6 +4346,8 @@ pub const ResponseWriter = struct {
     body_tap: ?*const BodyTap = null,
 
     ended: bool = false,
+    /// `end` is through: the message is whole, and takes nothing more.
+    complete: bool = false,
     failed: bool = false,
     /// A head with a 1xx status was asked for (`refuseStatus`): this response
     /// stays failed, whatever status the handler sets afterwards.
@@ -5323,8 +5325,10 @@ pub const ResponseWriter = struct {
     /// `error.Unsupported` where neither can be right: another request over
     /// HTTP/2 or HTTP/3 (RFC 9113 §8.6 removed Upgrade), HTTP/1.0 (no 1xx), a HEAD request, and a
     /// request that carries a body — whose unread bytes would otherwise sit
-    /// in front of the new protocol's first byte. The writer is untouched
-    /// then, so the handler can still answer normally (e.g. 400).
+    /// in front of the new protocol's first byte.
+    ///
+    /// While `headSent` is false after an error, the response is as it was
+    /// before the call, so the handler can still answer normally (e.g. 400).
     pub fn upgrade(rw: *ResponseWriter, protocol: []const u8) UpgradeError!void {
         if (rw.sent_head) return error.HeadersSent;
         if (!rw.upgradable or rw.http1_0 or rw.head_request) return error.Unsupported;
@@ -5334,11 +5338,18 @@ pub const ResponseWriter = struct {
         const name = protocol[0 .. slash orelse protocol.len];
         if (!h1.isToken(name)) return error.InvalidHeader;
         if (slash) |i| if (!h1.isToken(protocol[i + 1 ..])) return error.InvalidHeader;
+        if (rw.refused_status) return error.WriteFailed;
         if (open_tunnel == null) {
+            const len = rw.headers_len;
+            const used = rw.header_buf_len;
+            errdefer {
+                rw.headers_len = len;
+                rw.header_buf_len = used;
+            }
             try rw.putHeader("Connection", "Upgrade");
             try rw.putHeader("Upgrade", protocol);
         }
-        if (rw.refused_status) return error.WriteFailed;
+        const before = .{ rw.status, rw.close_connection, rw.serving };
         if (open_tunnel) |open| open(rw.field_sink.?.ctx);
         rw.status = if (open_tunnel == null) 101 else 200;
         // A 101 ends the HTTP exchange; `Connection: close` would contradict
@@ -5346,7 +5357,14 @@ pub const ResponseWriter = struct {
         rw.close_connection = false;
         rw.serving = null;
         rw.body = .discard;
-        try rw.emitHead(.none);
+        rw.emitHead(.none) catch |err| {
+            // As text, a part of the 101 may be with the client.
+            if (open_tunnel == null) rw.failed = true else {
+                rw.status, rw.close_connection, rw.serving = before;
+                rw.body = .buffering;
+            }
+            return err;
+        };
         rw.ended = true;
         rw.detached = true;
         rw.handed_over = true;
@@ -5394,13 +5412,19 @@ pub const ResponseWriter = struct {
     /// the whole body fit the buffer, otherwise terminates the chunked
     /// stream / validates the declared length. Idempotent; the serving loop
     /// calls it after the handler, so handlers may omit it. Does not flush
-    /// `out`.
+    /// `out`. What is written behind it fails, or goes nowhere if there is no
+    /// body.
     pub fn end(rw: *ResponseWriter) Writer.Error!void {
         // Before `ended`: a handler that swallows this error and returns must
         // not leave the serving loop with a response that looks finished.
         if (rw.statusRefused()) return rw.refuseStatus();
-        if (rw.ended) return;
+        if (rw.ended) {
+            if (rw.failed) return error.WriteFailed;
+            return;
+        }
         rw.ended = true;
+        errdefer rw.failed = true;
+        defer rw.complete = true;
         // Trailers with no trailer section to put them in. `declareTrailer`
         // and `setTrailer` reject every framing that cannot carry one, so
         // the only way to get here is to declare trailers and *then* make
@@ -5543,6 +5567,7 @@ pub const ResponseWriter = struct {
         rw.trailer_decl_len = 0;
         rw.trailers_len = 0;
         rw.ended = false;
+        rw.complete = false;
         rw.failed = false;
         rw.refused_status = false;
         rw.content_encoding = null;
@@ -5751,6 +5776,9 @@ pub const ResponseWriter = struct {
         /// `ResponseWriter.out` is the tunnel's one direction behind it. Null:
         /// this request cannot become one.
         tunnel: ?*const fn (ctx: *anyopaque) void = null,
+        /// The head that began with the last `put`s is not coming: forget them,
+        /// and what `tunnel` said. Another may follow. Null: it fails for good.
+        undo: ?*const fn (ctx: *anyopaque) void = null,
         /// `Upgraded.shutdown` of that tunnel, from any task. Null: it does nothing.
         cut: ?*const fn (ctx: *anyopaque) void = null,
 
@@ -5781,7 +5809,14 @@ pub const ResponseWriter = struct {
     /// order), then auto Date/Server, Vary/Content-Encoding (compression),
     /// Connection, framing.
     fn emitHead(rw: *ResponseWriter, framing: Framing) Writer.Error!void {
-        if (rw.field_sink) |sink| return rw.writeHeadToSink(sink, framing);
+        if (rw.field_sink) |sink| {
+            const used = rw.header_buf_len;
+            return rw.writeHeadToSink(sink, framing) catch |err| {
+                rw.header_buf_len = used;
+                if (sink.undo) |f| f(sink.ctx);
+                return err;
+            };
+        }
         const out = rw.out;
         try out.print("HTTP/1.1 {d} {s}\r\n", .{ rw.status, reasonPhrase(rw.status) });
 
@@ -5988,6 +6023,7 @@ pub const ResponseWriter = struct {
 
     fn drainFn(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const rw: *ResponseWriter = @alignCast(@fieldParentPtr("interface", w));
+        if (rw.complete and rw.body != .discard) return error.WriteFailed;
         if (rw.body == .buffering) try rw.beginStreaming();
         if (rw.body_tap) |t| tapDrain(t, w.buffered(), data, splat);
         return drainSink(rw, w, data, splat) catch |err| {
@@ -12684,6 +12720,25 @@ test "upgrade: refused where a 101 cannot be right, and the handler still answer
         try testing.expect(std.mem.find(u8, got, "101") == null);
         try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 Bad Request\r\n"));
     }
+}
+
+test "upgrade: one that fails leaves the response as it was" {
+    const T = struct {
+        fn handler(_: *Request, rw: *ResponseWriter) anyerror!void {
+            for (1..max_response_headers) |_| try rw.addHeader("X-A", "1");
+            // Room for `Connection`, not for `Upgrade`.
+            try testing.expectError(error.TooManyHeaders, rw.upgrade("foo"));
+            try rw.setHeader("X-B", "2");
+            rw.setStatus(400);
+            try rw.writeAll("no");
+        }
+    };
+    var out_buf: [1024]u8 = undefined;
+    const got = maServe(T.handler, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", &out_buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 Bad Request\r\n"));
+    try testing.expect(std.mem.find(u8, got, "X-B: 2\r\n") != null);
+    try testing.expect(std.mem.find(u8, got, "Connection") == null);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nno"));
 }
 
 test "upgrade: a malformed protocol and a head already sent are refused" {

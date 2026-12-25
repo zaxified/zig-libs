@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (server): `ResponseWriter.upgrade` that fails leaves the response as it was**, as documented, so a handler can
+  still answer. Over HTTP/1.1, in every release that has it, `Connection: Upgrade` stayed on the next answer when there was no room for
+  `Upgrade`. Over HTTP/2 and HTTP/3 (new since the last release) the fields stayed with the framer and the body was thrown away; a `flush`
+  behind it ran into an assertion, and a handler that went on answered with an empty `:status`. ADDED: `FieldSink.undo`.
+- **2026-12-25** — **Fix (server): what a handler writes behind its own `ResponseWriter.end` fails with `error.WriteFailed`.** It ran into
+  an assertion, or, over HTTP/1.1 and in a build without them or behind a chunked body, went on the wire as octets of the next response.
+  And a handler that swallows an error of its own `end` gets the 500 it was meant to be; over HTTP/2 it was a head without a status.
+  In every release so far.
 - **2026-12-25** — **BEHAVIOURAL (fix, server): a compressed response ends although its handler calls `ResponseWriter.detach`.** It stayed
   open, and what was pushed went as plain octets behind the gzip ones, which no client can read; in every release since tag `2026-09-02`
   where `Options.compression` is on and the client takes the coding (`text/event-stream` is among the default types). Call `detach`
