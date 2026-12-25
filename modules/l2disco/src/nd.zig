@@ -61,6 +61,10 @@ pub const RouterAdvertisement = struct {
     other: bool,
     /// Default router preference (RFC 4191): 0 medium, 1 high, 3 low.
     preference: u2,
+    /// S: the sender is a SNAC (stub network auto-configuring) router
+    /// (RFC 10075, bit 6 of the IANA RA flags registry: 0x02 of the flags
+    /// octet). Its prefixes describe a stub network, not the transit one.
+    snac_router: bool = false,
     router_lifetime_s: u16,
     reachable_ms: u32,
     retrans_ms: u32,
@@ -107,6 +111,7 @@ pub const Message = struct {
                 .managed = icmp[5] & 0x80 != 0,
                 .other = icmp[5] & 0x40 != 0,
                 .preference = @intCast((icmp[5] >> 3) & 0x3),
+                .snac_router = icmp[5] & 0x02 != 0,
                 .router_lifetime_s = std.mem.readInt(u16, icmp[6..8], .big),
                 .reachable_ms = std.mem.readInt(u32, icmp[8..12], .big),
                 .retrans_ms = std.mem.readInt(u32, icmp[12..16], .big),
@@ -319,6 +324,17 @@ const ns_msg = hex("870017b10000000020010db8000000000000000000000005010100112233
 const na_msg = hex("880098d0e000000020010db80000000000000000000000050201020000000001");
 const ra_msg = hex("8600678040c0070800007530000003e8010102000000000105010000000005dc030440c000015180000038400000000020010db8000100000000000000000000190300000000025820010db8000000000000000000000053");
 const rs_msg = hex("85004684000000000101001122334455");
+
+test "RA SNAC Router flag: 0x02 of the flags octet and nothing else" {
+    // IANA counts the flags octet from the top: M O H Prf Prf P S. OpenThread
+    // (BSD) names the same bit `kSnacRouterFlag = 1 << 1`.
+    var msg = ra_msg;
+    for (0..256) |flags| {
+        msg[5] = @intCast(flags);
+        const r = (try Message.parse(&msg)).body.router_advertisement;
+        try testing.expectEqual(flags & 0x02 != 0, r.snac_router);
+    }
+}
 
 test "NS/NA/RA/RS decode to what tcpdump printed, and their checksums verify" {
     // fe80::211:2233:4455:6677 > ff02::1:ff00:5: "[icmp6 sum ok] neighbor
