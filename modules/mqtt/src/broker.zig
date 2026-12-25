@@ -5509,6 +5509,10 @@ pub const TcpServer = struct {
     group: std.Io.Group = .init,
     /// Set while a canceled `serve` ends its connections.
     stopping: std.atomic.Value(bool) = .init(false),
+    /// Connection tasks that have not finished. What `serve` waits on after
+    /// `shutdown`, so that a cancel of that wait reaches `serve` itself
+    /// before it reaches the connections.
+    active: std.atomic.Value(u32) = .init(0),
     /// Set TCP_NODELAY on every accepted connection (Mosquitto's
     /// `set_tcp_nodelay`, default false there too). Without it the kernel's
     /// Nagle holds each small ack behind the previous one's ACK, and a peer
@@ -5590,7 +5594,6 @@ pub const TcpServer = struct {
     /// successful `bind` is a caller error:
     /// `@panic("mqtt: TcpServer.serve before bind")`.
     pub fn serve(s: *TcpServer) !void {
-        defer s.group.await(s.io) catch {};
         s.stopping.store(false, .release);
         // The broker reads no clock; this task is its upkeep against one:
         // offline sessions past their expiry go, 5.0 Wills whose delay ran out
@@ -5598,13 +5601,24 @@ pub const TcpServer = struct {
         var upkeep = try s.io.concurrent(maintain, .{s});
         defer upkeep.cancel(s.io) catch {};
         const listener = &(s.listener orelse @panic("mqtt: TcpServer.serve before bind"));
-        s.acceptUntilShutdown(listener) catch |err| {
+        // The one place that ends the connections, for a cancel of the accept
+        // loop and for one of the drain after `shutdown`.
+        errdefer {
             // Set first: a connection task whose cancel request is used up by
             // a write still leaves before it reads again.
             s.stopping.store(true, .release);
             s.group.cancel(s.io);
-            return err;
-        };
+        }
+        try s.acceptUntilShutdown(listener);
+        upkeep.cancel(s.io) catch {};
+        // Not `group.await` alone: canceled, it cancels the connections itself
+        // and waits for them, with `stopping` still unset.
+        while (true) {
+            const n = s.active.load(.acquire);
+            if (n == 0) break;
+            try s.io.futexWait(u32, &s.active.raw, n);
+        }
+        try s.group.await(s.io);
     }
 
     fn acceptUntilShutdown(s: *TcpServer, listener: *std.Io.net.Server) std.Io.Cancelable!void {
@@ -5623,11 +5637,13 @@ pub const TcpServer = struct {
                 },
             };
             backoff_ms = 10;
-            s.group.concurrent(s.io, connMain, .{ s, stream }) catch {
+            _ = s.active.fetchAdd(1, .acq_rel);
+            s.group.concurrent(s.io, connTask, .{ s, stream }) catch {
                 // A failed spawn must never run the handler inline on this
                 // accept thread — a client that never completes CONNECT
                 // (keep_alive_s == 0 ⇒ waitReadable blocks forever) would then
                 // wedge accept() permanently. Reject the stream and keep going.
+                _ = s.active.fetchSub(1, .acq_rel);
                 stream.close(s.io);
                 continue;
             };
@@ -5642,6 +5658,12 @@ pub const TcpServer = struct {
             _ = s.broker.publishDueWills(now);
             _ = s.broker.publishSys(now); // a no-op while `Config.sys_interval_ms` is 0
         }
+    }
+
+    fn connTask(s: *TcpServer, stream: std.Io.net.Stream) void {
+        // After everything `connMain` defers, so a zero count means closed.
+        defer if (s.active.fetchSub(1, .acq_rel) == 1) s.io.futexWake(u32, &s.active.raw, 1);
+        s.connMain(stream);
     }
 
     fn connMain(s: *TcpServer, stream: std.Io.net.Stream) void {
@@ -6071,6 +6093,109 @@ test "a canceled serve ends its connections and returns Canceled" {
     try testing.expectError(error.Canceled, result);
     // The connection is closed, with nothing more on it.
     try testing.expectError(error.EndOfStream, r.interface.takeByte());
+}
+
+/// `serve` after `shutdown` is waiting for a connection; a cancel then must
+/// end it and be reported. With `blocked`, a connection task is stuck in a
+/// write to a subscriber that does not read.
+fn cancelDrain(blocked: bool) !void {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var srv = TcpServer.init(io, &b);
+    srv.write_timeout_ms = 0; // nothing but the cancel ends a blocked write
+    srv.bind("127.0.0.1", 0) catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer srv.deinit();
+
+    const Peer = struct {
+        fn run(s: *TcpServer) anyerror!void {
+            return s.serve();
+        }
+        fn connect(on: std.Io, s: *TcpServer, id: []const u8) !std.Io.net.Stream {
+            const stream = try s.boundAddress().connect(on, .{ .mode = .stream });
+            errdefer stream.close(on);
+            var buf: [64]u8 = undefined;
+            var w = stream.writer(on, &.{});
+            try w.interface.writeAll(try packet.encodeConnect(&buf, .{ .client_id = id, .keep_alive_s = 0 }));
+            var rbuf: [8]u8 = undefined;
+            var r = stream.reader(on, &rbuf);
+            _ = try r.interface.takeArray(4); // CONNACK
+            return stream;
+        }
+        fn flood(on: std.Io, stream: std.Io.net.Stream, sent: *std.atomic.Value(u32)) void {
+            var buf: [4096]u8 = undefined;
+            const payload: [4000]u8 = @splat('x');
+            const publish = packet.encodePublish(&buf, .{ .topic = "t", .payload = &payload }) catch return;
+            var w = stream.writer(on, &.{});
+            while (true) {
+                w.interface.writeAll(publish) catch return;
+                _ = sent.fetchAdd(1, .monotonic);
+            }
+        }
+        /// So that a serve a cancel does not end fails the test instead of
+        /// hanging it.
+        fn guard(on: std.Io, done: *std.Io.Event, a: std.Io.net.Stream, c: ?std.Io.net.Stream) void {
+            done.waitTimeout(on, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {
+                a.shutdown(on, .both) catch {};
+                if (c) |x| x.shutdown(on, .both) catch {};
+            };
+        }
+    };
+    var serving = try io.concurrent(Peer.run, .{&srv});
+    const first = Peer.connect(io, &srv, "first") catch |err| {
+        srv.shutdown();
+        serving.cancel(io) catch {};
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer first.close(io);
+
+    var publisher: ?std.Io.net.Stream = null;
+    defer if (publisher) |p| p.close(io);
+    var flooding: ?std.Io.Future(void) = null;
+    defer if (flooding) |*f| f.cancel(io);
+    var sent: std.atomic.Value(u32) = .init(0);
+    if (blocked) {
+        var buf: [64]u8 = undefined;
+        var w = first.writer(io, &.{});
+        try w.interface.writeAll(try packet.encodeSubscribe(&buf, 1, &.{.{ .filter = "t" }}));
+        var rbuf: [8]u8 = undefined;
+        var r = first.reader(io, &rbuf);
+        _ = try r.interface.takeArray(5); // SUBACK, then this client reads no more
+        publisher = try Peer.connect(io, &srv, "publisher");
+        flooding = try io.concurrent(Peer.flood, .{ io, publisher.?, &sent });
+        // Blocked once the count stands still: every buffer on the way is full.
+        var last: u32 = 0;
+        var still: u32 = 0;
+        while (still < 4) {
+            try io.sleep(.fromMilliseconds(50), .awake);
+            const now = sent.load(.monotonic);
+            still = if (now == last and now != 0) still + 1 else 0;
+            last = now;
+        }
+    }
+
+    srv.shutdown();
+    try io.sleep(.fromMilliseconds(100), .awake); // `serve` is in its drain
+    var done: std.Io.Event = .unset;
+    var guard = try io.concurrent(Peer.guard, .{ io, &done, first, publisher });
+    const start = std.Io.Clock.awake.now(io);
+    const result = serving.cancel(io);
+    const took = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    done.set(io);
+    guard.await(io);
+    try testing.expectError(error.Canceled, result);
+    try testing.expect(took < 1000);
+}
+
+test "a cancel after shutdown, with a connected client, is error.Canceled" {
+    try cancelDrain(false);
+}
+
+test "a cancel after shutdown ends a connection that is blocked in a write" {
+    try cancelDrain(true);
 }
 
 test "TcpServer serves a CONNECT over loopback and shuts down cleanly" {
