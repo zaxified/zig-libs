@@ -69,6 +69,11 @@ pub const Set = struct {
 pub const Result = struct {
     status: Status,
     reason: Reason,
+    /// The newest `ARC-Message-Signature` of a `pass` covers `From`: its `h=` names it at least
+    /// once and no `From` field is left over. A chain can pass without (RFC 8617 §4.1.2 and the
+    /// test suite), and then `From` may have been written by anybody since: never let such a
+    /// chain override a DMARC `fail`.
+    from_signed: bool = false,
     /// The set `reason` speaks of; 0 when it is none in particular.
     instance: u32 = 0,
     /// For `message_signature` and `seal`. A DNS failure (`key_unavailable`) is a failed chain as
@@ -156,38 +161,31 @@ fn instanceOf(f: Field, kind: Kind) ?u32 {
     if (kind != .results) {
         var list: tags.List = .{};
         tags.parse(&list, f.value()) catch return null;
-        return instanceNumber((list.get("i") orelse return null).value);
+        const value = (list.get("i") orelse return null).value;
+        const at = tags.instanceAt(value) orelse return null;
+        return if (at.end == value.len) instanceNumber(at.n) else null;
     }
     var p: Parser = .{ .s = f.value() };
     return readInstance(&p) catch null;
 }
 
-fn instanceNumber(s: []const u8) ?u32 {
-    if (s.len == 0 or s.len > 2) return null;
-    for (s) |c| if (!std.ascii.isDigit(c)) return null;
-    const n = std.fmt.parseInt(u32, s, 10) catch return null;
+fn instanceNumber(n: u8) ?u32 {
     return if (n >= 1 and n <= max_sets) n else null;
 }
 
 /// `i=<n>;` at the start of `ARC-Authentication-Results`.
 fn readInstance(p: *Parser) error{Syntax}!u32 {
     try p.skip();
-    if (p.peek() != 'i' and p.peek() != 'I') return error.Syntax;
+    if (p.peek() != 'i') return error.Syntax; // `%s"i"`, RFC 8617 §4.2.1
     p.i += 1;
     try p.skip();
     if (p.peek() != '=') return error.Syntax;
     p.i += 1;
-    try p.skip();
-    const start = p.i;
-    while (p.peek()) |c| {
-        if (!std.ascii.isDigit(c)) break;
-        p.i += 1;
-    }
-    const n = instanceNumber(p.s[start..p.i]) orelse return error.Syntax;
-    try p.skip();
+    const at = tags.instanceAt(p.s[p.i..]) orelse return error.Syntax;
+    p.i += at.end;
     if (p.peek() != ';') return error.Syntax;
     p.i += 1;
-    return n;
+    return instanceNumber(at.n) orelse error.Syntax;
 }
 
 /// Reads an `ARC-Seal` (§4.1.3); null when it is not one.
@@ -283,6 +281,11 @@ pub const Verifier = struct {
         errdefer arena.deinit();
         var r: Result = .{ .status = .fail, .reason = .valid, .arena = undefined };
         try v.evaluate(arena.allocator(), &lookup, message.results, &r);
+        if (r.reason == .valid) {
+            var listed: usize = 0;
+            for (message.results[0].signed_headers) |name| listed += @intFromBool(names.eql(name, "from"));
+            r.from_signed = listed > 0 and message.from_fields <= listed;
+        }
         r.status = switch (r.reason) {
             .valid => .pass,
             .no_chain => .none,

@@ -91,7 +91,7 @@ pub fn main() !void {
     try builder.addSpf(&spf);
     try builder.addDkim(signatures.results);
     try builder.addDmarc(&dmarc);
-    try builder.addArc(&arc);
+    try builder.addArc(&arc, .{ .v4 = .{ 192, 0, 2, 25 } });
     var field = try builder.finish();
     defer field.deinit();
 
@@ -110,5 +110,8 @@ pub fn main() !void {
     var next = try mailauth.arc.verify(gpa, sealed, lookup, now, .{});
     defer next.deinit();
     must(next.status == .pass and next.sets.len == 1, @src());
+    // The next server may let a chain it trusts override a DMARC `fail`, but only one whose
+    // newest message signature covers `From`.
+    must(next.from_signed, @src());
     std.debug.print("{s}", .{sealed});
 }

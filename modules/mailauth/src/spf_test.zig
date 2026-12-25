@@ -156,13 +156,46 @@ test "identities" {
         try testing.expectEqual(if (from.len == 0) spf.Identity.helo else .mail_from, r.identity);
     }
     const long: [600]u8 = @splat('a');
-    for ([_][]const u8{ "a@localhost", "a@b..example", "a@[192.0.2.1]", "a@\xc3\xa9.example", "a@b c.example", "a@", "@", &long, long ++ "@d.example" }) |from| {
+    for ([_][]const u8{ "a@localhost", "a@b..example", "a@[192.0.2.1]", "a@\xc3\xa9.example", "a@b c.example", "a@", "@", &long }) |from| {
         var r = try z.check("192.0.2.1", from, .{});
         defer r.deinit();
         try testing.expectEqual(spf.Status.none, r.status);
         try testing.expectEqual(spf.Reason.malformed_domain, r.reason);
         try testing.expectEqual(@as(usize, 0), z.questions);
     }
+}
+
+test "the client's length of HELO or local part does not turn a verdict into none" {
+    var z: Zone = .{ .rows = &.{.{ "d.example", "txt", "v=spf1 -all" }} };
+    const long: [600]u8 = @splat('a');
+    for ([_][2][]const u8{
+        .{ "mail.one", "a@d.example" },
+        .{ &long, "a@d.example" },
+        .{ "mail.one", long ++ "@d.example" },
+    }) |c| {
+        var r = try spf.check(gpa, .{ .context = &z, .lookupFn = Zone.lookup }, .{ .ip = netaddr.parseIp("192.0.2.1").?, .helo = c[0], .mail_from = c[1] }, 0, .{});
+        defer r.deinit();
+        try testing.expectEqual(spf.Status.fail, r.status);
+        try testing.expectEqual(spf.Reason.matched, r.reason);
+    }
+    // the values the macros see are cut to 512 bytes, `%{s}` from the start as before
+    var m: Zone = .{ .rows = &.{
+        .{ "d.example", "txt", "v=spf1 exists:%{s}.%{l}.%{h}.x.example -all exp=e.example" },
+        .{ "e.example", "txt", "%{s} %{l} %{h}" },
+    } };
+    var r = try spf.check(gpa, .{ .context = &m, .lookupFn = Zone.lookup }, .{ .ip = netaddr.parseIp("192.0.2.1").?, .helo = &long, .mail_from = long ++ "@d.example" }, 0, .{ .max_explanation_bytes = 4096 });
+    defer r.deinit();
+    try testing.expectEqual(spf.Status.fail, r.status);
+    const cut: [512]u8 = @splat('a');
+    try testing.expectEqualStrings(cut ++ " " ++ cut ++ " " ++ cut, r.explanation.?);
+}
+
+test "a ptr term counts its empty answer also when %{p} asked first" {
+    var z: Zone = .{ .rows = &.{.{ "d.example", "txt", "v=spf1 exists:%{p}.x.example ptr -all" }} };
+    var r = try z.check("192.0.2.1", "a@d.example", .{ .max_void_lookups = 1 });
+    defer r.deinit();
+    try testing.expectEqual(spf.Reason.too_many_void_lookups, r.reason);
+    try testing.expectEqualStrings("ptr", r.term);
 }
 
 test "an IPv4-mapped client is an IPv4 client" {
