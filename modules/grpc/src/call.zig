@@ -363,7 +363,8 @@ pub const Call = struct {
     response_encoding: compress.Encoding = .identity,
     inflated: ?[]u8 = null,
 
-    /// Borrowed from the session; valid until this call is released.
+    /// Borrowed from the session, which frees it when the stream is reset:
+    /// read it through `initialMetadata`.
     head: ?h2c.Head = null,
     /// The whole response was one HEADERS frame with END_STREAM.
     trailers_only: bool = false,
@@ -526,9 +527,13 @@ pub const Call = struct {
 
     // ── metadata ────────────────────────────────────────────────────────────
 
-    /// Response header section (initial metadata); null before `readHead`.
+    /// Response header section (initial metadata); null before `readHead`, and
+    /// null again once the server has reset the stream: the session frees the
+    /// section with the stream. What was returned is valid until the next call
+    /// on the stream; copy what is needed longer.
     pub fn initialMetadata(c: *const Call) ?hpack.HeaderList {
         const h = c.head orelse return null;
+        if (!c.ch.session.streams.contains(c.sid)) return null;
         return h.headers;
     }
 
@@ -619,8 +624,8 @@ pub const Call = struct {
         // response.
         const wire = if (c.ch.session.trailers(c.sid)) |hl|
             findField(hl, "grpc-status-details-bin")
-        else if (c.head) |h|
-            h.header("grpc-status-details-bin")
+        else if (c.initialMetadata()) |hl|
+            findField(hl, "grpc-status-details-bin")
         else
             null;
         if (wire) |w| {

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BUG FIX:** after the server reset the stream of a call whose response head had arrived, `Call.initialMetadata`, `metadataValue` and the status details of `Failure` read memory the session had already freed. They answer null (no details) now, and the doc says how long what was returned stays valid. Affected: every tag from 2026-08-14 on.
+
 - **2026-12-23** — **BUG FIX:** a status message that begins or ends with a space arrives whole: that space goes out as `%20` (`encodeMessage`, `encodedMessageLen`). As white space around a field value it was dropped on the way, or refused by a strict peer.
   Affected: tags 2026-08-14 to 2026-12-19.
 - **2026-12-23** — **BEHAVIOURAL (server):** SP and HTAB around the value of custom metadata are taken off before it is sent (`http` does it for every header and trailer; they are not part of a field value). Metadata that needs them goes under a `-bin` name.
