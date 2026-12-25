@@ -131,7 +131,6 @@ Run: `scripts/modtest cookies` (Debug and `-Doptimize=ReleaseFast`); `zig build 
 ## Backlog / deferred
 
 - **`.cookie_rs` signed format is cookie-rs 0.18.** cookie-rs 0.19.0-rc.0 (edf764c77, 2026-11-23) signs the name too, so the claim of byte compatibility in `src/secure.zig` holds for 0.18 only (our default `.bound` already binds the name). State that, or add the 0.19 format once it is final. Size: S. (audit 2026-12-25)
-- **`__Http-` and `__Host-Http-` name prefixes.** The layered cookies draft, in cookie-rs 0.19.0-rc.0 (c929b11d5), adds them; `Jar` ingest and `SetCookie.check` know only `__Secure-` and `__Host-`. Require HttpOnly (and the `__Host-` rules for the second). Size: S. (audit 2026-12-25)
 
 ## Anchoring
 

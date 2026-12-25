@@ -26,8 +26,9 @@ const sid = cookies.find(req.header("cookie") orelse "", "session") orelse retur
   attributes in RFC 6265 §4.1 order. Validates FIRST (name token, value
   cookie-octet, no header-injection bytes) so a rejected cookie never leaves a
   half-written header; `SameSite=None` without `Secure` → `InsecureSameSiteNone`, `partitioned`
-  without `Secure` → `InsecurePartitioned`, a `__Host-`/`__Secure-` name that
-  breaks its prefix rules is refused.
+  without `Secure` → `InsecurePartitioned`, a `__Host-`/`__Secure-`/`__Http-`/
+  `__Host-Http-` name that breaks its prefix rules is refused (`__Http-` needs
+  `Secure` and `HttpOnly`).
   `expires` is a pre-formatted date (module is std-only/dateless; prefer `max_age`).
 
 The parser is deliberately liberal (no charset validation on read); strictness
@@ -85,8 +86,8 @@ var client = http.Client.init(io, gpa, .{ .cookie_jar = jar.cookieJar() });
   cookie-date algorithm), §5.3 storage, §5.4 retrieval (longest path, then
   oldest), RFC 6265bis's Secure rules (`Secure` only from `https://`, a plain
   response cannot shadow a secure cookie), 4096-byte name+value cap, LRU
-  eviction past `max_cookies`/`max_per_domain`, and the `__Secure-`/`__Host-`
-  name-prefix rules (§4.1.3: a cookie that breaks them is ignored, a deletion
+  eviction past `max_cookies`/`max_per_domain`, and the `__Secure-`/`__Host-`/
+  `__Http-`/`__Host-Http-` name-prefix rules (§4.1.3 and the layered cookies draft: a cookie that breaks them is ignored, a deletion
   included). At most 256 matching cookies are sent per request, the most
   specific first. Thread-safe; the lock is not held while the caller's writer runs.
   `saveNetscapeAt`/`loadNetscapeAt` (and the clock variants) keep the cookies
