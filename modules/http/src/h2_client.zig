@@ -214,6 +214,9 @@ pub const StreamOptions = struct {
     /// Keep the interim responses (1xx, RFC 9110 §15.2) for `nextInterim`;
     /// they are read past otherwise.
     interim: bool = false,
+    /// `Session.setDeadline`, from the start: the head itself may have to wait
+    /// while another task sends (`Session.Sync`).
+    deadline: ?std.Io.Clock.Timestamp = null,
 };
 
 pub const RequestOptions = struct {
@@ -352,6 +355,8 @@ const Pending = struct {
     /// Bumped by every frame that lands on this stream (head, trailers,
     /// DATA): the stall clock restarts when it moves.
     activity: u32 = 0,
+    /// Credit owed for this stream while another task sends (`Session.credit`).
+    credit: usize = 0,
     /// `Session.setDeadline`.
     deadline: ?std.Io.Clock.Timestamp = null,
 
@@ -415,6 +420,22 @@ pub const Session = struct {
     conn: h2.Connection,
     /// Outgoing wire bytes staged by the h2 layer; flushed to `out`.
     wire: std.ArrayList(u8) = .empty,
+    /// The transport took a write only in part, or not at all: whatever
+    /// followed would be read as the rest of a frame. Nothing goes out any more.
+    unsendable: bool = false,
+
+    // ── sending beside other tasks (`Sync`; else unused) ──
+
+    /// The batch being sent, the sender's while `Sync.sending`.
+    spare: std.ArrayList(u8) = .empty,
+    /// Zero `spare` when that is sent (`wipeUsed`).
+    wipe_spare: bool = false,
+    /// Octets in `wire` that a call of ours waits for: DATA and heads.
+    own: usize = 0,
+    /// Credit owed for the connection while another task sends, one frame
+    /// for all of it when that is over; `Pending.credit` for the streams.
+    credit: usize = 0,
+
     events: std.ArrayList(h2.Event) = .empty,
     /// Demux table: in-flight response state keyed by stream id.
     streams: std.AutoArrayHashMapUnmanaged(u31, Pending) = .empty,
@@ -432,7 +453,17 @@ pub const Session = struct {
     /// Set by `share`: several tasks drive the session.
     sync: ?*Sync = null,
 
-    pub const Goaway = struct { last_stream_id: u31, code: h2.ErrorCode };
+    pub const Goaway = struct {
+        last_stream_id: u31,
+        code: h2.ErrorCode,
+        debug_buf: [64]u8 = undefined,
+        debug_len: u8 = 0,
+
+        /// The frame's debug data (§6.8), its first 64 octets.
+        pub fn debug(g: *const Goaway) []const u8 {
+            return g.debug_buf[0..g.debug_len];
+        }
+    };
 
     /// What lets several tasks drive one `Session` at once — Go's
     /// `http2.ClientConn`, where every request's goroutine waits on its own
@@ -448,8 +479,18 @@ pub const Session = struct {
     ///
     /// The contract: every call on a shared `Session` is made holding
     /// `mutex` (`lock`/`unlock`); a waiting call may give it up and take it
-    /// back inside. Writes to the transport happen under `mutex`, as one
-    /// task's writes always have here. A reader whose read fails latches
+    /// back inside.
+    ///
+    /// Sending is done by turns, as in this module's server: frames are made
+    /// under `mutex`, in the order HPACK and the stream states need, and written
+    /// with it RELEASED, by one task at a time, which takes all that is there.
+    /// So a peer that takes nothing holds up the task that writes and those
+    /// that have DATA to send; the others go on, and their deadlines
+    /// (`setDeadline`) hold. A task with DATA waits until its piece is sent, up
+    /// to its own deadline; everybody else leaves the frames to whoever sends.
+    /// A write that fails fails every call at once.
+    ///
+    /// A reader whose read fails latches
     /// the session as `ConnectionClosed`, failing every stream on it, as a
     /// dead socket does — unless `read_canceled` says the failure was the
     /// reader's own cancelation; a canceled follower just stops waiting.
@@ -458,6 +499,34 @@ pub const Session = struct {
         io: std.Io,
         mutex: std.Io.Mutex = .init,
         progress: std.Io.Condition = .init,
+        /// One task does nothing but read (`Session.poll`, over and over): no
+        /// other call ever reads the transport, also not before that task's
+        /// first `poll` or between two of them. For a transport that does not
+        /// honour `read_deadline`, or whose readers are not to be canceled. Set
+        /// it before other tasks get at the session. When that task's `poll`
+        /// fails, the session has failed.
+        own_reader: bool = false,
+        /// Somebody watches `sending_since` and ends the transport when it was
+        /// too long ago. A cancelation of the task that writes then waits until
+        /// its turn is over, so that no frame is cut. Without such a watch the
+        /// cancelation is what ends a write nobody takes, and the connection
+        /// ends with it.
+        timed_writes: bool = false,
+        /// Since when the running turn of sending lasts, in ms of the awake
+        /// clock; 0: nobody sends. May be read without `mutex`. A turn sends at
+        /// most some 200 KiB; it is the whole of what is measured here, not one
+        /// write of it.
+        sending_since: std.atomic.Value(i64) = .init(0),
+        /// A task is writing to the transport (with `mutex` released).
+        sending: bool = false,
+        /// Turns begun, and turns that are over.
+        taken: u64 = 0,
+        sent: u64 = 0,
+        turned: std.Io.Condition = .init,
+        /// Tasks at `turned`: one of them takes the next turn.
+        waiting: u32 = 0,
+        /// Tasks at `progress`.
+        following: u32 = 0,
         /// A task is reading the transport (with `mutex` released).
         reading: bool = false,
         /// Times a task read the transport as the leader (tests).
@@ -525,7 +594,7 @@ pub const Session = struct {
         try s.conn.sendPreface(&s.wire);
         const more = @min(options.connection_window, h2.max_window_size) -| h2.default_initial_window_size;
         if (more != 0) s.conn.sendWindowUpdate(&s.wire, 0, @intCast(more)) catch return error.OutOfMemory;
-        s.flushWire() catch return error.WriteFailed;
+        try s.flushWire();
         return s;
     }
 
@@ -534,6 +603,7 @@ pub const Session = struct {
         s.streams.deinit(s.gpa);
         s.events.deinit(s.gpa); // always drained by processEvents
         s.wire.deinit(s.gpa);
+        s.spare.deinit(s.gpa);
         s.conn.deinit();
         s.* = undefined;
     }
@@ -542,9 +612,11 @@ pub const Session = struct {
     /// sent and received, header blocks with their credentials), for a session
     /// that stays open. Streams still running lose nothing. The transport's own
     /// buffers are the caller's. On a shared session hold the `Sync`'s mutex,
-    /// as for every call; a read running meanwhile is no obstacle here.
+    /// as for every call; a read or a write running meanwhile is no obstacle here.
     pub fn wipeUsed(s: *Session) void {
         zeroize(s.wire.unusedCapacitySlice());
+        const busy = if (s.sync) |sy| sy.sending else false;
+        if (busy) s.wipe_spare = true else zeroize(s.spare.unusedCapacitySlice());
         s.conn.wipeUsed();
     }
 
@@ -678,6 +750,15 @@ pub const Session = struct {
             try fields.append(arena, .{ .name = ua_header, .value = ua });
         };
 
+        if (s.sync) |sy| while (s.wire.items.len >= staged_max) {
+            // Others wait to send; what is ahead of a head stays bounded.
+            errdefer s.flushWire() catch {};
+            if (options.deadline) |d| if (d.durationFromNow(sy.io).raw.nanoseconds <= 0) return error.Timeout;
+            if (sy.sending) try s.awaitTurn(options.deadline) else try s.takeTurns(awakeMs(sy.io));
+            if (s.broken) |e| return e;
+            if (s.goaway != null) return error.GoawayReceived;
+        };
+        const staged = s.wire.items.len;
         const sid = s.conn.startStream(&s.wire, fields.items, end_stream) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -690,9 +771,11 @@ pub const Session = struct {
         s.streams.put(s.gpa, sid, .{
             .send_end = end_stream,
             .keep_interim = options.interim,
+            .deadline = options.deadline,
             .kind = if (extended) .tunnel else if (std.mem.eql(u8, method_token, "HEAD")) .head else .plain,
         }) catch return error.OutOfMemory;
-        s.flushWire() catch return s.fail(error.WriteFailed);
+        s.own += s.wire.items.len - staged;
+        try s.flushWire();
         return sid;
     }
 
@@ -712,34 +795,78 @@ pub const Session = struct {
     /// `sendDataPartial` is there for callers that must not block; it hands
     /// back the count, and Zig's unused-result rule makes discarding it an
     /// explicit act.
+    ///
+    /// On a shared session a send that ends in `error.Canceled`,
+    /// `error.Timeout` or `error.OutOfMemory` has reset the stream (CANCEL):
+    /// some of `bytes` may be with the peer, and what came after them would be
+    /// read as their rest.
     pub fn sendData(s: *Session, sid: u31, bytes: []const u8, end_stream: bool) Error!void {
-        var off: usize = 0;
-        var end_sent = false;
-        while (off < bytes.len) {
-            const n = try s.sendSome(sid, bytes[off..], end_stream);
-            if (n == 0) {
-                const until = try s.untilDeadline(sid);
-                try s.pumpUntil(until); // window shut: wait for a §6.9 grant
-                continue;
-            }
-            off += n;
-            // `sendSome` puts END_STREAM on the frame that carries the last
-            // octet, so no extra frame is spent on it.
-            end_sent = end_stream and off == bytes.len;
-        }
+        var rest = bytes;
         // An empty body still needs its END_STREAM (an empty DATA frame) —
         // and this is also the path that must REFUSE a second close rather
-        // than quietly succeeding, hence going through `sendSome`.
-        if (end_stream and !end_sent) _ = try s.sendSome(sid, "", true);
+        // than quietly succeeding.
+        while (rest.len != 0 or end_stream) {
+            const n = try s.sendPiece(sid, rest, end_stream);
+            rest = rest[n..];
+            // `sendPiece` puts END_STREAM on the frame that carries the last
+            // octet, so no extra frame is spent on it.
+            if (rest.len == 0 and (!end_stream or s.sendEnded(sid))) return;
+        }
     }
 
-    /// One non-blocking attempt: send as much of `bytes` as the §5.2 windows
+    /// One step of `sendData`, for a caller that looks at the stream between
+    /// them: sends what the windows allow, on a shared session at most 64 KiB,
+    /// and returns how many octets of `bytes` that was. 0: it waited, for the
+    /// window or for another task's turn, and is to be asked again. `end_stream`
+    /// goes out with the last octet (`sendEnded` tells).
+    pub fn sendPiece(s: *Session, sid: u31, bytes: []const u8, end_stream: bool) Error!usize {
+        if (s.sync == null) {
+            const n = try s.stageData(sid, bytes, end_stream, std.math.maxInt(usize));
+            if (n == 0 and bytes.len != 0) try s.pump() else try s.flushWire();
+            return n;
+        }
+        return s.sendShared(sid, bytes, end_stream) catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) s.cancel(sid, .cancel);
+            return err;
+        };
+    }
+
+    fn sendShared(s: *Session, sid: u31, bytes: []const u8, end_stream: bool) Error!usize {
+        const sy = s.sync.?;
+        // A long body may never wait for anything.
+        try sy.io.checkCancel();
+        if (s.broken) |e| return e;
+        const until = try s.untilDeadline(sid);
+        if (s.wire.items.len >= staged_max) {
+            errdefer s.flushWire() catch {};
+            if (sy.sending) {
+                try s.awaitTurn(until);
+                try s.flushWire();
+            } else try s.takeTurns(awakeMs(sy.io));
+            return 0;
+        }
+        const alone = !sy.sending and sy.waiting == 0;
+        const n = try s.stageData(sid, bytes, end_stream, if (alone) piece_max else piece_beside);
+        if (n == 0 and bytes.len != 0) {
+            try s.pumpUntil(until); // window shut: wait for a §6.9 grant
+            return 0;
+        }
+        try s.awaitSent(sid);
+        return n;
+    }
+
+    /// One attempt: send as much of `bytes` as the §5.2 windows
     /// currently allow and return how many octets that was — possibly 0 when
     /// the peer's window is shut. Never ends the stream; call `closeSend`
     /// for that. The remainder is the caller's to retry (nothing is queued
-    /// internally, so nothing can be silently dropped).
+    /// internally, so nothing can be silently dropped). On a shared session at
+    /// most 64 KiB, and 0 also when as much of other calls waits to be sent;
+    /// what it returned may go out behind the caller's back.
     pub fn sendDataPartial(s: *Session, sid: u31, bytes: []const u8) Error!usize {
-        return s.sendSome(sid, bytes, false);
+        const max: usize = if (s.sync == null) std.math.maxInt(usize) else piece_max -| s.wire.items.len;
+        const n = try s.stageData(sid, bytes, false, max);
+        try s.flushWire();
+        return n;
     }
 
     /// End the request body: END_STREAM with no further payload (§8.1).
@@ -754,9 +881,9 @@ pub const Session = struct {
         return p.send_end;
     }
 
-    /// The single send attempt both public forms are built from: emits at
-    /// most one flow-control-bounded batch and returns the octets accepted.
-    fn sendSome(s: *Session, sid: u31, bytes: []const u8, end_stream: bool) Error!usize {
+    /// What every form of sending is built from: stages one batch bounded by
+    /// flow control and `max`, and returns the octets accepted.
+    fn stageData(s: *Session, sid: u31, bytes: []const u8, end_stream: bool, max: usize) Error!usize {
         if (s.broken) |e| return e;
         const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
         if (p.rst) |code| {
@@ -772,10 +899,16 @@ pub const Session = struct {
             .open, .half_closed_remote => {},
             else => return error.StreamReset, // peer reset mid-upload
         }
+        // Without octets and without an end there is nothing to say; an end
+        // alone needs no window, also not one that is negative.
+        if (bytes.len == 0 and !end_stream) return 0;
         const win = @min(s.conn.conn_send_window, st.send_window);
         if (win <= 0 and bytes.len != 0) return 0;
-        const n = @min(bytes.len, @as(usize, @intCast(@max(win, 0))));
+        const n = @min(bytes.len, max, @as(usize, @intCast(@max(win, 0))));
+        if (n == 0 and bytes.len != 0) return 0;
         const last = end_stream and n == bytes.len;
+        const staged = s.wire.items.len;
+        defer s.own += s.wire.items.len - staged;
         s.conn.sendData(&s.wire, sid, bytes[0..n], last) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Raced a SETTINGS window shrink applied by a pump above.
@@ -783,8 +916,151 @@ pub const Session = struct {
             else => return error.StreamReset,
         };
         if (last) p.send_end = true;
-        s.flushWire() catch return s.fail(error.WriteFailed);
         return n;
+    }
+
+    // ── sending by turns (a shared session) ─────────────────────────────────
+
+    /// How much may be staged for a send before those who have DATA, or a new
+    /// stream, wait for the sender.
+    const staged_max = 64 * 1024;
+    /// DATA of one call for one turn, and while another task sends.
+    const piece_max = 64 * 1024;
+    const piece_beside = 16 * 1024;
+    /// Frames nobody waits for (answers to PING and SETTINGS, resets) that may
+    /// be staged during one turn: a peer gets there that asks and asks and
+    /// takes nothing. Credit is not among them, it is added up.
+    const control_max = 64 * 1024;
+
+    /// Whether there is something to send.
+    fn hasStaged(s: *const Session) bool {
+        return s.wire.items.len != 0 or s.credit != 0;
+    }
+
+    /// Send what is staged. Shared: unless another task does already, or waits
+    /// to; that one takes it along.
+    fn flushWire(s: *Session) Error!void {
+        if (s.unsendable) {
+            s.wire.clearRetainingCapacity();
+            s.credit = 0;
+            return s.broken.?;
+        }
+        const sy = s.sync orelse {
+            if (s.wire.items.len == 0) return;
+            defer s.wire.clearRetainingCapacity();
+            return s.writeOut(s.wire.items) catch {
+                s.unsendable = true;
+                return s.fail(error.WriteFailed);
+            };
+        };
+        if (sy.sending) {
+            if (s.wire.items.len -| s.own <= control_max or s.broken != null) return;
+            s.conn.sendGoaway(&s.wire, .enhance_your_calm, "") catch {};
+            return s.fail(error.ProtocolError);
+        }
+        if (sy.waiting == 0) try s.takeTurns(awakeMs(sy.io));
+    }
+
+    /// Send what is staged, and what others stage meanwhile and do not wait
+    /// for, until there is none or somebody waits who can go on. All of it on
+    /// one clock: who sends for others is not held longer than for itself.
+    ///
+    /// Who waits (`waiting`, `following`) is relied on here and may have come
+    /// for something it has by now. So each of them calls `flushWire` before it
+    /// leaves, however it leaves.
+    fn takeTurns(s: *Session, since: i64) Error!void {
+        const sy = s.sync.?;
+        while (s.hasStaged()) {
+            // For this call the write failed; what is latched for the others is
+            // that the connection is gone.
+            if (!s.sendBatch(since)) return error.WriteFailed;
+            if (sy.waiting != 0) return;
+            if (sy.following != 0) {
+                if (s.hasStaged()) sy.progress.broadcast(sy.io);
+                return;
+            }
+        }
+    }
+
+    /// Until all that is staged now is sent, by this task or another.
+    fn awaitSent(s: *Session, sid: u31) Error!void {
+        const sy = s.sync.?;
+        const mine = sy.taken;
+        // Who gives up may have been the one to send for others.
+        errdefer s.flushWire() catch {};
+        while (sy.sent <= mine) {
+            if (s.broken) |e| return e;
+            // Given up by another task: the frames go out, ahead of its reset.
+            if (!s.streams.contains(sid)) return error.UnknownStream;
+            const until = try s.untilDeadline(sid);
+            if (!sy.sending) return s.takeTurns(awakeMs(sy.io));
+            try s.awaitTurn(until);
+        }
+        if (s.broken) |e| return e;
+        s.flushWire() catch {}; // what this call came for is sent
+    }
+
+    /// Wait for the end of another task's turn, until `until` at the longest.
+    fn awaitTurn(s: *Session, until: ?std.Io.Clock.Timestamp) error{Canceled}!void {
+        const sy = s.sync.?;
+        sy.waiting += 1;
+        defer sy.waiting -= 1;
+        const limit: std.Io.Timeout = if (until) |d| .{ .deadline = d } else .none;
+        sy.turned.waitTimeout(sy.io, &sy.mutex, limit) catch |err| switch (err) {
+            error.Timeout => {}, // the caller looks at its clock
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    /// One turn: take what is staged and write it with the lock let go. False:
+    /// the write failed, and with it the session.
+    fn sendBatch(s: *Session, since: i64) bool {
+        const sy = s.sync.?;
+        if (s.credit != 0) s.stageCredit();
+        sy.sending = true;
+        sy.taken += 1;
+        std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare);
+        s.own = 0;
+        sy.sending_since.store(since, .release);
+        const ok = ok: {
+            const was = if (sy.timed_writes) sy.io.swapCancelProtection(.blocked) else undefined;
+            defer if (sy.timed_writes) {
+                _ = sy.io.swapCancelProtection(was);
+            };
+            sy.unlock();
+            defer sy.lock();
+            s.writeOut(s.spare.items) catch break :ok false;
+            break :ok true;
+        };
+        sy.sending_since.store(0, .release);
+        sy.sending = false;
+        sy.sent = sy.taken;
+        s.spare.clearRetainingCapacity();
+        if (s.wipe_spare) zeroize(s.spare.unusedCapacitySlice());
+        s.wipe_spare = false;
+        if (!ok) {
+            s.unsendable = true;
+            s.wire.clearRetainingCapacity();
+            s.latch(error.ConnectionClosed);
+        }
+        sy.turned.broadcast(sy.io);
+        return ok;
+    }
+
+    fn writeOut(s: *Session, bytes: []const u8) Writer.Error!void {
+        try s.out.writeAll(bytes);
+        try s.out.flush();
+    }
+
+    fn stageCredit(s: *Session) void {
+        const n = s.credit;
+        s.credit = 0;
+        s.stageGrant(0, n);
+        for (s.streams.keys(), s.streams.values()) |id, *p| if (p.credit != 0) {
+            const m = p.credit;
+            p.credit = 0;
+            if (!p.end and p.rst == null) s.stageGrant(id, m);
+        };
     }
 
     // ── incremental receive ─────────────────────────────────────────────────
@@ -804,7 +1080,7 @@ pub const Session = struct {
     /// The next interim response of `sid`, waiting for it; null once the final head
     /// is here (`awaitHead`). For a stream opened with `StreamOptions.interim`,
     /// before anything else is asked of it. The caller frees the list
-    /// (`deinit(gpa)`), whose first field is `:status`.
+    /// (`deinit(gpa)`), whose first field is `:status`, wherever the server put it.
     pub fn nextInterim(s: *Session, sid: u31) Error!?hpack.HeaderList {
         try s.waitHeadOr(sid, true);
         const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
@@ -932,20 +1208,30 @@ pub const Session = struct {
     /// task sees a GOAWAY, a PING and the end of the connection when they
     /// come, not when the next request looks. The calls on the streams then
     /// never read themselves, as long as the task polls again before it lets
-    /// go of the `Sync`'s mutex. If another call is the reader already, waits
-    /// for that one's turn to end.
+    /// go of the `Sync`'s mutex; with `Sync.own_reader` in any case. If another
+    /// call is the reader already, waits for that one's turn to end.
     pub fn poll(s: *Session) Error!void {
-        return s.pump();
+        const own = if (s.sync) |sy| sy.own_reader else false;
+        return s.pumpAs(null, own) catch |err| {
+            // Nobody else reads: who waits would wait for ever.
+            if (own and s.broken == null) s.latch(error.ConnectionClosed);
+            return err;
+        };
     }
 
     /// Abort `sid` with RST_STREAM (§6.4) and release its state — for a
     /// download the caller no longer wants, or an upload it is giving up
     /// on. Other streams are untouched. Best effort: a dead session just
-    /// drops the state.
+    /// drops the state. Another task that sends or waits on this stream returns
+    /// with `error.UnknownStream`; nothing of the stream follows the reset.
     pub fn cancel(s: *Session, sid: u31, code: h2.ErrorCode) void {
-        if (s.streams.getPtr(sid) == null) return;
-        if (s.broken == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
+        const p = s.streams.getPtr(sid) orelse return;
+        // One that is reset already is not reset again (§5.4.2).
+        if (s.broken == null and p.rst == null) s.conn.sendRstStream(&s.wire, sid, code) catch {};
         s.dropStream(sid); // also returns the unread octets' §6.9 credit
+        const sy = s.sync orelse return;
+        sy.turned.broadcast(sy.io);
+        sy.progress.broadcast(sy.io);
     }
 
     /// Ask the server for a sign of life (§6.7). The answer is not waited for:
@@ -1129,7 +1415,19 @@ pub const Session = struct {
     /// Stage WINDOW_UPDATE(s) worth `n` octets for `id` (0 = connection).
     /// Split so that a single consumption larger than 2^31-1 is impossible
     /// to mis-encode.
+    /// While another task sends the credit is added up instead.
     fn grant(s: *Session, id: u31, n: usize) void {
+        if (n == 0 or s.broken != null) return;
+        if (s.sync) |sy| if (sy.sending) {
+            if (id == 0) {
+                s.credit += n;
+            } else if (s.streams.getPtr(id)) |p| p.credit += n;
+            return;
+        };
+        s.stageGrant(id, n);
+    }
+
+    fn stageGrant(s: *Session, id: u31, n: usize) void {
         var left = n;
         while (left != 0) {
             const inc: u31 = @intCast(@min(left, @as(usize, h2.max_window_size)));
@@ -1156,18 +1454,33 @@ pub const Session = struct {
     /// nothing: the bytes of a half-read record or frame stay buffered and
     /// the next leader repeats the read.
     fn pumpUntil(s: *Session, until: ?std.Io.Clock.Timestamp) Error!void {
+        return s.pumpAs(until, false);
+    }
+
+    /// `own`: for the task of `Sync.own_reader`.
+    fn pumpAs(s: *Session, until: ?std.Io.Clock.Timestamp, own: bool) Error!void {
         if (s.broken) |e| return e;
         if (s.sync) |sy| {
-            if (sy.reading) {
+            // Left by a sender whose turn was over: first that, since what this
+            // call waits for may be the answer to it.
+            if (s.hasStaged() and !sy.sending and sy.waiting == 0) return s.flushWire();
+            if (sy.reading or (sy.own_reader and !own)) {
                 // Another task reads: its progress may be ours. The caller
                 // looks at its stream again either way. A cancelation of
                 // this task ends its wait, not the session.
-                if (until) |d| {
-                    sy.progress.waitTimeout(sy.io, &sy.mutex, .{ .deadline = d }) catch |err| switch (err) {
-                        error.Timeout => return,
-                        error.Canceled => return error.Canceled,
-                    };
-                } else sy.progress.wait(sy.io, &sy.mutex) catch return error.Canceled;
+                const limit: std.Io.Timeout = if (until) |d| .{ .deadline = d } else .none;
+                sy.following += 1;
+                const woken = sy.progress.waitTimeout(sy.io, &sy.mutex, limit);
+                sy.following -= 1;
+                woken catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => {
+                        // It may have been left to this task to send.
+                        s.flushWire() catch {};
+                        return error.Canceled;
+                    },
+                };
+                s.flushWire() catch {}; // latched; this call may have what it waited for
                 return;
             }
             sy.reading = true;
@@ -1178,26 +1491,40 @@ pub const Session = struct {
             sy.unlock();
             const got = s.in.peekGreedy(1);
             sy.lock();
-            sy.reading = false;
             sy.read_deadline = null;
-            // Every waiter looks again: at the frames folded below, or at
-            // the latched failure, or to become the next reader.
-            defer sy.progress.broadcast(sy.io);
-            _ = got catch {
-                if (sy.read_canceled) |rc| if (rc.func(rc.ctx)) return error.Canceled;
-                // The leader's own limit ran out with no byte taken: nothing
-                // to latch; `waitBody` ends this stream and the next waiter
-                // takes over the read.
-                if (sy.read_timed_out) {
-                    sy.read_timed_out = false;
-                    return;
-                }
-                return s.fail(error.ConnectionClosed);
-            };
-            return s.feed();
+            // `reading` stays until the frames are folded: another reader would
+            // overtake them.
+            const folded = if (got) |_| s.feed() else |_| s.readFailed(sy);
+            sy.reading = false;
+            // Every waiter looks again: at the folded frames, or at
+            // the latched failure, or to become the next reader. Before
+            // the answers go out, which may take its time.
+            sy.progress.broadcast(sy.io);
+            const answered = s.flushWire();
+            try folded;
+            return answered;
         }
         _ = s.in.peekGreedy(1) catch return s.fail(error.ConnectionClosed);
         return s.feed();
+    }
+
+    /// What a failed read of a shared session's transport means.
+    fn readFailed(s: *Session, sy: *Sync) Error!void {
+        if (sy.read_canceled) |rc| if (rc.func(rc.ctx)) return error.Canceled;
+        // The leader's own limit ran out with no byte taken: nothing
+        // to latch; `waitBody` ends this stream and the next waiter
+        // takes over the read.
+        if (sy.read_timed_out) {
+            sy.read_timed_out = false;
+            return;
+        }
+        return s.fail(error.ConnectionClosed);
+    }
+
+    /// The answers to what was fed: a shared session sends them when all of it
+    /// is folded, with the lock let go.
+    fn sendAnswers(s: *Session) Error!void {
+        if (s.sync == null) try s.flushWire();
     }
 
     /// `pump`'s second half: what `in` holds, through the h2 state machine.
@@ -1209,7 +1536,7 @@ pub const Session = struct {
             const res = s.conn.recv(chunk, &s.wire, &s.events);
             chunk = ""; // continuation rounds only drain the internal buffer
             s.processEvents() catch return s.fail(error.OutOfMemory);
-            s.flushWire() catch return s.fail(error.WriteFailed);
+            try s.sendAnswers();
             if (res) |_| {
                 return;
             } else |err| {
@@ -1220,12 +1547,12 @@ pub const Session = struct {
                     if (s.streams.getPtr(v.stream_id)) |p| {
                         if (!p.end) p.rst = v.code;
                     }
-                    s.flushWire() catch return s.fail(error.WriteFailed);
+                    try s.sendAnswers();
                     continue; // drain frames buffered behind the bad one
                 }
                 if (s.conn.violation) |v| {
                     s.conn.sendGoaway(&s.wire, v.code, "") catch {};
-                    s.flushWire() catch {};
+                    s.sendAnswers() catch {};
                 }
                 return s.fail(error.ProtocolError);
             }
@@ -1257,6 +1584,7 @@ pub const Session = struct {
                                 hd.headers.deinit(s.gpa);
                                 s.refuseResponse(p, hd.stream_id);
                             } else if (p.keep_interim) {
+                                statusFirst(hd.headers);
                                 try p.interims.append(s.gpa, hd.headers); // ownership moves
                             } else hd.headers.deinit(s.gpa);
                         } else if (!fieldsValid(hd.headers)) {
@@ -1330,7 +1658,10 @@ pub const Session = struct {
                     }
                 },
                 .goaway => |g| {
-                    s.goaway = .{ .last_stream_id = g.last_stream_id, .code = g.code };
+                    var said: Goaway = .{ .last_stream_id = g.last_stream_id, .code = g.code };
+                    said.debug_len = @intCast(@min(g.debug.len, said.debug_buf.len));
+                    @memcpy(said.debug_buf[0..said.debug_len], g.debug[0..said.debug_len]);
+                    s.goaway = said;
                     // §6.8: streams above last_stream_id were not processed
                     // — fail them as retryable; the rest keep going.
                     for (s.streams.keys()) |id| {
@@ -1381,15 +1712,18 @@ pub const Session = struct {
 
     /// Latch a connection-scoped failure; every later call repeats it.
     fn fail(s: *Session, e: Error) Error {
-        if (s.broken == null) s.broken = e;
+        s.latch(e);
         return e;
     }
 
-    fn flushWire(s: *Session) Writer.Error!void {
-        if (s.wire.items.len == 0) return;
-        try s.out.writeAll(s.wire.items);
-        try s.out.flush();
-        s.wire.clearRetainingCapacity();
+    /// Whoever waits on a shared session hears of it now.
+    fn latch(s: *Session, e: Error) void {
+        if (s.broken != null) return;
+        s.broken = e;
+        if (s.sync) |sy| {
+            sy.progress.broadcast(sy.io);
+            sy.turned.broadcast(sy.io);
+        }
     }
 
     fn dropStream(s: *Session, id: u31) void {
@@ -1406,6 +1740,12 @@ pub const Session = struct {
     }
 };
 
+/// Milliseconds of the awake clock; never 0, which `Sync.sending_since` has a
+/// meaning for.
+fn awakeMs(io: std.Io) i64 {
+    return @max(1, std.Io.Clock.awake.now(io).toMilliseconds());
+}
+
 /// The `:status` pseudo-header value (§8.3.2), or null when absent/invalid.
 fn statusOf(list: hpack.HeaderList) ?u16 {
     for (list.fields) |f| {
@@ -1413,6 +1753,15 @@ fn statusOf(list: hpack.HeaderList) ?u16 {
             return std.fmt.parseInt(u16, f.value, 10) catch null;
     }
     return null;
+}
+
+/// Move `:status` to the front.
+fn statusFirst(list: hpack.HeaderList) void {
+    for (list.fields, 0..) |f, i| if (std.mem.eql(u8, f.name, ":status")) {
+        @memmove(list.fields[1 .. i + 1], list.fields[0..i]);
+        list.fields[0] = f;
+        return;
+    };
 }
 
 /// Are the regular (non-pseudo) fields of a decoded response block ones HTTP
@@ -3175,6 +3524,46 @@ test "mutation run 2: h2 client skips interim 1xx heads (100 included) and keeps
     try testing.expectEqual(@as(u16, 200), res.status);
     try testing.expectEqualStrings("ok", res.body);
     try testing.expect(res.trailers == null);
+}
+
+test "Session.nextInterim: :status is the first field, wherever the server put it" {
+    const gpa = testing.allocator;
+    var in: Reader = .fixed("");
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{});
+    defer s.deinit();
+    const sid = try s.openStream(.get, "/x", .{ .authority = "t", .interim = true });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    try peer.srv.conn.sendHeaders(&peer.srv.wire, sid, &.{
+        .{ .name = ":path", .value = "200" },
+        .{ .name = "link", .value = "</a>" },
+        .{ .name = ":status", .value = "103" },
+        .{ .name = "x-last", .value = "1" },
+    }, false);
+    try peer.toClient(&in);
+    var list = (try s.nextInterim(sid)).?;
+    defer list.deinit(gpa);
+    const names = [_][]const u8{ ":status", ":path", "link", "x-last" };
+    try testing.expectEqual(names.len, list.fields.len);
+    for (names, list.fields) |n, f| try testing.expectEqualStrings(n, f.name);
+    try testing.expectEqualStrings("103", list.fields[0].value);
+}
+
+test "Session: after a write that failed in the middle nothing is sent any more" {
+    // `ping` has nobody to tell, so the loss is found by who comes next.
+    var in: Reader = .fixed("");
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(testing.allocator, &in, &out, .{});
+    defer s.deinit();
+    out.end = out_buf.len - 10; // room for a part of a frame
+    s.ping();
+    out.end = 0;
+    s.ping();
+    try testing.expectError(error.WriteFailed, s.request(.get, "/x", .{ .authority = "t" }));
+    try testing.expectEqual(0, out.end);
 }
 
 test "mutation run 2: h2 client — a stream-scoped protocol error (PRIORITY on itself) fails that stream with StreamReset" {

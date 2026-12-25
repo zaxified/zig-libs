@@ -2649,7 +2649,12 @@ pub const H2Session = struct {
     /// stream (`connectH2Over`) the transport is left open — close it
     /// yourself afterwards (e.g. the TLS close_notify + socket close).
     pub fn close(hs: *H2Session) void {
-        hs.session.shutdown();
+        {
+            // Shared or not, nobody else is in it any more.
+            if (hs.session.sync) |sy| sy.lock();
+            defer if (hs.session.sync) |sy| sy.unlock();
+            hs.session.shutdown();
+        }
         hs.session.deinit();
         const gpa = hs.gpa;
         if (hs.owned) |*o| {
@@ -3541,11 +3546,11 @@ const h2glue = struct {
             st.sid = null;
         }
         // Also without a stream: the header block of a request that failed was
-        // encoded. While another exchange reads the socket its buffers are in
-        // use: that one wipes when it ends.
+        // encoded. While another exchange reads the socket, or writes to it, its
+        // buffers are in use: that one wipes when it ends.
         if (conn.client.options.wipe_buffers and !st.wiped) {
             s.wipeUsed();
-            if (!h.sync.reading) h.conn.wipeUsed();
+            if (!h.sync.reading and !h.sync.sending) h.conn.wipeUsed();
             st.wiped = true;
         }
         return s.broken == null and s.goaway == null;

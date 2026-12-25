@@ -195,7 +195,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   task is reading and reads the transport with the mutex released, then folds what it read into every stream and
   broadcasts `progress`; a call that finds another task reading waits on `progress` and looks at its stream again.
   No reader task is started (leader/followers rather than Go's read-loop goroutine), so a `Session` needs no `Io`
-  concurrency of its own. Writes stay under the mutex, as one task's always were. A follower canceled while it waits
+  concurrency of its own. A follower canceled while it waits
   fails `error.Canceled` and the session lives on; so does a canceled reader when `Sync.read_canceled` says its read
   failure was the cancelation (the `Client` reads the socket reader's error), else a failed read latches the session
   as `ConnectionClosed`. Over TLS a read canceled inside a record may leave the record layer unusable, which then
@@ -203,6 +203,26 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   that connection (Go avoids this with its dedicated read loop). The body stall limit (`body_read_timeout_ms`) is not
   like that: its read gives up between two reads of the record layer without consuming a byte, so it fails only its own
   stream (§ Client body stall limit).
+  With `Sync.own_reader` one task does nothing but `poll` and no other call ever leads: for a transport that cannot
+  read with a deadline, and where a call's cancelation must not end in the socket.
+- *Sending on a shared session:* frames are made under the mutex and written with it released, by one task at a time
+  (`Session.sendBatch`), as on the server. A sender takes all that is staged, its own frames and other calls'. So a
+  peer that takes nothing holds the one task that writes; the others go on, open streams, get their answers, and end at
+  their deadlines (`setDeadline`). A call with DATA waits for the end of the turn that has it (`Sync.turned`), with its
+  deadline; heads, resets, answers to PING and SETTINGS and credit do not wait, whoever sends takes them along.
+  - *Bounds:* 64 KiB of one call's DATA for a turn, 16 KiB beside a running one, nothing more for a call once 64 KiB
+    are staged; so a turn is some 200 KiB at the most. Credit is added up and is one frame for each window. Frames
+    nobody waits for that pile up past 64 KiB during a turn (a flood of PINGs from a peer that takes nothing) end the
+    session, ENHANCE_YOUR_CALM.
+  - *A failed write* ends the session: every waiting call is woken at once with `ConnectionClosed`, the sender gets
+    `WriteFailed`, and no octet follows, not even the rest of what was staged.
+  - *A cancelation in a write* waits for the end of the turn if `Sync.timed_writes` says that somebody ends a
+    write that lasts too long (`Sync.sending_since` is what to look at); no frame is cut, and the frames of others that
+    are left go to the next sender. Without that promise it ends the write and with it the session, as a canceled write
+    always has. The `Client`'s pool and `h2_upstream.Pool` make no such promise.
+  - *A call that gives up* with DATA staged: the DATA goes out and stays counted against both windows, as the peer will
+    count it, and the reset follows it.
+  - A `Session` without `Sync` writes at once, in the call, as before.
 - *Client (`Options.http2`):* an h2 connection stays in the pool while exchanges run on it: a checkout that finds one
   pins it (a reference), opens an exchange `Conn` on it (own head and body buffers, `parent` = the connection,
   `H2Stream` = the stream's state) and drops the pin; a dialed one goes into the pool the same way. A connection is
@@ -215,7 +235,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   connection that stays open loses the used part of its buffers when an exchange ends (`Conn.wipeUsed`: the socket's and
   the TLS layer's buffers, the head and body buffers; `h2_client.Session.wipeUsed`: frames and header blocks). Bytes
   read ahead or not yet sent stay. A shared h2 connection is wiped under the session lock; while another exchange reads
-  the socket its transport buffers are skipped, and that exchange wipes them when it ends. `wipe_buffers_test.zig` sends
+  the socket or writes to it its transport buffers are skipped, and that exchange wipes them when it ends. `wipe_buffers_test.zig` sends
   a token in every place a login does over h1, h1 + TLS, h2 + TLS and h2c and finds none of it in a pooled buffer or a
   freed block; with the option off it finds it everywhere. Not covered: the caller's own memory, the stack, the kernel,
   an open h2 connection's HPACK tables, and the reverse proxy's `h2_upstream.Pool`.
