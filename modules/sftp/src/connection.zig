@@ -202,7 +202,7 @@ pub const Connection = struct {
         var wanted: usize = n;
         var node = c.ports.first;
         while (node) |x| : (node = x.next) {
-            const p: *Port = @fieldParentPtr("node", x);
+            const p: *Port = @alignCast(@fieldParentPtr("node", x));
             wanted += p.client.session.slots.len;
         }
         for (c.places.items) |place| wanted -= @intFromBool(place.state == .used and place.port != null);
@@ -233,7 +233,7 @@ pub const Connection = struct {
         if (c.err == null) c.err = err;
         var node = c.ports.first;
         while (node) |x| : (node = x.next) {
-            const p: *Port = @fieldParentPtr("node", x);
+            const p: *Port = @alignCast(@fieldParentPtr("node", x));
             p.arrived.signal(c.io);
         }
     }

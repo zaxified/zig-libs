@@ -274,6 +274,10 @@ pub fn SharedChannelStream(comptime Channel: type) type {
         /// was true before has to be looked at again.
         fn step(self: *Self) anyerror!void {
             const io = self.io;
+            // Here is between two packets. Further down a cancelation is seen
+            // only when nothing at all of the next one is there, and a peer
+            // may never let that be.
+            try io.checkCancel();
             const t = transportOf(self.channel);
             {
                 self.mutex.lockUncancelable(io);

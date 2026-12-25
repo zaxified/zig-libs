@@ -14,10 +14,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `Connection.release` closes files whose HANDLE had come and was not looked at.
   `Connection.acquire` in one task beside `release` in another no longer fails
   with `TooManyClients` while there is room.
-  `SharedChannelStream`: a cancelation waits for the rest of a packet;
+  `SharedChannelStream`: a cancelation waits for the rest of a packet, and not
+  for the ones after it however fast the peer sends;
   `finish` has `BrokenTransport`; memory that runs out no longer leaves half a
   packet in front of others; no look at the buffer another task reads into;
   a client's keepalive is answered while a server's channel is shared.
+  The module compiles for 32-bit targets again.
 - **2026-12-25** — ADDITIVE: `SharedChannelStream`, a `ChannelStream` that one
   task may read while others write, for `Connection` and `serveParallel` on a
   channel of `ssh`. `gate`, `finish`.

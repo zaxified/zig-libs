@@ -352,7 +352,7 @@ test "who reads is canceled in the middle of a packet: it is taken in whole, and
     try writeWord(&s.down.writer, "d\x00");
     s.down.waitForWait(2);
     var canceling = try concurrent(cancelIt, .{&reading});
-    for (0..100) |_| std.Thread.yield() catch {};
+    for (0..100) |_| parallel_test.pause();
     try writeWord(&s.down.writer, "\x02okd\x00\x03two");
     // It had to wait for more, and was canceled there.
     try testing.expectError(error.ReadFailed, canceling.await(io));
@@ -377,6 +377,63 @@ test "who reads is canceled between two packets: the transport is good" {
     try testing.expectEqualStrings("more", s.channel.stdout.items);
 }
 
+/// A peer that sends empty packets for ever, and never lets one end where what
+/// is there ends: the first octets hold one and the first octet of the next.
+const Flood = struct {
+    reader: Reader = .{ .vtable = &.{ .stream = undefined, .readVec = readVec }, .buffer = &.{}, .seek = 0, .end = 0 },
+    at: usize = 0,
+    fills: std.atomic.Value(usize) = .init(0),
+    /// Set just before the cancelation.
+    asked: std.atomic.Value(bool) = .init(false),
+    /// How often it goes on after that, so that the test ends without the fix.
+    left: usize = 20_000,
+
+    fn readVec(r: *Reader, _: [][]u8) Reader.Error!usize {
+        const f: *Flood = @alignCast(@fieldParentPtr("reader", r));
+        if (f.asked.load(.acquire)) {
+            if (f.left == 0) return error.EndOfStream;
+            f.left -= 1;
+            // It gives the other task time to cancel; the packet is shielded.
+            io.sleep(.fromMicroseconds(20), .awake) catch return error.ReadFailed;
+        }
+        const n: usize = if (f.at == 0) 4 else 3;
+        for (0..n) |_| {
+            r.buffer[r.end] = if (f.at % 3 == 0) @backingInt(Kind.ignore) else 0;
+            r.end += 1;
+            f.at += 1;
+        }
+        _ = f.fills.fetchAdd(1, .acq_rel);
+        return 0;
+    }
+};
+
+test "who reads is canceled while the peer always has begun the next packet" {
+    var s: Script = undefined;
+    try s.init(100);
+    defer s.deinit();
+    try s.stream.finish();
+    var buffer: [64]u8 = undefined;
+    var flood: Flood = .{};
+    flood.reader.buffer = &buffer;
+    s.ours.reader = &flood.reader;
+    s.stream.init(gpa, io, &s.channel, &s.rb, &s.wb) catch return error.SkipZigTest;
+    var word: [4]u8 = undefined;
+    var reading = try concurrent(readWord, .{ &s.stream.reader, &word });
+    while (flood.fills.load(.acquire) < 10) parallel_test.pause();
+    flood.asked.store(true, .release);
+    const read = reading.cancel(io);
+    const why = s.stream.err;
+    // Before anything can fail: it ends the task that sends.
+    const finished = s.stream.finish();
+    // It ended by the cancelation, not by the end of the stream, and between
+    // two packets.
+    try testing.expect(flood.left != 0);
+    try testing.expectError(error.ReadFailed, read);
+    try testing.expectEqual(error.Canceled, why.?);
+    try finished;
+    s.ours.reader = &s.down.reader;
+}
+
 /// A reader that stands still when it has put octets into its buffer and has
 /// not come back yet, until the peer has seen the beginning of a re-exchange.
 const Slow = struct {
@@ -397,7 +454,7 @@ const Slow = struct {
         if (w.filled.isSet()) return 0;
         w.filled.set(io);
         w.go.waitUncancelable(io);
-        for (0..2000) |_| std.Thread.yield() catch {};
+        for (0..2000) |_| parallel_test.pause();
         if (@atomicLoad(usize, &r.seek, .seq_cst) != 0) w.looked = true;
         return 0;
     }
