@@ -466,6 +466,9 @@ pub const Session = struct {
     /// moves (`away_ms`): a peer that takes an octet now and then would hold a
     /// canceled task for ever.
     away_max_ms: u32 = 10_000,
+    /// The write that failed last was one of `writeAway`: a cancelation in it is
+    /// the one of its clock, not of a caller.
+    clock_ended: bool = false,
 
     events: std.ArrayList(h2.Event) = .empty,
     /// Demux table: in-flight response state keyed by stream id.
@@ -728,7 +731,7 @@ pub const Session = struct {
         if (body.len != 0) s.sendData(sid, body, true) catch |err| {
             // The answer came ahead of the body's end, and that is why no more
             // of it is taken: it counts, not the send.
-            if ((err == error.StreamReset or err == error.ConnectionClosed) and s.isAnswered(sid)) return sid;
+            if ((err == error.StreamReset or err == error.ConnectionClosed or err == error.WriteFailed) and s.isAnswered(sid)) return sid;
             if (options.written) |w| w.* = !s.unseen(sid, err);
             // It may let others go on, with a reset of their own.
             const code = s.last_reset_code;
@@ -1069,6 +1072,8 @@ pub const Session = struct {
     /// that it sees something also where `Sync.unsent` knows nothing.
     const away_look_ms = 100;
     const away_piece = 16 * 1024;
+    /// How long `readRest` takes at the most.
+    const rest_ms = 100;
 
     /// How much may be staged for a send before those who have DATA, or a new
     /// stream, wait for the sender.
@@ -1103,6 +1108,14 @@ pub const Session = struct {
     /// there afterwards.
     fn flushAway(s: *Session) void {
         s.flushAs(.away) catch {};
+    }
+
+    /// `flushAway` on a clock that runs since `began`.
+    fn flushSince(s: *Session, began: i64) void {
+        const sy = s.sync.?;
+        if (sy.sending or sy.waiting != 0 or !s.hasStaged()) return;
+        if (sy.following == 0) return s.takeTurnsAs(began, .away) catch {};
+        sy.progress.broadcast(sy.io);
     }
 
     fn flushAs(s: *Session, how: How) Error!void {
@@ -1157,10 +1170,7 @@ pub const Session = struct {
     /// may have been left to it. Whoever else waits sends it. This task writes
     /// only when there is nobody.
     fn leaveStaged(s: *Session) void {
-        const sy = s.sync.?;
-        if (sy.sending or sy.waiting != 0 or !s.hasStaged()) return;
-        if (sy.following == 0) return s.flushAway();
-        sy.progress.broadcast(sy.io);
+        s.flushSince(awakeMs(s.sync.?.io));
     }
 
     /// For a call that may have waited, and fails with `err`: see that what is
@@ -1207,8 +1217,8 @@ pub const Session = struct {
             if (how == .away and awakeMs(sy.io) - since >= s.away_max_ms) return s.endSending();
             switch (s.sendBatch(since, how)) {
                 .sent => {},
-                .canceled => {
-                    s.leaveStaged(); // by others, meanwhile
+                .canceled => |began| {
+                    s.flushSince(began); // what others left meanwhile
                     return error.Canceled;
                 },
                 // For this call the write failed; what is latched for the others
@@ -1260,8 +1270,9 @@ pub const Session = struct {
     }
 
     /// How a turn ended: `lost`, the write failed, and with it the session;
-    /// `canceled`, the task was, and it may have cost the session or not.
-    const Turn = enum { sent, canceled, lost };
+    /// `canceled`, the task was, at that time, and it may have cost the session
+    /// or not.
+    const Turn = union(enum) { sent, canceled: i64, lost };
 
     /// One turn: take what is staged and write it with the lock let go.
     fn sendBatch(s: *Session, since: i64, how: How) Turn {
@@ -1273,7 +1284,7 @@ pub const Session = struct {
         s.own = 0;
         sy.sending_since.store(since, .release);
         s.write_at = 0;
-        var canceled = false;
+        var canceled: ?i64 = null;
         const ok = ok: {
             const was = if (sy.timed_writes) sy.io.swapCancelProtection(.blocked) else undefined;
             defer if (sy.timed_writes) {
@@ -1286,24 +1297,62 @@ pub const Session = struct {
             // Either its task's cancelation ends it, or somebody has a clock.
             if (s.writeOut(bytes, bytes.len)) break :ok true;
             const h = sy.resume_write orelse break :ok false;
-            canceled = h.func(h.ctx);
+            if (!h.func(h.ctx)) break :ok false;
+            canceled = awakeMs(sy.io);
             // Not to cut a frame: the others need the connection.
-            break :ok canceled and s.writeAway(sy.io, bytes, awakeMs(sy.io));
+            break :ok s.writeAway(sy.io, bytes, canceled.?);
         };
+        if (!ok and how == .live and canceled == null) {
+            if (if (sy.write_canceled) |h| h.func(h.ctx) else false) canceled = awakeMs(sy.io) else s.readRest();
+        }
         sy.sending_since.store(0, .release);
         sy.sending = false;
         sy.sent = sy.taken;
         s.spare.clearRetainingCapacity();
         if (s.wipe_spare) zeroize(s.spare.unusedCapacitySlice());
         s.wipe_spare = false;
-        if (!ok) {
-            if (how == .live and !canceled) if (sy.write_canceled) |h| {
-                canceled = h.func(h.ctx);
-            };
-            s.endSending() catch {};
-        }
+        if (!ok) s.endSending() catch {};
         sy.turned.broadcast(sy.io);
-        return if (canceled) .canceled else if (ok) .sent else .lost;
+        return if (canceled) |at| .{ .canceled = at } else if (ok) .sent else .lost;
+    }
+
+    /// After a write that failed, before the session does: a server that answers
+    /// before it has the whole request and closes makes the write fail, and its
+    /// answer is in the transport still, which nobody reads after this. Not when
+    /// another task reads: that one has it. Not without `read_canceled`: a read
+    /// that no cancelation ends would hold this task. Not for long, since what is
+    /// not here yet will not come, and no place to be canceled in, as `writeAway`.
+    fn readRest(s: *Session) void {
+        const sy = s.sync.?;
+        if (s.broken != null or sy.reading or sy.own_reader or sy.read_canceled == null) return;
+        const was = sy.io.swapCancelProtection(.blocked);
+        defer _ = sy.io.swapCancelProtection(was);
+        const until: std.Io.Clock.Timestamp = .fromNow(sy.io, .{ .raw = .fromMilliseconds(rest_ms), .clock = .awake });
+        sy.reading = true;
+        defer sy.reading = false;
+        while (until.durationFromNow(sy.io).raw.nanoseconds > 0) {
+            sy.unlock();
+            const more = s.readBy(until);
+            sy.lock();
+            if (!more) break;
+            s.feed() catch break;
+        }
+        // If it was canceled, then by the clock.
+        const h = sy.read_canceled.?;
+        _ = h.func(h.ctx);
+    }
+
+    fn readBy(s: *Session, until: std.Io.Clock.Timestamp) bool {
+        const io = s.sync.?.io;
+        var done: std.Io.Event = .unset;
+        var task = io.concurrent(readAndTell, .{ s, io, &done }) catch return false;
+        done.waitTimeout(io, .{ .deadline = until }) catch {};
+        return task.cancel(io);
+    }
+
+    fn readAndTell(s: *Session, io: std.Io, done: *std.Io.Event) bool {
+        defer done.set(io);
+        return if (s.in.peekGreedy(1)) |_| true else |_| false;
     }
 
     /// Nothing more goes out of a shared session, and its transport ends. The
@@ -1360,7 +1409,9 @@ pub const Session = struct {
             }
             if (now - since >= away_ms or now - began >= s.away_max_ms) break;
         }
-        return task.cancel(io);
+        const ok = task.cancel(io);
+        s.clock_ended = !ok;
+        return ok;
     }
 
     /// When this changes, octets have left: `out` took some, or the peer.

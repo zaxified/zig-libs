@@ -665,7 +665,8 @@ pub const Pool = struct {
         const shared = p.gpa.create(Shared) catch return error.OutOfMemory;
         shared.* = .{ .hs = hs, .sync = .init(p.io()), .refs = 2 }; // entry ref + this caller's ref
         shared.sync.write_failed = .{ .ctx = hs, .func = Client.H2Session.writeFailed };
-        shared.sync.read_canceled = .{ .ctx = hs, .func = Client.H2Session.readCanceled };
+        if (hs.owned != null or hs.read_canceled != null)
+            shared.sync.read_canceled = .{ .ctx = hs, .func = Client.H2Session.readCanceled };
         shared.sync.write_canceled = .{ .ctx = hs, .func = writeCanceled };
         shared.sync.resume_write = .{ .ctx = hs, .func = Client.H2Session.resumeWrite };
         shared.sync.unsent = .{ .ctx = hs, .func = Client.H2Session.unsentOctets };

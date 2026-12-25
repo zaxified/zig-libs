@@ -234,7 +234,10 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     request is sent, `roundtrip` also while it waits for the response. A second refusal, or one of a request that nobody
     makes again, is `error.StreamReset` from the pool and `error.ConnectionClosed` from `Client`.
   - *An answer before the end of the body* (RFC 9113 §8.1) counts, not the send that failed: `Session.request` returns
-    the stream when its response head is there.
+    the stream when its response head is there. When the server closed the connection behind it, it is the write that
+    fails, with the answer still in the socket: the task that wrote reads what is there, 100 ms in all, before the
+    session fails and `write_failed` ends the transport (`Session.readRest`); every stream gets its part. Not when
+    another task reads (it may be too late with it, see the backlog), and not without `Sync` or its `read_canceled`.
   - *What may have left* goes out again only when it may be repeated (`Method.isRepeatable`, RFC 9110 §9.2.2), in
     `Client` as in `h2_upstream.Pool`. Any other request ends with `error.RequestLost`, which is not
     `error.ConnectionClosed`: that one stands for a pooled connection that was dead before the request. A connection
@@ -254,7 +257,7 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     the clock of the last words, the call ends with `error.Canceled`, and the connection stays with the others. So it is
     in the `Client`'s pool, over TLS too (its writer keeps the records it has sealed), and in `h2_upstream.Pool`. A
     dialer's stream says so by `H2Session.resume_write`; without it the cancelation ends the session, since a frame may
-    be cut.
+    be cut. On Windows it does so always, and so does a canceled read: std does not tell there how much either took.
   - *A call canceled in a wait* leaves what is staged to one of the others that wait; it writes only when there is
     nobody.
   - *Last words have a clock.* What a call writes on its way out (the reset of `cancel`, what `release` finds staged, a
@@ -267,8 +270,12 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
     4 MiB is 3.5 s, while the queue stood still for 0.3 to 0.8 s at a time. A peer opens its window in steps, too, and
     at 100 KiB/s they were 1.3 to 3.1 s apart: one that slow, with full buffers, still loses its connection. Without
     `unsent` (other systems, a dialer that does not say) only what the writer takes counts. In all the last words have
-    ten seconds (`Session.away_max_ms`), or an octet now and then would hold the task for ever; a canceled write and the
-    reset behind it are two of them. A cancelation that arrives meanwhile stays pending. An `Io` without room for one more task
+    ten seconds (`Session.away_max_ms`), or an octet now and then would hold the task for ever. A canceled write and what
+    others staged during it share one clock, the reset behind it has the next: 20 s at the most, by which a call that
+    `total_timeout_ms` ends can be late, too. A cancelation that arrives meanwhile stays pending. The clock does not ask
+    whether anybody was canceled: a call that ends early in good order (`Pool.finish`, `Response.deinit`, a stall limit, a
+    `ping`) can end the connection, and the calls beside it, when the server takes nothing for that second. It has to
+    meet a full socket with nobody in a write, else the reset is only staged. An `Io` without room for one more task
     (`concurrent` fails): the connection ends without the write, since a cancel that may not return is worse than a lost
     connection. With `Sync.timed_writes` the owner's watch is the clock. A session without `Sync` has one if its `io` is
     set (`Client.connectH2c` does); over a caller's stream (`connectH2Over`) nobody knows the `Io`, and the write lasts as
@@ -323,9 +330,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
 - *`ProxyHandler` and a key:* a `POST` without a body but with an `Idempotency-Key` is repeated to an HTTP/1.1 backend
   until the head of the answer, to an HTTP/2 one only while it has not been sent (`h2_upstream.Pool.begin`).
 - *Client, an answer before the end of the request over HTTP/1.1 (2026-12-25):* a server that refuses a body (413, 401) may
-  answer and close, which ends the client's write. `Conn.answerAhead` then reads what is there, for 100 ms at the most: a
+  answer and close, which ends the client's write. `Conn.answerAhead` then reads what is there, 100 ms at the most for each read: a
   response head is the result, and the connection is not used again; without one the write's error is judged as above. Not
-  after a cancelation, and not when nothing of the request left, since what is there then answers nobody. For every way to
+  after a cancelation, and not on a pooled connection when nothing of the request left, since what is there then answers nobody. For every way to
   send a body: in memory, `body_stream`, `Upload.finish` after its writer failed, `putFile`. HTTP/2: `Session.isAnswered`.
   Whether the octets are still there is for the kernel to say: Linux hands them out after a reset.
 - *h2 upstream (`h2_upstream.Pool`):* every `Call` drives its connection's session the same way, so tasks collect
@@ -1278,6 +1285,14 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **An early answer over HTTP/1.1 to a client that still has more than 256 KiB to send may be lost** (2026-12-25): the server
   closes the connection with octets unread, and the reset that causes can overtake the answer. True for every handler that
   answers without reading. HTTP/2 connections end with `lingerClose`; HTTP/1.1 ones could too, as in nginx and Go. Size: S.
+- **An early answer over HTTP/2 may be lost when another call reads the connection** (2026-12-25): the server answers a
+  request, closes with its body unread, and the write fails while a call beside is the reader. That one may get the
+  answer only after the call that wrote has failed. A PUT goes out again then, a POST is `error.RequestLost`. The cure: the
+  writer waits until the reader has come to the end of the stream, 100 ms at the most, and only then ends the session;
+  a rule for who waits for whom that has to be thought through beside `flushMore` and `poll`. Size: S-M.
+- **An early answer over HTTP/2 to a request without a body may be lost** (2026-12-25): `Session.request` asks `isAnswered` only
+  after `sendData`. A task that sent its head and goes on to write what another call left (a reset) fails when the server has
+  answered and closed: a POST is `error.RequestLost`, though its 200 was read. Rare. The cure: ask in `open`, too. Size: S.
 - **An early answer over HTTP/1.1 is looked for only when the write failed** (2026-12-25): a server that answers 413 and then
   neither reads nor closes holds `request` in its write until `total_timeout_ms`. Go and hyper read while they write. A
   caller can do so with `Upload.beside`; for `request` it takes a second task for each request with a long body, or a wait

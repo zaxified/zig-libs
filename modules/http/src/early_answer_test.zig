@@ -32,6 +32,8 @@ const Origin = struct {
         /// The first request of all is answered, its connection kept.
         warm: bool = false,
         silent: bool = false,
+        /// The answer is a 408.
+        idle: bool = false,
         linger_ms: u32 = 0,
         tls: ?*const tlsserver.Config = null,
         ck: ?*const tlsserver.CertifiedKey = null,
@@ -81,7 +83,7 @@ const Origin = struct {
         try skipHead(&r.interface);
         _ = o.heads.fetchAdd(1, .acq_rel);
         if (o.options.silent) return;
-        try w.interface.writeAll(answer);
+        try w.interface.writeAll(if (o.options.idle) "HTTP/1.1 408 Request Timeout\r\nContent-Length: 3\r\n\r\nbig" else answer);
         try s.shutdown(o.io, .send);
         try o.io.sleep(.fromMilliseconds(o.options.linger_ms), .awake);
     }
@@ -152,6 +154,14 @@ const Via = enum {
     }
 };
 
+/// The file "much": `len` octets that nobody looks at, so it has only holes and
+/// costs the disk nothing.
+pub fn holes(io: std.Io, dir: std.Io.Dir, len: u64) !void {
+    const f = try dir.createFile(io, "much", .{});
+    defer f.close(io);
+    try f.setLength(io, len);
+}
+
 test "early answer: over HTTP/1.1 it is the result, though the body could not be sent, and nothing goes out twice" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -161,7 +171,7 @@ test "early answer: over HTTP/1.1 it is the result, though the body could not be
     @memset(much, 'm');
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "much", .data = much });
+    try holes(io, tmp.dir, much.len);
     for (std.enums.values(Via)) |via| for ([_]bool{ false, true }) |warm| for ([_]http.Method{ .post, .put }) |method| {
         if (method == .post and (via == .file or via == .file_plain)) continue;
         errdefer std.debug.print("{t}, pooled {}, {t}\n", .{ via, warm, method });
@@ -237,6 +247,37 @@ test "early answer: without one the request fails, or goes out again, as before"
             _ = try res.reader().discardRemaining();
         }
         try testing.expectError(case.err, Via.request.send(&c, case.method, url, much, undefined));
+        try testing.expectEqual(case.heads, o.heads.load(.acquire));
+    }
+}
+
+test "early answer: a 408 on a pooled connection may be about its idle time, so a request that may be repeated goes out again" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const much = try testing.allocator.alloc(u8, much_len);
+    defer testing.allocator.free(much);
+    @memset(much, 'm');
+    const Case = struct { warm: bool, method: http.Method, heads: usize };
+    for ([_]Case{
+        .{ .warm = true, .method = .put, .heads = 2 },
+        .{ .warm = true, .method = .post, .heads = 1 },
+        .{ .warm = false, .method = .put, .heads = 1 },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        var o: Origin = undefined;
+        try o.start(io, .{ .warm = case.warm, .idle = true, .linger_ms = 30 });
+        defer o.stop();
+        var c: Client = .init(io, testing.allocator, .{ .total_timeout_ms = 20_000 });
+        defer c.deinit();
+        var buf: [64]u8 = undefined;
+        const url = try o.url(&buf);
+        if (case.warm) {
+            var res = try c.request(.get, url, .{});
+            defer res.deinit();
+            _ = try res.reader().discardRemaining();
+        }
+        try testing.expectEqual(408, try Via.request.send(&c, case.method, url, much, undefined));
         try testing.expectEqual(case.heads, o.heads.load(.acquire));
     }
 }
