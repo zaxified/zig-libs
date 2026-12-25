@@ -15,14 +15,26 @@
 #   modules/acme/tools/pebble.sh --check    # run, do not write (live verdict only)
 #
 # Needs openssl, go, and the two binaries in $PEBBLE_BIN (default
-# ~/.local/share/zig-libs/oracle-bin/pebble), installed once with
-#   GOBIN=$PEBBLE_BIN go install github.com/letsencrypt/pebble/v2/cmd/{pebble,pebble-challtestsrv}@v2.10.1
+# ~/.local/share/zig-libs/oracle-bin/pebble-2.10.3, else .../oracle-bin/pebble), installed once with
+#   GOTOOLCHAIN=go1.27.5 GOBIN=$PEBBLE_BIN go install github.com/letsencrypt/pebble/v2/cmd/{pebble,pebble-challtestsrv}@v2.10.3
+# GOTOOLCHAIN fetches that Go for the one build and leaves the installed one alone. Pebble takes ML-DSA
+# keys only when built with Go 1.27 or later: another version or an older Go is refused below, by name.
 # Loopback only; fixed ports 5001 5002 5003 8053 8055 14000 14001 15000.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
-bin=${PEBBLE_BIN:-$HOME/.local/share/zig-libs/oracle-bin/pebble}
+want=v2.10.3
+bins=$HOME/.local/share/zig-libs/oracle-bin
+bin=${PEBBLE_BIN:-$bins/pebble-${want#v}}
+[[ -n ${PEBBLE_BIN:-} || -x $bin/pebble ]] || bin=$bins/pebble
+[[ -x $bin/pebble ]] || { echo "pebble.sh: no Pebble in $bin (see the header)" >&2; exit 1; }
+have=$(go version -m "$bin/pebble" | awk '$1 == "mod" { print $3 }')
+built=$(go version "$bin/pebble" | awk '{ print $NF }')
+if [[ $have != "$want" || $(printf '%s\n' go1.27 "$built" | sort -V | head -n 1) != go1.27 ]]; then
+    echo "pebble.sh: $bin/pebble is $have built with $built; this run needs $want built with go1.27 or later" >&2
+    exit 1
+fi
 scr=$root/.zig-cache/interop-acme
 check=0
 [[ ${1:-} == --check ]] && check=1
@@ -76,7 +88,7 @@ zig build interop-acme -- --scratch "$scr"
 cd "$scr"
 
 if (( check == 0 )); then
-    PEBBLE_VERSION=$(go version -m "$bin/pebble" | awk '$1 == "mod" { print $3 }') \
+    PEBBLE_VERSION="$have built with $built" \
         "$scr/pebble_helper" gen transcript.jsonl "$root/modules/acme/src/testdata/pebble_transcript.zig"
     # The generator's layout is not zig fmt's; the pre-commit hook refuses unformatted files.
     zig fmt "$root/modules/acme/src/testdata/pebble_transcript.zig" > /dev/null

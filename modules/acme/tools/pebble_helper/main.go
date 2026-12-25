@@ -174,6 +174,9 @@ func zstr(s string) string {
 	return b.String()
 }
 
+// Scenarios the replay does not serve: the live run is their only check.
+var liveOnly = map[string]bool{"manager": true, "mldsa-lifecycle": true, "account-mldsa44": true, "account-mldsa87": true}
+
 func gen(in, out string) error {
 	f, err := os.Open(in)
 	if err != nil {
@@ -196,7 +199,7 @@ func gen(in, out string) error {
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
 			return err
 		}
-		if e.Scenario == "" {
+		if e.Scenario == "" || liveOnly[e.Scenario] {
 			continue
 		}
 		var hs []string

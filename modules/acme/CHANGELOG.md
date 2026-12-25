@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the live CA of `tools/pebble.sh` is Pebble v2.10.3 (was v2.10.1), built with Go 1.27 so that it takes ML-DSA keys; new scenarios with ML-DSA account and certificate keys, and a new replay transcript. Tests and tools only.
 - **2026-12-25** — **NEW: ML-DSA account keys (RFC 9964); BREAKING (source).** `jws.Alg`, `jws.AnyPublicKey` and `jws.AnyKeyPair` gain `ml_dsa_44`, `ml_dsa_65`, `ml_dsa_87`: an exhaustive `switch` over one of them needs the new prongs. New types `jws.MlDsa44` / `MlDsa65` / `MlDsa87` (`KeyPair`, `PublicKey`), taken by `Client.init`, `rolloverKey` (from and to any other kind), EAB, `jws.sign`, `verifyFlattenedAny`, `thumbprint`, `generateAnyKeyPair` and `Manager.loadOrCreateAccountKey`; the JWK is `{"alg","kty":"AKP","pub"}`. Such a key signs on a thread of its own, so `error.ThreadUnavailable` is a new member of `jws.SignError`, `Client.Error`, `Manager.AccountKeyError` and of the error sets of `jws.generateAnyKeyPair` (which also gains `OutOfMemory`) and `x509.privateKeyFromPem`: exhaustive error switches need it. It never comes with another kind of key. No default changes.
 - **2026-12-25** — **BEHAVIOURAL:** `x509.privateKeyFromPem` loads an ML-DSA PKCS#8 key (was `MalformedKey`), so an account key file holding one is used instead of refused.
 - **2026-12-25** — **NEW:** `revokeWithCertKey` and `jws.sign` take an `x509.MlDsaKeyPair`: an ML-DSA certificate can be revoked with its own key.

@@ -283,7 +283,7 @@ ML-DSA certificate keys (RFC 9881, ahead of Let's Encrypt's Merkle Tree Certific
 `.cert_key_alg = .ml_dsa_65` (also `.ml_dsa_44`, `.ml_dsa_87`; never the default). The CSR is signed with
 the ML-DSA key and `Certificate.key_pem` is a PKCS#8 `PRIVATE KEY` in the seed form
 (`x509.mlDsaPrivateKeyFromPem` reads it back). The account key is a separate choice (next), and a CA that does not issue
-ML-DSA leaves refuses the finalize (Pebble v2.10.1 does: `badCSR`).
+ML-DSA leaves refuses the finalize with `badCSR`.
 
 ML-DSA account keys (RFC 9964: JWK `kty` `AKP`; `ML-DSA-44`, `-65`, `-87`; never the default):
 
@@ -296,7 +296,8 @@ try client.rolloverKey(&key); // an existing account changes its key; EC to ML-D
 ```
 
 Few CAs take one, and no production CA is confirmed to: SPEC § ML-DSA account keys lists them. A CA that does
-not answers `badSignatureAlgorithm`: `lastProblemInfo().?.algorithms` then holds the names it takes, and the
+not should answer `badSignatureAlgorithm`: `lastProblemInfo().?.algorithms` then holds the names it takes. One
+whose software does not know the key type may say `malformed` instead (Pebble v2.10.1 does). Either way the
 client keeps its key; changing it is the caller's decision. Every request signed with such a key starts a thread
 and waits for it (its stack is 1.6 to 2.6 MiB of address space; the caller's own need stays that of an EC key), so
 `error.ThreadUnavailable` can come out of every signed request, `rolloverKey`, `jws.generateAnyKeyPair` and
@@ -483,7 +484,7 @@ contacted**:
   the CSR before "issuing" the fixture chain. Skipped only if the
   loopback bind itself fails.
 - **Pebble (outside the lane):** `tools/pebble.sh` runs the real client against
-  Let's Encrypt's test CA Pebble (HTTP-01, DNS-01 wildcard, TLS-ALPN-01, RSA,
+  Let's Encrypt's test CA Pebble (HTTP-01, DNS-01 wildcard, TLS-ALPN-01, RSA, ML-DSA,
   IP identifiers, the account lifecycle, the `Manager`); its answers are frozen
   in `src/testdata/pebble_transcript.zig` and replayed offline by the test lane
   (`tools/README.md`).
