@@ -459,8 +459,11 @@ try rw.setTrailer("X-Rows", rows_str);
   **and** it must have been advertised (`error.TrailerNotDeclared`).
   Arbitrary handler-chosen trailers are a request-smuggling / cache-poisoning
   vector — intermediaries treat trailers inconsistently.
-- **`setUnannouncedTrailer`** is for a trailer whose name nobody knew before the
-  head went out, `grpc-status` for one: the same rules without the second gate.
+- **`endWithTrailers(fields)`** is for a relay: it ends the response with the
+  trailers that somebody else sent, announced or not (`grpc-status` never is), in
+  their order, a name as often as it comes. The first gate holds, by leaving such
+  a field out. Nothing is copied, so there is no limit to their number or length;
+  `setTrailer` takes 8 names, in 4 KiB together with the head's fields.
 - **Nothing is dropped silently.** A response that cannot carry a trailer
   section — HTTP/1.0 peer, declared `Content-Length`, HEAD/1xx/204/304 —
   fails with `error.TrailersUnsupported` at set time (check
@@ -754,8 +757,21 @@ for an answer before it sends more stands still until a timeout. A two-way call 
 is quiet for long also needs the timeouts of server, client and pool set for it, and
 one that says much needs room: `Server.Options.max_body_bytes` (1 MiB) counts all of
 its request, `Config.h2_max_body_bytes` (8 MiB) each direction to an HTTP/2 backend.
-Trailers of a response go on (with `grpc-status`, which nobody announces, where the
-response can carry them); trailers of a request are dropped.
+Trailers of a response go on, announced or not (`grpc-status` never is), in their
+order and a repeated name with all its values, as through Go's `ReverseProxy`. The
+limits are those of the clients that read them: `Client.Options.max_head_bytes` for
+head and trailers of an HTTP/1.1 backend, the header block limit of the pool's
+sessions for an HTTP/2 one, and 64 KiB for one field towards an HTTP/2 or HTTP/3
+client. A trailer that does not fit breaks the response off; the client never gets
+one that looks whole without its `grpc-status`. What is left out without a word:
+fields that no trailer section may have (`Server.forbiddenTrailerName`), and the
+trailers of a response that has no such section (it has a `Content-Length` or no
+body, or the client speaks HTTP/1.0). Trailers of a request are dropped.
+
+A backend that takes nothing more holds nobody up once its answer is complete: over
+HTTP/1.1 its connection is closed, over HTTP/2 the stream is reset, and if even that
+cannot be sent within a second, the shared connection is given up. The other calls
+on it stood still as well.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});

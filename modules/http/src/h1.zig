@@ -67,7 +67,12 @@ const Line = struct {
 ///
 /// The copy is not new work: every caller here was already copying the line
 /// out of the reader's buffer into a buffer of its own.
-fn takeLineInto(r: *Reader, dest: []u8) error{ ReadFailed, EndOfStream }!Line {
+///
+/// `LineCut`: the read failed when octets of the line were gone from `r`. They
+/// are lost, so `r` stands within a line and nobody may read a line from it
+/// again: what comes next would be taken for the line's beginning. A
+/// `ReadFailed` lost nothing.
+fn takeLineInto(r: *Reader, dest: []u8) error{ ReadFailed, LineCut, EndOfStream }!Line {
     var len: usize = 0;
     var overflow = false;
     var blank = true;
@@ -86,7 +91,7 @@ fn takeLineInto(r: *Reader, dest: []u8) error{ ReadFailed, EndOfStream }!Line {
     var prev: ?u8 = null;
     while (true) {
         const avail = r.peekGreedy(1) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
+            error.ReadFailed => return if (raw_len == 0) error.ReadFailed else error.LineCut,
             error.EndOfStream => return error.EndOfStream,
         };
         const nl = std.mem.findScalar(u8, avail, '\n');
@@ -134,13 +139,14 @@ fn takeLineInto(r: *Reader, dest: []u8) error{ ReadFailed, EndOfStream }!Line {
 /// answer until a deadline closed the connection. And as an error, not as a
 /// block handed on for the parse to refuse: a bare LF in the terminator's
 /// place leaves the block ending `\r\n\n`, which the parse reads as a valid
-/// head (A1 http F4 again). The reader is left mid-head either way.
+/// head (A1 http F4 again). The reader is left mid-head either way, as it is
+/// by a read that fails: no other head can be read from it after an error.
 pub fn readHead(r: *Reader, buf: []u8) ReadHeadError![]const u8 {
     var len: usize = 0;
     var skipped: usize = 0;
     while (true) {
         const line = takeLineInto(r, buf[len..]) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
+            error.ReadFailed, error.LineCut => return error.ReadFailed,
             error.EndOfStream => return error.ConnectionClosed,
         };
         // Before `overflow`, not after: the terminator is two bytes that are
@@ -844,6 +850,13 @@ pub const ChunkedReader = struct {
     reader: Reader,
     state: State,
     fail_reason: ?FailReason = null,
+    /// A read of `in` failed (a time limit, a canceled task) when octets of a
+    /// framing line had been taken from it. They are gone, so this reader has
+    /// lost its place for good: every later read is `error.ReadFailed`, and
+    /// what follows on `in` must not be read as a message. No `fail_reason`,
+    /// as the body is not what is wrong. A read that fails between two lines
+    /// or within a chunk's data loses nothing, and may be repeated.
+    line_cut: bool = false,
     /// Optional trailer-capture buffer; empty (the default) discards
     /// trailers as before. Holds trailer lines as a raw header block
     /// (CRLF-terminated, `HeaderIterator`-parseable).
@@ -938,7 +951,10 @@ pub const ChunkedReader = struct {
         // `40 `, then decoded `0` as the last chunk and served the bytes
         // behind it as a pipelined request that a front end reading `40 `
         // as a 64-octet chunk never saw (audit 2026-10-19, O1-1).
-        if (c.fail_reason != null) return error.ReadFailed;
+        // `line_cut` is the same with a line that was never seen whole: `4` of
+        // `40\r\n` taken by a read that was then canceled, and `0\r\n` read
+        // for the last chunk.
+        if (c.fail_reason != null or c.line_cut) return error.ReadFailed;
         while (true) {
             switch (c.state) {
                 .done => return error.EndOfStream,
@@ -1071,6 +1087,10 @@ pub const ChunkedReader = struct {
     fn takeLineRaw(c: *ChunkedReader, dest: []u8) Reader.StreamError!Line {
         return takeLineInto(c.in, dest) catch |err| switch (err) {
             error.ReadFailed => error.ReadFailed,
+            error.LineCut => {
+                c.line_cut = true;
+                return error.ReadFailed;
+            },
             error.EndOfStream => c.fail(.truncated_body),
         };
     }

@@ -686,6 +686,7 @@ test {
     _ = @import("priority_test.zig");
     _ = @import("addresses_test.zig");
     _ = @import("h1_once_test.zig");
+    _ = @import("cut_read_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

@@ -2302,6 +2302,9 @@ const TimeoutReader = struct {
     had_request: bool = false,
     reader: Reader,
     timed_out: bool = false,
+    /// The read that failed last did so because its task was canceled. The
+    /// connection may go on after that (a handler gave up reading a body), and
+    /// end for another reason.
     canceled: bool = false,
     /// Whose `ConnControl.probe` is asked before the stall timeout ends the
     /// connection.
@@ -2396,7 +2399,7 @@ const TimeoutReader = struct {
         if (t.expired()) {
             t.timed_out = true;
         } else if (t.src.err) |err| {
-            if (err == error.Canceled) t.canceled = true;
+            t.canceled = err == error.Canceled;
         }
         return error.ReadFailed;
     }
@@ -4056,7 +4059,10 @@ pub const GunzipBody = struct {
     /// after `EndOfStream` (std's `readVec` swallows the first one when it
     /// already copied bytes, and `readSliceShort` then asks once more), and
     /// the end check must not run twice -- the second `checkTrailer` read a
-    /// trailer that was already consumed and failed a valid body.
+    /// trailer that was already consumed and failed a valid body. A read that
+    /// failed is final, for whatever reason: the header and the trailer are
+    /// read in pieces, and one that went on behind a time limit or a canceled
+    /// read would take the middle of a header for its beginning.
     ended: enum { running, done, failed } = .running,
     reader: Reader,
 
@@ -4094,6 +4100,13 @@ pub const GunzipBody = struct {
             .done => return error.EndOfStream,
             .failed => return error.ReadFailed,
         }
+        return c.decode(w, limit) catch |err| {
+            if (err == error.ReadFailed) c.ended = .failed;
+            return err;
+        };
+    }
+
+    fn decode(c: *GunzipBody, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         if (c.trailer_check) |*tc| {
             if (!tc.header_done) {
                 gzip.skipGzipHeader(tc.source) catch |err| switch (err) {
@@ -4296,6 +4309,8 @@ pub const ResponseWriter = struct {
     /// the name/value bytes live in `header_buf`.
     trailers: [max_response_trailers]http.Header = undefined,
     trailers_len: usize = 0,
+    /// Those of `endWithTrailers`, which are the caller's.
+    relayed_trailers: []const http.Header = &.{},
     /// Stable backing store for every header and trailer name/value byte.
     ///
     /// WHY THIS EXISTS. `headers` and `trailers` used to hold the CALLER's
@@ -4990,7 +5005,7 @@ pub const ResponseWriter = struct {
         /// `forbiddenTrailerName` for the list and the reasoning.
         ForbiddenTrailer,
         /// `setTrailer` for a name that no `Trailer` header advertised
-        /// (`setUnannouncedTrailer` takes it).
+        /// (`endWithTrailers` takes it).
         TrailerNotDeclared,
         /// The response's copied-header storage is full — see
         /// `ResponseWriter.header_buf`. Distinct from `TooManyTrailers`,
@@ -5184,40 +5199,25 @@ pub const ResponseWriter = struct {
         rw.trailers_len += 1;
     }
 
-    /// `setTrailer` for a field that the head did not announce, which Go sends
-    /// for a name with `http.TrailerPrefix`. For a relay, whose own source of
-    /// trailers may not announce them (gRPC servers do not) or names them only
-    /// at the end. What a handler decides itself is better declared.
+    /// `end` with the trailer fields somebody else sent, for a relay: behind
+    /// those of `setTrailer`, in this order, a name as often as it comes. They
+    /// need not be announced (gRPC servers do not, and Go relays them with
+    /// `http.TrailerPrefix`), and neither the count nor the space of `setTrailer`
+    /// limits them, as they are written before this returns and not copied. What
+    /// a handler decides itself is better declared.
     ///
-    /// The deny-list and the limits of `setTrailer` hold, with one count for
-    /// announced and unannounced fields. `error.TrailersUnsupported` as there: a
-    /// response with a `Content-Length`, without a body, or to HTTP/1.0 has no
-    /// trailer section. Over HTTP/1.1 a response still in the buffer goes out
-    /// chunked because of it.
-    pub fn setUnannouncedTrailer(rw: *ResponseWriter, name: []const u8, value: []const u8) TrailerError!void {
-        const names = rw.declared_trailers_len;
-        const text = rw.trailer_decl_len;
-        // `setTrailer` refuses what may not be in a trailer section; the name is
-        // forgotten again then.
-        errdefer {
-            rw.declared_trailers_len = names;
-            rw.trailer_decl_len = text;
-        }
-        if (!rw.declaredTrailer(name)) {
-            if (names == max_response_trailers) return error.TooManyTrailers;
-            // Kept behind the announced names, as `declareTrailer` would, so that
-            // one declared later finds the list in order. The field that is in
-            // the head already ends before it.
-            const sep = if (text == 0) "" else ", ";
-            if (sep.len + name.len > rw.trailer_decl_buf.len - text) return error.TooManyTrailers;
-            @memcpy(rw.trailer_decl_buf[text..][0..sep.len], sep);
-            const at = text + sep.len;
-            @memcpy(rw.trailer_decl_buf[at..][0..name.len], name);
-            rw.trailer_decl_len = at + name.len;
-            rw.declared_trailers[names] = rw.trailer_decl_buf[at..][0..name.len];
-            rw.declared_trailers_len += 1;
-        }
-        return rw.setTrailer(name, value);
+    /// A field that no trailer section may have (`forbiddenTrailerName`) is left
+    /// out. On `error.InvalidHeader`, for any of the others, nothing was written
+    /// and the response is not over. `error.TrailersUnsupported`: as for
+    /// `setTrailer`, or it is over already. Over HTTP/1.1 a response still in the
+    /// buffer goes out chunked because of the fields.
+    pub fn endWithTrailers(rw: *ResponseWriter, fields: []const http.Header) (TrailerError || Writer.Error)!void {
+        if (rw.ended or !rw.trailersSupported()) return error.TrailersUnsupported;
+        for (fields) |f| if (!forbiddenTrailerName(f.name) and !(validHeaderName(f.name) and validHeaderValue(f.value)))
+            return error.InvalidHeader;
+        rw.relayed_trailers = fields;
+        defer rw.relayed_trailers = &.{};
+        return rw.end();
     }
 
     /// The response-body writer. First use beyond the buffer capacity (or a
@@ -5460,7 +5460,7 @@ pub const ResponseWriter = struct {
                 } else if (rw.connectSuccess()) {
                     try rw.writeHead(.none);
                     try rw.out.writeAll(body_bytes);
-                } else if (rw.declared_trailers_len != 0) {
+                } else if (rw.declared_trailers_len != 0 or rw.relayed_trailers.len != 0) {
                     // Declared trailers commit the response to chunked
                     // framing even though the whole body fit the buffer and
                     // an exact Content-Length was available: a
@@ -5571,11 +5571,12 @@ pub const ResponseWriter = struct {
     /// 0-chunk — the plain streaming body, the buffered-body-forced-chunked
     /// body, and the gzip pipeline.
     fn finishChunked(rw: *ResponseWriter, cw: *h1.ChunkedWriter) Writer.Error!void {
-        if (rw.trailers_len == 0) return cw.finish();
-        var fields: [max_response_trailers]h1.HeaderEntry = undefined;
-        for (rw.trailers[0..rw.trailers_len], 0..) |t, i|
-            fields[i] = .{ .name = t.name, .value = t.value };
-        return cw.finishWithTrailers(fields[0..rw.trailers_len]);
+        // `ChunkedWriter.finishWithTrailers`, for two lists.
+        try cw.writer.flush();
+        try cw.out.writeAll("0\r\n");
+        for (rw.trailers[0..rw.trailers_len]) |t| try cw.out.print("{s}: {s}\r\n", .{ t.name, t.value });
+        for (rw.relayed_trailers) |t| if (!forbiddenTrailerName(t.name)) try cw.out.print("{s}: {s}\r\n", .{ t.name, trimValue(t.value) });
+        try cw.out.writeAll("\r\n");
     }
 
     /// A 2xx to CONNECT carries no Content-Length and no
@@ -11844,6 +11845,29 @@ test "cancel: a canceled socket read is recovered from the reader's err field" {
     try testing.expect(!tr.timed_out);
 }
 
+test "cancel: a connection that goes on after a canceled read and then dies has died, and was not canceled" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try cancelListener(io);
+    defer server.deinit(io);
+    var pair = try SilentPeer.open(io, &server);
+    defer pair.close(io);
+
+    var buf: [64]u8 = undefined;
+    var sr = pair.conn.reader(io, buf[0..0]);
+    var tr: TimeoutReader = .init(&sr, io, null, 0, 0, &buf);
+    var fut = try io.concurrent(cancelReadOnce, .{&tr});
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectError(error.ReadFailed, fut.cancel(io));
+    try testing.expect(tr.canceled);
+    // As the socket reader does on a reset.
+    sr.err = error.ConnectionResetByPeer;
+    try testing.expectEqual(error.ReadFailed, tr.readFailure());
+    try testing.expect(!tr.canceled);
+}
+
 test "cancel: a cancelation while a write stall deadline is armed is not filed as a stalled peer" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
@@ -16002,36 +16026,36 @@ fn maUpWriteHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
     try conn.writer.flush();
 }
 
-fn unannouncedHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+const relayed_long: [6000]u8 = @splat('d');
+
+fn relayedTrailersHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    const fields = [_]http.Header{
+        .{ .name = "x-sum", .value = "0" },
+        .{ .name = "Content-Length", .value = "3" }, // may not be there
+        .{ .name = "x-sum", .value = " 1 " },
+        .{ .name = "x-long", .value = &relayed_long }, // over `header_copy_bytes`
+    } ++ @as([max_response_trailers]http.Header, @splat(.{ .name = "m", .value = "v" }));
     if (std.mem.eql(u8, req.path, "/length")) {
         try rw.setHeader("Content-Length", "2");
         try rw.writeAll("ok");
-        return testing.expectError(error.TrailersUnsupported, rw.setUnannouncedTrailer("X-Sum", "1"));
+        return testing.expectError(error.TrailersUnsupported, rw.endWithTrailers(&fields));
     }
     if (std.mem.eql(u8, req.path, "/announced")) try rw.declareTrailer("X-First");
     try rw.writeAll("ok");
     if (std.mem.eql(u8, req.path, "/late")) try rw.flush();
-    try testing.expectError(error.ForbiddenTrailer, rw.setUnannouncedTrailer("Content-Length", "3"));
-    try testing.expectError(error.InvalidHeader, rw.setUnannouncedTrailer("X-Sum", "a\nb"));
-    // What was refused is not remembered as announced.
-    try testing.expectError(error.TrailerNotDeclared, rw.setTrailer("X-Sum", "1"));
-    try rw.setUnannouncedTrailer("X-Sum", "0");
-    try rw.setUnannouncedTrailer("x-sum", "1");
+    for ([_]http.Header{ .{ .name = "x-sum", .value = "a\nb" }, .{ .name = "x sum", .value = "1" } }) |bad|
+        try testing.expectError(error.InvalidHeader, rw.endWithTrailers(&.{ fields[0], bad }));
     if (std.mem.eql(u8, req.path, "/announced")) try rw.setTrailer("X-First", "f");
-    if (!std.mem.eql(u8, req.path, "/many")) return;
-    for (1..max_response_trailers) |i| {
-        var name: [2]u8 = .{ 'm', '0' + @as(u8, @intCast(i)) };
-        try rw.setUnannouncedTrailer(&name, "v");
-    }
-    try testing.expectError(error.TooManyTrailers, rw.setUnannouncedTrailer("one-more", "v"));
+    try rw.endWithTrailers(&fields);
+    try testing.expectError(error.TrailersUnsupported, rw.endWithTrailers(&fields));
 }
 
-test "setUnannouncedTrailer: sent without a `Trailer` line, where there is a trailer section, under the rules of setTrailer" {
+test "endWithTrailers: any number of fields, each as often as it comes, without a `Trailer` line, where there is a trailer section" {
+    const all = "x-sum: 0\r\nx-sum: 1\r\nx-long: " ++ relayed_long ++ "\r\n" ++ comptime strRepeat("m: v\r\n", max_response_trailers) ++ "\r\n";
     for ([_]struct { path: []const u8, head: []const u8, tail: []const u8 }{
-        .{ .path = "/", .head = "", .tail = "\r\nok\r\n0\r\nx-sum: 1\r\n\r\n" },
-        .{ .path = "/late", .head = "", .tail = "\r\nok\r\n0\r\nx-sum: 1\r\n\r\n" },
-        .{ .path = "/announced", .head = "Trailer: X-First\r\n", .tail = "0\r\nx-sum: 1\r\nX-First: f\r\n\r\n" },
-        .{ .path = "/many", .head = "", .tail = "m7: v\r\n\r\n" },
+        .{ .path = "/", .head = "", .tail = "\r\nok\r\n0\r\n" ++ all },
+        .{ .path = "/late", .head = "", .tail = "\r\nok\r\n0\r\n" ++ all },
+        .{ .path = "/announced", .head = "Trailer: X-First\r\n", .tail = "0\r\nX-First: f\r\n" ++ all },
         .{ .path = "/length", .head = "Content-Length: 2\r\n", .tail = "\r\n\r\nok" },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c.path});
@@ -16043,7 +16067,7 @@ test "setUnannouncedTrailer: sent without a `Trailer` line, where there is a tra
                 @as(*bool, @ptrCast(@alignCast(ctx.?))).* = true;
             }
         };
-        var rec = try httptest.record(testing.allocator, .{ .handler = unannouncedHandler, .on_error = Note.failed, .on_error_ctx = &handler_failed }, wire, .{});
+        var rec = try httptest.record(testing.allocator, .{ .handler = relayedTrailersHandler, .on_error = Note.failed, .on_error_ctx = &handler_failed }, wire, .{});
         defer rec.deinit();
         const got = rec.raw;
         errdefer std.debug.print("{s}\n", .{got});
