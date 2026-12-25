@@ -3554,7 +3554,9 @@ pub const Request = struct {
     /// handler returns: what it works on is gone then. Over HTTP/2 without
     /// `Options.h2_dispatcher` a response that waits for its window reads the
     /// connection, as it does when the handler itself writes, so such a task is
-    /// also the only one to touch any request of that connection.
+    /// also the only one to touch any request of that connection. An allocator
+    /// that both the task and the handler use has to be safe for threads (an
+    /// arena of the request is not).
     io: ?std.Io = null,
     /// The request's stream id, so a handler that detaches its response
     /// (`ResponseWriter.detach`) can name the stream to
