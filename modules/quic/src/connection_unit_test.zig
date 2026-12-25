@@ -700,7 +700,7 @@ test "conn: transport parameters that do not match the packets" {
         try testing.expectEqual(case.code, b.d.fault(side));
         if (case.code != null) continue;
         try testing.expectEqual(@as(u64, 5000 * ms), c.idle_timeout);
-        try testing.expectEqual(@as(u16, if (case.side == .client) 1300 else 1200), c.max_datagram);
+        try testing.expectEqual(@as(u16, if (case.side == .client) 1300 else 1200), c.largest);
         try testing.expectEqual(@as(u62, 3), c.peer_active_cids);
         if (case.side == .client) try testing.expect(c.remote_ids.isResetToken(&@splat(8)));
         try testing.expectEqual(i == 7, c.remote_ids.slots[1].used);

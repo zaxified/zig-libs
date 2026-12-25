@@ -50,6 +50,8 @@ pub const Options = struct {
     late: u16 = 0,
     /// How often, in a thousand, a socket takes no more for a while.
     full: u16 = 0,
+    /// Longer datagrams vanish.
+    mtu: usize = 65535,
     /// Sockets are chosen by connection ID where there is one, or always by the peer's address.
     steered: bool = true,
     /// Tickets, resumption and 0-RTT.
@@ -472,6 +474,7 @@ pub const Town = struct {
         while (at < bytes.len) : (at += x.segment_size) {
             const part = bytes[at..@min(bytes.len, at + x.segment_size)];
             if (t.tap) |f| f(t, from, x.remote, part);
+            if (part.len > t.o.mtu) continue;
             if (t.chance(t.o.loss)) {
                 t.lost += 1;
                 continue;

@@ -16,6 +16,7 @@ const keys_mod = @import("keys.zig");
 const recovery_mod = @import("recovery.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
+const mtu = @import("connection_mtu.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 
@@ -44,8 +45,14 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
         if (aside(c, p, out)) |t| return t;
         if (c.state == .closing) return closing(c, out);
     };
-    const size = c.max_datagram;
-    if (out.len < size) return null;
+    // Beside the data, and before it: what the window has left is spent in a moment.
+    if (mtu.due(c)) |n| if (n <= out.len and c.probes[0] | c.probes[1] | c.probes[2] == 0) {
+        if (search(c, out[0..n])) |t| return t;
+        if (c.isOver()) return closing(c, out);
+    };
+    // Less room makes smaller datagrams, never none while there is any for the smallest.
+    const size: usize = @min(c.max_datagram, out.len);
+    if (size < min_padded) return null;
     const ecn = c.recovery.ecnToSend();
     var len: usize = 0;
     var n: u16 = 0;
@@ -402,6 +409,26 @@ fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
     p.count(len);
     c.stats.packets_sent += 1;
     return give(c, p, .not_ect, len, len, 1);
+}
+
+/// A datagram as long as `buf` that says nothing but asks for an ACK (RFC 9000 §14.4). Null: not now.
+fn search(c: *Connection, buf: []u8) ?connection.Transmit {
+    const space: recovery_mod.Space = .application;
+    if (c.recovery.mayTransmit(c.now) != .octets) return null;
+    updateKeys(c);
+    if (c.keys.writeUsedUp(.application)) return null;
+    c.recovery.reserve(c.gpa, space, 1) catch return null;
+    const pn = c.recovery.nextPacketNumber(space) catch return null;
+    const head = writeHeader(c, buf, .application, pn, c.recovery.largestAcked(space)) orelse return null;
+    const payload = buf[head.len .. buf.len - tag_len];
+    @memset(payload, 0);
+    _ = (@as(frame.Frame, .ping)).write(payload) catch return null;
+    const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
+    c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = true, .mtu_probe = true, .record = .empty }) catch return null;
+    mtu.sent(c, @intCast(len), pn);
+    c.path.count(len);
+    c.stats.packets_sent += 1;
+    return give(c, &c.path, .not_ect, len, len, 1);
 }
 
 /// Starts a key update of ours when it is time (RFC 9001 §6.1, §6.6).

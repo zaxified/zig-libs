@@ -49,6 +49,8 @@ pub const World = struct {
     last_early: @FieldType(Connection, "early") = .none,
     /// What the servers that ended had to do with new addresses of their clients.
     paths: struct { followed: u64 = 0, validated: u64 = 0, failed: u64 = 0, refused: u64 = 0 } = .{},
+    /// What the last connection knew of the size of datagrams, by side.
+    sizes: [2]struct { size: u16 = 0, probes: u64 = 0, lost: u64 = 0, black_holes: u64 = 0 } = @splat(.{}),
 
     pub fn create(gpa: std.mem.Allocator) !*World {
         const w = try gpa.create(World);
@@ -108,7 +110,10 @@ pub const World = struct {
 
 pub const Setup = struct {
     world: *World,
-    config: quic.connection.Config = .{},
+    /// Without a search for a larger size of datagrams, unless a test wants one.
+    config: quic.connection.Config = .{ .max_datagram = 1200 },
+    /// Of the pool; the peer is told that so much is taken.
+    chunk_size: u32 = 2048,
     version: quic.connection.Version = .v1,
     /// Client: `World.cache` is used, for tickets and for resumption.
     sessions: bool = false,
@@ -185,7 +190,7 @@ pub const Subject = struct {
         const server_cid = cidOf(s.seed, 2, 8);
         const pool = try gpa.create(pool_mod.Pool);
         errdefer gpa.destroy(pool);
-        pool.* = .init(gpa, .{});
+        pool.* = .init(gpa, .{ .chunk_size = setup.chunk_size });
         errdefer pool.deinit();
         const c = try gpa.create(Connection);
         errdefer gpa.destroy(c);
@@ -254,6 +259,8 @@ pub const Subject = struct {
         if (s.c.side == .client) w.last_early = s.c.early else inline for (@typeInfo(@TypeOf(w.paths)).@"struct".field_names) |name| {
             @field(w.paths, name) += @field(s.c.stats, "paths_" ++ name);
         }
+        const x = &s.c.stats;
+        w.sizes[@backingInt(s.c.side)] = .{ .size = s.c.max_datagram, .probes = x.mtu_probes, .lost = x.mtu_probes_lost, .black_holes = x.mtu_black_holes };
         s.c.deinit();
         s.gpa.destroy(s.c);
         s.pool.deinit();

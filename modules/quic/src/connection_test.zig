@@ -298,6 +298,10 @@ const workloads = [_]Named{
 fn setupOf(w: *World, seed: u64) [2]Setup {
     var c: Setup = .{ .world = w };
     var s: Setup = .{ .world = w };
+    // Most of them look for a larger size of datagrams.
+    if (seed % 5 != 0) for ([_]*Setup{ &c, &s }) |x| {
+        x.config.max_datagram = if (seed % 5 == 1) 8952 else 1452;
+    };
     switch (seed % 6) {
         1 => s.retry_hello = true,
         2 => {
@@ -433,6 +437,23 @@ test "connection: a NAT that changes all the time" {
         for (&many, 1..) |*r, k| r.* = .{ .at_us = k * every, .kind = if (k % 3 == 0) .address else .port };
         for (0..3) |k| try nat(w, i * 10 + k, clean.up, &many, .{ .up = 60_000, .down = 60_000 });
     }
+}
+
+test "connection: a NAT that changes on a path that takes ECN away, or marks every packet" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var seed: u64 = 1;
+    for ([_]netmod.EcnPath{ .erase, .falsify }) |ecn| for ([_]u16{ 0, 30 }) |loss| {
+        var link = clean.up;
+        link.ecn = ecn;
+        link.loss_pm = loss;
+        for ([_]u64{ 5_000, 15_000, 45_000, 90_000 }) |t| {
+            const change = [_]netmod.Rebind{ .{ .at_us = t, .kind = .port }, .{ .at_us = t + 30_000, .kind = .address }, .{ .at_us = t + 500_000, .kind = .port } };
+            try nat(w, seed, link, &change, .{ .up = 60_000, .down = 60_000 });
+            seed += 1;
+        }
+    };
+    try testing.expect(w.paths.followed > 16 and w.paths.validated > 8);
 }
 
 test "connection: somebody copies the client's packets and is faster, with and without a Retry" {

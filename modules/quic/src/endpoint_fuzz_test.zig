@@ -57,6 +57,12 @@ const Label = enum {
     damaged,
     repeated,
     mixed,
+    rebound,
+    followed,
+    path_validated,
+    path_failed,
+    returned,
+    larger,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -165,6 +171,8 @@ fn Run(comptime S: type) type {
                     x.to = f.to;
                     x.len = f.bytes.len;
                     @memcpy(x.bytes[0..x.len], f.bytes);
+                    // Or it comes from elsewhere, and only from there.
+                    if (r.src.index(4) == 0) f.from = r.anyone();
                     r.saved_n += 1;
                 }
             }
@@ -247,6 +255,14 @@ fn Run(comptime S: type) type {
                 if (s.half_open.handshakes > w.cfg.drop_from.handshakes) return error.TooManyHandshakes;
                 if (s.half_open.octets > w.cfg.drop_from.octets + 400_000) return error.TooManyOctets;
                 if (s.waiting > w.cfg.max_waiting) return error.TooManyWaiting;
+                for (w.e.slots) |*x| if (x.c) |c| {
+                    if (c.stats.paths_followed != 0) mark(.followed);
+                    if (c.stats.paths_validated != 0) mark(.path_validated);
+                    if (c.stats.paths_failed != 0) mark(.path_failed);
+                    // To the address before, by a packet that came from there.
+                    if (c.stats.paths_followed > c.stats.paths_validated + c.stats.paths_failed and c.side_paths == null and c.path.validated) mark(.returned);
+                    if (c.max_datagram > 1200) mark(.larger);
+                };
             }
         }
     };
@@ -301,6 +317,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .full = ([_]u16{ 0, 0, 80 })[src.index(3)],
         .early = src.index(3) == 0,
         .steered = src.index(3) != 0,
+        .rebind = ([_]u64{ 0, 0, 20 * ms, 300 * ms })[src.index(4)],
+        .mtu = ([_]usize{ 65535, 1452, 1400, 1200 })[src.index(4)],
         .allocators = .{ r.failing[0].allocator(), r.failing[1].allocator() },
     });
     defer t.deinit();
@@ -322,6 +340,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 .version = if (src.index(3) == 0) .v2 else .v1,
                 .stay = src.index(4) == 0,
                 .token = src.index(2) == 0,
+                .wide = src.index(4) == 0,
             }) catch |e| switch (e) {
                 error.TooMany, error.AddressInUse, error.Closing => {},
                 error.OutOfMemory => if (!r.starving) return e,
@@ -354,6 +373,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                     r.worker().e.close(t.now, src.index(4000 * ms), 5, "all of it");
                 },
                 2 => t.shift = src.value(u8),
+                5, 6 => t.rebind(src.index(t.o.clients), if (src.index(3) == 0) .host else .port),
                 // Another key, without a word of the one before: tokens under way are good no more.
                 3, 4 => for (t.hosts[0].workers) |*x| {
                     x.cfg.keys.token = if (x.cfg.keys.token == &town.token_key) &town.other_token_key else &town.token_key;
@@ -368,6 +388,8 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     // Nothing more happens to them, and all of them come to an end. Those that stay go by their timer.
     t.o.loss = 0;
     t.o.full = 0;
+    if (t.rebinds != 0) mark(.rebound);
+    t.rebind_at = null;
     // A round trip that seemed long because time jumped makes the idle time as long: three probe timeouts. The
     // answer to a packet from before a jump may still come and make them longer, so they are asked again.
     for (0..4) |_| {

@@ -24,7 +24,8 @@
 //!
 //! Two whole connections over a wire of memory, both ends counted, AES-128-GCM: `conn_bulk` carries
 //! 100 full packets one way, with the ACKs back, 16 datagrams a batch; `conn_requests` is 10 requests of
-//! 60 octets, each on a stream of its own, and their answers of 300; `conn_handshake` a whole handshake
+//! 60 octets, each on a stream of its own, and their answers of 300; `conn_bulk_1452` is the first in datagrams
+//! of 1452 octets, found by the search for the path MTU; `conn_handshake` a whole handshake
 //! with an Ed25519 certificate and X25519, and both `deinit`.
 //!
 //! An endpoint with that many connections, each with a whole handshake behind it, one drawn at random
@@ -352,7 +353,7 @@ const Wire = struct {
     var server_tls: tlsserver.Config = undefined;
     var entropy: [tlsclient.Client.Options.entropy_len]u8 = @splat(9);
     var client_tls: tlsclient.quic.Options = undefined;
-    const config: quic.connection.Config = .{};
+    var config: quic.connection.Config = .{ .max_datagram = 1200 };
     const addresses = [2]quic.Address{ .{ .ip4 = .loopback(50_000) }, .{ .ip4 = .loopback(443) } };
     var bulk: quic.StreamId = undefined;
     var datagrams: u64 = 0;
@@ -396,7 +397,7 @@ const Wire = struct {
 
     /// Everything both have to send now, and the timers a tenth of a millisecond later.
     fn turn() void {
-        var buf: [16 * 1200]u8 = undefined;
+        var buf: [16 * 1452]u8 = undefined;
         for ([_]usize{ 1, 0 }) |i| {
             while (ends[i].transmit(now, &buf, 16)) |t| {
                 var at: usize = 0;
@@ -424,6 +425,38 @@ const Wire = struct {
             sum += n;
             if (fin) return sum;
         }
+    }
+
+    /// `receive` alone, of full packets from the address in use: ns a packet, the median of batches of 16.
+    fn receiveAlone(io: std.Io) !u64 {
+        const batches = 4000;
+        var times: [batches]u64 = undefined;
+        var buf: [16 * 1200]u8 = undefined;
+        for (&times) |*x| {
+            _ = ends[0].write(bulk, stream_data[0..]) catch @panic("write");
+            while (true) {
+                const t = ends[0].transmit(now, &buf, 16) orelse {
+                    turn();
+                    _ = take(1, bulk);
+                    _ = ends[0].write(bulk, stream_data[0..]) catch @panic("write");
+                    continue;
+                };
+                const n = t.len / t.segment_size;
+                const start = std.Io.Clock.awake.now(io);
+                for (0..n) |i| ends[1].receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = buf[i * t.segment_size ..][0..t.segment_size] });
+                const ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+                if (n * t.segment_size != t.len) ends[1].receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = buf[n * t.segment_size .. t.len] });
+                if (n < 8 or t.segment_size != 1200) continue;
+                x.* = ns / n;
+                break;
+            }
+            turn();
+            _ = take(1, bulk);
+            while (ends[1].event()) |_| {}
+            while (ends[0].event()) |_| {}
+        }
+        std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+        return times[batches / 2];
     }
 
     const bulk_octets = 100 * 1150;
@@ -695,6 +728,27 @@ pub fn main(init: std.process.Init) !u8 {
             try w.print("{s:<16} {d:>8.1} {d:>10.0} {d:>6.1}%\n", .{ work[0], side.best_ns, side.best_cyc, 100 * side.spread(by) });
             try w.flush();
         }
+    }
+    if (bench.selected("conn_receive", filters)) {
+        var best: u64 = std.math.maxInt(u64);
+        for (0..rounds) |_| best = @min(best, try Wire.receiveAlone(io));
+        try w.print("{s:<16} {d:>8} ns per full packet\n", .{ "conn_receive", best });
+        try w.flush();
+    }
+    if (bench.selected("conn_bulk_1452", filters)) {
+        for (&Wire.ends) |*c| c.deinit();
+        Wire.config.max_datagram = 1452;
+        Wire.connect();
+        Wire.bulk = try Wire.ends[0].openStream(.uni);
+        for (0..100) |_| _ = Wire.bulkRun();
+        if (Wire.ends[0].max_datagram != 1452) {
+            std.debug.print("{s}: the search for the path MTU ended at {d}\n", .{ bench_name, Wire.ends[0].max_datagram });
+            return 1;
+        }
+        var side: bench.Side = .{};
+        for (0..rounds) |_| side.add(bench.timeIt(io, cyc, Wire.bulkRun, .{}, false));
+        try w.print("{s:<16} {d:>8.1} {d:>10.0} {d:>6.1}%\n", .{ "conn_bulk_1452", side.best_ns, side.best_cyc, 100 * side.spread(side.best_cyc > 0) });
+        Wire.config.max_datagram = 1200;
     }
     // It takes the place of the two above.
     if (bench.selected("conn_handshake", filters)) {

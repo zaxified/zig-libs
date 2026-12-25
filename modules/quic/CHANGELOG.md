@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: datagrams grow from 1200 octets to what the path carries, up to
+  `Config.max_datagram`, which is a ceiling now and 1452 by default (was the size in use, 1200). While data is under way single
+  probes ask for a size (RFC 8899), and six large packets lost in a row, or two probe timeouts, take it back to 1200. **The socket has to
+  be one that does not fragment**; where that cannot be had, `max_datagram = 1200` ends the search. `transmit` with a buffer shorter than the size in use gives
+  datagrams that fit it. `max_udp_payload_size` says the chunk size of the pool. New: `Stats.mtu_probes`, `mtu_probes_lost`, `mtu_black_holes`.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.recovery`: an ACK over packets of two paths says nothing about ECN on the path in use, and
+  neither does one over packets of a path that was given up.
 - **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a server follows a client whose address changes, in the handshake too, and
   proves the new address with PATH_CHALLENGE (RFC 9000 §8.2, §9). Until then it sends there at most three times what came
   from there; a packet from the old address, or no answer, takes it back, and what had gone elsewhere is sent again at once. Before, a datagram from another address was dropped, and the

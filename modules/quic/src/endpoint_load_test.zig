@@ -537,7 +537,8 @@ test "endpoint: what a connection costs its endpoint, and how often the allocato
     c.wake(h);
     try r.t.run(10 * second);
     const packets = [2]u64{ s.get(handles(s, &buf)[0]).?.stats.packets_sent - before[0], c.get(h).?.stats.packets_received - before[1] };
-    try testing.expect(packets[0] > 800 and packets[1] > 800);
+    // Datagrams of 1200 octets first, and up to 1452 after the search.
+    try testing.expect(packets[0] > 680 and packets[1] > 680);
     const moved = [2]u64{ s.count.calls - calls[0], c.count.calls - calls[1] };
     const row = @sizeOf(@typeInfo(@TypeOf(s.routes.places)).pointer.child);
     const table = (s.slots.len * @sizeOf(@typeInfo(@TypeOf(s.slots)).pointer.child) + s.cids.len + s.routes.places.len * row + s.timers.places.len * (@sizeOf(@typeInfo(@TypeOf(s.timers.items)).pointer.child) + 4)) / s.slots.len;

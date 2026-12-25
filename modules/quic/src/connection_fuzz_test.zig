@@ -3,9 +3,11 @@
 //! Fuzz harness for `connection` (`QUIC_FUZZ=<runs>[,<first seed>]`, see `fuzz_test.zig`):
 //! - `quic-connection`: two ends with real TLS over a network that loses, repeats, reorders, cuts and
 //!   damages, a clock that jumps, two applications, and in part of the runs a peer that puts frames of
-//!   any kind behind its real keys, or an allocator that gives out. After each step the sums of
-//!   recovery agree, a server keeps to three times what it got, memory stays in its bound and something
-//!   is always waited for. While both ends are honest neither finds a fault in the other, every octet
+//!   any kind behind its real keys, or an allocator that gives out. In part of them the client's address
+//!   changes at any time, somebody copies its datagrams and sends them from elsewhere, and the path carries
+//!   less than it did, or marks and bleaches ECN. After each step the sums of
+//!   recovery agree, a server keeps to three times what it got from each address, memory stays in its bound
+//!   and something is always waited for. While both ends are honest neither finds a fault in the other, every octet
 //!   arrives as it was written, and after the last fault everything written arrives. At the end both
 //!   are over, with one `closed` each.
 
@@ -21,6 +23,8 @@ const Counting = @import("sim/rig.zig").Counting;
 const connection = @import("connection.zig");
 const frame = @import("frame.zig");
 const keys = @import("keys.zig");
+const api = @import("sim/api.zig");
+const Address = quic.Address;
 const Connection = connection.Connection;
 const StreamId = quic.StreamId;
 const ms = duo.ms;
@@ -41,6 +45,19 @@ const Label = enum {
     forged,
     all_arrived,
     lent,
+    moved,
+    moved_at_will,
+    stray,
+    copied,
+    followed,
+    path_validated,
+    path_failed,
+    path_refused,
+    too_wide,
+    larger,
+    probe_lost,
+    black_hole,
+    marked,
     closed_here,
     idle_timeout,
     handshake_timeout,
@@ -104,6 +121,15 @@ const End = struct {
     }
 };
 
+/// Where the client is seen: three ports of one host, and three other hosts. What is sent there arrives
+/// while it is the client's address.
+const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.address(100, 50002), api.address(101, 50000), api.address(102, 50000), api.address(103, 7) };
+/// Whose address somebody else writes on datagrams. Nobody there ever answers.
+const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), api.address(231, 4444) };
+
+/// UDP payload that came from one address, and that went there.
+const Account = struct { in: u64 = 0, out: u64 = 0, free: bool = false };
+
 const Run = struct {
     d: *duo.Duo,
     ends: [2]End = .{ .{}, .{} },
@@ -113,12 +139,20 @@ const Run = struct {
     hostile: bool,
     starving: bool,
     lent: usize = 0,
-    /// UDP payload that arrived at the server, and that left it.
-    in: u64 = 0,
-    out: u64 = 0,
+    accounts: [homes.len + victims.len]Account = @splat(.{}),
+    /// The client's address changes; its datagrams are copied.
+    moving: bool = false,
+    /// The largest UDP payload that passes.
+    width: usize = 65535,
+    ecn: enum { kept, bleached, some_marked, all_marked } = .kept,
 
     fn end(r: *Run, side: u1) *Connection {
         return r.d.ends[side].c;
+    }
+
+    fn account(r: *Run, a: *const Address) !*Account {
+        for (homes ++ victims, &r.accounts) |x, *y| if (x.eql(a)) return y;
+        return error.UnknownAddress;
     }
 
     // ── the network ─────────────────────────────────────────────────────
@@ -134,12 +168,16 @@ const Run = struct {
                 const bytes = try d.gpa.dupe(u8, d.out[at..@min(t.len, at + t.segment_size)]);
                 errdefer d.gpa.free(bytes);
                 trace("{d} ms: {d} sends {d} octets, first {x}", .{ d.now / ms, from, bytes.len, bytes[0] });
-                try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn });
+                try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn, .outside = if (from == 0) d.outside else t.remote });
             }
             if (from == 1) {
-                r.out += t.len;
-                if (!c.path.validated and r.out > 3 * r.in) {
-                    std.debug.print("{d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ r.in, r.out, c.path.received, c.path.sent, c.state });
+                const a = try r.account(&t.remote);
+                a.out += t.len;
+                // Free for good once its host was: what left then is counted here, and not there. Never a victim.
+                const victim = for (&victims) |*x| (if (x.eql(&t.remote)) break true) else false;
+                if (c.path.remote.eql(&t.remote) and (c.path.validated or c.path.trusted)) a.free = true;
+                if ((victim or !a.free) and a.out > 3 * a.in) {
+                    std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
                 }
             }
@@ -148,10 +186,13 @@ const Run = struct {
         }
     }
 
-    fn arrive(r: *Run, to: u1, bytes: []u8) !void {
-        if (to == 1) r.in += bytes.len;
+    /// `outside`: the address of the client on it.
+    fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
+        if (to == 1) (try r.account(&outside)).in += bytes.len;
         trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
-        r.d.hit(to, bytes);
+        const e = &r.d.ends[to];
+        const own = e.c.path.local;
+        e.receive(r.d.now, .{ .local = own, .remote = if (to == 1) outside else e.c.path.remote, .ecn = ecn, .bytes = bytes });
         try r.cids(to);
     }
 
@@ -169,22 +210,82 @@ const Run = struct {
         if (i != 0) mark(.reordered);
         const x = q.orderedRemove(i);
         defer d.gpa.free(x.bytes);
+        if (to == 0 and !x.outside.eql(&d.outside)) return mark(.stray);
+        if (x.bytes.len > r.width) return mark(.too_wide);
+        const ecn: quic.Ecn = if (x.ecn == .not_ect) .not_ect else switch (r.ecn) {
+            .kept => x.ecn,
+            .bleached => .not_ect,
+            .some_marked => if (src.index(4) == 0) .ce else x.ecn,
+            .all_marked => .ce,
+        };
+        if (ecn == .ce) mark(.marked);
+        // Somebody reads what the client sends, and is faster half the time.
+        const copy: ?[]u8 = if (to == 1 and r.moving and src.index(12) == 0) try d.gpa.dupe(u8, x.bytes) else null;
+        defer if (copy) |b| d.gpa.free(b);
+        const first = src.value(bool);
+        const as = r.anywhere(src);
+        if (copy) |b| {
+            mark(.copied);
+            if (first) try r.arrive(to, b, as, ecn);
+        }
         if (!clean) switch (src.index(16)) {
             0, 1 => return mark(.lost),
             2 => {
                 mark(.repeated);
-                const copy = try d.gpa.dupe(u8, x.bytes);
-                defer d.gpa.free(copy);
-                try r.arrive(to, copy);
+                const again = try d.gpa.dupe(u8, x.bytes);
+                defer d.gpa.free(again);
+                try r.arrive(to, again, x.outside, ecn);
             },
             3 => {
                 mark(.damaged);
-                if (src.index(2) == 0) return r.arrive(to, x.bytes[0..src.index(x.bytes.len + 1)]);
+                if (src.index(2) == 0) return r.arrive(to, x.bytes[0..src.index(x.bytes.len + 1)], x.outside, ecn);
                 x.bytes[src.index(if (src.index(2) == 0) 40 else x.bytes.len) % x.bytes.len] ^= src.valueRangeAtMost(u8, 1, 255);
             },
             else => {},
         };
-        try r.arrive(to, x.bytes);
+        try r.arrive(to, x.bytes, x.outside, ecn);
+        if (copy) |b| if (!first) try r.arrive(to, b, as, ecn);
+    }
+
+    fn anywhere(r: *Run, src: anytype) Address {
+        if (!r.moving) return r.d.outside;
+        return if (src.index(4) == 0) homes[src.index(homes.len)] else victims[src.index(victims.len)];
+    }
+
+    /// The path becomes another one, or the client does.
+    fn change(r: *Run, src: anytype) !void {
+        switch (src.index(8)) {
+            0 => r.width = 1200 + src.index(300),
+            1 => r.width = 65535,
+            2 => r.ecn = @fromBackingInt(src.value(u2)),
+            4 => {
+                // So fast that it is not followed any more.
+                for (0..10) |i| {
+                    r.d.outside = homes[i % homes.len];
+                    const c = r.end(0);
+                    if (!c.keys.has(.write, .application) or r.ends[0].closed or c.isOver()) break;
+                    const bytes = r.d.forge(0, &.{.ping}, .{ .pad_to = 60 }) catch break;
+                    try r.arrive(1, bytes, r.d.outside, .not_ect);
+                }
+                mark(.moved);
+            },
+            3 => {
+                // By its own will: it also takes another connection ID of the server.
+                const ids = &r.end(0).remote_ids;
+                const before = ids.slots[ids.current].seq;
+                const seq = ids.spare() orelse return;
+                _ = ids.use(seq);
+                _ = ids.giveUp(before);
+                r.d.outside = homes[src.index(homes.len)];
+                mark(.moved_at_will);
+            },
+            else => {
+                // Mostly the port alone.
+                r.d.outside = homes[src.index(if (src.index(3) == 0) homes.len else 3)];
+                mark(.moved);
+            },
+        }
+        trace("the client is at {f}, width {d}, ecn {t}", .{ r.d.outside, r.width, r.ecn });
     }
 
     fn noise(r: *Run, src: anytype, to: u1) !void {
@@ -202,7 +303,7 @@ const Run = struct {
                 @memcpy(buf[6..][0..cid.len], cid);
             }
         }
-        if (n != 0) try r.arrive(to, buf[0..n]);
+        if (n != 0) try r.arrive(to, buf[0..n], r.anywhere(src), .not_ect);
     }
 
     // ── time ────────────────────────────────────────────────────────────
@@ -311,6 +412,7 @@ const Run = struct {
                     else => if (x.code >> 8 == 1) mark(.tls_alert),
                 }
             },
+            // The last is rare: only where no address was ever proved.
             .peer, .stateless_reset, .path_lost => {},
             .version_mismatch => return error.VersionMismatch,
         }
@@ -456,13 +558,14 @@ const Run = struct {
         };
         const bytes = r.d.forge(from, frames[0..n], .{ .level = level, .raw = raw[0..extra], .pn = pn, .reserved = src.index(40) == 0, .pad_to = if (level == .initial) 1200 else 0 }) catch return;
         mark(.forged);
-        if (!overtaken) return r.arrive(from ^ 1, bytes);
+        const outside = if (src.index(4) == 0) r.anywhere(src) else r.d.outside;
+        if (!overtaken) return r.arrive(from ^ 1, bytes, outside, .not_ect);
         // A key update nobody allowed, and this packet after the first of the new key.
         const late = try r.d.gpa.dupe(u8, bytes);
         defer r.d.gpa.free(late);
         c.keys.updateWrite();
-        try r.arrive(from ^ 1, r.d.forge(from, &.{.ping}, .{ .pad_to = 60 }) catch return);
-        try r.arrive(from ^ 1, late);
+        try r.arrive(from ^ 1, r.d.forge(from, &.{.ping}, .{ .pad_to = 60 }) catch return, outside, .not_ect);
+        try r.arrive(from ^ 1, late, outside, .not_ect);
     }
 
     // ── after every step ────────────────────────────────────────────────
@@ -476,6 +579,19 @@ const Run = struct {
             if (c.nextTimeout() == null and !c.finished()) return error.NothingWaitedFor;
             if (r.count[side].live > max_live) return error.TooMuchMemory;
             if (c.own_live > c.own_rows.items.len) return error.RowsDisagree;
+            if (c.max_datagram < 1200 or c.max_datagram > c.largest or c.recovery.current.max_datagram != c.max_datagram) return error.SizeDisagrees;
+            if (c.side_paths) |s| {
+                if (side == 0) return error.ClientFollows;
+                var used: usize = 0;
+                for (&s.slots) |*slot| if (slot.*) |*p| {
+                    used += 1;
+                    if (p.remote.eql(&c.path.remote)) return error.AddressTwice;
+                    if (c.remote_ids.cidOf(p.theirs) == null) return error.PathWithoutId;
+                };
+                if (used == 0) return error.EmptySide;
+                if (s.fallback) |i| if (s.slots[i] == null) return error.NoFallback;
+                if (c.recovery.other != null and s.fallback == null) return error.StateOfNoPath;
+            } else if (c.recovery.other != null) return error.StateOfNoPath;
         }
     }
 };
@@ -532,6 +648,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             .key_update_after = if (src.index(4) == 0) 1 + src.index(20) else 1 << 20,
             .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
             .algorithm = if (src.value(bool)) .cubic else .new_reno,
+            .max_datagram = ([_]u16{ 1200, 1452, 1472, 1900 })[src.index(4)],
         },
     };
     if (client.client_auth) mark(.client_auth);
@@ -563,7 +680,9 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .count = undefined,
         .hostile = kind < 4,
         .starving = kind == 4,
+        .moving = src.index(3) != 0,
     };
+    if (src.index(3) == 0) r.width = 1200 + src.index(300);
     for (&r.count, &r.failing) |*c, *f| c.* = .{ .child = f.allocator() };
     defer for (&r.count) |*c| c.deinit();
     try d.init(gpa, .{ .seed = seed, .client = client, .server = server, .allocators = .{ r.count[0].allocator(), r.count[1].allocator() } });
@@ -572,8 +691,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
 
     // Most runs begin where the handshake ends.
     if (src.index(4) != 0) try d.wait(100 * ms);
-    r.in = d.server().path.received;
-    r.out = d.server().path.sent;
+    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .free = d.server().path.validated };
     // What came of 0-RTT is heard before anything is asked of the streams.
     for ([_]u1{ 0, 1 }) |x| try r.events(x);
     // Few connections survive the first forged packet: some first come to have streams.
@@ -596,7 +714,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             20 => c.updateKeys(),
             21 => if (side == 1) c.sendNewToken("another token") catch {},
             22 => if (src.index(12) == 0) c.close(src.value(u32), "enough"),
-            else => {},
+            else => if (r.moving) try r.change(src),
         }
         if (r.hostile and step >= peace and src.index(3) == 0) try r.attack(src, side);
         for (&r.failing) |*f| f.fail_index = std.math.maxInt(usize);
@@ -604,6 +722,11 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         try r.check();
     }
     if (d.client().stats.key_updates != 0) mark(.key_update);
+    for (&d.ends) |*e| {
+        const x = &e.c.stats;
+        inline for (.{ .{ x.paths_followed, .followed }, .{ x.paths_validated, .path_validated }, .{ x.paths_failed, .path_failed }, .{ x.paths_refused, .path_refused }, .{ x.mtu_probes_lost, .probe_lost }, .{ x.mtu_black_holes, .black_hole } }) |y| if (y[0] != 0) mark(y[1]);
+        if (e.c.max_datagram > 1200) mark(.larger);
+    }
 
     // Nothing more goes wrong: what was written arrives.
     if (!r.hostile and !r.starving) {
@@ -611,6 +734,12 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         var quiet: usize = 0;
         for (0..2000) |_| {
             if (quiet == 3 or r.end(0).isOver() or r.end(1).isOver()) break;
+            // A client that has nothing to say does not tell where it is. This one says something.
+            if (!d.server().path.remote.eql(&d.outside) and d.client().state == .confirmed) {
+                const bytes = try d.forge(0, &.{.ping}, .{ .pad_to = 60 });
+                d.arrive(d.outside, bytes);
+                quiet = 0;
+            }
             try d.wait(200 * ms);
             quiet += 1;
             for ([_]u1{ 0, 1 }) |x| {

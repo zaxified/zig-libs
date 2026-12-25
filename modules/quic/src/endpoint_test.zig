@@ -98,6 +98,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         .early = random.uintLessThan(u8, 3) == 0,
         .steered = random.uintLessThan(u8, 4) != 0,
         .rebind = rebind,
+        .mtu = Pick.of(more.random(), usize, &.{ 65535, 1452, 1400, 1200 }),
     });
     defer t.deinit();
     for (0..n) |i| {

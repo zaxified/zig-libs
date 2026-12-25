@@ -19,6 +19,7 @@ const handshake = @import("handshake.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const TransportError = @import("error_code.zig").TransportError;
+const mtu = @import("connection_mtu.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 const Space = @import("recovery.zig").Space;
@@ -365,6 +366,7 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
                 error.ProtocolViolation => .protocol_violation,
                 error.OutOfMemory => .internal_error,
             }, frame_type);
+            mtu.settle(c, 0);
         },
         .crypto => |x| onCrypto(c, level, x.offset, x.data),
         .stream, .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {
@@ -500,10 +502,7 @@ pub const Sink = struct {
         }
         // `parse` holds both to what recovery takes.
         c.recovery.setPeerParameters(@as(u64, p.max_ack_delay_ms) * ms, @intCast(p.ack_delay_exponent));
-        if (p.max_udp_payload_size < c.max_datagram) {
-            c.max_datagram = @intCast(p.max_udp_payload_size);
-            c.recovery.setMaxDatagram(c.now, c.max_datagram);
-        }
+        mtu.limit(c, p.max_udp_payload_size);
         if (p.stateless_reset_token) |t| if (c.remote_ids.first()) |slot| {
             slot.token = t;
         };

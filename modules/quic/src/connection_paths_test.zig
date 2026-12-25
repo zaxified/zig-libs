@@ -670,6 +670,58 @@ test "paths: when Initial packets went to two hosts, a Handshake packet proves n
     try testing.expect(s.path.validated);
 }
 
+test "paths: without any address that was proved it is over when the last one does not answer" {
+    for ([_]bool{ false, true }) |moves| {
+        var b = try heard(null);
+        defer b.deinit();
+        const d = b.d;
+        const s = d.server();
+        // Two hosts have read our Initial packets, so the handshake proves no address.
+        try early(d, host(0), .initial);
+        for (0..6) |_| {
+            if (s.hello_spread) break;
+            d.now = @max(d.now, s.nextTimeout().?);
+            s.handleTimeout(d.now);
+            _ = try d.send(1);
+            d.lose(0);
+        }
+        _ = try d.send(0);
+        try d.deliver(1);
+        try testing.expect(s.hello_spread and s.state == .confirmed and at(s, home) and !s.path.validated);
+        if (moves) {
+            try say(d, port(1), &.{.ping}, 0);
+            try testing.expect(at(s, port(1)));
+            for (0..200) |_| {
+                if (s.stats.paths_failed != 0) break;
+                _ = try d.send(1);
+                d.lose(0);
+                d.now = @max(d.now, s.nextTimeout().?);
+                s.handleTimeout(d.now);
+            }
+            // Back to where it began, which has to answer now.
+            try testing.expect(at(s, home) and s.stats.paths_failed == 1 and s.state == .confirmed);
+            try testing.expect(s.validation.ends_at != null);
+        }
+        const from = d.now;
+        while (!s.isOver()) {
+            try testing.expect(d.now - from < 4000 * ms);
+            _ = try d.send(1);
+            d.lose(0);
+            d.now = @max(d.now, s.nextTimeout().?);
+            s.handleTimeout(d.now);
+        }
+        while (s.event()) |x| switch (x) {
+            .closed => |why| {
+                try testing.expect(why == .path_lost);
+                break;
+            },
+            else => {},
+        } else return error.SaysNothing;
+        // It is not said to anybody: there is nobody.
+        try testing.expect(s.transmit(d.now, &d.out, 4) == null and s.side_paths == null);
+    }
+}
+
 test "paths: Initial packets move the path until the first Handshake packet, and then no more" {
     var b = try heard(null);
     defer b.deinit();

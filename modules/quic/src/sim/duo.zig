@@ -33,6 +33,8 @@ pub const Duo = struct {
     /// address then arrives nowhere.
     outside: quic.Address = netmod.client_local[0],
     strays: usize = 0,
+    /// Datagrams of one `transmit` at most.
+    segments: u16 = 64,
     out: [65536]u8 = undefined,
     made: [2048]u8 = undefined,
 
@@ -68,7 +70,7 @@ pub const Duo = struct {
     /// Everything `from` has to send goes on its way; returns how many datagrams.
     pub fn send(d: *Duo, from: u1) !usize {
         var n: usize = 0;
-        while (d.ends[from].c.transmit(d.now, &d.out, 64)) |t| {
+        while (d.ends[from].c.transmit(d.now, &d.out, d.segments)) |t| {
             var at: usize = 0;
             while (at < t.len) : (at += t.segment_size) {
                 const part = d.out[at..@min(t.len, at + t.segment_size)];

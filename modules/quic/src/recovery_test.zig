@@ -745,6 +745,54 @@ test "a path left keeps its round trip, window and packets; the new one has its 
     try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
 }
 
+test "ECN: marks counted over two paths, or over one that was given up, say nothing about either" {
+    // The new path has lied about nothing and is not congested, whatever the old one did.
+    for ([_]bool{ false, true }) |given_up| {
+        var s = ecnSubject();
+        defer s.deinit();
+        var kept: recovery_path.Path = undefined;
+        for (0..3) |_| _ = try s.send(.application, .{ .ecn = .ect0 });
+        s.r.leavePath(s.now, &kept);
+        if (given_up) s.r.forgetPath() else _ = try s.send(.application, .{ .ecn = .ect0 });
+        s.now += 20 * ms;
+        const window = s.r.path().congestion.window();
+        const last: u62 = if (given_up) 2 else 3;
+        // All of the old path are marked by a full queue, or one is missing in the count.
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = last }}, marked(last - 2, 0, 3));
+        try testing.expect(s.r.path().ecn.state == .testing and s.r.path().recovery_start == null);
+        try testing.expect(s.r.path().congestion.window() >= window);
+        if (!given_up) try testing.expect(kept.ecn.state == .testing and kept.recovery_start == null);
+        // The counts go on from there: the next ACK is about the new path alone.
+        _ = try s.send(.application, .{ .ecn = .ect0 });
+        s.now += 20 * ms;
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = last + 1 }}, marked(last - 1, 0, 3));
+        try testing.expect(s.r.path().ecn.state == .capable and s.r.path().recovery_start == null);
+        _ = try s.send(.application, .{ .ecn = .ect0 });
+        s.now += 20 * ms;
+        _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = last + 2 }}, marked(last - 1, 0, 4));
+        try testing.expect(s.r.path().recovery_start != null);
+    }
+}
+
+test "ECN: a path that spoils the marks does not spoil them for the next one" {
+    var s = ecnSubject();
+    defer s.deinit();
+    var kept: recovery_path.Path = undefined;
+    _ = try s.send(.application, .{ .ecn = .ect0 });
+    s.now += 20 * ms;
+    // Bleached.
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 0 }}, marked(0, 0, 0));
+    try testing.expect(s.r.path().ecn.state == .failed and s.r.ecnToSend() == .not_ect);
+    s.r.leavePath(s.now, &kept);
+    try testing.expectEqual(.ect0, s.r.ecnToSend());
+    _ = try s.send(.application, .{ .ecn = .ect0 });
+    s.now += 20 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 1 }}, marked(1, 0, 0));
+    try testing.expect(s.r.path().ecn.state == .capable and kept.ecn.state == .failed);
+    s.r.returnToPath(s.now);
+    try testing.expectEqual(.not_ect, s.r.ecnToSend());
+}
+
 test "a path given up: replaced by the next, or forgotten, its packets count nowhere and none is missing" {
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();

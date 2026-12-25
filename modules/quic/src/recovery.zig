@@ -189,6 +189,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// The peer's counts in the ACK with the largest number so far.
             ect0_seen: u64 = 0,
             ce_seen: u64 = 0,
+
+            /// The peer's counts go on, and nothing is concluded from them.
+            fn passEcn(s: *PacketSpace, ack: *const frame.Ack) void {
+                const c = ack.ecn orelse return;
+                s.ect0_seen = @max(s.ect0_seen, c.ect0);
+                s.ce_seen = @max(s.ce_seen, c.ce);
+            }
         };
 
         pub fn init(o: Options) Self {
@@ -537,6 +544,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
             // §5.1: only from the largest number, and only if something ack-eliciting is new.
             var sampled: [2]bool = .{ false, false };
+            // Marks of two paths in one count, or of one that was given up: nobody can tell whose they are.
+            const foreign = (tally[0].any and tally[1].any) or if (newest) |n| n.flags.ack_eliciting and !n.flags.in_flight else false;
             // What was sent on a path given up since then says nothing about the one in its place.
             if (newest) |n| if (!n.flags.in_flight) {
                 newest = null;
@@ -556,7 +565,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const both = r.pair();
             var starts: [2]?Instant = undefined;
             for (both, &starts) |p, *t| t.* = if (p) |x| x.recovery_start else null;
-            if (advanced) r.checkEcn(now, s, ack, newest, marked);
+            if (advanced) if (foreign) s.passEcn(ack) else r.checkEcn(now, s, ack, newest, marked);
             const persistent = r.detectLost(now, space, handler, &out.lost, &failed);
 
             for (both, &tally, 0..) |maybe, *t, i| {
@@ -603,7 +612,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// RFC 9000 §13.4.2.1. Only for an ACK that raised the largest number: others may be old.
         fn checkEcn(r: *Self, now: Instant, s: *PacketSpace, ack: *const frame.Ack, newest: ?Table.Entry, marked: u64) void {
             const p = if (newest) |n| r.pathOf(n.flags.path) else r.path();
-            if (p.ecn.state == .failed) return;
+            // For the next path.
+            if (p.ecn.state == .failed) return s.passEcn(ack);
             const c = ack.ecn orelse {
                 if (marked > 0) p.ecn.state = .failed;
                 return;

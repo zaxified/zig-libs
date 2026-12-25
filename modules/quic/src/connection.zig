@@ -30,6 +30,7 @@ const ids = @import("connection_ids.zig");
 const inbound = @import("connection_receive.zig");
 const outbound = @import("connection_send.zig");
 const paths = @import("connection_paths.zig");
+const mtu = @import("connection_mtu.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
 const RecvBuffer = @import("recv_buffer.zig").RecvBuffer;
@@ -83,8 +84,10 @@ pub const Config = struct {
     handshake_timeout_ms: u32 = 10_000,
     /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
     keep_alive_ms: u32 = 0,
-    /// UDP payload, 1200 to 65527, or `init` refuses it. More than 1200 only where the path is known to carry it.
-    max_datagram: u16 = 1200,
+    /// The largest UDP payload to send, 1200 to 65527, or `init` refuses it. A path begins with 1200, and larger
+    /// ones are tried while there is data to send; 1200 is no search. The socket must not fragment
+    /// (`udpio`: `dont_fragment`), or every size seems to pass. The default is Ethernet with IPv6.
+    max_datagram: u16 = 1452,
     algorithm: congestion.Algorithm = .cubic,
     max_ack_delay_ms: u14 = 25,
     /// Packets protected with one 1-RTT key before we change it; the limit of the AEAD holds anyway.
@@ -265,6 +268,11 @@ pub const Stats = struct {
     paths_failed: u64 = 0,
     /// Those it did not go to: too many at once, no memory, or no connection ID of the peer for them.
     paths_refused: u64 = 0,
+    /// Datagrams sent to see whether their size passes, those of them that were lost, and how often a path
+    /// turned out to carry less than before.
+    mtu_probes: u64 = 0,
+    mtu_probes_lost: u64 = 0,
+    mtu_black_holes: u64 = 0,
 };
 
 pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
@@ -375,7 +383,10 @@ pub const Connection = struct {
     host_changed: bool = false,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
-    max_datagram: u16,
+    /// The size in use, what `Config` and the peer allow, and the search between the two.
+    max_datagram: u16 = mtu.least,
+    largest: u16,
+    mtu: mtu.Search = .{},
     /// The Source Connection ID of our long headers.
     local_cid: Cid,
     local_ids: ids.Local,
@@ -467,7 +478,7 @@ pub const Connection = struct {
                 .side = side,
                 .seed = o.seed[0..16].*,
                 .algorithm = cfg.algorithm,
-                .max_datagram = cfg.max_datagram,
+                .max_datagram = mtu.least,
                 .max_ack_delay = max_ack_delay,
                 .patient = true,
             }),
@@ -476,7 +487,7 @@ pub const Connection = struct {
             .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
             .challenge_key = paths.challengeKey(o.seed),
             .moves_from = o.now,
-            .max_datagram = cfg.max_datagram,
+            .largest = cfg.max_datagram,
             .local_cid = o.local_cid,
             .local_ids = .init(&o.local_cid),
             .remote_ids = .init(if (side == .client) &o.original_dcid else &o.remote_cid),
@@ -516,6 +527,8 @@ pub const Connection = struct {
             .active_connection_id_limit = ids.max_remote,
             .initial_source_connection_id = o.local_cid,
             .grease_quic_bit = cfg.grease,
+            // What fits into a chunk: a packet that comes before its keys has to be kept.
+            .max_udp_payload_size = std.math.clamp(c.pool.chunk_size, mtu.least, 65527),
             // A server follows its client. A client has nobody to follow: its server has one address.
             .disable_active_migration = c.side == .client,
         };
@@ -663,6 +676,7 @@ pub const Connection = struct {
         if (c.isOver()) return;
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
+        mtu.settle(c, if (due.probes[2] != 0) c.recovery.probe_count else 0);
         if (c.side == .client and due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
             // RFC 9002 §6.2.4: another space is probed with it. The server may be done with the handshake
             // and have no keys for this probe. Then only a 1-RTT packet tells it that the client is at
@@ -1066,8 +1080,9 @@ pub const Connection = struct {
         /// The space goes with its CRYPTO data.
         discarding: bool = false,
 
-        pub fn onAcked(h: *const Settled, space: recovery_mod.Space, _: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
+        pub fn onAcked(h: *const Settled, space: recovery_mod.Space, p: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
             const c = h.c;
+            if (space == .application) mtu.onAcked(c, p);
             if (record.isEmpty()) return;
             if (record.seq != 0) return c.streams.onAcked(record);
             const own = c.takeOwn(record.head);
@@ -1078,9 +1093,10 @@ pub const Connection = struct {
             if (!own.stream.isEmpty()) try c.streams.onAcked(own.stream);
         }
 
-        pub fn onLost(h: *const Settled, space: recovery_mod.Space, _: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
+        pub fn onLost(h: *const Settled, space: recovery_mod.Space, p: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
             const c = h.c;
             c.stats.packets_lost += 1;
+            if (space == .application) mtu.onLost(c, p);
             return h.again(space, record);
         }
 

@@ -47,6 +47,8 @@ pub const Link = struct {
     trunc_pm: u16 = 0,
     /// Larger datagrams vanish without a word (a PMTU black hole).
     mtu: usize = 65535,
+    /// The same from a moment on.
+    narrow: ?struct { at_us: u64, mtu: usize } = null,
     ecn: EcnPath = .keep,
 };
 
@@ -259,6 +261,7 @@ pub const Net = struct {
 
         const now = sim.timeNow();
         if (payload.len > link.mtu) return n.stats.drop(.mtu);
+        if (link.narrow) |x| if (now >= x.at_us and payload.len > x.mtu) return n.stats.drop(.mtu);
         for (n.profile.blackouts) |w| {
             if (now >= w.from_us and now < w.to_us and try n.apply(dir, ordinal, .blackout))
                 return n.stats.drop(.blackout);

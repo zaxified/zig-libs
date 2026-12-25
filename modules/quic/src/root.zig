@@ -121,6 +121,7 @@ test {
     _ = @import("connection_rules_test.zig");
     _ = @import("connection_parts_test.zig");
     _ = @import("connection_paths_test.zig");
+    _ = @import("connection_mtu_test.zig");
     _ = @import("connection_memory_test.zig");
     _ = @import("connection_fuzz_test.zig");
     _ = @import("connection_stackprobe_test.zig");

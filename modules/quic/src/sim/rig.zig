@@ -76,6 +76,8 @@ pub const Options = struct {
     close_within_us: u64 = 35_000_000,
     /// Demand that all data arrived. Off for a workload that closes in the middle.
     expect_complete: bool = true,
+    /// The longest output `transmit` is given.
+    out_len: usize = 65536,
     /// The client's address has proved itself before the run, with a token.
     proved: bool = false,
     client_ctx: ?*const anyopaque = null,
@@ -500,10 +502,10 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 }
                 const moved = try r.application(node, sim);
                 var sends: u32 = 0;
-                while (s.transmit(instant(sim.timeNow()), &r.out, 64)) |t| {
+                while (s.transmit(instant(sim.timeNow()), r.out[0..r.opts.out_len], 64)) |t| {
                     sends += 1;
                     if (sends > r.opts.calls_max) return error.TransmitDoesNotEnd;
-                    if (t.len == 0 or t.len > r.out.len or t.segment_size == 0) return error.BadTransmit;
+                    if (t.len == 0 or t.len > r.opts.out_len or t.segment_size == 0) return error.BadTransmit;
                     var at: usize = 0;
                     while (at < t.len) {
                         const n = @min(t.segment_size, t.len - at);

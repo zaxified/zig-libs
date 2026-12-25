@@ -12,6 +12,7 @@ const frame = @import("frame.zig");
 const packet = @import("packet.zig");
 const varint = @import("varint.zig");
 const transport_params = @import("transport_params.zig");
+const mtu = @import("connection_mtu.zig");
 const connection = @import("connection.zig");
 const inbound = @import("connection_receive.zig");
 const unit = @import("connection_unit_test.zig");
@@ -158,6 +159,7 @@ test "conn: our transport parameters: versions of each side, a reserved one if w
             const p = try transport_params.parse(bytes, side);
             // The client may move, and its server follows. A client follows nobody.
             try testing.expectEqual(side == .client, p.disable_active_migration);
+            try testing.expectEqual(@as(u62, 2048), p.max_udp_payload_size);
             const v = p.version_information.?;
             try testing.expectEqual(version.wire(), v.chosen);
             var seen: [3]u32 = @splat(0);
@@ -779,6 +781,7 @@ test "conn: no packet is begun where little is left" {
         var b: Bench = try .init(x, null);
         defer b.deinit();
         const d = b.d;
+        mtu.use(d.server(), size);
         _ = try d.send(0);
         try d.deliver(1);
         const s = d.server();
@@ -987,7 +990,7 @@ test "conn: what the peer's parameters say about ACKs, the fixed bit and the siz
     };
     try testing.expect(clear > 5 and clear < 35);
 
-    // Recovery counts in the smaller size.
+    // The search ends there.
     var x: Bench = try .init(large, null);
     defer x.deinit();
     const e = x.d.client();
@@ -997,7 +1000,7 @@ test "conn: what the peer's parameters say about ACKs, the fixed bit and the siz
     const n = try transport_params.write(&buf, &p, .server, null);
     const sink: inbound.Sink = .{ .c = e };
     sink.peerParameters(buf[0..n]);
-    try testing.expect(e.max_datagram == 1300 and e.recovery.path().max_datagram == 1300);
+    try testing.expect(e.largest == 1300 and e.max_datagram == 1200 and e.recovery.path().max_datagram == 1200);
 }
 
 test "conn: a stateless reset has 21 octets at least" {
@@ -1210,6 +1213,7 @@ test "conn: a datagram is not filled up beyond what an unproved address may get"
     try d.wait(100 * ms);
     const data: [8000]u8 = @splat('d');
     _ = try s.write(id, &data);
+    mtu.use(s, 1400);
     s.path.validated = false;
     s.path.received = 1000;
     s.path.sent = 3000 - 1350;
@@ -1229,6 +1233,7 @@ test "conn: a NEW_TOKEN that does not fit waits, and is no token of an Initial" 
         defer b.deinit();
         const d = b.d;
         const s = d.server();
+        mtu.use(s, size);
         try testing.expectError(error.InvalidToken, s.sendNewToken(""));
         _ = try d.send(0);
         try d.deliver(1);

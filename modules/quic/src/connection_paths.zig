@@ -16,6 +16,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const recovery_path = @import("recovery_path.zig");
 const connection = @import("connection.zig");
+const mtu = @import("connection_mtu.zig");
 const Connection = connection.Connection;
 const Address = types.Address;
 const Instant = types.Instant;
@@ -414,7 +415,7 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
     // Or somebody who copies packets from ever new addresses would keep us from the peer for ever.
     const end = if (!keep and c.side_paths != null and c.side_paths.?.fallback != null) c.validation.ends_at else null;
     c.stats.paths_followed += 1;
-    changed(c);
+    changed(c, same);
     begin(c);
     if (end) |t| if (c.validation.ends_at) |*x| {
         x.* = @min(x.*, t);
@@ -437,17 +438,20 @@ fn back(c: *Connection) void {
     // And no ACK is ever sent again by itself. Without one the peer takes its packets for lost, and sends them
     // again after a longer and longer time.
     c.recovery.acknowledgeAgain();
-    if (c.recovery.other != null) c.recovery.returnToPath(c.now);
+    const same = c.recovery.other == null;
+    if (!same) c.recovery.returnToPath(c.now);
     c.path.ask = false;
     giveUp(c, left);
     freeIfEmpty(c);
-    changed(c);
+    changed(c, same);
     c.validation = .{};
     if (!c.path.validated) begin(c);
 }
 
-fn changed(c: *Connection) void {
+/// `same`: only the port of the peer is another one.
+fn changed(c: *Connection, same: bool) void {
     c.max_datagram = c.recovery.current.max_datagram;
+    mtu.moved(c, same);
     c.recovery.setAmplificationBlocked(c.now, false);
     c.paths_changed +%= 1;
 }
