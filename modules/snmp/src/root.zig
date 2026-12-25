@@ -41,6 +41,8 @@
 //!   classification into typed errors; and `V3Client`, a manager over the
 //!   same `Transport` seam with noAuthNoPriv / authNoPriv / authPriv and a
 //!   public engine-discovery step.
+//! - **SNMPv3 notification receiver** (`V3Receiver`): authenticated and
+//!   encrypted Trap and Inform, sans-I/O, with Responses and Reports.
 //!
 //! Malformed or hostile agent bytes never panic: all lengths, OID arc
 //! counts, and integer widths are bounded, and every decode failure is a
@@ -82,6 +84,10 @@ pub const message = @import("message.zig");
 /// Trap / notification receiver (manager side): decode + normalize v1 Trap,
 /// v2c SNMPv2-Trap and InformRequest datagrams into a `TrapEvent`.
 pub const receiver = @import("receiver.zig");
+
+/// SNMPv3 notification receiver (authenticated / encrypted Trap and Inform),
+/// sans-I/O: datagram in; event, and a Response or Report to send, out.
+pub const v3receiver = @import("v3receiver.zig");
 
 /// SNMPv3 message framing (RFC 3412): the message envelope + ScopedPDU at the
 /// plaintext / noAuthNoPriv level. USM security (RFC 3414) builds on top.
@@ -127,6 +133,10 @@ pub const Dispatcher = receiver.Dispatcher;
 pub const parseTrap = receiver.parseTrap;
 pub const ackInform = receiver.ackInform;
 
+pub const V3Receiver = v3receiver.V3Receiver;
+pub const ReceiverUser = v3receiver.ReceiverUser;
+pub const EngineSlot = v3receiver.EngineSlot;
+
 pub const V3Message = v3.V3Message;
 pub const ScopedPdu = v3.ScopedPdu;
 pub const MsgFlags = v3.MsgFlags;
@@ -170,6 +180,7 @@ test {
     _ = message;
     _ = client_mod;
     _ = receiver;
+    _ = v3receiver;
     _ = v3;
     _ = usm;
     _ = des;
@@ -178,6 +189,7 @@ test {
     _ = report;
     _ = v3client_mod;
     _ = interop;
+    _ = @import("interop_notify.zig");
     _ = @import("stackprobe_test.zig");
 }
 

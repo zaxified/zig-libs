@@ -309,7 +309,8 @@ pub fn encodeEncrypted(buf: []u8, params: EncodeEncryptedParams) message.EncodeE
 
 /// Prepend everything above msgData (which the caller has already prepended):
 /// msgSecurityParameters, msgGlobalData, msgVersion, and the outer SEQUENCE.
-fn prependEnvelope(
+/// For a caller that writes msgData itself (the receiver's Response).
+pub fn prependEnvelope(
     e: *ber.Encoder,
     msg_id: i32,
     msg_max_size: i32,

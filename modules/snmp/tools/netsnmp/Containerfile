@@ -1,0 +1,6 @@
+# net-snmp's snmptrap, snmpinform and snmptrapd, the foreign peer of tools/interop.zig.
+# Build: podman build -t localhost/zig-libs-netsnmp modules/snmp/tools/netsnmp
+FROM docker.io/library/debian:stable-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends snmp snmptrapd \
+ && rm -rf /var/lib/apt/lists/*

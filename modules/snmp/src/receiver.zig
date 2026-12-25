@@ -19,8 +19,8 @@
 //! as `Client`: `parseTrap` works on an in-memory datagram, and `Dispatcher`
 //! pairs a decoded event with a caller handler. Binding UDP/162 and the source
 //! address are the caller's concern (capture the peer in the handler's context).
-//! v3 notifications (authenticated Trap/Inform) are still a follow-up — this
-//! receiver is v1/v2c only; the v3 request path lives in `v3client`.
+//! SNMPv3 notifications (authenticated, encrypted Trap/Inform) are received by
+//! `v3receiver`; this file is v1/v2c.
 
 const std = @import("std");
 const ber = @import("ber.zig");
@@ -49,8 +49,7 @@ pub const ParseError = message.DecodeError || error{NotATrap};
 /// this value.
 pub const TrapEvent = struct {
     version: message.Version,
-    /// The community string (borrowed). SNMPv3 will carry security parameters
-    /// instead; this stays the v1/v2c community.
+    /// The community string (borrowed).
     community: []const u8,
     kind: TrapKind,
     /// The request-id — present for v2c Trap and Inform (an Inform needs it to
@@ -76,12 +75,7 @@ pub const TrapEvent = struct {
     /// (the RFC 3416 §4.2.6 convention).
     pub fn sysUpTime(self: TrapEvent) ?u32 {
         if (self.kind == .v1) return if (self.v1) |t| t.time_stamp else null;
-        var it = self.varbinds.iterator();
-        const first = (it.next() catch return null) orelse return null;
-        return switch (first.value) {
-            .time_ticks => |t| t,
-            else => null,
-        };
+        return sysUpTimeOf(self.varbinds);
     }
 
     /// The `snmpTrapOID.0` value of a v2c notification (varbind[1], per RFC 3416
@@ -89,15 +83,31 @@ pub const TrapEvent = struct {
     /// the `enterprise` + `generic_trap` / `specific_trap` fields instead).
     pub fn snmpTrapOid(self: TrapEvent) ?Oid {
         if (self.kind == .v1) return null;
-        var it = self.varbinds.iterator();
-        _ = (it.next() catch return null) orelse return null; // skip sysUpTime.0
-        const second = (it.next() catch return null) orelse return null;
-        return switch (second.value) {
-            .oid => |o| o,
-            else => null,
-        };
+        return snmpTrapOidOf(self.varbinds);
     }
 };
+
+/// varbind[0]'s value of an SNMPv2 notification when it is a TimeTicks
+/// (`sysUpTime.0`, RFC 3416 §4.2.6).
+pub fn sysUpTimeOf(varbinds: message.VarBindList) ?u32 {
+    var it = varbinds.iterator();
+    const first = (it.next() catch return null) orelse return null;
+    return switch (first.value) {
+        .time_ticks => |t| t,
+        else => null,
+    };
+}
+
+/// varbind[1]'s value of an SNMPv2 notification when it is an OID (`snmpTrapOID.0`).
+pub fn snmpTrapOidOf(varbinds: message.VarBindList) ?Oid {
+    var it = varbinds.iterator();
+    _ = (it.next() catch return null) orelse return null; // skip sysUpTime.0
+    const second = (it.next() catch return null) orelse return null;
+    return switch (second.value) {
+        .oid => |o| o,
+        else => null,
+    };
+}
 
 /// Normalize an already-decoded `message.Message` into a `TrapEvent`, or
 /// `error.NotATrap` when it is not a notification PDU.
