@@ -48,6 +48,7 @@ fn Right(comptime Self: type) type {
         pub fn earlyData(_: *const Self) bool {
             return false;
         }
+        pub fn keepAlive(_: *Self, _: bool) void {}
     };
 }
 
@@ -79,10 +80,11 @@ fn With(comptime c: transport.Caps, comptime w: []const u8, comptime W: fn (type
         pub const alpn = pick(T, "alpn", w, W);
         pub const peer = pick(T, "peer", w, W);
         pub const earlyData = pick(T, "earlyData", w, W);
+        pub const keepAlive = pick(T, "keepAlive", w, W);
     };
 }
 
-const names = [_][]const u8{ "event", "acceptStream", "openStream", "peek", "consume", "write", "writeBorrowed", "finish", "reset", "stopSending", "setPriority", "close", "alpn", "peer", "earlyData" };
+const names = [_][]const u8{ "event", "acceptStream", "openStream", "peek", "consume", "write", "writeBorrowed", "finish", "reset", "stopSending", "setPriority", "close", "alpn", "peer", "earlyData", "keepAlive" };
 
 fn NotAFunction(comptime _: type) type {
     return struct {

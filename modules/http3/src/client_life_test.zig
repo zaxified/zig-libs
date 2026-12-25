@@ -348,6 +348,23 @@ test "nobody there, and somebody else there" {
     try testing.expectError(error.TlsFailed, r.get("/hello"));
     try testing.expectEqual(0, r.h3.stats().connections_opened);
     try testing.expectEqual(0, r.site.entered.load(.acquire));
+
+    // `insecure` is anybody, under any name; `self_signed` looks at the name still.
+    for ([_]client.Options.Trust{ .insecure, .self_signed }) |trust| {
+        o.tls.trust = trust;
+        var other: client.Client = undefined;
+        try other.init(gpa, io, o);
+        defer other.deinit();
+        var c: http.Client = .init(io, gpa, Rig.with(.{}, &other));
+        defer c.deinit();
+        var at: [96]u8 = undefined;
+        const url = try std.mem.print(&at, "https://127.0.0.1:{d}/hello", .{r.server.address().getPort()});
+        if (trust == .insecure) {
+            var res = try c.request(.get, url, .{});
+            defer res.deinit();
+            try testing.expectEqual(200, res.status);
+        } else try testing.expectError(error.TlsFailed, c.request(.get, url, .{}));
+    }
 }
 
 test "a name with several addresses: the one that answers is used" {

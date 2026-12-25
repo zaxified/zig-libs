@@ -145,6 +145,11 @@ pub const Exchange = struct {
     route: Route = undefined,
     fields: []const Field = &.{},
     has_body: bool = false,
+    /// A CONNECT with `:protocol`: it waits until the server has said that it takes one (RFC 9220), and after a 2xx the
+    /// two bodies are the directions of a tunnel, each at its own pace. `tunnel_buf` holds the buffers of `reader` and
+    /// `upload`.
+    tunnel: bool = false,
+    tunnel_buf: []u8 = &.{},
     /// It may be sent before the handshake is done, where anybody who records it can send it again.
     early_ok: bool = false,
     /// What went through its memory is zeroed.
@@ -187,6 +192,8 @@ pub const Exchange = struct {
     failure: ?Error = null,
     /// The server said that it did nothing for this request (RFC 9114 section 4.1.1).
     unprocessed: bool = false,
+    /// The server takes no `tunnel`. Nothing was sent; `failure` is set too.
+    no_tunnel: bool = false,
 
     // ── the mailbox: under the lock
     /// Null: the owner has let go.
@@ -213,11 +220,13 @@ pub const Exchange = struct {
     /// How long one read may wait. 0: for ever.
     read_timeout_ms: u32 = 0,
     read_error: ?Error = null,
+    /// The writer of a tunnel.
+    upload: Upload = undefined,
 
     pub fn unref(x: *Exchange) void {
         if (x.refs.fetchSub(1, .acq_rel) != 1) return;
         const gpa = x.gpa;
-        const bufs = [_][]u8{ x.text, x.up.buf, x.down.buf, x.rest.allocatedSlice(), x.spill.allocatedSlice() };
+        const bufs = [_][]u8{ x.tunnel_buf, x.text, x.up.buf, x.down.buf, x.rest.allocatedSlice(), x.spill.allocatedSlice() };
         for (bufs) |b| {
             if (x.wipe) std.crypto.secureZero(u8, b);
             gpa.free(b);
@@ -238,12 +247,12 @@ pub const Exchange = struct {
 
     // ── the owner's side ────────────────────────────────────────────────
 
-    /// Something changed. Under the lock.
+    /// Something changed. Under the lock. Of a tunnel two threads may wait, and both look.
     pub fn ring(x: *Exchange) void {
         if (!x.parked) return;
         x.parked = false;
         _ = x.bell.fetchAdd(1, .release);
-        x.io.futexWake(u32, &x.bell.raw, 1);
+        x.io.futexWake(u32, &x.bell.raw, 2);
     }
 
     /// Under the lock. The first one counts, and none after the end.
@@ -257,6 +266,8 @@ pub const Exchange = struct {
     pub fn letGo(x: *Exchange) void {
         x.acquire();
         x.box = null;
+        // A writer may wait for room that nobody makes any more.
+        x.ring();
         const posted = x.posted;
         x.release();
         // Else `took` does it, which still finds it in the mailbox.
@@ -371,7 +382,42 @@ pub const Exchange = struct {
 
     fn whyFailed(ctx: ?*anyopaque) ?Error {
         const x: *Exchange = @ptrCast(@alignCast(ctx.?));
-        return x.read_error;
+        if (x.read_error) |err| return err;
+        if (!x.tunnel) return null;
+        if (x.upload.why) |err| return err;
+        x.acquire();
+        defer x.release();
+        return x.failure;
+    }
+
+    /// For `http.Client.synthetic`, beside `body`: the server has accepted.
+    pub fn tunnelEnds(x: *Exchange) http.Client.SyntheticTunnel {
+        return .{ .reader = &x.reader, .writer = &x.upload.writer, .ctx = x, .set_read_timeout = setReadTimeout, .end = endUpload, .shutdown = cutOff };
+    }
+
+    fn setReadTimeout(ctx: ?*anyopaque, limit: u32) void {
+        const x: *Exchange = @ptrCast(@alignCast(ctx.?));
+        x.read_timeout_ms = limit;
+    }
+
+    /// Nothing more goes to the server.
+    pub fn endUpload(ctx: ?*anyopaque) void {
+        const x: *Exchange = @ptrCast(@alignCast(ctx.?));
+        x.acquire();
+        defer x.release();
+        x.up_end = true;
+        x.poke();
+    }
+
+    /// Any thread: whoever reads or writes returns.
+    fn cutOff(ctx: ?*anyopaque) void {
+        const x: *Exchange = @ptrCast(@alignCast(ctx.?));
+        x.acquire();
+        defer x.release();
+        x.quit = true;
+        x.fail(error.ConnectionClosed);
+        x.ring();
+        x.poke();
     }
 
     /// Asked only for a body that was read to its end (`http.Client.Response.trailer`), so no octet waits for a
@@ -407,7 +453,7 @@ pub const Exchange = struct {
     }
 };
 
-/// What a caller writes the body of its request to. Nothing is buffered in front of the ring.
+/// What a caller writes the body of its request to. Nothing is buffered in front of the ring, but for a tunnel.
 pub const Upload = struct {
     x: *Exchange,
     until: ?Io.Timestamp,
@@ -417,6 +463,9 @@ pub const Upload = struct {
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const u: *Upload = @alignCast(@fieldParentPtr("writer", w));
+        // A tunnel's writer has a buffer.
+        try u.put(w.buffered());
+        w.end = 0;
         var total: usize = 0;
         for (data, 1..) |part, i| {
             for (0..if (i == data.len) splat else 1) |_| {
@@ -433,8 +482,8 @@ pub const Upload = struct {
         x.acquire();
         defer x.release();
         while (left.len != 0) {
-            // An answer that is whole needs no more of the question.
-            if (x.failure != null or x.up_closed or x.down_end) return error.WriteFailed;
+            // An answer that is whole needs no more of the question; a tunnel has a direction of its own to end.
+            if (x.failure != null or x.up_closed or x.up_end or x.quit or (if (x.tunnel) x.box == null else x.down_end)) return error.WriteFailed;
             const room = x.up.writable();
             if (room.len == 0) {
                 if (passed(x.io, u.until)) {

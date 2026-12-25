@@ -71,6 +71,18 @@ const Site = struct {
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
         }
+        if (is(req, "/tunnel")) {
+            try rw.upgrade("websocket");
+            const up = req.upgraded(rw).?;
+            while (true) {
+                const b = up.reader.takeByte() catch |err| switch (err) {
+                    error.EndOfStream => return up.writer.writeAll("!"),
+                    else => return err,
+                };
+                try up.writer.writeByte(b);
+                try up.writer.flush();
+            }
+        }
         if (is(req, "/endless")) {
             const part: [4096]u8 = @splat('e');
             while (true) try rw.writeAll(&part);
@@ -505,6 +517,78 @@ test "a client that goes silent is forgotten, and the handler that wrote to it e
     try r.empty();
     r.client.frozen.store(false, .release);
     try r.client.join(&v);
+}
+
+test "a tunnel that is quiet for longer than the idle timeout stays, and one whose client is gone does not" {
+    const short = struct {
+        fn f(o: *serve.Options) void {
+            o.http.websocket = true;
+            o.connections.idle_timeout_ms = 200;
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(testing.allocator, short);
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = h.webSocket("/tunnel"), .upload = 5, .hold_end = true }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    const Has = struct {
+        fn five(_: void, x: *Visit) bool {
+            return x.calls[0].body.items.len == 5;
+        }
+    };
+    try r.client.until(&v, {}, Has.five);
+    try io.sleep(.fromMilliseconds(1200), .awake);
+    try testing.expectEqual(@as(u32, 0), r.site.left.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), r.server.stats().connections);
+    r.client.frozen.store(true, .release);
+    // The PINGs of the server do not make its own silence longer.
+    try reached(&r.site.failed, 1);
+    try r.empty();
+    r.client.frozen.store(false, .release);
+    try r.client.join(&v);
+    try calls[0].status("200");
+}
+
+test "tunnels and stop: one that ends within the grace ends in order, one that does not is cut off" {
+    const takes = struct {
+        fn f(o: *serve.Options) void {
+            o.http.websocket = true;
+        }
+    };
+    for ([_]bool{ true, false }) |ends| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, takes);
+        defer r.deinit();
+        var calls = [_]Call{.{ .fields = h.webSocket("/tunnel"), .upload = 5, .hold_end = true }};
+        var v = r.visit(&calls);
+        defer v.deinit();
+        try r.client.send(&v);
+        try r.entered(1);
+        const stopper = try std.Thread.spawn(.{}, struct {
+            fn run(s: *serve.Server, grace: u64) void {
+                s.stop(.{ .grace_ns = grace });
+            }
+        }.run, .{ &r.server, @as(u64, if (ends) 20_000 else 100) * h.ms });
+        try r.client.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.go_away != null or x.over();
+            }
+        }.f);
+        if (ends) r.client.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.calls[0].hold_end = false;
+            }
+        }.f);
+        stopper.join();
+        try r.client.join(&v);
+        try testing.expectEqual(@as(u32, @intFromBool(!ends)), r.site.failed.load(.acquire));
+        if (ends) {
+            try testing.expectEqual(.whole, calls[0].end);
+            try testing.expectEqual(@as(usize, 6), calls[0].body.items.len);
+        } else try testing.expect(calls[0].end != .whole);
+    }
 }
 
 test "stop: what has begun comes to its end, new requests and new clients do not" {

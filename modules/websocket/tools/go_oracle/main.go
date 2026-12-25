@@ -8,6 +8,8 @@
 //	go_oracle serve
 //	go_oracle client <coder|gorilla> <ws-url> <scenario>
 //
+// and coder's over HTTP/2 and HTTP/3: over.go.
+//
 // `serve` opens one loopback listener per library, prints
 //
 //	READY <go version> coder=<port> gorilla=<port>
@@ -425,10 +427,13 @@ func serve() {
 
 // ── clients ─────────────────────────────────────────────────────────────
 
+// over carries coder's client over another HTTP (over.go).
+var over *http.Client
+
 func coderClient(url, scenario string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	opts := &coder.DialOptions{}
+	opts := &coder.DialOptions{HTTPClient: over}
 	if strings.HasSuffix(scenario, "deflate") {
 		opts.CompressionMode = coder.CompressionNoContextTakeover
 	}
@@ -690,6 +695,14 @@ func must(err error) {
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "serve" {
 		serve()
+		return
+	}
+	if len(os.Args) == 4 && os.Args[1] == "serve-over" {
+		serveOver(os.Args[2], os.Args[3])
+		return
+	}
+	if len(os.Args) == 5 && os.Args[1] == "client-over" {
+		fmt.Println(strings.ReplaceAll(clientOver(os.Args[2], os.Args[3], os.Args[4]), "\n", " "))
 		return
 	}
 	if len(os.Args) == 5 && os.Args[1] == "client" {

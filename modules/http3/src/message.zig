@@ -20,6 +20,8 @@ pub const Message = struct {
     content_length: ?u64 = null,
     /// Of a `priority` field that parses.
     priority: ?Priority = null,
+    /// `:protocol`: an extended CONNECT (RFC 9220).
+    protocol: ?[]const u8 = null,
 };
 
 pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
@@ -28,6 +30,7 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
     var scheme: ?[]const u8 = null;
     var path: ?[]const u8 = null;
     var authority: ?[]const u8 = null;
+    var protocol: ?[]const u8 = null;
     var host: ?[]const u8 = null;
     var status: ?[]const u8 = null;
     var regular = false;
@@ -47,6 +50,8 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
                 &path
             else if (eql(f.name, ":authority"))
                 &authority
+            else if (eql(f.name, ":protocol"))
+                &protocol
             else
                 return error.Malformed;
             if (slot.* != null) return error.Malformed;
@@ -90,7 +95,11 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
                 if (!validAuthority(v)) return error.Malformed;
             };
             if (authority) |a| if (host) |h| if (!std.ascii.eqlIgnoreCase(a, h)) return error.Malformed;
-            if (m.method == .connect) {
+            if (protocol) |p| {
+                // With CONNECT alone, whose target then has every part a GET has (RFC 8441 section 4).
+                if (m.method != .connect or !token(p) or authority == null) return error.Malformed;
+                m.protocol = p;
+            } else if (m.method == .connect) {
                 if (scheme != null or path != null or authority == null) return error.Malformed;
                 return m;
             }
@@ -174,6 +183,24 @@ test "messages that pass" {
     try t.expectEqual(@as(u3, 1), m.priority.?.urgency);
     try t.expectEqual(Method.head, (try check(.request, &.{ fld(":method", "HEAD"), fld(":scheme", "https"), fld(":path", "/x?y"), fld("host", "a") })).method);
     try t.expectEqual(Method.connect, (try check(.request, &.{ fld(":method", "CONNECT"), fld(":authority", "a:443") })).method);
+    const extended = [_]qpack.Field{ fld(":method", "CONNECT"), fld(":protocol", "websocket"), fld(":scheme", "https"), fld(":path", "/chat"), fld(":authority", "a") };
+    const tunnel = try check(.request, &extended);
+    try t.expectEqual(Method.connect, tunnel.method);
+    try t.expectEqualStrings("websocket", tunnel.protocol.?);
+    for (0..extended.len) |left_out| {
+        var some: [extended.len - 1]qpack.Field = undefined;
+        for (&some, 0..) |*f, i| f.* = extended[if (i < left_out) i else i + 1];
+        try t.expectError(error.Malformed, check(.request, &some));
+    }
+    for ([_][5]qpack.Field{
+        .{ fld(":method", "GET"), extended[1], extended[2], extended[3], extended[4] },
+        .{ extended[0], fld(":protocol", ""), extended[2], extended[3], extended[4] },
+        .{ extended[0], fld(":protocol", "web socket"), extended[2], extended[3], extended[4] },
+        .{ extended[0], extended[1], extended[2], fld(":path", "chat"), extended[4] },
+    }) |bad| try t.expectError(error.Malformed, check(.request, &bad));
+    try t.expectError(error.Malformed, check(.request, &(extended ++ .{extended[1]})));
+    try t.expectError(error.Malformed, check(.request, &.{ extended[0], extended[1], extended[2], extended[3], fld("host", "a") }));
+    try t.expectError(error.Malformed, check(.response, &.{ fld(":status", "200"), extended[1] }));
     _ = try check(.request, &.{ fld(":method", "OPTIONS"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", "*") });
     _ = try check(.request, &.{ fld(":method", "GET"), fld(":scheme", "urn"), fld(":path", "x:y") });
     try t.expectEqual(@as(u16, 204), (try check(.response, &.{fld(":status", "204")})).status);

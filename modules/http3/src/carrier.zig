@@ -93,4 +93,8 @@ pub const Carrier = struct {
     pub fn earlyData(t: *const Carrier) bool {
         return t.c.earlyData();
     }
+
+    pub fn keepAlive(t: *Carrier, on: bool) void {
+        t.c.keepAlive(on);
+    }
 };

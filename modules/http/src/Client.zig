@@ -1849,11 +1849,13 @@ pub const Upgraded = struct {
         return u.conn.plainReader();
     }
 
-    /// Bytes to the server; `flush` sends them. Over h2 and h3 a flush waits
+    /// Bytes to the server; `flush`, or the writer's own, sends them. Over h2 and h3 a flush waits
     /// while the server takes no more, as a full socket makes it wait.
     pub fn writer(u: Upgraded) *std.Io.Writer {
         if (u.conn.synthetic_tunnel) |t| return t.writer;
         if (u.conn.tunnel) return u.conn.client.options.http2.?.vt.upload_writer(u.conn);
+        // A flush of the TLS writer alone leaves the records in the socket's.
+        if (u.conn.tls_client != null or u.conn.parent != null) return &u.conn.through;
         return u.conn.plainWriter();
     }
 
@@ -2816,6 +2818,9 @@ const Conn = struct {
     synthetic_body: ?SyntheticBody = null,
     /// `SyntheticOptions.tunnel`; `tunnel` is set with it.
     synthetic_tunnel: ?SyntheticTunnel = null,
+    /// `Upgraded.writer` over TLS: `plainWriter`, with a flush that reaches the
+    /// socket.
+    through: std.Io.Writer = .{ .vtable = &.{ .drain = throughDrain, .flush = throughFlush }, .buffer = &.{} },
 
     const BodyState = union(enum) {
         unset,
@@ -2848,6 +2853,16 @@ const Conn = struct {
         if (conn.parent) |p| return p.plainWriter();
         if (conn.tls_client) |*t| return &t.writer;
         return &conn.sw.interface;
+    }
+
+    fn throughDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const conn: *Conn = @alignCast(@fieldParentPtr("through", w));
+        return conn.plainWriter().writeSplat(data, splat);
+    }
+
+    fn throughFlush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const conn: *Conn = @alignCast(@fieldParentPtr("through", w));
+        conn.flushAll() catch return error.WriteFailed;
     }
 
     fn flushAll(conn: *Conn) Error!void {

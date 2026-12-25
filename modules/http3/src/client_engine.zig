@@ -34,7 +34,12 @@ const Driver = struct {
         if (!routed(e.io, &address)) return error.Unreachable;
         var tls = e.tls;
         // The origin, also when it is an alternative that is connected to (RFC 7838 section 2.1).
-        tls.host = .{ .explicit = place.origin.route.name() };
+        const name = place.origin.route.name();
+        if (tls.ca == .no_verification) {
+            // Anybody will do, whatever name is in the certificate.
+            tls.host = .no_verification;
+            tls.server_name = name;
+        } else tls.host = .{ .explicit = name };
         d.worker().connect(.{ .remote = address, .tls = &tls, .config = &e.config }, place) catch |err| return switch (err) {
             error.TooMany => error.TooMany,
             error.Closing => error.Closing,

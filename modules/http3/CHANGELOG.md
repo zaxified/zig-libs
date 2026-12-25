@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED: WebSocket over HTTP/3 (RFC 9220), server and client.** `server.Options.websocket` (off by
+  default) announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and takes an extended CONNECT, which the handler sees as over the
+  other two protocols of `http`; the idle timeout does not end a connection with one open whose client is there.
+  `Client` carries `http.Client`'s `RequestOptions.upgrade` where the server offers it, else over TCP. In the session:
+  `Limits.connect_protocol`, `Session.offersConnect`, `:protocol` in `message`. **BREAKING for an own transport** (not in a
+  release yet): it needs `keepAlive(on)`.
+- **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): `trust = .insecure` takes a certificate of any name, as it
+  says; it still compared the name. Such a connection leaves no ticket behind.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** a test of `Client` froze its scripted server before that one was
   done with the connection before, and then waited for ever; the harness counts the connections it has forgotten.
 - **2026-12-25** — **BEHAVIOURAL** (`Client`, not in a release yet): a server may have 8 unidirectional streams open
@@ -16,8 +24,6 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-25** — **ADDED, BEHAVIOURAL** (`Server`): a client may have 8 unidirectional streams open at once instead
   of 3, settable as `serve.Options.connections.max_streams_uni` (under 3: `InvalidOptions`). Room for streams of
   reserved and extension types (RFC 9114 section 6.2).
-- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** `ServerConnection` has `tunnelOpened` and `tunnelClosed`, which `http.mux` calls
-  for a WebSocket; there is no option yet that lets one come.
 - **2026-12-25** — **ADDED:** `Client`: HTTP/3 behind `http.Client` (`Client.roundTripper` for its `Options.round_tripper`),
   one connection for each origin, bodies streamed both ways, resumption by ticket, 0-RTT when asked for, and discovery
   by `Alt-Svc` with TCP as the way back (Linux). The module now depends on `tlsclient` and `deadline` too; who uses only

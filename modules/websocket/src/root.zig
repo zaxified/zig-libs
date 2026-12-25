@@ -61,6 +61,15 @@ pub const deflate = @import("deflate.zig");
 /// `writeMessage` masks and compresses itself.
 pub const conn = @import("conn.zig");
 
+/// A WebSocket in an `http` handler and through an `http.Client`, the same over
+/// HTTP/1.1, HTTP/2 and HTTP/3. See `accept` and `connect`.
+pub const over_http = @import("over_http.zig");
+pub const accept = over_http.accept;
+pub const Accepted = over_http.Accepted;
+pub const connect = over_http.connect;
+pub const Connected = over_http.Connected;
+pub const ConnectOptions = over_http.ConnectOptions;
+
 // Dark-tests aggregator: a bare `pub const`/`@import` re-export does NOT
 // pull a submodule's tests into the test binary — this reference does.
 //
@@ -75,6 +84,8 @@ test {
     _ = connection;
     _ = deflate;
     _ = conn;
+    _ = over_http;
+    _ = @import("over_http_test.zig");
     _ = @import("proxy_e2e.zig");
     _ = @import("interop_replay_test.zig");
     _ = @import("audit_test.zig");

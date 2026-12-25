@@ -281,6 +281,53 @@ test "a request that HTTP/3 cannot carry goes over TCP, and is no word against t
     try testing.expectEqual(1, o.h3.stats().connections_opened);
 }
 
+/// Takes a WebSocket and says over what it came; else as `Origin.answer`.
+fn tunnel(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    if (!std.mem.eql(u8, req.path, "/tunnel")) return Origin.answer(req, rw);
+    try rw.upgrade("websocket");
+    const up = req.upgraded(rw).?;
+    try up.writer.print("{t} ", .{req.protocol});
+    try up.writer.flush();
+    while (true) {
+        _ = up.reader.stream(up.writer, .unlimited) catch return;
+        try up.writer.flush();
+    }
+}
+
+test "a WebSocket goes over HTTP/3 to a server that takes it there, and over HTTP/1.1 to one that does not" {
+    for ([_]bool{ true, false }) |takes| {
+        var o: Origin = undefined;
+        try o.init(patient, .{ .http2 = .alpn() }, .{});
+        defer o.deinit();
+        o.server.options.handler = tunnel;
+        var s: serve.Server = undefined;
+        var options = h.plain(tunnel, &o);
+        options.http.websocket = takes;
+        try h.begin(&s, gpa, options);
+        defer s.deinit();
+        const port = s.address().getPort();
+        o.says("h3=\":{d}\"", .{port});
+        o.h3.learn(try .parse(o.url("localhost")), o.alt);
+        var url_buf: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "https://localhost:{d}/tunnel", .{o.server.boundAddress().getPort()});
+        for (0..2) |_| {
+            var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "websocket" } });
+            defer res.deinit();
+            try testing.expectEqual(@as(u16, if (takes) 200 else 101), res.status);
+            var up = res.upgraded().?;
+            try testing.expectEqualStrings(if (takes) "h3 " else "h1 ", try up.reader().take(3));
+            try up.writer().writeAll("octets");
+            try up.flush();
+            try testing.expectEqualStrings("octets", try up.reader().take(6));
+            if (takes) try testing.expect(up.finish(10_000));
+        }
+        // It is no word against the server.
+        var buf: [64]u8 = undefined;
+        try o.expect(try std.mem.print(&buf, "h3  localhost:{d}", .{port}));
+        try testing.expectEqual(1, o.h3.stats().connections_opened);
+    }
+}
+
 test "an alternative that cannot show to be the origin gets no request" {
     var o: Origin = undefined;
     try o.init(patient, .{}, .{});

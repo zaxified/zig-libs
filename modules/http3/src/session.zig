@@ -85,6 +85,9 @@ pub const Limits = struct {
     max_held: u32 = 1024 * 1024,
     /// How long body octets may lie unread with none taken. 0: for ever.
     stuck_reader: u64 = 60 * second,
+    /// Server: say that a CONNECT with `:protocol` is welcome (RFC 9220), and take one. Without it one is
+    /// a malformed request.
+    connect_protocol: bool = false,
     /// Server: from the stream's appearance to its complete head, blocked sections included. 0: none.
     head_timeout: u64 = 10 * second,
     /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
@@ -968,11 +971,16 @@ pub fn Session(comptime T: type) type {
                 return s.tooLarge(q, st);
             }
             const kind: message.Kind = if (st.phase != .head) .trailers else if (s.side == .server) .request else .response;
-            const m = message.check(kind, fields.fields) catch {
-                fields.deinit(s.gpa);
-                s.refuse(q, st, code.message_error);
-                return null;
-            };
+            if (message.check(kind, fields.fields)) |m| {
+                if (m.protocol == null or s.limits.connect_protocol) return s.checked(q, st, fields, kind, m);
+            } else |_| {}
+            fields.deinit(s.gpa);
+            s.refuse(q, st, code.message_error);
+            return null;
+        }
+
+        /// A field section that is right.
+        fn checked(s: *Self, q: *T, st: *Stream, fields: HeaderList, kind: message.Kind, m: message.Message) ?Event {
             switch (kind) {
                 .trailers => {
                     st.phase = .trailed;
@@ -1205,6 +1213,7 @@ pub fn Session(comptime T: type) type {
                         .max_field_section_size = s.limits.max_field_section_size,
                         .qpack_max_table_capacity = ours.max_table_capacity,
                         .qpack_blocked_streams = ours.max_blocked_streams,
+                        .enable_connect_protocol = s.side == .server and s.limits.connect_protocol,
                     });
                     var header: [frame.max_header_len]u8 = undefined;
                     for ([_][]const u8{ frame.writeHeader(&header, frame.settings, written.len), written }) |part| {
@@ -1609,13 +1618,21 @@ pub fn Session(comptime T: type) type {
             return st;
         }
 
-        /// Client: a request on a new stream.
+        /// Client: whether the server takes a CONNECT with `:protocol` (RFC 9220). Null until its SETTINGS
+        /// are here; `Event.settings` says when.
+        pub fn offersConnect(s: *const Self) ?bool {
+            return (s.peer orelse return null).enable_connect_protocol;
+        }
+
+        /// Client: a request on a new stream. One with `:protocol` is `error.InvalidMessage` unless
+        /// `offersConnect` says true.
         pub fn request(s: *Self, q: *T, fields: []const Field, end: bool, now: u64) RequestError!StreamId {
             s.now = now;
             std.debug.assert(s.side == .client);
             if (s.closed != null) return error.Closed;
             if (s.goaway_received != null) return error.GoingAway;
             const m = message.check(.request, fields) catch return error.InvalidMessage;
+            if (m.protocol != null and !(s.offersConnect() orelse false)) return error.InvalidMessage;
             s.openOwn(q);
             try s.streams.ensureUnusedCapacity(s.gpa, 1);
             const id = q.openStream(.bidi) catch |err| return switch (err) {

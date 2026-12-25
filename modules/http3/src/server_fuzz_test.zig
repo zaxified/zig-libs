@@ -57,6 +57,8 @@ const Label = enum {
     drained,
     closed_under,
     no_memory,
+    tunnel,
+    tunnel_not_taken,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -98,6 +100,8 @@ const Plan = struct {
     trailers: bool = false,
     /// Its answer ends the connection.
     closes: bool = false,
+    /// A WebSocket (RFC 9220): the client opens a tunnel, and the handler takes it or answers as to a GET.
+    tunnel: enum { no, taken, answered } = .no,
 
     // the client
     id: ?StreamId = null,
@@ -146,6 +150,12 @@ const Plan = struct {
         p.detaches = chance(src, 5);
         p.trailers = chance(src, 4);
         p.closes = chance(src, 12);
+        if (chance(src, 4)) {
+            p.tunnel = if (chance(src, 4)) .answered else .taken;
+            p.streams = true;
+            p.detaches = false;
+            p.trailers = false;
+        }
         return p;
     }
 
@@ -207,6 +217,9 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         w.closes = true;
         try rw.setHeader("connection", "close");
     }
+    if (p.tunnel == .taken) try rw.upgrade("websocket");
+    const reader = if (req.upgraded(rw)) |up| up.reader else req.reader();
+    const writer = if (req.upgraded(rw)) |up| up.writer else rw.writer();
     var buf: [1500]u8 = undefined;
     const enough: u32 = switch (p.reads) {
         .nothing => 0,
@@ -214,7 +227,7 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         .all => std.math.maxInt(u32),
     };
     while (p.got < enough) {
-        const n = try req.reader().readSliceShort(buf[0..@min(p.piece, enough - p.got)]);
+        const n = try reader.readSliceShort(buf[0..@min(p.piece, enough - p.got)]);
         for (buf[0..n], p.got..) |x, i| if (x != octet(p.n, false, i)) {
             w.fail(error.RequestMixed);
             return error.Mixed;
@@ -231,9 +244,9 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         if (p.fails_at) |at| if (p.wrote >= at) return error.Planned;
         const n = @min(p.piece, size - p.wrote);
         for (buf[0..n], p.wrote..) |*x, i| x.* = octet(p.n, true, i);
-        try rw.writeAll(buf[0..n]);
+        try writer.writeAll(buf[0..n]);
         p.wrote += n;
-        if (p.flushes) try rw.flush();
+        if (p.flushes) try if (p.tunnel == .taken) writer.flush() else rw.flush();
         if (p.pauses) w.baton.pause();
     }
     if (p.fails_at != null) return error.Planned;
@@ -302,18 +315,23 @@ fn Run(comptime T: type, comptime Src: type) type {
 
         fn ask(s: *Self, p: *Plan) void {
             var path = [2]u8{ '/', '0' + @as(u8, @intCast(p.n)) };
-            const fields = [_]harness.Field{
-                field(":method", if (p.body == 0) "GET" else "POST"),
+            const tunnel = p.tunnel != .no;
+            const all_fields = [_]harness.Field{
+                field(":protocol", "websocket"),
+                field(":method", if (tunnel) "CONNECT" else if (p.body == 0) "GET" else "POST"),
                 field(":scheme", "https"),
                 field(":authority", "a.example"),
                 field(":path", &path),
                 field("priority", ([_][]const u8{ "u=3", "u=0", "u=3, i", "u=6, i" })[p.n % 4]),
                 field("te", "trailers"),
             };
-            const id = s.r.h.ses(.client).request(s.r.h.t(.client), &fields, p.body == 0, s.r.h.now) catch return;
+            const fields = all_fields[if (tunnel) 0 else 1..];
+            const ends = p.body == 0 and !tunnel;
+            // A tunnel has to wait for the server's word that it takes one.
+            const id = s.r.h.ses(.client).request(s.r.h.t(.client), fields, ends, s.r.h.now) catch return;
             _ = s.r.seen(id);
             p.id = id;
-            p.sent_all = p.body == 0;
+            p.sent_all = ends;
         }
 
         fn sendSome(s: *Self, p: *Plan, most: u32) bool {
@@ -329,7 +347,7 @@ fn Run(comptime T: type, comptime Src: type) type {
             };
             p.sent += @intCast(took);
             if (last and took == n) p.sent_all = true;
-            return took != 0;
+            return took != 0 or p.sent_all;
         }
 
         /// Whether the client heard the end of it.
@@ -502,6 +520,10 @@ fn Run(comptime T: type, comptime Src: type) type {
                 s.owner(false);
                 any = s.baton.round() or any;
                 for (s.all()) |*p| {
+                    if (p.id == null) {
+                        s.ask(p);
+                        if (p.id != null) any = true;
+                    }
                     if (s.sendSome(p, 700)) {
                         any = true;
                         if (T == SocketModel) s.awake = true;
@@ -583,7 +605,14 @@ fn Run(comptime T: type, comptime Src: type) type {
                     if (ours) return error.CutAnswerLooksWhole;
                     continue;
                 }
+                if (p.tunnel == .answered) {
+                    // Its 200 would have opened the tunnel.
+                    if (!std.mem.startsWith(u8, x.fields.items, ":status: 501\n")) return error.WrongStatus;
+                    mark(.tunnel_not_taken);
+                    continue;
+                }
                 if (!ours) return error.WrongStatus;
+                if (p.tunnel == .taken) mark(.tunnel);
                 if (x.body.items.len != p.wrote) return error.ResponseShort;
                 if (p.wrote < p.whole()) return error.ResponseShort;
                 if (p.reads == .all and p.got != p.body) return error.BodyShort;
@@ -618,6 +647,7 @@ fn Run(comptime T: type, comptime Src: type) type {
                 .options = .{
                     .handler = site,
                     .context = &s.w,
+                    .websocket = true,
                     .stream_request = World.streaming,
                     .on_detached = World.onDetached,
                     .on_detached_ctx = &s.w,

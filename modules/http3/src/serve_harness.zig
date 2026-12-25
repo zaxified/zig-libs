@@ -101,6 +101,18 @@ pub fn request(comptime method: []const u8, comptime path: []const u8) []const F
     return &fields;
 }
 
+/// Asks for a WebSocket (RFC 9220).
+pub fn webSocket(comptime path: []const u8) []const Field {
+    const fields = [_]Field{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "websocket" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = path },
+    };
+    return &fields;
+}
+
 /// The octet at `i` of a body: none looks like its neighbours or like one packet further.
 pub fn octet(i: usize) u8 {
     const x = @as(u32, @truncate(i)) *% 2654435761;
@@ -340,6 +352,8 @@ const App = struct {
         var any = false;
         const id = c.id orelse blk: {
             if (!c.go or c.end != .open) return false;
+            // A tunnel is asked for when the server has said that it has them.
+            if (std.mem.eql(u8, c.fields[1].name, ":protocol") and s.h3.offersConnect() == null) return false;
             c.early = q.earlyData();
             c.id = s.h3.request(q, c.fields, bare, now) catch |err| switch (err) {
                 error.StreamLimit => return false,

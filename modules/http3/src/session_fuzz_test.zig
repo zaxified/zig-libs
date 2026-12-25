@@ -44,6 +44,7 @@ const Label = enum {
     raw_server,
     raw_client,
     raw_whole,
+    raw_tunnel,
     damaged_connection_error,
     damaged_stream_error,
     damaged_harmless,
@@ -106,6 +107,7 @@ const Message = struct {
 
 const trailer = [_]Field{field("x-checksum", "0123456789")};
 const interim_fields = [_]Field{ field(":status", "103"), field("link", "</a>") };
+const websocket = [_]Field{ field(":method", "CONNECT"), field(":protocol", "websocket"), field(":scheme", "https"), field(":path", "/"), field(":authority", "a.example") };
 
 fn write(out: *Bytes, gpa: std.mem.Allocator, fields: []const Field) !void {
     for (fields) |f| {
@@ -416,6 +418,8 @@ fn octets(comptime T: type, src: anytype, gpa: std.mem.Allocator, trace: bool) !
     const tested: Side = if (chance(src, 2)) .client else .server;
     const raw: Side = if (tested == .client) .server else .client;
     var m: Message = .draw(src);
+    const tunnel = tested == .server and chance(src, 3);
+    if (tunnel) m.trailers = false; // its octets end it
     const interim: u32 = if (tested == .client and chance(src, 3)) 1 + upTo(src, 2) else 0;
     var config: T.Config = .{};
     config.stream_buffer = 64 + upTo(src, 4000);
@@ -427,12 +431,12 @@ fn octets(comptime T: type, src: anytype, gpa: std.mem.Allocator, trace: bool) !
     var bytes: Bytes = .empty;
     defer bytes.deinit(gpa);
     var buf: [8]Field = undefined;
-    const head = if (tested == .client) m.fields(&harness.ok, &buf) else m.fields(&harness.post, &buf);
+    const head = if (tested == .client) m.fields(&harness.ok, &buf) else if (tunnel) m.fields(&websocket, &buf) else m.fields(&harness.post, &buf);
     try stream(&bytes, gpa, src, m, head, interim, &body);
 
     var control: Bytes = .empty;
     defer control.deinit(gpa);
-    try control.appendSlice(gpa, "\x00\x04\x00");
+    try control.appendSlice(gpa, if (chance(src, 2)) "\x00\x04\x02\x08\x01" else "\x00\x04\x00");
     if (chance(src, 3)) try harness.frameOf(&control, gpa, 0x21, "grease");
     var others: Bytes = .empty;
     defer others.deinit(gpa);
@@ -452,7 +456,7 @@ fn octets(comptime T: type, src: anytype, gpa: std.mem.Allocator, trace: bool) !
     var h: harness.Harness(T) = undefined;
     try h.init(gpa, .{
         .client = if (tested == .client) .{} else null,
-        .server = if (tested == .server) .{} else null,
+        .server = if (tested == .server) .{ .connect_protocol = tunnel } else null,
         .seed = seed,
         .config = config,
     });
@@ -510,6 +514,7 @@ fn octets(comptime T: type, src: anytype, gpa: std.mem.Allocator, trace: bool) !
             return error.WrongBody;
         }
         mark(.raw_whole);
+        if (tunnel) mark(.raw_tunnel);
         return;
     }
     if (seen.body.items.len > bytes.items.len) return error.BodyFromNothing;

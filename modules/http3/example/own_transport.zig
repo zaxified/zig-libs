@@ -117,6 +117,8 @@ const End = struct {
     pub fn peer(_: *const End) ?transport.Address {
         return null;
     }
+    /// Nothing here ends for silence.
+    pub fn keepAlive(_: *End, _: bool) void {}
     pub fn earlyData(_: *const End) bool {
         return false;
     }
