@@ -15,7 +15,9 @@ Two jobs, both through Babel's public API only:
    "<SCRIPT> DIGIT ZERO", checked to start ten consecutive decimal digits 0..9.
    CLDR's minimumGroupingDigits, which Babel does not carry, is MIN_GROUPING below.
 1c. `--check-cldr DIR`: compare MIN_GROUPING with the XML of an unpacked
-   https://unicode.org/Public/cldr/46/cldr-common-46.0.zip.
+   https://unicode.org/Public/cldr/49/cldr-common-49.zip, with
+   cldr-exemplars-delta-49.zip unpacked over it (from CLDR 49 the first holds
+   only the locales at Basic coverage or above).
 2. default: write `src/testdata/babel_golden.txt` — one line per case,
    `locale<TAB>input<TAB>expected`, where `expected` is what
    `babel.numbers.parse_decimal(input, locale, strict=True)` returns as a
@@ -23,6 +25,13 @@ Two jobs, both through Babel's public API only:
    formatting of random values (must parse) plus systematic corruptions of
    them (wrong group widths, swapped or mixed separators, a leading-zero
    group, a dangling separator), so both acceptance and refusal are covered.
+
+Babel 2.19 defect worked around below: `NumberPattern.apply` removes quote
+characters from the FINISHED text, so a group separator `'` (CLDR 49: de_CH and
+other Swiss locales) disappears in pairs — 1234567 is written `1234567`, and
+strict mode then refuses `1'234'567` and accepts `1234567'890`. Babel is
+therefore given a stand-in for that separator, translated back at the edges
+(`format_decimal`, `parse_decimal`).
 
 Babel's strict mode has a few behaviours `numparse` deliberately does not copy
 (listed in SPEC.md "Verification"); those input shapes are simply not
@@ -44,9 +53,34 @@ from decimal import Decimal
 import decimal
 
 import babel
+import babel.numbers
 from babel import Locale, localedata
-from babel.numbers import (NumberFormatError, format_decimal, get_decimal_symbol,
-                           get_group_symbol, parse_decimal, parse_grouping)
+from babel.numbers import (NumberFormatError, get_decimal_symbol,
+                           get_group_symbol, parse_grouping)
+
+# See "Babel 2.19 defect" above. The names imported before this patch keep
+# answering the real symbol; Babel's own formatter and parser see the stand-in.
+STAND_IN = "\x01"
+_real_group_symbol = babel.numbers.get_group_symbol
+
+
+def _stand_in_group_symbol(*args, **kwargs):
+    g = _real_group_symbol(*args, **kwargs)
+    return STAND_IN if g == "'" else g
+
+
+babel.numbers.get_group_symbol = _stand_in_group_symbol
+
+
+def format_decimal(value, **kwargs):
+    return babel.numbers.format_decimal(value, **kwargs).replace(STAND_IN, "'")
+
+
+def parse_decimal(text, locale, numbering_system, strict):
+    if get_group_symbol(locale, numbering_system=numbering_system) == "'":
+        text = text.replace("'", STAND_IN)
+    return babel.numbers.parse_decimal(text, locale=locale, strict=strict,
+                                       numbering_system=numbering_system)
 
 # Mirror of the table in src/root.zig `locale` (name, group, decimal, grouping).
 TABLE = [
@@ -54,7 +88,7 @@ TABLE = [
     ("en_GB", ",", ".", "western"), ("en_IN", ",", ".", "indian"),
     ("hi", ",", ".", "indian"), ("ja", ",", ".", "western"),
     ("zh", ",", ".", "western"), ("de", ".", ",", "western"),
-    ("de_AT", ".", ",", "western"), ("de_CH", "’", ".", "western"),
+    ("de_AT", ".", ",", "western"), ("de_CH", "'", ".", "western"),
     ("it", ".", ",", "western"), ("es", ".", ",", "western"),
     ("pt_BR", ".", ",", "western"), ("nl", ".", ",", "western"),
     ("da", ".", ",", "western"), ("fr", " ", ",", "western"),
@@ -66,13 +100,13 @@ TABLE = [
 ]
 
 
-# CLDR's <minimumGroupingDigits> (common/main/<locale>.xml, release 46), which
+# CLDR's <minimumGroupingDigits> (common/main/<locale>.xml, release 49), which
 # Babel's data does not carry: every file with a value, root's is 1. Drafts below
 # `contributed` (oc_ES) are left out, as ICU leaves them out. `--check-cldr DIR`
-# compares the list with an unpacked cldr-common-46.0.zip.
+# compares the list with an unpacked cldr-common-49.zip.
 MIN_GROUPING = {
     "root": 1, "be": 2, "bg": 2, "ee": 3, "es": 2, "es_419": 1, "et": 2, "hu": 2,
-    "ia": 2, "ie": 2, "it": 2, "ka": 2, "lv": 2, "pl": 2, "pt_AO": 1, "pt_PT": 2,
+    "hy": 2, "ia": 2, "ie": 2, "it": 2, "ka": 2, "lv": 2, "pl": 2, "pt_AO": 1, "pt_PT": 2,
     "ru_UA": 2, "sl": 2, "sq": 2,
 }
 
@@ -100,11 +134,6 @@ def check_cldr(root):
 
 
 GROUPING_BY_SIZES = {(3, 3): "western", (3, 2): "indian", (2, 2): "two", (1000, 1000): "none"}
-
-# CLDR 46 is what Babel 2.17 ships; Babel has no API for the version
-# (`babel.core.get_cldr_version` does not exist in 2.17), so it is named here
-# and the header says so.
-CLDR_VERSION_FALLBACK = "46 (Babel 2.17 data; Babel exposes no CLDR version API)"
 
 # "<script> DIGIT ZERO" names, Unicode character names.
 ZERO_NAMES = {
@@ -183,10 +212,7 @@ def gen_table_text():
     rows = locale_rows()
     check_rows(rows)
     systems = sorted({r[4] for r in rows} | {"latn"})
-    try:
-        cldr = babel.core.get_cldr_version()
-    except AttributeError:
-        cldr = CLDR_VERSION_FALLBACK
+    cldr = babel.core.get_cldr_version()  # Babel 2.19 and later
     o = []
     o.append("// SPDX-License-Identifier: MIT AND Unicode-3.0")
     o.append("// GENERATED by tools/babel-oracle.py --gen-table; do not edit.")
