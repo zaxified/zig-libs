@@ -8,6 +8,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const wire = @import("wire.zig");
 const transfer = @import("transfer.zig");
+const stream = @import("stream.zig");
 const Session = @import("session.zig").Session;
 const RequestId = @import("session.zig").RequestId;
 const Refusal = @import("refusal.zig").Refusal;
@@ -82,6 +83,8 @@ pub const Client = struct {
     session: Session,
     /// The last no of the server: its code and its words.
     last_refusal: Refusal = .{},
+    /// The `FileReader`s and `FileWriter`s that are open.
+    streams: ?*stream.Link = null,
 
     pub const Options = struct {
         max_packet: u32 = 256 * 1024,
@@ -135,6 +138,7 @@ pub const Client = struct {
     /// Frees memory. The stream stays open, and the server forgets the open
     /// handles when it is closed.
     pub fn deinit(c: *Client) void {
+        while (c.streams) |link| link.detach();
         c.session.deinit();
         c.* = undefined;
     }
@@ -145,7 +149,10 @@ pub const Client = struct {
 
     // ── the exchange ────────────────────────────────────────────────────────
 
-    fn step(c: *Client) TransportError!Session.Event {
+    /// The next event that is not a stream's: an answer to a `FileReader` or
+    /// `FileWriter` is taken by it, and only told as `.dropped`, a place that
+    /// is free again. For this module.
+    pub fn step(c: *Client) TransportError!Session.Event {
         while (true) {
             var bytes: []const u8 = c.reader.buffered();
             const had = bytes.len;
@@ -157,6 +164,12 @@ pub const Client = struct {
                     const id = try c.send(.{ .close = event.orphan.slice() });
                     c.session.abandon(id);
                     continue;
+                }
+                if (event == .answer) {
+                    var next = c.streams;
+                    while (next) |link| : (next = link.next) {
+                        if (link.take(event.answer)) return .{ .dropped = event.answer.id };
+                    }
                 }
                 return event;
             }
@@ -180,7 +193,16 @@ pub const Client = struct {
         return c.session.request(c.writer, request, 0) catch |err| return requestError(err);
     }
 
-    fn requestError(err: Session.RequestError) TransportError {
+    /// Waits until no READ is on the way: what a `FileReader` asked for goes
+    /// into its buffer, which has room for it, what was abandoned is dropped.
+    /// Before file data is sent: a server that cannot get rid of its answers
+    /// may not read what we send, and then both sides wait. For this module.
+    pub fn takeReadAhead(c: *Client) TransportError!void {
+        while (c.session.readsOutstanding()) _ = try c.step();
+    }
+
+    /// For this module.
+    pub fn requestError(err: Session.RequestError) TransportError {
         return switch (err) {
             // `init` waits for the greeting, `send` and `pump` for a place.
             error.NotReady, error.TooManyRequests => error.SessionBroken,
@@ -228,8 +250,24 @@ pub const Client = struct {
 
     /// The file is closed whatever comes back. An error may be the first word
     /// of a write that failed.
+    ///
+    /// A `FileWriter` of this file is flushed first, and its failure, old or
+    /// new, is what `close` returns. Every `FileReader` and `FileWriter` of the
+    /// file is closed with it: only `deinit` is left to do with them.
     pub fn close(c: *Client, file: File) Error!void {
-        _ = try c.call(.{ .close = file.handle.slice() });
+        var lost: ?Error = null;
+        var next = c.streams;
+        while (next) |link| {
+            next = link.next;
+            if (!std.mem.eql(u8, link.handle(), file.handle.slice())) continue;
+            if (link.owner == .writer) {
+                if (link.owner.writer.finish()) |err| lost = lost orelse err;
+            }
+            link.detach();
+        }
+        const answered = c.call(.{ .close = file.handle.slice() });
+        if (lost) |err| return err;
+        _ = try answered;
     }
 
     /// Fills `buffer` from `offset` on. Fewer octets than it holds: the file ended.
@@ -302,6 +340,7 @@ pub const Client = struct {
     /// Everything has been answered when this returns without an error, but
     /// is not on the disk: that is `fsync`. A slow `source` is waited for.
     pub fn upload(c: *Client, file: File, source: *Reader, options: TransferOptions) UploadError!u64 {
+        try c.takeReadAhead();
         var u: transfer.Upload = try .init(c.gpa, &c.session, file.handle, options.inner());
         defer u.deinit();
         defer u.abandon(&c.session);

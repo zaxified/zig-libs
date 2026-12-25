@@ -15,6 +15,7 @@ pub const wire = @import("wire.zig");
 pub const session = @import("session.zig");
 pub const transfer = @import("transfer.zig");
 pub const client = @import("client.zig");
+pub const stream = @import("stream.zig");
 pub const refusal = @import("refusal.zig");
 pub const channel = @import("channel.zig");
 pub const server = @import("server.zig");
@@ -27,6 +28,9 @@ pub const Progress = client.Progress;
 pub const TransferOptions = client.TransferOptions;
 pub const TreeOptions = client.TreeOptions;
 pub const Walker = client.Walker;
+pub const FileReader = stream.FileReader;
+pub const FileWriter = stream.FileWriter;
+pub const StreamOptions = stream.Options;
 pub const Refusal = refusal.Refusal;
 pub const RemoteError = refusal.RemoteError;
 
@@ -69,6 +73,7 @@ test {
     _ = session;
     _ = transfer;
     _ = client;
+    _ = stream;
     _ = refusal;
     _ = channel;
     _ = server;
@@ -79,6 +84,7 @@ test {
     _ = @import("test_server.zig");
     _ = @import("tree_test.zig");
     _ = @import("client_test.zig");
+    _ = @import("stream_test.zig");
     _ = @import("replay_test.zig");
     _ = @import("fuzz_test.zig");
 }

@@ -7,6 +7,9 @@ dependencies.
 - **Transfers** of whole files, both ways, with many requests at once: windows
   and chunks from what the server says it takes, resume at an offset, progress
   and stop from a callback.
+- **A `std.Io.Reader` and a `std.Io.Writer` over an open remote file**
+  (`FileReader`, `FileWriter`): reads ahead and writes behind, in a buffer of
+  yours.
 - **Everything else** of version 3: open, read and write anywhere, attributes,
   directories (streamed, however long), links, rename, canonical paths.
 - **Trees**: `walk` and `removeAll`, which never go through a link and stop at
@@ -22,7 +25,8 @@ dependencies.
   client can cost is fixed at the start.
 - **Layers** you can take one by one: `wire` (every packet, both ways),
   `Session` (requests and answers, no I/O), `Download` and `Upload` (one
-  transfer, no I/O), `Client` (blocking calls over a `Reader` and a `Writer`);
+  transfer, no I/O), `Client` (blocking calls over a `Reader` and a `Writer`),
+  `FileReader` and `FileWriter` over it;
   `Server.feed` (octets in, answers out) and `Server.serve` (the loop).
 - **Platform:** any; `DirectoryFs` not Windows and WASI. **Role:** client and
   server. **Concurrency:** one owner.
@@ -54,6 +58,55 @@ while (try client.readDir(&dir)) |entry| std.debug.print("{s}\n", .{entry.name})
 The client needs nothing of SSH: the two pipes of `ssh -s host sftp` or of
 `sftp-server` itself will do. A whole program without a network, server
 included: [`example/main.zig`](example/main.zig).
+
+### An open file as a stream
+
+```zig
+const file = try client.open("remote/log", .{ .read = true }, .{});
+defer client.close(file) catch {};
+
+var buffer: [256 * 1024]u8 = undefined;
+var reader: sftp.FileReader = undefined; // stays where it is from here on
+try reader.init(&client, file, &buffer, .{});
+defer reader.deinit();
+while (try reader.interface.takeDelimiter('\n')) |line| use(line);
+```
+
+```zig
+var writer: sftp.FileWriter = undefined;
+try writer.init(&client, file, &buffer, .{ .offset = 0 });
+defer writer.deinit();
+try writer.interface.writeAll(data);
+try writer.interface.flush(); // returns when the server has said yes to all
+```
+
+- **The buffer bounds the read-ahead:** no more is asked for than it has room
+  for. Use 64 KiB and more; a small one makes small requests. A server that
+  answers out of order costs up to `buffer.len` more memory of the client's
+  allocator while the answers wait; a writer costs one chunk.
+- **Position.** `pos()` and `seekTo(offset)`. A seek within what is buffered
+  asks nothing again, another one drops the read-ahead.
+- **End of file** is `EndOfStream`, and reading on asks again, so a file that
+  grows can be followed. A short answer is not the end. A file written at
+  meanwhile may give a mix of old and new; the stream has no gaps.
+- **Errors** are `ReadFailed` / `WriteFailed`, with the reason in `err`. A
+  refused read comes after the data before it; `seekTo` clears it. A transport
+  read that failed may be tried again. A writer that failed is done for:
+  `confirmed()` says up to where the file is good, and a new writer at that
+  offset goes on.
+- **A write that returned no error is not written yet.** Its failure is told by
+  a later write, by `flush`, and by `client.close(file)`, which flushes the
+  writers of that file first. `deinit` without one of these drops what is in
+  the buffer. `fsync` covers only what was flushed.
+- **Other calls** of the same client (another file, `stat`, a transfer, more
+  streams) may come between any two calls of a stream; answers go to whom they
+  belong. Sending file data (a writer, `upload`, `writeAt`) first waits for the
+  READs that are on the way (read-ahead, and what a seek or a stop left
+  behind): without that, both ends of a narrow pipe
+  could wait for each other.
+- **Lifetime.** A stream stays at its address from `init` to `deinit`, `client`
+  stays at its own. `client.close(file)` and `client.deinit()` close the
+  streams: `error.Closed` in `err`, then only `deinit` is left.
 
 ### A server
 
@@ -157,8 +210,7 @@ send. Set `length` when that matters.
 
 ## Not provided
 
-Sharing one client between threads, `Reader`/`Writer` over an open remote file,
-`copy-data` and `statvfs` of a served directory,
+Sharing one client between threads, `copy-data` and `statvfs` of a served directory,
 later drafts of the protocol. SPEC.md has the reasons and the plans.
 
 Provenance: clean-room from draft-ietf-secsh-filexfer-02 and section 4 of

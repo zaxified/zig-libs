@@ -159,6 +159,13 @@ pub const Session = struct {
         return s.in_flight;
     }
 
+    /// Whether a READ is still to be answered, an abandoned one too: its data
+    /// is on the way all the same.
+    pub fn readsOutstanding(s: *const Session) bool {
+        for (s.slots) |slot| if (slot.used and slot.kind == .read) return true;
+        return false;
+    }
+
     /// The caller no longer wants this answer: it will come out as `.dropped`.
     /// The request keeps its place until then, for its id is in use. An id
     /// that is not outstanding is ignored.
