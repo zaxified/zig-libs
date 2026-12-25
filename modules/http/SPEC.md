@@ -288,7 +288,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   A WebSocket goes between any two versions. To an `.h2c`/`.h2` backend it is an extended CONNECT (RFC 8441) on the
   shared connection: the client's `Sec-WebSocket-Key` stays here and is answered here, for a 2xx; one that is missing or
   malformed is a 400, a backend that does not offer the extended CONNECT a 502, a refusal goes on as the answer it is. No
-  limit of the backend's client counts for the tunnel. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
+  limit of the backend's client counts for the tunnel. A client that ends its side in order ends the stream to the backend in
+  order, and the backend has `h2_tunnel_grace_ms` for its last words before the stream is reset; to an HTTP/1.1 backend both
+  directions end at once. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
   §8.6) and goes on as a plain request.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream

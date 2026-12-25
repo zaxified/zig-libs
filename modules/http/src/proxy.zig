@@ -202,6 +202,10 @@ pub const Config = struct {
     /// while streaming ends the response early (502 while none of it is on
     /// the wire). Ignored by the `.http1` path.
     h2_max_body_bytes: usize = 8 * 1024 * 1024,
+    /// A client that ends its side of a WebSocket in order ends the stream to an
+    /// HTTP/2 backend in order too. The backend may still send for this long;
+    /// then the stream is reset.
+    h2_tunnel_grace_ms: u32 = 5_000,
     /// When the relayed response body is pushed to the client (Go's
     /// `FlushInterval`). See `Flush`.
     flush: Flush = .auto,
@@ -784,7 +788,7 @@ pub const ProxyHandler = struct {
             hook.func(hook.ctx, &presp) catch |e| return self.fail(rw, req, e, 502);
         }
         rw.upgrade("websocket") catch |e| return self.fail(rw, req, e, 502);
-        var back: H2Tunnel = .{ .pool = pool, .call = call };
+        var back: H2Tunnel = .{ .pool = pool, .call = call, .grace_ms = self.config.h2_tunnel_grace_ms };
         back.in = .{ .vtable = &.{ .stream = H2Tunnel.stream }, .buffer = &back.in_buf, .seek = 0, .end = 0 };
         back.out = .{ .vtable = &.{ .drain = H2Tunnel.drain }, .buffer = &back.out_buf };
         splice(self.config.client.io, req.upgraded(rw).?, &back);
@@ -794,6 +798,7 @@ pub const ProxyHandler = struct {
     const H2Tunnel = struct {
         pool: *h2_upstream.Pool,
         call: *const h2_upstream.Call,
+        grace_ms: u32,
         in_buf: [8 * 1024]u8 = undefined,
         out_buf: [8 * 1024]u8 = undefined,
         in: std.Io.Reader = undefined,
@@ -811,9 +816,12 @@ pub const ProxyHandler = struct {
             return t.out.flush();
         }
 
-        /// The client ended its side in order: so do we.
-        fn end(t: *H2Tunnel) void {
-            t.pool.sendBody(t.call, "", true) catch {};
+        /// The client ended its side in order: so do we. The backend has a while
+        /// to say its last words. False: it is gone.
+        fn end(t: *H2Tunnel) bool {
+            t.pool.sendBody(t.call, "", true) catch return false;
+            t.pool.setDeadline(t.call, .fromNow(t.pool.options.client.io, .{ .raw = .fromMilliseconds(t.grace_ms), .clock = .awake }));
+            return true;
         }
 
         fn shutdown(t: *H2Tunnel) void {
@@ -1122,8 +1130,9 @@ fn acceptKey(key: *const [24]u8) [28]u8 {
 
 /// Copy bytes both ways between an upgraded client connection and an
 /// upgraded backend connection until either direction ends, then shut both
-/// down (Go: the first copier to finish ends the exchange). The client to
-/// backend direction runs in a task of its own.
+/// down (Go: the first copier to finish ends the exchange), but for the orderly
+/// end of the client in front of an HTTP/2 backend (`H2Tunnel.end`). The client
+/// to backend direction runs in a task of its own.
 fn splice(io: std.Io, front: Server.Upgraded, back: anytype) void {
     const B = Splice(@TypeOf(back));
     var group: std.Io.Group = .init;
@@ -1140,14 +1149,16 @@ fn splice(io: std.Io, front: Server.Upgraded, back: anytype) void {
 fn Splice(comptime Back: type) type {
     return struct {
         fn toBackend(front: Server.Upgraded, back: Back) void {
-            defer both(front, back);
             while (true) {
                 _ = front.reader.stream(back.writer(), .unlimited) catch |err| {
-                    if (Back == *ProxyHandler.H2Tunnel and err == error.EndOfStream) back.end();
-                    return;
+                    // A reset at once would overtake what the backend says to the
+                    // end: `toClient` waits for that and shuts both down.
+                    if (Back == *ProxyHandler.H2Tunnel and err == error.EndOfStream and back.end()) return;
+                    break;
                 };
-                back.flush() catch return;
+                back.flush() catch break;
             }
+            both(front, back);
         }
 
         fn toClient(front: Server.Upgraded, back: Back) void {

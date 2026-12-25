@@ -12754,7 +12754,10 @@ test "round tripper: every hop has the filter and the body's limit, and no crede
 
 // ── tests (RequestOptions.upgrade) ──────────────────────────────────────────
 
+var upgrade_cut: std.atomic.Value(u32) = .init(0);
+
 /// Takes a WebSocket over either version and echoes octets; no frames here.
+/// `/last` and `/stays` speak when the client has ended; the second does not stop.
 /// `/bye` says a word and ends first, `/wrong` accepts another key than it was
 /// given, `/no` refuses.
 fn upgradeHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -12774,6 +12777,20 @@ fn upgradeHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!voi
     if (std.mem.eql(u8, req.path, "/bye")) {
         try up.writer.writeAll("bye");
         return up.writer.flush();
+    }
+    if (std.mem.eql(u8, req.path, "/last") or std.mem.eql(u8, req.path, "/stays")) {
+        try testing.expectError(error.EndOfStream, up.reader.takeByte());
+        try up.writer.writeAll("last words");
+        try up.writer.flush();
+        if (req.path[1] == 'l') return;
+        // Says a word now and then until it is cut off.
+        for (0..4000) |_| {
+            up.writer.writeByte('.') catch break;
+            up.writer.flush() catch break;
+            testing.io.sleep(.fromMilliseconds(5), .awake) catch break;
+        } else return;
+        _ = upgrade_cut.fetchAdd(1, .release);
+        return;
     }
     while (true) {
         _ = up.reader.stream(up.writer, .unlimited) catch return;
@@ -12823,6 +12840,7 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
     defer pool.deinit();
     var ph2 = try http.proxy.ProxyHandler.init(.{
         .client = &back2,
+        .h2_tunnel_grace_ms = 200,
         .h2_upstream = &pool,
         .backend = .{ .host = "127.0.0.1", .port = origins[1].boundAddress().getPort(), .protocol = .h2c },
     });
@@ -12890,6 +12908,32 @@ test "upgrade: the same request opens a tunnel over HTTP/1.1, over HTTP/2, and t
             }
             try testing.expect(up.finish(10_000));
         }
+        // The client ends first, in order, and still gets what is said to that.
+        // (To an HTTP/1.1 backend the proxy ends both directions at once.)
+        if (!route.h1_backend) for ([_][]const u8{ "/last", "/stays" }) |path| {
+            errdefer std.debug.print("path {s}\n", .{path});
+            if (server != &front2 and path[1] == 's') continue; // only the proxy has a clock for it
+            const cut = upgrade_cut.load(.acquire);
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}{s}", .{ server.boundAddress().getPort(), path });
+            var res = try client.request(.get, url, .{
+                .headers = &.{.{ .name = "Sec-WebSocket-Protocol", .value = "echo" }},
+                .upgrade = .{ .protocol = "websocket", .h1_headers = &.{.{ .name = "Sec-WebSocket-Key", .value = "dGhlIHNhbXBsZSBub25jZQ==" }} },
+            });
+            defer res.deinit();
+            const up = res.upgraded().?;
+            up.setReadTimeout(10_000);
+            if (route.h2) try client.options.http2.?.vt.end_tunnel(up.conn) else try up.conn.stream.shutdown(io, .send);
+            try testing.expectEqualStrings("last words", try up.reader().takeArray(10));
+            if (path[1] == 'l') {
+                try testing.expectError(error.EndOfStream, up.reader().takeByte());
+                continue;
+            }
+            while (up.reader().takeByte()) |b| try testing.expectEqual('.', b) else |_| {}
+            for (0..10_000) |_| {
+                if (upgrade_cut.load(.acquire) != cut) break;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.NeverCut;
+        };
         // Every tunnel over HTTP/2 was a stream of the one connection.
         if (route.h2) try testing.expectEqual(@as(usize, 1), client.dialCount());
     }
