@@ -384,6 +384,12 @@ fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []co
         defer gpa.free(copy);
         try expect(std.mem.eql(u8, copy, "0123456789234"), "copyData");
     }
+    if (c.supports(.users_groups_by_id)) {
+        var names = try c.usersGroupsById(gpa, &.{ 0, 4_000_000_000 }, &.{0});
+        defer names.deinit(gpa);
+        try expect(std.mem.eql(u8, names.users.next().?, "root") and std.mem.eql(u8, names.groups.next().?, "root"), "user and group 0 are root");
+        try expect(names.users.next().?.len == 0, "a number nobody has");
+    }
     try expectError(error.UnsupportedOperation, c.extended(gpa, "nobody@example.org", ""), "an extension nobody has");
 }
 

@@ -65,6 +65,11 @@ fn drawRequest(comptime S: type, src: *S, scratch: *[64]u8) wire.Request {
         .copy_data => .{ .copy_data = .{ .from = p, .from_offset = src.value(u64), .len = src.value(u64), .to = q, .to_offset = src.value(u64) } },
         .extended => .{ .extended = .{ .name = "vendor", .payload = q } },
         .limits => .limits,
+        .users_groups_by_id => ids: {
+            for (scratch) |*b| b.* = src.value(u8);
+            const n = src.valueRangeAtMost(u8, 0, 8);
+            break :ids .{ .users_groups_by_id = .{ .users = .{ .bytes = scratch[0 .. n * 4] }, .groups = .{ .bytes = scratch[n * 4 ..][0 .. src.valueRangeAtMost(u8, 0, 8) * 4] } } };
+        },
         inline .close, .lstat, .fstat, .opendir, .readdir, .remove, .rmdir, .realpath, .stat, .readlink, .statvfs, .fstatvfs, .fsync, .expand_path, .home_directory => |k| @unionInit(wire.Request, @tagName(k), p),
     };
 }
@@ -157,6 +162,7 @@ fn codecHarness(comptime S: type, src: *S, _: Allocator) anyerror!void {
         if (got.response == .extended) {
             _ = wire.StatVfs.parse(got.response.extended) catch {};
             _ = wire.Limits.parse(got.response.extended) catch {};
+            _ = wire.UserGroupNames.parse(got.response.extended) catch {};
         }
         try wire.writeResponse(&first, one.len, got.id, got.response);
         const again = try wire.parseResponse(first.buffered()[4..]);
@@ -585,7 +591,16 @@ const Lottery = struct {
         return long[0..@intCast(if (l.next(20) == 0) l.next(long.len) else l.next(20))];
     }
 
+    fn byNumber(c: *anyopaque, id: u32) E!?[]const u8 {
+        const l = self(c);
+        try l.lot();
+        if (id % 3 == 0) return null;
+        return long[0..@intCast(l.next(if (id % 50 == 1) long.len else 20))];
+    }
+
     const everything: FileSystem.VTable = .{
+        .userName = byNumber,
+        .groupName = byNumber,
         .open = open,
         .close = close,
         .read = read,
@@ -732,6 +747,12 @@ fn serverHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         try testing.expectEqual(@as(u32, @intCast(round)), got.id);
         const refused = got.response == .status and got.response.status.code != .ok;
         if (!refused) try testing.expectEqual(wire.Request.answer(request), std.meta.activeTag(got.response));
+        if (request == .users_groups_by_id and got.response == .extended) {
+            const names: wire.UserGroupNames = try .parse(got.response.extended);
+            try testing.expectEqual(request.users_groups_by_id.users.count(), names.users.count());
+            try testing.expectEqual(request.users_groups_by_id.groups.count(), names.groups.count());
+            driver.hit("server-id-names");
+        }
         if (bare) {
             if (request != .limits) try testing.expect(refused);
             driver.hit("server-bare");

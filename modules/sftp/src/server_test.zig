@@ -730,6 +730,42 @@ test "serve: until the client goes, in the middle of a packet too" {
     try testing.expectError(error.Canceled, r.ask(.{ .open = .{ .path = "f", .flags = .{} } }));
 }
 
+test "names for the numbers of users and groups" {
+    const Names = struct {
+        fn user(_: *anyopaque, id: u32) FileSystem.Error!?[]const u8 {
+            return switch (id) {
+                0 => "root",
+                7 => error.PermissionDenied,
+                8 => &@as([20_000]u8, @splat('n')),
+                else => null,
+            };
+        }
+    };
+    var small: Small = .{};
+    var s: Server = try .init(gpa, small.fileSystem(&.{ .userName = Names.user }), .{});
+    defer s.deinit();
+    var buffer: [4096]u8 = undefined;
+    var pipe: Pipe = .init(&s, &buffer);
+    defer pipe.deinit();
+    var c: Client = try .init(gpa, &pipe.reader, &pipe.to_server.writer, .{});
+    defer c.deinit();
+    try testing.expect(c.supports(.users_groups_by_id));
+    var names = try c.usersGroupsById(gpa, &.{ 5, 0, 0xffffffff }, &.{0});
+    defer names.deinit(gpa);
+    for ([_][]const u8{ "", "root", "" }) |want| try testing.expectEqualStrings(want, names.users.next().?);
+    // The server has no names for groups, and says so for each.
+    try testing.expectEqualStrings("", names.groups.next().?);
+    var none = try c.usersGroupsById(gpa, &.{}, &.{});
+    defer none.deinit(gpa);
+    try testing.expectEqual(null, none.users.next());
+    try testing.expectError(error.PermissionDenied, c.usersGroupsById(gpa, &.{ 0, 7 }, &.{}));
+    // More than one answer holds.
+    var big = try c.usersGroupsById(gpa, &.{8}, &.{});
+    defer big.deinit(gpa);
+    try testing.expectError(error.RemoteFailure, c.usersGroupsById(gpa, &.{ 8, 8 }, &.{}));
+    try testing.expectError(error.RemoteFailure, c.usersGroupsById(gpa, &@as([9000]u32, @splat(1)), &.{}));
+}
+
 test "options out of range" {
     var small: Small = .{};
     const fs = small.fileSystem(&.{});

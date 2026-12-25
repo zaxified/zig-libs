@@ -122,6 +122,10 @@ everything behind it.
   call. An error in the middle of a listing is told after the names before it.
 - **Extensions** are announced for the functions that are there. `limits` is
   the server's own and says what `Options` say.
+- **`users-groups-by-id`** is answered by `userName` and `groupName`. How many
+  numbers are looked up is bounded by the 32 KiB of the answer; more is a
+  FAILURE. `DirectoryFs` has neither: it does not tell who owns a file, and
+  names mean the host's user database.
 - **Status codes** are those of version 3 (0 to 8); newer ones confuse old
   clients. Words follow, never those of the operating system, so no path of the
   host gets out.
@@ -265,8 +269,6 @@ The server has not been read by a second reader. Tried against OpenSSH only.
 - **`std.Io.Reader` and `std.Io.Writer` over an open remote file**, reading
   ahead and writing behind. `readAt`, `writeAt` and the transfers need whole
   buffers or a source.
-- **`users-groups-by-id@openssh.com`**: names for the numbers in attributes,
-  what `ls -l` needs without parsing `long_name`.
 - **Another server in the interop run**: pkg/sftp's `server_standalone` and
   russh-sftp's example through `--server`.
 - **Hardening for the next grade**: a mutation run, long

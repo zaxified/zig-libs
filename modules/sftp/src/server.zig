@@ -280,6 +280,13 @@ pub const Server = struct {
             .fsync => |h| try (v.fsync orelse return unsupported)(c, (try s.fileOf(h)).node),
             .statvfs => |path| return s.volume(try (v.statvfs orelse return unsupported)(c, path)),
             .fstatvfs => |h| return s.volume(try (v.fstatvfs orelse return unsupported)(c, (try s.fileOf(h)).node)),
+            .users_groups_by_id => |q| {
+                if (!s.fs.supports(.users_groups_by_id)) return unsupported;
+                var w: Writer = .fixed(s.names);
+                try s.lookUp(&w, q.users, v.userName);
+                try s.lookUp(&w, q.groups, v.groupName);
+                return .{ .extended = w.buffered() };
+            },
             .limits => {
                 const limits: wire.Limits = .{
                     .max_packet = s.framer.max_packet,
@@ -376,6 +383,20 @@ pub const Server = struct {
         var w: Writer = .fixed(s.names);
         wire.Names.append(&w, .{ .name = name, .long_name = name }) catch return error.RemoteFailure;
         return .{ .names = .{ .count = 1, .bytes = w.buffered() } };
+    }
+
+    /// Writes a string that holds a name for each of `ids`. More than fit in
+    /// `names` are refused, and not all of them looked up.
+    fn lookUp(s: *Server, w: *Writer, ids: wire.IdList, nameOf: @FieldType(FileSystem.VTable, "userName")) Refused!void {
+        const at = w.end;
+        w.writeInt(u32, 0, .big) catch return error.RemoteFailure;
+        for (0..ids.count()) |i| {
+            const name = if (nameOf) |f| try f(s.fs.context, ids.at(i)) orelse "" else "";
+            if (name.len > w.buffer.len) return error.RemoteFailure;
+            w.writeInt(u32, @intCast(name.len), .big) catch return error.RemoteFailure;
+            w.writeAll(name) catch return error.RemoteFailure;
+        }
+        std.mem.writeInt(u32, w.buffer[at..][0..4], @intCast(w.end - at - 4), .big);
     }
 
     fn volume(s: *Server, v: wire.StatVfs) Response {

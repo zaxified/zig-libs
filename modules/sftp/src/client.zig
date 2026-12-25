@@ -617,6 +617,35 @@ pub const Client = struct {
         } });
     }
 
+    pub const IdNames = struct {
+        payload: []u8,
+        /// In the order of the numbers asked for, empty where the server knows
+        /// none. Names are the server's words, for people to read.
+        users: wire.NameList,
+        groups: wire.NameList,
+
+        pub fn deinit(n: *IdNames, gpa: Allocator) void {
+            gpa.free(n.payload);
+            n.* = undefined;
+        }
+    };
+
+    /// The names for numbers in `Attributes.owner` (`users-groups-by-id@openssh.com`).
+    /// All must fit in one packet, and the names in the answer: ask for each
+    /// number once, and for some thousand at most.
+    pub fn usersGroupsById(c: *Client, gpa: Allocator, users: []const u32, groups: []const u32) Error!IdNames {
+        const buf = try c.gpa.alloc(u8, (users.len + groups.len) * 4);
+        defer c.gpa.free(buf);
+        const u = wire.IdList.encode(buf[0 .. users.len * 4], users) catch unreachable; // as long as they are
+        const g = wire.IdList.encode(buf[users.len * 4 ..], groups) catch unreachable; // the same
+        const response = try c.call(.{ .users_groups_by_id = .{ .users = u, .groups = g } });
+        const payload = try gpa.dupe(u8, response.extended);
+        errdefer gpa.free(payload);
+        const names = try wire.UserGroupNames.parse(payload);
+        if (names.users.count() != users.len or names.groups.count() != groups.len) return error.UnexpectedAnswer;
+        return .{ .payload = payload, .users = names.users, .groups = names.groups };
+    }
+
     /// Any other extension: `payload` follows its name on the wire. Gives what
     /// follows the id of the answer, nothing when it was a plain yes. The
     /// caller frees. Whether the server has it is in `session.extensions`.

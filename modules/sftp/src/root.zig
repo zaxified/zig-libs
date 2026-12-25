@@ -45,6 +45,7 @@ pub const Entry = wire.Entry;
 pub const Extension = wire.Extension;
 pub const Handle = wire.Handle;
 pub const Limits = wire.Limits;
+pub const NameList = wire.NameList;
 pub const OpenFlags = wire.OpenFlags;
 pub const Request = wire.Request;
 pub const Response = wire.Response;

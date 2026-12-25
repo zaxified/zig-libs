@@ -467,6 +467,7 @@ test "each request takes the answers it can have and no other" {
         .{ .{ .statvfs = "a" }, 4 },
         .{ .{ .fstatvfs = "h" }, 4 },
         .{ .limits, 4 },
+        .{ .{ .users_groups_by_id = .{} }, 4 },
         .{ .{ .close = "h" }, 5 },
         .{ .{ .write = .{ .handle = "h", .offset = 0, .data = "x" } }, 5 },
         .{ .{ .setstat = .{ .path = "a", .attributes = .{} } }, 5 },

@@ -13,7 +13,8 @@ dependencies.
   a depth you set.
 - **Extensions**, used only when the server announces them in the version we
   know: `posix-rename`, `statvfs`, `fstatvfs`, `hardlink`, `fsync`, `lsetstat`,
-  `limits`, `expand-path` (all `@openssh.com`), `copy-data`, `home-directory`;
+  `limits`, `expand-path`, `users-groups-by-id` (all `@openssh.com`),
+  `copy-data`, `home-directory`;
   any other with `Client.extended`.
 - **A server** over a file system you supply as a table of functions, or over
   one directory on disk (`DirectoryFs`), which it does not leave: not by `..`,
@@ -125,6 +126,9 @@ send. Set `length` when that matters.
 - **`symlink(target, link)`** sends the target first. The draft says the other
   way round; OpenSSH reads them like this, and with it everybody else.
 - **`rename`** does not replace a file that is there; `posixRename` does.
+- **Owners are numbers.** `usersGroupsById` has the names for them, where the
+  server has the extension (new versions of OpenSSH, or a `FileSystem` with
+  `userName`).
 - **`removeAll`** looks at each directory before it goes into it, but the
   protocol knows only paths: somebody at the server who swaps a directory for a
   link in that moment can lead it astray. An empty path, `/` and one that ends

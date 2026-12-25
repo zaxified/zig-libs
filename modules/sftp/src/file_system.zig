@@ -73,6 +73,10 @@ pub const FileSystem = struct {
         lsetstat: ?*const fn (*anyopaque, path: []const u8, attributes: Attributes) Error!void = null,
         statvfs: ?*const fn (*anyopaque, path: []const u8) Error!wire.StatVfs = null,
         fstatvfs: ?*const fn (*anyopaque, file: Node) Error!wire.StatVfs = null,
+        /// The names of the numbers in `Attributes.owner`; null when there is
+        /// none. One of the two is enough to have the extension.
+        userName: ?*const fn (*anyopaque, uid: u32) Error!?[]const u8 = null,
+        groupName: ?*const fn (*anyopaque, gid: u32) Error!?[]const u8 = null,
     };
 
     /// Whether the server can do `e` with this file system. `limits` it can
@@ -87,6 +91,7 @@ pub const FileSystem = struct {
             .lsetstat => v.lsetstat != null,
             .statvfs => v.statvfs != null,
             .fstatvfs => v.fstatvfs != null,
+            .users_groups_by_id => v.userName != null or v.groupName != null,
             .expand_path, .copy_data, .home_directory => false,
         };
     }
