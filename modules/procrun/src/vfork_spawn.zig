@@ -69,6 +69,17 @@ pub const Options = struct {
     /// Start the child with an empty signal mask (Go's `os/exec`, Rust's
     /// `Command`) instead of the spawning thread's current one.
     reset_signal_mask: bool = true,
+    /// `setsid(2)` in the child.
+    setsid: bool = false,
+    /// `umask(2)` in the child (the clone shares no `CLONE_FS`, so the
+    /// parent's mask is untouched).
+    umask: ?u32 = null,
+    /// `prctl(PR_SET_PDEATHSIG)` in the child, after the credential changes.
+    /// 0 and numbers above the last signal are refused (`error.Unexpected`).
+    parent_death_signal: ?u8 = null,
+    /// The pid the child must still see as its parent when it has set
+    /// `parent_death_signal`; null = the calling process. For tests only.
+    expected_parent: ?posix.pid_t = null,
     /// Where to store a pidfd for the child (`CLONE_PIDFD`, Linux 5.2): taken
     /// atomically with the clone, so it names this very process and no other
     /// whatever happens to the pid. Set to -1 when the kernel has none; the
@@ -145,6 +156,11 @@ const ChildArgs = struct {
     pgid: ?posix.pid_t,
     old_mask: linux.sigset_t,
     reset_signal_mask: bool,
+    setsid: bool,
+    umask: ?u32,
+    parent_death_signal: ?u8,
+    /// Read by the parent before the clone.
+    parent_pid: posix.pid_t,
 };
 
 /// The kernel's `struct sigaction` for rt_sigaction on x86_64 and aarch64
@@ -169,6 +185,9 @@ const child_stack_size = 64 * 1024;
 pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
     comptime std.debug.assert(supported);
     if (opts.argv.len == 0) return error.FileNotFound;
+    if (opts.parent_death_signal) |s| {
+        if (s == 0 or s >= linux.NSIG) return error.Unexpected;
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -222,6 +241,10 @@ pub fn spawn(gpa: std.mem.Allocator, opts: Options) Error!posix.pid_t {
         .pgid = opts.pgid,
         .old_mask = linux.sigfillset(), // overwritten below; never garbage
         .reset_signal_mask = opts.reset_signal_mask,
+        .setsid = opts.setsid,
+        .umask = opts.umask,
+        .parent_death_signal = opts.parent_death_signal,
+        .parent_pid = opts.expected_parent orelse linux.getpid(),
     };
     for ([_]Stdio{ opts.stdin, opts.stdout, opts.stderr }, 0..) |s, i| switch (s) {
         .inherit => {},
@@ -399,6 +422,11 @@ fn childMain(arg: usize) callconv(.c) u8 {
         }
     }
 
+    // A new session before anything that depends on it. The child of a clone
+    // is never a group leader, so EPERM cannot happen.
+    if (a.setsid and linux.errno(linux.setsid()) != .SUCCESS) bail(a, .unexpected);
+    if (a.umask) |m| _ = linux.syscall1(.umask, m);
+
     if (a.gid) |gid| switch (linux.errno(linux.setregid(gid, gid))) {
         .SUCCESS => {},
         .AGAIN => bail(a, .resource_limit),
@@ -420,6 +448,20 @@ fn childMain(arg: usize) callconv(.c) u8 {
         .PERM => bail(a, .permission_denied),
         else => bail(a, .unexpected),
     };
+
+    // After setregid/setreuid: a change of credentials clears the signal
+    // (prctl(2)). Then the check for a parent that died before the prctl:
+    // nothing would signal us for it any more, so the program must not start.
+    // The parent's pid was read before the clone, because a subreaper (not
+    // only pid 1) may adopt us. 0 is a parent outside our pid namespace (it
+    // unshared one for its children) and says nothing. There is then nobody
+    // left to read the error.
+    if (a.parent_death_signal) |s| {
+        const set = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), s, 0, 0, 0);
+        if (linux.errno(set) != .SUCCESS) bail(a, .unexpected);
+        const ppid = linux.getppid();
+        if (ppid != a.parent_pid and ppid != 0) bail(a, .unexpected);
+    }
 
     // The exec'd program starts with an empty mask unless the caller asked to
     // pass the spawning thread's mask on (a blocked SIGTERM would otherwise
@@ -527,6 +569,19 @@ test "ChildErr.toError: every code reaches the error of its own name" {
     try testing.expectError(error.InvalidProcessGroupId, @as(Error!void, ChildErr.invalid_process_group_id.toError()));
     try testing.expectError(error.ProcessAlreadyExec, @as(Error!void, ChildErr.process_already_exec.toError()));
     try testing.expectError(error.Unexpected, @as(Error!void, ChildErr.unexpected.toError()));
+}
+
+test "spawn: a parent that is not the expected one any more: the program does not start" {
+    if (!supported) return error.SkipZigTest;
+    const base: Options = .{ .argv = &.{"true"}, .env = bj_env, .search_path = "/usr/bin:/bin", .parent_death_signal = 15 };
+    try bjSpawnErr(base);
+    var opts = base;
+    opts.expected_parent = 1;
+    if (linux.getpid() == 1) return error.SkipZigTest;
+    try testing.expectError(error.Unexpected, bjSpawnErr(opts));
+    // Without the signal nothing is checked.
+    opts.parent_death_signal = null;
+    try bjSpawnErr(opts);
 }
 
 test "execErr: the errnos of execve(2) map to the codes of the same meaning" {

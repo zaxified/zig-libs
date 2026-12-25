@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `Spec.setsid`, `Spec.umask` and `Spec.parent_death_signal` (Linux x86-64/aarch64). Where the spawn goes through `std.process.spawn` they are `error.OperationUnsupported`.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the last 62 open mutants of the whole-module mutation run (error-name mappings, PATH-search precedence, `SIG_IGN` across exec, `.ignore` per stream, the capture deadline and its grace, reaping after a failed run, the line framer); no production line changed.
 - **2026-12-15** — **FIX:** a run with an empty `argv` and `rlimit` set returns `error.FileNotFound`, as it already did without `rlimit`. The `ulimit` shell wrapper ran with nothing to exec and the run reported a clean exit (status 0). Found by the whole-module mutation run.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the whole-module mutation run (spawn, signalling, reaping, stdio, rlimit and error-mapping tests only; no production line changed).

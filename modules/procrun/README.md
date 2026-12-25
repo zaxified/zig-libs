@@ -181,6 +181,11 @@ no-zombie and stable-fd-count invariants. Deliberate differences carry a
   `error.PermissionDenied`; supplementary groups are not touched).
   `Spec.reset_signal_mask` (default `true`) starts the child with an empty
   signal mask. A NUL byte in `argv`, `cwd` or an env value is `error.NulByte`.
+- **Session, umask, parent death.** `Spec.setsid` (implies a process group of
+  its own), `Spec.umask` and `Spec.parent_death_signal` work on Linux
+  x86-64/aarch64; on the `std.process.spawn` path they are
+  `error.OperationUnsupported`. The parent death signal follows the spawning
+  THREAD, not the process.
 - **Results.** `Output.core_dumped` and `Output.rusage` come from
   `run`/`runTimeout`; `waitTolerantExit` is `waitTolerant` returning them.
   `Output.timed_out` and `Output.grace_expired` report a deadline and an
@@ -193,7 +198,7 @@ no-zombie and stable-fd-count invariants. Deliberate differences carry a
 
 ## Not provided
 
-`setsid`/`umask`/`PDEATHSIG`, a `close_fds` walk, pipelines, a
+A `close_fds` walk, pipelines, a
 pty, a type-level "consumed" marker for `Handle` (rejected), and Windows
 reap-race coverage; reasons in `SPEC.md` *What is deliberately not done* and
 *Backlog / deferred* (Windows).

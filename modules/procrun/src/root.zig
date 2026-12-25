@@ -188,6 +188,33 @@ pub const Spec = struct {
     /// spawn (other POSIX targets, or no readable `/proc/self/environ`) always
     /// passes the current mask on. Signal dispositions are reset either way.
     reset_signal_mask: bool = true,
+    /// Start the child in a new session (`setsid(2)`; Python's
+    /// `start_new_session`, Go's `Setsid`). A new session is a new process
+    /// group led by the child, so this implies `new_process_group`: the group
+    /// methods of `Handle` and the kill at a deadline act on the whole group.
+    /// The child has no controlling terminal; descriptors it inherits from a
+    /// terminal stay usable, and a terminal it opens without `O_NOCTTY` may
+    /// become its controlling one.
+    ///
+    /// `setsid`, `umask` and `parent_death_signal` are Linux x86-64/aarch64
+    /// only, set by this module's own spawner. Where the spawn goes through
+    /// `std.process.spawn` (other targets, no readable `/proc/self/environ`)
+    /// each of them is `error.OperationUnsupported`, never dropped.
+    setsid: bool = false,
+    /// The child's file mode creation mask (`umask(2)`; only the low nine
+    /// bits count). `null`: the parent's. The parent's own is not touched.
+    umask: ?u32 = null,
+    /// A signal the kernel sends the child when its parent goes away
+    /// (`PR_SET_PDEATHSIG`; Go's `Pdeathsig`). "Parent" is the THREAD that
+    /// spawned: the signal fires when that thread exits, even while the
+    /// process lives on, so spawn from a thread that lasts as long as the
+    /// child should. The setting survives `execve` but is cleared when the
+    /// program executed is setuid, setgid or has file capabilities, and when
+    /// it changes its own credentials; the children it forks do not have it.
+    /// A parent process that dies while the child is being set up leaves no
+    /// caller to report to: the program is then not started. `0` and numbers
+    /// above 64 are `error.Unexpected`, before anything is spawned.
+    parent_death_signal: ?u8 = null,
     /// Parent descriptors the child keeps open across `exec` under the SAME
     /// descriptor number (Python's `pass_fds`). Implemented by std's
     /// `SpawnOptions.inherit_files`, which clears `FD_CLOEXEC` on the fd in
@@ -929,9 +956,11 @@ fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child
     // through std's `inherit_files`, which clears FD_CLOEXEC after the fork,
     // in the child only (race-free, same fd number).
     var child = spawned: {
-        if (comptime vfork_spawn.supported) {
+        if (comptime vfork_spawn.supported) if (!(builtin.is_test and force_std_spawn)) {
             if (try spawnVfork(gpa, io, spec, effective_argv, env_ptr, in_io, out_io, err_io)) |c| break :spawned c;
-        }
+        };
+        // std's spawn runs no code of ours in the child.
+        if (needsOwnSpawner(spec)) return error.OperationUnsupported;
         // std resolves a bare argv[0] on the parent's PATH, so another policy is
         // applied here by replacing it with the resolved path.
         var policy_argv0: ?[]u8 = null;
@@ -985,6 +1014,19 @@ fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child
     }
     return child;
 }
+
+/// Whether `spec` asks for something only `vfork_spawn` can do.
+fn needsOwnSpawner(spec: Spec) bool {
+    return spec.setsid or spec.umask != null or spec.parent_death_signal != null;
+}
+
+/// Whether the child leads a process group of its own.
+fn leadsGroup(spec: Spec) bool {
+    return spec.new_process_group or spec.setsid;
+}
+
+/// Tests only: take the `std.process.spawn` path on a target that has our own.
+var force_std_spawn: bool = false;
 
 /// Linux: spawn through `vfork_spawn` (clone with CLONE_VM | CLONE_VFORK) —
 /// constant cost however much memory this process maps, where std's
@@ -1040,8 +1082,12 @@ fn spawnVfork(
         .pass_fds = fds,
         .uid = spec.uid,
         .gid = spec.gid,
-        .pgid = if (spec.new_process_group) 0 else null,
+        // A session leader cannot `setpgid`, and needs none: it leads a group.
+        .pgid = if (spec.new_process_group and !spec.setsid) 0 else null,
         .reset_signal_mask = spec.reset_signal_mask,
+        .setsid = spec.setsid,
+        .umask = spec.umask,
+        .parent_death_signal = spec.parent_death_signal,
     });
     pidfds.add(pid, pidfd);
     return .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
@@ -1651,7 +1697,7 @@ fn runKilled(
         .term_grace_ns = if (builtin.os.tag == .windows) null else spec.cancel_grace_ns,
         .timed_out = &timed_out,
         .grace_expired = &grace_expired,
-        .grouped = spec.new_process_group,
+        .grouped = leadsGroup(spec),
     }}) catch |e| {
         // Without a killer nothing bounds the pumps: end the child first.
         killChild(io, &child);
@@ -2389,7 +2435,7 @@ pub fn spawnStreaming(gpa: std.mem.Allocator, io: std.Io, spec: Spec, cb: Callba
         .cb = cb,
         .permits = permits,
         .sema = .{ .permits = permits },
-        .grouped = spec.new_process_group,
+        .grouped = leadsGroup(spec),
     };
     errdefer killChild(io, &ctx.child);
 
@@ -4506,6 +4552,109 @@ test {
     _ = @import("oracle_test.zig");
     _ = @import("sweep_test.zig");
     _ = @import("vfork_spawn.zig");
+}
+
+// ── setsid, umask, parent death signal ──────────────────────────────────────
+
+// Expected values from setsid(2), umask(2), prctl(2) and proc(5), not from
+// this module.
+test "Spec.setsid: the child leads a new session and group; group methods reach it" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const io = testing.io;
+    // proc(5) stat fields after comm: state ppid pgrp session.
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "set -- $(cat /proc/$$/stat); echo $1 $5 $6" },
+        .setsid = true,
+    }, "");
+    defer out.deinit(testing.allocator);
+    var it = std.mem.tokenizeAny(u8, out.stdout, " \n");
+    const pid = it.next().?;
+    try testing.expectEqualStrings(pid, it.next().?);
+    try testing.expectEqualStrings(pid, it.next().?);
+
+    // With `new_process_group` too: no EPERM from a second `setpgid`.
+    var both = try run(testing.allocator, io, .{ .argv = &.{"true"}, .setsid = true, .new_process_group = true }, "");
+    defer both.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), both.term.exited);
+
+    // The deadline kill takes the grandchild that holds the pipe, so the call
+    // returns without stopping its readers.
+    var timed = try runTimeout(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "sleep 30 & sleep 30" }, .setsid = true }, "", 100 * std.time.ns_per_ms);
+    defer timed.deinit(testing.allocator);
+    try testing.expect(timed.timed_out);
+    try testing.expect(!timed.stdout_deadline_stopped);
+
+    var h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sleep", "30" }, .setsid = true }, discardCallbacks());
+    try testing.expect(h.grouped());
+    h.killGroup();
+    try testing.expectEqual(std.posix.SIG.KILL, h.wait().signal);
+}
+
+fn discardCallbacks() Callbacks {
+    const S = struct {
+        fn chunk(_: ?*anyopaque, _: []const u8) void {}
+    };
+    return .{ .on_stdout = S.chunk };
+}
+
+test "Spec.umask: the child gets it, the parent keeps its own" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const before = linux.syscall1(.umask, 0o022);
+    defer _ = linux.syscall1(.umask, before);
+    var out = try run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", "umask" }, .umask = 0o1057 }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("0057\n", out.stdout);
+    try testing.expectEqual(@as(usize, 0o022), linux.syscall1(.umask, 0o022));
+}
+
+test "Spec.parent_death_signal: fires when the spawning thread exits" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    const io = testing.io;
+    const Spawner = struct {
+        child: anyerror!std.process.Child = undefined,
+        fn f(s: *@This(), sio: std.Io) void {
+            s.child = spawnChild(testing.allocator, sio, .{
+                .argv = &.{ "sleep", "20" },
+                .stdout = .ignore,
+                .stderr = .ignore,
+                .parent_death_signal = @backingInt(std.posix.SIG.TERM),
+            });
+        }
+    };
+    var s: Spawner = .{};
+    const t = try std.Thread.spawn(.{}, Spawner.f, .{ &s, io });
+    t.join();
+    var child = try s.child;
+    try testing.expectEqual(std.posix.SIG.TERM, waitTolerant(io, &child).signal);
+}
+
+test "Spec.parent_death_signal: a signal number that does not exist is refused" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    for ([_]u8{ 0, 65, 255 }) |sig| {
+        try testing.expectError(error.Unexpected, run(testing.allocator, testing.io, .{ .argv = &.{"true"}, .parent_death_signal = sig }, ""));
+    }
+    var last = try run(testing.allocator, testing.io, .{ .argv = &.{"true"}, .parent_death_signal = 64 }, "");
+    defer last.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), last.term.exited);
+}
+
+test "Spec: what std's spawner cannot do is an error there, never ignored" {
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    force_std_spawn = true;
+    defer force_std_spawn = false;
+    const io = testing.io;
+    const argv: []const []const u8 = &.{"true"};
+    for ([_]Spec{
+        .{ .argv = argv, .setsid = true },
+        .{ .argv = argv, .umask = 0o077 },
+        .{ .argv = argv, .parent_death_signal = 9 },
+    }) |spec| {
+        try testing.expectError(error.OperationUnsupported, run(testing.allocator, io, spec, ""));
+    }
+    var plain = try run(testing.allocator, io, .{ .argv = argv }, "");
+    defer plain.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), plain.term.exited);
 }
 
 // ── pidfd signalling ────────────────────────────────────────────────────────
