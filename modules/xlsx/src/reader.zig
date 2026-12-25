@@ -1089,7 +1089,6 @@ pub const SheetReader = struct {
         c.misfit = true;
     }
 
-    /// A child of the sheet's root that is not its rows.
     /// `<col min max hidden>`, `min` and `max` counted from 1. Ranges may
     /// overlap and may run past the last column; one that names no column is
     /// passed over. A bit each, so a range costs the same however wide it is.
@@ -1105,6 +1104,7 @@ pub const SheetReader = struct {
         }
     }
 
+    /// A child of the sheet's root that is not its rows.
     fn readOther(s: *SheetReader, e: xml.reader.ElementStart) Error!void {
         const p = &s.part;
         const gpa = s.keep.arena.allocator();
