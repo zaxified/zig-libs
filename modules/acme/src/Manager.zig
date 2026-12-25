@@ -1589,6 +1589,7 @@ fn checkKey(gpa: Allocator, leaf: []const u8, key_pem: []const u8) CheckError!vo
         // A PKCS#8 `PRIVATE KEY` may hold an RSA key.
         else => return checkRsaKey(gpa, spki.der, key_pem),
     };
+    if (!pair.alg().isEc()) return error.KeyMismatch; // ML-DSA was decided above
     var sec1_buf: [jws.AnyPublicKey.max_sec1_len]u8 = undefined;
     const sec1 = pair.publicKey().uncompressedSec1(&sec1_buf);
     if (!std.mem.eql(u8, sec1, spki.key_bits)) return error.KeyMismatch;
@@ -1627,12 +1628,16 @@ pub fn accountKeyPath(buf: *[storage_mod.max_key_len]u8, issuer_name: []const u8
     return std.mem.print(buf, "accounts/{s}/account.key", .{issuer_name}) catch buf[0..0];
 }
 
-pub const AccountKeyError = error{ OutOfMemory, InvalidKey, StorageFailed, MalformedKey, UnsupportedKeyType };
+/// `ThreadUnavailable` comes with an ML-DSA key only (`jws.ThreadError`).
+pub const AccountKeyError = error{ OutOfMemory, InvalidKey, StorageFailed, MalformedKey, UnsupportedKeyType, ThreadUnavailable };
 
 /// The account key for `issuer_name` from `storage`, or a fresh one of `alg`
-/// (ES256/ES384/ES512) generated and stored (autocert keeps its account key
-/// in the cache the same way). The account key IS the ACME account: losing
-/// it means a new account. The fresh key is stored with `Storage.create`, so
+/// (ES256/ES384/ES512, ML-DSA-44/65/87; `.rs256` is `UnsupportedKeyType`)
+/// generated and stored (autocert keeps its account key in the cache the same
+/// way). A stored key is loaded whatever its algorithm: `alg` chooses for a new
+/// one only, `Client.rolloverKey` changes an existing account's. An EC key is
+/// stored as `EC PRIVATE KEY`, an ML-DSA one as the PKCS#8 `PRIVATE KEY` of its
+/// seed. The account key IS the ACME account: losing it means a new account. The fresh key is stored with `Storage.create`, so
 /// two nodes of a fleet starting at once both end up with the one that was
 /// stored first (the other's is dropped), not one account each. `out` is
 /// written in place; wipe it when done.
@@ -1648,7 +1653,11 @@ pub fn loadOrCreateAccountKey(
     var path_buf: [storage_mod.max_key_len]u8 = undefined;
     const path = accountKeyPath(&path_buf, issuer_name);
     if (try loadAccountKey(out, gpa, store, path)) return;
-    jws.generateAnyKeyPair(out, alg, io) catch unreachable; // .rs256 refused above
+    jws.generateAnyKeyPair(out, alg, io) catch |err| return switch (err) {
+        error.UnsupportedAlgorithm => unreachable, // .rs256 refused above
+        error.OutOfMemory => error.OutOfMemory,
+        error.ThreadUnavailable => error.ThreadUnavailable,
+    };
     const pem = try x509.ecPrivateKeyToPem(gpa, out);
     defer {
         std.crypto.secureZero(u8, pem);
@@ -1673,6 +1682,7 @@ fn loadAccountKey(out: *jws.AnyKeyPair, gpa: Allocator, store: Storage, path: []
         }
         x509.privateKeyFromPem(out, gpa, pem) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.ThreadUnavailable => return error.ThreadUnavailable,
             else => return error.MalformedKey,
         };
         return true;

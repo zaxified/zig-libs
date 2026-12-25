@@ -10,7 +10,7 @@
 //! the HTTP-01 `/.well-known/acme-challenge/<token>`; `Client.TlsAlpnResponder`
 //! is the TLS-ALPN-01 validation-cert store the caller's `acme-tls/1` TLS
 //! listener consults (`Options.challenge_type` selects which); `jws` is the
-//! ES256/ES384/JWK/thumbprint layer (+ the RFC 8737 `acmeIdentifier` and the
+//! ES256/ES384/ES512/RS256/ML-DSA JWS, JWK and thumbprint layer (+ the RFC 8737 `acmeIdentifier` and the
 //! external-account-binding JWS); `Client` also does account update, key
 //! rollover, deactivation, revocation and ARI (RFC 9773); `x509` covers
 //! the PKCS#10 CSR and the TLS-ALPN-01 validation certificate (minimal DER),
@@ -95,7 +95,7 @@ pub const storage = @import("storage.zig");
 /// File-system storage for a `Manager`.
 pub const DirStorage = storage.DirStorage;
 
-/// JOSE layer: base64url, ES256 JWS, JWK thumbprint, key authorization.
+/// JOSE layer: base64url, JWS (ECDSA, RS256, ML-DSA), JWK thumbprint, key authorization.
 pub const jws = @import("jws.zig");
 
 /// X.509 layer: PKCS#10 CSR, PEM, EC key (de)serialization, cert notAfter.
@@ -145,6 +145,8 @@ test {
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
     _ = @import("stackprobe4_test.zig");
+    _ = @import("mldsa.zig");
+    _ = @import("mldsa_test.zig");
     _ = @import("wave2_test.zig");
     _ = @import("wipe_test.zig");
 }

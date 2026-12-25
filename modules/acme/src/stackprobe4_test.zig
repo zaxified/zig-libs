@@ -11,6 +11,9 @@
 const std = @import("std");
 const x509 = @import("x509.zig");
 const Manager = @import("Manager.zig");
+const jws = @import("jws.zig");
+const mldsa = @import("mldsa.zig");
+const burn = @import("burn.zig");
 const signing_ca = @import("signing_ca_test.zig");
 const keycodec = @import("keycodec");
 const sp = @import("testkit").stackprobe;
@@ -119,5 +122,81 @@ test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" 
         var loaded: x509.MlDsaKeyPair = undefined;
         _ = try P.run("x509.mlDsaPrivateKeyFromPem both " ++ name, fromPemP, .{ &loaded, pem }, secrets, .{});
         try std.testing.expectEqualSlices(u8, &cur_seed, &loaded.seed);
+    }
+}
+
+// ── the account key: where its work runs, and how deep it goes ──────────────
+
+/// How far a call of `f` reaches down the stack, whatever it leaves there.
+fn depthOf(comptime label: []const u8, comptime f: anytype, args: std.meta.ArgsTuple(@TypeOf(f))) !usize {
+    const r = try P.run(label, f, args, &.{}, .{ .burn = false, .residue = false });
+    if (r.dirty_depth == 0) return error.ProbeSawNothing;
+    return r.dirty_depth;
+}
+
+fn jwsSignP(gpa: std.mem.Allocator, key: *const jws.AnyKeyPair) jws.SignError![]u8 {
+    return jws.sign(gpa, key, "{\"a\":1}", .{ .nonce = "nonce-1", .url = "https://ca.example/acme/order", .kid = "https://ca.example/acct/1" });
+}
+
+fn jwsSignSeedP(gpa: std.mem.Allocator, key: *const x509.MlDsaKeyPair) jws.SignError![]u8 {
+    return jws.sign(gpa, key, "{\"a\":1}", .{ .nonce = "nonce-1", .url = "https://ca.example/acme/order" });
+}
+
+var any_key: jws.AnyKeyPair = undefined;
+var sig_buf: [x509.MlDsaKeyPair.max_signature_len]u8 = undefined;
+var expanded_buf: [8192]u8 = undefined;
+
+test "STACKPROBE: ML-DSA depth without the burn fits the burn and the own thread's stack" {
+    try sp.skipUnlessOptimized();
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
+        const name = @tagName(set);
+        std.crypto.hash.sha2.Sha256.hash("acme probe4 depth " ++ name, &cur_seed, .{});
+        const Impl = set.Impl();
+        const sk_len = Impl.SecretKey.encoded_length;
+        expanded_buf[0..sk_len].* = Impl.newKeyFromSeed(&cur_seed).sk.toBytes();
+        const Ops = mldsa.Ops(set);
+        const key = @max(
+            try depthOf("publicKey " ++ name, Ops.publicKey, .{ &cur_seed, pk_buf[0..Impl.PublicKey.encoded_length] }),
+            try depthOf("bothMatches " ++ name, Ops.bothMatches, .{ &cur_seed, expanded_buf[0..sk_len] }),
+        );
+        const sign = try depthOf("sign " ++ name, Ops.sign, .{ &cur_seed, "message", sig_buf[0..Impl.Signature.encoded_length] });
+        // ReleaseFast 2026-12-25, key / sign: 263583 / 225279 B (44),
+        // 363071 / 366959 B (65), 592735 / 599471 B (87).
+        const key_burn = @field(burn.mldsa_key_burn, name);
+        const sign_burn = @field(burn.mldsa_sign_burn, name);
+        const stack = mldsa.stackSize(set);
+        errdefer std.debug.print("{s} ({t}): key {d} B of burn {d}, sign {d} B of burn {d}, thread stack {d}\n", .{ name, @import("builtin").mode, key, key_burn, sign, sign_burn, stack });
+        try std.testing.expect(key <= key_burn and sign <= sign_burn);
+        try std.testing.expect(@max(key_burn, sign_burn) + 1024 * 1024 <= stack);
+    }
+}
+
+test "STACKPROBE: signing with an ML-DSA account key leaves no seed residue, on its own thread's stack or the caller's" {
+    try sp.skipUnlessOptimized();
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
+        const name = @tagName(set);
+        std.crypto.hash.sha2.Sha256.hash("acme probe4 account " ++ name, &cur_seed, .{});
+        const secrets = &[_][]const u8{&cur_seed};
+        // What runs on the thread, called here so that the probe sees its stack.
+        const Own = struct {
+            fn public(seed: *const [mldsa.seed_len]u8, out: *[mldsa.publicLen(set)]u8) void {
+                mldsa.publicBurned(set, seed, out);
+            }
+            fn sign(seed: *const [mldsa.seed_len]u8, msg: []const u8, out: *[mldsa.signatureLen(set)]u8) error{SigningFailed}!void {
+                return mldsa.signBurned(set, seed, msg, out);
+            }
+        };
+        _ = try P.run("mldsa.publicBurned " ++ name, Own.public, .{ &cur_seed, pk_buf[0..mldsa.publicLen(set)] }, secrets, .{});
+        _ = try P.run("mldsa.signBurned " ++ name, Own.sign, .{ &cur_seed, "message", sig_buf[0..mldsa.signatureLen(set)] }, secrets, .{});
+
+        // The caller's side: no seed, and none of the depth.
+        kp = .{ .set = set, .seed = cur_seed };
+        try jws.anyFromMlDsa(&any_key, &kp);
+        heap_fba = .init(&heap_buf);
+        const gpa = heap_fba.allocator();
+        // ReleaseFast 2026-12-25: 33023 and 35935 B, the same for the three sets.
+        const a = try P.run("jws.sign " ++ name, jwsSignP, .{ gpa, &any_key }, secrets, .{ .burn = false, .residue = false });
+        const b = try P.run("jws.sign seed form " ++ name, jwsSignSeedP, .{ gpa, &kp }, secrets, .{ .burn = false, .residue = false });
+        try std.testing.expect(@max(a.dirty_depth, b.dirty_depth) <= 128 * 1024);
     }
 }

@@ -6,8 +6,8 @@
 //! finalize (CSR) → certificate download. Modeled on
 //! `golang.org/x/crypto/acme` (design only — clean-room from RFC 8555).
 //!
-//! All HTTP goes through the sibling `http.Client` (every ACME POST is an
-//! ES256 JWS built by `jws.zig`); the HTTP-01 challenge is served by
+//! All HTTP goes through the sibling `http.Client` (every ACME POST is a JWS
+//! under the account key, built by `jws.zig`); the HTTP-01 challenge is served by
 //! `Responder`, an intercepting `router.Middleware` for the caller's
 //! `http.Server` (a `router.Handler` is a stateless fn pointer, so the
 //! token map travels as middleware state — same pattern as
@@ -62,7 +62,7 @@ io: std.Io,
 gpa: Allocator,
 /// Caller-owned transport; all ACME requests go through it.
 http_client: *http.Client,
-/// The account key, ES256 or ES384 (see `jws.AnyKeyPair`); replaced by
+/// The account key (any algorithm of `jws.AnyKeyPair`); replaced by
 /// `rolloverKey`.
 account_key: jws.AnyKeyPair,
 options: Options,
@@ -218,8 +218,7 @@ pub const Options = struct {
     /// (Let's Encrypt announced Merkle Tree Certificates for February 2027;
     /// today's trust-store chains are ECDSA/RSA-rooted, and a CA that does not
     /// know the algorithm refuses the finalize). The ACCOUNT key (the
-    /// JWS) is unaffected. `revokeWithCertKey` does not take such a key:
-    /// revoke with the account key.
+    /// JWS) is chosen apart from this, by what `init` is given.
     cert_key_alg: CertKeyAlg = .es384,
     /// Modulus size of the certificate keys `obtain` mints when
     /// `cert_key_alg = .rs256`: 2048, 3072 or 4096 (else
@@ -316,6 +315,9 @@ pub const Error = error{
     PollTimeout,
     /// Key generation / JWS / CSR signing failed (astronomically rare).
     SigningFailed,
+    /// An ML-DSA key is expanded and signs on a thread of its own, and the
+    /// system gave none (`jws.ThreadError`). The request was not sent.
+    ThreadUnavailable,
     /// A requested identifier is not a valid LDH hostname, or is a wildcard
     /// (`*.example.org`) while `challenge_type` is not `dns_01` — no other
     /// challenge can validate one (RFC 8555 §7.1.3, and CA policy).
@@ -375,12 +377,13 @@ const Directory = struct {
 
 /// `io` must support net + concurrency operations (e.g. `std.Io.Threaded`);
 /// `http_client` stays caller-owned (share it with other subsystems freely).
-/// Generate `account_key` once via `jws.generateKeyPair(&key, io)` and persist
-/// it with `x509.ecPrivateKeyToPem` — the account key IS the account identity.
+/// Generate `account_key` once via `jws.generateKeyPair(&key, io)` (ES256; another
+/// algorithm, ML-DSA included: `jws.generateAnyKeyPair`) and persist it with
+/// `x509.ecPrivateKeyToPem` — the account key IS the account identity.
 /// Not `jws.KeyPair.generate(io)`: that seeds from `io.random` (see
 /// `jws.generateKeyPair`). `account_key` is taken by pointer (no by-value copy
 /// of the private key in the caller's frame) and copied into the client, which
-/// wipes its copy in `deinit`; wipe the caller's own EC pair after this call.
+/// wipes its copy in `deinit`; wipe the caller's own pair after this call.
 /// An `rsa.KeyPair` (RS256) is the exception: the client keeps a pointer to
 /// it, so it must outlive the client and stay unwiped until `deinit`.
 ///
@@ -393,7 +396,7 @@ pub fn init(
     io: std.Io,
     gpa: Allocator,
     http_client: *http.Client,
-    account_key: anytype, // *const jws.KeyPair, *const jws.Es384.KeyPair or *const jws.AnyKeyPair
+    account_key: anytype, // *const jws.KeyPair, *const jws.Es384.KeyPair, *const jws.MlDsa65.KeyPair, … or *const jws.AnyKeyPair
     options: Options,
 ) Client {
     var key: jws.AnyKeyPair = undefined;
@@ -520,6 +523,8 @@ pub const problem_detail_max = 256;
 pub const max_subproblems = 8;
 pub const subproblem_detail_max = 160;
 pub const identifier_value_max = 253; // a DNS name (RFC 1035)
+pub const max_problem_algorithms = 16;
+pub const problem_algorithm_max = 32;
 
 /// One RFC 8555 §6.7.1 subproblem: what went wrong for which identifier.
 pub const Subproblem = struct {
@@ -546,7 +551,14 @@ pub const ProblemInfo = struct {
     /// an `invalid` order or authorization (it came with a 200).
     status: ?u16,
     subproblems: []const Subproblem,
-    /// A field was cut to its bound, or more than `max_subproblems` came.
+    /// The JWS algorithms the CA takes, from its `badSignatureAlgorithm` answer
+    /// (RFC 8555 §6.2; empty when it named none). Information for the caller,
+    /// who may choose another account key: the client never changes it by
+    /// itself, since the list comes from whoever answered (§10.2: a bogus one is a
+    /// downgrade).
+    algorithms: []const []const u8 = &.{},
+    /// A field was cut to its bound, or more than `max_subproblems` or
+    /// `max_problem_algorithms` came.
     truncated: bool,
 };
 
@@ -565,6 +577,9 @@ const ProblemStore = struct {
     sub_detail: [max_subproblems][subproblem_detail_max]u8 = undefined,
     sub_id_type: [max_subproblems][16]u8 = undefined,
     sub_id_value: [max_subproblems][identifier_value_max]u8 = undefined,
+    alg_n: usize = 0,
+    alg_view: [max_problem_algorithms][]const u8 = undefined,
+    alg_buf: [max_problem_algorithms][problem_algorithm_max]u8 = undefined,
 
     fn copy(st: *ProblemStore, dst: []u8, src: []const u8) usize {
         const n = @min(dst.len, src.len);
@@ -593,6 +608,10 @@ const ProblemStore = struct {
             };
         }
         st.sub_n = p.subproblems.n;
+        if (p.algorithms.total > p.algorithms.n) st.truncated = true;
+        for (p.algorithms.items[0..p.algorithms.n], 0..) |name, i|
+            st.alg_view[i] = st.alg_buf[i][0..st.copy(&st.alg_buf[i], name)];
+        st.alg_n = p.algorithms.n;
     }
 };
 
@@ -609,6 +628,7 @@ pub fn lastProblemInfo(c: *const Client) ?ProblemInfo {
         .detail = st.detail_buf[0..st.detail_len],
         .status = st.status,
         .subproblems = st.sub_view[0..st.sub_n],
+        .algorithms = st.alg_view[0..st.alg_n],
         .truncated = st.truncated,
     };
 }
@@ -716,7 +736,8 @@ fn writeContactPayload(js: *std.json.Stringify, contacts: []const []const u8) !v
 }
 
 /// Switch the account to `new_key` (`AccountKeyRollover`; RFC 8555 §7.3.5): a
-/// pointer to an `Es256.KeyPair`, an `Es384.KeyPair` or an `AnyKeyPair`. The
+/// pointer to an `Es256.KeyPair`, an `Es384.KeyPair`, an `MlDsa65.KeyPair` (any
+/// `jws` pair, of the old key's algorithm or another) or an `AnyKeyPair`. The
 /// outer JWS is signed with the current key (kid = account URL), the inner
 /// one with the new key (`jwk`, no nonce) over `{account, oldKey}`, both for
 /// the directory's `keyChange` URL (`error.NotSupported` without one). On
@@ -750,6 +771,7 @@ pub fn rolloverKey(c: *Client, new_key: anytype) Error!void {
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SigningFailed => return error.SigningFailed,
+        error.ThreadUnavailable => return error.ThreadUnavailable,
     };
 
     const pr = try c.postJws(a, key_change, inner, .kid);
@@ -813,8 +835,9 @@ pub fn revoke(c: *Client, cert_der: []const u8, reason: ?Reason) Error!void {
 /// Revoke `cert_der` signed with the certificate's own key (`RevokeCert` with
 /// the certificate key; the `jwk` form of RFC 8555 §7.6) — for a lost or
 /// compromised account where the certificate key is still at hand. `cert_key`
-/// is a pointer to an `Es256.KeyPair`, an `Es384.KeyPair` or an `AnyKeyPair`.
-/// Needs no registered account.
+/// is a pointer to an `Es256.KeyPair`, an `Es384.KeyPair`, an `AnyKeyPair` or an
+/// `x509.MlDsaKeyPair` (what `obtain` made and `x509.mlDsaPrivateKeyFromPem` reads
+/// back for an ML-DSA `cert_key_alg`). Needs no registered account.
 pub fn revokeWithCertKey(c: *Client, cert_der: []const u8, cert_key: anytype, reason: ?Reason) Error!void {
     try c.ensureDirectory();
     const url = c.dir.?.revoke_cert orelse return error.NotSupported;
@@ -2013,6 +2036,7 @@ const Problem = struct {
     type: LenientString = .{},
     detail: LenientString = .{},
     subproblems: Subproblems = .{},
+    algorithms: Algorithms = .{},
 
     const Identifier = struct { type: []const u8 = "", value: []const u8 = "" };
     const Sub = struct {
@@ -2051,6 +2075,33 @@ const Problem = struct {
                 out.total +|= 1;
                 if (out.n < max_subproblems and try source.peekNextTokenType() == .object_begin) {
                     out.items[out.n] = try parseSub(gpa, source, options);
+                    out.n += 1;
+                } else try source.skipValue();
+            }
+            _ = try source.next();
+            return out;
+        }
+    };
+
+    /// The strings of the `algorithms` array (RFC 8555 §6.2); any other value is
+    /// an empty list, an element that is no string is counted and dropped.
+    const Algorithms = struct {
+        items: [max_problem_algorithms][]const u8 = undefined,
+        n: usize = 0,
+        /// Every array element, kept or not.
+        total: usize = 0,
+
+        pub fn jsonParse(gpa: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Algorithms {
+            var out: Algorithms = .{};
+            if (try source.peekNextTokenType() != .array_begin) {
+                try source.skipValue();
+                return out;
+            }
+            _ = try source.next();
+            while (try source.peekNextTokenType() != .array_end) {
+                out.total +|= 1;
+                if (out.n < max_problem_algorithms and try source.peekNextTokenType() == .string) {
+                    out.items[out.n] = try lenientString(gpa, source, options);
                     out.n += 1;
                 } else try source.skipValue();
             }
@@ -2521,6 +2572,7 @@ fn postSignedAccept(c: *Client, a: Allocator, url: []const u8, payload: []const 
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SigningFailed => return error.SigningFailed,
+            error.ThreadUnavailable => return error.ThreadUnavailable,
         };
         defer c.gpa.free(body_json);
 
@@ -3490,6 +3542,12 @@ const MockCa = struct {
     nonces_issued: u32 = 0,
     nonces_consumed: [max_nonces]bool = @splat(false),
     account_key: ?jws.AnyPublicKey = null,
+    /// Set: a JWS under a key of any other algorithm is refused with
+    /// `badSignatureAlgorithm`, whose body is `bad_alg_body`.
+    accept_alg: ?jws.Alg = null,
+    bad_alg_body: []const u8 = "",
+    bad_algs: u32 = 0,
+    bad_alg_pending: bool = false,
     /// Lifecycle extras (EAB, rollover, revocation, ARI): the directory lists
     /// `keyChange`, `revokeCert` and `renewalInfo` when set.
     extras: bool = false,
@@ -3756,6 +3814,12 @@ const MockCa = struct {
             return error.MockJwsRejected;
         };
         errdefer v.deinit();
+        if (m.accept_alg) |only| if (v.alg != only) {
+            _ = m.consumeNonce(v.nonce);
+            m.bad_algs += 1;
+            m.bad_alg_pending = true;
+            return error.MockJwsRejected;
+        };
 
         if (!std.mem.eql(u8, v.url, expected_url)) {
             m.fail("protected url mismatch");
@@ -3804,8 +3868,14 @@ const MockCa = struct {
 };
 
 fn mcRejected(ctx: *router.Ctx) !void {
+    const m = MockCa.of(ctx);
     ctx.res.setStatus(400);
     try ctx.res.setHeader("Content-Type", "application/problem+json");
+    if (m.bad_alg_pending) {
+        m.bad_alg_pending = false;
+        try m.stampNonce(ctx);
+        return ctx.res.writeAll(m.bad_alg_body);
+    }
     try ctx.res.writeAll("{\"type\":\"urn:ietf:params:acme:error:malformed\",\"detail\":\"mock rejected\"}");
 }
 
@@ -4439,7 +4509,14 @@ fn mcKeyChange(ctx: *router.Ctx) anyerror!void {
 
     const Payload = struct {
         account: []const u8 = "",
-        oldKey: struct { crv: []const u8 = "", kty: []const u8 = "", x: []const u8 = "", y: []const u8 = "" } = .{},
+        oldKey: struct {
+            crv: []const u8 = "",
+            kty: []const u8 = "",
+            x: []const u8 = "",
+            y: []const u8 = "",
+            alg: []const u8 = "",
+            @"pub": []const u8 = "",
+        } = .{},
     };
     const payload = std.json.parseFromSlice(Payload, m.gpa, inner.payload, .{ .ignore_unknown_fields = true }) catch {
         m.fail("inner payload not JSON");
@@ -4451,7 +4528,10 @@ fn mcKeyChange(ctx: *router.Ctx) anyerror!void {
     const want = jws.canonicalJwk(&want_buf, m.account_key.?) catch unreachable; // max-sized buf
     var got_buf: [jws.max_canonical_jwk_len]u8 = undefined;
     const old = payload.value.oldKey;
-    const got = std.mem.print(&got_buf, "{{\"crv\":\"{s}\",\"kty\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{ old.crv, old.kty, old.x, old.y }) catch "";
+    const got = if (std.mem.eql(u8, old.kty, "AKP"))
+        std.mem.print(&got_buf, "{{\"alg\":\"{s}\",\"kty\":\"AKP\",\"pub\":\"{s}\"}}", .{ old.alg, old.@"pub" }) catch ""
+    else
+        std.mem.print(&got_buf, "{{\"crv\":\"{s}\",\"kty\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{ old.crv, old.kty, old.x, old.y }) catch "";
     if (!std.mem.eql(u8, want, got)) m.fail("oldKey is not the current account key");
     const key_in_use = if (inner.jwk_key) |k| k.eql(m.account_key.?) else false;
     if (key_in_use) {
@@ -4502,12 +4582,18 @@ fn mcRevoke(ctx: *router.Ctx) anyerror!void {
             m.fail("certificate does not parse");
             return mcRejected(ctx);
         };
-        if (!v.jwk_key.?.alg().isEc()) {
-            m.fail("the mock models certificate-key revocation for EC keys only");
-            return mcRejected(ctx);
-        }
         var sec1_buf: [jws.AnyPublicKey.max_sec1_len]u8 = undefined;
-        const signer = v.jwk_key.?.uncompressedSec1(&sec1_buf);
+        const signer = switch (v.jwk_key.?) {
+            .es256, .es384, .es512 => v.jwk_key.?.uncompressedSec1(&sec1_buf),
+            .rs256 => {
+                m.fail("the mock models no certificate-key revocation for RSA keys");
+                return mcRejected(ctx);
+            },
+            inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*k, tag| blk: {
+                if (!spki.algorithmIs(x509.mlDsaOid(@field(x509.MlDsa, @tagName(tag))))) m.fail("signer key is of another parameter set");
+                break :blk k.bytes[0..];
+            },
+        };
         if (!std.mem.eql(u8, spki.key_bits, signer)) m.fail("signer key is not the certificate key");
     }
     lockSpin(&m.lock);
@@ -8390,5 +8476,234 @@ test "ML-DSA certificate key: obtainWithCsr takes an ML-DSA CSR from another too
     defer testing.allocator.free(bad);
     bad[bad.len - 1] ^= 1;
     try testing.expectError(error.InvalidCsr, c.obtainWithCsr(bad, .{}));
+    try lab.expectClean();
+}
+
+// ── ML-DSA account keys (RFC 9964, 2026-12-25) ──────────────────────────────
+
+test "ML-DSA account key: registration, order, issuance and download under one, the certificate key stays ECDSA" {
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key = labKey(jws.MlDsa65, 140);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    lab.mock.mode = .dns_01;
+    lab.mock.zone = &zone;
+    lab.mock.badnonce_left = 1; // the resend signs again
+    var c = lab.client(&account_key, .{ .challenge_type = .dns_01, .dns_publisher = zone.publisher() });
+    defer c.deinit();
+
+    var cert = try c.obtain(&.{MockCa.domain});
+    defer cert.deinit(testing.allocator);
+    try lab.expectClean();
+    try testing.expect(lab.mock.csr_ok and lab.mock.finalized);
+    try testing.expectEqual(@as(?jws.Alg, .ml_dsa_65), lab.mock.account_alg);
+    try testing.expectEqual(@as(?jws.Alg, .es384), lab.mock.csr_alg); // `cert_key_alg`'s default
+}
+
+test "ML-DSA account key: EAB, and rollover ES256 -> ML-DSA-65 -> ML-DSA-44 -> ES256" {
+    var lab: Lab = undefined;
+    try lab.start(true);
+    defer lab.stop();
+    lab.mock.eab_kid = "kid-1";
+    lab.mock.eab_key = "an hmac key the CA issued";
+    const eab: ExternalAccountBinding = .{ .kid = "kid-1", .hmac_key = "an hmac key the CA issued" };
+
+    var ec = labKey(jws.Es256, 141);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    var ml65 = labKey(jws.MlDsa65, 142);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ml65));
+    var ml44: jws.AnyKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ml44));
+    try jws.generateAnyKeyPair(&ml44, .ml_dsa_44, lab.threaded.io());
+
+    {
+        // The binding's payload is the AKP JWK of the account key.
+        var bound = lab.client(&ml65, .{ .eab = eab });
+        defer bound.deinit();
+        try bound.register();
+        try testing.expect(lab.mock.eab_seen);
+        try lab.expectClean();
+    }
+
+    var c = lab.client(&ec, .{ .eab = eab });
+    defer c.deinit();
+    try c.register();
+    var n: u32 = 0;
+    inline for (.{ &ml65, &ml44, &ec }) |next| {
+        try c.rolloverKey(next);
+        n += 1;
+        try testing.expectEqual(n, lab.mock.rollovers);
+        try testing.expect(lab.mock.account_key.?.eql(jws.publicOfPair(next)));
+        try testing.expectEqual(jws.publicOfPair(next).alg(), c.account_key.alg());
+        try c.updateContact(&.{"mailto:a@example.org"}); // the new key is in use
+        try lab.expectClean();
+    }
+
+    // The same set, another key: refused on the signature, not on the kind.
+    try c.rolloverKey(&ml65);
+    var other = labKey(jws.MlDsa65, 143);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&other));
+    var stale = lab.client(&other, .{});
+    defer stale.deinit();
+    stale.kid = try testing.allocator.dupe(u8, lab.mock.account_url);
+    try testing.expectError(error.AcmeProblem, stale.updateContact(&.{}));
+    try testing.expectEqualStrings("BadSignature", lab.mock.failNote());
+    lab.mock.resetFails();
+}
+
+test "ML-DSA certificate key: revokeWithCertKey signs with it, as obtain's PEM loads it" {
+    var lab: Lab = undefined;
+    try lab.start(true);
+    defer lab.stop();
+    const gpa = testing.allocator;
+    var account_key = labKey(jws.Es256, 144);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+
+    var ca = try signing_ca.SigningCa.init(gpa, 7, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
+        const cert_key: x509.MlDsaKeyPair = .{ .set = set, .seed = @splat(145) };
+        const csr = try x509.csrDer(gpa, &cert_key, &.{"example.org"});
+        defer gpa.free(csr);
+        const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
+        defer gpa.free(chain);
+        const cert_der = try firstCertDer(gpa, chain);
+        defer gpa.free(cert_der);
+        lab.mock.revoke_expect = cert_der;
+
+        const pem = try x509.mlDsaPrivateKeyToPem(gpa, &cert_key);
+        defer gpa.free(pem);
+        var loaded: x509.MlDsaKeyPair = undefined;
+        try x509.mlDsaPrivateKeyFromPem(&loaded, pem);
+        var any: jws.AnyKeyPair = undefined;
+        try x509.privateKeyFromPem(&any, gpa, pem);
+
+        inline for (.{ &loaded, &any }) |key| {
+            var anon = lab.client(&account_key, .{});
+            defer anon.deinit();
+            lab.mock.revoked_by = .none;
+            try anon.revokeWithCertKey(cert_der, key, .key_compromise);
+            try testing.expectEqual(.cert_key, lab.mock.revoked_by);
+            try testing.expect(anon.accountUrl() == null);
+            try lab.expectClean();
+        }
+
+        const stranger: x509.MlDsaKeyPair = .{ .set = set, .seed = @splat(146) };
+        var anon = lab.client(&account_key, .{});
+        defer anon.deinit();
+        try anon.revokeWithCertKey(cert_der, &stranger, null);
+        try testing.expectEqualStrings("signer key is not the certificate key", lab.mock.failNote());
+        lab.mock.resetFails();
+    }
+}
+
+fn firstCertDer(gpa: Allocator, pem: []const u8) ![]u8 {
+    const begin = "-----BEGIN CERTIFICATE-----";
+    const from = (std.mem.find(u8, pem, begin) orelse return error.TestUnexpectedResult) + begin.len;
+    const to = std.mem.findPos(u8, pem, from, "-----END") orelse return error.TestUnexpectedResult;
+    const dec = std.base64.standard.decoderWithIgnore(" \r\n");
+    const buf = try gpa.alloc(u8, to - from);
+    defer gpa.free(buf);
+    return gpa.dupe(u8, buf[0..try dec.decode(buf, pem[from..to])]);
+}
+
+test "badSignatureAlgorithm: the caller sees the CA's algorithms, the key stays, nothing is resent" {
+    var lab: Lab = undefined;
+    try lab.start(true);
+    defer lab.stop();
+    var account_key = labKey(jws.MlDsa87, 147);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    lab.mock.accept_alg = .es256;
+    lab.mock.bad_alg_body =
+        \\{"type":"urn:ietf:params:acme:error:badSignatureAlgorithm","detail":"no","status":400,"algorithms":["ES256","EdDSA","RS256"]}
+    ;
+    var c = lab.client(&account_key, .{});
+    defer c.deinit();
+    try testing.expectError(error.AcmeProblem, c.register());
+    const info = c.lastProblemInfo().?;
+    try testing.expectEqual(ProblemType.bad_signature_algorithm, info.kind);
+    try testing.expectEqual(@as(usize, 3), info.algorithms.len);
+    try testing.expectEqualStrings("ES256", info.algorithms[0]);
+    try testing.expectEqualStrings("EdDSA", info.algorithms[1]);
+    try testing.expectEqualStrings("RS256", info.algorithms[2]);
+    try testing.expect(!info.truncated);
+    try testing.expectEqual(@as(u32, 1), lab.mock.bad_algs);
+    try testing.expectEqual(jws.Alg.ml_dsa_87, c.account_key.alg());
+    try testing.expect(c.accountUrl() == null);
+
+    // The caller's own choice then works.
+    var ec = labKey(jws.Es256, 148);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    var c2 = lab.client(&ec, .{});
+    defer c2.deinit();
+    try c2.register();
+    try lab.expectClean();
+}
+
+test "lastProblemInfo: algorithms are bounded, junk among them is counted and dropped, and a later answer clears them" {
+    var bare: Bare = undefined;
+    try bare.start(149, .{});
+    defer bare.stop();
+    const c = &bare.client;
+    const Case = struct { body: []const u8, n: usize, truncated: bool };
+    const head = "{\"type\":\"urn:ietf:params:acme:error:badSignatureAlgorithm\"";
+    const name32 = comptime &@as([problem_algorithm_max]u8, @splat('A'));
+    const Many = struct {
+        fn list(comptime n: usize) []const u8 {
+            comptime var out: []const u8 = "\"A\"";
+            inline for (1..n) |_| out = out ++ ",\"A\"";
+            return out;
+        }
+    };
+    for ([_]Case{
+        .{ .body = head ++ "}", .n = 0, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":null}", .n = 0, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":\"ES256\"}", .n = 0, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":{\"a\":[1]}}", .n = 0, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":[]}", .n = 0, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":[1,\"ES256\",null,[\"x\"]]}", .n = 1, .truncated = true },
+        .{ .body = head ++ ",\"algorithms\":[\"" ++ name32 ++ "\"]}", .n = 1, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":[\"" ++ name32 ++ "A\"]}", .n = 1, .truncated = true },
+        .{ .body = head ++ ",\"algorithms\":[" ++ comptime Many.list(max_problem_algorithms) ++ "]}", .n = max_problem_algorithms, .truncated = false },
+        .{ .body = head ++ ",\"algorithms\":[" ++ comptime Many.list(max_problem_algorithms + 1) ++ "]}", .n = max_problem_algorithms, .truncated = true },
+    }) |case| {
+        errdefer std.debug.print("body {s}\n", .{case.body});
+        try testing.expectEqual(error.AcmeProblem, c.problemError(400, case.body, null));
+        const info = c.lastProblemInfo().?;
+        try testing.expectEqual(ProblemType.bad_signature_algorithm, info.kind);
+        try testing.expectEqual(case.n, info.algorithms.len);
+        try testing.expectEqual(case.truncated, info.truncated);
+        for (info.algorithms) |a| try testing.expect(a.len != 0 and a.len <= problem_algorithm_max);
+    }
+    try testing.expectEqual(error.AcmeProblem, c.problemError(400, "{\"type\":\"urn:ietf:params:acme:error:malformed\"}", null));
+    try testing.expectEqual(@as(usize, 0), c.lastProblemInfo().?.algorithms.len);
+}
+
+test "ML-DSA account key: a request from a thread with a 256 KiB stack" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var lab: Lab = undefined;
+    try lab.start(true);
+    defer lab.stop();
+    // The deepest set: its burn alone is six times the thread's stack.
+    var account_key = labKey(jws.MlDsa87, 150);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    const Run = struct {
+        c: *Client,
+        err: ?anyerror = null,
+        fn run(r: *@This()) void {
+            r.c.updateContact(&.{"mailto:a@example.org"}) catch |err| {
+                r.err = err;
+            };
+        }
+    };
+    var c = lab.client(&account_key, .{});
+    defer c.deinit();
+    var r: Run = .{ .c = &c };
+    const t = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Run.run, .{&r});
+    t.join();
+    if (r.err) |err| return err;
+    try testing.expectEqual(@as(usize, 1), lab.mock.contact_count);
     try lab.expectClean();
 }

@@ -45,6 +45,7 @@ pub const Es384 = jws.Es384;
 pub const Es512 = jws.Es512;
 
 const jws = @import("jws.zig");
+const mldsa = @import("mldsa.zig");
 const netaddr = @import("netaddr");
 const Alg = jws.Alg;
 
@@ -69,14 +70,14 @@ const oid_ecdsa_sha512 = "\x2a\x86\x48\xce\x3d\x04\x03\x04"; // 1.2.840.10045.4.
 const oid_rsa_encryption = &pkix.safe.oid_rsa_encryption; // 1.2.840.113549.1.1.1
 const oid_sha256_with_rsa = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b"; // 1.2.840.113549.1.1.11
 
-/// The named-curve OID of an EC algorithm. An RSA key has none: `.rs256`
+/// The named-curve OID of an EC algorithm. An RSA or ML-DSA key has none: it
 /// panics (`acme: curveOid`).
 fn curveOid(alg: Alg) []const u8 {
     return switch (alg) {
         .es256 => oid_p256,
         .es384 => oid_p384,
         .es512 => oid_p521,
-        .rs256 => @panic("acme: curveOid: an RSA key has no named curve"),
+        .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => @panic("acme: curveOid: not an EC key"),
     };
 }
 
@@ -87,6 +88,7 @@ fn sigAlgOid(alg: Alg) []const u8 {
         .es384 => oid_ecdsa_sha384,
         .es512 => oid_ecdsa_sha512,
         .rs256 => oid_sha256_with_rsa,
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => mlDsaOid(alg.mlDsa().?),
     };
 }
 
@@ -184,6 +186,11 @@ pub fn csrDerWith(gpa: Allocator, key_pair: anytype, domains: []const []const u8
         return switch (key_pair.*) {
             inline .es256, .es384, .es512 => |*kp| csrDerTyped(gpa, kp, domains, extra),
             .rs256 => |kp| csrDerTyped(gpa, kp, domains, extra),
+            inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*kp| blk: {
+                var ml: MlDsaKeyPair = .{ .set = @TypeOf(kp.*).param_set, .seed = kp.seed };
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
+                break :blk csrDerMlDsa(gpa, &ml, domains, extra);
+            },
         };
     } else {
         return csrDerTyped(gpa, key_pair, domains, extra);
@@ -302,13 +309,12 @@ fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: [
 // ── ML-DSA certificate keys (RFC 9881) ──────────────────────────────────────
 
 /// The ML-DSA parameter sets (`x509.MlDsa`: ML-DSA-44, -65, -87).
-pub const MlDsa = pkix.MlDsa;
+pub const MlDsa = mldsa.MlDsa;
 
 /// The algorithm of the certificate keys `Client.obtain` mints
 /// (`Client.Options.cert_key_alg`): the ECDSA curves and RSA of `jws.Alg`,
 /// plus the three ML-DSA parameter sets (RFC 9881). A separate type from
-/// `jws.Alg` on purpose: that one is the JWS algorithm of the ACCOUNT key
-/// (RFC 7518), and ML-DSA is not a JWS algorithm of this module.
+/// `jws.Alg` on purpose: that one is the JWS algorithm of the ACCOUNT key.
 pub const CertKeyAlg = enum {
     es256,
     es384,
@@ -318,7 +324,8 @@ pub const CertKeyAlg = enum {
     ml_dsa_65,
     ml_dsa_87,
 
-    /// The `jws.Alg` of an ECDSA/RSA algorithm; null for ML-DSA.
+    /// The `jws.Alg` of an ECDSA/RSA algorithm; null for ML-DSA, whose
+    /// certificate keys are an `MlDsaKeyPair`, not a `jws.AnyKeyPair`.
     pub fn jwsAlg(a: CertKeyAlg) ?Alg {
         return switch (a) {
             .es256 => .es256,
@@ -340,87 +347,9 @@ pub const CertKeyAlg = enum {
     }
 };
 
-/// An ML-DSA certificate key: the parameter set and the 32-byte FIPS 204 seed
-/// `ξ`, nothing else. The expanded key (the matrix and secret vectors, 100+ KiB
-/// for ML-DSA-87) is derived inside a burned frame whenever it is needed
-/// (`publicKey`, `csrDer`) and never stored, so this struct is small enough to
-/// live in a `Certificate` flow like an EC key, and is the form PKCS#8 writes
-/// (`seed [0]`, RFC 9881 §6). Mint with `generateMlDsaKeyPair`, wipe with
-/// `std.crypto.secureZero`.
-pub const MlDsaKeyPair = struct {
-    set: MlDsa,
-    seed: [32]u8,
-
-    /// The longest public key (ML-DSA-87) and signature, in octets.
-    pub const max_public_len = 2592;
-    pub const max_signature_len = 4627;
-
-    /// The encoded public key (FIPS 204 `pkEncode`, what RFC 9881 puts in the
-    /// SubjectPublicKeyInfo BIT STRING), written to the front of `out`.
-    pub fn publicKey(kp: *const MlDsaKeyPair, out: *[max_public_len]u8) []const u8 {
-        switch (kp.set) {
-            inline else => |s| {
-                const n = burn.run(mlDsaBurn(s, .key), usize, MlOps(s).publicKey, .{ kp, out });
-                return out[0..n];
-            },
-        }
-    }
-
-    /// Sign `msg` (pure ML-DSA, empty context, deterministic: the hedge noise
-    /// is omitted because a certificate request is signed once and verified by
-    /// whoever reads it). The signature goes to the front of `out`.
-    pub fn sign(kp: *const MlDsaKeyPair, msg: []const u8, out: *[max_signature_len]u8) error{SigningFailed}![]const u8 {
-        switch (kp.set) {
-            inline else => |s| {
-                const n = try burn.run(mlDsaBurn(s, .sign), error{SigningFailed}!usize, MlOps(s).sign, .{ kp, msg, out });
-                return out[0..n];
-            },
-        }
-    }
-};
-
-fn mlDsaBurn(comptime s: MlDsa, comptime what: enum { key, sign }) usize {
-    const table = if (what == .key) burn.mldsa_key_burn else burn.mldsa_sign_burn;
-    return switch (s) {
-        .ml_dsa_44 => table.ml_dsa_44,
-        .ml_dsa_65 => table.ml_dsa_65,
-        .ml_dsa_87 => table.ml_dsa_87,
-    };
-}
-
-/// The std ML-DSA calls for one parameter set, each in a frame of its own so
-/// `burn.run` wipes what it dirtied.
-fn MlOps(comptime s: MlDsa) type {
-    const Impl = s.Impl();
-    return struct {
-        fn publicKey(kp: *const MlDsaKeyPair, out: *[MlDsaKeyPair.max_public_len]u8) usize {
-            const keys = Impl.newKeyFromSeed(&kp.seed);
-            const pk = keys.pk.toBytes();
-            @memcpy(out[0..pk.len], &pk);
-            return pk.len;
-        }
-
-        /// The `both` form's expanded key is the one `kp.seed` derives.
-        fn bothMatches(kp: *const MlDsaKeyPair, expanded: []const u8) bool {
-            if (expanded.len != Impl.SecretKey.encoded_length) return false;
-            const keys = Impl.newKeyFromSeed(&kp.seed);
-            var own = keys.sk.toBytes();
-            defer std.crypto.secureZero(u8, &own);
-            return std.crypto.timing_safe.eql([Impl.SecretKey.encoded_length]u8, own, expanded[0..Impl.SecretKey.encoded_length].*);
-        }
-
-        fn sign(kp: *const MlDsaKeyPair, msg: []const u8, out: *[MlDsaKeyPair.max_signature_len]u8) error{SigningFailed}!usize {
-            const keys = Impl.newKeyFromSeed(&kp.seed);
-            // The streaming signer reads the secret key in place; `KeyPair.sign`
-            // would copy the pair by value (jwt/src/encode.zig `signMlDsa`).
-            var st = keys.sk.signer(null) catch return error.SigningFailed;
-            st.update(msg);
-            const sig = st.finalize().toBytes();
-            @memcpy(out[0..sig.len], &sig);
-            return sig.len;
-        }
-    };
-}
+/// An ML-DSA certificate key: the parameter set and its 32-byte seed
+/// (`publicKey`, `sign`).
+pub const MlDsaKeyPair = mldsa.KeyPair;
 
 /// Mint an ML-DSA certificate key: a fresh seed from the fail-closed
 /// `entropy.fill` (never `io.random`), as for the EC keys. Every 32-byte seed is
@@ -474,18 +403,22 @@ fn csrDerMlDsa(gpa: Allocator, kp: *const MlDsaKeyPair, domains: []const []const
 /// `jwt` / `tlsserver` read). The text exists only in a wiped buffer and in
 /// the returned allocation, which the caller wipes.
 pub fn mlDsaPrivateKeyToPem(gpa: Allocator, kp: *const MlDsaKeyPair) error{OutOfMemory}![]u8 {
+    const r = mlDsaSeedToPem(gpa, kp.set, &kp.seed);
+    burn.stack(burn.pem_write_burn);
+    return r;
+}
+
+noinline fn mlDsaSeedToPem(gpa: Allocator, set: MlDsa, seed: *const [mldsa.seed_len]u8) error{OutOfMemory}![]u8 {
     const k: keycodec.PrivateKey = .{
-        .algorithm = mlDsaKeycodecAlg(kp.set),
+        .algorithm = mlDsaKeycodecAlg(set),
         .encoding = .pkcs8,
-        .secret = &kp.seed,
+        .secret = seed,
         .pq_form = .seed,
     };
     var buf: [keycodec.pem.encodedLen("PRIVATE KEY", 128)]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
     const pem = keycodec.writePrivateKeyPem(&buf, k) catch unreachable; // a 32-byte seed of a known set fits
-    const r = gpa.dupe(u8, pem);
-    burn.stack(burn.pem_write_burn);
-    return r;
+    return gpa.dupe(u8, pem);
 }
 
 /// Load an ML-DSA key from a PKCS#8 `PRIVATE KEY` PEM (the first such block;
@@ -512,8 +445,7 @@ pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) KeyPemError!
     if (form == .expanded or k.secret.len != 32) return error.MalformedKey;
     out.* = .{ .set = set, .seed = k.secret[0..32].* };
     if (form == .both) switch (set) {
-        inline else => |s| if (!burn.run(mlDsaBurn(s, .key), bool, MlOps(s).bothMatches, .{ out, k.expanded }))
-            return error.MalformedKey,
+        inline else => |s| if (!mldsa.expandedMatches(s, &out.seed, k.expanded)) return error.MalformedKey,
     };
     burn.stack(burn.pem_read_burn);
 }
@@ -579,8 +511,8 @@ pub fn tlsAlpnCertDer(
         return switch (key_pair.*) {
             inline .es256, .es384, .es512 => |*kp| tlsAlpnCertDerTyped(gpa, kp, domain, acme_identifier, serial, not_before, not_after),
             // The validation certificate's key is EC by design (it is minted
-            // fresh, `tlsAlpnCert`, and never an account key); an RSA pair is refused.
-            .rs256 => error.SigningFailed,
+            // fresh, `tlsAlpnCert`, and never an account key); an RSA or ML-DSA pair is refused.
+            .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => error.SigningFailed,
         };
     } else {
         return tlsAlpnCertDerTyped(gpa, key_pair, domain, acme_identifier, serial, not_before, not_after);
@@ -837,7 +769,7 @@ pub fn parseCsr(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCsr {
             gpa.free(any.ip_sans);
             return .{ .gpa = gpa, .sans = any.sans, .public_key = k };
         },
-        .es384, .es512, .rs256 => {
+        .es384, .es512, .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => {
             any.deinit();
             return error.UnsupportedCsr;
         },
@@ -852,8 +784,7 @@ pub fn parseCsrAny(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCs
     var p = try parseCsrAnyKey(gpa, der_bytes);
     switch (p.key) {
         .classic => |k| return .{ .gpa = gpa, .sans = p.sans, .ip_sans = p.ip_sans, .public_key = k },
-        // An ML-DSA CSR has no `jws.AnyPublicKey` (that union is the JWS
-        // algorithms): `parseCsrAnyKey` reads it.
+        // `parseCsrAnyKey` reads an ML-DSA CSR; this one keeps refusing it.
         .ml_dsa => {
             p.deinit();
             return error.UnsupportedCsr;
@@ -901,20 +832,6 @@ pub fn parseCsrAnyKey(gpa: Allocator, der_bytes: []const u8) ParseCsrError!Parse
     };
 }
 
-/// Verify an ML-DSA signature (empty context) over `msg`.
-fn mlDsaVerify(set: MlDsa, pk: []const u8, sig: []const u8, msg: []const u8) error{ UnsupportedCsr, BadCsrSignature }!void {
-    switch (set) {
-        inline else => |s| {
-            const Impl = s.Impl();
-            if (pk.len != Impl.PublicKey.encoded_length) return error.UnsupportedCsr;
-            const pub_key = Impl.PublicKey.fromBytes(pk[0..Impl.PublicKey.encoded_length].*) catch return error.UnsupportedCsr;
-            if (sig.len != Impl.Signature.encoded_length) return error.BadCsrSignature;
-            const signature = Impl.Signature.fromBytes(sig[0..Impl.Signature.encoded_length].*) catch return error.BadCsrSignature;
-            signature.verify(msg, pub_key) catch return error.BadCsrSignature;
-        },
-    }
-}
-
 fn parseCsrInner(
     gpa: Allocator,
     bytes: []const u8,
@@ -958,7 +875,10 @@ fn parseCsrInner(
         const sig_bits = try expectElem(bytes, sig_alg.end, 0x03);
         const sig_content = sig_bits.content(bytes);
         if (sig_content.len < 1 or sig_content[0] != 0) return error.Malformed;
-        try mlDsaVerify(set, pk, sig_content[1..], info_full);
+        mldsa.verify(set, pk, sig_content[1..], info_full) catch |err| return switch (err) {
+            error.InvalidKey => error.UnsupportedCsr,
+            error.BadSignature => error.BadCsrSignature,
+        };
         return .{ .gpa = gpa, .sans = found.dns, .ip_sans = found.ip, .key = .{ .ml_dsa = .{ .set = set, .bytes = pk } } };
     }
     const public_key: jws.AnyPublicKey = if (std.mem.eql(u8, alg_oid.content(bytes), oid_rsa_encryption)) blk: {
@@ -980,7 +900,7 @@ fn parseCsrInner(
             .es256 => .{ .es256 = Es256.PublicKey.fromSec1(key_content[1..]) catch return error.UnsupportedCsr },
             .es384 => .{ .es384 = Es384.PublicKey.fromSec1(key_content[1..]) catch return error.UnsupportedCsr },
             .es512 => .{ .es512 = Es512.PublicKey.fromSec1(key_content[1..]) catch return error.UnsupportedCsr },
-            .rs256 => unreachable, // `algFromCurveOid` names curves only
+            .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => unreachable, // `algFromCurveOid` names curves only
         };
     };
     const alg = public_key.alg();
@@ -1021,6 +941,7 @@ fn parseCsrInner(
             sig.verify(info_full, k) catch return error.BadCsrSignature;
         },
         .rs256 => |*k| k.verifyPkcs1v15(Sha256, info_full, sig_content[1..]) catch return error.BadCsrSignature,
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => unreachable, // the ML-DSA branch above returned
     }
 
     return .{ .gpa = gpa, .sans = found.dns, .ip_sans = found.ip, .key = .{ .classic = public_key } };
@@ -1163,7 +1084,8 @@ pub const KeyPemError = error{ OutOfMemory, MissingPemBlock, InvalidPem, Malform
 /// an `Es512.KeyPair` or a `jws.AnyKeyPair`) as an openssl-compatible `EC PRIVATE KEY` PEM
 /// (RFC 5915: version 1, private scalar, curve OID, public point).
 /// An `rsa.KeyPair` (or a `jws.AnyKeyPair` holding one) is written as the
-/// PKCS#1 `RSA PRIVATE KEY` PEM instead — see `rsaPrivateKeyToPem`.
+/// PKCS#1 `RSA PRIVATE KEY` PEM instead — see `rsaPrivateKeyToPem` — and an
+/// `AnyKeyPair` holding an ML-DSA key as `mlDsaPrivateKeyToPem` writes it.
 pub fn ecPrivateKeyToPem(gpa: Allocator, key_pair: anytype) error{OutOfMemory}![]u8 {
     const r = privateKeyToPemUnburned(.sec1, gpa, key_pair);
     burn.stack(burn.pem_write_burn);
@@ -1186,6 +1108,8 @@ noinline fn privateKeyToPemUnburned(comptime form: KeyForm, gpa: Allocator, key_
         return switch (key_pair.*) {
             inline .es256, .es384, .es512 => |*kp| privateKeyToPemTyped(form, gpa, kp),
             .rs256 => |kp| rsaKeyToPem(form, gpa, kp),
+            // ML-DSA has the one form, PKCS#8 with the seed, whatever `form` says.
+            inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |*kp| mlDsaSeedToPem(gpa, @TypeOf(kp.*).param_set, &kp.seed),
         };
     } else if (comptime @TypeOf(key_pair.*) == rsa.KeyPair) {
         return rsaKeyToPem(form, gpa, key_pair);
@@ -1289,7 +1213,7 @@ fn keycodecAlg(alg: Alg) keycodec.Algorithm {
         .es256 => .ec_p256,
         .es384 => .ec_p384,
         .es512 => .ec_p521,
-        .rs256 => unreachable, // EC callers only
+        .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => unreachable, // EC callers only
     };
 }
 
@@ -1316,13 +1240,15 @@ pub fn pkcs8PrivateKeyFromPem(out: anytype, gpa: Allocator, text: []const u8) Ke
     return keyFromPem("PRIVATE KEY", .pkcs8, out, text);
 }
 
-/// Load either PEM form into an `AnyKeyPair`: `EC PRIVATE KEY` first, else
-/// `PRIVATE KEY`. EC keys only: an `AnyKeyPair` holds an RSA pair by pointer
-/// (`jws.AnyKeyPair.rs256`) and has no storage to load one into, so an RSA
-/// PEM is refused (an error, never a key: `InvalidPem` or `MalformedKey` for PKCS#8, `MissingPemBlock` for PKCS#1) —
-/// load it with `rsaPrivateKeyFromPem` into a pair of your own and point an
-/// `AnyKeyPair` at that.
-pub fn privateKeyFromPem(out: *jws.AnyKeyPair, gpa: Allocator, text: []const u8) KeyPemError!void {
+/// Load any key an `AnyKeyPair` can own: `EC PRIVATE KEY` first, else
+/// `PRIVATE KEY` holding an EC or an ML-DSA key (the seed or the `both` form,
+/// `mlDsaPrivateKeyFromPem`; its public key is derived on a thread of its own,
+/// `jws.anyFromMlDsa`). An `AnyKeyPair` holds an RSA pair by pointer
+/// (`jws.AnyKeyPair.rs256`) and has no storage to load one into, so an RSA PEM
+/// is refused (an error, never a key: `InvalidPem` or `MalformedKey` for
+/// PKCS#8, `MissingPemBlock` for PKCS#1); load it with `rsaPrivateKeyFromPem`
+/// into a pair of your own and point an `AnyKeyPair` at that.
+pub fn privateKeyFromPem(out: *jws.AnyKeyPair, gpa: Allocator, text: []const u8) (KeyPemError || jws.ThreadError)!void {
     ecPrivateKeyFromPem(out, gpa, text) catch |ec_err| switch (ec_err) {
         // `InvalidPem` too: the search for an `EC PRIVATE KEY` block walks
         // past a PKCS#8 key into whatever follows it, so a broken block AFTER
@@ -1331,6 +1257,13 @@ pub fn privateKeyFromPem(out: *jws.AnyKeyPair, gpa: Allocator, text: []const u8)
         // the EC step's own error stands.
         error.MissingPemBlock, error.InvalidPem => return pkcs8PrivateKeyFromPem(out, gpa, text) catch |err| switch (err) {
             error.MissingPemBlock => ec_err,
+            // `InvalidPem` too: the `both` form is longer than the EC reader's buffer.
+            error.MalformedKey, error.InvalidPem => {
+                var ml: MlDsaKeyPair = undefined;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
+                mlDsaPrivateKeyFromPem(&ml, text) catch return err; // not an ML-DSA key: the EC reader's error stands
+                return jws.anyFromMlDsa(out, &ml);
+            },
             else => err,
         },
         else => return ec_err,
@@ -1398,7 +1331,7 @@ noinline fn keyFromDer(comptime form: KeyForm, out: anytype, bytes: []const u8) 
         .es256 => try fillPair(Es256, out, k.secret),
         .es384 => try fillPair(Es384, out, k.secret),
         .es512 => try fillPair(Es512, out, k.secret),
-        .rs256 => unreachable,
+        .rs256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => unreachable,
     }
 }
 
@@ -3830,11 +3763,20 @@ test "ML-DSA PEM: the seed form is the PKCS#8 OpenSSL writes, round-trips, and t
         const both_pem = try keycodec.writePrivateKeyPem(&buf, both);
         try mlDsaPrivateKeyFromPem(&back, both_pem);
         try testing.expectEqualSlices(u8, &kp.seed, &back.seed);
+        // The reader of any key takes both forms, as an account key.
+        var any: jws.AnyKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&any));
+        for ([_][]const u8{ pem, both_pem }) |text| {
+            try privateKeyFromPem(&any, gpa, text);
+            try testing.expectEqualSlices(u8, &kp.seed, &@field(any, @tagName(set)).seed);
+            try testing.expectEqualSlices(u8, &keys.pk.toBytes(), &@field(any, @tagName(set)).public_key.bytes);
+        }
         sk[sk.len - 1] ^= 1;
         var buf2: [keycodec.max_private_der_len * 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf2);
         const bad_pem = try keycodec.writePrivateKeyPem(&buf2, both);
         try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&back, bad_pem));
+        try testing.expect(std.meta.isError(privateKeyFromPem(&any, gpa, bad_pem)));
         // `out` is zeroed on error.
         try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &back.seed);
         // expandedKey-only: no seed to keep.
@@ -3870,12 +3812,16 @@ test "ML-DSA PEM: other keys and junk are refused by name" {
     // for the block, before any decoding.
     try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n"));
     try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END CERTIFICATE-----\n"));
-    // The EC readers do not take an ML-DSA PEM either.
+    // The EC readers do not take an ML-DSA PEM either; the reader of any key does.
     var kp = mlTestKey(.ml_dsa_65, 3);
     const pem = try mlDsaPrivateKeyToPem(gpa, &kp);
     defer gpa.free(pem);
+    var es: jws.Es256.KeyPair = undefined;
+    try testing.expectError(error.MalformedKey, pkcs8PrivateKeyFromPem(&es, gpa, pem));
+    try testing.expectError(error.MissingPemBlock, ecPrivateKeyFromPem(&es, gpa, pem));
     var any: jws.AnyKeyPair = undefined;
-    try testing.expect(std.meta.isError(privateKeyFromPem(&any, gpa, pem)));
+    try privateKeyFromPem(&any, gpa, pem);
+    try testing.expectEqualSlices(u8, &kp.seed, &any.ml_dsa_65.seed);
 }
 
 test "ML-DSA key generation: two draws differ, the PEM is a seed, and the CertKeyAlg bookkeeping" {
