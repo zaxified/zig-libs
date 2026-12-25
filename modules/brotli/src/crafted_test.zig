@@ -270,6 +270,28 @@ test "crafted: the large-window WBITS code (1 000 001) is refused" {
     try expectErr(w.bytes.items, error.InvalidWindowBits);
 }
 
+test "crafted: a window over Options.max_window_bits is refused before anything is allocated" {
+    var w: W = .{};
+    defer w.deinit();
+    try w.bits(1, 1); // WBITS 24: "1" + 3 bits n = 7
+    try w.bits(7, 3);
+    try w.lastEmpty();
+    const none = testing.failing_allocator;
+    const limit: brotli.Options = .{ .max_window_bits = 23, .fixed_ring = true };
+    try testing.expectError(error.WindowTooLarge, brotli.decompress(none, w.bytes.items, limit));
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.WindowTooLarge, brotli.decompressInto(none, &buf, w.bytes.items, limit));
+    var in: std.Io.Reader = .fixed(w.bytes.items);
+    var out: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.WindowTooLarge, brotli.decompressStream(none, &in, &out, limit));
+    // At the limit, and by default, the stream is accepted.
+    for ([_]brotli.Options{ .{ .max_window_bits = 24 }, .{} }) |opts| {
+        const got = try brotli.decompress(testing.allocator, w.bytes.items, opts);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(@as(usize, 0), got.len);
+    }
+}
+
 test "crafted: a stored meta-block above the ratio floor and exactly at max_output" {
     // The ratio bound counts a stored block's own bytes as input (a 1.5 MiB
     // block in a 1.5 MiB stream is no bomb), and max_output == the output

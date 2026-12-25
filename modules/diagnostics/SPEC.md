@@ -67,6 +67,11 @@ config/json5/expr validation. Original work, except the ported parts named in th
 
 ## Design — rendering, JSON, order
 
+`Diagnostic.section` (annotate-snippets `Origin::section`, ed9596b21, re-read 2026-12-25) names a part of `file` that the
+lines are relative to: written `file:section:line:col`, matched against `Source.section` (the source text is then that
+section alone; no match, nothing is quoted), sorted after `file` (no section last). A label or fix that names no `file`
+shares it; one that names a file, the same one included, does not. `writeLsp`/`fromLsp` know nothing of it.
+
 `Diagnostic.file` (optional) names the source. `renderOne` / `Diagnostics.render` write `short` (one compiler-style line: `file:line:col: severity[code]: message (at path); suggestion`) or `snippet` (codespan-reporting 0.13.1's "rich" layout, ASCII or box-drawing charset: header, `-->` location, the quoted source lines with carets, the notes). Decisions worth knowing:
 
 - Every string from a finding is written with control characters escaped (`\n`, `\x1b`, C1 controls, U+2028/U+2029 and the bidirectional controls as `\u{NNNN}`, a non-UTF-8 byte as `\xNN`) and a quoted source line shows them as `?`, because findings quote the input under validation and are printed to terminals: an attacker-chosen key name must not carry an escape sequence through, and `short` must stay one line. A leading BOM is not written; a `\r` ending a line is part of its break (codespan's `trim_end_matches`).

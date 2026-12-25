@@ -17,7 +17,8 @@
 //!    (what Python's tarfile, Go's archive/tar and bsdtar write for a long
 //!    name, a file over 8 GiB, a large id or a fractional time), other pax
 //!    records are parsed past; a malformed pax header is `error.BadHeader`. Global pax headers ('g') are
-//!    skipped: a global `path`/`size` has no per-entry meaning. Unknown typeflags
+//!    skipped: a global `path`/`size` has no per-entry meaning; one between an
+//!    'x'/'L'/'K' header and its member is `error.BadHeader`. Unknown typeflags
 //!    surface as `.other` so the caller decides. Every header is checksum-
 //!    verified and bounds-checked — truncated/garbage input yields an error,
 //!    never a panic. After any error `next()`/`read()` keep returning it (the
@@ -124,7 +125,8 @@ pub const Entry = struct {
     mtime_nsec: u32 = 0,
     /// Content byte count (files; 0 for dirs/symlinks/hardlinks).
     size: u64 = 0,
-    /// Symlink target / hard-link target ('2'/'1' entries), else "".
+    /// Target of a `.symlink` or `.hardlink` entry. "" for every other kind:
+    /// the reader drops a link name a header or extension record carries there.
     link_target: []const u8 = "",
     /// Raw header typeflag as read; informative for `.other` entries.
     /// Ignored by the writer (derived from `kind`).
@@ -439,6 +441,8 @@ pub const Reader = struct {
         self.is_sparse = false;
 
         var block: [block_size]u8 = undefined;
+        // An 'x', 'L' or 'K' header of the member about to come has been read.
+        var pending_ext = false;
         while (true) {
             const n = self.src.readSliceShort(&block) catch return error.ReadFailed;
             if (n == 0) { // clean EOF on a block boundary
@@ -471,17 +475,23 @@ pub const Reader = struct {
             switch (h.typeflag) {
                 'L' => { // GNU long name: payload is the next entry's path
                     try self.readGnuLong(&self.pending_path, h.size);
+                    pending_ext = true;
                     continue;
                 },
                 'K' => { // GNU long link target
                     try self.readGnuLong(&self.pending_link, h.size);
+                    pending_ext = true;
                     continue;
                 },
                 'x' => { // pax extended header for the next entry
                     try self.readPax(h.size);
+                    pending_ext = true;
                     continue;
                 },
                 'g' => { // pax GLOBAL header: skipped, see the module doc
+                    // Between an extension header and its member, readers
+                    // disagree on whether the extension survives: refuse.
+                    if (pending_ext) return error.BadHeader;
                     try self.discard(h.size + content_pad);
                     continue;
                 },
@@ -634,7 +644,10 @@ pub const Reader = struct {
                 // Reported as the content actually present, not as the header
                 // claims — matching what GNU tar reports for these types.
                 .size = report_size,
-                .link_target = std.mem.sliceTo(self.link_buf, 0),
+                .link_target = if (kind == .symlink or kind == .hardlink)
+                    std.mem.sliceTo(self.link_buf, 0)
+                else
+                    "",
                 .typeflag = h.typeflag,
             };
         }
@@ -2823,6 +2836,65 @@ test "pax global header ('g') is still skipped, including its padding" {
     defer tr.deinit();
     try testing.expectEqualStrings("real.txt", (try tr.next()).?.path);
     try testing.expectEqual(@as(?Entry, null), try tr.next());
+}
+
+test "a pax 'g' header between an extension header and its member is BadHeader" {
+    // Go drops the pending header at the 'g', Python keeps it: the two would
+    // extract different names, so neither reading is taken.
+    var rb: [2][64]u8 = undefined;
+    const global = paxRecord(&rb[0], "comment", "global");
+    const extensions = [_]struct { flag: u8, payload: []const u8 }{
+        .{ .flag = 'x', .payload = paxRecord(&rb[1], "path", "renamed") },
+        .{ .flag = 'x', .payload = paxRecord(&rb[1], "comment", "no field") },
+        .{ .flag = 'L', .payload = "long-name\x00" },
+        .{ .flag = 'K', .payload = "long-target\x00" },
+    };
+    for (extensions) |ext| {
+        var buf: [10 * block_size]u8 = undefined;
+        var dst: std.Io.Writer = .fixed(&buf);
+        var block: [block_size]u8 = undefined;
+        for ([_]struct { flag: u8, payload: []const u8 }{ .{ .flag = ext.flag, .payload = ext.payload }, .{ .flag = 'g', .payload = global } }) |part| {
+            emitHeader(&block, "meta", "", 0, 0, 0, part.payload.len, 0, part.flag);
+            try dst.writeAll(&block);
+            try dst.writeAll(part.payload);
+            try writeZeros(&dst, padding(part.payload.len));
+        }
+        emitHeader(&block, "real.txt", "", 0o644, 0, 0, 0, 0, '0');
+        try dst.writeAll(&block);
+        try writeZeros(&dst, 2 * block_size);
+
+        var src: std.Io.Reader = .fixed(dst.buffered());
+        var tr = Reader.init(testing.allocator, &src);
+        defer tr.deinit();
+        try testing.expectError(error.BadHeader, tr.next());
+    }
+}
+
+test "link_target is reported for symlinks and hard links only" {
+    for ([_]u8{ '0', 0, '5', '7', '3', 'Z' }) |flag| {
+        var buf: [4 * block_size]u8 = undefined;
+        var dst: std.Io.Writer = .fixed(&buf);
+        var block: [block_size]u8 = undefined;
+        emitHeader(&block, "member", "stray-target", 0o644, 0, 0, 0, 0, flag);
+        try dst.writeAll(&block);
+        try writeZeros(&dst, 2 * block_size);
+
+        var src: std.Io.Reader = .fixed(dst.buffered());
+        var tr = Reader.init(testing.allocator, &src);
+        defer tr.deinit();
+        try testing.expectEqualStrings("", (try tr.next()).?.link_target);
+    }
+    // The same for a name that arrived in a pax `linkpath` record.
+    var rb: [64]u8 = undefined;
+    var buf: [6 * block_size]u8 = undefined;
+    var dst: std.Io.Writer = .fixed(&buf);
+    var block: [block_size]u8 = undefined;
+    emitHeader(&block, "member", "", 0o644, 0, 0, 0, 0, '0');
+    try paxArchive(&dst, paxRecord(&rb, "linkpath", "stray-target"), &block, "");
+    var src: std.Io.Reader = .fixed(dst.buffered());
+    var tr = Reader.init(testing.allocator, &src);
+    defer tr.deinit();
+    try testing.expectEqualStrings("", (try tr.next()).?.link_target);
 }
 
 test "unrecognized typeflag surfaces as .other, content still streamable" {

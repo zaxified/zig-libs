@@ -47,7 +47,8 @@ pub const NonFinite = enum {
 /// the module itself raises (`NonFiniteNumber`, `HexLiteralTooLarge`);
 /// `parseFromSlice` also on every `std.json` error, mapped to the source.
 pub const Diagnostic = struct {
-    /// 1-based source line of the offending literal (lines end at `\n`).
+    /// 1-based source line of the offending literal. Lines end as JSON5 says:
+    /// LF, CR (CRLF counts once), U+2028 and U+2029.
     line: usize = 0,
     /// 1-based column of the literal's first byte, counted in BYTES from the
     /// start of its line (a multi-byte UTF-8 character before it counts as
@@ -626,11 +627,22 @@ fn isJsonNumber(s: []const u8) bool {
 fn lineCol(input: []const u8, off: usize) struct { line: usize, col: usize } {
     var line: usize = 1;
     var start: usize = 0;
-    for (input[0..off], 0..) |c, k| if (c == '\n') {
+    for (0..off) |k| if (endsLine(input, k)) {
         line += 1;
         start = k + 1;
     };
     return .{ .line = line, .col = off - start + 1 };
+}
+
+/// Whether a line ends with the byte at `i`: LF, a CR with no LF behind it, or
+/// the last byte of U+2028 / U+2029.
+fn endsLine(input: []const u8, i: usize) bool {
+    return switch (input[i]) {
+        '\n' => true,
+        '\r' => i + 1 >= input.len or input[i + 1] != '\n',
+        0xA8, 0xA9 => i >= 2 and isLsPs(input, i - 2),
+        else => false,
+    };
 }
 
 /// Preprocess JSON5 source and return a new slice owned by alloc.
@@ -1564,8 +1576,8 @@ fn lineOf(input: []const u8, pos: usize) usize {
     const end = @min(pos, input.len);
     if (@import("builtin").is_test) line_scan_bytes += end;
     var line: usize = 1;
-    for (input[0..end]) |ch| {
-        if (ch == '\n') line += 1;
+    for (0..end) |k| {
+        if (endsLine(input, k)) line += 1;
     }
     return line;
 }
@@ -1592,7 +1604,8 @@ fn literalDiagnostic(
     message: []const u8,
     hint: []const u8,
 ) Diagnostic {
-    const line_start = if (std.mem.findScalarLast(u8, input[0..start], '\n')) |nl| nl + 1 else 0;
+    var line_start = start;
+    while (line_start > 0 and !endsLine(input, line_start - 1)) line_start -= 1;
     return .{
         .line = lines.at(input, start),
         .col = start - line_start + 1,
@@ -1620,8 +1633,8 @@ const LineCounter = struct {
         const p = @min(pos, input.len);
         if (p < self.pos) return lineOf(input, p);
         if (@import("builtin").is_test) line_scan_bytes += p - self.pos;
-        for (input[self.pos..p]) |ch| {
-            if (ch == '\n') self.line += 1;
+        for (self.pos..p) |k| {
+            if (endsLine(input, k)) self.line += 1;
         }
         self.pos = p;
         return self.line;
@@ -4249,6 +4262,34 @@ test "isJsonNumber is RFC 8259's number, whatever emitNumber hands it" {
             return e;
         };
     }
+}
+
+test "diagnostic lines end at LF, CR, CRLF, U+2028 and U+2029" {
+    const a = std.testing.allocator;
+    const ends = [_][]const u8{ "\n", "\r", "\r\n", "\u{2028}", "\u{2029}" };
+    for (ends) |nl| {
+        // Two terminators, then the literal at column 3 of line 3.
+        const src = try std.mem.concat(a, u8, &.{ "[", nl, "1,", nl, "  NaN]" });
+        defer a.free(src);
+        var d: Diagnostic = .{};
+        try std.testing.expectError(error.NonFiniteNumber, preprocessWithOptions(a, src, .{ .diagnostic = &d }));
+        try std.testing.expectEqual(@as(usize, 3), d.line);
+        try std.testing.expectEqual(@as(usize, 3), d.col);
+
+        const bad = try std.mem.concat(a, u8, &.{ "[", nl, "1,", nl, "  @]" });
+        defer a.free(bad);
+        var p: Diagnostic = .{};
+        try std.testing.expectError(error.SyntaxError, parseFromSlice(std.json.Value, a, bad, .{ .diagnostic = &p }));
+        try std.testing.expectEqual(@as(usize, 3), p.line);
+        try std.testing.expectEqual(@as(usize, 3), p.col);
+
+        var lines: LineCounter = .{};
+        try std.testing.expectEqual(@as(usize, 2), lines.at(src, 1 + nl.len));
+        try std.testing.expectEqual(@as(usize, 3), lines.at(src, src.len));
+        try std.testing.expectEqual(@as(usize, 3), lineOf(src, src.len));
+    }
+    // A position between the CR and the LF of a pair is still on the first line.
+    try std.testing.expectEqual(@as(usize, 1), lineOf("a\r\nb", 2));
 }
 
 test "LineCounter and lineOf: forward, backward, and past the end" {

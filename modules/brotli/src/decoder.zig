@@ -53,6 +53,12 @@ pub const Options = struct {
     /// what the streaming decoder holds. Distances stay below 2^31, as
     /// google/brotli's (the RFC allows a decoder that limit).
     large_window: bool = false,
+    /// Refuse a stream that declares a window of more than this many WBITS
+    /// (`error.WindowTooLarge`), before anything is allocated: the window is
+    /// what a streaming decoder, or `fixed_ring`, may come to hold. The default
+    /// (62, the most any stream can declare) limits nothing; a limit over 24
+    /// matters only with `large_window`. andybalholm/brotli has the same knob.
+    max_window_bits: u6 = 62,
     /// A serialized shared dictionary (RFC 9841 §5; `parseSharedDictionary`):
     /// its word lists and transforms stand in for (or extend) RFC 7932's
     /// static dictionary, its LZ77 dictionary is a prefix dictionary — so
@@ -123,6 +129,8 @@ fn DecoderOf(comptime Sink: type) type {
         large_window: bool = false,
         /// `Options.large_window`.
         allow_large_window: bool = false,
+        /// `Options.max_window_bits`.
+        max_window_bits: u6 = 62,
         max_backward: usize = 0,
         /// `Options.dictionary`.
         prefix: []const u8 = &.{},
@@ -1097,6 +1105,7 @@ fn DecoderOf(comptime Sink: type) type {
             while (true) switch (self.phase) {
                 .window => {
                     const wb = try decodeWindowBits(self.br, self.allow_large_window);
+                    if (wb.wbits > self.max_window_bits) return error.WindowTooLarge;
                     self.wbits = wb.wbits;
                     self.large_window = wb.large;
                     self.max_backward = (@as(usize, 1) << @intCast(self.wbits)) - 16;
@@ -1557,6 +1566,7 @@ pub fn decompressInto(gpa: std.mem.Allocator, out: []u8, input: []const u8, opti
         .out = &sink,
         .prefix = try prefixOf(options),
         .allow_large_window = options.large_window,
+        .max_window_bits = options.max_window_bits,
         .metadata = options.metadata,
         .shared = options.shared_dictionary,
     };
@@ -1580,6 +1590,7 @@ pub fn decompress(gpa: std.mem.Allocator, input: []const u8, options: Options) B
         .out = &sink,
         .prefix = try prefixOf(options),
         .allow_large_window = options.large_window,
+        .max_window_bits = options.max_window_bits,
         .metadata = options.metadata,
         .shared = options.shared_dictionary,
     };
@@ -1779,6 +1790,7 @@ pub const Decompressor = struct {
                 .out = undefined,
                 .prefix = prefixOf(options) catch "", // refused through `err`, below
                 .allow_large_window = options.large_window,
+                .max_window_bits = options.max_window_bits,
                 .metadata = options.metadata,
                 .shared = options.shared_dictionary,
             },

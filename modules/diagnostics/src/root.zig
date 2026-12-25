@@ -53,6 +53,11 @@ pub const Diagnostic = struct {
     /// `sortByPosition`. Null when the caller validates a single unnamed
     /// source.
     file: ?[]const u8 = null,
+    /// A named part of `file` (a notebook cell, a member of an archive) that
+    /// `line`/`col`, and those of labels and a fix with no `file` of their own,
+    /// are relative to; written as `file:section:line:col`. Not in `writeLsp`
+    /// (LSP has no field for it). annotate-snippets' `Origin::section`.
+    section: ?[]const u8 = null,
     line: ?u32 = null,
     col: ?u32 = null,
     end_line: ?u32 = null,
@@ -164,7 +169,7 @@ pub const Diagnostics = struct {
     }
 
     /// Order the findings by position: `file` (byte order, findings with
-    /// no file last), then `line`, then `col` (a missing line or column
+    /// no file last), then `section` (likewise), then `line`, then `col` (a missing line or column
     /// sorts after every present one). Stable -- findings at the same
     /// position keep the order they were appended in, which is usually the
     /// order the validator found them.
@@ -188,6 +193,14 @@ fn positionLessThan(_: void, a: Diagnostic, b: Diagnostic) bool {
         if (a.file != null and b.file == null) return true;
         if (a.file == null and b.file != null) return false;
     } else switch (std.mem.order(u8, a.file.?, b.file.?)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    if (a.section == null or b.section == null) {
+        if (a.section != null and b.section == null) return true;
+        if (a.section == null and b.section != null) return false;
+    } else switch (std.mem.order(u8, a.section.?, b.section.?)) {
         .lt => return true,
         .gt => return false,
         .eq => {},
@@ -223,6 +236,9 @@ pub const Source = struct {
     /// Matched against `Diagnostic.file`; for a finding with no `file`, the
     /// single entry of a one-element `sources` is used whatever its name.
     file: []const u8,
+    /// The `Diagnostic.section` whose text this is; `text` is then that section
+    /// alone. A finding quotes only a source with the same section (or both none).
+    section: ?[]const u8 = null,
     text: []const u8,
     /// Optional: where each line of `text` starts (`indexLines`). With it a
     /// quoted line is found in O(1); without it every label scans `text` from
@@ -405,6 +421,7 @@ const Sgr = struct {
 /// A span to quote: the primary one or a label.
 const Span = struct {
     file: ?[]const u8,
+    section: ?[]const u8 = null,
     line: ?u32,
     col: ?u32,
     end_line: ?u32,
@@ -412,11 +429,11 @@ const Span = struct {
 };
 
 fn primarySpan(d: Diagnostic) Span {
-    return .{ .file = d.file, .line = d.line, .col = d.col, .end_line = d.end_line, .end_col = d.end_col };
+    return .{ .file = d.file, .section = d.section, .line = d.line, .col = d.col, .end_line = d.end_line, .end_col = d.end_col };
 }
 
 fn labelSpan(d: Diagnostic, l: Label) Span {
-    return .{ .file = l.file orelse d.file, .line = l.line, .col = l.col, .end_line = l.end_line, .end_col = l.end_col };
+    return .{ .file = l.file orelse d.file, .section = if (l.file == null) d.section else null, .line = l.line, .col = l.col, .end_line = l.end_line, .end_col = l.end_col };
 }
 
 fn digits(n: u32) usize {
@@ -1543,6 +1560,10 @@ fn writeFix(w: *std.Io.Writer, d: Diagnostic, f: Fix) std.Io.Writer.Error!void {
         try writeEscaped(w, file);
         try w.writeByte(':');
     }
+    if (f.file == null) if (d.section) |section| {
+        try writeEscaped(w, section);
+        try w.writeByte(':');
+    };
     try w.print("{d}:{d}", .{ f.line, f.col });
     if (!empty) {
         try w.print("..{d}:{d} with \"", .{ el, ec });
@@ -1573,6 +1594,11 @@ fn writeLocation(w: *std.Io.Writer, d: Span) std.Io.Writer.Error!bool {
     var any = false;
     if (d.file) |f| {
         try writeEscaped(w, f);
+        any = true;
+    }
+    if (d.section) |s| {
+        if (any) try w.writeByte(':');
+        try writeEscaped(w, s);
         any = true;
     }
     if (d.line) |l| {
@@ -1633,11 +1659,16 @@ fn writeEscaped(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 /// null when there is nothing to quote from.
 fn findSource(d: Span, sources: []const Source) ?*const Source {
     if (d.file) |f| {
-        for (sources) |*s| if (std.mem.eql(u8, s.file, f)) return s;
+        for (sources) |*s| if (std.mem.eql(u8, s.file, f) and sameSection(s.section, d.section)) return s;
         return null;
     }
-    if (sources.len == 1) return &sources[0];
+    if (sources.len == 1 and sameSection(sources[0].section, d.section)) return &sources[0];
     return null;
+}
+
+fn sameSection(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 /// The text of 1-based `line` of `s`, without its line break, or null past
@@ -3495,4 +3526,37 @@ test "colour: a caret past the end of the line is closed with its own reset" {
             "  \x1b[1;34m|\x1b[0m    \x1b[1;31m^\x1b[0m\n\n",
         out,
     );
+}
+
+test "a section names a part of the file: written, quoted from its own source, sorted between file and line" {
+    const d: Diagnostic = .{ .path = "", .file = "nb.ipynb", .section = "cell 2", .line = 1, .col = 2, .severity = .@"error", .code = "", .message = "m", .labels = &.{
+        .{ .line = 2, .message = "here" },
+        .{ .file = "other", .line = 7, .message = "there" },
+    }, .fix = .{ .line = 1, .col = 2, .replacement = "x" } };
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings(
+        "nb.ipynb:cell 2:1:2: error: m; nb.ipynb:cell 2:2: here; other:7: there; fix: insert \"x\" at nb.ipynb:cell 2:1:2\n",
+        try renderToString(&buf, d, .{ .style = .short }),
+    );
+    // Only the source of the same section is quoted.
+    const sources = [_]Source{
+        .{ .file = "nb.ipynb", .text = "whole file\n" },
+        .{ .file = "nb.ipynb", .section = "cell 1", .text = "first cell\n" },
+        .{ .file = "nb.ipynb", .section = "cell 2", .text = "second cell\nline two\n" },
+    };
+    const snip = try renderToString(&buf, d, .{ .style = .snippet, .sources = &sources });
+    try testing.expect(std.mem.find(u8, snip, "nb.ipynb:cell 2:1:2") != null);
+    try testing.expect(std.mem.find(u8, snip, "second cell") != null);
+    try testing.expect(std.mem.find(u8, snip, "whole file") == null);
+    try testing.expect(std.mem.find(u8, snip, "first cell") == null);
+
+    var list: Diagnostics = .init(testing.allocator);
+    defer list.deinit();
+    for ([_]struct { ?[]const u8, u32 }{ .{ null, 1 }, .{ "b", 1 }, .{ "a", 9 }, .{ "a", 2 } }) |c| {
+        try list.append(.{ .path = "", .file = "f", .section = c[0], .line = c[1], .severity = .info, .code = "", .message = "" });
+    }
+    list.sortByPosition();
+    const want = [_]u32{ 2, 9, 1, 1 };
+    for (want, list.items.items) |line, got| try testing.expectEqual(line, got.line.?);
+    try testing.expectEqualStrings("b", list.items.items[2].section.?);
 }

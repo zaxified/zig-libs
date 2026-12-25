@@ -184,12 +184,14 @@ zip-slip archive.
   the read and sets `EntryReader.authFailed()`. Checked against 7-Zip and Info-ZIP (`tools/crypto_fixtures.sh`).
   `addDirectory` and `addSymlink` ignore `encryption`.
 - **Entries.** Comments (`Entry.comment`, `Archive.comment`, `AddEntryOptions.comment`, `ArchiveWriter.comment`; at most
-  65 535 bytes), the raw central `Entry.extra` and caller `AddEntryOptions.extra` written after the module's own
+  65 535 bytes; `finish` refuses an archive comment that contains the end record signature
+  `PK\x05\x06`, `ZipCommentHasEndRecord`, also one carried over by `initAppend`), the raw central `Entry.extra` and caller `AddEntryOptions.extra` written after the module's own
   records, directories (`addDirectory`: trailing `/`, mode 040755; read with `list_directories`), symlinks
   (`Entry.isSymlink`, `addSymlink`; the content is the link target).
 - **Extraction.** `extractAll(archive, io, dir, ExtractOptions)` is where zip-slip bites: every name passes
-  `isSafeEntryNameOpts` first (`ZipUnsafeEntryName`), parent directories are created, an existing file is an error
-  unless `overwrite`, the declared sizes may not pass `max_total` (4 GiB, `ZipExtractTooLarge`) nor `max_entry` (1 GiB, `ZipEntryTooLarge`),
+  `isSafeEntryNameOpts` first (`ZipUnsafeEntryName`), parent directories are created, an existing name is an error
+  unless `overwrite` (which deletes the name and creates it anew, exclusively: a symlink or hard link there is replaced,
+  never written through; the new file does not inherit the old one's permissions), the declared sizes may not pass `max_total` (4 GiB, `ZipExtractTooLarge`) nor `max_entry` (1 GiB, `ZipEntryTooLarge`),
   symlinks are skipped by default (`create`: relative target without `..`; `refuse`: `ZipUnsafeSymlink`), mode and
   mtime are restored by default with the setuid/setgid/sticky bits masked off unless `restore_special_bits` (Info-ZIP
   `unzip -K`), and a file whose stream fails (CRC, AES, cap, I/O) is removed, never left under the entry's name.
@@ -321,6 +323,9 @@ Deflate and never writes):
 
 ## Backlog / deferred
 
+- **`extractAll` follows a symlinked parent directory that already exists in the destination** (`dest/sub -> /elsewhere`
+  puts `sub/x` there). The archive cannot create such a link (targets are relative, without `..`); only a destination
+  somebody else prepared has it. Closing it needs a per-component no-follow walk or `openat2` `RESOLVE_BENEATH`.
 - **`FileSource.init` says `ZipBadCentralDirectory` when the file's size cannot be read** (`stat` failed: closed, no
   permission, canceled): a trouble of the file is taken for a damaged archive. `ReadFailed` is what the reads of the same
   source give.
