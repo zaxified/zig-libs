@@ -37,3 +37,10 @@ pub const secret_burn = 1024;
 /// One header-protection mask, computed and applied: per packet, so tight.
 /// `connection_stackprobe_test.zig` goes red when the body outgrows it.
 pub const mask_burn = 256;
+
+/// HMAC-SHA256 of one connection ID: once per connection ID issued and per stateless reset. Measured
+/// in `endpoint_stackprobe_test.zig`.
+pub const reset_burn = 1024;
+
+/// A draw from the generator of an endpoint, whose state gives every later connection ID.
+pub const draw_burn = 1024;

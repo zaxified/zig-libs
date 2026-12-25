@@ -52,6 +52,24 @@ fn callDeinit() void {
 
 fn probe(comptime label: []const u8, comptime f: fn () void, before: ?*anyopaque) !void {
     const k = &c.keys;
+    // Where no key is yet there is what the stack held when the connection was made, a connection ID once: no
+    // secret, and no needle.
+    if (!k.has(.write, .application)) {
+        @memset(std.mem.asBytes(&k.write), 0);
+        @memset(&k.write_secret, 0);
+    }
+    if (!k.has(.read, .application)) {
+        @memset(std.mem.asBytes(&k.read), 0);
+        @memset(std.mem.asBytes(&k.read_odd), 0);
+        @memset(&k.read_secret, 0);
+    }
+    if (k.before) |b| {
+        for ([_]keys.Direction{ .read, .write }) |dir| {
+            if (!k.has(dir, .initial)) @memset(std.mem.asBytes(&b.initial[@backingInt(dir)]), 0);
+            if (!k.has(dir, .handshake)) @memset(std.mem.asBytes(&b.handshake[@backingInt(dir)]), 0);
+        }
+        if (!k.has(.read, .early) and !k.has(.write, .early)) @memset(std.mem.asBytes(&b.early), 0);
+    }
     saved = undefined;
     @memset(std.mem.asBytes(&saved), 0);
     if (k.before) |b| {

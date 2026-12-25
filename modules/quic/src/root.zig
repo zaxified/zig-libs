@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! quic — QUIC (RFC 9000, 9001, 9002, 9369): one connection, client or server, and the parts it is
-//! built of.
+//! quic — QUIC (RFC 9000, 9001, 9002, 9369): an endpoint with many connections, one connection, client
+//! or server, and the parts they are built of.
 //!
-//! - `Connection`: datagrams, time and calls in; datagrams, one deadline and events out. Routing many
-//!   connections, Retry, Version Negotiation and stateless resets at a server, and path validation are
-//!   for an endpoint around it.
+//! - `Endpoint`: what one UDP socket needs around its connections: which one a datagram is for, new
+//!   clients, Retry and tokens, Version Negotiation, stateless resets, connection IDs, timers, memory.
+//!   No sockets, no threads, no path validation yet.
+//! - `Connection`: datagrams, time and calls in; datagrams, one deadline and events out.
 //! - `handshake`: TLS 1.3 (`tlsserver`, `tlsclient`) as octets per encryption level; `keys`: packet
 //!   protection keys of a connection.
 //! - `packet`: long, short, Retry and Version Negotiation headers of version 1 and 2, coalesced
@@ -43,6 +44,8 @@ pub const keys = @import("keys.zig");
 pub const handshake = @import("handshake.zig");
 pub const connection = @import("connection.zig");
 pub const Connection = connection.Connection;
+pub const endpoint = @import("endpoint.zig");
+pub const Endpoint = endpoint.Endpoint;
 
 const types = @import("types.zig");
 pub const Instant = types.Instant;
@@ -59,7 +62,7 @@ pub const Version = quic_crypto.Version;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "QUIC connection (RFC 9000, 9001, 9002, 9369), client and server, without I/O — TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; no endpoint for many connections, Retry or path migration yet.",
+    .doc = "QUIC (RFC 9000, 9001, 9002, 9369), client and server, without I/O — an endpoint for many connections with Retry, tokens, Version Negotiation and stateless resets; a connection with TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; no path migration yet.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -67,7 +70,7 @@ pub const meta = .{
     // Caller-owned octets and values; no shared or global state.
     .concurrency = .reentrant,
     .model_after = "ngtcp2 (behaviour), quinn-proto (API shape)",
-    .deps = .{ "quic-crypto", "tlsserver", "tlsclient" },
+    .deps = .{ "quic-crypto", "tlsserver", "tlsclient", "keyedhash", "chachapoly" },
 };
 
 test {
@@ -120,6 +123,14 @@ test {
     _ = @import("connection_memory_test.zig");
     _ = @import("connection_fuzz_test.zig");
     _ = @import("connection_stackprobe_test.zig");
+    _ = endpoint;
+    _ = @import("endpoint_test.zig");
+    _ = @import("endpoint_parts_test.zig");
+    _ = @import("endpoint_rules_test.zig");
+    _ = @import("endpoint_load_test.zig");
+    _ = @import("endpoint_attack_test.zig");
+    _ = @import("endpoint_fuzz_test.zig");
+    _ = @import("endpoint_stackprobe_test.zig");
     _ = @import("sim/toy.zig");
     _ = @import("sim/run_test.zig");
     _ = @import("sim/net_test.zig");

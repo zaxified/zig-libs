@@ -26,6 +26,13 @@
 //! 100 full packets one way, with the ACKs back, 16 datagrams a batch; `conn_requests` is 10 requests of
 //! 60 octets, each on a stream of its own, and their answers of 300; `conn_handshake` a whole handshake
 //! with an Ed25519 certificate and X25519, and both `deinit`.
+//!
+//! An endpoint with that many connections, each with a whole handshake behind it, one drawn at random
+//! for each call: `ep_route` finds it by its connection ID; `ep_receive` gives it a datagram of 60
+//! octets that does not authenticate, and its turn (`receive`, `next`, `get`, `transmit`, `rearm`);
+//! `ep_stray` is a datagram for nobody, up to the reset that the rate does not allow; `ep_trial` is an
+//! Initial of 1200 octets that names another worker and is found to be for it; `ep_timer` moves a deadline in the heap; `ep_next_timeout` asks for the first one. `BENCH_ENDPOINT` is a list of
+//! numbers of connections, `100,10000` without it; 100000 take a gigabyte and a minute.
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -473,6 +480,135 @@ const Wire = struct {
     }
 };
 
+/// An endpoint whose clients are gone.
+const Many = struct {
+    var e: quic.Endpoint = undefined;
+    var cfg: quic.endpoint.Config = undefined;
+    const config: quic.connection.Config = .{ .idle_timeout_ms = 3_600_000 };
+    var n: u32 = 0;
+    var handles: []quic.endpoint.Handle = &.{};
+    var cids: [][8]u8 = &.{};
+    var prng: std.Random.DefaultPrng = .init(5);
+    var now: u64 = 1;
+    var reply: [quic.endpoint.max_reply]u8 = undefined;
+    var junk: [60]u8 = @splat(0x5a);
+
+    /// With this many connections already, one more: its client lives as long as its handshake.
+    fn add(c: *quic.Endpoint, k: u32) !void {
+        const server = Wire.addresses[1];
+        const client: quic.Address = .{ .ip4 = .{ .bytes = .{ 10, @truncate(k >> 16), @truncate(k >> 8), @truncate(k) }, .port = 5000 } };
+        std.mem.writeInt(u32, entropy[0..4], k, .big);
+        const h = try c.connect(now, .{ .local = client, .remote = server, .tls = &tls });
+        var mine: ?quic.endpoint.Handle = null;
+        var buf: [16 * 1200]u8 = undefined;
+        for (0..8) |_| {
+            while (c.next(now)) |x| {
+                while (c.get(x).?.transmit(now, &buf, 16)) |t| {
+                    var b: quic.endpoint.Batch = .{ .local = server, .remote = client, .bytes = buf[0..t.len], .segment_size = t.segment_size };
+                    while (e.receive(now, &b, &reply)) |o| mine = try e.accept(now, o.incoming, .{ .tls = &Wire.server_tls });
+                }
+                c.rearm(x, null);
+            }
+            while (e.next(now)) |x| {
+                while (e.get(x).?.transmit(now, &buf, 16)) |t| {
+                    var b: quic.endpoint.Batch = .{ .local = client, .remote = server, .bytes = buf[0..t.len], .segment_size = t.segment_size };
+                    // Some are for clients that are gone: a reset, that nobody sends.
+                    while (c.receive(now, &b, &reply)) |_| {}
+                }
+                while (e.get(x).?.notice()) |_| {}
+                e.rearm(x, null);
+            }
+            now += 100_000;
+        }
+        if (e.get(mine.?).?.state != .confirmed) return error.NoHandshake;
+        handles[k] = mine.?;
+        cids[k] = e.get(mine.?).?.local_cid.buf[0..8].*;
+        c.release(h);
+    }
+
+    var entropy: [tlsclient.Client.Options.entropy_len]u8 = @splat(9);
+    var tls: tlsclient.quic.Options = undefined;
+
+    fn prepare(gpa: std.mem.Allocator, count: u32) !void {
+        n = count;
+        handles = try gpa.alloc(quic.endpoint.Handle, n);
+        cids = try gpa.alloc([8]u8, n);
+        tls = Wire.client_tls;
+        tls.entropy = &entropy;
+        cfg = .{ .connection = &config, .server = true, .max_connections = n + 1, .unix_at_zero = 0 };
+        try e.init(gpa, &cfg, &@as([32]u8, @splat(1)));
+        const own: quic.endpoint.Config = .{ .connection = &config, .server = false, .max_connections = 1, .unix_at_zero = 0 };
+        var c: quic.Endpoint = undefined;
+        try c.init(gpa, &own, &@as([32]u8, @splat(2)));
+        defer c.deinit();
+        for (0..n) |k| try add(&c, @intCast(k));
+        // Every ACK that is still owed.
+        var buf: [1200]u8 = undefined;
+        now += std.time.ns_per_s;
+        while (e.next(now)) |x| {
+            while (e.get(x).?.transmit(now, &buf, 1)) |_| {}
+            e.rearm(x, null);
+        }
+    }
+
+    fn finish(gpa: std.mem.Allocator) void {
+        e.deinit();
+        gpa.free(handles);
+        gpa.free(cids);
+    }
+
+    fn any() u32 {
+        return prng.random().uintLessThan(u32, n);
+    }
+
+    fn route() u64 {
+        return e.findCid(&cids[any()]).?;
+    }
+
+    fn receive() u64 {
+        junk[0] = 0x41;
+        junk[1..9].* = cids[any()];
+        var b: quic.endpoint.Batch = .{ .local = Wire.addresses[1], .remote = Wire.addresses[0], .bytes = &junk };
+        if (e.receive(now, &b, &reply) != null) return 0;
+        var k: u64 = 0;
+        while (e.next(now)) |h| {
+            k += @intFromBool(e.get(h).?.transmit(now, &out_buf, 1) != null);
+            e.rearm(h, null);
+        }
+        return k;
+    }
+
+    fn stray() u64 {
+        junk[0] = 0x41;
+        std.mem.writeInt(u64, junk[1..9], prng.next(), .little);
+        std.mem.writeInt(u64, junk[44..52], prng.next(), .little);
+        var b: quic.endpoint.Batch = .{ .local = Wire.addresses[1], .remote = Wire.addresses[0], .bytes = &junk };
+        return @intFromBool(e.receive(now, &b, &reply) != null);
+    }
+
+    /// Of two workers: an Initial that names the other and does not open with keys of its own.
+    fn trial() u64 {
+        cfg.workers = 2;
+        cfg.trials_per_second = std.time.ns_per_s;
+        defer cfg.workers = 1;
+        std.debug.assert(initial_packet[5] >= 8);
+        initial_packet[6] = cfg.cid_mask ^ 1;
+        now += 1;
+        var b: quic.endpoint.Batch = .{ .local = Wire.addresses[1], .remote = Wire.addresses[0], .bytes = &initial_packet };
+        return @intFromBool(e.receive(now, &b, &reply).? == .other_worker);
+    }
+
+    fn timer() u64 {
+        const i = any();
+        e.timers.set(handles[i].index, now + (prng.next() >> 20));
+        return i;
+    }
+
+    fn nextTimeout() u64 {
+        return e.nextTimeout() orelse 0;
+    }
+};
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -569,6 +705,27 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (bench.selected("gap_flood", filters))
         try w.print("gap_flood        {d} ns per packet of 200 frames\n", .{try gapFlood(io, std.heap.smp_allocator)});
+    inline for (.{ "ep_route", "ep_receive", "ep_stray", "ep_trial", "ep_timer", "ep_next_timeout" }) |name| {
+        if (bench.selected(name, filters)) break;
+    } else {
+        try w.flush();
+        return 0;
+    }
+    var sizes = std.mem.splitScalar(u8, init.environ_map.get("BENCH_ENDPOINT") orelse "100,10000", ',');
+    while (sizes.next()) |size| {
+        const count = try std.fmt.parseInt(u32, size, 10);
+        try Many.prepare(std.heap.smp_allocator, count);
+        defer Many.finish(std.heap.smp_allocator);
+        try w.print("{d} connections, {d} octets each\n", .{ count, Many.e.inUse() / count });
+        inline for (.{ .{ "ep_route", Many.route }, .{ "ep_receive", Many.receive }, .{ "ep_stray", Many.stray }, .{ "ep_trial", Many.trial }, .{ "ep_next_timeout", Many.nextTimeout }, .{ "ep_timer", Many.timer } }) |work| {
+            if (bench.selected(work[0], filters)) {
+                var side: bench.Side = .{};
+                for (0..rounds) |_| side.add(bench.timeIt(io, cyc, work[1], .{}, false));
+                try w.print("{s:<16} {d:>8.1} {d:>10.0} {d:>6.1}%\n", .{ work[0], side.best_ns, side.best_cyc, 100 * side.spread(side.best_cyc > 0) });
+                try w.flush();
+            }
+        }
+    }
     try w.flush();
     return 0;
 }

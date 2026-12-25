@@ -187,6 +187,7 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     // Only if nothing else in the packet asks for an ACK.
     var ping = probe or (level == .application and (c.ping_owed or (ack_due and c.silent >= silent_most)));
     if ((data or ping) and !probe and !b.mayData()) {
+        c.recovery.heldBack(c.now, space);
         data = false;
         ping = false;
     }

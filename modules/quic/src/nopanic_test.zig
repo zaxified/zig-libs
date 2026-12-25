@@ -2,7 +2,8 @@
 
 //! No-panic sweep: every parser over every input of one and two octets and over every prefix of
 //! valid inputs; every writer into every buffer length up to what it needs; a connection under short
-//! datagrams, and under every short payload behind its real keys.
+//! datagrams, and under every short payload behind its real keys; an endpoint under both kinds of
+//! header cut at every length, and tokens of every length.
 
 const std = @import("std");
 const testing = std.testing;
@@ -11,9 +12,11 @@ const frame = @import("frame.zig");
 const tp = @import("transport_params.zig");
 const varint = @import("varint.zig");
 const types = @import("types.zig");
+const token = @import("token.zig");
 const v = @import("quicgo_vectors.zig");
 const real = @import("sim/real.zig");
 const duo = @import("sim/duo.zig");
+const Rig = @import("endpoint_rules_test.zig").Rig;
 const Frame = frame.Frame;
 
 const opts = [_]packet.Options{
@@ -236,4 +239,52 @@ test "a connection under every type of frame with little or nonsense behind it" 
         try d.connect();
     };
     try testing.expect(closed > 500);
+}
+
+test "an endpoint under every datagram of up to two octets, and every header cut at every length" {
+    var r: Rig = try .init(.{ .workers = 3 });
+    defer r.deinit();
+    const e = r.server();
+    _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(100 * std.time.ns_per_ms);
+    const who = r.t.hosts[1].address;
+    var buf: [1500]u8 = undefined;
+    for (0..256) |a| {
+        buf[0] = @intCast(a);
+        _ = r.hit(e, who, buf[0..1]);
+        for (0..256) |b| {
+            buf[0..2].* = .{ @intCast(a), @intCast(b) };
+            _ = r.hit(e, who, buf[0..2]);
+        }
+    }
+    // Lengths of the two connection IDs and of the token: none, usual, the longest, past the end.
+    for ([_]u32{ 0, 1, 0x6b3343cf, 0x0a0a0a0a }) |version| for ([_]u8{ 0, 0x10, 0x20, 0x30, 0x7f }) |low| for ([_]u8{ 0, 8, 20, 21, 255 }) |dcid| for ([_]u8{ 0, 8, 21, 255 }) |scid| {
+        for ([_]usize{ 1, 5, 6, 7, 14, 15, 23, 24, 25, 60, 500, 1199, 1200, 1500 }) |n| {
+            @memset(&buf, 1);
+            buf[0] = 0x80 | low;
+            std.mem.writeInt(u32, buf[1..5], version, .big);
+            buf[5] = dcid;
+            buf[6 + @as(usize, dcid)] = scid;
+            const o = r.hit(e, who, buf[0..n]) orelse continue;
+            switch (o) {
+                .incoming => |id| try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls })),
+                // At its rate: later ones are not said.
+                .reply => |x| try testing.expect(x.len * 3 <= 1200),
+                .other_worker => {},
+            }
+        }
+    };
+    try testing.expectEqual(@as(u32, 1), e.stats().connections);
+    try testing.expectEqual(@as(u32, 0), e.stats().waiting);
+}
+
+test "a token of every length and first octet" {
+    const key: token.Key = @splat(7);
+    const cid = try types.Cid.init("12345678");
+    var buf: [200]u8 = @splat(0);
+    for (0..buf.len) |n| for (0..4) |kind| {
+        if (n != 0) buf[0] = @intCast(kind);
+        const x = token.verify(buf[0..n], .{ .now = &key, .before = &key }, &.{ .ip4 = .unspecified(1) }, &cid, 0);
+        try testing.expect(x == .none or (x == .bad_retry and n == token.retry_len and kind == 1));
+    };
 }

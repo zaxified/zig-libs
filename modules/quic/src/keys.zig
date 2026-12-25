@@ -250,6 +250,23 @@ pub const KeyRing = struct {
         };
     }
 
+    /// Whether the Initial packet `bytes` opens with the keys of the connection ID it carries, `dcid`: a
+    /// client's Initials do until it has heard from its server, and none after that. Spoils `bytes`.
+    /// Whoever sees the packet can make these keys (RFC 9001 §5.2), so nothing of them is cleared.
+    pub fn opensAlone(version: Version, dcid: []const u8, bytes: []u8, pn_offset: usize) bool {
+        if (bytes.len < pn_offset + packet.min_protected_len) return false;
+        var s: quic_crypto.InitialSecrets = undefined;
+        quic_crypto.deriveInitialSecretsFor(version, &s, dcid);
+        var keys: quic_crypto.Keys = undefined;
+        // 32 octets, what this suite takes.
+        keys.initInto(.aes_128_gcm_sha256, version, &s.client_initial_secret) catch unreachable;
+        const header_len = pn_offset + unmaskBody(&keys.header, .long, bytes, pn_offset);
+        // 1 to 4 octets, by `unmaskBody`.
+        const pn = packet_number.decodeBytes(null, bytes[pn_offset..header_len]) catch unreachable;
+        _ = keys.packet.open(pn, bytes[0..header_len], bytes[header_len..], bytes[header_len..]) catch return false;
+        return true;
+    }
+
     fn unmaskBody(header: *const quic_crypto.HeaderKey, form: quic_crypto.HeaderForm, bytes: []u8, pn_offset: usize) usize {
         var mask = header.mask(bytes[pn_offset + 4 ..][0..16]);
         defer secureZero(u8, &mask);

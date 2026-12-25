@@ -42,6 +42,8 @@ pub const World = struct {
     sessions: [2]tlsclient.Client.ClientSession,
     cache: tlsclient.Client.SessionCache,
     client_chain: [1][]const u8,
+    /// The same with 2.3 KB behind it: more than a datagram.
+    long_client_chain: [4][]const u8,
     client_key: tlsclient.Client.ClientAuth.PrivateKey,
     /// What became of 0-RTT in the last client that ended.
     last_early: @FieldType(Connection, "early") = .none,
@@ -68,10 +70,12 @@ pub const World = struct {
             .sessions = undefined,
             .cache = undefined,
             .client_chain = .{&client_certs.p256_cert},
+            .long_client_chain = @splat(&certs.rsa2048_cert),
             .client_key = .{ .ecdsa_secp256r1_sha256 = client_certs.p256_scalar },
         };
         w.ck = .{ .chain = &w.chain, .key = .{ .ed25519 = &w.ed } };
         w.long_chain[0] = &certs.ed25519_cert;
+        w.long_client_chain[0] = &client_certs.p256_cert;
         w.ck_long = .{ .chain = &w.long_chain, .key = .{ .ed25519 = &w.ed } };
         w.ck_away = .{ .chain = &w.chain, .key = null, .offload = .{ .schemes = &.{0x0807}, .verify = true } };
         w.ring.rotate(1, &@as([32]u8, @splat(0x33)), @divTrunc(base_ms, 1000));
@@ -111,6 +115,8 @@ pub const Setup = struct {
     /// Server.
     tickets: bool = false,
     client_auth: bool = false,
+    /// Client: a post-quantum key share, so that its ClientHello and the ServerHello take two datagrams.
+    wide: bool = false,
     /// Server: only a group the client sent no share for, so that a HelloRetryRequest comes first.
     retry_hello: bool = false,
     /// Server: how many NEW_TOKEN frames, one after the handshake.
@@ -118,6 +124,7 @@ pub const Setup = struct {
     /// Server: `World.ck_away`.
     key_away: bool = false,
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
+    /// Client: `World.long_client_chain`.
     long_chain: bool = false,
     client_cid_len: u8 = 8,
     /// Server: the client comes back from our Retry.
@@ -187,9 +194,9 @@ pub const Subject = struct {
                 .entropy = &held.entropy,
                 .session_cache = if (setup.sessions) &w.cache else null,
                 .early_data = setup.early,
-                .client_auth = if (setup.client_auth) .{ .certificate_chain = &w.client_chain, .key = &w.client_key } else null,
-                .key_share_groups = &.{.x25519},
-                .groups = &.{ .x25519, .secp256r1 },
+                .client_auth = if (setup.client_auth) .{ .certificate_chain = if (setup.long_chain) &w.long_client_chain else &w.client_chain, .key = &w.client_key } else null,
+                .key_share_groups = if (setup.wide) &.{.x25519_ml_kem768} else &.{.x25519},
+                .groups = if (setup.wide) &.{ .x25519_ml_kem768, .x25519 } else &.{ .x25519, .secp256r1 },
             };
             break :blk .{ .client = &held.options };
         } else blk: {

@@ -4,8 +4,9 @@
 //! place (header first, CRYPTO data behind its own header, Length patched last), then read the
 //! datagram back and walk its frames. Packet protection is left out: `quic-crypto` seals the payload
 //! and masks the header between the two halves. Then the streams of two ends joined by a buffer in
-//! place of packets. Last a whole connection: handshake, a request and its answer, a close, both ends
-//! in one process and the datagrams passed from hand to hand.
+//! place of packets. Then a whole connection: handshake, a request and its answer, a close, both ends
+//! in one process and the datagrams passed from hand to hand. Last two endpoints, the way a program
+//! with a socket uses them: a server that asks each client to prove its address, and three clients.
 
 const std = @import("std");
 const quic = @import("quic");
@@ -71,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
 
     try streams();
     try connection(init.io, init.gpa);
+    try endpoints(init.io, init.gpa);
 }
 
 /// A request on a stream: what each end does with `quic.streams`.
@@ -123,6 +125,31 @@ fn streams() !void {
     while (client.event()) |_| {}
 }
 
+/// `notice` for whoever drives the connection, then `event` for whoever uses its streams.
+fn events(c: *quic.Connection, name: []const u8) !void {
+    while (c.notice()) |n| switch (n) {
+        .connected => |x| std.debug.print("{s}: connected, protocol {s}\n", .{ name, x.alpn }),
+        else => {},
+    };
+    while (c.event()) |x| switch (x) {
+        .stream_opened => |dir| while (try c.acceptStream(dir)) |_| {},
+        .readable => |id| while (true) {
+            const r = c.peek(id) catch break;
+            if (r.bytes.len == 0 and !r.fin) break;
+            std.debug.print("{s}: stream {d}: {s}\n", .{ name, @backingInt(id), r.bytes });
+            const answer = r.fin and c.side == .server;
+            c.consume(id, r.bytes.len);
+            if (answer) {
+                _ = try c.write(id, "hello back");
+                try c.finish(id);
+            }
+            if (r.fin) break;
+        },
+        .closed => |why| std.debug.print("{s}: closed ({t})\n", .{ name, why }),
+        else => {},
+    };
+}
+
 /// One end of the connection below. A program has a socket where this has the other end.
 const End = struct {
     c: quic.Connection,
@@ -137,31 +164,6 @@ const End = struct {
                 to.c.receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = bytes });
             }
         }
-    }
-
-    /// `notice` for whoever drives the connection, then `event` for whoever uses its streams.
-    fn events(e: *End, name: []const u8) !void {
-        while (e.c.notice()) |n| switch (n) {
-            .connected => |x| std.debug.print("{s}: connected, protocol {s}\n", .{ name, x.alpn }),
-            else => {},
-        };
-        while (e.c.event()) |x| switch (x) {
-            .stream_opened => |dir| while (try e.c.acceptStream(dir)) |_| {},
-            .readable => |id| while (true) {
-                const r = e.c.peek(id) catch break;
-                if (r.bytes.len == 0 and !r.fin) break;
-                std.debug.print("{s}: stream {d}: {s}\n", .{ name, @backingInt(id), r.bytes });
-                const answer = r.fin and e.c.side == .server;
-                e.c.consume(id, r.bytes.len);
-                if (answer) {
-                    _ = try e.c.write(id, "hello back");
-                    try e.c.finish(id);
-                }
-                if (r.fin) break;
-            },
-            .closed => |why| std.debug.print("{s}: closed ({t})\n", .{ name, why }),
-            else => {},
-        };
     }
 };
 
@@ -244,8 +246,8 @@ fn connection(io: std.Io, gpa: std.mem.Allocator) !void {
     while (!client.c.finished() or !server.c.finished()) {
         client.flush(now, &server);
         server.flush(now, &client);
-        try client.events("client");
-        try server.events("server");
+        try events(&client.c, "client");
+        try events(&server.c, "server");
         if (!asked and client.c.state != .handshaking) {
             asked = true;
             const id = try client.c.openStream(.bidi);
@@ -259,4 +261,125 @@ fn connection(io: std.Io, gpa: std.mem.Allocator) !void {
         now += 100 * std.time.ns_per_ms;
         for ([_]*End{ &client, &server }) |e| if (e.c.nextTimeout()) |t| if (t <= now) e.c.handleTimeout(now);
     }
+}
+
+/// What a program does with its socket. Here a datagram goes straight into the other endpoint.
+const Program = struct {
+    e: quic.Endpoint,
+    name: []const u8,
+    address: quic.Address,
+    tls: *const tlsserver.Config,
+
+    /// A batch of datagrams from one address has arrived.
+    fn arrived(p: *Program, now: quic.Instant, from: *Program, bytes: []u8, segment_size: usize) anyerror!void {
+        var batch: quic.endpoint.Batch = .{ .local = p.address, .remote = from.address, .bytes = bytes, .segment_size = segment_size };
+        var reply: [quic.endpoint.max_reply]u8 = undefined;
+        while (p.e.receive(now, &batch, &reply)) |outcome| switch (outcome) {
+            .reply => |t| {
+                std.debug.print("{s}: {d} octets without a connection\n", .{ p.name, t.len });
+                try from.arrived(now, p, reply[0..t.len], 0);
+            },
+            // Or `refuse`, `retry`, `ignore`, or later.
+            .incoming => |id| _ = p.e.accept(now, id, .{ .tls = p.tls }) catch |err| switch (err) {
+                // Anybody can cause these: the first with one forged datagram.
+                error.Junk, error.Gone => {},
+                error.TooMany => p.e.ignore(id), // or try again later
+                error.OutOfMemory, error.InvalidConfig => return err,
+            },
+            // With several workers: to that one's endpoint.
+            .other_worker => unreachable,
+        };
+    }
+
+    /// Everybody whose turn it is.
+    fn turns(p: *Program, now: quic.Instant, to: *Program) !void {
+        var buf: [16 * 1200]u8 = undefined;
+        while (p.e.next(now)) |h| {
+            const c = p.e.get(h).?; // for this turn only
+            try events(c, p.name);
+            // One batch, then the others have their turn. With a full socket: `hold(h)`, and
+            // `writable()` when it takes datagrams again.
+            const t = c.transmit(now, &buf, 16);
+            if (t != null) p.e.wake(h);
+            p.e.rearm(h, null);
+            if (c.finished()) p.e.release(h);
+            if (t) |x| try to.arrived(now, p, buf[0..x.len], x.segment_size);
+        }
+    }
+};
+
+fn endpoints(io: std.Io, gpa: std.mem.Allocator) !void {
+    // The server's certificate and key; here the test certificate of `tlsserver`.
+    const chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
+    const key: std.crypto.sign.Ed25519.SecretKey = try .fromBytes(tlsserver.test_fixtures.ed25519_secret);
+    const certificate: tlsserver.CertifiedKey = .{ .chain = &chain, .key = .{ .ed25519 = &key } };
+    var secure: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+    try io.randomSecure(&secure);
+    var csprng: std.Random.DefaultCsprng = .init(secure);
+    // `Connection` puts the transport parameters in.
+    const quic_mode: tlsserver.server.Quic = .{ .transport_parameters = "" };
+    const server_tls: tlsserver.Config = .{
+        .certificate = .{ .fixed = &certificate },
+        .alpn_protocols = &.{"example"},
+        .random = csprng.random(),
+        .quic = &quic_mode,
+    };
+    var client_random: [tlsclient.Client.Options.entropy_len]u8 = undefined;
+    try io.randomSecure(&client_random);
+    const client_tls: tlsclient.quic.Options = .{
+        .host = .{ .explicit = "localhost" },
+        // A program gives its trusted certificates.
+        .ca = .self_signed,
+        .alpn_protocols = &.{"example"},
+        .transport_parameters = "",
+        .realtime_now = .{ .nanoseconds = 1_797_984_000 * std.time.ns_per_s },
+        .entropy = &client_random,
+    };
+
+    const config: quic.connection.Config = .{};
+    // A server that runs on several hosts, or that clients shall come back to after a restart, gives
+    // its keys: `Config.keys`.
+    const server_config: quic.endpoint.Config = .{
+        .connection = &config,
+        .server = true,
+        .max_connections = 100,
+        .retry_from = .{ .handshakes = 0, .octets = 0 }, // every client: normally from 1000 handshakes on
+        .unix_at_zero = 1_797_984_000,
+    };
+    const client_config: quic.endpoint.Config = .{ .connection = &config, .server = false, .max_connections = 100, .unix_at_zero = 0 };
+    var seed: [32]u8 = undefined;
+    // In place: connections point into their endpoint.
+    var server: Program = .{ .e = undefined, .name = "server", .address = .{ .ip4 = .loopback(443) }, .tls = &server_tls };
+    try io.randomSecure(&seed);
+    try server.e.init(gpa, &server_config, &seed);
+    defer server.e.deinit();
+    var client: Program = .{ .e = undefined, .name = "client", .address = .{ .ip4 = .loopback(50_000) }, .tls = &server_tls };
+    try io.randomSecure(&seed);
+    try client.e.init(gpa, &client_config, &seed);
+    defer client.e.deinit();
+
+    var now: quic.Instant = 0;
+    // Each needs its own `entropy`, which stays where it is: here they come one after the other.
+    for (0..3) |_| {
+        try io.randomSecure(&client_random);
+        const h = try client.e.connect(now, .{ .local = client.address, .remote = server.address, .tls = &client_tls });
+        var asked = false;
+        while (client.e.get(h)) |c| {
+            if (!asked and c.state == .confirmed) {
+                asked = true;
+                const id = try c.openStream(.bidi);
+                _ = try c.write(id, "hello");
+                try c.finish(id);
+            } else if (asked and c.stats.packets_received > 8) c.close(0, "done");
+            client.e.wake(h);
+            try client.turns(now, &server);
+            try server.turns(now, &client);
+            // A program waits for its socket until the earlier of the two `nextTimeout`s.
+            now += 20 * std.time.ns_per_ms;
+        }
+    }
+    const s = server.e.stats();
+    std.debug.print("server: {d} accepted after {d} Retry packets\n", .{ s.accepted, s.retries });
+    // A first flight of two datagrams gets two Retry packets; the client follows the first.
+    if (s.accepted != 3 or s.retries < 3) return error.Unexpected;
 }
