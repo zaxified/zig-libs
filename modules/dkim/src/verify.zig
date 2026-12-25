@@ -28,6 +28,21 @@ pub const Algorithm = enum {
     }
 };
 
+/// The header field a `Verifier` checks and a `Signer` writes. What is not DKIM is for modules of
+/// this repository.
+pub const Format = enum {
+    dkim,
+    /// `ARC-Message-Signature` (RFC 8617 §4.1.2): `i=` is the instance, `v=` means nothing.
+    arc_message,
+
+    pub fn fieldName(f: Format) []const u8 {
+        return switch (f) {
+            .dkim => "DKIM-Signature",
+            .arc_message => "ARC-Message-Signature",
+        };
+    }
+};
+
 /// What the lookup of a key record found.
 pub const Answer = union(enum) {
     /// The text of the TXT record, its strings joined with nothing between them. It may point
@@ -204,6 +219,9 @@ const BodySink = struct {
 pub const Verifier = struct {
     gpa: Allocator,
     options: VerifyOptions,
+    /// Set before the first `update`. For `.arc_message` only the field with the highest instance is
+    /// checked.
+    format: Format = .dkim,
     arena: std.heap.ArenaAllocator,
     head: header.Head = .{},
     signatures: std.ArrayList(Signature) = .empty,
@@ -257,8 +275,9 @@ pub const Verifier = struct {
         };
         if (v.from_fields == 1) v.from = try v.arena.allocator().dupe(u8, from_value);
 
+        const only = if (v.format == .arc_message) v.latestInstance() orelse return else null;
         for (v.head.fields.items, 0..) |f, i| {
-            if (!f.is("dkim-signature")) continue;
+            if (!f.is(v.format.fieldName()) or (only != null and only.? != i)) continue;
             if (v.signatures.items.len >= v.options.max_signatures) {
                 v.ignored += 1;
                 continue;
@@ -268,6 +287,22 @@ pub const Verifier = struct {
             if (s.live()) v.used_bodies[@backingInt(s.result.body_canonicalization)] = true;
             try v.signatures.append(v.gpa, s);
         }
+    }
+
+    /// The first field with the highest `i=`; fields without a usable one are passed over.
+    fn latestInstance(v: *const Verifier) ?usize {
+        var best: ?usize = null;
+        var highest: u64 = 0;
+        for (v.head.fields.items, 0..) |f, i| {
+            if (!f.is(v.format.fieldName())) continue;
+            var list: tags.List = .{};
+            tags.parse(&list, f.value()) catch continue;
+            const n = number((list.get("i") orelse continue).value, 2) orelse continue;
+            if (n <= highest) continue;
+            highest = n;
+            best = i;
+        }
+        return best;
     }
 
     /// Fills `s` from its tags (§6.1.1); the return is why it is refused, `.none` if it is not.
@@ -290,8 +325,10 @@ pub const Verifier = struct {
             if (!tags.isDomainName(t.value)) return .syntax_error;
             r.selector = try a.dupe(u8, t.value);
         }
-        const version = list.get("v") orelse return .missing_tag;
-        if (!std.mem.eql(u8, version.value, "1")) return .unsupported_version;
+        if (v.format == .dkim) {
+            const version = list.get("v") orelse return .missing_tag;
+            if (!std.mem.eql(u8, version.value, "1")) return .unsupported_version;
+        }
         const alg = list.get("a") orelse return .missing_tag;
         const b = list.get("b") orelse return .missing_tag;
         const bh = list.get("bh") orelse return .missing_tag;
@@ -318,15 +355,22 @@ pub const Verifier = struct {
         var from_listed: usize = 0;
         var it: tags.ColonList = .init(h.value);
         while (it.next()) |name| {
+            if (v.format == .arc_message) {
+                // empty names are in the ARC test suite; a seal may not be covered (§4.1.2)
+                if (name.len == 0) continue;
+                if (std.ascii.eqlIgnoreCase(name, "arc-seal")) return .syntax_error;
+            }
             if (!header.isFieldName(name)) return .syntax_error;
             if (names.items.len >= v.options.max_signed_headers) return .syntax_error;
             if (std.ascii.eqlIgnoreCase(name, "from")) from_listed += 1;
             try names.append(a, try a.dupe(u8, name));
         }
         r.signed_headers = names.items;
-        if (from_listed == 0) return .from_not_signed;
+        if (from_listed == 0 and v.format == .dkim) return .from_not_signed;
 
-        if (list.get("i")) |t| {
+        if (v.format == .arc_message) {
+            // `i=` was read by `latestInstance`; there is no identity
+        } else if (list.get("i")) |t| {
             const buf = try a.alloc(u8, t.value.len);
             const identity = tags.qpDecode(t.value, buf) catch return .syntax_error;
             r.identity = identity;
@@ -413,32 +457,8 @@ pub const Verifier = struct {
         if (r.expiration) |x| if (now > x) return .expired;
         if (r.body_length_limit) |l| if (l > total) return .body_length_exceeds_body;
 
-        const name = try a.print("{s}._domainkey.{s}", .{ r.selector, r.domain });
-        const text = switch (lookup.lookupFn(lookup.context, name, key_buf)) {
-            .record => |t| t,
-            .none => return .no_key,
-            .temporary_failure => return .key_unavailable,
-        };
-        if (text.len > v.options.max_key_record) return .key_syntax_error;
-        var key: record.KeyRecord = undefined;
-        record.KeyRecord.parse(&key, text) catch return .key_syntax_error;
-        r.testing = key.testing;
-        if (!key.sha256_allowed) return .unacceptable_hash;
-        if (key.key().len == 0) return .key_revoked;
-        if (!key.email_allowed) return .unacceptable_service;
-        const wanted: record.KeyType = switch (r.algorithm.?) {
-            .rsa_sha256 => .rsa,
-            .ed25519_sha256 => .ed25519,
-        };
-        if (key.key_type != wanted) return .wrong_key_type;
-        if (key.no_subdomains) {
-            const at = std.mem.findScalarLast(u8, r.identity, '@').?;
-            if (!std.ascii.eqlIgnoreCase(r.identity[at + 1 ..], r.domain)) return .subdomain_not_allowed;
-        }
-
         var body_hash: [Sha256.digest_length]u8 = undefined;
         s.hash.final(&body_hash);
-        if (!std.mem.eql(u8, &body_hash, s.body_hash)) return .body_hash_mismatch;
 
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(v.gpa);
@@ -451,30 +471,88 @@ pub const Verifier = struct {
         var digest: [Sha256.digest_length]u8 = undefined;
         Sha256.hash(data.items[0 .. data.items.len - 2], &digest, .{});
 
-        switch (r.algorithm.?) {
-            .rsa_sha256 => {
-                const bits = rsa.PublicKey.modulusBitsFromDer(key.key()) catch return .key_syntax_error;
-                if (bits < rsa.min_modulus_bits) return .key_too_small;
-                const vk = rsa.VerifyKey.fromDer(key.key()) catch return .key_syntax_error;
-                vk.verifyPkcs1v15Prehashed(Sha256, &digest, s.value) catch return .signature_mismatch;
-            },
-            .ed25519_sha256 => {
-                // RFC 8463 §3: PureEdDSA over the SHA-256 of the header data.
-                if (key.key().len != Ed25519.PublicKey.encoded_length) return .key_syntax_error;
-                if (s.value.len != Ed25519.Signature.encoded_length) return .signature_mismatch;
-                ct25519.verifyEd25519Strict(s.value[0..64].*, &digest, key.key()[0..32].*) catch return .signature_mismatch;
-            },
-        }
+        const checked = try checkDigest(a, lookup, .{
+            .algorithm = r.algorithm.?,
+            .domain = r.domain,
+            .selector = r.selector,
+            .identity_domain = if (v.format == .dkim) r.identity[std.mem.findScalarLast(u8, r.identity, '@').? + 1 ..] else null,
+            .body_hash_matches = std.mem.eql(u8, &body_hash, s.body_hash),
+        }, &digest, s.value, key_buf);
+        r.testing = checked.testing;
+        if (checked.reason != .none) return checked.reason;
 
         var from_listed: usize = 0;
         for (r.signed_headers) |n| {
             if (std.ascii.eqlIgnoreCase(n, "from")) from_listed += 1;
         }
-        if (v.from_fields > from_listed) return .from_unsigned_instance;
+        if (v.from_fields > from_listed and (v.format == .dkim or from_listed > 0)) return .from_unsigned_instance;
         if (r.unsigned_body_bytes > 0 and !v.options.allow_unsigned_body) return .body_partly_unsigned;
         return .none;
     }
 };
+
+/// Which key a signature names, for `checkDigest`.
+pub const KeyQuery = struct {
+    algorithm: Algorithm,
+    /// `d=` and `s=`; both have passed the name check.
+    domain: []const u8,
+    selector: []const u8,
+    /// The domain of `i=` where the format has one.
+    identity_domain: ?[]const u8 = null,
+    /// False is `body_hash_mismatch`, told after what is wrong with the key.
+    body_hash_matches: bool = true,
+};
+
+pub const Checked = struct {
+    reason: Reason,
+    /// The key record has `t=y`.
+    testing: bool = false,
+};
+
+/// §6.1.2 and the last step of §6.1.3: fetches the key and checks `signature` over `digest`, the
+/// SHA-256 of the header data. `key_buf` bounds the key record.
+pub fn checkDigest(a: Allocator, lookup: Lookup, q: KeyQuery, digest: *const [Sha256.digest_length]u8, signature: []const u8, key_buf: []u8) Allocator.Error!Checked {
+    const name = try a.print("{s}._domainkey.{s}", .{ q.selector, q.domain });
+    const text = switch (lookup.lookupFn(lookup.context, name, key_buf)) {
+        .record => |t| t,
+        .none => return .{ .reason = .no_key },
+        .temporary_failure => return .{ .reason = .key_unavailable },
+    };
+    if (text.len > key_buf.len) return .{ .reason = .key_syntax_error };
+    var key: record.KeyRecord = undefined;
+    record.KeyRecord.parse(&key, text) catch return .{ .reason = .key_syntax_error };
+    return .{ .reason = checkWithKey(&key, q, digest, signature), .testing = key.testing };
+}
+
+fn checkWithKey(key: *const record.KeyRecord, q: KeyQuery, digest: *const [Sha256.digest_length]u8, signature: []const u8) Reason {
+    if (!key.sha256_allowed) return .unacceptable_hash;
+    if (key.key().len == 0) return .key_revoked;
+    if (!key.email_allowed) return .unacceptable_service;
+    const wanted: record.KeyType = switch (q.algorithm) {
+        .rsa_sha256 => .rsa,
+        .ed25519_sha256 => .ed25519,
+    };
+    if (key.key_type != wanted) return .wrong_key_type;
+    if (key.no_subdomains) if (q.identity_domain) |domain| {
+        if (!std.ascii.eqlIgnoreCase(domain, q.domain)) return .subdomain_not_allowed;
+    };
+    if (!q.body_hash_matches) return .body_hash_mismatch;
+    switch (q.algorithm) {
+        .rsa_sha256 => {
+            const bits = rsa.PublicKey.modulusBitsFromDer(key.key()) catch return .key_syntax_error;
+            if (bits < rsa.min_modulus_bits) return .key_too_small;
+            const vk = rsa.VerifyKey.fromDer(key.key()) catch return .key_syntax_error;
+            vk.verifyPkcs1v15Prehashed(Sha256, digest, signature) catch return .signature_mismatch;
+        },
+        .ed25519_sha256 => {
+            // RFC 8463 §3: PureEdDSA over the SHA-256 of the header data.
+            if (key.key().len != Ed25519.PublicKey.encoded_length) return .key_syntax_error;
+            if (signature.len != Ed25519.Signature.encoded_length) return .signature_mismatch;
+            ct25519.verifyEd25519Strict(signature[0..64].*, digest, key.key()[0..32].*) catch return .signature_mismatch;
+        },
+    }
+    return .none;
+}
 
 fn canonicalizationName(s: []const u8) ?Canonicalization {
     if (std.ascii.eqlIgnoreCase(s, "simple")) return .simple;

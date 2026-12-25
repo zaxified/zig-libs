@@ -9,6 +9,7 @@ const tags = @import("tags.zig");
 const canon = @import("canon.zig");
 const header = @import("header.zig");
 const Algorithm = @import("verify.zig").Algorithm;
+const Format = @import("verify.zig").Format;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -69,10 +70,10 @@ pub const Signature = struct {
 
     pub const name = "DKIM-Signature";
 
-    /// What follows `DKIM-Signature:`, without the final CRLF: the value of a header that
+    /// What follows the colon, without the final CRLF: the value of a header that
     /// must be written unchanged (`smtp`'s `Header.verbatim`).
     pub fn value(s: Signature) []const u8 {
-        return s.field[name.len + 1 .. s.field.len - 2];
+        return s.field[std.mem.findScalar(u8, s.field, ':').? + 1 .. s.field.len - 2];
     }
 
     pub fn deinit(s: *Signature) void {
@@ -119,6 +120,9 @@ pub const Signer = struct {
     gpa: Allocator,
     /// The slices in it must stay valid until `finish`.
     options: SignOptions,
+    /// Set, with the instance (`i=`) of an `.arc_message`, before `finish`.
+    format: Format = .dkim,
+    instance: u32 = 1,
     head: header.Head = .{},
     body: canon.Body,
     hash: Sha256 = .init(.{}),
@@ -197,9 +201,12 @@ pub const Signer = struct {
         };
         var out: Folder = .{ .gpa = gpa };
         defer out.text.deinit(gpa);
-        try out.text.appendSlice(gpa, Signature.name ++ ":");
-        out.column = Signature.name.len + 1;
-        try out.word(&.{"v=1;"});
+        try out.put(&.{ s.format.fieldName(), ":" });
+        var digits: [20]u8 = undefined;
+        switch (s.format) {
+            .dkim => try out.word(&.{"v=1;"}),
+            .arc_message => try out.word(&.{ "i=", std.mem.print(&digits, "{d}", .{s.instance}) catch unreachable, ";" }),
+        }
         try out.word(&.{ "a=", algorithm.name(), ";" });
         try out.word(&.{ "c=", @tagName(o.header_canonicalization), "/", @tagName(o.body_canonicalization), ";" });
         try out.word(&.{ "d=", o.domain, ";" });
@@ -212,7 +219,6 @@ pub const Signer = struct {
             }
             try out.word(&.{ "i=", qp.items, ";" });
         }
-        var digits: [20]u8 = undefined;
         try out.word(&.{ "t=", std.mem.print(&digits, "{d}", .{now}) catch unreachable, ";" });
         if (expiration) |x| try out.word(&.{ "x=", std.mem.print(&digits, "{d}", .{x}) catch unreachable, ";" });
         for (names.items, 0..) |name, i| {
@@ -233,18 +239,8 @@ pub const Signer = struct {
         try canon.appendHeader(&data, gpa, o.header_canonicalization, out.text.items);
         const signed = data.items[0 .. data.items.len - 2];
 
-        var raw: [rsa.max_modulus_len]u8 = undefined;
-        const signature: []const u8 = switch (o.key) {
-            .rsa => |k| rsa.signPkcs1v15Blinded(k.secret, Sha256, k.blinding, signed, &raw) catch return error.SigningFailed,
-            .ed25519 => |pair| blk: {
-                // RFC 8463 §3: PureEdDSA over the SHA-256 of the data.
-                var digest: [Sha256.digest_length]u8 = undefined;
-                Sha256.hash(signed, &digest, .{});
-                const sig = ct25519.signEd25519(pair, &digest, null) catch return error.SigningFailed;
-                raw[0..Ed25519.Signature.encoded_length].* = sig.toBytes();
-                break :blk raw[0..Ed25519.Signature.encoded_length];
-            },
-        };
+        var raw: [max_signature_len]u8 = undefined;
+        const signature = try signData(o.key, signed, &raw);
 
         const encoded = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(signature.len));
         defer gpa.free(encoded);
@@ -281,8 +277,26 @@ pub const Signer = struct {
     }
 };
 
+/// Longest signature `signData` makes.
+pub const max_signature_len = rsa.max_modulus_len;
+
+/// The signature of `data`, the canonical header data, in `out`.
+pub fn signData(key: Key, data: []const u8, out: *[max_signature_len]u8) error{SigningFailed}![]const u8 {
+    switch (key) {
+        .rsa => |k| return rsa.signPkcs1v15Blinded(k.secret, Sha256, k.blinding, data, out) catch return error.SigningFailed,
+        .ed25519 => |pair| {
+            // RFC 8463 §3: PureEdDSA over the SHA-256 of the data.
+            var digest: [Sha256.digest_length]u8 = undefined;
+            Sha256.hash(data, &digest, .{});
+            const sig = ct25519.signEd25519(pair, &digest, null) catch return error.SigningFailed;
+            out[0..Ed25519.Signature.encoded_length].* = sig.toBytes();
+            return out[0..Ed25519.Signature.encoded_length];
+        },
+    }
+}
+
 /// Writes a header field in lines of at most 78 bytes, as far as the words allow.
-const Folder = struct {
+pub const Folder = struct {
     gpa: Allocator,
     text: std.ArrayList(u8) = .empty,
     column: usize = 0,
@@ -295,18 +309,18 @@ const Folder = struct {
         return n;
     }
 
-    fn fold(f: *Folder) Allocator.Error!void {
+    pub fn fold(f: *Folder) Allocator.Error!void {
         try f.text.appendSlice(f.gpa, "\r\n ");
         f.column = 1;
     }
 
-    fn put(f: *Folder, parts: []const []const u8) Allocator.Error!void {
+    pub fn put(f: *Folder, parts: []const []const u8) Allocator.Error!void {
         for (parts) |p| try f.text.appendSlice(f.gpa, p);
         f.column += length(parts);
     }
 
     /// Parts that stay together, after a space or on a new line.
-    fn word(f: *Folder, parts: []const []const u8) Allocator.Error!void {
+    pub fn word(f: *Folder, parts: []const []const u8) Allocator.Error!void {
         if (f.column + 1 + length(parts) > width) {
             try f.fold();
         } else {
@@ -316,13 +330,13 @@ const Folder = struct {
     }
 
     /// Parts that follow the last ones without a space, unless the line is full.
-    fn glue(f: *Folder, parts: []const []const u8) Allocator.Error!void {
+    pub fn glue(f: *Folder, parts: []const []const u8) Allocator.Error!void {
         if (f.column + length(parts) > width) try f.fold();
         try f.put(parts);
     }
 
     /// Text that may be cut anywhere (base64).
-    fn fill(f: *Folder, text: []const u8) Allocator.Error!void {
+    pub fn fill(f: *Folder, text: []const u8) Allocator.Error!void {
         var rest = text;
         while (rest.len > 0) {
             if (f.column >= width) try f.fold();

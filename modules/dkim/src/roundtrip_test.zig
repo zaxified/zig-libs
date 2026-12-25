@@ -528,3 +528,123 @@ test "allocation failures leave nothing behind" {
     };
     try testing.checkAllAllocationFailures(gpa, Run.run, .{ msg, record, &pair });
 }
+
+/// `message` with a field of `format` above it, signed by the Ed25519 key.
+fn signedAs(format: dkim.Format, instance: u32, options: dkim.SignOptions) ![]u8 {
+    var s: dkim.Signer = try .init(gpa, options);
+    defer s.deinit();
+    s.format = format;
+    s.instance = instance;
+    try s.update(message);
+    var sig = try s.finish(now);
+    defer sig.deinit();
+    return std.mem.concat(gpa, u8, &.{ sig.field, message });
+}
+
+fn checkedAs(format: dkim.Format, msg: []const u8, record: []const u8) !dkim.Verification {
+    var zone: Zone = .{ .record = record };
+    var v: dkim.Verifier = .init(gpa, .{});
+    defer v.deinit();
+    v.format = format;
+    try v.update(msg);
+    return v.finish(zone.lookup(), now);
+}
+
+test "a signature of one format is none for the other" {
+    const pair = try edPair();
+    var buf: [128]u8 = undefined;
+    const record = try edRecord(&buf, "");
+    for ([_]dkim.Format{ .dkim, .arc_message }, [_]dkim.Format{ .arc_message, .dkim }) |format, other| {
+        const msg = try signedAs(format, 7, edOptions(&pair));
+        defer gpa.free(msg);
+        try testing.expect(std.mem.startsWith(u8, msg, format.fieldName()));
+        const rest = msg[format.fieldName().len + 1 ..];
+        const names = switch (format) {
+            .dkim => [_][]const u8{ "DKIM-Signature:", "dkim-signature:", "DKIM-SIGNATURE \t:", "DKIM-Signature:\r\n " },
+            .arc_message => [_][]const u8{ "ARC-Message-Signature:", "arc-message-signature:", "ARC-MESSAGE-SIGNATURE \t:", "ARC-Message-Signature:\r\n " },
+        };
+        for (names) |name| {
+            const written = try std.mem.concat(gpa, u8, &.{ name, rest });
+            defer gpa.free(written);
+            var own = try checkedAs(format, written, record);
+            defer own.deinit();
+            try testing.expectEqual(@as(usize, 1), own.results.len);
+            try testing.expectEqual(dkim.Reason.none, own.results[0].reason);
+            var foreign = try checkedAs(other, written, record);
+            defer foreign.deinit();
+            try testing.expectEqual(@as(usize, 0), foreign.results.len);
+            // and under the other name it is refused
+            const renamed = try std.mem.concat(gpa, u8, &.{ other.fieldName(), ":", rest });
+            defer gpa.free(renamed);
+            var taken = try checkedAs(other, renamed, record);
+            defer taken.deinit();
+            for (taken.results) |r| try testing.expect(r.status != .pass);
+        }
+    }
+}
+
+test "ARC-Message-Signature: what is checked, what is not" {
+    const pair = try edPair();
+    var buf: [128]u8 = undefined;
+    const record = try edRecord(&buf, " t=s:y;");
+    const first = try signedAs(.arc_message, 1, edOptions(&pair));
+    defer gpa.free(first);
+    const second = try signedAs(.arc_message, 2, edOptions(&pair));
+    defer gpa.free(second);
+    // of two, the one with the higher instance, wherever it stands
+    const field = second[0 .. second.len - message.len];
+    for ([_][]const u8{ field, "" }, [_][]const u8{ "", field }, [_]usize{ 0, 1 }) |above, below, index| {
+        const one = first[0 .. first.len - message.len];
+        const both = try std.mem.concat(gpa, u8, &.{ above, one, below, message });
+        defer gpa.free(both);
+        var v = try checkedAs(.arc_message, both, record);
+        defer v.deinit();
+        try testing.expectEqual(@as(usize, 1), v.results.len);
+        try testing.expectEqual(index, v.results[0].header_index);
+        try testing.expectEqual(dkim.Reason.none, v.results[0].reason);
+        try testing.expectEqualStrings("", v.results[0].identity);
+        try testing.expect(v.results[0].testing);
+    }
+    // hand-written fields: refused before any key is asked for
+    const good = "i=1; a=ed25519-sha256; d=example.com; s=sel; h=from; bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=; b=AAAA";
+    for ([_]struct { from: []const u8, to: []const u8, want: ?dkim.Reason }{
+        .{ .from = "h=from", .to = "h=from:ARC-Seal", .want = .syntax_error },
+        .{ .from = "h=from", .to = "h=from:a b", .want = .syntax_error },
+        .{ .from = "h=from; ", .to = "", .want = .missing_tag },
+        // no tag list, no instance: not taken at all
+        .{ .from = "b=AAAA", .to = "b=AAAA; b=AAAA", .want = null },
+        .{ .from = "i=1", .to = "i=0", .want = null },
+        .{ .from = "i=1; ", .to = "", .want = null },
+        .{ .from = "b=AAAA", .to = "b=AAAA; x=1", .want = .expired },
+        .{ .from = "b=AAAA", .to = "b=AAAA; t=", .want = .syntax_error },
+        .{ .from = "b=AAAA", .to = "b=AAAA; l=99999", .want = .body_length_exceeds_body },
+        .{ .from = "b=AAAA", .to = "b=AAAA; q=x", .want = .unsupported_query_method },
+        // not refused for these: the body hash is what is wrong
+        .{ .from = "h=from", .to = "h=", .want = .body_hash_mismatch },
+        .{ .from = "h=from", .to = "h=from::to", .want = .body_hash_mismatch },
+        .{ .from = "i=1;", .to = "i=1; v=9;", .want = .body_hash_mismatch },
+    }) |c| {
+        const value = try std.mem.replaceOwned(u8, gpa, good, c.from, c.to);
+        defer gpa.free(value);
+        const msg = try std.mem.concat(gpa, u8, &.{ "ARC-Message-Signature: ", value, "\r\n", message });
+        defer gpa.free(msg);
+        var v = try checkedAs(.arc_message, msg, record);
+        defer v.deinit();
+        errdefer std.debug.print("{s}\n", .{value});
+        try testing.expectEqual(c.want, if (v.results.len > 0) v.results[0].reason else null);
+    }
+    // a From field added above a signed one
+    const added = try std.mem.concat(gpa, u8, &.{ "From: x@evil.test\r\n", first });
+    defer gpa.free(added);
+    var options = edOptions(&pair);
+    options.oversign = &.{};
+    const single = try signedAs(.arc_message, 1, options);
+    defer gpa.free(single);
+    const forged = try std.mem.concat(gpa, u8, &.{ "From: x@evil.test\r\n", single });
+    defer gpa.free(forged);
+    for ([_][]const u8{ added, forged }, [_]dkim.Reason{ .signature_mismatch, .from_unsigned_instance }) |msg, want| {
+        var v = try checkedAs(.arc_message, msg, record);
+        defer v.deinit();
+        try testing.expectEqual(want, v.results[0].reason);
+    }
+}

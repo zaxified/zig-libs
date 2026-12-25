@@ -57,6 +57,29 @@ The signature format of RFC 6376, both directions. Sans-I/O: no DNS (`Lookup`), 
 - `sign.zig`: the same pieces; the header data is built whole and given to `rsa`
   (`signPkcs1v15Blinded`) or hashed and given to `ct25519` (RFC 8463 §3).
 
+### The seam for ARC
+
+RFC 8617 builds two header fields on the same construction. For the `mailauth` module this one
+publishes: `Verifier.format` and `Signer.format` (`.dkim` unless set), `checkDigest` (key record and
+signature over a digest), `signData`, and `parts` (tag lists, canonicalization, the header section,
+the folding writer). A verifier or a signer of one format never sees a field of the other.
+
+| Check | `.dkim` | `.arc_message` |
+|---|---|---|
+| `a=` `b=` `bh=` `d=` `h=` `s=` present; the values of `a=`, `c=`, `q=` | on | on |
+| no `c=` means `simple/simple` (RFC 6376 §3.5) | on | on; the suite's `ams_fields_c_na` follows an older draft and fails |
+| `v=1` | on | off: "if seen, a version tag MUST be ignored" (RFC 8617 §4.1.2) |
+| tag list, repeated tag | on | such a field has no instance and is passed over; the chain then fails in `mailauth` |
+| `i=` is an identity in `d=` | on | off: it is the instance, 1 or more; only the highest is checked |
+| `h=` names `From`, no empty name in it | on | off: the ARC test suite passes `h=` and `h=from:to::date` |
+| `h=` must not name `ARC-Seal` | off | on (§4.1.2; `ARC-Authentication-Results` and `ARC-Message-Signature` in `h=` pass, as in the test suite) |
+| more `From` fields than signed | on | on when `h=` names `From` |
+| `l=`, `t=`, `x=`, body hash, signature | on | on |
+| key record: `h=`, `s=`, `k=`, size, revoked | on | on |
+| key record `t=s` (no subdomains in `i=`) | on | off: there is no identity |
+
+A signer demands `From` in both formats.
+
 ## Limits and refusals
 
 Header section 256 KiB and 1000 fields, 8 signatures evaluated (the rest counted), 512 names in

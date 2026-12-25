@@ -56,6 +56,22 @@ pub const Key = sign_impl.Key;
 pub const InitError = sign_impl.InitError;
 pub const FinishError = sign_impl.FinishError;
 /// A header section that cannot be read: an error of the call, not a verdict.
+pub const Format = verify_impl.Format;
+pub const KeyQuery = verify_impl.KeyQuery;
+pub const Checked = verify_impl.Checked;
+pub const checkDigest = verify_impl.checkDigest;
+pub const signData = sign_impl.signData;
+pub const max_signature_len = sign_impl.max_signature_len;
+
+/// For modules of this repository that write formats of the same construction; may change between
+/// releases.
+pub const parts = struct {
+    pub const tags = @import("tags.zig");
+    pub const canon = @import("canon.zig");
+    pub const header = @import("header.zig");
+    pub const Folder = sign_impl.Folder;
+};
+
 pub const MessageError = @import("header.zig").Error;
 pub const default_signed_headers = sign_impl.default_signed_headers;
 pub const max_signed_headers = sign_impl.max_signed_headers;
