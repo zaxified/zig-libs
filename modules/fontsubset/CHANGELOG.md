@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **SECURITY, fix** (`subset`, in the releases since tag `2026-12-23`): a font of
+  a few hundred KiB could cost minutes of CPU or gigabytes of memory, as many small records may
+  name one large one and the walk of it was not counted. Variation store: the region indices of all
+  `VarData` are bounded before they are walked, and the deltas of device tables and `MVAR` come from
+  a budget. Layout tables: extension lookups, contextual rules and rule sets, lookup records, mark
+  classes, language systems, repeated features and pixel-size device tables are counted too. All of
+  these are `error.Malformed` past the budget. `gvar`/`cvar` tuples pay for axes past 64. `Kerning`
+  (not released) also refuses lookups times regions of one delta above `max_pair_regions` (16 384).
 - **2026-12-25** — **SECURITY, fix:** where `usize` has 32 bits (`linux32`, `wasm32`), products of counts read from the font overflowed: a panic in safe builds on a hostile font, in pair positioning by class and ligature attachment (`subset`), the variation store, and `Kerning.init`. They are `error.Malformed` now.
 - **2026-12-25** — Fix (`Kerning`, not released before): a lookup without subtables was not counted and still walked, so 30000 of them made each glyph cost 30000 passes. They are dropped; reading long lookups is charged to the work budget; a variable font whose deltas read more than `max_var_regions` (1024) regions is `Malformed`.
 - **2026-12-25** — New: `Kerning`, pair kerning of a run of glyphs from the `GPOS` `kern` feature (pair formats 1 and 2, extension lookups, lookup flags, variable-font instances), else the old `kern` table; checked against HarfBuzz. Additive: nothing else changes.

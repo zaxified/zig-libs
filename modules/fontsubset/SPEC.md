@@ -93,6 +93,10 @@ font's glyph ids in text order.
   (types 7, 8) positioning under `kern`, Apple's `kern` version 1.0, the `kerx` table, pixel-size
   device tables. HarfBuzz also splits an old-table value between the two glyphs; here it is all on
   the first, the pair's distance is the same.
+- **Hostile input, shared records:** whatever many records may name is counted each time it is
+  walked: `VarData` region indices (at most the store's bytes over two plus 65 536, summed before
+  the walk), extension subtables, rules and rule sets, lookup records, lookup lists compared,
+  device tables copied, variation deltas (`delta_budget_steps`, 2^28 factors).
 - **Hostile input:** every offset and count checked, products of counts too (they pass 32 bits);
   at most `max_subtables` (1024) pair subtables and `kern` subtables, more is `Malformed`. A lookup
   without subtables is dropped, so there are at most 1024 lookups: a glyph costs at most 1024 lookup

@@ -167,6 +167,8 @@ const Crafted = struct {
     kind: u16 = 2,
     /// Instead: one format 2 subtable of 0xFFFF x 0xFFFF classes.
     huge_classes: bool = false,
+    /// Not 0: a variable font, its GDEF store one item of this many regions.
+    regions: u16 = 0,
 };
 
 fn be(out: *std.ArrayList(u8), values: []const u16) !void {
@@ -198,14 +200,30 @@ fn crafted(c: Crafted) ![]u8 {
         try be(&t, &.{ 1, 0 }); // coverage: empty
     }
 
-    const data = dataOf("fixture_kern.ttf");
-    const out = try std.mem.concat(gpa, u8, &.{ data, t.items });
+    const data = dataOf(if (c.regions == 0) "fixture_kern.ttf" else "fixture_layout_var.ttf");
+    var gdef: std.ArrayList(u8) = .empty;
+    defer gdef.deinit(gpa);
+    if (c.regions != 0) {
+        const font = try root.Font.parse(data, 0);
+        const axes = font.variation.?.axis_count;
+        try be(&gdef, &.{ 1, 3, 0, 0, 0, 0, 0, 0, 18 }); // the store at 18
+        try be(&gdef, &.{ 1, 0, 12, 1, 0, 16 + axes * 6, axes, 1 });
+        for (0..axes) |_| try be(&gdef, &.{ 0, 0, 0 });
+        try be(&gdef, &.{ 0, 0, c.regions });
+        for (0..c.regions) |_| try be(&gdef, &.{0});
+    }
+    const out = try std.mem.concat(gpa, u8, &.{ data, t.items, gdef.items });
     const tables = std.mem.readInt(u16, out[4..6], .big);
     for (0..tables) |i| {
         const rec = out[12 + i * 16 ..][0..16];
-        if (!std.mem.eql(u8, rec[0..4], "GPOS")) continue;
-        std.mem.writeInt(u32, rec[8..12], @intCast(data.len), .big);
-        std.mem.writeInt(u32, rec[12..16], @intCast(t.items.len), .big);
+        const at, const len = if (std.mem.eql(u8, rec[0..4], "GPOS"))
+            .{ data.len, t.items.len }
+        else if (c.regions != 0 and std.mem.eql(u8, rec[0..4], "GDEF"))
+            .{ data.len + t.items.len, gdef.items.len }
+        else
+            continue;
+        std.mem.writeInt(u32, rec[8..12], @intCast(at), .big);
+        std.mem.writeInt(u32, rec[12..16], @intCast(len), .big);
     }
     return out;
 }
@@ -237,6 +255,26 @@ test "what a run costs is bounded however the lookups are laid out" {
         try kerning.adjust(&glyphs, &out);
         try testing.expect(kern.test_steps <= glyphs.len * 2 * kern.max_subtables);
         if (c.font.subtables == 0) try testing.expectEqual(@as(usize, 0), kern.test_steps);
+    }
+}
+
+test "lookups times the regions of one delta is bounded" {
+    const Case = struct { font: Crafted, refused: bool };
+    for ([_]Case{
+        .{ .font = .{ .lookups = 16, .subtables = 1, .regions = 1024 }, .refused = false },
+        .{ .font = .{ .lookups = 17, .subtables = 1, .regions = 1024 }, .refused = true },
+        .{ .font = .{ .lookups = 1, .subtables = 1, .regions = 1025 }, .refused = true },
+    }) |c| {
+        const data = try crafted(c.font);
+        defer testing.allocator.free(data);
+        const font = try root.Font.parse(data, 0);
+        const got = root.Kerning.init(testing.allocator, &font, .{});
+        if (c.refused) {
+            try testing.expectError(error.Malformed, got);
+        } else {
+            var kerning = try got;
+            defer kerning.deinit();
+        }
     }
 }
 

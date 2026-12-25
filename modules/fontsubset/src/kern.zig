@@ -33,6 +33,9 @@ pub const max_subtables = 1024;
 /// Regions one variation delta of a kerning value may read; more is
 /// `Malformed`. Real fonts have some tens.
 pub const max_var_regions = 1024;
+/// Lookups times the regions of the largest item: what one pair of glyphs may
+/// cost in variation deltas (each lookup applies one pair). More is `Malformed`.
+pub const max_pair_regions = 1 << 14;
 
 /// Glyphs read and subtables tried by this thread's walks. Counted by test
 /// builds only.
@@ -166,7 +169,7 @@ pub const Kerning = struct {
             if (minor >= 2) mark_sets = try link(d, 12);
             if (k.variable) {
                 k.store = try layout.gdefStore(d, k.location.coords.len);
-                if (k.store) |*s| if (try s.maxRegionIndices() > max_var_regions) return error.Malformed;
+                if (k.store) |s| if (s.most_region_indices > max_var_regions) return error.Malformed;
             }
         }
 
@@ -174,10 +177,7 @@ pub const Kerning = struct {
         var held: usize = 0;
         var it = wanted.iterator(.{});
         while (it.next()) |li| {
-            const src = try layout.Lookup.read(header.list.?, li, false);
-            // Reading an extension lookup reads all its subtables, of any
-            // type, and many lookups may name one long list.
-            try cx.step(src.count);
+            const src = try layout.Lookup.read(&cx, header.list.?, li, false);
             // A lookup without subtables adjusts nothing and `held` would
             // not count it, yet every run would be walked for it.
             if (src.count == 0) continue;
@@ -199,6 +199,7 @@ pub const Kerning = struct {
             l.subtables = subtables;
             try lookups.append(arena, l);
         }
+        if (k.store) |s| if (lookups.items.len * @as(usize, s.most_region_indices) > max_pair_regions) return error.Malformed;
         k.lookups = lookups.items;
         return true;
     }
