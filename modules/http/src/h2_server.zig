@@ -735,6 +735,10 @@ const Session = struct {
     /// DATA of the task that leaves the gate next, behind `wire`: it sends
     /// that itself, so its slices outlive the send.
     lent: h2.LentData = .{},
+    /// Octets of `wire` that are the owner's own, and how many it had, by
+    /// anybody, when the gate was last let go.
+    owner_staged: usize = 0,
+    counted: usize = 0,
     /// Batches taken from `wire`, and those of them that are sent.
     taken: u64 = 0,
     sent: u64 = 0,
@@ -1059,8 +1063,9 @@ const Session = struct {
     const lent_data_max = 64 * 1024;
 
     /// Own frames of the connection's task that may wait for a sender (acks,
-    /// credit, resets): beyond that it waits for it too. A peer gets there that
-    /// asks and asks and reads nothing.
+    /// credit, resets; `owner_staged`): beyond that it waits for it too. A peer
+    /// gets there that asks and asks and reads nothing. What handlers staged does
+    /// not count: each of them waits for its own.
     const owner_backlog_max = 64 * 1024;
 
     fn stillWrites(s: *Session) Writer.Error!void {
@@ -1072,6 +1077,7 @@ const Session = struct {
         const s: *Session = @alignCast(@fieldParentPtr("gate", g));
         const owes = s.owes;
         s.owes = false;
+        s.counted = s.wire.items.len;
         const busy = s.sending or s.waiting != 0;
         if (s.broken or (s.wire.items.len == 0 and s.lent.len == 0) or (busy and !owes)) {
             // Whoever sends or waits looks at `wire` again (`awaitStaged`).
@@ -1092,8 +1098,10 @@ const Session = struct {
     fn unlockOwner(s: *Session) void {
         if (!s.gate.threaded) return;
         s.owes = false;
+        s.owner_staged += s.wire.items.len -| s.counted;
+        s.counted = s.wire.items.len;
         const busy = s.sending or s.waiting != 0;
-        if (!s.broken and s.wire.items.len > @as(usize, if (busy) owner_backlog_max else 0)) s.awaitStaged();
+        if (!s.broken and (if (busy) s.owner_staged > owner_backlog_max else s.wire.items.len != 0)) s.awaitStaged();
         s.gate.release();
     }
 
@@ -1128,6 +1136,8 @@ const Session = struct {
         s.lent.len = 0;
         s.sending = true;
         s.taken += 1;
+        s.owner_staged = 0;
+        s.counted = 0;
         std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare);
         s.gate.release();
         const sent = s.writeBatch(&lent);
@@ -10203,5 +10213,78 @@ test "beside a send: tasks that stage and leave in any order leave nothing behin
         try testing.expectEqual(@as(usize, 0), c.s.wire.items.len);
         try testing.expect(c.right);
         for (c.next) |got| try testing.expectEqual(@as(u32, SendCrowd.each), got);
+    }
+}
+
+/// While a write is under way, handlers and then the owner stage frames and
+/// leave, `rounds` times.
+const SendDebt = struct {
+    s: Session,
+    out: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    handlers: usize,
+    owner: usize,
+    rounds: usize,
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    /// The owner stood still for the write.
+    waited: bool = false,
+    octets: usize = 0,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const d: *SendDebt = @alignCast(@fieldParentPtr("out", w));
+        const n = Writer.countSplat(data, splat);
+        d.octets += n;
+        if (d.thread != null) return n;
+        d.thread = std.Thread.spawn(.{}, run, .{d}) catch return error.WriteFailed;
+        // The write lasts until the owner is through or waits for it.
+        while (!d.done.load(.acquire) and !d.waited) {
+            d.s.gate.lock();
+            d.waited = d.s.waiting != 0;
+            d.s.gate.release();
+            std.Thread.yield() catch {};
+        }
+        return n;
+    }
+
+    fn run(d: *SendDebt) void {
+        for (0..d.rounds) |_| {
+            d.s.gate.lock();
+            d.s.wire.appendNTimes(testing.allocator, 'h', d.handlers) catch unreachable;
+            d.s.gate.unlock();
+            d.s.gate.lock();
+            d.s.wire.appendNTimes(testing.allocator, 'o', d.owner) catch unreachable;
+            d.s.unlockOwner();
+        }
+        d.done.store(true, .release);
+    }
+};
+
+test "beside a send: the owner waits for its own debt, not for what handlers staged" {
+    const kib = 1024;
+    for ([_]struct { handlers: usize, owner: usize, rounds: usize, waits: bool }{
+        .{ .handlers = 0, .owner = 17, .rounds = 6, .waits = false },
+        .{ .handlers = 16 * kib, .owner = 17, .rounds = 12, .waits = false },
+        .{ .handlers = 80 * kib, .owner = 0, .rounds = 1, .waits = false },
+        // Exactly what it may owe, and an octet more in the last section.
+        .{ .handlers = 16 * kib, .owner = 16 * kib, .rounds = 4, .waits = false },
+        .{ .handlers = 0, .owner = 16 * kib + 1, .rounds = 4, .waits = true },
+        .{ .handlers = 16 * kib, .owner = 16 * kib + 1, .rounds = 4, .waits = true },
+    }) |c| {
+        errdefer std.debug.print("{any}\n", .{c});
+        var in: Reader = .failing;
+        const opts: Options = .{ .handler = undefined };
+        var d: SendDebt = .{ .s = undefined, .handlers = c.handlers, .owner = c.owner, .rounds = c.rounds };
+        d.s = .{ .gpa = testing.allocator, .opts = opts, .in = &in, .out = &d.out, .gate = .init(null), .conn = .init(testing.allocator, .server, connOptions(opts)) };
+        defer d.s.deinit();
+        d.s.gate.threaded = true;
+        d.s.gate.leave = Session.leaveHandler;
+        d.s.gate.lock();
+        try d.s.wire.append(testing.allocator, 'f');
+        d.s.owes = true;
+        d.s.gate.unlock();
+        d.thread.?.join();
+        try testing.expectEqual(c.waits, d.waited);
+        try testing.expectEqual(@as(usize, 0), d.s.wire.items.len);
+        try testing.expectEqual(1 + c.rounds * (c.handlers + c.owner), d.octets);
     }
 }

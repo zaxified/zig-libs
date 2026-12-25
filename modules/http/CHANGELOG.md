@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (server, HTTP/2 with an `h2_dispatcher`):** the connection's task stopped reading when more than 64 KiB waited for a sender, counting what handlers had staged too, so with a few large responses under way a client that writes before it reads stood still until `write_timeout_ms`. It counts its own frames now, as documented. New since the last release.
 - **2026-12-25** — **Fix (`ProxyHandler`, WebSocket to an `.h2c`/`.h2` backend):** what the backend says after the client ended its side in order still arrives; the stream was reset at once. The backend has `Config.h2_tunnel_grace_ms` (new, 5 s) to end its own side. ADDED for it: `h2_upstream.Pool.setDeadline`. New since the last release.
 - **2026-12-25** — **Fix (server, HTTP/2 with `Options.tls` and an `h2_dispatcher`):** after a TLS flush that found no memory an alert or a KeyUpdate answer of the reading task was queued and not sent. New since the last release.
 - **2026-12-25** — **BUG FIX (data loss, `ProxyHandler`): the body of a request streamed over HTTP/2 without a `content-length` reaches the backend**, since release 2026-08-14 (over HTTP/3 since there is one). Behind `h2_stream_request` the proxy took such a request, legal there and usual for gRPC and streamed uploads, for one without a body: the backend had an empty POST, the client a 200. It goes on chunked, or as DATA. A GET, HEAD, OPTIONS, TRACE or DELETE that leaves open whether a body follows is forwarded once that is known.
