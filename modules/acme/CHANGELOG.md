@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX:** `DirStorage` in a canceled task answered `StorageFailed` for every operation and lost the request, and `unlock` left the lock held until its lease ran out. Its operations now run with cancelation blocked; only the wait for the directory guard is cancelable, and there the request stays pending beside the `StorageFailed`.
 - **2026-12-25** — **NEW: forced renewal.** `Manager.renewAt(name, not_before)` renews the certificate covering `name` now (`null`) or from a given time, whatever the schedule and ARI say (certmagic `RenewManagedCertificate` / `RenewAt`): the stored certificate being replaced is not adopted back, a failure retries with back-off. Held in memory only.
 - **2026-12-25** — **NEW: stateless HTTP-01 responder.** `Responder.initStateless(gpa, jws.thumbprintBase64(account_public_key))` answers every well-formed token with `token.thumbprint`, for a server that does not run the orders (lego's stateless mode). `set` entries still come first; `Responder.init` behaves as before.
 - **2026-12-25** — **BEHAVIOURAL:** `chain_pem` (`downloadChain`, `obtain`, `obtainWithCsr`, and what the `Manager` stores) holds only the `CERTIFICATE` blocks of the CA's answer, each as written with its line ending; other PEM blocks, text and blank lines between them are dropped (was the response body verbatim).

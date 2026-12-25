@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX:** a cancel arriving inside `delete` or `eraseKind` could leave the `.expiry` sidecar (the next plain `putBytes` of the key then read as expired), and inside `putWithTTL` could leave the new deadline on the old record; a listing could drop an entry. Those steps now run to the end and the request stays pending.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 whole-module mutation run, with an `std.Io` wrapper that counts fsyncs per durability level and injects cross-device renames, ENOSPC, a crash at the n-th rename and vanished entries.
 - **2026-11-21** — **NEW (additive API):** `Store.iterateTyped`, `iterateTypedPrefix` and `TypedIterator(T)`: `listTyped` one record at a time (`next(arena)` returns the key and the parsed value; unparseable records are counted in `skipped`), so a kind of any size is walked with a per-record arena. `listTyped` now runs on it (same results).
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** `Clock.wall_clock` (duplicate-code pass) now reads `clock.realtimeNs()`, which saturates at the `i64` range exactly as the private `nsSinceEpoch` did; that helper and its test are removed (saturation is tested in `clock`). New dependency: `clock` (was std only).

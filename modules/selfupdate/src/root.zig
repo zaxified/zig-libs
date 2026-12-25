@@ -357,6 +357,10 @@ pub const Updater = struct {
                 s.pending = null;
                 // (kept first: a version marked bad and still running is
                 // better than one brought back and installed again)
+                // From the mark to the rollback a cancel waits: once marked,
+                // no later start brings the old file back.
+                const protection = u.io.swapCancelProtection(.blocked);
+                defer _ = u.io.swapCancelProtection(protection);
                 u.store(a, &s) catch |e| switch (e) {
                     error.StateNotKept => return .run,
                     else => |x| return x,
@@ -377,7 +381,7 @@ pub const Updater = struct {
             s = try u.load(a);
         }
         s.ready = null;
-        u.place.deleteFile(u.io, try u.beside(a, "new")) catch {};
+        u.place.deleteFile(u.io, try u.beside(a, "new")) catch |e| if (e == error.Canceled) return error.Canceled;
         u.store(a, &s) catch |e| if (e != error.StateNotKept) return @errorCast(e);
         return .run;
     }

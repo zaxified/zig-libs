@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **FIX:** a cancel arriving while `begin` brought the previous version back was swallowed, and the bad version, already marked and no longer pending, stayed for good. The rollback now completes and the request stays pending.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the file operations inside the swap are private to their file.
 - **2026-12-23** — **Fix:** a FIFO among the source files is `Unreachable` instead of blocking; a version whose manifest lied is marked bad even when the store after the swap failed; the downloaded part is renamed under its lock; state and swap renames are synced to the directory; a cancellation during `install` or `confirm` stays pending instead of being swallowed.
 - **2026-12-22** — **BEHAVIOURAL (fix):** a version whose pre-release identifier begins with more digits than a `usize`

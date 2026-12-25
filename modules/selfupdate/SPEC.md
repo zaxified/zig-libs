@@ -195,6 +195,10 @@ Windows refuses. Not anchored: Windows itself (compiled, never run), a real web 
 
 **Anchor grade:** class B · oracle EXTERNAL
 
+## Cancelation
+
+In `begin`, from marking a version bad to bringing the previous file back a cancel waits, as during `install`'s swap.
+
 ## Verification
 
 - `src/fuzz_test.zig` (`SELFUPDATE_FUZZ=<runs>`): a manifest from drawn parts, signed inside the harness with a fresh key; the

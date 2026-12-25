@@ -2327,3 +2327,46 @@ test "commit: a model that parse reads differently is WouldNotReload and nothing
     try t.expectError(error.WouldNotReload, st.commit(t.allocator, "odd", &pkg));
     try t.expectError(error.FileNotFound, fx.conf.statFile(t.io, "odd", .{}));
 }
+
+/// Runs `body(args)` in a task whose cancel request is pending, and checks that
+/// it is still pending when `body` returns.
+fn inCanceledTask(comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            tio.recancel();
+            try @call(.auto, body, a);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{args});
+    try task.cancel(std.testing.io);
+}
+
+fn canceledCommit(st: uci.Store) !void {
+    try st.commitStaged(t.allocator, "net", null);
+    try t.expect(!try st.hasStaged(t.allocator, "net"));
+    var p = try st.load(t.allocator, "net", null);
+    defer p.deinit(t.allocator);
+    try t.expectEqualStrings("dhcp", p.section("iface", "lan").?.get("proto").?);
+}
+
+fn canceledWhileWaiting(st: uci.Store) !void {
+    try t.expectError(error.LockFailed, st.commitStaged(t.allocator, "net", null));
+}
+
+test "commit: a pending cancel applies the delta once and ends only the wait for the lock" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.put(fx.conf, "net", base_conf);
+    try fx.put(fx.save, "net", "net.lan.proto='dhcp'\n");
+    var st = fx.store();
+    st.options.lock_timeout_ms = 200;
+    {
+        const holder = try fx.conf.openFile(t.io, "net", .{ .lock = .exclusive });
+        defer holder.close(t.io);
+        try inCanceledTask(canceledWhileWaiting, .{st});
+    }
+    try inCanceledTask(canceledCommit, .{st});
+}

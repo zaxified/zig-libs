@@ -184,6 +184,8 @@ pub const DirStorage = struct {
 
     fn dirLoad(ptr: *anyopaque, gpa: Allocator, key: []const u8) Error![]u8 {
         const d = of(ptr);
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         // `readFileAlloc` refuses a file of `limit` bytes or more (checked on 0.17),
         // so +1 makes `max_value_len` -- the largest value `store` accepts -- loadable.
         return d.dir.readFileAlloc(d.io, key, gpa, .limited(max_value_len + 1)) catch |err| switch (err) {
@@ -206,6 +208,8 @@ pub const DirStorage = struct {
 
     fn dirStore(ptr: *anyopaque, key: []const u8, value: []const u8) Error!void {
         const d = of(ptr);
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         try d.makeParents(key);
         var atomic = d.dir.createFileAtomic(d.io, key, .{
             .permissions = file_permissions,
@@ -236,6 +240,8 @@ pub const DirStorage = struct {
 
     fn dirDelete(ptr: *anyopaque, key: []const u8) Error!void {
         const d = of(ptr);
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         d.dir.deleteFile(d.io, key) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return error.StorageFailed,
@@ -252,6 +258,8 @@ pub const DirStorage = struct {
     /// Write `value` to `path` whole, fsynced, linked in only if `path` is
     /// absent; false when it exists.
     fn createExclusive(d: *DirStorage, path: []const u8, value: []const u8) Error!bool {
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         try d.makeParents(path);
         var atomic = d.dir.createFileAtomic(d.io, path, .{ .permissions = file_permissions }) catch
             return error.StorageFailed;
@@ -276,13 +284,23 @@ pub const DirStorage = struct {
     /// process or thread holds it); null where the file system has no
     /// `flock`. Close it to release.
     fn guard(d: *DirStorage) Error!?std.Io.File {
-        try d.makeParents(guard_path);
+        {
+            const protection = d.io.swapCancelProtection(.blocked);
+            defer _ = d.io.swapCancelProtection(protection);
+            try d.makeParents(guard_path);
+        }
         return d.dir.createFile(d.io, guard_path, .{
             .truncate = false,
             .lock = .exclusive,
             .permissions = file_permissions,
         }) catch |err| switch (err) {
             error.FileLocksUnsupported => null,
+            // The wait for another node's lock stays cancelable. `Error` has no
+            // name for it, so the request stays pending for the caller.
+            error.Canceled => {
+                d.io.recancel();
+                return error.StorageFailed;
+            },
             else => error.StorageFailed,
         };
     }
@@ -295,6 +313,8 @@ pub const DirStorage = struct {
         const text = std.mem.print(&buf, "{s}\n{d}\n", .{ owner, now +| lease_s }) catch unreachable; // owner <= 64
         const g = try d.guard();
         defer if (g) |f| f.close(d.io);
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         var read_buf: [96]u8 = undefined;
         const held = d.readLock(path, &read_buf) catch |err| switch (err) {
             // Free. Created by an exclusive link, so even unguarded only one
@@ -335,6 +355,8 @@ pub const DirStorage = struct {
 
     fn dirUnlock(ptr: *anyopaque, name: []const u8, owner: []const u8) void {
         const d = of(ptr);
+        const protection = d.io.swapCancelProtection(.blocked);
+        defer _ = d.io.swapCancelProtection(protection);
         var path_buf: [max_lock_path]u8 = undefined;
         const path = lockPath(&path_buf, name);
         const g = d.guard() catch return;
@@ -787,4 +809,47 @@ test "mutation 2026-11-06: tryLock refuses a bad lock name; create without a bac
 
     const f: Storage = .{ .ptr = &FailLoad.dummy, .vtable = &FailLoad.vtable };
     try testing.expectError(error.StorageFailed, f.create(testing.allocator, "k", "v"));
+}
+
+/// Runs `body(args)` in a task whose cancel request is pending, and checks that
+/// it is still pending when `body` returns.
+fn inCanceledTask(comptime body: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) anyerror!void {
+            const tio = std.testing.io;
+            while (true) tio.sleep(.fromSeconds(1), .awake) catch break;
+            tio.recancel();
+            try @call(.auto, body, a);
+            try std.testing.expectError(error.Canceled, tio.checkCancel());
+        }
+    };
+    var task = try std.testing.io.concurrent(Task.run, .{args});
+    try task.cancel(std.testing.io);
+}
+
+fn canceledStorageOps(s: Storage) !void {
+    try s.store("certificates/a.pem", "pem");
+    const got = try s.load(testing.allocator, "certificates/a.pem");
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("pem", got);
+    try testing.expect(try s.create(testing.allocator, "accounts/key", "k"));
+    try s.delete("certificates/a.pem");
+    s.unlock("issue/a", "node1");
+}
+
+fn canceledTryLock(s: Storage) !void {
+    // The guard may be another node's: the wait is cancelable.
+    try testing.expectError(error.StorageFailed, s.tryLock("issue/a", "node1", 10, 60));
+}
+
+test "DirStorage: a pending cancel fails no operation and leaves no lock behind" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = DirStorage.init(testing.io, tmp.dir);
+    const s = dir.storage();
+    try testing.expect(try s.tryLock("issue/a", "node1", 0, 60));
+    try inCanceledTask(canceledStorageOps, .{s});
+    try inCanceledTask(canceledTryLock, .{s});
+    // Released by the canceled task, so another node gets it at once.
+    try testing.expect(try s.tryLock("issue/a", "node2", 10, 60));
 }

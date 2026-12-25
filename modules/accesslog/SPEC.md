@@ -292,6 +292,10 @@ whichever call was flusher — an access log never fails the request. On the dir
   `-` only when the byte count is unknown (`0` prints `0`, as `writeCombined`; Apache prints `-`
   for 0). `%{Name}i` covers `Referer`, `User-Agent` and any header in `Entry.request_headers`.
 
+## Cancelation
+
+`RotatingFile.write` and its writer are not interrupted by a cancel of the calling task; it stays pending.
+
 ## Threat model / out of scope
 
 A codec for a machine-generated `Entry` (or a live HTTP request via `entryFromRequest`), not a
