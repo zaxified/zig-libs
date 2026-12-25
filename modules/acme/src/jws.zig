@@ -16,6 +16,7 @@ const std = @import("std");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
 const mldsa = @import("mldsa.zig");
+const ownstack = @import("ownstack.zig");
 /// The `rsa` module, for `rsa.KeyPair` (RS256 keys are held by pointer).
 pub const rsa = @import("rsa");
 
@@ -380,6 +381,8 @@ pub fn generateAnyKeyPair(out: *AnyKeyPair, alg: Alg, io: std.Io) (error{Unsuppo
 /// CSPRNG state and the seed are wiped and the frames burned. The pair goes
 /// into `out` (zeroed on error); the caller owns and wipes it. Key generation
 /// is slow (seconds at 4096 bits; much slower in Debug builds).
+/// Runs on the calling thread and needs about 578 KiB of its stack (ReleaseFast,
+/// x86_64; see `rsa`): `generateRsaKeyPairOwnStack` keeps it off a small one.
 pub fn generateRsaKeyPair(out: *rsa.KeyPair, bits: u16, io: std.Io) error{InvalidBits}!void {
     if (bits != 2048 and bits != 3072 and bits != 4096) {
         std.crypto.secureZero(u8, std.mem.asBytes(out));
@@ -393,7 +396,31 @@ noinline fn generateRsaKeyPairUnburned(out: *rsa.KeyPair, bits: u16, io: std.Io)
     var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     entropy.fill(io, &seed);
-    var csprng = std.Random.DefaultCsprng.init(seed);
+    expandRsaKeyPair(out, bits, &seed);
+}
+
+/// `generateRsaKeyPair` with the prime search on a thread of its own, for a
+/// caller whose stack may be small (the search needs 578 KiB). The seed is
+/// drawn on the caller's thread: `io` is not used on the other one.
+pub fn generateRsaKeyPairOwnStack(out: *rsa.KeyPair, bits: u16, io: std.Io) (error{InvalidBits} || ThreadError)!void {
+    if (bits != 2048 and bits != 3072 and bits != 4096) {
+        std.crypto.secureZero(u8, std.mem.asBytes(out));
+        return error.InvalidBits;
+    }
+    var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    entropy.fill(io, &seed);
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    try ownstack.onOwnStack(ownstack.rsa_stack_size, void, expandRsaKeyPairBurned, .{ out, bits, &seed });
+}
+
+fn expandRsaKeyPairBurned(out: *rsa.KeyPair, bits: u16, seed: *const [std.Random.DefaultCsprng.secret_seed_length]u8) void {
+    expandRsaKeyPair(out, bits, seed);
+    burn.stack(burn.key_burn);
+}
+
+noinline fn expandRsaKeyPair(out: *rsa.KeyPair, bits: u16, seed: *const [std.Random.DefaultCsprng.secret_seed_length]u8) void {
+    var csprng = std.Random.DefaultCsprng.init(seed.*);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&csprng));
     // `bits` is one of the three checked above and 65537 is a valid exponent,
     // so `rsa.generate` has no error left to report.

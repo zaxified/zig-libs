@@ -23,8 +23,11 @@
 //!   from one minute, doubling, to `Options.max_backoff_s`, never sooner than
 //!   the CA's `Retry-After`. A certificate that is still valid keeps serving.
 //!   A certificate that could not be checked (no memory, no thread) is neither
-//!   served nor ordered again: it is stored, and the check is a failure that
-//!   backs off like the others.
+//!   served nor ordered again: the check is a failure that backs off like the
+//!   others. It is stored only while the entry holds no certificate and storage
+//!   has none, never over a verified pair; a restart before a check succeeds
+//!   then loses it and orders again. Storage that cannot be read with no
+//!   certificate held delays an order for `max_unreadable_loads` tries.
 //! - **issuers** (CertMagic `Issuer`, `IssuerPolicy`): `addIssuer`, tried in
 //!   order (or shuffled); `AcmeIssuer` wraps a `Client`.
 //! - **challenges**: the manager answers HTTP-01 (`httpMiddleware`, with
@@ -64,6 +67,7 @@ const netaddr = @import("netaddr");
 const Client = @import("Client.zig");
 const jws = @import("jws.zig");
 const x509 = @import("x509.zig");
+const ownstack = @import("ownstack.zig");
 const storage_mod = @import("storage.zig");
 
 const Allocator = std.mem.Allocator;
@@ -364,6 +368,11 @@ pub const Error = error{
     AlreadyManaged,
 };
 
+/// With no certificate held, how many attempts in a row take an unreadable
+/// storage (`StorageFailed`) as a reason to wait; the next one orders, as
+/// serving from memory is better than serving nothing.
+pub const max_unreadable_loads = 3;
+
 /// Most names on one certificate (Let's Encrypt allows 100).
 pub const max_names = 100;
 
@@ -481,6 +490,9 @@ const Entry = struct {
     /// the next attempt instead of ordering another. Only the thread that holds
     /// the busy entry touches it.
     unchecked: ?Unchecked = null,
+    /// Attempts in a row that could not read the storage while no certificate
+    /// was held; at `max_unreadable_loads` one is ordered. Same owner.
+    unreadable: u8 = 0,
     renew_at: i64 = 0,
     /// Next ARI poll; null = no ARI for this certificate.
     ari_at: ?i64 = null,
@@ -719,8 +731,13 @@ fn sweepIdleOnDemandLocked(m: *Manager, t: i64) void {
     while (i > 0) {
         i -= 1;
         const e = m.entries.items[i];
-        if (!e.busy and idleOnDemand(e) and t >= e.retry_at) m.dropEntryLocked(e);
+        if (!e.busy and idleOnDemand(e) and e.unreadable == 0 and t >= e.retry_at) m.dropEntryLocked(e);
     }
+}
+
+/// Holds something the next handshake can get again without the CA.
+fn evictable(e: *const Entry) bool {
+    return e.cert != null or e.unreadable != 0;
 }
 
 /// Forget random idle on-demand entries that hold a certificate until fewer than `max`
@@ -731,14 +748,14 @@ fn evictOnDemandLocked(m: *Manager, max: u32) void {
         var idle: usize = 0;
         for (m.entries.items) |e| if (e.on_demand) {
             held += 1;
-            if (!e.busy and e.cert != null) idle += 1;
+            if (!e.busy and evictable(e)) idle += 1;
         };
         if (held < max or idle == 0) return;
         // The io's own randomness: handshake threads reach this, `prng` is the maintain thread's.
         var raw: [8]u8 = undefined;
         m.io.random(&raw);
         var pick = std.mem.readInt(u64, &raw, .little) % idle;
-        for (m.entries.items) |e| if (e.on_demand and !e.busy and e.cert != null) {
+        for (m.entries.items) |e| if (e.on_demand and !e.busy and evictable(e)) {
             if (pick == 0) {
                 m.dropEntryLocked(e);
                 break;
@@ -832,14 +849,25 @@ fn obtain(m: *Manager, e: *Entry, t: i64) void {
 fn adoptStored(m: *Manager, e: *Entry, t: i64, gen: u32) bool {
     const blob = m.options.storage.load(m.gpa, m.keyOf(e, ".pem").slice()) catch |err| return switch (err) {
         error.OutOfMemory => m.couldNotLook(e),
-        else => false,
+        // With a certificate held and due, order; with none, wait a few
+        // attempts for the stored one.
+        error.StorageFailed => e.cert == null and m.unreadableOnce(e),
+        error.NotFound => blk: {
+            e.unreadable = 0;
+            break :blk false;
+        },
+        error.InvalidKey => false,
     };
+    e.unreadable = 0;
     defer {
         std.crypto.secureZero(u8, blob);
         m.gpa.free(blob);
     }
     // The key comes first: walk the blocks, never search across its body.
     const split = x509.pemBlockStart(blob, "CERTIFICATE") orelse return false;
+    // The pair already held is not newer, so it needs no check: one that keeps
+    // failing for memory or threads must not put off its renewal.
+    if (e.cert) |ct| if (std.mem.eql(u8, ct.chain_pem, blob[split..])) return false;
     const leaf = checkPair(m.gpa, e.names, blob[split..], blob[0..split], t, m.options.trust_anchors) catch |err| return switch (err) {
         error.OutOfMemory, error.ThreadUnavailable => m.couldNotLook(e),
         else => false,
@@ -862,6 +890,15 @@ fn adoptStored(m: *Manager, e: *Entry, t: i64, gen: u32) bool {
         if (e.force_gen == gen) e.force_at = null;
     }
     return t < e.renew_at;
+}
+
+/// Count an unreadable storage; true (with a back-off) while the order waits.
+fn unreadableOnce(m: *Manager, e: *Entry) bool {
+    if (e.unreadable >= max_unreadable_loads) return false;
+    e.unreadable += 1;
+    var d: Diagnostics = .{};
+    m.failed(e, &d, "storage could not be read; no certificate is ordered yet");
+    return true;
 }
 
 fn couldNotLook(m: *Manager, e: *Entry) bool {
@@ -887,6 +924,7 @@ fn keyOf(m: *const Manager, e: *const Entry, ext: []const u8) KeyBuf {
 
 /// Ask the issuers in policy order; the first verified result wins.
 fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
+    e.unreadable = 0;
     var order_buf: [max_issuers]usize = undefined;
     m.mutex.lockUncancelable(m.io);
     const count = m.issuers.items.len;
@@ -926,7 +964,7 @@ fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
             freeIssued(m.gpa, &got);
             continue;
         };
-        return m.adoptIssued(e, t, gen, got, leaf, iss.name);
+        return m.adoptIssued(e, t, gen, got, leaf, iss.name, true);
     }
     if (retry_after) |ra| d.retry_after_s = @max(d.retry_after_s orelse 0, ra);
     m.failed(e, &d, "issuance failed");
@@ -941,8 +979,10 @@ fn issuedProblem(err: CheckError) []const u8 {
     };
 }
 
-/// Hold `u` (ownership taken) for the next attempt, and store it already, so
-/// that a restart or another node finds it.
+/// Hold `u` (ownership taken) for the next attempt. It is stored only while
+/// no certificate is held and storage has none, so that a restart or another
+/// node finds it; an unchecked pair never replaces a stored one, and then a
+/// restart before the check succeeds orders again.
 fn keepUnchecked(m: *Manager, e: *Entry, u: Unchecked) void {
     m.mutex.lockUncancelable(m.io);
     const removed = e.removed;
@@ -953,7 +993,7 @@ fn keepUnchecked(m: *Manager, e: *Entry, u: Unchecked) void {
         return;
     }
     // A failed write is tried again when the certificate has been checked.
-    _ = m.storePair(e, u.got.key_pem, u.got.chain_pem);
+    if (e.cert == null) m.storeNew(e, u.got.key_pem, u.got.chain_pem);
     e.unchecked = u;
     var d: Diagnostics = .{};
     m.failed(e, &d, "no memory or no thread to check the issued certificate with; it is kept");
@@ -971,12 +1011,55 @@ fn checkUnchecked(m: *Manager, e: *Entry, t: i64) void {
         freeIssued(m.gpa, &u.got);
         return m.failed(e, &d, issuedProblem(err));
     };
+    // Another node may have stored a newer one meanwhile: that one stays.
+    var may_store = true;
+    if (m.storedNotBefore(e)) |found| {
+        if (found) |stored_nb| if (stored_nb > leaf.not_before) {
+            _ = m.adoptStored(e, t, u.gen);
+            if (e.cert) |ct| if (ct.not_before >= stored_nb) {
+                e.unchecked = null;
+                freeIssued(m.gpa, &u.got);
+                return;
+            };
+            // Not checked this time (`adoptStored` scheduled the retry), or
+            // not usable: an unusable one is replaced below.
+            if (e.retry_at > t) return;
+        };
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            var d: Diagnostics = .{};
+            return m.failed(e, &d, "no memory to look at storage with; the certificate is kept");
+        },
+        // Serve it, but do not write over what cannot be seen.
+        error.StorageFailed => may_store = false,
+    }
     e.unchecked = null;
-    m.adoptIssued(e, t, u.gen, u.got, leaf, u.issuer);
+    m.adoptIssued(e, t, u.gen, u.got, leaf, u.issuer, may_store);
+}
+
+/// When the stored pair's leaf starts; null when there is none to speak of.
+fn storedNotBefore(m: *Manager, e: *const Entry) error{ OutOfMemory, StorageFailed }!?i64 {
+    const blob = m.options.storage.load(m.gpa, m.keyOf(e, ".pem").slice()) catch |err| return switch (err) {
+        error.NotFound, error.InvalidKey => null,
+        error.OutOfMemory => error.OutOfMemory,
+        error.StorageFailed => error.StorageFailed,
+    };
+    defer {
+        std.crypto.secureZero(u8, blob);
+        m.gpa.free(blob);
+    }
+    const split = x509.pemBlockStart(blob, "CERTIFICATE") orelse return null;
+    const der = x509.pemDecode(m.gpa, "CERTIFICATE", blob[split..]) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer m.gpa.free(der);
+    const validity = pkix.chain.certValidity(der) catch return null;
+    return @intCast(validity.not_before);
 }
 
 /// Store and install a checked certificate (ownership of `got` taken).
-fn adoptIssued(m: *Manager, e: *Entry, t: i64, gen: u32, issued: Issued, leaf: LeafValidity, issuer: []const u8) void {
+fn adoptIssued(m: *Manager, e: *Entry, t: i64, gen: u32, issued: Issued, leaf: LeafValidity, issuer: []const u8, may_store: bool) void {
     var got = issued;
     m.mutex.lockUncancelable(m.io);
     const removed = e.removed;
@@ -990,7 +1073,7 @@ fn adoptIssued(m: *Manager, e: *Entry, t: i64, gen: u32, issued: Issued, leaf: L
     // a crash can never leave a new key beside an old certificate. A
     // storage failure does not stop serving what was just issued, but it
     // is reported: the next start would have to order again.
-    const stored = m.storePair(e, got.key_pem, got.chain_pem);
+    const stored = may_store and m.storePair(e, got.key_pem, got.chain_pem);
     m.mutex.lockUncancelable(m.io);
     if (e.forced(t) and e.force_gen == gen) e.force_at = null;
     m.mutex.unlock(m.io);
@@ -1006,6 +1089,16 @@ fn storePair(m: *Manager, e: *const Entry, key_pem: []const u8, chain_pem: []con
     }
     m.options.storage.store(m.keyOf(e, ".pem").slice(), blob) catch return false;
     return true;
+}
+
+/// Store an unchecked pair where there is none; best effort.
+fn storeNew(m: *Manager, e: *const Entry, key_pem: []const u8, chain_pem: []const u8) void {
+    const blob = std.mem.concat(m.gpa, u8, &.{ key_pem, "\n", chain_pem }) catch return;
+    defer {
+        std.crypto.secureZero(u8, blob);
+        m.gpa.free(blob);
+    }
+    _ = m.options.storage.create(m.gpa, m.keyOf(e, ".pem").slice(), blob) catch return;
 }
 
 fn freeIssued(gpa: Allocator, got: *Issued) void {
@@ -1266,7 +1359,10 @@ fn emit(m: *Manager, event: *const Event) void {
 /// CSR, and `checkPair` of the result) runs on the calling thread: give a
 /// handshake worker at least 512 KiB of stack (`checkPair` reached 51 KiB with
 /// an EC issuer and needs up to about 384 KiB when an issuer signs with ML-DSA;
-/// ReleaseFast, x86_64; what your `Transport` uses is not counted). (Two allocations per
+/// ReleaseFast, x86_64; what your `Transport` uses is not counted; the work of an
+/// ML-DSA or RSA key runs on threads of its own). A name whose stored material
+/// could not be read is tried again after its back-off; `max_unreadable_loads`
+/// such tries in a row and a certificate is ordered. (Two allocations per
 /// call; a server with a certificate store of its own installs from
 /// `Options.on_event` instead and asks here only for on-demand names.)
 pub fn certificate(m: *Manager, gpa: Allocator, sni: []const u8) error{OutOfMemory}!?Material {
@@ -1304,6 +1400,13 @@ pub fn certificate(m: *Manager, gpa: Allocator, sni: []const u8) error{OutOfMemo
             continue;
         }
         if (e.on_demand and !e.busy and t >= e.retry_at) {
+            // One that holds an unchecked certificate, or is waiting for the
+            // storage, goes on where it was: forgetting it would order again.
+            if (e.unchecked != null or e.unreadable != 0) {
+                e.busy = true;
+                m.mutex.unlock(m.io);
+                return m.onDemandObtain(gpa, e);
+            }
             // A failed on-demand name whose back-off is over: forget it and
             // go through the policy and the rate limit like a new name.
             m.dropEntryLocked(e);
@@ -1584,10 +1687,10 @@ pub const LeafValidity = struct { not_before: i64, not_after: i64 };
 /// `trust_anchors` (DER; empty: the chain's topmost certificate), with the
 /// serverAuth purpose; every one of `names` is covered by the leaf; and
 /// `key_pem` (EC, RSA or ML-DSA) is the leaf's key. An ML-DSA public key is
-/// derived on a thread of its own; an ML-DSA signature of an issuer is verified on
-/// the caller's stack. Stack (ReleaseFast, x86_64): 51 KiB with an EC issuer,
-/// whatever the leaf key; the chain verification of an ML-DSA issuer takes up to
-/// 329 KiB (ML-DSA-87). Give the caller 512 KiB.
+/// derived, and an RSA key loaded, on a thread of its own; an ML-DSA signature of
+/// an issuer is verified on the caller's stack. Stack (ReleaseFast, x86_64): 51 KiB
+/// with an EC issuer and an ML-DSA leaf; the chain verification of an ML-DSA issuer
+/// takes up to 329 KiB (ML-DSA-87). Give the caller 512 KiB.
 pub fn checkPair(
     gpa: Allocator,
     names: []const []const u8,
@@ -1693,7 +1796,9 @@ fn checkRsaKey(gpa: Allocator, spki_der: []const u8, key_pem: []const u8) CheckE
         std.crypto.secureZero(u8, std.mem.asBytes(kp));
         gpa.destroy(kp);
     }
-    x509.rsaPrivateKeyFromPem(kp, key_pem) catch return error.KeyMismatch;
+    // `rsa`'s loader needs more stack than a caller is asked to have.
+    const loaded = try ownstack.onOwnStack(ownstack.rsa_stack_size, x509.KeyPemError!void, x509.rsaPrivateKeyFromPem, .{ kp, key_pem });
+    loaded catch return error.KeyMismatch;
     const cert_pub = rsa.PublicKey.fromDer(spki_der) catch return error.KeyMismatch;
     if (!rsaPublicEql(&cert_pub, &kp.public_key)) return error.KeyMismatch;
 }

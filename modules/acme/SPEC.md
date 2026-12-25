@@ -183,15 +183,28 @@ the ACCOUNT key (next section), chosen apart from it.
 - **Revocation.** `revokeWithCertKey` takes the `x509.MlDsaKeyPair` (since 2026-12-25; RFC 9964 JWS).
 - **A check that could not be made** (2026-12-25; until then the `Manager` ordered a new certificate, at the cost of
   the CA's rate limit). `OutOfMemory` or `ThreadUnavailable` while the stored pair is loaded or checked: a failure with
-  the usual back-off, no order. The same for a certificate just issued: it is stored unchecked and held by the manager
-  (so it survives a store that fails too), checked at the next attempt and then installed as issued. A certificate
-  that then fails the check is dropped and the failure reported; the order for another follows at the next attempt.
+  the usual back-off, no order. The same for a certificate just issued: it is held by the manager (also across the
+  handshakes of an on-demand name), checked at the next attempt and then installed as issued. An unchecked pair never
+  replaces a stored one: it is stored (`Storage.create`) only while the entry holds no certificate and storage has none,
+  so after a renewal that could not be checked a restart serves the old certificate and orders again. Storage is looked
+  at again before the check, and a newer certificate found there wins. A certificate that fails the check is dropped and
+  the failure reported; the order for another follows at the next attempt.
+- **Storage that cannot be read** (`StorageFailed`, 2026-12-25). With a certificate held and due, the order goes ahead.
+  With none held it is a failure with back-off and no order, `max_unreadable_loads` (3) times in a row; then a
+  certificate is ordered, since serving from memory is better than serving nothing.
 - **Stack.** The CSR's public key and signature, the `both`-form check and the public key in `Manager.checkPair` run on
   threads of their own since 2026-12-25 (next section; until then a caller needed about 2 MiB), so `csrDer`,
   `mlDsaPrivateKeyFromPem` and `checkPair` can fail with `ThreadUnavailable`, and the `Manager` takes that (like
   `OutOfMemory`) as "could not look", not as "unusable" (next paragraph). Two things stay on the caller's stack: the
   methods `MlDsaKeyPair.publicKey` and `sign` (up to 1.3 MiB, `burn.mldsa_burn`; more in an unoptimized build), and verification, which has no secret:
   `parseCsrAnyKey` of an ML-DSA CSR and an issuer whose key is ML-DSA.
+- **RSA keys** (2026-12-25). Loading one reaches about 513 KiB deep and generating one 578 KiB (`rsa`, ReleaseFast,
+  x86_64), more than the 512 KiB the `Manager` asks of its caller, so `checkPair`, the `Manager`'s key generation and
+  the CSR signature run on a thread of their own too (`src/ownstack.zig`; `csrDer` and `checkPair` can fail with
+  `ThreadUnavailable`). The public `x509.rsaPrivateKeyFromPem` and `jws.generateRsaKeyPair` still run on the caller's
+  stack; `jws.generateRsaKeyPairOwnStack` does not. A test runs `checkPair`, generation and CSR from a 512 KiB thread.
+  `checkPair` with an RSA leaf reaches 64 KiB of the caller's stack (`src/stackprobe4_test.zig`, ReleaseFast, x86_64,
+  2026-12-25, bound 128 KiB); generation and the CSR were not probed in an optimized build.
 - **Probes.** `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): what the threads run leaves no seed and nothing below the burn,
   and the entry points leave no seed on the caller's stack. Into it `csrDer` reached 9 KiB, the PEM reader 37 KiB and
   `jws.sign` 36 KiB (bound 128 KiB); `Manager.checkPair` with an EC issuer 51 KiB with an ML-DSA leaf and 35 KiB with an
