@@ -26,6 +26,12 @@
 //!    value — public by design: the caller learns accept/reject. The recovered
 //!    key then goes through std's `Ed25519.KeyPair.fromSecretKey`.
 //!
+//! The "SL" (SLH-DSA-SHA2-128s) paths, with SK.seed and SK.prf of a key from a
+//! fixed seed tainted (PK.seed and PK.root are public): `slh_sign`
+//! (`slh.signDigest`), `slh_seal` (`slh.sealSecretKey`, password tainted too) and
+//! `slh_open` (`slh.openSecretKey` with a tainted password; the same one public
+//! verdict branch as `open`). The signing itself is slhdsa's.
+//!
 //! Every output (signature, sealed key) is marked defined right after it is
 //! produced: it is public, and the later printing must not show up as noise.
 //! The propagation witness is printed BEFORE that declassification: a tainted
@@ -38,7 +44,7 @@ const minisign = @import("root.zig");
 
 const memcheck = std.valgrind.memcheck;
 
-const Target = enum { sign, seal, open };
+const Target = enum { sign, seal, open, slh_sign, slh_seal, slh_open };
 const Taint = enum { yes, no };
 
 const seed: [32]u8 = @splat(7);
@@ -58,6 +64,16 @@ fn publish(label: []const u8, bytes: []u8) void {
     @memcpy(copy[0..n], bytes[0..n]);
     std.debug.print("ctgrind_result {s}={x}\n", .{ label, copy[0..n] });
     memcheck.makeMemDefined(bytes);
+}
+
+fn slhKeyPair(out: *minisign.slh.KeyPair, t: Taint) void {
+    const Impl = @import("slhdsa").SlhDsaSha2_128s;
+    const fixed: [3 * Impl.n]u8 = @splat(7);
+    var kp: Impl.KeyPair = undefined;
+    Impl.keyGen(&kp, &fixed);
+    out.* = .{ .key_number = @splat(9), .slh = kp.sk };
+    taint(t, &out.slh.seed);
+    taint(t, &out.slh.prf);
 }
 
 fn keyPair(t: Taint) !minisign.KeyPair {
@@ -104,6 +120,53 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var sealed: minisign.RawSecretKey = std.mem.zeroes(minisign.RawSecretKey);
             try minisign.sealSecretKey(gpa, &sealed, &kp, &pw, salt, ops_limit, mem_limit);
             publish("sealed", std.mem.asBytes(&sealed));
+        },
+        .slh_sign => {
+            var kp: minisign.slh.KeyPair = undefined;
+            slhKeyPair(&kp, t);
+            defer kp.wipe();
+            var threaded: std.Io.Threaded = .init_single_threaded;
+            var sig: minisign.slh.RawSignature = undefined;
+            const digest = minisign.slh.digest("a public file");
+            try minisign.slh.signDigest(gpa, threaded.io(), &sig, &kp, digest, "timestamp:1700000000");
+            // Hedged: the bytes differ run to run, so only the verdict is pinned.
+            memcheck.makeMemDefined(std.mem.asBytes(&sig));
+            memcheck.makeMemDefined(std.mem.asBytes(&kp.slh));
+            const signed: minisign.slh.ParsedSignature = .{ .untrusted_comment = "", .signature = sig, .trusted_comment = "timestamp:1700000000" };
+            const ok = if (minisign.slh.verifyDigest(gpa, kp.publicKey(), digest, &signed)) |_| true else |_| false;
+            std.debug.print("ctgrind_result verifies={}\n", .{ok});
+            if (ok) {
+                var pk = kp.publicKey().key;
+                publish("verified_public_key", &pk);
+            }
+        },
+        .slh_seal => {
+            var kp: minisign.slh.KeyPair = undefined;
+            slhKeyPair(&kp, t);
+            defer kp.wipe();
+            var pw = password.*;
+            taint(t, &pw);
+            var sealed: minisign.RawSecretKey = std.mem.zeroes(minisign.RawSecretKey);
+            try minisign.slh.sealSecretKey(gpa, &sealed, &kp, &pw, salt, ops_limit, mem_limit);
+            publish("sealed", std.mem.asBytes(&sealed));
+        },
+        .slh_open => {
+            var kp: minisign.slh.KeyPair = undefined;
+            slhKeyPair(&kp, .no);
+            defer kp.wipe();
+            var sealed: minisign.RawSecretKey = std.mem.zeroes(minisign.RawSecretKey);
+            try minisign.slh.sealSecretKey(gpa, &sealed, &kp, password, salt, ops_limit, mem_limit);
+            fba.reset();
+            var pw = password.*;
+            taint(t, &pw);
+            var opened: minisign.slh.KeyPair = undefined;
+            const ok = if (minisign.slh.openSecretKey(gpa, &opened, &sealed, &pw)) |_| true else |_| false;
+            std.debug.print("ctgrind_result open={}\n", .{ok});
+            if (ok) {
+                var pk = opened.slh.pk.toBytes();
+                publish("opened_public_key", &pk);
+                opened.wipe();
+            }
         },
         .open => {
             var kp = try keyPair(.no);

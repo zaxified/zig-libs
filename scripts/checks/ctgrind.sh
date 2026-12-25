@@ -370,7 +370,7 @@ declare -A TARGETS=(
     # ── 2026-11-13: saml: the SP RSA key signing a LogoutRequest / redirect query ──
     [saml]="sign"
     # ── 2026-10-20: minisign: Ed25519 seed (sign), password + key (seal), password (open) ──
-    [minisign]="sign seal open"
+    [minisign]="sign seal open slh_sign slh_seal slh_open"
     # ── 2026-10-31: tls13: key schedule, kex per group (sharedSecret / serverExchange), CertificateVerify signers ──
     [tls13]="ks256 ks384 x25519_shared x25519_server p256_shared p256_server p384_shared p384_server p521_shared p521_server x25519mlkem768_shared x25519mlkem768_server p256mlkem768_shared p256mlkem768_server p384mlkem1024_shared p384mlkem1024_server mlkem1024_shared mlkem1024_server mlkem512_shared mlkem512_server mlkem768_shared mlkem768_server ffdhe2048_shared ffdhe2048_server ffdhe3072_shared ffdhe3072_server sign_p256 sign_p384 sign_p521 sign_ed25519 sign_rsa"
 )
@@ -1060,6 +1060,9 @@ declare -A PATTERN=(
     [minisign/sign]='root[.]zig|burn[.]zig|blake2b[.]zig'
     [minisign/seal]='root[.]zig|burn[.]zig|blake2b[.]zig'
     [minisign/open]='root[.]zig|burn[.]zig|blake2b[.]zig'
+    [minisign/slh_sign]='root[.]zig|burn[.]zig|blake2b[.]zig|slh[.]zig'
+    [minisign/slh_seal]='root[.]zig|burn[.]zig|blake2b[.]zig|slh[.]zig'
+    [minisign/slh_open]='root[.]zig|burn[.]zig|blake2b[.]zig|slh[.]zig'
     # ── 2026-10-31: hpke pq decap / one-stage schedule, tls13 ──
     [hpke/mlkem768_decap]='pq[.]zig|ml_kem[.]zig|sha3[.]zig|keccak_p[.]zig|burn[.]zig|group[.]zig|field[.]zig|fast_core[.]zig|p384[.]zig|common[.]zig|x25519[.]zig|curve25519[.]zig|scalar[.]zig'
     [hpke/mlkem1024_decap]='pq[.]zig|ml_kem[.]zig|sha3[.]zig|keccak_p[.]zig|burn[.]zig|group[.]zig|field[.]zig|fast_core[.]zig|p384[.]zig|common[.]zig|x25519[.]zig|curve25519[.]zig|scalar[.]zig'
@@ -1527,6 +1530,9 @@ declare -A LABEL=(
     [minisign/sign]='minisign signDigest + signTrustedComment (Ed25519 seed tainted)'
     [minisign/seal]='minisign sealSecretKey (seed + password tainted)'
     [minisign/open]='minisign openSecretKey (password tainted)'
+    [minisign/slh_sign]='minisign slh.signDigest (SK.seed + SK.prf tainted)'
+    [minisign/slh_seal]='minisign slh.sealSecretKey (SK + password tainted)'
+    [minisign/slh_open]='minisign slh.openSecretKey (password tainted)'
     [hpke/mlkem768_decap]='hpke ML-KEM-768 decap (seed + expanded sk tainted)+std ml_kem'
     [hpke/mlkem1024_decap]='hpke ML-KEM-1024 decap (seed + expanded sk tainted)+std ml_kem'
     [hpke/xwing_decap]='hpke X-Wing decap (seed, ML-KEM sk, X25519 scalar tainted)'

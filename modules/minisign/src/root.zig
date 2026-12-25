@@ -1957,6 +1957,7 @@ test {
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
+    _ = @import("slh_stackprobe_test.zig");
     _ = @import("blake2b.zig");
     _ = @import("slh.zig");
     _ = @import("slh_vectors.zig");

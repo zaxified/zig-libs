@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the `slh` ("SL") secret paths have a dead-stack probe (`src/slh_stackprobe_test.zig`, clean) and three ctgrind rows (`slh_sign`, `slh_seal`, `slh_open`). Tests and harness only.
 - **2026-12-25** — **ADDITIVE:** `checkReferenceComments` (with `ReferenceCommentError`, `reference_max_untrusted_comment_len` 1002, `reference_max_trusted_comment_len` 8172): an opt-in check that minisign will read a file carrying these comments. Parsing and writing are unchanged and still take longer ones, which minisign refuses.
 - **2026-12-25** — **ADDITIVE:** `minisign.slh`: minisign 2.0 SLH-DSA-SHA2-128s ("SL") public keys, secret keys (plain and scrypt) and signatures: parse, generate, sign, verify; vectors from the 2.0.1 binary. New dependency `slhdsa`.
 - **2026-12-25** — **BEHAVIOURAL:** Ed25519 verification (file, digest, trusted comment) is strict and cofactorless (`verifyStrict`, as zig-minisign); signatures with a small-order component are refused. The same functions refuse a public key whose `sig_alg` is not "Ed".
