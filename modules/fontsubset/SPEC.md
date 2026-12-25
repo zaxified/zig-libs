@@ -93,9 +93,12 @@ font's glyph ids in text order.
   (types 7, 8) positioning under `kern`, Apple's `kern` version 1.0, the `kerx` table, pixel-size
   device tables. HarfBuzz also splits an old-table value between the two glyphs; here it is all on
   the first, the pair's distance is the same.
-- **Hostile input:** every offset and count checked; at most `max_subtables` (1024) pair subtables
-  and `kern` subtables, so a glyph costs at most that many binary searches; more is `Malformed`.
-  A run costs linear time in its length.
+- **Hostile input:** every offset and count checked, products of counts too (they pass 32 bits);
+  at most `max_subtables` (1024) pair subtables and `kern` subtables, more is `Malformed`. A lookup
+  without subtables is dropped, so there are at most 1024 lookups: a glyph costs at most 1024 lookup
+  passes and 1024 subtable searches, and in a variable font each value found adds one delta of at
+  most `max_var_regions` (1024) regions times the font's axes (at most 64). A run costs linear time
+  in its length. A test counts glyphs read and subtables tried, not time.
 - **Oracle:** HarfBuzz 11.5.0 (uharfbuzz 0.51.5) with `kern` on less off, 161 recorded runs over
   two fixtures of our own and the variable layout fixture (`tools/make_kern_fixture.py`,
   `testdata/kern_goldens.txt`); 7 500 damaged tables end in an error or an answer. Once, not

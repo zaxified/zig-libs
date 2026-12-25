@@ -100,6 +100,13 @@ fn from32(d: []const u8, off: u32) Error![]const u8 {
     return from(d, off);
 }
 
+/// `a * b * c` of counts the font gives; more than a `usize` holds (three
+/// 16-bit ones can, where it has 32 bits) is `Malformed`.
+pub fn product(a: usize, b: usize, c: usize) Error!usize {
+    const ab = std.math.mul(usize, a, b) catch return error.Malformed;
+    return std.math.mul(usize, ab, c) catch return error.Malformed;
+}
+
 pub fn bytes(d: []const u8, off: usize, len: usize) Error![]const u8 {
     if (off > d.len or d.len - off < len) return error.Malformed;
     return d[off..][0..len];
@@ -1388,7 +1395,7 @@ fn pairPos(cx: *Cx, d: []const u8, w: *W) Error!bool {
         2 => {
             const c1: usize = try at(u16, d, 12);
             const c2: usize = try at(u16, d, 14);
-            _ = try bytes(d, 16, c1 * c2 * rec);
+            _ = try bytes(d, 16, try product(c1, c2, rec));
             const covered = try keptOf(cx, cov, std.math.maxInt(usize));
             if (covered.len == 0) return false;
             const map1 = try ClassMap.of(cx, try ClassDef.read(cx, try link(d, 8)), cov, true);
@@ -1467,8 +1474,8 @@ fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
             const attach = try link(bases, 2 + e.i * 2) orelse continue;
             break :blk .{ @as(usize, try at(u16, attach, 0)), attach };
         } else .{ @as(usize, 1), bases };
-        const first = if (kind == .ligature) 2 else 2 + e.i * classes * 2;
-        _ = try bytes(table, first, rows * classes * 2);
+        const first = if (kind == .ligature) 2 else 2 +| try product(e.i, classes, 2);
+        _ = try bytes(table, first, try product(rows, classes, 2));
         try cx.step(rows * used.items.len);
         const any = for (0..rows) |r| {
             if (for (used.items) |c| {
@@ -2762,6 +2769,37 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
         }
     }
     return try pack(cx.arena, &w, true);
+}
+
+// The products of these three tests pass 2^32: before they were checked, a
+// 32-bit build panicked on them (run them with -Dtarget=x86-linux).
+test "pair classes by the thousand in a short table are refused, on 32 bits too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .arena = arena.allocator() };
+    var w: W = .{ .gpa = arena.allocator() };
+    // format 2, coverage at 16, valueFormat1 4, classes 0xFFFF x 0xFFFF
+    const d = [_]u8{ 0, 2, 0, 16, 0, 4, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 1, 0, 0 };
+    try std.testing.expectError(error.Malformed, pairPos(&cx, &d, &w));
+}
+
+test "ligature anchor rows times classes past 32 bits are refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const map = [_]u16{ 0, 1 };
+    var cx: Cx = .{ .arena = arena.allocator(), .map = &map, .kept_count = 2 };
+    var w: W = .{ .gpa = arena.allocator() };
+    // MarkLigPos: no marks, one ligature (glyph 1) of 0xFFFF components,
+    // 0xFFFF mark classes.
+    const d = [_]u8{
+        0, 1, 0, 12, 0, 16, 0xff, 0xff, 0, 22, 0, 24, // header
+        0, 1, 0, 0, // mark coverage: empty
+        0, 1, 0, 1, 0, 1, // ligature coverage: glyph 1
+        0, 0, // mark array: none
+        0, 1, 0, 4, // ligature array: one, at 4
+        0xff, 0xff, // its component count
+    };
+    try std.testing.expectError(error.Malformed, markPos(&cx, &d, &w, .ligature));
 }
 
 test "a coverage answers each glyph's index, of a list and of ranges" {
