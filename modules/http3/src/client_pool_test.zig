@@ -19,7 +19,12 @@ const Engine = struct {
     closing: bool = false,
     pairs: [4]SocketModel.Pair = undefined,
     places: [4]*Pool.Place = undefined,
+    /// Where they went.
+    ports: [4]u16 = undefined,
+    /// `Pool.gone` was called.
+    left: [4]bool = @splat(false),
     n: usize = 0,
+    signs: u32 = 0,
 
     pub const Carrier = SocketModel;
 
@@ -28,7 +33,7 @@ const Engine = struct {
         pub fn wake(_: *const Link) void {}
     };
 
-    pub fn connect(e: *Engine, place: *Pool.Place, _: exchange.Address) pool.ConnectError!void {
+    pub fn connect(e: *Engine, place: *Pool.Place, address: exchange.Address) pool.ConnectError!void {
         if (e.closing) return error.Closing;
         const pair = &e.pairs[e.n];
         try pair.init(gpa, 0, .{ .early_data = e.early, .luck = false });
@@ -36,13 +41,53 @@ const Engine = struct {
         place.carrier = pair.client;
         place.link = .{};
         e.places[e.n] = place;
+        e.ports[e.n] = address.getPort();
         e.n += 1;
     }
 
     pub fn now(e: *Engine) u64 {
         return e.time;
     }
+
+    fn sign(ctx: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {
+        const e: *Engine = @ptrCast(@alignCast(ctx));
+        e.signs += 1;
+    }
+
+    /// The handshake of the connection `i` is over, and it has its turn.
+    fn up(e: *Engine, p: *Pool, i: usize) void {
+        e.pairs[i].completeHandshake();
+        p.connected(e.places[i], false, false);
+        _ = p.drive(e.places[i], e.time);
+    }
+
+    fn gone(e: *Engine, p: *Pool, i: usize) void {
+        e.left[i] = true;
+        p.gone(e.places[i]);
+    }
+
+    fn end(e: *Engine, p: *Pool) void {
+        e.closing = true;
+        for (0..e.n) |i| {
+            if (!e.left[i]) p.gone(e.places[i]);
+            e.pairs[i].deinit();
+        }
+        p.finish();
+    }
 };
+
+/// The caller has looked up the name: an address for each port.
+fn located(p: *Pool, x: *Exchange, ports: []const u16) !void {
+    try testing.expect(x.wants_addresses);
+    x.acquire();
+    x.wants_addresses = false;
+    for (x.addresses[0..ports.len], ports) |*a, port| a.* = .{ .ip4 = .loopback(port) };
+    x.address_count = @intCast(ports.len);
+    x.resolved = true;
+    x.poke();
+    x.release();
+    p.look();
+}
 
 fn nothing(_: *anyopaque) void {}
 fn deaf(_: *anyopaque, _: *const exchange.Route, _: exchange.Sign) void {}
@@ -73,25 +118,11 @@ test "a connection that comes up in the moment it is given up is no way for thos
         errdefer std.debug.print("early data {t}\n", .{early});
         var e: Engine = .{ .early = early };
         var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 2, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
-        defer {
-            e.closing = true;
-            for (e.places[0..e.n], e.pairs[0..e.n]) |pl, *pair| {
-                p.gone(pl);
-                pair.deinit();
-            }
-            p.finish();
-        }
+        defer e.end(&p);
         const first = try ask(&p, true);
         defer first.drop();
         p.look();
-        try testing.expect(first.wants_addresses);
-        first.acquire();
-        first.addresses[0..3].* = @splat(.{ .ip4 = .loopback(443) });
-        first.address_count = 3;
-        first.resolved = true;
-        first.poke();
-        first.release();
-        p.look();
+        try located(&p, first, &.{ 443, 443, 443 });
         // It goes early to the first address. None answers in time, and for the third there is no room.
         _ = p.drive(e.places[0], e.time);
         try testing.expect(first.place != null);
@@ -120,4 +151,76 @@ test "a connection that comes up in the moment it is given up is no way for thos
         try testing.expectEqual(.sent, first.stage);
         try testing.expectEqual(.sent, second.stage);
     }
+}
+
+test "the first address that is up wins; the attempts at the others end, and are no word against anybody" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, Engine.sign, &e);
+    defer e.end(&p);
+    const first = try ask(&p, false);
+    defer first.drop();
+    p.look();
+    try located(&p, first, &.{ 1, 2, 3, 4 });
+    // In their order, the next one a quarter of a second after the last while that one goes on.
+    try testing.expectEqual(1, e.n);
+    for (0..2) |i| {
+        e.time += 250 * std.time.ns_per_ms - 1;
+        try testing.expect(p.drive(e.places[i], e.time) == .wait);
+        try testing.expectEqual(i + 1, e.n);
+        e.time += 1;
+        try testing.expect(p.drive(e.places[i], e.time) == .wait);
+        try testing.expectEqual(i + 2, e.n);
+    }
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 3 }, e.ports[0..e.n]);
+
+    e.up(&p, 1);
+    try testing.expectEqual(.sent, first.stage);
+    // One finds out in the same moment that it has somebody else in front of it.
+    e.places[2].cause = .{ .transport = 0x100 + 42 };
+    e.gone(&p, 2);
+    try testing.expectEqual(.done, p.drive(e.places[0], e.time));
+    e.gone(&p, 0);
+    try testing.expectEqual(1, p.places.items.len);
+    try testing.expectEqual(null, first.failure);
+    try testing.expectEqual(1, e.signs);
+    // The fourth address is not tried any more.
+    e.time += std.time.ns_per_s;
+    _ = p.drive(e.places[1], e.time);
+    try testing.expectEqual(3, e.n);
+
+    // Later: that one is lost, and nobody is there. What the others were is not the reason.
+    e.places[1].cause = .lost;
+    e.gone(&p, 1);
+    try testing.expectEqual(error.ConnectionClosed, first.failure.?);
+    const second = try ask(&p, false);
+    defer second.drop();
+    p.look();
+    try located(&p, second, &.{1});
+    try testing.expectEqual(4, e.n);
+    e.places[3].cause = .unknown;
+    e.gone(&p, 3);
+    try testing.expectEqual(error.ConnectFailed, second.failure.?);
+    try testing.expectEqual(1, e.signs);
+}
+
+test "two addresses that are up at once: one of them serves, the other one ends" {
+    var e: Engine = .{ .early = .none };
+    var p: Pool = .init(gpa, testing.io, &e, .{ .connections = 8, .idle = 1 << 40, .limits = .{} }, nothing, &e, deaf, &e);
+    defer e.end(&p);
+    const x = try ask(&p, false);
+    defer x.drop();
+    p.look();
+    try located(&p, x, &.{ 1, 2 });
+    e.time += 250 * std.time.ns_per_ms;
+    _ = p.drive(e.places[0], e.time);
+    try testing.expectEqual(2, e.n);
+    e.up(&p, 0);
+    // Before the turn in which it would have ended.
+    e.pairs[1].completeHandshake();
+    p.connected(e.places[1], false, false);
+    try testing.expectEqual(.done, p.drive(e.places[1], e.time));
+    e.gone(&p, 1);
+    try testing.expectEqual(.sent, x.stage);
+    try testing.expectEqual(null, x.failure);
+    try testing.expectEqual(1, p.counts.open.load(.monotonic));
 }

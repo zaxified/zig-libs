@@ -433,10 +433,21 @@ to the next address, to TCP, or to an error; one of another address that is up f
 that the server did not take leaves it at the head of the line.
 
 **The pool** (`client_pool.zig`). One connection for each pair of an origin and the place where it is served; requests
-beyond the server's stream limit wait for a free one, at most `max_waiting` in all. Of several addresses the next is tried
-after 250 ms or at once after a failure, all of them in the order of the lookup, without those to which this machine has no route. A connection goes after `idle_ms`
+beyond the server's stream limit wait for a free one, at most `max_waiting` in all. A connection goes after `idle_ms`
 without a request; at the limit of connections the one idle for longest goes, and an own attempt at an address that does
 not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one.
+
+**Several addresses** (RFC 8305; `client_addresses.zig` has the order). The lookup's result is freed of what is there twice,
+sorted by RFC 6724, and then the families take turns, beginning with that of the best address: `std`'s lookup gives all of
+IPv4 and then all of IPv6, so before, a server of many IPv4 addresses that did not answer kept its IPv6 out. At most 16, and
+never those of one family alone when there are others. One is tried after another, the next after 250 ms, or at once when one
+has failed or this machine has no route to it; those before it go on. The first whose handshake is done has the requests, and the others are
+closed in the same moment: they would hold a place of `connections` for up to `handshake_ms`. That an address did not
+answer is held against nobody, and what happened to it is not the reason of a failure that comes later. Which family won is
+not remembered: the next connection begins as this one did, 250 ms late where IPv6 is a black hole.
+
+Compared (2026-12-25, sources): Go's `net.Dialer` begins the second family after 300 ms and tries each in its own line; quic-go's
+`http3.Transport` takes one address of the lookup and no other; curl begins with IPv6 and alternates every 200 ms.
 
 **Who waits behind a connection that ends.** However it ends (GOAWAY, idle, room for another one, the server's close, loss),
 one function, `Pool.leave`, takes it from those who wait. They go back to "a connection is being made", with the clocks of
@@ -554,7 +565,7 @@ over TCP, as if it had not been early ("Sent or not").
 - `client_trailer_test`: a trailer behind a body of a declared length, a reset or a late end in its place, and the one
   wait of a stream that does not end (a simulated clock).
 - `client_pool_test`: the client's pool without threads or sockets, for orders of events that a real engine brings about only
-  now and then.
+  now and then: attempts at several addresses, step by step, and a connection that is up in the moment of its end.
 - `zig build interop-h3spec` ([`tools/h3spec.zig`](tools/h3spec.zig)): h3spec 0.1.15 against `Server`, 86 cases over
   transport, TLS, HTTP/3 and QPACK, 0 failures, none skipped (2026-12-25). Its four cases of a second control, push,
   encoder or decoder stream need more than three unidirectional streams; with three they were skipped as pending.
@@ -719,7 +730,7 @@ over a kernel's QUIC sockets has to answer these.
   first: how much memory a connection may hold when it has nothing to send.
 - **Client: discovery by DNS** (HTTPS records, RFC 9460), which would spare the first request over TCP.
 - **Client: a race with TCP.** HTTP/3 has `fallback_ms`, then TCP begins; both at once would cost less time when UDP is
-  blocked. So would IPv4 and IPv6 in turn (RFC 8305) in place of the lookup's order.
+  blocked.
 - **Client: falling back from a full connection** (2026-12-25). Under discovery a request behind a connection whose streams are
   all in use (long answers, WebSockets) could go over TCP after a while, or get a second connection; today it waits for
   `total_timeout_ms`. Needs a decision: RFC 9114 section 3.3 asks for one connection to a server, and a clock that is too short

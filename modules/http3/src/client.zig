@@ -17,6 +17,7 @@ const deadline = @import("deadline");
 const session = @import("session.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
+const addresses = @import("client_addresses.zig");
 const UserEngine = @import("client_engine.zig").Engine;
 
 const Io = std.Io;
@@ -737,14 +738,12 @@ const Trip = struct {
             error.UnknownHostName, error.NoAddressReturned => error.UnknownHostName,
             else => error.ConnectFailed,
         };
-        var n: u8 = 0;
+        var found: addresses.Found = .{};
         while (results.getOneUncancelable(io)) |r| switch (r) {
-            .address => |a| if (n < out.len) {
-                out[n] = a;
-                n += 1;
-            },
+            .address => |a| found.add(a),
             .canonical_name => {},
         } else |_| {}
+        const n = found.arrange(out);
         return if (n == 0) error.UnknownHostName else n;
     }
 

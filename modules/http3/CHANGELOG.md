@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDED (`Client`): IPv4 and IPv6 in turn** (RFC 8305). The addresses of a name are sorted by RFC 6724 and
+  tried with the families taking turns, where they were tried as the lookup gave them, all of one family first; the attempts
+  that lost are closed as soon as one address is up, where they went on until their time was over. New dependency: `netaddr`.
 - **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request that was canceled, or whose time was over, before
   the thread of the connections had seen it kept every later request to the same origin from getting a connection, until the
   client's end. Also: an alternative that answered 421 is left alone for `broken_ms`, where the origin's next answer over
