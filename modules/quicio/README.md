@@ -156,3 +156,9 @@ that thread call `stop`: then there is only that thread to wait for.
   returns the error.
 
 A framework with an event loop of its own takes `quic.Endpoint` alone.
+
+Provenance: written from `socket(7)`, `udp(7)`, `ip(7)`, `ipv6(7)` and the
+kernel's documentation of socket filters; the protocol is `quic`'s. quic-go
+(MIT) and quinn (MIT or Apache-2.0) are design references, for behaviour only;
+no third-party source ported. The only data files, `tools/hqgo/go.mod` and
+`go.sum`, are generated data: the Go tool wrote them for our own `main.go`.

@@ -214,17 +214,17 @@ test "a full socket: who has a turn meanwhile has another when there is room, al
         try p.init(.{});
         defer p.deinit();
         try p.start();
-        var jobs: [3]Job = undefined;
-        for (&jobs) |*j| j.* = .{ .remote = p.server.address(), .octets = 10, .stay = true };
+        // One: it has its turn before the socket is tried again, however long a turn takes.
+        var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10, .stay = true }};
         try p.begin(&jobs);
         try p.wait(@as([]Job, &jobs), settled);
         try quiet(&p.server);
         const before = p.apps[0].turns.load(.acquire);
         var x: Rest = .{ .to = p.client.address(), .len = len };
         try testing.expect(p.server.post(0, &x.task));
-        // Nothing else would give them one: they rest.
+        // Nothing else would give it one: it rests.
         const Turns = struct { a: *Peer, n: u32 };
-        try p.wait(Turns{ .a = &p.apps[0], .n = before + 2 * @as(u32, jobs.len) }, struct {
+        try p.wait(Turns{ .a = &p.apps[0], .n = before + 2 }, struct {
             fn f(c: Turns) bool {
                 return c.a.turns.load(.acquire) >= c.n;
             }

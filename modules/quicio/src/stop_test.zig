@@ -607,7 +607,7 @@ const Spy = struct {
         const s: *Spy = @ptrCast(@alignCast(ctx));
         // Whatever part of it a packet had, and a later one did not cover.
         var at: usize = 0;
-        while (at < 10_000) : (at += 250) if (std.mem.find(u8, m, app.pattern[at..][0..32]) != null) {
+        while (at < 30_000) : (at += 250) if (std.mem.find(u8, m, app.pattern[at..][0..32]) != null) {
             _ = s.seen.fetchAdd(1, .monotonic);
         };
         s.child.rawFree(m, a, ra);
@@ -631,11 +631,12 @@ test "the end: nothing of what users sent is left in memory that is given back" 
             defer g.deinit();
             try g.start();
             try p.client.start();
-            // More than fits beside the end of the handshake, in a datagram that is steered by its addresses.
-            var jobs = [_]Job{.{ .remote = g.address(), .octets = 10_000 }};
+            // More than the first sending window: packets with a short header must follow, and only those are
+            // steered to the wrong worker. What goes out with the end of the handshake may be steered by its addresses.
+            var jobs = [_]Job{.{ .remote = g.address(), .octets = 30_000 }};
             try p.begin(&jobs);
             try app.until(&.{ &g, &p.client }, @as([]Job, &jobs), app.allOver);
-            try testing.expectEqual(@as(u64, 10_000), jobs[0].back);
+            try testing.expectEqual(@as(u64, 30_000), jobs[0].back);
             if (workers == 2) try testing.expect(g.stats(0).handed_in + g.stats(1).handed_in != 0);
         }
         try testing.expectEqual(@as(u32, 0), spy.seen.load(.monotonic));
