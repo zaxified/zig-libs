@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL and BREAKING (source):** `Event.Kind` gains `regulatory_change` (`REG_CHANGE`, `WIPHY_REG_CHANGE`) and `radar` (`RADAR_DETECT`, with `radar_event` and `freq_mhz`): these commands were `.other`, and an exhaustive `switch` over `Kind` stops compiling. Tested on messages built from `nl80211.h`; no radio and no DFS channel was available.
 - **2026-12-25** — **ADDITIVE (source):** `Event.timeout_reason` (`TimeoutReason`: scan, auth, assoc) from `NL80211_ATTR_TIMEOUT_REASON`. Tested on messages built from `nl80211.h`.
 - **2026-12-25** — **ADDITIVE (source):** EHT (Wi-Fi 7) and HE 6 GHz capabilities per interface type: `HeCaps.he_6ghz_capa` and `HeCaps.eht` (`caps.EhtCaps`: MAC, PHY, MCS/NSS set, PPE thresholds as bytes). No named bit accessors. Tested on messages built from `nl80211.h`; no Wi-Fi 6E or 7 radio was available.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.

@@ -67,6 +67,7 @@ pub const CMD = struct {
     pub const GET_POWER_SAVE: u8 = 62;
     pub const GET_PROTOCOL_FEATURES: u8 = 95;
     pub const RELOAD_REGDB: u8 = 126;
+    pub const RADAR_DETECT: u8 = 94;
     pub const WIPHY_REG_CHANGE: u8 = 113;
 };
 
@@ -145,6 +146,7 @@ pub const ATTR = struct {
     pub const FEATURE_FLAGS: u16 = 143;
     pub const DFS_REGION: u16 = 146;
     pub const WDEV: u16 = 153;
+    pub const RADAR_EVENT: u16 = 168;
     pub const TIMEOUT_REASON: u16 = 248;
     pub const SCAN_FLAGS: u16 = 158;
     pub const CHANNEL_WIDTH: u16 = 159;
@@ -497,6 +499,21 @@ pub const TimeoutReason = enum(u32) {
     scan = 1,
     auth = 2,
     assoc = 3,
+    _,
+};
+
+/// enum nl80211_radar_event (DFS).
+pub const RadarEvent = enum(u32) {
+    /// Radar detected: the channel is unusable now.
+    detected = 0,
+    /// Channel Availability Check finished: the channel is available.
+    cac_finished = 1,
+    cac_aborted = 2,
+    /// The Non-Occupancy Period is over.
+    nop_finished = 3,
+    /// The CAC of a channel not in use has expired.
+    pre_cac_expired = 4,
+    cac_started = 5,
     _,
 };
 

@@ -176,6 +176,7 @@ pub const Security = ie.Security;
 
 pub const Iftype = uapi.Iftype;
 pub const TimeoutReason = uapi.TimeoutReason;
+pub const RadarEvent = uapi.RadarEvent;
 pub const AuthType = uapi.AuthType;
 pub const ChanWidth = uapi.ChanWidth;
 pub const BssStatus = uapi.BssStatus;

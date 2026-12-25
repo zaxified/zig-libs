@@ -992,6 +992,11 @@ pub const Event = struct {
     /// `NL80211_ATTR_TIMEOUT_REASON`: which step timed out; null when the
     /// kernel said nothing.
     timeout_reason: ?uapi.TimeoutReason = null,
+    /// `NL80211_ATTR_RADAR_EVENT` of a `.radar` event.
+    radar_event: ?uapi.RadarEvent = null,
+    /// `NL80211_ATTR_WIPHY_FREQ`, MHz: the channel of a `.radar` event, or of
+    /// whatever other event carries one.
+    freq_mhz: ?u32 = null,
     /// `NL80211_ATTR_DISCONNECTED_BY_AP`: a DISCONNECT the AP started (otherwise
     /// the local side did).
     disconnected_by_ap: bool = false,
@@ -1017,6 +1022,13 @@ pub const Event = struct {
         disconnect,
         new_station,
         del_station,
+        /// The regulatory domain changed: of the system (`REG_CHANGE`) or of
+        /// one self-managed radio (`WIPHY_REG_CHANGE`, `wiphy` set). Group
+        /// `regulatory`.
+        regulatory_change,
+        /// DFS: radar detected or a channel check's progress (`radar_event`,
+        /// `freq_mhz`). Group `mlme`.
+        radar,
         /// Any other command; `cmd` has the number.
         other,
     };
@@ -1032,6 +1044,8 @@ pub const Event = struct {
             uapi.CMD.DISCONNECT => .disconnect,
             uapi.CMD.NEW_STATION => .new_station,
             uapi.CMD.DEL_STATION => .del_station,
+            uapi.CMD.REG_CHANGE, uapi.CMD.WIPHY_REG_CHANGE => .regulatory_change,
+            uapi.CMD.RADAR_DETECT => .radar,
             else => .other,
         };
     }
@@ -1203,6 +1217,8 @@ pub fn parseEvent(cmd: u8, attr_bytes: []const u8) codec.Error!Event {
         uapi.ATTR.REASON_CODE => e.reason_code = try a.asU16(),
         uapi.ATTR.TIMED_OUT => e.timed_out = true,
         uapi.ATTR.TIMEOUT_REASON => e.timeout_reason = @fromBackingInt(try a.asU32()),
+        uapi.ATTR.RADAR_EVENT => e.radar_event = @fromBackingInt(try a.asU32()),
+        uapi.ATTR.WIPHY_FREQ => e.freq_mhz = try a.asU32(),
         uapi.ATTR.DISCONNECTED_BY_AP => e.disconnected_by_ap = true,
         uapi.ATTR.REQ_IE => e.req_ie.set(a.data),
         uapi.ATTR.RESP_IE => e.resp_ie.set(a.data),
@@ -1305,9 +1321,9 @@ test "parseEvent decodes the fields a scan/MLME event carries" {
     try testing.expect(aborted.isScanAborted());
     try testing.expect(aborted.endsScan());
 
-    const other = try parseEvent(uapi.CMD.REG_CHANGE, attrs.items);
+    const other = try parseEvent(uapi.CMD.AUTHENTICATE, attrs.items);
     try testing.expect(!other.endsScan());
-    try testing.expectEqual(@as(u8, uapi.CMD.REG_CHANGE), other.cmd);
+    try testing.expectEqual(@as(u8, uapi.CMD.AUTHENTICATE), other.cmd);
 }
 
 test "parseEvent: a connect outcome carries a status code and a BSSID" {
@@ -2730,7 +2746,7 @@ test "mutation 2026-11-25: an element blob of exactly max_event_ie is whole; ROA
     try testing.expectError(error.BadLength, parseEvent(uapi.CMD.ROAM, bad.items));
 }
 
-test "parseEvent: the timeout reason of a CONNECT" {
+test "parseEvent: timeout reason, radar events and regulatory changes are classified" {
     const gpa = testing.allocator;
     var a: std.ArrayList(u8) = .empty;
     defer a.deinit(gpa);
@@ -2738,7 +2754,7 @@ test "parseEvent: the timeout reason of a CONNECT" {
     try codec.appendAttrU32(gpa, &a, uapi.ATTR.IFINDEX, 3);
 
     const bare = try parseEvent(uapi.CMD.CONNECT, a.items);
-    try testing.expect(bare.timeout_reason == null);
+    try testing.expect(bare.timeout_reason == null and bare.radar_event == null and bare.freq_mhz == null);
 
     const reasons = [_]uapi.TimeoutReason{ .unspecified, .scan, .auth, .assoc, @fromBackingInt(9) };
     for ([_]u32{ 0, 1, 2, 3, 9 }, reasons) |wire, want| {
@@ -2751,7 +2767,24 @@ test "parseEvent: the timeout reason of a CONNECT" {
         try testing.expectEqual(@as(?uapi.TimeoutReason, want), e.timeout_reason);
     }
 
-    for ([_]u16{uapi.ATTR.TIMEOUT_REASON}) |t| {
+    const radar_names = [_]uapi.RadarEvent{ .detected, .cac_finished, .cac_aborted, .nop_finished, .pre_cac_expired, .cac_started };
+    for (radar_names, 0..) |want, wire| {
+        var r: std.ArrayList(u8) = .empty;
+        defer r.deinit(gpa);
+        try codec.appendAttrU32(gpa, &r, uapi.ATTR.WIPHY_FREQ, 5260);
+        try codec.appendAttrU32(gpa, &r, uapi.ATTR.RADAR_EVENT, @intCast(wire));
+        const e = try parseEvent(uapi.CMD.RADAR_DETECT, r.items);
+        try testing.expectEqual(Event.Kind.radar, e.kind());
+        try testing.expectEqual(@as(?uapi.RadarEvent, want), e.radar_event);
+        try testing.expectEqual(@as(?u32, 5260), e.freq_mhz);
+    }
+
+    for ([_]u8{ uapi.CMD.REG_CHANGE, uapi.CMD.WIPHY_REG_CHANGE }) |cmd| {
+        const e = try parseEvent(cmd, a.items);
+        try testing.expectEqual(Event.Kind.regulatory_change, e.kind());
+    }
+
+    for ([_]u16{ uapi.ATTR.TIMEOUT_REASON, uapi.ATTR.RADAR_EVENT, uapi.ATTR.WIPHY_FREQ }) |t| {
         var short: std.ArrayList(u8) = .empty;
         defer short.deinit(gpa);
         try codec.appendAttrU16(gpa, &short, t, 1);
