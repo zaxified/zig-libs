@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Behavioural:** `Client.readDir` returns `UnexpectedAnswer`
+  for a third NAME packet in a row with nothing but `.` and `..`; before, a
+  server could hold it, `walk` and `removeAll` for ever.
 - **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
   `rename`, `posix-rename` and `hardlink` of a link whose text would lead out
   of the served directory at its new place. A client could make such a link

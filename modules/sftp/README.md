@@ -110,6 +110,11 @@ confirmed`. Behind that point a broken upload may have left octets and holes,
 because requests go out without waiting for each other: resume, or cut the file
 with `setstat(.{ .size = … })`.
 
+**Listings.** `readDir` gives up with `UnexpectedAnswer` after three packets in
+a row that hold nothing but `.` and `..`. After `ReadFailed` or `OutOfMemory`
+from `readDir` that listing is broken and says so again on every call: the
+server does not send the lost names twice. Open the directory anew.
+
 **Waiting.** The client has no clock. A server that never answers is a read
 timeout of your reader (`error.ReadFailed`), or a wait without end if it has
 none.

@@ -190,7 +190,10 @@ not parse, an answer to a request that is not outstanding, an answer of a kind
 the request cannot have, DATA longer than asked for, and **DATA of nothing** for
 a READ of something: a short read is asked for again, so an empty one would be
 asked for without end. For the same reason a NAME packet without names ends a
-listing.
+listing. A NAME packet with only `.` and `..` gives the caller nothing and no
+chance to stop, so the third in a row ends the listing with `UnexpectedAnswer`
+(two: a server may send one name a packet). `Client.removeAll` has no such
+bound for a server that keeps naming files that do not end.
 
 What ends the server's: a packet longer than the bound, one that does not parse
 or is no request, a version under 3. An unknown handle, a NUL in a path or a
