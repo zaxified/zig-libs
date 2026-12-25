@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause AND MIT
-//! `zstd --train`: a port of libzstd 1.5.7's `programs/dibio.c` over the
+//! `zstd --train`: a port of libzstd 1.6.0's `programs/dibio.c` over the
 //! zstd module's `dict_builder` (cover and fastCover, with and without the
 //! optimizer). The legacy trainer is not in the module, so `--train-legacy`
 //! is refused by name (main.zig). The files are shuffled, loaded as samples
@@ -41,7 +41,7 @@ pub const Params = struct {
     split_point: f64 = 0,
     accel: u32 = 0,
     /// `shrinkDict` / `shrinkDictMaxRegression`: parsed, and unused by
-    /// libzstd 1.5.7's trainers (its optimizers pass 0), as here.
+    /// libzstd 1.6.0's trainers (its optimizers pass 0), as here.
     shrink: bool = false,
     shrink_max_regression: u32 = 0,
 
@@ -111,22 +111,25 @@ const FileStats = struct {
 fn fileStats(env: Env, names: []const []const u8, chunk_size: usize) FileStats {
     var fs: FileStats = .{};
     for (names) |n| {
-        // unknown: -1, which counts as it does in C
         const size: i64 = if (fileSize(env, n)) |s| @intCast(s) else -1;
-        if (size == 0) {
-            at(3, "Sample file '{s}' has zero size, skipping...\n", .{n});
+        if (size <= 0) {
+            if (size < 0)
+                at(3, "Sample file '{s}' is unreadable or stat failed, skipping...\n", .{n})
+            else
+                at(3, "Sample file '{s}' has zero size, skipping...\n", .{n});
             continue;
         }
+        // the sample count stays an `int`, as in C
+        const nb: u64 = if (chunk_size > 0) @as(u64, @intCast(size - 1)) / chunk_size + 1 else 1;
+        if (nb > std.math.maxInt(i32) - fs.nb_samples) throw(14, "too many samples for dictionary training", .{});
+        fs.nb_samples += @intCast(nb);
         if (chunk_size > 0) {
-            const c: i64 = @intCast(chunk_size);
-            fs.nb_samples += @intCast(@divTrunc(size + c - 1, c));
             fs.total_size_to_load += size;
         } else {
             if (size > sample_size_max) {
                 fs.one_sample_too_large = fs.one_sample_too_large or size > 2 * sample_size_max;
                 at(3, "Sample file '{s}' is too large, limiting to {d} KB\n", .{ n, sample_size_max / 1024 });
             }
-            fs.nb_samples += 1;
             fs.total_size_to_load += @min(size, sample_size_max);
         }
     }
@@ -236,9 +239,9 @@ pub fn trainFromFiles(env: Env, dict_name: []const u8, max_dict_size: usize, nam
         at(2, "!  As a consequence, only the first {d} bytes of each sample are loaded \n", .{sample_size_max});
     }
     if (fs.nb_samples < 5) {
-        at(2, "!  Warning : nb of samples too low for proper processing ! \n", .{});
-        at(2, "!  Please provide _one file per sample_. \n", .{});
-        at(2, "!  Alternatively, split files into fixed-size blocks representative of samples, with -B# \n", .{});
+        at(2, "!  Warning : nb of samples too low for proper processing !\n", .{});
+        at(2, "!  Please provide _one file per sample_.\n", .{});
+        at(2, "!  Alternatively, split file(s) into fixed-size samples, with --split=#\n", .{});
         throw(14, "nb of samples too low", .{});
     }
     if (fs.total_size_to_load < @as(i64, @intCast(max_dict_size)) * 8) {

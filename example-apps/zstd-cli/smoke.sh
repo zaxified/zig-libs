@@ -7,8 +7,10 @@
 # several files at once, --test, --list, and the verdicts on bad input
 # (an existing output without -f, an unknown suffix, trailing garbage, a
 # truncated frame); -r, --filelist, --output-dir-*, --patch-from, --zstd=,
-# a trained dictionary, -b without a file and --adapt. When a `zstd` of version
-# 1.5.7 is on PATH, also the
+# a trained dictionary, -b without a file, --adapt, and what 1.6.0 added or
+# changed (--patch-apply, size suffixes, output through links, colliding
+# names, process substitution). When a `zstd` of version 1.6.0 is on PATH (or
+# named in ZSTD_REF), also the
 # claim this app is built on: the same frames, byte for byte, and the same
 # messages as that command, for the same options.
 set -euo pipefail
@@ -101,21 +103,51 @@ for i in $(seq 20); do cat text; done > big
 if "$BIN" -q -c --adapt --single-thread text > /dev/null 2>&1; then fail "--adapt accepted with --single-thread"; fi
 ok; ok
 
+# --------------------------------------------------------------- since 1.6.0
+"$BIN" -q -c --jobsize=1M -T2 big | "$BIN" -q -d -c | cmp -s - big || fail "--jobsize"
+"$BIN" -q -i0 -b1 --split=64K text | grep -q '^-1 ' || fail "--split"
+"$BIN" -q -d --memory=1G -c p.zst --patch-from=text | cmp -s - text2 || fail "a G suffix"
+"$BIN" -q --patch-apply=text p.zst -o pa.back && cmp -s pa.back text2 || fail "--patch-apply"
+: > nothing
+"$BIN" -q --patch-from=nothing text -o pe.zst && "$BIN" -q --patch-apply=nothing pe.zst -o pe.back && cmp -s pe.back text || fail "an empty --patch-from file"
+ok; ok; ok; ok; ok
+# output never goes through a link to a file that is not there yet
+ln -s "$WORK/planted" dangling.zst
+if "$BIN" -q text -o dangling.zst < /dev/null 2>/dev/null; then fail "wrote over a dangling link without -f"; fi
+[ ! -e planted ] || fail "created the target of a dangling link"
+"$BIN" -q -f text -o dangling.zst || fail "-f over a dangling link"
+[ ! -e planted ] && [ -f dangling.zst ] && [ ! -L dangling.zst ] || fail "-f did not replace the link itself"
+ok; ok
+# two inputs, one output name: refused before anything is written
+mkdir c1 c2 cout; cp text c1/x; cp noise c2/x
+if "$BIN" -q --output-dir-flat cout c1/x c2/x 2>/dev/null; then fail "colliding names accepted"; fi
+[ -z "$(ls cout)" ] || fail "colliding names wrote something"
+cp a.zst c1/y.tar.zst; cp a.zst c2/y.tzst
+if "$BIN" -q -d --output-dir-flat cout c1/y.tar.zst c2/y.tzst 2>/dev/null; then fail "colliding decompressed names accepted"; fi
+[ -z "$(ls cout)" ] || fail "colliding decompressed names wrote something"
+ok; ok
+# process substitution and pipes
+"$BIN" -q -c <(cat text) | "$BIN" -q -d -c | cmp -s - text || fail "a process substitution as input"
+"$BIN" -q -c --filelist <(printf 'tree/t\n') | "$BIN" -q -d -c | cmp -s - text || fail "--filelist from a pipe"
+printf '\x50\x2a\x4d\x18\x01\x00' > short.zst
+if "$BIN" -l short.zst > /dev/null 2>&1; then fail "--list of an incomplete skippable frame"; fi
+ok; ok; ok
+
 # ------------------------------------------------ parity with the real command
-REF="$(command -v zstd || true)"
-if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ "$("$REF" -qV 2>/dev/null)" = "1.5.7" ]; then
+REF="${ZSTD_REF:-$(command -v zstd || true)}"
+if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ "$("$REF" -qV 2>/dev/null)" = "1.6.0" ]; then
     for f in text noise exact128k empty; do
         for opt in -1 -3 -9 -19 --fast=4 "-3 -T2" "-3 --single-thread" "-6 --long" "-3 --no-check" "-3 --rsyncable" "-3 -B600K" "-3 --no-content-size"; do
             # shellcheck disable=SC2086
             "$REF" -q -c $opt "$f" > r.zst
             # shellcheck disable=SC2086
             "$BIN" -q -c $opt "$f" > o.zst
-            cmp -s r.zst o.zst || fail "frame differs from zstd 1.5.7 for $f $opt"
+            cmp -s r.zst o.zst || fail "frame differs from zstd 1.6.0 for $f $opt"
             ok
         done
         "$REF" -q -c -3 < "$f" > r.zst
         "$BIN" -q -c -3 < "$f" > o.zst
-        cmp -s r.zst o.zst || fail "frame from stdin differs from zstd 1.5.7 for $f"
+        cmp -s r.zst o.zst || fail "frame from stdin differs from zstd 1.6.0 for $f"
         ok
     done
     # messages: the same text on stderr, and the same exit code
@@ -144,17 +176,17 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
     cols() { awk '/^-/ { print $1, $2, $3, $NF }'; }
     "$REF" -q -i0 -b1 -e3 -B64K text | cols > bench.ref
     "$BIN" -q -i0 -b1 -e3 -B64K text | cols > bench.ours
-    [ -s bench.ref ] && cmp -s bench.ref bench.ours || { diff bench.ref bench.ours >&2 || true; fail "-b sizes differ from zstd 1.5.7"; }
+    [ -s bench.ref ] && cmp -s bench.ref bench.ours || { diff bench.ref bench.ours >&2 || true; fail "-b sizes differ from zstd 1.6.0"; }
     ok
     # the stage-2 options: patches, parameters, dictionaries, directories
     "$REF" -q --patch-from=text text2 -o p.ref; "$BIN" -q -f --patch-from=text text2 -o p.ours
-    cmp -s p.ref p.ours || fail "--patch-from frame differs from zstd 1.5.7"
+    cmp -s p.ref p.ours || fail "--patch-from frame differs from zstd 1.6.0"
     "$REF" -q -c --zstd=wlog=18,strat=4,ovlog=3 -T2 text > r.zst; "$BIN" -q -c --zstd=wlog=18,strat=4,ovlog=3 -T2 text > o.zst
-    cmp -s r.zst o.zst || fail "--zstd= frame differs from zstd 1.5.7"
+    cmp -s r.zst o.zst || fail "--zstd= frame differs from zstd 1.6.0"
     "$REF" -q --train-cover=d=8,steps=4 -r samples -o dict.ref --maxdict=8K -T1; "$BIN" -q --train-cover=d=8,steps=4 -r samples -o dict.ours --maxdict=8K -T1
-    cmp -s dict.ref dict.ours || fail "trained dictionary differs from zstd 1.5.7"
+    cmp -s dict.ref dict.ours || fail "trained dictionary differs from zstd 1.6.0"
     "$REF" -q -c -r tree > r.zst; "$BIN" -q -c -r tree > o.zst
-    cmp -s r.zst o.zst || fail "-r -c output differs from zstd 1.5.7"
+    cmp -s r.zst o.zst || fail "-r -c output differs from zstd 1.6.0"
     for d in ref ours; do cp -r samples "$d/"; done
     same '"$REF" --show-default-cparams -19 -c t'
     same '"$REF" --train -r samples -o d --maxdict=8K -T1'
@@ -164,22 +196,66 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
     same '"$REF" --adapt=min=5,max=3 t'
     # --adapt held at one level: the frame no longer depends on timing
     "$REF" -q -c --adapt=min=5,max=5 -T2 big > r.zst; "$BIN" -q -c --adapt=min=5,max=5 -T2 big > o.zst
-    cmp -s r.zst o.zst || fail "--adapt=min=5,max=5 frame differs from zstd 1.5.7"
+    cmp -s r.zst o.zst || fail "--adapt=min=5,max=5 frame differs from zstd 1.6.0"
     for p in "" -P50; do
         # shellcheck disable=SC2086
         "$REF" -q -i0 -b1 -B100K $p | cols > syn.ref
         # shellcheck disable=SC2086
         "$BIN" -q -i0 -b1 -B100K $p | cols > syn.ours
-        [ -s syn.ref ] && cmp -s syn.ref syn.ours || { diff syn.ref syn.ours >&2 || true; fail "-b $p (synthetic) sizes differ from zstd 1.5.7"; }
+        [ -s syn.ref ] && cmp -s syn.ref syn.ours || { diff syn.ref syn.ours >&2 || true; fail "-b $p (synthetic) sizes differ from zstd 1.6.0"; }
     done
     # the progress counter's numbers (ZSTD_getFrameProgression), every
     # update shown at -vvvv, single-threaded for determinism
     prog() { "$1" -vvvv --progress --single-thread -c text 2>&1 >/dev/null | tr '\r' '\n' | grep 'Buffered:'; }
-    [ "$(prog "$REF")" = "$(prog "$BIN")" ] || fail "progress numbers differ from zstd 1.5.7"
+    [ "$(prog "$REF")" = "$(prog "$BIN")" ] || fail "progress numbers differ from zstd 1.6.0"
     ok; ok; ok; ok; ok; ok; ok; ok
-    echo "smoke: parity with $REF (1.5.7) checked"
+    # 1.6.0: long-distance frames, --jobsize, an empty patch source
+    for opt in "-3 --long=27" "-19 --long" "-6 -T2 --jobsize=1M"; do
+        # shellcheck disable=SC2086
+        "$REF" -q -c $opt big > r.zst; "$BIN" -q -c $opt big > o.zst
+        cmp -s r.zst o.zst || fail "frame differs from zstd 1.6.0 for big $opt"
+        ok
+    done
+    "$REF" -q -c --patch-from=nothing text > r.zst; "$BIN" -q -c --patch-from=nothing text > o.zst
+    cmp -s r.zst o.zst || fail "--patch-from of an empty file differs from zstd 1.6.0"
+    # the help, less what this port does not have and the line naming the author
+    help() { "$1" -H | grep -Ev -e '^\*\*\*|--trace|--train-legacy'; }
+    diff <(help "$REF") <(help "$BIN") >&2 || fail "-H differs from zstd 1.6.0"
+    ok; ok
+    for d in ref ours; do
+        mkdir -p "$d/c1" "$d/c2" "$d/od"; cp text "$d/c1/x"; cp noise "$d/c2/x"
+        cp "$d/t19.zst" "$d/c1/y.tar.zst"; cp "$d/t19.zst" "$d/c2/y.tzst"
+        ln -s planted "$d/dangling"
+    done
+    same '"$REF" -T2 -d t19.zst -o w1'
+    same '"$REF" --threads=0 -d t19.zst -o w2'
+    same '"$REF" -T1 -d t19.zst -o w3'
+    same 'ZSTD_NBTHREADS=abc "$REF" t -o e1'
+    same 'ZSTD_NBTHREADS=0 "$REF" -v --single-thread t -o e2 2>&1 | grep -c Note'
+    same '"$REF" --jobsize=1M --single-thread t -o j1'
+    same '"$REF" --jobsize=12q t'
+    same '"$REF" --adapt=min=3,max=99 -T2 t -o ad1'
+    same '"$REF" --adapt=min=3000000000 t'
+    same '"$REF" -20 t -o l20'
+    same '"$REF" --output-dir-flat od c1/x c2/x'
+    same '"$REF" -d --output-dir-flat od c1/y.tar.zst c2/y.tzst'
+    same '"$REF" -d t19.zst -o dangling'
+    same '"$REF" -d -f t19.zst -o dangling'
+    same '"$REF" <(cat t)'
+    for d in ref ours; do [ ! -e "$d/planted" ] || fail "$d: wrote through a dangling link"; done
+    (cd ref && "$REF" -l ../short.zst > ../list.ref 2>&1; echo "rc=$?" >> ../list.ref) || true
+    (cd ours && "$BIN" -l ../short.zst > ../list.ours 2>&1; echo "rc=$?" >> ../list.ours) || true
+    cmp -s list.ref list.ours || { diff list.ref list.ours >&2 || true; fail "--list of a short skippable frame differs"; }
+    # -b: 1 thread by default, and the thread count said when above 1
+    "$REF" -i0 -b1 -T2 text 2>&1 | tr '\r' '\n' | grep -c 'using 2 threads' > t.ref
+    "$BIN" -i0 -b1 -T2 text 2>&1 | tr '\r' '\n' | grep -c 'using 2 threads' > t.ours
+    cmp -s t.ref t.ours || fail "-b -T2 message differs"
+    "$REF" -q -i0 -b1 --split=64K text | cols > bench.ref; "$BIN" -q -i0 -b1 --split=64K text | cols > bench.ours
+    [ -s bench.ref ] && cmp -s bench.ref bench.ours || fail "-b --split sizes differ from zstd 1.6.0"
+    ok; ok; ok
+    echo "smoke: parity with $REF (1.6.0) checked"
 else
-    echo "smoke: no zstd 1.5.7 on PATH — parity with the real command NOT checked (round trips and verdicts only)"
+    echo "smoke: no zstd 1.6.0 on PATH — parity with the real command NOT checked (round trips and verdicts only)"
 fi
 
 echo "smoke: OK ($checks checks)"

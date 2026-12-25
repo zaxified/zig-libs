@@ -3069,7 +3069,6 @@ Consumer build options (CONVENTIONS §4.2), because a consumer that calls `compr
 The `Z` numbers cited through this document (`Z1` … `Z35`) are former backlog items; the finished ones are described in the section that carries the feature (streaming `Z1`: *Algorithm*; portability `Z12`: *Portability*; the decoder's sequence loops `Z33`–`Z35`: *Decoder*). Open items:
 
 - **Measure the Performance line against libzstd 1.6.0.** The bytes and refusals follow 1.6.0 since 2026-12-25; the ratios of the card were measured against 1.5.7 (2026-12-10). 1.6.0 has a faster histogram and builds BMI2 tables differently. `bench-zstd` in the bench shield, all rows; port the histogram if a row passes 1.0. Size: M. (audit 2026-12-25)
-- **Bring `example-apps/zstd-cli` to the 1.6.0 command.** It is a port of 1.5.7's `programs/` and its `smoke.sh` compares with a real `zstd` 1.5.7, whose long-distance frames differ from this module's now. Read the changes of `programs/` in 1.6.0, then compare with a 1.6.0 binary. Size: M. (audit 2026-12-25)
 - *BOUNCED (waits-external):* **Z22 — Run-time CPU dispatch.** libzstd picks its BMI2 paths at run time; this port gets them only from the build's target, so a baseline x86-64 build is slower than one made with `-Dcpu=x86_64_v3` or `native` (the README says so). Zig has no per-function target features (checked on 0.16 and again on 0.17.1: `@setTargetFeatures` is "invalid builtin function"). Revisit when it has them.
 ## Roadmap
 

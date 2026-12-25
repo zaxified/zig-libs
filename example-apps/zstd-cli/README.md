@@ -1,14 +1,18 @@
 # zstd-cli
 
 The `zstd` command, on zig-libs' [`zstd`](../../modules/zstd/) module: a Zig
-port of libzstd 1.5.7's `programs/` (`zstdcli.c`, `fileio.c`, `dibio.c`,
+port of libzstd 1.6.0's `programs/` (`zstdcli.c`, `fileio.c`, `dibio.c`,
 `benchzstd.c`). Same options,
 same defaults, same file handling, same messages — and **the same frames, byte
 for byte**, as the C command for the same options. The binary is called `zstd`.
 
 That last claim is checked, not assumed: `smoke.sh` compresses with this
-binary and with a real `zstd` 1.5.7 (when one is on `PATH`) and compares the
-bytes, the messages and the exit codes.
+binary and with a real `zstd` 1.6.0 (when one is on `PATH`, or named in
+`ZSTD_REF`) and compares the bytes, the messages and the exit codes.
+
+The frames are those of the `zstd` module it is built with: a release tag older
+than the module's 1.6.0 work gives 1.5.7's long-distance frames. Build against
+the working tree (`zig build --fork=<zig-libs checkout>`) until the pin moves.
 
 ## Get it
 
@@ -28,7 +32,7 @@ cd zstd-cli
 ./zig-out/bin/zstd -19 big.log # -> big.log.zst
 ./zig-out/bin/zstd -d big.log.zst -o back.log
 ./zig-out/bin/zstd -l big.log.zst
-./smoke.sh                     # round trips, verdicts, and parity with a real zstd 1.5.7
+./smoke.sh                     # round trips, verdicts, and parity with a real zstd 1.6.0
 ```
 
 ## Why the frames match
@@ -43,6 +47,9 @@ that with `zstd.Stream`, whose frames equal libzstd's for the same call plan
 and — with workers — for any worker count. `-T1`, `-T4`, `-T0` and the
 default therefore all give the C command's bytes; `--single-thread` gives its
 single-threaded bytes.
+
+The scenario counts below are those of the 1.5.7 command, the version this was
+first ported from.
 
 Checked on 2026-09-27 against `/usr/bin/zstd` 1.5.7: 226 combinations of
 input (0 B to 3 MB, text and random, exactly 128 KiB, stdin), level (−5…22),
@@ -68,6 +75,20 @@ default, cover and fastCover with and without parameters, every refusal,
 `-B#`, `-M#`, levels, `--maxdict`, `--dictID`) -- every dictionary
 byte-identical; 16 of the progress counter and `--fake-*-is-console`; 16 of
 `-b` without a file and `-p`.
+
+## What 1.6.0 changed
+
+Taken over on 2026-12-25 from the changes of `programs/` between v1.5.7 and
+v1.6.0, and compared with a 1.6.0 binary by `smoke.sh`: `--patch-apply`;
+`--jobsize=#` and the benchmark's `--split=#` (`-B#` still works); `G`, `GB`
+and `GiB` size suffixes; the new help text; `--adapt` bounds clamped to the
+levels there are; `ZSTD_NBTHREADS=0`; the decompression warning for any thread
+count but 1; the benchmark on one thread unless `-T` says otherwise;
+`--filelist` from a pipe or process substitution; a process substitution as
+input; `--output-dir-flat` refusing colliding names before it writes anything;
+no output through a symbolic link to a file that does not exist; a file that was
+replaced meanwhile is neither read nor removed; a destination directory renamed
+meanwhile does not redirect the output; `-l` on a truncated skippable frame.
 
 ## Adaptive level (`--adapt`)
 
@@ -101,7 +122,7 @@ second, the fastest run kept. The compressed sizes and ratios equal the C
 command's (`smoke.sh` checks them); the speeds are the comparison:
 
 ```sh
-zstd -q -b1 -e19 -i5 big.tar            # libzstd 1.5.7
+zstd -q -b1 -e19 -i5 big.tar            # libzstd 1.6.0
 ./zig-out/bin/zstd -q -b1 -e19 -i5 big.tar   # this port, same columns
 ```
 
@@ -132,9 +153,8 @@ command's, byte for byte.
   output is written plainly, I/O is synchronous, the dictionary is read
   whole. None of them changes a byte of output (`--[no-]sparse` still picks
   the notes printed at `-vvvv`).
-- **Two inputs the C command aborts on** (a failed `assert`, exit 134) are
-  handled: `--patch-from` with an empty input writes its (empty) frame, and
-  `--train` with `-B#` above 128 KiB cuts the samples to that size.
+- **`-vvvv` without `-T`**: the C command prints `Compressing with 4294967295
+  worker threads` (its "not set" value); this prints the count it will use.
 - **From `-vvv` up (level 5)** the C command's fatal errors also name the
   failing call and its own source line (`Error defined at fileio.c, line
   1565`); this port's do not. Every other debug line is there.
