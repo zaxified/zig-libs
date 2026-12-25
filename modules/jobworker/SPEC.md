@@ -59,15 +59,16 @@ letters and durability are `jobqueue`'s) and not a supervisor: a panic in a hand
 
 ## The schedule
 
-State of one entry, at `w/cron/<name>` in the queue's store, little-endian: version `u8` = 1, last due time `i64` (wall
-ns), last job `u64`, offset `i32` (s), the expression. A record that does not decode is `error.CorruptRecord`, not a
+State of one entry, at `w/cron/<name>` in the queue's store, little-endian: version `u8` = 2, last due time `i64` (wall
+ns), last job `u64`, grid anchor `i64` (wall ns, the first registration; used by `@every`), zone kind `u8` (0 UTC, 1
+offset, 2 named), offset `i32` (s), length `u8` and name of a named zone, the expression. A record that does not decode is `error.CorruptRecord`, not a
 schedule that starts anew.
 
 A backwards reset of the clock (last due time more than 24 h ahead) keeps the old last due time as a floor at
 `w/cron-floor/<name>` (`i64`), a key of its own so that the state record stays as it is. The floor does nothing while the
 clock is short of it (the clock may have been wrong ahead); when the clock reaches it, `last` is lifted to it and the
 floor is deleted, so a due time that ran before the wrong step does not run again. The floor is written before the state
-it belongs to and deleted after it. Another expression or offset drops it. The engine looks at every entry at its first
+it belongs to and deleted after it. Another expression or zone drops it. The engine looks at every entry at its first
 step and after `addCron`, so a stored time far ahead is seen at once.
 
 A firing is `enqueue` with the `unique_key` `cron/<name>/<due>` and then the state. A crash between them finds the key
@@ -80,7 +81,22 @@ before the job can be acknowledged: `step` is called before any dispatch, and an
 is settled like a run (`Fired.what.failed`) and nothing else waits. No memory (also in the payload writer) and a failure
 of the store are everybody's: `trouble`, everything held back, tried again.
 
-The latest due time in a gap is found by bisection over minutes with `Cron.next`, about 25 calls for ten years.
+The latest due time in a gap is found by bisection over seconds (due times of a cron expression are whole seconds of
+UTC), about 30 calls of `next` for ten years; `@every` by one division.
+
+### When an entry is due (`when.zig`)
+
+In a named zone the time line is walked in stretches of one offset (`tz.offsetAt`, `prevTransition`, `nextTransition`):
+in each, the next matching wall-clock minute is `Cron.next` on the wall clock. An expression that names times of day
+starts past the walls shown before a set-back, and takes the instant of a set-forward for a wall it jumped. The rule is
+Vixie cron's split by a leading star, without its 3 h limit (README, *Changes of the clocks*, with the others).
+
+The stored identity of a zone is its name as the program's `tz.Zone` has it (an alias stays the alias). The rules behind
+it are not stored: a tzdata update would otherwise drop every missed run at each upgrade. Consequence: where an update
+moves an offset around the last due time, one run can be repeated or left out. Two changes of one zone closer together
+than their size (only a hand-built `tz.Zone`) are not handled.
+
+`tz` is imported for the `Zone` type and the three lookups; no table is referenced by the module.
 
 ## Limits and refusals
 
@@ -90,7 +106,9 @@ The latest due time in a gap is found by bisection over minutes with `Cron.next`
 | Parked jobs | `max_parked`, default 64 | ours |
 | Cron entries | 1024 | ours: each `next` after a firing looks at all |
 | Name of a cron entry | 256 bytes | the store's key |
-| `utc_offset_s` | less than a day | ours |
+| `zone.offset` | less than a day | ours |
+| Name of a named zone | 1 to 255 bytes | stored with the entry |
+| `@every` | 1 s to 1,000,000 h | ours: the grid stays in `i64` ns |
 | Sleep of `run` | `max_wait_ns`, 5 s | how late a jump of the wall clock is seen |
 
 `concurrency`, `max_parked`, `partition_max_running` or `max_running` of 0 is `error.InvalidOptions`; two handlers of
@@ -110,7 +128,9 @@ and expected values written by hand.
 - `engine_test.zig`: every rule of the engine with clocks moved by hand and the driver played by the test: outcomes,
   time limit to the nanosecond, caps, parking, cancel in each state, the phases of the shutdown, a store that fails
   between success and acknowledgement or at the charge, compaction, each single failed allocation.
-- `schedule_test.zig`: missed runs, overlap, offsets, clocks set back and put right (also across a restart), an entry
+- `when_test.zig`: hand-written instants around the changes of Prague, New York, Lord Howe and Apia 2011-12-30, and a
+  model that walks every minute around ten changes (also at midnight, Santiago) for 20 expressions.
+- `schedule_test.zig`: named zones and `@every` across restarts, missed runs, overlap, offsets, clocks set back and put right (also across a restart), an entry
   that cannot make its job, a crash at each write of a firing; bisection
   against a walk (in `schedule.zig`).
 - `model_test.zig`: seeded random runs with a floor for each hard place reached. No job twice at once, no cap exceeded,
@@ -130,11 +150,14 @@ No test bounds measured time from above.
 
 ## Backlog / deferred
 
-- **Named time zones** for cron entries: needs a rule for the hour that is missing or doubled at a change, and a zone
-  database (`tz`). Until then `utc_offset_s`.
 - **Leases across processes**, with a heartbeat: waits for `jobqueue`.
 - **The last error in the dead letter**: waits for `jobqueue`'s record (its Backlog).
-- **A rate limit for a type** in `Handler`, so that jobs wait in the queue instead of being snoozed.
-- **`@every`** (a fixed interval) for cron entries: due times would count from the last run, not from the calendar.
+- **A rate limit for a type** in `Handler`, so that jobs wait in the queue instead of being snoozed. In the way:
+  `jobqueue.DequeueOptions.exclude` excludes partitions, not job types. The engine can only lease a job to see its type;
+  a leased and parked job counts against its partition's cap (others of the partition would wait) and `max_parked` of
+  them stop all dequeuing; giving it back with a delay is a durable write for each waiting job and each turn, and reorders
+  the partition. Needs a type filter in `jobqueue`; then a token count on the monotonic clock and a wait in `next` are
+  enough.
+- **Seconds in a cron expression.**
 - **A survey** against Sidekiq, Asynq, River and apalis (`SURVEY-PLAYBOOK.md`), the mutation run and the measured rate of
   jobs per second.

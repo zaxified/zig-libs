@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE (before the first release): cron entries in named time zones, `CronEntry.zone` (`.utc`,
+  `.offset`, `.named` with a `tz.Zone`), with a rule for skipped and repeated times; `@every <duration>` on a grid from
+  the first registration. `utc_offset_s` is now `zone = .{ .offset = … }`, new `error.InvalidZone`, the stored cron state
+  has another layout (version 2). New dependency `tz`.
 - **2026-12-25** — Fix (before the first release, review): a last due time stored far ahead is noticed at the first step
   and after `addCron`; an entry whose job cannot be made no longer stops the worker (`Fired.what.failed`, once per due
   time) and `addCron` refuses a static payload over the queue's limit (`error.PayloadTooLarge`); a clock set back over a
