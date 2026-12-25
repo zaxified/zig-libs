@@ -173,7 +173,9 @@ one, that moves the days of ISO 8601, and that loses the formulas.
 Fuzz harnesses (`XLSX_FUZZ`): any text written and decoded back (`xlsx-text`), any cells taken or refused and every
 part read by the `xml` module (`xlsx-row`); a book of any cells, styles, links and sheets written, read and compared
 (`xlsx-round`); parts of made-up XML in a sound archive (`xlsx-parts`); a sound workbook with bytes changed
-(`xlsx-zip`). `python3 modules/xlsx/tools/check.py` and `compare.py` as above. The card's `**Audit:**` line is the
+(`xlsx-zip`); every call of the writer with hostile values over a destination or an allocator that fails, and on after
+the failure (`xlsx-api`: no panic, only the writer's errors, and what was reported written is read back).
+`python3 modules/xlsx/tools/check.py` and `compare.py` as above. The card's `**Audit:**` line is the
 current review and mutation score.
 
 ## Mutation 2026-12-23 (whole module)
@@ -208,6 +210,12 @@ reaches, read by the author of the reader and, the same day, by a reviewer who h
   one (slices of the string table and of a row's texts, indexes of styles, columns and rows plus one, the powers of ten,
   offsets of the compound file, digits of dates) and found the check that each rests on.
 
+The writer, 2026-12-25: every public call with sizes at and over the limits, bytes that are no UTF-8, control
+characters, dates outside the range, handles of another writer, a destination that fails at every byte and an allocator
+that fails at every place, and calls after a failure. No panic and no file the reader refuses; nothing was changed in the
+writer. What the check cannot say is what Excel itself refuses: see the Backlog (number formats, sheets over 4 GiB,
+error values other than the format's own).
+
 ## What is deliberately not done
 
 - **Shared strings** — never for writing: they must hold every text until the end.
@@ -223,4 +231,7 @@ reaches, read by the author of the reader and, the same day, by a reviewer who h
 - **Check in Excel**: that the package (no `dimension`, no theme, data descriptors) opens without repair, and how it
   shows built-in date formats in other locales; how it reads `_xHHHH_` in a sheet name or formula; how many custom number
   formats it takes (its documentation says 200 to 250, the module does not count them).
-- **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it.
+- **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it; now it is
+  `error.ZipWriteTooLarge` from `Sheet.finish`, after the whole sheet was written.
+- **Error values**: `Value.err` takes any `#…` text; whether Excel opens a file with one it does not know is not
+  checked.

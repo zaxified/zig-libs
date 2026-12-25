@@ -613,3 +613,39 @@ test "allocation failures leak nothing" {
         if (!failing.has_induced_failure) break;
     }
 }
+
+/// Every call of a small workbook with two sheets, stopping at the first error.
+fn small(wb: *xlsx.Writer) !void {
+    const bold = try wb.style(.{ .bold = true, .format = .{ .code = "0.0" } });
+    const s = try wb.addSheet("A", .{ .frozen_rows = 1, .columns = &.{.{ .width_px = 60 }}, .max_outline = 1 });
+    try s.row(&.{
+        .{ .value = .{ .link = .{ .url = "https://example.com/a b", .text = "x" } }, .style = bold },
+        .{ .value = .{ .number = "1.5" } },
+        .{ .value = .{ .text = "a\x01" }, .formula = "1+1" },
+    }, .{ .outline = 1 });
+    try s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = 2 });
+    _ = try s.finish();
+    _ = try (try wb.addSheet("B", .{})).finish();
+    try wb.finish();
+}
+
+test "a destination that fails at any byte is an error, and the writer stays usable only to say so" {
+    var whole: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer whole.deinit();
+    {
+        var wb = try xlsx.Writer.init(testing.allocator, &whole.writer, .{});
+        defer wb.deinit();
+        try small(&wb);
+    }
+    const len = whole.written().len;
+    const buf = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(buf);
+    for (0..len) |n| {
+        var out: std.Io.Writer = .fixed(buf[0..n]);
+        var wb = try xlsx.Writer.init(testing.allocator, &out, .{});
+        defer wb.deinit();
+        try testing.expectError(error.WriteFailed, small(&wb));
+        try testing.expectError(error.Broken, wb.finish());
+        try testing.expectError(error.Broken, wb.addSheet("C", .{}));
+    }
+}
