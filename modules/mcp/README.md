@@ -401,7 +401,7 @@ fn byQueue(_: ?*anyopaque, _: std.mem.Allocator, sub: *const mcp.events.Subscrib
   subscriptions, 256 of them per principal. All callers without a principal count as one: on a server without
   authentication raise `max_per_principal`.
 - **Cost:** one `emit` to 1024 streams with a `select` that compares one argument takes 0.4 to 1 ms for an event of
-  100 bytes to 1 KiB and about 5 ms for one of 32 KiB, all of it under the lock, and 0.05 to 0.5 ms when no stream
+  100 bytes to 1 KiB and about 5 ms for one of 32 KiB, all of it under the lock, and 0.05 to 0.6 ms when no stream
   wants it. An open stream holds 1.7 KiB, an event is held once for all (ReleaseFast, x86_64, writes into memory,
   2026-12-25).
 
