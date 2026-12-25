@@ -146,8 +146,9 @@ it buys is that a residual leak in the constant-time claim is not correlated wit
 attacker-chosen base.
 
 **Cached blinding.** `Blinding.cached: *BlindingCache` keeps the CRT-
-domain pair (`r^e`, `r⁻¹` mod p and mod q) between operations, the OpenSSL/BoringSSL `BN_BLINDING`
-scheme: each op squares the four values (`(r²)^e = (r^e)²`, `(r²)⁻¹ = (r⁻¹)²`) and a fresh `r` is
+domain pair (`r^e`, `r⁻¹` mod p and mod q) between operations, OpenSSL's `BN_BLINDING`
+scheme (AWS-LC runs it too; BoringSSL did until 2025-12-08, when `5f4f26f59c` removed RSA blinding as redundant with its
+constant-time implementation): each op squares the four values (`(r²)^e = (r^e)²`, `(r²)⁻¹ = (r⁻¹)²`) and a fresh `r` is
 drawn and inverted every `BlindingCache.refresh_every` = 32 ops, or when the cache meets a key other
 than the one it last served (compared by the public `n` and `e` and by the key's first CRT prime `p`, which is secret: the comparison is
 branch-free and folded into one verdict that says only whether this key object lists the same prime first, because
@@ -218,6 +219,14 @@ decrypt at all: RSAES-PKCS1-v1_5 is not offered). CRT fault injection is
 addressed by the F3 re-encrypt-and-compare check (see "Hardening" above). Minimum modulus-size /
 small-public-exponent sanity checks apply to parsed keys (`fromBytes`/`fromDer`/`fromPkcs8`/
 `fromOpenSSH`).
+
+**Physical access is outside what this module promises.** The claim is about time and caches: no branch and no memory address
+of the private operation depends on a secret (ctgrind, see *Design & invariants*; the exceptions are named there), so an attacker who measures
+time or shares the machine's caches is given no signal. An attacker who measures the power consumption or the electromagnetic
+emission of the device is not defended against, with or without `Blinding`: the secret exponent, `p` and `q` are
+processed in every operation. The same holds where software can read such a signal, through a power meter of the CPU or its
+clock frequency (PLATYPUS, Hertzbleed). That attacker needs a hardware token or a library built against him. Base blinding and
+the fault check make some of these attacks harder; they are not a claim of resistance.
 
 **Private-key size floor.**
 Every private key built from components or parsed — `SecretKey.fromPrimes`, `fromDer` (PKCS#1),
@@ -339,6 +348,28 @@ What the figures depend on:
   candidates; FIPS 186-5 B.3.3 does not restrict it); the squaring count reveals a few low bits of `p − 1` of a prime
   whose remaining bits stay secret.
 
+- **Exponent blinding on private operations** (decided 2026-12-25). A fresh random `b` for each operation and each CRT half,
+  `c^(dP + b·(p − 1)) mod p`, so that no two operations run the same exponent.
+  - **Which attacker it is for:** one who averages many measurements of the same fixed `dP`/`dQ`. Base blinding does not stop
+    him when the leak depends on the exponent and not on the base (CacheBleed, 2016, was of that kind); exponent blinding leaves
+    him one trace per exponent. Against an attack that needs a single trace it does nothing.
+  - **Why he has nothing to average here:** the modexp takes fixed 5-bit windows over all `64·L` exponent bits, multiplies in every
+    window and reads all 32 table entries for each. ctgrind (ReleaseFast, the native CPU and `x86_64`) pins 0 contexts in `noncrt` and 1 in
+    `crt`, which is the fault verdict. What remains is a measurement of power or emission, outside the threat model above, or a compiler that breaks
+    the constant-time code on a target ctgrind does not check.
+  - **Why it would stay partial:** `dP`, `p − 1` and `qInv` are still loaded unchanged, and `p` and `q` are still the moduli, in every
+    operation; the same averaging attacker measures those. draft-irtf-cfrg-rsa-guidance-10 therefore recommends blinding the moduli
+    as well (its section 6.5); none of the four implementations below that blind the exponent does.
+  - **What others do** (sources read 2026-12-25). Without it: OpenSSL 4.0.3 and AWS-LC (`d2284eb3b8`), base blinding only; Go
+    (`4df3cc1189`), no blinding in the RSA core; BoringSSL, which removed base blinding too (`5f4f26f59c`, 2025-12-08: "redundant with a
+    constant-time RSA signing implementation"). With it: Botan (`c358461102`) 64 bits, RustCrypto/RSA (#771) 128, Mbed TLS
+    (TF-PSA-Crypto `4ad2953c6f`) 224, libgcrypt (`8810cc33df`) a quarter of the bits of `p`, at least 96. The CFRG draft (sections 6.1, 6.4) says that
+    private-key operations SHOULD use base and exponent blinding as defence in depth, with at least 64 bits or two machine words.
+  - **Cost, an estimate from counting windows, not a measurement:** the modexp grows by about 12 / 8 / 6 % at 2048 / 3072 / 4096 bits
+    with a 128-bit factor, 6 / 4 / 3 % with 64 bits. It also needs an exponent longer than montint's slot, which `DynModint.pow` does not take.
+  - **What reopens it:** (1) a consumer whose attacker has physical access to the device, and then together with modulus blinding; (2) a
+    ctgrind regression in the private operation on a supported target that cannot be fixed in the code.
+
 - **RSAES-PKCS1-v1_5 encryption and decryption** (decided 2026-09-30). *Never* as a
   general-purpose decrypt; the encrypt side *not now*.
   - **Amended 2026-12-16 (owner decision: jwe `RSA1_5` opt-in).** Still no failing PKCS#1 v1.5 decrypt and no
@@ -376,7 +407,7 @@ What the figures depend on:
 - **Encrypted keys other than PBES2 + PBKDF2 + AES-CBC** (owner, 2026-10-14):
   legacy `Proc-Type: 4,ENCRYPTED` / `DEK-Info` PEM (MD5 `EVP_BytesToKey`, DES-EDE3; std has no
   DES; the format cannot tell a wrong password from a right one — Go deprecates
-  `x509.DecryptPEMBlock` for that), PBES1, and scrypt (see Backlog) are refused with
+  `x509.DecryptPEMBlock` for that), PBES1, and scrypt (below) are refused with
   `error.UnsupportedEncryption`.
 - **Multi-prime keys** (RFC 8017 `otherPrimeInfos`): both references deprecate them (Go's
   multi-prime operations are documented as not constant-time), none are deployed, and the
@@ -417,9 +448,7 @@ Consumer build options (CONVENTIONS §4.2), first in zig-libs (2026-10-17):
 
 ## Backlog / deferred
 
-- **Exponent blinding on private operations** (size M, low). RustCrypto/RSA adds a fresh `d_p + r(p-1)` per operation
-  (RustCrypto/RSA #771); here there is base blinding and the fault check only. To be considered under
-  `Blinding.csprng`; measure the cost first.
+None open.
 
 
 ## Anchoring
