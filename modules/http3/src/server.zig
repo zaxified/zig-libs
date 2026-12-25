@@ -479,12 +479,17 @@ pub fn ServerConnection(comptime T: type) type {
                 },
                 .trailers => |x| {
                     var list = toHpack(x.fields);
-                    c.gate.lock();
-                    defer c.gate.unlock();
-                    if (c.jobs.getPtr(@backingInt(x.id))) |job| {
-                        Core.takeTrailers(c, job, &list);
-                    } else list.deinit(c.gpa);
-                    if (c.find(@backingInt(x.id))) |o| o.last_in = c.now;
+                    const ok = ok: {
+                        c.gate.lock();
+                        defer c.gate.unlock();
+                        if (c.jobs.getPtr(@backingInt(x.id))) |job| break :ok Core.takeTrailers(c, job, &list);
+                        list.deinit(c.gpa);
+                        break :ok true;
+                    };
+                    const o = c.find(@backingInt(x.id)) orelse return;
+                    o.last_in = c.now;
+                    // The session checks more than `takeTrailers` does, so this is only its contract.
+                    if (!ok) c.giveUp(q, o, code.message_error);
                 },
                 .end => |id| if (c.find(@backingInt(id))) |o| {
                     o.read_over = true;

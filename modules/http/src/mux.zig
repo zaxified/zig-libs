@@ -824,13 +824,15 @@ pub fn regularFieldIsValid(f: hpack.Field) bool {
     return true;
 }
 
-/// Whether a decoded trailer block may be surfaced: no pseudo-header field
-/// (never legal in a trailer section, RFC 9113 §8.1) and every field
-/// §8.2.1-valid. A block is admitted whole or dropped whole.
+/// Whether a decoded trailer section keeps to RFC 9113: no pseudo-header field
+/// (§8.1), every field §8.2.1-valid, none connection-specific and no TE, which
+/// §8.2.2 has in a request head only. With one that does not, the request is
+/// malformed.
 pub fn trailerBlockIsValid(list: hpack.HeaderList) bool {
     for (list.fields) |f| {
         if (f.name.len != 0 and f.name[0] == ':') return false;
         if (!regularFieldIsValid(f)) return false;
+        if (isConnectionSpecific(f.name) or std.ascii.eqlIgnoreCase(f.name, "te")) return false;
     }
     return true;
 }
@@ -978,7 +980,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///     request away;
 ///   * body octets: add them to `Job.owed`; for a job that is not `streaming`
 ///     call `credit` at once (nobody else will); then `takeBody`;
-///   * trailers: `takeTrailers`; the end of the request: `Job.complete`;
+///   * trailers: `takeTrailers`, and `abort` with `.malformed`, then `dropJob`,
+///     if it says false; the end of the request: `Job.complete`;
 ///   * a stream the peer gave up: `dropJob`. One the owner gives up: `abort`,
 ///     then `dropJob`, which puts nothing on the wire;
 ///   * then `gate.announce`, and `dispatchReady`.
@@ -1190,23 +1193,19 @@ pub fn Mux(comptime Session: type) type {
             });
         }
 
-        /// The request's trailer section arrived. Takes `list` over.
-        pub fn takeTrailers(s: *Session, job: *Job, list: *hpack.HeaderList) void {
-            // A trailer block carrying pseudo-header fields is malformed by
-            // that same section — and `:method`/`:path`/`:authority`
-            // arriving *after* the handler-visible request was built is a
-            // routing-override primitive — so it is dropped rather than
-            // surfaced. (Dropping, not resetting: it stays byte-compatible
-            // with the previous behavior and cannot be used to kill a
-            // stream the handler is already working on.)
-            //
-            // The same drop covers a trailer field that fails §8.2.1: the
-            // block is re-serialized into `Request.trailer`'s CRLF form
-            // exactly as the request headers are, so a CR/LF in a trailer
-            // value is the same injection primitive one stage later.
-            if (job.trailers == null and trailerBlockIsValid(list.*)) {
-                job.trailers = list.*; // ownership moves into the job
-            } else list.deinit(s.gpa);
+        /// The request's trailer section arrived. Takes `list` over. False: it
+        /// breaks the rules (`trailerBlockIsValid`) or is the second one, the
+        /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2) and the owner
+        /// ends its stream. Nothing of the section is kept: a `:path` after the
+        /// handler has its request would override the routing, and a CR/LF
+        /// would inject a field into `Request.trailer`'s CRLF form.
+        pub fn takeTrailers(s: *Session, job: *Job, list: *hpack.HeaderList) bool {
+            if (job.trailers != null or !trailerBlockIsValid(list.*)) {
+                list.deinit(s.gpa);
+                return false;
+            }
+            job.trailers = list.*; // ownership moves into the job
+            return true;
         }
 
         /// Body octets of a request arrived.

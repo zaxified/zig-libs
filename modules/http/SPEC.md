@@ -95,8 +95,9 @@ silent drop. **Trailer field policy is deny-list ∧ allow-list:** the RFC 9110 
 connection-specific ones, `Cookie`/`Set-Cookie` and any `:`-prefixed pseudo-header) is rejected
 unconditionally, *and* a field must have been advertised in `Trailer` first — arbitrary
 handler-chosen trailers are a request-smuggling and cache-poisoning vector because intermediaries
-treat trailers inconsistently. Incoming h2 trailer blocks containing pseudo-headers are dropped
-whole (§8.1 malformed; a late `:status`/`:path` is an override primitive). Never-panic: malformed
+treat trailers inconsistently. An h2 request whose trailer section has a pseudo-header, a field that
+breaks §8.2.1, a connection-specific one or `te` is malformed: RST_STREAM(PROTOCOL_ERROR), and a
+handler at the body sees its read fail (Go and nghttp2 reset for a pseudo-header too). Never-panic: malformed
 requests are typed errors → 400/413/414/431/500; handler errors/panics become a clean 500.
 Foundational module: `router`, `dns` (DoH),
 `rdap`, `acme`, `mcp-http`, and the whole REST/API cluster sit on it. Original work of the zig-libs
@@ -505,8 +506,8 @@ Hardened for direct internet exposure (no reverse proxy required):
   `:authority`. A violation is a malformed request: RST_STREAM(PROTOCOL_ERROR), no response
   head. `:path` then gets the h1 path guard verbatim (`Server.checkOriginPath` /
   `normalizePathInto`: 414 over the cap, 400 on NUL/`%00`, dot-segments collapsed so `..` cannot
-  walk a route prefix, `*` outside OPTIONS → 400). A trailer block failing §8.2.1 is dropped
-  whole, like one carrying a pseudo-header. **The outbound side has the same rule:** `Client`
+  walk a route prefix, `*` outside OPTIONS → 400). A trailer section failing §8.2.1 resets the
+  stream the same way. **The outbound side has the same rule:** `Client`
   refuses a header it cannot write as one line (`error.InvalidHeader`) and `Url.parse` a URL
   with a byte a URI cannot hold (`BadUrl`), both before any dial; `h2_client` likewise
   (`InvalidHeader`, nothing framed). Measured end to end before the fix (2026-09-04, A1 G1): an
@@ -949,8 +950,8 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
   Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
   (audit 2026-12-25)
-- **A pseudo-header in a trailer section over HTTP/2 is dropped** (2026-12-23): RFC 9113 section 8.1 calls such a request
-  malformed, so it should be a stream error (PROTOCOL_ERROR). `http3` does that already.
+- **`h2_client` drops a malformed trailer section of a response** (2026-12-25): RFC 9113 §8.1.1 wants a stream error, as
+  `h2_server` answers one in a request.
 - **No clock on an HTTP/2 request body** (2026-12-23): `h2_server` has no counterpart to `body_timeout`. A request whose
   body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
   or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The

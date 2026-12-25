@@ -1002,14 +1002,22 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            core.takeTrailers(s, job, &hd.headers);
+            if (!core.takeTrailers(s, job, &hd.headers)) {
+                // §8.1.1: a stream error. A handler at the body sees its read
+                // fail, never an end the request did not have.
+                _ = s.abort(hd.stream_id, .malformed);
+                core.dropJob(s, hd.stream_id);
+                return;
+            }
             if (hd.end_stream) job.complete = true;
             return;
         }
         if (s.openResponse(hd.stream_id)) |open| {
-            // Trailers nobody waits for any more.
+            // Trailers nobody waits for any more, but the request has to be
+            // well-formed to its end.
+            const ok = mux.trailerBlockIsValid(hd.headers);
             hd.headers.deinit(s.gpa);
-            if (hd.end_stream) _ = s.restCounted(open, 0, true);
+            if (!ok) s.resetOpen(open) else if (hd.end_stream) _ = s.restCounted(open, 0, true);
             return;
         }
         // After our GOAWAY, a stream above its last-stream-id is one we said
@@ -1118,14 +1126,19 @@ const Session = struct {
         if (end) open.incomplete = false;
         const left = open.remaining orelse return true;
         if (n > left or (end and n != left)) {
-            const id = open.id;
-            s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
-            s.stageWire() catch {};
-            s.detachedReset(id);
+            s.resetOpen(open);
             return false;
         }
         open.remaining = left - n;
         return true;
+    }
+
+    /// The request of a response left open is malformed. `open` is gone.
+    fn resetOpen(s: *Session, open: *OpenResponse) void {
+        const id = open.id;
+        s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
+        s.stageWire() catch {};
+        s.detachedReset(id);
     }
 
     fn grantRest(s: *Session, open: *OpenResponse) bool {
@@ -3314,62 +3327,40 @@ test "h2: incoming request trailers reach the handler (§8.1 read side)" {
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
-test "h2: a request trailer block with pseudo-headers is dropped, not surfaced" {
-    // §8.1 forbids pseudo-headers in a trailer section, and a late
-    // `:path`/`:method` would be a routing-override primitive — the whole
-    // block is refused rather than filtered field by field.
+test "h2: a request trailer section that breaks the rules makes the request malformed (§8.1, §8.2)" {
+    // Pseudo-header fields have no place in it, and a late `:path` would be a
+    // routing override; the fields are re-serialized into `Request.trailer`'s
+    // CRLF form, so a CR/LF in a value is an injection. The handler never sees
+    // such a request, and the connection goes on.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
     try peer.conn.sendPreface(&peer.wire);
-    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid, &.{
-        .{ .name = "x-checksum", .value = "deadbeef" },
+    const bad = [_]hpack.Field{
         .{ .name = ":path", .value = "/admin" },
-    }, true);
-
-    var out_buf: [8192]u8 = undefined;
-    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-
-    const c = peer.resp(sid);
-    try testing.expectEqual(@as(u16, 200), c.status);
-    // Nothing from that block reached the handler — not even the innocent
-    // field that shared it.
-    try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-    // …and the stream still completed normally (END_STREAM was honored).
-    try testing.expect(c.end);
-}
-
-test "h2: a request trailer block with a §8.2.1-invalid field is dropped whole, like one with a pseudo-header" {
-    // The trailer block is re-serialized into `Request.trailer`'s CRLF form
-    // exactly as the header block is, so a CR/LF in a trailer value is the
-    // same injection one stage later — and an uppercase or non-token name
-    // is malformed by the same section.
-    const gpa = testing.allocator;
-    var peer: TestPeer = .init(gpa, .{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const sid_crlf = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid_crlf, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid_crlf, &.{
-        .{ .name = "x-checksum", .value = "deadbeef\r\nx-injected: yes" },
-    }, true);
-    const sid_name = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid_name, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid_name, &.{
+        .{ .name = "", .value = "v" },
+        .{ .name = "x-a", .value = "deadbeef\r\nx-injected: yes" },
         .{ .name = "X-Checksum", .value = "deadbeef" },
-    }, true);
-
+        .{ .name = "connection", .value = "close" },
+        .{ .name = "te", .value = "gzip" },
+    };
+    var sids: [bad.len + 1]u31 = undefined;
+    for (&sids, 0..) |*sid, i| {
+        sid.* = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
+        try peer.conn.sendData(&peer.wire, sid.*, "Wikipedia", false);
+        const good: hpack.Field = .{ .name = "x-checksum", .value = "deadbeef" };
+        try peer.conn.sendHeaders(&peer.wire, sid.*, if (i < bad.len) &.{ good, bad[i] } else &.{good}, true);
+    }
     var out_buf: [8192]u8 = undefined;
     try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-
-    for ([_]u31{ sid_crlf, sid_name }) |sid| {
+    for (bad, sids[0..bad.len]) |f, sid| {
+        errdefer std.debug.print("trailer '{s}'\n", .{f.name});
         const c = peer.resp(sid);
-        try testing.expectEqual(@as(u16, 200), c.status);
-        try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-        try testing.expect(c.end);
+        try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), c.rst);
+        try testing.expectEqual(@as(u16, 0), c.status);
     }
+    try testing.expectEqualStrings("trailer=deadbeef count=1", peer.resp(sids[bad.len]).body.items);
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
 // ── incremental request body (Options.stream_request) ───────────────────────
@@ -6053,28 +6044,6 @@ test "mutation run 2: §8.2.1 edges — 'A' and 'Z' in a name, SP/HTAB at either
     }
     try testing.expectEqual(@as(u16, 200), peer.resp(sid_ok).status);
     try testing.expectEqualStrings("path=/headers query= [host=t] [x-`az=v]", peer.resp(sid_ok).body.items);
-    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
-}
-
-test "mutation run 2: a request trailer block with an empty field name is dropped, not indexed" {
-    // HPACK frames names by length, so an empty one decodes fine; the
-    // pseudo-header test must look at the length before the first byte.
-    const gpa = testing.allocator;
-    var peer: TestPeer = .init(gpa, .{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/reqtrailers"), false);
-    try peer.conn.sendData(&peer.wire, sid, "Wikipedia", false);
-    try peer.conn.sendHeaders(&peer.wire, sid, &.{
-        .{ .name = "x-checksum", .value = "deadbeef" },
-        .{ .name = "", .value = "v" },
-    }, true);
-    var out_buf: [8192]u8 = undefined;
-    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
-    const c = peer.resp(sid);
-    try testing.expectEqual(@as(u16, 200), c.status);
-    try testing.expectEqualStrings("trailer=none count=0", c.body.items);
-    try testing.expect(c.end);
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 

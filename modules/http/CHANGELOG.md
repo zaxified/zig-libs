@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL (fix, server, HTTP/2):** a request whose trailer section has a pseudo-header, an invalid name or value, a connection-specific field or `te` is malformed: its stream is reset with PROTOCOL_ERROR and a handler at the body gets `error.ReadFailed` (RFC 9113 §8.1.1). The section was dropped and the request served. **BREAKING for protocol modules over `mux`:** `Mux(Session).takeTrailers` returns whether the section was valid.
 - **2026-12-25** — **BUG FIX (proxy, HTTP/2):** an absolute-form target (`GET http://host/x`) goes on to an h2 backend as `:path: /x`, as over HTTP/1.1; the whole URI was sent (RFC 9113 §8.3.1). `OPTIONS http://host` goes on as `*`, and `OPTIONS *` passes a `rewrite` hook that leaves the path alone (it was a 502).
 - **2026-12-25** — **SECURITY (server, request smuggling):** a CONNECT that the handler does not take over with `tunnel` or `upgrade` now closes the connection, a refused one included; what followed it was read as further requests. A 2xx to CONNECT carries no `Content-Length` or `Transfer-Encoding` on HTTP/1.1, HTTP/2 and `mux`; a body written over h1 follows the head as it is.
 - **2026-12-25** — **SECURITY (proxy):** `ProxyHandler` no longer relays the `Content-Length` of a chunked backend response, which framed a different body than the one sent. Identical repeated `Content-Length` lines are relayed as one instead of a 502.

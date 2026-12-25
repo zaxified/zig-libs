@@ -153,7 +153,11 @@ const Conn = struct {
         const job = s.jobs.getPtr(id) orelse return;
         if (trailers.len != 0) {
             var list: hpack.HeaderList = .{ .fields = try copyFields(s.gpa, trailers) };
-            core.takeTrailers(s, job, &list);
+            if (!core.takeTrailers(s, job, &list)) {
+                _ = s.abort(id, .malformed);
+                core.dropJob(s, id);
+                return s.gate.announce();
+            }
         }
         job.complete = true;
         s.gate.announce();
@@ -613,6 +617,47 @@ test "mux: a waiting handler ends when the peer ends its stream" {
 
 test "mux: a waiting handler ends when its job is given up" {
     for ([_]?std.Io{ null, testing.io }) |io| try waitersOverModel(.given_up, io);
+}
+
+test "mux: a handler at the body does not take a malformed trailer section for its end" {
+    for ([_]?std.Io{ null, testing.io }) |io| for ([_]bool{ true, false }) |over_h2| {
+        errdefer std.debug.print("parking {}, over HTTP/2 {}\n", .{ io != null, over_h2 });
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var probe: Probe = .{};
+        var threads: Threads = .{ .io = io };
+        defer threads.join();
+        var opts = options(waiting, &probe);
+        opts.dispatcher = threads.dispatcher();
+        const bad = [_]F{.{ .name = ":path", .value = "/x" }};
+        if (over_h2) {
+            var peer: Peer = .init(.{});
+            defer peer.deinit();
+            try peer.conn.sendPreface(&peer.wire);
+            const id = try peer.conn.startStream(&peer.wire, head("POST", "/r", &.{}), false);
+            const cut = peer.wire.items.len;
+            try peer.conn.sendHeaders(&peer.wire, id, &bad, true);
+            const sent = try arena.dupe(u8, peer.wire.items);
+            var buffer: [4096]u8 = undefined;
+            var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+            var out: Writer.Allocating = .init(arena);
+            h2_server.serve(testing.allocator, h2Options(opts), &in.reader, &out.writer);
+            try testing.expectEqualStrings("reset malformed", try (try peer.answer(arena, id, out.written())).text(arena));
+        } else {
+            var c: Conn = .init(testing.allocator, opts);
+            defer c.deinit();
+            defer Conn.core.drain(&c);
+            try c.request(0, head("POST", "/r", &.{}), .{ .complete = false });
+            _ = try c.step();
+            until(&probe.entered, 1);
+            try c.finish(0, &bad);
+            try c.settle();
+            try testing.expectEqual(@as(?Code, .message_error), c.out.getPtr(0).?.reset);
+            try testing.expectEqual(@as(usize, 0), c.jobs.count());
+        }
+        try testing.expect(probe.failed.load(.acquire));
+    };
 }
 
 test "mux: a request without a handler is refused and leaves nothing behind" {
@@ -1176,6 +1221,9 @@ const LeftOpen = struct {
             // A literal field without indexing: "a: b".
             try h2.encodeHeaders(gpa, w, id, "\x00\x01a\x01b", .{ .end_stream = true });
         }
+        fn pseudoTrailer(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeHeaders(gpa, w, id, "\x00\x02:a\x01b", .{ .end_stream = true });
+        }
         fn noIncrement(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
             try h2.encodeWindowUpdate(gpa, w, id, 1);
             @memset(w.items[w.items.len - 4 ..], 0);
@@ -1198,6 +1246,8 @@ test "mux: over HTTP/2 a stream error ends a response left open, and its owner h
         .{ .fields = three, .late = with.tooMuch },
         .{ .fields = three, .late = with.tooLittle },
         .{ .fields = three, .late = with.tooLittleAndTrailers },
+        // A trailer section that is none.
+        .{ .late = with.pseudoTrailer },
         // One the frame layer finds.
         .{ .late = with.noIncrement },
         .{ .late = with.noIncrement, .whole = true },
@@ -1256,11 +1306,13 @@ test "mux: what a request no longer takes is dropped" {
     try testing.expectEqualStrings("ab", c.jobs.getPtr(4).?.body.items);
     c.jobs.getPtr(4).?.dispatched = false;
 
-    // The first trailer section counts.
+    // One trailer section is all there is.
     try c.request(8, post, .{ .complete = false });
     try c.finish(8, &.{.{ .name = "x-sum", .value = "1" }});
-    try c.finish(8, &.{.{ .name = "x-sum", .value = "2" }});
     try testing.expectEqualStrings("1", c.jobs.getPtr(8).?.trailers.?.fields[0].value);
+    try c.finish(8, &.{.{ .name = "x-sum", .value = "2" }});
+    try testing.expectEqual(@as(?Code, .message_error), c.out.getPtr(8).?.reset);
+    try testing.expect(!c.jobs.contains(8));
 }
 
 test "mux: out of memory sheds one request" {
