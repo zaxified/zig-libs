@@ -2667,11 +2667,25 @@ pub const Responder = struct {
     gpa: Allocator,
     lock: std.atomic.Mutex = .unlocked,
     map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Set by `initStateless`: the account thumbprint every well-formed token
+    /// is answered with.
+    thumbprint: ?[jws.thumbprint_b64_len]u8 = null,
 
     pub const path_prefix = "/.well-known/acme-challenge/";
 
     pub fn init(gpa: Allocator) Responder {
         return .{ .gpa = gpa };
+    }
+
+    /// A stateless responder, for a server that does not run the orders:
+    /// any well-formed token (RFC 8555 §8.3, base64url) is answered with
+    /// `token.thumbprint`, the key authorization of the account whose key has
+    /// `account_thumbprint` (`jws.thumbprintBase64`, a public value). Entries
+    /// `set` for a token still come first. That account can then validate
+    /// every name whose port 80 reaches this server, so whoever holds its key
+    /// can get certificates for them.
+    pub fn initStateless(gpa: Allocator, account_thumbprint: [jws.thumbprint_b64_len]u8) Responder {
+        return .{ .gpa = gpa, .thumbprint = account_thumbprint };
     }
 
     pub fn deinit(r: *Responder) void {
@@ -2720,10 +2734,19 @@ pub const Responder = struct {
     pub fn lookup(r: *Responder, token: []const u8, buf: []u8) ?[]const u8 {
         lockSpin(&r.lock);
         defer r.lock.unlock();
-        const value = r.map.get(token) orelse return null;
-        if (value.len > buf.len) return null;
-        @memcpy(buf[0..value.len], value);
-        return buf[0..value.len];
+        if (r.map.get(token)) |value| {
+            if (value.len > buf.len) return null;
+            @memcpy(buf[0..value.len], value);
+            return buf[0..value.len];
+        }
+        const tp = r.thumbprint orelse return null;
+        if (!jws.isValidToken(token)) return null;
+        const len = token.len + 1 + tp.len;
+        if (len > buf.len) return null;
+        @memcpy(buf[0..token.len], token);
+        buf[token.len] = '.';
+        @memcpy(buf[token.len + 1 .. len], &tp);
+        return buf[0..len];
     }
 
     /// Number of tokens currently published.
@@ -3268,6 +3291,40 @@ test "Responder: set/lookup/remove semantics under copies" {
     r.remove("tok-1"); // idempotent
     try testing.expect(r.lookup("tok-1", &buf) == null);
     try testing.expectEqual(@as(usize, 0), r.count());
+}
+
+test "Responder: stateless, any well-formed token answers with the account thumbprint" {
+    var key = labKey(jws.Es256, 77);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    var r = Responder.initStateless(testing.allocator, jws.thumbprintBase64(key.public_key));
+    defer r.deinit();
+
+    var buf: [jws.max_key_authorization_len]u8 = undefined;
+    var want_buf: [jws.max_key_authorization_len]u8 = undefined;
+    const token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+    const want = try jws.keyAuthorization(&want_buf, token, key.public_key);
+    try testing.expectEqualStrings(want, r.lookup(token, &buf).?);
+    // Only base64url tokens: nothing else is echoed back.
+    for ([_][]const u8{ "", "a.b", "a/b", "<script>", "a b", "a=" }) |bad|
+        try testing.expect(r.lookup(bad, &buf) == null);
+    const long: [jws.max_token_len + 1]u8 = @splat('a');
+    try testing.expect(r.lookup(&long, &buf) == null);
+    try testing.expectEqual(jws.max_key_authorization_len, r.lookup(long[1..], &buf).?.len);
+    var short: [token.len + jws.thumbprint_b64_len]u8 = undefined; // one byte too few
+    try testing.expect(r.lookup(token, &short) == null);
+    // An entry set for a token comes first.
+    try r.set(token, "other-account");
+    try testing.expectEqualStrings("other-account", r.lookup(token, &buf).?);
+
+    // Through the middleware, as a server without the order would serve it.
+    var app = router.Router.init(testing.allocator);
+    defer app.deinit();
+    try app.use(r.middleware());
+    var out: [1024]u8 = undefined;
+    const got = runWire(&app, wire("GET", Responder.path_prefix ++ "tok-9"), &out);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+    const served = try jws.keyAuthorization(&want_buf, "tok-9", key.public_key);
+    try testing.expect(std.mem.endsWith(u8, got, served));
 }
 
 test "TlsAlpnResponder: set/getMaterial/remove keyed by domain (copies)" {

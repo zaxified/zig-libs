@@ -387,6 +387,23 @@ var cert = try client.obtain(&.{ "*.example.org", "example.org" });
   `error.DnsPublisherMissing`; `present` returning false is
   `error.DnsPublishFailed`.
 
+## Stateless HTTP-01
+
+A server on port 80 that does not run the orders itself can answer them from
+the account key alone: every well-formed token gets `token.thumbprint`.
+
+```zig
+// On the ordering side, once: the thumbprint is public.
+const thumbprint = acme.jws.thumbprintBase64(account_key.public_key);
+// On the serving side:
+var responder = acme.Responder.initStateless(gpa, thumbprint);
+defer responder.deinit();
+try app_router.use(responder.middleware());
+```
+
+Whoever holds that account key can get a certificate for every name whose
+port 80 reaches this server.
+
 ## TLS-ALPN-01 (RFC 8737)
 
 When port 80 is unavailable (or you terminate TLS on 443), select the
