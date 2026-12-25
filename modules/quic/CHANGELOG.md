@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for their run time: the no-panic frame sweep rotates the fill octet instead of taking the product (all with `QUIC_FUZZ`), the path-shrink test keeps two of three sizes, the second receive-buffer pass runs 150 seeds.
 - **2026-12-25** — **ADDED:** `quic.Connection.keepAlive(on)`: while it is on, a silent peer is asked with a PING within a
   third of the idle timeout, whatever `Config.keep_alive_ms` says.
 - **2026-12-25** — **Fix**, `quic.Connection` (before the first release; found by the fuzz test): a Handshake packet proved the address

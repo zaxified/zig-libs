@@ -223,7 +223,13 @@ test "a connection under every type of frame with little or nonsense behind it" 
     try d.connect();
     var closed: usize = 0;
     // Two octet types are in the shortest encoding from 0x40 on.
-    for (0..0x44) |t| for ([_]u8{ 0, 1, 0x3f, 0x7f, 0xff }) |fill| for ([_]usize{ 0, 1, 2, 9, 40 }) |n| for ([_]u1{ 0, 1 }) |from| {
+    // Every type with every length from both ends; the fill rotates, so each
+    // type meets all five (every fill with each, with QUIC_FUZZ set). An attack
+    // that closes the connection costs a new handshake.
+    const full = @import("testkit").getEnv("QUIC_FUZZ") != null;
+    const fills = [_]u8{ 0, 1, 0x3f, 0x7f, 0xff };
+    for (0..0x44) |t| for (fills, 0..) |fill, fi| for ([_]usize{ 0, 1, 2, 9, 40 }, 0..) |n, ni| for ([_]u1{ 0, 1 }) |from| {
+        if (!full and fi != (t + ni + 2 * @as(usize, from)) % fills.len) continue;
         var raw: [42]u8 = @splat(fill);
         const head: usize = if (t < 0x40) 1 else 2;
         if (head == 1) raw[0] = @intCast(t) else raw[0..2].* = .{ 0x40, @intCast(t) };
@@ -238,7 +244,7 @@ test "a connection under every type of frame with little or nonsense behind it" 
         try d.init(testing.allocator, .{ .seed = closed, .client = .{ .world = w } });
         try d.connect();
     };
-    try testing.expect(closed > 500);
+    try testing.expect(closed > @as(usize, if (full) 500 else 100));
 }
 
 test "an endpoint under every datagram of up to two octets, and every header cut at every length" {
