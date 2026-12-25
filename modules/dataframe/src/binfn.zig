@@ -11,6 +11,8 @@
 const std = @import("std");
 const vm = @import("value.zig");
 const sf = @import("strfn.zig");
+const fnx = @import("exprfn.zig");
+const lf = @import("listfn.zig");
 const Value = vm.Value;
 const ColumnType = vm.ColumnType;
 
@@ -26,6 +28,13 @@ pub const BinOp = union(enum) {
     contains: []const u8,
     starts_with: []const u8,
     ends_with: []const u8,
+    /// polars `bin.find(literal)`: the BYTE offset of the first occurrence, null when there is
+    /// none (`str.find` counts characters).
+    find: []const u8,
+    /// polars `bin.find_many(patterns, ascii_case_insensitive, overlapping, leftmost)`: the BYTE
+    /// offsets of the matches as a list of `uint32`, as `str.find_many` scans (`exprfn.findMany`).
+    /// An empty pattern, or `overlapping` with `leftmost`, is `error.BadExpr`.
+    find_many: struct { patterns: []const []const u8, ascii_case_insensitive: bool = false, overlapping: bool = false, leftmost: bool = false },
     /// The length: an int for `.b`, a float (length / 1024^k) for the other units.
     size: SizeUnit,
     /// Byte `i` as an int, negative from the end; out of range null (polars' default raises,
@@ -74,6 +83,17 @@ pub fn cell(a: std.mem.Allocator, t: []const u8, op: BinOp) Error!Value {
         .contains => |p| return .{ .bool = std.mem.find(u8, t, p) != null },
         .starts_with => |p| return .{ .bool = std.mem.startsWith(u8, t, p) },
         .ends_with => |p| return .{ .bool = std.mem.endsWith(u8, t, p) },
+        .find => |p| return if (try fnx.findIn(a, t, p)) |i| .{ .int = @intCast(i) } else .null,
+        .find_many => |m| {
+            const mode: fnx.ManyMode = if (m.overlapping) .overlapping else if (m.leftmost) .leftmost else .standard;
+            var hits: std.ArrayList(fnx.ManyHit) = .empty;
+            defer hits.deinit(a);
+            try fnx.findMany(a, t, m.patterns, m.ascii_case_insensitive, mode, &hits);
+            const cells = try a.alloc(Value, hits.items.len);
+            defer a.free(cells);
+            for (cells, hits.items) |*c, h| c.* = .{ .int = std.math.cast(u32, h.start) orelse return error.TooLarge };
+            return lf.makeList(a, cells);
+        },
         .size => |u| {
             if (u == .b) return .{ .int = @intCast(t.len) }; // a slice length fits i64
             const shift: u6 = switch (u) {

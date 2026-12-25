@@ -74,7 +74,7 @@ test "extract_many and find_many: the polars reference examples (docs)" {
     try expectMany("rhapsody", manyExpr(true, &rh, .{}), "0,5");
 }
 
-test "extract_many and find_many: case, UTF-8 byte offsets, ties, empty results" {
+test "extract_many and find_many: case, UTF-8 character offsets, ties, empty results" {
     const hello = [_][]const u8{"hello"};
     try expectMany("Hello HELLO", manyExpr(false, &hello, .{ .fold = true }), "Hello|HELLO");
     try expectMany("Hello HELLO", manyExpr(true, &hello, .{ .fold = true }), "0,6");
@@ -82,9 +82,9 @@ test "extract_many and find_many: case, UTF-8 byte offsets, ties, empty results"
     // Case folding is ASCII only: "É" does not match "é".
     const e = [_][]const u8{"é"};
     try expectEmptyList("É", manyExpr(false, &e, .{ .fold = true }));
-    // Offsets are bytes: h=0 é=1..2 l=3 l=4 o=5 ' '=6 w=7 ö=8..9.
+    // Offsets are characters (polars py-2.2.0): h=0 é=1 l=2 l=3 o=4 ' '=5 w=6 ö=7.
     const u = [_][]const u8{ "ö", "llo" };
-    try expectMany("héllo wörld", manyExpr(true, &u, .{}), "3,8");
+    try expectMany("héllo wörld", manyExpr(true, &u, .{}), "2,7");
     try expectMany("héllo wörld", manyExpr(false, &u, .{}), "llo|ö");
     // No patterns, a pattern longer than the text, a miss: empty lists, not nulls.
     try expectEmptyList("abc", manyExpr(false, &.{}, .{}));

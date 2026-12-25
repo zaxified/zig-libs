@@ -1204,7 +1204,9 @@ fn binOperand(src: anytype, a: Allocator, f: Frame, x: *const df.Expr) Allocator
 fn genBinOp(src: anytype) df.BinaryOp {
     const idx = [_]i64{ 0, 1, -1, 2, -3, 100, std.math.minInt(i64), std.math.maxInt(i64) };
     const lens = [_]u64{ 0, 1, 2, 5, std.math.maxInt(u64) };
-    return switch (below(src, 10)) {
+    return switch (below(src, 12)) {
+        10 => .{ .find = pickOf(src, []const u8, &bytes_pool) },
+        11 => .{ .find_many = .{ .patterns = pickOf(src, []const []const u8, &pat_lists), .ascii_case_insensitive = chance(src, 50), .overlapping = chance(src, 35), .leftmost = chance(src, 25) } },
         0 => .{ .contains = pickOf(src, []const u8, &bytes_pool) },
         1 => .{ .starts_with = pickOf(src, []const u8, &bytes_pool) },
         2 => .{ .ends_with = pickOf(src, []const u8, &bytes_pool) },

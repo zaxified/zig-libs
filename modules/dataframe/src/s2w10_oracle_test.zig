@@ -21,7 +21,7 @@ const vectors = @embedFile("oracle2i_vectors.json");
 /// Deliberate differences from what the engines answered: id substring and why.
 const known = [_]struct { id: []const u8, why: []const u8 }{
     .{ .id = "json-float-exp", .why = "polars writes a small float as `1e-7`, the JSON writer of this module (`writeJson`, which `json_encode` reuses; pandas and the CSV writer agree with it) as `1e-07`; both are valid JSON numbers and the shared writer is kept" },
-    .{ .id = "find-lit", .why = "pandas `str.find` is a literal search that counts characters and answers -1; `find_regex` follows polars (a regex or literal pattern, a byte offset, null when absent)" },
+    .{ .id = "find-lit", .why = "pandas `str.find` is a literal search that counts characters and answers -1; `find_regex` follows polars (a regex or literal pattern, a character offset, null when absent; the vectors hold polars 2.1 byte offsets, converted in the replay)" },
 };
 
 fn isKnown(id: []const u8) bool {
@@ -154,7 +154,13 @@ fn runFind(a: std.mem.Allocator, c: J) !void {
     const s = out.series("o") orelse return fail(id, "no output", .{});
     const want = arrOf(c, "expect");
     for (want, 0..) |w, i| {
-        if (!same(w, s.get(i))) fail(id, "input {any}: got {any}, want {any}", .{ texts[i], s.get(i), w });
+        // The vectors are polars 2.1's BYTE offsets; since py-2.2.0 the offset counts characters.
+        var expected = w;
+        if (w == .integer) {
+            const before = texts[i].string[0..@intCast(w.integer)];
+            expected = .{ .integer = @intCast(std.unicode.utf8CountCodepoints(before) catch unreachable) };
+        }
+        if (!same(expected, s.get(i))) fail(id, "input {any}: got {any}, want {any}", .{ texts[i], s.get(i), expected });
     }
 }
 

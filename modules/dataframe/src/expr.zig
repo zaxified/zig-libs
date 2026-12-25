@@ -396,8 +396,9 @@ pub const Binary = enum {
     /// `strip_prefix`).
     strip_prefix,
     strip_suffix,
-    /// The byte offset of the first / last `r` in `l`, null when absent (polars `find`;
-    /// pandas' `find` gives -1 and counts characters).
+    /// The CHARACTER offset of the first / last `r` in `l`, null when absent (polars `str.find`
+    /// since py-2.2.0, so it composes with `slice`; pandas' `find` gives -1). `bin.find` gives
+    /// the byte offset of a `.binary` operand.
     find,
     rfind,
     /// Non-overlapping occurrences of the literal `r` (Python's `count`).
@@ -484,8 +485,9 @@ pub const Expr = union(enum) {
     /// matched substrings as a list of text (`fnx.findMany`; no match is an empty list). An
     /// empty pattern, or `overlapping` with `leftmost`, is `error.BadExpr`.
     extract_many: struct { x: *const Expr, patterns: []const []const u8, ascii_case_insensitive: bool = false, overlapping: bool = false, leftmost: bool = false },
-    /// polars `str.find_many`: as `extract_many`, the BYTE offsets of the matches as a list
-    /// of `uint32` (an offset past `u32` is `error.TooLarge`).
+    /// polars `str.find_many`: as `extract_many`, the CHARACTER offsets of the matches as a
+    /// list of `uint32` (an offset past `u32` is `error.TooLarge`); `bin.find_many` gives byte
+    /// offsets.
     find_many: struct { x: *const Expr, patterns: []const []const u8, ascii_case_insensitive: bool = false, overlapping: bool = false, leftmost: bool = false },
     /// One calendar component (pandas `dt.<part>`, polars `dt.<part>()`); see `dtfn`
     /// for the three temporal cell shapes.
@@ -518,8 +520,8 @@ pub const Expr = union(enum) {
     extract: struct { x: *const Expr, pattern: []const u8, group: usize = 1 },
     /// polars `str.count_matches(pattern)`, pandas `str.count`: non-overlapping matches.
     count_regex: struct { x: *const Expr, pattern: []const u8 },
-    /// polars `str.find(pattern, literal=False)`: the BYTE offset (polars' unit, not the
-    /// character index Python's `str.find` gives) of the first match, null when there is none
+    /// polars `str.find(pattern, literal=False)`: the CHARACTER offset (polars' unit since
+    /// py-2.2.0) of the first match, null when there is none
     /// or the cell is not text. With `literal` the pattern is plain text. pandas has no
     /// regex `find` returning null (`str.find` is literal and answers -1; use `find` there).
     /// An invalid pattern is `error.BadPattern` (polars `strict=True`).
@@ -1552,6 +1554,11 @@ const Compiler = struct {
             .bin => |r| {
                 if (binTypeOf(c.f, r.x) == .no) return error.BadExpr;
                 if (r.op == .reinterpret and !bf.isReinterpretType(r.op.reinterpret.to)) return error.BadExpr;
+                if (r.op == .find_many) {
+                    const m = r.op.find_many;
+                    for (m.patterns) |pat| if (pat.len == 0) return error.BadExpr;
+                    if (m.overlapping and m.leftmost) return error.BadExpr;
+                }
                 try c.go(r.x, depth + 1);
                 try c.push(.{ .bin = r.op }, 1);
                 // `get` is a UInt8, `size` in bytes a UInt32, `reinterpret` its width (polars).
@@ -2407,8 +2414,8 @@ fn evalBinary(a: std.mem.Allocator, op: Binary, l: Value, r: Value) Error!Value 
             return switch (op) {
                 .strip_prefix => .{ .text = if (std.mem.startsWith(u8, t, p)) t[p.len..] else t },
                 .strip_suffix => .{ .text = if (std.mem.endsWith(u8, t, p)) t[0 .. t.len - p.len] else t },
-                .find => if (try fnx.findIn(a, t, p)) |i| .{ .int = @intCast(i) } else .null,
-                .rfind => if (try fnx.findLastIn(a, t, p)) |i| .{ .int = @intCast(i) } else .null,
+                .find => if (try fnx.findIn(a, t, p)) |i| .{ .int = @intCast(fnx.charOffset(t, i)) } else .null,
+                .rfind => if (try fnx.findLastIn(a, t, p)) |i| .{ .int = @intCast(fnx.charOffset(t, i)) } else .null,
                 else => .{ .int = @intCast(try fnx.countMatchesIn(a, t, p)) },
             };
         },
@@ -2713,7 +2720,7 @@ fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
         },
         .find => {
             const hit = r.m.find(t, 0) orelse return .null;
-            return .{ .int = std.math.cast(i64, hit.start) orelse return .null };
+            return .{ .int = @intCast(fnx.charOffset(t, hit.start)) };
         },
         .extract => {
             if (!r.m.captures(t, 0, r.groups)) return .null;
@@ -2763,9 +2770,10 @@ fn manyCell(a: std.mem.Allocator, t: []const u8, patterns: []const []const u8, f
     try fnx.findMany(a, t, patterns, fold, mode, &hits);
     const cells = try a.alloc(Value, hits.items.len);
     defer a.free(cells);
+    var cur: fnx.CharCursor = .{ .t = t };
     for (cells, hits.items) |*cell, h| {
         cell.* = if (offsets)
-            .{ .int = std.math.cast(u32, h.start) orelse return error.TooLarge }
+            .{ .int = std.math.cast(u32, cur.startOf(h.start, h.start + h.len)) orelse return error.TooLarge }
         else
             .{ .text = t[h.start..][0..h.len] };
     }
@@ -3486,6 +3494,7 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
         },
         .split, .split_regex, .extract_all, .split_ws, .rsplit, .extract_many => .{ .inner = &text_items, .typed = true },
         .find_many => .{ .inner = &u32_items, .typed = true },
+        .bin => |b| if (b.op == .find_many) .{ .inner = &u32_items, .typed = true } else .{},
         .repeat_by, .list_eval => .{ .typed = true },
         else => .{},
     };
