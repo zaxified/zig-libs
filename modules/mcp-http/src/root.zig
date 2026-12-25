@@ -1724,13 +1724,14 @@ fn isEventStream(t: *const Transport, ctx: *router.Ctx) bool {
     return t.server.events != null and std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "events/stream");
 }
 
-/// What follows `handleMessageFrom` on a 2026-07-28 SSE request: a refused
-/// write after the stream started is the client's cancellation; a lone
-/// response goes out as `application/json` with its status; nothing at all
-/// is a 202.
+/// What follows `handleMessageFrom` on a 2026-07-28 SSE request: a stream the
+/// client no longer takes is its cancellation, and not an error; a response lost
+/// for want of memory is one, so that a stream already open breaks off and does
+/// not end as if it were whole; a lone response goes out as `application/json`
+/// with its status; nothing at all is a 202.
 fn modernStreamTail(t: *const Transport, ctx: *router.Ctx, adapter: *SseAdapter, rc: mcp.Error!void) anyerror!void {
     rc catch |err| switch (err) {
-        error.WriteFailed => if (!adapter.started) return err, // cancelled: see above
+        error.WriteFailed => if (!adapter.failed) return err,
         else => return err,
     };
 
@@ -6816,6 +6817,47 @@ test "post keep-alive: the feeder stops at once, and a response held back gets n
     feeder.stop();
     try testing.expectEqual(null, adapter.feeder);
     feeder.stop(); // idempotent
+}
+
+test "2026-07-28: a stream whose response finds no memory does not end as if it were whole" {
+    const gpa = testing.allocator;
+    const long = struct {
+        // Two, since the last event is sent only by the end of the response.
+        // The result needs more room than what was allocated for them.
+        fn tool(_: ?*anyopaque, call: *mcp.ToolCall) bool {
+            call.reportProgress(1, 3, "step one");
+            call.reportProgress(2, 3, "step two");
+            call.write(&@as([5000]u8, @splat('r')));
+            return false;
+        }
+    }.tool;
+    const wire = postHeaders(sse_accept ++ "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: long\r\n", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"long\",\"arguments\":{},\"_meta\":{\"progressToken\":1," ++ modern_meta["\"_meta\":{".len..] ++ "}}");
+    var whole = false;
+    var cut: usize = 0;
+    for (0..200) |fail_at| {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_at });
+        var server = try buildServer(gpa);
+        defer server.deinit();
+        try server.addTool(.{ .name = "long", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = long });
+        var transport = Transport{ .gpa = failing.allocator(), .server = &server };
+        var r = router.Router.init(gpa);
+        defer r.deinit();
+        try r.use(transport.middleware());
+        var buf: [32 * 1024]u8 = undefined;
+        const got = runWire(&r, wire, &buf);
+        const answered = std.mem.find(u8, got, "\"id\":7,\"result\"") != null;
+        if (std.mem.find(u8, got, "text/event-stream") != null and !answered) {
+            cut += 1;
+            try testing.expect(!std.mem.endsWith(u8, got, "0\r\n\r\n"));
+        }
+        whole = !failing.has_induced_failure;
+        if (whole) {
+            try testing.expect(answered);
+            break;
+        }
+    }
+    try testing.expect(whole);
+    try testing.expect(cut != 0); // the case itself was met
 }
 
 test "a stream's queue: progress past the bound is left out, everything else is kept, in order" {
