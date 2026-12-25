@@ -384,6 +384,9 @@ pub const ConnectionInfo = struct {
     ocsp_response: []const u8 = "",
     scts_buf: [max_scts][]const u8 = undefined,
     scts_len: usize = 0,
+    local_certificates_buf: [verify.max_chain_len][]const u8 = undefined,
+    /// Null: a chain was sent and there was no room to keep it.
+    local_certificates_len: ?usize = 0,
     /// The certificates of the session on offer (`hold`), one after the other
     /// at the end of `storage`; null when they do not fit there. For the
     /// handshake only.
@@ -428,6 +431,33 @@ pub const ConnectionInfo = struct {
     /// The SignedCertificateTimestamps, each one SCT as RFC 6962 encodes it.
     pub fn signedCertificateTimestamps(ci: *const ConnectionInfo) []const []const u8 {
         return ci.scts_buf[0..ci.scts_len];
+    }
+
+    /// The client chain sent to the server, leaf first (DER; Go
+    /// `ConnectionState.LocalCertificate`). Empty when none was sent: no
+    /// CertificateRequest, an empty Certificate, or a resumption. Null when a
+    /// chain was sent but has more than `verify.max_chain_len` entries or
+    /// does not fit what is left of `storage`; the handshake does not fail
+    /// for it. Sent after the server is verified, so still empty inside
+    /// `Options.verify_connection`.
+    pub fn localCertificates(ci: *const ConnectionInfo) ?[]const []const u8 {
+        const n = ci.local_certificates_len orelse return null;
+        return ci.local_certificates_buf[0..n];
+    }
+
+    /// Records the chain the answer to `req` sends.
+    fn keepLocal(ci: *ConnectionInfo, req: *const CertRequest) void {
+        const chain: []const []const u8 = if (req.scheme_ok) req.auth.?.certificate_chain else &.{};
+        var total: usize = 0;
+        for (chain) |der| total += der.len;
+        if (chain.len > ci.local_certificates_buf.len or total > ci.storage.len - ci.used) {
+            ci.local_certificates_len = null;
+            return;
+        }
+        for (chain, ci.local_certificates_buf[0..chain.len]) |der, *kept| {
+            kept.* = ci.keep(der) catch unreachable; // `total` fits
+        }
+        ci.local_certificates_len = chain.len;
     }
 
     fn keep(ci: *ConnectionInfo, bytes: []const u8) error{ConnectionInfoTooSmall}![]const u8 {
@@ -2144,6 +2174,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // (RFC 5246 §7.4.6, §7.4.8): Certificate before
                                 // ClientKeyExchange, CertificateVerify after it.
                                 const cert12: []const u8 = if (cert_request) |*req| try clientCertificate12(&auth_buf, req) else "";
+                                if (info) |ci| if (cert_request) |*req| ci.keepLocal(req);
                                 p.transcript_hash.update(cert12);
                                 if (cv12) |*h| h.update(cert12);
                                 p.transcript_hash.update(client_key_exchange_prefix[tls.record_header_len..]);
@@ -2334,6 +2365,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         try clientAuthMessages(&auth_buf, req, &p.transcript_hash, auth_csprng.random())
                                     else
                                         "";
+                                    if (info) |ci| if (cert_request) |*req| ci.keepLocal(req);
                                     var verify_data: [P.Hmac.mac_length]u8 = undefined;
                                     KS.computeFinishedVerifyData(P.Hmac, &verify_data, &pv.client_finished_key, &p.transcript_hash.peek());
                                     const out_cleartext = .{@backingInt(tls.HandshakeType.finished)} ++
@@ -2747,6 +2779,7 @@ pub const internal = struct {
     pub const clientAuthMessages = Client.clientAuthMessages;
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
+    pub const keepLocalInInfo = ConnectionInfo.keepLocal;
     pub const holdInInfo = ConnectionInfo.hold;
     pub const fillInfo = Client.fillInfo;
     pub const alpnExtension = Client.alpnExtension;
@@ -5895,4 +5928,34 @@ test "mutation 2026-12-15: an ECDSA TLS 1.2 digest must be exactly the scheme's 
         try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0 .. c[2] - 1] }, prng.random()));
         _ = try signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0..c[2]] }, prng.random());
     }
+}
+
+test "ConnectionInfo.keepLocal: the chain sent is copied, or reported as not kept" {
+    var key: ClientAuth.PrivateKey = .{ .ed25519 = @splat(1) };
+    var leaf: [3]u8 = "abc".*;
+    const chain = [_][]const u8{ &leaf, "de" };
+    var req: CertRequest = .{ .auth = .{ .certificate_chain = &chain, .key = &key }, .scheme_ok = true };
+    var storage: [5]u8 = undefined;
+    var ci: ConnectionInfo = .init(&storage);
+    try std.testing.expectEqual(0, ci.localCertificates().?.len);
+    ci.keepLocal(&req);
+    leaf[0] = 'x'; // a copy, not the caller's slice
+    try std.testing.expectEqual(2, ci.localCertificates().?.len);
+    try std.testing.expectEqualStrings("abc", ci.localCertificates().?[0]);
+    try std.testing.expectEqualStrings("de", ci.localCertificates().?[1]);
+    // One octet short: not kept, nothing partly written.
+    ci = .init(storage[0..4]);
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(null, ci.localCertificates());
+    try std.testing.expectEqual(0, ci.used);
+    // An empty Certificate was sent.
+    req.scheme_ok = false;
+    ci = .init(&storage);
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(0, ci.localCertificates().?.len);
+    // More certificates than there are places.
+    const long: [verify.max_chain_len + 1][]const u8 = @splat("");
+    req = .{ .auth = .{ .certificate_chain = &long, .key = &key }, .scheme_ok = true };
+    ci.keepLocal(&req);
+    try std.testing.expectEqual(null, ci.localCertificates());
 }

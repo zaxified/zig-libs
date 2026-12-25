@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** `ConnectionInfo.localCertificates()`: the client certificate chain sent to the server (Go `ConnectionState.LocalCertificate`), empty when none was sent. It is copied into `storage` after the server's data; when it does not fit (or has over 10 certificates) it is null and the handshake goes on.
 - **2026-12-25** — **BEHAVIOURAL (conformance, TCP and `QuicClient`): malformed answers other clients now refuse are refused here too** (fixed in rustls, OpenSSL and BoringSSL in October to December 2026). All of them are visible only to a server that breaks the protocol; none lets an attacker without the certificate's key go further.
   - TLS 1.3 is chosen by `supported_versions` alone, beside `legacy_version` 0x0303. Before, a ServerHello with `legacy_version` 0x0304 and no extension negotiated it. A `supported_versions` that names an older version, and a `key_share` in a TLS 1.2 ServerHello, are `error.TlsIllegalParameter`, as is a compression method other than null.
   - Every CertificateEntry's extensions are read, not only the leaf's: `status_request` or SCTs the ClientHello did not ask for, or an unknown extension, end the handshake with the new `InitError.TlsUnsupportedExtension`; one that repeats or belongs in another message is `error.TlsIllegalParameter`. **Source-breaking** for an exhaustive `switch` over `InitError`.

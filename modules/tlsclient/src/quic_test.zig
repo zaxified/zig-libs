@@ -687,11 +687,16 @@ test "quic: the client certificate callback sees the request; a mandatory certif
         const entropy = entropyOf(60);
         var o = w.options(&entropy);
         o.client_auth_select = .{ .context = &sel, .select = Selected.select };
+        var info_buf: [16 * 1024]u8 = undefined;
+        var info: Client.ConnectionInfo = .init(&info_buf);
+        o.connection_info = &info;
         var c: QuicClient = undefined;
         _ = try connect(&c, p, &o, .whole);
         c.deinit();
         try testing.expectEqual(@as(usize, 1), sel.calls);
         try testing.expectEqual(@as(usize, 2), sel.cas);
+        try testing.expectEqual(1, info.localCertificates().?.len);
+        try testing.expectEqualSlices(u8, sel.auth.certificate_chain[0], info.localCertificates().?[0]);
     }
     {
         const p: *Peer = try .create(w, .{ .client_auth = .mandatory });

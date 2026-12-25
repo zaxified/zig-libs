@@ -778,7 +778,5 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 - **A handshake message over 2^14 octets is refused** (`TlsRecordOverflow`), which a post-quantum Certificate can reach: an ML-DSA-87
   certificate has over 7 KiB, so three of them do not fit, nor do long SLH-DSA chains. Read the Certificate one entry at a time, or
   let the caller lend a larger buffer. Found 2026-12-25 while testing the record limits. Size: M.
-- **Sent client chain in `ConnectionInfo`.** Go 1.27 has `ConnectionState.LocalCertificate`; we expose nothing. Add it, or list the
-  omission among the Go differences. Size: S. (audit 2026-12-25)
 - **AES-GCM record limit on TLS 1.2 writes.** `write_seq` runs to 2^64 with no confidentiality limit; rustls 0.23.46 (2026-10-14)
   closes the connection at the limit (about 2^24.5 records). Decide whether to close there too. Size: S. (audit 2026-12-25)

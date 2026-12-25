@@ -1095,6 +1095,7 @@ pub const QuicClient = struct {
                     var csprng = std.Random.DefaultCsprng.init(crypto.kdf.hkdf.HkdfSha256.extract("zig-libs tlsclient client auth", &c.seed));
                     defer secureZero(u8, mem.asBytes(&csprng));
                     n = (try shared.clientAuthMessages(out[0 .. out.len - fin_len], req, t, csprng.random())).len;
+                    if (c.opts.connection_info) |ci| shared.keepLocalInInfo(ci, req);
                 }
                 const fin = out[n..][0..fin_len];
                 fin[0..4].* = .{ @backingInt(tls.HandshakeType.finished), 0, 0, S.L };

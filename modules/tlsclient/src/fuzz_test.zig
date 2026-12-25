@@ -987,6 +987,14 @@ test "TLS 1.2 CertificateRequest with no credential: an empty Certificate, no Ce
     // Certificate (empty list) in its own record, then ClientKeyExchange: no
     // CertificateVerify (type 15) anywhere in the plaintext the client sent.
     try testing.expect(std.mem.find(u8, sent, "\x0b\x00\x00\x03\x00\x00\x00") != null);
+    try testing.expectEqual(0, info.localCertificates().?.len);
+    // With a credential the chain it sends is what `localCertificates` says.
+    ov.select = .{ .select = selectP256 };
+    defer ov = .{};
+    var copy2: Writer = undefined;
+    _ = runClient(flight[0..n], &copy2);
+    try testing.expectEqual(1, info.localCertificates().?.len);
+    try testing.expectEqualSlices(u8, server_cert_der, info.localCertificates().?[0]);
     var i: usize = 0;
     while (i + 5 <= sent.len) {
         const len = std.mem.readInt(u16, sent[i + 3 ..][0..2], .big);
@@ -1942,6 +1950,7 @@ test "mutation 2026-11-28: ECH declined: a CertificateRequest is answered by an 
     ov.select = .{ .select = selectP256 };
     const cred = runClient(flight[0..n], null);
     try testing.expectEqual(@as(?anyerror, error.EchRejected), cred.init_err);
+    try testing.expectEqual(0, info.localCertificates().?.len);
     // Nothing of the credential goes out: the same octets as with none (an empty Certificate, no CertificateVerify).
     try testing.expectEqual(none.written, cred.written);
     // Control: an accepted offer's server does get the credential (a Certificate and a CertificateVerify).
@@ -1962,6 +1971,8 @@ test "mutation 2026-11-28: ECH declined: a CertificateRequest is answered by an 
     const accepted = runClient(flight[0..n2], null);
     try testing.expectEqual(@as(?anyerror, null), accepted.init_err);
     try testing.expect(accepted.written > none.written + 300);
+    try testing.expectEqual(1, info.localCertificates().?.len);
+    try testing.expectEqualSlices(u8, server_cert_der, info.localCertificates().?[0]);
 }
 
 test "mutation 2026-11-28: ECH offered with a cached ticket: the outer hello carries no PSK, and a server that declines ECH may not accept one" {

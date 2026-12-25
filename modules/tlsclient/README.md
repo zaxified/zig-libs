@@ -93,7 +93,9 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
 - **ConnectionInfo:** version, suite, group, ALPN, HRR, resumption, EMS, the
   peer's certificates, the verified path to the bundle's root (`verifiedChain`),
   the stapled OCSP response and the SCTs, copied into
-  your storage (`ConnectionInfoTooSmall` rather than truncation).
+  your storage (`ConnectionInfoTooSmall` rather than truncation). The client
+  chain you sent is `localCertificates()` (null if it did not fit; the
+  handshake does not fail for that one).
 - **verify_connection** runs once the server is authenticated (also on a
   resumed session, with the chain kept from the first one), before the
   client Finished; an error is `TlsConnectionRejected`.
