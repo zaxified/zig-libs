@@ -313,6 +313,28 @@ test "time limits: of the whole request, and of one read of the body" {
     try testing.expectEqual(1, p.h3.stats().connections_opened);
 }
 
+test "a WebSocket that is refused: the handler reads no body, and the answer keeps the time limit of a body" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, struct {
+        fn f(o: *serve.Options) void {
+            o.http.websocket = true;
+        }
+    }.f);
+    defer r.deinit();
+    for ([_]bool{ false, true }) |tunnel| {
+        var res = try r.http.request(.get, r.url("/refuse"), .{
+            .upgrade = if (tunnel) .{ .protocol = "websocket" } else null,
+            .body_read_timeout_ms = 200,
+        });
+        defer res.deinit();
+        try testing.expectEqual(403, res.status);
+        try testing.expectEqualStrings("0", try res.reader().take(1));
+        try testing.expectError(error.ReadFailed, res.reader().take(1));
+        try testing.expectEqual(error.Timeout, res.readFailure());
+    }
+    try testing.expectEqual(0, r.site.failed.load(.acquire));
+}
+
 test "nobody there, and somebody else there" {
     // A socket that never answers.
     var deaf = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
@@ -566,6 +588,51 @@ test "a server that takes connections and no requests is given up" {
     p.script.config.streams.max_streams_bidi = 0;
     try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
     try testing.expectEqual(3, p.h3.stats().connections_opened);
+}
+
+test "however a connection ends that took nothing, who waits behind it is served by the next one, or told after three" {
+    const Way = struct { ending: Script.Ending, idle_ms: u32 = 30_000, silence_ms: u32 = 30_000 };
+    for ([_]Way{
+        .{ .ending = .goaway },
+        .{ .ending = .close },
+        .{ .ending = .none, .idle_ms = 60 },
+        .{ .ending = .none, .silence_ms = 100 },
+    }) |way| for ([_]u32{ 1, 2, std.math.maxInt(u32) }) |spoiled| {
+        errdefer std.debug.print("{t}, idle {d}, silence {d}, {d} of them\n", .{ way.ending, way.idle_ms, way.silence_ms, spoiled });
+        var o = ch.plain;
+        o.connections.idle_ms = way.idle_ms;
+        o.connections.silence_ms = way.silence_ms;
+        o.connections.keep_alive_ms = 0;
+        var p: Pair = undefined;
+        // No clock but the last one, which is not what ends it: `error.Timeout` would be.
+        try p.init(ok, o, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+        defer p.deinit();
+        p.script.spoil(spoiled, way.ending);
+        if (spoiled < 3) {
+            try p.expect(200, "ok");
+            try testing.expectEqual(spoiled + 1, p.h3.stats().connections_opened);
+        } else {
+            try testing.expectError(error.ConnectionClosed, p.http.request(.get, p.url(), .{}));
+            try testing.expectEqual(3, p.h3.stats().connections_opened);
+        }
+    };
+}
+
+test "a client that ends while a request waits behind a connection that takes nothing: the request is told" {
+    var p: Pair = undefined;
+    try p.init(ok, ch.plain, .{ .connect_timeout_ms = 0, .total_timeout_ms = 60_000 });
+    defer p.deinit();
+    p.script.spoil(std.math.maxInt(u32), .none);
+    var one: Aside = .{ .http = &p.http };
+    try one.start(p.url());
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().connections_opened == 1;
+        }
+    }.f);
+    p.h3.deinit();
+    try testing.expectError(error.ConnectionClosed, one.join());
+    try p.h3.init(gpa, io, ch.plain);
 }
 
 test "a ticket brings the client back without a certificate, and early if it may" {

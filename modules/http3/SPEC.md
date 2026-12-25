@@ -423,8 +423,15 @@ that the server did not take leaves it at the head of the line.
 beyond the server's stream limit wait for a free one, at most `max_waiting` in all. Of several addresses the next is tried
 after 250 ms or at once after a failure, all of them in the order of the lookup, without those to which this machine has no route. A connection goes after `idle_ms`
 without a request; at the limit of connections the one idle for longest goes, and an own attempt at an address that does
-not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one. Three connections in a
-row that took no request end the wait of those behind them.
+not answer. After a GOAWAY the connection finishes what it has, and new requests get a new one.
+
+**Who waits behind a connection that ends.** However it ends (GOAWAY, idle, room for another one, the server's close, loss),
+one function, `Pool.leave`, takes it from those who wait. They go back to "a connection is being made", with the clocks of
+that: `connect_timeout_ms` and `fallback_ms` begin again, but not `connect_timeout_ms` of a tunnel, which has waited for the
+whole. The third connection in a row that took no request ends the wait with its error, and under discovery that marks the
+alternative. So nobody waits without a clock, and at most three connections are made for him. A connection that never came
+up had nobody behind it: the next address is tried. At the limit of connections who waits is told so (`Stage.held`): he
+falls back in the same time, and nothing is held against the alternative.
 
 **The end of a connection.** What had arrived whole is given to the reader whole, also after the connection is gone; it
 lies in memory then, at most what the windows let in. Everything else fails with `ConnectionClosed`.
@@ -451,8 +458,12 @@ after a NAT forgot the old one, so it goes out while an answer is under way, too
 **Discovery** (RFC 7838). An offer counts for the origin that made it, over TLS only. The alternative has to show a
 certificate for the ORIGIN's name, whatever its own is; `alt-used` names it. It is a destination of its own to
 `RequestOptions.redirect_filter`: when that says no, not even its name is looked up. An offer that did not work is left
-alone for `broken_ms` and becomes good again as soon as a connection stands. 421 makes it forgotten. The cache lives as long
-as the client.
+alone for `broken_ms` and becomes good again as soon as a connection stands. 421 makes it forgotten, and an `Alt-Svc` in
+the 421 is not read (section 6), over either protocol. The cache lives as long as the client.
+
+A handshake is not yet an alternative that works. These mark it as well: three connections in a row that took nothing; a
+request that the server did not begin with twice (it goes over TCP; one that cannot be repeated fails, and marks it the first
+time); a connection that ends before it answered any request (that request fails, because it may have been carried out).
 
 **0-RTT** (RFC 8470). Safe methods without a body, when `tls.early_data` is set and there is a ticket. When the server does
 not take early data, or answers 425, the request goes once more after the handshake; when no connection comes about it goes

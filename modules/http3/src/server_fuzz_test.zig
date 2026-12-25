@@ -588,7 +588,10 @@ fn Run(comptime T: type, comptime Src: type) type {
                 const more = if (p.failed) p.piece else 0;
                 if (ours and x.body.items.len > p.wrote + more) return error.ResponseTooLong;
                 if (p.got > p.sent) return error.BodyFromNowhere;
-                if (p.got_end and (p.got != p.body or p.sent != p.body)) return error.BodyCutUnseen;
+                if (p.tunnel == .answered) {
+                    // What comes in a tunnel nobody took is no body.
+                    if (p.got != 0) return error.TunnelReadAsBody;
+                } else if (p.got_end and (p.got != p.body or p.sent != p.body)) return error.BodyCutUnseen;
                 if (!x.ended or p.stopped or p.cancelled) {
                     if (s.calm() and p.fails_at == null and !crammed) return error.CutForNothing;
                     if (s.silent and x.reset == @as(?u62, code.request_cancelled)) mark(.clock_ended_it);

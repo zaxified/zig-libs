@@ -103,6 +103,17 @@ pub const Site = struct {
             try rw.writeAll("second");
             return rw.setTrailer("x-sum", "12");
         }
+        if (is(path, "/refuse")) {
+            // No body before a tunnel is taken, as over HTTP/1.1, and no waiting for one.
+            var buf: [8]u8 = undefined;
+            const n = try req.reader().readSliceShort(&buf);
+            rw.setStatus(403);
+            try rw.writer().print("{d}", .{n});
+            try rw.flush();
+            // The rest does not come, for long enough.
+            for (0..3000) |_| if (!s.open.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+            return;
+        }
         if (is(path, "/too-large")) {
             rw.setStatus(413);
             return rw.writeAll("enough");
@@ -282,6 +293,9 @@ pub const Script = struct {
     /// The next connection may send no request, and is closed when the client's SETTINGS are here; those after it are
     /// like any other. Before that connection is made.
     turn_away: std.atomic.Value(bool) = .init(false),
+    /// So many of the next connections may send no request, and end as `ending` has it. Before they are made: see `spoil`.
+    spoiled: std.atomic.Value(u32) = .init(0),
+    ending: Ending = .none,
     /// It stands still: it neither reads nor answers.
     frozen: std.atomic.Value(bool) = .init(false),
     tls: tlsserver.Config = undefined,
@@ -292,8 +306,19 @@ pub const Script = struct {
 
     const Group = quicio.Group(App);
 
+    /// What the server does with a connection that takes no request, once the client's SETTINGS are here.
+    pub const Ending = enum {
+        /// Nothing: the client ends it.
+        none,
+        goaway,
+        close,
+        /// As `none`, and stands still from then on.
+        freeze,
+    };
+
     pub const Peer = struct {
         s: *Script,
+        spoiled: bool = false,
         carrier: Carrier,
         h3: session.Session(Carrier),
         closed: bool = false,
@@ -327,8 +352,14 @@ pub const Script = struct {
         }
 
         pub fn open(a: *App, p: *Peer, c: *quic.Connection, _: *quicio.Link, _: ?*anyopaque) void {
-            p.* = .{ .s = a.s, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}) };
-            _ = a.s.connections.fetchAdd(1, .acq_rel);
+            const s = a.s;
+            const left = s.spoiled.load(.acquire);
+            p.* = .{ .s = s, .carrier = .{ .c = c }, .h3 = .init(gpa, .server, .{}), .spoiled = left != 0 };
+            if (left != 0) {
+                s.spoiled.store(left - 1, .release);
+                if (left == 1) s.config.streams.max_streams_bidi = streams;
+            }
+            _ = s.connections.fetchAdd(1, .acq_rel);
         }
 
         pub fn drive(a: *App, p: *Peer, _: *quic.Connection, now: quic.Instant) quicio.Turn {
@@ -364,6 +395,11 @@ pub const Script = struct {
                         .settings => if (s.turn_away.swap(false, .acq_rel)) {
                             s.config.streams.max_streams_bidi = streams;
                             p.h3.close(&p.carrier, code.no_error);
+                        } else if (p.spoiled) switch (s.ending) {
+                            .none => {},
+                            .goaway => p.h3.shutdown(&p.carrier, .final),
+                            .close => p.h3.close(&p.carrier, code.no_error),
+                            .freeze => s.frozen.store(true, .release),
                         },
                         .delivered => _ = s.delivered.fetchAdd(1, .acq_rel),
                         .closed => p.closed = true,
@@ -387,6 +423,13 @@ pub const Script = struct {
     }
 
     const streams = (quic.connection.Config{}).streams.max_streams_bidi;
+
+    /// The next `n` connections take no request. Before the first of them is made.
+    pub fn spoil(s: *Script, n: u32, ending: Ending) void {
+        s.config.streams.max_streams_bidi = 0;
+        s.ending = ending;
+        s.spoiled.store(n, .release);
+    }
 
     pub fn turnAway(s: *Script) void {
         s.config.streams.max_streams_bidi = 0;

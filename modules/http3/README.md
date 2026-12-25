@@ -59,16 +59,21 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **Which options are whose.** Redirects, cookies, interceptors, retries, `decompress`, `redirect_filter`,
   `connect_timeout_ms` and `total_timeout_ms` are set at the outer client (`client`); trust and client certificates over
   UDP at `http3.Client` (`tls`); what goes over TCP follows the options of `tcp`, its time limits, trust and proxy included.
-  `tcp` may have neither a round tripper nor a cookie jar.
+  `tcp` may have neither a round tripper nor a cookie jar. The `User-Agent` is the outer client's over HTTP/3 and that of
+  `tcp` over TCP: set both.
 - **HTTP/3 or nothing:** `.mode = .http3_only`, without a `tcp`. `http://` is then `error.UnsupportedScheme`, and a URL that
   a proxy applies to is `error.BadProxy`: it is never fetched past the proxy.
 - **Falling back.** A connection that is not there after `discovery.fallback_ms` (300) sends its request over TCP, and the
   origin is asked over TCP for 5 minutes, or until the late connection comes after all. A request that was sent is not sent
   again over TCP, unless the server says 421 (below). One that went early (0-RTT) counts as sent when the handshake is
-  done: until then it falls back like any other, and may then arrive twice.
+  done: until then it falls back like any other, and may then arrive twice. While `connections` allows no new one, a
+  request falls back in the same time, and the origin keeps its HTTP/3.
 - **What is repeated.** Only a request of which the server says that it did not begin with it (once, if the body is in
   memory), an early one that it wants after the handshake (425), and one that an alternative refuses to answer for (421).
+  When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
+  as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
+  If it had not answered any request, the next ones go over TCP for a while.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe

@@ -119,12 +119,15 @@ pub const Route = struct {
     }
 };
 
+/// It goes up, but for one step: back from `connected` when that connection takes no more requests (`Pool.leave`).
 pub const Stage = enum {
     /// Nothing is known of a connection.
     queued,
+    /// None may be made: there are as many as may be.
+    held,
     /// One is being made.
     dialing,
-    /// There is one, or was; the request waits for its turn.
+    /// There is one; the request waits for its turn.
     connected,
     /// The head is out, and the server is who it should be.
     sent,
@@ -192,6 +195,8 @@ pub const Exchange = struct {
     failure: ?Error = null,
     /// The server said that it did nothing for this request (RFC 9114 section 4.1.1).
     unprocessed: bool = false,
+    /// Its connection ended without an answer to any request.
+    barren: bool = false,
     /// The server takes no `tunnel`. Nothing was sent; `failure` is set too.
     no_tunnel: bool = false,
 
