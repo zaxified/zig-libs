@@ -823,13 +823,66 @@ test "log scale: decades at equal distances, only above zero" {
     try testing.expectEqual(@as(f64, 0.5), (cs.Log{ .lo = dec("5"), .hi = dec("5"), .from = 0, .to = 1 }).pos(dec("5")).?);
 }
 
+test "log invert: ends exact, places, clamp and refusals" {
+    const l: cs.Log = .{ .lo = dec("1"), .hi = dec("1000"), .from = 300, .to = 0 };
+    try expectDecimal("1", try l.invert(300, .{}));
+    try expectDecimal("10", try l.invert(200, .{}));
+    try expectDecimal("1000", try l.invert(0, .{}));
+    try expectDecimal("31.6227766017", try l.invert(150, .{}));
+    try expectDecimal("31.62", try l.invert(150, .{ .places = 2 }));
+    try expectDecimal("0.1", try l.invert(400, .{}));
+    try expectDecimal("1", try l.invert(400, .{ .clamp = true }));
+    try expectDecimal("1000", try l.invert(-std.math.inf(f64), .{ .clamp = true }));
+    // Places round the exact ends too.
+    const e: cs.Log = .{ .lo = dec("1.25"), .hi = dec("7.5"), .from = 0, .to = 1 };
+    try expectDecimal("1.25", try e.invert(0, .{}));
+    try expectDecimal("1.3", try e.invert(0, .{ .places = 1 }));
+    try expectDecimal("7.5", try e.invert(1, .{ .places = 200 }));
+    // Equal ends; a scale of no length is the geometric middle.
+    try expectDecimal("5", try (cs.Log{ .lo = dec("5"), .hi = dec("5"), .from = 0, .to = 1 }).invert(9, .{}));
+    try expectDecimal("10", try (cs.Log{ .lo = dec("1"), .hi = dec("100"), .from = 7, .to = 7 }).invert(9, .{}));
+    try testing.expectError(error.NotFinite, l.invert(std.math.nan(f64), .{}));
+    try testing.expectError(error.NotFinite, l.invert(std.math.inf(f64), .{}));
+    try testing.expectError(error.Overflow, l.invert(-1e6, .{}));
+    // Far enough the other way the value is below the last place.
+    try expectDecimal("0", try l.invert(1e6, .{}));
+    try testing.expectError(error.NotPositive, (cs.Log{ .lo = .zero, .hi = dec("1"), .from = 0, .to = 1 }).invert(0, .{}));
+    try testing.expectError(error.NotPositive, (cs.Log{ .lo = dec("1"), .hi = dec("-1"), .from = 0, .to = 1 }).invert(0, .{}));
+}
+
+test "log nice: whole powers of ten, exact at the ends of a Decimal" {
+    var n = try cs.logNice(dec("0.0032"), dec("815"));
+    try expectDecimal("0.001", n.lo);
+    try expectDecimal("1000", n.hi);
+    n = try cs.logNice(dec("815"), dec("0.0032"));
+    try expectDecimal("1000", n.lo);
+    try expectDecimal("0.001", n.hi);
+    // A float logarithm of the first is that of a power of ten; it is not one.
+    n = try cs.logNice(dec("999999.999999999999"), dec("1000000.000000000001"));
+    try expectDecimal("100000", n.lo);
+    try expectDecimal("10000000", n.hi);
+    n = try cs.logNice(dec("100"), dec("100"));
+    try expectDecimal("100", n.lo);
+    try expectDecimal("100", n.hi);
+    n = try cs.logNice(dec("5"), dec("5"));
+    try expectDecimal("1", n.lo);
+    try expectDecimal("10", n.hi);
+    const top = std.math.pow(i128, 10, 38);
+    n = try cs.logNice(.{ .raw = 1 }, .{ .raw = top });
+    try testing.expectEqual(@as(i128, 1), n.lo.raw);
+    try testing.expectEqual(top, n.hi.raw);
+    try testing.expectError(error.Overflow, cs.logNice(.{ .raw = 1 }, .{ .raw = top + 1 }));
+    try testing.expectError(error.NotPositive, cs.logNice(.zero, dec("1")));
+    try testing.expectError(error.NotPositive, cs.logNice(dec("1"), dec("-2")));
+}
+
 fn vectorNumber(s: []const u8) !f64 {
     return std.fmt.parseFloat(f64, s);
 }
 
 test "invert, rounded bands, time and log ticks are those of D3 (frozen vectors)" {
     var lines = std.mem.tokenizeScalar(u8, @embedFile("d3_more_vectors.txt"), '\n');
-    var kinds: [4]usize = @splat(0);
+    var kinds: [6]usize = @splat(0);
     while (lines.next()) |line| {
         errdefer std.debug.print("case: {s}\n", .{line});
         var parts = std.mem.splitScalar(u8, line[2..], ';');
@@ -905,6 +958,35 @@ test "invert, rounded bands, time and log ticks are those of D3 (frozen vectors)
                 try testing.expectEqual(t2.count(), i);
                 kinds[3] += 1;
             },
+            'V' => {
+                const lo = try vectorValue(head.next().?);
+                const hi = try vectorValue(head.next().?);
+                const from = try vectorNumber(head.next().?);
+                const to = try vectorNumber(head.next().?);
+                const clamp = head.next().?[0] == '1';
+                const x = try vectorNumber(head.next().?);
+                const d3 = try vectorNumber(parts.next().?);
+                const l: cs.Log = .{ .lo = lo, .hi = hi, .from = from, .to = to };
+                // D3 extrapolates past what a `Decimal` holds.
+                if (d3 > 1.8e26) {
+                    try testing.expectError(error.Overflow, l.invert(x, .{ .clamp = clamp }));
+                    kinds[4] += 1;
+                    continue;
+                }
+                const got = try l.invert(x, .{ .clamp = clamp });
+                // Twelve significant digits or twelve places.
+                try testing.expectApproxEqAbs(d3, try number(got), 0.5e-12 + d3 * 1e-11);
+                kinds[4] += 1;
+            },
+            'N' => {
+                const lo = try vectorValue(head.next().?);
+                const hi = try vectorValue(head.next().?);
+                const n = try cs.logNice(lo, hi);
+                var want = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+                try testing.expectApproxEqRel(try vectorNumber(want.next().?), try number(n.lo), 1e-12);
+                try testing.expectApproxEqRel(try vectorNumber(want.next().?), try number(n.hi), 1e-12);
+                kinds[5] += 1;
+            },
             else => return error.TestUnexpectedResult,
         }
     }
@@ -912,6 +994,8 @@ test "invert, rounded bands, time and log ticks are those of D3 (frozen vectors)
     try testing.expectEqual(@as(usize, 300), kinds[1]);
     try testing.expect(kinds[2] > 200);
     try testing.expectEqual(@as(usize, 400), kinds[3]);
+    try testing.expectEqual(@as(usize, 200), kinds[4]);
+    try testing.expectEqual(@as(usize, 200), kinds[5]);
 }
 
 fn clockOf(s: i64) cs.Date {

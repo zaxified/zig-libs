@@ -36,7 +36,7 @@ Zig: `std` has nothing of the kind; no maintained Zig library for axis ticks was
 
 **Where we are ahead:** ticks and ends are exact decimals (no `0.30000000000000004`, no end moved a step by rounding),
 no allocation, and percent shares that add up to exactly 100. **Where we are behind:** no power, symlog or colour scales, no
-time below a second, no `nice` or `invert` of a logarithmic scale.
+time below a second.
 
 ## What this module is, and what it is not
 
@@ -76,6 +76,9 @@ time zones (the times are the caller's own clock).
   `want` decades the step between powers of ten is chosen by the span of the float logarithms, as D3; which tick
   values come out is exact. Under `want` decades the ticks are 1 to 9 of each, or the ticks of a plain axis when that
   finds fewer than half of `want`.
+- **`Log.invert`** is d3's `log.invert` rounded half away from zero to the places asked, else to 12 significant digits
+  (10 to a float power has no more). The two ends come back exactly. **`logNice`** is d3's `log.nice()` in integers:
+  D3 takes `floor`/`ceil` of a float logarithm, which calls 999999.999999999999 a sixth power of ten; here it is not.
 - **Time steps** are d3-time's below a day: 1, 5, 15, 30 s and min, 1, 3, 6, 12 h, chosen by the nearer ratio; a day
   or more is `dateStep`'s (null). Times are a clock without zone (`datefmt.DateParts`), so a change of daylight saving
   is the caller's: an hour may be missing or repeated on their clock and the ticks do not know. Below a second D3
@@ -100,7 +103,8 @@ decimal texts. Of the date cases those of single days and of weeks are adapted a
 
 `scripts/modtest chartscale`: the ported D3 cases (`src/tests.zig`), D3's own answers for 600 random ranges
 (`src/d3_vectors.txt`, made by `tools/d3_vectors.mjs`), D3's answers for 1200 cases of `invert`, `rangeRound`, time and
-log ticks (`src/d3_more_vectors.txt`; d3-scale 4.0.2, d3-time 3.1.1), properties over 20,000 random ranges and 3,000 random share
+log ticks, and 400 of log `invert` and
+`nice` (`src/d3_more_vectors.txt`; d3-scale 4.0.2, d3-time 3.1.1), properties over 20,000 random ranges and 3,000 random share
 lists, the limits of a `Decimal` and of the calendar, and ten fuzz harnesses (`src/fuzz_test.zig`, `CHARTSCALE_FUZZ`:
 axis, shares, stack, dates, places, hand-made structs, invert, rounded
 bands, time ticks, log ticks) that also run over 300 fixed seeds each.
@@ -113,6 +117,5 @@ both comparisons at an impossible or harmless equality, cost-only paths, checks 
 
 ## Backlog / deferred
 
-- `Log.invert` and nice ends of a logarithmic scale (D3 has both).
 - `shares` searches for its cut with 256-bit remainders, so its cost grows with the number of parts times about 100;
   fine for the series of a chart, worth a selection pass if somebody shares out thousands.

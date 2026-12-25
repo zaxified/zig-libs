@@ -9,7 +9,8 @@
 //       ../../modules/chartscale/src/d3_more_vectors.txt > ../../modules/chartscale/src/d3_vectors.txt
 //
 // The second file holds `invert`, `rangeRound`, time ticks (UTC, so that the
-// local clock does not enter) and log ticks; each line starts with its kind.
+// local clock does not enter), log ticks, log `invert` and log `nice`; each line
+// starts with its kind.
 //
 // A line: `lo hi want;tick tick …;niceLo niceHi`. The numbers are JavaScript's
 // shortest text of the double. Ranges are decimals of at most six digits and six
@@ -96,5 +97,27 @@ for (let i = 0; i < 400; i++) {
   const count = int(5) === 0 ? 1 + int(40) : 1 + int(12);
   const t = scaleLog().domain([lo, to]).ticks(count);
   more.push(`L ${lo} ${to} ${count};${t.join(" ")}`);
+}
+// V lo hi from to clamp x;value (log invert)
+for (let i = 0; i < 200; i++) {
+  const positive = () => Number(`${1 + int(10 ** (1 + int(4)))}e${int(13) - 6}`);
+  const lo = positive();
+  const hi = int(12) === 0 ? lo : positive();
+  const from = int(8) === 0 ? 100 : int(200);
+  const to = int(8) === 0 ? from : int(2000) - 200;
+  const clamp = int(3) === 0 ? 1 : 0;
+  const x = int(5) === 0 ? (int(2) === 0 ? from : to) : int(2400) - 400;
+  const s = scaleLog().domain([lo, hi]).range([from, to]).clamp(clamp === 1);
+  more.push(`V ${lo} ${hi} ${from} ${to} ${clamp} ${x};${s.invert(x)}`);
+}
+
+// N lo hi;niceLo niceHi (log nice)
+for (let i = 0; i < 200; i++) {
+  const positive = () =>
+    int(4) === 0 ? Number(`1e${int(13) - 6}`) : Number(`${1 + int(10 ** (1 + int(4)))}e${int(13) - 6}`);
+  const lo = positive();
+  const hi = int(12) === 0 ? lo : positive();
+  const n = scaleLog().domain([lo, hi]).nice().domain();
+  more.push(`N ${lo} ${hi};${n.join(" ")}`);
 }
 writeFileSync(process.argv[3], more.join("\n") + "\n");
