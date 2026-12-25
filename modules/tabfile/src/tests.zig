@@ -277,7 +277,12 @@ pub fn workbook(comptime properties: []const u8, comptime rows: []const u8) ![]u
 
 /// `workbook` of rows made at run time.
 pub fn workbookOf(comptime properties: []const u8, rows: []const u8) ![]u8 {
-    const sheet = try std.mem.concat(gpa, u8, &.{ "<worksheet xmlns=\"" ++ main_ns ++ "\"><sheetData>", rows, "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" });
+    return workbookCols(properties, "", rows);
+}
+
+/// `workbookOf` with `before`, what stands in front of the rows (`<cols>`).
+fn workbookCols(comptime properties: []const u8, comptime before: []const u8, rows: []const u8) ![]u8 {
+    const sheet = try std.mem.concat(gpa, u8, &.{ "<worksheet xmlns=\"" ++ main_ns ++ "\">" ++ before ++ "<sheetData>", rows, "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" });
     defer gpa.free(sheet);
     const files = [_][2][]const u8{
         .{ "_rels/.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\">" ++ rel("r1", "officeDocument", "xl/workbook.xml") ++ "</Relationships>" },
@@ -331,6 +336,48 @@ test "workbook: table at C5, titles, hidden row, errors, formats, totals" {
     try testing.expectEqual(@as(u64, 1), s.blank_rows);
     try s.rewind();
     try expectRows(s, want);
+}
+
+test "workbook: hidden columns are read and said to be hidden" {
+    const bytes = try workbookCols("", "<cols><col min=\"4\" max=\"4\" hidden=\"1\"/></cols>", "<row r=\"1\">" ++
+        str("C1", "Code") ++ str("D1", "Cost") ++ str("E1", "Price") ++ "</row>" ++
+        "<row r=\"2\">" ++ str("C2", "a") ++ str("D2", "b") ++ str("E2", "c") ++ "</row>");
+    defer gpa.free(bytes);
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open(bytes, .{});
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), s.layout.first_column);
+    for ([_]bool{ false, true, false, false }, 0..) |want, i| try testing.expectEqual(want, s.columnHidden(i));
+    try testing.expect(!s.columnHidden(std.math.maxInt(usize)));
+    try expectRows(s, "1 header:Code|Cost|Price\n2:a|b|c\n");
+    try testing.expect(s.columnHidden(1));
+    try s.rewind();
+    try testing.expect(s.columnHidden(1));
+}
+
+test "workbook: hidden columns of openpyxl and LibreOffice" {
+    for ([_][]const u8{
+        @embedFile("testdata/hidden_columns.xlsx"),
+        @embedFile("testdata/hidden_columns-libreoffice.xlsx"),
+    }) |file| {
+        var f: Files = try .init();
+        defer f.deinit();
+        const s = try f.open(file, .{});
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, 7), s.layout.columns);
+        for ([_]bool{ false, false, true, false, true, true, false }, 0..) |want, i| try testing.expectEqual(want, s.columnHidden(i));
+        const header = (try s.next()).?;
+        try testing.expectEqualStrings("Cost", header.cells[2].text);
+    }
+}
+
+test "text: no column is hidden" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open("a;b\n1;2\n", .{});
+    defer s.deinit();
+    try testing.expect(!s.columnHidden(0) and !s.columnHidden(1));
 }
 
 test "workbook: 1904 days, header by names, no header, header given" {

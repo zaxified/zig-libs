@@ -95,6 +95,15 @@ pub const Source = struct {
         return if (s.book) |b| b.index else 0;
     }
 
+    /// Is column `column` of the table hidden, `row.cells[column]` of every row?
+    /// Workbooks only: a hidden column's cells are read like others, as a hidden
+    /// row's are.
+    pub fn columnHidden(s: *const Source, column: usize) bool {
+        const b = s.book orelse return false;
+        const sh = b.sheet orelse return false;
+        return sh.columnHidden(std.math.cast(u32, column +| s.layout.first_column) orelse return false);
+    }
+
     /// The next row that has anything in it, valid until the next call. An
     /// error is final until `rewind`. A damaged workbook may show only at its
     /// end: commit nothing before this has given null.

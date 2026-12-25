@@ -147,6 +147,5 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
   record is told apart from a real quoted line break.
 - **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
 
-- **Hidden columns** of a workbook are read like others: the `xlsx` reader does not report them. Needs that first.
 - **A header row beyond the sample** of a text file: read on to it.
 - **A guard apostrophe** of a CSV export (`csvsafe`) stays in the text; taking it off is the caller's.

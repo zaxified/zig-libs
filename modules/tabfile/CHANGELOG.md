@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `Source.columnHidden`, the hidden columns of a workbook's table (`Row.hidden` is the same
+  for rows). Nothing is left out because of it.
 - **2026-12-24** — **Fix:** a title alone in its line (`Price list;;;`, a merged cell as LibreOffice exports it) is no
   longer taken for the header of a text. A header found under such lines is a `guess`.
   A row of empty quoted texts (`"","",""`) under a title does not end the titles.

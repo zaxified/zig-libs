@@ -36,7 +36,8 @@ try t.rewind();                      // from the first row again
   `merged_ranges` counts the merged ranges after the last row.
 - **Rows are only marked.** `place` (above, header, data), `hidden`, `total` (a `SUM`/`SUBTOTAL` over other rows and
   none of its own, or a row that starts with one of `total_captions`), `outside` (cells left of the table, and above it
-  cells too far right). Rows with nothing in them are passed over. `blank_rows` counts those the file writes out (`;;`,
+  cells too far right). A workbook's hidden columns are read like the others; `source.columnHidden(i)` says which.
+  Rows with nothing in them are passed over. `blank_rows` counts those the file writes out (`;;`,
   an empty row present in a sheet), not empty lines of a text or rows a sheet leaves out.
 - **Errors** are told apart (`NotATable`, `OldWorkbook`, `BinaryWorkbook`, `PasswordProtected`, `Damaged`,
   `LimitExceeded`), with row and column in `diagnostics`. A damaged workbook may show only at its end: commit nothing
@@ -44,8 +45,7 @@ try t.rewind();                      // from the first row again
 
 ## Not provided
 
-`.xls`, `.xlsb`, `.ods`, fixed-width text, delimiters of several bytes, locale reading of numbers and days in texts,
-hidden columns, writing.
+`.xls`, `.xlsb`, `.ods`, fixed-width text, delimiters of several bytes, locale reading of numbers and days in texts, writing.
 
 ## Verify
 
