@@ -356,11 +356,10 @@ pub const Client = struct {
             .body_read_timeout_ms = req.body_read_timeout_ms,
         });
         if (u.scheme == .https) {
+            var alt: alt_svc.Field = .{};
             var it = res.head.iterate();
-            while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "alt-svc")) {
-                c.known.learn(u.host, u.port, h.value, age(res.head.header("age")), c.now());
-                break;
-            };
+            while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "alt-svc")) alt.add(h.value);
+            if (alt.said) |said| c.known.note(u.host, u.port, said, age(res.head.header("age")), c.now());
         }
         return res;
     }
@@ -579,17 +578,24 @@ const Trip = struct {
             if (try t.toBeSent(x)) |a| return a;
         }
         if (x.has_body) try t.feed(x);
-        x.acquire();
-        defer x.release();
-        while (x.head == null) {
-            if (x.failure) |err| return if (x.unprocessed) .{ .unprocessed = err } else err;
-            if (exchange.passed(c.io, t.total)) return error.Timeout;
-            try x.park(t.total);
+        while (true) {
+            x.acquire();
+            defer x.release();
+            while (x.head == null) {
+                if (x.failure) |err| return if (x.unprocessed) .{ .unprocessed = err } else err;
+                // Taken back: it waits like any other, and the owner may need something of this thread.
+                if (x.stage != .sent) break;
+                if (exchange.passed(c.io, t.total)) return error.Timeout;
+                try x.park(t.total);
+            } else return .head;
+            x.release();
+            defer x.acquire();
+            if (try t.toBeSent(x)) |a| return a;
         }
-        return .head;
     }
 
-    /// Until the head of the request is out: null. Else nothing was sent, and nothing will be.
+    /// Until the head of the request is out, over a connection that is up: null. Else nothing was sent, and nothing will
+    /// be, but for an early request: that one may be repeated by anybody anyway.
     fn toBeSent(t: *Trip, x: *Exchange) Error!?Attempt {
         const c = t.c;
         const falls_back = c.options.mode == .discover;
@@ -720,15 +726,15 @@ const Trip = struct {
             return err;
         };
         defer c.gpa.free(headers);
-        var alt: ?[]const u8 = null;
+        var alt: alt_svc.Field = .{};
         var how_old: ?[]const u8 = null;
         for (headers, fields) |*h, f| {
             h.* = .{ .name = f.name, .value = f.value };
-            if (alt == null and std.mem.eql(u8, f.name, "alt-svc")) alt = f.value;
+            if (std.mem.eql(u8, f.name, "alt-svc")) alt.add(f.value);
             if (std.mem.eql(u8, f.name, "age")) how_old = f.value;
         }
-        if (alt) |v| if (c.options.mode == .discover)
-            c.known.learn(t.req.url.host, t.req.url.port, v, Client.age(how_old), c.now());
+        if (alt.said) |said| if (c.options.mode == .discover)
+            c.known.note(t.req.url.host, t.req.url.port, said, Client.age(how_old), c.now());
         return t.hc.synthetic(.{
             .status = x.status,
             .headers = headers,

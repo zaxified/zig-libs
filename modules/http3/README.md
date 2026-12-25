@@ -64,7 +64,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   a proxy applies to is `error.BadProxy`: it is never fetched past the proxy.
 - **Falling back.** A connection that is not there after `discovery.fallback_ms` (300) sends its request over TCP, and the
   origin is asked over TCP for 5 minutes, or until the late connection comes after all. A request that was sent is not sent
-  again over TCP, unless the server says 421 (below).
+  again over TCP, unless the server says 421 (below). One that went early (0-RTT) counts as sent when the handshake is
+  done: until then it falls back like any other, and may then arrive twice.
 - **What is repeated.** Only a request of which the server says that it did not begin with it (once, if the body is in
   memory), an early one that it wants after the handshake (425), and one that an alternative refuses to answer for (421).
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.

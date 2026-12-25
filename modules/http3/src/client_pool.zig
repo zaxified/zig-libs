@@ -311,7 +311,7 @@ pub fn Pool(comptime E: type) type {
 
         /// The first one that waits looks up the name: that blocks, and this thread must not.
         fn ask(o: *Origin) void {
-            if (o.asked != null) return;
+            if (o.asked != null or o.waiting.items.len == 0) return;
             const x = o.waiting.items[0];
             o.asked = x;
             x.acquire();
@@ -348,6 +348,13 @@ pub fn Pool(comptime E: type) type {
             if (pl.origin.current == pl) pl.origin.current = null;
         }
 
+        /// Somebody there has no connection that is up: he waits, or went early with one that is still being made.
+        fn needed(p: *const Self, o: *const Origin) bool {
+            if (o.waiting.items.len != 0) return true;
+            for (p.places.items) |pl| if (pl.origin == o and !pl.up and pl.streams.items.len != 0) return true;
+            return false;
+        }
+
         /// The server is who it should be.
         pub fn connected(p: *Self, pl: *Place, resumed: bool, early: bool) void {
             const o = pl.origin;
@@ -366,8 +373,20 @@ pub fn Pool(comptime E: type) type {
                 o.at = 0;
                 o.next_dial = null;
                 o.last_error = error.ConnectFailed;
+                // Another one was faster than the connections they went early with.
+                for (p.places.items) |other| if (other.origin == o and !other.up and other.streams.items.len != 0) {
+                    p.takeBack(other, .cancel);
+                    other.link.wake();
+                };
                 tell(o, .connected);
             } else pl.retired = true;
+            // Else they are taken back in a moment, by `early_data_rejected`.
+            if (early) for (pl.streams.items) |x| {
+                x.acquire();
+                x.stage = .sent;
+                x.ring();
+                x.release();
+            };
             // After `tell`: who gave up before that has said by now that it does not work.
             p.up(p.up_ctx, &o.route);
         }
@@ -376,6 +395,8 @@ pub fn Pool(comptime E: type) type {
         pub fn gone(p: *Self, pl: *Place) void {
             const o = pl.origin;
             const err = endOf(pl);
+            // They went early, and the next address may do, or another way than HTTP/3.
+            if (!pl.up) p.takeBack(pl, .leave);
             for (pl.streams.items) |x| {
                 x.place = null;
                 giveBack(x, err);
@@ -438,12 +459,12 @@ pub fn Pool(comptime E: type) type {
             const o = pl.origin;
             if (!pl.up) if (o.next_dial) |at| if (now >= at) {
                 o.next_dial = null;
-                if (o.waiting.items.len != 0 and o.current == null) p.dial(o);
+                if (o.current == null and p.needed(o)) p.dial(o);
             };
             for (0..max_rounds) |_| {
                 var any = p.listen(pl, now);
                 if (pl.cause != null) {
-                    p.salvage(pl, now);
+                    if (pl.up) p.salvage(pl, now);
                     return .done;
                 }
                 any = p.fill(pl, now) or any;
@@ -456,9 +477,11 @@ pub fn Pool(comptime E: type) type {
                     any = p.step(pl, x, now) or any;
                 }
                 if (any) continue;
-                if (pl.streams.items.len == 0 and !pl.finished and (pl.up or pl.retired) and
-                    (pl.retired or now >= pl.idle_since +| p.settings.idle))
-                {
+                const over = if (pl.up)
+                    pl.streams.items.len == 0 and (pl.retired or now >= pl.idle_since +| p.settings.idle)
+                else
+                    pl.retired;
+                if (over and !pl.finished) {
                     retire(pl);
                     pl.finished = true;
                     pl.h3.close(&pl.carrier, code.no_error);
@@ -539,7 +562,8 @@ pub fn Pool(comptime E: type) type {
                     x.letGo();
                     continue;
                 }
-                x.stage = .sent;
+                // An early one waits on, with everything a caller can do who waits.
+                if (pl.up) x.stage = .sent;
                 x.was_early = early;
                 x.wants_addresses = false;
                 x.ring();
@@ -590,7 +614,7 @@ pub fn Pool(comptime E: type) type {
                     retire(pl);
                     p.pump(o);
                 },
-                .early_data_rejected => p.takeBack(pl),
+                .early_data_rejected => p.takeBack(pl, .leave),
                 .closed => |c| {
                     pl.cause = c.cause;
                     pl.sent_code = c.code;
@@ -671,11 +695,22 @@ pub fn Pool(comptime E: type) type {
             x.ring();
         }
 
-        /// The server did not take early data: as if nothing had been sent. Nothing with a body goes early.
-        fn takeBack(p: *Self, pl: *Place) void {
+        /// Early requests of a connection that is of no use for them: the server did not take early data, or the
+        /// connection is not up and will not be, or not in time. They wait as if nothing had been sent; nothing with a body
+        /// goes early. Their callers never stopped waiting (`Stage`). `.cancel`: the connection lives on, and its streams.
+        fn takeBack(p: *Self, pl: *Place, streams: enum { cancel, leave }) void {
             const o = pl.origin;
             while (pl.streams.pop()) |x| {
+                if (streams == .cancel) pl.h3.abort(&pl.carrier, x.id, code.request_cancelled);
                 x.place = null;
+                x.acquire();
+                const quit = x.quit;
+                x.release();
+                // Nobody would answer for it.
+                if (quit) {
+                    x.letGo();
+                    continue;
+                }
                 o.waiting.insert(p.gpa, 0, x) catch {
                     giveBack(x, error.OutOfMemory);
                     continue;
@@ -684,9 +719,10 @@ pub fn Pool(comptime E: type) type {
                 x.acquire();
                 x.early_ok = false;
                 x.was_early = false;
-                x.stage = .connected;
+                if (pl.up) x.stage = .connected;
                 x.release();
             }
+            pl.served = false;
             pl.full = false;
         }
 

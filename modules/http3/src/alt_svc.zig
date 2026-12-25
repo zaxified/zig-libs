@@ -36,6 +36,28 @@ pub const Said = union(enum) {
     invalid,
 };
 
+/// A field that came in several lines is one list (RFC 9110 section 5.3). Give it all of them in their order; it keeps
+/// what counts so far and nothing else, however many there are.
+pub const Field = struct {
+    said: ?Said = null,
+
+    pub fn add(f: *Field, line: []const u8) void {
+        // Nothing but empty members of the list.
+        if (std.mem.trim(u8, line, " \t,").len == 0) return;
+        const next = parse(line);
+        const before = f.said orelse {
+            f.said = next;
+            return;
+        };
+        f.said = if (before == .invalid or next == .invalid)
+            .invalid
+        else if (before == .clear or next == .clear)
+            // It is no member of a list. Said twice it is as clear as once.
+            if (before == .clear and next == .clear) .clear else .invalid
+        else if (before == .h3) before else next;
+    }
+};
+
 /// One field value. The host points into `text`.
 pub fn parse(text: []const u8) Said {
     var p: Parser = .{ .rest = text };
@@ -222,7 +244,11 @@ pub const Cache = struct {
     /// `text`: one value of `Alt-Svc` from the origin `host`:`port`. `age_s`: how old the answer was that brought
     /// it (`Age`); so much is off its time.
     pub fn learn(c: *Cache, host: []const u8, port: u16, text: []const u8, age_s: u64, now: u64) void {
-        const said = parse(text);
+        c.note(host, port, parse(text), age_s, now);
+    }
+
+    /// The same for a field that was read already.
+    pub fn note(c: *Cache, host: []const u8, port: u16, said: Said, age_s: u64, now: u64) void {
         if (said == .invalid) return;
         var buf: Text = .{};
         const key = keyOf(&buf, host, port) orelse return;
@@ -342,6 +368,30 @@ test "parse: the examples of RFC 7838, and what servers send" {
     try testing.expectEqual(Said.other, parse("h2=\":443\""));
     // The protocol's name is no less exact than ALPN (section 3), and %-escaped only where it has to be.
     try testing.expectEqual(Said.other, parse("H3=\":443\""));
+}
+
+test "several lines are one list" {
+    const Case = struct { lines: []const []const u8, port: u16 = 0, said: std.meta.Tag(Said) = .h3 };
+    for ([_]Case{
+        .{ .lines = &.{ "h2=\":1\"", "h3=\":2\"" }, .port = 2 },
+        .{ .lines = &.{ "h2=\":1\"", "", " , ", "h3=\":2\"", "h3=\":3\"" }, .port = 2 },
+        .{ .lines = &.{ "h3=\":2\"", "h2=\":1\"" }, .port = 2 },
+        .{ .lines = &.{ "h3=\"nowhere\"", "h3=\":3\"" }, .port = 3 },
+        .{ .lines = &.{ "h2=\":1\"", "h2=\":2\"" }, .said = .other },
+        .{ .lines = &.{ "clear", "clear" }, .said = .clear },
+        .{ .lines = &.{ "clear", "h3=\":2\"" }, .said = .invalid },
+        .{ .lines = &.{ "h3=\":2\"", "clear" }, .said = .invalid },
+        .{ .lines = &.{ "h3=\":2\"", "h3=:2" }, .said = .invalid },
+        .{ .lines = &.{ "h3=:2", "h3=\":2\"" }, .said = .invalid },
+    }) |case| {
+        var f: Field = .{};
+        for (case.lines) |line| f.add(line);
+        try testing.expectEqual(case.said, std.meta.activeTag(f.said.?));
+        if (case.said == .h3) try testing.expectEqual(case.port, f.said.?.h3.port);
+    }
+    var none: Field = .{};
+    none.add(" ,");
+    try testing.expectEqual(null, none.said);
 }
 
 test "parse: what is not the grammar says nothing" {

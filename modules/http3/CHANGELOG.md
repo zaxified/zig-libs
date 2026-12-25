@@ -13,6 +13,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   they found in it before any release: a connection attempt in the way of the next address at the limit of connections, a
   request that waited for ever for a place, the reason given for a request cut by the end of its connection, one
   unsendable request that marked its server as broken. Addresses without a route are skipped at once.
+- **2026-12-25** — **BUG FIX** (`Client`, not in a release yet): a request whose early data was not taken could keep
+  all requests to its origin waiting when that connection took none after it; an early request did not fall back to TCP
+  when no connection came. `alt-svc` in several lines is read as one list.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** the transport over a connection of `quic` moved to `carrier.zig`,
   unchanged, so that a client can share it.
 - **2026-12-25** — **ADDED:** `Server`: HTTP/3 at a UDP port, with the handlers of `http` on a pool of threads, 0-RTT,

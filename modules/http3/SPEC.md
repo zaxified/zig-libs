@@ -391,7 +391,11 @@ has changed. A name is looked up by the first caller that waits for the origin, 
 
 **Sent or not.** The worker sends a head under the exchange's lock and says so there. A caller that withdraws before that
 knows that nothing has left, so it may ask over TCP; after it, nothing is asked twice but for what the server rejected.
-This is what makes falling back safe for every method.
+This is what makes falling back safe for every method. **An early request is sent when its connection is up**, not before:
+its method is safe, it has no body, and whoever asked for early data has agreed that it may arrive twice. So until then its
+caller waits like any other. The clock for falling back runs; a connection that ends before it is up leaves the request
+to the next address, to TCP, or to an error; one of another address that is up first takes it over; and early data
+that the server did not take leaves it at the head of the line.
 
 **The pool** (`client_pool.zig`). One connection for each pair of an origin and the place where it is served; requests
 beyond the server's stream limit wait for a free one, at most `max_waiting` in all. Of several addresses the next is tried
@@ -416,7 +420,7 @@ lies in memory then, at most what the windows let in. Everything else fails with
 | lives, and does not answer | the caller's `total_timeout_ms`, `body_read_timeout_ms` | the request is cancelled, the connection stays |
 | does not finish the handshake | `handshake_ms` 10 s, `connect_timeout_ms`, `fallback_ms` | the next address, TCP, or an error |
 | interim answers without end | 8 | `MalformedResponse` |
-| `Alt-Svc` | 256 origins, of each the first offer of HTTP/3; good for a day when it names no age | the origin used longest ago is forgotten |
+| `Alt-Svc` | 256 origins, of each the first offer of HTTP/3 in all lines of the field, without memory for the others; good for a day when it names no age | the origin used longest ago is forgotten |
 
 The PING is not only for an idle connection. A client that only receives has no other way to show a server its new port
 after a NAT forgot the old one, so it goes out while an answer is under way, too.
@@ -428,7 +432,8 @@ alone for `broken_ms` and becomes good again as soon as a connection stands. 421
 as the client.
 
 **0-RTT** (RFC 8470). Safe methods without a body, when `tls.early_data` is set and there is a ticket. When the server does
-not take early data, or answers 425, the request goes once more after the handshake.
+not take early data, or answers 425, the request goes once more after the handshake; when no connection comes about it goes
+over TCP, as if it had not been early ("Sent or not").
 
 ## What a session must not assume
 

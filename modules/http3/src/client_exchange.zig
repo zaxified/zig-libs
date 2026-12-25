@@ -7,7 +7,8 @@
 //! at nothing: the caller puts the exchange into the owner's `Mailbox`, once however much has changed.
 //!
 //! **What was sent is what was sent.** The owner sends the head under the lock and says so (`Stage.sent`). A caller
-//! that sets `quit` before that knows that nothing has left and nothing will, so it may ask elsewhere.
+//! that sets `quit` before that knows that nothing has left and nothing will, so it may ask elsewhere. An early request
+//! does not count as sent until its connection is up: whoever sends one has agreed that it may arrive twice.
 
 const std = @import("std");
 const http = @import("http");
@@ -125,7 +126,7 @@ pub const Stage = enum {
     dialing,
     /// There is one, or was; the request waits for its turn.
     connected,
-    /// The head is out.
+    /// The head is out, and the server is who it should be.
     sent,
 };
 

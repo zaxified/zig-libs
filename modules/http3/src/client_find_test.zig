@@ -23,6 +23,8 @@ const Origin = struct {
     handler: http.Server.Handler = answer,
     alt_buf: [128]u8 = undefined,
     alt: []const u8 = "",
+    /// Another line of the field, in front.
+    alt_first: []const u8 = "",
     tls: tlsserver.Config = undefined,
     server: http.Server = undefined,
     thread: std.Thread = undefined,
@@ -35,7 +37,8 @@ const Origin = struct {
     fn answer(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
         if (req.context) |ctx| {
             const o: *Origin = @ptrCast(@alignCast(ctx));
-            if (o.alt.len != 0) try rw.setHeader("alt-svc", o.alt);
+            if (o.alt_first.len != 0) try rw.addHeader("alt-svc", o.alt_first);
+            if (o.alt.len != 0) try rw.addHeader("alt-svc", o.alt);
         }
         var body: [64]u8 = undefined;
         const n = try req.reader().readSliceShort(&body);
@@ -148,6 +151,58 @@ test "the first answer comes over TCP and says where HTTP/3 is; the next one com
         // Another name is another origin.
         try o.expectWith(.get, "127.0.0.1", .{}, first);
     }
+}
+
+test "alt-svc in two lines, HTTP/3 in the second" {
+    for ([_]?http.Client.Http2{ null, .alpn() }) |http2| {
+        var o: Origin = undefined;
+        try o.init(patient, .{ .http2 = http2 }, .{});
+        defer o.deinit();
+        var s: serve.Server = undefined;
+        try h.begin(&s, gpa, h.plain(Origin.answer, &o));
+        defer s.deinit();
+        o.alt_first = "h2=\":1\"";
+        o.says("h3=\":{d}\"", .{s.address().getPort()});
+        try o.expect(if (http2 == null) "h1  -" else "h2  -");
+        var buf: [64]u8 = undefined;
+        // The second time because the answer over HTTP/3 says it in two lines, too.
+        for (0..2) |_| try o.expect(try std.mem.print(&buf, "h3  localhost:{d}", .{s.address().getPort()}));
+        try testing.expectEqual(0, o.h3.stats().fallbacks);
+    }
+}
+
+test "an early request to a server that is no more goes over TCP in the time a new connection has" {
+    var e: ch.Early = undefined;
+    try e.init();
+    var options = patient;
+    options.tls.early_data = true;
+    options.connections.idle_ms = 60;
+    var o: Origin = undefined;
+    try o.init(options, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.initTls(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.say(id, "200", "over h3");
+        }
+    }.on, e.tls);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    for (0..2) |_| {
+        try o.expect("over h3");
+        try ch.alone(&o.h3);
+    }
+    try testing.expectEqual(1, o.h3.stats().early);
+    s.frozen.store(true, .release);
+    // Without this clock the request would end with the handshake's, in an error.
+    o.h3.options.discovery.fallback_ms = 30;
+    try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    // Nor is it tried again.
+    try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try testing.expectEqual(2, s.requests.load(.acquire));
 }
 
 test "nobody answers over UDP: the request goes over TCP, and the next ones do not try again" {

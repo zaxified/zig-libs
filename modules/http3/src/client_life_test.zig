@@ -32,8 +32,12 @@ const Pair = struct {
     buf: [96]u8 = undefined,
 
     fn init(p: *Pair, on: @FieldType(Script, "on"), options: client.Options, outer: http.Client.Options) !void {
+        return p.initTls(on, h.server_tls, options, outer);
+    }
+
+    fn initTls(p: *Pair, on: @FieldType(Script, "on"), tls: tlsserver.Config, options: client.Options, outer: http.Client.Options) !void {
         p.* = .{};
-        try p.script.init(on);
+        try p.script.initTls(on, tls);
         errdefer p.script.deinit();
         try p.h3.init(gpa, io, options);
         p.http = .init(io, gpa, Rig.with(outer, &p.h3));
@@ -579,6 +583,82 @@ test "a ticket brings the client back without a certificate, and early if it may
         defer gpa.free(got);
         try testing.expectEqualStrings("false", got);
     }
+}
+
+/// Early data, and connections that go as soon as they have nothing to do.
+const early_bird: client.Options = blk: {
+    var o = ch.plain;
+    o.tls.early_data = true;
+    o.connections.idle_ms = 60;
+    break :blk o;
+};
+
+test "early data the server does not take: the request goes again on that connection" {
+    var e: ch.Early = undefined;
+    try e.init();
+    e.take.store(false, .release);
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, early_bird, .{});
+    defer p.deinit();
+    try p.expect(200, "ok");
+    try ch.alone(&p.h3);
+    try p.expect(200, "ok");
+    const s = p.h3.stats();
+    try testing.expectEqual(1, e.asked.load(.acquire));
+    try testing.expectEqual(1, s.resumed);
+    try testing.expectEqual(0, s.early);
+    try testing.expectEqual(2, s.connections_opened);
+    try testing.expectEqual(2, p.script.requests.load(.acquire));
+}
+
+test "early data the server does not take, on a connection that takes nothing at all: the next one serves everybody" {
+    var e: ch.Early = undefined;
+    try e.init();
+    e.take.store(false, .release);
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, early_bird, .{});
+    defer p.deinit();
+    try p.expect(200, "ok");
+    try ch.alone(&p.h3);
+    p.script.turnAway();
+    p.script.frozen.store(true, .release);
+    // It goes early, and is the first in line again when that was for nothing: then the addresses are asked of it.
+    var first: Aside = .{ .http = &p.http };
+    try first.start(p.url());
+    try ch.reached(&e.asked, @as(u32, 1));
+    var second: Aside = .{ .http = &p.http };
+    try second.start(p.url());
+    try h.wait(&p, struct {
+        fn f(x: *Pair) bool {
+            return x.h3.stats().waiting == 2;
+        }
+    }.f);
+    p.script.frozen.store(false, .release);
+    try testing.expectEqual(200, try first.join());
+    try testing.expectEqual(200, try second.join());
+    const s = p.h3.stats();
+    try testing.expectEqual(0, s.early);
+    try testing.expectEqual(3, s.connections_opened);
+    try testing.expectEqual(3, p.script.requests.load(.acquire));
+}
+
+test "an early request to a server that is no more fails when its connection does" {
+    var e: ch.Early = undefined;
+    try e.init();
+    var o = early_bird;
+    o.connections.handshake_ms = 300;
+    var p: Pair = undefined;
+    try p.initTls(ok, e.tls, o, .{ .connect_timeout_ms = 0 });
+    defer p.deinit();
+    for (0..2) |_| {
+        try p.expect(200, "ok");
+        try ch.alone(&p.h3);
+    }
+    // There is a ticket, and it is good for early data.
+    try testing.expectEqual(1, p.h3.stats().early);
+    p.script.frozen.store(true, .release);
+    try testing.expectError(error.Timeout, p.http.request(.get, p.url(), .{}));
+    try testing.expectEqual(0, p.h3.stats().waiting);
 }
 
 test "what cannot be is refused at the start, and http3_only has no other way" {

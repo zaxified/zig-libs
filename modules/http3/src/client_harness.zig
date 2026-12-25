@@ -233,6 +233,38 @@ pub const Octets = struct {
     }
 };
 
+/// Tickets that allow early data, and a word at each connection that brings some.
+pub const Early = struct {
+    tickets: h.Tickets,
+    data: tlsserver.server.EarlyData,
+    tls: tlsserver.Config,
+    take: std.atomic.Value(bool) = .init(true),
+    asked: std.atomic.Value(u32) = .init(0),
+
+    /// In place.
+    pub fn init(e: *Early) !void {
+        e.* = .{ .tickets = undefined, .data = .{ .max_size = 0xffff_ffff, .replay = .{ .ctx = e, .admit = admit } }, .tls = undefined };
+        try e.tickets.init();
+        e.tls = e.tickets.tls;
+        e.tls.early_data = &e.data;
+    }
+
+    fn admit(ctx: ?*anyopaque, _: []const u8, _: i64) bool {
+        const e: *Early = @ptrCast(@alignCast(ctx.?));
+        _ = e.asked.fetchAdd(1, .acq_rel);
+        return e.take.load(.acquire);
+    }
+};
+
+/// A client's connections have all ended. A ticket has come by then, if there is one.
+pub fn alone(h3: *client.Client) !void {
+    try h.wait(h3, struct {
+        fn f(c: *client.Client) bool {
+            return c.stats().connections == 0;
+        }
+    }.f);
+}
+
 /// A server that answers each request as a function says, on the thread that drives it.
 pub const Script = struct {
     on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void,
@@ -245,6 +277,9 @@ pub const Script = struct {
     reset_code: std.atomic.Value(u64) = .init(0),
     /// Answers the client has whole.
     delivered: std.atomic.Value(u32) = .init(0),
+    /// The next connection may send no request, and is closed when the client's SETTINGS are here; those after it are
+    /// like any other. Before that connection is made.
+    turn_away: std.atomic.Value(bool) = .init(false),
     /// It stands still: it neither reads nor answers.
     frozen: std.atomic.Value(bool) = .init(false),
     tls: tlsserver.Config = undefined,
@@ -324,6 +359,10 @@ pub const Script = struct {
                             var fields = x.fields;
                             fields.deinit(gpa);
                         },
+                        .settings => if (s.turn_away.swap(false, .acq_rel)) {
+                            s.config.streams.max_streams_bidi = streams;
+                            p.h3.close(&p.carrier, code.no_error);
+                        },
                         .delivered => _ = s.delivered.fetchAdd(1, .acq_rel),
                         .closed => p.closed = true,
                         else => {},
@@ -341,11 +380,22 @@ pub const Script = struct {
 
     /// In place.
     pub fn init(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void) !void {
+        return s.initTls(on, h.server_tls);
+    }
+
+    const streams = (quic.connection.Config{}).streams.max_streams_bidi;
+
+    pub fn turnAway(s: *Script) void {
+        s.config.streams.max_streams_bidi = 0;
+        s.turn_away.store(true, .release);
+    }
+
+    pub fn initTls(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void, tls: tlsserver.Config) !void {
         s.* = .{ .on = on };
         var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
         try io.randomSecure(&seed);
         s.random = .init(seed);
-        s.tls = h.server_tls;
+        s.tls = tls;
         s.tls.random = s.random.random();
         s.tls.alpn_protocols = &.{"h3"};
         s.tls.quic = &quic_tls;
