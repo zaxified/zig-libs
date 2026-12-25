@@ -12,7 +12,9 @@ as the server. No `@panic` stubs remain in this module.
   (RFC 8731) / `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` (RFC 5656) /
   `diffie-hellman-group-exchange-sha256` (RFC 4419) /
   `diffie-hellman-group14-sha256` / `-group16-sha512` key
-  exchange, the RFC 4253 §6 Binary Packet Protocol,
+  exchange (and, only when named in `Algorithms`, the RFC 10042 hybrids
+  `mlkem768nistp256-sha256` / `mlkem1024nistp384-sha384`,
+  `transport.optional_kex_algorithms`), the RFC 4253 §6 Binary Packet Protocol,
   `chacha20-poly1305@openssh.com` / `aes{128,192,256}-ctr` with `hmac-sha2-256`/`-512` (plain and `-etm`) /
   `aes{128,256}-gcm@openssh.com` ciphers, and host-key *verification* (client)
   / *signing* (server) for ssh-ed25519, the post-quantum hybrid

@@ -29,14 +29,22 @@
 //! against `sshd` (root's `.shosts` + `known_hosts`), its `ssh` through
 //! `ssh-keysign` against our server, each with a refused twin.
 //!
+//! Third lane: the RFC 10042 hybrids (`mlkem768nistp256-sha256`,
+//! `mlkem1024nistp384-sha384`, and `mlkem768x25519-sha256` beside them)
+//! against **russh** 0.67.1 (Apache-2.0, a black box through
+//! `tools/russh_kex`), which has them where no packaged OpenSSH does: our
+//! client against its server and its client against our server, one method
+//! offered by both, strict KEX on, a command run each way. It needs `cargo`
+//! and network access the first time.
+//!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-ssh` runs it (from the
 //! repository root), `zig build check-interop` compiles it. It needs `go` and
 //! the module cache for x/crypto (fetched by `go run` if absent, pinned by
 //! `go.sum`), and `podman` with network access the first time (the image is
 //! built when missing); a missing one is a failure, not a skip.
 //!
-//!     zig build interop-ssh                      # both lanes
-//!     zig build interop-ssh -- --only go         # one lane (go | openssh)
+//!     zig build interop-ssh                      # every lane
+//!     zig build interop-ssh -- --only go         # one lane (go | openssh | russh)
 //!     zig build interop-ssh -- --capture         # print the OpenSSH-made
 //!         # fixtures `src/hostkey_vectors.zig` holds (mldsa44 key, its
 //!         # passphrase-protected twin, an `ssh-keygen -Y sign` signature)
@@ -176,6 +184,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
     var run_go = true;
     var run_openssh = true;
+    var run_russh = true;
     var it = init.args.iterate();
     _ = it.next();
     while (it.next()) |arg| {
@@ -187,7 +196,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             const which = it.next() orelse return error.MissingLane;
             run_go = std.mem.eql(u8, which, "go");
             run_openssh = std.mem.eql(u8, which, "openssh");
-            if (!run_go and !run_openssh) return error.UnknownLane;
+            run_russh = std.mem.eql(u8, which, "russh");
+            if (!run_go and !run_openssh and !run_russh) return error.UnknownLane;
         } else {
             std.debug.print("unknown argument {s}\n", .{arg});
             return 2;
@@ -196,6 +206,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var failed = false;
     if (run_go) failed = (try goLane(gpa, io, &env)) != 0;
     if (run_openssh) failed = (try opensshLane(gpa, io, &env)) != 0 or failed;
+    if (run_russh) failed = (try russhLane(gpa, io, &env)) != 0 or failed;
     return if (failed) 1 else 0;
 }
 
@@ -387,6 +398,109 @@ fn goLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     }
     std.debug.print("keyboard-interactive + partial success + legacy opt-ins + gssapi-with-mic vs Go x/crypto/ssh: {d} of {d} cases disagreed\n", .{ bad, 6 + legacy_cases.len });
     return if (bad == 0) 0 else 1;
+}
+
+// ── russh lane: the RFC 10042 hybrid key exchanges ──────────────────────────
+
+const russh_target = ".zig-cache/russh_kex";
+const russh_bin = russh_target ++ "/release/russh_kex";
+
+fn russhLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
+    gpa.free(try run(gpa, io, env, &.{ "cargo", "build", "--quiet", "--release", "--locked", "--manifest-path", "modules/ssh/tools/russh_kex/Cargo.toml", "--target-dir", russh_target }));
+    var bad: u32 = 0;
+    const methods = [_][]const u8{ "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384", "mlkem768x25519-sha256" };
+    for (methods) |kex| {
+        inline for (.{ .{ "our client -> russh server", russhServerCase }, .{ "russh client -> our server", russhClientCase } }) |c| {
+            const ok = c[1](gpa, io, env, kex) catch |e| blk: {
+                std.debug.print("FAIL {s}, {s}: {t}\n", .{ kex, c[0], e });
+                break :blk false;
+            };
+            if (ok) std.debug.print("ok   {s}, {s}\n", .{ kex, c[0] }) else bad += 1;
+        }
+    }
+    std.debug.print("RFC 10042 hybrids vs russh: {d} of {d} cases disagreed\n", .{ bad, 2 * methods.len });
+    return if (bad == 0) 0 else 1;
+}
+
+fn russhServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, kex: []const u8) !bool {
+    var child = try std.process.spawn(io, .{ .argv = &.{ russh_bin, "server", kex }, .stdout = .pipe, .stderr = .inherit, .environ_map = env });
+    defer child.kill(io);
+    var lbuf: [64]u8 = undefined;
+    var lr = child.stdout.?.readerStreaming(io, &lbuf);
+    const port = try std.fmt.parseInt(u16, try lr.interface.takeDelimiterExclusive('\n'), 10);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var t = ssh.transport.Transport.init(&sr.interface, &sw.interface);
+    const only = [1][]const u8{kex};
+    t.algorithms = .{ .kex = &only };
+    try t.clientHandshake(gpa, accept_any);
+    defer t.deinit();
+    var scratch: [4096]u8 = undefined;
+    try t.requestService("ssh-userauth", &scratch);
+    const key = testKey(0x33);
+    try ssh.userauth.authenticatePublickey(&t, gpa, "alice", &key, .{});
+    const res = try ssh.exec(&t, gpa, "hello", .{});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const ok = t.strict_kex and std.mem.eql(u8, t.negotiated.?.kex, kex) and std.mem.eql(u8, res.stdout, "russh:hello");
+    if (!ok) std.debug.print("russh server, {s}: strict={} out={s}\n", .{ kex, t.strict_kex, res.stdout });
+    return ok;
+}
+
+fn russhClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, kex: []const u8) !bool {
+    var host_keys = [1]ssh.server.HostKey{testKey(0x34)};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    var child = try std.process.spawn(io, .{ .argv = &.{ russh_bin, "client", kex, port_s }, .stdout = .pipe, .stderr = .inherit, .environ_map = env });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var open = true;
+    defer if (open) stream.close(io);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    const only = [1][]const u8{kex};
+    var served = false;
+    var negotiated_ok = false;
+    {
+        var t = try ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys, .algorithms = .{ .kex = &only } });
+        defer t.deinit();
+        negotiated_ok = t.strict_kex and std.mem.eql(u8, t.negotiated.?.kex, kex);
+        const Any = struct {
+            fn check(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+                return true;
+            }
+        };
+        const auth = try ssh.userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .checkFn = Any.check } });
+        ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+            std.debug.print("serveSession: {t}\n", .{e});
+        served = true;
+    }
+    stream.close(io);
+    open = false;
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = try out_r.interface.allocRemaining(gpa, .limited(64 * 1024));
+    defer gpa.free(out);
+    const term = try child.wait(io);
+    const ok = served and negotiated_ok and term == .exited and term.exited == 0 and std.mem.eql(u8, out, "served cmd=hello\n\n");
+    if (!ok) std.debug.print("russh client, {s}: negotiated={} out={s}\n", .{ kex, negotiated_ok, out });
+    return ok;
 }
 
 // ── OpenSSH lane: ssh-mldsa44-ed25519 against OpenSSH portable, pinned ──────

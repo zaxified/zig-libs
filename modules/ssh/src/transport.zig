@@ -50,6 +50,7 @@ const Aes256 = std.crypto.core.aes.Aes256;
 const Aes256Gcm = @import("aesgcm").Aes256Gcm; // zig-libs aesgcm (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 const Aes128Gcm = @import("aesgcm").Aes128Gcm;
 const MLKem768 = @import("mlkem").MLKem768;
+const MLKem1024 = @import("mlkem").MLKem1024;
 const ChaCha = std.crypto.stream.chacha.ChaCha20With64BitNonce;
 const Poly1305 = std.crypto.onetimeauth.Poly1305;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -199,6 +200,14 @@ pub const mac_algorithms = [_][]const u8{
     "hmac-sha2-512",
 };
 
+/// Key exchanges implemented but not offered unless the caller names them in
+/// `Algorithms`: the RFC 10042 hybrids of ML-KEM with a NIST curve, for a
+/// deployment that may not use X25519. Both roles.
+pub const optional_kex_algorithms = [_][]const u8{
+    "mlkem768nistp256-sha256",
+    "mlkem1024nistp384-sha384",
+};
+
 /// Legacy algorithms, implemented but never offered or accepted unless the
 /// caller names them in `Algorithms` — the counterpart of Go x/crypto/ssh's
 /// `InsecureAlgorithms()` (`insecureKexAlgos`, `insecureCiphers`,
@@ -250,9 +259,9 @@ pub const compression_algorithms = [_][]const u8{
 
 /// Every KEX method this module implements — what `Algorithms.kex` may name.
 /// The lists above are the DEFAULT offers; these are the ceiling: the
-/// defaults plus the legacy `insecure_*` names, which only an explicit
-/// `Algorithms` list turns on.
-pub const supported_kex_algorithms = kex_algorithms ++ insecure_kex_algorithms;
+/// defaults plus `optional_kex_algorithms` and the legacy `insecure_*` names,
+/// which only an explicit `Algorithms` list turns on.
+pub const supported_kex_algorithms = kex_algorithms ++ optional_kex_algorithms ++ insecure_kex_algorithms;
 /// Every host-key algorithm a client here can verify (`Algorithms.host_keys`):
 /// the plain defaults plus the OpenSSH host CERTIFICATE algorithms
 /// (`certs.algorithm_names`). Certificates are an opt-in, not a default: a
@@ -1534,8 +1543,8 @@ pub const max_k_enc_len = 1032;
 /// (`diffie-hellman-group16-sha512`) fits; `hash_len` says how many bytes are
 /// valid (32 for the SHA-256 KEX methods). `k_enc` holds `K` in exactly the
 /// wire form fed to the exchange hash and the RFC 4253 §7.2 KDF — an mpint for
-/// curve25519 / diffie-hellman, a `string` (uint32 32 || 32-byte hash) for
-/// `mlkem768x25519-sha256`. If `k_enc_len == 0`, the legacy curve25519 path
+/// curve25519 / diffie-hellman, a `string` (uint32 length || hash) for the
+/// ML-KEM hybrids. If `k_enc_len == 0`, the legacy curve25519 path
 /// mpint-encodes `shared_secret` on demand instead (byte-identical result).
 pub const KexResult = struct {
     shared_secret: [32]u8 = @as([32]u8, @splat(0)),
@@ -3022,6 +3031,195 @@ fn mlkem768x25519KexBody(
     return res;
 }
 
+// ── ML-KEM with a NIST curve (RFC 10042) ────────────────────────────────────
+
+/// One RFC 10042 §2.3 method that pairs ML-KEM with a NIST curve. The message
+/// layout is §2.1: `C_INIT = C_PK2 || C_PK1` (ML-KEM encapsulation key, then
+/// the SEC1 point) and `S_REPLY = S_CT2 || S_PK1` (ciphertext, then point),
+/// under messages 30 and 31 (§2.2). `pub` so the server role uses the same
+/// table.
+pub const MlkemNist = enum {
+    /// §2.3.1: ML-KEM-768, P-256, SHA-256.
+    p256,
+    /// §2.3.2: ML-KEM-1024, P-384, SHA-384.
+    p384,
+
+    pub fn forName(name: []const u8) ?MlkemNist {
+        if (std.mem.eql(u8, name, "mlkem768nistp256-sha256")) return .p256;
+        if (std.mem.eql(u8, name, "mlkem1024nistp384-sha384")) return .p384;
+        return null;
+    }
+
+    pub fn Kem(comptime m: MlkemNist) type {
+        return switch (m) {
+            .p256 => MLKem768,
+            .p384 => MLKem1024,
+        };
+    }
+
+    pub fn curve(comptime m: MlkemNist) EcdhNist {
+        return switch (m) {
+            .p256 => .p256,
+            .p384 => .p384,
+        };
+    }
+
+    pub fn Hash(comptime m: MlkemNist) type {
+        return m.curve().Hash();
+    }
+
+    /// Length of `C_INIT`: §2.1 has the server check it is exactly this.
+    pub fn cinitLen(comptime m: MlkemNist) usize {
+        return m.Kem().PublicKey.encoded_length + (comptime m.curve()).pointLen();
+    }
+
+    /// Length of `S_REPLY`, checked by the client the same way.
+    pub fn sreplyLen(comptime m: MlkemNist) usize {
+        return m.Kem().ciphertext_length + (comptime m.curve()).pointLen();
+    }
+};
+
+/// RFC 10042 §2.4: `K = HASH(K_PQ || K_CL)`, both inputs fixed-length byte
+/// strings (`K_CL` is the x-coordinate at the field's full width, not an
+/// mpint). Written into `res.k_enc` as an SSH `string` (§2.5: that is how `K`
+/// enters the exchange hash and the KDF); returns the raw `K`.
+pub fn mlkemNistSharedK(comptime m: MlkemNist, res: *KexResult, kem_shared: *const [32]u8, ecdh_shared: *const [m.curve().len()]u8) [m.Hash().digest_length]u8 {
+    const H = m.Hash();
+    var k_raw: [H.digest_length]u8 = undefined;
+    var sh = H.init(.{});
+    sh.update(kem_shared); // K_PQ first (§2.4)
+    sh.update(ecdh_shared);
+    sh.final(&k_raw);
+    std.mem.writeInt(u32, res.k_enc[0..4], k_raw.len, .big);
+    @memcpy(res.k_enc[4..][0..k_raw.len], &k_raw);
+    res.k_enc_len = 4 + k_raw.len;
+    return k_raw;
+}
+
+/// RFC 10042 §2.5: `H = HASH(V_C || V_S || I_C || I_S || K_S || C_INIT ||
+/// S_REPLY || K)`, every field an SSH `string`, with the method's hash.
+pub fn mlkemNistExchangeHash(
+    comptime m: MlkemNist,
+    res: *KexResult,
+    client_id: []const u8,
+    server_id: []const u8,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    k_s: []const u8,
+    c_init: []const u8,
+    s_reply: []const u8,
+    k_raw: []const u8,
+) void {
+    const H = m.Hash();
+    var sh = H.init(.{});
+    for ([_][]const u8{ client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, c_init, s_reply, k_raw }) |field| {
+        hashStringH(H, &sh, field);
+    }
+    res.hash_len = H.digest_length;
+    sh.final(res.exchange_hash[0..H.digest_length]);
+}
+
+/// Client side of `mlkem768nistp256-sha256` / `mlkem1024nistp384-sha384`
+/// (RFC 10042), `kex_name` naming which. Arguments and the result as for
+/// `mlkem768x25519Kex`.
+pub fn mlkemNistKex(
+    out: *KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: CipherPair,
+    entropy: Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    policy: HostKeyPolicy,
+    kex_name: []const u8,
+    negotiated_host_key_algorithm: []const u8,
+) TransportError!void {
+    return burn.run(burn.kex_mlkem_burn, TransportError!void, mlkemNistKexInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, policy, kex_name, negotiated_host_key_algorithm });
+}
+
+fn mlkemNistKexInto(
+    out: *KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: CipherPair,
+    entropy: Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    policy: HostKeyPolicy,
+    kex_name: []const u8,
+    negotiated_host_key_algorithm: []const u8,
+) TransportError!void {
+    switch (MlkemNist.forName(kex_name) orelse return error.UnsupportedAlgorithm) {
+        inline else => |m| try mlkemNistKexBody(m, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, policy, negotiated_host_key_algorithm),
+    }
+}
+
+fn mlkemNistKexBody(
+    comptime m: MlkemNist,
+    res: *KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: CipherPair,
+    entropy: Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    policy: HostKeyPolicy,
+    negotiated_host_key_algorithm: []const u8,
+) TransportError!void {
+    const Kem = m.Kem();
+    const curve = comptime m.curve();
+    const pk_len = Kem.PublicKey.encoded_length;
+    const ct_len = Kem.ciphertext_length;
+
+    var ec = try EcdhNistKeyPair(curve).generate(entropy);
+    defer ec.zeroize();
+
+    var kem_seed: [Kem.seed_length]u8 = undefined;
+    entropy.fill(&kem_seed);
+    defer std.crypto.secureZero(u8, &kem_seed);
+    const kem_kp = Kem.KeyPair.generateDeterministic(kem_seed);
+
+    // C_INIT = C_PK2 || C_PK1 (§2.1).
+    var cinit: [m.cinitLen()]u8 = undefined;
+    cinit[0..pk_len].* = kem_kp.public_key.toBytes();
+    cinit[pk_len..].* = ec.public;
+
+    var ibuf: [16 + m.cinitLen()]u8 = undefined;
+    var iw: std.Io.Writer = .fixed(&ibuf);
+    iw.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_INIT)) catch return error.KexFailed;
+    messages.writeString(&iw, &cinit) catch return error.KexFailed;
+    try writePacket(w, ciphers.w, entropy, iw.buffered());
+
+    var buf: [16384]u8 = undefined;
+    const pkt = try readKexPacket(r, ciphers, &buf);
+    if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
+    var cur = SliceReader{ .b = pkt.payload[1..] };
+    const k_s = try cur.string();
+    const s_reply = try cur.string();
+    const sig = try cur.string();
+    // §2.1: the length check comes before decapsulation.
+    if (s_reply.len != m.sreplyLen()) return error.KexFailed;
+
+    var kem_shared = kem_kp.secret_key.decaps(s_reply[0..ct_len]);
+    defer std.crypto.secureZero(u8, &kem_shared);
+    // S_PK1 is processed as RFC 5656 §4 says (on the curve, not the identity).
+    var ec_shared = try ecdhNistShared(curve, &ec.secret, s_reply[ct_len..]);
+    defer std.crypto.secureZero(u8, &ec_shared);
+
+    var k_raw = mlkemNistSharedK(m, res, &kem_shared, &ec_shared);
+    defer std.crypto.secureZero(u8, &k_raw);
+    mlkemNistExchangeHash(m, res, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, &cinit, s_reply, &k_raw);
+
+    try gateHostKey(policy, k_s, sig, res.hash(), negotiated_host_key_algorithm);
+    Sha256.hash(k_s, &res.host_key_digest, .{});
+}
+
 // ── key derivation (RFC 4253 §7.2) ──────────────────────────────────────────
 
 /// Derived transport keys (RFC 4253 §7.2), sized for `aes256-ctr` +
@@ -4035,6 +4233,8 @@ fn clientKexRoundBody(
     defer kex_result.zeroize();
     if (isMlkemKex(neg.kex))
         try mlkem768x25519Kex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.host_key)
+    else if (MlkemNist.forName(neg.kex) != null)
+        try mlkemNistKex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.kex, neg.host_key)
     else if (isCurve25519Kex(neg.kex))
         try curve25519Kex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.host_key)
     else if (isEcdhNistKex(neg.kex))
@@ -7018,6 +7218,38 @@ test "mlkem768x25519Kex (client): an S_REPLY one byte too long is KexFailed" {
     );
 }
 
+test "RFC 10042 client: an S_REPLY of the wrong length or with a point off the curve is KexFailed" {
+    for (optional_kex_algorithms) |name| switch (MlkemNist.forName(name).?) {
+        inline else => |m| {
+            const n = comptime m.sreplyLen();
+            // All nines: the right length, and 0x09 is no SEC1 point form.
+            for ([_]usize{ n - 1, n + 1, n }) |len| {
+                var payload_buf: [n + 128]u8 = undefined;
+                var pw: std.Io.Writer = .fixed(&payload_buf);
+                try pw.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
+                try messages.writeString(&pw, "not-a-real-host-key-blob");
+                const reply: [n + 1]u8 = @splat(9);
+                try messages.writeString(&pw, reply[0..len]);
+                try messages.writeString(&pw, "not-a-real-signature");
+                var none_w: CipherState = .plaintext;
+                var reply_buf: [n + 256]u8 = undefined;
+                var rw: std.Io.Writer = .fixed(&reply_buf);
+                try writePacket(&rw, &none_w, .os, pw.buffered());
+
+                var r: std.Io.Reader = .fixed(rw.buffered());
+                var out_scratch: [8192]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&out_scratch);
+                var none: CipherState = .plaintext;
+                var kr: KexResult = .{};
+                try std.testing.expectError(
+                    error.KexFailed,
+                    mlkemNistKex(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", unreachable_policy, name, "ssh-ed25519"),
+                );
+            }
+        },
+    };
+}
+
 test "Transport.deinit is safe to call twice, with a half-read re-exchange queue" {
     const gpa = std.testing.allocator;
     var tr = Transport.init(undefined, undefined);
@@ -7650,6 +7882,13 @@ test "insecure algorithms: in the supported ceiling, in no default list" {
             try t.expect(canonicalName(p[2], name) != null);
         }
     }
+    // The RFC 10042 hybrids: supported, and no default either.
+    for (optional_kex_algorithms) |name| {
+        try t.expect(canonicalName(&kex_algorithms, name) == null);
+        try t.expect(canonicalName(&supported_kex_algorithms, name) != null);
+        try t.expect(MlkemNist.forName(name) != null);
+    }
+    try (Algorithms{ .kex = &optional_kex_algorithms }).validate();
     // A default `Algorithms` validates and offers none of them; naming them
     // explicitly is accepted.
     try (Algorithms{}).validate();

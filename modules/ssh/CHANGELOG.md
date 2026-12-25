@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **ADDITIVE:** the key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042), client and server, not offered
+  unless `Algorithms.kex` names them (`transport.optional_kex_algorithms`, part of `supported_kex_algorithms`). New `transport.MlkemNist`,
+  `mlkemNistKex`, `mlkemNistSharedK`, `mlkemNistExchangeHash`, `server.mlkemNistKexServer`. Checked live against russh 0.67.1 in both roles
+  (`zig build interop-ssh -- --only russh`).
 - **2026-12-25** — **BEHAVIOURAL:** the server no longer counts the first six refused `publickey` queries of a connection against `max_attempts`
   (new `userauth.AuthConfig.max_free_pk_queries`, default 6, OpenSSH 10.6's `max-pk-ok`; 0 = as before). With the defaults an agent whose right key is
   the twelfth now gets in (before: the sixth), the thirteenth does not. A refused signed request or an unknown algorithm counts at once;

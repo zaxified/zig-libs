@@ -108,8 +108,8 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   aes256-gcm@openssh.com, aes128-gcm@openssh.com, aes128-ctr, aes192-ctr), `mac_algorithms`
   (hmac-sha2-256-etm@openssh.com, hmac-sha2-512-etm@openssh.com, hmac-sha2-256, hmac-sha2-512 —
   Go's order); the ceiling is
-  the `supported_*` lists: the defaults plus the legacy `insecure_*` lists (below), which only an
-  explicit `Algorithms` list enables. `Algorithms.validate`
+  the `supported_*` lists: the defaults plus `optional_kex_algorithms` and the legacy `insecure_*` lists
+  (below), which only an explicit `Algorithms` list enables. `Algorithms.validate`
   refuses an empty list, a duplicate, or a name outside `supported_*` with
   `error.UnsupportedAlgorithm` before anything is sent — the RFC 8308 and strict-KEX indicators are
   outside `supported_kex_algorithms`, so they cannot be configured as methods either. Negotiated
@@ -591,6 +591,15 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   through `SSH_ASKPASS_REQUIRE=force`; a real `ssh` shown our pre-auth and per-connection banners and
   logging in under a `source-address` grant it meets, and refused by one it does not; the Go oracle for keyboard-interactive and for
   `PartialSuccessError`, with a wrong second answer refused.
+- **RFC 10042 hybrids (`mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`):** the RFC has no test
+  vectors and this machine's OpenSSH 10.2 does not list them, so the anchor is russh 0.67.1
+  (`zig build interop-ssh -- --only russh`, `tools/russh_kex`): our client against its server and its
+  client against our server, strict KEX on. Fixed by the RFC: `C_INIT = C_PK2 || C_PK1` and
+  `S_REPLY = S_CT2 || S_PK1` (ML-KEM first, §2.1), `K = HASH(K_PQ || K_CL)` with `K_CL` the
+  fixed-width x-coordinate (§2.4), `K` a `string` in `H` and the KDF (§2.5), SHA-256 / SHA-384
+  (§2.3). Only uncompressed points are accepted, as for `ecdh-sha2-nist*` (the RFC allows a sender to
+  compress; russh and this module do not). A failed exchange is `error.KexFailed` without the
+  `SSH_DISCONNECT_KEY_EXCHANGE_FAILED` §2.1 asks for, as for every other method here.
 - **Live interop, ssh-mldsa44-ed25519 (`zig build interop-ssh -- --only openssh`):** no packaged OpenSSH
   has the hybrid, so `tools/interop.zig` runs OpenSSH portable 7eb0ba1cb (`OpenSSH_10.6p2`, checked)
   built by `tools/openssh.Containerfile` (pinned Debian base and snapshot, source archive SHA-256
@@ -859,9 +868,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-- **Key exchanges `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` (RFC 10042).** russh 0.66.0 (2026-12-04) has
-  both; the only post-quantum exchange in `transport.zig` is `mlkem768x25519-sha256`. Add them as non-default options, test
-  against russh. Size: M, value: middle. (audit 2026-12-25)
 - **`ssh-mldsa87-p384` composite host, user and CA keys.** In OpenSSH (acb35033d, b99a212a5) and russh (2026-12-07); we have
   `ssh-mldsa44-ed25519` only. Add it beside `mldsa_ed25519.zig` once the draft's encoding is fixed; test against OpenSSH.
   Size: L, value: middle. (audit 2026-12-25)
@@ -900,6 +906,7 @@ can reach is named below it.
 | Path | Foreign anchor | Where |
 |---|---|---|
 | Version exchange, KEXINIT, every KEX (mlkem768x25519, curve25519, ecdh-nistp256/384/521, DH group14/16, group exchange) x every cipher and MAC, strict KEX on and off, UNIMPLEMENTED, re-exchanges by either side | OpenSSH 10.2 live, both roles | `src/interop_test.zig` |
+| `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` | russh 0.67.1 live, both roles (OpenSSH 10.2 has neither) | `tools/interop.zig` |
 | Host keys ed25519, rsa-sha2-256/512, ecdsa nistp256/384/521 (sign and verify) | OpenSSH live both roles; `ssh-keygen` fixtures (`K_S` byte-equal to `.pub`) | `src/interop_test.zig`, `src/hostkey_vectors.zig` |
 | `ssh-mldsa44-ed25519` keys | draft KAT as OpenSSH ships it, `ssh-keygen` keys and an `ssh-keygen -Y sign` signature; OpenSSH portable 7eb0ba1cb live, both roles | `src/mldsa_ed25519_vectors.zig`, `src/hostkey_vectors.zig`, `tools/interop.zig` |
 | RFC 8308 `server-sig-algs` | OpenSSH live, both roles (RSA user key each way) | `src/interop_test.zig` |
