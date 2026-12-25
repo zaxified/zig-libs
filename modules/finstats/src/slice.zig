@@ -1668,7 +1668,7 @@ pub const resampleReturns = calendar.resampleReturns;
 
 const overfit = @import("overfit.zig");
 pub const max_combinations = overfit.max_combinations;
-pub const work_budget = overfit.work_budget;
+pub const max_work = overfit.max_work;
 pub const max_cells = overfit.max_cells;
 pub const sharpePerPeriod = overfit.sharpePerPeriod;
 pub const OverfitDetail = overfit.Detail;

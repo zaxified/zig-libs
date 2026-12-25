@@ -976,3 +976,10 @@ test "the deprecated `slice` namespace is the root surface" {
     try testing.expect(fs.slice.Error == fs.Error);
     try testing.expect(fs.slice.RiskRow == fs.RiskRow);
 }
+
+test "the overfitting limits are reachable through the module root" {
+    // A re-export nothing uses is never analysed, so a broken one builds green.
+    try std.testing.expectEqual(@as(usize, 1 << 20), fs.max_combinations);
+    try std.testing.expectEqual(@as(usize, 1 << 31), fs.max_work);
+    try std.testing.expectEqual(@as(usize, 1 << 25), fs.max_cells);
+}
