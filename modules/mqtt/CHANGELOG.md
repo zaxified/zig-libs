@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix:** a cancel of `TcpServer.serve` while it waited for the connections after `shutdown` was swallowed: `serve` returned success, and a connection whose cancel request a write had used up read again, so the wait might not end. Both waits now end the connections in one place and return `error.Canceled`.
 - **2026-12-25** — **Fix, BREAKING (error set):** a cancel of the task in `TcpServer.serve` now ends it: the connections are ended and `error.Canceled` returned, so an exhaustive `switch` over `serve`'s errors needs that arm. Before, the accept's `Canceled` was taken for a transient accept failure: the server backed off and went on accepting, and the cancel never finished. `shutdown` is unchanged. Since release `2026-08-14`.
 - **2026-12-25** — **Fix:** the client now answers a SUBACK, or a 5.0 UNSUBACK, whose code count differs from the number of filters sent with `error.ProtocolViolation`; it used to hand it to the caller.
 - **2026-12-25** — **BEHAVIOURAL:** `acl.default_iterations` is 20000 (was 1000), as current Mosquitto. Stored hashes carry their own count and verify unchanged; an unknown user against an empty table is charged the new count.

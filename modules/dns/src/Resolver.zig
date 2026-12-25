@@ -2432,7 +2432,7 @@ fn refreshConfig(r: *Resolver) void {
     r.conf = null;
 }
 
-fn readHosts(r: *Resolver) error{Canceled}!?[]u8 {
+fn readHosts(r: *Resolver) error{ Canceled, OutOfMemory }!?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(
         r.io,
         r.options.hosts_path,
@@ -2440,6 +2440,7 @@ fn readHosts(r: *Resolver) error{Canceled}!?[]u8 {
         .limited(1 << 20),
     ) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
 }
@@ -6861,4 +6862,16 @@ test "a canceled read of resolv.conf or hosts is error.Canceled, and nothing of 
     try Stat.arrivesAt(0, false, Body.recheck, .{ Stat.io(), conf });
     try Open.arrivesAt(0, true, Body.byName, .{ Open.io(), hosts });
     try Open.arrivesAt(0, true, Body.byAddress, .{ Open.io(), hosts });
+}
+
+test "OutOfMemory reading the hosts file is passed on, not taken for no file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hosts", .data = "192.0.2.7 h.test\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const hosts = try std.mem.print(&buf, ".zig-cache/tmp/{s}/hosts", .{&tmp.sub_path});
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var r = Resolver.init(testing.io, failing.allocator(), .{ .hosts_path = hosts });
+    defer r.deinit();
+    try testing.expectError(error.OutOfMemory, r.readHosts());
 }

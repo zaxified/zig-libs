@@ -759,16 +759,55 @@ const ack_budget: usize = 1024;
 /// ordinary option is used and capped. Failures are not reported: the send or
 /// receive that does not fit reports itself.
 fn growBuffer(fd: i32, opt: u32, force: u32, want: usize) void {
+    growBufferOver(SocketBuffer{ .fd = fd, .opt = opt, .force_opt = force }, want);
+}
+
+/// `growBuffer` over a seam: `buffer` is a `SocketBuffer`, or a test's stand-in.
+fn growBufferOver(buffer: anytype, want: usize) void {
     // The kernel stores twice the value and reports the stored one.
     const ask: u32 = @intCast(@min(want, std.math.maxInt(i32) / 2));
-    var cur: u32 = 0;
-    var len: linux.socklen_t = @sizeOf(u32);
-    const got = linux.getsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&cur), &len);
-    if (linux.errno(got) == .SUCCESS and cur >= @as(u64, ask) * 2) return;
-    const forced = linux.setsockopt(fd, linux.SOL.SOCKET, force, @ptrCast(&ask), @sizeOf(u32));
-    if (linux.errno(forced) != .SUCCESS)
-        _ = linux.setsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&ask), @sizeOf(u32));
+    const cur = buffer.size() orelse return;
+    if (cur >= @as(u64, ask) * 2) return;
+    if (buffer.force(ask)) return;
+    // The unforced option assigns, so a ceiling below the current size (a
+    // default above `*mem_max`) would shrink the buffer.
+    const reachable = buffer.capped(ask) orelse return;
+    if (reachable > cur) buffer.set(ask);
 }
+
+/// One buffer of one socket.
+const SocketBuffer = struct {
+    fd: i32,
+    opt: u32,
+    force_opt: u32,
+
+    fn size(b: SocketBuffer) ?u32 {
+        var cur: u32 = 0;
+        var len: linux.socklen_t = @sizeOf(u32);
+        const got = linux.getsockopt(b.fd, linux.SOL.SOCKET, b.opt, @ptrCast(&cur), &len);
+        return if (linux.errno(got) == .SUCCESS) cur else null;
+    }
+
+    fn force(b: SocketBuffer, ask: u32) bool {
+        const rc = linux.setsockopt(b.fd, linux.SOL.SOCKET, b.force_opt, @ptrCast(&ask), @sizeOf(u32));
+        return linux.errno(rc) == .SUCCESS;
+    }
+
+    fn set(b: SocketBuffer, ask: u32) void {
+        _ = linux.setsockopt(b.fd, linux.SOL.SOCKET, b.opt, @ptrCast(&ask), @sizeOf(u32));
+    }
+
+    /// The size `set(ask)` would give: it assigns `min(ask, *mem_max) * 2`, so
+    /// a throwaway socket tells the ceiling without touching this one.
+    fn capped(b: SocketBuffer, ask: u32) ?u32 {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const scratch: SocketBuffer = .{ .fd = @intCast(rc), .opt = b.opt, .force_opt = b.force_opt };
+        defer _ = linux.close(scratch.fd);
+        scratch.set(ask);
+        return scratch.size();
+    }
+};
 
 // ── reply engines (free functions over a `transport`) ───────────────────────
 
@@ -1076,6 +1115,39 @@ fn bufferSize(fd: i32, opt: u32) u32 {
     var len: linux.socklen_t = @sizeOf(u32);
     _ = linux.getsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(&cur), &len);
     return cur;
+}
+
+// A real socket cannot show it without `rmem_default` above twice `rmem_max`.
+test "growBuffer: a ceiling below the current size leaves the buffer alone" {
+    const Fake = struct {
+        cur: u32,
+        max: u32,
+        may_force: bool = false,
+
+        fn size(f: *@This()) ?u32 {
+            return f.cur;
+        }
+        fn force(f: *@This(), ask: u32) bool {
+            if (f.may_force) f.cur = ask * 2;
+            return f.may_force;
+        }
+        fn set(f: *@This(), ask: u32) void {
+            f.cur = @min(ask, f.max) * 2;
+        }
+        fn capped(f: *@This(), ask: u32) ?u32 {
+            return @min(ask, f.max) * 2;
+        }
+    };
+    var above: Fake = .{ .cur = 1_000_000, .max = 200_000 };
+    growBufferOver(&above, 900_000);
+    try testing.expectEqual(@as(u32, 1_000_000), above.cur);
+    // Below the ceiling it grows as far as the ceiling.
+    var below: Fake = .{ .cur = 100_000, .max = 200_000 };
+    growBufferOver(&below, 900_000);
+    try testing.expectEqual(@as(u32, 400_000), below.cur);
+    var forced: Fake = .{ .cur = 1_000_000, .max = 200_000, .may_force = true };
+    growBufferOver(&forced, 900_000);
+    try testing.expectEqual(@as(u32, 1_800_000), forced.cur);
 }
 
 test "growBuffer: grows to what is asked for and never shrinks" {

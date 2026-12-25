@@ -428,6 +428,8 @@ pub const Socket = struct {
     const IfDropBase = struct {
         name: [linux.IFNAMESIZE]u8,
         len: u8,
+        /// The index the socket is bound to; the name may move to another.
+        index: i32,
         rx_dropped: u64,
     };
 
@@ -439,7 +441,8 @@ pub const Socket = struct {
         /// Frames the INTERFACE dropped before any socket saw them, since
         /// `open` (not reset by reading; libpcap's `ps_ifdrop`): the delta of
         /// `/sys/class/net/<if>/statistics/rx_dropped`. Null without
-        /// `Options.iface` or without that file. ⚠ sysfs answers for the
+        /// `Options.iface`, without that file, or once the interface name no
+        /// longer belongs to the bound index. ⚠ sysfs answers for the
         /// network namespace it was mounted in; a capture in another namespace
         /// reports null, or a same-named, same-index interface's counter.
         if_drops: ?u64 = null,
@@ -546,7 +549,7 @@ pub const Socket = struct {
             const idx = ifaceIndexOn(fd, name) catch return error.NoSuchInterface;
             try bindPacket(fd, idx, ethertype);
             // `ifaceIndexOn` accepted the name, so it fits.
-            var base: IfDropBase = .{ .name = @splat(0), .len = @intCast(name.len), .rx_dropped = 0 };
+            var base: IfDropBase = .{ .name = @splat(0), .len = @intCast(name.len), .index = idx, .rx_dropped = 0 };
             @memcpy(base.name[0..name.len], name);
             if (readIfDropped(name, idx)) |n| {
                 base.rx_dropped = n;
@@ -663,9 +666,10 @@ pub const Socket = struct {
         if (linux.errno(rc) != .SUCCESS) return error.StatsFailed;
         var out: Stats = .{ .packets = st.packets, .drops = st.drops };
         if (self.if_base) |b| {
-            const idx = ifaceIndexOn(self.fd, b.name[0..b.len]) catch return out;
-            // A counter that went back (the interface was recreated) is 0.
-            if (readIfDropped(b.name[0..b.len], idx)) |n| out.if_drops = n -| b.rx_dropped;
+            // Null once the name no longer has the bound index: renamed,
+            // removed, or another interface under the old name. A counter that
+            // went back is 0.
+            if (readIfDropped(b.name[0..b.len], b.index)) |n| out.if_drops = n -| b.rx_dropped;
         }
         return out;
     }
@@ -2779,6 +2783,11 @@ test "stats: if_drops is a delta since open, and null on every-interface capture
     try testing.expectEqual(@as(?u64, readIfDropped("lo", lo).?), (try behind.stats()).if_drops);
     behind.if_base.?.rx_dropped = std.math.maxInt(u64);
     try testing.expectEqual(@as(?u64, 0), (try behind.stats()).if_drops);
+
+    // The name has another index than the one bound: another interface.
+    var moved = sock;
+    moved.if_base.?.index = lo + 1;
+    try testing.expectEqual(@as(?u64, null), (try moved.stats()).if_drops);
 
     var all = try Socket.open(test_ethertype, .{});
     defer all.close();
