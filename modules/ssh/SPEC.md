@@ -270,7 +270,11 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   call reads on; `rekey()` and the `rekey_limit_bytes`/`_packets` thresholds start one. Packets the
   peer sends before answering OUR KEXINIT are queued (bounded by `max_pending_bytes`) and returned
   in order. A client re-exchange requires the first exchange's host key (SHA-256 of `K_S`); the
-  caller's policy is not asked again. Userauth and channels see none of it.
+  caller's policy is not asked again. Userauth and channels see none of it. UNIMPLEMENTED
+  in answer to our KEXINIT is a refusal the connection survives only for a client before
+  USERAUTH_SUCCESS (`userauth_done`), where `sshd` refuses a re-exchange; elsewhere `error.KexFailed`.
+  OpenSSH (`packet.c`, 2026-12-25) logs the message and goes on waiting for the KEXINIT, queueing
+  what it has to send; our exchange is synchronous, so waiting would block the call.
 - **Channel flow control is real, not decorative** (RFC 4254 §5.2). Each side tracks the peer's
   remaining window and its own; a sender never emits more than `min(peer window, peer maximum
   packet size, max_send_chunk)` in one packet and blocks for SSH_MSG_CHANNEL_WINDOW_ADJUST when the
