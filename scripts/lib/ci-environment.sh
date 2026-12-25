@@ -751,6 +751,15 @@ mkdir -p .zig-cache/interop-quicio
 podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
     && echo "ngtcp2 image: OK" || echo "ngtcp2 image: pull failed"
 else not_needed quicio; fi
+# http3: quic-go's HTTP/3 client (tools/h3go, versions and hashes in its go.sum) and the client of the
+# same ngtcp2 image.
+if needs http3; then
+mkdir -p .zig-cache/interop-http3
+(cd modules/http3/tools/h3go && GOTOOLCHAIN=go1.26.0 go build -o "$OLDPWD/.zig-cache/interop-http3/h3go" .) >/tmp/h3go.log 2>&1 \
+    && echo "http3's quic-go client: OK" || { echo "http3's quic-go client: build failed"; tail -20 /tmp/h3go.log; }
+podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
+    && echo "ngtcp2 image (http3): OK" || echo "ngtcp2 image (http3): pull failed"
+else not_needed http3; fi
 # fontsubset: tools/oracle.py is run by the SYSTEM python3 and imports fontTools
 # (woff2 needs brotli too).
 if needs fontsubset; then

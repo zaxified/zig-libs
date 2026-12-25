@@ -254,7 +254,9 @@ pub const Options = struct {
     /// the pool, proxies, TLS, `http2` and `decompress` are not involved (the
     /// response is returned as the round tripper made it; it may ask for
     /// decoding with `SyntheticOptions.decompress`). `putFile*` go to it as well,
-    /// one hop, with the file as `RoundTripRequest.stream`.
+    /// one hop, with the file as `RoundTripRequest.stream`. `cookie_jar` is asked
+    /// and told on every hop, and credentials are taken off a redirect to
+    /// another origin, as over the network.
     ///
     /// **`requestStreaming` and `requestStreamingPlain` go to the network even
     /// when a round tripper is set**: their body is pushed by the caller, which
@@ -818,8 +820,10 @@ pub const RoundTripRequest = struct {
     method: http.Method,
     method_token: []const u8,
     url: http.Url,
-    /// The caller's headers (`Host`, `User-Agent` and the framing headers are
-    /// not added: there is no wire).
+    /// The caller's headers, with the cookies of `Options.cookie_jar` and, on a
+    /// redirect to another origin, without `Authorization`, `Cookie`,
+    /// `Proxy-Authorization` and `Host` (`User-Agent` and the framing headers
+    /// are not added: there is no wire).
     headers: []const http.Header,
     body: ?[]const u8,
     /// The body when it is streamed; `body` is null then. Send exactly what it
@@ -1034,20 +1038,25 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     if (options.redirect_filter) |f| {
         if (!f.allow(f.ctx, url, url)) return error.RedirectRefused;
     }
+    // Points into `url_text`, as in `requestInner`.
+    const original_url = url;
     var current_method = method;
     var url_owned: ?[]u8 = null;
     defer if (url_owned) |s| c.mem().free(s);
     var redirects: u8 = 0;
     while (true) {
+        var arena: std.heap.ArenaAllocator = .init(c.mem());
+        defer arena.deinit();
         var res = try rt.round_trip(rt.ctx, c, .{
             .method = current_method,
             .method_token = if (current_method == .other) options.method_token else "",
             .url = url,
-            .headers = options.headers,
+            .headers = try c.hopHeaders(arena.allocator(), url, options.headers, crossOrigin(original_url, url)),
             .body = payload.bytes(),
             .stream = if (payload == .stream) payload.stream.body else null,
         });
         errdefer res.deinit();
+        if (c.options.cookie_jar) |jar| jar.store(jar.ctx, url, &res.head);
         // A HEAD answer has no body whatever its head announces, and a stream
         // given for it is only closed.
         if (current_method == .head and res.conn.synthetic) {
@@ -1086,6 +1095,33 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         if (!redirectKeepsBody(status, next_method)) payload = .none;
         current_method = next_method;
     }
+}
+
+/// The headers of one hop over a round tripper: what `writeHead` does with
+/// credentials and cookies on a wire.
+fn hopHeaders(c: *Client, arena: std.mem.Allocator, url: http.Url, headers: []const http.Header, strip_sensitive: bool) Error![]const http.Header {
+    const jar = c.options.cookie_jar;
+    if (!strip_sensitive and jar == null) return headers;
+    var out: std.ArrayList(http.Header) = try .initCapacity(arena, headers.len + 1);
+    var cookie: std.Io.Writer.Allocating = .init(arena);
+    var cookie_at: ?usize = null;
+    for (headers) |hd| {
+        const is_cookie = std.ascii.eqlIgnoreCase(hd.name, "cookie");
+        if (strip_sensitive and (is_cookie or std.ascii.eqlIgnoreCase(hd.name, "authorization") or
+            std.ascii.eqlIgnoreCase(hd.name, "proxy-authorization") or std.ascii.eqlIgnoreCase(hd.name, "host"))) continue;
+        if (is_cookie and cookie_at == null) {
+            cookie_at = out.items.len;
+            cookie.writer.writeAll(hd.value) catch return error.OutOfMemory;
+        }
+        out.appendAssumeCapacity(hd);
+    }
+    if (jar) |j| {
+        const wrote = j.write_cookies(j.ctx, url, &cookie.writer, if (cookie_at != null) "; " else "") catch return error.OutOfMemory;
+        if (cookie_at) |i| {
+            out.items[i].value = cookie.written();
+        } else if (wrote) out.appendAssumeCapacity(.{ .name = "Cookie", .value = cookie.written() });
+    }
+    return out.items;
 }
 
 /// One application interceptor (`Options.interceptors`). Shape after OkHttp's
@@ -12260,5 +12296,69 @@ test "body_stream: the time the reader takes counts in total_timeout_ms" {
         source.init("some");
         source.stall = io;
         try testing.expectError(error.Timeout, via.send(&client, .post, lb.url("/echo"), .{ .body_stream = .{ .reader = &source.reader } }));
+    }
+}
+
+/// Two hops: a redirect to another origin, then an answer.
+const HopRecorder = struct {
+    /// "name=value;" of each hop's headers, one hop a line.
+    text: std.Io.Writer.Allocating,
+    hops: usize = 0,
+
+    fn trip(ctx: ?*anyopaque, c: *Client, req: RoundTripRequest) Error!Response {
+        const r: *HopRecorder = @ptrCast(@alignCast(ctx.?));
+        for (req.headers) |hd| r.text.writer.print("{s}={s};", .{ hd.name, hd.value }) catch return error.OutOfMemory;
+        r.text.writer.writeByte('\n') catch return error.OutOfMemory;
+        r.hops += 1;
+        if (r.hops == 1) return c.synthetic(.{ .status = 302, .headers = &.{
+            .{ .name = "Location", .value = "https://other.example/b" },
+            .{ .name = "Set-Cookie", .value = "s=1" },
+        } });
+        return c.synthetic(.{ .body = "end" });
+    }
+};
+
+/// Gives one cookie that names the host, and counts what it is told.
+const HostJar = struct {
+    stored: usize = 0,
+
+    fn write(_: *anyopaque, url: http.Url, w: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!bool {
+        try w.print("{s}host={s}", .{ prefix, url.host });
+        return true;
+    }
+
+    fn store(ctx: *anyopaque, _: http.Url, head: *const h1.ResponseHead) void {
+        const j: *HostJar = @ptrCast(@alignCast(ctx));
+        if (head.header("set-cookie") != null) j.stored += 1;
+    }
+};
+
+test "round tripper: no credentials go to another origin, and the cookie jar works on every hop" {
+    const gpa = testing.allocator;
+    const given = [_]http.Header{
+        .{ .name = "Authorization", .value = "Basic x" },
+        .{ .name = "Host", .value = "first.example" },
+        .{ .name = "Cookie", .value = "mine=1" },
+        .{ .name = "Proxy-Authorization", .value = "Basic y" },
+        .{ .name = "X-Kept", .value = "k" },
+    };
+    for ([_]bool{ false, true }) |with_jar| {
+        var rec: HopRecorder = .{ .text = .init(gpa) };
+        defer rec.text.deinit();
+        var jar: HostJar = .{};
+        var client = Client.init(testing.io, gpa, .{
+            .round_tripper = .{ .ctx = &rec, .round_trip = HopRecorder.trip },
+            .cookie_jar = if (with_jar) .{ .ctx = &jar, .write_cookies = HostJar.write, .store = HostJar.store } else null,
+        });
+        defer client.deinit();
+        var res = try client.request(.get, "https://first.example/a", .{ .headers = &given });
+        res.deinit();
+        try testing.expectEqualStrings(if (with_jar)
+            "Authorization=Basic x;Host=first.example;Cookie=mine=1; host=first.example;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
+                "X-Kept=k;Cookie=host=other.example;\n"
+        else
+            "Authorization=Basic x;Host=first.example;Cookie=mine=1;Proxy-Authorization=Basic y;X-Kept=k;\n" ++
+                "X-Kept=k;\n", rec.text.written());
+        try testing.expectEqual(@as(usize, if (with_jar) 1 else 0), jar.stored);
     }
 }
