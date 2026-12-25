@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! netconf — a NETCONF client (RFC 6241) over the sibling `ssh` module.
+//! netconf — a NETCONF client (RFC 6241) over SSH (the sibling `ssh` module)
+//! or TLS (RFC 7589), for connections we open and for devices that call us
+//! (NETCONF Call Home, RFC 8071: `callhome`).
 //!
 //! Four layers, each usable on its own:
 //!
@@ -22,6 +24,9 @@
 //! `client` ties them into a session: hello exchange, monotonic `message-id`
 //! allocation, reply correlation, notification queueing, and `SshTransport`,
 //! the adapter onto `ssh.connection.Session` after `subsystem("netconf")`.
+//! `tls` is the adapter onto a TLS client session (no TLS library is a
+//! dependency: `tlsclient.Client` fits it), and `callhome` the listener and
+//! the device checks of RFC 8071, with no trust on first use.
 //!
 //! **Blocking policy:** this module owns none. Exactly one call blocks —
 //! `Client.pumpOnce`, one read on a caller-supplied `Transport` — and the
@@ -33,7 +38,7 @@
 //! framing dialects, plus byte-exact goldens taken verbatim from RFC 6242
 //! §4.2/§4.3, RFC 6241 §7–§8 and RFC 5277.
 //!
-//! Provenance: clean-room from RFC 6241 / RFC 6242 / RFC 5277; XML parsing
+//! Provenance: clean-room from RFC 6241 / 6242 / 5277 / 7589 / 8071; XML parsing
 //! from this repo's `xml` module, SSH transport from its `ssh` module. No
 //! third-party source consulted — see `SPEC.md`.
 
@@ -44,11 +49,13 @@ pub const capabilities = @import("capabilities.zig");
 pub const rpc = @import("rpc.zig");
 pub const reply = @import("reply.zig");
 pub const client = @import("client.zig");
+pub const tls = @import("tls.zig");
+pub const callhome = @import("callhome.zig");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "NETCONF client (RFC 6241) over SSH — RFC 6242 framing, hello/capability exchange, get/get-config/edit-config/commit RPCs with typed replies",
+    .doc = "NETCONF client (RFC 6241) over SSH and TLS, with Call Home — RFC 6242 framing, hello/capability exchange, get/get-config/edit-config/commit RPCs with typed replies",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -60,8 +67,8 @@ pub const meta = .{
     // nothing shared or global. Concurrency (and any read timeout) belongs to
     // the caller's Transport implementation.
     .concurrency = .single_owner,
-    .model_after = "RFC 6241 (NETCONF) + RFC 6242 (NETCONF over SSH) + RFC 5277 (notifications); framing/dialect behaviour cross-checked against a live third-party NETCONF server",
-    .deps = .{ "ssh", "xml" },
+    .model_after = "RFC 6241 (NETCONF) + RFC 6242 (NETCONF over SSH) + RFC 7589 (over TLS) + RFC 8071 (Call Home) + RFC 5277 (notifications); framing/dialect behaviour cross-checked against a live third-party NETCONF server",
+    .deps = .{ "ssh", "xml", "x509", "deadline" },
 };
 
 // ── top-level names (the ones a consumer actually types) ───────────────────
@@ -78,6 +85,9 @@ pub const State = client.State;
 /// Adapter onto an `ssh.connection.Session` that has requested the `netconf`
 /// subsystem (RFC 6242 §2).
 pub const SshTransport = client.SshTransport;
+
+/// Adapter onto a TLS client session (RFC 7589), e.g. `tlsclient.Client`.
+pub const TlsTransport = tls.TlsTransport;
 
 /// RFC 6242 framing, both dialects, as a pure state machine.
 pub const Framer = framing.Framer;
@@ -136,10 +146,15 @@ test {
     _ = rpc;
     _ = reply;
     _ = client;
+    _ = tls;
+    _ = callhome;
+    _ = @import("tls_test.zig");
     _ = @import("fuzz_test.zig");
 }
 
 test "meta.deps names the modules this one is built on" {
     try std.testing.expectEqualStrings("ssh", meta.deps[0]);
     try std.testing.expectEqualStrings("xml", meta.deps[1]);
+    try std.testing.expectEqualStrings("x509", meta.deps[2]);
+    try std.testing.expectEqualStrings("deadline", meta.deps[3]);
 }
