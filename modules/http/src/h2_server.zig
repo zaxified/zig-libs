@@ -452,7 +452,10 @@ pub const Limits = struct {
     /// One reassembled HEADERS+CONTINUATION block, total octets; over →
     /// GOAWAY(ENHANCE_YOUR_CALM). (The HPACK decoder's decompression-bomb
     /// guard, `max_header_bytes`, bounds the *decoded* list separately.)
-    max_header_block: usize = 1 << 20,
+    /// Null: four times `max_header_bytes`, at least 64 KiB. No list that is
+    /// taken needs more (HPACK's longest Huffman code has 30 bits for an
+    /// octet), and a connection holds these octets before anything is checked.
+    max_header_block: ?usize = null,
     /// Budget of consecutive no-progress frames (PING/SETTINGS/PRIORITY/
     /// empty DATA/unknown) before GOAWAY(ENHANCE_YOUR_CALM); any new
     /// request stream or productive DATA resets it.
@@ -524,7 +527,7 @@ fn connOptions(opts: Options) h2.Connection.Options {
             .no_rfc7540_priorities = opts.priorities,
         },
         .priority_updates = opts.priorities,
-        .max_header_block = opts.limits.max_header_block,
+        .max_header_block = opts.limits.max_header_block orelse @max(64 * 1024, opts.max_header_bytes *| 4),
         .max_continuation_frames = opts.limits.max_continuation_frames,
         .max_reset_streams = opts.limits.max_reset_streams,
         .max_unproductive_frames = opts.limits.max_unproductive_frames,
@@ -2332,10 +2335,9 @@ test "h2 DoS limits: the SHIPPED default values, written out as literals" {
     // one header block, far above any real request and far below "unbounded".
     try testing.expectEqual(@as(u32, 32), d.max_continuation_frames);
 
-    // 1 MiB reassembled header block — the total-octets twin of the frame
-    // count above, so zero-length CONTINUATIONs cannot dodge the size cap.
-    try testing.expectEqual(@as(usize, 1 << 20), d.max_header_block);
-    try testing.expectEqual(@as(usize, 1_048_576), d.max_header_block);
+    // The reassembled header block follows `max_header_bytes`; what comes of
+    // it is in the next test.
+    try testing.expectEqual(@as(?usize, null), d.max_header_block);
 
     // 1024 consecutive no-progress frames (PING/SETTINGS/PRIORITY/empty
     // DATA/unknown/unspent WINDOW_UPDATE) before GOAWAY(ENHANCE_YOUR_CALM);
@@ -2349,12 +2351,20 @@ test "h2 DoS limits: the shipped defaults are the values that actually reach the
     // through fails here rather than in production.
     const co = connOptions(.{ .handler = testHandler });
     try testing.expectEqual(@as(u32, 100), co.settings.max_concurrent_streams.?);
-    try testing.expectEqual(@as(usize, 1 << 20), co.max_header_block);
+    // 64 KiB with the default 16 KiB of `max_header_bytes`: what a peer can
+    // make a connection hold before a head is checked. A larger head takes a
+    // larger block with it, and a number of the caller's own stands.
+    try testing.expectEqual(65_536, co.max_header_block);
+    try testing.expectEqual(65_536, connOptions(.{ .handler = testHandler, .max_header_bytes = 1024 }).max_header_block);
+    try testing.expectEqual(1 << 20, connOptions(.{ .handler = testHandler, .max_header_bytes = 256 * 1024 }).max_header_block);
+    try testing.expectEqual(std.math.maxInt(usize), connOptions(.{ .handler = testHandler, .max_header_bytes = std.math.maxInt(usize) }).max_header_block);
+    try testing.expectEqual(300, connOptions(.{ .handler = testHandler, .limits = .{ .max_header_block = 300 } }).max_header_block);
     try testing.expectEqual(@as(u32, 32), co.max_continuation_frames);
     try testing.expectEqual(@as(u32, 100), co.max_reset_streams);
     try testing.expectEqual(@as(u32, 1024), co.max_unproductive_frames);
     // ...and the h2 core's own defaults agree with what this layer ships,
-    // so the two cannot drift apart unnoticed.
+    // so the two cannot drift apart unnoticed. (The block apart: the core
+    // knows no `max_header_bytes`.)
     const core: h2.Connection.Options = .{};
     try testing.expectEqual(@as(usize, 1 << 20), core.max_header_block);
     try testing.expectEqual(@as(u32, 32), core.max_continuation_frames);
@@ -2369,7 +2379,7 @@ test "h2 DoS limits: the shipped defaults are the values that actually reach the
     try testing.expectEqual(@as(u32, 10_000), via_server.h2_limits.max_streams_per_connection);
     try testing.expectEqual(@as(u32, 100), via_server.h2_limits.max_reset_streams);
     try testing.expectEqual(@as(u32, 32), via_server.h2_limits.max_continuation_frames);
-    try testing.expectEqual(@as(usize, 1 << 20), via_server.h2_limits.max_header_block);
+    try testing.expectEqual(@as(?usize, null), via_server.h2_limits.max_header_block);
     try testing.expectEqual(@as(u32, 1024), via_server.h2_limits.max_unproductive_frames);
 }
 

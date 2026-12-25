@@ -810,6 +810,7 @@ into the process budget.
 | Limit | Default | Response |
 |---|---|---|
 | `max_header_bytes` — whole request head | 16 KiB | 431 |
+| `h2_limits.max_header_block` — the same as it is sent over HTTP/2, compressed | 4 × `max_header_bytes`, at least 64 KiB | GOAWAY |
 | `max_request_line_bytes` — request line (within the head budget; null = off) | 8 KiB | 414 |
 | `max_body_bytes` — request body (null = off) | 1 MiB | 413 |
 

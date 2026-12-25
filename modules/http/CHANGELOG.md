@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, HTTP/2 server): `Limits.max_header_block` follows `max_header_bytes`** (four times
+  as much, at least 64 KiB; the field is an optional now, null by default). It was 1 MiB whatever the head could be, so a client could make
+  every connection hold 512 KiB of a header block that is never finished, before a check of anything. A block over the limit ends the
+  connection; a head over `max_header_bytes` within it is a 431, as before. A number set by the caller stands.
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server): a request target with a `#` in it is refused before any handler**: 400
   over HTTP/1.1 (every form of the target), `RST_STREAM(PROTOCOL_ERROR)` over HTTP/2, as for every malformed `:path`. Since `v0.1.0` it
   reached the handler in `path` or `query` and went on to a backend through `ProxyHandler`, and whoever cuts at the `#` (nginx, hyper) saw
