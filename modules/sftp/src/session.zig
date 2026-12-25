@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const wire = @import("wire.zig");
+const Framer = @import("framer.zig").Framer;
 const Request = wire.Request;
 const Response = wire.Response;
 
@@ -18,7 +19,7 @@ pub const RequestId = u32;
 pub const Session = struct {
     gpa: Allocator,
     state: State = .idle,
-    max_packet: u32,
+    framer: Framer,
     /// The longest packet the server takes, its length field included. 34000
     /// until `applyLimits`.
     peer_max_packet: u32 = wire.min_peer_packet,
@@ -35,12 +36,6 @@ pub const Session = struct {
     extensions: wire.Pairs = .{},
     extension_bytes: []u8 = &.{},
     known: std.EnumSet(wire.Extension) = .empty,
-
-    head: [4]u8 = undefined,
-    head_len: u8 = 0,
-    /// A packet that came in pieces is put together here.
-    packet: []u8 = &.{},
-    packet_len: u32 = 0,
 
     const State = enum { idle, greeting, ready, broken };
 
@@ -80,7 +75,7 @@ pub const Session = struct {
         };
         return .{
             .gpa = gpa,
-            .max_packet = options.max_packet,
+            .framer = .{ .max_packet = options.max_packet },
             .slots = slots,
             .slot_bits = @intCast(std.math.log2_int_ceil(u16, options.max_outstanding)),
             .free = 0,
@@ -89,7 +84,7 @@ pub const Session = struct {
 
     pub fn deinit(s: *Session) void {
         s.gpa.free(s.slots);
-        s.gpa.free(s.packet);
+        s.framer.deinit(s.gpa);
         s.gpa.free(s.extension_bytes);
         s.* = undefined;
     }
@@ -205,16 +200,16 @@ pub const Session = struct {
     pub fn applyLimits(s: *Session, limits: wire.Limits) void {
         s.limits = limits;
         s.peer_max_packet = if (limits.max_packet == 0)
-            @max(wire.min_peer_packet, s.max_packet)
+            @max(wire.min_peer_packet, s.framer.max_packet)
         else
-            @intCast(@min(limits.max_packet, s.max_packet));
+            @intCast(@min(limits.max_packet, s.framer.max_packet));
     }
 
     /// The most file data worth asking for in one READ: the server's limit,
     /// 32 KiB when it has not told one, and what our own `max_packet` holds.
     pub fn readChunk(s: *const Session) u32 {
         const told = if (s.limits.max_read == 0) wire.default_chunk else s.limits.max_read;
-        return @intCast(@min(told, s.max_packet - packet_overhead));
+        return @intCast(@min(told, s.framer.max_packet - packet_overhead));
     }
 
     /// The most file data one WRITE may carry. At least 1.
@@ -282,60 +277,20 @@ pub const Session = struct {
 
     fn feedInner(s: *Session, bytes: *[]const u8) FeedError!?Event {
         const before = bytes.*;
-        const body = try s.frame(bytes) orelse return null;
+        const body = (s.framer.next(s.gpa, bytes) catch |err| {
+            // The first four octets of a text make a very long packet.
+            if (err == error.PacketTooLong and s.state == .greeting) return error.NotSftp;
+            return err;
+        }) orelse return null;
         return switch (s.state) {
             .ready => try s.answered(body),
             .greeting => s.greeted(body) catch |err| {
-                // Out of memory, the whole packet is there for the next call.
-                if (body.ptr == s.packet.ptr) {
-                    s.head_len = 4;
-                    s.packet_len = @intCast(body.len);
-                } else bytes.* = before;
+                // Out of memory: the packet is there for the next call.
+                s.framer.putBack(body, bytes, before);
                 return err;
             },
             .idle, .broken => error.UnexpectedPacket,
         };
-    }
-
-    /// The next packet without its length field, or null.
-    fn frame(s: *Session, bytes: *[]const u8) FeedError!?[]const u8 {
-        if (s.head_len == 0 and bytes.len >= 4) {
-            const len = std.mem.readInt(u32, bytes.*[0..4], .big);
-            try s.checkLen(len);
-            if (bytes.len - 4 >= len) {
-                const body = bytes.*[4..][0..len];
-                bytes.* = bytes.*[4 + len ..];
-                return body;
-            }
-        }
-        if (s.head_len < 4) {
-            const n = @min(4 - s.head_len, bytes.len);
-            @memcpy(s.head[s.head_len..][0..n], bytes.*[0..n]);
-            s.head_len += @intCast(n);
-            bytes.* = bytes.*[n..];
-            if (s.head_len < 4) return null;
-        }
-        const len = std.mem.readInt(u32, &s.head, .big);
-        try s.checkLen(len);
-        if (s.packet.len < len) {
-            // Nothing of this packet is in the old one.
-            const bigger = try s.gpa.alloc(u8, @min(s.max_packet, @max(len, 4096)));
-            s.gpa.free(s.packet);
-            s.packet = bigger;
-        }
-        const n = @min(len - s.packet_len, bytes.len);
-        @memcpy(s.packet[s.packet_len..][0..n], bytes.*[0..n]);
-        s.packet_len += @intCast(n);
-        bytes.* = bytes.*[n..];
-        if (s.packet_len < len) return null;
-        s.head_len = 0;
-        s.packet_len = 0;
-        return s.packet[0..len];
-    }
-
-    fn checkLen(s: *Session, len: u32) ProtocolError!void {
-        if (len > s.max_packet) return if (s.state == .greeting) error.NotSftp else error.PacketTooLong;
-        if (len == 0) return error.MalformedPacket;
     }
 
     fn greeted(s: *Session, body: []const u8) FeedError!Event {
@@ -512,6 +467,7 @@ test "each request takes the answers it can have and no other" {
         .{ .{ .statvfs = "a" }, 4 },
         .{ .{ .fstatvfs = "h" }, 4 },
         .{ .limits, 4 },
+        .{ .{ .users_groups_by_id = .{} }, 4 },
         .{ .{ .close = "h" }, 5 },
         .{ .{ .write = .{ .handle = "h", .offset = 0, .data = "x" } }, 5 },
         .{ .{ .setstat = .{ .path = "a", .attributes = .{} } }, 5 },
@@ -614,7 +570,7 @@ test "a length over the bound is refused before anything is allocated for it" {
     _ = try b.s.request(&b.out.writer, .{ .stat = "a" }, 0);
     var bytes: []const u8 = "\x00\x00\x84\xd1";
     try testing.expectError(error.PacketTooLong, b.s.feed(&bytes));
-    try testing.expectEqual(@as(usize, 0), b.s.packet.len);
+    try testing.expectEqual(@as(usize, 0), b.s.framer.packet.len);
 
     var c: Bench = try .init(.{ .max_packet = 34000 }, &.{});
     defer c.deinit();

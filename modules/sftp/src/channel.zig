@@ -15,6 +15,11 @@ const Writer = std.Io.Writer;
 /// - `stdout: std.ArrayList(u8)`;
 /// - `ch: struct { got_eof: bool, got_close: bool, … }`.
 ///
+/// or, for a server, `ssh.serverconn.Channel` or anything with the same
+///
+/// - `write([]const u8) !void`: the same, as to who waits;
+/// - `read([]u8) !usize`: at least one octet, or 0 at the end.
+///
 /// This module does not import `ssh`: any other byte stream does as well.
 ///
 /// **Why both sides cannot wait for each other.** Client and channel are used
@@ -53,9 +58,21 @@ pub fn ChannelStream(comptime Channel: type) type {
             };
         }
 
+        const serves = @hasDecl(Channel, "read");
+
         fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
             const self: *Self = @alignCast(@fieldParentPtr("reader", r));
             const channel = self.channel;
+            if (serves) {
+                const buffer = limit.slice(try w.writableSliceGreedy(1));
+                const n = channel.read(buffer) catch |err| {
+                    self.err = err;
+                    return error.ReadFailed;
+                };
+                if (n == 0) return error.EndOfStream;
+                w.advance(n);
+                return n;
+            }
             while (self.taken == channel.stdout.items.len) {
                 channel.stdout.clearRetainingCapacity();
                 self.taken = 0;
@@ -88,7 +105,7 @@ pub fn ChannelStream(comptime Channel: type) type {
 
         fn send(self: *Self, data: []const u8) Writer.Error!void {
             if (data.len == 0) return;
-            self.channel.writeData(data) catch |err| {
+            (if (serves) self.channel.write(data) else self.channel.writeData(data)) catch |err| {
                 self.err = err;
                 return error.WriteFailed;
             };
@@ -182,5 +199,41 @@ test "what the channel failed with is kept" {
     try testing.expectEqual(@as(?anyerror, error.ChannelClosed), s.err);
     s.err = null;
     try testing.expectError(error.WriteFailed, s.writer.writeAll("x"));
+    try testing.expectEqual(@as(?anyerror, error.ChannelClosed), s.err);
+}
+
+/// Gives and takes 5 octets at a time.
+const Halves = struct {
+    in: []const u8,
+    out: std.ArrayList(u8) = .empty,
+    fails: bool = false,
+
+    pub fn read(c: *Halves, buf: []u8) !usize {
+        if (c.fails) return error.ChannelClosed;
+        const n = @min(buf.len, c.in.len, 5);
+        @memcpy(buf[0..n], c.in[0..n]);
+        c.in = c.in[n..];
+        return n;
+    }
+
+    pub fn write(c: *Halves, data: []const u8) !void {
+        if (c.fails) return error.ChannelClosed;
+        try c.out.appendSlice(testing.allocator, data);
+    }
+};
+
+test "a channel of the server's side" {
+    var channel: Halves = .{ .in = "request and more" };
+    defer channel.out.deinit(testing.allocator);
+    var rb: [16]u8 = undefined;
+    var wb: [8]u8 = undefined;
+    var s: ChannelStream(Halves) = .init(&channel, &rb, &wb);
+    try testing.expectEqualStrings("request and more", try s.reader.take(16));
+    try testing.expectError(error.EndOfStream, s.reader.takeByte());
+    try s.writer.writeAll("an answer");
+    try s.writer.flush();
+    try testing.expectEqualStrings("an answer", channel.out.items);
+    channel.fails = true;
+    try testing.expectError(error.ReadFailed, s.reader.takeByte());
     try testing.expectEqual(@as(?anyerror, error.ChannelClosed), s.err);
 }

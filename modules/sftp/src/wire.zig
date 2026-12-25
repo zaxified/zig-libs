@@ -306,6 +306,7 @@ pub const Extension = enum {
     expand_path,
     copy_data,
     home_directory,
+    users_groups_by_id,
 
     pub fn wireName(e: Extension) []const u8 {
         return switch (e) {
@@ -319,6 +320,7 @@ pub const Extension = enum {
             .expand_path => "expand-path@openssh.com",
             .copy_data => "copy-data",
             .home_directory => "home-directory",
+            .users_groups_by_id => "users-groups-by-id@openssh.com",
         };
     }
 
@@ -395,6 +397,66 @@ pub const StatVfs = struct {
     }
 };
 
+/// Numbers of users or groups, one behind the other.
+pub const IdList = struct {
+    bytes: []const u8 = "",
+
+    pub fn encode(buf: []u8, ids: []const u32) error{NoSpaceLeft}!IdList {
+        if (buf.len / 4 < ids.len) return error.NoSpaceLeft;
+        for (ids, 0..) |id, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], id, .big);
+        return .{ .bytes = buf[0 .. ids.len * 4] };
+    }
+
+    pub fn count(l: IdList) usize {
+        return l.bytes.len / 4;
+    }
+
+    pub fn at(l: IdList, i: usize) u32 {
+        return std.mem.readInt(u32, l.bytes[i * 4 ..][0..4], .big);
+    }
+
+    fn parse(bytes: []const u8) ParseError!IdList {
+        return if (bytes.len % 4 == 0) .{ .bytes = bytes } else error.MalformedPacket;
+    }
+};
+
+/// Strings one behind the other.
+pub const NameList = struct {
+    rest: []const u8 = "",
+
+    pub fn next(l: *NameList) ?[]const u8 {
+        var c: Cursor = .{ .rest = l.rest };
+        const name = c.string() catch return null;
+        l.rest = c.rest;
+        return name;
+    }
+
+    pub fn count(l: NameList) usize {
+        var it = l;
+        var n: usize = 0;
+        while (it.next()) |_| n += 1;
+        return n;
+    }
+
+    fn parse(bytes: []const u8) ParseError!NameList {
+        var c: Cursor = .{ .rest = bytes };
+        while (c.rest.len != 0) _ = try c.string();
+        return .{ .rest = bytes };
+    }
+};
+
+/// What `users-groups-by-id@openssh.com` answers: a name for each number in
+/// the order of the request, empty where there is none.
+pub const UserGroupNames = struct {
+    users: NameList,
+    groups: NameList,
+
+    pub fn parse(payload: []const u8) ParseError!UserGroupNames {
+        var c: Cursor = .{ .rest = payload };
+        return .{ .users = try .parse(try c.string()), .groups = try .parse(try c.string()) };
+    }
+};
+
 /// The fields of `T` in their order, each a uint64.
 fn parseInts(comptime T: type, payload: []const u8) ParseError!T {
     var c: Cursor = .{ .rest = payload };
@@ -440,6 +502,8 @@ pub const Request = union(enum) {
     copy_data: CopyData,
     /// The home directory of a user; an empty name is the one logged in.
     home_directory: []const u8,
+    /// The names of users and groups by their numbers.
+    users_groups_by_id: UserGroupIds,
     /// Any other extension: its name and what follows the name.
     extended: Extended,
 
@@ -463,6 +527,7 @@ pub const Request = union(enum) {
         to: []const u8,
         to_offset: u64,
     };
+    pub const UserGroupIds = struct { users: IdList = .{}, groups: IdList = .{} };
     pub const Extended = struct { name: []const u8, payload: []const u8 };
 
     pub fn extension(r: Request) ?Extension {
@@ -477,6 +542,7 @@ pub const Request = union(enum) {
             .expand_path => .expand_path,
             .copy_data => .copy_data,
             .home_directory => .home_directory,
+            .users_groups_by_id => .users_groups_by_id,
             else => null,
         };
     }
@@ -511,6 +577,7 @@ pub const Request = union(enum) {
             .expand_path,
             .copy_data,
             .home_directory,
+            .users_groups_by_id,
             .extended,
             => .extended,
         };
@@ -524,7 +591,7 @@ pub const Request = union(enum) {
             .read => .data,
             .readdir, .realpath, .readlink, .expand_path, .home_directory => .names,
             .stat, .lstat, .fstat => .attributes,
-            .statvfs, .fstatvfs, .limits, .extended => .extended,
+            .statvfs, .fstatvfs, .limits, .users_groups_by_id, .extended => .extended,
             .close,
             .write,
             .setstat,
@@ -587,6 +654,10 @@ pub const Request = union(enum) {
                 try writeString(w, q.to);
                 try writeInt(w, u64, q.to_offset);
             },
+            .users_groups_by_id => |q| {
+                try writeString(w, q.users.bytes);
+                try writeString(w, q.groups.bytes);
+            },
             .extended => |q| {
                 try writeString(w, q.name);
                 try w.writeAll(q.payload);
@@ -599,7 +670,8 @@ pub const Request = union(enum) {
         InvalidPath,
         /// A handle over 256 octets.
         InvalidHandle,
-        /// `Attributes.extended` does not hold as many pairs as it says.
+        /// `Attributes.extended` does not hold as many pairs as it says, or an
+        /// `IdList` ends within a number.
         InvalidAttributes,
     };
 
@@ -634,6 +706,9 @@ pub const Request = union(enum) {
             .copy_data => |q| {
                 try checkHandle(q.from);
                 try checkHandle(q.to);
+            },
+            .users_groups_by_id => |q| {
+                if (q.users.bytes.len % 4 != 0 or q.groups.bytes.len % 4 != 0) return error.InvalidAttributes;
             },
             .limits, .extended => {},
         }
@@ -674,12 +749,15 @@ pub const Names = struct {
     /// Lays `entries` out in `buffer`, for an answer.
     pub fn encode(buffer: []u8, entries: []const Entry) error{NoSpaceLeft}!Names {
         var w: Writer = .fixed(buffer);
-        for (entries) |e| {
-            writeString(&w, e.name) catch return error.NoSpaceLeft;
-            writeString(&w, e.long_name) catch return error.NoSpaceLeft;
-            e.attributes.write(&w) catch return error.NoSpaceLeft;
-        }
+        for (entries) |e| append(&w, e) catch return error.NoSpaceLeft;
         return .{ .count = @intCast(entries.len), .bytes = w.buffered() };
+    }
+
+    /// One more entry of `bytes`.
+    pub fn append(w: *Writer, e: Entry) Writer.Error!void {
+        try writeString(w, e.name);
+        try writeString(w, e.long_name);
+        try e.attributes.write(w);
     }
 };
 
@@ -891,6 +969,7 @@ fn parseExtended(c: *Cursor) ParseError!Request {
             .to_offset = try c.int(u64),
         } },
         .home_directory => .{ .home_directory = try c.string() },
+        .users_groups_by_id => .{ .users_groups_by_id = .{ .users = try .parse(try c.string()), .groups = try .parse(try c.string()) } },
     };
 }
 
@@ -1011,6 +1090,7 @@ test "extended requests carry their name and are read back by it" {
         .{ .expand_path = "~/x" },
         .{ .home_directory = "" },
         .{ .copy_data = .{ .from = "h", .from_offset = 1, .len = 2, .to = "i", .to_offset = 3 } },
+        .{ .users_groups_by_id = .{ .users = .{ .bytes = "\x00\x00\x03\xe8\x00\x00\x00\x00" } } },
         .{ .extended = .{ .name = "vendor-id", .payload = "\x00\x01" } },
     };
     for (cases) |request| {
@@ -1023,6 +1103,31 @@ test "extended requests carry their name and are read back by it" {
         }
         try testing.expectEqualDeep(request, (try parseRequest(w.buffered()[4..])).request);
     }
+}
+
+test "users-groups-by-id: numbers there, names back" {
+    var buf: [8]u8 = undefined;
+    const ids: IdList = try .encode(&buf, &.{ 1000, 0 });
+    try testing.expectEqualStrings("\x00\x00\x03\xe8\x00\x00\x00\x00", ids.bytes);
+    try testing.expectEqual(@as(u32, 1000), ids.at(0));
+    try testing.expectError(error.NoSpaceLeft, IdList.encode(&buf, &.{ 1, 2, 3 }));
+    var packet: [100]u8 = undefined;
+    var w: Writer = .fixed(&packet);
+    try testing.expectError(error.InvalidAttributes, (Request{ .users_groups_by_id = .{ .groups = .{ .bytes = "abc" } } }).check());
+    try writeRequest(&w, packet.len, 1, .{ .users_groups_by_id = .{ .users = ids } });
+    // One octet less of the numbers.
+    const last = w.buffered();
+    last[13 + "users-groups-by-id@openssh.com".len + 3] = 7;
+    try testing.expectError(error.MalformedPacket, parseRequest(last[4..]));
+
+    var names: UserGroupNames = try .parse("\x00\x00\x00\x0c" ++ "\x00\x00\x00\x04root\x00\x00\x00\x00" ++ "\x00\x00\x00\x00");
+    try testing.expectEqual(@as(usize, 2), names.users.count());
+    try testing.expectEqualStrings("root", names.users.next().?);
+    try testing.expectEqualStrings("", names.users.next().?);
+    try testing.expectEqual(null, names.users.next());
+    try testing.expectEqual(@as(usize, 0), names.groups.count());
+    for ([_][]const u8{ "", "\x00\x00\x00\x00", "\x00\x00\x00\x01x\x00\x00\x00\x00", "\x00\x00\x00\x05\x00\x00\x00\x02x\x00\x00\x00\x00" }) |bad|
+        try testing.expectError(error.MalformedPacket, UserGroupNames.parse(bad));
 }
 
 test "every attribute survives the way there and back, each alone and all" {

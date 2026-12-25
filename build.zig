@@ -275,7 +275,7 @@ pub const module_list = [_]Module{
     .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec", "aesct" }, .test_deps = &.{"testkit"}, .heavy = true }, // aesct: the OpenSSH aes256-ctr/cbc key schedule (table-free on std's software AES backend)
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
     .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p256", "p384", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
-    .{ .name = "sftp", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"ssh"} }, // SFTP version 3 client over any byte stream; ssh (interop only): the channel under it, against a real sshd
+    .{ .name = "sftp", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"ssh"} }, // SFTP version 3, client and server, over any byte stream; ssh (interop only): the channel under it, against a real sshd and OpenSSH's sftp
     .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
     .{ .name = "nftables", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },

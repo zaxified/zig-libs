@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Interop with OpenSSH's `sftp-server`.
+//! Interop with OpenSSH: our client with its `sftp-server`, its `sftp` with
+//! our server.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. Run from the repository root:
 //!
@@ -9,6 +10,9 @@
 //!                                             that talks on stdin and stdout
 //!   zig build interop-sftp -- --capture PATH  writes the exchange that
 //!                                             `src/replay_test.zig` replays
+//!   … -- --serve DIR [--read-only]            is our server for DIR on stdin
+//!                                             and stdout, for part 3 and by hand:
+//!                                             `sftp -D "<this program> --serve DIR"`
 //!
 //! Part 1 talks to `/usr/lib/openssh/sftp-server` through pipes, no SSH: every
 //! call of the client, looked at from the other side in the file system, and
@@ -19,6 +23,13 @@
 //! the channel's window: an upload with more octets under way than the window
 //! holds, alone and with a download on the same channel at the same time.
 //! Without `/usr/sbin/sshd` this part says SKIP.
+//!
+//! Part 3 is our server: `/usr/bin/sftp` runs batches of commands against
+//! `--serve` of this program, and once over the module `ssh` as the server
+//! (`ServerConn`, `ChannelStream` over its channel). What came of it is looked
+//! at in the file system, and something outside of the served directory is
+//! reached for. Our own client makes every call against it as in part 1.
+//! Without `/usr/bin/sftp` this part says SKIP.
 //!
 //! Everything happens in a directory of its own under `.zig-cache/`, which is
 //! deleted at the end. The peers die with this program (`setpriv --pdeathsig`).
@@ -58,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var server: ?[]const u8 = null;
     var capture: ?[]const u8 = null;
+    var serve: ?[]const u8 = null;
+    var read_only = false;
     var args = try init.minimal.args.iterateAllocator(gpa);
     defer args.deinit();
     _ = args.next();
@@ -66,8 +79,13 @@ pub fn main(init: std.process.Init) !void {
             server = args.next() orelse return error.Usage;
         } else if (std.mem.eql(u8, arg, "--capture")) {
             capture = args.next() orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--serve")) {
+            serve = args.next() orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--read-only")) {
+            read_only = true;
         } else return error.Usage;
     }
+    if (serve) |path| return serveOn(gpa, io, path, read_only);
 
     var random: [6]u8 = undefined;
     try io.randomSecure(&random);
@@ -82,10 +100,11 @@ pub fn main(init: std.process.Init) !void {
     try overPipes(gpa, io, dir, scratch, server orelse default_server);
     if (server != null) return;
     const user = init.environ_map.get("USER") orelse init.environ_map.get("LOGNAME") orelse {
-        std.debug.print("SKIP over ssh: neither USER nor LOGNAME is set\n", .{});
+        std.debug.print("SKIP over ssh and our server: neither USER nor LOGNAME is set\n", .{});
         return;
     };
     try overSsh(gpa, io, dir, user);
+    try ourServer(gpa, io, dir, scratch);
 }
 
 // ── part 1: pipes ───────────────────────────────────────────────────────────
@@ -213,7 +232,7 @@ fn overPipes(gpa: Allocator, io: Io, dir: Io.Dir, scratch: []const u8, server: [
     while (it.next()) |pair| std.debug.print(" {s}={f}", .{ pair.name, std.ascii.hexEscape(pair.data, .lower) });
     std.debug.print("\nlimits {any}; chunks {d} down, {d} up\n", .{ c.session.limits, c.session.readChunk(), c.session.writeChunk() });
 
-    try everyCall(gpa, io, &c, dir, scratch);
+    try everyCall(gpa, io, &c, dir, scratch, .openssh);
     std.debug.print("ok   every call\n", .{});
     for ([_]usize{ 0, 1, 32768, 32769, 261120, 261121, 1_000_003 }) |len| try thereAndBack(io, &c, dir, "sizes", len, .{});
     std.debug.print("ok   sizes about the chunk\n", .{});
@@ -226,11 +245,15 @@ fn overPipes(gpa: Allocator, io: Io, dir: Io.Dir, scratch: []const u8, server: [
     try p.stop(gpa, io);
 }
 
-fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []const u8) !void {
+fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []const u8, whose: enum { openssh, ours }) !void {
     // Where we are.
     const here = try c.realpath(gpa, ".");
     defer gpa.free(here);
-    try expect(std.mem.endsWith(u8, here, scratch[".zig-cache".len..]), "realpath of . is the scratch directory");
+    switch (whose) {
+        .openssh => try expect(std.mem.endsWith(u8, here, scratch[".zig-cache".len..]), "realpath of . is the scratch directory"),
+        // Where the directory lies the client is not told.
+        .ours => try expect(std.mem.eql(u8, here, "/"), "realpath of . is /"),
+    }
 
     // Open, write, attributes.
     const f = try c.open("one", .{ .read = true, .write = true, .create = true, .exclusive = true }, .{ .permissions = 0o640 });
@@ -312,6 +335,26 @@ fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []co
     try c.closeDir(&listing);
     try expect(seen.count() == 250, "all 250 names");
 
+    // Trees, with a way out and a way round in it.
+    try c.makePath("tree/deep");
+    try dir.writeFile(io, .{ .sub_path = "tree/deep/file", .data = "x" });
+    try dir.symLink(io, "../many", "tree/out", .{});
+    try dir.symLink(io, ".", "tree/round", .{});
+    var walk = try c.walk("tree", .{});
+    var steps: usize = 0;
+    var links: usize = 0;
+    while (try walk.next()) |step| {
+        steps += 1;
+        if (step.attributes.kind() == .symlink) links += 1;
+    }
+    walk.deinit();
+    try expect(steps == 5 and links == 2, "walk sees all once and goes through no link");
+    try c.removeAll("tree", .{});
+    try expectError(error.NoSuchFile, c.lstat("tree"), "removeAll");
+    try expect((try c.stat("many/file 0")).size == 1, "removeAll leaves what a link leads to");
+    try c.removeAll("many", .{});
+    try expectError(error.FileNotFound, dir.access(io, "many", .{}), "removeAll of 250 files");
+
     // The rest of OpenSSH's extensions.
     if (c.supports(.statvfs)) {
         const v = try c.statvfs(".");
@@ -340,6 +383,12 @@ fn everyCall(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, scratch: []co
         const copy = try dir.readFileAlloc(io, "to", gpa, .limited(100));
         defer gpa.free(copy);
         try expect(std.mem.eql(u8, copy, "0123456789234"), "copyData");
+    }
+    if (c.supports(.users_groups_by_id)) {
+        var names = try c.usersGroupsById(gpa, &.{ 0, 4_000_000_000 }, &.{0});
+        defer names.deinit(gpa);
+        try expect(std.mem.eql(u8, names.users.next().?, "root") and std.mem.eql(u8, names.groups.next().?, "root"), "user and group 0 are root");
+        try expect(names.users.next().?.len == 0, "a number nobody has");
     }
     try expectError(error.UnsupportedOperation, c.extended(gpa, "nobody@example.org", ""), "an extension nobody has");
 }
@@ -549,6 +598,300 @@ fn bothWays(gpa: Allocator, io: Io, c: *sftp.Client, dir: Io.Dir, under_way: u32
     down.abandon(&c.session);
     try c.close(from);
     try c.close(to);
+}
+
+// ── part 3: our server ──────────────────────────────────────────────────────
+
+fn serveOn(gpa: Allocator, io: Io, path: []const u8, read_only: bool) !void {
+    var root = try Io.Dir.cwd().openDir(io, path, .{});
+    defer root.close(io);
+    var fs: sftp.DirectoryFs = try .init(gpa, io, root, .{ .read_only = read_only });
+    var server: sftp.Server = try .init(gpa, fs.fileSystem(), .{});
+    defer server.deinit();
+    var rbuf: [64 * 1024]u8 = undefined;
+    var wbuf: [64 * 1024]u8 = undefined;
+    var r = Io.File.stdin().readerStreaming(io, &rbuf);
+    var w = Io.File.stdout().writerStreaming(io, &wbuf);
+    try server.serve(&r.interface, &w.interface);
+}
+
+const batch =
+    \\pwd
+    \\lcd {[local]s}
+    \\put big up
+    \\get up down
+    \\reget up part
+    \\ls -la many
+    \\chmod 640 up
+    \\ln -s up soft
+    \\ln up hard
+    \\put small moved
+    \\rename up moved
+    \\mkdir d
+    \\put -p old d/x
+    \\-rmdir d
+    \\put -r tree d/tree
+    \\get -r d/tree back
+    \\rm hard
+    \\-df
+    \\-get ../secret stolen1
+    \\-get /../../secret stolen2
+    \\-get leak/secret stolen3
+    \\-get climb stolen4
+    \\-put small leak/planted
+    \\-ls leak
+    \\-ln -s ../../secret planted
+    \\-ln -s /etc/passwd planted
+    \\
+;
+
+const big_batch = 5_000_011;
+
+fn ourServer(gpa: Allocator, io: Io, scratch_dir: Io.Dir, scratch: []const u8) !void {
+    scratch_dir.access(io, "/usr/bin/sftp", .{}) catch {
+        std.debug.print("SKIP our server: no /usr/bin/sftp\n", .{});
+        return;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const here = try scratch_dir.realPathFileAlloc(io, ".", arena);
+    const program = try std.process.executablePathAlloc(io, arena);
+
+    // Our own client first: what it asks OpenSSH's server it asks ours.
+    {
+        try scratch_dir.createDir(io, "ours", .default_dir);
+        var dir = try scratch_dir.openDir(io, "ours", .{});
+        defer dir.close(io);
+        const p = try Piped.start(gpa, io, &.{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", program, "--serve", "." }, dir);
+        var c: sftp.Client = try .init(gpa, &p.r.interface, &p.w.interface, .{});
+        defer c.deinit();
+        try everyCall(gpa, io, &c, dir, scratch, .ours);
+        for ([_]usize{ 0, 1, 261120, 261121, 1_000_003, big }) |len| try thereAndBack(io, &c, dir, "sizes", len, .{});
+        try resume_(io, &c, dir);
+        try p.stop(gpa, io);
+        std.debug.print("ok   our client against our server: every call, sizes, 64 MiB\n", .{});
+    }
+
+    const command = try arena.print("{s} --serve {s}", .{ program, "served" });
+    try sftpRun(gpa, io, scratch_dir, here, "pipes", &.{ "-D", command });
+    std.debug.print("ok   OpenSSH's sftp against our server, through pipes\n", .{});
+
+    // Read-only: everything can be had and nothing changed.
+    try scratch_dir.writeFile(io, .{ .sub_path = "pipes/ro.batch", .data = try arena.print("lcd {s}/pipes/local\nget moved ro\nls -l\n-put small new\n-rm moved\n-mkdir new\n-chmod 777 moved\n-rename moved new\n-ln -s moved new\n", .{here}) });
+    var pipes = try scratch_dir.openDir(io, "pipes", .{});
+    defer pipes.close(io);
+    try runSftp(io, pipes, &.{ "-b", "ro.batch", "-D", try arena.print("{s} --read-only", .{command}) }, "ro.log");
+    try expect(std.mem.eql(u8, &try hashFile(io, pipes, "local/big"), &try hashFile(io, pipes, "local/ro")), "a read-only server gives files");
+    try expectError(error.FileNotFound, pipes.statFile(io, "served/new", .{ .follow_symlinks = false }), "a read-only server takes nothing");
+    try expect((try pipes.statFile(io, "served/moved", .{})).permissions.toMode() & 0o777 == 0o640, "a read-only server changes no mode");
+    std.debug.print("ok   the same read-only\n", .{});
+
+    try overOurSsh(gpa, io, scratch_dir, here);
+    std.debug.print("ok   OpenSSH's sftp against our server, over the ssh module as the server\n", .{});
+}
+
+/// Lays out `name/`, a served directory with traps and a local one, runs the
+/// batch, and looks at what came of it.
+fn sftpRun(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8, name: []const u8, args: []const []const u8) !void {
+    var dir = try layOut(gpa, io, scratch_dir, here, name);
+    defer dir.close(io);
+    var argv: [40][]const u8 = undefined;
+    argv[0..2].* = .{ "-b", "batch" };
+    @memcpy(argv[2..][0..args.len], args);
+    try runSftp(io, dir, argv[0 .. 2 + args.len], "log");
+    try inspect(gpa, io, dir);
+}
+
+fn runSftp(io: Io, dir: Io.Dir, args: []const []const u8, log: []const u8) !void {
+    var argv: [48][]const u8 = undefined;
+    argv[0..5].* = .{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", "/usr/bin/sftp" };
+    @memcpy(argv[5..][0..args.len], args);
+    var out = try dir.createFile(io, log, .{});
+    defer out.close(io);
+    var child = try std.process.spawn(io, .{
+        .argv = argv[0 .. 5 + args.len],
+        .cwd = .{ .dir = dir },
+        .stdin = .ignore,
+        .stdout = .{ .file = out },
+        .stderr = .{ .file = out },
+    });
+    try sftpEnded(io, dir, log, try child.wait(io));
+}
+
+fn sftpEnded(io: Io, dir: Io.Dir, log: []const u8, term: std.process.Child.Term) !void {
+    if (term == .exited and term.exited == 0) return;
+    var buf: [64 * 1024]u8 = undefined;
+    std.debug.print("sftp: {any}\n{s}\n", .{ term, dir.readFile(io, log, &buf) catch "" });
+    return error.InteropFailed;
+}
+
+fn layOut(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8, name: []const u8) !Io.Dir {
+    try scratch_dir.createDir(io, name, .default_dir);
+    var dir = try scratch_dir.openDir(io, name, .{});
+    errdefer dir.close(io);
+    for ([_][]const u8{ "served", "served/many", "outside", "local", "local/tree", "local/tree/deep" }) |sub| try dir.createDir(io, sub, .default_dir);
+    try dir.writeFile(io, .{ .sub_path = "secret", .data = "secret" });
+    try dir.writeFile(io, .{ .sub_path = "outside/secret", .data = "secret" });
+    try dir.symLink(io, "../outside", "served/leak", .{});
+    try dir.symLink(io, "../secret", "served/climb", .{});
+    var name_buf: [64]u8 = undefined;
+    for (0..250) |i| try dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buf, "served/many/file {d}", .{i}), .data = "x" });
+    const octets = try gpa.alloc(u8, big_batch);
+    defer gpa.free(octets);
+    var prng: std.Random.DefaultPrng = .init(3);
+    prng.random().bytes(octets);
+    try dir.writeFile(io, .{ .sub_path = "local/big", .data = octets });
+    // For `reget`: the front of it is there.
+    try dir.writeFile(io, .{ .sub_path = "local/part", .data = octets[0..1_234_567] });
+    try dir.writeFile(io, .{ .sub_path = "local/small", .data = "small" });
+    try dir.writeFile(io, .{ .sub_path = "local/old", .data = "old" });
+    var old = try dir.openFile(io, "local/old", .{ .mode = .read_write });
+    defer old.close(io);
+    try old.setTimestamps(io, .{ .access_timestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) }, .modify_timestamp = .{ .new = .fromNanoseconds(1_100_000_000 * std.time.ns_per_s) } });
+    try dir.writeFile(io, .{ .sub_path = "local/tree/a", .data = "a" });
+    try dir.writeFile(io, .{ .sub_path = "local/tree/deep/b", .data = "b" });
+    const local = try gpa.print("{s}/{s}/local", .{ here, name });
+    defer gpa.free(local);
+    const text = try gpa.print(batch, .{ .local = local });
+    defer gpa.free(text);
+    try dir.writeFile(io, .{ .sub_path = "batch", .data = text });
+    return dir;
+}
+
+fn inspect(gpa: Allocator, io: Io, dir: Io.Dir) !void {
+    errdefer {
+        var buf: [64 * 1024]u8 = undefined;
+        std.debug.print("{s}\n", .{dir.readFile(io, "log", &buf) catch ""});
+    }
+    const log = try dir.readFileAlloc(io, "log", gpa, .limited(1 << 20));
+    defer gpa.free(log);
+    try expect(std.mem.find(u8, log, "Remote working directory: /\n") != null, "the served directory is / to the client");
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, log, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "-rw") and std.mem.find(u8, line, "file ") != null) lines += 1;
+    }
+    try expect(lines == 250, "ls -la lists all 250");
+
+    const want = try hashFile(io, dir, "local/big");
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "served/moved")), "put, and rename over a file");
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "local/down")), "get");
+    try expect(std.mem.eql(u8, &want, &try hashFile(io, dir, "local/part")), "reget");
+    const moved = try dir.statFile(io, "served/moved", .{});
+    try expect(moved.permissions.toMode() & 0o777 == 0o640, "chmod");
+    try expectError(error.FileNotFound, dir.access(io, "served/up", .{}), "the old name is gone");
+    try expectError(error.FileNotFound, dir.access(io, "served/hard", .{}), "rm");
+    var link: [64]u8 = undefined;
+    try expect(std.mem.eql(u8, link[0..try dir.readLink(io, "served/soft", &link)], "up"), "ln -s");
+    const x = try dir.statFile(io, "served/d/x", .{});
+    try expect(@divFloor(x.mtime.nanoseconds, std.time.ns_per_s) == 1_100_000_000, "put -p keeps the time");
+    for ([_][]const u8{ "served/d/tree/deep/b", "local/back/deep/b" }) |path| {
+        const b = try dir.readFileAlloc(io, path, gpa, .limited(10));
+        defer gpa.free(b);
+        try expect(std.mem.eql(u8, b, "b"), "a tree up and down");
+    }
+
+    for ([_][]const u8{ "local/stolen1", "local/stolen2", "local/stolen3", "local/stolen4", "outside/planted", "served/planted" }) |path|
+        try expectError(error.FileNotFound, dir.statFile(io, path, .{ .follow_symlinks = false }), "nothing outside is reached");
+}
+
+const OneKey = struct {
+    blob: []const u8,
+
+    fn check(context: *anyopaque, _: []const u8, _: []const u8, key_blob: []const u8) bool {
+        const self: *OneKey = @ptrCast(@alignCast(context));
+        return std.mem.eql(u8, key_blob, self.blob);
+    }
+};
+
+fn overOurSsh(gpa: Allocator, io: Io, scratch_dir: Io.Dir, here: []const u8) !void {
+    var dir = try layOut(gpa, io, scratch_dir, here, "ssh-server");
+    defer dir.close(io);
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const key_path = try std.mem.print(&path_buf, "{s}/ssh-server/key", .{here});
+    try keygen(io, key_path);
+    var pub_buf: [1024]u8 = undefined;
+    var words = std.mem.tokenizeAny(u8, try dir.readFile(io, "key.pub", &pub_buf), " \n");
+    _ = words.next();
+    const text = words.next() orelse return error.InteropFailed;
+    var blob_buf: [512]u8 = undefined;
+    const blob = blob_buf[0..try std.base64.standard.Decoder.calcSizeForSlice(text)];
+    try std.base64.standard.Decoder.decode(blob, text);
+    var auth: OneKey = .{ .blob = blob };
+    var seed: [32]u8 = undefined;
+    try io.randomSecure(&seed);
+    var host_keys = [_]ssh.server.HostKey{.{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) }};
+
+    const any: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    var port_buf: [8]u8 = undefined;
+    const port = try std.mem.print(&port_buf, "{d}", .{listener.socket.address.getPort()});
+
+    var out = try dir.createFile(io, "log", .{});
+    defer out.close(io);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "/usr/bin/setpriv", "--pdeathsig",                  "KILL",               "--",                             "/usr/bin/sftp",      "-b",                "batch",
+            "-F",               "/dev/null",                    "-P",                 port,                             "-i",                 "key",               "-o",
+            "BatchMode=yes",    "-o",                           "IdentitiesOnly=yes", "-o",                             "IdentityAgent=none", "-o",                "StrictHostKeyChecking=no",
+            "-o",               "UserKnownHostsFile=/dev/null", "-o",                 "GlobalKnownHostsFile=/dev/null", "-o",                 "ConnectTimeout=20", "somebody@127.0.0.1",
+        },
+        .cwd = .{ .dir = dir },
+        .stdin = .ignore,
+        .stdout = .{ .file = out },
+        .stderr = .{ .file = out },
+    });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 30_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    {
+        defer stream.close(io);
+        var rbuf: [64 * 1024]u8 = undefined;
+        var wbuf: [64 * 1024]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        var w = stream.writer(io, &wbuf);
+        var t = try ssh.server.accept(&r.interface, &w.interface, gpa, .{ .host_keys = &host_keys });
+        defer t.deinit();
+        var conn = try ssh.serverconn.newServerConn(&t, gpa, .{ .authorized_key = .{ .ctx = &auth, .checkFn = OneKey.check } }, .{});
+        defer conn.deinit();
+        var served = false;
+        while (true) switch (try conn.next()) {
+            .new_channel => |n| if (std.mem.eql(u8, n.kind, "session")) {
+                _ = try n.accept();
+            } else try n.reject(.administratively_prohibited, "sessions only"),
+            .global_request => |q| try q.reply(false, ""),
+            .channel_request => |q| {
+                const channel = q.channel.?;
+                const ours = std.mem.eql(u8, q.kind, "subsystem") and std.mem.eql(u8, try ssh.serverconn.stringPayload(q.payload), "sftp");
+                try q.reply(ours, "");
+                if (!ours) continue;
+                var root = try dir.openDir(io, "served", .{});
+                defer root.close(io);
+                var fs: sftp.DirectoryFs = try .init(gpa, io, root, .{});
+                var server: sftp.Server = try .init(gpa, fs.fileSystem(), .{});
+                defer server.deinit();
+                var cr: [32 * 1024]u8 = undefined;
+                var cw: [32 * 1024]u8 = undefined;
+                var cs: sftp.ChannelStream(ssh.serverconn.Channel) = .init(channel, &cr, &cw);
+                server.serve(&cs.reader, &cs.writer) catch |err| {
+                    std.debug.print("serve: {t}, channel: {?t}\n", .{ err, cs.err });
+                    return err;
+                };
+                try channel.exit(0);
+                try channel.close();
+                served = true;
+            },
+            .data, .eof, .closed => {},
+            .disconnected => break,
+        };
+        try expect(served, "the subsystem is asked for");
+    }
+    try sftpEnded(io, dir, "log", try child.wait(io));
+    try inspect(gpa, io, dir);
 }
 
 // ── the capture ─────────────────────────────────────────────────────────────

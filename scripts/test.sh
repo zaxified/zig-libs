@@ -1264,9 +1264,10 @@ capability_check() {
     fi
 
     # sftp's interop program talks to OpenSSH's `sftp-server` through pipes and,
-    # with `ssh` in between, to a real `sshd`. Its tests replay a transcript.
-    if _cap_wants sftp && [[ ! -x /usr/lib/openssh/sftp-server || ! -x /usr/sbin/sshd ]]; then
-        gaps+=("OpenSSH's sftp-server or sshd missing|'zig build interop-sftp' cannot run (test-sftp replays its transcript hermetically)|sudo apt install openssh-sftp-server openssh-server")
+    # with `ssh` in between, to a real `sshd`, and serves OpenSSH's `sftp`. Its
+    # tests replay a transcript.
+    if _cap_wants sftp && [[ ! -x /usr/lib/openssh/sftp-server || ! -x /usr/sbin/sshd || ! -x /usr/bin/sftp ]]; then
+        gaps+=("OpenSSH's sftp-server, sshd or sftp missing|'zig build interop-sftp' cannot run in full (test-sftp replays its transcript hermetically)|sudo apt install openssh-sftp-server openssh-server openssh-client")
     fi
 
     # jinja's oracle is a real Python Jinja2, and its VERSION is part of the
