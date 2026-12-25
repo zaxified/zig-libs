@@ -133,7 +133,7 @@ printf '\x50\x2a\x4d\x18\x01\x00' > short.zst
 if "$BIN" -l short.zst > /dev/null 2>&1; then fail "--list of an incomplete skippable frame"; fi
 ok; ok; ok
 
-# ------------------------------------- Ctrl-C
+# ------------------------------------- Ctrl-C and files changed during a run
 # The command is held inside a run by a pipe this script has not finished
 # writing (or has not opened for reading), so nothing here depends on timing.
 awaited() { for _ in $(seq 200); do eval "$1" && return 0; sleep 0.05; done; fail "waited in vain: $1"; }
@@ -183,6 +183,39 @@ interrupted s in "part" all -q -f first in -o all
 interrupted p in "part" stdout -q -c in
 [ -f int-p/stdout ] || fail "Ctrl-C with stdout"
 ok; ok; ok; ok; ok; ok
+
+# the output's directory moved away, another or a link put in its place
+# $1 name, $2 how the place is taken, $3 pipe, $4 file fed, rest: arguments
+moved() {
+    local name="$1" swap="$2" pipe="$3" feed="$4"
+    shift 4
+    mkdir -p "mv-$name/d" "mv-$name/other"; mkfifo "mv-$name/$pipe"; echo decoy > "mv-$name/other/out"
+    held "$BIN" "mv-$name" "$pipe" "$WORK/$feed" '[ -e d/out ]' "mv d moved; $swap" "$@"
+}
+moved dir 'mkdir d; cp other/out d/out' in part -q in -o d/out
+[ "$(cat mv-dir/rc)" = rc=0 ] && "$BIN" -q -d -c mv-dir/moved/out | cmp -s - part && [ "$(cat mv-dir/d/out)" = decoy ] || fail "a moved output directory"
+moved link 'ln -s other d' in part -q in -o d/out
+[ "$(cat mv-link/rc)" = rc=0 ] && "$BIN" -q -d -c mv-link/moved/out | cmp -s - part && [ "$(cat mv-link/other/out)" = decoy ] || fail "a link in place of the output directory"
+moved fail 'mkdir d; cp other/out d/out' in.zst cut.zst -q -d in.zst -o d/out
+[ "$(cat mv-fail/rc)" = rc=1 ] && [ ! -e mv-fail/moved/out ] && [ "$(cat mv-fail/d/out)" = decoy ] || fail "a failed run removed the wrong file"
+ok; ok; ok
+
+# --rm, the source replaced while the run waits for the output pipe's reader
+replaced() { # $1 command, $2 directory
+    mkdir "$2"; cp text "$2/src"; mkfifo "$2/pipe"
+    (
+        cd "$2"
+        "$1" -q --rm src -o pipe 2> stderr < /dev/null & pid=$!
+        awaited "ls -l /proc/$pid/fd 2>/dev/null | grep -q '/$2/src\$'"
+        echo replacement > new; mv new src
+        cat pipe > got
+        rc=0; wait "$pid" || rc=$?
+        echo "rc=$rc" > rc
+    )
+}
+replaced "$BIN" rm-ours
+[ "$(cat rm-ours/src)" = replacement ] && "$BIN" -q -d -c rm-ours/got | cmp -s - text || fail "--rm removed a replaced source"
+ok
 
 # ------------------------------------------------ parity with the real command
 REF="${ZSTD_REF:-$(command -v zstd || true)}"
@@ -304,7 +337,7 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
     "$REF" -q -i0 -b1 --split=64K text | cols > bench.ref; "$BIN" -q -i0 -b1 --split=64K text | cols > bench.ours
     [ -s bench.ref ] && cmp -s bench.ref bench.ours || fail "-b --split sizes differ from zstd 1.6.0"
     ok; ok; ok
-    # Ctrl-C, the same scenarios with the real command
+    # Ctrl-C and the changed files, the same scenarios with the real command
     ours="$BIN"; BIN="$REF"
     mkdir real; cp part cut.zst text real/
     (
@@ -316,10 +349,18 @@ if [ -n "$REF" ] && [ "$(readlink -f "$REF")" != "$(readlink -f "$BIN")" ] && [ 
         interrupted m in part in.zst -q first in
         interrupted s in part all -q -f first in -o all
         interrupted p in part stdout -q -c in
+        moved dir 'mkdir d; cp other/out d/out' in part -q in -o d/out
+        moved link 'ln -s other d' in part -q in -o d/out
+        moved fail 'mkdir d; cp other/out d/out' in.zst cut.zst -q -d in.zst -o d/out
+        replaced "$REF" rm-ours
     )
     BIN="$ours"
-    for d in int-c int-o int-d int-m int-s int-p; do
+    for d in int-c int-o int-d int-m int-s int-p mv-dir mv-link mv-fail rm-ours; do
         cmp -s <(listing "real/$d") <(listing "$d") || { diff <(listing "real/$d") <(listing "$d") >&2 || true; fail "$d: files or exit code differ from zstd 1.6.0"; }
+        ok
+    done
+    for d in mv-fail rm-ours; do
+        diff "real/$d/stderr" "$d/stderr" >&2 || fail "$d: messages differ from zstd 1.6.0"
         ok
     done
     echo "smoke: parity with $REF (1.6.0) checked"

@@ -474,13 +474,14 @@ const Dst = struct {
         const flushed = d.w.interface.flush();
         disarm();
         flushed catch return false;
-        if (st) |s| {
+        // a pipe or a device given as the output keeps its own
+        if (st) |s| if (d.id != null and d.id.?.kind == .file) {
             d.file.setPermissions(io, .fromMode(s.permissions.toMode() & 0o7777)) catch {};
             d.file.setTimestamps(io, .{
                 .access_timestamp = .init(s.atime),
                 .modify_timestamp = .{ .new = s.mtime },
             }) catch {};
-        }
+        };
         if (d.owned) d.file.close(io);
         return true;
     }
