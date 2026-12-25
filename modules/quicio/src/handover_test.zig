@@ -4,6 +4,7 @@ const std = @import("std");
 const testing = std.testing;
 const quic = @import("quic");
 const Handover = @import("handover.zig").Handover;
+const Slabs = @import("handover.zig").Slabs;
 const Batch = quic.endpoint.Batch;
 
 const here: quic.Address = .{ .ip4 = .loopback(1) };
@@ -45,6 +46,68 @@ test "handover: failures of the allocator leave nothing behind" {
             h.deinit(gpa);
         }
     }.f, .{});
+}
+
+test "slabs: a pop that slept while the slab on top went and came back does not succeed" {
+    var s: Slabs = try .init(testing.allocator, 3);
+    defer s.deinit(testing.allocator);
+    // Somebody reads that 2 is on top and 1 below it, and is preempted.
+    const slept = s.head.load(.acquire);
+    try testing.expectEqual(@as(?u32, 2), s.pop());
+    try testing.expectEqual(@as(?u32, 1), s.pop());
+    s.push(2);
+    // 2 is on top again, but 1 is not free: its exchange must fail.
+    try testing.expect(s.head.load(.acquire) != slept);
+    try testing.expectEqual(@as(?u32, 2), s.pop());
+    try testing.expectEqual(@as(?u32, 0), s.pop());
+    try testing.expectEqual(@as(?u32, null), s.pop());
+    s.push(1);
+    try testing.expectEqual(@as(?u32, 1), s.pop());
+    try testing.expectEqual(@as(?u32, null), s.pop());
+}
+
+/// All that are free, each once. Nobody else uses it.
+pub fn countFree(h: *Handover) !u32 {
+    var seen: [256]bool = @splat(false);
+    var n: u32 = 0;
+    while (h.free.pop()) |i| : (n += 1) {
+        try testing.expect(!seen[i]);
+        seen[i] = true;
+    }
+    return n;
+}
+
+const Hammer = struct {
+    h: Handover,
+    live: std.atomic.Value(u32),
+    pushes: u32,
+
+    fn produce(m: *Hammer) void {
+        var bytes: [8]u8 = @splat(7);
+        for (0..m.pushes) |_| _ = m.h.push(&datagram(&bytes));
+        _ = m.live.fetchSub(1, .acq_rel);
+    }
+
+    fn run(n: u32, producers: u32, pushes: u32) !void {
+        var m: Hammer = .{ .h = try .init(testing.allocator, n, 16), .live = .init(producers), .pushes = pushes };
+        defer m.h.deinit(testing.allocator);
+        var threads: [16]std.Thread = undefined;
+        for (threads[0..producers]) |*t| t.* = try std.Thread.spawn(.{}, produce, .{&m});
+        while (true) {
+            const over = m.live.load(.acquire) == 0;
+            if (m.h.front()) |_| m.h.done() else if (over) break;
+        }
+        for (threads[0..producers]) |t| t.join();
+        try testing.expectEqual(n, try countFree(&m.h));
+    }
+};
+
+test "handover: after producers that were preempted anywhere every slab is there" {
+    // As many as the other workers of a group of four, and more than there are cores.
+    for ([_]u32{ 4, 256 }) |n| {
+        for (0..3) |_| try Hammer.run(n, 3, 200_000);
+        try Hammer.run(n, 16, 50_000);
+    }
 }
 
 const Mail = struct {

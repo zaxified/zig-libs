@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — BEHAVIOURAL, from two reviews. The hand-over between workers could lose its slabs for good when a thread was
+  preempted at the wrong place, until nothing was handed over any more: fixed. `connect` reaches an IPv4 peer from a
+  dual-stack socket, and gives `AddressFamilyUnsupported` for one the socket never reaches. `init` refuses a port another
+  group has. A task that `deinit` runs may post to other workers. Tasks have a share of each turn. A finished connection is
+  `gone` after one more turn even if the App does not say `.done`.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** README, SPEC with measured numbers, an example, and
   `zig build bench-quicio`.
 - **2026-12-25** — BEHAVIOURAL: `Options.recv_buffer` asks for 4 MiB, not for the system's default, which many clients

@@ -49,6 +49,7 @@ try g.start();
 // …
 g.stop(.{ .grace_ns = 5 * std.time.ns_per_s }); // any thread, or a signal handler
 try g.wait(); // the error that ended the group, if one did
+// Before `deinit` nobody may be inside a call of the group any more: see "The end".
 ```
 
 [`example/main.zig`](example/main.zig) is a whole program: a server with two
@@ -73,8 +74,31 @@ For any thread:
 | | |
 |---|---|
 | `Link.wake()` | the connection gets a turn. No lock, no allocation; a system call only if the worker sleeps. Copy the `Link` in `open`; it may be used until `Group.deinit`, also when its connection is no more |
+| `quicio.Link.wakeOpaque` | the same as a callback with a context |
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
+
+## The end
+
+`stop`, `post` and `Link.wake` still touch the group after what they do can be
+seen: a worker they rang may be gone before they return. So `deinit` comes when
+every such call has **returned**, not only when `wait` has. With a signal
+handler, in this order:
+
+```zig
+var act: std.posix.Sigaction = .{ .handler = .{ .handler = onTerm }, … }; // calls `g.stop`
+var before: std.posix.Sigaction = undefined;
+std.posix.sigaction(.TERM, &act, &before);
+const ended = g.wait();
+std.posix.sigaction(.TERM, &before, null); // 1. no handler runs from here on, …
+// 2. … threads of yours that wake connections or post tasks are joined, …
+g.deinit(); // 3. … and only then
+```
+
+A handler runs on whatever thread the kernel picks. If your program has threads
+beside the one that calls `sigaction`, block the signal in them, or have the
+handler only write to a pipe or an eventfd that one thread waits for, and let
+that thread call `stop`: then there is only that thread to wait for.
 
 ## Things to know
 
@@ -85,6 +109,22 @@ For any thread:
   50 ms makes round trips of its neighbours up to 50 ms longer; one longer than
   a peer's idle timeout ends connections. Work that takes long belongs on
   another thread, which calls `wake` when it is done.
+- **`.done` gives the place of a connection back**, at once after `closed`. An App
+  that says `.wait` instead has it until the connection is finished, which is
+  some round trips later, and one turn more; then comes `gone` all the same.
+- **What `connect` is given stays yours**, and has to be there: what `tls`
+  points to (host, ALPN names, certificates, `connection_info`) until the
+  handshake is done, `tls.session_cache` and `config` until the connection is
+  gone. A session cache used at several workers needs its `lock`.
+- **An IPv4 peer at a dual-stack socket** (`ip6_only = false`) has the address
+  `::ffff:a.b.c.d` for the App, in `Incoming.remote` and in the connection's
+  `path.remote`, also when `connect` was given the IPv4 address. A peer whose
+  family the socket never reaches is `error.AddressFamilyUnsupported`.
+- **One group for a port.** The kernel lets several programs of one user share
+  it, with one filter for all of their sockets, that of the last one: packets of
+  the one then go to the other. `init` refuses a port that is taken
+  (`AddressInUse`). A program that comes later and shares without asking, it
+  cannot prevent.
 - **Tickets need the same keys at all workers.** A client that comes back may
   come to any of them; with keys of its own for each worker, resumption works
   in one of N cases, and nothing says so. Share one `tlsresume` key ring and let

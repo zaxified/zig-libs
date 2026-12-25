@@ -138,6 +138,7 @@ test "stop: an App that never finishes with a connection is left, and its Conn i
     try p.init(.{ .close_ns = 50 * std.time.ns_per_ms });
     defer p.deinit();
     p.apps[0].clings = true;
+    p.apps[0].greedy = true;
     try p.start();
     var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
     try p.run(&jobs);
@@ -145,6 +146,27 @@ test "stop: an App that never finishes with a connection is left, and its Conn i
     p.server.stop(.{ .grace_ns = 50 * std.time.ns_per_ms });
     try p.wait(&p.server, left);
     try testing.expectEqual(@as(u32, 1), p.goneAt(0));
+}
+
+test "an App that says nothing more after the end of a connection: its Conn is gone all the same" {
+    var p: Pair = .{};
+    try p.init(.{ .connections = 2 });
+    defer p.deinit();
+    p.apps[0].clings = true;
+    try p.start();
+    // More than there are places for.
+    for (1..6) |i| {
+        var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10 }};
+        try p.run(&jobs);
+        if (i < 2) continue;
+        // The next one needs the place.
+        const Freed = struct { p: *const Pair, n: usize };
+        try p.wait(Freed{ .p = &p, .n = i - 1 }, struct {
+            fn f(x: Freed) bool {
+                return x.p.goneAt(0) >= x.n;
+            }
+        }.f);
+    }
 }
 
 test "stop before the start: the threads end by themselves" {
@@ -274,6 +296,134 @@ test "post to a group that never starts: deinit runs it, and it cannot connect" 
     g.deinit();
     try testing.expectEqual(@as(u32, 1), e.runs);
     try testing.expectEqual(Job.State.refused, j.state.load(.acquire));
+}
+
+const Chain = struct {
+    first: Group.Task = .{ .func = begin },
+    links: [6]Link,
+    g: *Group,
+
+    const Link = struct { task: Group.Task = .{ .func = follow }, c: *Chain, i: usize, to: usize, taken: bool = false, runs: u32 = 0 };
+
+    /// Each link posts the next one, to the worker it names.
+    fn begin(t: *Group.Task, _: *Group.Worker) void {
+        const c: *Chain = @fieldParentPtr("first", t);
+        c.post(0);
+    }
+
+    fn follow(t: *Group.Task, _: *Group.Worker) void {
+        const l: *Link = @fieldParentPtr("task", t);
+        l.runs += 1;
+        if (l.i + 1 < l.c.links.len) l.c.post(l.i + 1);
+    }
+
+    fn post(c: *Chain, i: usize) void {
+        c.links[i].taken = c.g.post(c.links[i].to, &c.links[i].task);
+    }
+};
+
+test "tasks that deinit runs, and that post to other workers: each is run, or was not taken" {
+    for (0..3) |fail| {
+        var apps: [2]Peer = undefined;
+        for (&apps) |*x| try x.init();
+        var g: Group = undefined;
+        try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+        var c: Chain = .{ .g = &g, .links = undefined };
+        for (&c.links, 0..) |*l, i| l.* = .{ .c = &c, .i = i, .to = i % 2 };
+        {
+            defer g.deinit();
+            // Which of the threads cannot be made; 0: the group never starts.
+            if (fail != 0) {
+                g.fail_thread = fail;
+                try testing.expectError(error.SystemResources, g.start());
+            }
+            // The first worker has left by then, or never ran.
+            try testing.expect(g.post(1, &c.first));
+        }
+        for (&c.links) |*l| try testing.expectEqual(@as(u32, @intFromBool(l.taken)), l.runs);
+        // The first worker never ran, so it is asked first: what the second posts to it comes too late.
+        try testing.expect(!c.links[0].taken);
+    }
+    // And in the direction in which there is still time.
+    var apps: [2]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var g: Group = undefined;
+    try app.make(&g, testing.allocator, &apps, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    var c: Chain = .{ .g = &g, .links = undefined };
+    for (&c.links, 0..) |*l, i| l.* = .{ .c = &c, .i = i, .to = 1 - i % 2 };
+    try testing.expect(g.post(0, &c.first));
+    g.deinit();
+    for (&c.links) |*l| try testing.expectEqual(@as(u32, @intFromBool(l.taken)), l.runs);
+    try testing.expect(c.links[0].taken and !c.links[1].taken);
+}
+
+const Turnstile = struct {
+    task: Group.Task = .{ .func = f },
+    turn: u64 = 0,
+    order: u32 = 0,
+    slow: bool,
+    done: *std.atomic.Value(u32),
+
+    fn f(t: *Group.Task, w: *Group.Worker) void {
+        const x: *Turnstile = @fieldParentPtr("task", t);
+        if (x.slow) app.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        x.turn = w.counts.turns;
+        x.order = x.done.fetchAdd(1, .release);
+    }
+};
+
+test "post: a flood of tasks has a share of each turn, in number and in time, and the rest is not forgotten" {
+    for ([_]bool{ false, true }) |slow| {
+        var p: Pair = .{};
+        try p.init(.{});
+        defer p.deinit();
+        var done: std.atomic.Value(u32) = .init(0);
+        var tasks: [500]Turnstile = @splat(.{ .slow = slow, .done = &done });
+        const many = tasks[0..if (slow) 20 else tasks.len];
+        // All there before the first turn, and nothing else ever wakes this worker.
+        for (many) |*t| try testing.expect(p.server.post(0, &t.task));
+        try p.start();
+        const Done = struct { done: *std.atomic.Value(u32), n: usize };
+        try p.wait(Done{ .done = &done, .n = many.len }, struct {
+            fn f(x: Done) bool {
+                return x.done.load(.acquire) == x.n;
+            }
+        }.f);
+        for (many, 0..) |*t, i| {
+            try testing.expectEqual(i, t.order);
+            // 64, or one that takes longer than the share.
+            const share: usize = if (slow) 1 else 64;
+            if (i >= share) try testing.expect(t.turn > many[i - share].turn);
+        }
+        // And not one each.
+        if (!slow) try testing.expect(many[many.len - 1].turn - many[0].turn < many.len - 1);
+    }
+}
+
+test "a socket that breaks while its worker waits for the others: they have their time all the same" {
+    var p: Pair = .{};
+    try p.init(.{ .servers = 2, .clients = 1, .steering = .off });
+    defer p.deinit();
+    try p.start();
+    var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 10, .stay = true }};
+    try p.begin(&jobs);
+    try p.wait(@as([]Job, &jobs), settled);
+    const idle: usize = if (p.opened(0) == 0) 0 else 1;
+    p.server.stop(.{ .grace_ns = 3600 * second });
+    // The worker without a connection has said that it is ready to leave.
+    try p.wait(&p.server, struct {
+        fn f(g: *Group) bool {
+            return g.shared.arrived.load(.acquire) == 1;
+        }
+    }.f);
+    const other: linux.fd_t = @intCast(linux.eventfd(1, linux.EFD.CLOEXEC));
+    defer _ = linux.close(other);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(other, p.server.workers[idle].socket.net.handle)));
+    p.server.workers[idle].signal.ring();
+    try p.wait(&p.server, left);
+    try testing.expectError(error.SocketFailed, p.server.wait());
+    try testing.expectEqual(@as(u32, 2), p.server.shared.arrived.load(.acquire));
+    try p.wait(@as([]Job, &jobs), app.allOver);
 }
 
 test "a worker whose socket is broken ends the group, and wait says why" {

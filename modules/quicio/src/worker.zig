@@ -55,7 +55,8 @@ pub const Decision = union(enum) {
 pub const Turn = enum {
     /// There is more to do: another turn, after the others.
     again,
-    /// Nothing until something happens at the connection, or `Link.wake`.
+    /// Nothing until something happens at the connection, or `Link.wake`. For a connection that is
+    /// finished, some time after its `closed`, there is one more turn; after a second `wait` it is `gone`.
     wait,
     /// The App has finished with the connection. `gone` follows at once. A connection that is not over is
     /// closed with code 0.
@@ -63,7 +64,8 @@ pub const Turn = enum {
 };
 
 /// How any thread gives a connection a turn. It may be copied; `wake` is allowed until `Group.deinit`,
-/// also when the connection is no more: then it does nothing, or costs another one an idle turn.
+/// before which every call has to have returned, also when the connection is no more: then it does nothing,
+/// or costs another one an idle turn.
 pub const Link = struct {
     signal: *Signal,
     marks: *Marks,
@@ -167,9 +169,12 @@ pub fn Worker(comptime App: type) type {
         wildcard: bool,
         /// The kernel takes the filter: asked of the first worker for the group.
         steered: bool,
+        reach: Reach,
         signal: Signal,
         marks: Marks,
         tasks: signal_mod.Tasks(Task) = .{},
+        /// Taken out of `tasks`, and not run yet.
+        todo: ?*Task = null,
         handover: ?Handover,
 
         cfg: quic.endpoint.Config,
@@ -209,6 +214,8 @@ pub fn Worker(comptime App: type) type {
             link: Link,
             /// `App.gone` was called, or there was never an `open`.
             done: bool = false,
+            /// The connection is finished, and the App has had the turn it gets after that.
+            last: bool = false,
             conn: App.Conn,
         };
 
@@ -259,6 +266,7 @@ pub fn Worker(comptime App: type) type {
                 .socket = socket,
                 .wildcard = isWildcard(&s.address),
                 .steered = steered,
+                .reach = .of(&socket),
                 .signal = signal,
                 .marks = marks,
                 .handover = handover,
@@ -278,8 +286,7 @@ pub fn Worker(comptime App: type) type {
 
         /// Its thread has ended, or there was none.
         pub fn deinit(w: *Self) void {
-            // The one that never ran does here what is owed: tasks are run, connections are gone.
-            if (w.phase != .left) w.leave();
+            w.end();
             const gpa = w.gpa;
             if (w.handover) |*h| h.deinit(gpa);
             gpa.free(w.out);
@@ -293,6 +300,12 @@ pub fn Worker(comptime App: type) type {
             w.* = undefined;
         }
 
+        /// For one that never ran: what is owed is done, as at the end of `run`. A group does it for all
+        /// of them before the first is destroyed, for tasks may post to any.
+        pub fn end(w: *Self) void {
+            if (w.phase != .left) w.leave();
+        }
+
         /// The thread of this worker, until the group stops.
         pub fn run(w: *Self) RunError!void {
             _ = w.shared.entered.fetchAdd(1, .acq_rel);
@@ -301,7 +314,8 @@ pub fn Worker(comptime App: type) type {
                 _ = w.shared.failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .monotonic);
                 w.stop(0);
                 w.farewell();
-                w.arrive();
+                // One that is leaving has said so before: twice, and the others would not wait for the last.
+                if (w.phase != .leaving) w.arrive();
                 return err;
             };
         }
@@ -320,7 +334,9 @@ pub fn Worker(comptime App: type) type {
         /// What is left goes: tasks, connections, the endpoint, and what users sent.
         fn leave(w: *Self) void {
             w.phase = .leaving;
-            w.runTasks(w.tasks.close());
+            runAll(w, w.todo);
+            w.todo = null;
+            runAll(w, w.tasks.close());
             for (w.entries) |*slot| if (slot.*) |entry| {
                 if (!entry.done) w.app.gone(&entry.conn);
                 w.gpa.destroy(entry);
@@ -360,7 +376,7 @@ pub fn Worker(comptime App: type) type {
                 var busy = try w.arrivals();
                 var marked = w.marks.takeAll();
                 while (marked.next()) |slot| if (w.entries[slot]) |entry| w.e.wake(entry.h);
-                w.runTasks(w.tasks.takeAll());
+                if (w.runTasks()) busy = true;
                 if (w.phases()) return;
                 if (w.turns()) busy = true;
                 if (busy) w.look = true else try w.sleep();
@@ -425,7 +441,22 @@ pub fn Worker(comptime App: type) type {
             w.look = deaf or fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0;
         }
 
-        fn runTasks(w: *Self, first: ?*Task) void {
+        /// A share of the tasks, in the order they came, and one at least. True: others wait.
+        fn runTasks(w: *Self) bool {
+            var began: Instant = 0;
+            var n: usize = 0;
+            while (true) : (n += 1) {
+                // Also after the rest of an earlier turn: who posted since may have rung before this one.
+                if (w.todo == null) w.todo = w.tasks.takeAll();
+                const t = w.todo orelse return false;
+                if (n == 0) began = w.shared.now() else if (n >= share or w.shared.now() -| began >= share_ns) return true;
+                w.todo = t.next;
+                t.next = null;
+                t.func(t, w);
+            }
+        }
+
+        fn runAll(w: *Self, first: ?*Task) void {
             var next = first;
             while (next) |t| {
                 next = t.next;
@@ -555,19 +586,33 @@ pub fn Worker(comptime App: type) type {
         // ── connections ─────────────────────────────────────────────────────
 
         pub const Connect = struct {
+            /// An IPv4 address is reached through a dual-stack socket too. There the connection, and so the
+            /// App, sees it as the IPv6 address ::ffff:a.b.c.d, as those of IPv4 clients that come.
             remote: Address,
-            /// `entropy` and `realtime_now` are filled in here, afresh for each connection.
+            /// `entropy` and `realtime_now` are filled in here, afresh for each connection. The struct
+            /// is copied, what it points to is not: host, ALPN names, certificates and `connection_info`
+            /// are needed until the handshake is done, `session_cache` until the connection is gone. A
+            /// cache that several workers use needs its `lock`.
             tls: *const tlsclient.quic.Options,
+            /// Borrowed until the connection is gone.
             config: ?*const quic.connection.Config = null,
             version: quic.Version = .v1,
             given_up: ?quic.Version = null,
+            /// Copied.
             token: []const u8 = "",
+        };
+
+        pub const ConnectError = quic.endpoint.ConnectError || error{
+            EntropyUnavailable,
+            /// This socket never reaches `remote`: IPv6 from an IPv4 address, or the other way round.
+            AddressFamilyUnsupported,
         };
 
         /// On this worker's thread: from a `Task` or a call of the App. `App.open` gets `arg`, inside
         /// this call.
-        pub fn connect(w: *Self, o: Connect, arg: ?*anyopaque) (quic.endpoint.ConnectError || error{EntropyUnavailable})!void {
+        pub fn connect(w: *Self, o: Connect, arg: ?*anyopaque) ConnectError!void {
             if (!w.takesNew()) return error.Closing;
+            const remote = w.reach.to(o.remote) orelse return error.AddressFamilyUnsupported;
             const entry = try w.gpa.create(Entry);
             errdefer w.gpa.destroy(entry);
             var tls = o.tls.*;
@@ -578,7 +623,7 @@ pub fn Worker(comptime App: type) type {
             tls.realtime_now = Io.Clock.real.now(w.shared.io);
             const h = try w.e.connect(w.now, .{
                 .local = w.socket.address(),
-                .remote = o.remote,
+                .remote = remote,
                 .tls = &tls,
                 .config = o.config,
                 .version = o.version,
@@ -618,7 +663,13 @@ pub fn Worker(comptime App: type) type {
             var again = false;
             if (!entry.done) {
                 while (c.notice()) |x| if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, x);
-                switch (@as(Turn, w.app.drive(&entry.conn, c, w.now))) {
+                var said = @as(Turn, w.app.drive(&entry.conn, c, w.now));
+                // Nothing will happen here any more. The App has one more turn, then the place is free.
+                if (said == .wait and c.finished()) {
+                    said = if (entry.last) .done else .again;
+                    entry.last = true;
+                }
+                switch (said) {
                     .again => again = true,
                     .wait => {},
                     .done => {
@@ -733,6 +784,39 @@ pub fn Worker(comptime App: type) type {
         }
     };
 }
+
+/// Which peers a socket has a way to, by its own address.
+const Reach = enum {
+    ip4,
+    ip6,
+    /// On every address, of both families.
+    both,
+    /// Of family IPv6, on an IPv4 address.
+    mapped,
+
+    fn of(s: *const udpio.Socket) Reach {
+        const a = switch (s.address()) {
+            .ip4 => return .ip4,
+            .ip6 => |a| a,
+        };
+        if (Io.net.Ip4Address.fromIp6(a) != null) return .mapped;
+        var only: u32 = 1;
+        var len: linux.socklen_t = @sizeOf(u32);
+        _ = linux.getsockopt(s.net.handle, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&only), &len);
+        return if (only == 0 and std.mem.allEqual(u8, &a.bytes, 0)) .both else .ip6;
+    }
+
+    /// The address as the socket has it for what comes from there, or null.
+    fn to(r: Reach, a: Address) ?Address {
+        const old = Io.net.Ip4Address.fromAny(a) != null;
+        return switch (r) {
+            .ip4 => if (a == .ip4) a else null,
+            .ip6 => if (old) null else a,
+            .both => .{ .ip6 = .fromAny(a) },
+            .mapped => if (old) .{ .ip6 = .fromAny(a) } else null,
+        };
+    }
+};
 
 fn isWildcard(a: *const Address) bool {
     return switch (a.*) {

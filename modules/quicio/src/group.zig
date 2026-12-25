@@ -13,7 +13,8 @@ const Shared = worker_mod.Shared;
 const Address = quic.Address;
 
 pub const Options = struct {
-    /// Port 0: the kernel chooses, and `Group.address` tells.
+    /// Port 0: the kernel chooses, and `Group.address` tells. A port somebody has is `AddressInUse`, also if
+    /// it is another group's.
     address: Address,
     /// What each worker's endpoint gets; `max_connections` and the loads are for each of them. `worker`,
     /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn.
@@ -41,7 +42,7 @@ pub const Options = struct {
     handed: u16 = 256,
     /// How long peers have after `stop` and its grace to hear that it is over.
     close_ns: u64 = std.time.ns_per_s,
-    /// What they hear.
+    /// What they hear. The reason is borrowed until `Group.deinit`.
     close_code: u62 = 0,
     close_reason: []const u8 = "",
 };
@@ -117,6 +118,12 @@ pub fn Group(comptime App: type) type {
             errdefer gpa.free(g.workers);
 
             const together = n > 1 and o.shared_port;
+            if (together and o.address.getPort() != 0) {
+                // The kernel lets another group of the same user in without a word, and then one filter
+                // steers for both. One socket that does not share finds out.
+                var alone = try udpio.Socket.bind(io, o.address, .{ .ip6_only = o.ip6_only });
+                alone.close(io);
+            }
             var setup: worker_mod.Setup = .{
                 .index = 0,
                 .address = o.address,
@@ -158,10 +165,13 @@ pub fn Group(comptime App: type) type {
         }
 
         /// Stops at once what still runs, and closes the sockets. Connections that are open hear of it, as
-        /// after `stop(.{})`. Those who called `run` themselves call this when each `run` has returned.
+        /// after `stop(.{})`. The caller sees to it that nothing of the group is in use any more: each `run`,
+        /// `stop`, `post` and `Link.wake` has RETURNED, and a signal handler that calls `stop` is removed.
         pub fn deinit(g: *Self) void {
             g.stop(.{});
             g.join();
+            // All of them first: a task that is run here may post to any worker.
+            for (g.workers) |*w| w.end();
             for (g.workers) |*w| w.deinit();
             g.gpa.free(g.workers);
             g.gpa.free(g.threads);
@@ -199,7 +209,8 @@ pub fn Group(comptime App: type) type {
         }
 
         /// Any thread, also a signal handler, and as often as you like: the earliest end holds. Before
-        /// `start`: then the workers end as soon as they begin. Returns at once; `wait` waits.
+        /// `start`: then the workers end as soon as they begin. Returns at once; `wait` waits. When `wait` has
+        /// returned, a call on another thread may still be on its way out: see `deinit`.
         pub fn stop(g: *Self, o: StopOptions) void {
             if (g.workers.len != 0) g.workers[0].stop(o.grace_ns);
         }

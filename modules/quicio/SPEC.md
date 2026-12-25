@@ -35,12 +35,18 @@ for randomness and to close sockets, and `Group.run` lets the caller bring the t
 | `Signal`: one word and an eventfd | the group | `ring` |
 | `Marks`: a cell for each place of a connection, and a stack of the marked | the group | `mark`, by `Link.wake` |
 | `Tasks`: a list with a last, closed state | the group | `push`, by `Group.post` |
-| `Handover`: a ring of filled slabs, one of free ones | the group | `push` (the other workers) |
+| `Handover`: a ring of filled slabs, a stack of free ones | the group | `push` (the other workers) |
 | `stop_at`, two counts of workers, the first error | the group | read and set by atomics |
 | `Stats` | the worker writes | read, each number for itself |
 
 Marks lie in an array by place, not in the connection: a late `wake` through the `Link` of a connection that is no more
 gives whoever has the place now a turn for nothing, and touches no freed memory until `Group.deinit`.
+
+The free slabs are a stack and not a second ring, because to give a slab back must never fail. A bounded queue refuses a push
+while a thread that took from that place has not said so yet, and that thread may be preempted: slabs would be lost, one by
+one, until nothing is handed over any more. The head of the stack is one word, the slab on top and a count of changes, so
+that a thread which slept in a `pop` cannot take a slab that went and came back meanwhile (it would have to sleep through
+2^32 changes exactly).
 
 ## A turn of a worker
 
@@ -48,12 +54,14 @@ gives whoever has the place now a turn for nothing, and touches no freed memory 
 2. The one batch the socket did not take is sent. When all of it has left, `Endpoint.writable`.
 3. Handed datagrams, at most 64. Then the socket: at most 64 datagrams or 1 ms. An answer without a connection is sent or
    lost; a new client is decided about at once; a datagram for another worker is copied into its ring.
-4. Marked connections are woken, then tasks run, then the phase of a stop is looked at.
+4. Marked connections are woken. Then tasks run, at most 64 or 1 ms, and one at least; the rest keeps its order for the next
+   turn. Then the phase of a stop is looked at.
 5. Connections whose turn it is, at most 64 or 1 ms: notices, `App.drive`, then one `transmit` of at most 64 KiB, sent
    with one system call. While the socket is full nothing is transmitted: the connection is held.
 6. Nothing left to do: sleep.
 
-So no connection and no flood keeps the others waiting for more than about 2 ms and the longest call of an App.
+So no connection, no flood and no heap of tasks keeps the others waiting for more than about 3 ms, 1 ms for each of 3 to 5,
+and the longest call of an App or of a task.
 
 ## What sleeps on what
 
@@ -86,10 +94,15 @@ come between the two wait in the kernel.
 
 `stop` may be called from any thread and from a signal handler, before `start` (the threads end as soon as they begin) and
 again (the earliest end holds). `wait` without a `stop` waits until somebody stops the group or an error does. `deinit`
-stops what still runs and waits for it. **The bound of a stop is `grace_ns + close_ns` and what the App's `gone` takes**, the
+stops what still runs and waits for it. All calls of other threads have to have returned before `deinit`, and a signal handler
+that calls `stop` has to be removed: `stop`, `post` and `wake` ring a worker as their last step, and it may be gone by then
+(README, "The end"). **The bound of a stop is `grace_ns + close_ns` and what the App's `gone` takes**, the
 one part that cannot be bounded here: a function that does not return cannot be ended.
 
-A task that `post` took is run in any case, by the worker, or by `deinit` if the worker never ran.
+A task that `post` took is run in any case, by the worker, or by `deinit` if the worker never ran. `deinit` ends every worker
+before it destroys the first, so a task that runs there may post to any of them: it is run too, or `post` says no.
+
+A connection that is finished holds its place until the App says `.done`, or for one more turn after a `.wait`.
 
 ## Errors
 
@@ -101,6 +114,8 @@ A task that `post` took is run in any case, by the worker, or by `deinit` if the
 | a datagram cut short | dropped, counted |
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
+| `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
+| another socket has the port, that of another group too | `init`: `AddressInUse`, found by one socket that does not ask to share. Two that start at the same moment can still miss each other, and what comes later and shares is not seen |
 | `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells its peers, the whole group closes, `wait` returns the error |
 
 ## Limits
@@ -114,6 +129,10 @@ A task that `post` took is run in any case, by the worker, or by `deinit` if the
 | unsent | one batch of 64 KiB for each worker |
 
 Sockets never fragment (`IP_PMTUDISC_PROBE`): the search for the MTU of a path would find nothing else out.
+
+**Addresses.** What a dual-stack socket gets from an IPv4 peer comes from `::ffff:a.b.c.d`, and `quic` compares addresses as
+they are. So `connect` turns an IPv4 address into that form when the socket is of family IPv6, and the App sees it so in both
+directions.
 
 **Steering.** The kernel sends a packet with a short header to the worker named in its connection ID (classic BPF, one
 octet, masked). Packets with a long header go by the hash of the addresses, so all of a client's first flight comes to one
@@ -184,19 +203,24 @@ stream, datagrams of 1200 octets, AES-128-GCM. The CPU is that of the server's t
 
 Peers control what arrives and when. What they can cost: a turn, a place in a ring, a trial, each with a bound above.
 Everything about addresses, amplification and handshakes is `quic.Endpoint`'s. The App is trusted: one that blocks stops its
-worker, one that always answers `.again` costs its worker's time but not the turns of others.
+worker, one that always answers `.again` costs its worker's time but not the turns of others. Who may send UDP can make workers
+hand packets to each other as fast as the kernel delivers them: that costs a copy and a wake each, and what does not fit is
+dropped.
 
 ## Verification
 
-- **Units without sockets**: signal, marks, tasks and the hand-over, with threads against each other.
+- **Units without sockets**: signal, marks, tasks and the hand-over, with threads against each other. Three and sixteen
+  producers at one ring, preempted anywhere: afterwards each slab is there once.
 - **Loopback**, IPv4 and IPv6, by an App that sends a pattern and compares the echo: one worker, several, with and without
   GSO/GRO, wildcard address, steering off, *every* packet at the wrong worker, a ring of two places, an App that does not
   return, clients that come back to another worker with and without 0-RTT and with ClientHellos of one datagram and of two,
-  both roles in one group, 200 connections at once (`QUICIO_CONNECTIONS`), 5 MB each way (`QUICIO_OCTETS`), 20,000 wakes
+  both roles in one group, a flood of packets from outside that name other workers (100,000 handed over, `QUICIO_FLOOD`;
+  then all slabs are counted), IPv4 peers of a dual-stack socket on both ways, 200 connections at once (`QUICIO_CONNECTIONS`), 5 MB each way (`QUICIO_OCTETS`), 20,000 wakes
   between which the worker sleeps (`QUICIO_WAKES`). Every wait of a test ends by state, or after 20 s with the state of all
   workers.
 - **Start and stop**: each step of the start fails once and nothing is left; stop under load, twice, before the start,
-  without a wait; a socket that breaks; what clients sent is searched in every block given back.
+  without a wait; tasks that post tasks while `deinit` runs them; a socket that breaks, also of a worker that waits for the
+  others already; what clients sent is searched in every block given back.
 - **A private network namespace**: a full socket (a slow `tbf` queue: loopback itself never fills a send buffer), loss and
   reordering by `netem`. These skip by name where namespaces are not permitted.
 - **Foreign implementations** (`zig build interop-quicio`): 48 cases against quic-go v0.60.0 and ngtcp2 (wolfSSL, its

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! A server with two workers and a client, in one process over the loopback address: each message a
-//! client sends on a stream comes back in upper case. Then datagrams somebody made up, among them one
-//! with the first octets of a real connection's; the server goes on. Last a stop with a grace: the
-//! connection that is open has a second to end what it has begun.
+//! client sends on a stream comes back in upper case. Then datagrams somebody made up, random octets
+//! behind headers as they are at the start and in the middle of a connection; the server goes on. Last
+//! a stop with a grace: the connection that is open has a second to end what it has begun.
 
 const std = @import("std");
 const quic = @import("quic");

@@ -55,12 +55,19 @@ pub const Job = struct {
     back: u64 = 0,
     closed: ?std.meta.Tag(quic.connection.Closed) = null,
     code: u62 = 0,
+    /// `.refused`: why.
+    err: ?Group.Worker.ConnectError = null,
+    /// The peer's address as the App sees it.
+    shown: ?quic.Address = null,
 
     pub const State = enum(u8) { waiting, open, settled, over, wrong, refused };
 
     fn begin(t: *Group.Task, w: *Group.Worker) void {
         const j: *Job = @fieldParentPtr("task", t);
-        w.connect(.{ .remote = j.remote, .tls = j.tls, .config = j.config }, j) catch return j.state.store(.refused, .release);
+        w.connect(.{ .remote = j.remote, .tls = j.tls, .config = j.config }, j) catch |err| {
+            j.err = err;
+            j.state.store(.refused, .release);
+        };
     }
 };
 
@@ -75,10 +82,12 @@ pub const Peer = struct {
     greedy: bool = false,
     tickets: ?tlsserver.Tickets = null,
     early: tlsserver.server.EarlyData = undefined,
-    /// Never finishes with a connection.
+    /// Does not say that it has finished with a connection.
     clings: bool = false,
     /// Every connection opened, and every `gone`.
     opened: std.atomic.Value(u32) = .init(0),
+    /// The address of the last one that was opened.
+    shown: ?quic.Address = null,
     gone_count: std.atomic.Value(u32) = .init(0),
 
     pub const Conn = struct {
@@ -121,11 +130,15 @@ pub const Peer = struct {
         };
     }
 
-    pub fn open(p: *Peer, s: *Conn, _: *Connection, l: *root.Link, arg: ?*anyopaque) error{NoRoom}!void {
+    pub fn open(p: *Peer, s: *Conn, c: *Connection, l: *root.Link, arg: ?*anyopaque) error{NoRoom}!void {
         if (p.fail_open) return error.NoRoom;
         s.* = .{ .job = @ptrCast(@alignCast(arg)), .link = l.* };
-        if (s.job) |j| j.link = l.*;
-        _ = p.opened.fetchAdd(1, .monotonic);
+        if (s.job) |j| {
+            j.link = l.*;
+            j.shown = c.path.remote;
+        }
+        p.shown = c.path.remote;
+        _ = p.opened.fetchAdd(1, .release);
     }
 
     pub fn drive(p: *Peer, s: *Conn, c: *Connection, _: quic.Instant) root.Turn {
@@ -147,7 +160,7 @@ pub const Peer = struct {
                         else => 0,
                     };
                 }
-                return if (p.clings) .wait else .done;
+                if (!p.clings) return .done;
             },
             else => {},
         };

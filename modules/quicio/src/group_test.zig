@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const quic = @import("quic");
 const root = @import("root.zig");
+const handover_test = @import("handover_test.zig");
 const tlsclient = @import("tlsclient");
 const app = @import("test_app.zig");
 const Group = app.Group;
@@ -128,6 +129,75 @@ test "hand-over: a ring that holds next to nothing loses datagrams, and recovery
     try testing.expect(p.sum("handed_lost") != 0);
 }
 
+/// Packets with short headers for connections nobody has, each naming one of four workers, as fast as they go.
+const Flood = struct {
+    to: quic.Address,
+    mask: u8,
+    over: std.atomic.Value(bool) = .init(false),
+    sent: std.atomic.Value(u64) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(f: *Flood) void {
+        f.go() catch f.failed.store(true, .release);
+    }
+
+    fn go(f: *Flood) !void {
+        const s = try app.any4.bind(app.io, .{ .mode = .dgram });
+        defer s.close(app.io);
+        var bytes: [100]u8 = @splat(0x5a);
+        bytes[0] = 0x40;
+        var i: u8 = 0;
+        while (!f.over.load(.acquire)) : (i +%= 1) {
+            bytes[1] = i % 4 ^ f.mask;
+            // A full buffer on the way is no matter.
+            s.send(app.io, &f.to, &bytes) catch continue;
+            _ = f.sent.fetchAdd(1, .release);
+        }
+    }
+};
+
+test "hand-over: a flood from outside through the workers' rings, and afterwards nothing is missing" {
+    try app.needSteering();
+    const n = try app.size("QUICIO_FLOOD", 100_000);
+    var p: Pair = .{};
+    // By addresses, so that each worker gets packets for every other one.
+    try p.init(.{ .servers = 4, .clients = Pair.most, .steering = .off });
+    defer p.deinit();
+    try p.start();
+    var flood: Flood = .{ .to = p.server.address(), .mask = p.server.workers[0].cfg.cid_mask };
+    {
+        var threads: [12]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Flood.run, .{&flood});
+        defer for (threads) |t| t.join();
+        defer flood.over.store(true, .release);
+        const Enough = struct { p: *const Pair, n: u64 };
+        try p.wait(Enough{ .p = &p, .n = n }, struct {
+            fn f(x: Enough) bool {
+                return x.p.sum("handed_in") >= x.n;
+            }
+        }.f);
+    }
+    try testing.expect(!flood.failed.load(.acquire));
+    // From here on nothing arrives without a slab.
+    try missteer(&p.server);
+    var jobs: [16]Job = undefined;
+    make(&jobs, &p, 100_000);
+    try p.run(&jobs);
+    p.server.stop(.{});
+    try p.wait(&p.server, struct {
+        fn f(g: *Group) bool {
+            for (g.workers) |*w| if (@atomicLoad(@TypeOf(w.phase), &w.phase, .acquire) != .left) return false;
+            return true;
+        }
+    }.f);
+    for (p.server.workers) |*w| {
+        const h = &w.handover.?;
+        // What came after the last turn.
+        while (h.front()) |_| h.done();
+        try testing.expectEqual(@as(u32, 256), try handover_test.countFree(h));
+    }
+}
+
 test "without steering: all arrives" {
     var p: Pair = .{};
     try p.init(.{ .servers = 3, .clients = 8, .steering = .off });
@@ -197,6 +267,100 @@ test "one group, both roles: a server that connects from its shared port" {
     }
     try app.until(&.{ &servers, &both }, @as([]Job, &jobs), app.allOver);
     for (&jobs) |*j| try testing.expectEqual(j.octets, j.back);
+}
+
+fn mapped(a: quic.Address) quic.Address {
+    return .{ .ip6 = .fromAny(a) };
+}
+
+test "a dual-stack socket: IPv4 peers on both ways, each under its mapped address" {
+    var a: [2]Peer = undefined;
+    for (&a) |*x| try x.init();
+    var b: [1]Peer = undefined;
+    try b[0].init();
+    var dual: Group = undefined;
+    try app.make(&dual, testing.allocator, &a, .{ .address = .{ .ip6 = .unspecified(0) }, .ip6_only = false, .endpoint = app.endpoint(true) });
+    defer dual.deinit();
+    var old: Group = undefined;
+    try app.make(&old, testing.allocator, &b, .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    defer old.deinit();
+    try dual.start();
+    try old.start();
+    const port = dual.address().getPort();
+    var out: Job = .{ .remote = old.address(), .octets = 5000 };
+    var said: Job = .{ .remote = mapped(old.address()), .octets = 5000 };
+    var in: Job = .{ .remote = .{ .ip4 = .loopback(port) }, .octets = 5000 };
+    var six: Job = .{ .remote = .{ .ip6 = .loopback(port) }, .octets = 5000 };
+    for ([_]*Job{ &in, &out, &said, &six }, 0..) |j, i| {
+        try testing.expect((if (j == &in) &old else &dual).post(if (j == &said) 1 else 0, &j.task));
+        try app.until(&.{ &dual, &old }, @as([]Job, j[0..1]), app.allOver);
+        try testing.expectEqual(j.octets, j.back);
+        if (i != 0) continue;
+        // The only one so far: what the server's App was shown.
+        try testing.expectEqual(1, a[0].opened.load(.acquire) + a[1].opened.load(.acquire));
+        const at = if (a[0].opened.load(.acquire) == 1) a[0].shown.? else a[1].shown.?;
+        try testing.expect(at.eql(&mapped(old.address())));
+    }
+    try testing.expect(out.shown.?.eql(&mapped(old.address())) and said.shown.?.eql(&out.shown.?));
+    try testing.expect(in.shown.?.eql(&in.remote) and six.shown.?.eql(&six.remote));
+}
+
+test "connect: a peer whose family the socket never reaches is an error at once" {
+    const any: quic.Address = .{ .ip6 = .unspecified(0) };
+    const four: quic.Address = .{ .ip4 = .loopback(9) };
+    const both = [_]quic.Address{ four, mapped(four) };
+    const cases = [_]struct { from: quic.Address, only: ?bool, no: []const quic.Address, yes: []const quic.Address }{
+        .{ .from = app.any4, .only = null, .no = &.{ .{ .ip6 = .loopback(9) }, mapped(four) }, .yes = &.{four} },
+        .{ .from = .{ .ip4 = .unspecified(0) }, .only = null, .no = &.{.{ .ip6 = .loopback(9) }}, .yes = &.{four} },
+        .{ .from = app.any6, .only = false, .no = &both, .yes = &.{.{ .ip6 = .loopback(9) }} },
+        .{ .from = any, .only = true, .no = &both, .yes = &.{.{ .ip6 = .loopback(9) }} },
+        .{ .from = any, .only = false, .no = &.{}, .yes = &(both ++ [_]quic.Address{.{ .ip6 = .loopback(9) }}) },
+        .{ .from = mapped(app.any4), .only = false, .no = &.{.{ .ip6 = .loopback(9) }}, .yes = &both },
+    };
+    for (cases) |c| {
+        var apps: [1]Peer = undefined;
+        try apps[0].init();
+        var g: Group = undefined;
+        try app.make(&g, testing.allocator, &apps, .{ .address = c.from, .ip6_only = c.only, .endpoint = app.endpoint(false) });
+        defer g.deinit();
+        try g.start();
+        for (c.no) |remote| {
+            var j = [_]Job{.{ .remote = remote, .octets = 1 }};
+            try testing.expect(g.post(0, &j[0].task));
+            try app.until(&.{&g}, @as([]Job, &j), app.allOver);
+            try testing.expectEqual(error.AddressFamilyUnsupported, j[0].err.?);
+        }
+        var jobs: [3]Job = undefined;
+        for (jobs[0..c.yes.len], c.yes) |*j, remote| {
+            j.* = .{ .remote = remote, .octets = 1 };
+            try testing.expect(g.post(0, &j.task));
+        }
+        const Begun = struct { a: *const Peer, n: usize };
+        const begun = app.until(&.{&g}, Begun{ .a = &apps[0], .n = c.yes.len }, struct {
+            fn f(x: Begun) bool {
+                return x.a.opened.load(.acquire) == x.n;
+            }
+        }.f);
+        // Nobody is there: the end of the group ends them.
+        g.stop(.{});
+        try app.until(&.{&g}, @as([]Job, jobs[0..c.yes.len]), app.allOver);
+        try begun;
+        for (jobs[0..c.yes.len]) |*j| try testing.expectEqual(@as(?Group.Worker.ConnectError, null), j.err);
+    }
+}
+
+test "a second group on a port that is taken hears of it" {
+    var apps: [4]Peer = undefined;
+    for (&apps) |*x| try x.init();
+    var a: Group = undefined;
+    try app.make(&a, testing.allocator, apps[0..2], .{ .address = app.any4, .endpoint = app.endpoint(true) });
+    const o: root.Options = .{ .address = a.address(), .endpoint = app.endpoint(true) };
+    var b: Group = undefined;
+    for ([_]usize{ 1, 2 }) |n| try testing.expectError(error.AddressInUse, b.init(testing.allocator, app.io, apps[2..][0..n], o));
+    a.deinit();
+    // Free again: nothing of the first try is left.
+    try b.init(testing.allocator, app.io, apps[2..4], o);
+    b.deinit();
 }
 
 test "ports of their own: each worker has one, nothing is steered, and a fixed port is refused" {
