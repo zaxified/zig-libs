@@ -503,7 +503,7 @@ fn openWithinRootAs(root: Dir, io: Io, rel: []const u8, opts: Options, want_dir:
                 // no-follow stat (cheap, and only on this already-slow error
                 // path) so both shapes answer the same way.
                 if (!follow and e != error.NameTooLong and isSymlinkComponent(parent, io, seg)) return error.Forbidden;
-                return mapOpenError(e);
+                return mapOpenError(io, e);
             };
             if (parent_owned) parent.close(io);
             parent = next;
@@ -529,16 +529,17 @@ fn openWithinRootAs(root: Dir, io: Io, rel: []const u8, opts: Options, want_dir:
                 // Reached without opening the leaf as a file (`want_dir`):
                 // a symlinked leaf answers 403 here too, as it does there.
                 if (want_dir and !follow and de != error.NameTooLong and isSymlinkComponent(parent, io, leaf)) return error.Forbidden;
-                return mapOpenError(de);
+                return mapOpenError(io, de);
             };
             defer d.close(io);
             return openIndex(d, root, io, opts);
         },
-        else => return mapOpenError(e),
+        else => return mapOpenError(io, e),
     };
 
     var f = file;
-    const st = f.stat(io) catch {
+    const st = f.stat(io) catch |e| {
+        keepCancel(io, e);
         f.close(io);
         return error.IoError;
     };
@@ -565,9 +566,10 @@ fn openIndex(dir: Dir, root: Dir, io: Io, opts: Options) ResolveError!Opened {
     if (opts.index.len == 0) return error.IsDir;
     var f = openServable(dir, io, opts.index, opts.follow_symlinks) catch |e| switch (e) {
         error.FileNotFound, error.IsDir => return error.IsDir,
-        else => return mapOpenError(e),
+        else => return mapOpenError(io, e),
     };
-    const st = f.stat(io) catch {
+    const st = f.stat(io) catch |e| {
+        keepCancel(io, e);
         f.close(io);
         return error.IoError;
     };
@@ -598,8 +600,14 @@ fn verifyContained(root: Dir, io: Io, f: *File) error{Escaped}!void {
     var root_buf: [Dir.max_path_bytes]u8 = undefined;
     var file_buf: [Dir.max_path_bytes]u8 = undefined;
     const root_fd: File = .{ .handle = root.handle, .flags = .{ .nonblocking = false } };
-    const root_n = root_fd.realPath(io, &root_buf) catch return error.Escaped;
-    const file_n = f.realPath(io, &file_buf) catch return error.Escaped;
+    const root_n = root_fd.realPath(io, &root_buf) catch |e| {
+        keepCancel(io, e);
+        return error.Escaped;
+    };
+    const file_n = f.realPath(io, &file_buf) catch |e| {
+        keepCancel(io, e);
+        return error.Escaped;
+    };
     const root_path = root_buf[0..root_n];
     const file_path = file_buf[0..file_n];
     if (!mem.startsWith(u8, file_path, root_path)) return error.Escaped;
@@ -615,8 +623,14 @@ fn verifyContained(root: Dir, io: Io, f: *File) error{Escaped}!void {
 fn verifyContainedDir(root: Dir, io: Io, d: Dir) error{Escaped}!void {
     var root_buf: [Dir.max_path_bytes]u8 = undefined;
     var dir_buf: [Dir.max_path_bytes]u8 = undefined;
-    const root_n = root.realPath(io, &root_buf) catch return error.Escaped;
-    const dir_n = d.realPath(io, &dir_buf) catch return error.Escaped;
+    const root_n = root.realPath(io, &root_buf) catch |e| {
+        keepCancel(io, e);
+        return error.Escaped;
+    };
+    const dir_n = d.realPath(io, &dir_buf) catch |e| {
+        keepCancel(io, e);
+        return error.Escaped;
+    };
     const root_path = root_buf[0..root_n];
     const dir_path = dir_buf[0..dir_n];
     if (!mem.startsWith(u8, dir_path, root_path)) return error.Escaped;
@@ -636,8 +650,17 @@ fn verifyContainedDir(root: Dir, io: Io, d: Dir) error{Escaped}!void {
 /// programmer bug -- a Debug build PANICS on `/dir/<256 bytes>/x` (Go's
 /// net/http oracle; Release maps it to `Unexpected`).
 fn isSymlinkComponent(parent: Dir, io: Io, seg: []const u8) bool {
-    const st = parent.statFile(io, seg, .{ .follow_symlinks = false }) catch return false;
+    const st = parent.statFile(io, seg, .{ .follow_symlinks = false }) catch |e| {
+        keepCancel(io, e);
+        return false;
+    };
     return st.kind == .sym_link;
+}
+
+/// Leave a cancel request pending when `e` is the one that reported it. None
+/// of this module's error sets can say `error.Canceled`.
+fn keepCancel(io: Io, e: anyerror) void {
+    if (e == error.Canceled) io.recancel();
 }
 
 /// `openFile` of a name to serve, refusing a FIFO, device or socket BEFORE
@@ -663,6 +686,7 @@ fn openServable(dir: Dir, io: Io, name: []const u8, follow: bool) Io.File.OpenEr
     } else |e| switch (e) {
         error.FileNotFound => return error.FileNotFound,
         error.NotDir => return error.NotDir,
+        error.Canceled => return error.Canceled,
         else => {},
     };
     return dir.openFile(io, name, .{
@@ -672,7 +696,8 @@ fn openServable(dir: Dir, io: Io, name: []const u8, follow: bool) Io.File.OpenEr
     });
 }
 
-fn mapOpenError(e: anyerror) error{ NotFound, Forbidden, IoError } {
+fn mapOpenError(io: Io, e: anyerror) error{ NotFound, Forbidden, IoError } {
+    keepCancel(io, e);
     return switch (e) {
         error.FileNotFound, error.NotDir => error.NotFound,
         // A1 F13 (round-2 Q5): a single path segment over `NAME_MAX` fell
@@ -1084,7 +1109,10 @@ pub const Handler = struct {
         var it = dh.dir.iterate();
         // The first read before anything is written: a failing directory is
         // a 500, not an empty listing that looks like a real one.
-        const first = it.next(h.io) catch return failUnsafeResponse(rw);
+        const first = it.next(h.io) catch |e| {
+            keepCancel(h.io, e);
+            return failUnsafeResponse(rw);
+        };
         const w = rw.writer();
         try w.writeAll("<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<title>Index</title>\n<ul>\n");
         try writeListingEntries(w, h.io, dh.dir, &it, first, h.options.serve_dotfiles, h.options.max_listing_entries);
@@ -1118,7 +1146,8 @@ pub const Handler = struct {
                 if (is_dir) try w.writeAll("/");
                 try w.writeAll("</a></li>\n");
             }
-            pending = it.next(io) catch {
+            pending = it.next(io) catch |e| {
+                keepCancel(io, e);
                 try w.writeAll("<li>[listing incomplete]</li>\n");
                 break;
             };
@@ -1202,7 +1231,7 @@ pub const Handler = struct {
                     .access_sub_paths = true,
                 }) catch |e| {
                     if (!follow and e != error.NameTooLong and isSymlinkComponent(parent, h.io, seg)) return error.Forbidden;
-                    return mapOpenError(e);
+                    return mapOpenError(h.io, e);
                 };
                 if (parent_owned) parent.close(h.io);
                 parent = next;
@@ -1230,7 +1259,7 @@ pub const Handler = struct {
                     // As in `openWithinRootAs`: under `want_dir` a symlinked
                     // leaf still answers 403.
                     if (want_dir and !follow and de != error.NameTooLong and isSymlinkComponent(parent, h.io, leaf)) return error.Forbidden;
-                    return mapOpenError(de);
+                    return mapOpenError(h.io, de);
                 };
                 // A1 F11 measurement. Test builds only: `Handler` is
                 // `shared_read`, so a plain global increment on the serve path
@@ -1244,7 +1273,7 @@ pub const Handler = struct {
                 }
                 return openIndexOrListing(d, h.root, h.io, h.options, true);
             },
-            else => return mapOpenError(e),
+            else => return mapOpenError(h.io, e),
         };
 
         var f = file;
@@ -1420,7 +1449,10 @@ fn streamRangeCounted(io: Io, file: File, rw: *http.Server.ResponseWriter, start
     var remaining = length;
     while (remaining != 0) {
         const want: usize = @intCast(@min(remaining, buf.len));
-        const n = file.readPositionalAll(io, buf[0..want], off) catch return error.WriteFailed;
+        const n = file.readPositionalAll(io, buf[0..want], off) catch |e| {
+            keepCancel(io, e);
+            return error.WriteFailed;
+        };
         if (n == 0) break; // file truncated under us; stop (framing then fails)
         try w.writeAll(buf[0..n]);
         off += n;
@@ -1609,7 +1641,8 @@ pub const Snapshot = struct {
 
     /// Walk `root` and open every regular file under it. `root` must be
     /// opened with `.iterate = true`; the caller keeps it, and the snapshot
-    /// never touches it again once this returns.
+    /// never touches it again once this returns. A cancel of the calling task
+    /// is `error.IoError` with the request left pending (the same for `Live`).
     pub fn open(gpa: std.mem.Allocator, io: Io, root: Dir, opts: SnapshotOptions) SnapshotError!Snapshot {
         return build(gpa, io, root, opts, null);
     }
@@ -1623,6 +1656,12 @@ pub const Snapshot = struct {
         errdefer s.abandon(io, prev);
         try s.paths.put(gpa, "", .{ .dir = null });
         try s.walk(io, root, root, "", 0, prev);
+        // A cancel kept pending by a step that could only skip its entry:
+        // the tree is not complete, so there is no snapshot.
+        io.checkCancel() catch {
+            io.recancel();
+            return error.IoError;
+        };
 
         // Directories find their index, files their variants.
         const index = opts.serve.index;
@@ -1721,13 +1760,19 @@ pub const Snapshot = struct {
     /// which the walk skips -- fails closed.
     fn realKind(io: Io, dir: Dir, name: []const u8, kind: File.Kind) File.Kind {
         if (kind != .unknown) return kind;
-        const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return .unknown;
+        const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |e| {
+            keepCancel(io, e);
+            return .unknown;
+        };
         return st.kind;
     }
 
     fn walk(s: *Snapshot, io: Io, root: Dir, dir: Dir, prefix: []const u8, depth: usize, prev: ?*Snapshot) SnapshotError!void {
         var it = dir.iterate();
-        while (it.next(io) catch return error.IoError) |entry| {
+        while (it.next(io) catch |e| {
+            keepCancel(io, e);
+            return error.IoError;
+        }) |entry| {
             s.entries += 1;
             if (s.options.max_entries != 0 and s.entries > s.options.max_entries) return error.TooManyFiles;
             if (!s.options.serve.serve_dotfiles and entry.name.len != 0 and entry.name[0] == '.') continue;
@@ -1747,7 +1792,7 @@ pub const Snapshot = struct {
                                     p.owned.items[pid] = false;
                                     continue;
                                 }
-                            } else |_| {}
+                            } else |e| keepCancel(io, e);
                         },
                         .dir => {},
                     };
@@ -1758,7 +1803,8 @@ pub const Snapshot = struct {
                         error.IoError => return error.IoError,
                     };
                     var tag: [tag_len]u8 = @splat(0);
-                    if (s.options.fingerprint and opened.stat.size <= s.options.max_fingerprint_bytes) contentTag(io, opened.file, opened.stat.size, &tag) catch {
+                    if (s.options.fingerprint and opened.stat.size <= s.options.max_fingerprint_bytes) contentTag(io, opened.file, opened.stat.size, &tag) catch |e| {
+                        keepCancel(io, e);
                         opened.close(io);
                         return error.IoError;
                     };
@@ -1774,7 +1820,10 @@ pub const Snapshot = struct {
                     s.dirs += 1;
                     var sub = dir.openDir(io, entry.name, .{ .follow_symlinks = false, .iterate = true }) catch |e| switch (e) {
                         error.FileNotFound, error.NotDir, error.SymLinkLoop => continue, // changed under the walk
-                        else => return error.IoError,
+                        else => {
+                            keepCancel(io, e);
+                            return error.IoError;
+                        },
                     };
                     defer sub.close(io);
                     const rel = try s.join(prefix, entry.name);
@@ -6500,4 +6549,44 @@ test "a segment over NAME_MAX is not found, as a directory component, as a direc
     var buf: [4096]u8 = undefined;
     try testing.expectEqual(@as(u16, 404), statusOf(sendReq(&h, "GET", "/" ++ long ++ "/", "", &buf)));
     try testing.expectEqual(@as(u16, 404), statusOf(sendReq(&h, "GET", "/d/" ++ long ++ "/x", "", &buf)));
+}
+
+const CanceledCalls = struct {
+    fn snapshot(io: Io, root: Dir) !void {
+        try testing.expectError(error.IoError, Snapshot.open(testing.allocator, io, root, .{}));
+    }
+    fn rescan(io: Io, root: Dir, prev: *Snapshot) !void {
+        try testing.expectError(error.IoError, Snapshot.build(testing.allocator, io, root, .{}, prev));
+    }
+    fn request(io: Io, root: Dir) !void {
+        var h = Handler.init(io, root, .{});
+        var out: [1024]u8 = undefined;
+        _ = get(&h, "/hello.txt", &out);
+    }
+};
+
+test "a cancel that stops a walk fails the snapshot and stays pending" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const Stat = @import("testkit").cancel.At("dirStatFile");
+    const Read = @import("testkit").cancel.At("dirRead");
+    const OpenDir = @import("testkit").cancel.At("dirOpenDir");
+    const Open = @import("testkit").cancel.At("dirOpenFile");
+    const Content = @import("testkit").cancel.At("fileReadPositional");
+    try Stat.arrivesAt(0, false, CanceledCalls.snapshot, .{ Stat.io(), f.root });
+    try Read.arrivesAt(0, false, CanceledCalls.snapshot, .{ Read.io(), f.root });
+    try OpenDir.arrivesAt(0, false, CanceledCalls.snapshot, .{ OpenDir.io(), f.root });
+    try Open.arrivesAt(0, false, CanceledCalls.snapshot, .{ Open.io(), f.root });
+    try Content.arrivesAt(0, false, CanceledCalls.snapshot, .{ Content.io(), f.root });
+
+    var prev = try Snapshot.open(testing.allocator, testing.io, f.root, .{});
+    defer prev.deinit(testing.io);
+    try Stat.arrivesAt(0, false, CanceledCalls.rescan, .{ Stat.io(), f.root, &prev });
+}
+
+test "a cancel that stops a request's file read stays pending" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const Read = @import("testkit").cancel.At("fileReadPositional");
+    try Read.arrivesAt(0, false, CanceledCalls.request, .{ Read.io(), f.root });
 }
