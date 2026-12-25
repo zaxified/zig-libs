@@ -681,6 +681,9 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
+- **Client: interim responses to `http.Client.RequestOptions.interim`** (2026-12-25). Over TCP the hook has them; over HTTP/3
+  they are read past (`client_pool` counts them), because the exchange keeps the final head only. It needs a short list
+  there, which the waiting caller empties before the head. Size: S.
 - **Client: moving to another network** by its own will (migration): the connection survives a new port, not a new
   interface.
 - **Client: speed.** Not measured. A chain of certificates is checked on the worker, and again when a ticket is used: its

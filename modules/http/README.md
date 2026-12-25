@@ -507,7 +507,8 @@ On such a route the handler is dispatched when the HEADERS arrive and
 `req.reader()` yields DATA as it lands (blocking only when nothing has
 arrived, ending only at END_STREAM). Both checks stay: over `max_body_bytes`
 the read fails and the answer is 413, and a `content-length` mismatch resets
-the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. `req.trailer()` /
+the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. A stream that is reset, or a connection
+that ends, fails the read too, behind the octets that had arrived: a cut body never looks whole. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
 HEADERS frame is materialized into it once the body ends.
 
@@ -528,10 +529,11 @@ HEADERS frame is materialized into it once the body ends.
   so a peer sending 1-octet DATA frames gets O(bytes / 32 KiB) updates back,
   not two per frame. Below that the peer still has over half a window to
   send into.
-- **`Options.tls` with an `h2_dispatcher`: keep `write_timeout_ms` on.** While a write of such a connection waits for the
-  client, nothing is read from it. A client on one blocking thread that writes before it reads, with an HTTP/2 window
-  larger than the socket buffers, stops both sides; it is dropped after that time, and never without it. A client that
-  reads whatever its writes do (browsers, `http.Client`) is not affected.
+- **With an `h2_dispatcher` a write that waits for the client does not stop the reading**, over TLS too: a client on one
+  blocking thread that writes before it reads gets through. What the server owes such a client is bounded; one that asks on
+  and on and reads nothing is not read any more. Keep `write_timeout_ms` on: it is what ends such a connection. A tunnel
+  over HTTP/1.1 (`Server.Upgraded`) with `Options.tls`, read by one thread and written by another, is safe, but its reads
+  do wait for a write that waits.
 - **Concurrent handlers on OS threads (`h2_dispatcher` without `io`) park
   while they wait** for credit or for request body, and give up after
   `Dispatcher.stall_timeout_ms` (60 s, nginx's `send_timeout` /
@@ -596,7 +598,13 @@ HEADERS frame is materialized into it once the body ends.
   response, none after the final head (`error.HeadersSent`), no 101 (that is
   `upgrade`) and no `Content-Length`, `Transfer-Encoding` or connection field.
   It writes to the client, so it may block as `flush` does. `ProxyHandler`
-  does not pass on the interim responses of a backend.
+  passes the interim responses of a backend on, but a 100.
+- **Priorities over HTTP/2 (RFC 9218):** with `Options.h2_priorities` the server
+  reads the `priority` field of a request and PRIORITY_UPDATE frames, starts the most
+  urgent request first and, with an `h2_dispatcher`, sends its DATA first; equal
+  incremental responses take turns. Off by default: an urgent response without
+  an end holds the others up for as long as it lives. Not behind a proxy that puts several clients on one
+  connection. HTTP/3 orders its responses by the same rules, always.
 - **More of Go's `net/http`, held to Go by the oracle:** `http.serveContent(req,
   rw, bytes, .{ .etag, .last_modified, .content_type })` (Go `ServeContent` for
   an in-memory representation: preconditions → 412/304, `If-Range`, one range →
@@ -668,8 +676,10 @@ streams request and response bodies without full buffering, and maps a
 dead backend → **502**, a timeout → **504**, no selectable backend → **503**,
 a target with a `.` or `..` segment written with `%2e` → **400**. An `Upgrade`
 the backend accepts passes through, and so does a WebSocket that came over
-HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): the
-backend sees the HTTP/1.1 upgrade. Not to an `.h2c`/`.h2` backend.
+HTTP/2 or HTTP/3 (the front server's `h2_websocket` / `websocket` option): an
+HTTP/1.1 backend sees the upgrade, an `.h2c`/`.h2` one an extended CONNECT, if it
+offers it (else **502**). The interim responses of a backend (103 Early Hints) go
+on, and `OPTIONS *` reaches it as `*`.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
@@ -980,7 +990,9 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   `RequestOptions.upgrade` asks for a WebSocket over whichever version the
   server takes it on, and `Response.upgraded()` is the tunnel over each
   (`websocket.connect` does both and checks the handshake).
-- 1xx interim responses are skipped (101 returned as-is); HEAD/204/304
+- 1xx interim responses are read past (101 returned as-is), or handed to
+  `RequestOptions.interim` one by one before the final head; more than 8 are
+  `error.MalformedResponse`. `RequestOptions.whole_server` sends `OPTIONS *`. HEAD/204/304
   responses get an empty body reader; an HTTP/1.1 chunked trailer section
   is captured behind the head: `Response.trailer(name)` answers on h1 as on
   h2, and `trailersTruncated()` says when lines past `max_head_bytes` were

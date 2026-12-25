@@ -591,17 +591,13 @@ pub fn Session(comptime T: type) type {
         /// incremental ones in turn (RFC 9218 section 10).
         fn pick(s: *const Self) ?usize {
             var best: ?usize = null;
-            var key: [3]u64 = undefined;
+            var first: priority.Rank = undefined;
             for (s.streams.items, 0..) |st, i| {
                 if (!st.queued) continue;
-                const k = [3]u64{
-                    st.priority.urgency,
-                    @intFromBool(st.priority.incremental),
-                    if (st.priority.incremental) st.turn else @backingInt(st.id),
-                };
-                if (best == null or std.mem.order(u64, &k, &key) == .lt) {
+                const rank: priority.Rank = .{ .priority = st.priority, .turn = if (st.priority.incremental) st.turn else @backingInt(st.id) };
+                if (best == null or rank.before(first)) {
                     best = i;
-                    key = k;
+                    first = rank;
                 }
             }
             return best;

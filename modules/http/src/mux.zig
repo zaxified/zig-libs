@@ -16,6 +16,7 @@ const h1 = @import("h1.zig");
 const hpack = @import("hpack.zig");
 const gzip = @import("gzip.zig");
 const zeroize = @import("zeroize.zig");
+const priority = @import("priority.zig");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -269,25 +270,30 @@ pub const Gate = struct {
     /// module's idiom (`h2_upstream.lockBlocking`, `Client.lockSpin`). No
     /// new synchronisation primitive is invented here.
     ///
-    /// **Held across a socket write** (`flushWire`, and the direct DATA
-    /// write in `sendDataFrames`, which spills `wire` first), on purpose: staging a
-    /// frame and putting it on the wire in one section is what keeps the
-    /// HPACK dynamic table in step with the bytes the peer actually sees
-    /// (invariant 1), and it makes `wire` FIFO for every producer
-    /// (invariant 2). A write that blocks on TCP backpressure therefore
-    /// stalls the connection — which it would anyway, since every reply we
-    /// could compute meanwhile would still be unsendable.
+    /// Frames are staged under it: encoding a field section and appending it to
+    /// `wire` in one section keeps the HPACK dynamic table in step with the
+    /// bytes the peer sees (invariant 1), and makes `wire` FIFO for every
+    /// producer (invariant 2).
     ///
     /// **Deliberately outside the lock:** the handler body (the entire
     /// point), `in.peekGreedy` in `pump` (so a running handler never blocks
-    /// the reading side), and `Writer.writeAll` out of `StreamBody`
-    /// (it re-enters `Framer`, which locks for itself).
+    /// the reading side), `Writer.writeAll` out of `StreamBody`
+    /// (it re-enters `Framer`, which locks for itself), and the socket write
+    /// (`leave`): a peer that takes nothing for a while stops whoever writes,
+    /// never the task that reads what the peer sends meanwhile.
     mu: std.atomic.Mutex = .unlocked,
     /// `opts.dispatcher != null`, hoisted: when false every `lock`/`unlock`
     /// is a no-op and the sequential path is exactly what it always was.
     threaded: bool = false,
     /// Handlers dispatched and not yet retired on THIS connection.
     inflight: u32 = 0,
+    /// Called by `unlock` in place of `release`, with the lock held: sends what
+    /// the section staged and lets go of the lock. For a session whose
+    /// handlers write the transport themselves (HTTP/2). Null: nothing to do.
+    leave: ?*const fn (g: *Gate) void = null,
+    /// Tasks inside `leave` with the lock let go. The session has to outlive
+    /// them as it does the handlers (`waitIdle`).
+    leaving: u32 = 0,
     /// A worker returned `.close`: stop dispatching and end the connection
     /// once the last handler is off it.
     closing: bool = false,
@@ -328,16 +334,22 @@ pub const Gate = struct {
     /// Requests with `Job.tunnel` in `jobs`. Changed by whoever changes `jobs`,
     /// under the lock.
     tunnels: u32 = 0,
+    /// The peer said which responses it wants first (RFC 9218): they are started
+    /// and their DATA is sent in the order of `Job.rank`. False costs nothing.
+    ordered: bool = false,
+    /// Handlers that wait for a response of a better rank.
+    yielding: u32 = 0,
+    /// Turns of incremental responses, counted.
+    turns: u64 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
         return .{ .threaded = true, .io = d.io, .stall_ms = d.stall_timeout_ms };
     }
 
-    /// Take `mu` (no-op on the sequential path). Yield-spin: this lock is
-    /// held across blocking writes, so a plain `spinLoopHint` spin could
-    /// starve the holder on a busy core — same reasoning, same shape as
-    /// `h2_upstream.lockBlocking`. With `Dispatcher.io` a contended lock
+    /// Take `mu` (no-op on the sequential path). Yield-spin: a plain
+    /// `spinLoopHint` spin could starve the holder on a busy core — same shape
+    /// as `h2_upstream.lockBlocking`. With `Dispatcher.io` a contended lock
     /// parks instead (`io_mu`), which is what fibers of one thread need.
     pub fn lock(g: *Gate) void {
         if (!g.threaded) return;
@@ -346,6 +358,13 @@ pub const Gate = struct {
     }
 
     pub fn unlock(g: *Gate) void {
+        if (!g.threaded) return;
+        if (g.leave) |leave| return leave(g);
+        g.release();
+    }
+
+    /// Let go of the lock and do nothing else.
+    pub fn release(g: *Gate) void {
         if (!g.threaded) return;
         if (g.io) |io| return g.io_mu.unlock(io);
         g.mu.unlock();
@@ -435,11 +454,11 @@ pub const Gate = struct {
         }
         g.lock();
         g.parked += 1;
-        g.unlock();
+        g.release();
         defer {
             g.lock();
             g.parked -= 1;
-            g.unlock();
+            g.release();
         }
         // Returns at once when `progress` already moved past `seen`; a
         // spurious or timed-out wake just sends the caller round its loop,
@@ -449,19 +468,19 @@ pub const Gate = struct {
         if (g.gone.load(.acquire)) return error.Closed;
     }
 
-    /// Wait until no handler runs. **Caller holds the lock**; it is released
+    /// Wait until no handler runs or sends. **Caller holds the lock**; it is released
     /// while waiting. Parks like `wait` (a retiring handler announces),
     /// uncancelable: the session must not be freed under a handler still
     /// running on it.
     pub fn waitIdle(g: *Gate) void {
         if (g.io) |io| {
-            while (g.inflight != 0) g.moved.waitUncancelable(io, &g.io_mu);
+            while (g.inflight + g.leaving != 0) g.moved.waitUncancelable(io, &g.io_mu);
             return;
         }
         g.parked += 1;
-        while (g.inflight != 0) {
+        while (g.inflight + g.leaving != 0) {
             const seen = g.ticket();
-            g.unlock();
+            g.release();
             futexIo().futexWaitUncancelable(u32, &g.progress.raw, seen);
             g.lock();
         }
@@ -527,6 +546,15 @@ pub const Job = struct {
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
     remaining: ?u64 = null,
+    /// Its place in the order, when `Gate.ordered`. The session's to set.
+    priority: priority.Priority = .{},
+    turn: u64 = 0,
+    /// Its handler is in a write and has octets left for the stream.
+    wants: bool = false,
+
+    pub fn rank(job: *const Job) priority.Rank {
+        return .{ .priority = job.priority, .turn = job.turn };
+    }
 
     /// Mark the stream dead under its handler and tell a watching one.
     /// **Caller holds the session lock.**
@@ -577,7 +605,7 @@ pub const Job = struct {
         }
         if (job.read_pos < reclaim_min_bytes or job.read_pos * 2 < len) return;
         const rest = len - job.read_pos;
-        std.mem.copyForwards(u8, job.body.items[0..rest], job.body.items[job.read_pos..len]);
+        @memmove(job.body.items[0..rest], job.body.items[job.read_pos..len]);
         zeroize.zeroize(job.body.items[rest..len]);
         job.body.shrinkRetainingCapacity(rest);
         job.read_pos = 0;
@@ -1063,9 +1091,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///     run, or from what may be read without the gate;
 ///   * may copy a bounded number of octets and write what it has. It must not
 ///     wait for the peer's credit, wait on the gate, or call a handler or a
-///     hook. (HTTP/2 writes its socket with the gate held, because the order of
-///     HPACK blocks must be the order on the wire. A protocol with no such
-///     order needs no write here.);
+///     hook. A session that writes its transport from the tasks of handlers does
+///     it in `Gate.leave`, when the code here lets the gate go (HTTP/2);
 ///   * must not call back into this code, except `removeJob` from `refuse`.
 ///
 /// `Options.on_error`, `on_conn_state` and the handler run without the gate.
@@ -1081,7 +1108,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// has to be woken by the session itself, in the functions that stage them:
 /// `sendFields`, `sendData`, `sendEnd`, `sendAnswer`, `abort`, `stopReading`,
 /// `credit`, `released` and `refuse` are all called on the task of a handler.
-/// HTTP/2 writes its socket there and needs no wake.
+/// HTTP/2 writes its socket as such a task leaves the gate and needs no wake.
 ///
 /// ## The end of a connection
 ///
@@ -1191,8 +1218,8 @@ pub fn Mux(comptime Session: type) type {
             return s.gate.wait(seen, stall);
         }
 
-        /// The connection task leaves: no handler may still hold a `*Job`, the
-        /// `wire` or the socket writer when `deinit` frees them. `gone` first, so
+        /// The connection task leaves: no handler may still hold a `*Job` or the
+        /// socket writer, or be sending, when `deinit` frees them. `gone` first, so
         /// that one parked in `Gate.wait` stops waiting for a task that has left.
         pub fn drain(s: *Session) void {
             s.gate.gone.store(true, .release);
@@ -1289,14 +1316,21 @@ pub fn Mux(comptime Session: type) type {
         /// The request ends here. False: its body is shorter than declared, the
         /// request is malformed (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
         pub fn takeEnd(job: *Job) bool {
+            // Given up: `takeBody` drops what comes for it, so this is not the end
+            // of what its reader has. The job is not judged by it either.
+            if (job.rst) return true;
+            // One that is short gets no end: its reader would take it for whole.
+            if ((job.remaining orelse 0) != 0) return false;
             job.complete = true;
-            return (job.remaining orelse 0) == 0;
+            return true;
         }
 
         /// Body octets of a request arrived. False: they are more than declared,
         /// the request is malformed.
         pub fn takeBody(s: *Session, job: *Job, bytes: []const u8) bool {
             if (job.streaming) {
+                // Given up. What is kept is still read, so nothing may follow a gap.
+                if (job.rst) return true;
                 if (job.remaining) |left| {
                     if (bytes.len > left) return false;
                     job.remaining = left - bytes.len;
@@ -1359,7 +1393,10 @@ pub fn Mux(comptime Session: type) type {
         /// streams are "ready" too — they answer 413 immediately — and a
         /// streaming stream is ready the moment its headers are in, which is the
         /// whole difference between the two surfaces.
+        ///
+        /// With `Gate.ordered` the one of the best rank, among equals the oldest.
         pub fn takeReady(s: *Session) ?StreamId {
+            if (s.gate.ordered) return takeBest(s);
             for (s.jobs.keys()) |id| {
                 const job = s.jobs.getPtr(id).?;
                 if (job.streaming or job.complete or job.over_cap) return id;
@@ -1367,9 +1404,64 @@ pub fn Mux(comptime Session: type) type {
             return null;
         }
 
+        fn takeBest(s: *Session) ?StreamId {
+            var best: ?usize = null;
+            for (s.jobs.values(), 0..) |*job, i| {
+                if (job.dispatched or !(job.streaming or job.complete or job.over_cap)) continue;
+                if (best) |b| if (!job.rank().before(s.jobs.values()[b].rank())) continue;
+                best = i;
+            }
+            return s.jobs.keys()[best orelse return null];
+        }
+
+        /// Whether the DATA of `id` has to wait for that of another stream: one of
+        /// a better rank whose handler has octets for it and that has credit of its
+        /// own. **Caller holds the gate.**
+        ///
+        /// Nobody waits for good. Of the streams with octets and credit the best
+        /// waits for none of them, so it sends, or it waits for what no stream can
+        /// do without either: the connection's window, the transport. Whatever
+        /// takes it out of the way is announced: its end, its reset, a window of
+        /// its own that ran out (`tookTurn`), and what the peer sends.
+        fn yields(s: *const Session, id: StreamId) bool {
+            // A session that orders its own frames never sets `ordered`.
+            if (comptime !@hasDecl(Session, "hasCredit")) return false;
+            if (!s.gate.ordered) return false;
+            const me = s.jobs.getPtr(id) orelse return false;
+            if (me.tunnel) return false;
+            const mine = me.rank();
+            for (s.jobs.keys(), s.jobs.values()) |other, *o| {
+                if (o.wants and !o.rst and o.rank().before(mine) and s.hasCredit(other)) return true;
+            }
+            return false;
+        }
+
+        /// `id` had its turn and got `taken`; `left` octets it had before.
+        /// **Caller holds the gate.**
+        fn tookTurn(s: *Session, id: StreamId, taken: Taken, left: usize) void {
+            const job = s.jobs.getPtr(id) orelse return;
+            // A tunnel is nobody's competitor: it may have octets for hours.
+            job.wants = !job.tunnel and switch (taken) {
+                .some => |n| n < left,
+                .none => true,
+                .gone, .closed => false,
+            };
+            if (taken == .some and job.priority.incremental) {
+                s.gate.turns += 1;
+                job.turn = s.gate.turns;
+            }
+            if (s.gate.yielding != 0) s.gate.announce();
+        }
+
+        fn wantsNoMore(s: *Session, id: StreamId) void {
+            if (s.jobs.getPtr(id)) |job| job.wants = false;
+            if (s.gate.yielding != 0) s.gate.announce();
+        }
+
         /// `takeReady`, skipping streams already handed to a worker — the
         /// threaded path's selector. **Caller holds `mu`.**
         fn takeReadyUndispatched(s: *Session) ?StreamId {
+            if (s.gate.ordered) return takeBest(s);
             for (s.jobs.keys()) |id| {
                 const job = s.jobs.getPtr(id).?;
                 if (job.dispatched) continue;
@@ -1470,9 +1562,9 @@ pub fn Mux(comptime Session: type) type {
                 fireConnState(s, .active);
                 const disp = serveJob(s, id, h.req_index);
                 // Everything that touches `s` outside the lock happens BEFORE
-                // `inflight` drops: the connection task's drain in `run` treats
-                // `inflight == 0` as "the Session may now be destroyed", and it
-                // can only observe that after the `unlock` below.
+                // `inflight` drops, or is counted in `Gate.leaving`: with both at 0
+                // the drain in `run` takes the Session for one that may be
+                // destroyed, and it can only observe that after the `unlock` below.
                 s.gpa.destroy(h);
                 fireConnState(s, .idle);
                 s.gate.lock();
@@ -2463,18 +2555,11 @@ pub fn Mux(comptime Session: type) type {
 
             /// **Invariant 1 — stateful HPACK.** The encoder's dynamic table is
             /// connection-global and every emitted block is an *edit* to it, so the
-            /// encode, the append to `wire` and the flush are ONE critical section.
+            /// encode and the append to `wire` are ONE critical section.
             /// Split them across two threads and each block is still individually
             /// well-formed while referring to a table state the peer never reached:
-            /// silent corruption of somebody else's headers, not a crash. (Splitting
-            /// only the flush out would be safe — `wire` stays FIFO — but is not
-            /// The flush belongs in the same section for a second, independent
-            /// reason (**invariant 2**): `flushWire` is itself a read-then-clear of
-            /// the shared `wire`, so two unlocked flushers can both observe the same
-            /// staged bytes and write them twice. ⚠ Measured: moving *only* the
-            /// flush out of this section did NOT fail the suite in a full run — the
-            /// window is a memcpy wide. Treat that as a known blind spot, not as
-            /// evidence the split is safe.
+            /// silent corruption of somebody else's headers, not a crash. (The
+            /// send is outside it: `Gate.leave`.)
             fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
                 f.s.gate.lock();
                 defer f.s.gate.unlock();
@@ -2503,16 +2588,31 @@ pub fn Mux(comptime Session: type) type {
                 const s = f.s;
                 var off: usize = 0;
                 var stall: Gate.Stall = .{};
+                // Waits for a better stream, not for the peer (`yields`).
+                var later = false;
                 while (off < body.len) {
                     var seen: u32 = undefined;
                     const taken: Taken = blk: {
                         s.gate.lock();
                         defer s.gate.unlock();
                         seen = s.gate.ticket();
+                        if (later) s.gate.yielding -= 1;
+                        later = false;
                         // A job given up ends the wait for room, whatever the
                         // session knows of its stream (`dropJob`, `takeBody`).
                         if (s.jobs.getPtr(f.id)) |job| if (job.rst) break :blk .gone;
-                        break :blk s.sendData(f.id, body[off..], end_stream);
+                        if (yields(s, f.id)) {
+                            s.jobs.getPtr(f.id).?.wants = true;
+                            later = true;
+                            s.gate.yielding += 1;
+                            // The peer is not who holds it up.
+                            stall = .{ .bounded = false };
+                            break :blk .none;
+                        }
+                        if (!stall.bounded) stall = .{};
+                        const taken = s.sendData(f.id, body[off..], end_stream);
+                        if (s.gate.ordered) tookTurn(s, f.id, taken, body.len - off);
+                        break :blk taken;
                     };
                     switch (taken) {
                         .some => |n| {
@@ -2521,6 +2621,7 @@ pub fn Mux(comptime Session: type) type {
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
                         .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                            // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
                             // peer granted none for `stall_timeout_ms`. Part of the
@@ -2529,6 +2630,8 @@ pub fn Mux(comptime Session: type) type {
                             error.Canceled, error.Stalled => {
                                 s.gate.lock();
                                 defer s.gate.unlock();
+                                if (later) s.gate.yielding -= 1;
+                                if (s.gate.ordered) wantsNoMore(s, f.id);
                                 return f.die(s.abort(f.id, .canceled));
                             },
                         },
@@ -2665,6 +2768,9 @@ pub fn Mux(comptime Session: type) type {
                 // Every call returns as soon as it copied something, so one call is
                 // one wait: its clock starts at the first `waitForPeer`.
                 var stall: Gate.Stall = .{ .bounded = b.bounded };
+                // Nobody reads the connection any more. What it brought last may
+                // have arrived together with its end: look once more.
+                var closed = false;
                 while (true) {
                     var n: usize = 0;
                     var seen: u32 = undefined;
@@ -2677,7 +2783,7 @@ pub fn Mux(comptime Session: type) type {
                         defer b.s.gate.unlock();
                         seen = b.s.gate.ticket();
                         const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
-                        if (job.rst or job.cut) break :blk .fail;
+                        if (job.cut) break :blk .fail;
                         const src = limit.sliceConst(job.unread());
                         if (src.len != 0) {
                             n = @min(src.len, b.scratch.len);
@@ -2695,6 +2801,9 @@ pub fn Mux(comptime Session: type) type {
                             b.materializeTrailers();
                             break :blk .eof;
                         }
+                        // The loss is told after what arrived before it, as on
+                        // HTTP/1.1: a cut body ends in an error, never in an end.
+                        if (job.rst or closed) break :blk .fail;
                         break :blk .wait;
                     };
                     switch (step) {
@@ -2707,7 +2816,10 @@ pub fn Mux(comptime Session: type) type {
                         // Canceled and Stalled too: `Reader.Error` cannot carry them.
                         // The job's body is then unread, and `finishJob` resets the
                         // stream.
-                        .wait => waitForPeer(b.s, seen, &stall) catch return error.ReadFailed,
+                        .wait => waitForPeer(b.s, seen, &stall) catch |err| switch (err) {
+                            error.Closed => closed = true,
+                            error.Canceled, error.Stalled => return error.ReadFailed,
+                        },
                         .copied => {
                             // Outside the lock on purpose: this write can re-enter
                             // the connection through `Framer` (see `scratch`), which

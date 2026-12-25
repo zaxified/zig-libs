@@ -342,9 +342,10 @@ pub const Client = struct {
     fn overTcp(c: *Client, tcp: *http.Client, req: *const Request) Error!Response {
         const u = &req.url;
         const v6 = std.mem.findScalar(u8, u.host, ':') != null;
+        const whole_server = std.mem.eql(u8, u.path, "*"); // `http.Client.RequestOptions.whole_server`
         const text = try c.gpa.print("{t}://{s}{s}{s}:{d}{s}{s}{s}", .{
-            u.scheme, if (v6) "[" else "",               u.host,  if (v6) "]" else "", u.port,
-            u.path,   if (u.query.len != 0) "?" else "", u.query,
+            u.scheme,                          if (v6) "[" else "",               u.host,  if (v6) "]" else "", u.port,
+            if (whole_server) "/" else u.path, if (u.query.len != 0) "?" else "", u.query,
         });
         defer c.gpa.free(text);
         const res = try tcp.request(req.method, text, .{
@@ -356,6 +357,8 @@ pub const Client = struct {
             .method_token = req.method_token,
             .body_read_timeout_ms = req.body_read_timeout_ms,
             .upgrade = req.upgrade,
+            .interim = req.interim,
+            .whole_server = whole_server,
         });
         if (u.scheme == .https) {
             var alt: alt_svc.Field = .{};

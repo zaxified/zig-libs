@@ -57,19 +57,26 @@ const F = hpack.Field;
 /// as unread octets leave the peer no more room than that; 246 of `length` and
 /// 160 of `random`, all with a streamed body that is not as long as declared,
 /// reset that request, where the handler ran into a failed read or did not look.
+/// Then, with handlers beside the reading: 530 sessions of `bodies`, `limits`, `random`,
+/// `resets` and `ends` flush once or a few times less, because frames staged in one
+/// section of the lock leave together. Not an octet differs. (`malformed`, whole, was
+/// not up to date.) `threads` does not record its flushes any more.
+/// Then 30 sessions of `length` and 1 of `random`: a streamed body that turns out not to
+/// be as long as declared is read as far as it came before the read fails. In 3 of them
+/// that is as far as the limit of the body, which the handler is then told.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
-    .{ .group = "malformed", .sessions = 756, .all = 0x8e63c169120f90d6, .part = 0x896143dc8af557f5 },
-    .{ .group = "length", .sessions = 1275, .all = 0xeb8623dde1938d26, .part = 0x277b390c9a9c3faa },
-    .{ .group = "bodies", .sessions = 4230, .all = 0x8c485fe8a29b4853, .part = 0x50933f53b997f9f1 },
+    .{ .group = "malformed", .sessions = 756, .all = 0x26996ee6b579b02a, .part = 0x896143dc8af557f5 },
+    .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
+    .{ .group = "bodies", .sessions = 4230, .all = 0xa86478c3f8cab67b, .part = 0x1c0fd5eb18cd2924 },
     .{ .group = "trailers", .sessions = 972, .all = 0xe36185b4d134dc72, .part = 0x238da612a788a0b3 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
-    .{ .group = "resets", .sessions = 2304, .all = 0xbeaf5678c3c6ea75, .part = 0x603f284048438d3d },
-    .{ .group = "ends", .sessions = 444, .all = 0xc2c5a973926f5e23, .part = 0xcdecbaa21cbcd679 },
-    .{ .group = "limits", .sessions = 852, .all = 0x91fea9ab9234a149, .part = 0xb18a5f5e2ead2adf },
+    .{ .group = "resets", .sessions = 2304, .all = 0xbe0cebb8e816bfef, .part = 0xe2ca2adeeb89f0e5 },
+    .{ .group = "ends", .sessions = 444, .all = 0x5e71a381e7d6d258, .part = 0x807647ef90fc31bb },
+    .{ .group = "limits", .sessions = 852, .all = 0x99b644c824601da4, .part = 0xb18a5f5e2ead2adf },
     .{ .group = "detached", .sessions = 2112, .all = 0x1136a3df71bf1806, .part = 0xa94d262aa9c4d70c },
-    .{ .group = "random", .sessions = 3000, .all = 0x4a8a5acc6debefe1, .part = 0x70f5d341b95762bf },
-    .{ .group = "threads", .sessions = 400, .all = 0xa9e5ef2a74bf8249, .part = 0x6e8bdebf6dc2bb48 },
+    .{ .group = "random", .sessions = 3000, .all = 0xc81d489a4a7eb3d6, .part = 0x61b557bbb2a286ea },
+    .{ .group = "threads", .sessions = 400, .all = 0x21edc2a0810d32cc, .part = 0x864ff2b8e1bb3052 },
 };
 
 // ── the client's side ───────────────────────────────────────────────────────
@@ -237,7 +244,9 @@ const Case = struct {
         try Writer.defaultFlush(w);
         if (c.out.items.len == c.marked) return;
         c.marked = c.out.items.len;
-        c.note("F{d}", .{c.marked});
+        // On threads it is their race whether two small sections of the lock
+        // leave in one flush or in two. What is out at each read is not.
+        if (c.threads == null) c.note("F{d}", .{c.marked});
     }
 
     // ── hooks ──

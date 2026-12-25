@@ -208,6 +208,9 @@ pub const StreamOptions = struct {
     /// without it, and only after the server's SETTINGS offered it
     /// (`Session.offersConnect`): `error.InvalidHeader` otherwise.
     protocol: []const u8 = "",
+    /// Keep the interim responses (1xx, RFC 9110 §15.2) for `nextInterim`;
+    /// they are read past otherwise.
+    interim: bool = false,
 };
 
 pub const RequestOptions = struct {
@@ -225,9 +228,11 @@ pub const RequestOptions = struct {
     /// The `:method` token when the method is `.other` (an extension
     /// method such as "PURGE"); must be empty otherwise.
     method_token: []const u8 = "",
+    /// `StreamOptions.interim`.
+    interim: bool = false,
 
     fn head(o: RequestOptions) StreamOptions {
-        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token };
+        return .{ .scheme = o.scheme, .authority = o.authority, .headers = o.headers, .method_token = o.method_token, .interim = o.interim };
     }
 };
 
@@ -294,10 +299,19 @@ pub const Head = struct {
     }
 };
 
+/// Most interim (1xx) response heads accepted before the final one; more are a
+/// malformed response. The same number as over HTTP/1.1 (`Client`).
+pub const max_interim_heads = 8;
+
 /// One response stream being assembled from demultiplexed frames.
 const Pending = struct {
-    /// Final response header list (interim 1xx responses are skipped).
+    /// Final response header list.
     headers: ?hpack.HeaderList = null,
+    /// `StreamOptions.interim`, and those nobody took yet.
+    keep_interim: bool = false,
+    interims: std.ArrayList(hpack.HeaderList) = .empty,
+    /// All that came (`max_interim_heads`).
+    interim_count: u8 = 0,
     /// Trailer section: a second HEADERS frame after the DATA frames.
     trailers: ?hpack.HeaderList = null,
     body: std.ArrayList(u8) = .empty,
@@ -341,7 +355,7 @@ const Pending = struct {
 
     fn dropRead(p: *Pending) void {
         const rest = p.unread().len;
-        std.mem.copyForwards(u8, p.body.items[0..rest], p.unread());
+        @memmove(p.body.items[0..rest], p.unread()); // `copyForwards` goes octet by octet
         p.body.shrinkRetainingCapacity(rest);
         p.read_pos = 0;
     }
@@ -349,6 +363,8 @@ const Pending = struct {
     fn deinit(p: *Pending, gpa: Allocator) void {
         if (p.headers) |*hl| hl.deinit(gpa);
         if (p.trailers) |*hl| hl.deinit(gpa);
+        for (p.interims.items) |*hl| hl.deinit(gpa);
+        p.interims.deinit(gpa);
         p.body.deinit(gpa);
     }
 };
@@ -640,7 +656,7 @@ pub const Session = struct {
                 // A freshly opened client stream is always writable.
                 else => return s.fail(error.ProtocolError),
             };
-        s.streams.put(s.gpa, sid, .{ .send_end = end_stream }) catch return error.OutOfMemory;
+        s.streams.put(s.gpa, sid, .{ .send_end = end_stream, .keep_interim = options.interim }) catch return error.OutOfMemory;
         s.flushWire() catch return s.fail(error.WriteFailed);
         return sid;
     }
@@ -747,6 +763,17 @@ pub const Session = struct {
         const headers = p.headers orelse return error.MalformedResponse;
         const status = statusOf(headers) orelse return error.MalformedResponse;
         return .{ .status = status, .headers = headers };
+    }
+
+    /// The next interim response of `sid`, waiting for it; null once the final head
+    /// is here (`awaitHead`). For a stream opened with `StreamOptions.interim`,
+    /// before anything else is asked of it. The caller frees the list
+    /// (`deinit(gpa)`), whose first field is `:status`.
+    pub fn nextInterim(s: *Session, sid: u31) Error!?hpack.HeaderList {
+        try s.waitHeadOr(sid, true);
+        const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
+        if (p.interims.items.len == 0) return null;
+        return p.interims.orderedRemove(0);
     }
 
     /// Copy up to `buf.len` octets of the response body into `buf` and
@@ -927,12 +954,20 @@ pub const Session = struct {
     /// Block until `sid` has a response head, or fails. Shared by
     /// `awaitHead` and `awaitResponse`.
     fn waitHead(s: *Session, sid: u31) Error!void {
+        return s.waitHeadOr(sid, false);
+    }
+
+    /// `interim`: or until an interim one is kept.
+    fn waitHeadOr(s: *Session, sid: u31, interim: bool) Error!void {
         while (true) {
             const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
             if (p.malformed) {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // A head that arrived is told before the loss that came behind it
+            // (`waitBody` does the same for the body).
+            if (p.headers != null or (interim and p.interims.items.len != 0)) return;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -944,9 +979,10 @@ pub const Session = struct {
             }
             // `end` without headers is a headerless response: let the caller
             // surface it as MalformedResponse rather than block forever.
-            if (p.headers != null or p.end) return;
+            if (p.end) return;
             if (s.broken) |e| return e;
-            try s.pump();
+            // A connection that broke may have brought it with its last octets.
+            s.pump() catch |e| if (s.broken == null) return e;
         }
     }
 
@@ -962,6 +998,9 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.MalformedResponse;
             }
+            // What arrived before a loss is delivered before the loss is told,
+            // as on HTTP/1.1. The body still ends in an error, never in an end.
+            if (p.read_pos < p.body.items.len) return true;
             if (p.rst) |code| {
                 s.last_reset_code = code;
                 s.dropStream(sid);
@@ -971,7 +1010,6 @@ pub const Session = struct {
                 s.dropStream(sid);
                 return error.StreamRefused;
             }
-            if (p.read_pos < p.body.items.len) return true;
             // Only END_STREAM ends the body — a lull in the DATA frames does
             // not, and neither does a trailer section that has not landed
             // yet. Reporting "done" any earlier would let a caller act on a
@@ -991,7 +1029,7 @@ pub const Session = struct {
                     return error.Timeout;
                 }
             };
-            try s.pumpUntil(limit_at);
+            s.pumpUntil(limit_at) catch |e| if (s.broken == null) return e;
         }
     }
 
@@ -1132,7 +1170,14 @@ pub const Session = struct {
                     if (p.headers == null) {
                         const st = statusOf(hd.headers) orelse 0;
                         if (st >= 100 and st < 200 and !hd.end_stream) {
-                            hd.headers.deinit(s.gpa); // interim 1xx (§8.1): skip
+                            // Interim (§8.1), with no end to them: as over HTTP/1.1.
+                            p.interim_count += 1;
+                            if (p.interim_count > max_interim_heads or !fieldsValid(hd.headers)) {
+                                hd.headers.deinit(s.gpa);
+                                s.refuseResponse(p, hd.stream_id);
+                            } else if (p.keep_interim) {
+                                try p.interims.append(s.gpa, hd.headers); // ownership moves
+                            } else hd.headers.deinit(s.gpa);
                         } else if (!fieldsValid(hd.headers)) {
                             // §8.2.1/§8.1.1: a field name with an uppercase
                             // letter or a byte outside a token, or a value

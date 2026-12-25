@@ -149,7 +149,7 @@
 //! **Five invariants that used to hold for free.** One thread made them
 //! true; `Session.mu` makes them true now, and each is stated where it is
 //! enforced: stateful HPACK (`Framer.sendHead`, `Session.respondError`) ·
-//! one shared `wire` (every `flushWire` caller) · flow control's
+//! one shared `wire` (one sender at a time, `Session.sendBatch`) · flow control's
 //! check-then-act (`Framer.emit`) · job lifetime (`Session.dropJob`) · the
 //! rehashing jobs map (`Session.jobs`). `Session.lock` documents the whole
 //! scheme, including what deliberately runs *outside* the lock.
@@ -196,6 +196,7 @@ const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
 const zeroize = @import("zeroize.zig");
 const mux = @import("mux.zig");
+const rfc9218 = @import("priority.zig");
 const Gate = mux.Gate;
 const Job = mux.Job;
 const Disposition = mux.Disposition;
@@ -361,6 +362,21 @@ pub const Options = struct {
     /// nothing is announced, whatever this says, and clients open theirs over
     /// HTTP/1.1.
     websocket: bool = false,
+    /// Follow what the client says of the order of its responses (RFC 9218): the
+    /// `priority` field of a request and PRIORITY_UPDATE frames. The most urgent
+    /// request is started first, and with a `dispatcher` DATA goes out by urgency;
+    /// of equal ones, not incremental responses one after the other as they were
+    /// asked for, incremental ones in turns. Responses of a connection on which the client says nothing are not
+    /// touched. A request without a word of its own has urgency 3.
+    ///
+    /// A less urgent response waits for as long as a more urgent one has octets to
+    /// send and room for them, and no timeout for a slow peer runs meanwhile: one that is fed without
+    /// an end (an event stream, a long download at `u=0`) can hold the others up
+    /// for as long as it lives. RFC 9218 §10 leaves that to the server. The
+    /// handler's own deadline, a reset and the end of the connection end the wait.
+    /// Tunnels take no part. Not for a server behind a proxy that puts requests of
+    /// many clients on one connection: they would order each other's (§13.1 there).
+    priorities: bool = false,
     /// Run handlers on a caller-supplied bounded worker pool instead of on
     /// the connection's own task. Null (the default) is the historical
     /// sequential behavior, byte-for-byte — the locking below is compiled
@@ -488,7 +504,9 @@ fn connOptions(opts: Options) h2.Connection.Options {
             .max_header_list_size = std.math.cast(u32, opts.max_header_bytes) orelse
                 std.math.maxInt(u32),
             .enable_connect_protocol = opts.websocket and opts.dispatcher != null,
+            .no_rfc7540_priorities = opts.priorities,
         },
+        .priority_updates = opts.priorities,
         .max_header_block = opts.limits.max_header_block,
         .max_continuation_frames = opts.limits.max_continuation_frames,
         .max_reset_streams = opts.limits.max_reset_streams,
@@ -505,6 +523,7 @@ pub fn serve(gpa: Allocator, opts: Options, in: *Reader, out: *Writer) void {
         .gate = .init(opts.dispatcher),
         .conn = .init(gpa, .server, connOptions(opts)),
     };
+    if (s.gate.threaded) s.gate.leave = Session.leaveHandler;
     s.opts.websocket = opts.websocket and opts.dispatcher != null;
     defer s.deinit();
     s.run();
@@ -698,6 +717,32 @@ const Session = struct {
     detached_closed: std.ArrayList(u31) = .empty,
     gate: Gate,
 
+    // ── sending beside other tasks (`Options.dispatcher`; else unused) ───
+    //
+    // Everything here is under the gate, but `spare`, which is the sender's
+    // while `sending`, and `out`, which only the sender touches.
+
+    /// A task is writing `out`, with the gate let go.
+    sending: bool = false,
+    /// The section staged a part of a response: its task waits until that is
+    /// sent. What a handler may leave behind is bounded so.
+    owes: bool = false,
+    /// A write failed: nothing goes out any more.
+    broken: bool = false,
+    /// The batch being sent. Has memory of its own only while others stage
+    /// during a send.
+    spare: std.ArrayList(u8) = .empty,
+    /// DATA of the task that leaves the gate next, behind `wire`: it sends
+    /// that itself, so its slices outlive the send.
+    lent: h2.LentData = .{},
+    /// Batches taken from `wire`, and those of them that are sent.
+    taken: u64 = 0,
+    sent: u64 = 0,
+    /// Tasks waiting for the sender. Bumped after each batch: `turns`.
+    waiting: u32 = 0,
+    turns: std.atomic.Value(u32) = .init(0),
+    turned: std.Io.Condition = .init,
+
     /// A response left open, and what may still come of its request.
     const OpenResponse = struct {
         id: u31,
@@ -716,6 +761,7 @@ const Session = struct {
         s.jobs.deinit(s.gpa);
         s.events.deinit(s.gpa); // always drained by processEvents
         s.wire.deinit(s.gpa);
+        s.spare.deinit(s.gpa);
         s.detached.deinit(s.gpa);
         s.detached_closed.deinit(s.gpa);
         s.conn.deinit();
@@ -745,7 +791,7 @@ const Session = struct {
         defer {
             s.gate.lock();
             s.flushWire() catch {};
-            s.gate.unlock();
+            s.unlockOwner();
         }
         defer if (s.gate.threaded) core.drain(s);
         if (s.opts.control) |c| c.probe = .{ .ctx = s, .wanted = tunnelsOpen, .ask = askPeer };
@@ -753,14 +799,18 @@ const Session = struct {
             c.probe = null;
         };
         // §3.4 server preface: our SETTINGS, before anything else.
-        s.conn.sendPreface(&s.wire) catch return;
-        s.flushWire() catch return;
+        {
+            s.gate.lock();
+            defer s.unlockOwner();
+            s.conn.sendPreface(&s.wire) catch return;
+            s.flushWire() catch return;
+        }
         while (true) {
             if (s.gate.threaded) {
                 s.gate.lock();
                 core.dispatchReady(s);
                 const done = s.gate.closing and s.gate.inflight == 0;
-                s.gate.unlock();
+                s.unlockOwner();
                 if (done) return;
             } else while (core.takeReady(s)) |id| {
                 core.fireConnState(s, .active);
@@ -803,7 +853,7 @@ const Session = struct {
                 s.flushWire() catch {};
             }
             s.publishIdle();
-            s.gate.unlock();
+            s.unlockOwner();
             if (over_total or drained) return;
             // The embedder's turn, before the loop blocks on the peer: with
             // detached streams live (or their resets unreported) the next
@@ -835,7 +885,7 @@ const Session = struct {
                     s.gate.lock();
                     s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                     s.flushWire() catch {};
-                    s.gate.unlock();
+                    s.unlockOwner();
                 }
                 return;
             }
@@ -846,7 +896,7 @@ const Session = struct {
                 // side may still carry the GOAWAY.
                 if (s.isDraining()) {
                     s.gate.lock();
-                    defer s.gate.unlock();
+                    defer s.unlockOwner();
                     // A connection error has said its GOAWAY, with the code
                     // the peer has to see last.
                     if (s.conn.violation == null) {
@@ -886,7 +936,7 @@ const Session = struct {
     fn askPeer(ctx: *anyopaque) bool {
         const s: *Session = @ptrCast(@alignCast(ctx));
         s.gate.lock();
-        defer s.gate.unlock();
+        defer s.unlockOwner();
         s.conn.sendPing(&s.wire, "are-you?".*) catch return false;
         s.flushWire() catch return false;
         return true;
@@ -923,10 +973,10 @@ const Session = struct {
     /// response while the connection task is *already* blocked in that read;
     /// nothing would then push the bytes out until the peer sent something
     /// unprompted, which for a peer waiting on this very response is never.
-    /// So a worker flushes immediately and only the single-task path
-    /// accumulates.
+    /// So there what a section stages is sent when it leaves the gate
+    /// (`leaveHandler`, `unlockOwner`).
     fn stageWire(s: *Session) Writer.Error!void {
-        if (s.gate.threaded) return s.flushWire();
+        if (s.gate.threaded) return s.stillWrites();
         if (s.wire.items.len >= wire_flush_threshold) return s.spillWire();
     }
 
@@ -957,8 +1007,8 @@ const Session = struct {
     /// DATA on stream `id`, flow control already checked by the caller:
     /// small payloads staged in `wire` like every other frame, large ones
     /// written to `out` without the copy (`h2.Connection.writeData`).
-    /// **Caller holds `mu`**, and follows with `stageWire` as after any
-    /// other staged frame.
+    /// Followed by `stageWire` as any other staged frame. Not with a
+    /// dispatcher (`lendData`).
     ///
     /// **Invariant 2 across two buffers.** The bypass is only FIFO because
     /// `wire` is spilled into `out` first, in the same critical section:
@@ -985,9 +1035,140 @@ const Session = struct {
     /// and every caller of this function is about to block on (or hand the
     /// connection back to) a peer who may be waiting on exactly those bytes.
     /// On an empty buffer the flush is a no-op, not a syscall.
+    /// With a dispatcher the caller's section is sent when it is over.
     fn flushWire(s: *Session) Writer.Error!void {
+        if (s.gate.threaded) return s.stillWrites();
         try s.spillWire();
         try s.out.flush();
+    }
+
+    // ── with a dispatcher: staged under the gate, sent outside it ────────
+    //
+    // A send waits for as long as the peer takes nothing. If it did so with the
+    // gate held, `pump` could not take what the peer sends meanwhile, and a peer
+    // that writes before it reads would wait for a server that waits for it.
+    // So whoever staged frames sends them on its way out of the gate, one task
+    // at a time: it swaps `wire` for an empty list, and what the others stage
+    // during the send is the next batch. `wire` is filled in the order of the
+    // sections and emptied by one task, so the order on the wire is the one the
+    // frames were made in, as HPACK and the stream states need it.
+
+    /// How much of one response is staged when another task is sending, or
+    /// lent when none is.
+    const staged_data_max = 16 * 1024;
+    const lent_data_max = 64 * 1024;
+
+    /// Own frames of the connection's task that may wait for a sender (acks,
+    /// credit, resets): beyond that it waits for it too. A peer gets there that
+    /// asks and asks and reads nothing.
+    const owner_backlog_max = 64 * 1024;
+
+    fn stillWrites(s: *Session) Writer.Error!void {
+        if (s.broken) return error.WriteFailed;
+    }
+
+    /// `Gate.leave`: a task other than the connection's lets the gate go.
+    fn leaveHandler(g: *Gate) void {
+        const s: *Session = @alignCast(@fieldParentPtr("gate", g));
+        const owes = s.owes;
+        s.owes = false;
+        const busy = s.sending or s.waiting != 0;
+        if (s.broken or (s.wire.items.len == 0 and s.lent.len == 0) or (busy and !owes)) {
+            // A sender looks at `wire` again before it leaves.
+            s.lent.len = 0;
+            return g.release();
+        }
+        std.debug.assert(!busy or s.lent.len == 0);
+        g.leaving += 1;
+        s.awaitStaged();
+        // Left there by tasks that do not wait.
+        while (!s.sending and s.waiting == 0 and !s.broken and s.wire.items.len != 0) s.sendBatch();
+        g.leaving -= 1;
+        // `waitIdle` waits for this, once the last handler has retired.
+        if (g.leaving == 0 and g.inflight == 0 and g.gone.load(.acquire)) g.announce();
+        g.release();
+    }
+
+    /// The connection's own task lets the gate go. It never waits for a sender:
+    /// the peer is to be read. (Alone it sends its few octets itself.)
+    fn unlockOwner(s: *Session) void {
+        if (!s.gate.threaded) return;
+        s.owes = false;
+        const busy = s.sending or s.waiting != 0;
+        if (!s.broken and s.wire.items.len > @as(usize, if (busy) owner_backlog_max else 0)) s.awaitStaged();
+        s.gate.release();
+    }
+
+    /// Until all that is staged now is sent, by this task or another. Lets the
+    /// gate go meanwhile.
+    fn awaitStaged(s: *Session) void {
+        const mine = s.taken;
+        while (s.sent <= mine and !s.broken) {
+            if (s.sending) s.awaitTurn() else s.sendBatch();
+        }
+    }
+
+    fn awaitTurn(s: *Session) void {
+        s.waiting += 1;
+        defer s.waiting -= 1;
+        if (s.gate.io) |io| return s.turned.waitUncancelable(io, &s.gate.io_mu);
+        const seen = s.turns.load(.monotonic);
+        s.gate.release();
+        Gate.futexIo().futexWaitUncancelable(u32, &s.turns.raw, seen);
+        s.gate.lock();
+    }
+
+    /// Take what is staged and send it, with the gate let go.
+    fn sendBatch(s: *Session) void {
+        const lent = s.lent;
+        s.lent.len = 0;
+        s.sending = true;
+        s.taken += 1;
+        std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare);
+        s.gate.release();
+        const sent = s.writeBatch(&lent);
+        s.gate.lock();
+        s.sending = false;
+        s.sent = s.taken;
+        s.spare.clearRetainingCapacity();
+        if (s.wire.items.len == 0) {
+            // Nobody staged meanwhile: one list is enough.
+            if (s.wire.capacity == 0) std.mem.swap(std.ArrayList(u8), &s.wire, &s.spare) else s.spare.clearAndFree(s.gpa);
+        }
+        sent catch {
+            // The rest of a frame may be missing on the wire: nothing can follow.
+            s.broken = true;
+            s.wire.clearRetainingCapacity();
+            s.gate.closing = true;
+            s.wakeOwner();
+        };
+        if (s.waiting == 0) return;
+        _ = s.turns.fetchAdd(1, .release);
+        if (s.gate.io) |io| return s.turned.broadcast(io);
+        Gate.futexIo().futexWake(u32, &s.turns.raw, std.math.maxInt(u32));
+    }
+
+    fn writeBatch(s: *Session, lent: *const h2.LentData) Writer.Error!void {
+        try s.out.writeAll(s.spare.items);
+        for (lent.frames[0..lent.len]) |*f| {
+            try s.out.writeAll(&f.head);
+            try s.out.writeAll(f.payload);
+        }
+        try s.out.flush();
+    }
+
+    /// `sendData` with a dispatcher: a part of `bytes`, `end` with its last
+    /// octet. The caller lets the gate go next.
+    fn lendData(s: *Session, id: u31, bytes: []const u8, end: bool) h2.Connection.WriteDataError!usize {
+        try s.stillWrites();
+        s.owes = true;
+        const alone = !s.sending and s.waiting == 0;
+        const max: usize = if (!alone) staged_data_max else @min(lent_data_max, s.lent.frames.len * @as(usize, @max(1, s.conn.remote_settings.max_frame_size)));
+        const n = @min(bytes.len, max);
+        if (alone and n >= direct_data_min) {
+            try s.conn.lendData(&s.lent, id, bytes[0..n], end and n == bytes.len);
+        } else try s.conn.sendData(&s.wire, id, bytes[0..n], end and n == bytes.len);
+        return n;
     }
 
     /// Block for at least one byte, feed everything buffered to the h2
@@ -1005,12 +1186,12 @@ const Session = struct {
         // bytes that are sitting in `wire` while we wait on the peer.
         {
             s.gate.lock();
-            defer s.gate.unlock();
+            defer s.unlockOwner();
             s.flushWire() catch return error.Closed;
         }
         _ = s.in.peekGreedy(1) catch return error.Closed; // EOF/timeout/reset
         s.gate.lock();
-        defer s.gate.unlock();
+        defer s.unlockOwner();
         // Runs before the unlock: whatever this batch carried (credit, DATA,
         // a reset) is visible to a woken worker the moment it holds the lock.
         defer s.gate.announce();
@@ -1052,6 +1233,7 @@ const Session = struct {
                 s.detachedReset(r.stream_id);
             },
             .goaway => s.peer_goaway = true,
+            .priority_update => |p| if (s.jobs.getPtr(p.stream_id)) |job| s.setPriority(job, p.priority),
             // SETTINGS/PING are acknowledged by the layer; WINDOW_UPDATE
             // already raised the send windows; PRIORITY is advisory.
             else => {},
@@ -1106,7 +1288,35 @@ const Session = struct {
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
             s.conn.sendRstStream(&s.wire, hd.stream_id, .refused_stream) catch {};
+            return;
         };
+        if (!s.opts.priorities) return;
+        const job = s.jobs.getPtr(hd.stream_id).?;
+        job.turn = hd.stream_id;
+        // The frame wins over the field, whichever came first (RFC 9218 §7).
+        if (s.conn.takePriority(hd.stream_id) orelse fieldPriority(job.headers.fields)) |p| s.setPriority(job, p);
+    }
+
+    fn fieldPriority(fields: []const hpack.Field) ?rfc9218.Priority {
+        var found: ?rfc9218.Priority = null;
+        for (fields) |f| if (std.mem.eql(u8, f.name, "priority")) {
+            // Two lines are one list (RFC 9110 §5.3), in which the last word counts.
+            if (rfc9218.parse(f.value)) |p| found = p;
+        };
+        return found;
+    }
+
+    fn setPriority(s: *Session, job: *Job, p: rfc9218.Priority) void {
+        s.gate.ordered = true;
+        job.priority = p;
+        if (p.incremental) s.gate.turns += 1;
+        job.turn = if (p.incremental) s.gate.turns else job.id;
+    }
+
+    /// `mux`: whether the peer has room for DATA of `id` alone.
+    pub fn hasCredit(s: *const Session, id: u31) bool {
+        const st = s.conn.streams.getPtr(id) orelse return false;
+        return st.send_window > 0 and (st.state == .open or st.state == .half_closed_remote);
     }
 
     /// ## Where the receive window is replenished, and why it is two answers
@@ -1399,6 +1609,7 @@ const Session = struct {
 
     /// A head or a trailer section.
     pub fn sendFields(s: *Session, id: u31, fields: []const hpack.Field, end_stream: bool) Sent {
+        s.owes = true;
         s.conn.sendHeaders(&s.wire, id, fields, end_stream) catch |err| switch (err) {
             error.OutOfMemory => return .closed,
             else => return .gone, // stream reset by the peer meanwhile
@@ -1437,20 +1648,25 @@ const Session = struct {
         }
         const win = @min(s.conn.conn_send_window, st.send_window);
         if (win <= 0) return .none;
-        const n = @min(bytes.len, @as(usize, @intCast(win)));
-        s.sendDataFrames(id, bytes[0..n], end_stream and n == bytes.len) catch |err|
-            switch (err) {
-                error.OutOfMemory, error.WriteFailed => return .closed,
-                // Raced a SETTINGS window shrink applied meanwhile.
-                error.WindowExhausted => return .none,
-                else => return .gone, // stream reset: abandon
-            };
+        var n = @min(bytes.len, @as(usize, @intCast(win)));
+        const end = end_stream and n == bytes.len;
+        if (s.gate.threaded) n = s.lendData(id, bytes[0..n], end) catch |err| return refusedData(err) else s.sendDataFrames(id, bytes[0..n], end) catch |err| return refusedData(err);
         s.stageWire() catch return .closed;
         return .{ .some = n };
     }
 
+    fn refusedData(err: h2.Connection.WriteDataError) Taken {
+        return switch (err) {
+            error.OutOfMemory, error.WriteFailed => .closed,
+            // Raced a SETTINGS window shrink applied meanwhile.
+            error.WindowExhausted => .none,
+            else => .gone, // stream reset: abandon
+        };
+    }
+
     /// The end of a response whose last octets are gone already.
     pub fn sendEnd(s: *Session, id: u31) Sent {
+        s.owes = true;
         s.conn.sendData(&s.wire, id, "", true) catch return .gone;
         s.stageWire() catch return .closed;
         return .ok;
@@ -1458,6 +1674,7 @@ const Session = struct {
 
     /// A short answer of the server's own, whole.
     pub fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
+        s.owes = true;
         // Stream gone (reset) or overloaded: nothing to do.
         s.conn.sendHeaders(&s.wire, id, fields, body.len == 0) catch return .keep;
         if (body.len != 0) s.conn.sendData(&s.wire, id, body, true) catch {
@@ -9386,8 +9603,16 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     try testing.expectEqual(Disposition.close, s.sendAnswer(c, &fields, "x"));
     try testing.expectEqual(Disposition.close, s.abort(a, .malformed));
     try testing.expectEqual(Disposition.close, s.abort(a, .internal));
-    s.gate.threaded = true; // with handlers on threads every frame goes out at once
-    try testing.expectEqual(Disposition.close, s.abort(a, .canceled));
+    // With handlers on threads the frame goes out when the task leaves the gate:
+    // the failure shows then, and to every call after it.
+    s.gate.threaded = true;
+    s.gate.leave = Session.leaveHandler;
+    s.gate.lock();
+    try testing.expectEqual(Disposition.keep, s.abort(a, .canceled));
+    try testing.expect(!s.gate.closing);
+    s.gate.unlock();
+    try testing.expect(s.gate.closing);
+    try testing.expectEqual(Disposition.close, s.abort(c, .canceled));
 }
 
 test "seam: a closed stream gets no frame, and a complete response no error code" {

@@ -40,11 +40,15 @@
 //!
 //! **HTTP/2** (since 2026-12-23): `zig build bench-http -- h2` times our own
 //! server alone, without a reference, for a comparison of two revisions: build
-//! both, run them in turn. One op is one connection served from memory by
+//! both, run them in turn (row names behind `h2` choose among them). One op is one connection served from memory by
 //! `h2_server.serve` without a dispatcher; the numbers are per request:
 //!   h2-get    64 GETs in 8 rounds of 8 streams, handler and head as `get`
 //!   h2-post   64 POSTs with a 1 KiB body in one DATA frame, 8 rounds of 8
 //!   h2-large  16 GETs answered with 64 KiB each, one after another
+//!   h2-get-w, h2-large-w  the same two with a dispatcher: one thread that
+//!             runs the handlers beside the one that reads
+//!   -p, -s behind a name: with `priorities`, and the client says nothing of
+//!             them, or says `u=3` with each request
 //!   h2-push   `Detached.push` of 64 octets on 8 open streams (per push)
 //!   h2-download  our client instead: 64 GETs one after another, each answered
 //!             with 60 000 octets in four DATA frames (`h2_client.Session`)
@@ -209,7 +213,7 @@ pub fn main(init: std.process.Init) !u8 {
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
-    if (filters.len == 1 and std.mem.eql(u8, filters[0], "h2")) return h2Rows(init);
+    if (filters.len != 0 and std.mem.eql(u8, filters[0], "h2")) return h2Rows(init, filters[1..]);
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
 
     var d: Data = try setup(arena, io, dir);
@@ -298,11 +302,18 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-const H2Row = struct { name: []const u8, handler: http.Server.Handler, streams: usize, together: usize, body: usize = 0, ops: usize };
+const H2Row = struct { name: []const u8, handler: http.Server.Handler, streams: usize, together: usize, body: usize = 0, ops: usize, worker: bool = false, priorities: bool = false, said: bool = false };
 const h2_rows = [_]H2Row{
     .{ .name = "h2-get", .handler = hGet, .streams = 64, .together = 8, .ops = 64 },
     .{ .name = "h2-post", .handler = hPost, .streams = 64, .together = 8, .body = 1024, .ops = 64 },
     .{ .name = "h2-large", .handler = hLarge, .streams = 16, .together = 1, .ops = 16 },
+    .{ .name = "h2-get-w", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true },
+    .{ .name = "h2-large-w", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true },
+    .{ .name = "h2-get-p", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .priorities = true },
+    .{ .name = "h2-get-w-p", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true, .priorities = true },
+    .{ .name = "h2-get-w-s", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true, .priorities = true, .said = true },
+    .{ .name = "h2-large-w-p", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true, .priorities = true },
+    .{ .name = "h2-large-w-s", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true, .priorities = true, .said = true },
     .{ .name = "h2-push", .handler = hDetach, .streams = 8, .together = 8, .ops = 8 * h2_pushes },
 };
 const h2_pushes = 1000;
@@ -343,6 +354,40 @@ fn h2Push(_: ?*anyopaque, d: http.h2_server.Detached) http.h2_server.IdleVerdict
     return .close;
 }
 
+/// The dispatcher of the `-w` rows. `total` stays right with one thread.
+const Worker = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    more: std.Io.Condition = .init,
+    tasks: [64]http.mux.Task = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+
+    fn spawn(ctx: ?*anyopaque, task: http.mux.Task) bool {
+        const x: *Worker = @ptrCast(@alignCast(ctx.?));
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        if (x.head - x.tail == x.tasks.len) return false;
+        x.tasks[x.head % x.tasks.len] = task;
+        x.head += 1;
+        x.more.signal(x.io);
+        return true;
+    }
+
+    /// Until the process ends.
+    fn run(x: *Worker) void {
+        while (true) {
+            x.mutex.lockUncancelable(x.io);
+            while (x.head == x.tail) x.more.waitUncancelable(x.io, &x.mutex);
+            const task = x.tasks[x.tail % x.tasks.len];
+            x.tail += 1;
+            x.mutex.unlock(x.io);
+            task.func(task.ctx);
+        }
+    }
+};
+var worker: Worker = undefined;
+
 fn h2Once(d: *const H2Data, i: usize) u64 {
     total = 0;
     var x: Rounds = .{
@@ -351,8 +396,14 @@ fn h2Once(d: *const H2Data, i: usize) u64 {
         .reader = .{ .vtable = &.{ .stream = Rounds.stream }, .buffer = d.in, .seek = 0, .end = 0 },
     };
     var out: std.Io.Writer = .fixed(d.out);
-    http.h2_server.serve(d.gpa, .{ .handler = h2_rows[i].handler, .on_detached_idle = h2Push }, &x.reader, &out);
-    return total + out.end;
+    http.h2_server.serve(d.gpa, .{
+        .handler = h2_rows[i].handler,
+        .on_detached_idle = h2Push,
+        .priorities = h2_rows[i].priorities,
+        .dispatcher = if (h2_rows[i].worker) .{ .ctx = &worker, .spawn = Worker.spawn } else null,
+    }, &x.reader, &out);
+    // With a worker the number of credit frames is the scheduler's.
+    return if (h2_rows[i].worker) total else total + out.end;
 }
 
 /// h2-download: our client fetches `download_count` bodies of `download_len`
@@ -420,9 +471,16 @@ fn h2DownloadWire(arena: std.mem.Allocator, d: *H2Data) !void {
     d.down_cuts = cuts.items;
 }
 
-fn h2Rows(init: std.process.Init) !u8 {
+fn h2Wanted(filters: anytype, name: []const u8) bool {
+    for (filters) |f| if (std.mem.eql(u8, f, name)) return true;
+    return filters.len == 0;
+}
+
+fn h2Rows(init: std.process.Init, filters: anytype) !u8 {
     const arena = init.arena.allocator();
     const h2 = http.h2;
+    worker = .{ .io = init.io };
+    (try std.Thread.spawn(.{}, Worker.run, .{&worker})).detach();
     var d: H2Data = .{ .gpa = std.heap.smp_allocator, .octets = undefined, .cuts = undefined, .out = try arena.alloc(u8, 4 << 20), .in = try arena.alloc(u8, 64 << 10) };
     for (h2_rows, 0..) |row, i| {
         var octets: std.ArrayList(u8) = .empty;
@@ -443,7 +501,7 @@ fn h2Rows(init: std.process.Init) !u8 {
                 .{ .name = "accept", .value = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" },
                 .{ .name = "accept-language", .value = "cs,en-US;q=0.9,en;q=0.8" },
                 .{ .name = "cookie", .value = "sid=3f9a8c1d2b7e4a6f90c1d2e3f4a5b6c7; theme=dark; lang=cs; consent=yes" },
-                .{ .name = "cache-control", .value = "max-age=0" },
+                if (row.said) .{ .name = "priority", .value = "u=3" } else .{ .name = "cache-control", .value = "max-age=0" },
             }, &head);
             try h2.encodeHeaders(arena, &octets, id, head.items, .{ .end_stream = row.body == 0 });
             if (row.body != 0) try h2.encodeData(arena, &octets, id, block[0..row.body], .{ .end_stream = true });
@@ -455,16 +513,17 @@ fn h2Rows(init: std.process.Init) !u8 {
     try h2DownloadWire(arena, &d);
     var buf: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
-    {
+    if (h2Wanted(filters, "h2-download")) {
         var side: bench.Side = .{};
         for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Download, .{&d}, true));
-        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ "h2-download", side.best_ns / download_count, 100 * side.spread(false), side.count });
+        try stdout.interface.print("{s:<12} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ "h2-download", side.best_ns / download_count, 100 * side.spread(false), side.count });
         try stdout.interface.flush();
     }
     for (h2_rows, 0..) |row, i| {
+        if (!h2Wanted(filters, row.name)) continue;
         var side: bench.Side = .{};
         for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Once, .{ &d, i }, true));
-        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
+        try stdout.interface.print("{s:<12} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
         try stdout.interface.flush();
     }
     return 0;

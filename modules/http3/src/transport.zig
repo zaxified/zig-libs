@@ -134,7 +134,7 @@ pub const Caps = struct {
 };
 
 /// RFC 9218. A hint.
-pub const Priority = struct { urgency: u3 = 3, incremental: bool = false };
+pub const Priority = @import("http").priority.Priority;
 
 pub const Readable = struct {
     bytes: []const u8,

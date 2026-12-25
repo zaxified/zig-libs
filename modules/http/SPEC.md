@@ -277,6 +277,19 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   without a dispatcher the handler runs on the task that would flush. HTTP/3 stages it with the rest of the
   stream, counts it as staged, and leaves out one that is larger than the client's field section limit. Four per
   response: clients bound them too, and none is lost by hinting more fields in one.
+  On the client side `Client.RequestOptions.interim` is told of each before the final head (Go: `httptrace.Got1xxResponse`),
+  over HTTP/2 from `h2_client.Session.nextInterim`. Eight per response over both versions; more, or a malformed one over
+  HTTP/2, is a malformed response.
+- *`ProxyHandler` and what a backend may say beside a plain answer (2026-12-25):* interim responses go on, without their
+  hop-by-hop fields, `Content-Length` and `Alt-Svc`. Every 100 stays behind (RFC 9110 §15.2 excepts the one a proxy asked
+  for; this one reads the request body itself and has invited it), and so does what `sendInterim` refuses, the fifth above
+  all. They wait for the end of the request's body, because the answer is read after it is sent. `OPTIONS *` goes on as `*` over every version
+  (`Client.RequestOptions.whole_server`), and `OPTIONS http://host` means the same (RFC 9112 §3.2.4).
+  A WebSocket goes between any two versions. To an `.h2c`/`.h2` backend it is an extended CONNECT (RFC 8441) on the
+  shared connection: the client's `Sec-WebSocket-Key` stays here and is answered here, for a 2xx; one that is missing or
+  malformed is a 400, a backend that does not offer the extended CONNECT a 502, a refusal goes on as the answer it is. No
+  limit of the backend's client counts for the tunnel. An `Upgrade` to another protocol has no form in HTTP/2 (RFC 9113
+  §8.6) and goes on as a plain request.
 - *Every method token reaches the handler:* `Method` has `.connect`, `.trace`, `.other` (`Request.method_token` /
   `methodName()`), `Method.fromToken`; no 501 for an unknown method on h1 or h2. The exception is h2 CONNECT, answered 501 per stream
   before a handler runs unless `Options.h2_allow_connect` hands it over as a tunnel, or `Options.h2_websocket` a WebSocket (*Design notes by feature*). h1 CONNECT is authority-form
@@ -375,6 +388,51 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   ends the stream with RST_STREAM(CANCEL), a body read fails. Reference: nginx `send_timeout` /
   `client_body_timeout` (60 s between two successive operations, h2 streams included); Go `x/net/http2`'s
   per-stream write deadline resets with INTERNAL_ERROR, this module keeps CANCEL for every abandoned wait.
+- *Priorities (RFC 9218), `Options.priorities` / `Server.Options.h2_priorities`, 2026-12-25:* read from the `priority` field
+  and from PRIORITY_UPDATE, which wins; `SETTINGS_NO_RFC7540_PRIORITIES` = 1 is sent. The value and the order (`priority.zig`:
+  urgency, then the not incremental ones by id, then the incremental ones by turn) are shared with `http3`. Ordered are the
+  start of handlers and, with a dispatcher, DATA: a handler with octets for a stream waits while another one *wants* (is in
+  a write, with octets left), has a better rank and room in its own stream window. Not ordered: heads, trailers, what
+  the connection says for itself, tunnels. A connection on which the client says nothing is not touched.
+  *Why nobody waits for good:* the rank is a strict order, so of the streams that want and have room the best waits for
+  none of them. It sends, or waits for the connection's window or the socket, without which the ones behind it could not send
+  either; both end by the clock of that wait, which gives up its stream or the connection. A stream stops wanting when its write is done, fails or is
+  canceled, when it is reset, and when its own window is empty; each of these is announced to those that wait
+  (`Mux.tookTurn`, `wantsNoMore`, `pump`). A handler that is busy with anything else is in no write and wants nothing.
+  So between two writes of an urgent handler another one may have a batch, as in Go, where a scheduler sees queued frames alone.
+  What waits for a better stream has no clock for the peer; its own deadline (a cancel), a reset and the end of the connection wake it.
+  Kept for requests to come: at most 32 values, `Connection.early`, within the limit of streams together with the open ones
+  (more is a connection error, §7.1); for a stream that is over nothing is kept. *Off by default:* an endless urgent response may hold
+  the others up for as long as it lives, and behind a proxy that mixes clients one would order another's (§13.1).
+  Cost when on (`tools/bench.zig`, rows `-p` and `-s`, one round of two pairs, amd64): up to 1.4 % while the client says nothing, 3 % (`h2-get-w-s`)
+  and 4 % (`h2-large-w-s`) with a `priority` field on each request.
+  *Not measured, and wanted before it is on by default:* how much sooner the urgent response is whole over a narrow link.
+- *What arrived is delivered before a loss is told*, server and client, bodies and tunnels: after a RST_STREAM or the end of
+  the connection a reader gets the octets received before it and then the failure, never an end (a body whose END_STREAM came
+  first is whole). HTTP/1.1 does so by itself, HTTP/3 has it from `mux` and in its client. Go `x/net/http2` does the same on
+  both sides (`pipe.CloseWithError`); RFC 9113 §5.4.2 and §6.4 leave it open. It is safe for a body because every reader of
+  one tells a failure from an end. Not so: a response that is malformed (its trailer section, a second head) is refused as a
+  whole (§8.1.1), a GOAWAY refuses what the server never saw, and `Server.Upgraded.shutdown`, the handler's own wish, ends its
+  reads at once (Go: `BreakWithError`). The h2 client gives the head of a response that was reset behind it, too.
+- *Sending beside the reading (dispatcher only):* frames are staged under the session lock and sent outside it. Whoever leaves
+  the lock with frames staged sends them (`Gate.leave` → `Session.leaveHandler`), one task at a time: it swaps `wire` for an
+  empty list, lets the lock go and writes; what others stage meanwhile is the next batch. The order on the wire is so the
+  order the frames were made in, which HPACK and the stream states need. A handler waits until its own frames are sent, so it
+  leaves at most 16 KiB behind. Its large DATA is not copied when nobody else is sending: up to four frames, 64 KiB, are
+  *lent* (`h2.LentData`), and it does not return before the send of them has, whether the stream was reset, the write failed
+  or the connection ended meanwhile. The connection's task never waits for a sender unless it owes more than 64 KiB
+  (`owner_backlog_max`). A failed send ends the connection (`broken`): a part of a frame may be on the wire. A second list
+  (`spare`) exists only while others stage during a send. Cost, from memory to memory with one thread for the handlers beside
+  the reading one (`bench-http -- h2`, best of six, 2026-12-25): `h2-get-w` 3.21 to 3.26 µs for a request (+2 %), `h2-large-w`
+  7.60 to 8.16 µs for 64 KiB in 16 writes (+7 %, two more turns of the lock for each write, no system call in it); without a
+  dispatcher `h2-get` and `h2-large` are unchanged. Go `x/net/http2` has one goroutine write and one read for each
+  connection; h2o and nghttp2 leave sending to one event loop.
+- *The same over TLS* (`tls_listener.Session.share`, called when h2 was negotiated and a dispatcher is set): records are sealed
+  under the connection's mutex into `queue` and sent outside it by the writing task, in the order of sealing; what the
+  reading task has to say (a KeyUpdate answer, an alert) joins the queue while a send is under way and goes straight out
+  otherwise. After a failed send no record follows. Cost: a copy of the sealed octets, and a list of up to about 80 KiB per
+  connection, grown by the longest flush. A connection without a dispatcher has neither. The write clock is the transport's,
+  so it counts from when the socket stops taking. HTTP/3 has no such write.
 - *WINDOW_UPDATE coalescing* (`Session.shouldSendCredit`): credit is sent once it is at least half the window
   (nghttp2 `nghttp2_should_send_window_update`, h2o's connection window) or at least the peer's remaining room
   (Go `x/net/http2` `inflow.add`, h2o's stream window); Go's extra 4 KiB floor is not taken (nghttp2 and h2o have
@@ -1017,42 +1075,25 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 
 ## Backlog / deferred
 
-- **HTTP/2 over the TLS listener: send outside the lock** (2026-12-25). With `Options.tls` and an `h2_dispatcher` the
-  connection's lock (`tls_listener.Session.mutex`) is held while a send waits, and nothing is read meanwhile. A client on one
-  blocking thread that writes before it reads, and whose HTTP/2 window is larger than the socket buffers, can so stop both
-  sides: it is dropped after `write_timeout_ms`, and never with that at 0. Shape of the cure: a second output buffer that is
-  swapped in under the lock while the first is sent under a send lock of its own; about 34 KiB more for each connection with a
-  dispatcher. Go's `tls.Conn` has a lock for each direction and does not have this limit.
-- **`ProxyHandler`: a WebSocket to an HTTP/2 backend** (2026-12-25). A client's `Upgrade: websocket` or extended CONNECT
-  in front of an `.h2c`/`.h2` backend does not become an extended CONNECT there: the first goes on as a plain request,
-  the second is answered 501. Design: `h2_upstream.RequestParts` gets `protocol: ?[]const u8`, passed to
-  `h2_client.StreamOptions.protocol`; the pool waits for the first SETTINGS of a new connection as `Client` does
-  (`Session.offersConnect`) and answers 502 when it is not offered; `forwardH2` splices the stream's two directions with
-  the front's `Server.Upgraded` in place of `streamBody`; for an HTTP/1.1 client it computes `Sec-WebSocket-Accept` from
-  the key it does not forward, and answers 101 for the backend's 200. The pool's one reader per connection (`h2_upstream`)
-  has to serve a stream that both sides keep open for hours: its request deadline must not count there. Size: M.
-- **`OPTIONS *` through `ProxyHandler` to an HTTP/1.1 backend is a 502** (2026-12-25, reproduced): the client has no
-  way to send `*` as the target, only a URL. Over h2 it goes on. `OPTIONS http://host` goes on as `/` there, where
-  RFC 9112 §3.2.4 wants `*`. Needs an option of the client's request, kept off the redirects. Size: S.
+- **A tunnel over HTTP/1.1 and TLS: a write that waits stops the reads** (2026-12-25). `Server.Upgraded` read by one thread
+  and written by another is free of a race (`tls_listener.Session.mutex`), but that lock is held while a send waits, so both
+  sides stop when the client writes and does not read meanwhile. `tls_listener.Session.share` is the cure and is called for
+  HTTP/2 with a dispatcher only: it costs a copy, which a tunnel of one thread need not pay. To call it, `Upgraded` needs a
+  way for the handler to say that it has two. Size: S.
+- **The connection's own task sends its small frames itself when nobody else is sending** (2026-12-25): acks and credit, tens
+  of octets. With a socket that is full to the brim and no handler in a send, that write waits, and the reading with it.
+  It takes a client that reads nothing and whose answers end exactly there; `write_timeout_ms` ends it. The cure is a send
+  that does not wait (`MSG_DONTWAIT` over the transport), which `std.Io` does not offer. Size: M.
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
-- **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
-  Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
-  (audit 2026-12-25)
 - **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
   `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
   timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.
-- **A body that ended together with the connection reads as failed** (2026-12-25, LOW): over `mux` with a dispatcher, a
-  handler that waits for its body when END_STREAM and the end of the connection arrive at once gets `error.ReadFailed`,
-  because `Gate.wait` reports the connection first. Nobody is left to read the answer.
 - **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
   back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
   framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
   used again. To wipe them costs every request; measure first, and only what was written.
-- **`ProxyHandler` drops the interim responses of a backend** (2026-12-25): RFC 9110 section 15.2 wants a proxy to forward
-  them (a 100 it asked for itself excepted), and Go's `ReverseProxy` does. `Client` and `h2_client` read past them, so a
-  hook on both is needed; `ResponseWriter.sendInterim` is there for the other side. Size: S.
 - **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
   the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2. For HTTP/2
   the place is there (`mux.Admission.early_data`, taken when the head arrives); `h2_server` has to learn it from the

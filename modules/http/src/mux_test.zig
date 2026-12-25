@@ -1528,6 +1528,45 @@ test "mux: a body there is no memory for ends for the peer too, whatever the han
     }
 }
 
+test "mux: a body that lost octets for want of memory never ends as a whole one" {
+    const T = struct {
+        var how: ?anyerror = null;
+        var len: usize = 0;
+
+        fn late(req: *Server.Request, _: *Server.ResponseWriter) anyerror!void {
+            const p = Probe.of(req);
+            _ = p.entered.fetchAdd(1, .release);
+            until(&p.go, 1);
+            len = 0;
+            while (req.reader().takeByte()) |_| len += 1 else |err| how = err;
+        }
+    };
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var opts = options(waiting, &probe);
+    opts.handler = T.late;
+    opts.dispatcher = threads.dispatcher();
+    var c: Conn = .init(failing.allocator(), opts);
+    defer c.deinit();
+    defer Conn.core.drain(&c);
+    c.room = 100;
+    try c.request(0, head("POST", "/r", &.{}), .{ .complete = false });
+    _ = try c.step();
+    until(&probe.entered, 1);
+    c.data(0, "abc");
+    // More than the first piece left room for: it is not kept.
+    c.starved = &failing;
+    c.data(0, &(@as([4096]u8, @splat('x'))));
+    c.starved = null;
+    try c.finish(0, &.{});
+    probe.go.store(1, .release);
+    try c.settle();
+    try testing.expectEqual(@as(usize, 3), T.len);
+    try testing.expectEqual(@as(?anyerror, error.ReadFailed), T.how);
+}
+
 // ── what time ends over HTTP/2 ──────────────────────────────────────────────
 
 /// A client whose octets come in steps, the clock moved on before each.
