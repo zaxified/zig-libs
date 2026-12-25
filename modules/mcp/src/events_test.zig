@@ -650,6 +650,8 @@ const Log = struct {
     n: usize,
     size: usize = 10,
     step: usize = 1,
+    /// Pages of this size, whatever `max_events` says.
+    fixed: ?usize = null,
     /// Every such event breaks the rules (it is an array).
     bad_every: usize = std.math.maxInt(usize),
     checks: usize = 0,
@@ -660,7 +662,7 @@ const Log = struct {
         const log: *Log = @ptrCast(@alignCast(ctx.?));
         log.checks += 1;
         const from = std.fmt.parseInt(usize, c.cursor orelse "0", 10) catch return false;
-        var to = @min(log.n, from +| c.max_events);
+        var to = @min(log.n, from +| (log.fixed orelse c.max_events));
         var next = to;
         if (to != log.n) {
             next = to - to % log.step;
@@ -763,6 +765,53 @@ test "a checked stream without room: one line waits, and nothing is checked unti
     while (r.events.tick(r.sink()) == 0) {}
     const got = r.took(0);
     for (0..streams) |i| try testing.expectEqual(200, try log.expectOnce(got, try std.mem.print(&id_buf, "{d}", .{i}), 0));
+}
+
+test "a checked stream: a hook with pages of one size goes on for a client that is slow" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    var log: Log = .{ .n = 200, .size = 25_000, .fixed = 50 };
+    try r.events.addType(log.eventType());
+    _ = try r.stream("\"name\":\"x\",\"cursor\":\"0\"");
+    // Room for two events at a time: every page is cut many times.
+    var last = try log.expectOnce(r.took(0), "1", 0);
+    for (0..400) |_| {
+        r.channels[0].room = 60_000;
+        r.advance(1000);
+        while (r.events.tick(r.sink()) == 0) {}
+        last = try log.expectOnce(r.took(0), "1", last);
+        if (last == 200) break;
+    }
+    try testing.expectEqual(200, last);
+}
+
+test "a checked stream: out of memory at any point of a page leaks nothing and loses nothing" {
+    var whole = false;
+    for (0..2000) |fail_at| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var r: Rig = undefined;
+        try r.init(failing.allocator(), .{});
+        defer r.deinit();
+        // Each line is too long for what an arena has left.
+        var log: Log = .{ .n = 0, .size = 9000 };
+        try r.events.addType(log.eventType());
+        _ = try r.stream("\"name\":\"x\",\"cursor\":\"0\"");
+        _ = r.took(0);
+        log.n = 12;
+        failing.fail_index = failing.alloc_index + fail_at;
+        r.advance(5000);
+        while (r.events.tick(r.sink()) == 0) {}
+        whole = !failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        for (0..5) |_| {
+            r.advance(10_000);
+            while (r.events.tick(r.sink()) == 0) {}
+        }
+        try testing.expectEqual(12, try log.expectOnce(r.took(0), "1", 0));
+        if (whole) break;
+    }
+    try testing.expect(whole);
 }
 
 test "a checked stream: an upstream that cuts its pages elsewhere the second time repeats nothing" {

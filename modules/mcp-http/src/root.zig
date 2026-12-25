@@ -753,7 +753,9 @@ const Held = struct {
 /// `server` and this `Transport` must outlive the Router.
 pub const Transport = struct {
     /// Allocator for the per-request body read + response capture (short-lived;
-    /// freed before the handler returns).
+    /// freed before the handler returns). Must be safe for threads, on a server
+    /// that serves one connection at a time as well: while a tool runs, the task
+    /// that writes its progress allocates from it too (`stream_io`).
     gpa: std.mem.Allocator,
     /// The MCP server this endpoint fronts. Must outlive the Router.
     server: *mcp.Server,

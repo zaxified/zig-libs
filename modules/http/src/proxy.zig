@@ -3820,6 +3820,26 @@ test "proxy: a target with an encoded dot segment is 400 before anything is dial
     }
 }
 
+test "proxy: a target with a fragment is 400 before anything is dialed" {
+    var client = Client.init(testing.io, testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer client.deinit();
+    var ph = try ProxyHandler.init(.{ .client = &client, .backend = .{ .host = "127.0.0.1", .port = 1 } });
+    for ([_]struct { []const u8, u16 }{
+        .{ "/public#/../admin", 400 },
+        .{ "http://t/public#/../admin", 400 },
+        .{ "/public?q#f", 400 },
+        // Data: reaches the (dead) backend.
+        .{ "/public%23/x", 502 },
+    }) |c| {
+        errdefer std.debug.print("target {s}\n", .{c[0]});
+        var wire_buf: [128]u8 = undefined;
+        const wire = try std.mem.print(&wire_buf, "GET {s} HTTP/1.1\r\nHost: t\r\n\r\n", .{c[0]});
+        var rec = try httptest.record(testing.allocator, .{ .handler = ProxyHandler.handler, .context = &ph, .server_name = null }, wire, .{});
+        defer rec.deinit();
+        try testing.expectEqual(c[1], (try rec.only()).status);
+    }
+}
+
 test "proxy h2: plain dot segments are forwarded resolved, as on the h1 path" {
     var out: HopOut = .{};
     try h2Hop(&out, .{ .wire = "GET /a/b/../c/./d?x=.. HTTP/1.1\r\nHost: t\r\n\r\n" });

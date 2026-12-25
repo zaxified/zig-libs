@@ -497,7 +497,7 @@ response engine that cannot drift from itself:
 try rw.setHeader("Content-Type", "text/event-stream");
 while (try next_event()) |ev| {
     try rw.writeAll(ev);
-    try rw.flush();     // h1: a chunk. h2: a DATA frame.
+    try rw.flush();     // h1: a chunk. h2: a DATA frame. Compressed or not.
 }
 ```
 
@@ -673,7 +673,8 @@ no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
   .{ .h1, .h1_buffers, .h2, .gpa })` (Go `ServeTLS`'s protocol choice for a
   connection your TLS layer terminated: h2 when ALPN picked it, HTTP/1.1
   otherwise).
-- **Errors:** malformed head → 400; oversized head → 431; over-long
+- **Errors:** malformed head → 400, a `#` in the request target included (an escaped `%23` is data;
+  over HTTP/2 and HTTP/3 the stream is reset, as for every malformed `:path`); oversized head → 431; over-long
   request line → 414; oversized body → 413; unsupported HTTP version →
   505; missing Host on 1.1 → 400 (not for CONNECT, as Go);
   `Transfer-Encoding` without chunked → 400 (Go answers 501 here);
@@ -681,8 +682,7 @@ no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
   the request body's framing was broken; `Request.bodyOverCap` reports the 413 case),
   otherwise the connection dies mid-response. `Expect: 100-continue` is acknowledged on the handler's first body read
   (`Request.reader`); a handler that answers without reading never invites
-  the body, and the response then closes the connection. Absolute-
-  form request targets are rejected (origin-form + `*` only).
+  the body, and the response then closes the connection.
 - **TLS:** `Options.tls = .{ .config = &tls_config }` (a `tlsserver.Config`, `alpn_protocols`
   `h2` and `http/1.1`) terminates it on the listener; or terminate in front (any proxy, or your own
   TLS layer over `serveByAlpn` / `serveStream`). **PROXY protocol:** `Options.proxy_protocol = .{ .trusted = ... }`
@@ -916,7 +916,10 @@ negotiates a coding itself arms `encoder: ?Server.Encoder` -- a token for
 wins over `accept_gzip`; it does nothing while `compression` is null). The
 eligibility gate, chunked framing, declared-length enforcement, weak `ETag`
 and `Vary` are the gzip pipeline's, unchanged; `plain_len` is the plain
-body's exact size when known (buffered, or declared). This module links no
+body's exact size when known (buffered, or declared). A flush of the writer
+`begin` returned must put everything written so far into `dst`, decodable at
+once (a sync flush): `ResponseWriter.flush` relies on it, and with it every
+Server-Sent Event. This module links no
 codec for it -- a server that never builds an `Encoder` carries none.
 
 **The serving loops negotiate one themselves: `encoder_provider`.** Give
@@ -934,7 +937,8 @@ given back when the request is over, a detached one included. `acquire`
 returning null (pool empty) falls back to gzip, else identity. With streams
 served concurrently (a threaded `serve`, the h2 dispatcher or fibers) the
 provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
-(`initScratch` + `reset` per response) is such an encoder.
+(`initScratch` + `reset` per response) is such an encoder, and so is
+`brotli.StreamWriter`; both flush as asked above.
 
 ## Client behavior notes
 

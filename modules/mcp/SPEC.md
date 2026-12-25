@@ -331,10 +331,13 @@ checked (no regex in the subset); cancellation over stdio only takes effect betw
     heartbeat interval is ended by `tick`; a heartbeat short enough to fit does not count as room. So one slow reader costs
     neither memory nor the others. A replay, from the ring or from a check, goes out by pages of about 64 KiB, the opening
     request's answer included.
-  - *A check costs what it sends.* A page cut short is not read again in full: the next check is asked for the part that
+  - *A check costs what it sends, if the upstream has a cursor behind every event.* A page cut short is not read again in full: the next check is asked for the part that
     went out and the ones after it for as many events, twice as many when they turn out small. The one line that had no
     room is kept (at most one event for each stream), and no check runs for that stream until it is gone. One `tick`
     does about 1 MiB of events or 16 checks and returns 0 for the rest, so that the server's lock is free in between.
+    With coarse cursors (one behind every 100 events, say) each part means a check from the last cursor again: 50 events
+    read for one sent in the worst run of a model. A hook may return pages of one size, up to
+    `Options.default_poll_events`, whatever `max_events` it is told; what does not fit is asked for again.
   - *The last lines are not a position.* `terminated` and the request's result go to the transport as one piece
     (`PushSink.end`), which delivers them after its queue however full that is; a refused line there would be lost with
     the stream, and the client would come back not knowing that it was told to go.

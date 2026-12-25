@@ -30,6 +30,8 @@ const Client = @import("Client.zig");
 test "audit h1: DEL is not a request-target byte, a trailing tab is not part of a field value" {
     try testing.expect(!h1.isValidRequestTarget("/a\x7fb"));
     try testing.expect(h1.isValidRequestTarget("/a~b"));
+    try testing.expect(!h1.isValidRequestTarget("/a#b"));
+    try testing.expect(h1.isValidRequestTarget("/a%23b\"<>\\"));
 
     const head = try h1.RequestHead.parse("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\t\r\n");
     try testing.expectEqual(@as(?u64, 5), head.content_length);

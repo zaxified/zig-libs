@@ -72,19 +72,27 @@ const F = hpack.Field;
 /// what is out at any read; only `F` lines do, in `malformed` (2), `bodies` (585),
 /// `trailers` (48), `coding` (54), `resets` (8), `ends` (2), `detached` (960) and
 /// `random` (170).
+/// Then the sessions of `malformed` with the path `/w#f`: a fragment is malformed, they are
+/// reset before the handler.
+/// Then 228 sessions, all with a handler that calls `commitHead`, `/commit` or a CONNECT, in
+/// `status` (116), `malformed` (6), `limits` (6), `random` (95) and `threads` (5): the head is out
+/// at once. In 59 of them the response has no body, and ends with an empty DATA frame, where its
+/// HEADERS had END_STREAM. The others differ in their flushes only.
+/// Then 72 sessions of `coding`, all compressed and flushed on the way: what was written is in a
+/// DATA frame at the flush, with an empty block of the encoder's behind it, not at the end.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
-    .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
-    .{ .group = "malformed", .sessions = 756, .all = 0xb21d35d725e9df2a, .part = 0x896143dc8af557f5 },
+    .{ .group = "status", .sessions = 348, .all = 0x734b6ec7cb9ae14f, .part = 0x633946a3002062e9 },
+    .{ .group = "malformed", .sessions = 756, .all = 0x5d32bb5334d6ebbc, .part = 0x896143dc8af557f5 },
     .{ .group = "length", .sessions = 1275, .all = 0x20bd5853c7edd367, .part = 0x35cade3261d89bf1 },
     .{ .group = "bodies", .sessions = 4230, .all = 0x47e9f6eaf00a9870, .part = 0xbfa6d4e5f1cea1e4 },
     .{ .group = "trailers", .sessions = 972, .all = 0x4508d900540e69c1, .part = 0x7d167df578e699ac },
-    .{ .group = "coding", .sessions = 3696, .all = 0x23f249b01b023d58, .part = 0x621f9859f87a7685 },
+    .{ .group = "coding", .sessions = 3696, .all = 0x27c7ff56aefe8504, .part = 0x1bb0c5b10f6ebbe8 },
     .{ .group = "resets", .sessions = 2304, .all = 0x27ff393e0f3cc17b, .part = 0x9d950013873fc1f1 },
     .{ .group = "ends", .sessions = 444, .all = 0x7225ebdad55202bd, .part = 0xb8409b261d0838d3 },
-    .{ .group = "limits", .sessions = 852, .all = 0x99b644c824601da4, .part = 0xb18a5f5e2ead2adf },
+    .{ .group = "limits", .sessions = 852, .all = 0x84b2ea38dfcde97b, .part = 0x2b210eea26c0d7a1 },
     .{ .group = "detached", .sessions = 2112, .all = 0x273174f4045a7b98, .part = 0xa653e1584e9ef6ab },
-    .{ .group = "random", .sessions = 3000, .all = 0x0115c7055891fb09, .part = 0x589c6bb4aacc3cef },
-    .{ .group = "threads", .sessions = 400, .all = 0x21edc2a0810d32cc, .part = 0x864ff2b8e1bb3052 },
+    .{ .group = "random", .sessions = 3000, .all = 0x5f04061b303a42ad, .part = 0x79fbbf92b809ab87 },
+    .{ .group = "threads", .sessions = 400, .all = 0x9267883f1d6cfaa9, .part = 0x864ff2b8e1bb3052 },
 };
 
 // ── the client's side ───────────────────────────────────────────────────────

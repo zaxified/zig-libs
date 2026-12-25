@@ -127,6 +127,11 @@ fn emptyImpl(s: *M.Stream, req: EchoRequest) anyerror!void {
     _ = req;
 }
 
+fn earlyHeadImpl(c: *server.Call, _: EchoRequest) anyerror!EchoReply {
+    try c.sendInitialMetadata();
+    return .{ .text = "later" };
+}
+
 fn metaImpl(c: *server.Call, req: EchoRequest) anyerror!EchoReply {
     _ = req;
     const probe = c.metadataValue("x-probe") orelse "-";
@@ -214,6 +219,7 @@ const echo_service: server.Service = .{
         M.serverStreaming("StreamFail", streamFailImpl),
         M.serverStreaming("Empty", emptyImpl),
         M.unary("Meta", metaImpl),
+        M.unary("EarlyHead", earlyHeadImpl),
         M.unary("ReservedMeta", reservedMetaImpl),
         M.unary("Deadline", deadlineImpl),
         M.unary("Big", bigImpl),
@@ -488,6 +494,8 @@ test "server: the only reply of a call leaves in one write with its status" {
     // Without a dispatcher calls answered in a row share even that write.
     try testing.expectEqual(before, try writesFor("/echo.Echo/Unary", 3));
     try testing.expectEqual(before, try writesFor("/echo.Echo/ClientStream", 3));
+    // Initial metadata sent by hand is out before the reply is made.
+    try testing.expectEqual(before + 1, try writesFor("/echo.Echo/EarlyHead", 1));
     // A reply of a stream is out before the next one is made.
     try testing.expectEqual(before + 1, try writesFor("/echo.Echo/ServerStream", 1));
 }

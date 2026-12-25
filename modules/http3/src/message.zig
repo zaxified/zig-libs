@@ -109,7 +109,8 @@ pub fn check(kind: Kind, fields: []const qpack.Field) error{Malformed}!Message {
             const web = std.ascii.eqlIgnoreCase(sc, "http") or std.ascii.eqlIgnoreCase(sc, "https");
             if (web and authority == null and host == null) return error.Malformed;
             if (p.len == 0) return error.Malformed;
-            for (p) |c| if (c <= 0x20 or c >= 0x7f) return error.Malformed;
+            // No fragment either, as `http.h1.isValidRequestTarget` has it.
+            for (p) |c| if (c <= 0x20 or c >= 0x7f or c == '#') return error.Malformed;
             if (web and p[0] != '/' and !(m.method == .options and eql(p, "*"))) return error.Malformed;
         },
     }
@@ -236,7 +237,7 @@ test "messages that are malformed" {
         };
         try t.expectError(error.Malformed, check(.request, &rest));
     }
-    for ([_][]const u8{ "", "x y", "no-slash", "*", "/\x80" }) |p| {
+    for ([_][]const u8{ "", "x y", "no-slash", "*", "/\x80", "/public#/../admin", "/a?q#f" }) |p| {
         try t.expectError(error.Malformed, check(.request, &.{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", p) }));
     }
     for ([_][]const u8{ "", "u@a", "a/b", "a b" }) |a| {
