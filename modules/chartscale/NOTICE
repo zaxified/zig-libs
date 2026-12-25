@@ -8,14 +8,16 @@ in Zig on exact decimals.
   d3-array  24c015e4d894ee44af6cf6a2cc9e300b1885b0d9
             src/ticks.js, test/ticks-test.js
   d3-scale  69056cda92e3d1d72ddd68a84f42246da5b1560d
-            src/linear.js, src/band.js, test/linear-test.js, test/band-test.js
+            src/linear.js, src/band.js, src/log.js, src/continuous.js,
+            test/linear-test.js, test/band-test.js
   d3-time   9831a9355322c09188a50b00665f0a3e984c77ac
             src/ticks.js, test/ticks-test.js
   d3-shape  48978638595cf677f6e6c0bdf195e132568fca58
             src/offset/diverging.js, test/offset/diverging-test.js
 
-`src/d3_vectors.txt` is not D3's code: it is what d3-array 3.2.4 and d3-scale 4.0.2 answered for
-random ranges, written by `tools/d3_vectors.mjs`.
+`src/d3_vectors.txt` and `src/d3_more_vectors.txt` are not D3's code: they are what d3-array 3.2.4, d3-scale
+4.0.2 and d3-time 3.1.1 answered for random ranges, written by
+`tools/d3_vectors.mjs`.
 
 Their licence (the same text in each of the four repositories, years as theirs):
 

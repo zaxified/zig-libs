@@ -33,8 +33,8 @@ Surveyed 2026-12-23 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 No Rust crate of the kind and no Zig library was found (crates.io and web search; a search, not a proof).
 
 **Where we are ahead:** nothing drawn, no dependency, every built-in measure says where it comes from, `valid` refuses
-a sheet that would print over itself. **Where we are behind:** used positions only as "start at the n-th", no US Letter
-sheets, no round labels or rolls (→ Backlog).
+a sheet that would print over itself. **Where we are behind:** no round labels or rolls (→ Backlog). Used positions (2026-12-25) are a
+list for the first sheet; of US Letter only the five common Avery sheets.
 
 ## What this module is, and what it is not
 
@@ -75,11 +75,31 @@ maker's own dimension sheet and none was measured on paper.**
 Near but not the same, so not taken: Zweckform 3651 is 52 × 29.5 with 1 mm margins (not the 52.5 × 29.7 sheet, which
 names no code); Herma 10809 is 105 × 148 (not 148.5).
 
+### US Letter (2026-12-25)
+
+Paper 215.9 × 279.4. Each sheet is in inches times 25.4, and two independent sources give the same measures (a test
+holds both); only numbers were taken.
+
+| Sheet | Left / top, size, pitch in inches | Sources | Disagreeing |
+|---|---|---|---|
+| 5160 | .1875 / .5, 2.625 × 1, 2.75 × 1, 3 × 10 | LibreOffice, label-sheet-generator | gLabels: .15625, pitch 2.78125 |
+| 5161 | .15625 / .5, 4 × 1, 4.1875 × 1, 2 × 10 | LibreOffice, gLabels | |
+| 5163 | .15625 / .5, 4 × 2, 4.1875 × 2, 2 × 5 | LibreOffice, mailwatch, bomcad | gLabels: left .1625 |
+| 5164 | .15625 / .5, 4 × 3⅓, 4.1875 × 3⅓, 2 × 3 | LibreOffice, gLabels | |
+| 5167 | .28125 / .5, 1.75 × .5, 2.0625 × .5, 4 × 20 | LibreOffice, gLabels | |
+
+LibreOffice: `extras/source/labels/labels.xml` at tag `libreoffice-25.2.0.3` (MPL-2.0), sha256 `34d17b3e…7262d9`;
+it rounds to 0.01 mm (the 5160 left margin to 0.188 in). gLabels: `templates/avery-us-templates.xml` at the commit
+above. `maelstrom-labs/label-sheet-generator` `fae0bb1b`, `src/label_sheet_generator/avery.py` (MIT, names the Avery
+datasheet); `ak2k/mailwatch` `da245b0c`, `mailwatch/avery.py` (MIT); `derekbreden/bomcad` `d1416bfb`,
+`web/app/src/lib/labels/labels.ts` (MIT).
+
 **Anchor grade:** class D · oracle n/a
 
 ## Verification
 
-`scripts/modtest labelsheet`: every built-in sheet valid, published ones equal to their templates, computed margins centred, order, start, page count,
+`scripts/modtest labelsheet`: every built-in sheet valid, published ones equal to their templates (US Letter: to two sources), computed margins
+centred, order, start, used positions, page count,
 offsets, the faults of `valid`, counts up to 2^32 - 1, and a fuzz harness (`src/fuzz_test.zig`, `LABELSHEET_FUZZ`:
 every answer on the paper, no label over its neighbour, each position once, `pages` agreeing with `place`) that also
 runs over 2,000 fixed seeds.
@@ -90,7 +110,4 @@ test, not mutated), 40 killed, 1 equivalent (`0 * pitch`), 0 open.
 ## Backlog / deferred
 
 - Measure the built-in sheets on paper, or take them from the makers' own templates.
-- Any set of used positions on the first sheet (pylabels `partial_page`), not only "start at the n-th".
-- US Letter sheets (Avery 5160 and its relatives): every equivalent has them; needs measures with a licence and a
-  check like the A4 ones.
 - Round labels and continuous rolls (also under "Not now" above).
