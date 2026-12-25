@@ -50,7 +50,7 @@ two, a time limit and a shutdown run the handler again. So:
 | The handler returns | The job |
 |---|---|
 | nothing | is done and gone |
-| any error | has failed: again after the queue's backoff, or a dead letter after `max_attempts`; its name (`Timeout` after the time limit) is stored, `DeadLetter.last_error` |
+| any error | has failed: again after the queue's backoff, or a dead letter after `max_attempts`; its name (`Timeout` after the time limit) is stored, `DeadLetter.last_error`, in a record that a `jobqueue` from before 2026-12-25 cannot read: from the first failed job on it refuses the store |
 | `error.SkipRetry` | is a dead letter at once |
 | `job.snooze(ns)` | comes again after that time, no attempt counted |
 | an error, after `Worker.cancel(id)` | is gone (a success still counts as done) |
@@ -179,7 +179,7 @@ another.
 - Catching a panic, ending a handler by force, handlers in other processes.
 - Several processes on one store: `jobqueue`'s leases live in memory.
 - Seconds in a cron expression, `CRON_TZ=` inside the text (the zone is a field); one rate over several types.
-- A web page, a command line, middleware (wrap the function), rate limits (`ratelimit` in the handler and `job.snooze`).
+- A web page, a command line, middleware (wrap the function), a rate per customer or other key (`ratelimit` in the handler and `job.snooze`).
 
 ## Verification
 

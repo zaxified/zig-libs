@@ -598,6 +598,13 @@ pub const Ivs = struct {
         return s;
     }
 
+    /// The most regions one delta of the store reads: what a delta costs.
+    pub fn maxRegionIndices(s: *const Ivs) Error!usize {
+        var most: usize = 0;
+        for (0..s.var_data_count) |i| most = @max(most, (try s.varData(@intCast(i))).region_indices);
+        return most;
+    }
+
     const VarData = struct {
         d: []const u8,
         items: u16,
@@ -622,7 +629,8 @@ pub const Ivs = struct {
         for (0..v.region_indices) |k| if (try at(u16, d, 6 + k * 2) >= s.region_count) return error.Malformed;
         var out = v;
         out.row = if (v.long) v.words * 4 + (v.region_indices - v.words) * 2 else v.words * 2 + (v.region_indices - v.words);
-        _ = try bytes(d, 6 + v.region_indices * 2, out.row * v.items);
+        const rows = std.math.mul(usize, out.row, v.items) catch return error.Malformed; // 32-bit: overflows
+        _ = try bytes(d, 6 + v.region_indices * 2, rows);
         return out;
     }
 
@@ -774,6 +782,22 @@ fn loc1(coords: []const f64) Location {
         const order = [_]u16{ 0, 1, 2, 3 };
     };
     return .{ .coords = coords, .order = S.order[0..coords.len], .user = coords };
+}
+
+test "a variation store whose rows times items pass 32 bits is refused" {
+    const n = 0xffff; // region indices, all 0; 0x7fff of them long words
+    const head = [_]u8{
+        0, 1, 0, 0, 0, 12, 0, 1, // format, region list at 12, one VarData
+        0, 0, 0, 22, // VarData at 22
+        0, 1, 0, 1, // one axis, one region
+        0, 0, 0, 0, 0, 0, // the region
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // items, long | 0x7fff words, n
+    };
+    const d = try std.testing.allocator.alloc(u8, head.len + n * 2);
+    defer std.testing.allocator.free(d);
+    @memset(d, 0);
+    @memcpy(d[0..head.len], &head);
+    try std.testing.expectError(error.Malformed, Ivs.read(d, 1));
 }
 
 test "inferred deltas: one point touched, two, none, equal coordinates, around the end" {

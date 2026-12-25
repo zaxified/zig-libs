@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix (`logTicks`, not released before): ends exactly `want` decades apart could give an axis with no
+  tick at all (`10.1` to `10100`, 3 wanted), the decade span coming out a hair short in floating point.
 - **2026-12-25** — ADDITIVE: `Linear.invert` (a position back to a value, to the places of the ticks or those asked
   for, clamped or not).
 - **2026-12-25** — ADDITIVE: `Band.initRound`, bands on whole pixels (d3 `rangeRound`).

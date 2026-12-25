@@ -185,6 +185,7 @@ pub fn matchesOwnStack(comptime s: MlDsa, seed: *const [seed_len]u8, expanded: [
 /// 0.17.1's `std.Thread.spawn` takes that for impossible (a panic in a safe
 /// build, undefined behaviour otherwise), as it does under `std.Io.Threaded`.
 pub fn onOwnStack(comptime stack_size: usize, comptime R: type, comptime f: anytype, args: anytype) ThreadError!R {
+    if (builtin.is_test and test_refuse_threads) return error.ThreadUnavailable;
     if (builtin.single_threaded) return @call(.never_inline, f, args);
     const Job = struct {
         args: @TypeOf(args),
@@ -199,6 +200,9 @@ pub fn onOwnStack(comptime stack_size: usize, comptime R: type, comptime f: anyt
     thread.join();
     return job.result;
 }
+
+/// Tests only: `onOwnStack` answers as if the system gave no thread.
+pub var test_refuse_threads: bool = false;
 
 fn threadError(err: std.Thread.SpawnError) ThreadError {
     return switch (err) {

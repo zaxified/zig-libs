@@ -1532,7 +1532,10 @@ fn modernJsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8) a
     defer id_arena.deinit();
     var cancel: CallCancel = undefined;
     var watch: http.Server.PeerWatch = .{};
-    const peer = cancel.watch(t, ctx, body, id_arena.allocator(), &watch);
+    // A listen needs an SSE stream to stay open: here it is closed at once, on
+    // a peer of its own so that only this one is closed.
+    const listen = isListen(ctx);
+    const peer = if (listen) privatePeer() else cancel.watch(t, ctx, body, id_arena.allocator(), &watch);
     defer watch.stop();
 
     var out: std.Io.Writer.Allocating = .init(t.gpa);
@@ -1545,6 +1548,10 @@ fn modernJsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8) a
         return;
     }
     const rc = t.server.handleMessageAs(body, &out.writer, peer, ctx.getTyped(mcp.AuthInfo));
+    if (listen) {
+        _ = t.server.endSubscriptions(&out.writer, peer) catch {}; // out of memory: `forgetPeer` drops it
+        t.server.forgetPeer(peer);
+    }
     t.lock.release();
     rc catch return error.OutOfMemory; // see `jsonResponse`
 
@@ -1584,8 +1591,7 @@ fn lastLine(written: []const u8) []const u8 {
 /// (`CallCancel`), so the running tool sees `ToolCall.cancelled()` as soon as
 /// the connection goes, not only at its next write.
 fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!void {
-    if (t.listens != null and std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "subscriptions/listen"))
-        return heldListen(t, ctx, body);
+    if (isListen(ctx)) return heldListen(t, ctx, body);
     var id_arena: std.heap.ArenaAllocator = .init(t.gpa);
     defer id_arena.deinit();
     var cancel: CallCancel = undefined;
@@ -1613,6 +1619,12 @@ fn modernStreamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8)
     adapter.finish();
     ticker.stop(); // the tail writes to the response itself
     return modernStreamTail(t, ctx, &adapter, rc);
+}
+
+/// Whether the request opens a subscription. `modern.classify` has compared
+/// the header with the body's method.
+fn isListen(ctx: *router.Ctx) bool {
+    return std.mem.eql(u8, ctx.req.header("mcp-method") orelse "", "subscriptions/listen");
 }
 
 /// What follows `handleMessageFrom` on a 2026-07-28 SSE request: a refused
@@ -1643,16 +1655,17 @@ fn modernStreamTail(t: *const Transport, ctx: *router.Ctx, adapter: *SseAdapter,
 /// (its cancellation: nothing more is written), the server shuts down, the
 /// application calls `Listens.finishAll`, the queue overflows or the idle
 /// timeout passes — those four end it with the graceful-close result.
-/// A listen `mcp` answered at once (push off, a refusal) is not held.
+/// A listen `mcp` answered at once (push off, a refusal) is not held; without
+/// `Transport.listens` none is, and it is closed right after its
+/// acknowledgment.
 fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!void {
-    const l = t.listens.?;
     const peer = privatePeer();
     var buf: [4096]u8 = undefined;
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     adapter.hold_lone_response = true;
     adapter.track_response = true;
     defer adapter.deinit();
-    const queue = try t.gpa.alloc(u8, @max(t.listen_queue_bytes, 1));
+    const queue = try t.gpa.alloc(u8, if (t.listens == null) 0 else @max(t.listen_queue_bytes, 1));
     defer t.gpa.free(queue);
     var hold: http.Server.Hold = .{};
     var opts = t.listen_hold;
@@ -1668,11 +1681,11 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
     adapter.finish();
     if (rc) |_| {
         if (adapter.started and !adapter.saw_response) {
-            if (hold.begin(ctx.req, ctx.res, queue, opts)) |_| {
+            if (t.listens) |l| if (hold.begin(ctx.req, ctx.res, queue, opts)) |_| {
                 if (l.add(peer, &hold)) |_| {
                     holding = true;
                 } else |_| hold.end();
-            } else |_| {}
+            } else |_| {};
             // Cannot be held (`max_held_responses`, memory): end it now, as
             // the server ending it would.
             if (!holding) closeListen(t, &adapter, peer);
@@ -1684,7 +1697,7 @@ fn heldListen(t: *const Transport, ctx: *router.Ctx, body: []const u8) anyerror!
 
     const why = hold.run();
     t.lock.acquire();
-    l.remove(peer);
+    t.listens.?.remove(peer);
     if (why != .peer_gone and why != .write_failed) closeListen(t, &adapter, peer);
     t.server.forgetPeer(peer);
     t.lock.release();
@@ -4874,10 +4887,8 @@ test "held listen: without Transport.listens the listen is acknowledged and clos
     var buf: [8192]u8 = undefined;
     const got = runWire(&r, listen_wire, &buf);
     try testing.expect(std.mem.find(u8, got, "notifications/subscriptions/acknowledged") != null);
-    // `mcp` holds it open (push on) and nothing ends it here: no result.
-    try testing.expect(std.mem.find(u8, got, "\"result\"") == null);
+    try testing.expect(std.mem.find(u8, got, "\"id\":\"listen-1\",\"result\"") != null);
     try testing.expect(std.mem.endsWith(u8, got, "0\r\n\r\n"));
-    server.forgetPeer(0);
 }
 
 var slow_started: std.atomic.Value(bool) = .init(false);
@@ -5774,6 +5785,38 @@ test "mutation 2026-11-27: with Transport.listens and no connection to hold, a l
         // The listen's private peer is forgotten: no subscription state survives the request.
         try testing.expectEqual(@as(usize, 0), server.peers.items.len);
     }
+}
+
+const listen_wire_json = postHeaders("Accept: application/json\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n", "{\"jsonrpc\":\"2.0\",\"id\":\"listen-1\",\"method\":\"subscriptions/listen\",\"params\":{" ++ modern_meta ++ ",\"notifications\":{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"file:///a\"]}}}");
+
+test "2026-12-25: a listen that is not held leaves nothing in the server, however many come" {
+    // `Server.push` on is enough: without `listens`, or for a client that does
+    // not accept SSE, every listen used to stay registered under peer 0, and
+    // after `max_subscriptions_per_peer` of them every further one was refused.
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.push = true;
+    var listens = Listens.init(gpa);
+    defer listens.deinit();
+    for ([_]?*Listens{ null, &listens }) |l| for ([_][]const u8{ listen_wire, listen_wire_json }) |wire| {
+        if (l != null and wire.ptr == listen_wire.ptr) continue; // held: the tests above
+        var transport = Transport{ .gpa = gpa, .server = &server, .listens = l };
+        var r = router.Router.init(gpa);
+        defer r.deinit();
+        try r.use(transport.middleware());
+        var buf: [8192]u8 = undefined;
+        for (0..mcp.max_subscriptions_per_peer + 1) |_| {
+            const got = runWire(&r, wire, &buf);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+            try testing.expect(std.mem.find(u8, got, "Too many subscriptions") == null);
+            // The graceful close, once.
+            try testing.expectEqual(@as(usize, 1), countOf(got, "\"id\":\"listen-1\",\"result\""));
+        }
+        try testing.expectEqual(@as(usize, 0), server.listens.items.len);
+        try testing.expectEqual(@as(usize, 0), server.listen_uri_bytes);
+        try testing.expectEqual(@as(usize, 0), server.peers.items.len);
+    };
 }
 
 test "mutation 2026-11-27: the drain-and-close GET of a session marked closing sends what is queued, ends, and forgets the session" {

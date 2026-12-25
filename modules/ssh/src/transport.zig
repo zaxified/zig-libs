@@ -3669,6 +3669,9 @@ pub const Transport = struct {
     /// message (a guessed first packet) that follows it. A re-exchange this
     /// side starts is not affected.
     refuse_peer_rekey: bool = false,
+    /// Client: set once SSH_MSG_USERAUTH_SUCCESS has come in. A server may
+    /// refuse a re-exchange only before that (`rekey`).
+    userauth_done: bool = false,
     pending: std.ArrayList(PendingPacket) = .empty,
     /// Index of the next queued packet (popping from the front without
     /// shifting the list each time).
@@ -3821,10 +3824,16 @@ pub const Transport = struct {
                         try t.sendUnimplemented(seq);
                         continue;
                     }
+                    t.noteUserauthSuccess(n);
                     return pkt;
                 },
             }
         }
+    }
+
+    fn noteUserauthSuccess(t: *Transport, n: u8) void {
+        if (t.role == .client and n == @backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS))
+            t.userauth_done = true;
     }
 
     /// SSH_MSG_UNIMPLEMENTED (RFC 4253 §11.4) naming the packet with sequence
@@ -3843,10 +3852,12 @@ pub const Transport = struct {
     /// KEXINIT (returned later, in order, by `recvPacket`), then exchange keys
     /// under the current ones. The session id does not change.
     ///
-    /// A peer that answers our KEXINIT with SSH_MSG_UNIMPLEMENTED (a server
-    /// before authentication is done) has refused it: the connection goes on
-    /// under the current keys, `kex_count` does not move, and the
-    /// `rekey_limit_*` counters restart.
+    /// A server may answer our KEXINIT with SSH_MSG_UNIMPLEMENTED before
+    /// authentication is done: the client then goes on under the current keys,
+    /// `kex_count` does not move, and the `rekey_limit_*` counters restart.
+    /// Anywhere else (a server's re-exchange, a client after
+    /// SSH_MSG_USERAUTH_SUCCESS) no peer has a reason to refuse, and carrying
+    /// on would keep the old keys without anybody knowing: `error.KexFailed`.
     pub fn rekey(t: *Transport) TransportError!void {
         const gpa = t.gpa orelse return error.ProtocolError;
         if (t.in_kex) return;
@@ -3877,6 +3888,7 @@ pub const Transport = struct {
                     const named = c.uint32() catch continue;
                     t.peer_unimplemented = named;
                     if (named != ours_seq) continue;
+                    if (t.role != .client or t.userauth_done) return error.KexFailed;
                     t.bytes_since_kex = 0;
                     t.packets_since_kex = 0;
                     return;
@@ -3895,6 +3907,7 @@ pub const Transport = struct {
                     }
                     if (t.pending_bytes + pkt.payload.len > max_pending_bytes or
                         t.pending.items.len - t.pending_head >= max_pending_packets) return error.ProtocolError;
+                    t.noteUserauthSuccess(n);
                     const copy = try gpa.dupe(u8, pkt.payload);
                     errdefer gpa.free(copy);
                     try t.pending.append(gpa, .{ .payload = copy, .seq = seq });
@@ -7334,6 +7347,37 @@ test "rekey: a peer answering our KEXINIT with UNIMPLEMENTED keeps the current k
     try t.expectEqual(@as(u32, 0), tr.packets_since_kex);
     try t.expectEqual(@as(?u32, 0), tr.peer_unimplemented);
     try t.expect(!tr.in_kex);
+}
+
+test "rekey: UNIMPLEMENTED ends the connection where no peer may refuse a re-exchange" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const unimplemented = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED), 0, 0, 0, 0 };
+    const success = [_]u8{@backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS)};
+    const Case = enum { server, success_read, success_queued };
+    for ([_]Case{ .server, .success_read, .success_queued }) |case| {
+        var wire: [128]u8 = undefined;
+        const framed = try framePlain(&wire, switch (case) {
+            .server => &.{&unimplemented},
+            // The sequence number of our KEXINIT is 0 in both client cases.
+            else => &.{ &success, &unimplemented },
+        });
+        var r: std.Io.Reader = .fixed(framed);
+        var sink_buf: [4096]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        var tr = Transport.init(&r, &sink);
+        tr.gpa = gpa;
+        defer tr.deinit();
+        tr.kex_count = 1;
+        if (case == .server) tr.role = .server;
+        if (case == .success_read) {
+            var buf: [256]u8 = undefined;
+            const pkt = try tr.recvPacket(&buf);
+            try t.expectEqualSlices(u8, &success, pkt.payload);
+        }
+        try t.expectError(error.KexFailed, tr.rekey());
+        try t.expectEqual(@as(u32, 1), tr.kex_count);
+    }
 }
 
 test "msgType: an empty payload is message 0; magnitudeBits: an empty magnitude has 0 bits" {

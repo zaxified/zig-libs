@@ -548,11 +548,13 @@ pub fn logTicks(lo: Decimal, hi: Decimal, want: u32) error{NotPositive}!LogTicks
     const top: i16 = @as(i16, high) - places_of_raw;
     var around = n;
     while (true) {
-        const raw_step = span / @as(f64, @floatFromInt(around));
+        // At least one decade per tick wanted on this branch; the float span
+        // of exactly `n` decades can come out a hair under `n`.
+        const raw_step = @max(1, span / @as(f64, @floatFromInt(around)));
         const power = @floor(std.math.log10(raw_step));
         const ratio = raw_step / std.math.pow(f64, 10, power);
         const factor: u8 = if (ratio >= std.math.sqrt(50.0)) 10 else if (ratio >= std.math.sqrt(10.0)) 5 else if (ratio >= std.math.sqrt(2.0)) 2 else 1;
-        // At least one decade per tick wanted, so `power` is 0 or 1.
+        // So `power` is 0 or 1.
         const step: i16 = @as(i16, factor) * (if (power >= 1) @as(i16, 10) else 1);
         const first = -@divFloor(-bottom, step);
         const last = @divFloor(top, step);
