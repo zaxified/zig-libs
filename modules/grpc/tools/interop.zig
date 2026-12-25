@@ -1014,7 +1014,6 @@ fn serveOnce(ctx: *ServeCtx) void {
     };
     http.h2_server.serve(ctx.gpa, router.h2ServerOptions(.{
         .handler = grpc.handleHttp,
-        .max_body_bytes = 8 << 20,
     }), &tap.reader, &sw.interface);
     ctx.done.store(true, .release);
 }

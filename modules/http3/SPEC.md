@@ -247,13 +247,24 @@ The row of waiting requests is there against a deadlock. Handlers are few and ma
 of the requests behind them stay in the transport and can use up the window all streams share, so that nothing more
 comes for those that run, and no handler gets free. The contract does not show that window, so the server goes by what
 it sees; a quiet upload or tunnel beside a request that waits looks the same, and then that request is rejected
-although it was in nobody's way. What a running handler leaves unread below `max_unread` may shut the window too:
-nothing ends that but the handler. The contract has no number to go by, so the server cannot tell it from a handler that
-is only slow. **What to do about it when deploying:** make the transport's connection window at least the stream window
-times the requests that may be open, then no set of streams can use it up; or, where that is too much memory, lower
-`max_unread` to `max_unread_stream`, then one such handler fills it and the 60 s of `unread_timeout` run. Either way a
-handler that streams a body should have a deadline of its own and not wait for a database or another service with the
-body half read. HTTP/2 has the same gap, with its connection window.
+although it was in nobody's way.
+
+**The server of this module does not come into it** (2026-12-25): it gives a stream at first no more than its share of the
+connection's window, `max_connection_window` / `limits.max_streams_bidi`, and announces the sum from the start (`user_engine`).
+A window grows only as its octets are read, so what waits never holds more than its shares, and the running ones keep
+theirs. Before, a stream began with 256 KiB and the connection with 1 MiB: with 8 handlers at bodies that had begun and 90
+uploads waiting, nothing moved any more, and only `unread_timeout` would have ended it, by rejecting the waiting ones (test `uploads that wait for a handler do
+not keep the rest of the running ones out`). The price: one client can have 16 MiB lie there at once, where it had to
+be read first before (a window grew from 1 MiB); and a first window of 167 KiB, not 256 KiB. A transport of your own should
+do the same.
+
+What a running handler leaves unread below `max_unread` may still shut the window, if it had read enough before for its
+window to grow: nothing ends that but the handler. The contract has no number to go by, so the server cannot tell it from a
+handler that is only slow. **What to do about it when deploying:** `max_stream_window` no larger than the share, then no set
+of streams can use the connection's window up; or lower `max_unread` to `max_unread_stream`, then one such handler fills it
+and the 60 s of `unread_timeout` run. Either way a handler that streams a body should have a deadline of its own and not
+wait for a database or another service with the body half read. HTTP/2 has no such gap: its connection window is given back
+as octets arrive, since what a stream may leave unread is one window and never grows.
 
 The same window can cut a head in two, and then the client is not allowed to send the rest: its octets are waited for by
 the side that keeps them out. (HEADERS of HTTP/2 are not flow controlled, so HTTP/2 has no such case.) That is why the

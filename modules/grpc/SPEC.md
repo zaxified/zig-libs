@@ -501,17 +501,6 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 **Source re-pin 2026-12-23 (no run, `b7fcf9dbc57193f9` → `d60a7f08bb4febfe`):** comments only; no mutated line changed behaviour.
 
-## Known defect
-
-**Calls that wait for a handler can hold up the ones that have one** (found 2026-12-25 with grpc-go). A connection
-that carries more concurrent calls with bodies than it has handlers can stand still until the client's deadline
-or `http`'s `unread_timeout` (60 s): without `Router.pool`, where handlers run one after another, in both runs tried;
-with 8 handlers for a connection in one of three; with 100 in none of three. Request bodies are streamed, so `http`'s h2 server gives the connection's window
-(65 535 octets) back only for what a handler has read; the octets of waiting calls stay in it (read from the code and
-the credit granted, not measured on the server). The mend is in `http`. Until then: `HandlerPool.Options.per_connection`
-and `global_cap` no smaller than the calls a client has open at once. Reproduced by
-`zig build interop-grpc-client -- few-handlers`.
-
 ## Backlog / deferred
 
 - **Hedging** (`hedgingPolicy` of gRFC A6): several attempts of one call at once; `ClientCall` has one at a time.

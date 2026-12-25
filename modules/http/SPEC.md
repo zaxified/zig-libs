@@ -58,13 +58,13 @@ buffer to END_STREAM by default and stream per-route via `Options.h2_stream_requ
 (`StreamBody` in `mux.zig`); the default exists because the pre-dispatch 413 (`max_body_bytes`) and the reset
 for §8.1.1 (content-length vs DATA total) both need the whole body. On the streaming surface the first is a
 failed read, the second a reset by the connection's task as the octets arrive (`mux`: `takeBody`, `takeEnd`),
-whether or not the handler reads. **Receive-window policy is surface-dependent and must be:** buffered
-bodies credit WINDOW_UPDATE on *arrival* (consumption-based crediting would withhold the credit the
-peer needs to send the END_STREAM the dispatch waits for → deadlock above the initial window; memory
-is bounded by `max_body_bytes` instead), streaming bodies on *consumption* (same policy and argument
-as `h2_client.readBody` — unread octets then cannot exceed the advertised window). Discarded octets
-are always credited to the connection window immediately (§6.9.1), and a handler that answers
-without reading is retired with RST_STREAM(NO_ERROR) per §8.1. **Request arenas:** an h2 request's
+whether or not the handler reads. **The connection's receive window has every octet back on arrival**
+(2026-12-25; "The connection's window" below). **The policy of a stream's window depends on the surface
+and must:** buffered bodies credit WINDOW_UPDATE on *arrival* (consumption-based crediting would withhold
+the credit the peer needs to send the END_STREAM the dispatch waits for → deadlock above the initial
+window; memory is bounded by `max_body_bytes` instead), streaming bodies on *consumption* (same policy
+and argument as `h2_client.readBody` — unread octets of a stream then cannot exceed the advertised
+window). A handler that answers without reading is retired with RST_STREAM(NO_ERROR) per §8.1. **Request arenas:** an h2 request's
 scratch (the synthesized header block, the `ResponseWriter` buffer, the framer's lists) comes from
 an arena built for that request and freed when it ends. A pool of per-connection spares was added
 for F14 on 2026-09-15 and removed on 2026-09-18 — see `CHANGELOG.md` for why, and read it before
@@ -428,8 +428,10 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (`owner_backlog_max`). A failed send ends the connection (`broken`): a part of a frame may be on the wire. A second list
   (`spare`) exists only while others stage during a send. Cost, from memory to memory with one thread for the handlers beside
   the reading one (`bench-http -- h2`, best of six, 2026-12-25): `h2-get-w` 3.21 to 3.26 µs for a request (+2 %), `h2-large-w`
-  7.60 to 8.16 µs for 64 KiB in 16 writes (+7 %, two more turns of the lock for each write, no system call in it); without a
-  dispatcher `h2-get` and `h2-large` are unchanged. Go `x/net/http2` has one goroutine write and one read for each
+  7.60 to 8.16 µs for 64 KiB in 16 writes (+7 %, no system call in it); without a
+  dispatcher `h2-get` and `h2-large` are unchanged. The price is the second taking of the lock after each write: that one
+  instruction is 61 % of the time in `sendBatch` (`perf`). No octet is copied for it, and the lock has to be free during the
+  write, so nothing is left to save there but a handler that writes larger pieces. Go `x/net/http2` has one goroutine write and one read for each
   connection; h2o and nghttp2 leave sending to one event loop.
 - *The same over TLS* (`tls_listener.Session.share`, called when h2 was negotiated and a dispatcher is set): records are sealed
   under the connection's mutex into `queue` and sent outside it by the writing task, in the order of sealing; what the
@@ -441,6 +443,21 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   (nghttp2 `nghttp2_should_send_window_update`, h2o's connection window) or at least the peer's remaining room
   (Go `x/net/http2` `inflow.add`, h2o's stream window); Go's extra 4 KiB floor is not taken (nghttp2 and h2o have
   none). Unsent stream credit of an ended stream is dropped; unsent connection credit stays owed.
+- *The connection's window* (`Session.onData`, `offerConn`; 2026-12-25). It is shared, so its octets go back when they
+  arrive, whoever they are for and whatever becomes of them: read, collected, answered without a look, reset, refused.
+  Before, they went back as handlers read. Then the bodies of requests that wait for a handler could fill it, the octets
+  of the running ones stayed out, and no handler got free: 32 uploads of up to 31 KB over one connection and no dispatcher
+  stood still until `unread_timeout` reset one after another (found by a foreign gRPC client; reproduced with 0, 1, 3 and
+  8 handlers). References: grpc-go ("decouple connection's flow control from application's read"), h2o and nginx give the
+  connection's window back on arrival; Go's `x/net/http2` and hyper on consumption, which works for them because each
+  request has a goroutine or a task that can read. What it costs is memory: all streams may be full at once,
+  `Limits.max_concurrent_streams` × 65 535 octets for one connection (6.5 MB at the default of 100; one window before),
+  the figure WebSockets had already. `Limits.max_unread` is the bound in one number for who needs it, and brings the old
+  stand-still back where it is smaller than what the waiting requests may send; `unread_timeout` is its clock.
+  Tests: `credit_test.zig`, a scripted client that keeps to the windows: requests that wait beside 0, 1, 3 and 8 handlers;
+  what a client that fills every stream makes the server hold, counted in the allocator; octets for a request that is
+  over; 60 random mixes. In test builds the server adds up after every read: window + owed = 65 535 (`checkCredit`), in
+  all tests of this module and of those that serve with it.
 - *Frames on a stream we reset* (the last 32): ignored (RFC 9113 §5.1/§6.9), a trailer block there still
   HPACK-decoded, and discarded DATA credited back to the connection window on every path.
 - *HPACK encoder hint:* `Encoder.recent` keeps, per block position (the first 32), the static index or the
@@ -493,11 +510,8 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   Bounds of a tunnel. No body cap, no decompression, no body clock and no limit on how long the client may say nothing;
   a write the client takes nothing of is bounded as any (`Dispatcher.stall_timeout_ms`). It holds one stream of
   `Limits.max_concurrent_streams` and one handler of the dispatcher (`max_concurrent_handlers`, 8 by default) for its
-  life. The connection's receive window is no larger than one stream's, so a WebSocket whose handler does not read
-  would stop every upload beside it: each brings a window of its own (`initial_window_size`, 65 535 octets). What one
-  connection can make the server hold is (tunnels + 1) × 65 535 octets, 6.6 MB with 100 streams. A window cannot be
-  taken back: when a tunnel ends, the next credit of the connection is kept until the loan is even, so a thousand of
-  them one after another leave what a few at once need (test `…a thousand of them…`).
+  life. A WebSocket whose handler does not read holds the window of its stream, 65 535 octets, and stops nothing beside
+  it: the connection's window has its octets back on arrival. `Limits.max_unread` does not count them.
 
   A connection with a tunnel is quiet for a good reason, and browsers send no pings of their own. After
   `Server.Options.read_timeout_ms` without an octet the server sends one PING while a tunnel is open; any octet starts
@@ -1049,9 +1063,10 @@ response.
 **Two clocks of `h2_server`** (2026-12-25), with the meaning they have in `http3`: `Limits.body_timeout` for a body the
 server collects and that brings nothing (reset with CANCEL), and `Limits.unread_timeout` for octets nobody takes while they
 keep the connection's window shut (CANCEL for a running handler, REFUSED_STREAM for a request that waits for one). Both
-60 s, 0 for none. HTTP/3 can be stricter about the second only where a transport holds the streams apart; HTTP/2 has one
-window for all of them, so one handler that never reads stops every upload of the connection. Its octets are given back at
-the reset, not when the handler returns; the memory (one window at most) stays until then. The owner of a connection waits
+60 s, 0 for none. The second has a meaning only with `Limits.max_unread`: without it the window is never shut. Octets that
+were kept back are given back at the reset, not when the handler returns; the memory (one window at most) stays until then.
+Who ends a client that fills every stream, ends none and says no more is `Server.Options.read_timeout_ms` (10 s; test
+`credit: a client that fills every stream…`). The owner of a connection waits
 in a read, so it looks at the clocks after each batch the peer sent: while nothing arrives, only the transport's read
 timeout runs, and it is the shorter one in `Server`. The clock is read only while a request is under one, so a request
 that comes whole costs no clock read.

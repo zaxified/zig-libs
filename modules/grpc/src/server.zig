@@ -120,9 +120,9 @@ pub const HandlerPool = pool_mod.HandlerPool;
 pub const Options = struct {
     /// Hard ceiling on a single **received** message, enforced against the
     /// length declared on the wire before any of its payload is accepted.
-    /// gRPC's own default, and ours, is 4 MiB. This is a *message* bound;
-    /// `http.Server.Options.max_body_bytes` separately bounds the whole
-    /// request, and both apply.
+    /// gRPC's own default, and ours, is 4 MiB. This is a *message* bound: how
+    /// many of them a client may stream is up to the handler
+    /// (`http.Server.Options.max_body_bytes` is off, see `httpOptions`).
     max_recv_message_size: u32 = frame.default_max_recv_message_size,
     /// Ceiling on a single **sent** message; null = no local limit.
     max_send_message_size: ?u32 = null,
@@ -148,7 +148,7 @@ pub const Options = struct {
 
 pub const CallError = status_mod.StatusError || metadata.DecodeError || error{
     /// The request body could not be read: the peer reset the stream, the
-    /// connection died, or `max_body_bytes` was crossed.
+    /// connection died, or a `max_body_bytes` set by hand was crossed.
     RequestFailed,
     /// The response could not be written (peer reset, connection gone).
     ResponseFailed,
@@ -276,6 +276,14 @@ pub const Router = struct {
     /// mean, and this is the one place that can guarantee it. `base` carries
     /// everything else (address, timeouts, limits).
     ///
+    /// All but `base.max_body_bytes`: it counts all messages of a request
+    /// stream together, so its default of 1 MiB would end a client that
+    /// streams. It is set to null; what bounds a call is
+    /// `Options.max_recv_message_size` for each message. No body is collected
+    /// for it, not even of a request that is not gRPC (415). To have a limit
+    /// all the same, or when another handler takes some of the requests, set
+    /// `max_body_bytes` in what this returns.
+    ///
     /// `enable_h2c` is forced on: gRPC is HTTP/2 only, and prior-knowledge
     /// h2c is how the built-in accept loop speaks it. For gRPC over TLS,
     /// terminate TLS yourself and call `h2_server.serveStream` with
@@ -284,7 +292,8 @@ pub const Router = struct {
         var o = base;
         o.handler = handleHttp;
         o.context = r;
-        o.h2_stream_request = streamRequest;
+        o.h2_stream_request = everyRequest;
+        o.max_body_bytes = null;
         o.enable_h2c = true;
         if (r.pool) |p| if (o.h2_dispatcher == null) {
             o.h2_dispatcher = p.dispatcher();
@@ -293,24 +302,33 @@ pub const Router = struct {
     }
 
     /// `h2_server.Options` wired for gRPC — the bring-your-own-TLS seam
-    /// (`h2_server.serveStream`), same guarantee as `httpOptions`.
+    /// (`h2_server.serveStream`), same guarantee as `httpOptions`, and the
+    /// same about `max_body_bytes`.
     pub fn h2ServerOptions(r: *Router, base: http.h2_server.Options) http.h2_server.Options {
         var o = base;
         o.handler = handleHttp;
         o.context = r;
-        o.stream_request = streamRequest;
+        o.stream_request = everyRequest;
+        o.max_body_bytes = null;
         if (r.pool) |p| if (o.dispatcher == null) {
             o.dispatcher = p.dispatcher();
         };
         return o;
     }
 
-    /// `Options.h2_stream_request`: every `application/grpc*` request takes
+    /// `handleHttp` reads the body of a call as it comes, and of no other
+    /// request, so none has to be collected first.
+    fn everyRequest(_: ?*anyopaque, _: http.Server.H2RequestPreview) bool {
+        return true;
+    }
+
+    /// For a server of your own that hands only some requests to `serve`, as
+    /// its `Options.h2_stream_request`: every `application/grpc*` request takes
     /// the incremental body, because buffering one would make
     /// client-streaming and bidirectional calls impossible (the handler
     /// could not see message #1 until the client had sent its last). A
-    /// non-gRPC request keeps the buffered surface, so a server that also
-    /// serves ordinary HTTP through a different handler is unaffected.
+    /// non-gRPC request keeps the buffered surface, so ordinary HTTP
+    /// through a different handler is unaffected.
     pub fn streamRequest(ctx: ?*anyopaque, preview: http.Server.H2RequestPreview) bool {
         _ = ctx;
         const m = preview.method() orelse return false;

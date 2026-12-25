@@ -915,7 +915,6 @@ fn replayReverse(gpa: Allocator) !Reverse {
     var out: Writer = .fixed(&reverse_out_buf);
     http.h2_server.serve(gpa, router.h2ServerOptions(.{
         .handler = server.handleHttp,
-        .max_body_bytes = 8 << 20,
     }), &in.reader, &out);
     const response_bytes = out.buffered();
     try testing.expect(response_bytes.len != 0);

@@ -68,7 +68,7 @@
 //! routes that want it. `StreamBody` implements it; `Session.onData` documents why the
 //! §6.9 window credit is returned on ARRIVAL for buffered bodies and on
 //! CONSUMPTION for streaming ones, and why either policy on the other
-//! surface is a bug.
+//! surface is a bug. (The connection's window has every octet back on arrival.)
 //!
 //! Errors mirror §5.4: a connection-scoped violation answers GOAWAY with
 //! the code the h2 layer reports and closes; a stream-scoped violation
@@ -420,6 +420,9 @@ pub const Limits = struct {
     /// fan-out per connection, i.e. it OPENS a DoS surface rather than
     /// closing one. The handler-parallelism knob is
     /// `Dispatcher.max_concurrent_handlers` (default 8); see its doc comment.
+    ///
+    /// It bounds memory too: each may hold a window, 65 535 octets, of a body
+    /// that no handler has read yet (`max_unread`).
     max_concurrent_streams: u32 = 100,
     /// F11 (the 2026-09-01 A1 audit): when the jobs map
     /// is at `max_concurrent_streams` and a NEW stream arrives, evict the
@@ -464,14 +467,27 @@ pub const Limits = struct {
     /// something. One that brings nothing at all is ended by the read timeout
     /// of its transport (`Server.Options.read_timeout_ms`), not by them.
     body_timeout: u64 = 60 * std.time.ns_per_s,
-    /// How long a handler that reads its body may take none of it, or a
-    /// request may wait for a handler, while octets of it are unread and the
-    /// connection's receive window is shut: nothing with a body comes in then,
-    /// on any stream. The first is reset with CANCEL and its octets given back
-    /// to the window, the second with REFUSED_STREAM and may be sent again.
-    /// While the window is open a handler may leave octets unread for as long
-    /// as it likes. As `http3`'s `Options.unread_timeout`. 0: for ever. In
-    /// nanoseconds.
+    /// Octets of the bodies that handlers read, arrived and not taken yet, of
+    /// all requests together, above which the client gets no more room on the
+    /// connection. Null: no limit but the streams' own windows, so at most
+    /// `max_concurrent_streams` times 65 535 octets are held for a connection
+    /// (6.5 MB at the default), and requests never wait for each other.
+    ///
+    /// With a value it is that much and one window more at most, but requests
+    /// that wait for a handler can then keep the octets of the running ones out,
+    /// so that nothing moves until `unread_timeout`. Rather lower
+    /// `max_concurrent_streams`; or leave room here for 65 535 octets of each
+    /// request a client has open at once. A tunnel (WebSocket) does not count:
+    /// it holds its own 65 535 at most.
+    max_unread: ?usize = null,
+    /// Only with `max_unread`: how long a handler that reads its body may take
+    /// none of it, or a request may wait for a handler, while octets of it are
+    /// unread and the connection's receive window is shut: nothing with a body
+    /// comes in then, on any stream. The first is reset with CANCEL and its
+    /// octets given back to the window, the second with REFUSED_STREAM and may
+    /// be sent again. While the window is open, so always without `max_unread`,
+    /// a handler may leave octets unread for as long as it likes. As `http3`'s
+    /// `Options.unread_timeout`. 0: for ever. In nanoseconds.
     unread_timeout: u64 = 60 * std.time.ns_per_s,
 };
 
@@ -687,12 +703,10 @@ const Session = struct {
     /// Outgoing wire bytes staged by the h2 layer; flushed to `out`.
     wire: std.ArrayList(u8) = .empty,
     events: std.ArrayList(h2.Event) = .empty,
-    /// Connection-level credit returned by the handlers/discards but not yet
-    /// sent as WINDOW_UPDATE(0) (coalesced, `shouldSendCredit`).
+    /// Octets of DATA that arrived and are not given back to the connection's
+    /// window yet (`offerConn`). With `h2.Connection`'s own books it makes a
+    /// whole window at any time: `checkCredit`.
     conn_unsent: usize = 0,
-    /// Credit lent to tunnels that are gone. A window cannot be taken back: the
-    /// next credit of the connection is kept until it is even.
-    conn_withheld: usize = 0,
     /// How often the connection's receive window was opened.
     opened: u32 = 0,
     /// Request streams in flight, in arrival order (served in that order).
@@ -1253,6 +1267,7 @@ const Session = struct {
             else => {},
         };
         s.events.clearRetainingCapacity();
+        s.checkCredit();
         // Before the handler of a stream that just arrived runs: with no
         // dispatcher it runs on this task, and the loop's own publish is
         // behind it.
@@ -1333,7 +1348,21 @@ const Session = struct {
         return st.send_window > 0 and (st.state == .open or st.state == .half_closed_remote);
     }
 
-    /// ## Where the receive window is replenished, and why it is two answers
+    /// ## Where the receive windows are replenished
+    ///
+    /// **The connection's: on arrival**, whoever the octets are for and
+    /// whatever becomes of them. It is shared, and the octets of a request that
+    /// waits for a handler must not keep those of a running one out: the handler
+    /// would wait for octets that cannot come, and the request for a handler that
+    /// does not get free. (Before 2026-12-25 it was given back as handlers read,
+    /// and 32 uploads over one connection without a dispatcher stood still until
+    /// `Limits.unread_timeout`.) The stream's window holds the peer back
+    /// already, so nothing is lost by it but the smaller sum: all streams of the
+    /// connection may be full at once (`Limits.max_unread` for less). grpc-go,
+    /// h2o and nginx do the same; Go's `x/net/http2` and hyper wait for the
+    /// reader, and have a goroutine or a task for each request.
+    ///
+    /// **A stream's: two answers.**
     ///
     /// One principle: **credit goes back when the octet stops constraining
     /// us**. What that means depends on which surface the stream is on, and
@@ -1353,7 +1382,7 @@ const Session = struct {
     /// running and reading, so there is no such deadlock — and there is
     /// also no `max_body_bytes`-shaped memory bound, because the whole point
     /// is not to hold the body. The window becomes the bound, so credit is
-    /// owed on CONSUMPTION (`grantConsumed`, from the body reader). This is
+    /// owed on CONSUMPTION (`credit`, called by `mux` as the handler reads). This is
     /// the identical conclusion `h2_client.readBody` argues at length and
     /// for the identical reason: an octet sitting unread in our buffer is
     /// still occupying us, and re-advertising it on arrival makes the buffer
@@ -1361,10 +1390,7 @@ const Session = struct {
     /// exceed the advertised window — 64 KiB per stream by default — no
     /// matter how slowly the handler reads.
     ///
-    /// Two corollaries, both shared with the client: octets we DISCARD
-    /// (unknown, reset or finished stream) are credited immediately, or the
-    /// connection window leaks shut permanently (§6.9.1); and the
-    /// stream-level grant is skipped once the stream has ended, where more
+    /// The stream-level grant is skipped once the stream has ended, where more
     /// credit would be dead weight.
     fn onData(s: *Session, d: @FieldType(h2.Event, "data")) void {
         const job = s.jobs.getPtr(d.stream_id) orelse {
@@ -1372,19 +1398,18 @@ const Session = struct {
             // finished. §6.9.1: account for it now or the shared window
             // shrinks by that much for the rest of the connection.
             const staged = s.dropRest(d);
-            if (s.creditConn(d.data.len) or staged) s.flushWire() catch {};
+            s.conn_unsent += d.data.len;
+            if (s.offerConn() or staged) s.flushWire() catch {};
             return;
         };
+        s.conn_unsent += d.data.len;
         job.owed += d.data.len;
         job.pieces +%= @intFromBool(d.data.len != 0);
         const whole = core.takeBody(s, job, d.data) and (!d.end_stream or core.takeEnd(job));
         if (!whole) return s.malformed(d.stream_id);
-        // Streaming is consumption-driven: `StreamBody` returns this credit when
-        // the handler actually takes the octets. Buffered is arrival-driven
-        // (see above). Padding octets are the layer's own business.
-        // While nobody reads them the octets still shrink the connection's
-        // window, and what others gave back and was too little to tell then may
-        // be all the room there is now.
+        // Streaming is consumption-driven: `StreamBody` returns the stream's
+        // credit when the handler actually takes the octets. Buffered is
+        // arrival-driven (see above). Padding octets are the layer's own business.
         if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
     }
 
@@ -1444,21 +1469,16 @@ const Session = struct {
         return true;
     }
 
-    /// Return `n` octets of `id`'s outstanding credit (§6.9): the connection
-    /// window always, the stream window only while the stream can still
-    /// receive. The single place `Job.owed` shrinks. Both are coalesced
-    /// (`creditConn`, `shouldSendCredit`): returned credit is not sent until
-    /// it is worth a frame.
+    /// The handler took `n` octets of `id`: the stream's window gets them back,
+    /// while the stream can still receive. The single place `Job.owed` shrinks.
+    /// Coalesced (`shouldSendCredit`): returned credit is not sent until it is
+    /// worth a frame.
     pub fn credit(s: *Session, id: u31, n: usize) void {
-        if (n == 0) return;
-        const job = s.jobs.getPtr(id) orelse {
-            if (s.creditConn(n)) s.flushWire() catch {};
-            return;
-        };
+        const job = s.jobs.getPtr(id) orelse return;
         const take = @min(n, job.owed);
         if (take == 0) return;
         job.owed -= take;
-        var staged = s.creditConn(take);
+        var staged = s.offerConn();
         if (!job.complete and !job.rst) {
             job.unsent += take;
             const avail: i64 = if (s.conn.stream(id)) |st| st.recv_window else 0;
@@ -1473,25 +1493,34 @@ const Session = struct {
         if (staged) s.stageWire() catch {};
     }
 
-    /// Add `n` octets to the connection credit owed back and stage one
-    /// WINDOW_UPDATE(0) for all of it once `shouldSendCredit` says so.
-    /// Returns whether a frame was staged.
-    fn creditConn(s: *Session, n: usize) bool {
-        const kept = @min(n, s.conn_withheld);
-        s.conn_withheld -= kept;
-        if (n == kept) return false;
-        s.conn_unsent += n - kept;
-        return s.offerConn();
-    }
-
-    /// Stage what the connection is owed back, if it is worth a frame by now.
+    /// Stage what the connection's window is owed back, if it is worth a frame
+    /// by now. Returns whether one was staged.
     fn offerConn(s: *Session) bool {
-        if (!shouldSendCredit(s.conn_unsent, h2.default_initial_window_size, s.conn.conn_recv_window))
-            return false;
-        s.grant(0, s.conn_unsent);
-        s.conn_unsent = 0;
+        const n = s.conn_unsent -| s.aboveUnread();
+        if (!shouldSendCredit(n, h2.default_initial_window_size, s.conn.conn_recv_window)) return false;
+        s.grant(0, n);
+        s.conn_unsent -= n;
         s.opened +%= 1;
         return true;
+    }
+
+    /// How many of the octets nobody has taken are more than `Limits.max_unread`.
+    /// Summed anew, as `mux` sums the collected bodies: it cannot drift.
+    fn aboveUnread(s: *const Session) usize {
+        const most = s.opts.limits.max_unread orelse return 0;
+        var n: usize = 0;
+        for (s.jobs.values()) |*job| if (!job.tunnel) {
+            n += job.owed;
+        };
+        return n -| most;
+    }
+
+    /// Test builds only: every octet that came is given back, or will be, once.
+    fn checkCredit(s: *const Session) void {
+        if (!@import("builtin").is_test) return;
+        const owed: i64 = @intCast(s.conn_unsent + s.conn.conn_pad_owed);
+        if (s.conn.conn_recv_window + owed != h2.default_initial_window_size)
+            std.debug.panic("the connection's window is {d}, {d} octets are owed to it", .{ s.conn.conn_recv_window, owed });
     }
 
     const shouldSendCredit = h2.shouldSendCredit;
@@ -1521,12 +1550,10 @@ const Session = struct {
         }
     }
 
-    /// The record of a request is thrown away with `owed` octets nobody read.
-    pub fn released(s: *Session, owed: usize) void {
-        // Everything received and never credited back is being thrown
-        // away now; the connection window is owed it (§6.9.1). The
-        // stream window is moot — the stream is gone.
-        //
+    /// The record of a request is thrown away with octets nobody read. Its
+    /// stream needs no window any more, and the connection has had them back,
+    /// but for what `Limits.max_unread` kept.
+    pub fn released(s: *Session, _: usize) void {
         // The guard is load-bearing, not tidiness. This flushed
         // unconditionally, and retiring a job is the last thing that
         // happens to every response — so a GET, which owes nothing and
@@ -1535,9 +1562,7 @@ const Session = struct {
         // i.e. the entire reason responses never coalesced with each
         // other. With nothing owed there is nothing to say, and what IS
         // owed can travel with the rest: `pump` flushes before it blocks.
-        // (Since 2026-11-18 the credit is coalesced too, `creditConn`:
-        // a small owed amount usually stages nothing.)
-        if (s.creditConn(owed)) s.stageWire() catch {};
+        if (s.offerConn()) s.stageWire() catch {};
     }
 
     /// F11 (the 2026-09-01 A1 audit, opt-in via
@@ -1607,8 +1632,8 @@ const Session = struct {
             if (job.complete or l.body_timeout == 0) return null;
             return .{ .limit = l.body_timeout, .mark = job.pieces };
         }
-        // A tunnel holds up nobody: its octets lie in the window it brought.
-        if (job.owed == 0 or job.lent != 0 or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
+        // A tunnel holds up nobody (`aboveUnread`).
+        if (job.owed == 0 or job.tunnel or s.conn.conn_recv_window > 0 or l.unread_timeout == 0) return null;
         return .{ .limit = l.unread_timeout, .mark = s.opened +% @intFromBool(job.dispatched) };
     }
 
@@ -1747,27 +1772,9 @@ const Session = struct {
         s.flushWire() catch {};
     }
 
-    /// The connection's window is no larger than one stream's, so a WebSocket
-    /// whose handler does not read would stop every other upload. It brings a
-    /// window of its own: what it leaves unread is bounded by that.
-    pub fn tunnelOpened(s: *Session, id: u31) void {
-        const job = s.jobs.getPtr(id) orelse return;
-        const window = s.conn.local_settings.initial_window_size;
-        if (job.lent != 0 or window == 0) return;
-        job.lent = window;
-        const kept = @min(window, s.conn_withheld);
-        s.conn_withheld -= kept;
-        if (kept == window) return;
-        s.grant(0, window - kept);
-        s.stageWire() catch {};
-    }
-
-    pub fn tunnelClosed(s: *Session, lent: usize) void {
-        // Credit not yet given pays first.
-        const kept = @min(lent, s.conn_unsent);
-        s.conn_unsent -= kept;
-        s.conn_withheld += lent - kept;
-    }
+    /// What a tunnel leaves unread lies in its stream's window and holds up
+    /// nobody (`offerConn`): there is nothing to do.
+    pub fn tunnelOpened(_: *Session, _: u31) void {}
 
     /// The connection task may sit in a blocking read the peer will not end
     /// (Go closes the connection after GOAWAY instead of waiting on the peer).
@@ -1797,8 +1804,7 @@ const Session = struct {
             .id = id,
             .incomplete = rest.incomplete,
             .allowed = std.math.cast(usize, rest.allowed orelse std.math.maxInt(usize)) orelse std.math.maxInt(usize),
-            // What the handler left unread goes with its record; the connection
-            // gets that back in `released`.
+            // What the handler left unread goes with its record.
             .unsent = if (s.jobs.getPtr(id)) |job| job.unsent + job.owed else 0,
             .remaining = rest.remaining,
         }) catch return false;
@@ -3808,12 +3814,10 @@ test "h2 streaming request: the handler runs at HEADERS, before END_STREAM" {
     try testing.expectEqual(@as(usize, 0), peer2.resps.count());
 }
 
-test "h2 streaming request: WINDOW_UPDATE follows consumption, not arrival" {
-    // The mutation this exists for is the one the client work found: crediting
-    // on ARRIVAL is consistent with everything our own loopback can see, and
-    // even the *totals* agree (what the handler leaves unread is credited back
-    // when the stream is released either way). Only the split between the two
-    // windows, computed from the frames actually on the wire, tells them apart.
+test "h2 streaming request: the WINDOW_UPDATE of the stream follows consumption, the connection's arrival" {
+    // Crediting the STREAM on arrival is consistent with everything our own
+    // loopback can see. Only the split between the two windows, computed from
+    // the frames actually on the wire, tells it apart.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
@@ -3836,11 +3840,9 @@ test "h2 streaming request: WINDOW_UPDATE follows consumption, not arrival" {
     // too little to be worth a frame: arrival-driven crediting would have
     // sent at least half the window here.
     try testing.expectEqual(@as(u64, 0), peer.streamCredit(sid));
-    // The connection window gets all of it back -- 10 by consumption and the
-    // rest as discarded octets when the stream was released (§6.9.1:
-    // account for what you throw away, or the shared window leaks shut) --
-    // in ONE frame, the 10 riding along with the discard.
-    try testing.expectEqual(@as(u64, coalesce_body_len), peer.wu_conn);
+    // The connection's window gets the first two frames of 16 384 back, half
+    // of it, in ONE frame; the third is not worth another one.
+    try testing.expectEqual(@as(u64, 2 * 16_384), peer.wu_conn);
     try testing.expectEqual(@as(usize, 1), peer.windowUpdateFrames(0));
     // §8.1: the response was complete while the request body was not, so the
     // peer is told to stop — with NO_ERROR, which is not a failure.
@@ -3870,15 +3872,13 @@ test "h2 streaming request: a handler that never reads does not wedge the connec
     // Not one octet was consumed, so not one octet of STREAM credit was
     // returned — the peer is not invited to send more into a body nobody is
     // reading. The connection window, which every other stream shares, is
-    // made whole instead.
+    // opened again instead, by all but what is not worth a frame.
     try testing.expectEqual(@as(u64, 0), peer.streamCredit(sid));
-    try testing.expectEqual(@as(u64, coalesce_body_len), peer.wu_conn);
-    // …and that connection credit was returned AFTER the response, when the
-    // octets were actually discarded. Arrival-driven crediting would have
-    // put it before the response HEADERS.
+    try testing.expectEqual(@as(u64, 2 * 16_384), peer.wu_conn);
+    // …and before the response HEADERS: it does not wait for the handler.
     const wu_at = peer.indexOfFirstConnWindowUpdate().?;
     const resp_at = peer.indexOfFirstHeaders(sid).?;
-    try testing.expect(wu_at > resp_at);
+    try testing.expect(wu_at < resp_at);
     // The connection lived on and answered the next request.
     try testing.expectEqual(@as(u16, 200), peer.resp(sid2).status);
     try testing.expectEqualStrings("hello", peer.resp(sid2).body.items);
@@ -3912,12 +3912,11 @@ test "h2 streaming request: trailers reach the same Request.trailer surface" {
     try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
 }
 
-test "h2 streaming request: credit for a body consumed after END_STREAM goes to the connection window only" {
-    // Every octet arrives (END_STREAM included) before the handler reads, so
-    // each consumed octet is credited on a stream that can never receive
-    // again: connection window only -- stream-level credit there is dead
-    // weight (the same corollary `h2_client.readBody` states). Past half the
-    // window, so the coalesced connection credit does go out.
+test "h2 streaming request: a stream that has ended gets no credit, the connection does" {
+    // Every octet arrives (END_STREAM included) before the handler reads, on a
+    // stream that can never receive again: credit there is dead weight (the
+    // same corollary `h2_client.readBody` states). Past half the window, so the
+    // coalesced credit of the connection does go out.
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa, .{});
     defer peer.deinit();
@@ -3939,8 +3938,8 @@ test "h2 streaming request: credit for a body consumed after END_STREAM goes to 
         return error.TestUnexpectedResult;
     }
     // The whole body is parsed in one batch here, so the update goes out
-    // once the consumed credit reaches the peer's remaining room (65 535 -
-    // 40 000); never more than was consumed.
+    // once the credit reaches the peer's remaining room (65 535 - 40 000);
+    // never more than arrived.
     try testing.expect(peer.wu_conn >= h2.default_initial_window_size - coalesce_body_len);
     try testing.expect(peer.wu_conn <= coalesce_body_len);
     try testing.expectEqual(@as(u64, 0), peer.streamCredit(sid));
@@ -8793,6 +8792,7 @@ test "dispatcher (OS threads): credit a handler frees while it reads reaches the
     // exactly that. The connection task is blocked reading meanwhile, so
     // the worker that staged the WINDOW_UPDATE has to put it on the wire
     // itself (`credit` -> `stageWire`).
+    // (`max_unread` 0: else the connection has its credit back on arrival.)
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -8830,6 +8830,7 @@ test "dispatcher (OS threads): credit a handler frees while it reads reaches the
         .handler = testHandler,
         .stream_request = streamRoutes,
         .dispatcher = pd.iface(2),
+        .limits = .{ .max_unread = 0 },
     }, &sr.reader, &fw.writer);
 
     try peer.feed(fw.buf.items);
@@ -8848,6 +8849,7 @@ test "dispatcher (OS threads): credit for a body a handler never read reaches th
     // credit before it sends its next request -- so the worker retiring the
     // stream has to flush it (`removeJob` -> `stageWire`), the connection
     // task being blocked reading.
+    // (`max_unread` 0: else the connection has its credit back on arrival.)
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -8887,6 +8889,7 @@ test "dispatcher (OS threads): credit for a body a handler never read reaches th
         .handler = testHandler,
         .stream_request = streamRoutes,
         .dispatcher = pd.iface(2),
+        .limits = .{ .max_unread = 0 },
     }, &sr.reader, &fw.writer);
 
     try peer.feed(fw.buf.items);
@@ -8921,6 +8924,7 @@ test "dispatcher (OS threads): connection credit a handler frees is flushed even
     // the stream can receive no more). The handler then keeps the stream
     // open; the peer sends its next request only once that credit arrived.
     // Nothing else is written meanwhile, so the worker must flush it.
+    // (`max_unread` 0: else the connection has its credit back on arrival.)
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -8958,6 +8962,7 @@ test "dispatcher (OS threads): connection credit a handler frees is flushed even
         .context = &probe,
         .stream_request = streamRoutes,
         .dispatcher = pd.iface(2),
+        .limits = .{ .max_unread = 0 },
     }, &sr.reader, &fw.writer);
 
     try peer.feed(fw.buf.items);
@@ -9907,61 +9912,6 @@ test "WebSocket over h2: off, or without a dispatcher, nothing is announced and 
             try testing.expectEqual(@as(usize, 0), state.opened.load(.acquire));
         }
     }
-}
-
-test "WebSocket over h2: a thousand of them, one after another, leave a connection window of a few streams, not of a thousand" {
-    const gpa = testing.allocator;
-    var threaded = std.Io.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    const rounds = 1000;
-
-    var peer: TestPeer = .init(gpa, .{});
-    defer peer.deinit();
-    var state: TunnelHandler = .{};
-    var stages: std.ArrayList(StagedReader.Stage) = .empty;
-    defer {
-        for (stages.items) |st| gpa.free(st.bytes);
-        stages.deinit(gpa);
-    }
-    try peer.conn.sendPreface(&peer.wire);
-    var last: ?u31 = null;
-    var octets: usize = 0;
-    for (0..rounds) |i| {
-        if (last) |sid| {
-            try peer.conn.sendData(&peer.wire, sid, "abc", true);
-            octets += 3;
-        }
-        last = try peer.conn.startStream(&peer.wire, &extendedConnect("/ws?a=1", "websocket"), false);
-        try stages.append(gpa, .{ .counter = &state.opened, .at_least = i, .bytes = try gpa.dupe(u8, peer.wire.items) });
-        peer.wire.clearRetainingCapacity();
-    }
-    try stages.append(gpa, .{ .counter = &state.opened, .at_least = rounds, .bytes = "" });
-
-    var rbuf: [4096]u8 = undefined;
-    var sr: StagedReader = .init(io, stages.items, &rbuf);
-    var wbuf: [4096]u8 = undefined;
-    var fw: FrameWatcher = .init(gpa, &wbuf);
-    defer fw.deinit();
-    var pd = try PoolDispatcher.init(gpa, io, 4, 8);
-    defer pd.deinit();
-    serve(gpa, .{ .handler = TunnelHandler.handler, .context = &state, .websocket = true, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
-    try testing.expectEqual(@as(usize, rounds), state.opened.load(.acquire));
-
-    // The client's side of the connection window: what it was given beyond what
-    // it sent. At most four handlers ran at once, and each brings one window.
-    var given: usize = 0;
-    var at: usize = 0;
-    while (at + 9 <= fw.buf.items.len) {
-        const f = fw.buf.items[at..];
-        const len = std.mem.readInt(u24, f[0..3], .big);
-        if (f[3] == @backingInt(h2.FrameType.window_update) and std.mem.readInt(u32, f[5..9], .big) == 0)
-            given += std.mem.readInt(u32, f[9..13], .big);
-        at += 9 + @as(usize, len);
-    }
-    const window = (h2.Settings{}).initial_window_size;
-    try testing.expect(given >= window); // each has room beside the others
-    try testing.expect(given <= 4 * window + octets);
 }
 
 test "WebSocket over h2: a handler that fails cancels its stream, a client that resets it frees the handler" {
