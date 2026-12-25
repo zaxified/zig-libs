@@ -777,6 +777,7 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
   declined. No consumer asked.
 - **A CertificateVerify after a TLS 1.3 client key held elsewhere** (offloaded signing): neither client has it; `client_auth`
   takes the key itself. `tlsserver` has the shape to follow (`signature_needed`).
-- **A handshake message over 2^14 octets is refused** (`TlsRecordOverflow`), which a post-quantum Certificate can reach: an ML-DSA-87
-  certificate has over 7 KiB, so three of them do not fit, nor do long SLH-DSA chains. Read the Certificate one entry at a time, or
-  let the caller lend a larger buffer. Found 2026-12-25 while testing the record limits. Size: M.
+- **A CertificateRequest names at most 64 CAs** (`CertRequest.max_cas`; `TlsCertificateRequestTooLarge`), so a server that lists
+  hundreds is refused whatever `handshake_buffer` holds. Size: S.
+- **No other message than Certificate and CertificateRequest may pass 2^14 octets** over TCP (`Options.handshake_buffer`). None is
+  known to in practice; CompressedCertificate is not offered.

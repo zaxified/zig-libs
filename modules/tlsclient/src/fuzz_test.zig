@@ -149,7 +149,7 @@ var write_buf: [Client.min_buffer_len]u8 = undefined;
 var big_out: [2 * Client.min_buffer_len]u8 = undefined; // mutation 2026-11-28: room for a whole handshake's output
 var out_buf: [Client.min_buffer_len]u8 = undefined; // a Discarding output must hold a record (init: BufferTooSmall)
 var sink: Client = undefined;
-var info_storage: [16 * 1024]u8 = undefined;
+var info_storage: [32 * 1024]u8 = undefined;
 var info: Client.ConnectionInfo = undefined;
 
 fn selectNone(_: ?*anyopaque, _: *const Client.CertificateRequestInfo) ?Client.ClientAuth {
@@ -183,6 +183,7 @@ const Override = struct {
     select: Client.ClientAuthSelect = .{ .select = selectNone },
     request_ocsp: bool = true,
     request_scts: bool = true,
+    handshake_buffer: []u8 = &.{},
 };
 var ov: Override = .{};
 
@@ -228,6 +229,7 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
         .ssl_key_log = ov.key_log,
         .request_ocsp = ov.request_ocsp,
         .request_scts = ov.request_scts,
+        .handshake_buffer = ov.handshake_buffer,
     };
     var o: Outcome = .{};
     if (Client.initInto(&sink, &reader, w, opts)) |_| {
@@ -260,11 +262,11 @@ fn putRecord(w: *Writer, ct: tls.ContentType, body: []const u8) void {
 }
 
 fn putEncrypted(w: *Writer, key: [16]u8, iv: [12]u8, seq: u64, ct: tls.ContentType, msg: []const u8) void {
-    var inner: [2048]u8 = undefined;
+    var inner: [16385]u8 = undefined;
     @memcpy(inner[0..msg.len], msg);
     inner[msg.len] = @backingInt(ct);
     const n = msg.len + 1;
-    var rec: [2048 + 16]u8 = undefined;
+    var rec: [16385 + 16]u8 = undefined;
     var header: [5]u8 = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, 0 };
     std.mem.writeInt(u16, header[3..5], @intCast(n + 16), .big);
     var nonce = iv;
@@ -475,11 +477,16 @@ const V13 = struct {
     entry_exts2: ?[]const u8 = null,
     /// Zero octets of padding in the EncryptedExtensions' record.
     ee_pad: usize = 0,
+    /// `longCertificate`, over two records, the CertificateVerify sharing
+    /// the second.
+    long_cert: bool = false,
+    /// A cleartext handshake record between those two.
+    cleartext_inside: bool = false,
 };
 
 /// mutation 2026-11-28: handshake bytes waiting for the next encrypted record.
 const Pending = struct {
-    buf: [4096]u8 = undefined,
+    buf: [8192]u8 = undefined,
     len: usize = 0,
 
     fn add(p: *Pending, bytes: []const u8) void {
@@ -545,7 +552,10 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
         cw.writeAll(exts) catch unreachable;
     }
     std.mem.writeInt(u24, body[1..4], @intCast(cw.end - 4), .big);
-    const cert = hsMsg(&cert_buf, .certificate, body[0..cw.end]);
+    const L = struct {
+        var cert: [long_entries * long_extra + 1024]u8 = undefined;
+    };
+    const cert = if (v.long_cert) longCertificate(&L.cert, true) else hsMsg(&cert_buf, .certificate, body[0..cw.end]);
     th.update(cert);
 
     pend.add(ee);
@@ -573,7 +583,15 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
         putEncrypted(&w13, key, iv, seq, .handshake, "");
         seq += 1;
     }
-    pend.add(cert[v.frag_cert..]);
+    if (v.long_cert) {
+        const chunk = v.frag_cert + 18000;
+        putEncrypted(&w13, key, iv, seq, .handshake, cert[v.frag_cert..][0..9000]);
+        seq += 1;
+        putEncrypted(&w13, key, iv, seq, .handshake, cert[v.frag_cert + 9000 .. chunk]);
+        seq += 1;
+        if (v.cleartext_inside) putPlain(&w13, "\x0b\x00\x00\x00");
+        pend.add(cert[chunk..]);
+    } else pend.add(cert[v.frag_cert..]);
     if (v.cr_after_cert) {
         pend.flush(&w13, key, iv, &seq);
         // context "", signature_algorithms [ecdsa_secp256r1_sha256]
@@ -596,7 +614,8 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
     const cv = hsMsg(&buf, .certificate_verify, body[0 .. 4 + sig.len]);
     th.update(cv);
     pend.add(cv[0..v.frag_cv]);
-    pend.flush(&w13, key, iv, &seq);
+    // The CertificateVerify shares the long certificate's last record.
+    if (!v.long_cert) pend.flush(&w13, key, iv, &seq);
     pend.add(cv[v.frag_cv..]);
     pend.flush(&w13, key, iv, &seq);
 
@@ -2081,4 +2100,128 @@ test "mutation 2026-12-03: signature_algorithms is the policy for a TLS 1.2 Serv
     try testing.expectEqual(@as(u64, 8), ok.app_octets);
     n = try flightForSigs(&flight, ed_only);
     try testing.expectEqual(@as(?anyerror, error.TlsBadSignatureScheme), runClientSigs(flight[0..n], null, ed_only).init_err);
+}
+
+// ── a Certificate over 2^14 octets (`Options.handshake_buffer`) ─────────
+
+/// Three further CertificateEntries of this many octets make the message
+/// longer than `init` joins by itself. Each is a well-formed certificate, as
+/// every entry must be, of under `x509.safe.max_certificate_len` octets.
+const long_extra = 7000;
+const long_entries = 3;
+
+/// `server_cert_der` grown to `long_extra` octets by a longer signature,
+/// which `.no_verification` never checks.
+fn paddedCertificate(buf: *[long_extra]u8) void {
+    const der = server_cert_der;
+    // Past tbsCertificate and signatureAlgorithm to the signature.
+    var at: usize = 4;
+    for (0..2) |_| at += switch (der[at + 1]) {
+        0x81 => 3 + @as(usize, der[at + 2]),
+        0x82 => 4 + @as(usize, std.mem.readInt(u16, der[at + 2 ..][0..2], .big)),
+        else => |n| 2 + @as(usize, n),
+    };
+    @memset(buf, 0);
+    buf[0..2].* = .{ 0x30, 0x82 };
+    std.mem.writeInt(u16, buf[2..4], long_extra - 4, .big);
+    @memcpy(buf[4..at], der[4..at]);
+    buf[at..][0..2].* = .{ 0x03, 0x82 };
+    std.mem.writeInt(u16, buf[at + 2 ..][0..2], @intCast(long_extra - at - 4), .big);
+}
+
+var long_hb: [long_entries * long_extra + 1024]u8 = undefined;
+var long_in: [3 * Client.min_buffer_len]u8 = undefined;
+
+/// The Certificate message of `buildFlight12` / `13` (`tls13` adds the
+/// request context and the extension blocks) with the long second entry.
+fn longCertificate(buf: []u8, tls13_form: bool) []const u8 {
+    var w = Writer.fixed(buf[4..]);
+    if (tls13_form) w.writeByte(0) catch unreachable;
+    const list_at = w.end;
+    w.writeInt(u24, 0, .big) catch unreachable;
+    var padded: [long_extra]u8 = undefined;
+    paddedCertificate(&padded);
+    for (0..1 + long_entries) |i| {
+        const der: []const u8 = if (i == 0) server_cert_der else &padded;
+        w.writeInt(u24, @intCast(der.len), .big) catch unreachable;
+        w.writeAll(der) catch unreachable;
+        if (tls13_form) w.writeInt(u16, 0, .big) catch unreachable;
+    }
+    std.mem.writeInt(u24, buf[4 + list_at ..][0..3], @intCast(w.end - list_at - 3), .big);
+    buf[0] = @backingInt(tls.HandshakeType.certificate);
+    std.mem.writeInt(u24, buf[1..4], @intCast(w.end), .big);
+    return buf[0 .. 4 + w.end];
+}
+
+/// `buildFlight12`'s flight with that Certificate, the ServerKeyExchange
+/// sharing its last record; `between` goes in after its first record.
+fn longFlight12(out: []u8, between: []const u8) !usize {
+    var short: [4096]u8 = undefined;
+    const n = try buildFlight12(&short, .{});
+    const sh_len = 5 + std.mem.readInt(u16, short[3..5], .big);
+    const cert_len = 5 + std.mem.readInt(u16, short[sh_len + 3 ..][0..2], .big);
+    const ske_at = sh_len + cert_len;
+    const ske = short[ske_at + 5 ..][0..std.mem.readInt(u16, short[ske_at + 3 ..][0..2], .big)];
+    var msgs: [long_entries * long_extra + 4096]u8 = undefined;
+    const cert = longCertificate(&msgs, false);
+    @memcpy(msgs[cert.len..][0..ske.len], ske);
+    var w = Writer.fixed(out);
+    w.writeAll(short[0..sh_len]) catch unreachable;
+    putPlain(&w, msgs[0..9000]);
+    w.writeAll(between) catch unreachable;
+    putPlain(&w, msgs[9000..18000]);
+    putPlain(&w, msgs[18000 .. cert.len + ske.len]);
+    w.writeAll(short[ske_at + 5 + ske.len .. n]) catch unreachable;
+    return w.end;
+}
+
+test "a TLS 1.2 Certificate over 2^14 octets: joined in handshake_buffer when lent and long enough" {
+    try ensureTemplates();
+    var probe: [long_entries * long_extra + 4096]u8 = undefined;
+    const need = longCertificate(&probe, false).len;
+    const n = try longFlight12(&long_in, "");
+    const flight = long_in[0..n];
+    defer ov = .{};
+    // Empty, the default: as before.
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(flight, null).init_err);
+    ov.handshake_buffer = long_hb[0 .. need - 1];
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(flight, null).init_err);
+    // Exactly the message: through the ServerKeyExchange behind it in the
+    // same record and ServerHelloDone, to the missing server Finished.
+    ov.handshake_buffer = long_hb[0..need];
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(flight, null).init_err);
+    try testing.expectEqual(1 + long_entries, info.peerCertificates().len);
+    try testing.expectEqual(long_extra, info.peerCertificates()[long_entries].len);
+    // Nothing else may come in between: not another content type ...
+    var ccs: [6]u8 = .{ @backingInt(tls.ContentType.change_cipher_spec), 3, 3, 0, 1, 1 };
+    const m = try longFlight12(&long_in, &ccs);
+    try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(long_in[0..m], null).init_err);
+}
+
+test "a TLS 1.3 Certificate over 2^14 octets: protected records joined in handshake_buffer" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    const client_x25519 = X25519.KeyPair.generateDeterministic(tm.entropy[208..240].*);
+    var probe: [long_entries * long_extra + 4096]u8 = undefined;
+    const need = longCertificate(&probe, true).len;
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    defer ov = .{};
+    // Alone in its records, and begun behind the EncryptedExtensions.
+    for ([_]usize{ 0, 100 }) |frag| {
+        const n = try buildFlight13(&long_in, "", tm.th0, sh, @splat(0x5c), client_x25519.public_key, .{ .long_cert = true, .frag_cert = frag });
+        const flight = long_in[0..n];
+        ov = .{};
+        try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(flight, null).init_err);
+        ov.handshake_buffer = long_hb[0 .. need - 1];
+        try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(flight, null).init_err);
+        ov.handshake_buffer = long_hb[0..need];
+        const o = runClient(flight, null);
+        try testing.expectEqual(@as(?anyerror, null), o.init_err);
+        try testing.expectEqual(1 + long_entries, info.peerCertificates().len);
+        try testing.expectEqual(long_extra, info.peerCertificates()[long_entries].len);
+    }
+    // A record under another key in the middle of it.
+    const n = try buildFlight13(&long_in, "", tm.th0, sh, @splat(0x5c), client_x25519.public_key, .{ .long_cert = true, .cleartext_inside = true });
+    try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(long_in[0..n], null).init_err);
 }

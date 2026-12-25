@@ -210,6 +210,21 @@ pub const Options = struct {
     /// a record with no room left: `error.ReadFailed`, `read_err`
     /// `TlsRecordOverflow`.
     read_buffer: []u8,
+    /// Room for a Certificate or CertificateRequest message over 2^14 octets
+    /// (post-quantum chains). Empty, the default: such a message is
+    /// `error.TlsRecordOverflow` once it no longer fits the 2^14 + 1 octets
+    /// `init` joins a split message in. Lent: a split one of over 2^14
+    /// octets, its four-octet header included, is put together here, and one
+    /// longer than this buffer is `error.TlsRecordOverflow` as soon as its
+    /// header is read. No other message uses it. Borrowed until `init`
+    /// returns: `connection_info` and the session cache copy the chain.
+    /// Those copies have their own bounds: a `ConnectionInfo.storage` too
+    /// small for the server's chain is `error.ConnectionInfoTooSmall`, over
+    /// `verify.max_chain_len` certificates is
+    /// `error.TlsCertificateNotVerified`, and a session cache entry that
+    /// cannot take the chain keeps no session. `QuicClient` has
+    /// `Buffers.in` for this instead.
+    handshake_buffer: []u8 = &.{},
     /// Cryptographically secure random bytes. The pointer is not captured; data is only
     /// read during `init`.
     entropy: *const [entropy_len]u8,
@@ -1352,6 +1367,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // change (RFC 8446 §5.1).
     var frag_buf: usize = 0;
     var frag_cipher: CipherState = .cleartext;
+    // A Certificate or CertificateRequest too long for that, put together
+    // in `options.handshake_buffer` instead: `long_len` of `long_total`
+    // octets are there (0: none under way).
+    var long_len: usize = 0;
+    var long_total: usize = 0;
     // zig-libs tlsclient: consecutive records that neither carry handshake
     // bytes nor change the cipher state (a TLS 1.3 CCS, an empty record).
     var useless_records: usize = 0;
@@ -1380,7 +1400,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         // in the next record: of the same content type and cipher state
         // (RFC 8446 §5.1: no interleaving, no spanning a key change). A
         // Certificate flipped the buffers meanwhile: move it over.
-        if (cleartext_fragment_end > cleartext_fragment_start) {
+        if (cleartext_fragment_end > cleartext_fragment_start or long_len != 0) {
             const continues = cipher_state == frag_cipher and switch (cipher_state) {
                 .cleartext => record_ct == .handshake,
                 .handshake => record_ct == .application_data,
@@ -1518,6 +1538,21 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 if (useless_records > max_useless_records) return error.TlsUnexpectedMessage;
             }
         }
+        // The record's octets behind a message read from `handshake_buffer`.
+        var rest: ?tls.Decoder = null;
+        if (ct == .handshake and long_len != 0) {
+            const take = @min(long_total - long_len, ctd.their_end - ctd.idx);
+            @memcpy(options.handshake_buffer[long_len..][0..take], ctd.buf[ctd.idx..][0..take]);
+            long_len += take;
+            if (long_len < long_total) {
+                cleartext_fragment_start = 0;
+                cleartext_fragment_end = 0;
+                continue :fragment;
+            }
+            if (ctd.idx + take < ctd.their_end) rest = joined(ctd.buf[0..ctd.their_end], ctd.idx + take);
+            ctd = joined(options.handshake_buffer[0..long_total], 0);
+            long_len = 0;
+        }
         switch (ct) {
             .alert => {
                 ctd.ensure(2) catch continue :fragment;
@@ -1547,6 +1582,21 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                 const handshake_type = ctd.decode(tls.HandshakeType);
                 const handshake_len = ctd.decode(u24);
                 var hsd = ctd.sub(handshake_len) catch {
+                    const whole = 4 + @as(usize, handshake_len);
+                    if (whole > max_plaintext_len and options.handshake_buffer.len != 0 and
+                        (handshake_type == .certificate or handshake_type == .certificate_request))
+                    {
+                        // Before an octet is copied.
+                        if (whole > options.handshake_buffer.len) return error.TlsRecordOverflow;
+                        const partial = ctd.buf[msg_at..ctd.their_end];
+                        @memcpy(options.handshake_buffer[0..partial.len], partial);
+                        long_len = partial.len;
+                        long_total = whole;
+                        frag_cipher = record_cipher;
+                        cleartext_fragment_start = 0;
+                        cleartext_fragment_end = 0;
+                        continue :fragment;
+                    }
                     try keepPartial(&cleartext_bufs, cert_buf_index % 2, ctd.buf[msg_at..ctd.their_end], &cleartext_fragment_start, &cleartext_fragment_end, &frag_buf);
                     frag_cipher = record_cipher;
                     continue :fragment;
@@ -2632,7 +2682,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     },
                     else => return error.TlsUnexpectedMessage,
                 }
-                if (ctd.eof()) break;
+                if (ctd.eof()) {
+                    ctd = rest orelse break;
+                    rest = null;
+                }
                 cleartext_fragment_start = ctd.idx;
             },
             else => return error.TlsUnexpectedMessage,

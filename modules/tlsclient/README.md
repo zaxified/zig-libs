@@ -96,6 +96,8 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   your storage (`ConnectionInfoTooSmall` rather than truncation). The client
   chain you sent is `localCertificates()` (null if it did not fit; the
   handshake does not fail for that one).
+- **Long certificate chains** (ML-DSA, SLH-DSA): a Certificate message over
+  2^14 octets needs `Options.handshake_buffer`, sized for the chain.
 - **verify_connection** runs once the server is authenticated (also on a
   resumed session, with the chain kept from the first one), before the
   client Finished; an error is `TlsConnectionRejected`.
