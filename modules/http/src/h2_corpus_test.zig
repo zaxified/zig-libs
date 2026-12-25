@@ -52,12 +52,14 @@ const F = hpack.Field;
 /// Then of those sessions: 192 without the hook end that response, 2 report it when
 /// a stream error took it, 1 resets it for a body longer than its `content-length`.
 /// 2026-12-25: 108 sessions of `trailers`, all with a trailer section that is
-/// malformed (a pseudo-header, a name or value of §8.2.1), reset that request.
+/// malformed (a pseudo-header, a name or value of §8.2.1), reset that request;
+/// 30 of `bodies`, streamed uploads, tell held credit of the connection as soon
+/// as unread octets leave the peer no more room than that.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
     .{ .group = "malformed", .sessions = 756, .all = 0x8e63c169120f90d6, .part = 0x896143dc8af557f5 },
     .{ .group = "length", .sessions = 1275, .all = 0xe601db45b2b080ee, .part = 0x0c92ab6324a0e090 },
-    .{ .group = "bodies", .sessions = 4230, .all = 0xbd9a2c70dba08e69, .part = 0x4e2e80fef8ef3759 },
+    .{ .group = "bodies", .sessions = 4230, .all = 0x8c485fe8a29b4853, .part = 0x50933f53b997f9f1 },
     .{ .group = "trailers", .sessions = 972, .all = 0xe36185b4d134dc72, .part = 0x238da612a788a0b3 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
     .{ .group = "resets", .sessions = 2304, .all = 0xbeaf5678c3c6ea75, .part = 0x603f284048438d3d },

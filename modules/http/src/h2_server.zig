@@ -1120,7 +1120,10 @@ const Session = struct {
         // Streaming is consumption-driven: `StreamBody` returns this credit when
         // the handler actually takes the octets. Buffered is arrival-driven
         // (see above). Padding octets are the layer's own business.
-        if (!job.streaming) s.credit(d.stream_id, d.data.len);
+        // While nobody reads them the octets still shrink the connection's
+        // window, and what others gave back and was too little to tell then may
+        // be all the room there is now.
+        if (!job.streaming) s.credit(d.stream_id, d.data.len) else _ = s.offerConn();
         core.takeBody(s, job, d.data);
     }
 
@@ -1207,6 +1210,11 @@ const Session = struct {
     fn creditConn(s: *Session, n: usize) bool {
         if (n == 0) return false;
         s.conn_unsent += n;
+        return s.offerConn();
+    }
+
+    /// Stage what the connection is owed back, if it is worth a frame by now.
+    fn offerConn(s: *Session) bool {
         if (!shouldSendCredit(s.conn_unsent, h2.default_initial_window_size, s.conn.conn_recv_window))
             return false;
         s.grant(0, s.conn_unsent);

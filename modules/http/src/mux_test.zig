@@ -1658,7 +1658,7 @@ test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeou
         .{ .send = Timed.hello ++ Timed.open(1, "GET", "/leaves", true) ++ Timed.open(3, "GET", "/idle", true) },
         .{ .entered = 2, .send = Timed.open(5, "POST", "/idle", false) ++ Timed.data(5, all, false) },
         .{ .after = 99, .take = 1 },
-        .{ .entered = 3, .after = 1 },
+        .{ .entered = 3 },
         .{ .after = 99 },
         .{ .after = 1 },
     };
@@ -1672,6 +1672,22 @@ test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeou
         try testing.expect(std.mem.find(u8, text, "canceled") == null);
     }
     try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (h2_server.Limits{}).unread_timeout);
+}
+
+test "mux: over HTTP/2 the window octets nobody takes shut is opened by what the others gave back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    // 20 000 are too few to be told while the window has more than that; then
+    // the other request takes the rest of it.
+    const steps: []const Timed.Step = &.{
+        .{ .send = Timed.hello ++ Timed.open(1, "POST", "/idle", false) ++ Timed.open(3, "POST", "/count", false) ++ Timed.data(3, 20_000, true) },
+        .{ .entered = 1, .send = Timed.data(1, Timed.window - 20_000, false) },
+        .{ .send = Timed.open(5, "POST", "/count", false) ++ Timed.data(5, 20_000, true) },
+    };
+    try testing.expectEqualStrings(
+        "3: :status=200 content-length=5 | 20000 | end, 5: :status=200 content-length=5 | 20000 | end",
+        try Timed.answers(arena_state.allocator(), .{}, steps, &.{ 3, 5 }),
+    );
 }
 
 test "mux: over HTTP/2 the clocks hold without a dispatcher as well" {
