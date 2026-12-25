@@ -483,6 +483,48 @@ test "connection: somebody copies the client's packets and is faster, with and w
     try testing.expect(w.paths.followed > 200);
 }
 
+// `QUIC_SIM_STATS=1`: how long the handshakes take, over many seeds; one that ends without data is counted then.
+test "connection: Initial packets went to two hosts, and the server has 7 KB of certificates to say" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const show = testkit.getEnv("QUIC_SIM_STATS") != null;
+    // Nothing happens; the first datagram is copied, or some of the handshake; or the client itself has another host after 5 to 40 ms.
+    const copiers = [_]?netmod.Copier{ null, .{ .every = 1, .until_us = 1000 }, .{ .every = 2, .until_us = 500_000 }, .{ .every = 3, .until_us = 500_000 }, null, null, null, null };
+    const moves = [_]u64{ 0, 0, 0, 0, 5_000, 15_000, 25_000, 40_000 };
+    const losses: []const u16 = if (show) &.{ 0, 50, 100, 200 } else &.{ 0, 50 };
+    for (losses) |loss| {
+        var late: [copiers.len]u64 = undefined;
+        var never: [copiers.len]usize = undefined;
+        for (copiers, moves, 1..) |copier, at, k| {
+            const change = [_]netmod.Rebind{.{ .at_us = at, .kind = .address }};
+            var link = clean.up;
+            link.loss_pm = loss;
+            const p: netmod.Profile = .{ .name = "7 KB", .up = link, .down = link, .copier = copier, .rebinds = if (at == 0) &.{} else &change };
+            const c: Setup = .{ .world = w };
+            const s: Setup = .{ .world = w, .huge_chain = true };
+            var times: [200]u64 = undefined;
+            const seeds: usize = if (show) times.len else if (loss == 0) 1 else 6;
+            var failed: usize = 0;
+            for (times[0..seeds], 0..) |*t, i| {
+                w.now_ms += 1000;
+                t.* = std.math.maxInt(u64);
+                var res = Rig.expectClean(testing.allocator, .{ .seed = k * 1000 + i, .profile = &p, .workload = .{ .up = 100, .down = 100 }, .client_ctx = &c, .server_ctx = &s, .expect_complete = !show }) catch |e| {
+                    std.debug.print("copier {any}, host changes at {d} us, loss {d}, seed {d}\n", .{ copier, at, loss, k * 1000 + i });
+                    return e;
+                };
+                defer res.deinit(testing.allocator);
+                if (res.complete[0] and res.complete[1]) t.* = res.time_us / 1000 else failed += 1;
+            }
+            std.mem.sort(u64, times[0..seeds], {}, std.sort.asc(u64));
+            late[k - 1] = times[seeds * 9 / 10];
+            never[k - 1] = failed;
+            if (!show) try testing.expectEqual(@as(usize, 0), failed);
+        }
+        // The runner of the tests shortens what is long.
+        if (show) std.debug.print("loss {d}, by case: nine of ten over after {any} ms, never {any}\n", .{ loss, late, never });
+    }
+}
+
 test "connection: a copier who is always faster stops nothing once the handshake is over" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();

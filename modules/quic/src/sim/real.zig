@@ -32,6 +32,9 @@ pub const World = struct {
     /// The same leaf with 4.5 KB of certificates behind it, which nobody reads.
     long_chain: [7][]const u8,
     ck_long: tlsserver.CertifiedKey,
+    /// And with 7 KB, as many certificates as `tlsclient` reads.
+    huge_chain: [10][]const u8,
+    ck_huge: tlsserver.CertifiedKey,
     csprng: std.Random.DefaultCsprng,
     ring: tlsresume.stek.DefaultRing,
     stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
@@ -63,7 +66,9 @@ pub const World = struct {
             .ck = undefined,
             .ck_away = undefined,
             .long_chain = @splat(&certs.rsa2048_cert),
+            .huge_chain = @splat(&certs.rsa2048_cert),
             .ck_long = undefined,
+            .ck_huge = undefined,
             .csprng = .init(@splat(0x51)),
             .ring = .init(),
             .stek = undefined,
@@ -80,8 +85,10 @@ pub const World = struct {
         };
         w.ck = .{ .chain = &w.chain, .key = .{ .ed25519 = &w.ed } };
         w.long_chain[0] = &certs.ed25519_cert;
+        w.huge_chain[0] = &certs.ed25519_cert;
         w.long_client_chain[0] = &client_certs.p256_cert;
         w.ck_long = .{ .chain = &w.long_chain, .key = .{ .ed25519 = &w.ed } };
+        w.ck_huge = .{ .chain = &w.huge_chain, .key = .{ .ed25519 = &w.ed } };
         w.ck_away = .{ .chain = &w.chain, .key = null, .offload = .{ .schemes = &.{0x0807}, .verify = true } };
         w.ring.rotate(1, &@as([32]u8, @splat(0x33)), @divTrunc(base_ms, 1000));
         w.stek = .{ .ring = &w.ring };
@@ -134,6 +141,8 @@ pub const Setup = struct {
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
     /// Client: `World.long_client_chain`.
     long_chain: bool = false,
+    /// Server: `World.ck_huge`.
+    huge_chain: bool = false,
     client_cid_len: u8 = 8,
     /// Client: stops the timer of RFC 9002 §6.2.2.1 as early as the RFC lets it, as others do.
     impatient: bool = false,
@@ -217,7 +226,7 @@ pub const Subject = struct {
             held.quic_cfg = .{ .transport_parameters = "", .accept_early = held.setup.config.acceptEarly() };
             held.client_auth = .{ .verifier = w.verifier.verifier(), .clock = .{ .ctx = w, .now_ms = World.clock } };
             held.tls = .{
-                .certificate = .{ .fixed = if (setup.key_away) &w.ck_away else if (setup.long_chain) &w.ck_long else &w.ck },
+                .certificate = .{ .fixed = if (setup.key_away) &w.ck_away else if (setup.huge_chain) &w.ck_huge else if (setup.long_chain) &w.ck_long else &w.ck },
                 .alpn_protocols = &.{"sim"},
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,

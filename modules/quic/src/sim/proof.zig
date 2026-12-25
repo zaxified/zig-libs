@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! `Connection.transmit` for the simulations, which holds every call to what `connection_paths.zig` promises
-//! of an address that is not proved yet ("While an address is unproved").
+//! of an address that is not proved yet ("While an address is unproved"), and either end to this: who waits for
+//! an answer and is not stopped by the limit of three times has a timer, in the handshake too.
 
 const std = @import("std");
 const types = @import("../types.zig");
@@ -16,6 +17,8 @@ pub const Error = error{
     ChallengeNotPaid,
     /// Only the limit of three times may stop the probe timeout.
     BlockedWithoutLimit,
+    /// Something asks for an ACK, or waits for the window, and no timer would ever bring it up again.
+    WaitsWithoutTimer,
 };
 
 pub fn transmit(c: *Connection, now: types.Instant, out: []u8, max: u16) Error!?connection.Transmit {
@@ -27,9 +30,23 @@ pub fn transmit(c: *Connection, now: types.Instant, out: []u8, max: u16) Error!?
     const left = c.path.budget() >= paths.challenge_size;
     if (asks and c.path.ask and paid and !left) return error.ChallengeNotPaid;
     if (t != null) return t;
-    if (c.recovery.amplification_blocked and c.path.budget() == std.math.maxInt(u64)) return error.BlockedWithoutLimit;
+    // In the handshake the most that any datagram has to have: nothing is kept for challenges yet.
+    const enough: u64 = if (c.state == .handshaking) 1200 else std.math.maxInt(u64);
+    if (c.recovery.amplification_blocked and c.path.budget() >= enough) return error.BlockedWithoutLimit;
+    if (waits(c) and c.recovery.timer == null and c.recovery.pacer_wake == null) return error.WaitsWithoutTimer;
     if (left and !timed(c)) return error.UnprovedWithoutTimer;
     return null;
+}
+
+fn waits(c: *const Connection) bool {
+    if (c.recovery.amplification_blocked) return false;
+    for (&c.recovery.spaces, 0..) |*s, i| {
+        // RFC 9002 §6.2.1: 1-RTT data has none before the handshake is confirmed.
+        if (i == @backingInt(@import("../recovery.zig").Space.application) and !c.recovery.confirmed) continue;
+        if (s.eliciting != 0 or s.held) return true;
+    }
+    // §6.2.2.1: its server may be able to say nothing until it hears more.
+    return c.side == .client and c.state != .confirmed;
 }
 
 /// Is there a timer for the next challenge? The end of the validation is none: it gives the address up.

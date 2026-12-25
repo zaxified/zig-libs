@@ -71,8 +71,9 @@ pub const Profile = struct {
 pub const Copier = struct {
     /// Every so many of the client's datagrams.
     every: u32,
-    /// Not before that.
+    /// Not before that, and not after this.
     from_us: u64 = 0,
+    until_us: u64 = std.math.maxInt(u64),
     ahead_us: u64 = 2000,
     /// So many addresses in turn; 0: another port of the client's.
     victims: u8 = 1,
@@ -299,7 +300,7 @@ pub const Net = struct {
         if (late and try n.apply(dir, ordinal, .reorder)) delay += late_by;
 
         const flight: Flight = .{ .src = src, .dst = remote, .ecn = mark, .after_rx = after_rx, .host_rx = host_rx, .bytes = copy };
-        if (n.profile.copier) |c| if (dir == 0 and now >= c.from_us and ordinal % c.every == c.every - 1) {
+        if (n.profile.copier) |c| if (dir == 0 and now >= c.from_us and now <= c.until_us and ordinal % c.every == c.every - 1) {
             var f = flight;
             if (c.victims == 0) f.src.setPort(4444) else f.src = api.address(230 + @as(u8, @intCast(ordinal / c.every % c.victims)), 4444);
             f.after_rx = false;
