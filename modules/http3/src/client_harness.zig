@@ -27,8 +27,8 @@ const ResponseWriter = http.Server.ResponseWriter;
 pub const plain: client.Options = .{ .mode = .http3_only, .tls = .{ .trust = .self_signed } };
 
 /// `testing.io` for a client, whose names have addresses of IPv4 alone. The servers of these tests listen there, and
-/// "localhost" has "::1" in front: each new connection would first wait a quarter of a second for that one, and give it its
-/// ticket. What several addresses do is in `client_pool_test`.
+/// "localhost" has "::1" in front: the first connection would wait a quarter of a second for that one. What several addresses
+/// do is in `client_pool_test`, and once in `client_life_test`.
 pub fn v4() std.Io {
     const S = struct {
         var vtable: std.Io.VTable = undefined;
@@ -165,6 +165,11 @@ pub const Rig = struct {
 
     /// In place. `tweak(*serve.Options)` may change the server.
     pub fn init(r: *Rig, options: client.Options, outer: http.Client.Options, comptime tweak: ?fn (*serve.Options) void) !void {
+        return r.initOver(v4(), options, outer, tweak);
+    }
+
+    /// `names`: the client's `Io`.
+    pub fn initOver(r: *Rig, names: std.Io, options: client.Options, outer: http.Client.Options, comptime tweak: ?fn (*serve.Options) void) !void {
         r.* = .{};
         var o = h.plain(Site.handler, &r.site);
         o.http.stream_request = Site.streams;
@@ -172,7 +177,7 @@ pub const Rig = struct {
         if (tweak) |f| f(&o);
         try h.begin(&r.server, gpa, o);
         errdefer r.server.deinit();
-        try r.h3.init(gpa, v4(), options);
+        try r.h3.init(gpa, names, options);
         r.http = .init(io, gpa, with(outer, &r.h3));
     }
 
@@ -494,6 +499,11 @@ pub const Script = struct {
     }
 
     pub fn initTls(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void, tls: tlsserver.Config) !void {
+        return s.initAt(on, tls, 0);
+    }
+
+    /// At a port of the test's.
+    pub fn initAt(s: *Script, on: *const fn (p: *Peer, id: transport.StreamId, n: u32) void, tls: tlsserver.Config, at: u16) !void {
         s.* = .{ .on = on };
         var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
         try io.randomSecure(&seed);
@@ -504,7 +514,7 @@ pub const Script = struct {
         s.tls.quic = &quic_tls;
         s.apps[0] = .{ .s = s };
         s.group.init(gpa, io, &s.apps, .{
-            .address = .{ .ip4 = .loopback(0) },
+            .address = .{ .ip4 = .loopback(at) },
             .endpoint = .{ .connection = &s.config, .server = true, .max_connections = 64, .unix_at_zero = 0 },
             .close_code = code.no_error,
         }) catch |err| return switch (err) {

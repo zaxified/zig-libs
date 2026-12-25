@@ -197,6 +197,29 @@ pub const Cache = struct {
     lock: Io.Mutex = .init,
     entries: []Entry,
     used: usize = 0,
+    /// Of addresses that callers give, as many as there are entries at most.
+    marks: []Mark,
+    marked: usize = 0,
+
+    /// An offer did not work at the addresses of one list. That is no word about the origin's own, nor the other way round.
+    const Mark = struct {
+        id: Id,
+        until: u64,
+        why: Why,
+
+        const Hash = std.crypto.hash.sha2.Sha256;
+        const Id = [Hash.digest_length]u8;
+
+        /// `list` is `client_addresses.Pin.key`.
+        fn idOf(origin: []const u8, list: []const u8) Id {
+            var h: Hash = .init(.{});
+            // There is no 0 in a name.
+            h.update(origin);
+            h.update("\x00");
+            h.update(list);
+            return h.finalResult();
+        }
+    };
 
     const Entry = struct {
         /// "host:port", lower case.
@@ -268,11 +291,14 @@ pub const Cache = struct {
     const stale_s = 24 * 60 * 60;
 
     pub fn init(gpa: Allocator, io: Io, most: u32, broken_ns: u64) error{OutOfMemory}!Cache {
-        return .{ .gpa = gpa, .io = io, .broken_ns = broken_ns, .entries = try gpa.alloc(Entry, most) };
+        const entries = try gpa.alloc(Entry, most);
+        errdefer gpa.free(entries);
+        return .{ .gpa = gpa, .io = io, .broken_ns = broken_ns, .entries = entries, .marks = try gpa.alloc(Mark, most) };
     }
 
     pub fn deinit(c: *Cache) void {
         c.gpa.free(c.entries);
+        c.gpa.free(c.marks);
         c.* = undefined;
     }
 
@@ -388,6 +414,63 @@ pub const Cache = struct {
         };
     }
 
+    /// `get`, for who goes to the addresses of `list` and to no other: what counts is how it went there, and not at those
+    /// that are looked up.
+    pub fn getAt(c: *Cache, host: []const u8, port: u16, list: []const u8, now: u64) ?Found {
+        var buf: Text = .{};
+        const key = keyOf(&buf, host, port) orelse return null;
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const e = c.find(key) orelse return null;
+        if (e.expires <= now or e.host.len == 0) return null;
+        if (c.findMark(&Mark.idOf(key, list))) |m| if (now < m.until) return null;
+        e.touched = now;
+        return .{ .text = e.host, .port = e.port, .by = e.by };
+    }
+
+    /// `broke`, at the addresses of `list`. Nobody else hears of it.
+    pub fn brokeAt(c: *Cache, host: []const u8, port: u16, list: []const u8, why: Why, now: u64) void {
+        var buf: Text = .{};
+        const id = Mark.idOf(keyOf(&buf, host, port) orelse return, list);
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const m = c.findMark(&id) orelse c.markRoom() orelse return;
+        if (std.mem.eql(u8, &m.id, &id) and now < m.until and @backingInt(m.why) > @backingInt(why)) return;
+        m.* = .{ .id = id, .until = now +| c.broken_ns, .why = why };
+    }
+
+    /// `works`, at the addresses of `list`.
+    pub fn worksAt(c: *Cache, host: []const u8, port: u16, list: []const u8, at_most: Why) void {
+        var buf: Text = .{};
+        const id = Mark.idOf(keyOf(&buf, host, port) orelse return, list);
+        c.lock.lockUncancelable(c.io);
+        defer c.lock.unlock(c.io);
+        const m = c.findMark(&id) orelse return;
+        if (@backingInt(m.why) > @backingInt(at_most)) return;
+        c.marked -= 1;
+        m.* = c.marks[c.marked];
+    }
+
+    fn findMark(c: *Cache, id: *const Mark.Id) ?*Mark {
+        for (c.marks[0..c.marked]) |*m| if (std.mem.eql(u8, &m.id, id)) return m;
+        return null;
+    }
+
+    /// A free one, or the oldest: all are good for the same time.
+    fn markRoom(c: *Cache) ?*Mark {
+        if (c.marked < c.marks.len) {
+            const m = &c.marks[c.marked];
+            m.* = .{ .id = @splat(0), .until = 0, .why = .late };
+            c.marked += 1;
+            return m;
+        }
+        var oldest: ?*Mark = null;
+        for (c.marks) |*m| if (oldest == null or m.until < oldest.?.until) {
+            oldest = m;
+        };
+        return oldest;
+    }
+
     /// What the DNS answered about `host`:`port`; null: it did not.
     pub fn noteDns(c: *Cache, host: []const u8, port: u16, answer: ?https_records.Outcome, now: u64) void {
         var buf: Text = .{};
@@ -435,7 +518,11 @@ pub const Cache = struct {
         if (now < e.broken_until and @backingInt(e.why) > @backingInt(why)) return;
         e.why = why;
         e.broken_until = now +| c.broken_ns;
-        if (why == .misdirected) e.expires = e.broken_until;
+        if (why == .misdirected) {
+            e.expires = e.broken_until;
+            // Nor is the DNS asked before.
+            e.ask_at = std.math.maxInt(u64);
+        }
     }
 
     /// It works after all, as far as that says something about `at_most` and what is less.
@@ -771,4 +858,49 @@ test "cache: marks at an offer of the DNS" {
         // After a 421 it is asked for anew.
         if (why == .misdirected) try testing.expect(c.look("a", 443, 300 * s).what == .unknown);
     }
+}
+
+test "cache: after a 421 the DNS is asked again when the time is over, and not before" {
+    const s = std.time.ns_per_s;
+    var c: Cache = try .init(testing.allocator, testing.io, 4, 300 * s);
+    defer c.deinit();
+    c.asks_dns = true;
+    c.noteDns("a", 443, offered("b", 444, 60), 0);
+    c.broke("a", 443, "b", 444, .misdirected, 0);
+    for (1..300) |i| {
+        const look = c.look("a", 443, i * s);
+        try testing.expect(look.what == .no);
+        try testing.expect(!look.ask);
+    }
+    const over = c.look("a", 443, 300 * s);
+    try testing.expect(over.what == .unknown and over.ask);
+}
+
+test "cache: marks of lists of addresses are their own, end, and the oldest goes first" {
+    const s = std.time.ns_per_s;
+    var c: Cache = try .init(testing.allocator, testing.io, 2, 300 * s);
+    defer c.deinit();
+    try testing.expect(c.getAt("a", 443, "x", 0) == null);
+    c.learn("a", 443, "h3=\":443\"", 0, 0);
+    c.brokeAt("A", 443, "x", .failed, 0);
+    try testing.expect(c.getAt("a", 443, "x", 1) == null);
+    try testing.expect(c.getAt("a", 443, "y", 1) != null);
+    try testing.expect(c.get("a", 443, 1) != null);
+    // Less is no news, and does not begin the time anew.
+    c.brokeAt("a", 443, "x", .late, 100 * s);
+    c.worksAt("a", 443, "x", .late);
+    try testing.expect(c.getAt("a", 443, "x", 300 * s - 1) == null);
+    try testing.expect(c.getAt("a", 443, "x", 300 * s) != null);
+    c.worksAt("a", 443, "x", .failed);
+    try testing.expect(c.getAt("a", 443, "x", 1) != null);
+    // What is shared is not for a list, except that there is no offer at all.
+    c.broke("a", 443, "a", 443, .failed, 0);
+    try testing.expect(c.get("a", 443, 1) == null and c.getAt("a", 443, "x", 1) != null);
+    // Room for two.
+    for ([_][]const u8{ "x", "y", "z" }, 1..) |list, t| c.brokeAt("a", 443, list, .late, t);
+    try testing.expect(c.getAt("a", 443, "x", 4) != null);
+    try testing.expect(c.getAt("a", 443, "y", 4) == null and c.getAt("a", 443, "z", 4) == null);
+    try testing.expectEqual(2, c.marked);
+    c.learn("a", 443, "clear", 0, 5);
+    try testing.expect(c.getAt("a", 443, "x", 6) == null);
 }

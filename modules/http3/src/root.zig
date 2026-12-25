@@ -56,6 +56,7 @@ test {
     _ = @import("carrier.zig");
     _ = @import("client_exchange.zig");
     _ = @import("client_addresses.zig");
+    _ = @import("client_history.zig");
     _ = @import("https_records.zig");
     _ = @import("client_ask.zig");
     _ = @import("client_test.zig");
