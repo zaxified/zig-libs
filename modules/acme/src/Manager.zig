@@ -1185,8 +1185,9 @@ fn emit(m: *Manager, event: *const Event) void {
 /// on-demand name drops the expired failed ones first, so the set stays
 /// bounded without `maintain`. The whole issuance (key generation, signing,
 /// CSR, and `checkPair` of the result) runs on the calling thread: give a
-/// handshake worker at least 1 MiB of stack (`checkPair` alone reached 383 KiB,
-/// with any kind of key; ReleaseFast, x86_64). (Two allocations per
+/// handshake worker at least 512 KiB of stack (`checkPair` reached 51 KiB with
+/// an EC issuer and needs up to about 384 KiB when an issuer signs with ML-DSA;
+/// ReleaseFast, x86_64; what your `Transport` uses is not counted). (Two allocations per
 /// call; a server with a certificate store of its own installs from
 /// `Options.on_event` instead and asks here only for on-demand names.)
 pub fn certificate(m: *Manager, gpa: Allocator, sni: []const u8) error{OutOfMemory}!?Material {
@@ -1505,8 +1506,9 @@ pub const LeafValidity = struct { not_before: i64, not_after: i64 };
 /// serverAuth purpose; every one of `names` is covered by the leaf; and
 /// `key_pem` (EC, RSA or ML-DSA) is the leaf's key. An ML-DSA public key is
 /// derived on a thread of its own; an ML-DSA signature of an issuer is verified on
-/// the caller's stack. Give the caller 1 MiB of stack: the chain verification
-/// reached 383 KiB with an EC and with an ML-DSA leaf (ReleaseFast, x86_64).
+/// the caller's stack. Stack (ReleaseFast, x86_64): 51 KiB with an EC issuer,
+/// whatever the leaf key; the chain verification of an ML-DSA issuer takes up to
+/// 329 KiB (ML-DSA-87). Give the caller 512 KiB.
 pub fn checkPair(
     gpa: Allocator,
     names: []const []const u8,
