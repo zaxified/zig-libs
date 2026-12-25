@@ -21,6 +21,7 @@
 //! alpn(*const T) []const u8
 //! peer(*const T) ?Address
 //! earlyData(*const T) bool
+//! keepAlive(*T, bool) void
 //! ```
 //!
 //! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
@@ -87,6 +88,10 @@
 //! - `alpn`: empty until known, then the same for good. `peer`: null until known; it may change.
 //! - `earlyData`: "the peer's handshake is unfinished NOW and early data is in use". Ask it when a
 //!   request head is taken (RFC 8470 section 3). It goes from true to false once and never back.
+//! - `keepAlive`: true: streams are open on which both sides may be silent for long, so a peer that is
+//!   still there must not count as `lost` for its silence; the transport asks it for a sign of life in
+//!   time. One that is gone is `lost` as ever. False: back to what it did before. A hint; a transport that has
+//!   no such limit does nothing.
 //!
 //! **A stream id is dead** once reading ended (FIN consumed, `stream_reset` taken, `stopSending`) and
 //! writing ended (`stream_done` or `stop_sending` taken, `reset`). Calls on it are harmless.
@@ -207,6 +212,7 @@ const required = [_]Need{
     .{ .name = "alpn", .result = []const u8 },
     .{ .name = "peer", .result = ?Address },
     .{ .name = "earlyData", .result = bool },
+    .{ .name = "keepAlive", .args = &.{bool}, .result = void },
 };
 const borrowed: Need = .{ .name = "writeBorrowed", .args = &.{ StreamId, []const u8, Release }, .result = WriteError!usize };
 

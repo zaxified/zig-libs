@@ -532,7 +532,17 @@ pub fn Pool(comptime E: type) type {
                     i += 1;
                     continue;
                 }
+                // The server's SETTINGS decide (RFC 9220 section 3). They are on their way: `.settings` comes round here.
+                const offered = !x.tunnel or (pl.h3.offersConnect() orelse {
+                    x.release();
+                    i += 1;
+                    continue;
+                });
                 const err: ?Error = blk: {
+                    if (!offered) {
+                        x.no_tunnel = true;
+                        break :blk error.UnsupportedHttpVersion;
+                    }
                     pl.streams.ensureUnusedCapacity(p.gpa, 1) catch break :blk error.OutOfMemory;
                     x.id = pl.h3.request(&pl.carrier, x.fields, !x.has_body, now) catch |err| switch (err) {
                         error.StreamLimit => {
@@ -680,7 +690,8 @@ pub fn Pool(comptime E: type) type {
                 return;
             }
             var length: u64 = x.buffer;
-            for (fields.fields) |f| if (std.mem.eql(u8, f.name, "content-length")) {
+            // The 2xx of a tunnel has none that counts (RFC 9110 section 9.3.6), and what comes of it is not known.
+            if (!x.tunnel) for (fields.fields) |f| if (std.mem.eql(u8, f.name, "content-length")) {
                 length = @min(length, std.fmt.parseInt(u64, f.value, 10) catch length);
             };
             const buf = p.gpa.alloc(u8, @intCast(@max(length, 1))) catch {

@@ -106,6 +106,8 @@ pub const SocketModel = struct {
     calls: u32 = 0,
     pair: *Pair,
     side: Side,
+    /// The last word of `keepAlive`; nothing here is ever lost for silence.
+    kept_alive: bool = false,
     /// Streams we opened, how many we may, and what is owed about it.
     opened: [2]u64 = @splat(0),
     limit: [2]u64,
@@ -500,6 +502,10 @@ pub const SocketModel = struct {
 
     pub fn earlyData(m: *const SocketModel) bool {
         return if (m.side == .client) m.pair.early != .none else m.pair.early == .accepted;
+    }
+
+    pub fn keepAlive(m: *SocketModel, on: bool) void {
+        m.kept_alive = on;
     }
 
     /// For tests: streams that are not over for this side, those not accepted yet included.

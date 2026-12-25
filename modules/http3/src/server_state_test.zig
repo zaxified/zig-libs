@@ -858,6 +858,9 @@ fn Hooked(comptime T: type) type {
         pub fn earlyData(s: *const Self) bool {
             return s.inner.earlyData();
         }
+        pub fn keepAlive(s: *Self, on: bool) void {
+            s.inner.keepAlive(on);
+        }
     };
 }
 

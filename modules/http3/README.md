@@ -164,6 +164,11 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 }
 ```
 
+**WebSockets** (RFC 9220) are off. With `.http = .{ .websocket = true, … }` the handler of HTTP/1.1 takes them here too
+(`websocket.accept` of the module `websocket`, whose README has one program for all three protocols), and
+`websocket.connect` opens one through an `http.Client` with this module's client in it. Each holds one of the threads
+above, of which a connection may have 8.
+
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
@@ -219,7 +224,7 @@ a session. The rules a transport follows are at the head of [`src/transport.zig`
 
 ## Not provided
 
-Server push, extended CONNECT (WebSocket over HTTP/3), HTTP datagrams, discovery by DNS (HTTPS records), several addresses for one `Server` (use
+Server push, HTTP datagrams (and what needs them: WebTransport, CONNECT-UDP), discovery by DNS (HTTPS records), several addresses for one `Server` (use
 several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 ## Verification

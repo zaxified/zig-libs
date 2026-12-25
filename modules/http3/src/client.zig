@@ -44,12 +44,13 @@ pub const Options = struct {
     engine: Engine = .{ .user = .{} },
 
     pub const Mode = union(enum) {
-        /// HTTP/3 to every host. `http://`, and a URL that `http.Client.Options.proxy` sends through a proxy,
+        /// HTTP/3 to every host. A server that takes no `http.Client.Upgrade` (RFC 9220) is
+        /// `UnsupportedHttpVersion` to a request with one. `http://`, and a URL that `http.Client.Options.proxy` sends through a proxy,
         /// are errors (`UnsupportedScheme`, `BadProxy`): there is no way for them.
         http3_only,
         /// HTTP/3 where an origin has offered it (`Alt-Svc`), and this client, over TCP, for everything else:
-        /// the first request to an origin, `http://`, what goes through a proxy, a request that asks for an upgrade,
-        /// and when HTTP/3 does not come about. Borrowed until `deinit`, and used from every thread that asks.
+        /// the first request to an origin, `http://`, what goes through a proxy, a request that asks for an upgrade in
+        /// the fields of HTTP/1.1, and when HTTP/3 does not come about, or its server takes no `http.Client.Upgrade`. Borrowed until `deinit`, and used from every thread that asks.
         ///
         /// Its own options hold for what it carries: time limits, trust, proxy, HTTP/2, decompression. It must have
         /// neither a round tripper (this one would call itself) nor a cookie jar (the outer client has that):
@@ -354,6 +355,7 @@ pub const Client = struct {
             .follow_redirects = false,
             .method_token = req.method_token,
             .body_read_timeout_ms = req.body_read_timeout_ms,
+            .upgrade = req.upgrade,
         });
         if (u.scheme == .https) {
             var alt: alt_svc.Field = .{};
@@ -404,7 +406,7 @@ const Trip = struct {
             .bundle => |b| try b.load(c.gpa, c.io),
             .self_signed, .insecure => {},
         }
-        var early = c.options.tls.early_data and t.req.body == null and t.req.stream == null and safe(t.req.method);
+        var early = c.options.tls.early_data and t.req.upgrade == null and t.req.body == null and t.req.stream == null and safe(t.req.method);
         var again = true;
         while (true) {
             const asked_gzip = t.asksGzip();
@@ -453,7 +455,7 @@ const Trip = struct {
 
     /// As the client does over TCP: only if the caller says nothing about it and wants no part of the body.
     fn asksGzip(t: *const Trip) bool {
-        return t.hc.options.decompress != null and t.req.method != .head and
+        return t.hc.options.decompress != null and t.req.upgrade == null and t.req.method != .head and
             !Client.has(t.req.headers, "accept-encoding") and !Client.has(t.req.headers, "range");
     }
 
@@ -476,10 +478,22 @@ const Trip = struct {
         errdefer x.unref();
         const length: ?u64 = if (req.stream) |s| s.length else if (req.body) |b| b.len else null;
         x.has_body = req.stream != null and length != 0 or req.body != null and req.body.?.len != 0;
+        if (req.upgrade != null) {
+            x.tunnel = true;
+            x.has_body = true;
+            // Not one of a body: a tunnel may be silent for as long as it likes.
+            x.read_timeout_ms = 0;
+            const o = &t.hc.options;
+            x.tunnel_buf = try c.gpa.alloc(u8, o.read_buffer_size + o.write_buffer_size);
+            x.reader.buffer = x.tunnel_buf[0..o.read_buffer_size];
+            x.upload = .{ .x = x, .until = null };
+            x.upload.writer.buffer = x.tunnel_buf[o.read_buffer_size..];
+        }
         if (x.has_body) x.up.buf = try c.gpa.alloc(u8, @intCast(@min(c.options.buffer, length orelse c.options.buffer)));
 
         const agent = t.hc.options.user_agent;
         var need: usize = 256 + 2 * u.host.len + 3 * host.len + u.path.len + u.query.len + agent.len + req.method_token.len;
+        if (req.upgrade) |up| need += up.protocol.len;
         for (req.headers) |h| need += h.name.len + h.value.len;
         x.text = try c.gpa.alloc(u8, need);
         var text: Text = .{ .free = x.text };
@@ -498,10 +512,11 @@ const Trip = struct {
         for (req.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             own_host = trim(h.value);
         };
-        list.appendAssumeCapacity(.{ .name = ":method", .value = if (req.method == .other) text.copy(req.method_token) else req.method.token() });
+        list.appendAssumeCapacity(.{ .name = ":method", .value = if (req.upgrade != null) "CONNECT" else if (req.method == .other) text.copy(req.method_token) else req.method.token() });
         list.appendAssumeCapacity(.{ .name = ":scheme", .value = "https" });
         list.appendAssumeCapacity(.{ .name = ":authority", .value = if (own_host) |h| text.copy(h) else authority(&text, u.host, u.port, u.port == 443) });
         list.appendAssumeCapacity(.{ .name = ":path", .value = text.print("{s}{s}{s}", .{ u.path, if (u.query.len != 0) "?" else "", u.query }) });
+        if (req.upgrade) |up| list.appendAssumeCapacity(.{ .name = ":protocol", .value = text.copy(up.protocol) });
         if (agent.len != 0 and !Client.has(req.headers, "user-agent"))
             list.appendAssumeCapacity(.{ .name = "user-agent", .value = text.copy(agent) });
         if (!Client.has(req.headers, "accept-encoding"))
@@ -577,7 +592,7 @@ const Trip = struct {
             if (!x.submit(c.engine.user.mailbox(x.route.key))) return error.ConnectionClosed;
             if (try t.toBeSent(x)) |a| return a;
         }
-        if (x.has_body) try t.feed(x);
+        if (x.has_body and !x.tunnel) try t.feed(x);
         while (true) {
             x.acquire();
             defer x.release();
@@ -605,6 +620,8 @@ const Trip = struct {
         defer x.release();
         while (x.stage != .sent) {
             if (x.failure) |err| {
+                // The alternative is as good as before.
+                if (x.no_tunnel) return .{ .elsewhere = err };
                 switch (err) {
                     error.OutOfMemory => return err,
                     // Of this request; the alternative is as good as before.
@@ -640,14 +657,15 @@ const Trip = struct {
             }
             if (falls_back and fall_at == null and x.stage == .dialing) fall_at = exchange.after(c.io, @max(1, c.options.discovery.fallback_ms));
             var until = t.total;
-            // While there is a connection, it is for the server to let the request in.
-            if (x.stage != .connected) until = exchange.earlier(until, exchange.earlier(connect_by, fall_at));
+            // While there is a connection, it is for the server to let the request in. A tunnel waits for its SETTINGS
+            // too, and those belong to the connecting.
+            if (x.stage != .connected) until = exchange.earlier(until, exchange.earlier(connect_by, fall_at)) else if (x.tunnel) until = exchange.earlier(until, connect_by);
             if (exchange.passed(c.io, until)) {
                 x.quit = true;
                 x.poke();
                 if (exchange.passed(c.io, t.total)) return error.Timeout;
                 // Before the lock is given up: a connection that comes up behind it says that it works after all.
-                if (falls_back) t.broke(x);
+                if (falls_back and x.stage != .connected) t.broke(x);
                 return .{ .elsewhere = error.Timeout };
             }
             try x.park(until);
@@ -735,7 +753,11 @@ const Trip = struct {
         }
         if (alt.said) |said| if (c.options.mode == .discover)
             c.known.note(t.req.url.host, t.req.url.port, said, Client.age(how_old), c.now());
+        const accepted = x.tunnel and x.status < 300;
+        // Refused: an ordinary answer, and nothing more to say to it.
+        if (x.tunnel and !accepted) Exchange.endUpload(x);
         return t.hc.synthetic(.{
+            .tunnel = if (accepted) x.tunnelEnds() else null,
             .status = x.status,
             .headers = headers,
             .stream = x.body(),

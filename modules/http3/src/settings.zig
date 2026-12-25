@@ -9,6 +9,8 @@ const varint = quic.varint;
 const id_qpack_max_table_capacity: u62 = 0x01;
 const id_max_field_section_size: u62 = 0x06;
 const id_qpack_blocked_streams: u62 = 0x07;
+/// RFC 9220 section 5.
+const id_enable_connect_protocol: u62 = 0x08;
 /// A reserved identifier, sent so that peers keep skipping what they do not know.
 const id_grease: u62 = 0x21;
 
@@ -20,12 +22,14 @@ pub const Settings = struct {
     max_field_section_size: u64 = std.math.maxInt(u62),
     qpack_max_table_capacity: u64 = 0,
     qpack_blocked_streams: u64 = 0,
+    /// A server's: it takes a CONNECT with `:protocol` (RFC 9220).
+    enable_connect_protocol: bool = false,
 };
 
 pub const Error = error{
     /// H3_FRAME_ERROR: the frame stops inside a parameter.
     Truncated,
-    /// H3_SETTINGS_ERROR: a setting of HTTP/2, or one twice.
+    /// H3_SETTINGS_ERROR: a setting of HTTP/2, one twice, or a value it cannot have.
     Invalid,
     /// H3_EXCESSIVE_LOAD.
     TooMany,
@@ -54,6 +58,11 @@ pub fn parse(payload: []const u8) Error!Settings {
             id_max_field_section_size => out.max_field_section_size = value.value,
             id_qpack_max_table_capacity => out.qpack_max_table_capacity = value.value,
             id_qpack_blocked_streams => out.qpack_blocked_streams = value.value,
+            id_enable_connect_protocol => out.enable_connect_protocol = switch (value.value) {
+                0 => false,
+                1 => true,
+                else => return error.Invalid,
+            },
             else => {},
         }
     }
@@ -61,7 +70,7 @@ pub fn parse(payload: []const u8) Error!Settings {
 }
 
 /// The longest payload `write` produces.
-pub const max_written_len = 4 * 16;
+pub const max_written_len = 5 * 16;
 
 /// Writes our own settings. Defaults are left out, except the field section size, which is always a
 /// limit here.
@@ -71,11 +80,12 @@ pub fn write(out: *[max_written_len]u8, s: Settings) []const u8 {
         .{ id_max_field_section_size, s.max_field_section_size, true },
         .{ id_qpack_max_table_capacity, s.qpack_max_table_capacity, s.qpack_max_table_capacity != 0 },
         .{ id_qpack_blocked_streams, s.qpack_blocked_streams, s.qpack_blocked_streams != 0 },
+        .{ id_enable_connect_protocol, 1, s.enable_connect_protocol },
         .{ id_grease, 0, true },
     };
     for (entries) |e| {
         if (!e[2]) continue;
-        at += varint.write(out[at..], e[0]) catch unreachable; // 64 octets hold four pairs
+        at += varint.write(out[at..], e[0]) catch unreachable; // 80 octets hold five pairs
         at += varint.write(out[at..], @intCast(@min(e[1], std.math.maxInt(u62)))) catch unreachable;
     }
     return out[0..at];
@@ -84,7 +94,7 @@ pub fn write(out: *[max_written_len]u8, s: Settings) []const u8 {
 test "what is written reads back, and what HTTP/2 had is refused" {
     const t = std.testing;
     var buf: [max_written_len]u8 = undefined;
-    const s: Settings = .{ .max_field_section_size = 65536, .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 };
+    const s: Settings = .{ .max_field_section_size = 65536, .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16, .enable_connect_protocol = true };
     try t.expectEqual(s, try parse(write(&buf, s)));
     try t.expectEqual(Settings{ .max_field_section_size = 100 }, try parse(write(&buf, .{ .max_field_section_size = 100 })));
     try t.expectEqual(Settings{}, try parse(""));
@@ -92,6 +102,9 @@ test "what is written reads back, and what HTTP/2 had is refused" {
     try t.expectError(error.Truncated, parse("\x06\x40"));
     for ([_]u8{ 0, 2, 3, 4, 5 }) |id| try t.expectError(error.Invalid, parse(&.{ id, 0 }));
     try t.expectError(error.Invalid, parse("\x21\x00\x02\x00"));
+    try t.expectEqual(Settings{}, try parse("\x08\x00"));
+    try t.expectError(error.Invalid, parse("\x08\x02"));
+    try t.expectError(error.Invalid, parse("\x08\x01\x08\x00"));
     try t.expectError(error.Invalid, parse("\x40\x40\x00\x40\x40\x00"));
     // Identifiers of two octets each, all different.
     var wide: [3 * (max_entries + 1)]u8 = undefined;
@@ -109,7 +122,7 @@ test "a setting at its default is left out, and a greased one is sent" {
     while (at < written.len) : (pairs += 1) {
         const id = try quic.varint.read(written[at..]);
         at += id.len;
-        try std.testing.expect(id.value != id_qpack_max_table_capacity and id.value != id_qpack_blocked_streams);
+        try std.testing.expect(id.value != id_qpack_max_table_capacity and id.value != id_qpack_blocked_streams and id.value != id_enable_connect_protocol);
         at += (try quic.varint.read(written[at..])).len;
     }
     try std.testing.expectEqual(@as(usize, 2), pairs);
