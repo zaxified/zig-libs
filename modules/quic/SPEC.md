@@ -708,8 +708,9 @@ One turn of a driver:
 1. Wait for the socket, until `nextTimeout`. If the socket was full and takes datagrams again: `writable`.
 2. For each batch that came: `receive` until null. A `reply` is sent, or lost if the socket is full; an `other_worker` goes to
    `receive` of that worker's endpoint, as the batch it is, `handed` included (its octets may be copied), or nowhere if that worker is no more; an `incoming` is decided, now or later.
-3. `next` until null, and for each connection it names: `get`; `notice`, the session, `event`; **one** batch of `transmit`; then
-   `wake` if there was one, or `hold` if the socket took no more; then `rearm`. When it is `finished` and its `closed` was taken: `release`.
+3. `next` until null, and for each connection it names: `get`; `notice`, the session, `event`; then, while the socket is full (`blocked`),
+   `hold`, and no `transmit`. Else **one** batch of `transmit`, and `wake` if there was one, or `hold` if the socket did not take it; then `rearm`.
+   When it is `finished` and its `closed` was taken: `release`.
 
 | Call | When | What it does not do |
 |---|---|---|
@@ -720,16 +721,20 @@ One turn of a driver:
 | `next` | after 2, until null | — it calls `handleTimeout` itself, and nobody else needs to |
 | `get` | inside a turn, or before any other call of a connection | keep: `*Connection` stays where it is until `release`, but ask again for each turn |
 | `wake`, `hold`, `rearm`, `release` | with a handle | anything for one that was released: the generation differs |
-| `writable`, `nextTimeout`, `stats`, `close`, `closed` | any time | |
+| `writable`, `nextTimeout`, `stats`, `close`, `closed` | any time; `stats` and `close` are a "next call" in the sense of the next paragraph, the others are not | |
 
 **The memory a session makes a handshake hold** (0.5-RTT writes, a session of 0-RTT) is counted for the connection that `get` gave out last, up
-to the next call of the endpoint. That is why `get` is asked again.
+to the next call of the endpoint, `stats` included: whoever reads the numbers between `get` and the writes of a session ends that, and what is written then is counted for nobody. That is why `get` is asked again.
+
+**`accept` fails for ordinary reasons.** `Junk` (one forged datagram is enough), `Gone` and `TooMany` are what a server sees on any day, and must not end its
+loop; only `OutOfMemory` and `InvalidConfig` are for its owner to decide.
 
 **A full socket never makes the driver spin.** `hold` puts the connection at the end of a second list and takes its deadline away;
 until `writable` neither datagrams, nor its timer, nor `wake` give it a turn, and `nextTimeout` counts the others only: null when all
 are held. After `next` gave null it is always in the future, also when the time to close is over and nobody asked `closed`: a driver that sleeps until it
-never comes back to find nothing done. After `writable` those held come first, in the order in which they found the socket full. What is not sent stays in the connection: a driver that
-got a batch out of `transmit` and could not send it keeps it, and sends it before it calls `writable`.
+never comes back to find nothing done. After `writable` those held come first, in the order in which they found the socket full. What is not sent stays in the connection. A driver that
+got a batch out of `transmit` and could not send it keeps it, and sends it before it calls `writable`. That is one batch and no more, because from then on
+`blocked` says to `hold` without a `transmit`.
 
 **Turns are fair.** A connection stands in line once, however much came for it; `wake` puts it behind all others; and each `next` first lets
 one deadline that is due into the line, so neither traffic nor timers can hold up the other.
@@ -790,9 +795,10 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 
 | Row | What an attacker can do | Bound | Beyond it |
 |---|---|---|---|
-| 2 | Initials from any number of addresses | before `accept`: `max_waiting` clients of 4 chunks, 512 KiB. Then `Config.retry_from` (1,000 handshakes or 32 MiB): only clients that come back from a Retry; `drop_from` (4,000 or 128 MiB): none | a Retry; silence |
-| 2 | 0-RTT behind each Initial, up to `max_data` for every connection | `retry_from.octets`, never passed by 0-RTT: before each datagram that has some, what handshakes hold and the most this one may make them hold (2,560 octets for four of its own: a stream with a chunk; 770,560 for 1,200) have to fit, or its 0-RTT packets are made unreadable and the rest of it counts | its client sends it again after the handshake; `Stats.dropped_early` |
-| 2 | everything else a half-open connection takes: 4 packets kept, 16 KiB of CRYPTO with a gap | 16.1 KiB after `accept` (measured), 32.6 before. These are not dropped, or nobody would come through; so both numbers of octets say when no more is taken in, and at the worst moment there are `drop_from.octets` and 16.1 KiB for each handshake (→ *What it costs*). `Stats.half_open` says what is held then, every octet of it | the handshake's own time, 10 s |
+| 2 | Initials from any number of addresses | before `accept`: `max_waiting` clients of 4 chunks, 512 KiB. Then `Config.retry_from` (1,000 handshakes or 32 MiB; fewer when handshakes have half of the places that finished connections leave of `max_connections`, or forged addresses could take them all before a Retry is asked): only clients that come back from a Retry or have a token; `drop_from` (4,000 or 128 MiB): none | a Retry; silence |
+| 2 | 0-RTT behind each Initial, up to `max_data` for every connection | `retry_from.octets`, never passed by 0-RTT: before each datagram, what handshakes hold and the most its 0-RTT may make them hold (2,560 octets for four of its own: a stream with a chunk; 770,560 for 1,200) have to fit, and with it that of every 0-RTT packet the connection has kept, up to four, because its keys were not there: the datagram that completes the ClientHello has them all read. Else all of these are dropped, and what else is in the datagram counts | its client sends it again after the handshake; `Stats.dropped_early` |
+| 2 | everything else a half-open connection takes: 4 packets kept, 16 KiB of CRYPTO with a gap | 28,060 octets when it is accepted with half a ClientHello, 32,620 with a whole one, 49,100 at most (measured; without AES instructions 95,948, 100,508 and 116,988). These packets are not dropped, or nobody would come through; so both numbers of octets say when no more is taken in, and those that are in may still grow by 21,040 each (→ *What it costs*). `Stats.half_open` says what is held then, every octet of it | the handshake's own time, 10 s |
+| 2 | Handshake and 1-RTT packets that wait for their keys | no way past the limits (a test): the server has the keys of the Handshake level as soon as the ClientHello is whole, and nobody can have made a packet with them before; 1-RTT is read with the client's Finished, and from then on the connection is no handshake but one like any other, within its flow control, also when one of these packets ends it at once | — |
 | 2 | real addresses | `max_connections` | CONNECTION_REFUSED for who has proved its address, within the rate; silence for others |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than its cause, so at most 21 in a row; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
@@ -813,9 +819,9 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
 - **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
-- **NEW_TOKEN tokens can be used again** within their day, from the same address. All that a copy buys is "this address is real", which it is; no
-  memory is kept to forbid it. RFC 9000 §8.1.4 asks for limits against amplification: a client with a token has none before its handshake is over, but
-  what it gets is one flight for one Initial.
+- **NEW_TOKEN tokens can be used again** within their day, from the same address. No memory is kept to forbid it, so a copy is good for
+  whoever saw an Initial with it, also with a forged source address. RFC 9000 §8.1.4 demands that this be limited: such a token spares the Retry and nothing else. The address
+  counts as proved only after a Retry or with a Handshake packet, and until then a client gets three times what it sent (→ *Backlog* for the first use).
 - **Clocks.** Hosts that share a key may differ by 5 s either way; a token from further ahead is not taken. `Config.unix_at_zero` wrong, whatever it says:
   tokens are not taken or outlive their time; routing, connections and a Retry of the same process go on.
 - **A bad token.** One of a Retry that is spoiled, late or from elsewhere: INVALID_TOKEN at once, because its client does not follow a second Retry. Any other: as if there were none.
@@ -849,7 +855,8 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
 |---|---|
 | tables, allocated at the start | 205 octets for each of `max_connections`, 190 to 250 as the table of names is a power of two |
 | an idle connection, with everything in the numbers | 7,957 octets at the server, 7,948 at the client, and the tables |
-| **handshakes at the worst moment, all together** | **200 MB (191 MiB)**: 128 MiB of `drop_from.octets` and 4,000 times 16.1 KiB that those taken in may still grow by. Clients that wait are 0.5 MiB more |
+| a handshake at the server, from `accept` to the client's Finished | 28,060 octets with half a ClientHello, 33,400 once it is answered (33,800 if the ClientHello took two datagrams), 49,100 at most. **Without AES instructions**, where the schedules of the keys are bitsliced: 95,948, 101,300 (101,700) and 116,988 |
+| **handshakes at the worst moment, all together** (`drop_from` full, and each of them then takes all it can get) | **196 MB (187 MiB)**: 4,000 times 49,100 octets. **Without AES instructions 164 MB (156 MiB)**: `drop_from.octets` is full with 1,400, and they grow to 116,988 octets. In general no more than `drop_from.octets` and 21,040 for each. Clients that wait are 0.5 MiB more |
 | **100,000 connections** | **0.8 GB idle**, their tables included; 1.1 GB in the benchmark below, probably because its clients went away before they acknowledged the last packets |
 | allocator calls of a handshake, once the pool and the spare connections are warm | 16 at the server, 16 at the client |
 | allocator calls for a packet | 0.17 sent, 0.03 received (a megabyte of 869 packets: 151 and 26, most of them for tables that grow and shrink) |
@@ -871,15 +878,19 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 ### Verification of the endpoint
 
 - **Towns** (`endpoint_test.zig`, `sim/town.zig`): one server host with up to 8 workers and up to 4 client hosts, real TLS, up to 300 connections at once, loss of up to 10 %, reordering, duplicates, batches with
-  datagrams of several connections, sockets that are full, Retry, tokens of an earlier connection, 0-RTT, connection IDs retired between rounds, and a kernel whose choice of a worker changes in the middle. After each: every connection at an end it may have, no row, no
-  timer and no octet left. 10,000 seeds, 172,828 connections, 40,078 hand-overs and 27,531 Retries, 209 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
-  10,000 failed for 14 seeds, and 400 had shown nothing: twelve were handshakes stuck when the group of workers changed (→ *Initials that name another worker*), two the retired connection IDs of the *Backlog*.
+  datagrams of several connections, sockets that are full (with a driver that has a batch in its hands then, or not), Retry, tokens of an earlier connection, 0-RTT, clients with a post-quantum key share, whose ClientHello takes two datagrams, connection IDs retired between rounds, and a kernel whose choice of a worker changes in the middle. After each: every connection at an end it may have, no row, no
+  timer and no octet left. 10,000 seeds, 172,828 connections, 84,392 of them post-quantum, 38,847 hand-overs and 56,711 Retries, 233 s (ReleaseSafe); 30 seeds in the default run, `QUIC_ENDPOINT_SEEDS=<count>[,<first>]` for more. The first
+  10,000 failed for 14 seeds, and 400 had shown nothing: twelve were handshakes stuck when the group of workers changed (→ *Initials that name another worker*), two the retired connection IDs of the *Backlog*. As long as
+  every client offered X25519 alone they were clean and proved less than it seemed: with the post-quantum share 9 of 10,000 failed, all by one fault of the connection (→ *Loss recovery*, what is held back by the window).
+  A handshake may end in silence only for a reason the town knows, or the test is red: a client asks at 0, 1, 3 and 7 seconds, so four times at least the network lost something of it, or a limit of a town made tight on purpose
+  was in the way. In the 10,000 that were 558: 555 never came in because of `drop_from`, `max_waiting` or a rate, with 0, 2 and 10 % loss alike and both key shares; three of towns with 10 % loss were followed datagram by
+  datagram (`QUIC_ENDPOINT_FOLLOW=<seed>,<client>`), and what they lacked was lost.
 - **Rules** one by one with datagrams moved by hand (`endpoint_rules_test.zig`, `endpoint_load_test.zig`), parts against a model or a second implementation (`endpoint_parts_test.zig`), and an allocator that fails at each step of `init`, admission and
   `connect`.
 - **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.
 - **Against quic-go**: three cases of `tools/interop.zig`, → *Verification of the connection*.
 - **Fuzz** `quic-endpoint` (`endpoint_fuzz_test.zig`): datagrams of any content, true ones changed, time that jumps, a server that starts again with nothing, keys exchanged, sockets full, an allocator that fails, and the owner's calls in any order
-  with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 20,000 seeds in 72 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
+  with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 20,000 seeds in 94 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
 - **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
@@ -894,6 +905,9 @@ of keys is judged in ReleaseFast, by the probes and by a search of the memory an
 - *What does not happen (3):* a timeout of a handshake that allocates (2), and a server that is `connected` and not yet `confirmed` when a call returns.
 - *Order among equals (4)* in the heap.
 - *Seen by another instrument only (5):* what tells memcheck that the verdict over a token is no secret (3, `ctgrind_harness`); two copies in the HMAC of a reset token, below a burn that covers them.
+
+**Mutation 2026-12-24, the lines changed after the review (51 mutants of `endpoint`, `connection_receive`, `connection_send` and `recovery`):** 51 killed, 0 open. A
+first pass left two, and each has a test now: the octets of `retry_from` as the reason for a Retry, and what the handshake of a client that waited holds already when its 0-RTT is weighed.
 
 ### What paths and sockets will add, and where
 
@@ -1040,6 +1054,8 @@ not change.
 - **Which connection IDs of the peer were retired, for paths.** `connection_ids.Remote` knows it by one number, `retired_below`, which is enough for Retire Prior To. A client that changes paths and retires one out of that order must
   remember it: a NEW_CONNECTION_ID that comes again for it, sent once more by a peer that took the first for lost, would count as new and may end the connection with CONNECTION_ID_LIMIT_ERROR. The simulation did exactly that, twice in 10,000 runs,
   with a change of path of its own making.
+- **The first use of a NEW_TOKEN token** could lift the 3x limit, as RFC 9000 §8.1.4 allows if replays are prevented: a server with a certificate chain over three datagrams would
+  save a round trip. Needs a memory of the tokens used within their 24 hours, shared by the workers and hosts that share the key; a filter that forgets by the hour is enough, since a wrong "seen" costs only the round trip.
 - **Paths**: what they add and where, → *What the paths add* and, for the endpoint, *What paths and sockets will add*.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.

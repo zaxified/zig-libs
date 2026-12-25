@@ -10,6 +10,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,
   and the handshake ended after `handshake_timeout_ms`. The same for a client whose certificate takes two packets. New:
   `Recovery.heldBack`, for owners of a `Recovery` to call when `mayTransmit` keeps something back.
+- **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release; found by review): 0-RTT packets that arrive before their
+  ClientHello is whole count against `Config.retry_from` with all they may make a handshake hold; before, the datagram
+  that completed the ClientHello had all of them read at once, past both limits. A token from NEW_TOKEN spares a client
+  the Retry and no longer lifts the limit against amplification (RFC 9000 §8.1.4). A Retry is asked before half of the
+  places in `max_connections` are taken by clients that proved nothing. A connection that ends with the client's Finished no
+  longer counts as a handshake. New: `Connection.refuse_early`, `connection.Stats.dropped_early`.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** two more stack probes of `quic.Endpoint`: the keys it draws when it is made, and
   the seed it gives a new connection.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):

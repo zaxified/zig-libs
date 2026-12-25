@@ -59,6 +59,7 @@ test "endpoint: hundreds of connections over a bad network, several workers and 
 
 /// One town drawn from `seed`, a few to a few hundred connections, and what must hold whatever happens.
 fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
+    const count_all = testkit.getEnv("QUIC_SIM_STATS") != null;
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
     const Pick = struct {
@@ -78,7 +79,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
             .server = true,
             .max_connections = if (tight) 1 + random.uintLessThan(u32, 30) else 400,
             .max_waiting = if (tight) 1 + random.uintLessThan(u16, 4) else 64,
-            .retry_from = if (random.boolean()) .{ .handshakes = random.uintLessThan(u32, 10), .octets = 1 << 20 } else .{ .handshakes = 1000, .octets = 32 << 20 },
+            .retry_from = if (random.boolean()) .{ .handshakes = random.uintLessThan(u32, 10), .octets = Pick.of(random, u64, &.{ 1 << 20, 1 << 21, 1 << 22 }) } else .{ .handshakes = 1000, .octets = 32 << 20 },
             .drop_from = if (tight) .{ .handshakes = 5 + random.uintLessThan(u32, 30), .octets = 1 << 20 } else .{ .handshakes = 4000, .octets = 128 << 20 },
             .cid_len = Pick.of(random, u8, &.{ 8, 8, 12, 20 }),
             .spare_connections = Pick.of(random, u16, &.{ 0, 2, 64 }),
@@ -94,8 +95,16 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         .full = Pick.of(random, u16, &.{ 0, 0, 50 }),
         .early = random.uintLessThan(u8, 3) == 0,
         .steered = random.uintLessThan(u8, 4) != 0,
+        .wide = Pick.of(random, u16, &.{ 0, 500, 1000 }),
+        .keeps_batch = random.boolean(),
+        .minds_timers = random.boolean(),
     });
     defer t.deinit();
+    // `<seed>,<client>`: what became of its handshake.
+    if (testkit.getEnv("QUIC_ENDPOINT_FOLLOW")) |text| {
+        const at = std.mem.findScalar(u8, text, ',') orelse return error.InvalidArgument;
+        if (seed == try std.fmt.parseInt(u64, text[0..at], 10)) t.follow = try std.fmt.parseInt(u32, text[at + 1 ..], 10);
+    }
     for (0..n) |i| {
         if (random.uintLessThan(u8, 10) == 0) try t.run(random.uintLessThan(u64, 200 * ms));
         if (random.uintLessThan(u8, 20) == 0) t.shift = random.int(u8);
@@ -118,6 +127,15 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     }
     if (t.count(.running) + t.count(.bad_token) + t.count(.reset) + t.count(.version) + t.count(.peer) + t.count(.local) != 0) return error.EndedBadly;
     if (!tight and t.count(.done) != n and t.o.loss != 100) return error.NotAllDone;
+    for (t.ends.items, t.stories.items, 0..) |end, *s, k| if (end == .no_handshake) {
+        const lost = s.lost[0] + s.lost[1];
+        const by_limit = s.limited > lost;
+        sums.silent[@intFromBool(by_limit)][@intFromBool(s.wide)][if (t.o.loss == 0) 0 else if (t.o.loss < 100) 1 else 2] += 1;
+        if (count_all) std.debug.print("silent: seed {d} client {d}, {s}, loss {d}, wide {}, lost {any}, limited {d}, accepted {}\n", .{ seed, k, if (by_limit) "limit" else "loss", t.o.loss, s.wide, s.lost, s.limited, s.accepted });
+        // It has asked at 0, 1, 3 and 7 seconds, and each time the network or a limit was in the way. Limits
+        // are in the way in tight towns only.
+        if (lost + (if (tight) s.limited else 0) < 4) return error.SilenceWithoutReason;
+    };
     for (t.workers) |*x| {
         const s = x.e.stats();
         if (s.connections != 0 or s.waiting != 0 or s.half_open.handshakes != 0 or s.half_open.octets != 0 or x.e.inUse() != 0) return error.SomethingLeft;
@@ -127,6 +145,8 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
     }
     sums.mixed += t.mixed_batches;
     sums.full += t.sockets_full;
+    sums.batches_kept += t.batches_kept;
+    sums.wide += t.wide;
 }
 
 const Sums = struct {
@@ -142,6 +162,10 @@ const Sums = struct {
     junk: u64 = 0,
     mixed: u64 = 0,
     full: u64 = 0,
+    batches_kept: u64 = 0,
+    wide: u64 = 0,
+    /// Handshakes that ran out of time: for losses or limits, X25519 or post-quantum, no loss, 2 %, 10 %.
+    silent: [2][2][3]u64 = @splat(@splat(@splat(0))),
 };
 
 test "endpoint: datagrams at another worker's socket are handed over, once" {
@@ -176,7 +200,8 @@ test "endpoint: any town, 30 seeds or QUIC_ENDPOINT_SEEDS" {
         return err;
     };
     if (count == 30) return;
-    std.debug.print("{d} towns, {d} connections:", .{ count, sums.connections });
+    std.debug.print("{d} towns, {d} connections, {d} of them with a post-quantum key share:", .{ count, sums.connections, sums.wide });
     for (std.enums.values(town.End), sums.ends) |end, k| std.debug.print(" {t} {d}", .{ end, k });
     std.debug.print("\n{any}\n", .{sums});
+    for ([_][]const u8{ "losses", "limits" }, sums.silent) |why, x| std.debug.print("silent for {s}: X25519 {any}, post-quantum {any}, in towns with loss 0, 20, 100\n", .{ why, x[0], x[1] });
 }

@@ -73,10 +73,12 @@ pub const Config = struct {
     /// most, are allocated at the start.
     max_connections: u32 = 10_000,
     max_waiting: u16 = 64,
-    /// Server: from here on a client has to prove its address with a Retry. The octets are a limit for
+    /// Server: from here on a client has to prove its address with a Retry, or earlier: when handshakes
+    /// have half of the places of `max_connections` that finished ones leave. The octets are a limit for
     /// 0-RTT data: a packet of it for a handshake not yet finished is dropped, and its client sends it
     /// again, when handshakes could then hold more than that. It is asked for the worst a packet can do,
-    /// some 770,000 octets, so a small limit here takes no 0-RTT at all.
+    /// some 770,000 octets, and also for those that came before their ClientHello, up to four, so a small
+    /// limit here takes no 0-RTT at all.
     retry_from: Load = .{ .handshakes = 1000, .octets = 32 << 20 },
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
@@ -599,9 +601,8 @@ pub const Endpoint = struct {
     fn feed(e: *Endpoint, now: Instant, i: u32, d: *const connection.Datagram) ?Outcome {
         const s = &e.slots[i];
         const half = s.half_open;
-        if (half) e.withoutEarlyData(e.half_open.octets, d.bytes);
         const before = if (half) e.inUse() else 0;
-        s.c.?.receive(now, d.*);
+        if (half) e.feedHalfOpen(s.c.?, now, e.half_open.octets, d) else s.c.?.receive(now, d.*);
         e.identify(i);
         if (half) e.charge(i, before);
         e.push(i);
@@ -614,15 +615,24 @@ pub const Endpoint = struct {
         return (len / 4 + 1) * (@as(u64, e.pool.chunk_size) + 512);
     }
 
-    /// Makes the 0-RTT packets of a datagram ones that do not open, unless there is room for all they
-    /// may need: `held` is what handshakes hold. What else is in it still counts.
-    fn withoutEarlyData(e: *Endpoint, held: u64, bytes: []u8) void {
-        if (held +| e.earlyRoom(bytes.len) <= e.cfg.retry_from.octets) return;
-        var w: packet.Walker = .init(bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease });
-        while (w.next()) |p| if (p == .zero_rtt) {
-            p.zero_rtt.bytes[p.zero_rtt.bytes.len - 1] ^= 1;
-            e.counters.dropped_early += 1;
+    /// A datagram for a connection whose handshake is not over. Its 0-RTT is taken only if handshakes, which
+    /// hold `held`, then stay under the limit whatever is in it. What waits in the connection for its keys
+    /// counts as well: the datagram that brings them has all of it processed.
+    fn feedHalfOpen(e: *Endpoint, c: *Connection, now: Instant, held: u64, d: *const connection.Datagram) void {
+        var room: u64 = 0;
+        for (c.kept[0..c.kept_count]) |*k| if (k.level == .early) {
+            room += e.earlyRoom(k.len);
         };
+        // As the connection will read it.
+        var w: packet.Walker = .init(d.bytes, .{ .short_dcid_len = c.local_ids.len, .grease_bit = c.config.grease });
+        while (w.next()) |p| if (p == .zero_rtt) {
+            room += e.earlyRoom(p.zero_rtt.bytes.len);
+        };
+        const dropped = c.stats.dropped_early;
+        c.refuse_early = held +| room > e.cfg.retry_from.octets;
+        c.receive(now, d.*);
+        c.refuse_early = false;
+        e.counters.dropped_early += c.stats.dropped_early - dropped;
     }
 
     /// The part of a long header that is the same in every version (RFC 8999 §5.1).
@@ -849,7 +859,7 @@ pub const Endpoint = struct {
             e.counters.dropped_full += 1;
             return null;
         }
-        if (in.validated == .no and e.reached(e.cfg.retry_from)) {
+        if (in.validated == .no and e.reached(e.retryFrom())) {
             return .{ .reply = e.retryTo(now, &in, reply) orelse return null };
         }
         if (e.waiting_free == none) {
@@ -873,6 +883,13 @@ pub const Endpoint = struct {
             return null;
         }
         return .{ .incoming = .{ .index = k, .generation = w.generation } };
+    }
+
+    /// `Config.retry_from`, but clients that proved nothing never get more than half of the places that
+    /// connections past their handshake leave.
+    fn retryFrom(e: *const Endpoint) Load {
+        const places = e.cfg.max_connections - (e.used - e.half_open.handshakes);
+        return .{ .handshakes = @min(e.cfg.retry_from.handshakes, places / 2), .octets = e.cfg.retry_from.octets };
     }
 
     /// Clients that wait count as handshakes: accepted all at once, they are.
@@ -938,13 +955,14 @@ pub const Endpoint = struct {
             .remote_cid = in.scid,
             .original_dcid = in.original_dcid,
             .retry_scid = if (in.validated == .retry) in.dcid else null,
-            .address_validated = in.validated != .no,
+            // A token of NEW_TOKEN can be used again by whoever saw it, from its address (RFC 9000 §8.1.4): it
+            // spares the Retry, and the limit against amplification stays.
+            .address_validated = in.validated == .retry,
             .reset_token = &token,
         });
         for (w.kept[0..w.count]) |x| {
             const bytes = x.chunk[0..x.len];
-            e.withoutEarlyData(e.half_open.octets + (e.inUse() -| before), bytes);
-            c.receive(now, .{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
+            e.feedHalfOpen(c, now, e.half_open.octets + (e.inUse() -| before), &.{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
         }
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         const hash = w.hash;
@@ -1255,9 +1273,12 @@ pub const Endpoint = struct {
         s.octets += @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         e.half_open.octets = e.half_open.octets - @as(u64, @intCast(@max(0, old))) + @as(u64, @intCast(@max(0, s.octets)));
         const c = s.c.?;
-        // One that failed keeps its memory until its `release`, and stays counted.
-        if (c.state != .connected and c.state != .confirmed) return;
+        // The keys for what comes after the handshake are the last a server gets, with the client's Finished. One
+        // that failed before keeps its memory until its `release`, and stays counted; one that failed since,
+        // maybe in the same call, is no handshake.
+        if (!c.keys.has(.read, .application)) return;
         e.forgetLoad(s);
+        if (c.isOver()) return;
         var nonce: token_mod.Nonce = undefined;
         e.draw(&nonce);
         var token: [token_mod.new_token_len]u8 = undefined;
@@ -1283,7 +1304,8 @@ pub const Endpoint = struct {
     // ── the end ─────────────────────────────────────────────────────────────
 
     /// Closes every connection with a code of the application and takes no new ones: clients that wait
-    /// are forgotten, and those that come refused. Go on as before until `closed`.
+    /// are forgotten, and of those that come only one that has proved its address hears that it is refused.
+    /// Go on as before until `closed`.
     pub fn close(e: *Endpoint, now: Instant, within: u64, code: u62, reason: []const u8) void {
         e.settle();
         e.close_by = @min(now +| within, e.close_by orelse std.math.maxInt(Instant));

@@ -21,6 +21,9 @@ const Handle = endpoint.Handle;
 const ms = town.ms;
 const second = 1000 * ms;
 
+/// Without AES instructions std keeps key schedules bitsliced, and a handshake holds 94 KB, not 36.
+const soft_aes = @sizeOf(@import("quic-crypto").PacketKey) > 1024;
+
 const base: endpoint.Config = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000 };
 
 fn stats() bool {
@@ -211,7 +214,12 @@ const Half = struct {
 };
 
 test "endpoint: what a handshake holds is known to the octet, whatever its client sends" {
-    var r: Rig = try .init(.{});
+    // Its ClientHello in one datagram, and in two.
+    for ([_]u16{ 0, 1000 }) |wide| try holds(wide);
+}
+
+fn holds(wide: u16) !void {
+    var r: Rig = try .init(.{ .wide = wide });
     defer r.deinit();
     const e = r.server();
     var held: usize = 0;
@@ -219,6 +227,7 @@ test "endpoint: what a handshake holds is known to the octet, whatever its clien
         const x: Half = try .begin(&r, e, @intCast(k));
         try exact(e);
         const born = e.half_open.octets - held;
+        if (wide != 0) try testing.expect(r.hit(e, x.from, (try r.transmit(x.number)).?) == null);
         try x.flight(&r, e);
         try exact(e);
         const answered = e.half_open.octets - held;
@@ -236,9 +245,9 @@ test "endpoint: what a handshake holds is known to the octet, whatever its clien
         }
         const most = e.half_open.octets - held;
         if (stats()) std.debug.print("half open: {d} accepted, {d} answered, {d} with kept packets, {d} at most, {d} of CRYPTO\n", .{ born, answered, early, most, from });
-        // SPEC, "What handshakes hold".
-        try testing.expect(answered <= 36 * 1024 or @sizeOf(@import("quic-crypto").PacketKey) > 1024);
-        try testing.expect(most - born <= 40 * 1024);
+        // SPEC, "What it costs".
+        try testing.expect(answered <= @as(usize, if (soft_aes) 104 else 36) * 1024);
+        try testing.expect(most <= @as(usize, if (soft_aes) 124 else 52) * 1024);
         held = e.half_open.octets;
     }
     // One that failed still counts, until it is released.
@@ -393,8 +402,9 @@ fn always(_: ?*anyopaque, _: []const u8, _: i64) bool {
 }
 
 test "endpoint: half-open clients with 0-RTT that send all they may stay under the bound" {
-    const limit: endpoint.Load = .{ .handshakes = 100, .octets = 2 << 20 };
-    const drop: endpoint.Load = .{ .handshakes = 100, .octets = 5 << 18 };
+    const more: u64 = if (soft_aes) 1 << 20 else 0;
+    const limit: endpoint.Load = .{ .handshakes = 100, .octets = (2 << 20) + more };
+    const drop: endpoint.Load = .{ .handshakes = 100, .octets = (5 << 18) + more };
     var c = base;
     c.retry_from = limit;
     c.drop_from = drop;
@@ -447,6 +457,144 @@ test "endpoint: half-open clients with 0-RTT that send all they may stay under t
     try testing.expect(most <= limit.octets and most > limit.octets / 2);
     // Nobody else pays: the first connection goes on.
     try testing.expect(connected != 0 and s.connections > 1);
+}
+
+/// One octet on each of 100 streams, `row` chunks in: the dearest there is.
+fn dear(row: usize) [100]frame.Frame {
+    var frames: [100]frame.Frame = undefined;
+    for (&frames, 0..) |*f, i| f.* = .{ .stream = .{ .id = @fromBackingInt(@as(u62, @intCast(i * 4))), .offset = @intCast(1 + row * 2048), .data = "x", .fin = false } };
+    return frames;
+}
+
+test "endpoint: 0-RTT that waits for the end of its ClientHello counts before it is read" {
+    const limit: endpoint.Load = .{ .handshakes = 100, .octets = @as(u64, 4 << 20) + if (soft_aes) 1 << 20 else 0 };
+    // Both halves of the ClientHello come after the client was accepted; or all of it waits with 0-RTT between.
+    for ([_]bool{ false, true }) |waits| {
+        var c = base;
+        c.retry_from = limit;
+        var r: Rig = try .init(.{ .server = c, .early = true, .wide = 1000 });
+        defer r.deinit();
+        const e = r.server();
+        _ = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        r.w.early.replay = .{ .ctx = null, .admit = always };
+        const sessions = r.w.sessions;
+        const cache = r.w.cache;
+        var all: [20]struct { id: endpoint.WaitingId, h: Handle = undefined, rest: [1500]u8 = undefined, len: usize = 0 } = undefined;
+        const early: usize = if (waits) 2 else 4;
+        for (&all, 0..) |*x, k| {
+            r.w.sessions = sessions;
+            r.w.cache = cache;
+            const n = try r.t.connect(0, .{});
+            x.* = .{ .id = r.hit(e, at(@intCast(k)), (try r.transmit(n)).?).?.incoming };
+            const rest = (try r.transmit(n)).?;
+            x.len = rest.len;
+            @memcpy(x.rest[0..x.len], rest);
+            if (!waits) {
+                x.h = try e.accept(r.t.now, x.id, .{ .tls = &r.t.tls });
+                try testing.expect(!e.get(x.h).?.keys.has(.read, .early));
+            }
+            for (0..early) |i| {
+                var made: [2048]u8 = undefined;
+                const z = try duo.Duo.forgeOf(r.clientOf(n), r.t.now, &made, &dear(i), .{ .level = .early });
+                try testing.expect(r.hit(e, at(@intCast(k)), z) == null);
+            }
+            if (waits) try testing.expect(r.hit(e, at(@intCast(k)), x.rest[0..x.len]) == null);
+        }
+        var most: u64 = 0;
+        var taken: usize = 0;
+        for (&all, 0..) |*x, k| {
+            if (waits) x.h = try e.accept(r.t.now, x.id, .{ .tls = &r.t.tls }) else try testing.expect(r.hit(e, at(@intCast(k)), x.rest[0..x.len]) == null);
+            const y = e.get(x.h).?;
+            try testing.expect(!y.isOver() and y.keys.has(.read, .early) and y.kept_count == 0);
+            const now = e.stats().half_open.octets;
+            most = @max(most, now);
+            const got: usize = @intCast(y.stats.packets_received - 2);
+            // All of one client or none, and never past the limit. Handshakes alone may go on past it.
+            try testing.expect(got == 0 or (got == early and now <= limit.octets));
+            taken += got;
+        }
+        try exact(e);
+        const s = e.stats();
+        if (stats()) std.debug.print("0-RTT before its keys{s}: {d} octets at most of {d}, {d} packets taken, {d} dropped\n", .{ if (waits) ", not accepted" else "", most, limit.octets, taken, s.dropped_early });
+        // Both happened, and every packet is accounted for.
+        try testing.expect(taken != 0 and s.dropped_early != 0 and taken + s.dropped_early == all.len * early);
+    }
+}
+
+test "endpoint: 0-RTT of a client that waited counts beside what its own handshake holds by then" {
+    for ([_]u64{ 100, 400_000 }, 0..) |more, taken| {
+        var r: Rig = try .init(.{ .server = base, .early = true });
+        defer r.deinit();
+        const e = r.server();
+        _ = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const n = try r.t.connect(0, .{});
+        const id = r.hit(e, at(1), (try r.transmit(n)).?).?.incoming;
+        var made: [2048]u8 = undefined;
+        const z = try duo.Duo.forgeOf(r.clientOf(n), r.t.now, &made, &dear(0), .{ .level = .early });
+        try testing.expect(r.hit(e, at(1), z) == null);
+        // Nobody else is in a handshake.
+        try testing.expectEqual(@as(u64, 0), e.stats().half_open.octets);
+        r.t.server().cfg.retry_from.octets = e.earlyRoom(z.len) + more;
+        const c = e.get(try e.accept(r.t.now, id, .{ .tls = &r.t.tls })).?;
+        try testing.expectEqual(@as(u64, 1 + taken), c.stats.packets_received);
+        try testing.expectEqual(@as(u64, 1 - taken), e.stats().dropped_early);
+    }
+}
+
+test "endpoint: 0-RTT that overtook its ClientHello is read while there is room, and else dropped by itself" {
+    for ([_]bool{ true, false }) |room| {
+        var r: Rig = try .init(.{ .server = base, .early = true, .wide = 1000 });
+        defer r.deinit();
+        const e = r.server();
+        _ = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        const n = try r.t.connect(0, .{});
+        const id = r.hit(e, at(1), (try r.transmit(n)).?).?.incoming;
+        const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+        const c = e.get(h).?;
+        var made: [2048]u8 = undefined;
+        for (0..2) |i| try testing.expect(r.hit(e, at(1), try duo.Duo.forgeOf(r.clientOf(n), r.t.now, &made, &dear(i), .{ .level = .early })) == null);
+        try testing.expectEqual(@as(u8, 2), c.kept_count);
+        // Room for one of the two and no more: a packet has some 1000 octets.
+        const free = 2 * e.earlyRoom(1000) - @as(u64, if (room) 0 else e.earlyRoom(1000));
+        r.t.server().cfg.retry_from.octets = e.stats().half_open.octets + free;
+        // A datagram from elsewhere changes nothing.
+        var no: [1200]u8 = @splat(0x40);
+        @memcpy(no[1..9], c.local_cid.slice());
+        try testing.expect(r.hit(e, at(2), &no) == null);
+        try testing.expectEqual(@as(u8, 2), c.kept_count);
+        try testing.expect(r.hit(e, at(1), (try r.transmit(n)).?) == null);
+        try testing.expect(c.keys.has(.read, .early) and c.kept_count == 0 and !c.refuse_early);
+        try testing.expectEqual(@as(u64, if (room) 4 else 2), c.stats.packets_received);
+        try testing.expectEqual(@as(u64, if (room) 0 else 2), e.stats().dropped_early);
+        try testing.expect(e.stats().half_open.octets <= e.cfg.retry_from.octets);
+        try testing.expectEqual(@as(u64, 0), c.stats.dropped_no_keys);
+    }
+}
+
+test "endpoint: what waits for the end of the handshake is not a handshake's when it is read" {
+    for ([_]bool{ false, true }) |wrong| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const e = r.server();
+        const x: Half = try .begin(&r, e, 0);
+        try x.flight(&r, e);
+        const c = e.get(x.h).?;
+        // 1-RTT that overtook the client's Finished: a chunk each, nothing of it read.
+        const before = e.stats().half_open.octets;
+        for (0..3) |i| try x.attack(&r, e, &dear(i), .{});
+        try x.attack(&r, e, if (wrong) &.{.handshake_done} else &.{.ping}, .{ .pad_to = 100 });
+        try testing.expectEqual(@as(u8, 4), c.kept_count);
+        try testing.expectEqual(before + 4 * e.pool.chunk_size, e.stats().half_open.octets);
+        while (c.kept_count != 0) try testing.expect(r.hit(e, x.from, (try r.transmit(x.number)).?) == null);
+        // Its Finished has them all read, and one may end the connection. Neither counts here any more.
+        try testing.expectEqual(wrong, c.isOver());
+        try testing.expect(e.inUse() > before + (1 << 19));
+        try testing.expectEqual(endpoint.Load{ .handshakes = 0, .octets = 0 }, e.stats().half_open);
+        try testing.expectEqual(!wrong, c.new_token_owed);
+    }
 }
 
 test "endpoint: the most one 0-RTT packet can take is what the bound leaves for it" {

@@ -280,7 +280,12 @@ const Program = struct {
                 try from.arrived(now, p, reply[0..t.len], 0);
             },
             // Or `refuse`, `retry`, `ignore`, or later.
-            .incoming => |id| _ = try p.e.accept(now, id, .{ .tls = p.tls }),
+            .incoming => |id| _ = p.e.accept(now, id, .{ .tls = p.tls }) catch |err| switch (err) {
+                // Anybody can cause these: the first with one forged datagram.
+                error.Junk, error.Gone => {},
+                error.TooMany => p.e.ignore(id), // or try again later
+                error.OutOfMemory, error.InvalidConfig => return err,
+            },
             // With several workers: to that one's endpoint.
             .other_worker => unreachable,
         };

@@ -438,6 +438,66 @@ test "endpoint: above the first limit a client comes in with a Retry only" {
     try testing.expect(o.remote.eql(&from(1)) and o.local.eql(&server_at) and o.len < 200);
 }
 
+test "endpoint: a Retry is asked before half of the places are gone, whatever the first limit" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 9 }) });
+    defer r.deinit();
+    const e = r.server();
+    // Of nine, then of the six that three connections leave.
+    for ([_]u16{ 4, 3 }) |room| {
+        var all: [4]endpoint.Handle = undefined;
+        for (0..room) |k| {
+            const id = r.hit(e, from(@intCast(k)), try r.initial(.{})).?.incoming;
+            // One that waits has its place as well.
+            all[k] = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+        }
+        try testing.expect(r.hit(e, from(9), try r.initial(.{})).? == .reply);
+        e.release(all[0]);
+        const id = r.hit(e, from(8), try r.initial(.{})).?.incoming;
+        try testing.expect(r.hit(e, from(9), try r.initial(.{})).? == .reply);
+        e.ignore(id);
+        for (all[1..room]) |h| e.release(h);
+        if (room == 3) break;
+        for (0..3) |_| _ = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        try testing.expectEqual(@as(u32, 3), e.stats().connections);
+    }
+}
+
+test "endpoint: a Retry is asked too once handshakes hold the octets of the limit" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    _ = try e.accept(r.t.now, r.hit(e, from(1), try r.initial(.{})).?.incoming, .{ .tls = &r.t.tls });
+    const limit = &r.t.server().cfg.retry_from.octets;
+    limit.* = e.stats().half_open.octets;
+    try testing.expect(r.hit(e, from(2), try r.initial(.{})).? == .reply);
+    limit.* += 1;
+    try testing.expect(r.hit(e, from(2), try r.initial(.{})).? == .incoming);
+}
+
+test "endpoint: 0-RTT is found in a datagram as its connection reads it" {
+    // The connection takes packets without the fixed bit, the endpoint's others do not.
+    const own: connection.Config = .{ .grease = true };
+    var r: Rig = try .init(.{ .early = true, .server_connection = .{ .grease = false } });
+    defer r.deinit();
+    const e = r.server();
+    const id = r.hit(e, from(1), try r.initial(.{})).?.incoming;
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls, .config = &own });
+    const c = e.get(h).?;
+    r.t.server().cfg.retry_from.octets = e.stats().half_open.octets + 100_000;
+    var made: [2048]u8 = undefined;
+    for (0..2) |k| {
+        const head = try packet.writeLong(&made, .{ .version = .v1, .type = .zero_rtt, .dcid = c.local_cid.slice(), .scid = c.remote_ids.cid().slice(), .pn = 1, .pn_len = 4 });
+        const len = head.len + 1000;
+        @memset(made[head.len..len], 0);
+        try packet.setLength(&made, head, 1000);
+        if (k == 1) made[0] &= 0xbf;
+        try testing.expect(r.hit(e, from(1), made[0..len]) == null);
+        try testing.expectEqual(@as(u64, 1 + k), e.stats().dropped_early);
+        try testing.expectEqual(@as(u64, 1 + k), c.stats.dropped_early);
+    }
+}
+
 test "endpoint: a client is given a token that is like no other" {
     var r: Rig = try .init(.{});
     defer r.deinit();
@@ -447,15 +507,44 @@ test "endpoint: a client is given a token that is like no other" {
         try r.t.run(second);
         const h = &r.t.hosts[1];
         t.* = h.token[0..h.token_len][0..token.new_token_len].*;
-        // With it an address is as good as proved.
+        // With it a client needs no Retry, but its address is not proved: whoever saw it can use it again.
         const sent = try r.initial(.{ .token = true });
         const e = r.server();
         const id = r.hit(e, h.address, sent).?.incoming;
+        try testing.expect(e.incoming(id).?.validated == .new_token);
         const x = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
-        try testing.expect(e.get(x).?.path.validated);
+        try testing.expect(!e.get(x).?.path.validated);
         e.release(x);
     }
     try testing.expect(!std.mem.eql(u8, tokens[0][1..25], tokens[1][1..25]));
+}
+
+test "endpoint: a token used again gets no more than three times what came" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    // Somebody who saw it, with the address of its client and another port each time. Nothing comes back.
+    for (0..3) |k| {
+        var who = r.t.hosts[1].address;
+        who.ip4.port = @intCast(1000 + k);
+        const sent = try r.initial(.{ .token = true });
+        const came = sent.len;
+        const id = r.hit(e, who, sent).?.incoming;
+        try testing.expect(e.incoming(id).?.validated == .new_token);
+        const x = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+        var went: usize = 0;
+        var out: [12 * 1200]u8 = undefined;
+        // Until its handshake has timed out and nothing more is said.
+        while (e.get(x)) |c| {
+            while (c.transmit(r.t.now, &out, 12)) |t| went += t.len;
+            e.rearm(x);
+            if (c.finished()) e.release(x) else r.t.now = @max(r.t.now, e.nextTimeout().?);
+            while (e.next(r.t.now)) |h| e.rearm(h);
+        }
+        try testing.expect(went > came and went <= 3 * came);
+    }
 }
 
 test "endpoint: the token of a Retry that is not good ends the attempt at once" {
