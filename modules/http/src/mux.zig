@@ -2426,6 +2426,9 @@ pub fn Mux(comptime Session: type) type {
                     try f.emit(f.held.items, false);
                     f.held.clearRetainingCapacity();
                 }
+                // Nobody else sends what is staged before the handler returns.
+                if (@hasDecl(Session, "sendStaged") and !f.s.gate.threaded and !f.dead)
+                    f.s.sendStaged() catch return f.die(.close);
             }
 
             /// Mark the stream unusable and report it to `ResponseWriter` as a write

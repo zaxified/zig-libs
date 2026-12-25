@@ -5177,7 +5177,9 @@ pub const ResponseWriter = struct {
     /// repeat. The first flush commits the framing as chunked (no
     /// Content-Length was declared) and writes the head, so set the status and
     /// headers before it. A flush with nothing buffered is a no-op (the head
-    /// is not forced out until there is a byte to send). Does nothing useful on
+    /// is not forced out until there is a byte to send). Each one is a write to
+    /// the socket, and the end of the response is one more, so the last piece
+    /// needs none: it leaves with the end. Does nothing useful on
     /// HTTP/1.0 peers, which get an until-close identity body.
     pub fn flush(rw: *ResponseWriter) Writer.Error!void {
         try rw.interface.flush(); // interface buffer → sink (begins streaming)
