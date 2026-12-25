@@ -10,6 +10,12 @@
 //! for another). The new limit is what was consumed plus the window. The window doubles, up to its
 //! maximum, when it was consumed faster than half a window in two round trips. Nothing grows
 //! without consumption.
+//!
+//! Without the peer's word (DATA_BLOCKED is a SHOULD, RFC 9000 §4.1) an update needs an eighth of the
+//! window consumed. A stream has one reader, who can always do that. The connection's window is shared:
+//! there it holds only if whoever uses the connection keeps an eighth free of octets nobody reads, so
+//! the first windows of all streams that may lie unread should sum up to at most 7/8 of `max_data`.
+//! `Config`'s defaults do not. An eighth is kept rather than less, as an update for every small read costs packets.
 
 const std = @import("std");
 
