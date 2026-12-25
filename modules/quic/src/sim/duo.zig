@@ -15,7 +15,12 @@ const Connection = quic.Connection;
 pub const ms = std.time.ns_per_ms;
 
 pub const Duo = struct {
-    pub const Dgram = struct { bytes: []u8, ecn: quic.Ecn };
+    pub const Dgram = struct {
+        bytes: []u8,
+        ecn: quic.Ecn,
+        /// The client's address outside: where it comes from, or where it goes.
+        outside: quic.Address = netmod.client_local[0],
+    };
     pub const Options = struct { seed: u64 = 1, client: real.Setup, server: ?real.Setup = null, allocators: [2]?std.mem.Allocator = .{ null, null } };
 
     gpa: std.mem.Allocator,
@@ -24,6 +29,10 @@ pub const Duo = struct {
     now: u64 = 1000 * ms,
     /// On the way to the client, and to the server.
     queue: [2]std.ArrayList(Dgram) = @splat(.empty),
+    /// Where the client is, as the server sees it. A NAT may change it at any time; what goes to another
+    /// address then arrives nowhere.
+    outside: quic.Address = netmod.client_local[0],
+    strays: usize = 0,
     out: [65536]u8 = undefined,
     made: [2048]u8 = undefined,
 
@@ -65,7 +74,7 @@ pub const Duo = struct {
                 const part = d.out[at..@min(t.len, at + t.segment_size)];
                 const bytes = try d.gpa.dupe(u8, part);
                 errdefer d.gpa.free(bytes);
-                try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn });
+                try d.queue[from ^ 1].append(d.gpa, .{ .bytes = bytes, .ecn = t.ecn, .outside = if (from == 0) d.outside else t.remote });
                 n += 1;
             }
             if (n > 10_000) return error.TransmitDoesNotEnd;
@@ -78,8 +87,8 @@ pub const Duo = struct {
         const all = try d.queue[to].toOwnedSlice(d.gpa);
         defer d.gpa.free(all);
         for (all) |x| {
-            d.hit(to, x.bytes);
-            d.gpa.free(x.bytes);
+            defer d.gpa.free(x.bytes);
+            if (to == 1) d.arrive(x.outside, x.bytes) else if (x.outside.eql(&d.outside)) d.hit(0, x.bytes) else d.strays += 1;
         }
     }
 
@@ -89,6 +98,13 @@ pub const Duo = struct {
         d.queue[to].clearRetainingCapacity();
     }
 
+    /// The server gets this from any address.
+    pub fn arrive(d: *Duo, outside: quic.Address, bytes: []u8) void {
+        const e = &d.ends[1];
+        e.receive(d.now, .{ .local = e.c.path.local, .remote = outside, .ecn = quic.Ecn.not_ect, .bytes = bytes });
+    }
+
+    /// From where the other end believes it to be.
     pub fn hit(d: *Duo, to: u1, bytes: []u8) void {
         const e = &d.ends[to];
         e.receive(d.now, .{ .local = e.c.path.local, .remote = e.c.path.remote, .ecn = quic.Ecn.not_ect, .bytes = bytes });

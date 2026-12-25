@@ -11,9 +11,8 @@
 //! error of the call: it closes the connection, `transmit` gives the CONNECTION_CLOSE and `event`
 //! reports it.
 //!
-//! What it does not do, because it needs more than one connection or more than one path: routing by
-//! connection ID, Retry and tokens at a server, sending stateless resets and Version Negotiation
-//! (an endpoint does that), path validation, migration and path MTU search.
+//! What it does not do, because it needs more than one connection: routing by connection ID, Retry and
+//! tokens at a server, sending stateless resets and Version Negotiation. An endpoint does that.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +29,7 @@ const handshake = @import("handshake.zig");
 const ids = @import("connection_ids.zig");
 const inbound = @import("connection_receive.zig");
 const outbound = @import("connection_send.zig");
+const paths = @import("connection_paths.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
 const RecvBuffer = @import("recv_buffer.zig").RecvBuffer;
@@ -49,6 +49,7 @@ pub const Readable = streams_mod.Readable;
 pub const Release = streams_mod.Release;
 pub const Priority = streams_mod.Priority;
 pub const Level = keys_mod.Level;
+pub const Path = paths.Path;
 pub const Recovery = recovery_mod.Recovery(streams_mod.Record);
 
 const ms = std.time.ns_per_ms;
@@ -194,6 +195,9 @@ pub const Closed = union(enum) {
     /// Nothing heard for the idle timeout.
     idle_timeout,
     handshake_timeout,
+    /// The peer's address changed, nobody answered at the new one, and there was none to go back to
+    /// (RFC 9000 §9.3.2).
+    path_lost,
     /// The peer does not know this connection any more.
     stateless_reset,
     /// Client: the server does not speak our version. It listed this one, which we could try.
@@ -228,6 +232,8 @@ pub const Notice = union(enum) {
     /// Client: for `Options.token` of a later connection to this server. Valid until the next
     /// `receive`.
     new_token: []const u8,
+    /// Server: the peer is at another address now, and has proved it. `peer` says it before that.
+    path_changed: Address,
 };
 
 pub const Stats = struct {
@@ -239,7 +245,8 @@ pub const Stats = struct {
     packets_sent: u64 = 0,
     /// Packets that were lost, by the verdict of recovery.
     packets_lost: u64 = 0,
-    /// Datagrams from an address that is not the peer's.
+    /// Datagrams from an address that is not the peer's: at a client all of them, at a server those with
+    /// nothing in them that the peer had made.
     dropped_address: u64 = 0,
     /// Datagrams under 1200 octets with an Initial, at a server.
     dropped_small: u64 = 0,
@@ -252,26 +259,15 @@ pub const Stats = struct {
     glitches: u64 = 0,
     /// Each update once, whoever began it.
     key_updates: u64 = 0,
+    /// Server: new addresses the connection went to, those that answered, those that did not.
+    paths_followed: u64 = 0,
+    paths_validated: u64 = 0,
+    paths_failed: u64 = 0,
+    /// Those it did not go to: too many at once, no memory, or no connection ID of the peer for them.
+    paths_refused: u64 = 0,
 };
 
 pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
-
-/// The one path. Path validation, a second path and the size of its datagrams come to this.
-pub const Path = struct {
-    local: Address,
-    remote: Address,
-    /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
-    /// most three times what it received.
-    validated: bool,
-    received: u64 = 0,
-    sent: u64 = 0,
-
-    /// Octets that may leave now.
-    pub fn budget(p: *const Path) u64 {
-        if (p.validated) return std.math.maxInt(u64);
-        return p.received *| 3 -| p.sent;
-    }
-};
 
 /// The CRYPTO data of one packet number space.
 pub const CryptoStream = struct {
@@ -364,6 +360,19 @@ pub const Connection = struct {
     tickets: u32 = 0,
 
     path: Path,
+    /// The others, while there are any.
+    side_paths: ?*paths.Side = null,
+    validation: paths.Validation = .{},
+    challenge_key: [16]u8,
+    challenges: u32 = 0,
+    /// New addresses followed since `moves_from`.
+    moves: u8 = 0,
+    moves_from: Instant,
+    /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
+    /// may have read them there.
+    hello_spread: bool = false,
+    /// Counts with every change of an address, or of the connection ID that goes with it.
+    paths_changed: u32 = 0,
     max_datagram: u16,
     /// The Source Connection ID of our long headers.
     local_cid: Cid,
@@ -387,7 +396,6 @@ pub const Connection = struct {
     own_live: u32 = 0,
     handshake_done_owed: bool = false,
     ping_owed: bool = false,
-    path_response: ?[8]u8 = null,
     /// Client: for our Initials. Server: for a NEW_TOKEN frame.
     token: []u8 = &.{},
     new_token_owed: bool = false,
@@ -412,7 +420,7 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, _: u4 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, _: u3 = 0 } = .{},
     events: packed struct(u8) { early_rejected: bool = false, bidi_available: bool = false, uni_available: bool = false, closed: bool = false, closed_taken: bool = false, _: u3 = 0 } = .{},
 
     glitch: Bucket,
@@ -459,10 +467,13 @@ pub const Connection = struct {
                 .algorithm = cfg.algorithm,
                 .max_datagram = cfg.max_datagram,
                 .max_ack_delay = max_ack_delay,
+                .patient = true,
             }),
             .streams = .init(o.pool, side, cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
-            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated },
+            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
+            .challenge_key = paths.challengeKey(o.seed),
+            .moves_from = o.now,
             .max_datagram = cfg.max_datagram,
             .local_cid = o.local_cid,
             .local_ids = .init(&o.local_cid),
@@ -561,6 +572,7 @@ pub const Connection = struct {
         c.dropKept();
         c.keys.deinit();
         c.recovery.deinit(c.gpa);
+        paths.release(c);
         c.own_rows.deinit(c.gpa);
         c.gpa.free(c.token);
         c.gpa.free(c.received_token);
@@ -645,8 +657,18 @@ pub const Connection = struct {
             c.ping_owed = true;
             c.alive_at = c.now;
         };
+        paths.tick(c);
+        if (c.isOver()) return;
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
+        if (due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
+            // RFC 9002 §6.2.4: what is under way in other spaces is probed with it. A client does so
+            // always: its server may be done with the handshake and have no keys for this probe. Then only
+            // a 1-RTT packet tells it that the client is at another address now, where to repeat
+            // HANDSHAKE_DONE, and nothing else would end the wait.
+            const space = &c.recovery.spaces[@backingInt(recovery_mod.Space.application)];
+            if (c.side == .client or space.eliciting != 0) c.probes[2] = @max(c.probes[2], 1);
+        }
     }
 
     /// The one time to wait for: call `handleTimeout` then. Null: nothing to wait for. At or before
@@ -658,7 +680,7 @@ pub const Connection = struct {
             .handshaking, .connected, .confirmed => {},
         }
         var t = c.recovery.nextTimeout();
-        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until }) |x| {
+        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until, paths.deadline(c) }) |x| {
             if (x) |at| t = @min(at, t orelse at);
         }
         return t;
@@ -775,6 +797,7 @@ pub const Connection = struct {
         c.discard(.handshake);
         c.dropFirstCrypto();
         if (c.tls) |t| if (!t.wantsTickets()) c.releaseTls();
+        if (c.side == .server) paths.handshakeOver(c);
     }
 
     /// Initial or Handshake keys are no longer needed (RFC 9001 §4.9).
@@ -807,6 +830,10 @@ pub const Connection = struct {
         if (c.notices.new_token) {
             c.notices.new_token = false;
             return .{ .new_token = c.received_token };
+        }
+        if (c.notices.path_changed) {
+            c.notices.path_changed = false;
+            return .{ .path_changed = c.path.remote };
         }
         return null;
     }
@@ -908,6 +935,7 @@ pub const Connection = struct {
         return t.alpn() orelse "";
     }
 
+    /// Where datagrams go now. A server follows its peer, before the new address is proved.
     pub fn peer(c: *const Connection) ?Address {
         return c.path.remote;
     }
@@ -1076,9 +1104,10 @@ pub const Connection = struct {
         for (&c.recovery.spaces) |*s| {
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
-                if (!e.flags.settled) sum += e.size;
+                // Not those of a path that was given up.
+                if (!e.flags.settled and e.flags.in_flight) sum += e.size;
             }
         }
-        return .{ .bytes_in_flight = c.recovery.current.in_flight, .sent_sum = sum };
+        return .{ .bytes_in_flight = c.recovery.current.in_flight + if (c.recovery.other) |p| p.in_flight else 0, .sent_sum = sum };
     }
 };

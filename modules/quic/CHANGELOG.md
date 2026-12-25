@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a server follows a client whose address changes, in the handshake too, and
+  proves the new address with PATH_CHALLENGE (RFC 9000 §8.2, §9). Until then it sends there at most three times what came
+  from there; a packet from the old address, or no answer, takes it back. Before, a datagram from another address was dropped, and the
+  connection ended with its idle timeout. New: `Notice.path_changed`, `Closed.path_lost`, `Stats.paths_followed`,
+  `paths_validated`, `paths_failed` and `paths_refused`. A switch over `Notice` or `Closed` needs the new members.
+- **2026-12-25** — **BEHAVIOURAL**, `quic.Connection`: a client whose handshake is not confirmed goes on probing, also after the first
+  ACK of a Handshake packet (`recovery.Options.patient`), and a probe of the handshake carries one in 1-RTT. Without them a
+  change of address right after the handshake could leave both ends waiting for each other.
 - **2026-12-25** — **BREAKING** (before the first release): `recovery.Recovery` holds one path; `leavePath`, `returnToPath`, `replacePath` and
   `forgetPath` take the place of `openPath`, `usePath` and `Sent.path`, and the path that was left lies in memory of the caller. An idle connection is 240 octets smaller.
 - **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is

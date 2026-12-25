@@ -160,7 +160,7 @@ pub const Worker = struct {
                 @memcpy(w.host.token[0..x.len], x);
                 w.host.token_len = x.len;
             },
-            .handshake_confirmed => {},
+            .handshake_confirmed, .path_changed => {},
             .signature_needed => return error.Unexpected,
         };
         while (c.event()) |x| switch (x) {
@@ -209,6 +209,8 @@ pub const Worker = struct {
         const end: End = switch (why) {
             .idle_timeout => .idle,
             .handshake_timeout => .no_handshake,
+            // Only a server follows anybody.
+            .path_lost => return error.Unexpected,
             .stateless_reset => .reset,
             .version_mismatch => .version,
             .local => |x| if (x.space == .transport) {

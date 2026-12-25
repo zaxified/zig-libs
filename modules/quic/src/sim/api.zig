@@ -46,7 +46,7 @@ pub const Transmit = struct { local: Address, remote: Address, ecn: Ecn, len: us
 
 pub const Close = struct { space: enum { transport, application }, code: u62, frame_type: ?u62 = null, reason: []const u8 = "" };
 
-pub const Closed = union(enum) { idle_timeout, handshake_timeout, stateless_reset, version_mismatch, local: Close, peer: Close };
+pub const Closed = union(enum) { idle_timeout, handshake_timeout, path_lost, stateless_reset, version_mismatch, local: Close, peer: Close };
 
 pub const Event = union(enum) {
     connected: struct { alpn: []const u8, early: bool },

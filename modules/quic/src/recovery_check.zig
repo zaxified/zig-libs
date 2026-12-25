@@ -118,7 +118,7 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
         const nothing = switch (t.kind) {
             .loss => flying == 0,
             .probe => eliciting_total == 0,
-            .unblock => r.peer_validated,
+            .unblock => r.peer_validated and !r.patient,
         };
         if (nothing) return error.TimerForNothing;
         if (t.kind != .loss and r.amplification_blocked) return error.TimerWhileBlocked;

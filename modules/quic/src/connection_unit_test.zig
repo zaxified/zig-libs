@@ -438,27 +438,25 @@ test "conn: a packet that does not authenticate changes counters and nothing els
     }
 }
 
-test "conn: a datagram from another address is dropped before any work" {
+test "conn: a client drops a datagram from another address before any work" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
     const d = b.d;
-    for ([_]u1{ 0, 1 }) |to| {
-        const c = d.ends[to].c;
-        const bytes = try d.forge(to ^ 1, &.{.ping}, .{ .pad_to = 60 });
-        const copy = try testing.allocator.dupe(u8, bytes);
-        defer testing.allocator.free(copy);
-        var other = c.path.remote;
-        other.ip4.port += 1;
-        const before: State = .of(c);
-        const credit = c.path.received;
-        c.receive(d.now, .{ .local = c.path.local, .remote = other, .bytes = bytes });
-        try testing.expectEqual(before, State.of(c));
-        try testing.expectEqual(credit, c.path.received);
-        try testing.expectEqual(@as(u64, 1), c.stats.dropped_address);
-        try testing.expect(c.transmit(d.now, &d.out, 1) == null);
-        // Not even decrypted.
-        try testing.expectEqualSlices(u8, copy, bytes);
-    }
+    const c = d.client();
+    const bytes = try d.forge(1, &.{.ping}, .{ .pad_to = 60 });
+    const copy = try testing.allocator.dupe(u8, bytes);
+    defer testing.allocator.free(copy);
+    var other = c.path.remote;
+    other.ip4.port += 1;
+    const before: State = .of(c);
+    const credit = c.path.received;
+    c.receive(d.now, .{ .local = c.path.local, .remote = other, .bytes = bytes });
+    try testing.expectEqual(before, State.of(c));
+    try testing.expectEqual(credit, c.path.received);
+    try testing.expectEqual(@as(u64, 1), c.stats.dropped_address);
+    try testing.expect(c.transmit(d.now, &d.out, 1) == null);
+    // Not even decrypted.
+    try testing.expectEqualSlices(u8, copy, bytes);
 }
 
 // ── faults ──────────────────────────────────────────────────────────────────
@@ -720,7 +718,7 @@ test "conn: one PATH_RESPONSE, for the newest PATH_CHALLENGE, in a full datagram
     try d.attack(0, &many, .{});
     try testing.expectEqual(@as(usize, 1), try d.send(1));
     try testing.expectEqual(@as(usize, 1200), d.queue[0].items[0].bytes.len);
-    try testing.expect(d.server().path_response == null);
+    try testing.expect(d.server().path.answer == null);
     const c = d.client();
     try d.deliver(0);
     // A client that challenged nobody: the answer is a glitch there.

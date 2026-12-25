@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: MIT
+
+//! The addresses of a peer (RFC 9000 §8.2, §9). A connection sends on one path. A second one exists
+//! while a new address is proved, and lies in memory taken for that time.
+//!
+//! A server goes to a new address with the first packet that is authentic, has the highest number so
+//! far and says more than a probe does. It sends there at most three times what came from there, and
+//! asks with PATH_CHALLENGE. The answer ends that, and the path before is forgotten. Without an answer
+//! it goes back to the path before, or to nobody. A packet from the path before brings it back at once:
+//! so the peer wins against somebody who copies its packets and sends them from elsewhere (§9.3.3).
+//!
+//! What a peer can cause is a slot, never a queue: `max_paths` addresses, one answer for each, one
+//! validation. A client goes nowhere: its server has one address (§9).
+
+const std = @import("std");
+const types = @import("types.zig");
+const recovery_path = @import("recovery_path.zig");
+const connection = @import("connection.zig");
+const Connection = connection.Connection;
+const Address = types.Address;
+const Instant = types.Instant;
+
+/// Addresses of a peer known at once, the one in use included.
+pub const max_paths = 4;
+const max_side = max_paths - 1;
+/// Challenges of one validation at most, each after twice the pause of the one before (RFC 9000 §8.2.1).
+pub const max_challenges = 3;
+/// New addresses followed in one round trip. Each costs a walk over the packets under way.
+pub const free_moves = 8;
+/// The probe timeout of a path nobody has measured: three times RFC 9002's kInitialRtt.
+const initial_timeout = 999 * std.time.ns_per_ms;
+/// Datagrams that prove that the path carries QUIC (RFC 9000 §8.2.1).
+pub const full_size = 1200;
+
+pub const Path = struct {
+    /// Where its first datagram came to.
+    local: Address,
+    remote: Address,
+    /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
+    /// most three times what it received.
+    validated: bool,
+    /// Its host has shown that, at another port, and the handshake is not over: no limit until it is.
+    trusted: bool = false,
+    /// The connection began here, so its first Initial packets went here.
+    began: bool = false,
+    received: u64 = 0,
+    sent: u64 = 0,
+    /// The newest PATH_CHALLENGE that came here, not answered yet.
+    answer: ?[8]u8 = null,
+    /// A PATH_CHALLENGE has to be sent here.
+    ask: bool = false,
+    /// So many were, with the numbers from `first_asked` on.
+    asked: u8 = 0,
+    first_asked: u32 = 0,
+    /// The number of ours among connection IDs that the peer last sent to from here.
+    ours: ?u62 = null,
+    /// The number of the peer's connection ID that packets to here carry. Not kept for the path in use:
+    /// there `Remote.current` says it.
+    theirs: u62 = 0,
+
+    /// Octets that may leave now.
+    pub fn budget(p: *const Path) u64 {
+        if (p.validated or p.trusted) return std.math.maxInt(u64);
+        return p.received *| 3 -| p.sent;
+    }
+
+    /// So many octets left. Those that were free of the limit do not count later either.
+    pub fn count(p: *Path, n: usize) void {
+        if (!p.trusted) p.sent +|= n;
+    }
+};
+
+/// What a connection has beside the path in use, while there is anything.
+pub const Side = struct {
+    slots: [max_side]?Path = @splat(null),
+    /// The slot of the path to return to.
+    fallback: ?u8 = null,
+    /// The slot to be taken next when none is free.
+    next: u8 = 0,
+    /// Round trip and window of the fallback, if the peer's IP address is another one now.
+    recovery: recovery_path.Path = undefined,
+
+    fn find(s: *Side, remote: *const Address) ?u8 {
+        for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+            if (p.remote.eql(remote)) return @intCast(i);
+        };
+        return null;
+    }
+
+    fn isEmpty(s: *const Side) bool {
+        for (&s.slots) |*slot| if (slot.* != null) return false;
+        return true;
+    }
+};
+
+/// The proof of the path in use.
+pub const Validation = struct {
+    /// Then the path is given up. Null: nothing is under way.
+    ends_at: ?Instant = null,
+    /// When the next challenge goes out.
+    again_at: ?Instant = null,
+    /// Which of the challenges were in a datagram of full size, by bit.
+    full: u8 = 0,
+};
+
+// ── what comes in ───────────────────────────────────────────────────────────
+
+/// May this datagram, which is not from the address in use, be the peer's? Counts it for an address
+/// that is known.
+pub fn admit(c: *Connection, d: *const connection.Datagram) bool {
+    // RFC 9000 §9: a client drops what comes from an address its server does not have.
+    if (c.side == .client or c.state == .closing) return false;
+    if (known(c, &d.remote)) |p| p.received +|= d.bytes.len;
+    return true;
+}
+
+fn known(c: *Connection, remote: *const Address) ?*Path {
+    const s = c.side_paths orelse return null;
+    return &s.slots[s.find(remote) orelse return null].?;
+}
+
+/// Is it the address a stateless reset may come from, beside the one in use?
+pub fn isFallback(c: *const Connection, remote: *const Address) bool {
+    const s = c.side_paths orelse return false;
+    return s.slots[s.fallback orelse return false].?.remote.eql(remote);
+}
+
+/// Server: a Handshake packet came, from the path in use or from `from`. Only who read our Initial can
+/// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and the address if it is
+/// the one they went to. A packet that somebody on the way copied proves nothing of the host it is sent
+/// from.
+///
+/// For the rest of the handshake a proved host is free of the limit at every port. The limit protects
+/// others from being flooded; what could be aimed at here is another port of who has proved itself, with
+/// what is left of one handshake. A token that names a host and no port allows the same (§8.1.3). After the
+/// handshake a new port is asked like a new host.
+pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void {
+    if (c.hello_spread) return;
+    const first = origin(c) orelse return;
+    const remote = if (from) |d| d.remote else c.path.remote;
+    if (!sameHost(&first.remote, &remote)) return;
+    if (first.remote.eql(&remote)) first.validated = true;
+    first.trusted = true;
+    if (sameHost(&c.path.remote, &remote)) c.path.trusted = true;
+}
+
+/// The path the connection began on. During the handshake it is the one in use, or the one to go back to.
+fn origin(c: *Connection) ?*Path {
+    if (c.path.began) return &c.path;
+    const s = c.side_paths orelse return null;
+    const p = &s.slots[s.fallback orelse return null].?;
+    return if (p.began) p else null;
+}
+
+/// An Initial packet that wants an answer went out. Is there more than one host now that has our keys?
+pub fn helloSent(c: *Connection) void {
+    const first = origin(c) orelse return;
+    if (!sameHost(&first.remote, &c.path.remote)) c.hello_spread = true;
+}
+
+/// The handshake is over, and with it the freedom of a host.
+pub fn handshakeOver(c: *Connection) void {
+    c.path.trusted = false;
+    if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
+        p.trusted = false;
+    };
+    if (!c.path.validated) begin(c);
+}
+
+/// Is the handshake under way, and has the host of `remote` proved itself in it?
+fn hostProved(c: *Connection, remote: *const Address) bool {
+    if (c.state != .handshaking) return false;
+    if ((c.path.validated or c.path.trusted) and sameHost(&c.path.remote, remote)) return true;
+    const first = origin(c) orelse return false;
+    return (first.validated or first.trusted) and sameHost(&first.remote, remote);
+}
+
+/// A packet of the peer came from another address than the one in use, and all of it was processed.
+/// `moves`: it has the highest number and is no probe (§9.3). `used` is our connection ID in it,
+/// `question` its last PATH_CHALLENGE.
+pub fn elsewhere(c: *Connection, d: *const connection.Datagram, moves: bool, used: ?u62, question: ?[8]u8) void {
+    if (c.isOver()) return;
+    if (moves and move(c, d, used)) {
+        if (question) |data| c.path.answer = data;
+        return;
+    }
+    const data = question orelse return;
+    const p = known(c, &d.remote) orelse probed(c, d, used) orelse return;
+    p.answer = data;
+    p.ours = used orelse p.ours;
+}
+
+/// PATH_RESPONSE, whatever path it came by (§8.2.3). False: nobody asked for it.
+pub fn onResponse(c: *Connection, data: *const [8]u8) bool {
+    if (asked(c, &c.path, data)) |i| {
+        c.path.validated = true;
+        if (c.validation.full >> @intCast(i) & 1 != 0) succeeded(c) else {
+            // §8.2.1: the address is proved, but not that full datagrams arrive.
+            begin(c);
+        }
+        return true;
+    }
+    const s = c.side_paths orelse return false;
+    for (&s.slots) |*slot| if (slot.*) |*p| {
+        if (asked(c, p, data) == null) continue;
+        p.validated = true;
+        p.asked = 0;
+        return true;
+    };
+    return false;
+}
+
+fn asked(c: *const Connection, p: *const Path, data: *const [8]u8) ?u8 {
+    for (0..p.asked) |i| {
+        if (std.mem.eql(u8, &challenge(c, p.first_asked +% @as(u32, @intCast(i))), data)) return @intCast(i);
+    }
+    return null;
+}
+
+/// Eight octets that nobody can know who does not receive there (§8.2.1): SipHash-2-4 of a counter under a
+/// key only this has. Told from random ones by nobody, so each is guessed with a chance of 2^-64.
+fn challenge(c: *const Connection, number: u32) [8]u8 {
+    var message: [4]u8 = undefined;
+    std.mem.writeInt(u32, &message, number, .little);
+    var out: [8]u8 = undefined;
+    std.crypto.auth.siphash.SipHash64(2, 4).create(&out, &message, &c.challenge_key);
+    return out;
+}
+
+/// The key of `challenge`, from the seed of the connection.
+pub fn challengeKey(seed: *const [32]u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.crypto.auth.siphash.SipHash128(2, 4).create(&out, seed[16..], seed[0..16]);
+    return out;
+}
+
+/// The peer has retired connection IDs of its own, or given others. `before` was in use until then.
+pub fn idsChanged(c: *Connection, before: u62) void {
+    const s = c.side_paths orelse return;
+    const current = inUse(c);
+    for (&s.slots, 0..) |*slot, i| if (slot.*) |*p| {
+        if (c.remote_ids.cidOf(p.theirs) != null) continue;
+        if (p.theirs == before) {
+            p.theirs = current;
+        } else if (c.remote_ids.spare()) |seq| {
+            take(c, seq);
+            p.theirs = seq;
+        } else remove(c, s, @intCast(i));
+    };
+    freeIfEmpty(c);
+    c.paths_changed +%= 1;
+}
+
+// ── from path to path ───────────────────────────────────────────────────────
+
+fn inUse(c: *const Connection) u62 {
+    return c.remote_ids.slots[c.remote_ids.current].seq;
+}
+
+/// `seq` is for another path from now on; the one in use stays.
+fn take(c: *Connection, seq: u62) void {
+    const current = inUse(c);
+    _ = c.remote_ids.use(seq);
+    _ = c.remote_ids.use(current);
+}
+
+/// The connection ID of the peer for packets to an address from where it sent to `used` (§9.5). One
+/// that goes on using the same of ours did not move by its own will, if it moved at all: a NAT did, and
+/// then so may we. Another one of ours asks for another one of its. Null: it has given none.
+fn idFor(c: *const Connection, used: ?u62) ?u62 {
+    const current = inUse(c);
+    // Without any there is nothing to choose, and nothing that could link two addresses.
+    if (c.remote_ids.cid().len == 0) return current;
+    const now = used orelse return current;
+    const before = c.path.ours orelse return current;
+    return if (now == before) current else c.remote_ids.spare();
+}
+
+fn sideOf(c: *Connection) ?*Side {
+    if (c.side_paths == null) {
+        const s = c.gpa.create(Side) catch return null;
+        s.* = .{};
+        c.side_paths = s;
+    }
+    return c.side_paths;
+}
+
+fn freeIfEmpty(c: *Connection) void {
+    const s = c.side_paths orelse return;
+    if (!s.isEmpty()) return;
+    c.gpa.destroy(s);
+    c.side_paths = null;
+}
+
+pub fn release(c: *Connection) void {
+    if (c.side_paths) |s| c.gpa.destroy(s);
+    c.side_paths = null;
+}
+
+/// A free slot. When there is none, that of an address that only probed, each in its turn.
+fn freeSlot(c: *Connection, s: *Side) u8 {
+    for (&s.slots, 0..) |*slot, i| if (slot.* == null) return @intCast(i);
+    if (s.next == s.fallback) s.next = (s.next + 1) % max_side;
+    const i = s.next;
+    s.next = (i + 1) % max_side;
+    remove(c, s, i);
+    return i;
+}
+
+/// The path in slot `i` is over.
+fn remove(c: *Connection, s: *Side, i: u8) void {
+    const p = s.slots[i].?;
+    s.slots[i] = null;
+    if (s.fallback == i) {
+        s.fallback = null;
+        c.recovery.forgetPath();
+    }
+    giveUp(c, p.theirs);
+}
+
+/// Nothing goes to this connection ID of the peer any more, unless another path has it too.
+fn giveUp(c: *Connection, seq: u62) void {
+    if (seq == inUse(c)) return;
+    if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
+        if (p.theirs == seq) return;
+    };
+    // It was let to have more than fit only by not acknowledging one of them.
+    if (!c.remote_ids.giveUp(seq)) c.fail(.connection_id_limit_error, null);
+}
+
+/// An address from where the peer only probes: a client that looks before it moves (§9.1).
+fn probed(c: *Connection, d: *const connection.Datagram, used: ?u62) ?*Path {
+    const seq = idFor(c, used) orelse {
+        c.stats.paths_refused += 1;
+        return null;
+    };
+    const s = sideOf(c) orelse return null;
+    const i = freeSlot(c, s);
+    take(c, seq);
+    s.slots[i] = .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len, .theirs = seq };
+    c.paths_changed +%= 1;
+    return &s.slots[i].?;
+}
+
+/// The peer is at `d.remote` now. False: it is not followed, and everything stays as it was.
+fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
+    if (isFallback(c, &d.remote)) {
+        back(c);
+        return true;
+    }
+    if (c.now -| c.moves_from >= c.recovery.current.rtt.smoothed) {
+        c.moves_from = c.now;
+        c.moves = 0;
+    }
+    const found: ?u8 = if (c.side_paths) |s| s.find(&d.remote) else null;
+    const seq = if (c.moves == free_moves) null else if (found) |i| c.side_paths.?.slots[i].?.theirs else idFor(c, used);
+    const s = if (seq == null) null else sideOf(c);
+    if (s == null) {
+        c.stats.paths_refused += 1;
+        return false;
+    }
+    c.moves += 1;
+
+    const trusted = hostProved(c, &d.remote);
+    var before = c.path;
+    before.theirs = inUse(c);
+    c.path = if (found) |i| s.?.slots[i].? else .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len };
+    if (found) |i| s.?.slots[i] = null;
+    c.path.ours = used;
+    c.path.trusted = trusted;
+    _ = c.remote_ids.use(seq.?);
+
+    // Where the connection began is worth a return before it is proved: a copy of a packet may have
+    // been faster than the packet, before there was any proof.
+    const keep = s.?.fallback == null and (before.validated or before.began);
+    const same = sameHost(&before.remote, &d.remote);
+    if (same) {
+        // §9.4: the path is probably the same one, but for the NAT.
+        c.recovery.current.ecn = .{};
+    } else if (keep or (s.?.fallback != null and c.recovery.other == null)) {
+        c.recovery.leavePath(c.now, &s.?.recovery);
+    } else c.recovery.replacePath(c.now);
+    if (keep) {
+        // §9.3.3: the path before is asked too, once. If the peer is still there, its answer says so.
+        before.ask = true;
+        before.asked = 0;
+        const i = freeSlot(c, s.?);
+        s.?.slots[i] = before;
+        s.?.fallback = i;
+    } else {
+        giveUp(c, before.theirs);
+        freeIfEmpty(c);
+    }
+    c.stats.paths_followed += 1;
+    changed(c);
+    begin(c);
+    return true;
+}
+
+/// To the path before, as it was; the one in use is given up.
+fn back(c: *Connection) void {
+    const s = c.side_paths.?;
+    const i = s.fallback.?;
+    const left = inUse(c);
+    c.path = s.slots[i].?;
+    s.slots[i] = null;
+    s.fallback = null;
+    _ = c.remote_ids.use(c.path.theirs);
+    if (c.recovery.other != null) c.recovery.returnToPath(c.now);
+    c.path.ask = false;
+    giveUp(c, left);
+    freeIfEmpty(c);
+    changed(c);
+    c.validation = .{};
+    if (!c.path.validated) begin(c);
+}
+
+fn changed(c: *Connection) void {
+    c.max_datagram = c.recovery.current.max_datagram;
+    c.recovery.setAmplificationBlocked(c.now, false);
+    c.paths_changed +%= 1;
+}
+
+fn sameHost(a: *const Address, b: *const Address) bool {
+    var x = a.*;
+    x.setPort(b.getPort());
+    return x.eql(b);
+}
+
+// ── the proof ───────────────────────────────────────────────────────────────
+
+/// Asks the peer at the path in use, once the handshake is over: before, it could not answer.
+pub fn begin(c: *Connection) void {
+    c.validation = .{};
+    c.path.asked = 0;
+    c.path.ask = c.state == .confirmed;
+    if (!c.path.ask) return;
+    c.validation.ends_at = c.now +| 3 * @max(c.recovery.probeTimeout(), initial_timeout);
+    urge(c);
+}
+
+/// The challenge does not wait for a window full of what went to the address before.
+fn urge(c: *Connection) void {
+    const n = &c.probes[@backingInt(@import("recovery.zig").Space.application)];
+    n.* = @max(n.*, 1);
+}
+
+/// The next PATH_CHALLENGE for `p`.
+pub fn nextChallenge(c: *Connection, p: *Path) [8]u8 {
+    if (p.asked == 0) p.first_asked = c.challenges;
+    p.asked += 1;
+    p.ask = false;
+    const data = challenge(c, c.challenges);
+    c.challenges +%= 1;
+    return data;
+}
+
+/// The path in use was asked, in a datagram of `size` octets.
+pub fn challenged(c: *Connection, size: usize) void {
+    const i: u3 = @intCast(c.path.asked - 1);
+    if (size >= full_size) c.validation.full |= @as(u8, 1) << i;
+    c.validation.again_at = if (c.path.asked == max_challenges) null else c.now +| (c.recovery.probeTimeout() << i);
+}
+
+pub fn deadline(c: *const Connection) ?Instant {
+    const end = c.validation.ends_at orelse return null;
+    return @min(end, c.validation.again_at orelse end);
+}
+
+/// Whatever of it is due.
+pub fn tick(c: *Connection) void {
+    const end = c.validation.ends_at orelse return;
+    if (end <= c.now) return failed(c);
+    if (c.validation.again_at) |t| if (t <= c.now) {
+        c.validation.again_at = null;
+        c.path.ask = true;
+        urge(c);
+    };
+}
+
+/// The peer is where it seemed to be. Everything about other addresses goes.
+fn succeeded(c: *Connection) void {
+    c.validation = .{};
+    c.path.asked = 0;
+    c.stats.paths_validated += 1;
+    c.notices.path_changed = true;
+    if (c.side_paths) |s| {
+        for (&s.slots, 0..) |*slot, i| if (slot.* != null) remove(c, s, @intCast(i));
+        freeIfEmpty(c);
+        c.paths_changed +%= 1;
+    }
+}
+
+/// Nobody answers there (§9.3.2).
+fn failed(c: *Connection) void {
+    c.validation = .{};
+    c.stats.paths_failed += 1;
+    if (c.side_paths) |s| if (s.fallback != null) return back(c);
+    c.over(.path_lost);
+}

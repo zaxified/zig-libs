@@ -144,6 +144,11 @@ pub const Remote = struct {
         return &r.slots[r.current].cid;
     }
 
+    pub fn cidOf(r: *const Remote, seq: u62) ?*const Cid {
+        for (&r.slots) |*s| if (s.used and s.seq == seq) return &s.cid;
+        return null;
+    }
+
     /// The one with sequence number 0 while it is there: the Source Connection ID of the handshake.
     pub fn first(r: *Remote) ?*Slot {
         for (&r.slots) |*s| if (s.used and s.seq == 0) return s;

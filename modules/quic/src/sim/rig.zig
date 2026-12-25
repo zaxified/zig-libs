@@ -76,6 +76,8 @@ pub const Options = struct {
     close_within_us: u64 = 35_000_000,
     /// Demand that all data arrived. Off for a workload that closes in the middle.
     expect_complete: bool = true,
+    /// The client's address has proved itself before the run, with a token.
+    proved: bool = false,
     client_ctx: ?*const anyopaque = null,
     server_ctx: ?*const anyopaque = null,
     /// Replay with only these impairments (sorted keys of `net.Item`).
@@ -254,7 +256,14 @@ pub fn Rig(comptime C: type, comptime S: type) type {
         /// What `transmit` writes into; here and not on the stack, where every safe build fills it anew.
         out: [65536]u8 = undefined,
 
-        const Path = struct { addr: api.Address, received: u64 = 0, sent: u64 = 0, validated: bool = false };
+        const Path = struct {
+            addr: api.Address,
+            received: u64 = 0,
+            sent: u64 = 0,
+            validated: bool = false,
+            /// A datagram from this host, at any port, came after it had received one.
+            host_proved: bool = false,
+        };
 
         /// What this rig can ask of both ends.
         pub const caps: api.Caps = blk: {
@@ -418,6 +427,7 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 const p = try r.pathOf(got.remote);
                 p.received += got.bytes.len;
                 if (got.after_rx) p.validated = true;
+                if (got.host_rx) r.proveHost(got.remote);
             }
             // The subject may decrypt in place; a duplicate has its own copy.
             const dgram = .{ .local = got.local, .remote = got.remote, .ecn = got.ecn, .bytes = got.bytes };
@@ -430,9 +440,17 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             }
         }
 
+        fn proveHost(r: *Self, addr: api.Address) void {
+            for (r.paths.items) |*p| {
+                var a = p.addr;
+                a.setPort(addr.getPort());
+                if (api.sameAddress(a, addr)) p.host_proved = true;
+            }
+        }
+
         fn pathOf(r: *Self, addr: api.Address) !*Path {
             for (r.paths.items) |*p| if (api.sameAddress(p.addr, addr)) return p;
-            try r.paths.append(r.gpa, .{ .addr = addr });
+            try r.paths.append(r.gpa, .{ .addr = addr, .validated = r.opts.proved and r.paths.items.len == 0 });
             return &r.paths.items[r.paths.items.len - 1];
         }
 
@@ -516,7 +534,8 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             if (node == server_node) {
                 // RFC 9000 §8.1, judged from the wire: at most three times what came from there.
                 const p = try r.pathOf(remote);
-                p.sent += bytes.len;
+                // During the handshake the limit is one of hosts, not of ports.
+                if (!p.host_proved or r.apps[server_node].connected) p.sent += bytes.len;
                 if (!p.validated and p.sent > 3 * p.received) return error.Amplification;
             }
         }

@@ -311,7 +311,7 @@ const Run = struct {
                     else => if (x.code >> 8 == 1) mark(.tls_alert),
                 }
             },
-            .peer, .stateless_reset => {},
+            .peer, .stateless_reset, .path_lost => {},
             .version_mismatch => return error.VersionMismatch,
         }
     }

@@ -64,6 +64,10 @@ pub const Options = struct {
     /// 2^14 ms and at most 20 (RFC 9000 §18.2), which `transport_params` holds a peer to.
     max_ack_delay: u64 = 25 * std.time.ns_per_ms,
     ack_delay_exponent: u5 = 3,
+    /// A client keeps the timer of RFC 9002 §6.2.2.1 until the handshake is confirmed, and not only until
+    /// the first ACK of a Handshake packet. For a server that takes the path of its client for a new one
+    /// in the middle of the handshake, and then may be short of octets once more.
+    patient: bool = false,
 };
 
 /// Which packet numbers are left out, so that an ACK for something never received shows (RFC 9000
@@ -149,6 +153,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         confirmed: bool = false,
         /// The server has seen that this address is ours; always true for a server.
         peer_validated: bool,
+        /// `Options.patient`, while the handshake is not confirmed.
+        patient: bool,
         handshake_keys: bool = false,
         amplification_blocked: bool = false,
         probe_count: u6 = 0,
@@ -192,6 +198,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 .initial_rtt = o.initial_rtt,
                 .ack_delay_exponent = o.ack_delay_exponent,
                 .peer_validated = o.side == .server,
+                .patient = o.patient and o.side == .client,
             };
             r.at(.application).skips = .init(o.seed);
             return r;
@@ -743,7 +750,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             }
             // §6.2.2.1: the server may be waiting for more octets from us, so somebody has to speak,
             // also with nothing but 0-RTT under way.
-            if (r.timer == null and !r.peer_validated) {
+            if (r.timer == null and (!r.peer_validated or r.patient)) {
                 r.arm(now +| base *| factor, .unblock, if (r.handshake_keys) .handshake else .initial);
             }
         }
@@ -796,6 +803,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         pub fn handshakeConfirmed(r: *Self, now: Instant) void {
             r.confirmed = true;
             r.peer_validated = true;
+            r.patient = false;
             r.setTimer(now);
         }
 

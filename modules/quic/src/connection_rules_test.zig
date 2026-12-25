@@ -458,7 +458,7 @@ test "conn: after the end nothing is read, while draining nothing is processed" 
     try d.attack(0, &.{.{ .path_challenge = @splat(1) }}, .{ .pad_to = 60 });
     try testing.expectEqual(got.packets_received, s.stats.packets_received);
     try testing.expectEqual(got.datagrams_received + 1, s.stats.datagrams_received);
-    try testing.expect(s.path_response == null);
+    try testing.expect(s.path.answer == null);
     // A reset while we close ourselves: our own word stays.
     var reset: [40]u8 = @splat(0x47);
     reset[24..40].* = real.Subject.tokenOf(&s.local_cid);
@@ -482,7 +482,7 @@ test "conn: nothing behind a close is processed, in its packet or in its datagra
     const challenge: frame.Frame = .{ .path_challenge = @splat(3) };
     const close: frame.Frame = .{ .connection_close = .{ .code = .no_error } };
     try b.d.attack(0, &.{ close, challenge }, .{});
-    try testing.expect(b.d.server().state == .draining and b.d.server().path_response == null);
+    try testing.expect(b.d.server().state == .draining and b.d.server().path.answer == null);
 
     var x = try heard(plain, null);
     defer x.deinit();
@@ -497,7 +497,7 @@ test "conn: nothing behind a close is processed, in its packet or in its datagra
     const got = c.stats.packets_received;
     d.hit(0, both[0 .. n + second.len]);
     try testing.expectEqual(got + 1, c.stats.packets_received);
-    try testing.expect(c.state == .draining and c.path_response == null);
+    try testing.expect(c.state == .draining and c.path.answer == null);
 }
 
 // ── the handshake's keys and data go ────────────────────────────────────────

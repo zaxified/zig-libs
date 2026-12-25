@@ -9,6 +9,7 @@ const quic = @import("root.zig");
 const real = @import("sim/real.zig");
 const rigmod = @import("sim/rig.zig");
 const profiles = @import("sim/profiles.zig");
+const netmod = @import("sim/net.zig");
 const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const Rig = rigmod.Rig(real.Subject, real.Subject);
 const Setup = real.Setup;
@@ -80,12 +81,9 @@ fn envInt(name: []const u8, default: u64) !u64 {
     return std.fmt.parseInt(u64, text, 10);
 }
 
-/// The profile without the change of the client's address: path validation is to come.
-fn steady(p: *const @TypeOf(profiles.all[0])) @TypeOf(profiles.all[0]) {
-    var q = p.*;
-    q.rebinds = &.{};
-    return q;
-}
+/// Behind a NAT that changes, a client has to say something now and then: its server cannot reach it until
+/// it knows the new address.
+const keep_alive = 500;
 
 const Named = struct { name: []const u8, w: rigmod.Workload, complete: bool = true };
 
@@ -138,9 +136,9 @@ test "connection: every profile, every workload, every handshake" {
     const stats = testkit.getEnv("QUIC_SIM_STATS") != null;
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
-    for (&profiles.all) |*named_profile| {
-        if (testkit.getEnv("QUIC_SIM_PROFILE")) |name| if (!std.mem.eql(u8, name, named_profile.name)) continue;
-        const p = steady(named_profile);
+    for (&profiles.all) |*p| {
+        if (testkit.getEnv("QUIC_SIM_PROFILE")) |name| if (!std.mem.eql(u8, name, p.name)) continue;
+        w.paths = .{};
         var datagrams: u64 = 0;
         var accepted: u64 = 0;
         var rejected: u64 = 0;
@@ -148,7 +146,8 @@ test "connection: every profile, every workload, every handshake" {
         const t0 = std.Io.Clock.awake.now(testing.io);
         var seed = first;
         while (seed < first + seeds) : (seed += 1) {
-            const setups = setupOf(w, seed);
+            var setups = setupOf(w, seed);
+            if (p.rebinds.len != 0) setups[0].config.keep_alive_ms = keep_alive;
             const named = &workloads[@intCast(seed / 6 % workloads.len)];
             w.now_ms += 1000;
             // Every other run of each kind has its chunks directly behind one another.
@@ -157,7 +156,7 @@ test "connection: every profile, every workload, every handshake" {
             const gpa = if ((seed + seed / 6) % 2 == 0) near.allocator() else testing.allocator;
             var res = Rig.expectClean(gpa, .{
                 .seed = seed,
-                .profile = &p,
+                .profile = p,
                 .workload = named.w,
                 .expect_complete = named.complete,
                 .client_ctx = &setups[0],
@@ -173,9 +172,98 @@ test "connection: every profile, every workload, every handshake" {
             rejected += @intFromBool(w.last_early == .rejected);
             for (&peak, res.alloc_peak) |*a, b| a.* = @max(a.*, b);
         }
-        if (stats) std.debug.print("{s}{s}: {d} seeds, {d} datagrams, 0-RTT {d} accepted, {d} rejected, peaks {d} and {d}, {d} ms\n", .{
-            p.name,                                                             if (named_profile.rebinds.len != 0) " (address kept)" else "", seeds, datagrams, accepted, rejected, peak[0], peak[1],
-            t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds(),
+        if (p.rebinds.len != 0) try testing.expect(w.paths.followed != 0 and w.paths.validated != 0);
+        if (stats) std.debug.print("{s}: {d} seeds, {d} datagrams, 0-RTT {d} accepted, {d} rejected, peaks {d} and {d}, paths {any}, {d} ms\n", .{
+            p.name, seeds, datagrams, accepted, rejected, peak[0], peak[1], w.paths, t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds(),
         });
     }
+}
+
+/// One client behind a NAT that changes at the given moments, over `link`.
+fn nat(w: *World, seed: u64, link: netmod.Link, rebinds: []const netmod.Rebind, work: rigmod.Workload) !void {
+    const p: netmod.Profile = .{ .name = "nat", .up = link, .down = link, .rebinds = rebinds };
+    var setups = setupOf(w, seed);
+    setups[0].config.keep_alive_ms = keep_alive;
+    // One that stops its timer early is stuck when its host changes and the server has much to say, or when
+    // the first datagrams from its new port are lost: SPEC, "Paths".
+    setups[0].impatient = seed % 2 == 0 and link.loss_pm == 0 and for (rebinds) |r| {
+        if (r.kind == .address) break false;
+    } else true;
+    w.now_ms += 1000;
+    var res = Rig.expectClean(testing.allocator, .{
+        .seed = seed,
+        .profile = &p,
+        .workload = work,
+        .client_ctx = &setups[0],
+        .server_ctx = &setups[1],
+    }) catch |e| {
+        std.debug.print("seed {d}, loss {d}, rebinds {any}\n", .{ seed, link.loss_pm, rebinds });
+        return e;
+    };
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.complete[0] and res.complete[1]);
+}
+
+test "connection: a NAT that changes port, host or both, at every moment from the first Initial on" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const step = @max(1, 5000 / try envInt("QUIC_NAT_DENSITY", 1));
+    const base = clean.up;
+    var lossy = base;
+    lossy.loss_pm = 80;
+    var mixed = base;
+    mixed.loss_pm = 20;
+    mixed.reorder_pm = 150;
+    mixed.reorder_us = 15_000;
+    mixed.jitter_us = 2000;
+    var seed: u64 = try envInt("QUIC_NAT_FIRST", 1);
+    for ([_]netmod.Link{ base, lossy, mixed }) |link| {
+        var t: u64 = 0;
+        while (t < 130_000) : (t += step) {
+            const change: [2]netmod.Rebind = .{ .{ .at_us = t, .kind = .port }, .{ .at_us = t, .kind = .address } };
+            for ([_][]const netmod.Rebind{ change[0..1], change[1..], &change }) |r| {
+                // Both ways, and long enough that every moment above is in it.
+                try nat(w, seed, link, r, .{ .up = 60_000, .down = 60_000 });
+                seed += 1;
+            }
+        }
+    }
+    try testing.expect(w.paths.followed > 200 and w.paths.validated > 150);
+}
+
+test "connection: a NAT that changes all the time" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    for ([_]u64{ 7_000, 40_000, 200_000, 900_000 }, 1..) |every, i| {
+        var many: [60]netmod.Rebind = undefined;
+        for (&many, 1..) |*r, k| r.* = .{ .at_us = k * every, .kind = if (k % 3 == 0) .address else .port };
+        for (0..3) |k| try nat(w, i * 10 + k, clean.up, &many, .{ .up = 60_000, .down = 60_000 });
+    }
+}
+
+test "connection: somebody copies the client's packets and is faster, with and without a Retry" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var seed: u64 = 1;
+    for ([_]bool{ false, true }) |proved| for ([_]bool{ false, true }) |long| for ([_]netmod.Copier{
+        .{ .every = 2 },
+        .{ .every = 2, .victims = 20 },
+        .{ .every = 3 },
+        .{ .every = 5, .victims = 20 },
+    }) |copier| for (0..5) |_| {
+        const p: netmod.Profile = .{ .name = "copier", .up = clean.up, .down = clean.up, .copier = copier };
+        const c: Setup = .{ .world = w };
+        const s: Setup = .{ .world = w, .long_chain = long, .proved = proved };
+        w.now_ms += 1000;
+        // The rig looks at the wire: no address gets more than three times what came from it, unless
+        // something from there says that a datagram arrived.
+        var res = Rig.expectClean(testing.allocator, .{ .seed = seed, .profile = &p, .workload = .{ .up = 20_000, .down = 20_000 }, .proved = proved, .client_ctx = &c, .server_ctx = &s }) catch |e| {
+            std.debug.print("copier {any}, proved {}, long chain {}, seed {d}\n", .{ copier, proved, long, seed });
+            return e;
+        };
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.complete[0] and res.complete[1]);
+        seed += 1;
+    };
+    try testing.expect(w.paths.followed > 200);
 }

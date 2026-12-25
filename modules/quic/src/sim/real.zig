@@ -45,6 +45,8 @@ pub const World = struct {
     client_key: tlsclient.Client.ClientAuth.PrivateKey,
     /// What became of 0-RTT in the last client that ended.
     last_early: @FieldType(Connection, "early") = .none,
+    /// What the servers that ended had to do with new addresses of their clients.
+    paths: struct { followed: u64 = 0, validated: u64 = 0, failed: u64 = 0, refused: u64 = 0 } = .{},
 
     pub fn create(gpa: std.mem.Allocator) !*World {
         const w = try gpa.create(World);
@@ -120,8 +122,12 @@ pub const Setup = struct {
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
     long_chain: bool = false,
     client_cid_len: u8 = 8,
+    /// Client: stops the timer of RFC 9002 §6.2.2.1 as early as the RFC lets it, as others do.
+    impatient: bool = false,
     /// Server: the client comes back from our Retry.
     retry_scid: ?Cid = null,
+    /// Server: a token has proved the address, as after a Retry.
+    proved: bool = false,
     /// The Destination Connection ID of the first Initial; null: from the seed.
     original: ?Cid = null,
 };
@@ -222,9 +228,10 @@ pub const Subject = struct {
             .remote_cid = if (s.side == .client) .{} else client_cid,
             .original_dcid = original,
             .retry_scid = setup.retry_scid,
-            .address_validated = setup.retry_scid != null,
+            .address_validated = setup.retry_scid != null or setup.proved,
             .reset_token = if (s.side == .server) &token else null,
         });
+        if (setup.impatient) c.recovery.patient = false;
         return .{ .gpa = gpa, .c = c, .pool = pool, .held = held, .seed = s.seed, .begin = c.early == .offered };
     }
 
@@ -236,7 +243,10 @@ pub const Subject = struct {
     }
 
     pub fn deinit(s: *Subject) void {
-        if (s.c.side == .client) s.held.setup.world.last_early = s.c.early;
+        const w = s.held.setup.world;
+        if (s.c.side == .client) w.last_early = s.c.early else inline for (@typeInfo(@TypeOf(w.paths)).@"struct".field_names) |name| {
+            @field(w.paths, name) += @field(s.c.stats, "paths_" ++ name);
+        }
         s.c.deinit();
         s.gpa.destroy(s.c);
         s.pool.deinit();
@@ -282,6 +292,7 @@ pub const Subject = struct {
             .handshake_confirmed => return .handshake_confirmed,
             .signature_needed => return .signature_needed,
             .new_token => |t| return .{ .new_token = t },
+            .path_changed => |a| return .{ .path_changed = a },
         };
         return switch (s.c.event() orelse return null) {
             .early_data_rejected => .early_data_rejected,
@@ -295,6 +306,7 @@ pub const Subject = struct {
             .closed => |x| .{ .closed = switch (x) {
                 .idle_timeout => .idle_timeout,
                 .handshake_timeout => .handshake_timeout,
+                .path_lost => .path_lost,
                 .stateless_reset => .stateless_reset,
                 .version_mismatch => .version_mismatch,
                 .local => |y| .{ .local = closeOf(y) },

@@ -312,6 +312,28 @@ test "a client keeps a timer while the server may be short of octets" {
     try testing.expectEqual(@as(?u64, z.now + 300 * ms), z.r.nextTimeout());
 }
 
+test "a patient client keeps it until the handshake is confirmed, a server has none" {
+    for ([_]@FieldType(recovery.Options, "side"){ .client, .server }) |side| {
+        var s: Subject = .init(testing.allocator, .{ .side = side, .seed = @splat(1), .patient = true });
+        defer s.deinit();
+        s.r.handshakeKeysInstalled(s.now);
+        _ = try s.send(.handshake, .{});
+        s.now += 100 * ms;
+        _ = try s.ackOne(.handshake, 0, 0);
+        if (side == .server) {
+            try testing.expectEqual(null, s.r.nextTimeout());
+            continue;
+        }
+        try testing.expectEqual(@as(?u64, s.now + 300 * ms), s.r.nextTimeout());
+        const due = try s.fire();
+        try expectProbes(due, .handshake, 1);
+        try testing.expectEqual(@as(?u64, s.now + 600 * ms), s.r.nextTimeout());
+        try check.invariants(&s.r, &s.l);
+        s.r.handshakeConfirmed(s.now);
+        try testing.expectEqual(null, s.r.nextTimeout());
+    }
+}
+
 test "a server at the amplification limit has no probe timer" {
     var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
     defer s.deinit();
