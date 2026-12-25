@@ -418,6 +418,18 @@ pub const IFLA_CARRIER: u16 = 33;
 pub const IFLA_LINK_NETNSID: u16 = 37;
 pub const IFLA_MIN_MTU: u16 = 50;
 pub const IFLA_MAX_MTU: u16 = 51;
+/// IPv6 address labels (`ip addrlabel`), source address selection (RFC 6724).
+pub const RTM_NEWADDRLABEL: u16 = 72;
+pub const RTM_DELADDRLABEL: u16 = 73;
+pub const RTM_GETADDRLABEL: u16 = 74;
+/// `struct ifaddrlblmsg` (linux/if_addrlabel.h): u8 family, u8 reserved,
+/// u8 prefixlen, u8 flags, u32 index, u32 seq.
+pub const ifaddrlblmsg_len = 12;
+/// `IFAL_*` (linux/if_addrlabel.h).
+pub const IFAL = struct {
+    pub const ADDRESS: u16 = 1;
+    pub const LABEL: u16 = 2;
+};
 
 /// `IF_OPER_*` (linux/if.h) — what `ip link` prints as `state …`.
 pub const IF_OPER = struct {
@@ -578,9 +590,7 @@ pub const Link = struct {
     /// ip6tnl, vti/vti6, xfrm, bareudp, netkit and can links; `.none`
     /// for other kinds (a "vlan" keeps `vlan_id`/`vlan_protocol`).
     info: ext.KindInfo = .none,
-
     pub const kind_max = 24;
-
     /// Interface name ("lo", "eth0", …).
     pub fn name(l: *const Link) []const u8 {
         return l.name_buf[0..l.name_len];
@@ -653,6 +663,28 @@ pub const Address = struct {
     pub fn label(a: *const Address) []const u8 {
         return a.label_buf[0..a.label_len];
     }
+};
+
+/// One entry of the IPv6 address label table (RTM_GETADDRLABEL → struct
+/// ifaddrlblmsg + IFAL_* attrs).
+pub const AddrLabel = struct {
+    /// AF.INET6.
+    family: u8,
+    prefix: [16]u8,
+    prefixlen: u8,
+    /// Interface the entry is limited to; 0 = every interface.
+    ifindex: u32,
+    label: u32,
+};
+
+/// An entry to add or delete with `Socket.addrLabelAdd` / `addrLabelDel`.
+pub const AddrLabelSpec = struct {
+    prefix: [16]u8,
+    prefixlen: u8,
+    /// The kernel refuses 0xffffffff. A delete matches on prefix, length and
+    /// interface only.
+    label: u32,
+    ifindex: u32 = 0,
 };
 
 /// One routing-table entry (RTM_GETROUTE → struct rtmsg + RTA_* attrs).
@@ -880,6 +912,29 @@ pub fn parseLink(payload: []const u8) codec.Error!?Link {
         else => {},
     };
     return l;
+}
+
+/// Parse an RTM_NEWADDRLABEL payload (struct ifaddrlblmsg + IFAL_*).
+/// Returns null for an entry without a 16-byte prefix or without a label.
+pub fn parseAddrLabel(payload: []const u8) codec.Error!?AddrLabel {
+    if (payload.len < ifaddrlblmsg_len) return error.Truncated;
+    var prefix: ?[16]u8 = null;
+    var label: ?u32 = null;
+    var it: codec.AttrIterator = .{ .buf = payload[ifaddrlblmsg_len..] };
+    while (try it.next()) |a| switch (a.type) {
+        IFAL.ADDRESS => if (a.data.len == 16) {
+            prefix = a.data[0..16].*;
+        },
+        IFAL.LABEL => label = try a.asU32(),
+        else => {},
+    };
+    return .{
+        .family = payload[0],
+        .prefix = prefix orelse return null,
+        .prefixlen = payload[2],
+        .ifindex = std.mem.readInt(u32, payload[4..8], native_endian),
+        .label = label orelse return null,
+    };
 }
 
 /// Parse an RTM_NEWADDR payload (struct ifaddrmsg + IFA_* attributes).
@@ -1247,6 +1302,11 @@ fn matchNexthop(n: Nexthop, f: Filter) bool {
 
 fn matchRule(r: Rule, f: Filter) bool {
     if (f.family) |fam| if (r.family != fam) return false;
+    return true;
+}
+
+fn matchAddrLabel(l: AddrLabel, f: Filter) bool {
+    if (f.family) |fam| if (l.family != fam) return false;
     return true;
 }
 
@@ -2142,6 +2202,24 @@ fn buildLinkGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]
     return list.toOwnedSlice(gpa);
 }
 
+/// Build an `RTM_NEWADDRLABEL` / `RTM_DELADDRLABEL` request: nlmsghdr |
+/// ifaddrlblmsg | IFAL_LABEL | IFAL_ADDRESS (the order `ip addrlabel` sends).
+fn buildAddrLabelRequest(gpa: std.mem.Allocator, seq: u32, msg_type: u16, flags: u16, spec: AddrLabelSpec) BuildError![]u8 {
+    if (spec.prefixlen > 128) return error.InvalidPrefixLength;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_type, flags, seq, 0);
+    var fixed: [ifaddrlblmsg_len]u8 = @splat(0);
+    fixed[0] = AF.INET6;
+    fixed[2] = spec.prefixlen;
+    std.mem.writeInt(u32, fixed[4..8], spec.ifindex, native_endian);
+    try codec.appendPadded(gpa, &list, &fixed);
+    try codec.appendAttrU32(gpa, &list, IFAL.LABEL, spec.label);
+    try appendAttrChecked(gpa, &list, IFAL.ADDRESS, &spec.prefix);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
 /// Build the `RTM_GETLINK` request that asks for one link with its SR-IOV
 /// VF list: `IFLA_EXT_MASK = RTEXT_FILTER_VF | RTEXT_FILTER_SKIP_STATS` (9,
 /// what `ip -d link show dev X` sends) first, then the name when given.
@@ -2308,6 +2386,7 @@ pub const builders = struct {
     pub const neighbor = buildNeighborRequest;
     pub const routeGet = buildRouteGetRequest;
     pub const linkGet = buildLinkGetRequest;
+    pub const addrLabel = buildAddrLabelRequest;
     pub const linkVfGet = buildLinkVfGetRequest;
 };
 
@@ -2758,6 +2837,27 @@ pub const Socket = struct {
     /// `ifi_change` mask rules.
     pub fn linkSet(self: *Socket, ifindex: u32, change: LinkChange) WriteError!void {
         return self.writeOp(try buildLinkSetRequest(self.gpa, self.nextSeq(), ifindex, change));
+    }
+
+    /// Dump the IPv6 address label table (`ip addrlabel list`).
+    pub fn addrLabels(self: *Socket) DumpError![]AddrLabel {
+        return self.dump(AddrLabel, parseAddrLabel, matchAddrLabel, RTM_GETADDRLABEL, RTM_NEWADDRLABEL, ifaddrlblmsg_len, .{ .family = AF.INET6 });
+    }
+
+    /// Add an address label (`ip addrlabel add prefix P/N label L [dev X]`).
+    pub fn addrLabelAdd(self: *Socket, spec: AddrLabelSpec, opts: Create) WriteError!void {
+        return self.writeOp(try buildAddrLabelRequest(self.gpa, self.nextSeq(), RTM_NEWADDRLABEL, opts.flags(), spec));
+    }
+
+    /// Delete an address label (`ip addrlabel del`).
+    pub fn addrLabelDel(self: *Socket, spec: AddrLabelSpec) WriteError!void {
+        return self.writeOp(try buildAddrLabelRequest(
+            self.gpa,
+            self.nextSeq(),
+            RTM_DELADDRLABEL,
+            codec.NLM_F_REQUEST | codec.NLM_F_ACK,
+            spec,
+        ));
     }
 
     /// Admin-up an interface — `linkSet(ifindex, .{ .up = true })`.
@@ -9885,4 +9985,45 @@ test "mutation 2026-12-15: collectBucket maps a payload shorter than nhmsg to Ma
     defer out.deinit(testing.allocator);
     try testing.expectError(error.MalformedReply, collectBucket(testing.allocator, &out, "\x00\x00\x00"));
     try testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+// ── address labels (2026-12-25) ──────────────────
+// Request and reply bytes captured with `strace -xx` from iproute2 6.19.0 in
+// `unshare -rn`; `nlmsg_seq` is normalised to 1.
+
+test "addrlabel: requests are byte-equal to ip addrlabel, replies decode" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const spec: AddrLabelSpec = .{ .prefix = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([12]u8, @splat(0)), .prefixlen = 32, .label = 99, .ifindex = 2 };
+    const body = "\x0a\x00\x20\x00\x02\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x08\x00\x02\x00\x63\x00\x00\x00" ++
+        "\x14\x00\x01\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const add = try buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, (Create{}).flags(), spec);
+    defer gpa.free(add);
+    try testing.expectEqualSlices(u8, "\x38\x00\x00\x00\x48\x00\x05\x06\x01\x00\x00\x00\x00\x00\x00\x00" ++ body, add);
+    const del = try buildAddrLabelRequest(gpa, 1, RTM_DELADDRLABEL, codec.NLM_F_REQUEST | codec.NLM_F_ACK, spec);
+    defer gpa.free(del);
+    try testing.expectEqualSlices(u8, "\x38\x00\x00\x00\x49\x00\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00" ++ body, del);
+
+    var bad = spec;
+    bad.prefixlen = 129;
+    try testing.expectError(error.InvalidPrefixLength, buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, 0, bad));
+    bad.prefixlen = 128;
+    gpa.free(try buildAddrLabelRequest(gpa, 1, RTM_NEWADDRLABEL, 0, bad));
+
+    const got = (try parseAddrLabel(body)).?;
+    try testing.expectEqual(@as(u8, 10), got.family);
+    try testing.expectEqualSlices(u8, &spec.prefix, &got.prefix);
+    try testing.expectEqual(@as(u8, 32), got.prefixlen);
+    try testing.expectEqual(@as(u32, 2), got.ifindex);
+    try testing.expectEqual(@as(u32, 99), got.label);
+    try testing.expect(matchAddrLabel(got, .{}));
+    try testing.expect(matchAddrLabel(got, .{ .family = AF.INET6 }));
+    try testing.expect(!matchAddrLabel(got, .{ .family = AF.INET }));
+
+    try testing.expectError(error.Truncated, parseAddrLabel(body[0 .. ifaddrlblmsg_len - 1]));
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len]));
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0 .. ifaddrlblmsg_len + 8])); // label only
+    try testing.expectEqual(@as(?AddrLabel, null), try parseAddrLabel(body[0..ifaddrlblmsg_len] ++ body[ifaddrlblmsg_len + 8 ..])); // address only
+    try testing.expectError(error.BadLength, parseAddrLabel(body[0..ifaddrlblmsg_len] ++ "\x06\x00\x02\x00\x63\x00\x00\x00"));
 }
