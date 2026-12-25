@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — New: a step budget for rendering, `Options.max_steps` (default null: nothing changes), `error.StepBudgetExceeded` (`RenderError` gains it: an exhaustive `switch` needs the arm) and `Diagnostic.steps`. Nested loops over two `range(4000000)` now end at once under a budget; the template cannot catch the error, and a host function that does gets no further (SPEC §6.4).
 - **2026-12-23** — **SECURITY, fix:** the `unique` filter hashed every list and map to one value, and strings with `std`'s fixed hash, so data from outside made it cost the square of the list length. The hash is now structural and keyed with SipHash (`keyedhash`, new dependency); NaN items, which equal nothing, are kept without entering the table. Results are unchanged.
 - **2026-12-23** — No behaviour change: the missing step budget moved to the Roadmap; the quadratic case of `unique` is recorded in the SPEC.
 - **2026-12-22** — **FIX, SECURITY (no-panic sweep, answers unchanged):** Crafted text or numbers given to a

@@ -48,6 +48,8 @@ pub const Error = value.Error || error{
     BadCall,
     /// The loader itself failed (I/O, size cap, a name it refuses).
     LoaderFailed,
+    /// The render needed more steps than `Options.max_steps` allows.
+    StepBudgetExceeded,
 };
 
 pub const UndefinedPolicy = enum {
@@ -86,6 +88,8 @@ pub const Options = struct {
     /// the time spent inside one, so with untrusted templates every registered
     /// function must be cheap or bound itself.
     max_host_calls: usize = 1 << 20,
+    /// The step budget of one render; null for none (SPEC §6.4).
+    max_steps: ?u64 = null,
 };
 
 /// How the renderer reaches the environment's filter/test registries without
@@ -188,11 +192,23 @@ pub fn render(
         .out = &counting,
         .diag = diag,
         .context = context,
+        .limited = opts.max_steps != null,
+        .steps_left = opts.max_steps orelse std.math.maxInt(u64),
     };
     const entry = try arena.create(Unit);
     entry.* = .{ .name = "<string>", .parsed = parsed };
     try r.pushFrame();
-    try r.renderUnit(entry);
+    const result = r.renderUnit(entry);
+    if (opts.max_steps) |max| {
+        diag.steps = max - r.steps_left;
+        // Whatever the error became on the way up (or if host code caught it
+        // and the render went on), an exhausted budget is what the caller hears.
+        if (r.exhausted) {
+            diag.set(0, "render exceeded max_steps ({d})", .{max});
+            return error.StepBudgetExceeded;
+        }
+    }
+    return result;
 }
 
 /// Enforces `max_output_bytes`. Not a `std.Io.Writer` implementation — the
@@ -256,6 +272,95 @@ const Renderer = struct {
     /// True while an `{% import %}`ed template runs, so macros defined there
     /// do not capture the importing render's context.
     in_module: bool = false,
+    /// `Options.max_steps` is set: values are measured. Off, only the plain
+    /// subtractions in `charge` remain, from a budget that cannot run out.
+    limited: bool,
+    steps_left: u64,
+    /// The budget ran out. Sticky: it stays the render's answer.
+    exhausted: bool = false,
+
+    // ── step budget (SPEC §6.4) ─────────────────────────────────────────────
+
+    fn charge(self: *Renderer, n: u64) Error!void {
+        if (n > self.steps_left) {
+            self.steps_left = 0;
+            self.exhausted = true;
+            return error.StepBudgetExceeded;
+        }
+        self.steps_left -= n;
+    }
+
+    /// One step per 64 bytes.
+    fn chargeBytes(self: *Renderer, n: usize) Error!void {
+        return self.charge(n / 64);
+    }
+
+    /// The weight of the value itself: a string's bytes, one step per item of
+    /// a container (not what the items hold). The cost of a result.
+    fn chargeShallow(self: *Renderer, v: Value) Error!void {
+        if (!self.limited) return;
+        switch (v) {
+            .string => |s| try self.chargeBytes(s.bytes.len),
+            .list, .tuple => |items| try self.charge(items.len),
+            .map => |m| try self.charge(m.pairs.len),
+            .namespace => |ns| try self.charge(ns.pairs.items.len),
+            else => {},
+        }
+    }
+
+    /// The weight of everything the value holds: the cost of an operand that is
+    /// walked (stringified, compared, sorted). Charged while walking, so a
+    /// structure that shares itself many times over ends with the budget.
+    /// `compared`: the walk is a comparison, where a mapping is matched key by
+    /// key against the other side (square of its size).
+    fn chargeDeep(self: *Renderer, v: Value, compared: bool) Error!void {
+        if (!self.limited) return;
+        return self.walk(v, compared, 0);
+    }
+
+    fn walk(self: *Renderer, v: Value, compared: bool, depth: usize) Error!void {
+        if (depth > value.max_value_depth) return error.OutOfRange;
+        switch (v) {
+            .string => |s| try self.chargeBytes(s.bytes.len),
+            .list, .tuple => |items| {
+                try self.charge(items.len);
+                for (items) |e| try self.walk(e, compared, depth + 1);
+            },
+            .map => |m| try self.walkPairs(m.pairs, compared, depth),
+            .namespace => |ns| try self.walkPairs(ns.pairs.items, compared, depth),
+            else => {},
+        }
+    }
+
+    fn walkPairs(self: *Renderer, pairs: []const value.Pair, compared: bool, depth: usize) Error!void {
+        try self.charge(pairs.len);
+        if (compared) try self.chargeSquare(pairs.len);
+        for (pairs) |p| {
+            try self.walk(p.key, compared, depth + 1);
+            try self.walk(p.value, compared, depth + 1);
+        }
+    }
+
+    /// For an operation quadratic in the number of entries: n²/64 steps.
+    fn chargeSquare(self: *Renderer, n: usize) Error!void {
+        const wide: u64 = n;
+        try self.charge((wide *| wide) / 64);
+    }
+
+    /// A lookup by key: mappings are searched linearly.
+    fn chargeLookup(self: *Renderer, obj: Value) Error!void {
+        switch (obj) {
+            .map => |m| try self.charge(m.pairs.len / 64),
+            .namespace => |ns| try self.charge(ns.pairs.items.len / 64),
+            else => {},
+        }
+    }
+
+    fn chargeArgs(self: *Renderer, args: filters.Args, deep: bool) Error!void {
+        if (!self.limited) return;
+        for (args.pos) |a| if (deep) try self.chargeDeep(a, false) else try self.chargeShallow(a);
+        for (args.kw) |k| if (deep) try self.chargeDeep(k.value, false) else try self.chargeShallow(k.value);
+    }
 
     fn fail(self: *Renderer, line: usize, comptime fmt: []const u8, args: anytype, e: Error) Error {
         self.diag.set(line, fmt, args);
@@ -323,8 +428,12 @@ const Renderer = struct {
     }
 
     fn renderNode(self: *Renderer, n: Node) Error!void {
+        try self.charge(1);
         switch (n) {
-            .text => |t| if (!self.prelude) try self.out.writeAll(t),
+            .text => |t| if (!self.prelude) {
+                try self.chargeBytes(t.len);
+                try self.out.writeAll(t);
+            },
             .output => |o| {
                 // In a child template's prelude, output is suppressed and the
                 // expression is not evaluated at all — the reference discards
@@ -429,6 +538,7 @@ const Renderer = struct {
         } orelse return null;
 
         self.loads += 1;
+        try self.chargeBytes(source.len);
         const parsed = self.lookup.compile(self.lookup.ctx, self.arena, source, self.diag) catch {
             // The compile diagnostic lives in `self.diag`'s own buffer, so it
             // has to be copied out before that buffer is rewritten — printing
@@ -624,6 +734,8 @@ const Renderer = struct {
             },
         };
         for (candidates) |c| {
+            // A missing name is asked of the loader every time.
+            try self.charge(1);
             const name = try self.templateName(c, i.line);
             const unit = try self.loadUnit(name, i.line) orelse continue;
             return self.renderNested(unit, i.with_context);
@@ -674,17 +786,24 @@ const Renderer = struct {
             // A snapshot, not a live view: the reference passes the context at
             // import time, so a `{% set %}` after the import is not visible.
             switch (self.context) {
-                .map => |m| for (m.pairs) |pr| switch (pr.key) {
-                    .string => |k| try module_frame.put(self.arena, k.bytes, pr.value),
-                    else => {},
+                .map => |m| {
+                    try self.charge(m.pairs.len);
+                    for (m.pairs) |pr| switch (pr.key) {
+                        .string => |k| try module_frame.put(self.arena, k.bytes, pr.value),
+                        else => {},
+                    };
                 },
-                .namespace => |ns| for (ns.pairs.items) |pr| switch (pr.key) {
-                    .string => |k| try module_frame.put(self.arena, k.bytes, pr.value),
-                    else => {},
+                .namespace => |ns| {
+                    try self.charge(ns.pairs.items.len);
+                    for (ns.pairs.items) |pr| switch (pr.key) {
+                        .string => |k| try module_frame.put(self.arena, k.bytes, pr.value),
+                        else => {},
+                    };
                 },
                 else => {},
             }
             for (self.frames.items) |f| {
+                try self.charge(f.count());
                 var it = f.iterator();
                 while (it.next()) |e| try module_frame.put(self.arena, e.key_ptr.*, e.value_ptr.*);
             }
@@ -715,6 +834,8 @@ const Renderer = struct {
         self.self_ns = saved_self;
         try result;
 
+        try self.charge(module_frame.count());
+        try self.chargeSquare(module_frame.count());
         const ns = try self.arena.create(value.Namespace);
         ns.* = .{};
         var it = module_frame.iterator();
@@ -882,6 +1003,9 @@ const Renderer = struct {
         // Verified against the reference: its default `Undefined` iterates as
         // EMPTY rather than raising, unlike attribute access on it.
         const raw: []const Value = if (seq_val == .undef) &.{} else try value.iterate(self.arena, seq_val);
+        // A list is walked as it is; a string's characters and a mapping's keys
+        // are built first.
+        if (seq_val == .string or seq_val == .map or seq_val == .namespace) try self.charge(raw.len);
 
         try self.pushFrame();
         defer self.pop();
@@ -890,6 +1014,7 @@ const Renderer = struct {
         if (f.cond) |c| {
             var kept: std.ArrayList(Value) = .empty;
             for (raw) |item| {
+                try self.charge(1);
                 try self.bindTarget(f.target, item);
                 if (try self.truthy(c, 0)) try kept.append(self.arena, item);
             }
@@ -926,6 +1051,7 @@ const Renderer = struct {
         try self.define("loop", .{ .loop = loop });
 
         for (items, 0..) |item, i| {
+            try self.charge(1);
             loop.index0 = i;
             try self.bindTarget(f.target, item);
             try self.renderNodes(f.body);
@@ -943,6 +1069,7 @@ const Renderer = struct {
         defer self.call_depth -= 1;
 
         const items = try value.iterate(self.arena, args.pos[0]);
+        if (args.pos[0] != .list and args.pos[0] != .tuple) try self.charge(items.len);
         // Everything that can fail with `try` comes BEFORE `self.out` points at
         // the stack sink below: a host function may catch this error (`Ctx.call`)
         // and the render goes on, so `out` must never be left dangling.
@@ -1018,15 +1145,20 @@ const Renderer = struct {
             // A plain string needs no formatting at all — write it straight
             // through, the same short-circuit `value.strAlloc` already takes,
             // instead of copying it into a throwaway arena buffer first.
-            if (v == .string) return self.out.writeAll(v.string.bytes);
+            if (v == .string) {
+                try self.chargeBytes(v.string.bytes.len);
+                return self.out.writeAll(v.string.bytes);
+            }
             var aw: std.Io.Writer.Allocating = .init(self.arena);
             try value.strTo(&aw.writer, v);
+            try self.chargeBytes(aw.written().len);
             return self.out.writeAll(aw.written());
         }
         var raw: std.Io.Writer.Allocating = .init(self.arena);
         try value.strTo(&raw.writer, v);
         var esc: std.Io.Writer.Allocating = .init(self.arena);
         try value.escapeTo(&esc.writer, raw.written());
+        try self.chargeBytes(esc.written().len);
         try self.out.writeAll(esc.written());
     }
 
@@ -1040,6 +1172,7 @@ const Renderer = struct {
     // ── expressions ─────────────────────────────────────────────────────────
 
     fn eval(self: *Renderer, e: *const Expr, line: usize) Error!Value {
+        try self.charge(1);
         switch (e.*) {
             .literal => |v| return v,
             .name => |n| {
@@ -1078,8 +1211,21 @@ const Renderer = struct {
             .binop => |b| {
                 const lhs = try self.eval(b.lhs, line);
                 const rhs = try self.eval(b.rhs, line);
-                if (b.op == .concat) return value.concat(self.arena, &.{ lhs, rhs }, self.ae);
-                return value.binary(self.arena, b.op, lhs, rhs) catch |err| return self.opError(line, err);
+                if (b.op == .concat) {
+                    try self.chargeDeep(lhs, false);
+                    try self.chargeDeep(rhs, false);
+                    const joined = try value.concat(self.arena, &.{ lhs, rhs }, self.ae);
+                    try self.chargeShallow(joined);
+                    return joined;
+                }
+                if (b.op == .mul) {
+                    // The size is known before the copy is made.
+                    try self.chargeRepeat(lhs, rhs);
+                    return value.binary(self.arena, b.op, lhs, rhs) catch |err| return self.opError(line, err);
+                }
+                const res = value.binary(self.arena, b.op, lhs, rhs) catch |err| return self.opError(line, err);
+                try self.chargeShallow(res);
+                return res;
             },
             .neg => |inner| {
                 const v = try self.eval(inner, line);
@@ -1104,6 +1250,7 @@ const Renderer = struct {
                 var left = try self.eval(c.first, line);
                 for (c.links) |lnk| {
                     const right = try self.eval(lnk.right, line);
+                    try self.chargeCompare(lnk.op, left, right);
                     const ok = value.compare(lnk.op, left, right) catch |err| return self.opError(line, err);
                     if (!ok) return .{ .boolean = false };
                     left = right;
@@ -1136,6 +1283,7 @@ const Renderer = struct {
                 const args = try self.evalArgs(t.args, t.line);
                 const fn_ptr = self.lookup.test_fn(self.lookup.ctx, t.name) orelse
                     return self.fail(t.line, "unknown test '{s}'", .{t.name}, error.UnknownFilter);
+                try self.chargeTest(t.name, input, args);
                 var ctx = self.filterCtx();
                 const mark = self.diagMark();
                 const res = fn_ptr(&ctx, input, args) catch |err| return self.opError(t.line, err);
@@ -1158,6 +1306,57 @@ const Renderer = struct {
                 return self.callMethod(obj, m.name, args, m.line);
             },
         }
+    }
+
+    /// `'x' * n` and `[x] * n`: charge the result before it is built. A product
+    /// past the caps in `value.zig` is left for them to refuse.
+    fn chargeRepeat(self: *Renderer, a: Value, b: Value) Error!void {
+        if (!self.limited) return;
+        const seq_v, const times_v = if (a == .string or a == .list or a == .tuple) .{ a, b } else .{ b, a };
+        const times: u64 = switch (times_v) {
+            .integer => |i| if (i > 0) @intCast(i) else 0,
+            .boolean => |t| @intFromBool(t),
+            else => return,
+        };
+        switch (seq_v) {
+            .string => |s| {
+                const total = @as(u64, s.bytes.len) *| times;
+                if (total <= value.max_alloc) try self.charge(total / 64);
+            },
+            .list, .tuple => |items| {
+                const total = @as(u64, items.len) *| times;
+                if (total <= value.max_items) try self.charge(total);
+            },
+            else => {},
+        }
+    }
+
+    /// Comparisons walk their operands; a number or a mismatched pair ends at once.
+    fn chargeCompare(self: *Renderer, op: value.CmpOp, a: Value, b: Value) Error!void {
+        if (!self.limited) return;
+        if (op == .in or op == .not_in) {
+            try self.chargeDeep(b, false);
+            return self.chargeDeep(a, false);
+        }
+        const walked = switch (a) {
+            .string => b == .string,
+            .list, .tuple => b == .list or b == .tuple,
+            .map, .namespace => b == .map or b == .namespace,
+            else => false,
+        };
+        if (!walked) return;
+        try self.chargeDeep(a, true);
+        try self.chargeDeep(b, true);
+    }
+
+    /// Type tests look at the value's kind only; the others walk it.
+    fn chargeTest(self: *Renderer, name: []const u8, input: Value, args: filters.Args) Error!void {
+        if (!self.limited) return;
+        const constant = [_][]const u8{ "defined", "undefined", "none", "boolean", "true", "false", "integer", "float", "number", "string", "mapping", "sequence", "iterable", "escaped", "even", "odd", "divisibleby", "callable", "sameas" };
+        for (constant) |c| if (std.mem.eql(u8, name, c)) return;
+        try self.chargeDeep(input, true);
+        for (args.pos) |a| try self.chargeDeep(a, true);
+        for (args.kw) |k| try self.chargeDeep(k.value, true);
     }
 
     /// How many `super` links a receiver chain `super.super…` has; null when
@@ -1204,6 +1403,7 @@ const Renderer = struct {
                     error.OutOfMemory => return err,
                     else => return self.fail(line, "value after * must be an iterable", .{}, error.BadCall),
                 };
+            try self.charge(items.len);
             try pos.appendSlice(self.arena, items);
         }
         var kw: std.ArrayList(filters.Kwarg) = .empty;
@@ -1211,6 +1411,8 @@ const Renderer = struct {
         if (a.dstar) |e| {
             const v = try self.eval(e, line);
             if (v != .map) return self.fail(line, "argument after ** must be a mapping", .{}, error.BadCall);
+            try self.charge(v.map.pairs.len);
+            try self.chargeSquare(v.map.pairs.len);
             for (v.map.pairs) |p| {
                 if (p.key != .string) return self.fail(line, "keywords must be strings", .{}, error.BadCall);
                 const name = p.key.string.bytes;
@@ -1256,6 +1458,8 @@ const Renderer = struct {
     fn callTestThunk(ctx: *filters.Ctx, name: []const u8, input: Value, args: filters.Args) filters.Error!bool {
         const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
         const fn_ptr = self.lookup.test_fn(self.lookup.ctx, name) orelse return error.BadArgument;
+        self.charge(1) catch |e| return narrowError(e);
+        self.chargeTest(name, input, args) catch |e| return narrowError(e);
         var sub = self.filterCtx();
         const mark = self.diagMark();
         const res = try fn_ptr(&sub, input, args);
@@ -1266,6 +1470,7 @@ const Renderer = struct {
     fn applyFilter(self: *Renderer, name: []const u8, input: Value, args: filters.Args, line: usize) Error!Value {
         const fn_ptr = self.lookup.filter(self.lookup.ctx, name) orelse
             return self.fail(line, "unknown filter '{s}'", .{name}, error.UnknownFilter);
+        try self.chargeFilter(name, input, args);
         var ctx = self.filterCtx();
         const mark = self.diagMark();
         const res = fn_ptr(&ctx, input, args) catch |err| {
@@ -1273,7 +1478,23 @@ const Renderer = struct {
             return err;
         };
         self.diagRestore(mark);
+        try self.chargeShallow(res);
         return res;
+    }
+
+    /// One step for the application, then the weight of what the filter is
+    /// given. The few that take a container's length or one element of it do
+    /// not walk it.
+    fn chargeFilter(self: *Renderer, name: []const u8, input: Value, args: filters.Args) Error!void {
+        try self.charge(1);
+        if (!self.limited) return;
+        const shallow = [_][]const u8{ "length", "count", "first", "last", "default", "d", "random" };
+        for (shallow) |f| if (std.mem.eql(u8, name, f)) {
+            if (input == .string) try self.chargeBytes(input.string.bytes.len);
+            return;
+        };
+        try self.chargeDeep(input, false);
+        try self.chargeArgs(args, true);
     }
 
     fn evalCall(self: *Renderer, c: anytype) Error!Value {
@@ -1354,6 +1575,7 @@ const Renderer = struct {
             args.kw = kw;
         }
 
+        try self.chargeArgs(args, false);
         self.host_msg_len = 0;
         var ctx = self.filterCtx();
         const mark = self.diagMark();
@@ -1367,11 +1589,13 @@ const Renderer = struct {
             return err;
         };
         self.diagRestore(mark);
+        try self.chargeShallow(res);
         return res;
     }
 
     fn callValueThunk(ctx: *filters.Ctx, callee: Value, args: filters.Args) filters.Error!Value {
         const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
+        self.charge(1) catch |e| return narrowError(e);
         // No `{% call %}` body can be pending here: `evalCall` hands it to the
         // callee before any host code runs, and the callee consumes it.
         return self.callValue(callee, args, 0) catch |e| narrowError(e);
@@ -1425,6 +1649,7 @@ const Renderer = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadArgument => return self.fail(line, "lipsum(): min must be below max", .{}, error.BadArgument),
         };
+        try self.chargeBytes(text.len);
         return .{ .string = .{ .bytes = text, .safe = html } };
     }
 
@@ -1457,6 +1682,7 @@ const Renderer = struct {
         if (wanted > value.max_items)
             return self.fail(line, "range() of {d} items exceeds the {d}-item cap", .{ wanted, value.max_items }, error.OutOfRange);
         const count: usize = @intCast(wanted);
+        try self.charge(count);
         const out = try self.arena.alloc(Value, count);
         var v = start;
         for (out) |*slot| {
@@ -1472,6 +1698,7 @@ const Renderer = struct {
 
     fn globalDict(self: *Renderer, args: filters.Args) Error!Value {
         if (args.pos.len != 0) return error.BadArgument;
+        try self.charge(args.kw.len);
         const pairs = try self.arena.alloc(value.Pair, args.kw.len);
         for (args.kw, 0..) |k, i| pairs[i] = .{ .key = Value.str(k.name), .value = k.value };
         return .{ .map = .{ .pairs = pairs } };
@@ -1483,6 +1710,7 @@ const Renderer = struct {
         if (args.kw.len != 0 or args.pos.len == 0)
             return self.fail(line, "cycler() takes at least one positional item and no keywords", .{}, error.BadArgument);
         const g = try self.arena.create(value.Gadget);
+        try self.charge(args.pos.len);
         g.* = .{ .kind = .cycler, .items = try self.arena.dupe(Value, args.pos) };
         return .{ .gadget = g };
     }
@@ -1541,11 +1769,14 @@ const Renderer = struct {
                 .map => |m| m.pairs,
                 else => return error.BadArgument,
             };
+            try self.charge(pairs.len);
+            try self.chargeSquare(pairs.len);
             for (pairs) |pr| switch (pr.key) {
                 .string => |s| try ns.set(self.arena, s.bytes, pr.value),
                 else => return error.BadArgument,
             };
         }
+        try self.charge(args.kw.len);
         for (args.kw) |k| try ns.set(self.arena, k.name, k.value);
         return .{ .namespace = ns };
     }
@@ -1553,6 +1784,7 @@ const Renderer = struct {
     // ── attribute / item / method access ────────────────────────────────────
 
     fn getAttr(self: *Renderer, obj: Value, name: []const u8, line: usize) Error!Value {
+        try self.chargeLookup(obj);
         switch (obj) {
             .undef => return self.fail(line, "'{s}' is undefined, so '.{s}' cannot be read", .{ obj.undef.name, name }, error.UndefinedValue),
             .map => |m| return m.get(name) orelse .{ .undef = .{ .name = name } },
@@ -1602,6 +1834,7 @@ const Renderer = struct {
     }
 
     fn getItem(self: *Renderer, obj: Value, idx: Value, line: usize) Error!Value {
+        try self.chargeLookup(obj);
         switch (obj) {
             .undef => return self.fail(line, "'{s}' is undefined, so it cannot be subscripted", .{obj.undef.name}, error.UndefinedValue),
             .list, .tuple => |items| {
@@ -1609,6 +1842,7 @@ const Renderer = struct {
                 return items[i];
             },
             .string => |s| {
+                try self.charge(s.bytes.len);
                 const cs = try value.chars(self.arena, s);
                 const i = pyIndex(idx, cs.len) orelse return .{ .undef = .{ .name = "index" } };
                 return cs[i];
@@ -1636,11 +1870,15 @@ const Renderer = struct {
         const step = if (s.step) |e| try self.eval(e, line) else Value.none;
         const items: []const Value = switch (obj) {
             .list, .tuple => |l| l,
-            .string => |str| try value.chars(self.arena, str),
+            .string => |str| blk: {
+                try self.charge(str.bytes.len);
+                break :blk try value.chars(self.arena, str);
+            },
             .undef => return self.fail(line, "'{s}' is undefined, so it cannot be sliced", .{obj.undef.name}, error.UndefinedValue),
             else => return error.TypeMismatch,
         };
         const picked = try pySlice(self.arena, items, start, stop, step);
+        try self.charge(picked.len);
         if (obj == .tuple) return .{ .tuple = picked };
         if (obj == .string) {
             var aw: std.Io.Writer.Allocating = .init(self.arena);
@@ -1674,6 +1912,7 @@ const Renderer = struct {
             }
             if (std.mem.eql(u8, name, "changed")) {
                 const prev = l.last_changed;
+                try self.chargeArgs(args, true);
                 const now = try self.arena.dupe(Value, args.pos);
                 l.last_changed = now;
                 if (prev == null) return .{ .boolean = true };
@@ -1682,10 +1921,19 @@ const Renderer = struct {
                 return .{ .boolean = false };
             }
         }
-        return filters.callMethod(self.arena, obj, name, args, self.ae) catch |err| switch (err) {
-            error.Unsupported => self.fail(line, "'{s}' objects have no method '{s}' in this module (see SPEC.md)", .{ obj.typeName(), name }, error.NotCallable),
-            else => |other| other,
+        // A list method compares the receiver's items; the others look at the
+        // receiver once (a string) or at a mapping's entries.
+        switch (obj) {
+            .list, .tuple => try self.chargeDeep(obj, true),
+            else => try self.chargeShallow(obj),
+        }
+        try self.chargeArgs(args, true);
+        const res = filters.callMethod(self.arena, obj, name, args, self.ae) catch |err| switch (err) {
+            error.Unsupported => return self.fail(line, "'{s}' objects have no method '{s}' in this module (see SPEC.md)", .{ obj.typeName(), name }, error.NotCallable),
+            else => |other| return other,
         };
+        try self.chargeShallow(res);
+        return res;
     }
 };
 
