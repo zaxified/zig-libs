@@ -661,13 +661,12 @@ pub const Connection = struct {
         if (c.isOver()) return;
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
-        if (due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
-            // RFC 9002 §6.2.4: what is under way in other spaces is probed with it. A client does so
-            // always: its server may be done with the handshake and have no keys for this probe. Then only
-            // a 1-RTT packet tells it that the client is at another address now, where to repeat
-            // HANDSHAKE_DONE, and nothing else would end the wait.
-            const space = &c.recovery.spaces[@backingInt(recovery_mod.Space.application)];
-            if (c.side == .client or space.eliciting != 0) c.probes[2] = @max(c.probes[2], 1);
+        if (c.side == .client and due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
+            // RFC 9002 §6.2.4: another space is probed with it. The server may be done with the handshake
+            // and have no keys for this probe. Then only a 1-RTT packet tells it that the client is at
+            // another address now, where to repeat HANDSHAKE_DONE, and nothing else would end the wait. A
+            // server has no such question, and few octets to spare.
+            c.probes[2] = @max(c.probes[2], 1);
         }
     }
 

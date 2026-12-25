@@ -17,6 +17,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `forgetPath` take the place of `openPath`, `usePath` and `Sent.path`, and the path that was left lies in memory of the caller. An idle connection is 240 octets smaller.
 - **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is
   nothing new. It could end the connection with CONNECTION_ID_LIMIT_ERROR.
+- **2026-12-24** — **Fix**, `quic.Connection` (before its first release): handshake data that waits for the congestion window
+  while nothing of its packet number space is in flight has a probe timer, and goes out as a probe. Before, a server
+  that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,
+  and the handshake ended after `handshake_timeout_ms`. The same for a client whose certificate takes two packets. New:
+  `Recovery.heldBack`, for owners of a `Recovery` to call when `mayTransmit` keeps something back.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** two more stack probes of `quic.Endpoint`: the keys it draws when it is made, and
   the seed it gives a new connection.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):

@@ -179,6 +179,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// The last probe timeout of this space: the next one counts from here at the earliest,
             /// whether the probes left or not.
             probed_at: Instant = 0,
+            /// Something waits for the window with nothing in flight, `last_eliciting` says since when:
+            /// `heldBack`.
+            held: bool = false,
             /// Ack-eliciting packets in the table.
             eliciting: usize = 0,
             /// Packets sent with ECT(0), those with nothing but an ACK included: the peer counts them too.
@@ -259,6 +262,18 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     return .{ .paced = t };
                 },
             }
+        }
+
+        /// Something of this space that elicits an ACK waits because `mayTransmit` said no. With nothing
+        /// of the space in flight its probe timeout runs from here, and a probe asks no permit (RFC 9002
+        /// §7.5). Without that a handshake could stand still after a loss: what fills the window may be
+        /// 1-RTT packets, which the peer can neither read nor acknowledge before it has what waits here.
+        pub fn heldBack(r: *Self, now: Instant, space: Space) void {
+            const s = r.at(space);
+            if (s.discarded or s.eliciting != 0 or s.held) return;
+            s.held = true;
+            s.last_eliciting = now;
+            r.setTimer(now);
         }
 
         /// The number of the next packet in this space. The same until `packetSent`.
@@ -359,6 +374,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             if (p.ack_eliciting) {
                 s.eliciting += 1;
                 s.last_eliciting = now;
+                s.held = false;
             }
             r.setTimer(now);
         }
@@ -739,7 +755,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const factor = @as(u64, 1) << r.probe_count;
             const base = r.path().rtt.probeTimeout();
             for (&r.spaces, 0..) |*s, i| {
-                if (s.eliciting == 0) continue;
+                if (s.eliciting == 0 and !s.held) continue;
                 var wait = base;
                 if (i == @backingInt(Space.application)) {
                     // §6.2.1: the handshake goes first.
@@ -823,6 +839,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             if (s.discarded) return;
             defer {
                 s.discarded = true;
+                s.held = false;
                 s.sent.deinit(gpa);
                 switch (space) {
                     .application => r.received = .init(r.received.max_delay),
