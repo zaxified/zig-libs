@@ -1727,7 +1727,9 @@ const Walk = struct {
 ///
 /// A cancel of the task is not one of the skipped cases: the call ends with
 /// `error.ReadFailed` (or `WriteFailed` from `dst`), the destination holds an
-/// unfinished stream, and the request stays pending (`Io.recancel`).
+/// unfinished stream, and the request stays pending (`Io.recancel`). Except one
+/// that a write of `dst` itself met: that writer keeps it (`File.Writer.err`),
+/// and whoever owns the writer calls `recancel`, as `packDirToPath` does.
 pub fn packDir(io: std.Io, gpa: Allocator, roots: []const []const u8, dst: *std.Io.Writer) PackDirError!PackStats {
     return packDirOptions(io, gpa, roots, dst, .{}) catch |e| switch (e) {
         error.LimitExceeded => unreachable, // no limit is set

@@ -500,9 +500,9 @@ pub const Job = struct {
     /// Consumption cursor into `body` — only the streaming surface moves it
     /// (the buffered one hands the whole slice to the handler at once).
     read_pos: usize = 0,
-    /// Received DATA octets whose §6.9 window credit has NOT been returned
-    /// yet. Exactly one place decrements it (`credit`), so credit can be
-    /// returned neither twice nor never, whichever policy applies.
+    /// Received DATA octets that no handler has taken yet. Exactly one place
+    /// decrements it (`credit`), so credit can be returned neither twice nor
+    /// never, whichever policy applies.
     owed: usize = 0,
     /// Stream-level credit already taken off `owed` but not yet sent
     /// (coalesced, `Session.shouldSendCredit`).
@@ -518,8 +518,6 @@ pub const Job = struct {
     /// The request names a `:protocol`: its octets are no body but one direction
     /// of a tunnel, once the handler accepts it. No trailers, no body cap.
     tunnel: bool = false,
-    /// The session's own: what it lent the connection for this tunnel.
-    lent: usize = 0,
     /// `Server.Upgraded.shutdown`: the handler's reads end.
     cut: bool = false,
     /// `Admission.early_data`.
@@ -1016,7 +1014,6 @@ fn checkTransport(comptime S: type) void {
         .{ "abort", fn (*S, Id, Abort) Disposition },
         .{ "stopReading", fn (*S, Id) void },
         .{ "tunnelOpened", fn (*S, Id) void },
-        .{ "tunnelClosed", fn (*S, usize) void },
         .{ "overCap", fn (*S, Id) Disposition },
         .{ "credit", fn (*S, Id, usize) void },
         .{ "released", fn (*S, usize) void },
@@ -1161,8 +1158,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With an empty text (the answer to HEAD) the head carries the end itself (HTTP/2: END_STREAM on HEADERS, no DATA frame). With no room for all of it: `abort` |
 /// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost. A stream whose response is complete and whose request still arrives has nothing to give up: the code, if one goes out, is `stopReading`'s. A closed stream gets nothing |
 /// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
-/// | `tunnelOpened` | the handler accepted an extended CONNECT: the stream stays open for as long as the handler runs, and may be quiet or slow without harm to the others. What the session lends the connection for it goes into `Job.lent` |
-/// | `tunnelClosed` | the request of a tunnel is removed: `Job.lent` comes back |
+/// | `tunnelOpened` | the handler accepted an extended CONNECT: the stream stays open for as long as the handler runs, and may be quiet or slow without harm to the others |
 /// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
 /// | `credit` | the handler took so many octets of a stream; may be called for one that is gone |
 /// | `released` | octets nobody will read are thrown away; what is left to credit is the connection's |
@@ -1689,7 +1685,6 @@ pub fn Mux(comptime Session: type) type {
                 var job = kv.value;
                 std.debug.assert(!job.dispatched);
                 s.gate.tunnels -= @intFromBool(job.tunnel);
-                if (job.lent != 0) s.tunnelClosed(job.lent);
                 s.released(job.owed);
                 job.deinit(s.gpa);
             }
@@ -1750,6 +1745,7 @@ pub fn Mux(comptime Session: type) type {
             // appends to a dispatched buffered job (`onData` guards on it), so
             // this slice is stable for the handler's lifetime.
             const buffered_body: []const u8 = if (streaming) "" else job.body.items;
+            const may_bring_more = streaming and !(job.complete and job.unread().len == 0);
             s.gate.unlock();
 
             if (over_cap) {
@@ -1827,6 +1823,7 @@ pub fn Mux(comptime Session: type) type {
                 .content_length = if (streaming)
                     content_length
                 else if (buffered_body.len != 0) buffered_body.len else null,
+                .undeclared_body = may_bring_more and content_length == null and !tunnel,
             };
             // The body reader mirrors the h1 shape exactly: a ContentLength
             // decoder (write-through, empty interface buffer) over the collected

@@ -292,13 +292,15 @@ pub const Verifier = struct {
     /// The first field with the highest `i=`; fields without a usable one are passed over.
     fn latestInstance(v: *const Verifier) ?usize {
         var best: ?usize = null;
-        var highest: u64 = 0;
+        var highest: u8 = 0;
         for (v.head.fields.items, 0..) |f, i| {
             if (!f.is(v.format.fieldName())) continue;
             var list: tags.List = .{};
             tags.parse(&list, f.value()) catch continue;
-            const n = number((list.get("i") orelse continue).value, 2) orelse continue;
-            if (n <= highest) continue;
+            const value = (list.get("i") orelse continue).value;
+            const at = tags.instanceAt(value) orelse continue;
+            const n = at.n;
+            if (at.end != value.len or n <= highest) continue;
             highest = n;
             best = i;
         }
@@ -510,7 +512,8 @@ pub const Checked = struct {
 };
 
 /// §6.1.2 and the last step of §6.1.3: fetches the key and checks `signature` over `digest`, the
-/// SHA-256 of the header data. `key_buf` bounds the key record.
+/// SHA-256 of the header data. `key_buf` bounds the key record. For modules of this repository
+/// (it trusts the names in `q`); may change between releases.
 pub fn checkDigest(a: Allocator, lookup: Lookup, q: KeyQuery, digest: *const [Sha256.digest_length]u8, signature: []const u8, key_buf: []u8) Allocator.Error!Checked {
     const name = try a.print("{s}._domainkey.{s}", .{ q.selector, q.domain });
     const text = switch (lookup.lookupFn(lookup.context, name, key_buf)) {

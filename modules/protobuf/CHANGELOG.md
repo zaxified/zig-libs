@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: `json.AnyType.of` and `text.AnyType.of` called in a function body did not compile
+  ("is not a message"); only a container-level constant worked.
+- **2026-12-25** — Fix: `protobuf.json` refused a deeply nested `Any` (`DepthExceeded`) only when `@type` stood after its
+  other members; the order no longer matters.
+- **2026-12-25** — **New (ADDITIVE):** the text format ("textproto"), `protobuf.text`: `encode`, `encodeAlloc`, `decode`,
+  `AnyType` with `wkt_any_types`, every field kind, map, `oneof` and `Any` (expanded form too). A message may declare
+  `pb_reserved_names`, which the reader skips. Official conformance suite v36.2:
+  423 successes and 4 expected failures (groups in the binary input, refused by decision), proto2 and editions skipped.
 - **2026-12-25** — **New (ADDITIVE):** the canonical proto3 JSON mapping, `protobuf.json`: `encode`, `encodeAlloc`, `decode`,
   `fieldName`, `AnyType` with `wkt_any_types`, every field kind, map, `oneof` and well-known type. `Field` gained `json_name` and
   `Info` a field of the same name (both default to `null`); an enum may declare `pb_enum_names`. Official conformance suite

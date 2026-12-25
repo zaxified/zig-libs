@@ -407,7 +407,81 @@ fn titleMethod(ctx: *Ctx, input: Value) Error!Value {
 fn fTrim(ctx: *Ctx, input: Value, args: Args) Error!Value {
     const s = try ctx.toStr(input);
     const cut = try strArg(ctx, args, 0, "chars", " \t\r\n\x0b\x0c");
-    return markupAware(ctx, input, std.mem.trim(u8, s, cut));
+    return markupAware(ctx, input, try stripChars(ctx, s, cut, .both));
+}
+
+/// `str.strip`, `lstrip` and `rstrip` with the characters to take away: by
+/// character, not by byte (the octets of `é` are no reason to touch `è`), and
+/// in one pass whatever `cut` holds, since both come from the template.
+fn stripChars(ctx: *Ctx, s: []const u8, cut: []const u8, side: enum { both, start, end }) Error![]const u8 {
+    var ascii: [128]bool = @splat(false);
+    var wide_len: usize = 0;
+    var i: usize = 0;
+    while (i < cut.len) {
+        const c = charAt(cut[i..]);
+        if (c.code < 128) ascii[c.code] = true else wide_len += 1;
+        i += c.len;
+    }
+    // Sorted: no hash a template could aim at.
+    const wide = try ctx.arena.alloc(u32, wide_len);
+    if (wide_len != 0) {
+        var n: usize = 0;
+        i = 0;
+        while (i < cut.len) {
+            const c = charAt(cut[i..]);
+            if (c.code >= 128) {
+                wide[n] = c.code;
+                n += 1;
+            }
+            i += c.len;
+        }
+        std.mem.sortUnstable(u32, wide, {}, std.sort.asc(u32));
+    }
+
+    var from: usize = 0;
+    var to = s.len;
+    if (side != .end) while (from < to) {
+        const c = charAt(s[from..to]);
+        if (!inCut(&ascii, wide, c.code)) break;
+        from += c.len;
+    };
+    if (side != .start) while (from < to) {
+        const c = lastChar(s[from..to]);
+        if (!inCut(&ascii, wide, c.code)) break;
+        to -= c.len;
+    };
+    return s[from..to];
+}
+
+fn inCut(ascii: *const [128]bool, wide: []const u32, code: u32) bool {
+    if (code < 128) return ascii[code];
+    return std.sort.binarySearch(u32, wide, code, struct {
+        fn order(a: u32, b: u32) std.math.Order {
+            return std.math.order(a, b);
+        }
+    }.order) != null;
+}
+
+/// A character and its octets; an octet that is not UTF-8 stands for itself,
+/// beyond every code point.
+const Char = struct { code: u32, len: usize };
+
+fn charAt(s: []const u8) Char {
+    const raw: Char = .{ .code = @as(u32, 0x110000) + s[0], .len = 1 };
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return raw;
+    if (len == 1) return .{ .code = s[0], .len = 1 };
+    if (len > s.len) return raw;
+    return .{ .code = std.unicode.utf8Decode(s[0..len]) catch return raw, .len = len };
+}
+
+fn lastChar(s: []const u8) Char {
+    const last = s[s.len - 1];
+    if (last < 0x80) return .{ .code = last, .len = 1 };
+    var len: usize = 1;
+    while (len < @min(s.len, 4) and s[s.len - len] & 0xc0 == 0x80) len += 1;
+    const c = charAt(s[s.len - len ..]);
+    if (c.len == len and len != 1) return c;
+    return .{ .code = @as(u32, 0x110000) + last, .len = 1 };
 }
 
 /// `|replace` — Jinja2's `do_replace`, escaping included.
@@ -2248,11 +2322,11 @@ fn stringMethod(ctx: *Ctx, s: value.Str, name: []const u8, args: Args) Error!Val
     if (std.mem.eql(u8, name, "replace")) return replaceMethod(ctx, s, args);
     if (std.mem.eql(u8, name, "lstrip")) {
         const cut = try strArg(ctx, args, 0, "chars", " \t\r\n\x0b\x0c");
-        return markupAware(ctx, input, std.mem.trimStart(u8, s.bytes, cut));
+        return markupAware(ctx, input, try stripChars(ctx, s.bytes, cut, .start));
     }
     if (std.mem.eql(u8, name, "rstrip")) {
         const cut = try strArg(ctx, args, 0, "chars", " \t\r\n\x0b\x0c");
-        return markupAware(ctx, input, std.mem.trimEnd(u8, s.bytes, cut));
+        return markupAware(ctx, input, try stripChars(ctx, s.bytes, cut, .end));
     }
     if (std.mem.eql(u8, name, "startswith")) {
         const p = try strArg(ctx, args, 0, "prefix", "");
@@ -2410,4 +2484,31 @@ test "hash flooding: unique over NaN items compares nothing and keeps each of th
     defer a.free(out);
     try std.testing.expectEqualStrings("2000", out);
     try std.testing.expect(keyedhash.test_compares < n);
+}
+
+test "strip and trim take characters, not octets" {
+    // Expected: Python 3 `str.strip` and Jinja2 3.1.6.
+    const cases = [_]struct { t: []const u8, want: []const u8 }{
+        .{ .t = "{{ 'é'|trim('è') }}", .want = "é" },
+        .{ .t = "{{ 'éaéb'|trim('é') }}", .want = "aéb" },
+        .{ .t = "{{ 'xéaéx'.strip('éx') }}", .want = "a" },
+        .{ .t = "{{ 'éa€'.lstrip('€é') }}", .want = "a€" },
+        .{ .t = "{{ 'éa€'.rstrip('€é') }}", .want = "éa" },
+        .{ .t = "{{ '𝄞é a €𝄞'.strip('€𝄞é') }}", .want = " a " },
+        .{ .t = "{{ 'abc'.strip('') }}", .want = "abc" },
+        .{ .t = "{{ 'aaa'.strip('a') }}", .want = "" },
+        .{ .t = "{{ ''.strip('a') }}", .want = "" },
+        .{ .t = "{{ ' \\t x \\n'.strip() }}", .want = "x" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.t});
+        const out = try @import("root.zig").renderAlloc(std.testing.allocator, c.t, .{ .map = .{ .pairs = &.{} } }, .{}, null);
+        defer std.testing.allocator.free(out);
+        try std.testing.expectEqualStrings(c.want, out);
+    }
+    // Octets that are no UTF-8 are their own characters.
+    try std.testing.expectEqual(Char{ .code = 0x1100a9, .len = 1 }, lastChar("\xa9"));
+    try std.testing.expectEqual(Char{ .code = 0x110080, .len = 1 }, lastChar("\xc3\xa9\x80"));
+    try std.testing.expectEqual(Char{ .code = 0xe9, .len = 2 }, lastChar("a\xc3\xa9"));
+    try std.testing.expectEqual(Char{ .code = 0x1100c3, .len = 1 }, charAt("\xc3"));
 }

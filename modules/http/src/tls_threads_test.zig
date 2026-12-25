@@ -324,10 +324,10 @@ test "h2 over TLS: a client that writes before it reads is read, while a respons
     try conn.sendWindowUpdate(&wire, 0, 1 << 30);
     try sendWire(&cli, &sw.interface, &wire);
     // The server says first that it takes them.
-    var tunnels: [7]u31 = undefined;
+    var tunnels: [1]u31 = undefined;
     var open: usize = 0;
     var asked = false;
-    while (open != tunnels.len or conn.conn_send_window < (tunnels.len + 1) * h2.default_initial_window_size) {
+    while (open != tunnels.len) {
         const bytes = try cli.reader.peekGreedy(1);
         try conn.recv(bytes, &wire, &events);
         cli.reader.toss(bytes.len);
@@ -362,8 +362,8 @@ test "h2 over TLS: a client that writes before it reads is read, while a respons
         if (now != 0 and now == before) break;
         before = now;
     }
-    // From here on nothing is read until the server has taken it all: a window
-    // for each tunnel, far more than the sockets hold.
+    // From here on nothing is read until the server has taken it all: the
+    // whole window of the connection, which is all a client can send unread.
     const part: [h2.default_initial_window_size]u8 = @splat('t');
     for (tunnels) |id| {
         try conn.sendData(&wire, id, &part, false);
@@ -595,4 +595,25 @@ test "a shared TLS connection: after a failed send no record follows, whoever ha
     try testing.expectError(error.WriteFailed, r.s.app_out.writer.flush());
     r.s.close();
     try testing.expectEqual(0, r.to_client.after_failure);
+}
+
+test "a shared TLS connection: after a flush that found no memory the reading task sends by itself again, in order" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    var r: Records = undefined;
+    try r.start();
+    defer r.stop();
+    const gpa = r.s.gpa;
+    try r.s.app_out.writer.writeAll("kept");
+    r.s.gpa = testing.failing_allocator;
+    const flushed = r.s.app_out.writer.flush();
+    r.s.gpa = gpa;
+    try testing.expectError(error.WriteFailed, flushed);
+    try r.s.conn.keyUpdate(.update_not_requested);
+    // Sent, not left in the queue of a task that is gone.
+    try testing.expectEqual(@as(usize, 0), r.s.queue.items.len);
+    r.s.close();
+    var got: [4]u8 = undefined;
+    try r.client.reader.readSliceAll(&got);
+    try testing.expectEqualStrings("kept", &got);
+    try testing.expectError(error.EndOfStream, r.client.reader.takeByte());
 }

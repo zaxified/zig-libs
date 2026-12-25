@@ -359,6 +359,75 @@ pub const HostKey = union(enum) {
         return gpa.dupe(u8, blob);
     }
 
+    pub const CheckError = error{
+        /// The private half does not give the stored public half (ed25519, ecdsa, the hybrid key), or its
+        /// signature does not verify under it (rsa).
+        InvalidPrivateKey,
+        /// rsa only: no randomness to blind the trial signature.
+        EntropyFailure,
+    };
+
+    /// Whether the two halves of this key belong together, for every key type: the public half is derived again from
+    /// the private one and compared; an rsa key, which has no such derivation, compares (n, e) and makes and verifies
+    /// one signature. For a program to call once when it starts, on each key it serves: `serverHandshake` only
+    /// compares what is stored (an ed25519 or rsa mismatch), because this costs a key generation or a signature.
+    ///
+    /// A key that `fromOpenSSH` loaded passes; this is for one assembled by hand or read from somewhere else.
+    ///
+    /// **Stack:** as loading the same key type (`HostKey.mldsa44_ed25519`: 512 KiB free).
+    pub fn check(self: *const HostKey) CheckError!void {
+        return switch (self.*) {
+            // Burns its own frames, deeper than the others need (`setFromSeed`).
+            .mldsa44_ed25519 => |*kp| checkHybrid(kp),
+            else => burn.run(burn.load_burn, CheckError!void, checkBody, .{self}),
+        };
+    }
+
+    fn checkBody(self: *const HostKey) CheckError!void {
+        checkHostKeyHalves(self) catch return error.InvalidPrivateKey;
+        switch (self.*) {
+            .ed25519 => |*kp| {
+                var derived = Ed25519.KeyPair.generateDeterministic(kp.secret_key.bytes[0..Ed25519.KeyPair.seed_length].*) catch
+                    return error.InvalidPrivateKey;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&derived));
+                if (!std.mem.eql(u8, &derived.public_key.toBytes(), &kp.public_key.toBytes())) return error.InvalidPrivateKey;
+            },
+            .rsa => |*r| {
+                const probe = "ssh host key check";
+                var buf: [rsa.max_modulus_len]u8 = undefined;
+                const sig = rsa.signPkcs1v15(&r.secret_key, Sha256, probe, &buf) catch |e| return switch (e) {
+                    error.EntropyFailure => error.EntropyFailure,
+                    else => error.InvalidPrivateKey,
+                };
+                rsa.verifyPkcs1v15(r.public_key, Sha256, probe, sig) catch return error.InvalidPrivateKey;
+            },
+            .ecdsa_p256 => |*kp| try checkEcdsa(EcdsaP256, kp),
+            .ecdsa_p384 => |*kp| try checkEcdsa(EcdsaP384, kp),
+            .ecdsa_p521 => |*kp| {
+                var derived = EcdsaP521.KeyPair.fromSecretKey(kp.secret_key) catch return error.InvalidPrivateKey;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&derived));
+                if (!std.mem.eql(u8, &derived.public_key.toUncompressedSec1(), &kp.public_key.toUncompressedSec1()))
+                    return error.InvalidPrivateKey;
+            },
+            .mldsa44_ed25519 => unreachable, // `check`
+        }
+    }
+
+    fn checkEcdsa(comptime E: type, kp: *const E.KeyPair) CheckError!void {
+        var derived: E.KeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&derived));
+        ecdsaPairBody(E, &derived, &kp.secret_key.bytes) catch return error.InvalidPrivateKey;
+        if (!std.mem.eql(u8, &derived.public_key.toUncompressedSec1(), &kp.public_key.toUncompressedSec1()))
+            return error.InvalidPrivateKey;
+    }
+
+    fn checkHybrid(kp: *const mldsa_ed25519.KeyPair) CheckError!void {
+        var derived: mldsa_ed25519.KeyPair = undefined;
+        defer derived.zeroize();
+        derived.setFromSeed(&kp.seed) catch return error.InvalidPrivateKey;
+        if (!std.mem.eql(u8, &derived.public_key, &kp.public_key)) return error.InvalidPrivateKey;
+    }
+
     /// The longest signature blob: `ssh-mldsa44-ed25519`'s
     /// `string name || string(2484 bytes)` is 2511; rsa-8192's ~1044.
     const sig_blob_buf_len = 2560;
@@ -1821,7 +1890,8 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
 /// an rsa key would advertise a key its signatures do not verify under. For
 /// ecdsa and the hybrid key only deriving the public half again could tell, at
 /// the cost of a signature per handshake; a mismatch there does not panic, the
-/// client refuses the signature.
+/// client refuses the signature. `HostKey.check` does derive it, for a caller
+/// to run once.
 fn checkHostKeyHalves(key: *const HostKey) transport.TransportError!void {
     switch (key.*) {
         // The secret key's second half is the public key it belongs to
@@ -2110,6 +2180,50 @@ test "serverHandshake refuses a host key whose halves do not match, before any b
         var tr = transport.Transport.init(&in, &out);
         try t.expectError(error.UnsupportedAlgorithm, serverHandshake(&tr, gpa, .{ .host_keys = &keys }));
         try t.expectEqual(@as(usize, 0), out.end);
+    }
+}
+
+test "HostKey.check: every key type passes as loaded and fails with another key's public half" {
+    const t = std.testing;
+    const texts = [_][]const u8{
+        fixture_ed25519_key,
+        fixture_rsa_key,
+        fixture_ecdsa_p256_key,
+        fixture_ecdsa_p384_key,
+        fixture_ecdsa_p521_key,
+        vectors.mldsa44_ed25519_key,
+    };
+    for (texts) |text| {
+        var key: HostKey = undefined;
+        try HostKey.fromOpenSSH(&key, text, null);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        try key.check();
+
+        var bad = key;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&bad));
+        switch (bad) {
+            .ed25519 => |*kp| {
+                // Both stored copies of the public key replaced: only deriving it from the seed can tell.
+                const other = try Ed25519.KeyPair.generateDeterministic(@splat(2));
+                kp.public_key = other.public_key;
+                kp.secret_key.bytes[32..].* = other.public_key.toBytes();
+                try checkHostKeyHalves(&bad);
+            },
+            .rsa => |*r| {
+                // Same (n, e), a CRT exponent that is not this key's: only the trial signature can tell.
+                r.secret_key.dp = r.secret_key.dq;
+                try checkHostKeyHalves(&bad);
+            },
+            .ecdsa_p256 => |*kp| kp.public_key = (try EcdsaP256.KeyPair.generateDeterministic(@splat(5))).public_key,
+            .ecdsa_p384 => |*kp| kp.public_key = (try EcdsaP384.KeyPair.generateDeterministic(@splat(5))).public_key,
+            .ecdsa_p521 => |*kp| {
+                var scalar: [EcdsaP521.SecretKey.encoded_length]u8 = @splat(0);
+                scalar[scalar.len - 1] = 5;
+                kp.public_key = (try EcdsaP521.KeyPair.fromSecretKey(try EcdsaP521.SecretKey.fromBytes(scalar))).public_key;
+            },
+            .mldsa44_ed25519 => |*kp| kp.public_key[0] ^= 1,
+        }
+        try t.expectError(error.InvalidPrivateKey, bad.check());
     }
 }
 

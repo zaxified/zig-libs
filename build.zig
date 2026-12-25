@@ -391,7 +391,7 @@ pub const module_list = [_]Module{
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock", "keyedhash" } },
-    .{ .name = "jobworker", .libs = &.{"storage"}, .deps = &.{ "jobqueue", "kv" }, .test_deps = &.{"clock"} }, // kv: the schedule's state and the compaction of the queue's store
+    .{ .name = "jobworker", .libs = &.{"storage"}, .deps = &.{ "jobqueue", "kv", "tz" }, .test_deps = &.{"clock"} }, // kv: the schedule's state and the compaction of the queue's store; tz: named zones of cron entries
     .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{ "resilience", "keyedhash" } },
     .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },

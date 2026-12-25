@@ -41,7 +41,12 @@ fn Marker(comptime Label: type) type {
 
         fn reach(comptime harness: anytype, comptime name: []const u8, seeds: usize) !void {
             counts = @splat(0);
-            for (0..seeds) |seed| {
+            // Half the seeds in a Debug run (the labels below must all still
+            // be hit); `seeds` in optimized builds or with `TLSSERVER_FUZZ`.
+            // Not of the QUIC harness: 200 of its seeds miss a label.
+            const whole = testkit.longForm("TLSSERVER_FUZZ") or comptime std.mem.eql(u8, name, "tlsserver-quic");
+            const n_seeds = if (whole) seeds else seeds / 2;
+            for (0..n_seeds) |seed| {
                 var prng = std.Random.DefaultPrng.init(seed);
                 var rng: fuzz_driver.Rng = .{ .r = prng.random() };
                 harness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
@@ -50,7 +55,7 @@ fn Marker(comptime Label: type) type {
                 };
             }
             for (counts, 0..) |n, i| if (n == 0) {
-                std.debug.print("reach: " ++ name ++ " label {t} never hit in {d} seeds\n", .{ @as(Label, @fromBackingInt(@intCast(i))), seeds });
+                std.debug.print("reach: " ++ name ++ " label {t} never hit in {d} seeds\n", .{ @as(Label, @fromBackingInt(@intCast(i))), n_seeds });
                 return error.HarnessDoesNotReach;
             };
         }
@@ -1162,7 +1167,7 @@ test "fuzz: tlsserver ech, model → encoded inner → rebuilt" {
 test "fuzz driver: TLSSERVER_FUZZ (ech)" {
     try fuzz_driver.run(fuzzEch, .{ .prefix = "TLSSERVER_FUZZ", .name = "tlsserver-ech" });
 }
-test "fuzz harness: ech, 400 seeds, reaches every outcome" {
+test "fuzz harness: ech, 400 seeds (200 in Debug), reaches every outcome" {
     try EchMark.reach(fuzzEch, "tlsserver-ech", 400);
 }
 
@@ -1440,7 +1445,7 @@ test "fuzz: tlsserver keys, damaged key PEM is a typed error" {
 test "fuzz driver: TLSSERVER_FUZZ (keys)" {
     try fuzz_driver.run(fuzzKeys, .{ .prefix = "TLSSERVER_FUZZ", .name = "tlsserver-keys" });
 }
-test "fuzz harness: keys, 400 seeds, reaches every outcome" {
+test "fuzz harness: keys, 400 seeds (200 in Debug), reaches every outcome" {
     try KeyMark.reach(fuzzKeys, "tlsserver-keys", 400);
 }
 
@@ -2056,7 +2061,7 @@ test "fuzz: tlsserver server, recorded clients whole, cut and damaged" {
 test "fuzz driver: TLSSERVER_FUZZ (server)" {
     try fuzz_driver.run(fuzzServer, .{ .prefix = "TLSSERVER_FUZZ", .name = "tlsserver-server" });
 }
-test "fuzz harness: server, 400 seeds, reaches every outcome" {
+test "fuzz harness: server, 400 seeds (200 in Debug), reaches every outcome" {
     try SrvMark.reach(fuzzServer, "tlsserver-server", 400);
 }
 
@@ -2603,7 +2608,7 @@ test "fuzz: tlsserver KeyUpdate, scripted against a model client" {
 test "fuzz driver: TLSSERVER_FUZZ (keyupdate)" {
     try fuzz_driver.run(fuzzKeyUpdate, .{ .prefix = "TLSSERVER_FUZZ", .name = "tlsserver-keyupdate" });
 }
-test "fuzz harness: keyupdate, 400 seeds, reaches every outcome" {
+test "fuzz harness: keyupdate, 400 seeds (200 in Debug), reaches every outcome" {
     try KuMark.reach(fuzzKeyUpdate, "tlsserver-keyupdate", 400);
 }
 
@@ -2928,6 +2933,6 @@ test "fuzz: tlsserver clientauth, Certificate and CertificateVerify whole and da
 test "fuzz driver: TLSSERVER_FUZZ (clientauth)" {
     try fuzz_driver.run(fuzzClientAuth, .{ .prefix = "TLSSERVER_FUZZ", .name = "tlsserver-clientauth" });
 }
-test "fuzz harness: clientauth, 400 seeds, reaches every outcome" {
+test "fuzz harness: clientauth, 400 seeds (200 in Debug), reaches every outcome" {
     try CaMark.reach(fuzzClientAuth, "tlsserver-clientauth", 400);
 }

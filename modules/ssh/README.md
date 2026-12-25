@@ -235,6 +235,9 @@ fn runCommand(
 
 var host_key: ssh.server.HostKey = undefined; // holds the private key: load it in place
 try ssh.server.HostKey.fromOpenSSH(&host_key, openssh_key_v1_text, null);
+// Once at start, for a key put together by other means: do both halves belong together? (A key or signature
+// generation each; `accept` itself only compares what is stored.)
+try host_key.check();
 var st = try ssh.server.accept(&reader, &writer, gpa, .{
     .host_keys = &.{host_key},
     // RFC 8308 `server-sig-algs`, sent to any client that offered `ext-info-c`.

@@ -78,7 +78,9 @@ network-device management work (alongside `netlink`, `nftables`, `icmp`).
     data (an authenticated Report about the engine we already hold a clock
     for is dated before it is acted on), and the non-authoritative clock is
     only ever LATCHED FORWARD — RFC 3414 §3.2's update rule: adopt the
-    larger boots, and at equal boots the larger `engineTime`. Nothing a peer
+    larger boots, and at equal boots the larger `engineTime`. The window is
+    measured against the notion `engine_time`, which `timewin.advance` (or
+    `advanceEngineTime`) moves. Nothing a peer
     sends can move `latestReceivedEngineTime` backwards, so no Report can
     lower the replay floor. The cost of that is stated plainly: a client
     whose cached clock has been driven too far AHEAD (only reachable through
@@ -105,8 +107,11 @@ network-device management work (alongside `netlink`, `nftables`, `icmp`).
     localized keys, optionally pinned to an engine id), as is the fixed-size
     cache of trap senders (`[]EngineSlot`): a flood of made-up engine ids
     writes nothing into it. A message must arrive at exactly the user's
-    security level. `Received.first_contact` marks a trap whose sender clock
-    was not known yet (a replay of an old capture is possible there).
+    security level. The window of a trap sender ages with the `LocalClock` you
+    pass (its newest time plus the seconds elapsed here), so pass a clock that
+    advances. A replay is still accepted inside that window, for a suppressed
+    trap newer than everything received, and as the first message of an engine
+    (`Received.first_contact`: after a start, `flush` or eviction).
 
     ```zig
     var users: [1]snmp.ReceiverUser = undefined;

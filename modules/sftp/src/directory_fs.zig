@@ -33,6 +33,14 @@ const Node = FileSystem.Node;
 /// Somebody with local access can still put one there between the look and the
 /// open.
 ///
+/// **Links that others follow.** The walk here refuses a link that leads out;
+/// another program on the host that serves or reads the same directory follows
+/// it. `symlink`, `rename`, `posixRename` and `hardlink` make no such link and
+/// move none to where it would be one. **What is in a directory that is moved
+/// is not looked at**: a link that was good deep down can lead out after the
+/// directory above it has moved up. Where others follow links, switch
+/// `Options.allow_symlinks` off; that does not mend links that are there.
+///
 /// One owner. The value must stay where it is while its `fileSystem` is used.
 pub const DirectoryFs = struct {
     gpa: Allocator,
@@ -51,6 +59,11 @@ pub const DirectoryFs = struct {
         special_bits: bool = false,
         /// Let the client change owners, if the process may.
         change_owner: bool = false,
+        /// Let the client make links: `symlink`, and a hard link to a link.
+        /// Off, both are `PermissionDenied`; links that are there still work
+        /// and can be renamed and removed. For a directory in which other
+        /// programs follow links.
+        allow_symlinks: bool = true,
     };
 
     pub const InitError = error{
@@ -450,14 +463,17 @@ pub const DirectoryFs = struct {
         defer w.deinit();
         const dir = w.dir.?;
         if (a.owner != null and !d.options.change_owner) return error.PermissionDenied;
+        // The served directory is the host's: with its mode gone, no later
+        // session could do anything.
+        if (w.done_len == 0 and std.mem.eql(u8, w.name, ".") and (a.owner != null or a.permissions != null))
+            return error.PermissionDenied;
         if (a.size) |size| {
             const file = try d.openThere(dir, w.name, false, true);
             defer file.close(d.io);
             file.setLength(d.io, size) catch |err| return refused(err);
         }
         // The owner first: changing it takes setuid bits away.
-        if (a.owner) |o|
-            dir.setFileOwner(d.io, w.name, o.uid, o.gid, .{ .follow_symlinks = false }) catch |err| return refused(err);
+        if (a.owner) |o| try chownAt(dir, w.name, o.uid, o.gid);
         if (a.permissions) |mode|
             dir.setFilePermissions(d.io, w.name, d.permissions(mode), .{ .follow_symlinks = false }) catch |err| return refused(err);
         if (a.times) |t| dir.setTimestamps(d.io, w.name, .{
@@ -465,6 +481,30 @@ pub const DirectoryFs = struct {
             .access_timestamp = .{ .new = timestamp(t.access) },
             .modify_timestamp = .{ .new = timestamp(t.modify) },
         }) catch |err| return refused(err);
+    }
+
+    /// Sets the owner of `name` in `dir`, of a link itself and not of what it
+    /// leads to (`fchownat` with `AT_SYMLINK_NOFOLLOW`).
+    ///
+    /// Not `Dir.setFileOwner`: in std 0.17.1 that function of `Io.Threaded` is
+    /// `@panic("TODO implement dirSetFileOwner")` and ends the process. A
+    /// system other than Linux needs libc linked for this, and without it the
+    /// answer is `UnsupportedOperation`.
+    fn chownAt(dir: Dir, name: []const u8, uid: u32, gid: u32) Error!void {
+        const path = std.posix.toPosixPath(name) catch return error.RemoteFailure;
+        if (builtin.os.tag != .linux and !builtin.link_libc) return error.UnsupportedOperation;
+        const system = if (builtin.os.tag == .linux) std.os.linux else std.c;
+        while (true) {
+            const rc = system.fchownat(dir.handle, &path, uid, gid, system.AT.SYMLINK_NOFOLLOW);
+            switch (system.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .ACCES, .PERM, .ROFS => return error.PermissionDenied,
+                .NOENT, .NOTDIR => return error.NoSuchFile,
+                .OPNOTSUPP => return error.UnsupportedOperation,
+                else => return error.RemoteFailure,
+            }
+        }
     }
 
     fn fsetstat(context: *anyopaque, node: Node, a: Attributes) Error!void {
@@ -559,6 +599,7 @@ pub const DirectoryFs = struct {
         try to.init(d, new, .keep);
         defer to.deinit();
         if (inside(&to, &from)) return error.RemoteFailure;
+        _ = try d.linkMayStand(&from, &to);
         from.dir.?.renamePreserve(try from.entry(), to.dir.?, try to.entry(), d.io) catch |err| return refused(err);
     }
 
@@ -571,6 +612,7 @@ pub const DirectoryFs = struct {
         try to.init(d, new, .keep);
         defer to.deinit();
         if (inside(&to, &from)) return error.RemoteFailure;
+        _ = try d.linkMayStand(&from, &to);
         from.dir.?.rename(try from.entry(), to.dir.?, try to.entry(), d.io) catch |err| return refused(err);
     }
 
@@ -590,21 +632,15 @@ pub const DirectoryFs = struct {
         var to: Walk = undefined;
         try to.init(d, new, .keep);
         defer to.deinit();
+        if (try d.linkMayStand(&from, &to) and !d.options.allow_symlinks) return error.PermissionDenied;
         from.dir.?.hardLink(try from.entry(), to.dir.?, try to.entry(), d.io, .{ .follow_symlinks = false }) catch |err| return refused(err);
     }
 
-    /// The target has to be relative, and may climb only in front and not
-    /// above the directory: other programs follow links without a walk like
-    /// ours. A directory that is moved up later can still turn a good link
-    /// into one that leads out; for us it stays `PermissionDenied`.
-    fn symlink(context: *anyopaque, target: []const u8, link: []const u8) Error!void {
-        const d = try changing(context);
-        var w: Walk = undefined;
-        try w.init(d, link, .keep);
-        defer w.deinit();
-        const name = try w.entry();
-        if (target.len == 0) return error.NoSuchFile;
-        if (target[0] == '/') return error.PermissionDenied;
+    /// Whether a link with this text, in a directory `depth` below the served
+    /// one, stays inside it for whoever follows it: relative, climbing only in
+    /// front and not above the top.
+    fn stays(target: []const u8, depth: usize) bool {
+        if (target.len != 0 and target[0] == '/') return false;
         var climbs: usize = 0;
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, target, '/');
@@ -614,9 +650,35 @@ pub const DirectoryFs = struct {
                 names += 1;
             } else if (names == 0) {
                 climbs += 1;
-            } else return error.PermissionDenied;
+            } else return false;
         }
-        if (climbs > w.depth()) return error.PermissionDenied;
+        return climbs <= depth;
+    }
+
+    /// Whether `from` is a link; one that would lead out at `to` is refused.
+    fn linkMayStand(d: *DirectoryFs, from: *const Walk, to: *const Walk) Error!bool {
+        var target: [max_path]u8 = undefined;
+        const len = from.dir.?.readLink(d.io, try from.entry(), &target) catch |err| switch (err) {
+            error.NotLink, error.FileNotFound => return false,
+            else => return refused(err),
+        };
+        if (!stays(target[0..len], to.depth())) return error.PermissionDenied;
+        return true;
+    }
+
+    /// The target has to be relative, and may climb only in front and not
+    /// above the directory: other programs follow links without a walk like
+    /// ours. A directory that is moved up later can still turn a good link
+    /// into one that leads out; for us it stays `PermissionDenied`.
+    fn symlink(context: *anyopaque, target: []const u8, link: []const u8) Error!void {
+        const d = try changing(context);
+        if (!d.options.allow_symlinks) return error.PermissionDenied;
+        var w: Walk = undefined;
+        try w.init(d, link, .keep);
+        defer w.deinit();
+        const name = try w.entry();
+        if (target.len == 0) return error.NoSuchFile;
+        if (!stays(target, w.depth())) return error.PermissionDenied;
         w.dir.?.symLink(d.io, target, name, .{}) catch |err| return refused(err);
     }
 
@@ -626,6 +688,8 @@ pub const DirectoryFs = struct {
         try w.init(d, path, .keep);
         defer w.deinit();
         const n = w.dir.?.readLink(d.io, w.name, &d.text) catch |err| return refused(err);
+        // A link of the host's: the text is one of the host's paths.
+        if (n != 0 and d.text[0] == '/') return error.PermissionDenied;
         return d.text[0..n];
     }
 

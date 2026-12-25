@@ -1359,10 +1359,6 @@ pub fn ServerConnection(comptime T: type) type {
             c.mark();
         }
 
-        pub fn tunnelClosed(c: *Self, _: usize) void {
-            c.mark();
-        }
-
         pub fn overCap(c: *Self, id: StreamId) mux.Disposition {
             c.stopReading(id);
             return .keep;

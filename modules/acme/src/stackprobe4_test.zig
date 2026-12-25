@@ -94,8 +94,9 @@ test "STACKPROBE: ML-DSA certificate-key entry points leave no seed residue" {
         const csr = try x509.csrDer(gpa, &kp, domains);
         const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
         const anchors: []const []const u8 = &.{ca.ca_der};
-        // The `x509` module's chain verification is the deep part, not the key.
-        try shallow("checkPair " ++ name, try P.run("Manager.checkPair " ++ name, checkPairP, .{ gpa, chain, pem, anchors }, secrets, .{ .burn = false, .residue = false }), 512);
+        // The chain verification of `x509` is the deep part, not the key; the
+        // issuer here is an EC one, see SPEC for an ML-DSA issuer.
+        try shallow("checkPair " ++ name, try P.run("Manager.checkPair " ++ name, checkPairP, .{ gpa, chain, pem, anchors }, secrets, .{ .burn = false, .residue = false }), 128);
     }
 }
 
@@ -117,7 +118,7 @@ test "STACKPROBE: Manager.checkPair of an ECDSA certificate reaches as deep as o
     const pem = try x509.ecPrivateKeyToPem(gpa, &key);
     const chain = try ca.issue(gpa, try x509.csrDer(gpa, &key, domains), 1767225600, 1769817600);
     const anchors: []const []const u8 = &.{ca.ca_der};
-    try shallow("checkPair es256", try P.run("Manager.checkPair es256", checkPairP, .{ gpa, chain, pem, anchors }, &.{}, .{ .burn = false, .residue = false }), 512);
+    try shallow("checkPair es256", try P.run("Manager.checkPair es256", checkPairP, .{ gpa, chain, pem, anchors }, &.{}, .{ .burn = false, .residue = false }), 128);
 }
 
 test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" {

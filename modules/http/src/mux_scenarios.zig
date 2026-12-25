@@ -209,6 +209,14 @@ pub const handlers = struct {
         return error.Broken;
     }
 
+    /// What the head says of the body, and how long it was.
+    pub fn bodyLength(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const said = req.head.bodyLength();
+        const n = try req.reader().discardRemaining();
+        try rw.writer().print("{t} {d}", .{ said, n });
+        if (said == .known) try testing.expectEqual(n, said.known);
+    }
+
     /// Answers without reading.
     pub fn ignores(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.writeAll("enough");
@@ -379,6 +387,11 @@ pub const scenarios = [_]Scenario{
     .{ .name = "malformed: host is not the authority", .fields = get("/", &.{.{ .name = "host", .value = "other" }}), .handler = handlers.unreachable_, .want = "reset malformed", .h1 = .none },
     .{ .name = "malformed: content-length is not the body", .fields = head("POST", "/", &.{.{ .name = "content-length", .value = "3" }}), .body = &.{"four"}, .handler = handlers.unreachable_, .want = "reset malformed", .h1 = .none },
     .{ .name = "a declared length", .fields = declares(&.{"4"}), .body = &.{ "fo", "ur" }, .handler = handlers.echo, .want = ":status=200 trailer=x-end | four | x-end=none | end" },
+    .{ .name = "what the head says of no body", .fields = get("/", &.{}), .handler = handlers.bodyLength, .want = ":status=200 content-length=6 | none 0 | end" },
+    .{ .name = "of no body, on a server that streams", .fields = get("/", &.{}), .handler = handlers.bodyLength, .set = set.streaming, .want = ":status=200 content-length=6 | none 0 | end" },
+    .{ .name = "of one with a length, while it arrives", .fields = declares(&.{"4"}), .body = &.{ "fo", "ur" }, .handler = handlers.bodyLength, .set = set.streaming, .want = ":status=200 content-length=7 | known 4 | end" },
+    .{ .name = "of one without, while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "fo", "ur" }, .handler = handlers.bodyLength, .set = set.streaming, .want = ":status=200 content-length=9 | unknown 4 | end" },
+    .{ .name = "of one without that was collected", .fields = head("POST", "/", &.{}), .body = &.{ "fo", "ur" }, .handler = handlers.bodyLength, .want = ":status=200 content-length=7 | known 4 | end", .h1 = .{ .want = ":status=200 content-length=9 | unknown 4 | end" } }, // it is not collected there
     .{ .name = "the same length twice", .fields = declares(&.{ "4", "4" }), .body = &.{"four"}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | four | x-end=none | end" },
     .{ .name = "malformed: two lengths", .fields = declares(&.{ "4", "5" }), .body = &.{"four"}, .handler = handlers.unreachable_, .want = "reset malformed", .h1 = refused_h1 },
     .{ .name = "malformed: a length that is none, and one", .fields = declares(&.{ "x", "4" }), .body = &.{"four"}, .handler = handlers.unreachable_, .want = "reset malformed", .h1 = refused_h1 },

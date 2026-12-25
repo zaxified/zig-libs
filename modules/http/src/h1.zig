@@ -449,6 +449,16 @@ fn findHeaderBySplit(block: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+test "a WebSocket key is 16 octets in base64, whatever else has 24 characters" {
+    try testing.expect(isWebSocketKey("dGhlIHNhbXBsZSBub25jZQ=="));
+    for ([_][]const u8{
+        "", "dGhlIHNhbXBsZSBub25jZQ", "dGhlIHNhbXBsZSBub25jZQ===", // the length
+        "AAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAA=", // 18 and 17 octets
+        "!!!!!!!!!!!!!!!!!!!!!!==", "AAAAAAAAAAAAAAAAAAAAAB==",
+        "========================",
+    }) |key| try testing.expect(!isWebSocketKey(key));
+}
+
 test "findHeader agrees with the split-per-line form on random blocks of every length 0..300" {
     var prng: std.Random.DefaultPrng = .init(0x4ead);
     const rnd = prng.random();
@@ -663,6 +673,26 @@ pub const RequestHead = struct {
     connection_keep_alive: bool = false,
     /// `Expect: 100-continue` was sent.
     expect_continue: bool = false,
+    /// HTTP/2 and HTTP/3, which have no `Transfer-Encoding` to say it: a body
+    /// follows, or may follow, and no length was declared. Set by the server.
+    undeclared_body: bool = false,
+
+    pub const BodyLength = union(enum) {
+        /// No body, or an empty one.
+        none,
+        known: u64,
+        /// It ends where it ends: chunked, or a stream without a declared length.
+        unknown,
+    };
+
+    /// What the head says of the body, over any version of HTTP. To be asked in
+    /// place of `chunked` and `content_length`, which cannot tell a body of
+    /// unknown length from none over HTTP/2 and HTTP/3.
+    pub fn bodyLength(h: *const RequestHead) BodyLength {
+        if (h.chunked or h.undeclared_body) return .unknown;
+        const n = h.content_length orelse return .none;
+        return if (n == 0) .none else .{ .known = n };
+    }
 
     /// Parse a raw head block as produced by `readHead`. Strict about line
     /// endings: every line MUST be CRLF-terminated — a bare LF is rejected as
@@ -764,6 +794,18 @@ pub const RequestHead = struct {
         return iterateHeaderBlock(h.header_block);
     }
 };
+
+/// A `Sec-WebSocket-Key` as RFC 6455 §4.2.1 has it: 16 octets in base64.
+pub fn isWebSocketKey(key: []const u8) bool {
+    if (key.len != 24) return false;
+    // 24 characters without `==` are 17 or 18 octets, more than `out` takes, and
+    // `decode` does not look. The key is from the peer.
+    const decoder = std.base64.standard.Decoder;
+    if ((decoder.calcSizeForSlice(key) catch return false) != 16) return false;
+    var out: [16]u8 = undefined;
+    decoder.decode(&out, key) catch return false;
+    return true;
+}
 
 /// RFC 7230 token characters (method names, header names).
 pub fn isTchar(c: u8) bool {

@@ -442,8 +442,8 @@ What a filter is charged: the deep weight of its input and arguments (everything
 weight of its result; `length`, `count`, `first`, `last`, `default`, `d` and `random` only look at the value and
 pay for a string input. A test that only looks at the kind pays nothing; the others, the comparison operators,
 `in`, list methods and `loop.changed` pay the deep weight of what they walk. Lookups in a mapping are linear, so
-they cost `len / 64`; matching two mappings and building a namespace are quadratic and cost `len² / 64`. The deep
-weight is charged while walking, so a structure that holds itself twice at every level ends with the budget
+they cost `len / 64`; matching two mappings (operators, tests, methods, `unique`, `groupby`) and building a namespace are
+quadratic and cost `len² / 64`. The deep weight is charged while walking, so a structure that holds itself twice at every level ends with the budget
 instead of after 2^n comparisons; deeper than `max_value_depth` it is `error.OutOfRange`.
 
 Choices: **one step per item, not per comparison**, also for `sort`: the factor left out is log n. **Charged after**

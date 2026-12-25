@@ -478,7 +478,7 @@ fn readField(
 /// the reference's dict does the same). Sort-based, O(n log n) with no
 /// hashing — the keys are the sender's, so a hash table would be a
 /// collision target — and allocation only for the index array.
-fn dedupeMap(comptime E: type, arena: std.mem.Allocator, items: []E) error{OutOfMemory}![]E {
+pub fn dedupeMap(comptime E: type, arena: std.mem.Allocator, items: []E) error{OutOfMemory}![]E {
     if (items.len < 2) return items;
     // More entries than the index type counts: a resource limit like the arena's.
     if (items.len > std.math.maxInt(u32)) return error.OutOfMemory;

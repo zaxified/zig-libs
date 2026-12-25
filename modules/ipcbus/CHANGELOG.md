@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Fix: with `Options.io` (or `Server.io`), a path that holds a datagram or seqpacket socket panicked in a Debug build; it is `ConnectFailed` in every build mode, as without an `io`. The connect is the module's own syscalls now; a cancel is still seen while it waits for the backlog. Documented: `FdReader` / `FdWriter` are finished after a failure.
+- **2026-12-25** — ADDED: a cancel of the calling task can interrupt a call. `Server.io` (`acceptOne`, `Mux.step`),
+  `Options.io` (`handleOneWithOptions`, `requestWithOptions`), `FdReader.io`/`FdWriter.io`; all null by default, and
+  then nothing changes. With an `io` the reads and the accept are `std.Io` operations (woken at once); a write into a
+  full socket and the `Mux` poll look for the cancel every 20 ms. **BREAKING:** `TransportError` and `Mux.StepError`
+  gain `Canceled`, so an exhaustive `switch` over them needs the arm. **BEHAVIOURAL:** `Mux.step` returns
+  `error.Canceled` when `dispatch` does (before: the cancel was lost, the connection only counted in `failed`).
 - **2026-12-23** — BEHAVIOURAL: `Server.listen` refuses (`BindFailed`) a path holding a file that is not a socket, or the socket of a server that still accepts, instead of unlinking it; `deinit` leaves a path another server has taken over. Fix: `Mux.step` no longer spins on a failed accept, and closes the connection it was reading when it returns `OutOfMemory`.
 - **2026-12-22** — **BEHAVIOURAL:** a socket path that is empty, holds a NUL or is longer than 107 bytes (new
   `max_path_len`) is now refused (`ConnectFailed` / `BindFailed`). Before, it was cut to fit, so `connectUnix` could

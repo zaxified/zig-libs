@@ -497,6 +497,10 @@ test "QUIC: a Server is released at handshake_done; what was taken from it stays
 }
 
 test "OpenSSL and Go client sessions replay byte-exact through Connection" {
+    // One set of keys for every case: loading them (PEM, key pair checks) costs
+    // more in Debug than a replay.
+    var keys: Keys = try .init(testing.allocator);
+    defer keys.deinit(testing.allocator);
     for (vectors.cases) |v| {
         if (v.quic) {
             replayQuic(testing.allocator, v) catch |err| {
@@ -505,7 +509,7 @@ test "OpenSSL and Go client sessions replay byte-exact through Connection" {
             };
             continue;
         }
-        replay(testing.allocator, v, .calls) catch |err| {
+        replayWith(testing.allocator, v, &keys, .calls) catch |err| {
             std.debug.print("case {s}: {t}\n", .{ v.name, err });
             return err;
         };
@@ -577,9 +581,13 @@ fn nowNs() u64 {
 }
 
 test "the same sessions replay byte-exact through reader() and writer()" {
+    // One set of keys for every case: loading them (PEM, key pair checks) costs
+    // more in Debug than a replay.
+    var keys: Keys = try .init(testing.allocator);
+    defer keys.deinit(testing.allocator);
     for (vectors.cases) |v| {
         if (v.quic) continue; // no streams over QUIC
-        replay(testing.allocator, v, .streams) catch |err| {
+        replayWith(testing.allocator, v, &keys, .streams) catch |err| {
             std.debug.print("case {s}: {t}\n", .{ v.name, err });
             return err;
         };

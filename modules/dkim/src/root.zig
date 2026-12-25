@@ -55,7 +55,8 @@ pub const Key = sign_impl.Key;
 /// What `Signer.init` refuses, and what signing the message can end in.
 pub const InitError = sign_impl.InitError;
 pub const FinishError = sign_impl.FinishError;
-/// A header section that cannot be read: an error of the call, not a verdict.
+// `Format`, `KeyQuery`, `Checked`, `checkDigest` and `signData` are for modules of this
+// repository, like `parts`; they may change between releases.
 pub const Format = verify_impl.Format;
 pub const KeyQuery = verify_impl.KeyQuery;
 pub const Checked = verify_impl.Checked;
@@ -72,6 +73,7 @@ pub const parts = struct {
     pub const Folder = sign_impl.Folder;
 };
 
+/// A header section that cannot be read: an error of the call, not a verdict.
 pub const MessageError = @import("header.zig").Error;
 pub const default_signed_headers = sign_impl.default_signed_headers;
 pub const max_signed_headers = sign_impl.max_signed_headers;

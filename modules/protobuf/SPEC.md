@@ -47,8 +47,8 @@ with the cardinality in the Zig type (no wrapper types, no generated code, no `p
 proto3 schema can be declared faithfully: `oneof` as a Zig tagged union, `map<K, V>` with the reference's duplicate-key
 rule, and the well-known types (Timestamp, Duration, Empty, wrappers, FieldMask, Any, Struct/Value/ListValue) as
 ordinary messages — each checked against the reference's bytes and parse verdicts. The canonical JSON mapping passes the
-official conformance suite with an empty failure list, recommended cases included. **Where we are behind:** no `.proto`
-compiler or generator (a decision, see *Decisions*), no text format (*Roadmap*), no
+official conformance suite with an empty failure list, recommended cases included; so does the text format (*Text format*). **Where we are behind:** no `.proto`
+compiler or generator (a decision, see *Decisions*), no
 proto2 (groups, extensions, required), no reflection/descriptors, no streaming decode (*What is deliberately not done*).
 
 ## Decisions
@@ -222,7 +222,56 @@ A NaN has the bits of Zig's `nan`, not of the sender's: JSON has one NaN. A `Nul
 level is one here and three on the wire, so a document of 64 nested `Struct`s needs a wire `max_depth` of its own. All memory of a
 decode is charged to `max_arena_bytes`; the encoder allocates only for an `Any` and for a map whose keys are not in ascending order
 (the duplicate check sorts an index: the keys may be a sender's), under the same cap. Finding `@type` costs one more pass over the
-object at each level of `Any`, so at most `max_depth` passes over the input.
+object at each level of `Any`, so at most `max_depth` passes over the input. That pass only looks for `@type`: it refuses
+more than `2 * (max_depth - depth)` objects and arrays inside one member (a level read is at most two containers there, a
+repeated or map field and its message), so the order of the members never decides whether a document is taken.
+
+### Text format
+
+A third codec over the same `schema.infos` table (`text_format.zig`: the API; `text_encode.zig`, `text_decode.zig`; names of enum
+values from `json_names.zig`). Reference: the [Text Format Language Specification](https://protobuf.dev/reference/protobuf/textformat-spec/)
+(read 2026-12-25) for the grammar, the conformance suite of protobuf v36.2 as the judge, the C++ `TextFormat` printer for the
+output, protobuf-go v1.36.12's `prototext` for behaviour where the page is silent and for the scope of the API.
+
+**Reading** is a recursive descent over the bytes, without a token buffer. The only recursion is over `{`/`<`, bounded by
+`max_depth` for what is kept and what is skipped alike; a skipped value must be well formed. Everything allocated comes out of
+`max_arena_bytes`, which is what bounds a repeated field. A map entry given twice keeps its first place and takes the last
+value, as the page and the wire decoder do (JSON refuses it). A field that is not repeated, given twice, is refused; so are two
+members of a `oneof`.
+
+**Writing** is stable. Fields by number (C++), repeated values and map entries in slice order (C++ sorts maps: `sortMap` does it
+before the call), two equal map keys are `DuplicateKey`. A field without presence at its default is not written; a set `optional`
+and a set `oneof` member are, and a map entry writes both key and value. Strings keep their UTF-8, `bytes` are ASCII with
+three-digit octal escapes. Floats are the shortest text that reads back (as in JSON); `inf`, `-inf`, `nan`. `Any` of a type in
+`any_types` whose payload decodes is written expanded (as the whole document too), otherwise as its two fields. **Expanding re-encodes**: a field the listed
+type does not have and cannot keep (no `Unknown` sink) is not in the text, as with both references.
+
+**Unknown fields** are written only with `print_unknown_fields`, by number, as the C++ printer does: a length-delimited field
+that parses as a message is written as one (10 levels at most, and never beyond `max_depth`), else as a string. The reader
+refuses a field number (C++ by default and protobuf-go too); `ignore_unknown` skips it.
+
+**Where this differs from the references:**
+
+| Input or output | reference | here | why |
+|---|---|---|---|
+| `007`, `017` for a float | protobuf-go takes them | `InvalidValue` | the page and the suite: no octal float |
+| `nan` for a double | Go's NaN has the low payload bit set | `std.math.nan` | the same NaN |
+| unknown enum name, `ignore_unknown` | protobuf-go refuses | skipped | as this module's JSON reader |
+| `[pkg.Type]` without `/` inside an `Any` | protobuf-go expands it | `UnknownField` | the page: that is an extension name |
+| an unknown field of an `Any`, discarded | protobuf-go then fails on its value | skipped | a defect there |
+| `\v`, `\f` between tokens | protobuf-go refuses | white space | the page |
+| `nope 1`, `reserved_field 1` | protobuf-go skips them | `InvalidSyntax` | a scalar field has a `:` |
+| `\ud801\udc37` | protobuf-go joins the pair | `InvalidSyntax` | the suite refuses surrogates |
+| `-nan` | C++ takes it | `InvalidValue` | as protobuf-go |
+| a raw byte above 0x7F that is not UTF-8 in a `bytes` literal | C++ takes it | `InvalidUtf8` | as protobuf-go |
+| field numbers on input | C++ on request | refused | as both by default |
+| spaces in the output | protobuf-go: random | fixed, as C++ | stable output |
+| `Any` whose URL cannot stand in brackets | — | written as its two fields | what is written is read |
+
+`text_replay_test.zig` pins the protobuf-go differences over 808 documents (22 of them differ).
+
+**Not supported:** extensions (`[pkg.ext]` is `UnknownField`, or skipped), groups, reading a field by number, comments kept
+through a round trip.
 
 ## Threat model
 
@@ -425,8 +474,8 @@ Four layers, in increasing order of what they can prove.
 - **Fuzz:** `fuzz_test.zig`, deterministic driver `PROTOBUF_FUZZ=<runs>[,<seed>]` (testkit; 300 seeds run in every test run), over random maps/oneofs/`Struct` documents damaged at tags, lengths and duplicated fields: no crash, hang or leak, intact input round-trips byte for byte, every accepted input is a fixed point after one re-encode, no decoded map keeps a duplicate key.
 - **Differential rig:** `tools/README.md` describes the live side-by-side rig (`probe.zig`, `oracle.py`, the `camp*.py` campaigns) against the reference over well-formed and hostile bytes; not wired into `zig build`.
 - **JSON, the official suite:** `conformance_test_runner` of protobuf v36.2 with `--enforce_recommended` against
-  `interop-protobuf --testee` (2026-12-25): 1503 successes, 0 failures, failure list empty; 4146 skipped are proto2 and editions, and the
-  text format suite (909) is skipped whole. No proto3 binary or JSON case is skipped, so the wire codec went through the official
+  `interop-protobuf --testee` (2026-12-25): 1503 successes, 0 failures, failure list empty; 4146 skipped are proto2 and editions. (The text
+  format suite, then skipped whole, has its own entry below.) No proto3 binary or JSON case is skipped, so the wire codec went through the official
   suite here too. 796 of them have JSON on one side; `freeze_suite.py` froze them with
   the answers that passed (`src/testdata/suite_json.zig`), and `json_replay_test.zig` replays them.
 - **JSON against protobuf-go v1.36.12:** `gen_json_goldens.go` froze its verdict and message for 1109 documents, with and without
@@ -437,6 +486,16 @@ Four layers, in increasing order of what they can prove.
   in every test run: a random message comes back from JSON bit for bit, damaged wire bytes and damaged JSON are refused or a fixed
   point. 2026-12-25: 1,000,000 runs clean in 40 s, after a run that stopped at seed 195084 (a `NullValue` other than 0, see
   *JSON mapping*).
+- **Text format, the official suite (2026-12-25):** the same run, `--text_format_failure_list` with the four names below: 423
+  successes, 4 expected failures, 482 skipped (proto2 and editions). All four are
+  `Recommended.Proto3.ProtobufInput.{Group,Repeated}UnknownFields_{Drop,Print}.TextFormatOutput`: their binary input carries a
+  group (wire types 3/4), which this module refuses by decision (`UnsupportedWireType`). The 427 cases with the text format on one
+  side are frozen with their answers (`src/testdata/suite_text.zig`, `text_replay_test.zig`).
+- **Text format against protobuf-go v1.36.12:** `gen_text_goldens.go` froze its verdict and message for 808 documents, with and
+  without `DiscardUnknown`; 22 differ, each in the table of *Text format*.
+- **Text format, own tests:** `text_test.zig` and `text_fuzz_test.zig`, driver `PROTOBUF_TEXT_FUZZ=<runs>[,<seed>]`, 300 seeds in
+  every test run: a random message comes back bit for bit; damaged text and random pieces of the grammar are refused or a fixed
+  point; what is written from an `Unknown` sink of random bytes is read back. 2026-12-25: 400,000 runs clean in 11 s.
 - **ctgrind:** n/a, a data codec.
 - **Mutation, whole module (2026-12-16):** 272 mutants (mutant schemata, one test binary, 5 s per mutant, baseline 0.7 s), 259 killed, 13 equivalent or unobservable, 0 open. First pass 234/266 killed; the 32 survivors asked for 13 new tests (`boundary_test.zig`, plus tests in `wire.zig`, `encode.zig`, `decode.zig`): negative enum as a ten-byte varint, bool read from any non-zero varint, uint32 truncation of a wider varint, a wire-type mismatch on a repeated packable field, the `max_depth` boundary for repeated-message and oneof-message members and on the encode side (hand-derived 14-byte chain), the size-cache threshold at depth 7/8, `copy_strings` for `bytes`, merging a short and a 150-byte occurrence (past the list's growth slack), `skipValue` refusing groups and returning bytes from its start, `CappedAllocator` budget/resize/remap, `encodeAlloc` under allocation failure, and `-0.0` in an implicit-presence float/double field written as the sign bit alone (a defect the run exposed: `isDefault` used `== 0`; fixed, protobuf.dev "Default Field Values"). Expected values come from the encoding spec's examples and arithmetic by hand. Equivalent argument classes: invariant (`atEnd` `>=` vs `==`, `!consumed`, a redundant `packable()`), bit-width (`| wire` in `tagLen`), no-op assignment (`depth > ctx.*`), weaker-recheck (emit-side and cached-pass `depth + 1` after the sizing pass already passed), redundant overwrite (oneof `= null`), cost-only (dedupe of one entry); unobservable: the two `e.pos != size` panics, which need an encoder defect to fire. Functions without a mutant: comptime schema derivation (`infosImpl`, `classify`, `checkElem`, `validateNumber`, `oneofMembers*`, `MapEntry`, `defaultOf`, `Lists`, `unknownFieldName`, `isMapEntry`, `isMessage`, `fieldRecs`; the switch is false in comptime code and their guards are `@compileError`), `keyOrder` (comptime type dispatch), `unknownOf`, `encodeAlloc`'s `comptime builtin.is_test` counter, and the `info.boxed` branches (comptime-selected arms); `conformance.zig` and the test helpers are fixtures.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
@@ -447,7 +506,6 @@ Four layers, in increasing order of what they can prove.
 - **Groups (wire types 3/4), proto2 extensions and `required`:** removed in proto3; groups are recognised and refused (*Decisions*).
 - **Descriptors/reflection.**
 - **Streaming decode:** the API takes a complete buffer. gRPC frames arrive length-prefixed, so the framing layer above this one is the natural place for it.
-- **Text format:** deferred, see *Roadmap*.
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `decode` / `Decoded`, `encodedSize` / `encodeInto` / `encodeAlloc`, `sortMap`, `MapEntry`, `infos`, `wire.Cursor` (`take`, `varint`, `tag`, `skipValue`, `fixed32`, `fixed64`), `wire.Emitter` and the `wkt` types. The decoder bounds every length against the bytes present before slicing, rejects a non-minimal tag and a 10th varint byte above 1, caps nesting (`Options.max_depth`, a `u8`), caps arena growth (`Options.max_arena_bytes`, so peer-driven allocation, `MergeBuf` amplification included, is bounded) and sorts map entries in O(n log n); the encoder's `@panic(size_mismatch_message)` guards an internal sizing/emit disagreement, not caller data. One MED: `wkt.Timestamp.fromUnixNanos` and `Duration.fromNanos` (`src/wkt.zig:44-45`, `80-81`) did `@intCast(@divFloor(ns, std.time.ns_per_s))` of a caller `i128` into the `i64` seconds field; a count beyond about 9.2e27 ns trapped in Debug / ReleaseSafe and was undefined in ReleaseFast. They now saturate `seconds` at the `i64` range (the result then fails `isValid`). Test `wkt.test.sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping`: pre-fix `integer does not fit in destination type` (crash), post-fix green.
 
@@ -463,9 +521,7 @@ Nothing open.
 
 ## Roadmap
 
-- **Text format** (`TextFormat`, "textproto"): configuration files and debugging output of the reference. Its own grammar and
-  its own part of the conformance suite (909 cases); the names it needs (`pb_enum_names`, `AnyType`) are there. No consumer
-  asks for it.
+Nothing open.
 
 ## Anchoring
 

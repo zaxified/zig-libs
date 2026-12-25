@@ -4,6 +4,7 @@
 //! types, dictionary deltas and replacements, hostile and truncated input, allocation failure.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const df = @import("dataframe");
 const schema = @import("schema.zig");
 const ipc = @import("ipc.zig");
@@ -332,8 +333,13 @@ test "reader: every truncation and byte flip of a multi-batch stream is an error
         while (r.next() catch null) |_| {}
     }
     var i: usize = 0;
+    // Every third octet. The long form damages it in all three ways, else
+    // in one of them in turn.
+    const values = [_]u8{ 0x00, 0xff, 0x80 };
+    const long = testkit.longForm("ARROW_FUZZ");
     while (i < bytes.len) : (i += 3) {
-        for ([_]u8{ 0x00, 0xff, 0x80 }) |x| {
+        for (values, 0..) |x, v| {
+            if (!long and v != (i / 3) % values.len) continue;
             const keep = copy[i];
             copy[i] = x;
             defer copy[i] = keep;

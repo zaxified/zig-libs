@@ -81,9 +81,19 @@ the server refuses as unsupported, and does not announce. The example has one
 of six functions.
 
 **`DirectoryFs`** shows the client the directory as `/`. A link that stays
-inside works; one that is absolute or climbs out is `PermissionDenied`, and the
-client cannot make one. Only regular files are opened. Setuid, setgid and
-sticky bits and changes of the owner are off unless you allow them. On Windows
+inside works; one that is absolute or climbs out is `PermissionDenied`.
+`symlink`, `rename`, `posix-rename` and `hardlink` make no link that leads out
+and move none to where it would. **A directory that is moved is not looked
+into**: links inside it that were good can lead out afterwards. This server
+still refuses them, but another program on the host that follows links does
+not. Where there is such a program (a web server, a backup that follows links),
+set `.allow_symlinks = false`: the client then makes no link, neither with
+`symlink` nor as a hard link to one. Links that are there already stay and can
+still be moved with their directory, so it helps only where the tree starts
+without them. Only regular files are opened. Setuid, setgid and
+sticky bits and changes of the owner are off unless you allow them. The mode and owner of the served
+directory itself cannot be changed, and `readlink` of an absolute link is
+`PermissionDenied`, so no path of the host is told. On Windows
 and WASI `init` returns `UnsupportedPlatform`. It does not replace a user of
 its own for the process, and it does not limit how much a client may store:
 quotas are the file system's.
@@ -101,6 +111,11 @@ be used at once). `confirmed` is right after any error too: go on at `offset +
 confirmed`. Behind that point a broken upload may have left octets and holes,
 because requests go out without waiting for each other: resume, or cut the file
 with `setstat(.{ .size = … })`.
+
+**Listings.** `readDir` gives up with `UnexpectedAnswer` after three packets in
+a row that hold nothing but `.` and `..`. After `ReadFailed` or `OutOfMemory`
+from `readDir` that listing is broken and says so again on every call: the
+server does not send the lost names twice. Open the directory anew.
 
 **Waiting.** The client has no clock. A server that never answers is a read
 timeout of your reader (`error.ReadFailed`), or a wait without end if it has

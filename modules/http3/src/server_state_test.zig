@@ -4,6 +4,7 @@
 //! Handlers run when the test says, or on threads where they have to wait.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const testing = std.testing;
 const http = @import("http");
 const server = @import("server.zig");
@@ -649,7 +650,13 @@ const Cut = struct {
 
 test "a head cut in two by a window the server keeps shut does not run out of time" {
     var in_part: u32 = 0;
-    for ([_]u32{ 0, 16 << 10 }) |share| for (0..120) |more| {
+    // Window sizes over the head's length. Only the first few leave the head
+    // cut (`in_part` below); a Debug run takes those and every sixteenth of
+    // the others, optimized builds or `HTTP3_FUZZ` all of them.
+    const long = testkit.longForm("HTTP3_FUZZ");
+    for ([_]u32{ 0, 16 << 10 }) |share| for (0..120) |i| {
+        const more: u32 = @intCast(i);
+        if (!long and more >= 8 and more % 16 != 0) continue;
         var x: Cut = undefined;
         try x.init(@intCast(2048 + more), share, 60 * second);
         defer x.deinit();

@@ -6,10 +6,10 @@
 //! message a little-endian 32-bit length and a `ConformanceRequest` or
 //! `ConformanceResponse`. Both are read and written by the codec under test.
 //!
-//! It answers for `TestAllTypesProto3` in the binary and the JSON format and
-//! says "skipped" to the rest (proto2, editions, text format, JSPB).
-//! `--record FILE` appends every exchange about JSON to a file, which
-//! `freeze_suite.py` turns into `src/testdata/suite_json.zig`. How to build and
+//! It answers for `TestAllTypesProto3` in the binary, JSON and text format and
+//! says "skipped" to the rest (proto2, editions, JSPB). `--record FILE` writes
+//! every exchange to a file, which `freeze_suite.py` turns into
+//! `src/testdata/suite_json.zig` and `suite_text.zig`. How to build and
 //! run the suite: README.md in this directory.
 
 const std = @import("std");
@@ -58,6 +58,7 @@ const Response = struct {
         json: []const u8,
         skipped: []const u8,
         serialize_error: []const u8,
+        text: []const u8,
         pub const pb_fields = .{
             .parse_error = Field{ .number = 1, .kind = .string },
             .runtime_error = Field{ .number = 2, .kind = .string },
@@ -65,6 +66,7 @@ const Response = struct {
             .json = Field{ .number = 4, .kind = .string },
             .skipped = Field{ .number = 5, .kind = .string },
             .serialize_error = Field{ .number = 6, .kind = .string },
+            .text = Field{ .number = 8, .kind = .string },
         };
     };
 };
@@ -110,15 +112,21 @@ fn answer(a: std.mem.Allocator, request: Request) !Response.Result {
     const input: suite.Input = switch (request.payload orelse return .{ .runtime_error = "no payload" }) {
         .protobuf => |bytes| .{ .wire = bytes },
         .json => |text| .{ .json = text },
-        .jspb, .text => return .{ .skipped = "format" },
+        .text => |doc| .{ .text = doc },
+        .jspb => return .{ .skipped = "format" },
     };
     const output: suite.Output = switch (request.requested_output_format) {
         .protobuf => .wire,
         .json => .json,
+        .text => if (request.print_unknown_fields) .text_unknown else .text,
         else => return .{ .skipped = "format" },
     };
     return switch (suite.answer(a, input, request.test_category == .json_ignore_unknown, output)) {
-        .ok => |bytes| if (output == .wire) .{ .protobuf = bytes } else .{ .json = bytes },
+        .ok => |bytes| switch (output) {
+            .wire => .{ .protobuf = bytes },
+            .json => .{ .json = bytes },
+            .text, .text_unknown => .{ .text = bytes },
+        },
         .parse_error => |err| .{ .parse_error = @errorName(err) },
         .serialize_error => |err| .{ .serialize_error = @errorName(err) },
     };

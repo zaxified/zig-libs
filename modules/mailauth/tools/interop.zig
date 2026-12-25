@@ -118,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
             var b: mailauth.authres.Builder = try .init(gpa, "mx.example.com");
             defer b.deinit();
             try b.add(.{ .method = "spf", .result = "pass", .properties = &.{.{ .type = "smtp", .name = "mailfrom", .value = "example.com" }} });
-            try b.addArc(&before);
+            try b.addArc(&before, null);
             var field = try b.finish();
             defer field.deinit();
             const set = if (ours) blk: {

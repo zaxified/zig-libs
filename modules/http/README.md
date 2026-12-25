@@ -510,7 +510,9 @@ the read fails and the answer is 413, and a `content-length` mismatch resets
 the stream with PROTOCOL_ERROR as soon as it shows, which fails the read. A stream that is reset, or a connection
 that ends, fails the read too, behind the octets that had arrived: a cut body never looks whole. `req.trailer()` /
 `iterateTrailers()` are the same surface as everywhere else — the trailer
-HEADERS frame is materialized into it once the body ends.
+HEADERS frame is materialized into it once the body ends. Whether a body follows
+and how long it is, `req.head.bodyLength()` says over every version (`.unknown`:
+no length was declared); `req.head.chunked` is about HTTP/1.1 alone.
 
 - **Receive-side flow control differs by surface, on purpose.** A *buffered*
   body's WINDOW_UPDATE goes back on **arrival**: nothing can consume an
@@ -523,6 +525,29 @@ HEADERS frame is materialized into it once the body ends.
   occupying us, so unread octets can never exceed the advertised window
   however slowly the handler reads. Either policy applied to the other
   surface is a bug.
+- **The window all requests of a connection share is given back on arrival**,
+  whatever the surface, so requests that wait for a handler never keep out
+  the bodies of the running ones, however few handlers there are.
+- **What one HTTP/2 connection can make the server hold** of request bodies:
+
+  | Bodies | Bound | At the defaults |
+  |---|---|---|
+  | collected (the default) | `max_body_bytes`, for all requests of the connection together | 1 MiB |
+  | streamed (`h2_stream_request`), and tunnels | `h2_limits.max_concurrent_streams` × 65 535 octets | 100 × 65 535 = 6.5 MB |
+
+  The buffers grow by halves, so up to half as much again is allocated. The
+  second line is reached by a client that starts 100 uploads to streaming
+  routes at once and handlers that do not read them; it was 64 KiB until
+  2026-12-25. **To lower it** where many connections share little memory,
+  lower `max_concurrent_streams` (32 make 2 MB), or set
+  `h2_limits.max_unread`, one number for all streamed bodies of a connection
+  that are not read yet. With `max_unread` below 65 535 octets for each
+  request a client has open at once, uploads that wait for a handler can stop
+  the running ones again, until `h2_limits.unread_timeout` (60 s) resets one.
+  A client that fills all of it and then says nothing loses the connection
+  after `read_timeout_ms` (10 s). One that keeps sending a little does not,
+  only after `max_h2c_connection_ms` (4 h): count on the bound above for every
+  connection you admit.
 - **Credit is coalesced either way** (like nghttp2, h2o and Go's
   `x/net/http2`): returned credit goes out as one WINDOW_UPDATE per window
   once it reaches half the window or at least what the peer may still send,
@@ -542,8 +567,8 @@ HEADERS frame is materialized into it once the body ends.
 - **A handler that never reads the body cannot wedge the connection.** It
   gets no stream-level credit (it is not invited to send more), and when the
   response is done the stream is retired with RST_STREAM(NO_ERROR) — RFC
-  9113 §8.1's "complete response before the request finished" — while the
-  discarded octets' connection-window credit is handed back (§6.9.1).
+  9113 §8.1's "complete response before the request finished". The
+  connection's window has had its octets back on arrival.
 
 ## Server behavior notes
 

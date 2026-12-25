@@ -297,14 +297,17 @@ try srv.listen();
 guarantee it. It forces `enable_h2c` on, because gRPC is HTTP/2 only. Over TLS, terminate it
 yourself and call `http.h2_server.serveStream` with `Router.h2ServerOptions` instead.
 
-Two limits to set yourself:
+What bounds a call, and what runs beside what:
 
-- **`max_body_bytes`** of `http.Server.Options` (1 MiB by default) counts all messages of a request stream together:
-  a longer one ends with INTERNAL, "RequestFailed". Pass null, or a number that fits, when clients stream;
-  `max_recv_message_size` still bounds each message.
-- **Handlers.** Without `Router.pool` a connection's calls run one after another. Give a connection at least as many
-  handlers (`grpc.HandlerPool.Options.per_connection`, `global_cap`) as a client has calls open at once: with fewer,
-  concurrent calls with bodies can stand still until their deadline (SPEC.md, *Known defect*).
+- **Octets.** `max_recv_message_size` (4 MiB) bounds each message. `httpOptions` and `h2ServerOptions` switch
+  `max_body_bytes` of the HTTP server off, whatever the options they get say: it counts all messages of a request stream
+  together, and its default of 1 MiB would end a client that streams. For a limit on a whole request stream, or when
+  another handler takes some of the requests, set `max_body_bytes` in the options they return.
+- **Memory of a connection.** Messages that no handler has read yet stay within the windows of the calls: at most
+  `h2_limits.max_concurrent_streams` × 65 535 octets, 6.5 MB at the default of 100 (README of `http`, "What one HTTP/2
+  connection can make the server hold").
+- **Handlers.** Without `Router.pool` a connection's calls run one after another; with a `grpc.HandlerPool`,
+  `per_connection` of them at once. Calls beyond that wait and hold up nobody.
 
 **Registration is a data table, not comptime reflection.** `Service(MyImpl)` scanning a struct's
 decls was rejected because the *call shape* cannot be read off a Zig signature without guessing:

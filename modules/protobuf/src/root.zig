@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! protobuf — Protocol Buffers (proto3): the **wire format** and the canonical
-//! **JSON mapping**, encode and decode, with the schema derived at comptime
+//! protobuf — Protocol Buffers (proto3): the **wire format**, the canonical
+//! **JSON mapping** and the **text format**, encode and decode, with the schema derived at comptime
 //! from ordinary Zig structs.
 //!
 //! There is no `.proto` compiler and no generated code here: a message is a
@@ -36,16 +36,17 @@
 //! it can size an allocation or bound a loop, and embedded-message nesting
 //! is capped (`DecodeOptions.max_depth`). See SPEC.md for the threat model
 //! and for what is deliberately not implemented (groups, proto2 extensions,
-//! the text format, `.proto` code generation). `oneof` (a Zig tagged union),
+//! `.proto` code generation). `oneof` (a Zig tagged union),
 //! `map<K, V>` (`MapEntry`) and the well-known types (`wkt`) are supported.
-//! `json` reads and writes the same messages as ProtoJSON.
+//! `json` reads and writes the same messages as ProtoJSON, `text` in the text
+//! format.
 
 const std = @import("std");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Protocol Buffers (proto3) codec: wire format and canonical JSON mapping — schema derived at comptime from Zig structs (oneof, map, well-known types incl. Any/Struct), no `.proto` compiler; untrusted-input hardened.",
+    .doc = "Protocol Buffers (proto3) codec: wire format, canonical JSON mapping and text format — schema derived at comptime from Zig structs (oneof, map, well-known types incl. Any/Struct), no `.proto` compiler; untrusted-input hardened.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -123,6 +124,12 @@ pub const decode = decode_mod.decode;
 /// `json.encodeAlloc`, `json.decode`.
 pub const json = @import("json.zig");
 
+// ── text format ─────────────────────────────────────────────────────────────
+
+/// The text format ("textproto") of the same messages: `text.encode`,
+/// `text.encodeAlloc`, `text.decode`.
+pub const text = @import("text_format.zig");
+
 // ── conformance corpus (not part of the codec API) ──────────────────────────
 
 /// The message fixtures and case tables the interop program and the module's
@@ -153,6 +160,10 @@ test {
     _ = @import("json_test.zig");
     _ = @import("json_fuzz_test.zig");
     _ = @import("json_replay_test.zig");
+    _ = @import("text_format.zig");
+    _ = @import("text_test.zig");
+    _ = @import("text_fuzz_test.zig");
+    _ = @import("text_replay_test.zig");
 }
 
 test "readme example round trips" {

@@ -226,9 +226,12 @@ test "records that do not count" {
     // other TXT records do not disturb
     const mixed = [_][2][]const u8{ .{ "_dmarc.example.com", "v=spf1 -all" }, .{ "_dmarc.example.com", "v=DMARC1;p=reject" } };
     try expect(.{ .txt = &mixed, .author = "example.com", .status = .fail, .reason = .not_aligned, .at = "example.com", .policy = .reject, .disposition = .reject });
-    // §4.10.1: no usable p, with and without a place for reports
-    for ([_][]const u8{ "v=DMARC1", "v=DMARC1; p=whatever", "v=DMARC1; p=reject; sp=x", "v=DMARC1; p=reject; np=", "v=DMARC1; rua=mailto:x", "v=DMARC1; rua=:x, , 1a:b" }) |text|
+    // §4.10.1: a p, sp or np that is there and wrong, and no place for reports
+    for ([_][]const u8{ "v=DMARC1; p=whatever", "v=DMARC1; p=", "v=DMARC1; p=\x01", "v=DMARC1; p=reject; sp=x", "v=DMARC1; p=reject; sp=\x01", "v=DMARC1; p=reject; np=", "v=DMARC1; p=bad; rua=mailto:x", "v=DMARC1; p=bad; rua=:x, , 1a:b" }) |text|
         try expect(.{ .txt = &.{.{ "_dmarc.example.com", text }}, .author = "example.com", .signer = "example.com", .status = .permerror, .reason = .invalid_policy, .at = "example.com" });
+    // §4.7: an absent p is none, so sp still counts
+    try expect(.{ .txt = &.{.{ "_dmarc.example.com", "v=DMARC1" }}, .author = "example.com", .status = .fail, .reason = .not_aligned, .at = "example.com" });
+    try expect(.{ .txt = &.{.{ "_dmarc.example.com", "v=DMARC1; sp=reject" }}, .author = "sub.example.com", .status = .fail, .reason = .not_aligned, .at = "example.com", .policy = .reject, .disposition = .reject });
     for ([_][]const u8{ "v=DMARC1; rua=mailto:d@example.com!10m", "v=DMARC1; p=reject; sp=x; rua=bad, https://r.example/" }) |text| {
         try expect(.{ .txt = &.{.{ "_dmarc.example.com", text }}, .author = "example.com", .status = .fail, .reason = .not_aligned, .at = "example.com" });
         try expect(.{ .txt = &.{.{ "_dmarc.example.com", text }}, .author = "example.com", .signer = "example.com", .status = .pass, .reason = .aligned, .at = "example.com" });
@@ -244,6 +247,16 @@ test "DNS failures" {
     try expect(.{ .txt = &above, .author = "example.com", .signer = "example.com", .status = .pass, .reason = .aligned, .at = "example.com", .policy = .reject });
     try expect(.{ .txt = &above, .author = "example.com", .signer = "a.example.com", .status = .temperror, .reason = .dns_failure, .at = "example.com", .policy = .reject });
     try expect(.{ .txt = &above, .author = "example.com", .signer = "other.test", .status = .fail, .reason = .not_aligned, .at = "example.com", .policy = .reject, .disposition = .reject });
+}
+
+test "a question that failed is not asked again" {
+    var z: Zone = .{ .txt = &.{ .{ "_dmarc.example.com", "v=DMARC1;p=reject" }, .{ "_dmarc.com", "!" } } };
+    defer z.deinit();
+    var results: [100]dkim.Result = @splat(signed("a.example.com"));
+    var r = try z.check(.{ .author_domain = "example.com", .dkim = &results });
+    defer r.deinit();
+    try testing.expectEqual(dmarc.Status.temperror, r.status);
+    try testing.expectEqual(@as(usize, 2), z.questions);
 }
 
 test "the number of questions is bounded" {
@@ -303,4 +316,6 @@ test "record grammar" {
     try testing.expectEqualStrings("mailto:a@b.example", r.failure_reports);
     try testing.expectEqualStrings("", r.aggregate_reports);
     try testing.expect(dmarc.Record.parse("v\t=\tDMARC1").?.policy == null);
+    try testing.expect(!dmarc.Record.parse("v=DMARC1").?.invalid_policy);
+    try testing.expect(dmarc.Record.parse("v=DMARC1; p=x").?.invalid_policy);
 }

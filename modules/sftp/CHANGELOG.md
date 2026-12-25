@@ -5,6 +5,25 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Behavioural:** after `ReadFailed` or `OutOfMemory` from
+  `Client.readDir` that listing returns the same error again (new field
+  `Dir.broken`); before, it went on without the names of the lost batch.
+- **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
+  to set permissions or owner of the served directory itself, and `readlink` of
+  a link with an absolute text.
+- **2026-12-25** — **Behavioural:** `Client.readDir` returns `UnexpectedAnswer`
+  for a third NAME packet in a row with nothing but `.` and `..`; before, a
+  server could hold it, `walk` and `removeAll` for ever.
+- **2026-12-25** — **Behavioural:** `DirectoryFs` refuses (`PermissionDenied`)
+  `rename`, `posix-rename` and `hardlink` of a link whose text would lead out
+  of the served directory at its new place. A client could make such a link
+  from a good one. Links inside a moved directory are not checked (README).
+- **2026-12-25** — `DirectoryFs.Options.allow_symlinks`, default on; off, the
+  client makes no link.
+- **2026-12-25** — Fix: `DirectoryFs` with `change_owner` no longer ends the
+  process when a SETSTAT or LSETSTAT carries an owner (`Dir.setFileOwner` of
+  std 0.17.1 panics; the module calls `fchownat` itself). Outside Linux it
+  needs libc, else `UnsupportedOperation`.
 - **2026-12-25** — `users-groups-by-id@openssh.com`: `Client.usersGroupsById`,
   `FileSystem.VTable.userName` and `groupName` for the server, `NameList` and
   `wire.IdList`. **Breaking** for an exhaustive `switch` over `Extension` or
