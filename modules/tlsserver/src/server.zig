@@ -1063,6 +1063,13 @@ const PskTaken = struct {
     }
 };
 
+/// The `notAfter` of a certificate `x509.safe` has vetted, seconds since the
+/// epoch; 0 (long past) when it cannot be read.
+fn notAfterSeconds(der: []const u8) i64 {
+    const v = x509.chain.certValidity(der) catch return 0;
+    return std.math.cast(i64, v.not_after) orelse std.math.maxInt(i64);
+}
+
 /// What this server appends to the `SessionState` in a ticket. The suite is
 /// last, so it is read from the same place whichever hash length the prefix
 /// was parsed with: a ticket of the other hash never matches the suite.
@@ -1079,6 +1086,10 @@ const TicketFields = struct {
     /// When the client proved that certificate (the full handshake's time,
     /// carried across resumptions), ms since the epoch.
     peer_auth_ms: i64 = 0,
+    /// The leaf's `notAfter`, seconds since the epoch: past it the ticket is
+    /// not resumed. `maxInt` for a raw public key, 0 for a leaf whose
+    /// validity could not be read.
+    peer_not_after: i64 = 0,
     /// The `max_early_data_size` the ticket was issued with (0: none).
     max_early_data: u32 = 0,
     suite: u16,
@@ -1092,9 +1103,16 @@ const TicketFields = struct {
     const format_raw: u8 = 4;
     const format_quic: u8 = 5;
     const format_quic_raw: u8 = 6;
+    /// The two with `peer_not_after`, written for an X.509 leaf only. A
+    /// leaf in format 3 or 5 (from before the field) is not parsed: its
+    /// ticket resumes nothing.
+    const format_leaf: u8 = 7;
+    const format_quic_leaf: u8 = 8;
     /// The longest run before the leaf, and the run after it.
     const head_max = 1 + 1 + 255 + 1 + 255 + 1 + 255 + 2;
-    const tail_len = 2 + 8 + 4 + 2;
+    const short_tail_len = 2 + 8 + 4 + 2;
+    /// With `peer_not_after`, the longest run after the leaf.
+    const tail_len = short_tail_len + 8;
 
     /// Writes the fields around a leaf that is already at `buf[leaf_at..]`
     /// (`f.peer`, if any, is that very slice): the run before it ends at
@@ -1111,7 +1129,10 @@ const TicketFields = struct {
         const start = leaf_at - (1 + 1 + sni.len + 1 + alpn.len + app_field + 2);
         var n = start;
         const raw = f.peer_raw and f.peer != null;
-        buf[n] = if (f.quic) (if (raw) format_quic_raw else format_quic) else if (raw) format_raw else format;
+        const leaf = f.peer != null and !raw;
+        buf[n] = if (leaf)
+            (if (f.quic) format_quic_leaf else format_leaf)
+        else if (f.quic) (if (raw) format_quic_raw else format_quic) else if (raw) format_raw else format;
         n += 1;
         for ([_][]const u8{ sni, alpn, app }, 0..) |b, i| {
             if (i == 2 and !f.quic) break;
@@ -1123,16 +1144,22 @@ const TicketFields = struct {
         n += 2 + p.len;
         std.mem.writeInt(u16, buf[n..][0..2], f.peer_scheme, .big);
         std.mem.writeInt(i64, buf[n + 2 ..][0..8], f.peer_auth_ms, .big);
-        std.mem.writeInt(u32, buf[n + 10 ..][0..4], f.max_early_data, .big);
-        std.mem.writeInt(u16, buf[n + 14 ..][0..2], f.suite, .big);
-        return buf[start .. n + tail_len];
+        var at = n + 10;
+        if (leaf) {
+            std.mem.writeInt(i64, buf[at..][0..8], f.peer_not_after, .big);
+            at += 8;
+        }
+        std.mem.writeInt(u32, buf[at..][0..4], f.max_early_data, .big);
+        std.mem.writeInt(u16, buf[at + 4 ..][0..2], f.suite, .big);
+        return buf[start .. at + 6];
     }
 
     /// Null for anything this server did not write (another format), or
     /// with a leaf over `max_peer` octets.
     fn parse(tail: []const u8, max_peer: usize) ?TicketFields {
-        if (tail.len < 7 or tail[0] < format or tail[0] > format_quic_raw) return null;
-        const quic = tail[0] >= format_quic;
+        if (tail.len < 7 or tail[0] < format or tail[0] > format_quic_leaf) return null;
+        const leaf = tail[0] >= format_leaf;
+        const quic = tail[0] == format_quic or tail[0] == format_quic_raw or tail[0] == format_quic_leaf;
         const raw = tail[0] == format_raw or tail[0] == format_quic_raw;
         var at: usize = 1;
         var v: [3]?[]const u8 = @splat(null);
@@ -1149,8 +1176,10 @@ const TicketFields = struct {
         if (tail.len - at < n or n > max_peer) return null;
         const peer: ?[]const u8 = if (n == 0) null else tail[at..][0..n];
         at += n;
-        if (tail.len - at != tail_len) return null;
+        if (tail.len - at != @as(usize, if (leaf) tail_len else short_tail_len)) return null;
         if (raw and peer == null) return null;
+        // A leaf has its notAfter, and only a leaf has one.
+        if ((peer != null and !raw) != leaf) return null;
         return .{
             .sni = v[0],
             .alpn = v[1],
@@ -1160,8 +1189,9 @@ const TicketFields = struct {
             .peer_raw = raw,
             .peer_scheme = std.mem.readInt(u16, tail[at..][0..2], .big),
             .peer_auth_ms = std.mem.readInt(i64, tail[at + 2 ..][0..8], .big),
-            .max_early_data = std.mem.readInt(u32, tail[at + 10 ..][0..4], .big),
-            .suite = std.mem.readInt(u16, tail[at + 14 ..][0..2], .big),
+            .peer_not_after = if (leaf) std.mem.readInt(i64, tail[at + 10 ..][0..8], .big) else if (raw) std.math.maxInt(i64) else 0,
+            .max_early_data = std.mem.readInt(u32, tail[tail.len - 6 ..][0..4], .big),
+            .suite = std.mem.readInt(u16, tail[tail.len - 2 ..][0..2], .big),
         };
     }
 };
@@ -1172,7 +1202,7 @@ const TicketFields = struct {
 /// carries). A client certificate is good for the lifetime from the full
 /// handshake that proved it, however many resumptions re-issued it
 /// (stricter than rustls, whose re-issued tickets keep a certificate alive
-/// indefinitely — past its expiry or revocation).
+/// indefinitely — past revocation), and never past its `notAfter`.
 const Resumable = struct {
     suite: u16,
     sni: ?[]const u8,
@@ -1196,6 +1226,7 @@ const Resumable = struct {
     peer: ?[]const u8 = null,
     peer_scheme: u16 = 0,
     peer_auth_ms: i64 = 0,
+    peer_not_after: i64 = 0,
     /// Out: that ticket's ALPN protocol, a slice of the scratch too, and
     /// its `max_early_data_size`.
     alpn: ?[]const u8 = null,
@@ -1208,9 +1239,12 @@ const Resumable = struct {
         if (f.peer != null and f.peer_raw != w.peer_raw) return false;
         if (f.quic != w.quic) return false;
         if (f.peer != null and (f.peer_auth_ms > w.now_ms or w.now_ms -| f.peer_auth_ms > w.lifetime_ms)) return false;
+        // As `x509.verifyChain` reads it: valid through `notAfter` itself.
+        if (f.peer != null and @divFloor(w.now_ms, 1000) > f.peer_not_after) return false;
         w.peer = f.peer;
         w.peer_scheme = f.peer_scheme;
         w.peer_auth_ms = f.peer_auth_ms;
+        w.peer_not_after = f.peer_not_after;
         w.alpn = f.alpn;
         w.app = f.app;
         w.max_early_data = f.max_early_data;
@@ -1544,6 +1578,9 @@ pub const Server = struct {
     peer_scheme: u16 = 0,
     /// When the client proved the leaf (`TicketFields.peer_auth_ms`).
     peer_auth_ms: i64 = 0,
+    /// The leaf's `notAfter` (`TicketFields.peer_not_after`), only for the
+    /// tickets this connection issues.
+    peer_not_after: i64 = 0,
     /// RFC 7250 at the last ClientHello: the `server_certificate_type` and
     /// `client_certificate_type` chosen (null: the client sent none).
     server_cert_type: ?u8 = null,
@@ -2969,6 +3006,7 @@ pub const Server = struct {
             self.peer_len = 0;
             self.peer_scheme = 0;
             self.peer_auth_ms = 0;
+            self.peer_not_after = 0;
         }
         self.peer_authenticated = self.peer_len != 0;
 
@@ -3228,6 +3266,7 @@ pub const Server = struct {
             self.peer_raw = want.peer_raw;
             self.peer_scheme = want.peer_scheme;
             self.peer_auth_ms = want.peer_auth_ms;
+            self.peer_not_after = want.peer_not_after;
         }
         return true;
     }
@@ -3705,6 +3744,7 @@ pub const Server = struct {
             @memcpy(self.peer_buf[ticket_head_len..][0..chain[0].len], chain[0]);
             self.peer_len = @intCast(chain[0].len);
             self.peer_raw = true;
+            self.peer_not_after = std.math.maxInt(i64); // a key does not expire
             self.appendTranscript(m);
             self.state = .client_certificate_verify;
             return;
@@ -3714,6 +3754,10 @@ pub const Server = struct {
         // keyUsage check copies it to its place in the peer buffer.
         _ = try clientauth.leafPublicKey(chain[0]);
         try clientauth.checkLeafKeyUsage(chain[0], self.peer_buf[ticket_head_len..]);
+        // Read from the vetted copy that check left there. An unreadable
+        // one is no reason to refuse what the verifier takes, only to
+        // issue tickets that resume nothing.
+        self.peer_not_after = notAfterSeconds(self.peer_buf[ticket_head_len..][0..chain[0].len]);
         const now_s = @divFloor(ca.clock.now_ms(ca.clock.ctx), 1000);
         try ca.verifier.verify(ca.verifier.ctx, chain[0..n], now_s);
         self.peer_len = @intCast(chain[0].len);
@@ -3837,6 +3881,7 @@ pub const Server = struct {
             .peer_raw = self.peerRawPublicKey(),
             .peer_scheme = self.peerSignatureScheme() orelse 0,
             .peer_auth_ms = self.peer_auth_ms,
+            .peer_not_after = self.peer_not_after,
             .max_early_data = if (early_ext != 0) self.config.early_data.?.max_size else 0,
             .suite = @backingInt(self.suite),
             .quic = self.config.quic != null,
@@ -5958,7 +6003,7 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         // QUIC (formats 5, 6): with the stack's resumption data, empty or not.
         .{ .sni = "x", .alpn = "h3", .peer = null, .quic = true, .app = "TP", .suite = 0x1301 },
         .{ .sni = null, .alpn = "h3", .peer = "SPKI", .peer_raw = true, .quic = true, .suite = 0x1302 },
-        .{ .sni = &long_sni, .alpn = &long_alpn, .peer = &long_peer, .peer_scheme = 0x0403, .peer_auth_ms = -2, .max_early_data = 0xfedc_ba98, .suite = 0x1303 },
+        .{ .sni = &long_sni, .alpn = &long_alpn, .peer = &long_peer, .peer_scheme = 0x0403, .peer_auth_ms = -2, .peer_not_after = -3, .max_early_data = 0xfedc_ba98, .suite = 0x1303 },
     }) |f| {
         const w = testTicketFields(&buf, f);
         const n = w.len;
@@ -5970,6 +6015,8 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
         // An empty field reads back as none.
         try testing.expect(Server.optEql(if (f.quic and (f.app orelse @as([]const u8, "")).len != 0) f.app else null, back.app));
         try testing.expectEqual(f.peer_auth_ms, back.peer_auth_ms);
+        const want_not_after: i64 = if (f.peer == null) 0 else if (f.peer_raw) std.math.maxInt(i64) else f.peer_not_after;
+        try testing.expectEqual(want_not_after, back.peer_not_after);
         try testing.expectEqual(f.max_early_data, back.max_early_data);
         // Every truncation, an extra octet and another format are refused.
         for (0..n) |cut| try testing.expect(TicketFields.parse(w[0..cut], cap) == null);
@@ -6036,7 +6083,7 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
     }
     // The certificate is good for the lifetime from its proof, whatever
     // the ticket's own age (a re-issued ticket is young).
-    const t4 = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .peer_auth_ms = 5_000, .suite = 0x1301 });
+    const t4 = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .peer_auth_ms = 5_000, .peer_not_after = 100, .suite = 0x1301 });
     need.now_ms = 6_000;
     try testing.expect(need.accepts(t4, 0));
     try testing.expectEqual(@as(i64, 5_000), need.peer_auth_ms);
@@ -6044,6 +6091,22 @@ test "ticket fields: round trip, and what a ClientHello may resume" {
     try testing.expect(!need.accepts(t4, 0));
     need.now_ms = 4_999; // proved in the future
     try testing.expect(!need.accepts(t4, 0));
+    // Nor past the leaf's notAfter (seconds, the last one included).
+    const t5 = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .peer_auth_ms = 5_000, .peer_not_after = 5, .suite = 0x1301 });
+    need.now_ms = 5_999;
+    try testing.expect(need.accepts(t5, 0));
+    try testing.expectEqual(@as(i64, 5), need.peer_not_after);
+    need.now_ms = 6_000;
+    try testing.expect(!need.accepts(t5, 0));
+    // A leaf in the format from before the field (3, the suite four octets
+    // after `peer_auth_ms`) resumes nothing; without a leaf it still does.
+    var old: [128]u8 = undefined;
+    const new = testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .suite = 0x1301 });
+    const cut = new.len - TicketFields.tail_len + 10; // where notAfter starts
+    @memcpy(old[0..cut], new[0..cut]);
+    @memcpy(old[cut..][0 .. new.len - cut - 8], new[cut + 8 ..]);
+    old[0] = TicketFields.format;
+    try testing.expect(TicketFields.parse(old[0 .. new.len - 8], 8192) == null);
     // Without client authentication (no cap) a ticket with a leaf is not resumed.
     var anon: Resumable = .{ .suite = 0x1301, .sni = null, .lifetime_ms = 1000 };
     try testing.expect(!anon.accepts(testTicketFields(&buf, .{ .sni = null, .alpn = null, .peer = "LEAF", .suite = 0x1301 }), 0));
