@@ -389,7 +389,7 @@ fn byQueue(_: ?*anyopaque, _: std.mem.Allocator, sub: *const mcp.events.Subscrib
   asks the application what is new since a cursor, and the cursor is the upstream's own.
 - **Somebody calls `tick`.** This module has no thread and no timer. `Events.tick(sink)` sends heartbeats, runs the
   checks, repeats `authorize`, goes on with a stream that was behind and ends leases; it returns when it wants to be
-  called again. Over HTTP `mcp-http`'s `Transport.runEvents` is that loop. Without it nothing grows, but a stream
+  called again: at once when there is more than one call should do under the lock. Over HTTP `mcp-http`'s `Transport.runEvents` is that loop. Without it nothing grows, but a stream
   gets no heartbeat (clients take it for dead) and a checked type sends nothing.
 - **Hooks run under the server's lock:** `select` for every event times every open stream of the type, `authorize` on
   every poll, every new stream and each minute per stream. Answer from memory. The repeat for an open stream has no

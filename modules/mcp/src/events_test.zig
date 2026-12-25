@@ -644,30 +644,218 @@ test "a checked stream: replay page by page, the transport full in the middle of
     try testing.expectEqual(0, r.events.subscriptionCount());
 }
 
+/// An upstream with `n` events, whose cursor is a number of them, a multiple of
+/// `step`. Counts what it is asked for.
+const Log = struct {
+    n: usize,
+    size: usize = 10,
+    step: usize = 1,
+    /// Every such event breaks the rules (it is an array).
+    bad_every: usize = std.math.maxInt(usize),
+    checks: usize = 0,
+    handed: usize = 0,
+    octets: usize = 0,
+
+    fn check(ctx: ?*anyopaque, c: *ev.Check) bool {
+        const log: *Log = @ptrCast(@alignCast(ctx.?));
+        log.checks += 1;
+        const from = std.fmt.parseInt(usize, c.cursor orelse "0", 10) catch return false;
+        var to = @min(log.n, from +| c.max_events);
+        var next = to;
+        if (to != log.n) {
+            next = to - to % log.step;
+            if (next > from) to = next else next = from;
+        }
+        for (from + 1..to + 1) |k| {
+            const data = c.arena.alloc(u8, log.size) catch return false;
+            @memset(data, ' ');
+            data[0..2].* = if (k % log.bad_every == 0) "[]".* else "{}".*;
+            // Not blank, or compact JSON would be short.
+            if (log.size > 10 and data[0] == '{') {
+                @memset(data, 'a');
+                data[0..6].* = "{\"d\":\"".*;
+                data[data.len - 2 ..][0..2].* = "\"}".*;
+            }
+            log.handed += 1;
+            log.octets += data.len;
+            c.add(.{ .id = c.arena.print("{d}", .{k}) catch return false, .data = data }) catch return false;
+        }
+        c.next = c.arena.print("{d}", .{next}) catch return false;
+        c.has_more = next != log.n;
+        return true;
+    }
+
+    fn eventType(log: *Log) ev.EventType {
+        return .{ .name = "x", .description = "d", .check = check, .ctx = log };
+    }
+
+    /// Every good event after `after` once and in order in what a stream with
+    /// request id `id` got; the last one there.
+    fn expectOnce(log: *const Log, text: []const u8, id: []const u8, after: usize) !usize {
+        var mark_buf: [96]u8 = undefined;
+        const mark = try std.mem.print(&mark_buf, "\"io.modelcontextprotocol/subscriptionId\":{s}}}", .{id});
+        var last = after;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.find(u8, line, "\"eventId\":\"") orelse continue;
+            if (std.mem.find(u8, line, mark) == null) continue;
+            const digits = line[at + "\"eventId\":\"".len ..];
+            const k = try std.fmt.parseInt(usize, digits[0..std.mem.findScalar(u8, digits, '"').?], 10);
+            var want = last + 1;
+            if (want % log.bad_every == 0) want += 1;
+            try testing.expectEqual(want, k);
+            last = k;
+        }
+        return last;
+    }
+};
+
 test "a checked stream: a page is bounded by bytes, the rest follows at once and once" {
     var r: Rig = undefined;
     try r.init(testing.allocator, .{});
     defer r.deinit();
-    const big = "{\"d\":\"" ++ @as([20_000]u8, @splat('a')) ++ "\"}";
-    var ten: [10]ev.Event = undefined;
-    for (&ten, 0..) |*e, i| e.* = .{ .id = "0123456789"[i..][0..1], .data = big };
-    var s: Script = .{ .events = &ten, .next = "c1" };
-    try r.events.addType(.{ .name = "x", .description = "d", .check = Script.check, .ctx = &s });
-    try testing.expectEqual(4, std.mem.count(u8, try r.stream("\"name\":\"x\",\"cursor\":\"c0\""), "eventId"));
-    try testing.expectEqual(0, r.events.tick(r.sink()));
-    try testing.expectEqualStrings("c0", s.cursor.?);
-    try testing.expectEqual(1000, r.events.tick(r.sink()));
-    const got = r.took(0);
-    var at: usize = 0;
-    for (ten) |e| {
-        const line = "\"eventId\":\"" ++ "0" ++ "\"";
-        var want = line.*;
-        want[line.len - 2] = e.id[0];
-        at = std.mem.findPos(u8, got, at, &want) orelse return error.Missing;
+    var log: Log = .{ .n = 300, .size = 10_000, .bad_every = 7 };
+    try r.events.addType(log.eventType());
+    const first = try r.stream("\"name\":\"x\",\"cursor\":\"0\"");
+    try testing.expectEqual(7, std.mem.count(u8, first, "eventId")); // 64 KiB and what goes over it
+    var ticks: usize = 0;
+    while (r.events.tick(r.sink()) == 0) ticks += 1;
+    try testing.expectEqual(300, try log.expectOnce(r.took(0), "1", 0));
+    try testing.expect(ticks > 1);
+    // The first page is read whole, and the part that went out once more; then
+    // about as much as is sent.
+    try testing.expect(log.handed < 100 + 2 * 300);
+}
+
+test "a checked stream without room: one line waits, and nothing is checked until it is gone" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{});
+    defer r.deinit();
+    var log: Log = .{ .n = 200, .size = 1000 };
+    try r.events.addType(log.eventType());
+    var id_buf: [8]u8 = undefined;
+    const streams = 40;
+    for (0..streams) |i| _ = try r.send(0, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"x\",\"cursor\":\"0\"");
+    r.channels[0].room = 0;
+    const opened = log.checks;
+    try testing.expectEqual(streams, opened);
+    // Each is checked twice, a part of them in each call: for the part that
+    // went out with the answer, which needs no room, and for what follows.
+    var ticks: usize = 0;
+    while (true) : (ticks += 1) {
+        const before = log.checks;
+        const wait = r.events.tick(r.sink());
+        try testing.expect(log.checks - before <= 16);
+        if (wait != 0) break;
     }
-    try testing.expectEqual(10, std.mem.count(u8, got, "eventId"));
-    try testing.expectEqual(1, std.mem.count(u8, got, "\"cursor\":\"c1\""));
-    try testing.expectEqual(3, s.calls);
+    try testing.expect(ticks >= 2 * streams / 16);
+    try testing.expectEqual(opened + 2 * streams, log.checks);
+    const octets = log.octets;
+    for (0..20) |_| {
+        r.advance(1000);
+        while (r.events.tick(r.sink()) == 0) {}
+    }
+    try testing.expectEqual(opened + 2 * streams, log.checks);
+    try testing.expectEqual(octets, log.octets);
+    try testing.expectEqual(streams, r.events.subscriptionCount());
+    // Room: every stream gets the rest, from where it stood.
+    r.channels[0].room = std.math.maxInt(usize);
+    while (r.events.tick(r.sink()) == 0) {}
+    const got = r.took(0);
+    for (0..streams) |i| try testing.expectEqual(200, try log.expectOnce(got, try std.mem.print(&id_buf, "{d}", .{i}), 0));
+}
+
+test "a checked stream: an upstream that cuts its pages elsewhere the second time repeats nothing" {
+    var room: usize = std.math.maxInt(usize);
+    for (0..2) |_| {
+        var r: Rig = undefined;
+        try r.init(testing.allocator, .{ .check_interval_ms = 1000 });
+        defer r.deinit();
+        var log: Log = .{ .n = 0, .step = 12 };
+        try r.events.addType(log.eventType());
+        _ = try r.stream("\"name\":\"x\",\"cursor\":\"0\"");
+        _ = r.took(0);
+        // All but the last of nineteen, in the second run.
+        r.channels[0].room = room;
+        log.n = 19;
+        r.advance(1000);
+        _ = r.events.tick(r.sink());
+        const first = r.took(0);
+        const last = try log.expectOnce(first, "1", 0);
+        try testing.expectEqual(@as(usize, if (room == std.math.maxInt(usize)) 19 else 18), last);
+        room = first.len - 1;
+        // Now the nineteen end at 12 for a check that is asked for as many.
+        r.channels[0].room = std.math.maxInt(usize);
+        log.n = 40;
+        r.advance(1000);
+        while (r.events.tick(r.sink()) == 0) {}
+        try testing.expectEqual(40, try log.expectOnce(r.took(0), "1", last));
+    }
+}
+
+test "a tick with more work than one call does goes round every stream" {
+    var r: Rig = undefined;
+    try r.init(testing.allocator, .{ .check_interval_ms = 1000 });
+    defer r.deinit();
+    var log: Log = .{ .n = 0 };
+    try r.events.addType(log.eventType());
+    var id_buf: [8]u8 = undefined;
+    for (0..50) |i| _ = try r.send(0, null, try std.mem.print(&id_buf, "{d}", .{i}), "events/stream", "\"name\":\"x\",\"cursor\":\"0\"");
+    _ = r.took(0);
+    log.n = 1;
+    r.advance(1000);
+    try testing.expectEqual(0, r.events.tick(r.sink()));
+    // One of those that had their turn goes, and one that waits for it.
+    try testing.expect(r.events.cancelStream(0, "49"));
+    try testing.expect(r.events.cancelStream(0, "3"));
+    while (r.events.tick(r.sink()) == 0) {}
+    const got = r.took(0);
+    for (0..49) |i| if (i != 3) try testing.expectEqual(1, try log.expectOnce(got, try std.mem.print(&id_buf, "{d}", .{i}), 0));
+    // A wait learned in the first call is not lost: all are due in a second.
+    log.checks = 0;
+    r.advance(999);
+    while (r.events.tick(r.sink()) == 0) {}
+    try testing.expectEqual(0, log.checks);
+    r.advance(1);
+    while (r.events.tick(r.sink()) == 0) {}
+    try testing.expectEqual(48, log.checks);
+}
+
+test "model: a checked stream sends every event once and in order, whatever room there is" {
+    for (0..300) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rand = prng.random();
+        var r: Rig = undefined;
+        try r.init(testing.allocator, .{ .default_poll_events = rand.intRangeAtMost(usize, 12, 40), .check_interval_ms = 1000 });
+        defer r.deinit();
+        // No more than a page: a cursor that cannot move within one never does.
+        const step = rand.intRangeAtMost(usize, 1, 12);
+        var log: Log = .{
+            .n = step * rand.uintLessThan(usize, 10),
+            .size = if (rand.boolean()) 10 else rand.intRangeAtMost(usize, 100, 30_000),
+            .step = step,
+            .bad_every = rand.intRangeAtMost(usize, 2, 50),
+        };
+        try r.events.addType(log.eventType());
+        var last = try log.expectOnce(try r.stream("\"name\":\"x\",\"cursor\":\"0\""), "1", 0);
+        _ = r.took(0);
+        for (0..30) |_| {
+            switch (rand.uintLessThan(u8, 4)) {
+                0 => log.n += step * rand.uintLessThan(usize, 4),
+                1 => r.channels[0].room = rand.uintLessThan(usize, 100_000),
+                2 => r.advance(rand.intRangeAtMost(i64, 1, 1000)),
+                else => _ = r.events.tick(r.sink()),
+            }
+            last = try log.expectOnce(r.took(0), "1", last);
+        }
+        r.channels[0].room = std.math.maxInt(usize);
+        for (0..3) |_| {
+            while (r.events.tick(r.sink()) == 0) {}
+            r.advance(1000);
+        }
+        last = try log.expectOnce(r.took(0), "1", last);
+        try testing.expectEqual(log.n - @intFromBool(log.n != 0 and log.n % log.bad_every == 0), last);
+    }
 }
 
 // ── streams of emit-fed types ───────────────────────────────────────────────
@@ -1142,7 +1330,13 @@ fn everything(gpa: std.mem.Allocator) !void {
     _ = try r.send(2, null, "1", "events/poll", "\"name\":\"x\"");
     _ = try r.events.emit(r.sink(), "x", .{ .data = "{\"a\":1}", .key = "secret", .meta_json = "{\"b\":2}" });
     s.next = "c2";
+    s.truncated = true;
+    r.channels[1].room = 0;
     r.advance(5000);
+    _ = r.events.tick(r.sink()); // the truncation has no room, then the event
+    r.channels[1].room = 200;
+    _ = r.events.tick(r.sink());
+    r.channels[1].room = std.math.maxInt(usize);
     _ = r.events.tick(r.sink());
     _ = try r.send(2, null, "1", "events/poll", "\"name\":\"x\",\"cursor\":\"e0000000000000abc.0\"");
     _ = try r.events.terminate(r.sink(), "x", ev.forbidden("no"), null);
