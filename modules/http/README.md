@@ -166,7 +166,7 @@ round tripper is set.**
 
 A download need not sit in memory: give `synthetic` a `stream` instead of
 `body`. The body is read as the caller reads the `Response`; `length` (null =
-until the reader ends), `trailer`, `failure` (why the reader failed, e.g.
+until the reader ends), `trailer_at`, `failure` (why the reader failed, e.g.
 `error.Canceled`) and `close` are optional, and `close` runs exactly once, also
 when the body is abandoned or `synthetic` fails.
 
@@ -775,10 +775,13 @@ fields that no trailer section may have (`Server.forbiddenTrailerName`), and the
 trailers of a response that has no such section (it has a `Content-Length` or no
 body, or the client speaks HTTP/1.0). Trailers of a request are dropped.
 
-A backend that takes nothing more holds nobody up once its answer is complete: over
-HTTP/1.1 its connection is closed, over HTTP/2 the stream is reset, and if even that
-cannot be sent within a second, the shared connection is given up. The other calls
-on it stood still as well.
+A backend that takes nothing more holds nobody up for long once its answer is complete:
+over HTTP/1.1 its connection is closed, over HTTP/2 the stream is reset behind the piece
+of the body that was on its way. The connection stays with the other calls for as long as
+the backend takes some of it, and is given up when no octet left for a second. Until then
+an HTTP/2 or HTTP/3 client, which has the body of the answer, waits for its end and its
+trailers: 20 s at most, behind a backend that is slow and has windows larger than the
+socket's buffer. An HTTP/1.0 client, whose answer ends with the connection, waits as long.
 
 ```zig
 var client = http.Client.init(io, gpa, .{});
@@ -1017,7 +1020,8 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   once more on a new one when nothing of it was sent, the server refused it, or
   it may be repeated (`Method.isRepeatable`): its method is idempotent, or it
   has an `Idempotency-Key` header. Any other, a `POST` say, ends with
-  `error.RequestLost`: the server may have acted on it. `h2_upstream.Pool`
+  `error.RequestLost`: the server may have acted on it. An answer that came
+  before the body was through (a 413, say) is the result, not a loss. `h2_upstream.Pool`
   does the same. Refused is what a GOAWAY leaves out, and what is reset with
   REFUSED_STREAM.
 - **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
@@ -1095,7 +1099,7 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   where the server picks h2 the request runs as a stream on that connection,
   with the same headers, cookies, redirects, `decompress`, pool and
   timeouts as over HTTP/1.1. `Response.proto()` says which (`.text()` is
-  Go's `HTTP/2.0`); `Response.trailer(name)` reads the h2 trailer section
+  Go's `HTTP/2.0`); `Response.trailer(name)` reads the h2 trailer section, `trailersAlloc` all of it,
   once the body has been read to its end. A body left unread resets the
   stream and the connection goes back to the pool. One request at a time
   per connection: concurrent requests to one origin use several

@@ -700,6 +700,9 @@ test {
     _ = @import("h2_send_test.zig");
     _ = @import("flush_live_test.zig");
     _ = @import("h2_turns_test.zig");
+    _ = @import("h2_dialed_test.zig");
+    _ = @import("h2_slow_peer_test.zig");
+    _ = @import("early_answer_test.zig");
     _ = @import("loss_test.zig");
     _ = @import("credit_test.zig");
     _ = @import("priority.zig");
@@ -707,6 +710,7 @@ test {
     _ = @import("addresses_test.zig");
     _ = @import("h1_once_test.zig");
     _ = @import("cut_read_test.zig");
+    _ = @import("shared_upload_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

@@ -239,7 +239,10 @@ pub const Config = struct {
     /// response head is on the wire (no backend, backend unreachable or
     /// timed out, a hook error, an answer that cannot be relayed). Null
     /// answers the default 502/503/504 with `Via`. After the head is sent a
-    /// failure can only close the connection, with or without a hook.
+    /// failure can only close the connection, with or without a hook. What is
+    /// left of the request's body is the hook's to read from an HTTP/1.1 client;
+    /// over HTTP/2 and HTTP/3 that read fails if the body was on its way to the
+    /// backend.
     error_handler: ?ErrorHandler = null,
 };
 
@@ -594,10 +597,11 @@ pub const ProxyHandler = struct {
         };
         // Lines that the client had no room for: `Client.Options.max_head_bytes`.
         if (res.trailersTruncated() and rw.trailersSupported()) return self.relayFailed(rw, req, beside);
-        return switch (res.conn.body) {
-            .chunked => |*b| if (b.state == .done) self.relayTrailers(rw, req, c.gpa, b.iterateTrailers(), beside),
-            else => self.relayTrailers(rw, req, c.gpa, Announced{ .res = &res, .fields = res.head.iterate() }, beside),
-        };
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const trailers = if (!rw.trailersSupported()) &.{} else res.trailersAlloc(arena.allocator()) catch
+            return self.relayFailed(rw, req, beside);
+        try self.endResponse(rw, req, trailers, beside);
     }
 
     /// The backend switched protocols: answer the client's upgrade with the
@@ -699,14 +703,15 @@ pub const ProxyHandler = struct {
     /// trailer section may have, and all of them where the response has none:
     /// with a `Content-Length`, without a body, to an HTTP/1.0 client. Any other
     /// that cannot go on breaks the response off, as the client could not tell.
-    fn relayTrailers(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, gpa: std.mem.Allocator, fields: anytype, upload: ?*BodyUpload) anyerror!void {
-        if (!rw.trailersSupported()) return;
-        var list: std.ArrayList(http.Header) = .empty;
-        defer list.deinit(gpa);
-        var it = fields;
-        while (it.next()) |f| try list.append(gpa, .{ .name = f.name, .value = f.value });
-        if (list.items.len == 0) return;
-        rw.endWithTrailers(list.items) catch return self.relayFailed(rw, req, upload);
+    fn endResponse(self: *ProxyHandler, rw: *Server.ResponseWriter, req: *Server.Request, fields: []const http.Header, upload: ?*BodyUpload) anyerror!void {
+        if (fields.len != 0 and rw.trailersSupported())
+            rw.endWithTrailers(fields) catch return self.relayFailed(rw, req, upload);
+        // Only now is the upload stopped, and that may wait for the backend: an
+        // HTTP/1.1 client need not. Over HTTP/2 and HTTP/3 the end of the response
+        // leaves when the handler has returned.
+        if (upload == null or !upload.?.running() or rw.field_sink != null) return;
+        try rw.end();
+        try rw.out.flush();
     }
 
     /// Forward to an HTTP/2 (h2/h2c) backend through the shared
@@ -842,7 +847,7 @@ pub const ProxyHandler = struct {
         // names the backend announced in `Trailer` are declared before the
         // body, so the response goes out chunked with the section after it.
         // The fields follow when the body has ended, announced or not
-        // (`relayTrailers`).
+        // (`endResponse`).
         for (fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "trailer")) declareTrailers(rw, f.value);
         }
@@ -851,7 +856,11 @@ pub const ProxyHandler = struct {
         answer.reader = .{ .vtable = &.{ .stream = H2Body.stream }, .buffer = &answer.buf, .seek = 0, .end = 0 };
         defer if (answer.trailers) |*list| list.deinit(pool.gpa);
         try self.finishResponse(rw, req, head.status, head.header("via"), &answer.reader, pool.bodyAtHand(&call), &via_buf, up);
-        if (answer.trailers) |list| try self.relayTrailers(rw, req, pool.gpa, FieldIter{ .fields = list.fields }, up);
+        const fields_after: []const hpack.Field = if (answer.trailers) |list| list.fields else &.{};
+        const trailers = try pool.gpa.alloc(http.Header, fields_after.len);
+        defer pool.gpa.free(trailers);
+        for (trailers, fields_after) |*to, f| to.* = .{ .name = f.name, .value = f.value };
+        try self.endResponse(rw, req, trailers, up);
     }
 
     /// The backend took the extended CONNECT: accept the client's WebSocket, 101
@@ -1237,10 +1246,6 @@ const BodyUpload = struct {
     result: std.atomic.Value(Result) = .init(.running),
     /// The client's body has been read to its end: the rest is quick.
     ending: std.atomic.Value(bool) = .init(false),
-    /// The task sends to the backend, which a cancelation may not cut short but
-    /// for want of another way (`stop`). Stored before `over` is loaded, which is
-    /// stored before this is: one of the two sees the other.
-    sending: std.atomic.Value(bool) = .init(false),
     /// `stop` has begun: nothing more goes to the backend.
     over: std.atomic.Value(bool) = .init(false),
     finished: std.Io.Event = .unset,
@@ -1276,9 +1281,6 @@ const BodyUpload = struct {
     /// Go's `maxWriteWaitBeforeConnReuse`: how long a body that was read to its
     /// end may take to leave once the answer is complete.
     const last_piece_ms = 50;
-    /// How long a write to an HTTP/2 backend may stand still once the answer is
-    /// complete, before the connection is given up.
-    const stuck_write_ms = 1000;
 
     fn start(u: *BodyUpload, req: *Server.Request, rw: *Server.ResponseWriter, client_io: std.Io, body: h1.RequestHead.BodyLength, to: To, limit: u64) void {
         u.* = .{
@@ -1298,7 +1300,8 @@ const BodyUpload = struct {
                 to.h1.beside(&u.out_buf);
                 // The backend hears of the request also when the client first waits
                 // for what it says; else the head goes with the first octets.
-                if (u.left == null or u.here(req) == 0) to.h1.flush() catch {};
+                // It failed: the task finds out. A cancelation is not its to find.
+                if (u.left == null or u.here(req) == 0) to.h1.flush() catch |err| if (err == error.Canceled) io.recancel();
             }
             u.task = io.concurrent(run, .{u}) catch null;
             if (u.task != null) return;
@@ -1344,8 +1347,7 @@ const BodyUpload = struct {
         const how = u.copy(true);
         // First why, then the cut that wakes the other task.
         u.result.store(how, .release);
-        if (how == .failed and u.maySend()) u.giveUp();
-        u.sending.store(false, .seq_cst);
+        if (how == .failed and !u.over.load(.acquire)) u.giveUp();
         u.finished.set(u.io);
         if (how != .whole or u.to != .h1) return;
         // `Client.Upload.finish` bounds the wait for the head from here on.
@@ -1361,12 +1363,6 @@ const BodyUpload = struct {
         };
     }
 
-    /// Before the task sends anything. False: it is not to.
-    fn maySend(u: *BodyUpload) bool {
-        u.sending.store(true, .seq_cst);
-        return !u.over.load(.seq_cst);
-    }
-
     /// Copy the body, piece by piece as it comes. `beside`: in a task of its own.
     fn copy(u: *BodyUpload, beside: bool) Result {
         while (true) {
@@ -1380,7 +1376,7 @@ const BodyUpload = struct {
             if (u.left) |*left| left.* -|= n;
         }
         u.ending.store(true, .release);
-        if (!u.maySend()) return .refused;
+        if (u.over.load(.acquire)) return .refused;
         switch (u.to) {
             .h1 => |up| {
                 if (!beside) return .sent;
@@ -1398,8 +1394,7 @@ const BodyUpload = struct {
         const piece = w.buffered();
         if (piece.len > u.budget) return error.TooLong;
         if (piece.len == 0) return 0;
-        if (!u.maySend()) return error.WriteFailed;
-        defer u.sending.store(false, .seq_cst);
+        if (u.over.load(.acquire)) return error.WriteFailed;
         switch (u.to) {
             .h1 => |up| {
                 try up.writer().writeAll(piece);
@@ -1425,17 +1420,16 @@ const BodyUpload = struct {
     /// The answer is over: so is the upload. Says how it stood until then. More
     /// than once is fine.
     ///
-    /// Bounded, whatever the two sides do. A wait for the client is canceled. A
-    /// write to an HTTP/1.1 backend ends with its connection. The connection to an
-    /// HTTP/2 backend is shared, and a canceled write would end it for all: so the
-    /// write has `stuck_write_ms` to end by itself, which it does when it waited for
-    /// the window of the stream, or when the backend takes anything at all. If not,
-    /// the connection is of no use to anybody, and the cancelation of the write
-    /// ends it (`Session.Sync.write_failed`).
+    /// Bounded, whatever the two sides do: all that the task may wait for ends with
+    /// its cancelation. A write to an HTTP/1.1 backend ends with its connection
+    /// before that. A connection over HTTP/2 is shared, whichever of `To` it is, and
+    /// its session sees to it: what the write had begun goes out, for as long as the
+    /// backend takes some of it, and the connection stays with the others. It is
+    /// ended when no octet left for a second (`h2_client.Session`).
     fn stop(u: *BodyUpload) Result {
         const was = u.result.load(.acquire);
         if (u.task) |*task| {
-            u.over.store(true, .seq_cst);
+            u.over.store(true, .release);
             u.answered.set(u.io);
             if (u.ending.load(.acquire)) u.waitFinished(last_piece_ms);
             if (!u.finished.isSet()) {
@@ -1444,7 +1438,6 @@ const BodyUpload = struct {
                     .h2 => |b| b.pool.cancelTunnel(b.call),
                 }
                 if (u.cut) |sink| if (sink.cut) |cut| cut(sink.ctx);
-                if (u.to == .h2 and u.sending.load(.seq_cst)) u.waitFinished(stuck_write_ms);
             }
             task.cancel(u.io);
             u.task = null;
@@ -1472,25 +1465,6 @@ fn bodyAtHand(res: *Client.Response) bool {
         else => res.reader().bufferedLen() != 0,
     };
 }
-
-/// The trailers that a response over another protocol than HTTP/1.1 announced: a
-/// `Client.Response` answers for one name, with its first value.
-const Announced = struct {
-    res: *const Client.Response,
-    fields: h1.HeaderIterator,
-    names: std.mem.TokenIterator(u8, .any) = .{ .buffer = "", .delimiter = ", \t", .index = 0 },
-
-    fn next(it: *Announced) ?h1.HeaderEntry {
-        while (true) {
-            if (it.names.next()) |name| {
-                if (it.res.trailer(name)) |value| return .{ .name = name, .value = value };
-            } else {
-                const f = it.fields.next() orelse return null;
-                if (std.ascii.eqlIgnoreCase(f.name, "trailer")) it.names = std.mem.tokenizeAny(u8, f.value, ", \t");
-            }
-        }
-    }
-};
 
 /// Announce what a backend announced in one `Trailer` line; a name that cannot be
 /// a trailer of this response, or one too many, is not announced.
@@ -4644,6 +4618,53 @@ const Hop = struct {
         return h.front.boundAddress().getPort();
     }
 };
+
+/// An `Io` that cancels the task which writes the head of a proxied upload, once.
+const CancelsHead = struct {
+    var real: std.Io = undefined;
+    var canceled: std.atomic.Value(u32) = undefined;
+    var again: std.atomic.Value(u32) = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn init(io: std.Io) std.Io {
+        real = io;
+        canceled = .init(0);
+        again = .init(0);
+        table = io.vtable.*;
+        table.operate = operate;
+        table.recancel = recancel;
+        return .{ .userdata = io.userdata, .vtable = &table };
+    }
+
+    fn operate(ctx: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (op == .net_write and std.mem.startsWith(u8, op.net_write.header, "POST /early") and canceled.fetchAdd(1, .acq_rel) == 0)
+            return error.Canceled;
+        return real.vtable.operate(ctx, op);
+    }
+
+    fn recancel(_: ?*anyopaque) void {
+        _ = again.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "proxy: a cancelation that ends the first write to an HTTP/1.1 backend is kept for the handler" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var hop: Hop = undefined;
+    try hop.start(CancelsHead.init(io), .{ .backend = .http1, .handler = earlyHandler });
+    defer hop.stop();
+    const s = try hop.front.boundAddress().connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    var rbuf: [1024]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &.{});
+    // None of the body: the head goes to the backend by itself.
+    try sw.interface.writeAll("POST /early HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n");
+    _ = sr.interface.peekGreedy(1) catch {};
+    try testing.expect(CancelsHead.canceled.load(.acquire) != 0);
+    try testing.expectEqual(1, CancelsHead.again.load(.acquire));
+}
 
 /// Answers each piece of the body before it asks for the next one, and ends with
 /// a trailer nobody announced.

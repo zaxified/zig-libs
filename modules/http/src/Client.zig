@@ -439,6 +439,7 @@ pub const Http2 = struct {
         /// task fails at the server's next octet, which this asks for.
         reset_tunnel: *const fn (conn: *Conn) void,
         trailer: *const fn (conn: *const Conn, name: []const u8) ?[]const u8,
+        trailers: *const fn (conn: *const Conn, arena: std.mem.Allocator) Error![]const http.Header,
         release: *const fn (conn: *Conn) bool,
         destroy: *const fn (conn: *Conn) bool,
         destroy_stream: *const fn (conn: *Conn) bool,
@@ -1048,8 +1049,10 @@ pub const SyntheticBody = struct {
     /// no function: `error.ReadFailed`. Not asked for a body that only ended
     /// before its length.
     failure: ?*const fn (ctx: ?*anyopaque) ?Error = null,
-    /// `Response.trailer`, asked only once the body has been read to its end.
-    trailer: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+    /// The trailer fields in the order they came, for `Response.trailer` and
+    /// `trailersAlloc`: the one at `index`, null past the last. Asked only once
+    /// the body has been read to its end.
+    trailer_at: ?*const fn (ctx: ?*anyopaque, index: usize) ?http.Header = null,
 };
 
 /// The framing over a `SyntheticBody`, with the client's buffer in front.
@@ -1407,9 +1410,10 @@ fn requestIntercepted(
 /// `Response` owns a connection — read the body via `Response.reader` and
 /// always call `Response.deinit`.
 ///
-/// A connection from the pool that fails before a response head is replaced by
-/// a new one, once, and the request sent again when nothing of it was written or
-/// it may be repeated (`Method.isRepeatable`); else `error.RequestLost`.
+/// A connection from the pool, or any over HTTP/2, that fails before a response
+/// head is replaced by a new one, once, and the request sent again when nothing
+/// of it was written, the server refused it (HTTP/2), or it may be repeated
+/// (`Method.isRepeatable`); else `error.RequestLost`.
 ///
 /// `error.InvalidOptions` when `init` got options no request can use: std's
 /// buffered reader asserts a non-empty buffer, and the idle reaper's batch is
@@ -1813,14 +1817,51 @@ pub const Response = struct {
     /// stream, at most as long as one read of the body may.
     pub fn trailer(res: *const Response, name: []const u8) ?[]const u8 {
         if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailer(res.conn, name);
-        if (res.conn.synthetic_body) |s| return switch (res.conn.body) {
-            .streamed => |*b| if (b.drained()) if (s.trailer) |t| t(s.ctx, name) else null else null,
-            else => null,
-        };
+        if (res.conn.synthetic_body) |s| {
+            var i: usize = 0;
+            while (res.syntheticTrailer(s, i)) |f| : (i += 1) if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
+            return null;
+        }
         return switch (res.conn.body) {
             .chunked => |*cr| if (cr.state == .done) cr.trailer(name) else null,
             else => null,
         };
+    }
+
+    fn syntheticTrailer(res: *const Response, s: SyntheticBody, index: usize) ?http.Header {
+        const at = s.trailer_at orelse return null;
+        return switch (res.conn.body) {
+            .streamed => |*b| if (b.drained()) at(s.ctx, index) else null,
+            else => null,
+        };
+    }
+
+    /// Every trailer field, in the order they came and a repeated name as often
+    /// as it came, for a relay that knows none of the names; under the same
+    /// conditions as `trailer`, empty when that would answer null for all. A copy
+    /// in `arena`: names and values live as long as that, and nothing else frees
+    /// them. Fails when the server's trailers are lost, which `trailer` cannot
+    /// say: over HTTP/2 a body still on its way (`Upload.beside`) may have ended
+    /// the stream. Not over HTTP/3 or another `SyntheticBody`, which has no way
+    /// to tell: the list is short then, or empty.
+    pub fn trailersAlloc(res: *const Response, arena: std.mem.Allocator) Error![]const http.Header {
+        if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailers(res.conn, arena);
+        var list: std.ArrayList(http.Header) = .empty;
+        if (res.conn.synthetic_body) |s| {
+            var i: usize = 0;
+            while (res.syntheticTrailer(s, i)) |f| : (i += 1) try list.append(arena, try dupeHeader(arena, f));
+        } else switch (res.conn.body) {
+            .chunked => |*cr| if (cr.state == .done) {
+                var it = cr.iterateTrailers();
+                while (it.next()) |f| try list.append(arena, try dupeHeader(arena, .{ .name = f.name, .value = f.value }));
+            },
+            else => {},
+        }
+        return list.items;
+    }
+
+    fn dupeHeader(arena: std.mem.Allocator, f: http.Header) error{OutOfMemory}!http.Header {
+        return .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
     }
 
     /// The HTTP/1.1 trailer section did not fit what `max_head_bytes` left
@@ -2340,6 +2381,10 @@ pub const Upload = struct {
     /// Terminate the body (0-chunk when chunked), flush, and read the
     /// response. Consumes the Upload — on error the connection is closed.
     ///
+    /// Also after the writer failed: a server may answer before it has the whole
+    /// body and take no more of it (413, 401). That answer is the result, if it is
+    /// here; else the error is the one of the write.
+    ///
     /// With a declared `content_length`, a body short of it fails here with
     /// `error.WriteFailed`, and writing past it fails the writer (at the
     /// latest when flushed); neither connection is used again.
@@ -2371,8 +2416,19 @@ pub const Upload = struct {
     /// End the body and wait for the response head.
     fn finishHead(u: *Upload) Error!h1.ResponseHead {
         if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.finish_upload(u.conn);
-        try u.endBody();
+        // The writer failed before.
+        if (u.conn.sw.err != null) return u.conn.answerAhead();
+        u.endBody() catch |err| return if (u.conn.sw.err != null) u.conn.answerAhead() else err;
         return readResponseHead(u.conn);
+    }
+
+    /// The writer failed: the answer that the server gave all the same, or what
+    /// the writer failed with.
+    fn answerAhead(u: *Upload) Error!h1.ResponseHead {
+        if (u.conn.h2 == null) return if (u.conn.sw.err != null) u.conn.answerAhead() else error.WriteFailed;
+        const vt = u.conn.client.options.http2.?.vt;
+        // Without a failure of the stream it was the caller's: too long a body.
+        return if (vt.read_failure(u.conn) == null) error.WriteFailed else vt.finish_upload(u.conn);
     }
 
     /// The end of the body over HTTP/1.1.
@@ -2511,7 +2567,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         // that cannot be replayed, so a stale connection discovered mid- or
         // post-body surfaces as a normal request failure instead — the
         // same class of failure any other backend outage already produces.
-        if (!reused or !isStaleConnError(mapped)) return mapped;
+        if ((!reused and conn.h2 == null) or !isStaleConnError(mapped)) return mapped;
         conn.destroy();
         owned = false;
         conn = try c.checkoutConn(url, &reused, deadline, false, h1_only, firstAddresses(&options), dialConn);
@@ -2664,8 +2720,7 @@ pub fn putFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const u
         // (`up.writer()`, draining into `up.conn`), and `Conn.writeFailure`
         // is what recovers a cancelation from it instead of reporting a dead
         // peer — the same collapse `readAllAlloc`/`getToFile` had on the read
-        // side. Must run BEFORE `abort()`: that destroys `up.conn`, and
-        // `writeFailure` needs it alive to read `conn.sw.err`.
+        // side. `finish` asks it, and looks for an answer first.
         //
         // `ReadFailed` is the local file read (`fr`), and it can be a
         // cancelation too: the upload alternates file reads with socket
@@ -2676,7 +2731,12 @@ pub fn putFile(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []const u
         // on a sleep, every one with `fr.err = Canceled` and `sw.err = null`.
         // `EndOfStream` (the file shrank under us) stays a read failure.
         const mapped: Error = switch (err) {
-            error.WriteFailed => up.conn.writeFailure(),
+            // The server may have answered without the whole file.
+            error.WriteFailed => {
+                var res = try up.finish();
+                defer res.deinit();
+                return res.status;
+            },
             error.ReadFailed => fileReadFailure(&fr),
             error.EndOfStream => error.ReadFailed,
         };
@@ -2743,12 +2803,15 @@ pub fn putFilePlain(c: *Client, url: []const u8, dir: std.Io.Dir, sub_path: []co
     var fr = file.reader(c.io, &fbuf);
     if (c.options.round_tripper) |rt| return c.putFileRoundTrip(rt, url, options, &fr, size, true);
     var up = try c.requestStreamingPlain(.put, url, options, size);
-    // See `putFile`'s identical catch for why `WriteFailed` alone routes
-    // through `Conn.writeFailure`, why that must run before `abort()`, and
-    // why `ReadFailed` routes through `fileReadFailure`.
+    // See `putFile`'s identical catch for why `WriteFailed` goes to `finish`
+    // and `ReadFailed` through `fileReadFailure`.
     fr.interface.streamExact64(up.writer(), size) catch |err| {
         const mapped: Error = switch (err) {
-            error.WriteFailed => up.conn.writeFailure(),
+            error.WriteFailed => {
+                var res = try up.finish();
+                defer res.deinit();
+                return res.status;
+            },
             error.ReadFailed => fileReadFailure(&fr),
             error.EndOfStream => error.ReadFailed,
         };
@@ -2795,6 +2858,17 @@ pub const H2Session = struct {
     /// if it says no, all of them fail as on a connection that was lost. A stream
     /// that decrypts says no when the cancelation cost it a part of a record.
     read_canceled: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
+    /// For the same: whether the write that failed last did so because its task
+    /// was canceled, and took nothing, so that the next one goes on where it
+    /// stopped; the failure is cleared then (`h2_client.Session.Sync.resume_write`).
+    /// If so only that call ends; without this hook, or if it says no, the
+    /// connection does, and all calls on it.
+    resume_write: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
+    /// For the same: how many octets the peer has not taken yet
+    /// (`h2_client.Session.Sync.unsent`, `h2_client.unsentOctets` for a socket).
+    /// Without it the connection may be ended under a canceled call although the
+    /// peer still takes some, slowly.
+    unsent: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) ?usize } = null,
 
     const Owned = struct {
         client: *Client,
@@ -2865,14 +2939,30 @@ pub const H2Session = struct {
     ///
     /// A socket of ours is usable after it, also in the middle of a frame: a
     /// read that is canceled took nothing from the socket, and the part of a
-    /// frame that came before is kept (`h2.Connection`). A write is another
-    /// matter: it may have sent a part of a frame, whose rest nobody has any more.
+    /// frame that came before is kept (`h2.Connection`).
     pub fn readCanceled(ctx: *anyopaque) bool {
         const hs: *H2Session = @ptrCast(@alignCast(ctx));
         const o = if (hs.owned) |*o| o else return if (hs.read_canceled) |h| h.func(h.ctx) else false;
         if ((o.sr.err orelse return false) != error.Canceled) return false;
         o.sr.err = null;
         return true;
+    }
+
+    /// The `Sync.resume_write` of a shared session: `hs` is the context. A write
+    /// to a socket of ours that is canceled took nothing.
+    pub fn resumeWrite(ctx: *anyopaque) bool {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        if (hs.owned == null) return if (hs.resume_write) |h| h.func(h.ctx) else false;
+        if (!hs.writeCanceled()) return false;
+        hs.owned.?.sw.err = null;
+        return true;
+    }
+
+    /// The `Sync.unsent` of a shared session: `hs` is the context.
+    pub fn unsentOctets(ctx: *anyopaque) ?usize {
+        const hs: *H2Session = @ptrCast(@alignCast(ctx));
+        const o = if (hs.owned) |*o| o else return if (hs.unsent) |h| h.func(h.ctx) else null;
+        return h2_client.unsentOctets(o.stream.socket);
     }
 
     /// Graceful GOAWAY (best effort), close the socket when this client
@@ -2978,6 +3068,7 @@ pub fn connectH2c(c: *Client, host: []const u8, port: u16, options: h2_client.Op
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.WriteFailed,
         };
+    hs.session.io = c.io;
     return hs;
 }
 
@@ -3357,6 +3448,27 @@ const Conn = struct {
         zeroize(w.buffer[w.end..]);
     }
 
+    /// How long `answerAhead` waits. What a server sent before its connection
+    /// ended the write is here already; nothing more will come.
+    const answer_ahead_ms = 100;
+
+    /// For a request over HTTP/1.1 whose write failed: the head of the answer that
+    /// the server gave without waiting for the end of it, a 413 say, or the error
+    /// of that write. The connection is not used again.
+    ///
+    /// None is looked for when nothing of the request left: what is there then is
+    /// not its answer. Nor after a cancelation, which is used up.
+    fn answerAhead(conn: *Conn) Error!h1.ResponseHead {
+        const err = conn.writeFailure();
+        if (err != error.WriteFailed or conn.nothing_sent) return err;
+        conn.upload_open = true;
+        conn.armBodyTimeout(answer_ahead_ms);
+        const head = readResponseHead(conn) catch |e| return if (e == error.Canceled) e else err;
+        conn.disarmBodyTimeout();
+        // Half a request switches no protocol.
+        return if (head.status == 101) err else head;
+    }
+
     fn writeFailure(conn: *Conn) Error {
         if (conn.parent) |p| return p.writeFailure();
         if (conn.sw.err) |err| if (err == error.Canceled) return error.Canceled;
@@ -3505,6 +3617,7 @@ const h2glue = struct {
         .end_tunnel = endTunnel,
         .reset_tunnel = resetTunnel,
         .trailer = trailer,
+        .trailers = trailers,
         .release = release,
         .destroy = destroy,
         .destroy_stream = destroyStream,
@@ -3529,6 +3642,8 @@ const h2glue = struct {
         h.sync.read_arm = .{ .ctx = conn, .func = armRead };
         h.sync.write_failed = .{ .ctx = conn, .func = endTransport };
         h.sync.write_canceled = .{ .ctx = conn, .func = writeCanceled };
+        h.sync.resume_write = .{ .ctx = conn, .func = resumeWrite };
+        h.sync.unsent = .{ .ctx = conn, .func = unsent };
         conn.h2 = h;
     }
 
@@ -3564,10 +3679,24 @@ const h2glue = struct {
         return true;
     }
 
-    /// The same of a writer, whose session does not live on.
+    /// The same of a writer.
     fn writeCanceled(ctx: *anyopaque) bool {
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         return conn.writeFailure() == error.Canceled;
+    }
+
+    /// The canceled write took nothing, and the TLS writer keeps what it has
+    /// sealed in the socket writer's buffer: the next one goes on.
+    fn resumeWrite(ctx: *anyopaque) bool {
+        if (!writeCanceled(ctx)) return false;
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        conn.sw.err = null;
+        return true;
+    }
+
+    fn unsent(ctx: *anyopaque) ?usize {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        return h2_client.unsentOctets(conn.stream.socket);
     }
 
     /// Whether the session takes a new stream: alive, no GOAWAY, under the
@@ -3796,14 +3925,27 @@ const h2glue = struct {
 
     fn finishUpload(conn: *Conn) Error!h1.ResponseHead {
         const st = conn.h2_stream.?;
-        if (st.failure.get()) |f| return f;
-        st.upload.flush() catch return st.failure.get() orelse error.WriteFailed;
+        if (st.failure.get()) |f| return answerAhead(st, f);
+        st.upload.flush() catch return if (st.failure.get()) |f| answerAhead(st, f) else error.WriteFailed;
         if ((st.upload_left orelse 0) != 0) return error.WriteFailed; // short body
+        const failed: ?Error = failed: {
+            st.shared.sync.lock();
+            defer unlock(st.shared);
+            st.shared.session.closeSend(st.sid.?) catch |err| break :failed fail(st, err);
+            break :failed null;
+        };
+        return if (failed) |f| answerAhead(st, f) else awaitHead(st, null);
+    }
+
+    /// `Conn.answerAhead` for an upload: sending failed with `err`.
+    fn answerAhead(st: *H2Stream, err: Error) Error!h1.ResponseHead {
+        if (err != error.StreamReset and err != error.ConnectionClosed) return err;
         {
             st.shared.sync.lock();
             defer unlock(st.shared);
-            st.shared.session.closeSend(st.sid.?) catch |err| return fail(st, err);
+            if (!st.shared.session.isAnswered(st.sid.?)) return err;
         }
+        st.failure.set(null);
         return awaitHead(st, null);
     }
 
@@ -3869,6 +4011,20 @@ const h2glue = struct {
         return null;
     }
 
+    fn trailers(conn: *const Conn, arena: std.mem.Allocator) Error![]const http.Header {
+        const st = conn.h2_stream.?;
+        if (!st.done) return &.{};
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        const s = &st.shared.session;
+        const sid = st.sid orelse return error.ConnectionClosed;
+        if (!s.streams.contains(sid)) return error.ConnectionClosed;
+        const hl = s.trailers(sid) orelse return &.{};
+        const list = try arena.alloc(http.Header, hl.fields.len);
+        for (list, hl.fields) |*to, f| to.* = try Response.dupeHeader(arena, .{ .name = f.name, .value = f.value });
+        return list;
+    }
+
     /// End the exchange: a stream finished both ways is released, any other
     /// is reset (RST_STREAM CANCEL, as Go does for a body closed early).
     /// Whether the connection can take another request.
@@ -3880,9 +4036,13 @@ const h2glue = struct {
         const s = &h.session;
         if (st.sid) |sid| {
             // The server ended a tunnel: so do we, that is no failure.
-            if (conn.tunnel and s.ended(sid) and s.unreadLen(sid) == 0 and !s.sendEnded(sid)) s.closeSend(sid) catch {};
-            const finished = s.ended(sid) and s.unreadLen(sid) == 0 and s.sendEnded(sid);
-            if (finished) s.release(sid) else s.cancel(sid, .cancel);
+            const over = s.ended(sid) and s.unreadLen(sid) == 0;
+            if (over and s.sendEnded(sid))
+                s.release(sid)
+            else if (over and conn.tunnel)
+                s.releaseEnding(sid)
+            else
+                s.cancel(sid, .cancel);
             st.sid = null;
         }
         // Also without a stream: the header block of a request that failed was
@@ -4671,10 +4831,7 @@ fn sendStreamed(
     payload.stream.started = true;
     payload.stream.body.streamTo(up.writer()) catch |err| switch (err) {
         error.RequestBodyFailed => return error.RequestBodyFailed,
-        error.WriteFailed => {
-            if (conn.h2 != null) if (c.options.http2.?.vt.read_failure(conn)) |f| return f;
-            return conn.writeFailure();
-        },
+        error.WriteFailed => return up.answerAhead(),
     };
     return up.finishHead();
 }
@@ -4717,9 +4874,9 @@ fn sendAndReadHead(
     else h: {
         const fields = if (upgrade) |up| try upgradeFields(c.mem(), up, headers) else headers;
         defer if (upgrade != null) c.mem().free(fields);
-        writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, method_token, url, fields, c.options.user_agent, plan, strip_sensitive, !c.options.pool.enabled, ask_gzip) catch return conn.writeFailure();
-        if (body) |b| conn.plainWriter().writeAll(b) catch return conn.writeFailure();
-        try conn.flushAll();
+        writeRequestHeadVia(conn.plainWriter(), conn.forward_proxy, c.options.cookie_jar, method, method_token, url, fields, c.options.user_agent, plan, strip_sensitive, !c.options.pool.enabled, ask_gzip) catch break :h try conn.answerAhead();
+        if (body) |b| conn.plainWriter().writeAll(b) catch break :h try conn.answerAhead();
+        conn.flushAll() catch break :h try conn.answerAhead();
         break :h try readResponseHead(conn);
     };
     // Every hop's answer, a redirect's included: a login that sets its
@@ -4769,13 +4926,15 @@ fn isStaleConnError(err: anyerror) bool {
 
 /// Whether a request that failed with `err` on `conn` goes out once more on a
 /// new connection; an error, the one for the caller, when not. It does when
-/// `conn` came from the pool (`reused`; a new connection that fails is a problem
-/// of the server), its transport failed before a response head
-/// (`isStaleConnError`), no streamed body was read, and the server cannot have
-/// the request or may get it twice (RFC 9110 §9.2.2).
+/// `conn` came from the pool or speaks HTTP/2 (an HTTP/1.1 connection that fails
+/// when it is new is a problem of the server; over HTTP/2 the server can say
+/// that it did not look at the request), its transport failed before a response
+/// head (`isStaleConnError`), no streamed body was read, and the server cannot
+/// have the request or may get it twice (RFC 9110 §9.2.2).
 fn judgeRetry(conn: *const Conn, reused: bool, err: Error, payload: *const Payload, method: http.Method, headers: []const http.Header) Error!void {
-    if (!reused or !isStaleConnError(err) or payload.started()) return err;
-    // h2 has judged it: another error than `RequestLost` allows it.
+    // h2 has judged it (`h2glue.failSent`): another error than `RequestLost`
+    // allows it, on a new connection, too.
+    if ((!reused and conn.h2 == null) or !isStaleConnError(err) or payload.started()) return err;
     if (conn.h2 != null or conn.nothing_sent or method.isRepeatable(headers)) return;
     return error.RequestLost;
 }
@@ -9833,6 +9992,14 @@ fn primeH2c(client: *Client, url_text: []const u8) !void {
     client.pool.release(conn, client.nowMs());
 }
 
+test "http2: a proxied upload that is answered while a write of it stands still leaves the shared connection to the others" {
+    try @import("shared_upload_test.zig").run(struct {
+        fn prime(client: *Client, url: []const u8) anyerror!void {
+            try primeH2c(client, url);
+        }
+    }.prime);
+}
+
 /// The gzip body `/gz` answers with (set by the test before serving).
 var h2_test_gz: []const u8 = "";
 
@@ -12215,6 +12382,7 @@ test "http2: requests that waited behind a canceled upload are made again, also 
     var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
     defer _ = up.cancel(io) catch {};
     try server.waitStuck(sync);
+    try server.fill(client.pool.idle.items[0].conn.stream);
     var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
     defer _ = get.cancel(io) catch {};
     var post = try io.concurrent(wholeRequest, .{ &client, .post, url, "body" });
@@ -12227,6 +12395,34 @@ test "http2: requests that waited behind a canceled upload are made again, also 
     for ([_]*std.Io.Future(anyerror!u16){ &get, &post, &streamed }) |f| try testing.expectEqual(200, try f.await(io));
     try testing.expectEqual(1, server.first.load(.acquire));
     try testing.expectEqual(3, server.later.load(.acquire));
+}
+
+test "http2: a request canceled on a full socket returns, and the next one gets a connection of its own" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const turns = @import("h2_turns_test.zig");
+    var server: turns.Deaf = undefined;
+    try server.start(io);
+    defer server.stop();
+    var client = Client.init(io, testing.allocator, .{ .http2 = .alpn(), .total_timeout_ms = 0 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try wave4Url(&url_buf, server.port());
+    try primeH2c(&client, url);
+    const conn = client.pool.idle.items[0].conn;
+    var get = try io.concurrent(wholeRequest, .{ &client, .get, url, null });
+    defer _ = get.cancel(io) catch {};
+    try server.waitFirst();
+    var socket: turns.FullSocket = .{ .io = io, .stream = conn.stream };
+    try server.fill(socket.stream);
+    var rescue: turns.Rescue = undefined;
+    try rescue.start(io, &socket, turns.FullSocket.cut);
+    const got = get.cancel(io);
+    try testing.expect(!rescue.wasLate(io));
+    try testing.expectError(error.Canceled, got);
+    try testing.expectEqual(200, try wholeRequest(&client, .get, url, null));
+    try testing.expectEqual(1, server.later.load(.acquire));
 }
 
 test "http2: a request the server may have is not sent again when an upload beside it is canceled, unless its method allows it" {
@@ -12257,6 +12453,7 @@ test "http2: a request the server may have is not sent again when an upload besi
         var up = try io.concurrent(wholeRequest, .{ &client, .post, url, much });
         defer _ = up.cancel(io) catch {};
         try server.waitStuck(sync);
+        try server.fill(client.pool.idle.items[0].conn.stream);
         try testing.expectError(error.Canceled, up.cancel(io));
         if (m == .post) {
             try testing.expectError(error.RequestLost, order.await(io));

@@ -119,9 +119,9 @@ test "a stream that does not end costs one wait, however many names are asked fo
     var x: Exchange = .{ .gpa = gpa, .io = .{ .userdata = io.userdata, .vtable = &vtable }, .read_timeout_ms = 3_600_000 };
     const response = x.body();
     const began = Simulated.now;
-    try testing.expectEqual(@as(?[]const u8, null), response.trailer.?(response.ctx, "x-sum"));
+    try testing.expectEqual(null, response.trailer_at.?(response.ctx, 0));
     try testing.expectEqual(1, Simulated.waits);
     try testing.expectEqual(@as(i96, 3_600_000 * std.time.ns_per_ms), Simulated.now.nanoseconds - began.nanoseconds);
-    try testing.expectEqual(@as(?[]const u8, null), response.trailer.?(response.ctx, "x-other"));
+    try testing.expectEqual(null, response.trailer_at.?(response.ctx, 0));
     try testing.expectEqual(1, Simulated.waits);
 }

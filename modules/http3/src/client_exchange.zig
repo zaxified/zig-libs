@@ -406,7 +406,7 @@ pub const Exchange = struct {
 
     /// For `http.Client.synthetic`. The caller's reference is the response's.
     pub fn body(x: *Exchange) http.Client.SyntheticBody {
-        return .{ .reader = &x.reader, .ctx = x, .close = close, .failure = whyFailed, .trailer = trailer };
+        return .{ .reader = &x.reader, .ctx = x, .close = close, .failure = whyFailed, .trailer_at = trailerAt };
     }
 
     fn close(ctx: ?*anyopaque) void {
@@ -453,22 +453,22 @@ pub const Exchange = struct {
         x.poke();
     }
 
-    /// Asked only for a body that was read to its end (`http.Client.Response.trailer`), so no octet waits for a
+    /// Asked only for a body that was read to its end (`http.Client.SyntheticBody.trailer_at`), so no octet waits for a
     /// reader that will not come: the wait below is for the end of the stream alone. With a declared length the body
     /// ends before the stream does, and the trailers come behind it.
     ///
-    /// The wait is `body_read_timeout_ms` long, once for the response: a caller that asks for several names of a
+    /// The wait is `body_read_timeout_ms` long, once for the response: a caller that asks for several fields of a
     /// stream that does not end pays it at the first. With no limit (0, the default) it is as long as a read of the
     /// body would be: until the stream ends or fails, or the connection does.
-    fn trailer(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+    fn trailerAt(ctx: ?*anyopaque, index: usize) ?http.Header {
         const x: *Exchange = @ptrCast(@alignCast(ctx.?));
         x.acquire();
         defer x.release();
         x.awaitTrailers();
         // They do not change once they are here.
         const list = x.trailers orelse return null;
-        for (list.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, name)) return f.value;
-        return null;
+        if (index >= list.fields.len) return null;
+        return .{ .name = list.fields[index].name, .value = list.fields[index].value };
     }
 
     /// Under the lock. Until the trailers are here, the stream has ended or failed, or one read of the body would

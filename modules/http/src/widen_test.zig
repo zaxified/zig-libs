@@ -261,12 +261,17 @@ const Source = struct {
         s.closes += 1;
     }
 
-    fn trailer(_: ?*anyopaque, name: []const u8) ?[]const u8 {
-        return if (std.ascii.eqlIgnoreCase(name, "x-sum")) "7" else null;
+    fn trailerAt(_: ?*anyopaque, index: usize) ?http.Header {
+        const all = [_]http.Header{
+            .{ .name = "x-other", .value = "1" },
+            .{ .name = "X-Sum", .value = "7" },
+            .{ .name = "x-sum", .value = "8" },
+        };
+        return if (index < all.len) all[index] else null;
     }
 
     fn body(s: *Source, length: ?u64) Client.SyntheticBody {
-        return .{ .reader = &s.reader, .length = length, .ctx = s, .close = close, .trailer = trailer };
+        return .{ .reader = &s.reader, .length = length, .ctx = s, .close = close, .trailer_at = trailerAt };
     }
 };
 
@@ -294,6 +299,11 @@ test "synthetic stream: one octet at a time, known and unknown length, trailers 
             try testing.expectEqual(0, source.at); // nothing read up front
             try expectBody(&res, text);
             try testing.expectEqualStrings("7", res.trailer("x-sum").?);
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const all = try res.trailersAlloc(arena.allocator());
+            try testing.expectEqual(3, all.len);
+            for (all, [_][]const u8{ "1", "7", "8" }) |f, value| try testing.expectEqualStrings(value, f.value);
             try testing.expectEqual(0, source.closes);
         }
         try testing.expectEqual(1, source.closes);
@@ -515,7 +525,7 @@ test "synthetic stream: a failure stays a failure" {
     defer client.deinit();
     for ([_]?u64{ null, 5 }) |length| {
         var source: FailOnce = .{};
-        var res = try client.synthetic(.{ .stream = .{ .reader = &source.reader, .length = length, .trailer = Source.trailer } });
+        var res = try client.synthetic(.{ .stream = .{ .reader = &source.reader, .length = length, .trailer_at = Source.trailerAt } });
         defer res.deinit();
         try testing.expectError(error.ReadFailed, res.reader().takeByte());
         try testing.expectError(error.ReadFailed, res.reader().takeByte());
