@@ -312,6 +312,81 @@ test "manage: issue, store, serve, renew at two thirds with replaces, restart fr
     try expectServes(&m2, "a.example", chainOf(fx.a2_crt));
 }
 
+test "renewAt: a forced renewal issues anew, at once or from a given time, and survives a failure" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+        .{ .fail = .{ .problem = "rate limited" } },
+        .{ .ok = .{ .chain = chainOf(fx.a2_crt), .key = fx.a2_key } },
+    } };
+    var m = f.manager(opts());
+    defer m.deinit();
+    try m.addIssuer(fake.issuer(false));
+    try m.manage(&.{ "a.example", "www.a.example" });
+    try testing.expect(!m.renewAt("b.example", null));
+    try testing.expect(!m.renewAt("", null));
+    _ = m.maintain(); // a1, due by itself only at day 60
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // Scheduled: by a second name, an hour ahead. Nothing before then.
+    const at = f.clock.t + 3600;
+    try testing.expect(m.renewAt("WWW.a.example.", at));
+    try testing.expectEqual(at, m.maintain());
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    f.clock.t = at;
+    const retry = m.maintain(); // the issuer fails
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+    try testing.expectEqual(at + 60, retry);
+    f.clock.t = retry;
+    _ = m.maintain(); // still owed: a2
+    try testing.expectEqual(@as(usize, 3), fake.calls);
+    try expectServes(&m, "a.example", chainOf(fx.a2_crt));
+    // Answered: nothing more is ordered.
+    f.clock.t += 60;
+    _ = m.maintain();
+    try testing.expectEqual(@as(usize, 3), fake.calls);
+}
+
+test "renewAt: null is now and cuts a back-off short; the stored certificate is not taken back" {
+    var f: Fixture = undefined;
+    f.init(day0 + 58 * day);
+    defer f.deinit();
+    var fake: FakeIssuer = .{ .script = &.{
+        .{ .ok = .{ .chain = chainOf(fx.a1_crt), .key = fx.a1_key } },
+    } };
+    {
+        var m = f.manager(opts());
+        defer m.deinit();
+        try m.addIssuer(fake.issuer(false));
+        try m.manage(a_names);
+        _ = m.maintain();
+    }
+    // A restart: a1 is in storage and was never loaded when the request comes.
+    var fake2: FakeIssuer = .{ .script = &.{
+        .{ .fail = .{ .problem = "down", .retry_after_s = 3600 } },
+        .{ .ok = .{ .chain = chainOf(fx.a2_crt), .key = fx.a2_key } },
+    } };
+    var m2 = f.manager(opts());
+    defer m2.deinit();
+    try m2.addIssuer(fake2.issuer(false));
+    try m2.manage(a_names);
+    try testing.expect(m2.renewAt("a.example", null));
+    try testing.expect(m2.maintain() > f.clock.t + 60); // a1 loaded and served; the order failed
+    try testing.expectEqual(@as(usize, 1), fake2.calls);
+    try expectServes(&m2, "a.example", chainOf(fx.a1_crt));
+
+    try testing.expect(m2.renewAt("a.example", null)); // again: no waiting
+    _ = m2.maintain();
+    try testing.expectEqual(@as(usize, 2), fake2.calls);
+    try expectServes(&m2, "a.example", chainOf(fx.a2_crt));
+    f.clock.t += 60;
+    _ = m2.maintain();
+    try testing.expectEqual(@as(usize, 2), fake2.calls);
+}
+
 /// A clock another thread may move.
 const JumpClock = struct {
     t: std.atomic.Value(i64),
