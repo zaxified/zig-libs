@@ -548,7 +548,9 @@ pub const RequestOptions = struct {
     /// The token sent for `Method.other` — an extension method such as
     /// "PURGE" or "PROPFIND" (Go: any `Request.Method`). Required with
     /// `.other`, refused (`InvalidHeader`) with any other method; it must
-    /// be an RFC 9110 token. A 301/302/303 rewrites it to GET, as Go does.
+    /// be an RFC 9110 token. A 301/302/303 rewrites it to GET, as Go does,
+    /// except that `QUERY` keeps its method and body on 301 and 302
+    /// (RFC 10008 §2.5).
     method_token: []const u8 = "",
     /// This request's `Options.body_read_timeout_ms`; null = the client's,
     /// 0 = no limit for this request.
@@ -664,6 +666,14 @@ fn validateMethod(method: http.Method, method_token: []const u8) error{InvalidHe
     if (method == .other) {
         if (!h1.isToken(method_token)) return error.InvalidHeader;
     } else if (method_token.len != 0) return error.InvalidHeader;
+}
+
+/// `http.redirectMethodFor`, with `QUERY` kept on 301 and 302 (RFC 10008
+/// §2.5). A result of `.other` means the same method and body again.
+fn redirectMethod(status: u16, method: http.Method, method_token: []const u8) ?http.Method {
+    if ((status == 301 or status == 302) and method == .other and std.mem.eql(u8, method_token, "QUERY"))
+        return .other;
+    return http.redirectMethodFor(status, method);
 }
 
 /// The token `method` goes on the wire as.
@@ -943,7 +953,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     while (true) {
         var res = try rt.round_trip(rt.ctx, c, .{
             .method = current_method,
-            .method_token = options.method_token,
+            .method_token = if (current_method == .other) options.method_token else "",
             .url = url,
             .headers = options.headers,
             .body = current_body,
@@ -962,7 +972,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         }
         const status = res.status;
         if (!options.follow_redirects) return res;
-        const next_method = http.redirectMethodFor(res.status, current_method) orelse return res;
+        const next_method = redirectMethod(res.status, current_method, options.method_token) orelse return res;
         const location = res.head.header("location") orelse {
             if (res.status == 307 or res.status == 308) return res;
             return error.BadRedirect;
@@ -983,7 +993,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         if (url_owned) |s| c.mem().free(s);
         url_owned = buf;
         url = next_url;
-        if (status != 307 and status != 308) current_body = null;
+        if (status != 307 and status != 308 and next_method != .other) current_body = null;
         current_method = next_method;
     }
 }
@@ -1193,7 +1203,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
 
         redirect: {
             if (!options.follow_redirects) break :redirect;
-            const next_method = http.redirectMethodFor(head.status, current_method) orelse break :redirect;
+            const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             const location = head.header("location") orelse {
                 // Like Go: 307/308 without Location is returned to the
                 // caller; on 301–303 it is a protocol error.
@@ -1232,7 +1242,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (head.status != 307 and head.status != 308) current_body = null;
+            if (head.status != 307 and head.status != 308 and next_method != .other) current_body = null;
             current_method = next_method;
             continue;
         }
@@ -1326,7 +1336,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
 
         redirect: {
             if (!options.follow_redirects) break :redirect;
-            const next_method = http.redirectMethodFor(head.status, current_method) orelse break :redirect;
+            const next_method = redirectMethod(head.status, current_method, options.method_token) orelse break :redirect;
             const location = head.header("location") orelse {
                 if (head.status == 307 or head.status == 308) break :redirect;
                 return error.BadRedirect;
@@ -1355,7 +1365,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
             if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
-            if (head.status != 307 and head.status != 308) current_body = null;
+            if (head.status != 307 and head.status != 308 and next_method != .other) current_body = null;
             current_method = next_method;
             continue;
         }
@@ -1811,17 +1821,64 @@ pub const Upload = struct {
     /// takes the response's cookies in `finish`, long after the caller's
     /// URL text may be gone.
     jar_url: ?[]u8 = null,
+    /// h1 with a declared `Content-Length`: counts what the caller writes.
+    /// (h2 counts in its stream.)
+    declared: ?Declared = null,
+
+    const Declared = struct {
+        out: *std.Io.Writer,
+        left: u64,
+        interface: std.Io.Writer,
+
+        const vtable: std.Io.Writer.VTable = .{ .drain = drain, .flush = flush, .sendFile = sendFile };
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const d: *Declared = @alignCast(@fieldParentPtr("interface", w));
+            const last = data[data.len - 1];
+            var total: u64 = w.end + last.len * splat;
+            for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
+            // Nothing past the declared length reaches the wire.
+            if (total > d.left) return error.WriteFailed;
+            try d.out.writeAll(w.buffered());
+            for (data[0 .. data.len - 1]) |bytes| try d.out.writeAll(bytes);
+            for (0..splat) |_| try d.out.writeAll(last);
+            d.left -= total;
+            return w.consume(@intCast(total));
+        }
+
+        fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+            const d: *Declared = @alignCast(@fieldParentPtr("interface", w));
+            while (w.end != 0) _ = try drain(w, &.{""}, 1);
+            try d.out.flush();
+        }
+
+        fn sendFile(w: *std.Io.Writer, file: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+            const d: *Declared = @alignCast(@fieldParentPtr("interface", w));
+            while (w.end != 0) _ = try drain(w, &.{""}, 1);
+            const room = limit.min(.limited64(d.left));
+            // Full: let `drain` decide whether the file has more to give.
+            if (room == .nothing) return error.Unimplemented;
+            const n = try d.out.sendFile(file, room);
+            d.left -= n;
+            return n;
+        }
+    };
 
     /// The request-body writer: plaintext bytes in, wire framing out (h2:
     /// DATA frames).
     pub fn writer(u: *Upload) *std.Io.Writer {
         if (u.conn.h2 != null) return u.conn.client.options.http2.?.vt.upload_writer(u.conn);
         if (u.chunked) |*cw| return &cw.writer;
+        if (u.declared) |*d| return &d.interface;
         return u.conn.plainWriter();
     }
 
     /// Terminate the body (0-chunk when chunked), flush, and read the
     /// response. Consumes the Upload — on error the connection is closed.
+    ///
+    /// With a declared `content_length`, a body short of it fails here with
+    /// `error.WriteFailed`, and writing past it fails the writer (at the
+    /// latest when flushed); neither connection is used again.
     ///
     /// Bounded by `Options.total_timeout_ms`, measured from *this call*, not
     /// from `requestStreaming`: the caller owns the pacing of the body it
@@ -1844,6 +1901,10 @@ pub const Upload = struct {
         errdefer u.conn.destroy();
         const head = if (u.conn.h2 != null) try c.options.http2.?.vt.finish_upload(u.conn) else h: {
             if (u.chunked) |*cw| cw.finish() catch return u.conn.writeFailure();
+            if (u.declared) |*d| {
+                d.interface.flush() catch return u.conn.writeFailure();
+                if (d.left != 0) return error.WriteFailed;
+            }
             try u.conn.flushAll();
             break :h try readResponseHead(u.conn);
         };
@@ -1916,7 +1977,16 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         .ask_gzip = ask_gzip,
         .read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
         .chunked = if (content_length == null and conn.h2 == null) (h1.ChunkedWriter.init(conn.plainWriter(), conn.body_buf) catch return conn.writeFailure()) else null,
+        .declared = if (content_length != null and conn.h2 == null) declaredWriter(conn, content_length.?) else null,
         .jar_url = if (c.options.cookie_jar != null) try c.mem().dupe(u8, url_text) else null,
+    };
+}
+
+fn declaredWriter(conn: *Conn, content_length: u64) Upload.Declared {
+    return .{
+        .out = conn.plainWriter(),
+        .left = content_length,
+        .interface = .{ .vtable = &Upload.Declared.vtable, .buffer = conn.body_buf },
     };
 }
 
@@ -1969,6 +2039,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         .ask_gzip = ask_gzip,
         .read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
         .chunked = if (content_length == null) (h1.ChunkedWriter.init(conn.plainWriter(), conn.body_buf) catch return conn.writeFailure()) else null,
+        .declared = if (content_length) |n| declaredWriter(conn, n) else null,
         .jar_url = if (c.options.cookie_jar != null) try c.mem().dupe(u8, url_text) else null,
     };
 }
@@ -2675,6 +2746,8 @@ const H2Stream = struct {
     /// An `Upload`'s request body as DATA frames, buffered in
     /// `Conn.body_buf` (free until the response body uses it).
     upload: std.Io.Writer,
+    /// What the declared `Content-Length` still allows; null without one.
+    upload_left: ?u64 = null,
 };
 
 /// The h2 half of `Client`, reached only through `Http2.alpn`'s function
@@ -2878,6 +2951,7 @@ const h2glue = struct {
         st.wiped = false;
         st.failure = null;
         st.upload.end = 0;
+        st.upload_left = null;
     }
 
     fn openUpload(conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, ask_gzip: bool) Error!void {
@@ -2885,6 +2959,10 @@ const h2glue = struct {
         var head: Rendered = try .init(conn, method, method_token, url, headers, plan, false, ask_gzip);
         defer head.deinit();
         begin(st);
+        st.upload_left = switch (plan) {
+            .content_length => |n| n,
+            else => null,
+        };
         st.shared.sync.lock();
         defer unlock(st.shared);
         st.sid = st.shared.session.openStream(method, head.target, .{
@@ -2903,6 +2981,7 @@ const h2glue = struct {
         const st = conn.h2_stream.?;
         if (st.failure) |f| return f;
         st.upload.flush() catch return st.failure orelse error.WriteFailed;
+        if ((st.upload_left orelse 0) != 0) return error.WriteFailed; // short body
         {
             st.shared.sync.lock();
             defer unlock(st.shared);
@@ -3117,6 +3196,10 @@ const h2glue = struct {
 
     fn send(h: *H2Stream, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
+        if (h.upload_left) |left| {
+            if (bytes.len > left) return error.WriteFailed; // past the declared length
+            h.upload_left = left - bytes.len;
+        }
         h.shared.sync.lock();
         defer unlock(h.shared);
         h.shared.session.sendData(h.sid.?, bytes, false) catch |err| {
@@ -11401,4 +11484,162 @@ test "timedReadVec: an Io that cannot run the batch reads the socket unbounded, 
     conn.sr.interface.vtable = &Conn.timed_sr_vtable;
     try testing.expectEqualStrings("hello", try conn.sr.interface.take(5));
     try testing.expect(!conn.read_timed_out);
+}
+
+// ── declared upload length, QUERY redirects ──────────────────────────────
+
+/// Answers each connection's first request head at once, then collects what
+/// else arrives on it until the client drops it.
+const EarlyAnswerPeer = struct {
+    io: std.Io,
+    listener: *net.Server,
+    after: [256]u8 = undefined,
+    after_len: [2]usize = @splat(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(p: *EarlyAnswerPeer) void {
+        for (0..2) |n| {
+            const s = p.listener.accept(p.io) catch return;
+            defer s.close(p.io);
+            if (p.stop.load(.acquire)) return;
+            var rbuf: [2048]u8 = undefined;
+            var sr = s.reader(p.io, &rbuf);
+            var wbuf: [256]u8 = undefined;
+            var sw = s.writer(p.io, &wbuf);
+            var head_buf: [1024]u8 = undefined;
+            _ = h1.readHead(&sr.interface, &head_buf) catch return;
+            sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch return;
+            sw.interface.flush() catch return;
+            var at: usize = 0;
+            while (at < p.after.len) {
+                const got = sr.interface.peekGreedy(1) catch break;
+                const take = @min(got.len, p.after.len - at);
+                @memcpy(p.after[at..][0..take], got[0..take]);
+                at += take;
+                sr.interface.toss(take);
+            }
+            p.after_len[n] = at;
+        }
+    }
+
+    fn release(p: *EarlyAnswerPeer) void {
+        p.stop.store(true, .release);
+        const s = p.listener.socket.address.connect(p.io, .{ .mode = .stream }) catch return;
+        s.close(p.io);
+    }
+};
+
+test "upload: a short body fails finish, an overrun fails the writer, neither connection is reused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ false, true }) |plain| {
+        for ([_]bool{ false, true }) |overrun| {
+            errdefer std.debug.print("plain {} overrun {}\n", .{ plain, overrun });
+            const addr = try net.IpAddress.parse("127.0.0.1", 0);
+            var listener = addr.listen(io, .{}) catch |err| return testkit.loopbackSkip("upload test listen failed ({t})", .{err});
+            defer listener.deinit(io);
+            var peer: EarlyAnswerPeer = .{ .io = io, .listener = &listener };
+            const thread = try std.Thread.spawn(.{}, EarlyAnswerPeer.run, .{&peer});
+            defer thread.join();
+            defer peer.release();
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            var client = Client.init(io, testing.allocator, .{ .total_timeout_ms = 3000 });
+            defer client.deinit();
+
+            var up = if (plain)
+                try client.requestStreamingPlain(.post, url, .{}, 3)
+            else
+                try client.requestStreaming(.post, url, .{}, 3);
+            if (overrun) {
+                const w = up.writer();
+                const wrote = w.writeAll("abcd");
+                try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+                up.abort();
+            } else {
+                try up.writer().writeAll("ab");
+                if (up.finish()) |answer| {
+                    var res = answer;
+                    res.deinit();
+                    return error.ShortUploadAccepted;
+                } else |err| try testing.expectEqual(error.WriteFailed, err);
+            }
+
+            var res = try client.request(.get, url, .{});
+            res.deinit();
+            try testing.expectEqual(@as(usize, 2), client.dialCount());
+            client.deinit();
+            client = Client.init(io, testing.allocator, .{});
+            thread.join();
+            // The declared length is a ceiling for what reaches the wire.
+            try testing.expect(peer.after_len[0] <= 3);
+        }
+    }
+}
+
+test "http2: an upload short of or past its declared length fails, the connection lives on" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    try primeH2c(&client, lb.url("/"));
+    {
+        var up = try client.requestStreaming(.post, lb.url("/echo"), .{}, 5);
+        try up.writer().writeAll("ab");
+        if (up.finish()) |answer| {
+            var res = answer;
+            res.deinit();
+            return error.ShortUploadAccepted;
+        } else |err| try testing.expectEqual(error.WriteFailed, err);
+    }
+    {
+        var up = try client.requestStreaming(.post, lb.url("/echo"), .{}, 3);
+        const w = up.writer();
+        const wrote = w.writeAll("abcd");
+        try testing.expectError(error.WriteFailed, if (wrote) |_| w.flush() else |e| e);
+        up.abort();
+    }
+    var up = try client.requestStreaming(.post, lb.url("/echo"), .{}, 3);
+    try up.writer().writeAll("abc");
+    var res = try up.finish();
+    defer res.deinit();
+    const body = try res.readAllAlloc(gpa, 64);
+    defer gpa.free(body);
+    try testing.expectEqualStrings("abc", body);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
+
+test "redirect: QUERY keeps method and body on 301, 302, 307 and 308; 303 becomes GET (RFC 10008 section 2.5)" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    for ([_]bool{ false, true }) |plain| {
+        for ([_]u16{ 301, 302, 303, 307, 308 }) |status| {
+            errdefer std.debug.print("plain {} status {d}\n", .{ plain, status });
+            var answer_buf: [96]u8 = undefined;
+            const answer = try std.mem.print(&answer_buf, "HTTP/1.1 {d} X\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n", .{status});
+            var lb: GzipLoopback = undefined;
+            try lb.start(io, &.{ answer, ok }, "/");
+            defer lb.finish(io);
+            var client = Client.init(io, gpa, .{ .total_timeout_ms = 5000 });
+            defer client.deinit();
+            const opts: RequestOptions = .{ .method_token = "QUERY", .body = "q=1" };
+            var res = if (plain) try client.requestPlain(.other, lb.url, opts) else try client.request(.other, lb.url, opts);
+            res.deinit();
+            const second = lb.peer.head(1);
+            const has_body = std.mem.find(u8, second, "Content-Length: 3\r\n") != null;
+            try testing.expect(std.mem.startsWith(u8, second, if (status == 303) "GET /b " else "QUERY /b "));
+            try testing.expectEqual(status != 303, has_body);
+        }
+    }
 }
