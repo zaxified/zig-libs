@@ -517,7 +517,7 @@ so the security properties below are in effect, not aspirational.
   its KEXINIT with SSH_MSG_UNIMPLEMENTED, as OpenSSH 10.6 does (`do_authentication2` resets the
   whole dispatch table to `dispatch_protocol_error`, KEXINIT included, so strict KEX, whose
   rule covers the initial exchange only, is not touched). A guessed key-exchange packet sent after
-  such a KEXINIT is still a protocol error here (OpenSSH answers that one UNIMPLEMENTED too). The
+  such a KEXINIT, like any KEX message before authentication, is answered UNIMPLEMENTED too. The
   server's own re-exchange at `rekey_limit_*` is not suppressed before authentication: a client that
   does not expect one there (OpenSSH's `ssh`) ends the connection; only a login that passes 1 GiB
   or 2^28 packets gets there. A client here whose own re-exchange is refused goes on under the

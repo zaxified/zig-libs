@@ -4147,6 +4147,29 @@ test "serveUserauth: a refused signed request and an unknown algorithm are never
     }
 }
 
+test "serveUserauth: a guessed KEX packet behind a refused KEXINIT is answered UNIMPLEMENTED too" {
+    const t = std.testing;
+    var accepting: PasswordPolicy = .{ .accepts = "hunter2" };
+    var m: Msg = undefined;
+    const kexinit = [_]u8{@backingInt(messages.MessageType.SSH_MSG_KEXINIT)} ++ @as([16]u8, @splat(0));
+    // SSH_MSG_KEX_ECDH_INIT, what a client with `first_kex_packet_follows` sends next.
+    const guess = [_]u8{ 30, 0, 0, 0, 1, 9 };
+    var sink_buf: [1024]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&sink_buf);
+    const res = try serveCanned(&.{ &kexinit, &guess, m.password("alice", "hunter2").bytes() }, &sink, .{ .password = accepting.hook() });
+    try t.expectEqualStrings("alice", res.user());
+    var replies: [3][]const u8 = undefined;
+    var r: std.Io.Reader = .fixed(sink.buffered());
+    var cipher: transport.CipherState = .plaintext;
+    var buf: [3][64]u8 = undefined;
+    for (&replies, 0..) |*reply, i| reply.* = (try transport.readPacket(&r, &cipher, &buf[i])).payload;
+    const unimplemented = @backingInt(messages.MessageType.SSH_MSG_UNIMPLEMENTED);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 0 }, replies[0]);
+    try t.expectEqualSlices(u8, &[_]u8{ unimplemented, 0, 0, 0, 1 }, replies[1]);
+    try t.expectEqualSlices(u8, &[_]u8{@backingInt(messages.MessageType.SSH_MSG_USERAUTH_SUCCESS)}, replies[2]);
+    try t.expectEqual(r.end, r.seek);
+}
+
 test "serveUserauth: a configuration that cannot work is refused before reading" {
     const t = std.testing;
     var accepting: PasswordPolicy = .{ .accepts = "x" };
