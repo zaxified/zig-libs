@@ -141,8 +141,8 @@ pub fn resetReach() void {
 
 fn printVerbTable() void {
     for (std.enums.values(Verb), 0..) |v, i|
-        std.debug.print("VERB {t} ok={d} err={d} vs_cells={d}\n", .{ v, verb_ok[i], verb_err[i], verb_typed_checked[i] });
-    std.debug.print("NOTE validity_bits_past_len={d}\n", .{valid_past_len});
+        std.debug.print("REACH dataframe verb_{t}_ok={d} err={d} vs_cells={d}\n", .{ v, verb_ok[i], verb_err[i], verb_typed_checked[i] });
+    std.debug.print("REACH dataframe validity_bits_past_len={d}\n", .{valid_past_len});
 }
 
 // ── well-formedness ─────────────────────────────────────────────────────────
@@ -882,9 +882,9 @@ fn pickUnary(src: anytype) df.Unary {
 
 fn printExprTable() void {
     for (std.enums.values(std.meta.Tag(df.Expr)), 0..) |t, i|
-        std.debug.print("EXPR {t} emitted={d} root_ok={d} root_err={d}\n", .{ t, expr_emitted[i], expr_root_ok[i], expr_root_err[i] });
-    for (std.enums.values(df.Unary), 0..) |u, i| std.debug.print("UNARY {t} emitted={d}\n", .{ u, unary_emitted[i] });
-    for (std.enums.values(std.meta.Tag(df.WindowOp)), 0..) |t, i| std.debug.print("WINOP {t} emitted={d}\n", .{ t, win_emitted[i] });
+        std.debug.print("REACH dataframe expr_{t}_emitted={d} root_ok={d} root_err={d}\n", .{ t, expr_emitted[i], expr_root_ok[i], expr_root_err[i] });
+    for (std.enums.values(df.Unary), 0..) |u, i| std.debug.print("REACH dataframe unary_{t}_emitted={d}\n", .{ u, unary_emitted[i] });
+    for (std.enums.values(std.meta.Tag(df.WindowOp)), 0..) |t, i| std.debug.print("REACH dataframe winop_{t}_emitted={d}\n", .{ t, win_emitted[i] });
 }
 
 /// Every `Expr` tag, `Unary` op and `WindowOp` tag was generated at least once (`element`
@@ -2387,7 +2387,7 @@ fn countCsvErr(err: csvio.CsvReadError) void {
 
 fn printCsvTable() void {
     inline for (@typeInfo(csvio.CsvReadError).error_set.error_names.?, 0..) |name, i|
-        std.debug.print("CSVERR {s}={d}\n", .{ name, csv_err_n[i] });
+        std.debug.print("REACH dataframe csverr_{s}={d}\n", .{ name, csv_err_n[i] });
 }
 
 /// `readFwf` over random lines, with a drawn spec (inferred, widths, colspecs, hostile ones) and
