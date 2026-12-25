@@ -864,3 +864,195 @@ test "one allocation fails, anywhere: no job is lost, none runs twice at once, a
     }
     try testing.expect(hit > 20);
 }
+
+fn limited(job_type: []const u8, starts: u32, period_ns: u64, burst: u32) root.Handler {
+    var handler = h(job_type);
+    handler.rate = .{ .starts = starts, .period_ns = period_ns, .burst = burst };
+    return handler;
+}
+
+test "rate: a type over its limit stays in the queue, and nothing else waits for it" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    var e: Engine = try .init(testing.allocator, &q, .{
+        .handlers = &.{ limited("slow", 1, 10 * s_ns, 2), limited("fast", 1, s_ns, 1), h("free") },
+        .partition_max_running = 1,
+        .compaction = null,
+        .max_wait_ns = std.math.maxInt(u64),
+    });
+    defer e.deinit();
+    var slow: [3]JobId = undefined;
+    for (&slow) |*id| id.* = try q.enqueue("slow", "s", .{ .partition = "p" });
+    _ = try q.enqueue("fast", "f1", .{ .partition = "p" });
+    _ = try q.enqueue("fast", "f2", .{ .partition = "p" });
+    _ = try q.enqueue("free", "x", .{ .partition = "p" });
+    // The burst of two, one after the other (the partition takes one).
+    for (0..2) |_| {
+        e.complete(try expectStart(&e, "s"), {});
+        _ = try expectFinished(&e, .done);
+    }
+    // The third "slow" is older than the rest, and they pass it.
+    e.complete(try expectStart(&e, "f1"), {});
+    _ = try expectFinished(&e, .done);
+    const x = try expectStart(&e, "x");
+    // Both types wait: the sooner of the two ("fast", 1 s).
+    try testing.expectEqual(s_ns, (try expectStep(&e, .wait)));
+    e.complete(x, {});
+    _ = try expectFinished(&e, .done);
+    try testing.expectEqual(s_ns, (try expectStep(&e, .wait)));
+    try testing.expectEqual(@as(?jobqueue.Status, .ready), q.status(slow[2]));
+    try testing.expectEqual(@as(u32, 0), e.stats().parked);
+    w.advance(s_ns - 1);
+    try testing.expectEqual(@as(u64, 1), (try expectStep(&e, .wait)));
+    w.advance(1);
+    e.complete(try expectStart(&e, "f2"), {});
+    _ = try expectFinished(&e, .done);
+    // "fast" has no job left: no timer for it, only for "slow".
+    try testing.expectEqual(9 * s_ns, (try expectStep(&e, .wait)));
+    w.advance(9 * s_ns);
+    const last = try expectStart(&e, "s");
+    // No attempt was used by the waiting.
+    try testing.expectEqual(@as(u32, 1), last.job.attempt);
+    e.complete(last, {});
+    _ = try expectFinished(&e, .done);
+    // Nothing waits: no timer at all.
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), (try expectStep(&e, .wait)));
+}
+
+test "rate: a type at its max_running is left in the queue, not parked; a start without a task is given back" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    var one = limited("a", 1, s_ns, 2);
+    one.max_running = 1;
+    var e: Engine = try .init(testing.allocator, &q, .{ .handlers = &.{ one, h("t") }, .compaction = null });
+    defer e.deinit();
+    _ = try q.enqueue("a", "1", .{});
+    _ = try q.enqueue("a", "2", .{});
+    const s1 = try expectStart(&e, "1");
+    _ = try expectStep(&e, .wait);
+    try testing.expectEqual(@as(u32, 0), e.stats().parked);
+    try testing.expectEqual(@as(usize, 1), q.leasedCount());
+    e.complete(s1, {});
+    _ = try expectFinished(&e, .done);
+    // The second of the burst; it gets no task, three times over.
+    for (0..3) |_| {
+        e.startFailed(try expectStart(&e, "2"));
+        while (e.next() == .event) {}
+        w.advance(100 * std.time.ns_per_ms);
+    }
+    // The token was given back each time: the job starts without a new period.
+    _ = try expectStart(&e, "2");
+}
+
+test "rate: no more starts in any window than the rate allows, and every job runs" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    const types = [_][]const u8{ "a", "b", "c" };
+    const rates = [_]root.Rate{ .{ .starts = 3, .period_ns = s_ns }, .{ .starts = 1, .period_ns = 2 * s_ns, .burst = 4 }, .{ .starts = 10, .period_ns = s_ns, .burst = 2 } };
+    var handlers: [3]root.Handler = undefined;
+    for (&handlers, types, rates) |*handler, name, r| {
+        handler.* = h(name);
+        handler.rate = r;
+    }
+    var e: Engine = try .init(testing.allocator, &q, .{ .handlers = &handlers, .compaction = null, .max_wait_ns = std.math.maxInt(u64), .concurrency = 3 });
+    defer e.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const r = prng.random();
+    var starts: [3]std.ArrayList(u64) = @splat(.empty);
+    defer for (&starts) |*list| list.deinit(testing.allocator);
+    var queued: usize = 0;
+    var done: usize = 0;
+    var steps: usize = 0;
+    while (done < 120) : (steps += 1) {
+        // No busy loop: far fewer steps than this are needed.
+        try testing.expect(steps < 2000);
+        if (queued < 120 and r.boolean()) {
+            _ = try q.enqueue(types[r.uintLessThan(usize, 3)], "", .{});
+            queued += 1;
+        }
+        switch (e.next()) {
+            .start => |s| {
+                const i = s.job.job_type[0] - 'a';
+                try starts[i].append(testing.allocator, w.mono.clock().nowFn(w.mono.clock().ctx));
+                e.complete(s, {});
+            },
+            .event => |ev| done += @intFromBool(ev == .finished),
+            .wait => |ns| {
+                if (queued < 120) {
+                    w.advance(r.uintLessThan(u64, s_ns));
+                } else {
+                    // Something waits for its rate, so there is a timer.
+                    try testing.expect(ns != std.math.maxInt(u64));
+                    w.advance(ns);
+                }
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    for (&starts, rates) |list, rate| {
+        const interval = (rate.period_ns - 1) / rate.starts + 1;
+        for (list.items, 0..) |from, i| for (list.items[i..], 0..) |to, n| {
+            try testing.expect(n + 1 <= rate.burst + (to - from) / interval);
+        };
+        try testing.expect(list.items.len > 20);
+    }
+}
+
+test "the dead letter says what the last failure was" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    var timed = h("timed");
+    timed.timeout_ns = s_ns;
+    var e: Engine = try .init(testing.allocator, &q, .{ .handlers = &.{ h("t"), timed }, .unknown = .dead, .compaction = null });
+    defer e.deinit();
+    const failed = try q.enqueue("t", "1", .{ .max_attempts = 1 });
+    e.complete(try expectStart(&e, "1"), error.ConnectionRefused);
+    _ = try expectFinished(&e, .dead);
+    const skipped = try q.enqueue("t", "2", .{});
+    e.complete(try expectStart(&e, "2"), error.SkipRetry);
+    _ = try expectFinished(&e, .dead);
+    const late = try q.enqueue("timed", "3", .{ .max_attempts = 1 });
+    const slot = try expectStart(&e, "3");
+    w.advance(s_ns);
+    _ = try expectStep(&e, .cancel);
+    e.complete(slot, error.Canceled);
+    _ = try expectFinished(&e, .dead);
+    const unknown = try q.enqueue("nobody", "4", .{});
+    _ = try expectFinished(&e, .dead);
+
+    const dead = try q.deadLetterList(testing.allocator);
+    defer Queue.freeDeadLetterList(testing.allocator, dead);
+    try testing.expectEqual(@as(usize, 4), dead.len);
+    var seen: usize = 0;
+    for (dead) |d| {
+        const want: []const u8 = if (d.id == failed) "ConnectionRefused" else if (d.id == skipped) "SkipRetry" else if (d.id == late) "Timeout" else "UnknownJobType";
+        try testing.expectEqualStrings(want, d.last_error);
+        seen += @intFromBool(d.id == unknown);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "rate: refused options" {
+    var w: World = .init();
+    defer w.deinit();
+    var q = try w.open();
+    defer q.close();
+    const gpa = testing.allocator;
+    for ([_]root.Handler{ limited("a", 0, s_ns, 1), limited("a", 1, 0, 1), limited("a", 1, s_ns, 0) }) |bad| {
+        try testing.expectError(error.InvalidOptions, Engine.init(gpa, &q, .{ .handlers = &.{bad} }));
+    }
+    try testing.expectError(error.InvalidOptions, Engine.init(gpa, &q, .{ .handlers = &.{}, .fallback = limited("", 1, s_ns, 1) }));
+    // The largest values do not overflow.
+    var e: Engine = try .init(gpa, &q, .{ .handlers = &.{limited("a", 1, std.math.maxInt(u64), std.math.maxInt(u32))}, .compaction = null });
+    defer e.deinit();
+    _ = try q.enqueue("a", "1", .{});
+    e.complete(try expectStart(&e, "1"), {});
+}

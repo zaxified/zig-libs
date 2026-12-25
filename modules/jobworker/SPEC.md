@@ -54,6 +54,13 @@ letters and durability are `jobqueue`'s) and not a supervisor: a panic in a hand
 - **Caps for a type** are the engine's: a job whose type is full is *parked*, leased but not charged, up to `max_parked`;
   then nothing more is taken. **Caps for a partition** go to the queue as `exclude`; parked jobs count, so a partition
   capped at 1 keeps its order.
+- **A rate is one point in time per type** (GCRA): the time the next start is due at the even pace, which a start may
+  precede by `(burst - 1)` intervals; on the queue's monotonic clock, in memory. A type that may not start is put into
+  `DequeueOptions.exclude_types`, so it is never leased (no attempt, no partition held, no parking); it is left out at its
+  `max_running` too, for parking would lease it. That is why a rate breaks the order of a partition between types. The
+  worker sets a timer for a type only when `Queue.hasReady` says a job of it waits. `rate` on the `fallback` is refused:
+  a dequeue can leave out named types only. A start that got no task is given back.
+- **The error's name goes into the record** with `nack` (`Timeout` after the time limit), at no extra write.
 - **Why a handler was canceled decides what its error means**: time limit → failed, `cancel(id)` → removed, shutdown →
   given back. The first reason stays, except that `cancel(id)` wins over the others. A success counts whatever the reason.
 
@@ -151,13 +158,6 @@ No test bounds measured time from above.
 ## Backlog / deferred
 
 - **Leases across processes**, with a heartbeat: waits for `jobqueue`.
-- **The last error in the dead letter**: waits for `jobqueue`'s record (its Backlog).
-- **A rate limit for a type** in `Handler`, so that jobs wait in the queue instead of being snoozed. In the way:
-  `jobqueue.DequeueOptions.exclude` excludes partitions, not job types. The engine can only lease a job to see its type;
-  a leased and parked job counts against its partition's cap (others of the partition would wait) and `max_parked` of
-  them stop all dequeuing; giving it back with a delay is a durable write for each waiting job and each turn, and reorders
-  the partition. Needs a type filter in `jobqueue`; then a token count on the monotonic clock and a wait in `next` are
-  enough.
 - **Seconds in a cron expression.**
 - **A survey** against Sidekiq, Asynq, River and apalis (`SURVEY-PLAYBOOK.md`), the mutation run and the measured rate of
   jobs per second.

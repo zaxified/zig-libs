@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE (before the first release): `Handler.rate` (`Rate`: starts per period with a burst), the
+  queue's jobs of a type over its rate are left in it. Every failed attempt now stores the error's name with the job
+  (`DeadLetter.last_error`), which makes its record one that an older build of `jobqueue` cannot read.
 - **2026-12-25** — ADDITIVE (before the first release): cron entries in named time zones, `CronEntry.zone` (`.utc`,
   `.offset`, `.named` with a `tz.Zone`), with a rule for skipped and repeated times; `@every <duration>` on a grid from
   the first registration. `utc_offset_s` is now `zone = .{ .offset = … }`, new `error.InvalidZone`, the stored cron state
