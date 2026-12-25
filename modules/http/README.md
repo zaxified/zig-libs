@@ -599,6 +599,12 @@ HEADERS frame is materialized into it once the body ends.
   `upgrade`) and no `Content-Length`, `Transfer-Encoding` or connection field.
   It writes to the client, so it may block as `flush` does. `ProxyHandler`
   passes the interim responses of a backend on, but a 100.
+- **Priorities over HTTP/2 (RFC 9218):** with `Options.h2_priorities` the server
+  reads the `priority` field of a request and PRIORITY_UPDATE frames, starts the most
+  urgent request first and, with an `h2_dispatcher`, sends its DATA first; equal
+  incremental responses take turns. Off by default: an urgent response without
+  an end holds the others up for as long as it lives. Not behind a proxy that puts several clients on one
+  connection. HTTP/3 orders its responses by the same rules, always.
 - **More of Go's `net/http`, held to Go by the oracle:** `http.serveContent(req,
   rw, bytes, .{ .etag, .last_modified, .content_type })` (Go `ServeContent` for
   an in-memory representation: preconditions → 412/304, `If-Range`, one range →

@@ -196,6 +196,7 @@ const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
 const zeroize = @import("zeroize.zig");
 const mux = @import("mux.zig");
+const rfc9218 = @import("priority.zig");
 const Gate = mux.Gate;
 const Job = mux.Job;
 const Disposition = mux.Disposition;
@@ -361,6 +362,21 @@ pub const Options = struct {
     /// nothing is announced, whatever this says, and clients open theirs over
     /// HTTP/1.1.
     websocket: bool = false,
+    /// Follow what the client says of the order of its responses (RFC 9218): the
+    /// `priority` field of a request and PRIORITY_UPDATE frames. The most urgent
+    /// request is started first, and with a `dispatcher` DATA goes out by urgency;
+    /// of equal ones, not incremental responses one after the other as they were
+    /// asked for, incremental ones in turns. Responses of a connection on which the client says nothing are not
+    /// touched. A request without a word of its own has urgency 3.
+    ///
+    /// A less urgent response waits for as long as a more urgent one has octets to
+    /// send and room for them, and no timeout for a slow peer runs meanwhile: one that is fed without
+    /// an end (an event stream, a long download at `u=0`) can hold the others up
+    /// for as long as it lives. RFC 9218 §10 leaves that to the server. The
+    /// handler's own deadline, a reset and the end of the connection end the wait.
+    /// Tunnels take no part. Not for a server behind a proxy that puts requests of
+    /// many clients on one connection: they would order each other's (§13.1 there).
+    priorities: bool = false,
     /// Run handlers on a caller-supplied bounded worker pool instead of on
     /// the connection's own task. Null (the default) is the historical
     /// sequential behavior, byte-for-byte — the locking below is compiled
@@ -488,7 +504,9 @@ fn connOptions(opts: Options) h2.Connection.Options {
             .max_header_list_size = std.math.cast(u32, opts.max_header_bytes) orelse
                 std.math.maxInt(u32),
             .enable_connect_protocol = opts.websocket and opts.dispatcher != null,
+            .no_rfc7540_priorities = opts.priorities,
         },
+        .priority_updates = opts.priorities,
         .max_header_block = opts.limits.max_header_block,
         .max_continuation_frames = opts.limits.max_continuation_frames,
         .max_reset_streams = opts.limits.max_reset_streams,
@@ -1215,6 +1233,7 @@ const Session = struct {
                 s.detachedReset(r.stream_id);
             },
             .goaway => s.peer_goaway = true,
+            .priority_update => |p| if (s.jobs.getPtr(p.stream_id)) |job| s.setPriority(job, p.priority),
             // SETTINGS/PING are acknowledged by the layer; WINDOW_UPDATE
             // already raised the send windows; PRIORITY is advisory.
             else => {},
@@ -1269,7 +1288,35 @@ const Session = struct {
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
             s.conn.sendRstStream(&s.wire, hd.stream_id, .refused_stream) catch {};
+            return;
         };
+        if (!s.opts.priorities) return;
+        const job = s.jobs.getPtr(hd.stream_id).?;
+        job.turn = hd.stream_id;
+        // The frame wins over the field, whichever came first (RFC 9218 §7).
+        if (s.conn.takePriority(hd.stream_id) orelse fieldPriority(job.headers.fields)) |p| s.setPriority(job, p);
+    }
+
+    fn fieldPriority(fields: []const hpack.Field) ?rfc9218.Priority {
+        var found: ?rfc9218.Priority = null;
+        for (fields) |f| if (std.mem.eql(u8, f.name, "priority")) {
+            // Two lines are one list (RFC 9110 §5.3), in which the last word counts.
+            if (rfc9218.parse(f.value)) |p| found = p;
+        };
+        return found;
+    }
+
+    fn setPriority(s: *Session, job: *Job, p: rfc9218.Priority) void {
+        s.gate.ordered = true;
+        job.priority = p;
+        if (p.incremental) s.gate.turns += 1;
+        job.turn = if (p.incremental) s.gate.turns else job.id;
+    }
+
+    /// `mux`: whether the peer has room for DATA of `id` alone.
+    pub fn hasCredit(s: *const Session, id: u31) bool {
+        const st = s.conn.streams.getPtr(id) orelse return false;
+        return st.send_window > 0 and (st.state == .open or st.state == .half_closed_remote);
     }
 
     /// ## Where the receive window is replenished, and why it is two answers

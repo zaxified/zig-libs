@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — Internal: the priority of RFC 9218 (type, parser, order) comes from `http.priority`, which HTTP/2 uses too.
+  `transport.Priority` keeps its name and its form.
 - **2026-12-25** — **ADDED (client):** a request that goes over TCP takes `http.Client.RequestOptions.interim` and
   `whole_server` (`OPTIONS *`) with it.
 - **2026-12-25** — **ADDED: WebSocket over HTTP/3 (RFC 9220), server and client.** `server.Options.websocket` (off by

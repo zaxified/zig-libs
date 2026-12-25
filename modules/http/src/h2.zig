@@ -49,6 +49,7 @@
 const std = @import("std");
 const hpack = @import("hpack.zig");
 const zeroize = @import("zeroize.zig");
+const rfc9218 = @import("priority.zig");
 const Allocator = std.mem.Allocator;
 
 // ── constants (§3.4, §4.1, §4.2, §6.5.2, §6.9.1) ────────────────────────────
@@ -157,6 +158,8 @@ pub const FrameType = enum(u8) {
     goaway = 0x7,
     window_update = 0x8,
     continuation = 0x9,
+    /// RFC 9218 §7.1.
+    priority_update = 0x10,
     _,
 };
 
@@ -238,6 +241,9 @@ pub const Settings = struct {
     /// RFC 8441 §3: a client may send a CONNECT with `:protocol`. Only a server
     /// says it, and it is not taken back on one connection. False is not sent.
     enable_connect_protocol: bool = false,
+    /// RFC 9218 §2.1: this side does not look at the priorities of RFC 7540 (the
+    /// PRIORITY frame). False is not sent.
+    no_rfc7540_priorities: bool = false,
 
     pub const Id = enum(u16) {
         header_table_size = 0x1,
@@ -247,6 +253,7 @@ pub const Settings = struct {
         max_frame_size = 0x5,
         max_header_list_size = 0x6,
         enable_connect_protocol = 0x8,
+        no_rfc7540_priorities = 0x9,
         _,
     };
 };
@@ -297,6 +304,8 @@ pub const Frame = union(enum) {
     goaway: struct { last_stream_id: u31, code: ErrorCode, debug: []const u8 },
     window_update: struct { stream_id: u31, increment: u31 },
     continuation: struct { stream_id: u31, fragment: []const u8, end_headers: bool },
+    /// RFC 9218 §7.1: the `Priority` field value for the stream `prioritized`.
+    priority_update: struct { prioritized: u31, value: []const u8 },
     /// Unknown frame type — must be ignored (§4.1).
     unknown: struct { frame_type: u8, stream_id: u31 },
 };
@@ -410,6 +419,13 @@ pub fn parseFrame(h: FrameHeader, payload: []const u8) ParseError!Frame {
                 .end_headers = h.flags & Flags.end_headers != 0,
             } };
         },
+        .priority_update => {
+            if (h.stream_id != 0) return error.ProtocolError;
+            if (payload.len < 4) return error.FrameSizeError;
+            const id = std.mem.readInt(u32, payload[0..4], .big) & max_window_size;
+            if (id == 0) return error.ProtocolError;
+            return .{ .priority_update = .{ .prioritized = @intCast(id), .value = payload[4..] } };
+        },
         _ => return .{ .unknown = .{
             .frame_type = @backingInt(h.frame_type),
             .stream_id = h.stream_id,
@@ -484,7 +500,7 @@ fn appendHeader(
 }
 
 /// SETTINGS with every parameter of `Settings`: the longest fixed payload.
-const max_settings_len = 7 * 6;
+const max_settings_len = 8 * 6;
 
 /// A frame whose payload size is fixed and small (PRIORITY, RST_STREAM,
 /// SETTINGS, PING, WINDOW_UPDATE): it always fits, so only the list can fail.
@@ -581,6 +597,19 @@ pub fn encodePriority(
     try encodeFixedFrame(gpa, out, .priority, 0, stream_id, &payload);
 }
 
+/// PRIORITY_UPDATE (RFC 9218 §7.1), which a client sends.
+pub fn encodePriorityUpdate(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    prioritized: u31,
+    p: rfc9218.Priority,
+) Allocator.Error!void {
+    var payload: [4 + rfc9218.max_formatted_len]u8 = undefined;
+    std.mem.writeInt(u32, payload[0..4], prioritized, .big);
+    const value = rfc9218.format(payload[4..], p);
+    try encodeFixedFrame(gpa, out, .priority_update, 0, 0, payload[0 .. 4 + value.len]);
+}
+
 /// RST_STREAM (§6.4).
 pub fn encodeRstStream(
     gpa: Allocator,
@@ -610,6 +639,7 @@ pub fn encodeSettings(
     if (settings.max_concurrent_streams) |v| putSetting(&payload, &n, .max_concurrent_streams, v);
     if (settings.max_header_list_size) |v| putSetting(&payload, &n, .max_header_list_size, v);
     if (settings.enable_connect_protocol) putSetting(&payload, &n, .enable_connect_protocol, 1);
+    if (settings.no_rfc7540_priorities) putSetting(&payload, &n, .no_rfc7540_priorities, 1);
     try encodeFixedFrame(gpa, out, .settings, 0, 0, payload[0..n]);
 }
 
@@ -785,6 +815,8 @@ pub const Event = union(enum) {
     ping_ack: struct { data: [8]u8 },
     goaway: struct { last_stream_id: u31, code: ErrorCode, debug: []const u8 },
     priority: struct { stream_id: u31, priority: Priority },
+    /// RFC 9218, for a stream that is open (`Connection.Options.priority_updates`).
+    priority_update: struct { stream_id: u31, priority: rfc9218.Priority },
 
     pub fn deinit(ev: *Event, gpa: Allocator) void {
         switch (ev.*) {
@@ -910,8 +942,12 @@ pub const Connection = struct {
     /// error), which costs a RST_STREAM, not the connection.
     reset_by_us: [reset_ring_len]u31 = @splat(0),
     reset_by_us_next: usize = 0,
+    priority_updates: bool,
+    /// Said of requests that are still to come: `takePriority`.
+    early: std.ArrayList(struct { id: u31, priority: rfc9218.Priority }) = .empty,
 
     const reset_ring_len = 32;
+    const max_early = 32;
 
     const Assembly = struct {
         kind: enum { headers, push_promise },
@@ -943,6 +979,9 @@ pub const Connection = struct {
         /// PRIORITY/empty DATA/unknown/…); over → `error.EnhanceYourCalm`.
         max_unproductive_frames: u32 = 1024,
         hpack_huffman: hpack.Encoder.HuffmanMode = .auto,
+        /// Server: read PRIORITY_UPDATE frames (RFC 9218); a frame of an unknown
+        /// type otherwise.
+        priority_updates: bool = false,
     };
 
     pub fn init(gpa: Allocator, role: Role, options: Options) Connection {
@@ -968,6 +1007,7 @@ pub const Connection = struct {
             .max_continuation_frames = options.max_continuation_frames,
             .max_reset_streams = options.max_reset_streams,
             .max_unproductive_frames = options.max_unproductive_frames,
+            .priority_updates = options.priority_updates,
         };
     }
 
@@ -975,6 +1015,7 @@ pub const Connection = struct {
         c.hpack_enc.deinit();
         c.hpack_dec.deinit();
         c.streams.deinit(c.gpa);
+        c.early.deinit(c.gpa);
         // Raw frames: request bodies (DATA) and header blocks, credentials
         // included. Zeroed before they go back to an allocator the next
         // connection draws from -- the whole allocation, since compaction
@@ -1517,6 +1558,9 @@ pub const Connection = struct {
             handshake_settings = true;
         }
 
+        // RFC 9218 §7.1: only a client sends it.
+        if (h.frame_type == .priority_update and c.role == .server and !c.priority_updates) return c.noteUnproductive();
+
         const frame = parseFrame(h, payload) catch |err| {
             // Scope per §6.3 (PRIORITY length: stream error) and §6.9 (zero
             // increment on a stream: stream error); everything else is a
@@ -1883,7 +1927,51 @@ pub const Connection = struct {
             // §4.1: ignore frames of unknown type — but an ignored frame is
             // still parse work, so a flood of them burns the budget.
             .unknown => try c.noteUnproductive(),
+            .priority_update => |p| {
+                if (c.role == .client) return c.fail(.connection, 0, error.ProtocolError);
+                try c.noteUnproductive();
+                try c.priorityUpdate(p.prioritized, p.value, events);
+            },
         }
+    }
+
+    /// RFC 9218 §7.1, server.
+    fn priorityUpdate(c: *Connection, id: u31, value: []const u8, events: *std.ArrayList(Event)) RecvError!void {
+        // A push stream: we open none, so it is idle.
+        if (id % 2 == 0) return c.fail(.connection, 0, error.ProtocolError);
+        const p = rfc9218.parse(value);
+        if (id <= c.highest_remote_stream_id) {
+            // Of a stream that is over there is nothing to order.
+            if (p != null and c.streams.contains(id)) try events.append(c.gpa, .{ .priority_update = .{ .stream_id = id, .priority = p.? } });
+            return;
+        }
+        for (c.early.items) |*e| if (e.id == id) {
+            if (p) |got| e.priority = got;
+            return;
+        };
+        // Those that wait and those that are open are within the limit together.
+        if (c.local_settings.max_concurrent_streams) |max| {
+            if (c.streams.count() + c.early.items.len >= max) return c.fail(.connection, 0, error.ProtocolError);
+        }
+        if (c.early.items.len < max_early) try c.early.append(c.gpa, .{ .id = id, .priority = p orelse .{} });
+    }
+
+    /// Server: what a PRIORITY_UPDATE said of the request `id` before it came.
+    /// To be asked for each new request, in order.
+    pub fn takePriority(c: *Connection, id: u31) ?rfc9218.Priority {
+        var found: ?rfc9218.Priority = null;
+        var i: usize = 0;
+        while (i < c.early.items.len) {
+            const e = c.early.items[i];
+            // A lower one will not come any more (RFC 9113 §5.1.1).
+            if (e.id > id) {
+                i += 1;
+                continue;
+            }
+            if (e.id == id) found = e.priority;
+            _ = c.early.swapRemove(i);
+        }
+        return found;
     }
 
     // ── internals ───────────────────────────────────────────────────────────
@@ -2029,6 +2117,10 @@ pub const Connection = struct {
                 if (kv.value > 1 or (kv.value == 0 and c.remote_settings.enable_connect_protocol))
                     return c.fail(.connection, 0, error.ProtocolError);
                 c.remote_settings.enable_connect_protocol = kv.value == 1;
+            },
+            .no_rfc7540_priorities => {
+                if (kv.value > 1) return c.fail(.connection, 0, error.ProtocolError);
+                c.remote_settings.no_rfc7540_priorities = kv.value == 1;
             },
             _ => {}, // §6.5.2: ignore unknown parameters
         };
@@ -2218,6 +2310,7 @@ test "SETTINGS: round-trip via iterator; ACK; malformed lengths" {
         .max_concurrent_streams = 128,
         .max_header_list_size = 16_384,
         .enable_connect_protocol = true,
+        .no_rfc7540_priorities = true,
     });
     const s = try parseOne(out.items);
     try testing.expect(!s.settings.ack);
@@ -2232,10 +2325,12 @@ test "SETTINGS: round-trip via iterator; ACK; malformed lengths" {
         .max_frame_size => got.max_frame_size = kv.value,
         .max_header_list_size => got.max_header_list_size = kv.value,
         .enable_connect_protocol => got.enable_connect_protocol = kv.value == 1,
+        .no_rfc7540_priorities => got.no_rfc7540_priorities = kv.value == 1,
         _ => {},
     };
-    try testing.expectEqual(@as(usize, 7), n);
+    try testing.expectEqual(@as(usize, 8), n);
     try testing.expect(got.enable_connect_protocol);
+    try testing.expect(got.no_rfc7540_priorities);
     try testing.expectEqual(@as(u32, 8192), got.header_table_size);
     try testing.expect(!got.enable_push);
     try testing.expectEqual(@as(?u32, 128), got.max_concurrent_streams);

@@ -158,6 +158,16 @@ pub const Rig = struct {
     const Seen = struct { octets: usize = 0, right: bool = true, ended: bool = false, reset: ?h2.ErrorCode = null, status: u16 = 0 };
 
     pub fn start(r: *Rig, options: h2_server.Options) !void {
+        return r.begin(options, .{ .initial_window_size = 1 << 30 }, 1 << 30, null);
+    }
+
+    /// The connection's own window stays as it is at first. `stall_ms`: the
+    /// handlers' clock for a peer that gives no room. A `dispatcher` given is kept.
+    pub fn startWith(r: *Rig, options: h2_server.Options, settings: h2.Settings, stall_ms: ?u32) !void {
+        return r.begin(options, settings, 0, stall_ms);
+    }
+
+    fn begin(r: *Rig, options: h2_server.Options, settings: h2.Settings, room: u31, stall_ms: ?u32) !void {
         const gpa = testing.allocator;
         r.threaded = .init(gpa, .{});
         r.io = r.threaded.io();
@@ -165,14 +175,17 @@ pub const Rig = struct {
         r.to_client = .init(r.io, 8 * 1024, &r.bufs[1]);
         r.threads = .{};
         r.options = options;
-        r.options.dispatcher = r.threads.dispatcher();
-        r.conn = .init(gpa, .client, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+        if (options.dispatcher == null) {
+            r.options.dispatcher = r.threads.dispatcher();
+            r.options.dispatcher.?.stall_timeout_ms = stall_ms;
+        }
+        r.conn = .init(gpa, .client, .{ .settings = settings });
         r.wire = .empty;
         r.events = .empty;
         r.seen = @splat(.{});
         r.acks = 0;
         try r.conn.sendPreface(&r.wire);
-        try r.conn.sendWindowUpdate(&r.wire, 0, 1 << 30);
+        if (room != 0) try r.conn.sendWindowUpdate(&r.wire, 0, room);
         r.server = try std.Thread.spawn(.{}, serve, .{r});
     }
 
@@ -245,7 +258,7 @@ pub const Rig = struct {
     }
 };
 
-fn octet(at: usize) u8 {
+pub fn octet(at: usize) u8 {
     return @truncate((at *% 0x9E3779B1) >> 13);
 }
 

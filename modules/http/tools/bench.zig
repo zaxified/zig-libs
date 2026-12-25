@@ -47,6 +47,8 @@
 //!   h2-large  16 GETs answered with 64 KiB each, one after another
 //!   h2-get-w, h2-large-w  the same two with a dispatcher: one thread that
 //!             runs the handlers beside the one that reads
+//!   -p, -s behind a name: with `priorities`, and the client says nothing of
+//!             them, or says `u=3` with each request
 //!   h2-push   `Detached.push` of 64 octets on 8 open streams (per push)
 //!   h2-download  our client instead: 64 GETs one after another, each answered
 //!             with 60 000 octets in four DATA frames (`h2_client.Session`)
@@ -300,13 +302,18 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-const H2Row = struct { name: []const u8, handler: http.Server.Handler, streams: usize, together: usize, body: usize = 0, ops: usize, worker: bool = false };
+const H2Row = struct { name: []const u8, handler: http.Server.Handler, streams: usize, together: usize, body: usize = 0, ops: usize, worker: bool = false, priorities: bool = false, said: bool = false };
 const h2_rows = [_]H2Row{
     .{ .name = "h2-get", .handler = hGet, .streams = 64, .together = 8, .ops = 64 },
     .{ .name = "h2-post", .handler = hPost, .streams = 64, .together = 8, .body = 1024, .ops = 64 },
     .{ .name = "h2-large", .handler = hLarge, .streams = 16, .together = 1, .ops = 16 },
     .{ .name = "h2-get-w", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true },
     .{ .name = "h2-large-w", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true },
+    .{ .name = "h2-get-p", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .priorities = true },
+    .{ .name = "h2-get-w-p", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true, .priorities = true },
+    .{ .name = "h2-get-w-s", .handler = hGet, .streams = 64, .together = 8, .ops = 64, .worker = true, .priorities = true, .said = true },
+    .{ .name = "h2-large-w-p", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true, .priorities = true },
+    .{ .name = "h2-large-w-s", .handler = hLarge, .streams = 16, .together = 1, .ops = 16, .worker = true, .priorities = true, .said = true },
     .{ .name = "h2-push", .handler = hDetach, .streams = 8, .together = 8, .ops = 8 * h2_pushes },
 };
 const h2_pushes = 1000;
@@ -392,6 +399,7 @@ fn h2Once(d: *const H2Data, i: usize) u64 {
     http.h2_server.serve(d.gpa, .{
         .handler = h2_rows[i].handler,
         .on_detached_idle = h2Push,
+        .priorities = h2_rows[i].priorities,
         .dispatcher = if (h2_rows[i].worker) .{ .ctx = &worker, .spawn = Worker.spawn } else null,
     }, &x.reader, &out);
     // With a worker the number of credit frames is the scheduler's.
@@ -493,7 +501,7 @@ fn h2Rows(init: std.process.Init, filters: anytype) !u8 {
                 .{ .name = "accept", .value = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" },
                 .{ .name = "accept-language", .value = "cs,en-US;q=0.9,en;q=0.8" },
                 .{ .name = "cookie", .value = "sid=3f9a8c1d2b7e4a6f90c1d2e3f4a5b6c7; theme=dark; lang=cs; consent=yes" },
-                .{ .name = "cache-control", .value = "max-age=0" },
+                if (row.said) .{ .name = "priority", .value = "u=3" } else .{ .name = "cache-control", .value = "max-age=0" },
             }, &head);
             try h2.encodeHeaders(arena, &octets, id, head.items, .{ .end_stream = row.body == 0 });
             if (row.body != 0) try h2.encodeData(arena, &octets, id, block[0..row.body], .{ .end_stream = true });
@@ -508,14 +516,14 @@ fn h2Rows(init: std.process.Init, filters: anytype) !u8 {
     if (h2Wanted(filters, "h2-download")) {
         var side: bench.Side = .{};
         for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Download, .{&d}, true));
-        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ "h2-download", side.best_ns / download_count, 100 * side.spread(false), side.count });
+        try stdout.interface.print("{s:<12} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ "h2-download", side.best_ns / download_count, 100 * side.spread(false), side.count });
         try stdout.interface.flush();
     }
     for (h2_rows, 0..) |row, i| {
         if (!h2Wanted(filters, row.name)) continue;
         var side: bench.Side = .{};
         for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Once, .{ &d, i }, true));
-        try stdout.interface.print("{s:<11} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
+        try stdout.interface.print("{s:<12} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
         try stdout.interface.flush();
     }
     return 0;

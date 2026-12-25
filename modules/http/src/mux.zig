@@ -16,6 +16,7 @@ const h1 = @import("h1.zig");
 const hpack = @import("hpack.zig");
 const gzip = @import("gzip.zig");
 const zeroize = @import("zeroize.zig");
+const priority = @import("priority.zig");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -333,6 +334,13 @@ pub const Gate = struct {
     /// Requests with `Job.tunnel` in `jobs`. Changed by whoever changes `jobs`,
     /// under the lock.
     tunnels: u32 = 0,
+    /// The peer said which responses it wants first (RFC 9218): they are started
+    /// and their DATA is sent in the order of `Job.rank`. False costs nothing.
+    ordered: bool = false,
+    /// Handlers that wait for a response of a better rank.
+    yielding: u32 = 0,
+    /// Turns of incremental responses, counted.
+    turns: u64 = 0,
 
     pub fn init(dispatcher: ?Dispatcher) Gate {
         const d = dispatcher orelse return .{};
@@ -538,6 +546,15 @@ pub const Job = struct {
     /// as they arrive. Null: none was declared, or the body is collected, whose
     /// total `checkHead` compares.
     remaining: ?u64 = null,
+    /// Its place in the order, when `Gate.ordered`. The session's to set.
+    priority: priority.Priority = .{},
+    turn: u64 = 0,
+    /// Its handler is in a write and has octets left for the stream.
+    wants: bool = false,
+
+    pub fn rank(job: *const Job) priority.Rank {
+        return .{ .priority = job.priority, .turn = job.turn };
+    }
 
     /// Mark the stream dead under its handler and tell a watching one.
     /// **Caller holds the session lock.**
@@ -1376,7 +1393,10 @@ pub fn Mux(comptime Session: type) type {
         /// streams are "ready" too — they answer 413 immediately — and a
         /// streaming stream is ready the moment its headers are in, which is the
         /// whole difference between the two surfaces.
+        ///
+        /// With `Gate.ordered` the one of the best rank, among equals the oldest.
         pub fn takeReady(s: *Session) ?StreamId {
+            if (s.gate.ordered) return takeBest(s);
             for (s.jobs.keys()) |id| {
                 const job = s.jobs.getPtr(id).?;
                 if (job.streaming or job.complete or job.over_cap) return id;
@@ -1384,9 +1404,64 @@ pub fn Mux(comptime Session: type) type {
             return null;
         }
 
+        fn takeBest(s: *Session) ?StreamId {
+            var best: ?usize = null;
+            for (s.jobs.values(), 0..) |*job, i| {
+                if (job.dispatched or !(job.streaming or job.complete or job.over_cap)) continue;
+                if (best) |b| if (!job.rank().before(s.jobs.values()[b].rank())) continue;
+                best = i;
+            }
+            return s.jobs.keys()[best orelse return null];
+        }
+
+        /// Whether the DATA of `id` has to wait for that of another stream: one of
+        /// a better rank whose handler has octets for it and that has credit of its
+        /// own. **Caller holds the gate.**
+        ///
+        /// Nobody waits for good. Of the streams with octets and credit the best
+        /// waits for none of them, so it sends, or it waits for what no stream can
+        /// do without either: the connection's window, the transport. Whatever
+        /// takes it out of the way is announced: its end, its reset, a window of
+        /// its own that ran out (`tookTurn`), and what the peer sends.
+        fn yields(s: *const Session, id: StreamId) bool {
+            // A session that orders its own frames never sets `ordered`.
+            if (comptime !@hasDecl(Session, "hasCredit")) return false;
+            if (!s.gate.ordered) return false;
+            const me = s.jobs.getPtr(id) orelse return false;
+            if (me.tunnel) return false;
+            const mine = me.rank();
+            for (s.jobs.keys(), s.jobs.values()) |other, *o| {
+                if (o.wants and !o.rst and o.rank().before(mine) and s.hasCredit(other)) return true;
+            }
+            return false;
+        }
+
+        /// `id` had its turn and got `taken`; `left` octets it had before.
+        /// **Caller holds the gate.**
+        fn tookTurn(s: *Session, id: StreamId, taken: Taken, left: usize) void {
+            const job = s.jobs.getPtr(id) orelse return;
+            // A tunnel is nobody's competitor: it may have octets for hours.
+            job.wants = !job.tunnel and switch (taken) {
+                .some => |n| n < left,
+                .none => true,
+                .gone, .closed => false,
+            };
+            if (taken == .some and job.priority.incremental) {
+                s.gate.turns += 1;
+                job.turn = s.gate.turns;
+            }
+            if (s.gate.yielding != 0) s.gate.announce();
+        }
+
+        fn wantsNoMore(s: *Session, id: StreamId) void {
+            if (s.jobs.getPtr(id)) |job| job.wants = false;
+            if (s.gate.yielding != 0) s.gate.announce();
+        }
+
         /// `takeReady`, skipping streams already handed to a worker — the
         /// threaded path's selector. **Caller holds `mu`.**
         fn takeReadyUndispatched(s: *Session) ?StreamId {
+            if (s.gate.ordered) return takeBest(s);
             for (s.jobs.keys()) |id| {
                 const job = s.jobs.getPtr(id).?;
                 if (job.dispatched) continue;
@@ -2513,16 +2588,31 @@ pub fn Mux(comptime Session: type) type {
                 const s = f.s;
                 var off: usize = 0;
                 var stall: Gate.Stall = .{};
+                // Waits for a better stream, not for the peer (`yields`).
+                var later = false;
                 while (off < body.len) {
                     var seen: u32 = undefined;
                     const taken: Taken = blk: {
                         s.gate.lock();
                         defer s.gate.unlock();
                         seen = s.gate.ticket();
+                        if (later) s.gate.yielding -= 1;
+                        later = false;
                         // A job given up ends the wait for room, whatever the
                         // session knows of its stream (`dropJob`, `takeBody`).
                         if (s.jobs.getPtr(f.id)) |job| if (job.rst) break :blk .gone;
-                        break :blk s.sendData(f.id, body[off..], end_stream);
+                        if (yields(s, f.id)) {
+                            s.jobs.getPtr(f.id).?.wants = true;
+                            later = true;
+                            s.gate.yielding += 1;
+                            // The peer is not who holds it up.
+                            stall = .{ .bounded = false };
+                            break :blk .none;
+                        }
+                        if (!stall.bounded) stall = .{};
+                        const taken = s.sendData(f.id, body[off..], end_stream);
+                        if (s.gate.ordered) tookTurn(s, f.id, taken, body.len - off);
+                        break :blk taken;
                     };
                     switch (taken) {
                         .some => |n| {
@@ -2531,6 +2621,7 @@ pub fn Mux(comptime Session: type) type {
                             stall = .{}; // the stream moved: a new wait, a new clock
                         },
                         .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                            // (`yielding` stays: nobody looks at it any more.)
                             error.Closed => return f.die(.close),
                             // The handler was canceled waiting for credit, or the
                             // peer granted none for `stall_timeout_ms`. Part of the
@@ -2539,6 +2630,8 @@ pub fn Mux(comptime Session: type) type {
                             error.Canceled, error.Stalled => {
                                 s.gate.lock();
                                 defer s.gate.unlock();
+                                if (later) s.gate.yielding -= 1;
+                                if (s.gate.ordered) wantsNoMore(s, f.id);
                                 return f.die(s.abort(f.id, .canceled));
                             },
                         },

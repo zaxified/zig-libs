@@ -388,6 +388,25 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
   ends the stream with RST_STREAM(CANCEL), a body read fails. Reference: nginx `send_timeout` /
   `client_body_timeout` (60 s between two successive operations, h2 streams included); Go `x/net/http2`'s
   per-stream write deadline resets with INTERNAL_ERROR, this module keeps CANCEL for every abandoned wait.
+- *Priorities (RFC 9218), `Options.priorities` / `Server.Options.h2_priorities`, 2026-12-25:* read from the `priority` field
+  and from PRIORITY_UPDATE, which wins; `SETTINGS_NO_RFC7540_PRIORITIES` = 1 is sent. The value and the order (`priority.zig`:
+  urgency, then the not incremental ones by id, then the incremental ones by turn) are shared with `http3`. Ordered are the
+  start of handlers and, with a dispatcher, DATA: a handler with octets for a stream waits while another one *wants* (is in
+  a write, with octets left), has a better rank and room in its own stream window. Not ordered: heads, trailers, what
+  the connection says for itself, tunnels. A connection on which the client says nothing is not touched.
+  *Why nobody waits for good:* the rank is a strict order, so of the streams that want and have room the best waits for
+  none of them. It sends, or waits for the connection's window or the socket, without which the ones behind it could not send
+  either; both end by the clock of that wait, which gives up its stream or the connection. A stream stops wanting when its write is done, fails or is
+  canceled, when it is reset, and when its own window is empty; each of these is announced to those that wait
+  (`Mux.tookTurn`, `wantsNoMore`, `pump`). A handler that is busy with anything else is in no write and wants nothing.
+  So between two writes of an urgent handler another one may have a batch, as in Go, where a scheduler sees queued frames alone.
+  What waits for a better stream has no clock for the peer; its own deadline (a cancel), a reset and the end of the connection wake it.
+  Kept for requests to come: at most 32 values, `Connection.early`, within the limit of streams together with the open ones
+  (more is a connection error, §7.1); for a stream that is over nothing is kept. *Off by default:* an endless urgent response may hold
+  the others up for as long as it lives, and behind a proxy that mixes clients one would order another's (§13.1).
+  Cost when on (`tools/bench.zig`, rows `-p` and `-s`, one round of two pairs, amd64): up to 1.4 % while the client says nothing, 3 % (`h2-get-w-s`)
+  and 4 % (`h2-large-w-s`) with a `priority` field on each request.
+  *Not measured, and wanted before it is on by default:* how much sooner the urgent response is whole over a narrow link.
 - *What arrived is delivered before a loss is told*, server and client, bodies and tunnels: after a RST_STREAM or the end of
   the connection a reader gets the octets received before it and then the failure, never an end (a body whose END_STREAM came
   first is whole). HTTP/1.1 does so by itself, HTTP/3 has it from `mux` and in its client. Go `x/net/http2` does the same on
@@ -1068,9 +1087,6 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
-- **HTTP/2 stream priorities (RFC 9218).** Go 1.27's server honours them; `h2_server` treats priority as advisory.
-  Parse the `Priority` header and `PRIORITY_UPDATE` and order DATA by urgency, if a benchmark shows it pays. Size: M.
-  (audit 2026-12-25)
 - **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
   `stream_request` and no `dispatcher`. `Dispatcher.stall_timeout_ms` bounds the same wait on a pool; here only the read
   timeout of the connection does, and other traffic of the peer keeps it from running out. Only that peer waits.

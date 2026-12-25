@@ -900,6 +900,9 @@ pub const Options = struct {
     /// Take WebSockets over HTTP/2: see `h2_server.Options.websocket`. Only with
     /// `h2_dispatcher`.
     h2_websocket: bool = false,
+    /// Send the responses of an HTTP/2 connection in the order its client asks
+    /// for (RFC 9218): see `h2_server.Options.priorities`.
+    h2_priorities: bool = false,
     /// Run HTTP/2 handlers on a caller-supplied bounded worker pool instead
     /// of on the connection's own task (only meaningful with `enable_h2c`,
     /// or via `h2_server.serveStream`). Null (the default) keeps the
@@ -1925,6 +1928,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .stream_request = o.h2_stream_request,
                 .allow_connect = o.h2_allow_connect,
                 .websocket = o.h2_websocket,
+                .priorities = o.h2_priorities,
                 .dispatcher = o.h2_dispatcher,
             }, app_in, app_out);
             reportTimeout(o, stream, &tr, &tw, true);
