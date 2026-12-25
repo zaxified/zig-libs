@@ -255,7 +255,10 @@ pub const Spec = struct {
     /// Every other descriptor keeps its own `FD_CLOEXEC` state: this module
     /// does NOT close descriptors the caller left non-CLOEXEC (no
     /// `close_fds` walk). A file also used as `.file` stdio needs no entry
-    /// here. The entries are borrowed; procrun never closes them.
+    /// here. The entries are borrowed; procrun never closes them. An entry
+    /// that is not open when the spawn begins is `error.Unexpected` (a
+    /// descriptor another thread closes or opens during the spawn is the
+    /// caller's race).
     pass_fds: []const std.Io.File = &.{},
     /// Switch the child to this user id between fork and exec (std's
     /// `SpawnOptions.uid`; `setreuid(uid, uid)`). A refusal (EPERM for an
@@ -880,6 +883,10 @@ fn rejectNul(spec: Spec) error{NulByte}!void {
 
 fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child {
     try rejectNul(spec);
+    // Before anything here opens a descriptor: a closed number in `pass_fds`
+    // could be taken by one of our own pipes, and the child would then get
+    // that pipe under it.
+    try rejectClosedPassFds(spec);
     var env_holder: ?std.process.Environ.Map = null;
     defer if (env_holder) |*m| m.deinit();
 
@@ -1045,6 +1052,16 @@ fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child
         err_pipe.parent = null;
     }
     return child;
+}
+
+/// `error.Unexpected` (what the spawn itself reports for a descriptor it
+/// cannot keep) for a `Spec.pass_fds` entry that is not open.
+fn rejectClosedPassFds(spec: Spec) !void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    for (spec.pass_fds) |f| {
+        const rc = std.posix.system.fcntl(f.handle, std.posix.F.GETFD, @as(usize, 0));
+        if (std.posix.errno(rc) != .SUCCESS) return error.Unexpected;
+    }
 }
 
 /// Whether `spec` asks for something only `vfork_spawn` can do.
@@ -4509,6 +4526,52 @@ test "Spec.pass_fds: the child sees the fd under the same number, and only then"
     var again = try run(testing.allocator, io, .{ .argv = &argv }, "");
     defer again.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 1), again.term.exited);
+}
+
+test "Spec.pass_fds: a closed number is an error, also one the spawner's own pipes would take" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // /proc/self/fd
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "marker.txt", .data = "x" });
+    const f = try tmp.dir.openFile(io, "marker.txt", .{});
+    defer f.close(io);
+
+    // The lowest free numbers: the capture pipes, /dev/null and the error
+    // pipe of the spawn are all made among them.
+    var free: [12]std.posix.fd_t = undefined;
+    for (&free) |*n| {
+        const rc = std.os.linux.fcntl(f.handle, std.os.linux.F.DUPFD_CLOEXEC, 3);
+        try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+        n.* = @intCast(rc);
+    }
+    for (free) |n| _ = std.os.linux.close(n);
+
+    for (free) |n| {
+        const fds = [_]std.Io.File{.{ .handle = n, .flags = .{ .nonblocking = false } }};
+        try testing.expectError(error.Unexpected, run(testing.allocator, io, .{ .argv = &.{"true"}, .pass_fds = &fds }, ""));
+        // Without capture pipes the error pipe gets a low number.
+        try testing.expectError(error.Unexpected, spawnChild(testing.allocator, io, .{
+            .argv = &.{"true"},
+            .pass_fds = &fds,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }));
+    }
+
+    // An open one listed twice is fine.
+    const twice = [_]std.Io.File{ f, f };
+    var script_buf: [64]u8 = undefined;
+    const script = try std.mem.print(&script_buf, "readlink /proc/$$/fd/{d}", .{f.handle});
+    var out = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", script }, .pass_fds = &twice }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), out.term.exited);
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, out.stdout, "\n"), "marker.txt"));
 }
 
 test "Spec.uid: an unprivileged parent is refused with a typed error" {

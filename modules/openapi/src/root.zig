@@ -34,9 +34,10 @@
 //! Documented choices (matching FastAPI's generated-spec shape):
 //! - Only registered routes are emitted — the implicit HEAD→GET auto-route
 //!   and the 404/405 fallbacks are dispatch behavior, not operations.
-//! - CONNECT, QUERY and extension-method (`.other`) routes are not emitted: an
-//!   OpenAPI 3.1 Path Item has no field for them (3.2 has `query` and
-//!   `additionalOperations`).
+//! - CONNECT and extension-method (`.other`) routes are not emitted: a Path
+//!   Item has no fixed field for CONNECT, and a `.other` route names no method
+//!   (3.2's `additionalOperations` is keyed by one). QUERY routes are written
+//!   only in a 3.2 document (`Info.openapi_version`), as `query`.
 //! - Path params always get `required: true` + `schema: {type: "string"}`
 //!   (router captures are raw path bytes) unless `RouteExtra.path_parameters`
 //!   declares a schema / description for the name. A `{name:re}` constraint is
@@ -101,12 +102,24 @@ const Writer = std.Io.Writer;
 
 // ── the document metadata ───────────────────────────────────────────────────
 
+/// Which OpenAPI version `Generator` writes (`Info.openapi_version`).
+pub const OpenApiVersion = enum {
+    @"3.1",
+    /// 3.2.0: as 3.1, plus the `query` operation of a Path Item for
+    /// `router`'s QUERY routes.
+    @"3.2",
+};
+
 /// The OpenAPI `info` object (title + version are required by the spec).
 pub const Info = struct {
     title: []const u8,
     version: []const u8,
     /// Optional `info.description` (omitted when null).
     description: ?[]const u8 = null,
+    /// The version of the document written: 3.1 (the default) or, opt-in,
+    /// 3.2. A 3.1 document has no field for a QUERY operation and leaves
+    /// those routes out.
+    openapi_version: OpenApiVersion = .@"3.1",
     /// Optional `info.contact` (omitted when null).
     contact: ?Contact = null,
     /// Optional `info.license` (omitted when null).
@@ -426,7 +439,7 @@ pub const Generator = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, json, .{}) catch |e|
             return if (e == error.OutOfMemory) error.OutOfMemory else error.SelfCheckMalformed;
         defer parsed.deinit();
-        try validateOpenApi31(gpa, parsed.value);
+        try validateVersion(gpa, parsed.value, info.openapi_version);
         return out.toOwnedSlice();
     }
 
@@ -525,7 +538,10 @@ pub const Generator = struct {
         var jw: std.json.Stringify = .{ .writer = w, .options = .{} };
         try jw.beginObject();
         try jw.objectField("openapi");
-        try jw.write("3.1.0");
+        try jw.write(switch (info.openapi_version) {
+            .@"3.1" => "3.1.0",
+            .@"3.2" => "3.2.0",
+        });
         try jw.objectField("info");
         try jw.beginObject();
         try jw.objectField("title");
@@ -627,13 +643,17 @@ pub const Generator = struct {
             // merge.
             inline for (@typeInfo(http.Method).@"enum".field_values) |fv| {
                 const method: http.Method = @fromBackingInt(@intCast(fv));
-                // An OpenAPI 3.1 Path Item names eight methods; CONNECT, QUERY
-                // and an extension method (`.other`) are not among them, so
-                // their routes stay out of the document.
-                if (comptime method == .connect or method == .query or method == .other) continue;
+                // A Path Item names eight methods, and 3.2 adds `query`.
+                // CONNECT is not among them, and a `.other` route serves any
+                // extension method without naming one, so there is nothing to
+                // put under 3.2's `additionalOperations`: those routes stay
+                // out of the document.
+                if (comptime method == .connect or method == .other) continue;
+                // Known only at run time: whether this document has `query`.
+                const written = method != .query or info.openapi_version != .@"3.1";
                 var match: ?usize = null;
                 for (group.items) |i| {
-                    if (rs[i].method == method) {
+                    if (written and rs[i].method == method) {
                         if (match != null) return error.PathCollision;
                         match = i;
                     }
@@ -1877,12 +1897,26 @@ pub const ConformanceError = error{
 /// `gpa` is scratch for the `operationId` uniqueness check, freed before
 /// returning.
 pub fn validateOpenApi31(gpa: Allocator, doc: std.json.Value) ConformanceError!void {
+    return validateVersion(gpa, doc, .@"3.1");
+}
+
+/// `validateOpenApi31` for a 3.2.x document: the same checks, with a Path
+/// Item's `query` operation among the operations.
+pub fn validateOpenApi32(gpa: Allocator, doc: std.json.Value) ConformanceError!void {
+    return validateVersion(gpa, doc, .@"3.2");
+}
+
+fn validateVersion(gpa: Allocator, doc: std.json.Value, version_kind: OpenApiVersion) ConformanceError!void {
     if (doc != .object) return error.NotAnObject;
     const root = doc.object;
 
     const openapi_val = root.get("openapi") orelse return error.MissingOpenApiVersion;
     if (openapi_val != .string) return error.MissingOpenApiVersion;
-    if (!std.mem.startsWith(u8, openapi_val.string, "3.1.")) return error.UnsupportedOpenApiVersion;
+    const prefix, const method_keys: []const []const u8 = switch (version_kind) {
+        .@"3.1" => .{ "3.1.", &http_method_keys },
+        .@"3.2" => .{ "3.2.", &(http_method_keys ++ [_][]const u8{"query"}) },
+    };
+    if (!std.mem.startsWith(u8, openapi_val.string, prefix)) return error.UnsupportedOpenApiVersion;
 
     const info_val = root.get("info") orelse return error.MissingInfo;
     if (info_val != .object) return error.MissingInfo;
@@ -1917,8 +1951,8 @@ pub fn validateOpenApi31(gpa: Allocator, doc: std.json.Value) ConformanceError!v
         return error.MissingTopLevelContent;
     }
 
-    if (root.get("paths")) |v| try validatePathsObject(gpa, v, .paths);
-    if (root.get("webhooks")) |v| try validatePathsObject(gpa, v, .webhooks);
+    if (root.get("paths")) |v| try validatePathsObject(gpa, v, .paths, method_keys);
+    if (root.get("webhooks")) |v| try validatePathsObject(gpa, v, .webhooks, method_keys);
 
     try validateServers(root.get("servers"));
     const schemes = try validateComponents(root.get("components"));
@@ -1929,7 +1963,7 @@ pub fn validateOpenApi31(gpa: Allocator, doc: std.json.Value) ConformanceError!v
         if (root.get(key)) |items| {
             var it = items.object.iterator();
             while (it.next()) |entry| {
-                for (http_method_keys) |m| {
+                for (method_keys) |m| {
                     const op = entry.value_ptr.*.object.get(m) orelse continue;
                     try validateSecurityList(op.object.get("security"), schemes);
                     const id = paramField(op, "operationId") orelse continue;
@@ -2141,13 +2175,13 @@ fn decodePointerToken(gpa: Allocator, buf: *std.ArrayList(u8), token: []const u8
 
 const PathsKind = enum { paths, webhooks };
 
-fn validatePathsObject(gpa: Allocator, paths_val: std.json.Value, comptime kind: PathsKind) ConformanceError!void {
+fn validatePathsObject(gpa: Allocator, paths_val: std.json.Value, comptime kind: PathsKind, method_keys: []const []const u8) ConformanceError!void {
     if (paths_val != .object) return error.InvalidPathItem;
     var it = paths_val.object.iterator();
     while (it.next()) |entry| {
         if (kind == .paths and (entry.key_ptr.len == 0 or entry.key_ptr.*[0] != '/')) return error.InvalidPathKey;
         // A webhook's key is a name, not a templated path.
-        try validatePathItem(gpa, entry.value_ptr.*, if (kind == .paths) entry.key_ptr.* else null);
+        try validatePathItem(gpa, entry.value_ptr.*, if (kind == .paths) entry.key_ptr.* else null, method_keys);
     }
 }
 
@@ -2279,14 +2313,14 @@ fn validResponseKey(k: []const u8) bool {
 
 const http_method_keys = [_][]const u8{ "get", "put", "post", "delete", "options", "head", "patch", "trace" };
 
-fn validatePathItem(gpa: Allocator, item_val: std.json.Value, path: ?[]const u8) ConformanceError!void {
+fn validatePathItem(gpa: Allocator, item_val: std.json.Value, path: ?[]const u8, method_keys: []const []const u8) ConformanceError!void {
     if (item_val != .object) return error.InvalidPathItem;
     const item_params = item_val.object.get("parameters");
     if (item_params) |l| try validateParameterList(gpa, l);
     var it = item_val.object.iterator();
     while (it.next()) |entry| {
         var is_method = false;
-        for (http_method_keys) |m| {
+        for (method_keys) |m| {
             if (std.mem.eql(u8, entry.key_ptr.*, m)) {
                 is_method = true;
                 break;
@@ -2550,6 +2584,42 @@ test "generate: TRACE is an operation; CONNECT, QUERY and extension-method route
 const query_schema_text =
     \\{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer","minimum":0,"maximum":255}},"required":["q"]}
 ;
+
+// External anchor: `testdata/oas32_document.json` is this output, and it
+// validates against the OpenAPI Initiative's 3.2 JSON Schema
+// (`tools/oas32_check.py`, which pins the schema by hash).
+test "generate: 3.2 is opt-in, adds the query operation and passes validateOpenApi32 only" {
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.add(.other, "/items", hOk);
+    try r.add(.connect, "/items", hOk);
+    try r.addDoc(.query, "/items", hOk, .{
+        .summary = "Search items",
+        .request_schema = "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+    });
+    try r.add(.get, "/items", hOk);
+    try r.query("/only/:id", hOk);
+    const info: Info = .{ .title = "T", .version = "1", .openapi_version = .@"3.2" };
+    const json = try Generator.build(testing.allocator, &r, info);
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("testdata/oas32_document.json"), "\n"), json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    try validateOpenApi32(testing.allocator, parsed.value);
+    try testing.expectError(error.UnsupportedOpenApiVersion, validateOpenApi31(testing.allocator, parsed.value));
+
+    // The 3.1 document of the same table has no query operation anywhere.
+    const old = try Generator.build(testing.allocator, &r, .{ .title = "T", .version = "1" });
+    defer testing.allocator.free(old);
+    try testing.expect(std.mem.startsWith(u8, old, "{\"openapi\":\"3.1.0\","));
+    try testing.expect(std.mem.find(u8, old, "\"query\":{") == null);
+
+    // The 3.2 checker reads the query operation: the same id on two is refused.
+    var dup = try std.json.parseFromSlice(std.json.Value, testing.allocator, qj("{'openapi':'3.2.0','info':{'title':'T','version':'1'},'paths':{'/a':{'query':{'operationId':'x','responses':{'200':{'description':'d'}}}},'/b':{'get':{'operationId':'x','responses':{'200':{'description':'d'}}}}}}"), .{});
+    defer dup.deinit();
+    try testing.expectError(error.DuplicateOperationId, validateOpenApi32(testing.allocator, dup.value));
+}
 
 // External anchor, frozen 2026-09-28: the document this test expects,
 // verbatim, is `OK` to `openapi-spec-validator --schema 3.1`; the same

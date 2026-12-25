@@ -380,10 +380,6 @@ tools that reach the transport or wait for a cancellation).
 
 ## Backlog / deferred
 
-- **`post_keepalive` over HTTP/2 is not tested** (2026-12-25). The ticker writes the response from a second task, under a
-  lock it shares with the events of the request; the tests run that over HTTP/1.1. Wanted: a live test with
-  `http.Server.Options.h2_dispatcher`, and one where a write or response deadline of the server ends the stream first. Size S.
-
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
 - Decided: the `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike); a consumer for whom 4 MiB is too much lowers `max_body`.
 - Decided: `scope_for` is consulted for POSTed JSON-RPC requests only; GET streams and DELETE are gated by the token and `required_scopes`.

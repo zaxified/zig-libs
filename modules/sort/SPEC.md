@@ -92,6 +92,17 @@ The constants are Rust's, unchanged, and every one is named in the source:
 | run threshold | `min(64, n − n/2)` up to n = 4096, else ~√n | `drift` |
 | introselect | 16 rounds, then median of ninthers; insertion ≤ 16 | `select.zig` |
 
+**Sorted head, short tail** (`unstable`, not in Rust): when the leading run
+(a strictly descending one is reversed first) covers at least half of a slice
+of elements of at most 256 bytes, the tail is sorted by itself and merged in.
+The merge allocates nothing: a side that fits a 4 KiB stack buffer is merged
+through it, otherwise the longer side is halved, the other split at the same
+value, the middle parts rotated and both halves merged the same way. 2026-12-25,
+i7-7920HQ, shield, JCC-mitigated, median user cycles of seven alternating
+rounds, new ÷ old: `u_u64_tail_100k` 0.084; fourteen other rows (random,
+16 distinct, ascending, descending, saw, records, strings, two stable, select)
+0.98–1.02. Not done in `stable`, whose run scan already merges long runs.
+
 What differs from Rust, deliberately:
 
 1. **No panics on a broken order.** Rust's `bidirectional_merge` panics when
@@ -201,4 +212,4 @@ anchor.
 
 ## Backlog / deferred
 
-- **Sorted head with a short tail.** For append-mostly data. voracious_sort v2.1.13 (2026-12-22) detects a sorted head and merges a short or sorted tail instead of sorting everything; our fast path takes only a fully sorted or strictly descending input, and `u_u64_tail` is our 1.53× row against libstdc++. In `unstable` (and in the stable run scan if it helps `s_u64_saw`), when the leading run covers at least half the input, sort the tail and merge; keep it only if the benchmark against `std::sort` says so. Size: M. (audit 2026-12-25)
+None open.
