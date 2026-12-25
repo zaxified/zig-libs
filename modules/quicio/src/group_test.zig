@@ -117,6 +117,34 @@ test "sessions: a client comes back to any worker, with 0-RTT and without, with 
     };
 }
 
+test "sessions: a client that connected late in a turn comes back at once, and its ticket is not from the future" {
+    var sessions: app.Sessions = undefined;
+    try sessions.init();
+    defer sessions.deinit();
+    var p: Pair = .{};
+    try p.init(.{ .servers = 1, .clients = 1 });
+    defer p.deinit();
+    p.apps[0].takeSessions(&sessions);
+    try p.start();
+    var kept = [_]tlsclient.Client.ClientSession{.{}};
+    var cache: tlsclient.Client.SessionCache = .init(&kept, null);
+    defer cache.deinit();
+    var tls = app.client_tls;
+    tls.session_cache = &cache;
+    for ([_]u32{ 300, 0 }) |late| {
+        var jobs: [1]Job = undefined;
+        make(&jobs, &p, 100);
+        jobs[0].tls = &tls;
+        jobs[0].session = &kept[0];
+        jobs[0].late_ms = late;
+        try testing.expect(p.client.post(0, &jobs[0].task));
+        try p.wait(@as([]Job, &jobs), app.allOver);
+        try testing.expectEqual(Job.State.over, jobs[0].state.load(.acquire));
+        try testing.expect(kept[0].received_ms <= std.Io.Clock.real.now(testing.io).toMilliseconds());
+        try testing.expectEqual(late == 0, jobs[0].resumed);
+    }
+}
+
 test "hand-over: a ring that holds next to nothing loses datagrams, and recovery finds out" {
     try app.needSteering();
     var p: Pair = .{};

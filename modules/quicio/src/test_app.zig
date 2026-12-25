@@ -42,8 +42,10 @@ pub const Job = struct {
     config: ?*const quic.connection.Config = null,
     /// Stay open until the session has come, for the next one.
     session: ?*const tlsclient.Client.ClientSession = null,
-    /// The server took 0-RTT; it refused it.
+    /// How old the worker's turn is when it connects.
+    late_ms: u32 = 0,
     resumed: bool = false,
+    /// The server took 0-RTT; it refused it.
     early: bool = false,
     early_refused: bool = false,
 
@@ -70,6 +72,7 @@ pub const Job = struct {
 
     fn begin(t: *Group.Task, w: *Group.Worker) void {
         const j: *Job = @fieldParentPtr("task", t);
+        if (j.late_ms != 0) testing.io.sleep(.fromMilliseconds(j.late_ms), .awake) catch {};
         w.connect(.{ .remote = j.remote, .tls = j.tls, .config = j.config }, j) catch |err| {
             j.err = err;
             j.state.store(.refused, .release);
