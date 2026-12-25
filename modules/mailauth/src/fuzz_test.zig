@@ -146,6 +146,13 @@ pub fn fuzzSpf(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
     defer r.deinit();
     if (zone.bad_name) return error.AskedForBadName;
     if (zone.questions > mailauth.spf.max_queries) return error.TooManyQuestions;
+    var trace = try mailauth.authres.receivedSpf(gpa, &r, .{ .ip = .{ .v4 = .{ 192, 0, 2, last } }, .helo = texts[5], .mail_from = from.buffered() }, "mx.example");
+    defer trace.deinit();
+    var lines = std.mem.splitSequence(u8, trace.field, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len > 998) return error.LongLine;
+        for (line) |c| if ((c < 0x20 and c != '\t') or c > 0x7e) return error.DirtyField;
+    }
     if (r.dns_terms > mailauth.spf.max_dns_terms or r.void_lookups > 2) return error.LimitPassed;
     if (r.explanation) |text| {
         if (r.status != .fail or text.len == 0 or text.len > 512) return error.BadExplanation;

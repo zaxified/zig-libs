@@ -22,6 +22,9 @@
 //!   lifetime (half for certificates of ten days or less); failures back off
 //!   from one minute, doubling, to `Options.max_backoff_s`, never sooner than
 //!   the CA's `Retry-After`. A certificate that is still valid keeps serving.
+//!   A certificate that could not be checked (no memory, no thread) is neither
+//!   served nor ordered again: it is stored, and the check is a failure that
+//!   backs off like the others.
 //! - **issuers** (CertMagic `Issuer`, `IssuerPolicy`): `addIssuer`, tried in
 //!   order (or shuffled); `AcmeIssuer` wraps a `Client`.
 //! - **challenges**: the manager answers HTTP-01 (`httpMiddleware`, with
@@ -459,6 +462,14 @@ const Cert = struct {
     }
 };
 
+const Unchecked = struct {
+    got: Issued,
+    /// The issuer's name (`Issuer.name`, the caller's).
+    issuer: []const u8,
+    /// `force_gen` when it was ordered.
+    gen: u32,
+};
+
 const Entry = struct {
     /// Lower-case names, owned; `names[0]` names the storage files.
     names: [][]u8,
@@ -466,6 +477,10 @@ const Entry = struct {
     stem: []u8,
     on_demand: bool,
     cert: ?Cert = null,
+    /// Issued, but there was no memory or thread to check it: checked again at
+    /// the next attempt instead of ordering another. Only the thread that holds
+    /// the busy entry touches it.
+    unchecked: ?Unchecked = null,
     renew_at: i64 = 0,
     /// Next ARI poll; null = no ARI for this certificate.
     ari_at: ?i64 = null,
@@ -615,6 +630,7 @@ fn dropEntryLocked(m: *Manager, e: *Entry) void {
 
 fn freeEntry(m: *Manager, e: *Entry) void {
     if (e.cert) |*ct| ct.deinit(m.gpa);
+    if (e.unchecked) |*u| freeIssued(m.gpa, &u.got);
     if (e.staple) |st| m.gpa.free(st);
     for (e.names) |n| m.gpa.free(n);
     m.gpa.free(e.names);
@@ -758,7 +774,8 @@ pub fn run(m: *Manager) error{Canceled}!void {
 /// someone sent once and that cannot validate would otherwise be ordered
 /// every few hours forever.
 fn idleOnDemand(e: *const Entry) bool {
-    return e.on_demand and e.cert == null;
+    // One that holds an unchecked certificate is checked again by `maintain`.
+    return e.on_demand and e.cert == null and e.unchecked == null;
 }
 
 fn finishStep(m: *Manager, e: *Entry) void {
@@ -785,6 +802,7 @@ fn obtain(m: *Manager, e: *Entry, t: i64) void {
     m.mutex.lockUncancelable(m.io);
     const gen = e.force_gen;
     m.mutex.unlock(m.io);
+    if (e.unchecked != null) return m.checkUnchecked(e, t);
     if (m.adoptStored(e, t, gen)) return;
 
     var lock_buf: [storage_mod.max_key_len]u8 = undefined;
@@ -808,23 +826,31 @@ fn obtain(m: *Manager, e: *Entry, t: i64) void {
 }
 
 /// Install the stored certificate when it is usable and newer than the
-/// current one; true when nothing more is needed now.
+/// current one; true when nothing more is to be done now. A check that could
+/// not be made (no memory, no thread) says nothing about the stored pair: it
+/// is a failure to retry, not a reason to order another certificate.
 fn adoptStored(m: *Manager, e: *Entry, t: i64, gen: u32) bool {
-    const blob = m.options.storage.load(m.gpa, m.keyOf(e, ".pem").slice()) catch return false;
+    const blob = m.options.storage.load(m.gpa, m.keyOf(e, ".pem").slice()) catch |err| return switch (err) {
+        error.OutOfMemory => m.couldNotLook(e),
+        else => false,
+    };
     defer {
         std.crypto.secureZero(u8, blob);
         m.gpa.free(blob);
     }
     // The key comes first: walk the blocks, never search across its body.
     const split = x509.pemBlockStart(blob, "CERTIFICATE") orelse return false;
-    const leaf = checkPair(m.gpa, e.names, blob[split..], blob[0..split], t, m.options.trust_anchors) catch return false;
+    const leaf = checkPair(m.gpa, e.names, blob[split..], blob[0..split], t, m.options.trust_anchors) catch |err| return switch (err) {
+        error.OutOfMemory, error.ThreadUnavailable => m.couldNotLook(e),
+        else => false,
+    };
     // Newer = issued later (a shorter-lived replacement still counts).
     const had = e.cert != null;
     if (e.cert) |ct| if (leaf.not_before <= ct.not_before) return false;
-    const chain_pem = m.gpa.dupe(u8, blob[split..]) catch return false;
+    const chain_pem = m.gpa.dupe(u8, blob[split..]) catch return m.couldNotLook(e);
     const key_pem = m.gpa.dupe(u8, blob[0..split]) catch {
         m.gpa.free(chain_pem);
-        return false;
+        return m.couldNotLook(e);
     };
     m.install(e, .{ .chain_pem = chain_pem, .key_pem = key_pem, .not_before = leaf.not_before, .not_after = leaf.not_after }, t, .storage, null);
     m.mutex.lockUncancelable(m.io);
@@ -836,6 +862,12 @@ fn adoptStored(m: *Manager, e: *Entry, t: i64, gen: u32) bool {
         if (e.force_gen == gen) e.force_at = null;
     }
     return t < e.renew_at;
+}
+
+fn couldNotLook(m: *Manager, e: *Entry) bool {
+    var d: Diagnostics = .{};
+    m.failed(e, &d, "no memory or no thread to check the stored certificate with");
+    return true;
 }
 
 const KeyBuf = struct {
@@ -885,38 +917,85 @@ fn issue(m: *Manager, e: *Entry, t: i64, gen: u32) void {
             continue;
         };
         const leaf = checkPair(m.gpa, e.names, got.chain_pem, got.key_pem, t, m.options.trust_anchors) catch |err| {
-            d.note(switch (err) {
-                error.KeyMismatch => "issued certificate does not match its key",
-                error.NameNotCovered => "issued certificate does not cover every name",
-                error.Expired => "issued certificate is not valid now",
-                error.OutOfMemory, error.ThreadUnavailable => "no memory or no thread to check the issued certificate with",
-                else => "issued chain does not verify",
-            });
+            switch (err) {
+                // Nothing was found wrong with it: keep it, order nothing more.
+                error.OutOfMemory, error.ThreadUnavailable => return m.keepUnchecked(e, .{ .got = got, .issuer = iss.name, .gen = gen }),
+                else => {},
+            }
+            d.note(issuedProblem(err));
             freeIssued(m.gpa, &got);
             continue;
         };
-        m.mutex.lockUncancelable(m.io);
-        const removed = e.removed;
-        m.mutex.unlock(m.io);
-        if (removed) {
-            // `unmanage`d meanwhile: neither stored nor reported.
-            freeIssued(m.gpa, &got);
-            return;
-        }
-        // Key and chain in one value, one atomic write (autocert's layout):
-        // a crash can never leave a new key beside an old certificate. A
-        // storage failure does not stop serving what was just issued, but it
-        // is reported: the next start would have to order again.
-        const stored = m.storePair(e, got.key_pem, got.chain_pem);
-        m.mutex.lockUncancelable(m.io);
-        if (e.forced(t) and e.force_gen == gen) e.force_at = null;
-        m.mutex.unlock(m.io);
-        m.install(e, .{ .chain_pem = got.chain_pem, .key_pem = got.key_pem, .not_before = leaf.not_before, .not_after = leaf.not_after }, t, .issued, iss.name);
-        if (!stored) m.emit(&.{ .storage_failed = .{ .names = namesView(e) } });
-        return;
+        return m.adoptIssued(e, t, gen, got, leaf, iss.name);
     }
     if (retry_after) |ra| d.retry_after_s = @max(d.retry_after_s orelse 0, ra);
     m.failed(e, &d, "issuance failed");
+}
+
+fn issuedProblem(err: CheckError) []const u8 {
+    return switch (err) {
+        error.KeyMismatch => "issued certificate does not match its key",
+        error.NameNotCovered => "issued certificate does not cover every name",
+        error.Expired => "issued certificate is not valid now",
+        else => "issued chain does not verify",
+    };
+}
+
+/// Hold `u` (ownership taken) for the next attempt, and store it already, so
+/// that a restart or another node finds it.
+fn keepUnchecked(m: *Manager, e: *Entry, u: Unchecked) void {
+    m.mutex.lockUncancelable(m.io);
+    const removed = e.removed;
+    m.mutex.unlock(m.io);
+    if (removed) {
+        var got = u.got;
+        freeIssued(m.gpa, &got);
+        return;
+    }
+    // A failed write is tried again when the certificate has been checked.
+    _ = m.storePair(e, u.got.key_pem, u.got.chain_pem);
+    e.unchecked = u;
+    var d: Diagnostics = .{};
+    m.failed(e, &d, "no memory or no thread to check the issued certificate with; it is kept");
+}
+
+fn checkUnchecked(m: *Manager, e: *Entry, t: i64) void {
+    var u = e.unchecked.?;
+    const leaf = checkPair(m.gpa, e.names, u.got.chain_pem, u.got.key_pem, t, m.options.trust_anchors) catch |err| {
+        var d: Diagnostics = .{};
+        switch (err) {
+            error.OutOfMemory, error.ThreadUnavailable => return m.failed(e, &d, "no memory or no thread to check the issued certificate with; it is kept"),
+            else => {},
+        }
+        e.unchecked = null;
+        freeIssued(m.gpa, &u.got);
+        return m.failed(e, &d, issuedProblem(err));
+    };
+    e.unchecked = null;
+    m.adoptIssued(e, t, u.gen, u.got, leaf, u.issuer);
+}
+
+/// Store and install a checked certificate (ownership of `got` taken).
+fn adoptIssued(m: *Manager, e: *Entry, t: i64, gen: u32, issued: Issued, leaf: LeafValidity, issuer: []const u8) void {
+    var got = issued;
+    m.mutex.lockUncancelable(m.io);
+    const removed = e.removed;
+    m.mutex.unlock(m.io);
+    if (removed) {
+        // `unmanage`d meanwhile: neither stored nor reported.
+        freeIssued(m.gpa, &got);
+        return;
+    }
+    // Key and chain in one value, one atomic write (autocert's layout):
+    // a crash can never leave a new key beside an old certificate. A
+    // storage failure does not stop serving what was just issued, but it
+    // is reported: the next start would have to order again.
+    const stored = m.storePair(e, got.key_pem, got.chain_pem);
+    m.mutex.lockUncancelable(m.io);
+    if (e.forced(t) and e.force_gen == gen) e.force_at = null;
+    m.mutex.unlock(m.io);
+    m.install(e, .{ .chain_pem = got.chain_pem, .key_pem = got.key_pem, .not_before = leaf.not_before, .not_after = leaf.not_after }, t, .issued, issuer);
+    if (!stored) m.emit(&.{ .storage_failed = .{ .names = namesView(e) } });
 }
 
 fn storePair(m: *Manager, e: *const Entry, key_pem: []const u8, chain_pem: []const u8) bool {

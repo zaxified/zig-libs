@@ -22,6 +22,7 @@ const entropy = @import("entropy");
 const slhdsa = @import("slhdsa");
 const m = @import("root.zig");
 const burn = @import("burn.zig");
+const secret = @import("secret.zig");
 
 const Impl = slhdsa.SlhDsaSha2_128s;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -179,7 +180,7 @@ pub const KeyPair = struct {
             .checksum = undefined,
         };
         self.slh.toBytes(&out.secret_key);
-        m.computeChecksum(&out.checksum, sig_alg, out.key_number, out.secret_key);
+        secret.computeChecksum(&out.checksum, sig_alg, out.key_number, out.secret_key);
     }
 
     /// Destroy the secret key; the public half and key number stay.
@@ -191,7 +192,7 @@ pub const KeyPair = struct {
 
 /// `m.parseSecretKeyFile` for an "SL" key; `m.writeSecretKeyFile` writes one.
 pub fn parseSecretKeyFile(out: *m.ParsedSecretKey, text: []const u8) m.FormatError!void {
-    return burn.run(burn.codec_burn, m.FormatError!void, m.parseSecretKeyFileBody, .{ out, text, sig_alg });
+    return burn.run(burn.codec_burn, m.FormatError!void, secret.parseSecretKeyFileBody, .{ out, text, sig_alg });
 }
 
 /// `m.sealSecretKey` for an "SL" key pair.
@@ -219,7 +220,7 @@ fn sealSecretKeyBody(
     var sk_bytes: [secret_key_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &sk_bytes);
     key_pair.slh.toBytes(&sk_bytes);
-    return m.sealBytes(allocator, out, sig_alg, key_pair.key_number, &sk_bytes, password, salt, ops_limit, mem_limit);
+    return secret.sealBytes(allocator, out, sig_alg, key_pair.key_number, &sk_bytes, password, salt, ops_limit, mem_limit);
 }
 
 /// `m.openSecretKey` for an "SL" key, under the same default cost caps. The
@@ -258,7 +259,7 @@ fn openSecretKeyBody(
     var key_number: [m.key_number_length]u8 = undefined;
     var sk_bytes: [secret_key_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &sk_bytes);
-    try m.unlockBytes(allocator, raw, password, limits, true, &key_number, &sk_bytes);
+    try secret.unlockBytes(allocator, raw, password, limits, true, &key_number, &sk_bytes);
     out.key_number = key_number;
     Impl.SecretKey.fromBytes(&out.slh, &sk_bytes);
 }
@@ -435,4 +436,10 @@ test "generate, seal, open; SL and Ed25519 readers refuse each other" {
     try testing.expectError(error.UnsupportedAlgorithm, parseSecretKeyFile(&parsed, kat.unencrypted_secret_key_file));
     try testing.expectError(error.WrongLength, m.parseSignatureFile(vec.signature_file));
     try testing.expectError(error.WrongLength, parseSignatureFile(kat.prehashed_signature_file));
+}
+
+test "the secret paths shared with root.zig are not part of the module's API" {
+    inline for (.{ "parseSecretKeyFileBody", "computeChecksum", "sealBytes", "unlockBytes" }) |name| {
+        try testing.expect(!@hasDecl(m, name));
+    }
 }

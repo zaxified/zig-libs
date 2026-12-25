@@ -123,6 +123,18 @@ with its RFC 8017 section reference.
   that measures time or shares the machine's caches. Somebody who measures the device's power consumption or electromagnetic
   emission, or reads them through the CPU's own power meter or clock frequency, is outside what this module promises, also with
   blinding on; see `SPEC.md` *Threat model / out of scope*.
+- **Stack:** the module clears the stack it used, so a thread, fibre or `std.Io` task needs room for it below the call.
+  Measured in x86_64 ReleaseFast (2026-12-25; other modes and targets not measured):
+
+  | call | stack |
+  |---|---|
+  | `encryptOaep*`, `rsaep` | 88 KiB |
+  | signing, decryption | 162 KiB |
+  | `fromPrimes*`, `fromDer`, `fromPem*`, `fromPkcs8*`, the encrypted exports | 513 KiB |
+  | `generate*` | 578 KiB |
+  | `fromOpenSSH`, unencrypted / `aes256-ctr` | 577 / 609 KiB |
+
+  Give a thread that loads or generates a key at least 768 KiB. A build for size clears more (`burn.zig`).
 - **`SecretKey.fromPrimes` trusts `p` and `q` to be prime** (it checks structure, not primality); a composite fails late,
   at the first signature.
 - **Encrypted keys:** PBES2 with PBKDF2 and AES-CBC only (PBKDF2 iterations capped at 2^20), and OpenSSH containers

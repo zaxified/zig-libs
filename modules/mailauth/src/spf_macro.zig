@@ -75,6 +75,15 @@ pub const Iterator = struct {
     }
 };
 
+/// The macro-string uses the local part: `%{s}` or `%{l}`.
+pub fn usesLocalPart(text: []const u8) bool {
+    var it: Iterator = .{ .text = text, .kind = .explanation };
+    while (it.next() catch return false) |token| {
+        if (token == .macro and (token.macro.letter == .s or token.macro.letter == .l)) return true;
+    }
+    return false;
+}
+
 /// `text` is a macro-string of this kind.
 pub fn isMacroString(text: []const u8, kind: Kind) bool {
     var it: Iterator = .{ .text = text, .kind = kind };

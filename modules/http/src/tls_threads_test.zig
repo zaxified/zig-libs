@@ -324,10 +324,10 @@ test "h2 over TLS: a client that writes before it reads is read, while a respons
     try conn.sendWindowUpdate(&wire, 0, 1 << 30);
     try sendWire(&cli, &sw.interface, &wire);
     // The server says first that it takes them.
-    var tunnels: [7]u31 = undefined;
+    var tunnels: [1]u31 = undefined;
     var open: usize = 0;
     var asked = false;
-    while (open != tunnels.len or conn.conn_send_window < (tunnels.len + 1) * h2.default_initial_window_size) {
+    while (open != tunnels.len) {
         const bytes = try cli.reader.peekGreedy(1);
         try conn.recv(bytes, &wire, &events);
         cli.reader.toss(bytes.len);
@@ -362,8 +362,8 @@ test "h2 over TLS: a client that writes before it reads is read, while a respons
         if (now != 0 and now == before) break;
         before = now;
     }
-    // From here on nothing is read until the server has taken it all: a window
-    // for each tunnel, far more than the sockets hold.
+    // From here on nothing is read until the server has taken it all: the
+    // whole window of the connection, which is all a client can send unread.
     const part: [h2.default_initial_window_size]u8 = @splat('t');
     for (tunnels) |id| {
         try conn.sendData(&wire, id, &part, false);

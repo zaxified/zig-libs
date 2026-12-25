@@ -4,6 +4,7 @@
 //! Strict on purpose: a field two readers could take apart differently has no author domain.
 
 const std = @import("std");
+const dkim = @import("dkim");
 const names = @import("names.zig");
 
 pub const Error = error{
@@ -22,6 +23,17 @@ pub const Error = error{
 /// The one domain of the addresses in `value`, what follows `From:`. It is written to `buf`.
 pub fn authorDomain(value: []const u8, buf: *[names.max_len]u8) Error![]const u8 {
     var p: Parser = .{ .s = value };
+    return addresses(&p, buf);
+}
+
+/// `authorDomain` for internationalized mail: a domain with U-labels comes out in A-labels
+/// (RFC 8616 §6). `gpa` is used by the converter; an arena does best.
+pub fn authorDomainIdna(gpa: std.mem.Allocator, value: []const u8, buf: *[names.max_len]u8, idna: dkim.ToAscii) (Error || std.mem.Allocator.Error)![]const u8 {
+    var p: Parser = .{ .s = value, .gpa = gpa, .idna = idna };
+    return addresses(&p, buf) catch |err| if (p.out_of_memory) error.OutOfMemory else err;
+}
+
+fn addresses(p: *Parser, buf: *[names.max_len]u8) Error![]const u8 {
     var found: ?usize = null;
     var other: [names.max_len]u8 = undefined;
     var in_group = false;
@@ -86,6 +98,10 @@ fn isAtext(c: u8) bool {
 pub const Parser = struct {
     s: []const u8,
     i: usize = 0,
+    /// For U-labels in a domain; null refuses them.
+    idna: ?dkim.ToAscii = null,
+    gpa: std.mem.Allocator = undefined,
+    out_of_memory: bool = false,
 
     pub fn peek(p: *const Parser) ?u8 {
         return if (p.i < p.s.len) p.s[p.i] else null;
@@ -228,16 +244,18 @@ pub const Parser = struct {
     }
 
     fn domain(p: *Parser, buf: *[names.max_len]u8) Error![]const u8 {
+        var raw: [1024]u8 = undefined;
         var n: usize = 0;
         var need_label = true;
+        var ascii = true;
         while (true) {
             try p.skip();
             const c = p.peek() orelse break;
             if (c == '[') return error.InvalidDomain;
             if (c == '.') {
-                if (need_label or n == buf.len) return error.InvalidDomain;
+                if (need_label or n == raw.len) return error.InvalidDomain;
                 need_label = true;
-                buf[n] = '.';
+                raw[n] = '.';
                 n += 1;
                 p.i += 1;
                 continue;
@@ -247,17 +265,28 @@ pub const Parser = struct {
             need_label = false;
             while (p.peek()) |a| {
                 if (!isAtext(a)) break;
-                if (a >= 0x80) return error.NonAsciiDomain;
-                if (n == buf.len) return error.InvalidDomain;
-                buf[n] = a;
+                if (a >= 0x80) {
+                    if (p.idna == null) return error.NonAsciiDomain;
+                    ascii = false;
+                }
+                if (n == raw.len) return error.InvalidDomain;
+                raw[n] = a;
                 n += 1;
                 p.i += 1;
             }
         }
         // a root dot is no part of an address, but nobody reads it in another way
-        const name = names.withoutRoot(buf[0..n]);
+        var name: []const u8 = names.withoutRoot(raw[0..n]);
+        if (!ascii) {
+            if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidDomain;
+            name = names.withoutRoot(p.idna.?(p.gpa, name) catch |err| {
+                p.out_of_memory = err == error.OutOfMemory;
+                return error.InvalidDomain;
+            });
+        }
         if (!names.isDomain(name)) return error.InvalidDomain;
-        return name;
+        @memcpy(buf[0..name.len], name);
+        return buf[0..name.len];
     }
 
     /// After an address: a comma, the end of the group, or the end.

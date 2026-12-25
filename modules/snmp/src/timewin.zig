@@ -11,8 +11,10 @@
 //!     `snmpEngineBoots` / `snmpEngineTime`; nothing is latched.
 //!   * **Non-authoritative** — we hold a cached copy of a *remote* authoritative
 //!     engine's boots/time. Before deciding, we latch forward: adopt the larger
-//!     boots, and (at the current boots) the larger engineTime — so the window
-//!     tracks the newest evidence we have seen.
+//!     boots, and (at the current boots) an engineTime larger than the latest
+//!     received one. The window is measured against our *notion* of the remote
+//!     time (`engine_time`), which `advance` moves forward as time passes here
+//!     (§2.3); `latest_received_engine_time` only guards the latch.
 //!
 //! This module makes no time-of-day calls; the caller supplies both the local
 //! and message clock values, keeping it deterministic and unit-testable.
@@ -43,7 +45,8 @@ pub const TimeError = error{
 pub const EngineTimeState = struct {
     /// Cached `snmpEngineBoots`.
     engine_boots: u32,
-    /// Cached `snmpEngineTime` (the notional current time at that engine).
+    /// Cached `snmpEngineTime` (our notion of the current time at that engine;
+    /// `advance` moves it, the window is measured against it).
     engine_time: u32,
     /// `latestReceivedEngineTime` (RFC 3414 §3.2): the highest engineTime seen
     /// at `engine_boots`. Only meaningful non-authoritatively.
@@ -73,6 +76,15 @@ pub fn latch(state: *EngineTimeState, msg_boots: u32, msg_time: u32) bool {
     return false;
 }
 
+/// Move our notion of a remote engine's time forward by `seconds` of our own
+/// clock (RFC 3414 §2.3), saturating. `latest_received_engine_time` stays: a
+/// message newer than the latest received one is still taken by `latch` and
+/// sets the notion to its time, so an estimate that ran ahead of the engine
+/// does not refuse the engine's real messages.
+pub fn advance(state: *EngineTimeState, seconds: u32) void {
+    state.engine_time +|= seconds;
+}
+
 /// Decide whether a received `(msg_boots, msg_time)` is inside the USM time
 /// window (RFC 3414 §3.2). For `.non_authoritative` the cache is latched forward
 /// first (so `state` may be mutated); for `.authoritative` `state` is read-only
@@ -83,7 +95,9 @@ pub fn latch(state: *EngineTimeState, msg_boots: u32, msg_time: u32) bool {
 ///
 /// Non-authoritative (after latching) rejects when: cached boots == `max_boots`;
 /// `msg_boots` < cached boots; or (`msg_boots` == cached boots and `msg_time` is
-/// more than 150 s behind `latestReceivedEngineTime`).
+/// more than 150 s behind our notion `engine_time`). Without `advance` the
+/// notion equals `latestReceivedEngineTime` and the window never ages: a caller
+/// that keeps a state across time must advance a copy before the check.
 pub fn checkTimeWindow(
     role: Role,
     state: *EngineTimeState,
@@ -110,8 +124,8 @@ pub fn checkTimeWindow(
             if (state.engine_boots >= max_boots) return error.NotInTimeWindow;
             if (msg_boots < state.engine_boots) return error.NotInTimeWindow;
             if (msg_boots == state.engine_boots) {
-                // msg_time more than 150 s behind the newest time we've seen.
-                const floor: i64 = @as(i64, state.latest_received_engine_time) - time_window_secs;
+                // msg_time more than 150 s behind our notion of the engine's time.
+                const floor: i64 = @as(i64, state.engine_time) - time_window_secs;
                 if (@as(i64, msg_time) < floor) return error.NotInTimeWindow;
             }
         },
@@ -226,6 +240,43 @@ test "a boots value above the RFC ceiling cannot walk past the always-out-of-win
         error.NotInTimeWindow,
         checkTimeWindow(.authoritative, &auth_state, std.math.maxInt(u32), 0),
     );
+}
+
+test "non-authoritative: the window is measured against the advanced notion" {
+    var st = EngineTimeState.init(1, 1000);
+    advance(&st, 500);
+    try testing.expectEqual(@as(u32, 1000), st.latest_received_engine_time);
+    // The edge: 150 s behind the notion is in, 151 s is out.
+    var probe = st;
+    try testing.expectError(error.NotInTimeWindow, checkTimeWindow(.non_authoritative, &probe, 1, 1000));
+    st = .{ .engine_boots = 1, .engine_time = 2000, .latest_received_engine_time = 800 };
+    probe = st;
+    try testing.expectError(error.NotInTimeWindow, checkTimeWindow(.non_authoritative, &probe, 1, 799));
+    st.engine_time = 950;
+    probe = st;
+    try checkTimeWindow(.non_authoritative, &probe, 1, 800);
+    st.engine_time = 951;
+    probe = st;
+    try testing.expectError(error.NotInTimeWindow, checkTimeWindow(.non_authoritative, &probe, 1, 800));
+    // Newer than the latest received, though far behind the notion (a slow
+    // sender clock): taken, and the notion moves back to it.
+    st.engine_time = 100_000;
+    try checkTimeWindow(.non_authoritative, &st, 1, 801);
+    try testing.expectEqual(@as(u32, 801), st.engine_time);
+    try testing.expectEqual(@as(u32, 801), st.latest_received_engine_time);
+}
+
+test "non-authoritative: a notion past 2^31 refuses the old and takes the newer, and saturates" {
+    var st = EngineTimeState.init(1, max_boots - 10);
+    advance(&st, 1000);
+    var probe = st;
+    try testing.expectError(error.NotInTimeWindow, checkTimeWindow(.non_authoritative, &probe, 1, max_boots - 10));
+    probe = st;
+    try checkTimeWindow(.non_authoritative, &probe, 1, max_boots);
+    advance(&st, std.math.maxInt(u32));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), st.engine_time);
+    probe = st;
+    try testing.expectError(error.NotInTimeWindow, checkTimeWindow(.non_authoritative, &probe, 1, max_boots - 10));
 }
 
 test "latch: a message carrying exactly the latest time is not newer" {

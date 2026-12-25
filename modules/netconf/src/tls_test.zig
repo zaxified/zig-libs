@@ -189,7 +189,7 @@ const Box = struct {
 
 /// Our side: the client certificate, the trust anchor and the buffers of one
 /// TLS session.
-const Host = struct {
+pub const Host = struct {
     keys: tlsclient.ClientKeyPair,
     bundle: std.crypto.Certificate.Bundle = .empty,
     lock: std.Io.RwLock = .init,
@@ -206,26 +206,30 @@ const Host = struct {
     sw: net.Stream.Writer = undefined,
     tls: Tls = undefined,
 
-    fn create() !*Host {
+    pub fn create() !*Host {
+        return createFrom(client_pem, client_key, ca_pem, @embedFile("testdata/ca.key"));
+    }
+
+    pub fn createFrom(client_cert_pem: []const u8, client_key_pem: []const u8, ca_cert_pem: []const u8, ca_key_pem: []const u8) !*Host {
         const gpa = testing.allocator;
         const h = try gpa.create(Host);
         errdefer gpa.destroy(h);
         h.* = .{ .keys = undefined, .anchor = undefined, .ca_pair = undefined };
-        try h.keys.fromPem(gpa, client_pem, client_key, null);
+        try h.keys.fromPem(gpa, client_cert_pem, client_key_pem, null);
         errdefer h.keys.deinit(gpa);
         // Only its DER is wanted.
-        try h.ca_pair.fromPem(gpa, ca_pem, @embedFile("testdata/ca.key"));
+        try h.ca_pair.fromPem(gpa, ca_cert_pem, ca_key_pem);
         h.anchors = .{h.ca_pair.certifiedKey().chain[0]};
         return h;
     }
 
-    fn destroy(h: *Host) void {
+    pub fn destroy(h: *Host) void {
         h.keys.deinit(testing.allocator);
         h.ca_pair.deinit(testing.allocator);
         testing.allocator.destroy(h);
     }
 
-    fn options(h: *Host, authority: bool, entropy: *[Tls.Options.entropy_len]u8) !Tls.Options {
+    pub fn options(h: *Host, authority: bool, entropy: *[Tls.Options.entropy_len]u8) !Tls.Options {
         try testing.io.randomSecure(entropy);
         h.info = .init(&h.info_storage);
         return .{
@@ -241,12 +245,12 @@ const Host = struct {
         };
     }
 
-    fn open(h: *Host, stream: net.Stream) void {
+    pub fn open(h: *Host, stream: net.Stream) void {
         h.sr = stream.reader(testing.io, &h.net_in);
         h.sw = stream.writer(testing.io, &h.net_out);
     }
 
-    fn callHome(h: *Host, stream: net.Stream, authority: bool, devices: []const Device) !*const Device {
+    pub fn callHome(h: *Host, stream: net.Stream, authority: bool, devices: []const Device) !*const Device {
         h.open(stream);
         var entropy: [Tls.Options.entropy_len]u8 = undefined;
         const opts = try h.options(authority, &entropy);

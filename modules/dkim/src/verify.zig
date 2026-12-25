@@ -8,6 +8,7 @@ const ct25519 = @import("ct25519");
 const tags = @import("tags.zig");
 const canon = @import("canon.zig");
 const header = @import("header.zig");
+const ToAscii = @import("idna.zig").ToAscii;
 const record = @import("record.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -77,6 +78,10 @@ pub const VerifyOptions = struct {
     /// (`body_partly_unsigned`): anybody can append to such a message and the signature still
     /// verifies (RFC 6376 §8.2). True reports it as `pass` with `unsigned_body_bytes`.
     allow_unsigned_body: bool = false,
+    /// Internationalized mail (RFC 8616): `d=`, `s=` and `i=` may then hold U-labels, and the
+    /// key is asked for under their A-labels. `idnaToAscii` is the converter of this repository.
+    /// Null refuses such a signature (`syntax_error`).
+    idna: ?ToAscii = null,
 };
 
 pub const Status = enum { pass, permfail, tempfail };
@@ -140,8 +145,14 @@ pub const Result = struct {
     /// The index of this `DKIM-Signature` among the header fields, from the top.
     header_index: usize,
     algorithm: ?Algorithm = null,
-    /// `d=`
+    /// `d=`, as the field has it: with U-labels in internationalized mail.
     domain: []const u8 = "",
+    /// `d=` in A-labels, the form to compare with another domain; equal to `domain` when that is
+    /// ASCII.
+    domain_ascii: []const u8 = "",
+    /// `b=` without its white space, to tell signatures of one domain apart (`header.b`,
+    /// RFC 6008); empty when it is not base64.
+    signature: []const u8 = "",
     /// `s=`
     selector: []const u8 = "",
     /// `i=`, decoded; `@<domain>` when absent. The part before the `@` is the signer's own text and
@@ -189,6 +200,9 @@ const Signature = struct {
     b_end: usize = 0,
     body_hash: []const u8 = "",
     value: []const u8 = "",
+    /// `s=` and the domain of `i=`, in A-labels.
+    selector_ascii: []const u8 = "",
+    identity_domain_ascii: ?[]const u8 = null,
     /// Body bytes still to be hashed.
     remaining: u64 = std.math.maxInt(u64),
     hash: Sha256 = .init(.{}),
@@ -313,18 +327,19 @@ pub const Verifier = struct {
         const r = &s.result;
         const value = s.field.value();
         var list: tags.List = .{};
-        tags.parse(&list, value) catch |err| return switch (err) {
+        tags.parseWith(&list, value, v.options.idna != null) catch |err| return switch (err) {
             error.DuplicateTag => .duplicate_tag,
             error.Syntax, error.TooManyTags => .syntax_error,
         };
 
         // What identifies the signature in a report is read first.
+        if (list.get("b")) |t| r.signature = try signatureText(a, t.value);
         if (list.get("d")) |t| {
-            if (!tags.isDomainName(t.value)) return .syntax_error;
+            r.domain_ascii = try v.aLabels(t.value) orelse return .syntax_error;
             r.domain = try a.dupe(u8, t.value);
         }
         if (list.get("s")) |t| {
-            if (!tags.isDomainName(t.value)) return .syntax_error;
+            s.selector_ascii = try v.aLabels(t.value) orelse return .syntax_error;
             r.selector = try a.dupe(u8, t.value);
         }
         if (v.format == .dkim) {
@@ -377,11 +392,12 @@ pub const Verifier = struct {
             const identity = tags.qpDecode(t.value, buf) catch return .syntax_error;
             r.identity = identity;
             const at = std.mem.findScalarLast(u8, identity, '@') orelse return .syntax_error;
-            const domain = identity[at + 1 ..];
-            if (!tags.isDomainName(domain)) return .syntax_error;
-            if (!tags.isSameOrSubdomain(domain, r.domain)) return .domain_mismatch;
+            const domain = try v.aLabels(identity[at + 1 ..]) orelse return .syntax_error;
+            if (!tags.isSameOrSubdomain(domain, r.domain_ascii)) return .domain_mismatch;
+            s.identity_domain_ascii = domain;
         } else {
             r.identity = try a.print("@{s}", .{r.domain});
+            s.identity_domain_ascii = r.domain_ascii;
         }
 
         if (list.get("l")) |t| {
@@ -411,6 +427,21 @@ pub const Verifier = struct {
         s.b_start = s.field.colon + 1 + b.raw_start;
         s.b_end = s.field.colon + 1 + b.raw_end;
         return .none;
+    }
+
+    /// `name` in the ASCII form a DNS query takes, in the arena; null when it is no name.
+    fn aLabels(v: *Verifier, name: []const u8) Allocator.Error!?[]const u8 {
+        const a = v.arena.allocator();
+        for (name) |c| {
+            if (c >= 0x80) break;
+        } else return if (tags.isDomainName(name)) try a.dupe(u8, name) else null;
+        const convert = v.options.idna orelse return null;
+        if (!std.unicode.utf8ValidateSlice(name)) return null;
+        const ascii = convert(a, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidDomain => return null,
+        };
+        return if (tags.isDomainName(ascii)) ascii else null;
     }
 
     /// The end of the message: asks `lookup` for the keys and returns the verdicts. `now` is
@@ -475,9 +506,9 @@ pub const Verifier = struct {
 
         const checked = try checkDigest(a, lookup, .{
             .algorithm = r.algorithm.?,
-            .domain = r.domain,
-            .selector = r.selector,
-            .identity_domain = if (v.format == .dkim) r.identity[std.mem.findScalarLast(u8, r.identity, '@').? + 1 ..] else null,
+            .domain = r.domain_ascii,
+            .selector = s.selector_ascii,
+            .identity_domain = if (v.format == .dkim) s.identity_domain_ascii.? else null,
             .body_hash_matches = std.mem.eql(u8, &body_hash, s.body_hash),
         }, &digest, s.value, key_buf);
         r.testing = checked.testing;
@@ -555,6 +586,19 @@ fn checkWithKey(key: *const record.KeyRecord, q: KeyQuery, digest: *const [Sha25
         },
     }
     return .none;
+}
+
+/// The text of `b=` without its folds; empty when it is no base64 or longer than any signature
+/// this module can check.
+fn signatureText(a: Allocator, value: []const u8) Allocator.Error![]const u8 {
+    const max = std.base64.standard.Encoder.calcSize(rsa.max_modulus_len);
+    var out: std.ArrayList(u8) = .empty;
+    for (value) |c| {
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+        if (out.items.len == max or (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/' and c != '=')) return "";
+        try out.append(a, c);
+    }
+    return out.items;
 }
 
 fn canonicalizationName(s: []const u8) ?Canonicalization {

@@ -65,6 +65,9 @@ pub const Download = struct {
     allowed: usize,
     next: u64,
     end: u64,
+    /// Nothing is asked for at or beyond this offset for now: the room a
+    /// `FileReader` has. Moving it is no end of the transfer.
+    stop: u64 = std.math.maxInt(u64),
     /// The lowest offset at which the server said EOF.
     eof: ?u64 = null,
     delivered: u64 = 0,
@@ -127,6 +130,27 @@ pub const Download = struct {
         return d.outcome != .running;
     }
 
+    /// Begins anew at `offset`, keeping the ring. Requests still outstanding
+    /// are not taken back: `abandon` first.
+    pub fn restart(d: *Download, offset: u64) void {
+        for (0..d.count) |i| d.at(i).held.deinit(d.gpa);
+        d.first = 0;
+        d.count = 0;
+        d.allowed = @min(2, d.ring.len);
+        d.next = offset;
+        d.stop = std.math.maxInt(u64);
+        d.eof = null;
+        d.delivered = 0;
+        d.outcome = if (offset == std.math.maxInt(u64)) .end_of_file else .running;
+        d.refusal = .{};
+    }
+
+    /// Whether an answer to one of its requests is still to come.
+    pub fn waiting(d: *const Download) bool {
+        for (0..d.count) |i| if (d.at(i).id != null) return true;
+        return false;
+    }
+
     /// Lets go of all requests without an answer. The session tells of each
     /// with `.dropped`.
     pub fn abandon(d: *Download, session: *Session) void {
@@ -146,8 +170,9 @@ pub const Download = struct {
             if (session.available() == 0) return;
             c.id = try d.ask(session, w, c.offset, c.missing);
         }
-        while (d.count < d.allowed and d.eof == null and d.next < d.end and session.available() != 0) {
-            const len: u32 = @intCast(@min(d.chunk, d.end - d.next));
+        const limit = @min(d.end, d.stop);
+        while (d.count < d.allowed and d.eof == null and d.next < limit and session.available() != 0) {
+            const len: u32 = @intCast(@min(d.chunk, limit - d.next));
             const id = try d.ask(session, w, d.next, len);
             d.count += 1;
             d.at(d.count - 1).* = .{ .id = id, .offset = d.next, .missing = len };
@@ -168,12 +193,27 @@ pub const Download = struct {
         const i = for (0..d.count) |i| {
             if (d.at(i).id == answer.id) break i;
         } else return error.NotOurs;
+        return d.take(i, answer, sink);
+    }
+
+    /// `accept` without a sink: what comes is kept until `settle`. For an
+    /// answer that arrives while the sink is not to be called, and for a sink
+    /// that uses the session itself: the octets it gets then lie in memory of
+    /// this transfer and not in a buffer that the next answer overwrites.
+    pub fn hold(d: *Download, answer: Session.Answer) (AcceptError || Allocator.Error)!void {
+        const i = for (0..d.count) |i| {
+            if (d.at(i).id == answer.id) break i;
+        } else return error.NotOurs;
+        return d.take(i, answer, null);
+    }
+
+    fn take(d: *Download, i: usize, answer: Session.Answer, sink: ?*Writer) (AcceptError || Allocator.Error)!void {
         const c = d.at(i);
         switch (answer.response) {
             .data => |data| {
                 if (data.len > c.missing) return error.NotOurs;
-                if (i == 0) {
-                    if (!d.deliver(sink, data)) return;
+                if (i == 0 and sink != null) {
+                    if (!d.deliver(sink.?, data)) return;
                 } else {
                     // All of it at once: no growing while more comes.
                     try c.held.ensureTotalCapacityPrecise(d.gpa, c.held.items.len + c.missing);
@@ -202,7 +242,7 @@ pub const Download = struct {
             else => return error.NotOurs,
         }
         c.id = null;
-        d.settle(sink);
+        if (sink) |w| d.settle(w);
     }
 
     fn deliver(d: *Download, sink: *Writer, data: []const u8) bool {
@@ -214,12 +254,25 @@ pub const Download = struct {
         return true;
     }
 
-    fn settle(d: *Download, sink: *Writer) void {
+    /// Whether `settle` has something to do.
+    pub fn ready(d: *const Download) bool {
+        if (d.finished() or d.count == 0) return false;
+        const c = d.at(0);
+        return c.state != .waiting or c.held.items.len != 0;
+    }
+
+    /// Gives the sink what `hold` has kept and what is next in order. `hold`
+    /// may be called meanwhile, from within the sink.
+    pub fn settle(d: *Download, sink: *Writer) void {
+        if (d.finished()) return;
         while (d.count != 0) {
             const c = d.at(0);
-            if (c.held.items.len != 0) {
-                if (!d.deliver(sink, c.held.items)) return;
-                c.held.clearAndFree(d.gpa);
+            // More of the same chunk may come while the sink has this.
+            while (c.held.items.len != 0) {
+                var held = c.held;
+                c.held = .empty;
+                defer held.deinit(d.gpa);
+                if (!d.deliver(sink, held.items)) return;
             }
             switch (c.state) {
                 .waiting => return,
@@ -321,27 +374,57 @@ pub const Upload = struct {
     /// Reads from `source` and sends while the transfer and the session have
     /// room. Waits for a whole chunk of `source`, or for its end.
     pub fn pump(u: *Upload, session: *Session, w: *Writer, source: *Reader) Session.RequestError!void {
-        while (!u.finished() and !u.failing and u.count < u.ring.len and session.available() != 0) {
-            if (u.staged == 0 and !u.source_ended) {
-                const want: usize = @intCast(@min(u.staging.len, u.end - u.next));
-                u.staged = source.readSliceShort(u.staging[0..want]) catch blk: {
-                    u.source_failed = true;
-                    break :blk 0;
-                };
-                if (u.staged < u.staging.len) u.source_ended = true;
-            }
+        while (u.sending() and session.available() != 0) {
+            // A source that uses the session may have taken the last place.
+            if (u.stage(source)) continue;
             if (u.staged == 0) break;
-            const id = try session.request(w, .{ .write = .{
-                .handle = u.handle.slice(),
-                .offset = u.next,
-                .data = u.staging[0..u.staged],
-            } }, u.context);
-            u.count += 1;
-            u.at(u.count - 1).* = .{ .id = id, .len = @intCast(u.staged) };
-            u.next += u.staged;
-            u.staged = 0;
+            try u.sendStaged(session, w);
         }
         u.settle();
+    }
+
+    /// Whether there is anything a free place in the session would be used for.
+    pub fn sending(u: *const Upload) bool {
+        return !u.finished() and !u.failing and !u.full();
+    }
+
+    /// Reads the next chunk from `source`, unless one is waiting or the source
+    /// has ended: false. An answer may be accepted meanwhile, from within the
+    /// source.
+    pub fn stage(u: *Upload, source: *Reader) bool {
+        if (u.staged != 0 or u.source_ended) return false;
+        const want: usize = @intCast(@min(u.staging.len, u.end - u.next));
+        const n = source.readSliceShort(u.staging[0..want]) catch blk: {
+            u.source_failed = true;
+            break :blk 0;
+        };
+        u.staged = n;
+        if (n < u.staging.len) u.source_ended = true;
+        return true;
+    }
+
+    /// `send` of what `stage` has read.
+    pub fn sendStaged(u: *Upload, session: *Session, w: *Writer) Session.RequestError!void {
+        try u.send(session, w, u.staging[0..u.staged]);
+        u.staged = 0;
+    }
+
+    /// One WRITE of `data` at `next`: at most `staging.len` octets, and only
+    /// with a free place in the ring (`full`) and in the session, and where
+    /// `next + data.len` is an offset. `data` is not kept.
+    pub fn send(u: *Upload, session: *Session, w: *Writer, data: []const u8) Session.RequestError!void {
+        const id = try session.request(w, .{ .write = .{
+            .handle = u.handle.slice(),
+            .offset = u.next,
+            .data = data,
+        } }, u.context);
+        u.count += 1;
+        u.at(u.count - 1).* = .{ .id = id, .len = @intCast(data.len) };
+        u.next += data.len;
+    }
+
+    pub fn full(u: *const Upload) bool {
+        return u.count == u.ring.len;
     }
 
     /// Takes the answer to one of the WRITEs. See `Download.accept`.
@@ -367,7 +450,8 @@ pub const Upload = struct {
         u.settle();
     }
 
-    fn settle(u: *Upload) void {
+    /// Looks whether the transfer has come to its end.
+    pub fn settle(u: *Upload) void {
         while (u.count != 0) {
             const c = u.at(0);
             switch (c.state) {

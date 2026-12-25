@@ -196,11 +196,16 @@ pub const In = struct {
 
     /// Skip one value that belongs to a message at `depth`.
     fn skip(in: *In, depth: u8) Error!void {
+        return in.skipNested(@as(usize, in.options.max_depth -| depth) -| 1);
+    }
+
+    /// Skip one value with at most `limit` objects and arrays inside one another.
+    fn skipNested(in: *In, limit: usize) Error!void {
         var open: usize = 0;
         while (true) {
             switch (in.s.next() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidJson) {
                 .object_begin, .array_begin => {
-                    if (depth + 1 + open >= in.options.max_depth) return error.DepthExceeded;
+                    if (open >= limit) return error.DepthExceeded;
                     open += 1;
                 },
                 .object_end, .array_end => {
@@ -462,7 +467,11 @@ fn findType(in: *In, start: usize, depth: u8) Error!union(enum) { url: []const u
             return .{ .url = try ahead.str(true) };
         }
         empty = false;
-        try ahead.skip(depth);
+        // Only looking for `@type`; the reading that follows counts the levels
+        // of what is kept. A level there is at most two containers here (a
+        // repeated or map field and the message in it), so this refuses
+        // nothing that reading would take and still bounds the nesting.
+        try ahead.skipNested(2 * @as(usize, in.options.max_depth -| depth));
     }
     return if (empty) .empty else .missing;
 }

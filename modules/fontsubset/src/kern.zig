@@ -13,6 +13,7 @@
 //! (SPEC, "Kerning").
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const layout = @import("layout.zig");
 const variation = @import("var.zig");
@@ -25,8 +26,21 @@ const link = layout.link;
 const need = layout.need;
 
 /// Pair subtables one `Kerning` holds; a real font has a few dozen at most.
-/// It bounds what a glyph can cost.
+/// A lookup with none is dropped, so it bounds the lookups too, and with them
+/// what a glyph can cost: at most this many passes over it and this many
+/// subtable searches.
 pub const max_subtables = 1024;
+/// Regions one variation delta of a kerning value may read; more is
+/// `Malformed`. Real fonts have some tens.
+pub const max_var_regions = 1024;
+
+/// Glyphs read and subtables tried by this thread's walks. Counted by test
+/// builds only.
+pub threadlocal var test_steps: usize = 0;
+
+fn countStep() void {
+    if (builtin.is_test) test_steps += 1;
+}
 
 pub const Options = struct {
     /// OpenType script tag. A font without it answers from `DFLT`, then
@@ -152,6 +166,7 @@ pub const Kerning = struct {
             if (minor >= 2) mark_sets = try link(d, 12);
             if (k.variable) {
                 k.store = try layout.gdefStore(d, k.location.coords.len);
+                if (k.store) |*s| if (try s.maxRegionIndices() > max_var_regions) return error.Malformed;
             }
         }
 
@@ -160,6 +175,12 @@ pub const Kerning = struct {
         var it = wanted.iterator(.{});
         while (it.next()) |li| {
             const src = try layout.Lookup.read(header.list.?, li, false);
+            // Reading an extension lookup reads all its subtables, of any
+            // type, and many lookups may name one long list.
+            try cx.step(src.count);
+            // A lookup without subtables adjusts nothing and `held` would
+            // not count it, yet every run would be walked for it.
+            if (src.count == 0) continue;
             if (src.kind != 1 and src.kind != 2) continue;
             held += src.count;
             if (held > max_subtables) return error.Malformed;
@@ -214,7 +235,7 @@ pub const Kerning = struct {
                 p.class1_count = try at(u16, d, 12);
                 p.class2_count = try at(u16, d, 14);
                 const rec = layout.valueSize(p.vf1) + layout.valueSize(p.vf2);
-                _ = try bytes(d, 16, @as(usize, p.class1_count) * p.class2_count * rec);
+                _ = try bytes(d, 16, try layout.product(p.class1_count, p.class2_count, rec));
             },
             else => return error.Malformed,
         }
@@ -302,6 +323,7 @@ pub const Kerning = struct {
             fn next(c: *@This(), k: *const Kerning, l: ?*const Lookup) ?At {
                 while (c.source.next()) |g| {
                     defer c.i += 1;
+                    countStep();
                     if (l == null or !k.ignored(l.?, g)) return .{ .g = g, .i = c.i };
                 }
                 return null;
@@ -314,6 +336,7 @@ pub const Kerning = struct {
             var c: Cursor(@TypeOf(glyphs)) = .{ .source = glyphs };
             if (l.single) {
                 while (c.next(k, l)) |a| for (l.subtables) |*p| {
+                    countStep();
                     const index = p.cov.index(a.g) orelse continue;
                     var v: i32 = 0;
                     if (p.format == 1) {
@@ -332,6 +355,7 @@ pub const Kerning = struct {
                 const b = c.next(k, l) orelse break;
                 first = b;
                 for (l.subtables) |*p| {
+                    countStep();
                     var va: i32 = 0;
                     var vb: i32 = 0;
                     if (!try k.apply(p, a.g, b.g, &va, &vb)) continue;

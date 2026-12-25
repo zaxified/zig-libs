@@ -165,9 +165,13 @@ pub const Engine = struct {
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
         s.max_streams_uni = n.max_streams_uni;
         s.max_stream_window = n.max_stream_window;
-        s.stream_data_bidi_remote = @min(s.stream_data_bidi_remote, n.max_stream_window);
+        // The octets of a request that waits for a handler stay in here, and those of the running ones
+        // have to get past them, or no handler ever gets free. So the connection's window holds the first
+        // window of every stream there may be, from the start. A window grows only for who is read.
+        const share = n.max_connection_window / @max(1, s.max_streams_bidi);
+        s.stream_data_bidi_remote = @intCast(@max(1, @min(s.stream_data_bidi_remote, n.max_stream_window, share)));
         s.max_data_window = n.max_connection_window;
-        s.max_data = @min(s.max_data, n.max_connection_window);
+        s.max_data = @min(@as(u64, s.stream_data_bidi_remote) * s.max_streams_bidi, n.max_connection_window);
 
         // Asked now, not when the first client comes.
         var tls = o.tls.*;

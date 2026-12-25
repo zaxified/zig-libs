@@ -54,10 +54,13 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   heap keyed by (priority, id) cannot express that — its top may be the invisible job, and
   popping past it to find a visible one destroys the ordering. So the ready set is split:
   `pending`, one min-heap on (`run_at_ns`, id) holding every job whose schedule has not been
-  observed to arrive, and `parts`, one max-heap per partition on (priority desc, id asc) holding
-  the jobs visible now. `dequeue` drains the due prefix of `pending` into the partition heaps,
-  then takes the best partition-heap top — O(1) partition lookup under a `.partition` filter,
-  O(partitions) without, plus O(log n) for the pop. Every job (fresh, recovered or requeued)
+  observed to arrive, and `parts`, the jobs visible now: for each partition one group per job type,
+  a max-heap on (priority desc, id asc). `dequeue` drains the due prefix of `pending` into the
+  groups, then takes the best group top — the groups of one partition under a `.partition` filter,
+  all groups without, plus O(log n) for the pop. The best of a partition's tops is what one heap
+  per partition would have had on top, so the order, and the weighted credits (kept per
+  partition), are those of before the split (a model test holds that). A group, its partition
+  and its type entry are freed when empty. Every job (fresh, recovered or requeued)
   enters through `pending`, so exactly one structure needs capacity reserved before the durable
   write. Visibility is still decided per `dequeue` call, never cached: the wall clock may step
   backwards, and a job that migrated but is no longer due is demoted back to `pending`.
@@ -134,6 +137,22 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   Peers: BullMQ, Asynq and Sidekiq select by queue name lists (a worker's queue set) rather
   than by exclusion; the closest is a consumer that subscribes to all queues but the paused ones
   (BullMQ `pause` per queue, Asynq `Pause(queue)`), which is what this expresses per call.
+- **Excluded job types.** `DequeueOptions.exclude_types`: each name is looked up once and marked
+  for this call; a marked group is passed over without a look at its jobs. So one lease costs
+  O(names excluded) lookups plus one step for each group, whether 1 or 100 types are excluded and
+  whether an excluded type has one waiting job or 100,000. Compared with one heap per partition, a
+  dequeue now pays for the number of job types present in a partition, which is the number of an
+  application's handlers. A tombstone at an excluded group's top stays until a dequeue that serves
+  that type, so `hasReady` may be true for a cancelled job. Peers select by queue name, not by
+  type; the closest is BullMQ's rate limit per queue.
+- **The last error.** `NackOptions.last_error`, cut to `max_error_len` (512) bytes at a UTF-8
+  boundary, replaced by each `nack` (empty clears it), left alone by a reaped lease, `release`
+  and `requeueDead`; copied into `DeadLetter.last_error`. A job with a text is a **version-4
+  record** (45 fixed bytes: version 4, `unique_len` u32 at 31..35, `unique_until_ns` i64 at
+  35..43, text length u16 at 43..45; the text after the key). `decodeJob` refuses a v4 record with
+  no text or one over the limit, a deadline that is negative or has no key, and a length that does
+  not add up. Records of versions 1 to 3 are read as before; a build without version 4 refuses the
+  whole store (`open` returns `CorruptRecord`).
 - **Unique jobs.** `EnqueueOptions.unique_key` (≤ `max_field_len`) is checked before anything is
   written; the key is held by the live job (ready, scheduled, leased, dead) and released by ack,
   cancel or `removeJob`. It is durable: a job with a key is written as a **version-2 record** (31
@@ -271,9 +290,7 @@ ends of `i64`.
 
 ## Backlog / deferred
 
-- **The error of the last failure is not stored.** A dead letter says how often a job failed, not why
-  (Asynq keeps `last_err` and its time, River every attempt's error). Needs a record version 4 with a
-  bounded text and an argument on `nack`. Size: S-M.
+- Nothing open.
 
 ## Roadmap
 

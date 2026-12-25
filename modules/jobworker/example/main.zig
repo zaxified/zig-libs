@@ -16,6 +16,7 @@ const std = @import("std");
 const jobworker = @import("jobworker");
 const jobqueue = @import("jobqueue");
 const kv = @import("kv");
+const tz = @import("tz");
 
 /// A check that survives every optimize mode.
 fn must(ok: bool, src: std.lang.SourceLocation) void {
@@ -74,7 +75,8 @@ const Service = struct {
 
     fn report(self: *Service, job: *jobworker.Job) !void {
         const due = try std.fmt.parseInt(i64, job.payload, 10);
-        must(@mod(due, 24 * 3600 * s) == 3 * 3600 * s, @src());
+        // 03:00 in Prague, which in November is 02:00 UTC.
+        must(@mod(due, 24 * 3600 * s) == 2 * 3600 * s, @src());
         _ = self.reports.fetchAdd(1, .monotonic);
     }
 
@@ -133,6 +135,7 @@ pub fn main(init: std.process.Init) !void {
     const nightly: jobworker.CronEntry = .{
         .name = "nightly-report",
         .expr = "0 3 * * *",
+        .zone = .{ .named = tz.find("Europe/Prague").? },
         .job_type = "report",
         .payload_fn = Service.reportPayload,
         .missed = .one,

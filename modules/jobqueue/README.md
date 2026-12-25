@@ -42,7 +42,7 @@ an orphan record the counter never references. Recovery is a bounded replay —
 for `id in 1..next_id`, `kv.get(j/<id>)`: a `null` (acked ⇒ `kv.delete`d) is
 skipped, a present record is decoded and re-indexed.
 
-## Dispatch: a schedule heap feeding per-partition priority heaps
+## Dispatch: a schedule heap feeding per-partition heaps
 
 A ready job is not necessarily *visible*: a `delay_ns` / `run_at` job, or one
 serving a `nack` backoff, is in the ready set but scheduled for later. A single
@@ -53,16 +53,18 @@ ordering. So the ready set is two structures:
 - **`pending`** — one min-heap on `(run_at_ns, id)`: every ready job whose
   schedule has not been observed to arrive. Every job enters here, fresh,
   recovered or requeued after a `nack`.
-- **`parts[partition]`** — one max-heap per partition on
-  `(priority desc, id asc)`: the jobs visible *now*.
+- **`parts[partition]`** — the jobs visible *now*, one max-heap on
+  `(priority desc, id asc)` for each job type the partition has; the
+  partition's best job is the best of those tops.
 
-`dequeue` drains the due prefix of `pending` into the partition heaps, then
-takes the best partition-heap top. With `.partition` set that is an O(1)
-lookup; without, it is O(partitions) — either way plus O(log n) for the pop,
-where the previous version scanned the whole ready set. Visibility is still
+`dequeue` drains the due prefix of `pending` into these heaps, then takes the
+best top. With `.partition` set that is one look at each job type of the
+partition; without, one at each (partition, job type) pair that has visible
+jobs — either way plus O(log n) for the pop. The number of waiting jobs does
+not add to it. Visibility is still
 decided on every call rather than cached, so a wall clock that steps backwards
-(NTP) simply demotes the affected job back to `pending`. A partition heap is
-dropped once it empties, so churning through unbounded distinct partitions does
+(NTP) simply demotes the affected job back to `pending`. A heap, a partition
+and a job type are dropped once they empty, so churning through unbounded distinct partitions does
 not accumulate them.
 
 **Ordering is strict priority, ties FIFO by enqueue id — including across
@@ -119,6 +121,14 @@ try q.extendLease(lease, 30 * std.time.ns_per_s);
 // backing off from); nothing of those is leased:
 _ = try q.dequeue(.{ .visibility_timeout_ns = 30 * std.time.ns_per_s, .exclude = &.{ "tenant-7", "tenant-9" } });
 
+// Or except some job types (a rate limit, a busy resource): their jobs stay
+// where they are, and a later job of the same partition may go first:
+_ = try q.dequeue(.{ .visibility_timeout_ns = 30 * std.time.ns_per_s, .exclude_types = &.{"report"} });
+_ = q.hasReady("report"); // is one of them waiting?
+
+// Why it failed, kept with the job (512 bytes) and shown in the dead letter:
+try q.nack(lease, .{ .last_error = "connection refused" });
+
 // Took a job it cannot run yet (a busy resource, a shutdown)? Hand it back
 // without counting an attempt; never dead-letters. With no delay it keeps its
 // place in its partition (with a delay, newer jobs may go first meanwhile).
@@ -152,6 +162,16 @@ try q.chargeAttempt(lease);
 // Nothing to do: how long may a worker sleep?
 const wake_at = q.nextRunAt(); // ?i64, wall ns of the next scheduled job
 ```
+
+**Partition order and excluded types.** A partition is served oldest first
+(under priority). `exclude_types` is the one exception: while a type is
+excluded, a later job of another type in the same partition is served before
+the excluded one.
+
+**A job that has an error text cannot be read by an older build.** A `nack`
+with `last_error` writes a version-4 record; a build without this field
+refuses to `open` a store that holds one (`error.CorruptRecord`). Passing no
+text keeps the old formats.
 
 `Options` carries the injectable `wall_clock` / `mono_clock`, the store's own
 options (`store`, a `kv.Options`), the `max_payload` cap (default 1 MiB — reference large blobs out of band, e.g. via `blobstore`),

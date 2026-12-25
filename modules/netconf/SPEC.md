@@ -258,7 +258,18 @@ Both ends are this repository's, so these are not evidence of interoperability.
 `openssl s_server` with required client certificates: a direct TLS 1.3 session, a TLS 1.2 call home
 with a pinned certificate, and a TLS 1.2 call home from an unlisted device, to which neither our
 certificate nor a `<hello>` goes. It anchors the TLS half only; the NETCONF bytes on the far side
-are the script's. No NETCONF-over-TLS or Call Home implementation (netopeer2, libnetconf2) was run.
+are the script's.
+
+**netopeer2** 2.1.49 over libnetconf2 (container `sysrepo/sysrepo-netopeer2`, 2026-12-25):
+`tools/netopeer2_interop.py` merges a TLS listener, a TLS and an SSH call home into its configuration
+(`sysrepocfg --edit`; the default SSH endpoint stays) and runs `src/peer_test.zig`: TLS with a client
+certificate in both framings, TLS call home by certificate name, SSH call home by pinned host key, and the
+`client.zig` live tests over its SSH endpoint. The session edits `ietf-netconf-acm`, reads it back, has a
+value refused, takes `netconf-config-change` as a notification, and another session's lock is
+`lock-denied` with the holder's id. Observed: a second lock by the holder itself is `operation-failed`
+(RFC 6241 §7.5 asks for `lock-denied`). No defect in this module showed. Not run: a current netopeer2
+(the image is years old, its YANG models are the 2019-07-02 drafts, not RFC 8071's final ones), the
+`:url`, `:candidate` confirmed commit and `get-schema` paths.
 
 ## Verification
 
@@ -432,10 +443,6 @@ What this module does **not** do, with the reason:
 ## Backlog / deferred
 
 Open survey findings; *What is deliberately not done* is the prose list of what is not done.
-- **Interop with netopeer2 / libnetconf2** over TLS and Call Home. Not run: two attempts to
-  configure netopeer2 2.1.49 (container `sysrepo/sysrepo-netopeer2`) failed in `sysrepocfg` (an
-  enum value, then a replaced keystore that dropped the `genkey` its default SSH endpoint names;
-  a merge with `--edit` is the next thing to try). OpenSSL anchors the TLS half.
 - **`cert-to-name` (RFC 7407 § 2, RFC 7589 § 7)** — the user name a NETCONF *server* takes from
   the client's certificate (specified, san-rfc822-name, san-dns-name, san-ip-address,
   common-name, by fingerprint, in order). Comes with a server role, which the module does not have.

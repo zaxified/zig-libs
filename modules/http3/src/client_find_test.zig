@@ -8,6 +8,7 @@ const testing = std.testing;
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const transport = @import("transport.zig");
+const code = @import("error_code.zig");
 const serve = @import("serve.zig");
 const client = @import("client.zig");
 const h = @import("serve_harness.zig");
@@ -113,6 +114,10 @@ const patient: client.Options = blk: {
     o.discovery.fallback_ms = 20_000;
     break :blk o;
 };
+
+fn overH3(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+    p.say(id, "200", "over h3");
+}
 
 /// Of tests in which nobody answers.
 const hasty: client.Options = blk: {
@@ -432,6 +437,155 @@ test "421 from the alternative: it is forgotten, and the origin is asked if the 
     try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "not me");
     try testing.expectEqual(2, s.requests.load(.acquire));
     try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
+test "the Alt-Svc of a 421 is not heard, over TCP or HTTP/3" {
+    const Misdirected = struct {
+        fn handler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+            rw.setStatus(421);
+            return Origin.answer(req, rw);
+        }
+
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.h3.sendHead(&p.carrier, id, &.{ .{ .name = ":status", .value = "421" }, .{ .name = "alt-svc", .value = "h3=\":1\"" } }, true, 0) catch unreachable;
+        }
+    };
+    var o: Origin = undefined;
+    try o.init(patient, .{}, .{});
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(Misdirected.on);
+    defer s.deinit();
+    const port = o.server.boundAddress().getPort();
+    o.server.options.handler = Misdirected.handler;
+    o.says("h3=\":{d}\"", .{s.port()});
+    for (0..2) |_| try o.expect("h1  -");
+    try testing.expectEqual(null, o.h3.known.get("localhost", port, 0));
+    // The body is gone, so the caller gets the 421 of the alternative.
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var source: Io.Reader = .fixed("once");
+    try o.expectWith(.post, "localhost", .{ .body_stream = .{ .reader = &source } }, "");
+    try testing.expectEqual(1, s.requests.load(.acquire));
+    try testing.expectEqual(null, o.h3.known.get("localhost", port, 0));
+}
+
+test "an alternative whose connections take nothing: three of them, then TCP, and it is not tried again" {
+    for ([_]Script.Ending{ .goaway, .close }) |ending| {
+        var o: Origin = undefined;
+        try o.init(patient, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+        defer o.deinit();
+        var s: Script = undefined;
+        try s.init(overH3);
+        defer s.deinit();
+        s.spoil(std.math.maxInt(u32), ending);
+        o.says("h3=\"127.0.0.1:{d}\"", .{s.port()});
+        for (0..3) |_| try o.expect("h1  -");
+        try testing.expectEqual(3, o.h3.stats().connections_opened);
+        try testing.expectEqual(1, o.h3.stats().fallbacks);
+    }
+}
+
+test "the clocks of a new connection hold again when the one a request waited behind has gone" {
+    var options = hasty;
+    options.connections.idle_ms = 60;
+    options.connections.handshake_ms = 3_600_000;
+    var o: Origin = undefined;
+    // Long enough for the first connection, on a slow machine too.
+    options.discovery.fallback_ms = 2_000;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(overH3);
+    defer s.deinit();
+    s.spoil(1, .freeze);
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    // Nobody answers the second one.
+    try o.expect("h1  -");
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+}
+
+test "an alternative that does not begin with a request, twice: TCP, and it is not tried again" {
+    for ([_]bool{ true, false }) |repeatable| {
+        var o: Origin = undefined;
+        try o.init(patient, .{}, .{});
+        defer o.deinit();
+        var s: Script = undefined;
+        try s.init(struct {
+            fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+                p.reset(id, code.request_rejected);
+            }
+        }.on);
+        defer s.deinit();
+        o.says("h3=\":{d}\"", .{s.port()});
+        try o.expect("h1  -");
+        if (repeatable) {
+            try o.expectWith(.post, "localhost", .{ .body = "body" }, "h1 body -");
+        } else {
+            // What was read of it is gone.
+            var source: Io.Reader = .fixed("once");
+            try testing.expectError(error.StreamReset, o.http.request(.post, o.url("localhost"), .{ .body_stream = .{ .reader = &source } }));
+        }
+        const asked: u32 = if (repeatable) 2 else 1;
+        try testing.expectEqual(asked, s.requests.load(.acquire));
+        try o.expect("h1  -");
+        try testing.expectEqual(asked, s.requests.load(.acquire));
+    }
+}
+
+test "an alternative that breaks off without ever having answered is left alone; one that has answered is not" {
+    for ([_]u32{ 0, 1 }) |answers| {
+        const S = struct {
+            var good: u32 = 0;
+            fn on(p: *Script.Peer, id: transport.StreamId, n: u32) void {
+                if (n < good) return p.say(id, "200", "over h3");
+                p.h3.close(&p.carrier, code.internal_error);
+            }
+        };
+        S.good = answers;
+        var o: Origin = undefined;
+        try o.init(patient, .{}, .{});
+        defer o.deinit();
+        var s: Script = undefined;
+        try s.init(S.on);
+        defer s.deinit();
+        o.says("h3=\":{d}\"", .{s.port()});
+        try o.expect("h1  -");
+        for (0..answers) |_| try o.expect("over h3");
+        try testing.expectError(error.ConnectionClosed, o.http.request(.get, o.url("localhost"), .{}));
+        // It may have been carried out, so it is not sent again; what comes next is.
+        try testing.expectEqual(answers == 0, o.h3.known.get("localhost", o.server.boundAddress().getPort(), 0) == null);
+        if (answers == 0) try o.expect("h1  -");
+        try testing.expectEqual(answers + 1, s.requests.load(.acquire));
+    }
+}
+
+test "at the limit of connections a request goes over TCP in its time, and that is no word against the alternative" {
+    var options = hasty;
+    options.connections.max = 1;
+    var o: Origin = undefined;
+    // The clock of falling back starts with the first try, so the limit has to be reached by a request that is not hasty.
+    options.discovery.fallback_ms = 20_000;
+    try o.init(options, .{}, .{ .connect_timeout_ms = 0, .total_timeout_ms = 20_000 });
+    defer o.deinit();
+    var s: Script = undefined;
+    try s.init(struct {
+        fn on(p: *Script.Peer, id: transport.StreamId, _: u32) void {
+            p.head(id, "200", false);
+        }
+    }.on);
+    defer s.deinit();
+    o.says("h3=\":{d}\"", .{s.port()});
+    try o.expect("h1  -");
+    var held = try o.http.request(.get, o.url("localhost"), .{});
+    defer held.deinit();
+    try testing.expectEqual(.http3, held.proto());
+    o.h3.options.discovery.fallback_ms = 30;
+    o.h3.learn(try .parse(o.url("127.0.0.1")), o.alt);
+    try o.expectWith(.get, "127.0.0.1", .{}, "h1  -");
+    try testing.expectEqual(1, o.h3.stats().fallbacks);
+    try testing.expect(o.h3.known.get("127.0.0.1", o.server.boundAddress().getPort(), 0) != null);
 }
 
 test "proxies: what goes through one goes over TCP, and never past it" {

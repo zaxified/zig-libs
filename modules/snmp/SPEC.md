@@ -93,9 +93,12 @@ types), X.690 (BER) — see README "Provenance"; no NOTICE entry needed.
   bound:** `Ku` (1 MiB of hashing) is made once per password in `ReceiverUser.init`; localization is one short
   hash; an `EngineSlot` (keys + clock, caller's array, LRU) is written only after the digest verified and never
   for noAuthNoPriv, so forged engine ids cost one hash and one HMAC each and leave no state. The Cisco AES-192/256
-  extension costs another 1 MiB per engine and runs for authentic messages only. **Replay:** a repeat inside the
-  window is accepted (RFC 3414; informs are re-acknowledged); the first message of an engine sets the clock, so
-  after a start or an eviction an old capture is accepted once (`Received.first_contact`). **Reports** only when
+  extension costs another 1 MiB per engine and runs for authentic messages only. **Replay:** the trap window is measured against the
+  notion of the sender's time, `latestReceivedEngineTime` plus our seconds since it was taken (RFC 3414 §2.3;
+  `EngineSlot.latched_at`; our boots changed: at least the new `time`; our clock stepping back: 0). Accepted as by
+  the RFC: a repeat inside the window (informs are re-acknowledged); a suppressed message newer than all received,
+  at any later time, which moves the notion back to it; the first message of an engine, so after a start or an
+  eviction an old capture is accepted once (`Received.first_contact`). **Reports** only when
   reportableFlag is set: noAuthNoPriv, except notInTimeWindows (authNoPriv); at most `max_report_len` (256)
   octets, about 3x a minimal probe; no rate limit inside (the caller owns the socket). Not reported:
   snmpUnknownSecurityModels and snmpInvalidMsgs (such a datagram is a decode error).
@@ -201,7 +204,11 @@ USM is the security-sensitive part.
 - **Anti-replay window.** engineBoots/engineTime ±150 s check (§3.2), per-engine state, both roles.
   The non-authoritative clock is a **latch**: `timewin.latch` adopts the larger boots and, at equal
   boots, the larger `engineTime`. Every peer-driven update goes through it, so
-  `latestReceivedEngineTime` — the replay floor — never decreases while an engine identity is held.
+  `latestReceivedEngineTime` never decreases while an engine identity is held. The window's floor is 150 s
+  behind the notion `engine_time`, which only `advance` moves past the latest received time. In `V3Client`
+  an answer is matched by msgID and request-id before and after the window, so the window matters there for
+  Reports and captured answers of an earlier session only; `advanceEngineTime` moves the notion alone, so an
+  estimate that ran ahead does not refuse the agent's newer answer (it did before 2026-12-25).
   The two paths that do NOT latch are both deliberate and both outside a peer's reach at that point:
   `seedEngine` seeds a *new* engine identity from scratch (discovery, or a caller-supplied cached
   peer), and `setEngineTime` / `advanceEngineTime` are the API for a caller that keeps its own clock.

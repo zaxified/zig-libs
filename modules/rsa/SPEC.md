@@ -202,7 +202,11 @@ file with `rounds = 2^32-1` pins the KDF for minutes.
 the measured call depth at every key size); key loading burns `burn.key_burn` (512 KiB; 560 KiB in a build for size,
 whose frames reach further). OAEP encryption and `rsaep` burn `burn.public_op_burn` (80 KiB) behind the message, so an
 encryption needs 88 KiB of stack below the call (89 508 to 90 212 octets, 2026-12-25, x86_64 and arm64, ReleaseSmall
-and ReleaseFast; 60 KiB before the clearing): mind it on small fibre stacks. The public wrappers call the inner
+and ReleaseFast; 60 KiB before the clearing): mind it on small fibre stacks.
+Below the call, x86_64 ReleaseFast (2026-12-25, the probes' `dirty` reading): signing and decryption 164 031 to 165 055
+octets, the DER/PEM/PKCS#8 loaders, `fromPrimesWith` and the encrypted exports 524 415 to 524 575, `generate` 591 759,
+`fromOpenSSH` 590 463 unencrypted and 622 863 with `aes256-ctr` (deeper than `key_burn`; the probe finds no residue
+there). The public wrappers call the inner
 `…Unburned` body, so nested calls do not burn at every level. There is no PKCS#1 v1.5 encryption.
 
 ## Threat model / out of scope

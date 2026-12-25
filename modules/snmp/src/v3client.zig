@@ -407,9 +407,11 @@ pub const V3Client = struct {
     /// Advance the cached `snmpEngineTime` estimate by `seconds` — for callers
     /// that hold a clock and want to keep a long-lived session inside the
     /// window without waiting for a `notInTimeWindows` Report. Saturating.
+    /// Moves only the estimate (`timewin.advance`): an authentic message newer
+    /// than the latest received one is still taken if the estimate ran ahead.
+    // secret-api-ok: moves a clock estimate; no key of the client is read.
     pub fn advanceEngineTime(c: *V3Client, seconds: u32) void {
-        c.engine.clock.engine_time +|= seconds;
-        c.engine.clock.latest_received_engine_time = c.engine.clock.engine_time;
+        timewin.advance(&c.engine.clock, seconds);
     }
 
     // ── requests ────────────────────────────────────────────────────────────
@@ -2038,7 +2040,28 @@ test "advanceEngineTime saturates at the top of u32 and moves the replay floor w
     c.setEngineTime(1, 100);
     c.advanceEngineTime(7);
     try testing.expectEqual(@as(u32, 107), c.engine.clock.engine_time);
-    try testing.expectEqual(@as(u32, 107), c.engine.clock.latest_received_engine_time);
+    try testing.expectEqual(@as(u32, 100), c.engine.clock.latest_received_engine_time);
+}
+
+test "advanceEngineTime ahead of the agent does not refuse the agent's newer answer" {
+    const vals = try sysNameVarBinds();
+    const user: User = .{
+        .name = "rfcUser",
+        .level = .auth_no_priv,
+        .auth_protocol = .hmac_sha1,
+        .auth_password = "maplesyrup",
+    };
+    var agent: FakeAgent = .{ .user = user, .values = &vals, .time = 5000 };
+    var c = V3Client.init(agent.transport(), user, .{});
+    try c.discover();
+    const name = [_]Oid{try Oid.parse("1.3.6.1.2.1.1.5.0")};
+    _ = try c.get(&name);
+    // Our estimate runs an hour ahead; the agent's clock moved by 10 s only.
+    c.advanceEngineTime(3600);
+    agent.time = 5010;
+    _ = try c.get(&name);
+    try testing.expectEqual(@as(u32, 5010), c.engine.clock.engine_time);
+    try testing.expectEqual(@as(u32, 5010), c.engine.clock.latest_received_engine_time);
 }
 
 test "requests: exactly max_request_oids names go out, each as NULL; a longer list is refused" {

@@ -386,7 +386,6 @@ fn runOffline(peer: *TestPeer, router: *server.Router) !void {
     var out: Writer = .fixed(&out_buf);
     http.h2_server.serve(testing.allocator, router.h2ServerOptions(.{
         .handler = server.handleHttp,
-        .max_body_bytes = 8 * 1024 * 1024,
     }), &in, &out);
     peer.wire.clearRetainingCapacity();
     try peer.feed(out.buffered());
@@ -766,12 +765,20 @@ test "server: a non-gRPC content-type is 415" {
         .{ .name = ":authority", .value = "t" },
         .{ .name = "content-type", .value = "application/json" },
     };
-    const sid = try peer.conn.startStream(&peer.wire, &fields, true);
+    // With a body or without one, and with one whose end never comes: nobody
+    // collects it, since there is no `max_body_bytes` to bound that.
+    const sids = [_]u31{
+        try peer.conn.startStream(&peer.wire, &fields, true),
+        try peer.conn.startStream(&peer.wire, &fields, false),
+    };
+    try peer.conn.sendData(&peer.wire, sids[1], "{}", false);
     try runOffline(&peer, &router);
 
-    const r = peer.resp(sid);
-    try testing.expectEqual(@as(u16, 415), r.status);
-    try testing.expectEqual(@as(?[]const u8, null), r.header("grpc-status"));
+    for (sids) |sid| {
+        const r = peer.resp(sid);
+        try testing.expectEqual(@as(u16, 415), r.status);
+        try testing.expectEqual(@as(?[]const u8, null), r.header("grpc-status"));
+    }
 }
 
 test "server: an unknown service or method is UNIMPLEMENTED, Trailers-Only" {

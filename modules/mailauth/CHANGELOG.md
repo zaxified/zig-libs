@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — ADDITIVE: `header.b` (RFC 6008) in `addDkim`; `authres.receivedSpf`
+  (`Received-SPF`, RFC 7208 §9.1); internationalized mail (RFC 8616) with `idna` in `spf.Options`
+  and `dmarc.Options`, `authorDomainIdna`. BEHAVIOURAL: an SPF term that would expand a non-ASCII
+  local part matches nothing; `header.d` is the A-label form.
 - **2026-12-25** — Review fixes. BEHAVIOURAL: `spf` no longer answers `none` for a long HELO name or
   local part; `dmarc` reads a record without `p=` as `p=none` (was `invalid_policy` without
   `rua=`); `authres` counts a bare authserv-id with special characters, and a field name with

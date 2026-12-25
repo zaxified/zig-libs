@@ -657,6 +657,7 @@ test {
     _ = @import("tls_threads_test.zig");
     _ = @import("h2_send_test.zig");
     _ = @import("loss_test.zig");
+    _ = @import("credit_test.zig");
     _ = @import("priority.zig");
     _ = @import("priority_test.zig");
 }

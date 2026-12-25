@@ -12,9 +12,6 @@
 //! The peer is `go_peer/`, built offline from the module cache into
 //! `.zig-cache/interop-grpc`.
 //!
-//! `zig build interop-grpc-client -- few-handlers` runs only the second way, with
-//! fewer handlers than calls. It fails: see "Known defect" in `../SPEC.md`.
-//!
 //! Exit codes: 0 all as expected, 1 something was
 //! not, 2 the peer cannot be built here.
 
@@ -278,7 +275,6 @@ fn reverse(gpa: Allocator, io: Io, arena: Allocator, handlers: u32) !void {
     } }} };
     var server: http.Server = .init(io, gpa, router.httpOptions(.{
         .handler = grpc.handleHttp,
-        .max_body_bytes = null, // it would count all messages of a stream together
     }));
     defer server.deinit();
     try server.bind();
@@ -328,13 +324,9 @@ pub fn main(init: std.process.Init) !u8 {
     // A defect here is a hang as often as a wrong answer.
     var guard = try io.concurrent(giveUp, .{io});
     defer guard.cancel(io) catch {};
-    const args = try init.minimal.args.toSlice(arena);
-    if (args.len > 1 and std.mem.eql(u8, args[1], "few-handlers")) {
-        for ([_]u32{ 8, 0 }) |handlers| try reverse(init.gpa, io, arena, handlers);
-    } else {
-        try forward(init.gpa, io, arena);
-        try reverse(init.gpa, io, arena, 100);
-    }
+    try forward(init.gpa, io, arena);
+    // As many handlers as calls, fewer, and one after another on the connection's own task.
+    for ([_]u32{ 100, 8, 0 }) |handlers| try reverse(init.gpa, io, arena, handlers);
     std.debug.print("\n{d} checks, {d} failed\n", .{ checks, failures });
     return @intFromBool(failures != 0);
 }

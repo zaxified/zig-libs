@@ -80,8 +80,6 @@ const Conn = struct {
     going_away: bool = false,
     /// `stopReading` calls.
     stops: u32 = 0,
-    /// Tunnels accepted and not over.
-    tunnels: usize = 0,
     /// From here on the connection is lost.
     lost: enum { nothing, interim, fields, data, end } = .nothing,
     /// The peer resets a stream as soon as it has all it was offered.
@@ -297,13 +295,7 @@ const Conn = struct {
 
     pub fn tunnelOpened(s: *Conn, id: StreamId) void {
         s.held();
-        s.jobs.getPtr(id).?.lent = 1;
-        s.tunnels += 1;
-    }
-
-    pub fn tunnelClosed(s: *Conn, lent: usize) void {
-        s.held();
-        s.tunnels -= lent;
+        std.debug.assert(s.jobs.getPtr(id).?.tunnel);
     }
 
     /// A stream's octets hold nothing of the others: the connection stays.
@@ -1745,7 +1737,7 @@ test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeou
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const limits: h2_server.Limits = .{ .unread_timeout = 100, .body_timeout = 0 };
+    const limits: h2_server.Limits = .{ .max_unread = 0, .unread_timeout = 100, .body_timeout = 0 };
     const all = Timed.window;
     const idle = Timed.hello ++ Timed.open(1, "POST", "/idle", false);
     const some = Timed.hello ++ Timed.open(1, "POST", "/some", false);
@@ -1786,8 +1778,9 @@ test "mux: over HTTP/2 octets nobody takes may shut the window for unread_timeou
     try testing.expectEqualStrings("5: reset canceled", try Timed.answers(arena, limits, late, &.{5}));
     const before = try Timed.answers(arena, limits, late[0..5], &.{5});
     try testing.expect(std.mem.find(u8, before, "reset canceled") == null);
-    // With an octet of room in the window, or without a limit, for ever.
-    for ([_]struct { h2_server.Limits, []const u8 }{ .{ limits, Timed.data(1, all - 1, false) }, .{ .{ .unread_timeout = 0 }, Timed.data(1, all, false) } }) |x| {
+    // With an octet of room in the window, or without a limit, for ever. The
+    // window is never shut without `max_unread`.
+    for ([_]struct { h2_server.Limits, []const u8 }{ .{ limits, Timed.data(1, all - 1, false) }, .{ .{ .max_unread = 0, .unread_timeout = 0 }, Timed.data(1, all, false) }, .{ .{ .unread_timeout = 100 }, Timed.data(1, all, false) } }) |x| {
         const steps: []const Timed.Step = &.{ .{ .send = idle }, .{ .entered = 1, .send = x[1] }, .{ .after = std.math.maxInt(u64) }, .{} };
         const text = try Timed.answers(arena, x[0], steps, &.{1});
         try testing.expect(std.mem.find(u8, text, "canceled") == null);
@@ -1807,7 +1800,7 @@ test "mux: over HTTP/2 the window octets nobody takes shut is opened by what the
     };
     try testing.expectEqualStrings(
         "3: :status=200 content-length=5 | 20000 | end, 5: :status=200 content-length=5 | 20000 | end",
-        try Timed.answers(arena_state.allocator(), .{}, steps, &.{ 3, 5 }),
+        try Timed.answers(arena_state.allocator(), .{ .max_unread = 0 }, steps, &.{ 3, 5 }),
     );
 }
 
@@ -1830,7 +1823,7 @@ test "mux: over HTTP/2 the clocks hold without a dispatcher as well" {
         h2_server.serve(testing.allocator, .{
             .handler = T.floods,
             .stream_request = Timed.streamed,
-            .limits = .{ .body_timeout = 1, .unread_timeout = 1 },
+            .limits = .{ .body_timeout = 1, .max_unread = 0, .unread_timeout = 1 },
         }, &slow.reader, &out.writer);
         var peer: Peer = .init(.{});
         defer peer.deinit();

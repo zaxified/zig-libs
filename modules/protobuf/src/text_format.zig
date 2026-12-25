@@ -63,7 +63,7 @@ pub const AnyType = struct {
     readFn: *const fn (in: *decode_mod.In, close: u8, depth: u8) decode_mod.Error![]const u8,
 
     pub fn of(comptime full_name: []const u8, comptime T: type) AnyType {
-        if (!schema.isMessage(T)) @compileError("protobuf: " ++ @typeName(T) ++ " is not a message (no `pub const pb_fields`)");
+        if (comptime !schema.isMessage(T)) @compileError("protobuf: " ++ @typeName(T) ++ " is not a message (no `pub const pb_fields`)");
         return .{ .full_name = full_name, .writeFn = encode_mod.anyWriter(T), .readFn = decode_mod.anyReader(T) };
     }
 

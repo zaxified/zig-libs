@@ -375,6 +375,7 @@ pub const HostKey = union(enum) {
     /// A key that `fromOpenSSH` loaded passes; this is for one assembled by hand or read from somewhere else.
     ///
     /// **Stack:** as loading the same key type (`HostKey.mldsa44_ed25519`: 512 KiB free).
+    // burn-arms-ok: `setFromSeed` in the hybrid arm burns its own frames, and `derived` is wiped.
     pub fn check(self: *const HostKey) CheckError!void {
         return switch (self.*) {
             // Burns its own frames, deeper than the others need (`setFromSeed`).

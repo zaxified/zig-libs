@@ -237,6 +237,50 @@ test "builder: arc with the address of the client" {
         "\tarc=pass\r\n", &b);
 }
 
+test "header.b tells two signatures of a domain apart (RFC 6008)" {
+    var b = try authres.Builder.init(gpa, "mx.example");
+    defer b.deinit();
+    const base: dkim.Result = .{ .status = .pass, .reason = .none, .header_index = 0, .domain = "a.example" };
+    var results: [4]dkim.Result = @splat(base);
+    results[0].signature = "AAAAAAAAxBBBBBBB";
+    results[1].signature = "AAAAAAAAyBBBBBBB";
+    results[2].signature = "AAAAAAAAyBBBBBBB"; // the same signature twice
+    results[3].signature = "zz/+=";
+    try b.addDkim(&results);
+    var f = try b.finish();
+    defer f.deinit();
+    var p = try authres.parse(gpa, f.value());
+    defer p.deinit();
+    for (p.entries, [_][]const u8{ "AAAAAAAAx", "AAAAAAAAy", "AAAAAAAAy", "zz/+=" }) |entry, want| {
+        const last = entry.properties[entry.properties.len - 1];
+        try testing.expectEqualStrings("b", last.name);
+        try testing.expectEqualStrings(want, last.value);
+    }
+    // one signature: eight characters
+    var one = try authres.Builder.init(gpa, "mx.example");
+    defer one.deinit();
+    try one.addDkim(results[0..1]);
+    try expectBuilt("Authentication-Results: mx.example;\r\n\tdkim=pass header.d=a.example header.b=AAAAAAAA\r\n", &one);
+}
+
+test "Received-SPF: what the client said cannot break the field" {
+    var r: mailauth.spf.Result = .{ .status = .pass, .reason = .matched, .identity = .mail_from, .domain = "example.net", .term = "ip4:192.0.2.0/24", .arena = .init(gpa) };
+    defer r.deinit();
+    var f = try authres.receivedSpf(gpa, &r, .{ .ip = .{ .v4 = .{ 192, 0, 2, 1 } }, .helo = "mail.example.net", .mail_from = "a\"b c@example.net" }, "mx.example");
+    defer f.deinit();
+    try testing.expectEqualStrings("Received-SPF: pass client-ip=192.0.2.1; identity=mailfrom;\r\n" ++
+        "\tenvelope-from=\"a\\\"b c@example.net\"; helo=mail.example.net;\r\n" ++
+        "\treceiver=mx.example; mechanism=\"ip4:192.0.2.0/24\"\r\n", f.field);
+    r.status = .temperror;
+    r.reason = .dns_failure;
+    r.term = "";
+    const quotes: [512]u8 = @splat('"');
+    var hostile = try authres.receivedSpf(gpa, &r, .{ .ip = .{ .v4 = .{ 192, 0, 2, 1 } }, .helo = "x\r\nInjected: 1", .mail_from = &quotes }, "\xc3\xa9");
+    defer hostile.deinit();
+    try testing.expectEqualStrings("Received-SPF: temperror client-ip=192.0.2.1; identity=mailfrom;\r\n" ++
+        "\tmechanism=default; problem=dns_failure\r\n", hostile.field);
+}
+
 test "builder: results of the checks" {
     var b = try authres.Builder.init(gpa, "mx.example.com");
     defer b.deinit();

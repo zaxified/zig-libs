@@ -59,16 +59,21 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
 - **Which options are whose.** Redirects, cookies, interceptors, retries, `decompress`, `redirect_filter`,
   `connect_timeout_ms` and `total_timeout_ms` are set at the outer client (`client`); trust and client certificates over
   UDP at `http3.Client` (`tls`); what goes over TCP follows the options of `tcp`, its time limits, trust and proxy included.
-  `tcp` may have neither a round tripper nor a cookie jar.
+  `tcp` may have neither a round tripper nor a cookie jar. The `User-Agent` is the outer client's over HTTP/3 and that of
+  `tcp` over TCP: set both.
 - **HTTP/3 or nothing:** `.mode = .http3_only`, without a `tcp`. `http://` is then `error.UnsupportedScheme`, and a URL that
   a proxy applies to is `error.BadProxy`: it is never fetched past the proxy.
 - **Falling back.** A connection that is not there after `discovery.fallback_ms` (300) sends its request over TCP, and the
   origin is asked over TCP for 5 minutes, or until the late connection comes after all. A request that was sent is not sent
   again over TCP, unless the server says 421 (below). One that went early (0-RTT) counts as sent when the handshake is
-  done: until then it falls back like any other, and may then arrive twice.
+  done: until then it falls back like any other, and may then arrive twice. While `connections` allows no new one, a
+  request falls back in the same time, and the origin keeps its HTTP/3.
 - **What is repeated.** Only a request of which the server says that it did not begin with it (once, if the body is in
   memory), an early one that it wants after the handshake (425), and one that an alternative refuses to answer for (421).
+  When the server does not begin with it a second time either, it goes over TCP, and the origin is asked there for a while
+  as above; so too the next requests when a body that is streamed was not begun with, which itself fails.
   When a connection breaks, its requests fail (`error.ConnectionClosed`); whether to repeat them is for an interceptor.
+  If it had not answered any request, the next ones go over TCP for a while.
 - **A response must be closed** (`res.deinit()`), or it holds up to 6 MiB of a window that its connection's others share.
   One that is closed before its end stops the server, and the connection goes on.
 - **0-RTT** (`tls.early_data`) is off, because whoever records such a request can send it again. When on, only safe
@@ -173,6 +178,12 @@ above, of which a connection may have 8.
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
+
+**What one client can make the server hold** of request bodies nobody has read: `connections.max_connection_window`
+(16 MiB) in the transport, plus `http.max_unread` (1 MiB), at once and for all its requests together. Each request
+begins with an equal share of the first, `max_connection_window` / `http.limits.max_streams_bidi` (167 KiB, at most
+256 KiB), so uploads that wait for a handler never keep out those that have one. For less memory for each connection
+lower `max_connection_window` or the number of streams; small shares cost large uploads round trips at their beginning.
 
 A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
 needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
