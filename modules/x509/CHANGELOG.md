@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **BEHAVIOURAL:** a certificate whose public key's AlgorithmIdentifier carries wrong `parameters` is refused with `CertificateFieldHasWrongDataType`, as Go's `crypto/x509` does: rsaEncryption must have exactly NULL (absent is refused too), Ed25519, ML-DSA and SLH-DSA must have none, RSASSA-PSS none or a SEQUENCE. They were read past. Applies wherever this module walks a certificate (chain, anchors, links, `certValidity`, `certSerialAndIssuer`). A caller that reads the certificate before comparing keys now reports it as malformed rather than as a key mismatch (`acme`'s `checkPair`: `MalformedChain`).
 - **2026-12-25** — **BEHAVIOURAL:** refused now, as Go refuses them: bytes after the parameters of an
   AlgorithmIdentifier or after a keyUsage, basicConstraints, subjectAltName or extKeyUsage value; signature
   parameters other than NULL or absent for PKCS#1 v1.5 RSA and ECDSA; a nameConstraints value with no

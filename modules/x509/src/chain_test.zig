@@ -1705,3 +1705,54 @@ test "distrusted_spki: a distrusted key is not used, and another path is still f
     o.distrusted_spki = digest[2..3];
     try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &presented, &anchors, o));
 }
+
+// ── parameters of the public key's AlgorithmIdentifier ──────────────────────
+
+/// `craftCert` with a chosen SubjectPublicKeyInfo AlgorithmIdentifier: `oid`
+/// content bytes, then `params` as they are (empty for absent).
+fn craftSpkiAlg(comptime oid: []const u8, comptime params: []const u8) []const u8 {
+    const algid_body = [_]u8{ 0x06, oid.len } ++ oid[0..oid.len].* ++ params[0..params.len].*;
+    const spki_body = [_]u8{ 0x30, algid_body.len } ++ algid_body ++ [_]u8{ 0x03, 0x02, 0x00, 0x00 };
+    const tbs_body = [_]u8{ 0xa0, 0x03, 0x02, 0x01, 0x02 } ++ [_]u8{ 0x02, 0x01, 0x01 } ++
+        oid_sha256rsa_tlv ++ [_]u8{ 0x30, 0x00 } ++ validity_tlv ++ [_]u8{ 0x30, 0x00 } ++
+        [_]u8{ 0x30, spki_body.len } ++ spki_body;
+    const body = [_]u8{ 0x30, tbs_body.len } ++ tbs_body ++ oid_sha256rsa_tlv ++ [_]u8{ 0x03, 0x02, 0x00, 0x00 };
+    return &([_]u8{ 0x30, 0x81, body.len } ++ body);
+}
+
+const null_tlv = "\x05\x00";
+const empty_seq_tlv = "\x30\x00";
+/// An OCTET STRING, a NULL with content, an OBJECT IDENTIFIER, an INTEGER.
+const other_params = [_][]const u8{ "\x04\x00", "\x05\x01\x00", "\x06\x01\x2a", "\x02\x01\x00" };
+
+test "SubjectPublicKeyInfo parameters: what each algorithm accepts and refuses" {
+    const Case = struct { oid: []const u8, accepted: []const []const u8, refused: []const []const u8 };
+    const nist = "\x60\x86\x48\x01\x65\x03\x04\x03";
+    const absent_only: []const []const u8 = &([_][]const u8{ null_tlv, empty_seq_tlv } ++ other_params);
+    const cases = [_]Case{
+        // rsaEncryption
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01", .accepted = &.{null_tlv}, .refused = &([_][]const u8{ "", empty_seq_tlv } ++ other_params) },
+        // RSASSA-PSS
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a", .accepted = &.{ "", empty_seq_tlv }, .refused = &([_][]const u8{null_tlv} ++ other_params) },
+        // Ed25519
+        .{ .oid = "\x2b\x65\x70", .accepted = &.{""}, .refused = absent_only },
+        // id-ecPublicKey with prime256v1
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x02\x01", .accepted = &.{"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"}, .refused = &.{ "", null_tlv, empty_seq_tlv } },
+        // ML-DSA-44, -65, -87
+        .{ .oid = nist ++ "\x11", .accepted = &.{""}, .refused = absent_only },
+        .{ .oid = nist ++ "\x12", .accepted = &.{""}, .refused = absent_only },
+        .{ .oid = nist ++ "\x13", .accepted = &.{""}, .refused = absent_only },
+        // SLH-DSA, the first and the last of the twelve
+        .{ .oid = nist ++ "\x14", .accepted = &.{""}, .refused = absent_only },
+        .{ .oid = nist ++ "\x1f", .accepted = &.{""}, .refused = absent_only },
+    };
+    inline for (cases) |case| {
+        inline for (case.accepted) |params| {
+            const validity = try chain_mod.certValidity(comptime craftSpkiAlg(case.oid, params));
+            try testing.expect(validity.not_before < validity.not_after);
+        }
+        inline for (case.refused) |params| {
+            try testing.expectError(error.CertificateFieldHasWrongDataType, chain_mod.certValidity(comptime craftSpkiAlg(case.oid, params)));
+        }
+    }
+}

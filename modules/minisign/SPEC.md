@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-12-04 (122/135, 13 eq) · src 86dbbd8a76b331fb
 
-**Hardening:** fuzz 2026-10-07 (500,000 runs clean per harness, MINISIGN_FUZZ) · ct 2026-10-20 (ctgrind: Ed25519 seed (sign), seed + password (seal), password (open) tainted; sign 2 in-file = std `rejectIdentity` on R, seal 2 = std scrypt ROMix index (RFC 7914 by design), open 6 = scrypt 2 + the `timing_safe.eql` WrongPassword verdict + 3 on the public key derived from the seed (std `rejectIdentity`, `PublicKey.fromBytes`, the NonCanonical verdict; since § GP 2026-10-30); no minisign branch on a secret; itemised in scripts/checks/ctgrind-expected.tsv) · panic 2026-10-30 (sweep + blind review: scrypt cost from the key file capped (SecretKeyLimits, libsodium *_SENSITIVE), seal refuses what open would, mem_limit < 1024 → WeakParameters, public half checked in every mode; delta audit 13/14 + 1 eq)
+**Hardening:** fuzz 2026-10-07 (500,000 runs clean per harness, MINISIGN_FUZZ) · ct 2026-10-20 (ctgrind: Ed25519 seed (sign), seed + password (seal), password (open) tainted; sign 2 in-file = std `rejectIdentity` on R, seal 2 = std scrypt ROMix index (RFC 7914 by design), open 6 = scrypt 2 + the `timing_safe.eql` WrongPassword verdict + 3 on the public key derived from the seed (std `rejectIdentity`, `PublicKey.fromBytes`, the NonCanonical verdict; since § GP 2026-10-30); no minisign branch on a secret; itemised in scripts/checks/ctgrind-expected.tsv; 2026-12-25 the "SL" paths: sign 6 = slhdsa's own signing indices, public in the signature, seal 2 = scrypt ROMix, open 3 = scrypt 2 + the WrongPassword verdict; dead-stack probe of seven SL calls clean) · panic 2026-10-30 (sweep + blind review: scrypt cost from the key file capped (SecretKeyLimits, libsodium *_SENSITIVE), seal refuses what open would, mem_limit < 1024 → WeakParameters, public half checked in every mode; delta audit 13/14 + 1 eq)
 
 **Performance:** ref 0.93–1.10× minisign 0.12 CLI (4 runs of `bench-minisign` on a loaded host, load 3–6; the CLI side moved 260–302 ms, ours 280–290 ms; was 1.30× before the row-vectorized BLAKE2b-512 of 2026-10-20) · fastest ? (measured 2026-10-20)
 
@@ -193,11 +193,17 @@ Neither side accepts the other's keys or signatures.
   validly signed by someone else's key — the point is these files are often
   passed around before verification) trusted comment could carry ANSI
   escape sequences into whatever prints it.
-- Neither comment string is length-capped by this module (the reference's
+- Neither comment string is length-capped by the parsers or writers (the reference's
   `COMMENTMAXBYTES`/`TRUSTEDCOMMENTMAXBYTES` are `fgets` buffer sizes for a
   line-oriented file reader, not format invariants); callers reading
   attacker-controlled files should cap total input size themselves before
-  calling `parse*File`.
+  calling `parse*File`. So **a comment over `reference_max_untrusted_comment_len`
+  (1002) or `reference_max_trusted_comment_len` (8172) bytes gives a file
+  minisign refuses to read** (the limits are its write limits; minisign 0.12 reads one byte more of each: 1003 and
+  8173, 1004 and 8174 are "too long", run 2026-12-25). `checkReferenceComments` is the opt-in check for
+  that, and for the two characters the reference's reader refuses outside the
+  trusted comment (read in `minisign.c`/`helpers.c` 2.0.1, 2026-12-25): a `\r`
+  inside the untrusted comment and a NUL.
 
 ## Streaming (digest-based signing/verification)
 
@@ -313,8 +319,4 @@ against the minisign 0.12 CLI; the card's Performance line carries the figures. 
 
 ## Backlog / deferred
 
-- **SL paths have no dead-stack probe and no ctgrind row** (size S). `stackprobe*_test.zig` and
-  `ctgrind_harness.zig` cover the Ed25519 entry points only.
-- **Comment length limits and control-character checks on the whole signature file** (size S, low). minisign 2.0.0
-  caps comments at 1024 / 8192 bytes and rejects invalid characters; here only the trusted comment is validated, with
-  no cap by design (see "Comment handling").
+Nothing.

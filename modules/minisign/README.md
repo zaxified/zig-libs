@@ -68,6 +68,12 @@ pub fn writePublicKeyFile(w: *std.Io.Writer, untrusted_comment: []const u8, key:
 pub fn writeSecretKeyFile(w: *std.Io.Writer, untrusted_comment: []const u8, key: *const RawSecretKey) !void;
 pub fn writeSignatureFile(w: *std.Io.Writer, untrusted_comment: []const u8, signature: RawSignature, trusted_comment: []const u8, global_signature: [64]u8) !void;
 
+// Comment length: the writers and parsers take any, but a comment over 1002 bytes
+// (untrusted) or 8172 (trusted) gives a file minisign refuses to read. Opt-in check:
+pub const reference_max_untrusted_comment_len = 1002;
+pub const reference_max_trusted_comment_len = 8172;
+pub fn checkReferenceComments(untrusted: []const u8, trusted: ?[]const u8) ReferenceCommentError!void;
+
 // sign / verify (whole message resident in RAM)
 pub fn signFile(allocator, key_pair: *const KeyPair, message: []const u8, algorithm: Algorithm, trusted_comment: []const u8) !SignedFile;
 pub fn verifyFile(allocator, public_key: RawPublicKey, message: []const u8, parsed: ParsedSignature) !void;

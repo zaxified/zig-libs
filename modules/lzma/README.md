@@ -85,7 +85,8 @@ output depends on the input and the options only, not on how the input was cut i
 `compressInto` writes into a buffer (`compressBound(n)` bytes always fit). `EncodeFormat` is `.xz`
 (by default one LZMA2 block, sizes unknown in the block header — what `xz -T1` and Python's `lzma` write; `EncodeOptions`
 also takes `filters` (BCJ / delta, `xz --x86 ...`), `block_size` (`xz --block-size`) and `threads` (`xz -T`, in `compress` /
-`compressInto`, with the blocks compressed in parallel; `gpa` must be thread-safe)),
+`compressInto`, with the blocks compressed in parallel; `gpa` must be thread-safe; `threads = 0` counts the CPUs of the
+affinity mask and does not read a cgroup's `cpu.max` or `memory.max`, so in a limited container pass the number)),
 `.lzma_alone`, `.lzma1` (no header; an end marker unless `end_marker = false`) or `.lzma2`.
 
 **RISC-V** is a filter like the others: `.filters = &.{.{ .riscv = .{ .start_offset = 0 } }}` is `xz --riscv`

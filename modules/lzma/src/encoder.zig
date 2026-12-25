@@ -94,6 +94,11 @@ pub const Options = struct {
     /// -T1`'s). Without `block_size` the block size is `xz`'s default for `-T`
     /// (`mtBlockSize`); `gpa` must be thread-safe. The streaming `Encoder` and
     /// `StreamWriter` ignore it.
+    ///
+    /// "One per CPU" is `std.Thread.getCpuCount`, on Linux the affinity mask: a
+    /// cgroup CPU quota (`cpu.max`, `docker run --cpus`) or memory limit is not
+    /// read (`xz` 5.8.5 reads both). In a limited container pass the number: each
+    /// thread holds its own encoder and block buffers.
     threads: u32 = 1,
 };
 

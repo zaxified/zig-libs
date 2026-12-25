@@ -2235,9 +2235,20 @@ jwt	ReleaseFast	rsa	1	3	ccdf2cfdda19ed7c	f2bee89c3c58cdaf
 #    not; a reduced vector difference since 2026-12-25, because `timing_safe.eql`
 #    became a branch per byte with -Dcpu=x86_64, 22 contexts, on public
 #    bytes). `fromSecretKey` is no longer called.
-minisign	ReleaseFast	sign	1	2	3334449edf07627c	812c5ebd56623021
-minisign	ReleaseFast	seal	1	2	3334449edf07627c	d241260799cd24a3
-minisign	ReleaseFast	open	1	6	3334449edf07627c	1876f3ea9f53cddd
+minisign	ReleaseFast	sign	1	2	cd9eb39da4fe769d	812c5ebd56623021
+minisign	ReleaseFast	seal	1	2	cd9eb39da4fe769d	d241260799cd24a3
+minisign	ReleaseFast	open	1	6	cd9eb39da4fe769d	1876f3ea9f53cddd
+# The "SL" paths (2026-12-25), read from --stacks:
+#  slh_sign 6 — all slhdsa's engine.zig over SK.seed and SK.prf tainted: the FORS
+#    index bits (`forsPkFromSig`), the WOTS+ chain steps (`chainF` under
+#    `wotsSign` / `wotsPkFromSig`) and the auth-path directions
+#    (`xmssPkFromSig`), all indices from H_msg(R, …) and signed values, which the
+#    signature publishes (see the slhdsa rows). No minisign branch.
+#  slh_seal 2, slh_open 3 — as `seal` and `open` above: scrypt's ROMix, and for
+#    open the WrongPassword verdict.
+minisign	ReleaseFast	slh_sign	1	6	53b36c5007a4a76c	c97199782a08e344
+minisign	ReleaseFast	slh_seal	1	2	53b36c5007a4a76c	09659b9c349247dd
+minisign	ReleaseFast	slh_open	1	3	53b36c5007a4a76c	113ca73f7d94b1b9
 # aaa-gate (2026-10-17) — the secrets are the gate's stored SHA-256 fingerprints
 # (tokens, API keys, Basic user:password), tainted in place; the presented value
 # is the client's own and the verdict is public. Each target verifies a good and

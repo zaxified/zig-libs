@@ -852,6 +852,26 @@ fn signatureParamsOk(oid: []const u8, params: ?[]const u8) bool {
     }
 }
 
+/// The `parameters` of a SubjectPublicKeyInfo's AlgorithmIdentifier (full
+/// TLV, `null` when absent), as Go's `crypto/x509` accepts them: rsaEncryption
+/// has exactly NULL (RFC 3279 §2.3.1), Ed25519, ML-DSA and SLH-DSA have none
+/// (RFC 8410 §3, RFC 9881 §3, RFC 9909 §3). RSASSA-PSS, which Go does not
+/// read, has none or a SEQUENCE (RFC 4055 §3.1). The EC curve is judged where
+/// it is parsed.
+fn publicKeyParamsOk(category: algorithm.Category, params: ?[]const u8) bool {
+    switch (category) {
+        .ml_dsa, .slh_dsa => return params == null,
+        .std_category => |c| switch (c) {
+            .rsaEncryption => return std.mem.eql(u8, params orelse return false, &.{ 0x05, 0x00 }),
+            .rsassa_pss => return params == null or params.?[0] == tag_sequence_octet,
+            .curveEd25519 => return params == null,
+            .X9_62_id_ecPublicKey => return true,
+        },
+    }
+}
+
+const tag_sequence_octet: u8 = 0x30;
+
 /// Whether a certificate's own signature uses SHA-1: PKCS#1 v1.5
 /// `sha1WithRSAEncryption`, or RSASSA-PSS whose hash is SHA-1 — including the
 /// RFC 4055 all-defaults parameters. `ecdsa-with-SHA1` needs no case: neither
@@ -1445,16 +1465,16 @@ fn parseShape(cert: Certificate) Certificate.ParseError!Shape {
     const pub_key_alg_oid = try extensions.parseElement(bytes, pub_key_alg_seq.slice.start);
     if (pub_key_alg_oid.identifier.tag != .object_identifier) return error.CertificateFieldHasWrongDataType;
     // AlgorithmIdentifier is an OID and at most one element, nothing after it.
-    if (pub_key_alg_oid.slice.end != pub_key_alg_seq.slice.end) {
+    const pub_key_alg_params: ?[]const u8 = if (pub_key_alg_oid.slice.end != pub_key_alg_seq.slice.end) params: {
         const params = try extensions.parseElement(bytes, pub_key_alg_oid.slice.end);
         if (params.slice.end != pub_key_alg_seq.slice.end) return error.CertificateFieldHasInvalidLength;
-    }
+        break :params bytes[pub_key_alg_oid.slice.end..params.slice.end];
+    } else null;
     const pub_key_alg_oid_bytes = bytes[pub_key_alg_oid.slice.start..pub_key_alg_oid.slice.end];
-    const pub_key_algo: algorithm.PubKeyAlgo = switch (algorithm.fromOid(pub_key_alg_oid_bytes) orelse
-        return error.CertificateHasUnrecognizedObjectId) {
-        // Neither post-quantum AlgorithmIdentifier carries parameters at
-        // all (RFC 9881 §3, RFC 9882 §3), so unlike the EC branch there is
-        // nothing to read after the OID.
+    const pub_key_category = algorithm.fromOid(pub_key_alg_oid_bytes) orelse
+        return error.CertificateHasUnrecognizedObjectId;
+    if (!publicKeyParamsOk(pub_key_category, pub_key_alg_params)) return error.CertificateFieldHasWrongDataType;
+    const pub_key_algo: algorithm.PubKeyAlgo = switch (pub_key_category) {
         .ml_dsa => |set| .{ .ml_dsa = set },
         .slh_dsa => |set| .{ .slh_dsa = set },
         .std_category => |category| switch (category) {
