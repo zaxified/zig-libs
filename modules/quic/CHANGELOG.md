@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the tests of `quic.Endpoint` compile for 32-bit targets.
 - **2026-12-24** — **Fix**, `quic.Connection` (before its first release): handshake data that waits for the congestion window
   while nothing of its packet number space is in flight has a probe timer, and goes out as a probe. Before, a server
   that had filled the window with answers to 0-RTT and lost one of its two Initial packets never sent it again,

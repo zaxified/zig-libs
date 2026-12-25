@@ -192,8 +192,8 @@ test "endpoint: any town, 30 seeds or QUIC_ENDPOINT_SEEDS" {
     defer testing.allocator.destroy(t);
     // `<count>[,<first>]`
     var it = std.mem.splitScalar(u8, testkit.getEnv("QUIC_ENDPOINT_SEEDS") orelse "30", ',');
-    const count = try std.fmt.parseInt(u64, it.first(), 10);
-    const first = try std.fmt.parseInt(u64, it.next() orelse "0", 10);
+    const count = try std.fmt.parseInt(usize, it.first(), 10);
+    const first = try std.fmt.parseInt(usize, it.next() orelse "0", 10);
     var sums: Sums = .{};
     for (first..first + count) |seed| anyTown(w, t, seed, &sums) catch |err| {
         std.debug.print("town seed {d}: {t}, a client closed with {?x}\n", .{ seed, err, t.fault });

@@ -280,7 +280,7 @@ fn holds(wide: u16) !void {
     var r: Rig = try .init(.{ .wide = wide });
     defer r.deinit();
     const e = r.server();
-    var held: usize = 0;
+    var held: u64 = 0;
     for (0..3) |k| {
         const x: Half = try .begin(&r, e, @intCast(k));
         try exact(e);
@@ -477,7 +477,7 @@ test "endpoint: half-open clients with 0-RTT that send all they may stay under t
     const cache = r.w.cache;
     const connected = e.inUse();
     const data: [1100]u8 = @splat('0');
-    var most: usize = 0;
+    var most: u64 = 0;
     var clients: u16 = 0;
     var taken: usize = 0;
     var refused: usize = 0;
