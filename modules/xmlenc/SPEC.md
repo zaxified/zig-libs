@@ -141,7 +141,8 @@ CEK length must match the content algorithm's key size, else
 - **The recovered plaintext tree wipes what it frees.** `decryptDataToDocument` returns a `DecryptedDocument` (the tree
   plus the plaintext buffer it borrows from); the tree's arena is backed by the shared `wipealloc` `WipingAllocator`,
   and `deinit(alloc)` releases the tree, then wipes and frees the plaintext. The recovered octets parse under
-  `Options.max_elements` (default 65 536). `decryptData` runs under a 64 KiB dead-stack burn (`src/burn.zig`).
+  `Options.max_elements` (default 65 536). `decryptData` runs under a 64 KiB dead-stack burn (`src/burn.zig`), and
+  since 2026-12-25 `encryptData` too (96 KiB): in a build for size the whole content key had stayed below it.
 - **OAEPparams size.** `readBase64Text` gathers the label's significant characters straight from the text nodes into a
   512-octet buffer and decodes them into a 256-octet one: labels up to 256 octets are read, a longer one is refused with
   `MalformedStructure` (xmlsec has no cap; a label is a few octets in every profile seen, and the cap keeps the walk
