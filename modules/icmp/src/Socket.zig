@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const netaddr = @import("netaddr");
 
 pub const Mode = enum {
     /// Prefer unprivileged DGRAM, fall back to RAW.
@@ -87,6 +88,11 @@ pub const RecvInfo = struct {
     tos: ?u8 = null,
     /// Source address of the packet (sockaddr bytes, family-specific).
     src: SrcAddr = .none,
+    /// The address the packet was sent to: the destination in its IP header
+    /// (IP_PKTINFO / IPV6_PKTINFO). On a multi-homed host, the local address a
+    /// reply came back to (fping --print-reply-dst). Null when the kernel
+    /// attached no such message.
+    dst: ?netaddr.Ip = null,
 
     pub const SrcAddr = union(enum) {
         none,
@@ -165,6 +171,7 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
         .v4 => {
             setOptInt(fd, linux.SOL.IP, linux.IP.RECVTTL, 1);
             setOptInt(fd, linux.SOL.IP, linux.IP.RECVTOS, 1);
+            setOptInt(fd, linux.SOL.IP, linux.IP.PKTINFO, 1);
             // A1 F5: on a SOCK_DGRAM ping socket the kernel does not put ICMP
             // errors (Time Exceeded, Destination Unreachable) about our own
             // probes on the normal receive queue -- it can only be read back
@@ -184,6 +191,7 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
         .v6 => {
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVHOPLIMIT, 1);
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVTCLASS, 1);
+            setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVPKTINFO, 1);
             // A1 F5, IPv6 half of the same fix.
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 1);
             if (opts.ttl) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.UNICAST_HOPS, @as(u32, v));
@@ -671,6 +679,14 @@ fn parseControl(control: []const u8, info: *RecvInfo) void {
             if (data.len >= 4) info.ttl = @truncate(std.mem.readInt(u32, data[0..4], .little));
         } else if (cmsg.level == linux.SOL.IPV6 and cmsg.type == linux.IPV6.TCLASS) {
             if (data.len >= 4) info.tos = @truncate(std.mem.readInt(u32, data[0..4], .little));
+        } else if (cmsg.level == linux.SOL.IP and cmsg.type == linux.IP.PKTINFO) {
+            // `ipi_addr`, the header's destination; `ipi_spec_dst` is the
+            // address the kernel would answer from.
+            if (data.len >= @sizeOf(linux.in_pktinfo))
+                info.dst = .{ .v4 = data[@offsetOf(linux.in_pktinfo, "addr")..][0..4].* };
+        } else if (cmsg.level == linux.SOL.IPV6 and cmsg.type == linux.IPV6.PKTINFO) {
+            if (data.len >= @sizeOf(linux.in6_pktinfo))
+                info.dst = .{ .v6 = data[@offsetOf(linux.in6_pktinfo, "addr")..][0..16].* };
         }
 
         // CMSG_NXTHDR: advance by len rounded up to cmsghdr alignment; a
@@ -696,6 +712,42 @@ test "A1 F12 m25: parseControl stops at a cmsg claiming more bytes than the cont
     var info: RecvInfo = .{ .packet = &.{} };
     parseControl(&control, &info); // must not panic
     try std.testing.expectEqual(@as(?i64, null), info.timestamp_real_ns);
+}
+
+/// One control message of `data`, padded to the cmsg alignment. Test helper.
+fn testCmsg(buf: []align(@alignOf(linux.cmsghdr)) u8, level: i32, typ: i32, data: []const u8) []const u8 {
+    const hdr_len = @sizeOf(linux.cmsghdr);
+    const hdr: linux.cmsghdr = .{ .len = hdr_len + data.len, .level = level, .type = typ };
+    @memcpy(buf[0..hdr_len], std.mem.asBytes(&hdr));
+    @memcpy(buf[hdr_len..][0..data.len], data);
+    return buf[0..std.mem.alignForward(usize, hdr_len + data.len, @alignOf(linux.cmsghdr))];
+}
+
+test "parseControl: the destination address of IP_PKTINFO and IPV6_PKTINFO" {
+    var buf: [96]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var packet: [1]u8 = .{0};
+
+    // spec_dst differs from addr: the header's destination is `addr`.
+    const v4: linux.in_pktinfo = .{
+        .ifindex = 3,
+        .spec_dst = std.mem.bytesToValue(u32, &[4]u8{ 10, 0, 0, 9 }),
+        .addr = std.mem.bytesToValue(u32, &[4]u8{ 192, 0, 2, 7 }),
+    };
+    var info: RecvInfo = .{ .packet = &packet };
+    parseControl(testCmsg(&buf, linux.SOL.IP, linux.IP.PKTINFO, std.mem.asBytes(&v4)), &info);
+    try std.testing.expect(info.dst.?.eql(netaddr.parseIp("192.0.2.7").?));
+
+    var v6: linux.in6_pktinfo = .{ .addr = netaddr.parseIp("2001:db8::7").?.v6, .ifindex = 3 };
+    info = .{ .packet = &packet };
+    parseControl(testCmsg(&buf, linux.SOL.IPV6, linux.IPV6.PKTINFO, std.mem.asBytes(&v6)), &info);
+    try std.testing.expect(info.dst.?.eql(netaddr.parseIp("2001:db8::7").?));
+
+    // One byte short of the structure: not read.
+    info = .{ .packet = &packet };
+    parseControl(testCmsg(&buf, linux.SOL.IP, linux.IP.PKTINFO, std.mem.asBytes(&v4)[0..11]), &info);
+    try std.testing.expectEqual(@as(?netaddr.Ip, null), info.dst);
+    parseControl(testCmsg(&buf, linux.SOL.IPV6, linux.IPV6.PKTINFO, std.mem.asBytes(&v6)[0..19]), &info);
+    try std.testing.expectEqual(@as(?netaddr.Ip, null), info.dst);
 }
 
 /// One `IP_RECVERR`-shaped control message: cmsghdr + sock_extended_err +
