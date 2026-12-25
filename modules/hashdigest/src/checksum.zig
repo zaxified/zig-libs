@@ -230,7 +230,10 @@ pub fn verifyEntry(io: std.Io, dir: std.Io.Dir, default_algo: Algorithm, entry: 
         error.ShortBuffer => return error.NameTooLong,
     };
     if (!options.allow_unsafe_names and isUnsafeName(name)) return .unsafe_name;
-    const st = dir.statFile(io, name, .{}) catch return .unreadable;
+    const st = dir.statFile(io, name, .{}) catch |e| {
+        if (e == error.Canceled) io.recancel(); // `Status` cannot say it
+        return .unreadable;
+    };
     if (st.kind != .file) return .unreadable;
     var out: [root.max_hex_len]u8 = undefined;
     _ = (root.hashFileInMax(algo, io, dir, name, &out, options.max_file_bytes) catch |e| switch (e) {
@@ -259,6 +262,10 @@ pub const Summary = struct {
 };
 
 /// `sha256sum -c`: verify every entry of `text` against files under `dir`.
+///
+/// A cancel of the calling task stays pending: the entry it stopped and every
+/// later one that reaches the file system count as `unreadable`, and the
+/// caller's next cancelation point returns `error.Canceled`.
 pub fn verifyAll(io: std.Io, dir: std.Io.Dir, default_algo: Algorithm, text: []const u8, options: Options) Summary {
     var s: Summary = .{};
     var it = Iterator.init(text);

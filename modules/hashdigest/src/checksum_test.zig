@@ -4,6 +4,7 @@
 //! `tools/gen_golden.py`) and the SHAKE / BLAKE3 modes.
 const std = @import("std");
 const testing = std.testing;
+const cancel = @import("testkit").cancel;
 const hd = @import("root.zig");
 const ck = hd.checksum;
 
@@ -461,4 +462,38 @@ test "hashFileIn: an output buffer one byte short of the hex length is ShortBuff
     var out: [hd.hex_len]u8 = undefined;
     try testing.expectError(error.ShortBuffer, hd.hashFileIn(.sha256, testing.io, tmp.dir, "f", out[0 .. hd.hex_len - 1]));
     try testing.expectEqual(@as(?u64, 3), try hd.hashFileIn(.sha256, testing.io, tmp.dir, "f", &out));
+}
+
+const HashTwice = struct {
+    fn one(io: std.Io, dir: std.Io.Dir) !void {
+        var out: [hd.max_hex_len]u8 = undefined;
+        try testing.expectEqual(@as(?u64, null), try hd.hashFileInMax(.sha256, io, dir, "a", &out, null));
+    }
+    fn path(io: std.Io, p: []const u8) !void {
+        var out: [hd.hex_len]u8 = undefined;
+        try testing.expectEqual(@as(?u64, null), hd.sha256File(io, p, &out));
+    }
+    fn all(io: std.Io, dir: std.Io.Dir) !void {
+        const line = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  a\n";
+        const s = ck.verifyAll(io, dir, .sha256, line, .{});
+        try testing.expectEqual(@as(usize, 1), s.unreadable);
+    }
+};
+
+test "a cancel that stops the hashing of a file stays pending" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "a" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPathFile(io, "a", &path_buf)];
+
+    const Open = cancel.At("dirOpenFile");
+    const Read = cancel.At("operate");
+    const Stat = cancel.At("dirStatFile");
+    try Open.arrivesAt(0, false, HashTwice.one, .{ Open.io(), tmp.dir });
+    try Read.arrivesAt(0, false, HashTwice.one, .{ Read.io(), tmp.dir });
+    try Open.arrivesAt(0, false, HashTwice.path, .{ Open.io(), path });
+    try Read.arrivesAt(0, false, HashTwice.path, .{ Read.io(), path });
+    try Stat.arrivesAt(0, false, HashTwice.all, .{ Stat.io(), tmp.dir });
 }
