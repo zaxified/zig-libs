@@ -169,6 +169,9 @@ flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRAC
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used
 tickets for this process; servers that share ticket keys need a common `early_data.replay`.
 
+A client may have eight unidirectional streams open at once (`connections.max_streams_uni`, at least 3): HTTP/3
+needs three, and RFC 9114 section 6.2 asks for room beside them for streams of types a server does not know.
+
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 

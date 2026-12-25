@@ -353,6 +353,7 @@ allocator that overwrites what is freed. A handler that never returns keeps its 
 | many connections | `connections.max` 10 000 for each worker; no bound for one address (backlog) | refused |
 | an address it does not have | QUIC: three octets for one until the address is validated | |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
+| unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
 | slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |
 | … from many connections | `handlers.queued` 1024 | H3_REQUEST_REJECTED: may be sent again |
 | octets nobody reads yet | `connections.max_stream_window` 6 MiB, `max_connection_window` 16 MiB, reached step by step | the client waits |
@@ -362,6 +363,11 @@ allocator that overwrites what is freed. A handler that never returns keeps its 
 The pool is the narrow place. A handler holds its thread while its client takes the answer, so whoever serves slow
 clients or event streams wants more threads, a `dispatcher` with fibers, or answers left open (`ResponseWriter.detach`), which
 hold a record of the connection and no thread.
+
+**Eight streams, not three.** RFC 9114 section 6.2 wants at least three and warns against being tight: a client may
+spend some on reserved types (section 6.2.3) or extensions (quinn and quic-go allow 100 by default). Three was the
+default of `quic`'s streams, taken over unexamined; no bound here was computed from it. With eight a client has five
+beside control and QPACK, and the worst a hostile one adds over three is five streams' worth of the row above.
 
 **0-RTT** (RFC 8470). Off unless `early_data` is given with `tls.tickets`. All workers ask one register under one lock, for a
 client may come back to any of them. It lives as long as the process: early data recorded before a restart is taken once
@@ -485,6 +491,8 @@ over TCP, as if it had not been early ("Sent or not").
 
 - `session_test`: requests and answers over both transports, and the error cases of h3spec's HTTP/3 and QPACK
   suites as tests of both sides (table below; `h3spec` itself needs a server over a real connection).
+- `serve_uni_test`: thirty streams of a reserved type one after another, ended or not, with requests before and after;
+  seven that never say their type, what they make the server hold, and the eighth that waits; the option.
 - `session_bound_test`: each bound of the table above, attacked with it and with it off; a slow reader of a 4 MiB
   echo; a close with an answer on the way; GOAWAY; priorities; blocked sections; late limits and early data;
   allocation failure at every step; memory.
