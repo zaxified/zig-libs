@@ -265,6 +265,15 @@ pub const Method = enum {
         };
     }
 
+    /// Whether the same request twice has the effect of one (RFC 9110 §9.2.2,
+    /// RFC 10008 for QUERY). Not known, so false, for `.other`.
+    pub fn isIdempotent(m: Method) bool {
+        return switch (m) {
+            .get, .head, .put, .delete, .options, .trace, .query => true,
+            .post, .patch, .connect, .other => false,
+        };
+    }
+
     /// The method a token names: an exact (case-sensitive) match of a
     /// standard name, `.other` for any other token. The caller checks
     /// that `tok` is a token (`h1.isToken`).

@@ -231,13 +231,33 @@ const Rig = struct {
         return error.TestTimedOut;
     }
 
+    /// Until `n` tasks are there (`Sync.waiting`, `Sync.following`).
+    fn waitFor(r: *Rig, where: enum { waiting, following }, n: u32) !void {
+        for (0..patience_ms) |_| {
+            r.sync.lock();
+            const there = switch (where) {
+                .waiting => r.sync.waiting,
+                .following => r.sync.following,
+            };
+            r.sync.unlock();
+            if (there == n) return;
+            try r.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// The server takes `cap` octets and no more, until a `take`.
+    fn hold(r: *Rig, cap: usize) void {
+        r.to_server.mutex.lockUncancelable(r.io);
+        r.to_server.cap = cap;
+        r.to_server.mutex.unlock(r.io);
+        r.to_server.full.store(false, .release);
+    }
+
     /// One stream whose DATA is stuck in the pipe, as if the server read nothing.
     fn stick(r: *Rig, up: *Job) !void {
         try r.take();
-        r.to_server.mutex.lockUncancelable(r.io);
-        r.to_server.cap = 4096;
-        r.to_server.mutex.unlock(r.io);
-        r.to_server.full.store(false, .release);
+        r.hold(4096);
         try up.begin(r);
         try r.to_server.waitFull();
     }
@@ -575,7 +595,8 @@ test "turns: a request told as never sent does not go out after all" {
 }
 
 /// Takes one octet of a stream in each turn of sending, so that there is credit
-/// to send for as long as there are octets.
+/// to send for as long as there are octets; more once the sender has done enough,
+/// as a reader does that goes on.
 const Trickle = struct {
     r: *Rig,
     id: u31,
@@ -588,7 +609,7 @@ const Trickle = struct {
         defer sy.unlock();
         var last: u64 = sy.taken - 1;
         while (!t.until.load(.acquire)) {
-            if (sy.taken == last) {
+            if (sy.taken == last and !sy.relief) {
                 sy.unlock();
                 defer sy.lock();
                 t.r.io.sleep(.fromMicroseconds(200), .awake) catch return;
@@ -640,10 +661,114 @@ test "turns: a sender does not send the credit of others for ever" {
     try testing.expectEqual(null, t.err);
     r.sync.lock();
     defer r.sync.unlock();
-    // 100 octets were its own turn; it took two for others.
-    try testing.expect(r.s.unreadLen(talks) > 180);
+    // 100 octets were its own turn; it took two for others, and then those whose
+    // end no reader was waiting for (`flushMore`).
+    try testing.expect(r.s.unreadLen(talks) > 50);
     try testing.expectEqual(0, r.s.wire.items.len);
     try testing.expectEqual(0, r.s.credit);
+}
+
+test "turns: who reads goes on reading while a write stands still, also when the sender has done enough" {
+    // The server is busy writing, and takes nothing before that is read.
+    var r: Rig = undefined;
+    try r.start(true, false);
+    defer r.stop();
+    const talks = try r.open(null);
+    var up: Job = .{ .id = try r.open(null) };
+    defer up.deinit();
+    try r.stick(&up);
+    r.sync.lock();
+    r.sync.relief = true; // as in a later turn of a sender
+    r.sync.unlock();
+    var body: Job = .{ .id = talks, .does = .body };
+    defer body.deinit();
+    try body.begin(&r);
+    try r.server.sendHeaders(&r.wire, talks, &ok, false);
+    for (0..5) |i| {
+        try r.server.sendPing(&r.wire, @splat('p')); // an answer is staged
+        try r.server.sendData(&r.wire, talks, "yy", i == 4);
+        try r.tell();
+        try r.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try body.wait();
+    try testing.expectEqual(null, body.err);
+    try testing.expect(!up.done.load(.acquire));
+    try r.takeUntil(&up.done);
+    try testing.expectEqual(null, up.err);
+    try r.take();
+    try r.expectNoViolation();
+}
+
+test "turns: a call that was canceled leaves the sending to one that was not" {
+    // No clock over the writes: only a cancelation would end one, and that of
+    // the first call is used up.
+    for ([_]bool{ false, true }) |sends| {
+        var r: Rig = undefined;
+        try r.start(false, false);
+        defer r.stop();
+        var reads: Job = .{ .id = try r.open(null), .does = .head };
+        defer reads.deinit();
+        var goes: Job = .{ .id = try r.open(null), .does = if (sends) .send else .head, .len = 10 };
+        defer goes.deinit();
+        var stays: Job = .{ .id = try r.open(null), .does = .head };
+        defer stays.deinit();
+        try r.take();
+        r.hold(0);
+        try reads.begin(&r);
+        try r.waitReading();
+        try stays.begin(&r);
+        try r.waitFor(.following, 1);
+        r.sync.lock();
+        r.sync.sending = sends; // another task's turn
+        r.sync.unlock();
+        try goes.begin(&r);
+        try (if (sends) r.waitFor(.waiting, 1) else r.waitFor(.following, 2));
+        {
+            r.sync.lock();
+            defer r.sync.unlock();
+            try goes.cancel();
+            try r.io.sleep(.fromMilliseconds(30), .awake); // it left its wait, for the lock
+            try r.s.conn.sendPing(&r.s.wire, @splat(0));
+            r.sync.sending = false;
+        }
+        try goes.wait();
+        try testing.expectEqual(@as(?Error, error.Canceled), goes.err);
+        try r.to_server.waitFull(); // the other one writes
+        try testing.expect(!stays.done.load(.acquire));
+        for ([_]*Job{ &reads, &stays }) |j| try r.server.sendHeaders(&r.wire, j.id, &ok, true);
+        r.hold(1 << 20);
+        try r.tell();
+        for ([_]*Job{ &reads, &stays }) |j| {
+            try j.wait();
+            try testing.expectEqual(null, j.err);
+        }
+        try r.take();
+        try testing.expectEqual(sends, r.wasReset(goes.id));
+        try testing.expectEqual(@as(usize, if (sends) 10 else 0), try r.received(goes.id));
+        try r.expectNoViolation();
+    }
+}
+
+test "turns: a head that waits for its turn does not wait for a server that will not look at it" {
+    var r: Rig = undefined;
+    try r.start(true, true);
+    defer r.stop();
+    try r.read();
+    var up: Job = .{ .id = try r.open(null) };
+    defer up.deinit();
+    try r.stick(&up);
+    var opens: Job = .{ .id = 0, .does = .open, .written = true };
+    defer opens.deinit();
+    try opens.begin(&r);
+    try r.waitFor(.waiting, 1);
+    try r.server.sendGoaway(&r.wire, .no_error, "");
+    try r.tell();
+    try opens.wait();
+    try testing.expectEqual(@as(?Error, error.StreamRefused), opens.err);
+    try testing.expect(!opens.written);
+    try testing.expect(!up.done.load(.acquire));
+    try r.takeUntil(&up.done);
+    try testing.expectEqual(null, up.err);
 }
 
 fn awaitThen(f: *std.Io.Future(void), io: std.Io, gone: *std.atomic.Value(bool)) void {
@@ -802,21 +927,17 @@ test "turns: DATA of a call that gives up is counted once against the windows, a
         try r.read();
         var up: Job = .{ .id = try r.open(null) };
         defer up.deinit();
-        const given_up = try r.open(if (canceled) null else 30);
+        const given_up = try r.open(null);
         try r.stick(&up);
         var gives_up: Job = .{ .id = given_up, .len = 40_000 };
         defer gives_up.deinit();
         try gives_up.begin(&r);
-        if (canceled) {
-            // Its first piece is staged beside the other call's.
-            for (0..patience_ms) |_| {
-                r.sync.lock();
-                const waits = r.sync.waiting;
-                r.sync.unlock();
-                if (waits != 0) break;
-                try r.io.sleep(.fromMilliseconds(1), .awake);
-            }
-            try gives_up.cancel();
+        // Its first piece is staged beside the other call's, and only then it ends.
+        try r.waitFor(.waiting, 1);
+        if (canceled) try gives_up.cancel() else {
+            r.sync.lock();
+            defer r.sync.unlock();
+            r.s.setDeadline(given_up, r.in(0));
         }
         try gives_up.wait();
         try testing.expectEqual(@as(?Error, if (canceled) error.Canceled else error.Timeout), gives_up.err);
@@ -987,6 +1108,15 @@ pub const Deaf = struct {
                 if (end) try conn.sendHeaders(&wire, id, &ok, true);
             }
         }
+    }
+
+    /// Until the first connection has brought a request.
+    pub fn waitFirst(d: *Deaf) !void {
+        for (0..patience_ms) |_| {
+            if (d.first.load(.acquire) != 0) return;
+            try d.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
     }
 
     /// Until `n` requests have come over later connections.
@@ -1329,4 +1459,336 @@ test "turns: whoever leaves looks whether something is left to send" {
     }
     try testing.expectEqual(2 * answered, r.pongs);
     try r.expectNoViolation();
+}
+
+/// A connection of an `h2_upstream.Pool` whose server takes `limit` octets.
+const Link = struct {
+    io: std.Io,
+    in: Pipe,
+    in_buf: [4096]u8 = undefined,
+    out: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    mutex: std.Io.Mutex = .init,
+    got: std.ArrayList(u8) = .empty,
+    limit: usize = std.math.maxInt(usize),
+    /// Octets of the write that waits, its end not counted in `got`.
+    pending: usize = 0,
+    /// Writes fail.
+    broken: bool = false,
+    /// What becomes of it when it is dialed: writes fail, or it takes this many
+    /// octets more.
+    then: union(enum) { nothing, broken, takes: usize } = .nothing,
+    canceled: bool = false,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+        const l: *Link = @alignCast(@fieldParentPtr("out", w));
+        const d = data[0];
+        while (d.len != 0) {
+            {
+                l.mutex.lockUncancelable(l.io);
+                defer l.mutex.unlock(l.io);
+                if (l.broken) return error.WriteFailed;
+                const n = @min(d.len, l.limit - l.got.items.len);
+                l.pending = d.len - n;
+                if (n != 0) {
+                    l.got.appendSlice(gpa, d[0..n]) catch return error.WriteFailed;
+                    return n;
+                }
+            }
+            l.io.sleep(.fromMilliseconds(1), .awake) catch {
+                l.canceled = true;
+                return error.WriteFailed;
+            };
+        }
+        return 0;
+    }
+
+    fn ended(ctx: *anyopaque) void {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        l.in.end(.closed);
+    }
+
+    fn wasCanceled(ctx: *anyopaque) bool {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        return l.canceled;
+    }
+
+    /// Take `n` octets more than there are and than wait, and no more.
+    fn allow(l: *Link, n: usize) void {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        l.limit = l.got.items.len + l.pending + n;
+    }
+
+    /// Until a write waits, with all taken that may be.
+    fn waitHeld(l: *Link) !void {
+        for (0..patience_ms) |_| {
+            l.mutex.lockUncancelable(l.io);
+            const held = l.got.items.len == l.limit and l.pending != 0;
+            l.mutex.unlock(l.io);
+            if (held) return;
+            try l.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// Requests for "/order" that this server has whole.
+    fn orders(l: *Link) !usize {
+        return (try l.seen()).orders;
+    }
+
+    fn seen(l: *Link) !struct { orders: usize = 0, resets: usize = 0 } {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        var c: h2.Connection = .init(gpa, .server, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+        defer c.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer events.deinit(gpa);
+        defer for (events.items) |*ev| ev.deinit(gpa);
+        try c.sendPreface(&wire);
+        try c.sendWindowUpdate(&wire, 0, 1 << 30);
+        try c.recv(l.got.items, &wire, &events);
+        var orders_n: usize = 0;
+        var resets: usize = 0;
+        for (events.items) |ev| switch (ev) {
+            .headers => |h| for (h.headers.fields) |f| {
+                if (std.mem.eql(u8, f.value, "/order") and h.end_stream) orders_n += 1;
+            },
+            .stream_reset => resets += 1,
+            else => {},
+        };
+        return .{ .orders = orders_n, .resets = resets };
+    }
+};
+
+/// A pool, and the connections it dials. In place.
+const Links = struct {
+    links: [2]Link,
+    dialed: usize = 0,
+    client: Client,
+    pool: h2_upstream.Pool,
+
+    const Client = @import("Client.zig");
+    const backend: h2_upstream.Backend = .{ .host = "x", .port = 1 };
+
+    fn start(all: *Links, io: std.Io) !void {
+        all.dialed = 0;
+        for (&all.links) |*l| {
+            l.* = .{ .io = io, .in = undefined };
+            l.in = .init(io, 1 << 20, &l.in_buf);
+            var c: h2.Connection = .init(gpa, .server, .{ .settings = .{ .initial_window_size = 1 << 30 } });
+            defer c.deinit();
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            try c.sendPreface(&wire);
+            try c.sendWindowUpdate(&wire, 0, 1 << 30);
+            try l.in.writer.writeAll(wire.items);
+        }
+        all.client = .init(io, gpa, .{});
+        all.pool = .init(gpa, .{ .client = &all.client, .dialer = .{ .ctx = all, .dialFn = dial } });
+    }
+
+    fn stop(all: *Links) void {
+        for (&all.links) |*l| l.limit = std.math.maxInt(usize);
+        all.pool.deinit();
+        all.client.deinit();
+        for (&all.links) |*l| {
+            l.in.deinit();
+            l.got.deinit(gpa);
+        }
+    }
+
+    fn dial(ctx: ?*anyopaque, _: h2_upstream.Backend) Client.Error!*Client.H2Session {
+        const all: *Links = @ptrCast(@alignCast(ctx.?));
+        const l = &all.links[all.dialed];
+        all.dialed += 1;
+        const hs = try Client.connectH2Over(gpa, &l.in.reader, &l.out, "t", .{});
+        hs.end_transport = .{ .ctx = l, .func = Link.ended };
+        hs.write_canceled = .{ .ctx = l, .func = Link.wasCanceled };
+        while (hs.session.conn.conn_send_window < 1 << 30) hs.session.poll() catch return error.ConnectionClosed;
+        switch (l.then) {
+            .nothing => {},
+            .broken => l.broken = true,
+            .takes => |n| l.allow(n),
+        }
+        return hs;
+    }
+
+    /// Until one task waits for its turn on the first connection. Octets of what
+    /// is staged.
+    fn waitStaged(all: *Links) !usize {
+        const shared = all.pool.entries.items[0].current.?;
+        for (0..patience_ms) |_| {
+            shared.sync.lock();
+            const n = if (shared.sync.waiting == 1) shared.hs.session.wire.items.len else 0;
+            shared.sync.unlock();
+            if (n != 0) return n;
+            try all.client.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    fn order(all: *Links, method: http.Method, body: ?[]const u8) h2_upstream.Error!void {
+        const call = try all.pool.begin(backend, .{ .method = method, .path = "/order", .authority = "t", .body = body });
+        all.pool.finish(call);
+    }
+};
+
+test "turns: h2_upstream.Pool does not make a request again that the server may have, unless its method allows it" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const much = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(much);
+    @memset(much, 'm');
+    for ([_]http.Method{ .post, .get }) |method| {
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[0];
+        const upload = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/up", .authority = "t" });
+        defer all.pool.finish(upload);
+        l.allow(10_000);
+        var up = try io.concurrent(h2_upstream.Pool.sendBody, .{ &all.pool, &upload, much, true });
+        defer up.cancel(io) catch {};
+        try l.waitHeld();
+        var order = try io.concurrent(Links.order, .{ &all, method, null });
+        defer order.cancel(io) catch {};
+        // The upload's first piece goes out, the order behind it, and 100 octets
+        // of the upload's next piece, in one turn with the order.
+        l.allow(try all.waitStaged() + 100);
+        try l.waitHeld();
+        try testing.expectError(error.WriteFailed, up.cancel(io));
+        const got = order.await(io);
+        try testing.expectEqual(1, try l.orders());
+        if (method == .post) {
+            try testing.expectError(error.RequestLost, got);
+            try testing.expectEqual(1, all.dialed);
+        } else {
+            try got;
+            try testing.expectEqual(1, try all.links[1].orders());
+        }
+    }
+}
+
+test "turns: h2_upstream.Pool hears of its caller's cancelation in the second attempt and over a dialer's stream" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ false, true }) |second| {
+        var all: Links = undefined;
+        try all.start(io);
+        defer all.stop();
+        const l = &all.links[@intFromBool(second)];
+        if (second) all.links[0].then = .broken;
+        l.then = .{ .takes = 3 };
+        var order = try io.concurrent(Links.order, .{ &all, .get, null });
+        defer order.cancel(io) catch {};
+        try l.waitHeld();
+        try testing.expectError(error.Canceled, order.cancel(io));
+        try testing.expectEqual(@as(usize, if (second) 2 else 1), all.dialed);
+    }
+}
+
+test "turns: a request with a body waits once for its turn" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    const l = &all.links[0];
+    const upload = try all.pool.beginStream(Links.backend, .{ .method = .post, .path = "/up", .authority = "t" });
+    defer all.pool.finish(upload);
+    l.allow(10_000);
+    const piece: [40_000]u8 = @splat('m');
+    var up = try io.concurrent(h2_upstream.Pool.sendBody, .{ &all.pool, &upload, &piece, true });
+    defer up.cancel(io) catch {};
+    try l.waitHeld();
+    const sync = &all.pool.entries.items[0].current.?.sync;
+    const turn = sync.taken;
+    var call: h2_upstream.Error!h2_upstream.Call = undefined;
+    var order = try io.concurrent(struct {
+        fn run(p: *h2_upstream.Pool, out: *h2_upstream.Error!h2_upstream.Call) void {
+            out.* = p.begin(Links.backend, .{ .method = .post, .path = "/order", .authority = "t", .body = "body" });
+        }
+    }.run, .{ &all.pool, &call });
+    _ = all.waitStaged() catch {};
+    l.allow(1 << 20);
+    order.await(io);
+    try up.await(io);
+    sync.lock();
+    const turns = sync.taken - turn;
+    sync.unlock();
+    all.pool.finish(try call);
+    try testing.expectEqual(1, turns); // the head and the body
+}
+
+test "turns: h2_upstream.Pool.complete resets the stream of a call that was canceled" {
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var all: Links = undefined;
+    try all.start(io);
+    defer all.stop();
+    const Whole = struct {
+        fn run(p: *h2_upstream.Pool) h2_upstream.Error!void {
+            var res = try p.roundtrip(Links.backend, .{ .method = .get, .path = "/order", .authority = "t" });
+            res.deinit(gpa);
+        }
+    };
+    var reads = try io.concurrent(Whole.run, .{&all.pool});
+    defer reads.cancel(io) catch {};
+    while (try all.links[0].orders() != 1) try io.sleep(.fromMilliseconds(1), .awake);
+    var follows = try io.concurrent(Whole.run, .{&all.pool});
+    defer follows.cancel(io) catch {};
+    const sync = &all.pool.entries.items[0].current.?.sync;
+    for (0..patience_ms) |_| {
+        sync.lock();
+        const there = sync.following;
+        sync.unlock();
+        if (there == 1) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectError(error.Canceled, follows.cancel(io));
+    try testing.expectEqual(1, (try all.links[0].seen()).resets);
+}
+
+test "turns: a cancelation is still there after a reader waited to send its credit" {
+    var r: Rig = undefined;
+    try r.start(true, true);
+    defer r.stop();
+    const talks = try r.open(null);
+    try r.take();
+    try r.server.sendHeaders(&r.wire, talks, &ok, false);
+    try r.server.sendData(&r.wire, talks, "yy", false);
+    try r.tell();
+    r.sync.lock();
+    while (r.s.unreadLen(talks) == 0) try r.s.poll();
+    // Another task's turn, and it has done enough.
+    r.sync.sending = true;
+    r.sync.relief = true;
+    r.sync.unlock();
+    defer {
+        r.sync.lock();
+        r.sync.sending = false;
+        r.sync.relief = false;
+        r.sync.unlock();
+    }
+    const Reads = struct {
+        fn run(rig: *Rig, id: u31) !usize {
+            rig.io.sleep(.fromMilliseconds(far_ms), .awake) catch rig.io.recancel();
+            var one: [1]u8 = undefined;
+            {
+                rig.sync.lock();
+                defer rig.sync.unlock();
+                if (try rig.s.readBody(id, &one) != 1) return error.TestUnexpectedResult;
+            }
+            rig.io.checkCancel() catch return 1;
+            return 0;
+        }
+    };
+    var reads = try r.io.concurrent(Reads.run, .{ &r, talks });
+    try testing.expectEqual(1, try reads.cancel(r.io));
 }
