@@ -226,7 +226,7 @@ pub const Session = struct {
             var rest = bytes;
             while (rest.len != 0) {
                 const n = @min(rest.len, batch_max);
-                s.conn.append(&.{rest[0..n]}, 1) catch return error.WriteFailed;
+                s.conn.append(&.{rest[0..n]}, 1) catch return s.stopWriting();
                 rest = rest[n..];
                 try s.sendQueue(.when_long);
             }
@@ -237,8 +237,16 @@ pub const Session = struct {
     fn push(s: *Session) Writer.Error!void {
         if (s.raw == null) return s.conn.flush() catch return error.WriteFailed;
         try s.beginWriting();
-        s.conn.flush() catch return error.WriteFailed;
+        s.conn.flush() catch return s.stopWriting();
         try s.sendQueue(.all);
+    }
+
+    /// The connection could not take the data. The writing task is done for, and
+    /// says so, or what the reading task has to say later would wait in `queue`
+    /// for nobody. What is sealed goes first: a record behind a gap is no record.
+    fn stopWriting(s: *Session) Writer.Error {
+        s.sendQueue(.all) catch {};
+        return error.WriteFailed;
     }
 
     fn beginWriting(s: *Session) Writer.Error!void {

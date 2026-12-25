@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix (server, HTTP/2 with `Options.tls` and an `h2_dispatcher`):** after a TLS flush that found no memory an alert or a KeyUpdate answer of the reading task was queued and not sent. New since the last release.
 - **2026-12-25** — **BUG FIX (data loss, `ProxyHandler`): the body of a request streamed over HTTP/2 without a `content-length` reaches the backend**, since release 2026-08-14 (over HTTP/3 since there is one). Behind `h2_stream_request` the proxy took such a request, legal there and usual for gRPC and streamed uploads, for one without a body: the backend had an empty POST, the client a 200. It goes on chunked, or as DATA. A GET, HEAD, OPTIONS, TRACE or DELETE that leaves open whether a body follows is forwarded once that is known.
 - **2026-12-25** — **ADDED: `h1.RequestHead.bodyLength()`** (`.none`, `.known`, `.unknown`) and the field behind it, `undeclared_body`: what a request says of its body, over every version. `chunked or content_length` cannot tell a body of unknown length from none over HTTP/2 and HTTP/3.
 - **2026-12-25** — **Fix (server, HTTP/2 with an `h2_dispatcher`):** credit or a reset that a handler staged while the connection's own task sent its last batch went out only when the peer said something again; a peer that waited for that credit stood still. New since the last release.
