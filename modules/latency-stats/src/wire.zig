@@ -29,7 +29,8 @@ const flate = std.compress.flate;
 const Io = std.Io;
 const root = @import("root.zig");
 const Histogram = root.Histogram;
-const PackedHistogram = root.PackedHistogram;
+const @"packed" = @import("packed.zig");
+const PackedHistogram = @"packed".PackedHistogram;
 
 pub const plain_cookie: u32 = 0x1c849303;
 pub const compressed_cookie: u32 = 0x1c849304;
@@ -317,7 +318,7 @@ fn build(comptime H: type, gpa: std.mem.Allocator, hd: Header, body: []const u8,
             if (H == PackedHistogram) {
                 if (c != 0) {
                     if (h.populated() >= opts.max_counts) return error.TooLarge;
-                    if (!try h.appendDecoded(idx, c)) return error.BadFormat;
+                    if (!try @"packed".appendDecoded(&h, idx, c)) return error.BadFormat;
                 }
             } else {
                 h.counts[idx] = c;

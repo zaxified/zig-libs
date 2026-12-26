@@ -12,7 +12,7 @@
 
 **Performance:** ref 0.08–1.03× HdrHistogram_c 0.12.1 (`zig build bench-latency-stats -Djcc-safe`, BENCH_ROUNDS=2 on shielded cores, wall time, ReleaseFast, both sides built for the same Skylake-class CPU; 100000 fixed-seed values, 3 sigfigs: `record` 0.82×, `record_corrected` 1.03× (the worst), `percentiles` 0.33×, `merge` 0.14×, `merge_empty` 0.08×, `mean_stddev` 0.34×; packed: `packed_fill` 1.01×, `packed_record` 0.93×, `packed_few` (1000 histograms of ten values) 0.56×, `packed_percentiles` 0.20×; spreads up to 5 %) · fastest 0.20–1.03× (per row the quickest of C, Rust `hdrhistogram` 7.6.0 for the dense rows, Go `hdrhistogram-go` v1.4.0 for `percentiles` and the packed ones: `packed_record` 1.02× Go, `merge` 0.97× and `merge_empty` 0.97× Rust, `mean_stddev` 0.38× Rust, the rest C; the Welford `Accumulator` has no serious foreign library and is not benchmarked; the driver installs fastmem's memset) (measured 2026-12-26)
 
-**Evidence:** model-fuzz — histogram on LCG-generated distribution compared to sorted-array oracle within error bound; interop — `wire` V2 compressed histograms decode exactly in HdrHistogram_c 0.12.1 and hdrhistogram-go v1.4.0 and theirs decode exactly here (`zig build bench-latency-stats` runs the gate before timing); `recordCorrectedCount` equals the one-by-one definition (parity test with a non-power-of-two `lowest` and a total that runs out mid-run, and a fuzz harness); the module's tests also pass on big-endian MIPS32 soft-float and ARM32 under qemu-user (51 of 51, the driver test skipped)
+**Evidence:** model-fuzz — histogram on LCG-generated distribution compared to sorted-array oracle within error bound; interop — `wire` V2 compressed histograms decode exactly in HdrHistogram_c 0.12.1 and hdrhistogram-go v1.4.0 and theirs decode exactly here (`zig build bench-latency-stats` runs the gate before timing); `recordCorrectedCount` equals the one-by-one definition (parity test with a non-power-of-two `lowest` and a total that runs out mid-run, and a fuzz harness); the module's tests also pass on big-endian MIPS32 soft-float and ARM32 under qemu-user (51 of 51, the driver test skipped; before `PackedHistogram`)
 **Model:** src/root.zig:sortedPercentile
 
 **Known defects:** none recorded
@@ -132,7 +132,8 @@ skewed toward low values). `valueAtPercentile` and `rankAtPercentile` are total:
 0-100, NaN counts as 0, and a total near 2^64 does not trap. `wire.decode` (and `decodePacked`, the same code) is the one parser of
 untrusted bytes: every header field and length is checked against the configuration it describes
 before anything is allocated, and a forged `highest` or `payload_len` is `error.TooLarge` /
-`error.BadFormat`, never a large allocation or a panic.
+`error.BadFormat`, never a panic. Compressed input can make it hold its inflated payload, at most 1032
+times the stream and 9 bytes for each slot described (18 for each of `max_counts`, packed).
 
 ## What is deliberately not done
 

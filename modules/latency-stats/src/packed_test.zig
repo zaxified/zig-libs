@@ -8,6 +8,7 @@ const root = @import("root.zig");
 const Histogram = root.Histogram;
 const PackedHistogram = root.PackedHistogram;
 const wire = root.wire;
+const rank = @import("rank.zig");
 const maxU = std.math.maxInt(u64);
 
 const pcts = [_]f64{ -1, 0, 0.001, 1, 25, 49.9, 50, 50.1, 75, 90, 99, 99.9, 99.9999, 100, 200, std.math.nan(f64) };
@@ -254,6 +255,43 @@ test "packed: the wire bytes are the dense encoder's, and decode to the same" {
     try testing.expectError(error.CountTooLarge, wire.encodePacked(&s.p, &out.writer));
 }
 
+test "packed: the decoder refuses a total past u64 and a payload past its bound" {
+    const gpa = testing.allocator;
+    var s = try Pair.init(configs[1]);
+    defer s.deinit();
+    try s.put(1, 1);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try wire.encodePacked(&s.p, &out.writer);
+    const header = out.written()[0..40].*;
+    const most = [_]u8{ 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; // maxInt(i64)
+    const cases = [_]struct { body: []const u8, max: usize, want: wire.DecodeError }{
+        .{ .body = &(most ++ most ++ [_]u8{4}), .max = 100, .want = error.BadFormat },
+        // Counts of zero: no slot of them is populated, but there are 28.
+        .{ .body = &@as([28]u8, @splat(0)), .max = 1, .want = error.TooLarge },
+    };
+    for (cases) |c| {
+        var buf: [80]u8 = undefined;
+        buf[0..40].* = header;
+        std.mem.writeInt(u32, buf[4..8], @intCast(c.body.len), .big);
+        @memcpy(buf[40..][0..c.body.len], c.body);
+        try testing.expectError(c.want, wire.decodePacked(gpa, buf[0 .. 40 + c.body.len], .{ .max_counts = c.max }));
+    }
+    // One less of each is taken.
+    var buf: [80]u8 = undefined;
+    buf[0..40].* = header;
+    std.mem.writeInt(u32, buf[4..8], 19, .big);
+    buf[40..59].* = most ++ most ++ [_]u8{2};
+    var p = try wire.decodePacked(gpa, buf[0..59], .{});
+    defer p.deinit();
+    try testing.expectEqual(maxU, p.totalCount());
+    std.mem.writeInt(u32, buf[4..8], 27, .big);
+    @memset(buf[40..67], 0);
+    var none = try wire.decodePacked(gpa, buf[0..67], .{ .max_counts = 1 });
+    defer none.deinit();
+    try testing.expectEqual(@as(u64, 0), none.totalCount());
+}
+
 fn failing(gpa: std.mem.Allocator, h: *Histogram, other: *const PackedHistogram, bytes: []const u8) !void {
     h.reset();
     var p = try PackedHistogram.init(gpa, configs[1]);
@@ -304,11 +342,13 @@ test "packed: memory follows the populated slots" {
     try testing.expectEqual(@as(usize, 10), s.p.populated());
     // HdrHistogram_c 0.12 holds these ten slots in 144 bytes, the dense form in 188 KB.
     if (@sizeOf(usize) == 8) try testing.expect(s.p.memorySize() <= 144);
-    // Every slot of a small range: the storage does not outgrow it.
-    var full = try Pair.init(configs[4]);
+    // Every slot in use: the storage has room for those there are, no more.
+    var full = try Pair.init(.{ .highest = 250, .sigfigs = 1 });
     defer full.deinit();
-    for (0..12) |v| try full.put(v, 1);
+    for (0..251) |v| try full.put(v, 1);
     try expectSame(&full.p, &full.h);
+    try testing.expect(full.p.populated() > 60);
+    try testing.expect(full.p.cap <= full.p.slots);
     try testing.expectError(error.InvalidConfig, PackedHistogram.init(testing.allocator, .{ .highest = 1 }));
 }
 
@@ -332,15 +372,15 @@ test "positionAtRank: every rank, by the definition, from both ends" {
                     pos += 1;
                     sum += buf[pos];
                 }
-                try testing.expectEqual(pos, root.positionAtRank(C, buf[0..n], target, total));
+                try testing.expectEqual(pos, rank.positionAtRank(C, buf[0..n], target, total));
             }
         }
         // A block of largest counts does not overflow its sum.
         const full: [64]C = @splat(std.math.maxInt(C) / 64);
         const each: u64 = full[0];
-        try testing.expectEqual(@as(usize, 63), root.positionAtRank(C, &full, 64 * each, 64 * each));
+        try testing.expectEqual(@as(usize, 63), rank.positionAtRank(C, &full, 64 * each, 64 * each));
     }
     const bytes: [64]u8 = @splat(255);
-    try testing.expectEqual(@as(usize, 40), root.positionAtRank(u8, &bytes, 40 * 255 + 1, 64 * 255));
-    try testing.expectEqual(@as(usize, 20), root.positionAtRank(u8, &bytes, 21 * 255, 64 * 255));
+    try testing.expectEqual(@as(usize, 40), rank.positionAtRank(u8, &bytes, 40 * 255 + 1, 64 * 255));
+    try testing.expectEqual(@as(usize, 20), rank.positionAtRank(u8, &bytes, 21 * 255, 64 * 255));
 }

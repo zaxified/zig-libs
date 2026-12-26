@@ -16,6 +16,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const iter = @import("iter.zig");
+const rank = @import("rank.zig");
 const Histogram = root.Histogram;
 const maxU = std.math.maxInt(u64);
 
@@ -373,19 +374,6 @@ pub const PackedHistogram = struct {
         self.setCount(self.len - 1, count);
     }
 
-    /// For the decoder: `append` that finds its room, total and extremes
-    /// (slot bounds) included. False: the total would pass `maxInt(u64)`.
-    pub fn appendDecoded(self: *PackedHistogram, slot: usize, count: u64) error{OutOfMemory}!bool {
-        const total = std.math.add(u64, self.total_count, count) catch return false;
-        try self.reserve(@as(usize, self.len) + 1, .of(count));
-        self.append(@intCast(slot), count);
-        self.total_count = total;
-        const s = self.shape();
-        if (self.len == 1) self.min_value = @max(s.slotLowest(slot), self.lowest);
-        self.max_value = @min(s.slotHighest(slot), self.highest);
-        return true;
-    }
-
     // ── queries ──
 
     /// Bytes this histogram holds: the struct and its storage.
@@ -445,7 +433,7 @@ pub const PackedHistogram = struct {
         if (self.total_count == 0) return 0;
         const s = self.shape();
         const at = switch (self.width) {
-            inline else => |w| root.positionAtRank(w.Int(), self.countsAs(w), s.rankAtPercentile(p), self.total_count),
+            inline else => |w| rank.positionAtRank(w.Int(), self.countsAs(w), s.rankAtPercentile(p), self.total_count),
         };
         const slot = self.indices()[at];
         return if (p > 0) s.slotHighest(slot) else s.slotLowest(slot);
@@ -527,3 +515,17 @@ pub const PackedHistogram = struct {
         }
     };
 };
+
+/// For the decoder: `append` that finds its room, total and extremes
+/// (slot bounds) included. `slot` is past every one there and exists, `count`
+/// is not 0; so not a method, where a caller could break that. False: the total would pass `maxInt(u64)`.
+pub fn appendDecoded(self: *PackedHistogram, slot: usize, count: u64) error{OutOfMemory}!bool {
+    const total = std.math.add(u64, self.total_count, count) catch return false;
+    try self.reserve(@as(usize, self.len) + 1, .of(count));
+    self.append(@intCast(slot), count);
+    self.total_count = total;
+    const s = self.shape();
+    if (self.len == 1) self.min_value = @max(s.slotLowest(slot), self.lowest);
+    self.max_value = @min(s.slotHighest(slot), self.highest);
+    return true;
+}
