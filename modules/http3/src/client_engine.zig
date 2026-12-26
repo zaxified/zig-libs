@@ -168,6 +168,7 @@ pub const Engine = struct {
         s.stream_data_bidi_local = @min(s.stream_data_bidi_local, n.max_stream_window);
         s.max_data_window = n.max_connection_window;
         s.max_data = @min(s.max_data, n.max_connection_window);
+        if (o.datagrams != null) e.config.datagrams.max_frame_size = std.math.maxInt(u16);
 
         for (e.apps, 0..) |*a, i| {
             a.* = .{ .driver = .{ .engine = e, .index = @intCast(i) }, .pool = undefined };

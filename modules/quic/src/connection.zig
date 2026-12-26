@@ -329,7 +329,9 @@ pub const Stats = struct {
 };
 
 /// What an operator watches of one connection, as `Connection.info` gives it: a copy, of the path
-/// in use. After the connection moved to another path, everything but `stats` begins anew.
+/// in use. After the connection moved to another host, everything but `stats` begins anew; when only the
+/// peer's port changed, round trip and window stay (RFC 9000 section 9.4), and after a move that failed
+/// the figures of the path before are back.
 pub const Info = struct {
     /// Null until the first sample of this path: nothing was measured yet.
     rtt: ?Rtt,

@@ -217,10 +217,33 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 }
 ```
 
+A push that said `error.WouldBlock` is answered by `.room` once there is room for as much again, so nothing has to be
+tried blindly.
+
 **WebSockets** (RFC 9220) are off. With `.http = .{ .websocket = true, … }` the handler of HTTP/1.1 takes them here too
 (`websocket.accept` of the module `websocket`, whose README has one program for all three protocols), and
 `websocket.connect` opens one through an `http.Client` with this module's client in it. Each holds one of the threads
 above, of which a connection may have 8.
+
+**Other protocols of extended CONNECT** (RFC 9220) are named: `.http = .{ .connect_protocols = &.{"chat"}, … }`. The
+handler finds the name in `req.connect_protocol`, accepts with `try rw.upgrade("chat")` and has both directions of the
+stream from `req.upgraded(rw).?`; a protocol that is not named gets 501. A client asks by
+`.upgrade = .{ .protocol = "chat" }` of `http.Client`.
+
+**HTTP datagrams** (RFC 9297) of such a request are asked for on each side: `.http = .{ .datagrams = .{}, … }` in the
+server's options, `.datagrams = .{}` in the client's. A handler takes them with `server.datagrams(req)`, the caller of the
+client with `client.datagrams(&response)`; both give null when this side did not ask or the request has none:
+
+```zig
+const d = server.datagrams(req) orelse return; // after `rw.upgrade`
+var buf: [1500]u8 = undefined;
+while (try d.receive(&buf)) |payload| try d.send(payload);
+```
+
+A datagram is in one packet or not sent (`maxSize`), may be lost, and is dropped, oldest first, when the reader is slow;
+`send` says `Unsupported` when the peer takes none. Where there are none, the same payloads go over the request's stream
+in capsules (`http3.capsule.writeDatagram`, `nextDatagram`), which both ends have to agree on; `capsule-protocol: ?1`
+is the header that says so. WebSockets have no datagrams.
 
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
@@ -241,7 +264,8 @@ threads, who frees what, and what one client can take from the others.
 
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
-`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `kernel_drops` (lost to a socket buffer that was too small).
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
+(lost to a socket buffer that was too small).
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
@@ -345,7 +369,7 @@ a session. The rules a transport follows are at the head of [`src/transport.zig`
 
 ## Not provided
 
-Server push, HTTP datagrams (and what needs them: WebTransport, CONNECT-UDP), several addresses for one `Server` (use
+Server push, WebTransport and CONNECT-UDP (the datagrams and capsules they are built on are there), several addresses for one `Server` (use
 several, which may share a dispatcher): see the backlog in [`SPEC.md`](SPEC.md).
 
 ## Verification

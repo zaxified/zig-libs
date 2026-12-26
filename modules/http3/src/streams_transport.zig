@@ -47,6 +47,14 @@ pub const StreamsTransport = struct {
     rejected: bool = false,
     close_code: ?u62 = null,
 
+    /// Datagrams are what a test says: nothing of them crosses the pair.
+    datagram_max: ?usize = null,
+    datagrams_in: []const []const u8 = &.{},
+    /// The last one that was sent, and how many were.
+    datagram_out: [64]u8 = undefined,
+    datagram_out_len: usize = 0,
+    datagrams_sent: u32 = 0,
+
     pub const Pair = PairOf;
     pub const Config = Options;
     pub const caps: transport.Caps = .{
@@ -54,7 +62,28 @@ pub const StreamsTransport = struct {
         .priorities = true,
         .per_stream_backpressure = true,
         .wide_error_codes = true,
+        .datagrams = true,
     };
+
+    pub fn sendDatagram(t: *StreamsTransport, bytes: []const u8) transport.DatagramError!void {
+        const most = t.datagram_max orelse return error.Unsupported;
+        if (bytes.len > most or bytes.len > t.datagram_out.len) return error.TooLarge;
+        @memcpy(t.datagram_out[0..bytes.len], bytes);
+        t.datagram_out_len = bytes.len;
+        t.datagrams_sent += 1;
+    }
+
+    pub fn maxDatagramPayload(t: *const StreamsTransport) ?usize {
+        return t.datagram_max;
+    }
+
+    pub fn peekDatagram(t: *const StreamsTransport) ?[]const u8 {
+        return if (t.datagrams_in.len == 0) null else t.datagrams_in[0];
+    }
+
+    pub fn consumeDatagram(t: *StreamsTransport) void {
+        t.datagrams_in = t.datagrams_in[1..];
+    }
 
     pub fn event(t: *StreamsTransport) ?transport.Event {
         t.calls = 0;

@@ -19,6 +19,9 @@
 //!     generated `base_table.zig`, constant time the same way.
 //!   * `mulPublic` / `mulDoubleBasePublic` (public scalars only, signature
 //!     verification): width-5 NAF, and the comb table for G; VARIABLE TIME.
+//! On x86-64 the last two, and `mul` where the CPU has BMI2 and ADX, run
+//! s2n-bignum's verified routines instead (`s2n_p384.zig`, `Backend`); the
+//! code named here is every other target's.
 //!
 //! The surface mirrors `std.crypto.ecc.P384` with 48-byte scalars and
 //! coordinates, so code generic over std's curves reads the same.
@@ -29,6 +32,8 @@ const ct = @import("ct.zig");
 const blackBox = ct.blackBox;
 const burn = @import("burn.zig");
 const scalar_mod = @import("scalar.zig");
+const builtin = @import("builtin");
+const s2n = @import("s2n_p384.zig");
 
 const errors = std.crypto.errors;
 const EncodingError = errors.EncodingError;
@@ -359,6 +364,38 @@ pub const P384 = struct {
     /// take the table entry). Both are masked blends on a secret flag, never
     /// a branch.
     fn mulCt(p: P384, s_raw: *const [48]u8) P384 {
+        const b = backend();
+        if (comptime !s2n_fast) return mulCtZig(p, s_raw);
+        return if (b == .s2n) mulCtS2n(p, s_raw) else mulCtZig(p, s_raw);
+    }
+
+    /// `mulCt` on s2n-bignum's `p384_jscalarmul`: signed 5-bit windows over a
+    /// 16-entry affine table; reduces the scalar mod n itself. Constant time:
+    /// no jump but the loop counters and the calls, lookups and signs are
+    /// `cmov`s.
+    fn mulCtS2n(p: P384, s: *const [48]u8) P384 {
+        const pt = p.toJacobianPlain();
+        var sc = limbs(s);
+        defer std.crypto.secureZero(u64, &sc);
+        var res: [18]u64 = undefined;
+        defer std.crypto.secureZero(u64, &res);
+        s2nMul(&res, &sc, &pt);
+        return fromS2nCt(&res);
+    }
+
+    /// A constant-time routine's result as `P384`, the identity normalized.
+    fn fromS2nCt(res: *const [18]u64) P384 {
+        var out = Jac.fromPlain(res).toProjective();
+        out.blendFrom(identityElement, blackBox(0 -% @as(u64, out.isIdentityCt())));
+        return out;
+    }
+
+    /// (X : Y : Z) as the Jacobian (XZ, YZ², Z) on plain words.
+    fn toJacobianPlain(p: P384) [18]u64 {
+        return p.x.mul(p.z).toPlain() ++ p.y.mul(p.z.sq()).toPlain() ++ p.z.toPlain();
+    }
+
+    fn mulCtZig(p: P384, s_raw: *const [48]u8) P384 {
         const sc = scalar_mod.Scalar.fromBytesReduce(s_raw.*, .little);
         var s = sc.toBytes(.little);
         defer std.crypto.secureZero(u8, &s);
@@ -493,7 +530,46 @@ pub const P384 = struct {
     /// The fixed-base comb (`combMulBaseCt`); `mulCt(basePoint, s)` is the
     /// same point by another road, pinned by the differential test below.
     pub fn mulBaseCtUnburned(s: *const [48]u8) P384 {
-        return combMulBaseCt(&base_table, s);
+        const b = backend();
+        if (comptime !s2n_baseline) return combMulBaseCt(&base_table, s);
+        return if (b == .zig) combMulBaseCt(&base_table, s) else mulBaseS2n(b, s);
+    }
+
+    /// `s·G` on s2n-bignum's `p384_jscalarmulbase`: a signed multi-comb of
+    /// 8 blocks of 7 teeth over a 46 KiB table, 6 doublings and 57 mixed
+    /// additions. Takes any 48-byte scalar and returns a Jacobian point whose
+    /// z is 0 exactly for the identity. Constant time: no jump but the loop
+    /// counter and the calls, every lookup scans its whole row.
+    fn mulBaseS2n(b: Backend, s: *const [48]u8) P384 {
+        var sc = limbs(s);
+        defer std.crypto.secureZero(u64, &sc);
+        var res: [18]u64 = undefined;
+        defer std.crypto.secureZero(u64, &res);
+        s2nMulBase(b, &res, &sc);
+        return fromS2nCt(&res);
+    }
+
+    /// s·p + sg·G for public inputs on s2n-bignum's
+    /// `p384_jscalarmuldouble_VARIABLE_TIME` (one run of doublings for
+    /// both, signed windows over affine tables); any 48-byte scalars.
+    fn mulDoubleS2n(b: Backend, p: P384, s: *const [48]u8, sg: *const [48]u8) Jac {
+        const pt = p.toJacobianPlain();
+        var res: [18]u64 = undefined;
+        s2nMulDouble(b, &res, &limbs(s), &pt, &limbs(sg));
+        return Jac.fromPlain(&res);
+    }
+
+    fn limbs(s: *const [48]u8) [6]u64 {
+        var out: [6]u64 = undefined;
+        for (&out, 0..) |*l, k| l.* = limb(s, k);
+        return out;
+    }
+
+    /// s·p for a public scalar, variable time.
+    fn mulVt(p: P384, s: [48]u8) Jac {
+        const b = publicBackend();
+        if (comptime !s2n_baseline) return wnafMulVt(p, s);
+        return if (b == .zig) wnafMulVt(p, s) else mulDoubleS2n(b, p, &s, &@splat(0));
     }
 
     /// Fixed-base `s·G` over a precomputed table (`base_table`): the scalar
@@ -619,7 +695,7 @@ pub const P384 = struct {
         var s = s_;
         if (endian == .big) std.mem.reverse(u8, &s);
         try p.rejectIdentity();
-        const q = wnafMulVt(p, s).toProjectiveVt();
+        const q = mulVt(p, s).toProjectiveVt();
         try q.rejectIdentity();
         return q;
     }
@@ -657,8 +733,12 @@ pub const P384 = struct {
         try p1.rejectIdentity();
         try p2.rejectIdentity();
         const is_g = p1.z.equivalent(Fe.one) and p1.x.equivalent(basePoint.x) and p1.y.equivalent(basePoint.y);
-        const a = if (is_g) combMulBaseVt(s1) else wnafMulVt(p1, s1);
-        return a.addVt(wnafMulVt(p2, s2));
+        const b = publicBackend();
+        if (comptime s2n_baseline) {
+            if (is_g and b != .zig) return mulDoubleS2n(b, p2, &s2, &s1);
+        }
+        const a = if (is_g) combMulBaseVt(s1) else mulVt(p1, s1);
+        return a.addVt(mulVt(p2, s2));
     }
 };
 
@@ -674,6 +754,11 @@ const Jac = struct {
 
     const Fe = field.Fe;
     const identity: Jac = .{ .x = Fe.one, .y = Fe.one, .z = Fe.zero };
+
+    /// s2n-bignum's result: canonical values outside the Montgomery domain.
+    fn fromPlain(v: *const [18]u64) Jac {
+        return .{ .x = Fe.fromPlain(v[0..6].*), .y = Fe.fromPlain(v[6..12].*), .z = Fe.fromPlain(v[12..18].*) };
+    }
 
     /// 2p, 3M + 5S. The products are written in an order that puts
     /// independent ones next to each other: each `asm volatile` product is a
@@ -833,6 +918,131 @@ pub const BaseTable = [fb_t][fb_teeth]AffineCoordinates;
 /// arithmetic) rather than built at comptime: the comptime build cost every
 /// compile of the module ~1 minute and ~2 GB (2026-10-10).
 pub const base_table: BaseTable = @import("base_table.zig").table;
+
+/// s2n-bignum's routines are inline asm that only LLVM emits (the self-hosted
+/// backend is for the edit loop); the plain forms run on any x86-64.
+const s2n_baseline = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
+/// The fast forms also need BMI2, ADX and, for the table scan, AVX2.
+const s2n_fast = s2n_baseline and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+/// Who runs the scalar multiplications.
+const Backend = enum {
+    /// This file: `mulCtZig`, `combMulBaseCt`, `combMulBaseVt`, `wnafMulVt`.
+    zig,
+    /// s2n-bignum's `_alt` forms (`s2n_p384.zig`); `mulCtZig` for `mulCt`.
+    s2n_alt,
+    /// s2n-bignum's forms for BMI2 + ADX + AVX2.
+    s2n,
+
+    const default: Backend = if (s2n_fast) .s2n else if (s2n_baseline) .s2n_alt else .zig;
+
+    fn available(b: Backend) bool {
+        return switch (b) {
+            .zig => true,
+            .s2n_alt => s2n_baseline,
+            .s2n => s2n_fast,
+        };
+    }
+};
+
+/// Test-only: one test run holds every compiled backend to the same answers.
+const test_hooks = if (builtin.is_test) struct {
+    var forced: ?Backend = null;
+} else struct {};
+
+inline fn backend() Backend {
+    return if (builtin.is_test) test_hooks.forced orelse Backend.default else Backend.default;
+}
+
+/// The backend for public scalars. A ctgrind build (optimized, with Valgrind
+/// requests) takes this file's: memcheck reports every branch on data it holds
+/// tainted, here by design, and it cannot walk the stack out of the asm to
+/// say whose branch it is. The secret paths run what every other build runs.
+inline fn publicBackend() Backend {
+    if (comptime builtin.valgrind_support and builtin.mode != .debug) return .zig;
+    return backend();
+}
+
+/// `res = sc·G`. `noinline`, so the ~2,600 instructions are emitted once. The
+/// routine keeps ≈ 1.2 KiB below rsp (the red zone it steps over, the saved
+/// inputs, its frame, the subroutines') unseen by LLVM; the callers' burn
+/// (`burn.sign_burn`) covers it.
+noinline fn s2nMulBase(b: Backend, res: *[18]u64, sc: *const [6]u64) void {
+    if (comptime !s2n_baseline) unreachable;
+    switch (b) {
+        .zig => unreachable,
+        inline else => |v| {
+            if (comptime !v.available()) unreachable;
+            asm volatile (if (v == .s2n) s2n.mulbase else s2n.mulbase_alt
+                :
+                : [res] "{rdi}" (res),
+                  [sc] "{rsi}" (sc),
+                  [tab] "{r8}" (&s2n.mulbase_table),
+                : s2n_clobbers);
+        },
+    }
+}
+
+/// `res = sc·pt`, secret `sc`. ≈ 4.4 KiB below rsp, under the callers' burn
+/// (`burn.mul_burn`).
+noinline fn s2nMul(res: *[18]u64, sc: *const [6]u64, pt: *const [18]u64) void {
+    if (comptime !s2n_fast) unreachable;
+    asm volatile (s2n.mul
+        :
+        : [res] "{rdi}" (res),
+          [sc] "{rsi}" (sc),
+          [pt] "{rdx}" (pt),
+        : s2n_clobbers);
+}
+
+/// `res = sc·pt + sg·G`, PUBLIC inputs. ≈ 4.5 KiB below rsp.
+noinline fn s2nMulDouble(b: Backend, res: *[18]u64, sc: *const [6]u64, pt: *const [18]u64, sg: *const [6]u64) void {
+    if (comptime !s2n_baseline) unreachable;
+    switch (b) {
+        .zig => unreachable,
+        inline else => |v| {
+            if (comptime !v.available()) unreachable;
+            asm volatile (if (v == .s2n) s2n.muldouble_vartime else s2n.muldouble_vartime_alt
+                :
+                : [res] "{rdi}" (res),
+                  [sc] "{rsi}" (sc),
+                  [pt] "{rdx}" (pt),
+                  [sg] "{rcx}" (sg),
+                  [tab] "{r8}" (&s2n.muldouble_table),
+                : s2n_clobbers);
+        },
+    }
+}
+
+/// What the wrapped routines change; the contract test at the end of the file
+/// checks the rest.
+const s2n_clobbers: std.lang.assembly.Clobbers = .{
+    .rax = true,
+    .r9 = true,
+    .r10 = true,
+    .r11 = true,
+    .cc = true,
+    .memory = true,
+    .ymm0 = true,
+    .ymm1 = true,
+    .ymm2 = true,
+    .ymm3 = true,
+    .ymm4 = true,
+    .ymm5 = true,
+    .ymm6 = true,
+    .ymm7 = true,
+    .ymm8 = true,
+    .ymm9 = true,
+    .ymm10 = true,
+    .ymm11 = true,
+    .ymm12 = true,
+    .ymm13 = true,
+    .ymm14 = true,
+    .ymm15 = true,
+};
 
 /// `dst = (dst & ~mask) | (src & mask)`, `mask` 0 or all ones.
 inline fn blend(dst: *field.Fe, src: field.Fe, mask: u64) void {
@@ -1218,5 +1428,220 @@ test "group: xReducesTo takes both candidates x = r and x = r + n, and nothing e
         std.mem.writeInt(u384, &xb, n_int - 2, .big);
         const q_big2: Jac = .{ .x = (try Fe_.fromBytes(xb, .big)).mul(zz), .y = Fe_.one, .z = z };
         try testing.expect(!q_big2.xReducesTo(&big));
+    }
+}
+
+test "s2n: every backend's constant-time s·P == RCB reference, on edge scalars, scalars around n, Z ≠ 1" {
+    defer test_hooks.forced = null;
+    var prng = std.Random.DefaultPrng.init(0x384_52e2);
+    const r = prng.random();
+    var t: [48]u8 = undefined;
+    r.bytes(&t);
+    const q = mulRcbReference(P384.basePoint, t); // Z ≠ 1
+    const q_aff = q.affineCoordinates();
+    const n: u384 = scalar_mod.field_order;
+    for (std.enums.values(Backend)) |b| {
+        if (!b.available()) continue;
+        test_hooks.forced = b;
+        for ([_]P384{ q, .{ .x = q_aff.x, .y = q_aff.y, .z = field.Fe.one }, P384.basePoint }) |p| {
+            for (edgeScalars()) |s| try expectSamePoint(mulRcbReference(p, s), P384.mulCt(p, &s));
+            for (0..40) |k| {
+                var s: [48]u8 = undefined;
+                std.mem.writeInt(u384, &s, n - 36 + k, .little);
+                try expectSamePoint(mulRcbReference(p, s), P384.mulCt(p, &s));
+            }
+            const iters: usize = if (builtin.mode == .debug) 6 else 150;
+            for (0..iters) |_| {
+                var s: [48]u8 = undefined;
+                r.bytes(&s);
+                if (r.boolean()) @memset(s[r.uintLessThan(usize, 48)..], 0);
+                try expectSamePoint(mulRcbReference(p, s), P384.mulCt(p, &s));
+            }
+        }
+    }
+}
+
+test "s2n: every backend's s·G == RCB reference, on edge scalars, scalars around n and random ones" {
+    defer test_hooks.forced = null;
+    var prng = std.Random.DefaultPrng.init(0x384_52e0);
+    const r = prng.random();
+    const G = P384.basePoint;
+    for (std.enums.values(Backend)) |b| {
+        if (!b.available()) continue;
+        test_hooks.forced = b;
+        for (edgeScalars()) |s| try expectSamePoint(mulRcbReference(G, s), P384.mulBaseCtUnburned(&s));
+        // The comb folds at (n − 1)/2 and corrects even scalars by −G.
+        const n: u384 = scalar_mod.field_order;
+        for ([_]u384{ n, (n - 1) / 2, 0, std.math.maxInt(u384) }) |mid| for (0..9) |k| {
+            var s: [48]u8 = undefined;
+            std.mem.writeInt(u384, &s, mid -% 4 +% k, .little);
+            try expectSamePoint(mulRcbReference(G, s), P384.mulBaseCtUnburned(&s));
+        };
+        const iters: usize = if (builtin.mode == .debug) 16 else 400;
+        for (0..iters) |_| {
+            var s: [48]u8 = undefined;
+            r.bytes(&s);
+            if (r.boolean()) @memset(s[r.uintLessThan(usize, 48)..], 0);
+            try expectSamePoint(mulRcbReference(G, s), P384.mulBaseCtUnburned(&s));
+        }
+    }
+}
+
+test "s2n: every backend's s·P + t·G and s·P == RCB reference, Z ≠ 1, small, equal and opposite points" {
+    defer test_hooks.forced = null;
+    var prng = std.Random.DefaultPrng.init(0x384_52e1);
+    const r = prng.random();
+    const G = P384.basePoint;
+    var t: [48]u8 = undefined;
+    r.bytes(&t);
+    const q = mulRcbReference(G, t).affineCoordinates();
+    const q1: P384 = .{ .x = q.x, .y = q.y, .z = field.Fe.one };
+    const l3 = field.Fe.fromInt(3) catch unreachable;
+    const q3: P384 = .{ .x = q.x.mul(l3), .y = q.y.mul(l3), .z = l3 };
+    const points = [_]P384{ q1, q3, G, G.neg(), G.dbl(), G.dbl().add(G).neg() };
+    for (std.enums.values(Backend)) |b| {
+        if (!b.available()) continue;
+        test_hooks.forced = b;
+        const edge = edgeScalars();
+        for (points, 0..) |p, i| {
+            for (edge, 0..) |s, j| {
+                try expectSumVt(p, s, G, edge[(i + 3 * j) % edge.len]);
+                try expectSumVt(p, s, G, s);
+            }
+            const iters: usize = if (builtin.mode == .debug) 3 else 60;
+            for (0..iters) |_| {
+                var a: [48]u8 = undefined;
+                var c: [48]u8 = undefined;
+                r.bytes(&a);
+                r.bytes(&c);
+                if (r.boolean()) @memset(a[r.uintLessThan(usize, 48)..], 0);
+                if (r.boolean()) @memset(c[r.uintLessThan(usize, 48)..], 0);
+                try expectSumVt(p, a, G, c);
+                try expectSumVt(p, a, q3, c);
+            }
+        }
+    }
+}
+
+/// `mulPublic(p, s)` and `mulDoubleBasePublic(g, t, p, s)` against the reference.
+fn expectSumVt(p: P384, s: [48]u8, g: P384, t: [48]u8) !void {
+    const sp = mulRcbReference(p, s);
+    if (sp.z.isZero()) {
+        try testing.expectError(error.IdentityElement, p.mulPublic(s, .little));
+    } else try expectSamePoint(sp, try p.mulPublic(s, .little));
+    const want = sp.add(mulRcbReference(g, t));
+    if (want.z.isZero()) {
+        try testing.expectError(error.IdentityElement, P384.mulDoubleBasePublic(g, t, p, s, .little));
+    } else try expectSamePoint(want, try P384.mulDoubleBasePublic(g, t, p, s, .little));
+}
+
+test "s2n: the wrapped blocks keep every register they do not name, the red zone and rsp, and return canonical words" {
+    // The wrapper contract `s2nMulBase`/`s2nMulDouble` rely on
+    // (`tools/port_s2n_p384.py`): LLVM may keep values in callee-saved
+    // registers, in the input registers and below rsp across the block. A
+    // result check cannot see a broken wrapper; this one runs the body inside
+    // an asm block that plants canaries first and checks them after.
+    if (comptime !s2n_baseline) return error.SkipZigTest;
+    const g = P384.basePoint;
+    const pt = g.x.toPlain() ++ g.y.toPlain() ++ field.Fe.one.toPlain();
+    const sc: [6]u64 = .{ 0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321, 7, 0, 0, 1 << 63 };
+    const sg: [6]u64 = .{ 5, 0, 0, 0, 0, 0 };
+    var s48: [48]u8 = undefined;
+    var t48: [48]u8 = undefined;
+    for (0..6) |k| {
+        std.mem.writeInt(u64, s48[8 * k ..][0..8], sc[k], .little);
+        std.mem.writeInt(u64, t48[8 * k ..][0..8], sg[k], .little);
+    }
+    inline for (.{ Backend.s2n_alt, Backend.s2n }) |b| {
+        if (comptime !b.available()) continue;
+        inline for (.{ .mulbase, .mul, .muldouble_vartime }) |op| {
+            if (comptime op == .mul and b != .s2n) continue;
+            const double = op == .muldouble_vartime;
+            const code = @field(s2n, @tagName(op) ++ if (b == .s2n) "" else "_alt");
+            const tab: [*]const u64 = if (double) &s2n.muldouble_table else &s2n.mulbase_table;
+            var out: [18]u64 = undefined;
+            const bad = asm volatile (".intel_syntax noprefix\n" ++
+                    \\lea rsp, [rsp-512]
+                    \\mov [rsp], rbp
+                    \\mov [rsp+8], rdi
+                    \\mov [rsp+16], rsi
+                    \\mov [rsp+24], rdx
+                    \\mov [rsp+32], rcx
+                    \\mov [rsp+40], r8
+                    \\mov rbx, rsp
+                    \\mov r12, 0x5a5ac3c35a5ac3c3
+                    \\lea r13, [r12+1]
+                    \\lea r14, [r12+2]
+                    \\lea r15, [r12+3]
+                    \\mov [rsp-8], r12
+                    \\mov [rsp-128], r12
+                    \\
+                ++ "\n.att_syntax prefix\n" ++ code ++ "\n.intel_syntax noprefix\n" ++
+                    \\xor eax, eax
+                    \\mov r9, rsp
+                    \\xor r9, rbx
+                    \\or rax, r9
+                    \\xor rbp, [rsp]
+                    \\or rax, rbp
+                    \\mov rbp, [rsp]
+                    \\xor rdi, [rsp+8]
+                    \\or rax, rdi
+                    \\xor rsi, [rsp+16]
+                    \\or rax, rsi
+                    \\xor rdx, [rsp+24]
+                    \\or rax, rdx
+                    \\xor rcx, [rsp+32]
+                    \\or rax, rcx
+                    \\xor r8, [rsp+40]
+                    \\or rax, r8
+                    \\mov r9, 0x5a5ac3c35a5ac3c3
+                    \\xor r12, r9
+                    \\or rax, r12
+                    \\sub r13, 1
+                    \\xor r13, r9
+                    \\or rax, r13
+                    \\sub r14, 2
+                    \\xor r14, r9
+                    \\or rax, r14
+                    \\sub r15, 3
+                    \\xor r15, r9
+                    \\or rax, r15
+                    \\mov r10, [rsp-8]
+                    \\xor r10, r9
+                    \\or rax, r10
+                    \\mov r10, [rsp-128]
+                    \\xor r10, r9
+                    \\or rax, r10
+                    \\mov rdi, [rsp+8]
+                    \\mov rsi, [rsp+16]
+                    \\mov rdx, [rsp+24]
+                    \\mov rcx, [rsp+32]
+                    \\mov r8, [rsp+40]
+                    \\lea rsp, [rsp+512]
+                    \\
+                ++ "\n.att_syntax prefix\n"
+                : [bad] "={rax}" (-> u64),
+                : [res] "{rdi}" (&out),
+                  [sc] "{rsi}" (&sc),
+                  [pt] "{rdx}" (&pt),
+                  [sg] "{rcx}" (&sg),
+                  [tab] "{r8}" (tab),
+                : blk: {
+                  var c = s2n_clobbers;
+                  c.rax = false;
+                  c.rbx = true;
+                  c.r12 = true;
+                  c.r13 = true;
+                  c.r14 = true;
+                  c.r15 = true;
+                  break :blk c;
+                });
+            try testing.expectEqual(@as(u64, 0), bad);
+            const q = Jac.fromPlain(&out);
+            // Canonical: the round trip through the Montgomery domain keeps the words.
+            try testing.expectEqualSlices(u64, &out, &(q.x.toPlain() ++ q.y.toPlain() ++ q.z.toPlain()));
+            const want = mulRcbReference(g, s48);
+            try expectSamePoint(if (double) want.add(mulRcbReference(g, t48)) else want, q.toProjective());
+        }
     }
 }

@@ -22,6 +22,7 @@ const quic = @import("quic");
 const quicio = @import("quicio");
 const tlsserver = @import("tlsserver");
 const serve = @import("serve.zig");
+const datagram = @import("datagram.zig");
 const server = @import("server.zig");
 const Carrier = @import("carrier.zig").Carrier;
 const code = @import("error_code.zig");
@@ -313,6 +314,7 @@ pub const Engine = struct {
         s.stream_data_bidi_remote = first.stream;
         s.max_data_window = n.max_connection_window;
         s.max_data = first.connection;
+        if (o.http.datagrams != null) e.config.datagrams.max_frame_size = std.math.maxInt(u16);
 
         // Asked now, not when the first client comes.
         var tls = o.tls.*;
@@ -437,6 +439,11 @@ pub const Engine = struct {
         return e.group.now();
     }
 
+    /// The datagrams of a request of this engine, or null.
+    pub fn datagramsOf(_: *const Engine, req: *const http.Server.Request) ?datagram.Datagrams {
+        return server.ServerConnection(Carrier).datagramsOf(req);
+    }
+
     /// `connection` is what `server.connectionOf` gives for a request of this engine.
     pub fn peerOf(_: *const Engine, connection: *anyopaque) serve.Peer {
         const p: *const Peer = @fieldParentPtr("h3", @as(*server.ServerConnection(Carrier), @ptrCast(@alignCast(connection))));
@@ -492,6 +499,7 @@ pub const Engine = struct {
             t.bad_tokens += w.bad_tokens;
             t.token_handshakes += w.token_clients;
             t.kernel_drops += w.kernel_drops;
+            t.no_room += w.dropped_full;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

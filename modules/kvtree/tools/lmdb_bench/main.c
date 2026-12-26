@@ -146,6 +146,20 @@ static long op(const char *name) {
         mdb_txn_abort(t);
         return s;
     }
+    if (!strcmp(name, "get_txn")) {
+        long s = 0;
+        for (int i = 0; i < GET_N; i++) {
+            MDB_txn *t;
+            chk(mdb_txn_begin(env, NULL, MDB_RDONLY, &t), "rtxn");
+            MDB_val k = {9, keys[perm[i]]}, v;
+            if (mdb_get(t, dbi, &k, &v) == 0) {
+                memcpy(out, v.mv_data, v.mv_size);
+                s += 1 + (long)v.mv_size;
+            }
+            mdb_txn_abort(t);
+        }
+        return s;
+    }
     if (!strcmp(name, "scan")) {
         MDB_txn *t;
         MDB_cursor *c;

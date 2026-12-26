@@ -30,6 +30,7 @@ const pager_mod = @import("pager.zig");
 const Allocator = std.mem.Allocator;
 const Meta = format.Meta;
 const PageId = format.PageId;
+const Shared = @import("shared.zig").Shared;
 const Pager = pager_mod.Pager;
 const Freelist = pager_mod.Freelist;
 const page_size = format.page_size;
@@ -52,7 +53,7 @@ pub const Tree = struct {
     changes: []const Change = &.{},
     subs: []const Sub = &.{},
 
-    fn isEmpty(t: Tree) bool {
+    pub fn isEmpty(t: Tree) bool {
         return t.changes.len == 0 and t.subs.len == 0;
     }
 };
@@ -212,6 +213,9 @@ pub fn commit(
     tree: Tree,
     oldest_reader_txn: u64,
     shrink_min_pages: u64,
+    /// The store is open in several processes: they are told while the new
+    /// meta is in the file but not yet durable.
+    shared: ?*Shared,
 ) CommitError!Meta {
     if (tree.isEmpty()) return base; // an empty txn commits nothing
     // A forged meta can carry any `txn_id`; the counter must not wrap. Refused
@@ -299,12 +303,17 @@ pub fn commit(
         .version = format.versionFor(base.version, ctx.wrote_overflow, ctx.wrote_bucket),
     };
     new_meta.encode(&buf);
+    if (shared) |sh| sh.publish(new_txn) catch return error.CommitFailed;
+    // Also after a failure: then nobody will ever sync it but the next
+    // writer, and until then the file is all there is to go by.
+    defer if (shared) |sh| sh.published();
     // The slot `base` does NOT occupy (strict txn-parity alternation).
     const slot: PageId = @intCast(new_txn % 2);
     pager.writePage(slot, &buf) catch return error.CommitFailed;
 
     // fsync #2: the linearization point — the commit exists iff this returns.
     pager.sync() catch return error.CommitFailed;
+    if (shared) |sh| sh.published();
 
     // Shorten the file to what the TWO metas on it need: this one and its
     // base, which stays on media as the fallback `recover` adopts if this one
@@ -904,9 +913,13 @@ pub fn recover(gpa: Allocator, pager: *Pager) RecoverError!Meta {
     var second = cands[1];
     if (first == null or (second != null and second.?.txn_id > first.?.txn_id))
         std.mem.swap(?Meta, &first, &second);
+    const file_pages = pager.fileSizePages() catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Storage,
+    };
     for ([2]?Meta{ first, second }) |cand| {
         const m = cand orelse continue;
-        if (try candidateValid(gpa, pager, m)) return m;
+        if (try candidateValid(gpa, pager, m, file_pages)) return m;
     }
     return error.Unrecoverable;
 }
@@ -951,11 +964,10 @@ const PageSet = struct {
 /// (`format.max_tree_depth`, `format.max_bucket_depth`) so a forged chain of
 /// single-child branches or nested buckets cannot make a later commit
 /// recurse without bound.
-fn candidateValid(gpa: Allocator, pager: *Pager, m: Meta) RecoverError!bool {
-    const file_pages = pager.fileSizePages() catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.Storage,
-    };
+///
+/// `file_pages` is the file's length, asked by the caller: with other processes
+/// at the store it has to fit together with `m` (`Db.openShared`).
+pub fn candidateValid(gpa: Allocator, pager: *Pager, m: Meta, file_pages: u64) RecoverError!bool {
     if (!highWaterOk(m.high_water, file_pages)) return false;
     if (!pageIdOk(m.root, m.high_water)) return false;
 
@@ -1086,7 +1098,7 @@ fn candidateValid(gpa: Allocator, pager: *Pager, m: Meta) RecoverError!bool {
 /// space: ids are `u32` and the pager grows by handing out `high_water` as the
 /// next id, so a forged value above `maxInt(u32)` (reachable with a sparse
 /// file of 16 TiB) would panic the first allocation.
-fn highWaterOk(high_water: u64, file_pages: u64) bool {
+pub fn highWaterOk(high_water: u64, file_pages: u64) bool {
     return high_water <= file_pages and high_water <= std.math.maxInt(PageId);
 }
 

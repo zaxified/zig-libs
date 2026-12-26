@@ -443,3 +443,89 @@ test "a PRIORITY_UPDATE of a request that was rejected is forgotten" {
         try testing.expectEqual(@as(usize, 0), h.ses(.server).updates.items.len);
     }
 }
+
+// ── HTTP datagrams (RFC 9297) ───────────────────────────────────────────────
+
+const chat_fields = [_]Field{ field(":method", "CONNECT"), field(":protocol", "chat"), field(":scheme", "https"), field(":authority", "a.example"), field(":path", "/c") };
+const datagram_limits: Limits = .{ .datagrams = true, .connect_protocol = true };
+
+/// A server with datagrams and a bare client whose SETTINGS are `settings`.
+fn datagramServer(h: *Harness(StreamsTransport), settings: []const u8) !void {
+    try h.init(gpa, .{ .client = null, .server = datagram_limits, .config = .{} });
+    errdefer h.deinit();
+    _ = try h.uni(.client, settings);
+    h.t(.server).datagram_max = 60;
+    try h.run();
+}
+
+/// SETTINGS_H3_DATAGRAM = 1, and none.
+const takes_datagrams = "\x00\x04\x02\x33\x01";
+const takes_none = "\x00\x04\x00";
+
+test "a datagram is bound to its request, and goes out behind the head of the response" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    // Quarter stream id 0: this request. 5: a stream that may yet be opened, so it is dropped.
+    q.datagrams_in = &.{ "\x00one", "\x05lost", "\x00", "\x00two" };
+    try h.run();
+    try testing.expectEqualStrings("one||two|", h.seen(.server, id).datagrams.items);
+    try testing.expectEqual(null, h.end(.server).closed);
+
+    try testing.expectError(error.InvalidMessage, s.sendDatagram(q, id, "early"));
+    try s.sendHead(q, id, &ok, false, h.now);
+    try testing.expectEqual(59, s.maxDatagramSize(q, id).?);
+    try s.sendDatagram(q, id, "pong");
+    try testing.expectEqualStrings("\x00pong", q.datagram_out[0..q.datagram_out_len]);
+    const long: [60]u8 = @splat('x');
+    try testing.expectError(error.TooLarge, s.sendDatagram(q, id, &long));
+    try testing.expectError(error.UnknownStream, s.sendDatagram(q, @fromBackingInt(16), "no"));
+}
+
+test "no datagram is sent to a peer that did not say it takes them" {
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_none);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &chat_fields, null), false);
+    try h.ses(.server).sendHead(h.t(.server), id, &ok, false, h.now);
+    try testing.expectError(error.Unsupported, h.ses(.server).sendDatagram(h.t(.server), id, "no"));
+    try testing.expectEqual(0, h.t(.server).datagrams_sent);
+}
+
+test "datagrams that break the rules: the connection or the request ends" {
+    for ([_]struct { datagram: []const u8, closes: u62 }{
+        // No room for the quarter stream id.
+        .{ .datagram = "", .closes = code.datagram_error },
+        // A quarter stream id of 100: more streams than the peer may open.
+        .{ .datagram = "\x40\x64", .closes = code.id_error },
+        // The largest a varint holds is above the largest quarter stream id.
+        .{ .datagram = "\xff\xff\xff\xff\xff\xff\xff\xff", .closes = code.datagram_error },
+    }) |case| {
+        var h: Harness(StreamsTransport) = undefined;
+        try datagramServer(&h, takes_datagrams);
+        defer h.deinit();
+        const list: []const []const u8 = &.{case.datagram};
+        h.t(.server).datagrams_in = list;
+        try h.run();
+        try testing.expectEqual(case.closes, h.end(.server).code.?);
+    }
+    // A request with a method that gives a datagram no meaning.
+    var h: Harness(StreamsTransport) = undefined;
+    try datagramServer(&h, takes_datagrams);
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const id = try rawRequest(StreamsTransport, &h, try message(&bytes, &post, null), false);
+    h.t(.server).datagrams_in = &.{"\x00stray"};
+    try h.run();
+    try testing.expectEqual(code.datagram_error, h.seen(.server, id).failed.?);
+    try testing.expectEqualStrings("", h.seen(.server, id).datagrams.items);
+    try testing.expectEqual(null, h.end(.server).closed);
+}

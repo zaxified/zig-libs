@@ -120,6 +120,7 @@ test {
     _ = address;
     _ = prehash;
     _ = engine;
+    _ = @import("shake4.zig");
     _ = @import("kat_vectors.zig");
     _ = @import("kat_test.zig");
     _ = @import("fuzz_test.zig");

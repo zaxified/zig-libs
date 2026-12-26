@@ -32,7 +32,9 @@ const std = @import("std");
 const http = @import("http");
 const qpack = @import("qpack");
 const transport = @import("transport.zig");
+const datagram = @import("datagram.zig");
 const session = @import("session.zig");
+const varint = @import("quic").varint;
 const code = @import("error_code.zig");
 const wipe = @import("wipe.zig");
 
@@ -59,6 +61,10 @@ pub const DetachedEvent = union(enum) {
     /// It is over: ended by `Detached.close`, by the peer, by a clock, or with the connection. Comes
     /// once for each `open`. A push may have found out before (`error.StreamGone`).
     gone: u62,
+    /// A push said `error.WouldBlock`, and there is room now for as many octets as it had: push again. Once for
+    /// that push, and for the latest one if several said it; a push of as much that succeeds meanwhile takes the
+    /// event away. Never after `gone`. Another push may take the room first.
+    room: u62,
 };
 
 /// The connection of a request, as `Detached.ptr` names it. A handler that leaves its answer open notes this and
@@ -101,6 +107,14 @@ pub const Options = struct {
     /// Take WebSockets (RFC 9220): the client is told so, and an extended CONNECT reaches the handler as the
     /// GET it is over HTTP/1.1, with `Request.connect_protocol` set. Each holds a handler while it is open.
     websocket: bool = false,
+    /// Further protocols of an extended CONNECT (RFC 9220) to take, as `websocket` takes "websocket": the handler sees
+    /// `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways by
+    /// `Request.upgraded`. A protocol not named here is answered 501. Compared without case (`http.mux`). Borrowed.
+    connect_protocols: []const []const u8 = &.{},
+    /// HTTP datagrams (RFC 9297) for the requests of an extended CONNECT: the client is told that we take them, and a
+    /// handler has them by `ServerConnection.datagramsOf` (`Server.datagrams`). Null: none, nothing is said of them.
+    /// The transport has to carry DATAGRAM frames (`caps.datagrams`, and at a QUIC connection the frame size we take).
+    datagrams: ?datagram.Options = null,
     /// A request that came as early data (0-RTT), with a method that is not safe: anybody who recorded it can
     /// send it again. `.refuse`: 425 Too Early, no handler sees it, and the client sends it once more after the
     /// handshake (RFC 8470 section 5.2). `.serve`: like any other, and the handler asks
@@ -207,6 +221,10 @@ pub fn ServerConnection(comptime T: type) type {
             /// Counts the times a handler took body octets.
             reads: u32 = 0,
             detached: bool = false,
+            /// Made at the first datagram, either way.
+            dg: ?*Dgrams = null,
+            /// The peer ended its side of the request.
+            request_over: bool = false,
 
             // ── the owner's ─────────────────────────────────────────────────
             /// What was staged and goes out now; `sent` octets of it have.
@@ -218,6 +236,8 @@ pub fn ServerConnection(comptime T: type) type {
             send_fin: bool = false,
             /// The end was given to the session.
             fin_given: bool = false,
+            /// The final head was.
+            head_given: bool = false,
             /// The transport takes nothing until `.writable`.
             blocked: bool = false,
             /// Octets taken by the transport and not yet off `held`.
@@ -244,8 +264,16 @@ pub fn ServerConnection(comptime T: type) type {
             /// `DetachedEvent.open` was told, `gone` was.
             told_open: bool = false,
             told_gone: bool = false,
+            /// The length of the last detached push that said `WouldBlock`, until it is told; 0: none. Guarded by
+            /// the gate.
+            wanted: u32 = 0,
 
             fn deinit(o: *Out, gpa: Allocator) void {
+                if (o.dg) |d| {
+                    d.in.deinit(gpa);
+                    d.out.deinit(gpa);
+                    gpa.destroy(d);
+                }
                 for ([_]*std.ArrayList(u8){ &o.interim, &o.staged, &o.tail, &o.send_interim, &o.sending, &o.send_tail }) |b| wipe.release(gpa, b);
             }
 
@@ -257,6 +285,12 @@ pub fn ServerConnection(comptime T: type) type {
             fn pending(o: *const Out) bool {
                 return !o.over and !o.fin_given and (o.waits() or o.send_interim.items.len != 0 or o.send_tail.items.len != 0 or o.send_fin);
             }
+        };
+
+        /// Guarded by the gate, both.
+        const Dgrams = struct {
+            in: datagram.Queue = .{},
+            out: datagram.Queue = .{},
         };
 
         const Phase = enum { serving, announced, final, lingering, closing };
@@ -283,6 +317,10 @@ pub fn ServerConnection(comptime T: type) type {
         attended: bool = false,
         /// The owner waits for handlers to end.
         attentive: bool = false,
+        /// The most a datagram takes, its stream's prefix included; null when none can be sent.
+        dg_max: ?usize = null,
+        /// Some record has datagrams to send.
+        dg_waiting: bool = false,
 
         want: std.atomic.Value(bool) = .init(false),
         is_idle: std.atomic.Value(bool) = .init(true),
@@ -319,7 +357,8 @@ pub fn ServerConnection(comptime T: type) type {
             // Both clocks are kept here, where it is known what the handler does.
             limits.stuck_reader = 0;
             limits.body_timeout = 0;
-            limits.connect_protocol = options.websocket;
+            limits.connect_protocol = options.websocket or options.connect_protocols.len != 0;
+            limits.datagrams = T.caps.datagrams and options.datagrams != null;
             c.* = .{
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
@@ -418,6 +457,7 @@ pub fn ServerConnection(comptime T: type) type {
                 const kept = if (c.bringsBody()) budget / 2 else 0;
                 budget -= kept;
                 progress = c.send(q, &budget) or progress;
+                c.sendDatagrams(q);
                 budget += kept;
                 progress = c.receive(q, &budget) or progress;
                 c.settle();
@@ -433,6 +473,149 @@ pub fn ServerConnection(comptime T: type) type {
             }
             c.keepAlive(q);
             return c.rest();
+        }
+
+        /// The most a datagram may be now, for the handlers. Also before a handler can begin: it may send at once.
+        fn noteDatagrams(c: *Self, q: *T) void {
+            if (comptime !T.caps.datagrams) return;
+            if (c.opts.datagrams == null) return;
+            const offered = if (c.session.peer) |p| p.h3_datagram else false;
+            const most = if (offered) q.maxDatagramPayload() else null;
+            c.gate.lock();
+            defer c.gate.unlock();
+            c.dg_max = most;
+        }
+
+        /// Gives the transport what handlers left, in the order of the streams; what it has no room for stays for a
+        /// later turn.
+        fn sendDatagrams(c: *Self, q: *T) void {
+            if (comptime !T.caps.datagrams) return;
+            if (c.opts.datagrams == null or c.left) return;
+            c.noteDatagrams(q);
+            c.gate.lock();
+            defer c.gate.unlock();
+            if (!c.dg_waiting) return;
+            c.dg_waiting = false;
+            var i: usize = 0;
+            while (i < c.outs.items.len) : (i += 1) {
+                const o = c.outs.items[i];
+                const d = o.dg orelse continue;
+                // Behind the head of the response.
+                if (!o.head_given) {
+                    c.dg_waiting = c.dg_waiting or d.out.len() != 0;
+                    continue;
+                }
+                while (d.out.take()) |item| {
+                    c.gate.unlock();
+                    const result = c.session.sendDatagram(q, @fromBackingInt(o.id), item);
+                    c.gate.lock();
+                    result catch |err| switch (err) {
+                        error.QueueFull => {
+                            d.out.putBack(c.gpa, item);
+                            c.dg_waiting = true;
+                            return;
+                        },
+                        // Lost, as a datagram may be.
+                        else => {},
+                    };
+                    datagram.Queue.free(c.gpa, item);
+                }
+            }
+        }
+
+        /// A datagram of the peer for the handler of `o`.
+        fn takeDatagram(c: *Self, id: u62, bytes: []const u8) void {
+            const o = c.find(id) orelse return;
+            c.gate.lock();
+            defer c.gate.unlock();
+            // Nobody is left who would read it.
+            if (o.ended or o.detached or !c.jobs.contains(id)) return;
+            const d = c.dgrams(o) orelse return;
+            d.in.pushDropping(c.gpa, c.opts.datagrams.?, bytes);
+            c.moved = true;
+        }
+
+        /// With the gate held. Null without memory.
+        fn dgrams(c: *Self, o: *Out) ?*Dgrams {
+            if (o.dg) |d| return d;
+            const d = c.gpa.create(Dgrams) catch return null;
+            d.* = .{};
+            o.dg = d;
+            return d;
+        }
+
+        /// The datagrams of the request `req`, which this connection serves: an extended CONNECT other than a
+        /// WebSocket, with `Options.datagrams`. Null otherwise. For the handler, on its own task; good until it
+        /// returns.
+        pub fn datagramsOf(req: *const http.Server.Request) ?datagram.Datagrams {
+            if (comptime !T.caps.datagrams) return null;
+            if (req.protocol != .h3) return null;
+            const name = req.connect_protocol orelse return null;
+            if (std.ascii.eqlIgnoreCase(name, "websocket")) return null;
+            const live = req.h2_live orelse return null;
+            const c: *Self = @ptrCast(@alignCast(live.ctx));
+            if (c.opts.datagrams == null) return null;
+            return .{ .ctx = c, .id = live.id, .table = &datagram_table };
+        }
+
+        const datagram_table: datagram.Datagrams.Table = .{
+            .maxSize = datagramSize,
+            .send = datagramSend,
+            .receive = datagramReceive,
+        };
+
+        fn datagramSize(ptr: *anyopaque, id: u62) ?usize {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            const most = c.dg_max orelse return null;
+            return most -| varint.len(id / 4);
+        }
+
+        fn datagramSend(ptr: *anyopaque, id: u62, bytes: []const u8) datagram.SendError!void {
+            const c = of(ptr);
+            c.gate.lock();
+            defer c.gate.unlock();
+            const o = c.find(id) orelse return error.Closed;
+            if (c.gate.gone.load(.acquire) or o.ended or o.fin or o.detached) return error.Closed;
+            const most = c.dg_max orelse return error.Unsupported;
+            if (bytes.len > most -| varint.len(id / 4) or bytes.len > c.opts.datagrams.?.octets) return error.TooLarge;
+            const d = c.dgrams(o) orelse return error.OutOfMemory;
+            d.out.push(c.gpa, c.opts.datagrams.?, bytes) catch |err| return switch (err) {
+                error.Full => error.QueueFull,
+                error.OutOfMemory => error.OutOfMemory,
+            };
+            c.dg_waiting = true;
+            c.mark();
+        }
+
+        fn datagramReceive(ptr: *anyopaque, id: u62, buf: []u8, wait: bool) datagram.ReceiveError!?[]u8 {
+            const c = of(ptr);
+            var stall: mux.Gate.Stall = .{ .bounded = false };
+            while (true) {
+                const seen = switch (try c.datagramNow(id, buf)) {
+                    .one => |bytes| return bytes,
+                    .over => return null,
+                    .none => |ticket| if (wait) ticket else return null,
+                };
+                c.gate.wait(seen, &stall) catch |err| return switch (err) {
+                    error.Closed => error.Closed,
+                    error.Canceled => error.Canceled,
+                    error.Stalled => unreachable, // the wait has no end of its own
+                };
+            }
+        }
+
+        const Now = union(enum) { one: []u8, over, none: u32 };
+
+        fn datagramNow(c: *Self, id: u62, buf: []u8) datagram.ReceiveError!Now {
+            c.gate.lock();
+            defer c.gate.unlock();
+            const o = c.find(id) orelse return error.Closed;
+            if (o.dg) |d| if (try d.in.read(c.gpa, buf)) |bytes| return .{ .one = bytes };
+            if (c.gate.gone.load(.acquire) or o.ended) return error.Closed;
+            if (o.request_over) return .over;
+            return .{ .none = c.gate.ticket() };
         }
 
         /// A tunnel may be silent for as long as it likes, and is not to end for that.
@@ -504,6 +687,7 @@ pub fn ServerConnection(comptime T: type) type {
                 if (!more and !first) return any;
                 while (c.session.next(q, c.now)) |e| {
                     any = true;
+                    c.noteDatagrams(q);
                     c.onEvent(q, e);
                 }
                 if (c.left) return any;
@@ -538,6 +722,7 @@ pub fn ServerConnection(comptime T: type) type {
                         defer c.gate.unlock();
                         c.dispatch_due = true;
                         c.moved = true;
+                        o.request_over = true;
                         break :ok if (c.jobs.getPtr(o.id)) |job| Core.takeEnd(job) else true;
                     };
                     // As above: the session counted the octets already.
@@ -564,6 +749,7 @@ pub fn ServerConnection(comptime T: type) type {
                 .settings, .goaway, .can_request => {},
                 // Every stream is gone, and their ids come again.
                 .early_data_rejected => for (c.outs.items) |o| c.lose(o),
+                .datagram => |x| c.takeDatagram(@backingInt(x.id), x.payload),
                 .closed => c.leave(),
             }
         }
@@ -681,6 +867,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn end(c: *Self, o: *Out) void {
             o.ended = true;
             o.dirty = false;
+            if (o.dg) |d| d.out.clear(c.gpa);
             const staged = o.interim.items.len + o.staged.items.len + o.tail.items.len;
             wipe.release(c.gpa, &o.interim);
             wipe.release(c.gpa, &o.staged);
@@ -838,6 +1025,7 @@ pub fn ServerConnection(comptime T: type) type {
                 var fields: [max_head_fields]qpack.Field = undefined;
                 const list = unpack(o.sending.items[0..o.send_head], &fields);
                 c.session.sendHead(q, sid, list, last, c.now) catch |err| return c.refused(q, o, err);
+                o.head_given = true;
                 o.sent = o.send_head;
                 o.taken += o.send_head;
                 o.send_head = 0;
@@ -1146,6 +1334,8 @@ pub fn ServerConnection(comptime T: type) type {
                 c.gate.lock();
                 const open = o.detached;
                 const alive = !o.ended and !o.fin;
+                const fits = open and alive and o.wanted != 0 and o.wanted <= c.room(o);
+                if (fits) o.wanted = 0;
                 c.gate.unlock();
                 if (!open) continue;
                 if (!o.told_open) {
@@ -1155,7 +1345,7 @@ pub fn ServerConnection(comptime T: type) type {
                 if (!alive) {
                     o.told_gone = true;
                     hook(c.opts.on_detached_ctx, c.handle(), .{ .gone = o.id });
-                }
+                } else if (fits) hook(c.opts.on_detached_ctx, c.handle(), .{ .room = o.id });
             }
         }
 
@@ -1209,8 +1399,12 @@ pub fn ServerConnection(comptime T: type) type {
             defer c.gate.unlock();
             const o = c.openDetached(id) orelse return error.StreamGone;
             if (bytes.len > c.opts.max_staged_stream) return error.Overloaded;
-            if (bytes.len > c.room(o)) return error.WouldBlock;
+            if (bytes.len > c.room(o)) {
+                o.wanted = std.math.lossyCast(u32, bytes.len);
+                return error.WouldBlock;
+            }
             c.stage(o, bytes) catch return error.Overloaded;
+            if (bytes.len >= o.wanted) o.wanted = 0;
         }
 
         fn detachedClose(ptr: *anyopaque, id: u62) void {

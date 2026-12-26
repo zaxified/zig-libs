@@ -6,6 +6,7 @@
 //! kernel's is one more member of `Options.Engine` and `Server.engine`.
 
 const std = @import("std");
+const datagram = @import("datagram.zig");
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const tlsresume = @import("tlsresume");
@@ -51,7 +52,9 @@ pub const Options = struct {
     /// and prove any address.** Draw it from a CSPRNG and use it for nothing else. Another secret (a
     /// rotation) makes old tokens worthless (their client is one with an unproved address again) and old
     /// connections wait for their idle timeout. Processes may share it only if every datagram of a living
-    /// connection reaches its own process: another one would reset it (RFC 9000 section 21.11).
+    /// connection reaches its own process: another one would reset it (RFC 9000 section 21.11). Their wall
+    /// clocks have to agree within 5 s, or a Retry token of one is INVALID_TOKEN at another; each reads its
+    /// clock once, at `init`, and goes on by the monotonic one.
     /// Read by `init` only, and not kept.
     host_key: ?*const [32]u8 = null,
 
@@ -76,7 +79,8 @@ pub const Options = struct {
     };
 
     pub const Connections = struct {
-        /// Of each worker. The next client is refused.
+        /// Of each worker. A new client then gets no answer (`stats().transport.no_room`); one that brings a
+        /// token is refused.
         max: u32 = 10_000,
         /// Silence after which a connection is over. 0: none.
         idle_timeout_ms: u32 = 30_000,
@@ -283,7 +287,8 @@ pub const Traffic = struct {
     /// Handshakes begun, and those that came to an end.
     handshakes: u64 = 0,
     handshakes_done: u64 = 0,
-    /// CONNECTION_REFUSED and INVALID_TOKEN said to a client: `Admission`, `Connections.max`, a bad token.
+    /// CONNECTION_REFUSED and INVALID_TOKEN said to a client: `Admission`, a bad token, and no room for one
+    /// that brought a token. Others that find no room hear nothing and are in `no_room`.
     handshakes_refused: u64 = 0,
     /// Retry packets sent, stateless resets sent.
     retries: u64 = 0,
@@ -294,6 +299,10 @@ pub const Traffic = struct {
     token_handshakes: u64 = 0,
     /// Lost before they were read, because a socket's buffer was full.
     kernel_drops: u64 = 0,
+    /// First contacts turned away without a word because there was no room: `Connections.max`, the line of
+    /// those not yet decided about, the bound on handshakes under way, or a stop. It counts what
+    /// arrived, not clients: one that keeps trying is counted each time.
+    no_room: u64 = 0,
 };
 
 /// What an engine is given. Everything in it outlives the engine.
@@ -454,6 +463,14 @@ pub const Server = struct {
         const connection = server.connectionOf(req) orelse return null;
         switch (s.engine) {
             inline else => |*e| return e.peerOf(connection),
+        }
+    }
+
+    /// For a handler of this server, about its own request: the HTTP datagrams (RFC 9297) of an extended CONNECT of a
+    /// protocol in `Options.http.connect_protocols`, when `Options.http.datagrams` asks for them. Null otherwise.
+    pub fn datagrams(s: *const Server, req: *const http.Server.Request) ?datagram.Datagrams {
+        switch (s.engine) {
+            inline else => |*e| return e.datagramsOf(req),
         }
     }
 

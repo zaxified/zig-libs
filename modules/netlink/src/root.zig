@@ -415,6 +415,11 @@ pub const IFLA_PROMISCUITY: u16 = 30;
 pub const IFLA_NUM_TX_QUEUES: u16 = 31;
 pub const IFLA_NUM_RX_QUEUES: u16 = 32;
 pub const IFLA_CARRIER: u16 = 33;
+/// 4 or 8 bytes (`nla_put_uint`); Linux 6.13.
+pub const IFLA_MAX_PACING_OFFLOAD_HORIZON: u16 = 66;
+/// Linux 6.18, read only.
+pub const IFLA_HEADROOM: u16 = 68;
+pub const IFLA_TAILROOM: u16 = 69;
 pub const IFLA_LINK_NETNSID: u16 = 37;
 pub const IFLA_MIN_MTU: u16 = 50;
 pub const IFLA_MAX_MTU: u16 = 51;
@@ -590,6 +595,14 @@ pub const Link = struct {
     min_mtu: u32 = 0,
     max_mtu: u32 = 0,
     promiscuity: u32 = 0,
+    /// `IFLA_HEADROOM` / `IFLA_TAILROOM`: bytes the device wants free around a
+    /// packet; null before Linux 6.18.
+    headroom: ?u16 = null,
+    tailroom: ?u16 = null,
+    /// `IFLA_MAX_PACING_OFFLOAD_HORIZON`: how far ahead, in nanoseconds, the
+    /// device can take a packet's departure time; 0 = it cannot pace. Null
+    /// before Linux 6.13.
+    max_pacing_offload_horizon: ?u64 = null,
     /// `IFLA_CARRIER`; null when the kernel sent none.
     carrier: ?bool = null,
     /// `IFLA_LINK_NETNSID`: the peer's network namespace id (a veth whose
@@ -903,6 +916,13 @@ pub fn parseLink(payload: []const u8) codec.Error!?Link {
             }
         },
         IFLA_PROMISCUITY => l.promiscuity = a.asU32() catch l.promiscuity,
+        IFLA_HEADROOM => l.headroom = a.asU16() catch l.headroom,
+        IFLA_TAILROOM => l.tailroom = a.asU16() catch l.tailroom,
+        IFLA_MAX_PACING_OFFLOAD_HORIZON => l.max_pacing_offload_horizon = switch (a.data.len) {
+            4 => std.mem.readInt(u32, a.data[0..4], native_endian),
+            8 => std.mem.readInt(u64, a.data[0..8], native_endian),
+            else => l.max_pacing_offload_horizon,
+        },
         IFLA_CARRIER => if (a.asU8()) |v| {
             l.carrier = v != 0;
         } else |_| {},
@@ -8142,6 +8162,9 @@ test "parseLink: the added top-level attributes and a hostile kind data" {
     try codec.appendAttrU32(gpa, &list, IFLA_MAX_MTU, 9000);
     try codec.appendAttrU32(gpa, &list, IFLA_PROMISCUITY, 1);
     try codec.appendAttrU8(gpa, &list, IFLA_CARRIER, 1);
+    try codec.appendAttrU16(gpa, &list, IFLA_HEADROOM, 96);
+    try codec.appendAttrU16(gpa, &list, IFLA_TAILROOM, 32);
+    try codec.appendAttrU32(gpa, &list, IFLA_MAX_PACING_OFFLOAD_HORIZON, 4_000_000_000);
     try codec.appendAttr(gpa, &list, IFLA_LINK_NETNSID, &std.mem.toBytes(@as(i32, -1)));
     const l = (try parseLink(list.items)).?;
     try testing.expectEqual(@as(u32, 1000), l.txqlen);
@@ -8153,6 +8176,15 @@ test "parseLink: the added top-level attributes and a hostile kind data" {
     try testing.expectEqual(@as(u32, 1), l.promiscuity);
     try testing.expectEqual(@as(?bool, true), l.carrier);
     try testing.expectEqual(@as(?i32, -1), l.link_netnsid);
+    try testing.expectEqual(@as(?u16, 96), l.headroom);
+    try testing.expectEqual(@as(?u16, 32), l.tailroom);
+    try testing.expectEqual(@as(?u64, 4_000_000_000), l.max_pacing_offload_horizon);
+    // The kernel sends the horizon in 8 bytes when 4 are too few.
+    list.shrinkRetainingCapacity(ifinfomsg_len);
+    try codec.appendAttr(gpa, &list, IFLA_MAX_PACING_OFFLOAD_HORIZON, &std.mem.toBytes(@as(u64, 1 << 40)));
+    const wide = (try parseLink(list.items)).?;
+    try testing.expectEqual(@as(?u64, 1 << 40), wide.max_pacing_offload_horizon);
+    try testing.expectEqual(@as(?u16, null), wide.headroom);
     // A bad width on any of them is an error, as for the older attributes.
     list.shrinkRetainingCapacity(ifinfomsg_len);
     try codec.appendAttrU16(gpa, &list, IFLA_GROUP, 2);
@@ -8924,6 +8956,38 @@ fn netnsParityOn(nl: *Socket) !void {
         const l = (try findLink(nl, "g2bond")) orelse return error.TestBondMissing;
         if (l.info != .bond or l.info.bond.mode != 1 or l.info.bond.miimon != 100) return error.TestBond;
         made += 1;
+        // Newer than the namespace's kernel: null, else what the kernel measured (a bond adds none).
+        if (l.max_pacing_offload_horizon) |h| if (h != 0) return error.TestPacing;
+        if (l.headroom) |h| if (h > 1024) return error.TestHeadroom;
+
+        // LACP options: the ones every kernel here has are checked, the three newer ones when it took them.
+        const lacp: ext.Bond = .{
+            .mode = .lacp,
+            .lacp_rate = 1,
+            .lacp_active = false,
+            .lacp_strict = true,
+            .ad_select = 1,
+            .broadcast_neighbor = true,
+            .coupled_control = false,
+            .min_links = 2,
+            .all_slaves_active = true,
+            .resend_igmp = 3,
+            .lp_interval = 7,
+        };
+        if (!try tryLinkAdd(nl, .{ .name = "g2lacp", .kind = "bond", .kind_data = .{ .bond = lacp } })) return error.TestBondLacp;
+        const b = ((try findLink(nl, "g2lacp")) orelse return error.TestBondMissing).info.bond;
+        if (b.mode != 4 or b.lacp_rate != 1 or b.lacp_active or b.ad_select != 1 or b.min_links != 2 or
+            !b.all_slaves_active or b.resend_igmp != 3 or b.lp_interval != 7) return error.TestBondLacp;
+        if (b.coupled_control) return error.TestBondCoupled;
+        if (verboseSkip()) std.debug.print("bond: lacp_strict {} broadcast_neighbor {}\n", .{ b.lacp_strict, b.broadcast_neighbor });
+        // The kernel refuses an 802.3ad option in another mode.
+        if (nl.linkAdd(.{ .name = "g2bad", .kind = "bond", .kind_data = .{ .bond = .{ .mode = .active_backup, .lacp_rate = 1 } } }, .{})) |_|
+            return error.TestBondModeRule
+        else |_| {}
+        const ab: ext.Bond = .{ .mode = .active_backup, .miimon = 100, .primary = d0.index, .primary_reselect = 2, .fail_over_mac = 1, .num_peer_notif = 4, .peer_notif_delay = 200 };
+        if (!try tryLinkAdd(nl, .{ .name = "g2ab", .kind = "bond", .kind_data = .{ .bond = ab } })) return error.TestBondBackup;
+        const c = ((try findLink(nl, "g2ab")) orelse return error.TestBondMissing).info.bond;
+        if (c.primary_reselect != 2 or c.fail_over_mac != 1 or c.num_peer_notif != 4 or c.peer_notif_delay != 200) return error.TestBondBackup;
     }
     if (try tryLinkAdd(nl, .{
         .name = "g2gre",
@@ -9023,6 +9087,15 @@ fn netnsParityOn(nl: *Socket) !void {
             const peer = (try findLink(nl, "g3nkp")) orelse return error.TestNetkitPeerMissing;
             if (peer.info != .netkit or peer.info.netkit.primary) return error.TestNetkitPeer;
             made_new += 1;
+            if (try tryLinkAdd(nl, .{ .name = "g3nk1", .kind = "netkit", .kind_data = .{ .netkit = .{ .mode = .l3, .headroom = 96, .tailroom = 32, .pairing = .single } } })) {
+                const one = (try findLink(nl, "g3nk1")) orelse return error.TestNetkitMissing;
+                if (one.info.netkit.headroom != 96 or one.info.netkit.tailroom != 32) return error.TestNetkitRoom;
+                if (one.headroom) |h| if (h != 96 or one.tailroom.? != 32) return error.TestLinkRoom;
+                // A kernel before 7.1 made a pair of it.
+                const single = one.info.netkit.pairing == 1;
+                if (single and one.parent != 0) return error.TestNetkitSingle;
+                if (verboseSkip()) std.debug.print("netkit: single {}, link headroom {?d}\n", .{ single, one.headroom });
+            }
         }
         // Tunnel extras (2026-12-14): `external`, `encap none`, erspan, the
         // read-back of each, and a change of kind data.

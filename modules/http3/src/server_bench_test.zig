@@ -137,6 +137,7 @@ const Pushed = struct {
         const p: *Pushed = @ptrCast(@alignCast(ctx));
         p.handle = d;
         switch (e) {
+            .room => {},
             .open => |id| for (&p.open) |*o| if (o.* == null) {
                 o.* = id;
                 p.left = pushes_each;

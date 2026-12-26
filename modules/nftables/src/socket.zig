@@ -1148,6 +1148,21 @@ test "growBuffer: a ceiling below the current size leaves the buffer alone" {
     var forced: Fake = .{ .cur = 1_000_000, .max = 200_000, .may_force = true };
     growBufferOver(&forced, 900_000);
     try testing.expectEqual(@as(u32, 1_800_000), forced.cur);
+    // Forced past the ceiling: the capped option is not used after it.
+    var forced_below: Fake = .{ .cur = 100_000, .max = 200_000, .may_force = true };
+    growBufferOver(&forced_below, 900_000);
+    try testing.expectEqual(@as(u32, 1_800_000), forced_below.cur);
+    // Already large enough: not even a forced buffer is touched.
+    var large: Fake = .{ .cur = 5_000_000, .max = 200_000, .may_force = true };
+    growBufferOver(&large, 900_000);
+    try testing.expectEqual(@as(u32, 5_000_000), large.cur);
+}
+
+test "SocketBuffer.capped: the size a set would give, from a throwaway socket" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const b: SocketBuffer = .{ .fd = -1, .opt = linux.SO.RCVBUF, .force_opt = linux.SO.RCVBUFFORCE };
+    // The kernel stores twice what is asked for, up to `rmem_max` (at least 100 000 on any host).
+    try testing.expectEqual(@as(?u32, 100_000), b.capped(50_000));
 }
 
 test "growBuffer: grows to what is asked for and never shrinks" {
@@ -2604,4 +2619,45 @@ test "live: dump results own their strings; reads reset what they claim to; ever
         }
         try testing.expect(saw);
     } else |_| {}
+}
+
+/// Set the receive buffer to a few KiB, so that growing it shows whatever the
+/// host's ceiling is; returns what the kernel reports.
+fn shrinkReceiveBuffer(fd: i32) u32 {
+    const small: u32 = 8192;
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVBUF, @ptrCast(&small), @sizeOf(u32));
+    return bufferSize(fd, linux.SO.RCVBUF);
+}
+
+test "live: growBuffer grows a buffer that holds the wanted size but not twice it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var sock = try liveSocket("buffers");
+    defer sock.close();
+    const fd = sock.nl.fd;
+    const before = shrinkReceiveBuffer(fd);
+    // More than half of what is there, so the kernel's doubling must show.
+    const want = before * 3 / 4;
+    growBuffer(fd, linux.SO.RCVBUF, linux.SO.RCVBUFFORCE, want);
+    try testing.expectEqual(want * 2, bufferSize(fd, linux.SO.RCVBUF));
+}
+
+test "live: a batch without acknowledgements leaves the receive buffer alone" {
+    var sock = try liveSocket("no-ack buffer");
+    defer sock.close();
+    dropTable(&sock, .inet, "zig_nftables_noack");
+    try sock.setRecvTimeout(200);
+    var b = try sock.beginBatch(.{ .ack = false });
+    defer b.deinit();
+    try b.addTable(.{ .family = .inet, .name = "zig_nftables_noack" });
+    for (0..40) |_| try b.addChain(.{ .family = .inet, .table = "zig_nftables_noack", .name = "c" });
+    const before = shrinkReceiveBuffer(sock.nl.fd);
+    sock.commit(&b) catch |err| switch (err) {
+        error.KernelRejected, error.AccessDenied, error.NotSupported => {
+            skipUnprivileged(&sock, "no-ack buffer", err);
+            return error.SkipZigTest;
+        },
+        else => return err,
+    };
+    defer dropTable(&sock, .inet, "zig_nftables_noack");
+    try testing.expectEqual(before, bufferSize(sock.nl.fd, linux.SO.RCVBUF));
 }

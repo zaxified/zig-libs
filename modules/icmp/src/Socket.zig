@@ -1577,3 +1577,12 @@ test "recvErr returns the quoted destination, the ICMP error and its offender" {
         else => return error.TestUnexpectedResult,
     }
 }
+
+test "parseControl: a message of IP_PKTINFO's type at another level is no destination" {
+    var buf: [96]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var packet: [1]u8 = .{0};
+    const data: [@sizeOf(linux.in_pktinfo)]u8 = @splat(1);
+    var info: RecvInfo = .{ .packet = &packet };
+    parseControl(testCmsg(&buf, linux.SOL.SOCKET, linux.IP.PKTINFO, &data), &info);
+    try std.testing.expectEqual(@as(?netaddr.Ip, null), info.dst);
+}

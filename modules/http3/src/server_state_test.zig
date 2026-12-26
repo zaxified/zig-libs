@@ -61,6 +61,7 @@ const Probe = struct {
         (switch (e) {
             .open => |id| p.opened.append(testing.allocator, id),
             .gone => |id| p.gone.append(testing.allocator, id),
+            .room => {},
         }) catch @panic("memory");
     }
 
@@ -811,7 +812,12 @@ test "octets for others that come in, and a handler with nothing more to read, l
 fn Hooked(comptime T: type) type {
     return struct {
         const Self = @This();
-        pub const caps = T.caps;
+        /// No datagrams: nothing here hooks them.
+        pub const caps: transport.Caps = blk: {
+            var c = T.caps;
+            c.datagrams = false;
+            break :blk c;
+        };
         inner: *T,
         tasks: *harness.Tasks,
         fired: bool = false,

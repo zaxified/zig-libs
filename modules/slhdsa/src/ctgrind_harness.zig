@@ -40,10 +40,11 @@
 //!     consequence — they are computed FROM this secret, not independent of
 //!     it. SK.seed stays public for this target.
 //!
-//! `SlhDsaSha2_128f` is the instantiation under test — chosen for signing
-//! speed under valgrind ("f" sets trade signature size for fast signing;
-//! this instrument's job is to measure the gap, not to find the worst
-//! case). `addrnd = null` (FIPS 205 deterministic signing, Algorithm 22)
+//! The instantiations under test are `SlhDsaSha2_128f` (targets `seed`,
+//! `prf`) and `SlhDsaShake_128f` (`shake-seed`, `shake-prf`: the four-way
+//! walks of `shake4.zig`) — chosen for signing speed under valgrind ("f" sets
+//! trade signature size for fast signing; this instrument's job is to measure
+//! the gap, not to find the worst case). `addrnd = null` (FIPS 205 deterministic signing, Algorithm 22)
 //! so opt_rand = PK.seed and no extra entropy source needs modeling.
 //!
 //! ## The two traps (see `ct25519`'s harness for the full writeup)
@@ -92,16 +93,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const slhdsa = @import("root.zig");
 
-/// The instantiation under test — see the module doc above for why "f".
-const S = slhdsa.SlhDsaSha2_128f;
-
-const Target = enum { seed, prf };
+const Target = enum {
+    seed,
+    prf,
+    @"shake-seed",
+    @"shake-prf",
+};
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
-    if (std.mem.eql(u8, s, "seed")) return .seed;
-    if (std.mem.eql(u8, s, "prf")) return .prf;
-    return error.UnknownTarget;
+    return std.meta.stringToEnum(Target, s) orelse error.UnknownTarget;
 }
 
 fn parseTaint(s: []const u8) !Taint {
@@ -114,7 +115,7 @@ fn parseTaint(s: []const u8) !Taint {
 /// Computed at runtime (not folded at comptime) so tainting SK.seed/SK.prf
 /// afterwards actually marks memory `sign()` reads. A fixed seed just keeps
 /// repeated runs of the table comparable.
-fn fixedKeyPair(out: *S.KeyPair) void {
+fn fixedKeyPair(comptime S: type, out: *S.KeyPair) void {
     const msg = "ctgrind-slhdsa-harness-keygen-seed-v1";
     var wide: [64]u8 = undefined;
     std.crypto.hash.sha2.Sha512.hash(msg, &wide, .{});
@@ -144,13 +145,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const taint = try parseTaint(taint_arg);
 
     std.debug.print("valgrind_support={}\n", .{builtin.valgrind_support});
+    switch (target) {
+        .seed, .prf => try measure(slhdsa.SlhDsaSha2_128f, target, taint),
+        .@"shake-seed", .@"shake-prf" => try measure(slhdsa.SlhDsaShake_128f, target, taint),
+    }
+}
 
+fn measure(comptime S: type, target: Target, taint: Taint) !void {
     var kp: S.KeyPair = undefined;
-    fixedKeyPair(&kp);
+    fixedKeyPair(S, &kp);
 
     switch (target) {
-        .seed => if (taint == .yes) std.valgrind.memcheck.makeMemUndefined(&kp.sk.seed),
-        .prf => if (taint == .yes) std.valgrind.memcheck.makeMemUndefined(&kp.sk.prf),
+        .seed, .@"shake-seed" => if (taint == .yes) std.valgrind.memcheck.makeMemUndefined(&kp.sk.seed),
+        .prf, .@"shake-prf" => if (taint == .yes) std.valgrind.memcheck.makeMemUndefined(&kp.sk.prf),
     }
     // Reload BOTH fields through the volatile barrier regardless of which
     // one was tainted: the untainted field is already fully defined, so
