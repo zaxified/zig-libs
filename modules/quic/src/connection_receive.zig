@@ -57,7 +57,7 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     var authentic = false;
     var w: packet.Walker = .init(d.bytes, .{ .short_dcid_len = c.local_ids.len, .grease_bit = c.config.grease });
     while (w.next()) |p| {
-        switch (onPacketFrom(c, &p, d.ecn, d.bytes.len, from)) {
+        switch (onPacketFrom(c, &p, d.ecn, d.bytes.len, from, &d.local)) {
             .authentic => {
                 authentic = true;
                 // The connection may have followed it.
@@ -82,11 +82,12 @@ const Verdict = enum { authentic, refused, drop_rest };
 
 /// One that was kept: where it came from is not known any more, and moves nothing.
 fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize) Verdict {
-    return onPacketFrom(c, p, ecn, datagram_len, null);
+    return onPacketFrom(c, p, ecn, datagram_len, null, null);
 }
 
-/// `from`: the datagram, if it does not come from the address in use.
-fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize, from: ?*const connection.Datagram) Verdict {
+/// `from`: the datagram, if it does not come from the address in use. `local`: where it came to; null for a
+/// packet that was kept.
+fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize, from: ?*const connection.Datagram, local: ?*const types.Address) Verdict {
     const level: Level, const space: Space, const kind: rules.PacketType = switch (p.*) {
         .initial => .{ .initial, .initial, .initial },
         .handshake => .{ .handshake, .handshake, .handshake },
@@ -240,6 +241,17 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
             }
         }
         acked = acked or f == .ack;
+        if (f == .path_challenge) {
+            // One answer is owed at a time, to the newest question: not to one that was overtaken. A server asks a
+            // client on the move at both its addresses, and the old one may be read last, the proof done.
+            if (c.path.answer != null and largest != null and o.pn < largest.?) continue;
+        }
+        // §8.2.2: the answer goes where the question came, which for a client on the move may be the path it left.
+        // Looked up for this frame: one before it may have ended that path.
+        if (f == .path_challenge) if (local) |l| if (paths.older(c, l, used)) |old| {
+            old.answer = f.path_challenge;
+            continue;
+        };
         onFrame(c, &f, it.frameType(), level, used);
         if (c.isOver()) return .authentic;
     }
@@ -254,7 +266,8 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
         const moves = !probing and level != .early and (largest == null or o.pn > largest.?);
         paths.elsewhere(c, d, moves, used, question);
     } else if (used) |seq| if (largest == null or o.pn > largest.?) {
-        c.path.ours = seq;
+        // What still comes on a path a client has left says nothing about the one it is on.
+        if (local == null or paths.older(c, local.?, used) == null) c.path.ours = seq;
     };
     c.glitches(c.streams.takeTinyFragments());
     // RFC 9001 §4.1.2: for a server the end of the handshake is the confirmation as well.

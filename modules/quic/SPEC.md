@@ -666,7 +666,7 @@ peer's certificate chain and our first flight are bounded by `handshake.Limits`.
   next attempt says `given_up` and refuses a server that turns out to speak that one after all. Without
   `version_information` a server of version 1 has said "1, and only 1" (RFC 9368 §8); of any other version it is refused.
 - A reserved transport parameter and the fixed bit at random (`grease`) are on by default. The spin bit is one random
-  value per connection: it says nothing.
+  value per connection ID of the peer (§17.4): it says nothing, and links no two IDs.
 - `streams_available` comes for each direction whenever the peer's limits become known, also when nobody had asked.
 
 ### Memory of a connection
@@ -830,8 +830,13 @@ ngtcp2's `initiate_migration` probe first. `local` is a label that `Transmit.loc
 | Refused | Before the handshake is confirmed (§9), when the server said `disable_active_migration`, when it has given no connection ID that no packet went to (or takes none, §9.5), after the end. Nothing changes then |
 | What changes | An unused connection ID of the server's (it takes a new one of ours in turn), and congestion window, round trip, pacer and datagram size anew (§9.4; a client cannot see whether its host changed). PATH_CHALLENGE there. ACKs are owed again |
 | Proved | `Notice.migrated`, `proved` true; the path before is forgotten |
-| Not proved in 3 probe timeouts (3 s at least) | Back to the path before with its connection ID, window and round trip; what went to the new one is sent again; `Notice.migrated`, `proved` false |
+| Not proved in 3 probe timeouts (3 s at least), counted from the `now` of the call | Back to the path before with its connection ID, window and round trip; what went to the new one is sent again; `Notice.migrated`, `proved` false |
+| The server retired the ID of the path before (`retire_prior_to`) | The path before gets the next unused one, then or later. If there is none when the proof fails, the connection is over: `Notice.migrated`, `proved` false, then `Closed.path_lost` |
+| A question of the server (PATH_CHALLENGE) | Answered on the path it came on (§8.2.2): told apart by `Datagram.local`; with one label for both, by our connection ID in the packet. A question from an overtaken packet never pushes out one not yet answered |
+| Outcomes | One for the latest move: one replaced before its proof says nothing, one not taken before the next `migrate` is gone |
 | Again before the proof | The path between is given up, the proved one stays the one to return to |
+
+Datagrams are 1200 octets until a larger size is found anew; DATAGRAMs queued for the larger one are dropped.
 
 A client has no limit of three times towards its server, whose address is the one it had. A server needs nothing for this:
 it follows as it follows a NAT, sees its new connection ID in use and answers with another one of the client's.
@@ -1092,8 +1097,12 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
   over: a driver with such a filter turns it off unless the layout keeps the steering octet first.
 - **`workerOf` reads octets anybody chose** (any Initial's Destination Connection ID): it must not panic. A number outside
   the group, or our own, is treated as no other worker's.
-- **A generator that repeats itself** is asked `cid_tries` (8) times, then a random ID of the default layout is taken and
-  counted (`Stats.cid_fallbacks`): a balancer will not route it, but nothing hangs.
+- **A broken generator**, one whose ID is in use `cid_tries` (8) times in a row: a random ID of the default layout is taken and
+  counted (`Stats.cid_fallbacks`), so nothing hangs. Such an ID has not the caller's layout: a balancer may send it to another
+  server (only first bits `0b111` are unroutable in the draft), another worker may not find it and answer with a stateless
+  reset, which ends the connection. A counter above 0 is a fault to repair.
+- **An ID never comes twice**, also after it is gone: the reset token is a keyed hash of the ID alone, and a peer treats a
+  repeated one as a violation (§19.15). The endpoint sees only those in use; the rest is the generator's duty.
 - **The caller's duty:** IDs of one connection must not be linkable by others (RFC 9000 §5.1); whatever names the server is
   to be encrypted by the generator.
 

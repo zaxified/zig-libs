@@ -277,8 +277,9 @@ pub const Notice = union(enum) {
     path_changed: Address,
     /// `sendDatagram` said `QueueFull` and there is room again.
     datagram_room,
-    /// Client: what became of `migrate`. `proved`: the server answered at the new path. Else the
-    /// connection is back on the path it had before. `local` is the label of the path in use.
+    /// Client: what became of the latest `migrate`. `proved`: the server answered at the new path. Else the
+    /// connection is back on the path it had before, or, when the server has left it no connection ID
+    /// for that one, over (`Closed.path_lost` follows). `local` is the label of that path.
     migrated: struct { local: Address, proved: bool },
 };
 
@@ -554,6 +555,8 @@ pub const Connection = struct {
     over_at: ?Instant = null,
 
     spin: bool,
+    /// Makes the spin bit another one for each connection ID of the peer.
+    spin_salt: u64,
     random_state: u64,
     stats: Stats = .{},
 
@@ -632,6 +635,7 @@ pub const Connection = struct {
             .glitch = .{ .at = o.now },
             .retirements_from = o.now,
             .spin = o.seed[16] & 1 != 0,
+            .spin_salt = std.mem.readInt(u64, o.seed[16..24], .little),
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
         paths.makeKey(&c.challenge_key, o.seed);
@@ -1232,9 +1236,15 @@ pub const Connection = struct {
     /// caller, which `Transmit.local` gives back; it may be the one before, for a socket whose address
     /// the client does not know. The path is used at once, with a connection ID of the server's that no
     /// packet went to yet, and with congestion and round trip begun anew; PATH_CHALLENGE asks the server
-    /// there. `Notice.migrated` says what came of it. Call `transmit` after it. After an error nothing
-    /// has changed.
-    pub fn migrate(c: *Connection, local: Address) MigrateError!void {
+    /// there. Call `transmit` after it. After an error nothing has changed.
+    ///
+    /// Datagrams are 1200 octets again until a larger size is found (§9.4): DATAGRAMs waiting for the
+    /// larger one are dropped. `Notice.migrated` says what came of it, once for the latest move: a
+    /// move replaced by another before its proof says nothing, and an outcome not taken before the next
+    /// `migrate` is gone. So do not count notices; `local` in one is the path in use then.
+    pub fn migrate(c: *Connection, now: Instant, local: Address) MigrateError!void {
+        // The proof is timed from now, not from the last datagram of a connection that was waiting.
+        c.advance(now);
         return paths.migrate(c, local);
     }
 

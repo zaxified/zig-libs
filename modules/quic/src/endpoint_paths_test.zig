@@ -396,10 +396,11 @@ fn balancedWorker(_: ?*anyopaque, cid: []const u8) ?u8 {
     return if (cid.len < 2 or cid[0] != 0x07) null else cid[1];
 }
 
-/// The endpoint's own layout, made by the caller.
+/// The endpoint's own layout, made by the caller, with a mark that shows it was.
 fn steered(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
     @memcpy(out, request.random);
     out[0] = request.steering_octet;
+    out[1] = 0xee;
 }
 
 /// Broken: the same ID every time.
@@ -419,13 +420,14 @@ fn generated(generator: endpoint.CidGenerator, workers: u8) !struct { handed: u6
     var fallbacks: u64 = 0;
     var seen: usize = 0;
     for (r.t.hosts[0].workers, 0..) |*w, k| {
-        if (generator.workerOf == null) continue;
         for (w.e.slots) |*s| if (s.c) |c| for (&c.local_ids.slots) |*id| if (id.state == .active) {
-            try testing.expectEqual(@as(?u8, @intCast(k)), generator.workerOf.?(null, id.cid.slice()));
+            if (generator.workerOf) |of| {
+                try testing.expectEqual(@as(?u8, @intCast(k)), of(null, id.cid.slice()));
+            } else if (generator.make == &steered) try testing.expectEqual(@as(u8, 0xee), id.cid.buf[1]);
             seen += 1;
         };
     }
-    if (generator.workerOf != null) try testing.expect(seen >= 24);
+    try testing.expect(seen >= 24);
     try auditAll(&r);
     try r.t.finish(60 * second);
     try testing.expectEqual(@as(usize, 24), r.t.count(.done));
@@ -459,4 +461,23 @@ test "endpoint: a generator needs connection IDs" {
     try cfg.check();
     cfg.cid_generator = .{ .make = stuck };
     try testing.expectError(error.InvalidConfig, cfg.check());
+}
+
+test "migrate: through an endpoint, after 5 and after 20 seconds of silence" {
+    for ([_]u64{ 5, 20 }) |idle| {
+        var r: Rig = try .init(.{});
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        try r.t.run(idle * second);
+        const w, const a = appOf(&r, n);
+        const c = w.e.get(a.handle).?;
+        try c.migrate(r.t.now, c.path.local);
+        r.t.rebind(0, .port);
+        w.e.wake(a.handle);
+        try r.t.run(second);
+        try testing.expect(c.path.validated);
+        try testing.expectEqual(@as(u64, 1), c.stats.paths_validated);
+        try testing.expectEqual(@as(u64, 0), c.stats.paths_failed);
+    }
 }

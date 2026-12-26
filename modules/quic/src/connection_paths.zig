@@ -283,9 +283,39 @@ pub fn idsChanged(c: *Connection, before: u62) void {
         } else if (c.remote_ids.spare()) |seq| {
             take(c, seq);
             p.theirs = seq;
-        } else remove(c, s, @intCast(i));
+        } else if (c.side == .server) remove(c, s, @intCast(i));
+        // A client keeps its way back, and `refill` gives it an ID when the server has sent one.
     };
     freeIfEmpty(c);
+    c.paths_changed +%= 1;
+}
+
+/// Client: a packet that came to `local`, addressed to `used` of ours. The path to return to, if it came on that
+/// one and not on the one in use. A client's two paths have the server's one address, so the local label
+/// tells them apart. A socket on a wildcard has one label for both: then the server does, which sends to each
+/// with another of our connection IDs (§9.5).
+pub fn older(c: *Connection, local: *const Address, used: ?u62) ?*Path {
+    if (c.side != .client) return null;
+    const s = c.side_paths orelse return null;
+    const p = &s.slots[s.fallback orelse return null].?;
+    if (!local.eql(&p.local)) return null;
+    if (!p.local.eql(&c.path.local)) return p;
+    // Without connection IDs of ours nothing tells them apart, and one socket serves both.
+    if (c.local_ids.len == 0) return null;
+    const seq = used orelse return null;
+    return if (p.ours == seq and c.path.ours != seq) p else null;
+}
+
+/// Client: the path to return to has lost its connection ID to the server's `retire_prior_to`. The next unused
+/// one is its.
+fn refill(c: *Connection) void {
+    if (c.side != .client) return;
+    const s = c.side_paths orelse return;
+    const p = &s.slots[s.fallback orelse return].?;
+    if (c.remote_ids.cidOf(p.theirs) != null) return;
+    const seq = c.remote_ids.spare() orelse return;
+    take(c, seq);
+    p.theirs = seq;
     c.paths_changed +%= 1;
 }
 
@@ -293,6 +323,7 @@ pub fn idsChanged(c: *Connection, before: u62) void {
 /// packet went to yet (§9.5), and gives its own up (`Remote.renewal`). Twice at most: one that came late may have a number
 /// below the one in use.
 pub fn renew(c: *Connection) void {
+    refill(c);
     if (c.state != .confirmed or !c.path.validated or c.validation.ends_at != null) return;
     for (0..2) |_| {
         const seq = c.remote_ids.renewal() orelse return;
@@ -340,6 +371,7 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     c.path = .{ .local = local, .remote = before.remote, .validated = false, .trusted = true };
     _ = c.remote_ids.use(seq);
     // §9.4: whether our host is another one now cannot be seen from here, so everything begins anew.
+    // While a move is open there is a fallback, so an unproved path never becomes one.
     if (s.fallback == null) {
         c.recovery.leavePath(c.now, &s.recovery);
         const i = freeSlot(c, s);
@@ -650,10 +682,17 @@ fn succeeded(c: *Connection) void {
 fn failed(c: *Connection) void {
     c.validation = .{};
     c.stats.paths_failed += 1;
-    if (c.side_paths) |s| if (s.fallback != null) {
+    if (c.side_paths) |s| if (s.fallback) |i| {
         if (c.side == .client) {
             c.notices.migrated = true;
             c.migration_proved = false;
+            refill(c);
+            const p = &s.slots[i].?;
+            // Nothing may go there with an ID that the server has retired, or with that of another path.
+            if (c.remote_ids.cidOf(p.theirs) == null) {
+                c.path.local = p.local;
+                return c.over(.path_lost);
+            }
         }
         return back(c);
     };

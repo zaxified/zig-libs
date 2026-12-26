@@ -68,8 +68,12 @@ pub const Load = struct { handshakes: u32, octets: u64 };
 /// names the server is the caller's work.
 pub const CidGenerator = struct {
     ctx: ?*anyopaque = null,
-    /// Fills `out`, `Config.cid_len` octets, all of them. A result that is taken is asked for again,
-    /// `cid_tries` times, then the endpoint takes a random one (`Stats.cid_fallbacks`).
+    /// Fills `out`, `Config.cid_len` octets, all of them. It must never give the same ID twice, also not
+    /// long after the first is gone: the reset token is made of the ID alone (RFC 9000 §10.3.2). The
+    /// endpoint sees only those in use now; one of these is asked for again, `cid_tries` times, and then
+    /// the endpoint takes a random one (`Stats.cid_fallbacks`). That is for a broken generator: such an
+    /// ID has not the caller's layout, so a balancer may send it to another server, and another worker
+    /// may answer it with a stateless reset.
     make: *const fn (ctx: ?*anyopaque, out: []u8, request: Request) void,
     /// The worker that made an ID of this layout, null if none can be told. The octets are anybody's:
     /// it must cope with every one. Without it, and with several workers, `make` has to put
