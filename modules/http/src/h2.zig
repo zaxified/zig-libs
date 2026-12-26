@@ -884,6 +884,8 @@ pub const Connection = struct {
     /// closed-vs-idle can be told apart (§5.1). Bounded in practice by
     /// SETTINGS_MAX_CONCURRENT_STREAMS enforcement in the server layer.
     streams: std.AutoHashMapUnmanaged(u32, Stream) = .empty,
+    /// Entries removed from `streams` since it was last rehashed (`retire`).
+    streams_removed: u32 = 0,
     conn_send_window: i64 = default_initial_window_size,
     conn_recv_window: i64,
     /// `Stream.pad_owed` for the connection's window.
@@ -1081,11 +1083,19 @@ pub const Connection = struct {
             id <= c.highest_remote_stream_id;
     }
 
-    /// Forget a stream that has reached `.closed`. Call only once every
-    /// `*Stream` taken for the current frame has been finished with — the
-    /// map rehashes and the pointer dies here.
+    /// Forget a stream. Call only once every `*Stream` taken for the current
+    /// frame has been finished with, of this stream or any other: the map may
+    /// be rehashed here, which moves the entries.
     fn retire(c: *Connection, id: u31) void {
-        _ = c.streams.remove(id);
+        if (!c.streams.remove(id)) return;
+        // std's map leaves a tombstone where an entry was removed and never
+        // rehashes by itself, so on a long connection the table would have no
+        // free slot left and every new stream and every miss would walk all of
+        // it. Rehash in place once an eighth of the capacity was removed.
+        c.streams_removed += 1;
+        if (c.streams_removed <= c.streams.capacity() / 8) return;
+        c.streams.rehash(std.hash_map.AutoContext(u32){});
+        c.streams_removed = 0;
     }
 
     /// Retire `id` if the table says it is closed. The lookup is what makes
@@ -1191,7 +1201,7 @@ pub const Connection = struct {
             .recv_window = c.local_settings.initial_window_size,
         });
         // The peer never hears of this id; it may be left out (§5.1.1).
-        errdefer _ = c.streams.remove(id);
+        errdefer c.retire(id);
         try c.sendHeaders(out, id, fields, end_stream);
         return id;
     }
@@ -4987,4 +4997,47 @@ test "PING: the answers to our own are no flood, answers nobody asked for are" {
         conn.recv(wire.items, &out, &events) catch |err| break err;
     } else null;
     try testing.expect(flood.? == error.EnhanceYourCalm);
+}
+
+/// Slots of the stream table that a lookup cannot stop at: std's maps probe
+/// linearly until a slot that was never used, and a removed one does not count.
+fn streamSlotsInUse(c: *const Connection) usize {
+    var n: usize = 0;
+    for (0..c.streams.capacity()) |i| {
+        if (!c.streams.metadata.?[i].isFree()) n += 1;
+    }
+    return n;
+}
+
+test "a long connection leaves the stream table short to probe" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+
+    // 50 streams live at any time, 2000 served.
+    const live = 50;
+    var id: u31 = 1;
+    for (0..2000) |i| {
+        bytes.clearRetainingCapacity();
+        try encodeHeaders(gpa, &bytes, id, &.{0x82}, .{ .end_stream = true, .end_headers = true });
+        try conn.recv(bytes.items, &out, &events);
+        for (events.items) |*ev| ev.deinit(gpa);
+        events.clearRetainingCapacity();
+        if (i >= live) {
+            out.clearRetainingCapacity();
+            try conn.sendHeaders(&out, id - 2 * live, &.{.{ .name = ":status", .value = "200" }}, true);
+        }
+        id += 2;
+    }
+    try testing.expectEqual(@as(u32, live), conn.streams.count());
+    for (0..live) |k| try testing.expectEqual(StreamState.half_closed_remote, conn.stream(id - 2 - 2 * @as(u31, @intCast(k))).?.state);
+    // The live streams and the few removed since the last rehash, never the
+    // whole table: the other slots end a lookup.
+    try testing.expect(streamSlotsInUse(&conn) <= live + conn.streams.capacity() / 8);
 }

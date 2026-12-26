@@ -213,7 +213,8 @@ Row `keyed` pays for SipHash-1-3 under a secret key since 2026-12-23 (keys a cli
 
 ## Backlog / deferred
 
-None open.
+- **The store's growth pauses under the lock** (as it did before 2026-12-26). The store starts empty and, when it fills, rebuilds its index inside the critical section; nothing shrinks, so this happens only on the way up to `max_keys`. Not measured for today's map, which rebuilds from stored hashes; an in-place rehash of the previous store, which hashed every key again, took 0.2 ms at 4 096 keys, 7.5 ms at 65 536 and about 0.2 s at 1 048 576 (ReleaseSafe). A caller who sets `max_keys` that high could want the room reserved up front: `init` allocates nothing and cannot fail, so it would be a method to call after it (or an option, off by default). Not built.
+- **Speed of the array-map store is owed** (2026-12-26): a hit now reads the index, then the pointer array, then the entry. Measure a hit at 1e5 and 1e6 keys and the `keyed` bench row before the card's Performance grade is claimed again. If the extra line matters, the alternative is a pointer set of our own with backward-shift deletion.
 
 
 ## Anchoring

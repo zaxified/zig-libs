@@ -575,9 +575,14 @@ pub const Limiter = struct {
     options: Options,
     lock: std.atomic.Mutex = .unlocked,
     /// The entries themselves, hashed and compared by `Entry.key` (a copy
-    /// inside the entry's own allocation): a set of pointers, so a probe
-    /// reads one dense 8-byte slot and then the entry it names.
-    map: std.HashMapUnmanaged(*Entry, void, EntryContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// inside the entry's own allocation): a set of pointers with the hash
+    /// stored beside each, so a probe reads the entry only when the hashes
+    /// agree. An array hash map because keys come and go for as long as the
+    /// server runs: its removal (`swapRemove`, which moves the last pointer
+    /// into the hole) shifts the index back and leaves no tombstone, where
+    /// `std.HashMap`'s tombstones fill the table until every miss walks all
+    /// of it.
+    map: std.ArrayHashMapUnmanaged(*Entry, void, EntryContext, true) = .empty,
     /// The map's hash key: `Options.hash_key`, else drawn by `keyedhash.Key.local`.
     hash_key: keyedhash.Key,
     /// The idle expiry in force: `ttl_ms`, raised to the refill time of the
@@ -597,14 +602,16 @@ pub const Limiter = struct {
 
     /// The map's own context: an entry hashes as its key, under the limiter's
     /// hash key (the keys are the clients' to choose); two entries are equal
-    /// only when they are the same entry (keys are unique in the map).
+    /// only when they are the same entry (keys are unique in the map). The
+    /// map's hash is 32 bits: the keyed SipHash, truncated. Equal hashes
+    /// still compare the key.
     const EntryContext = struct {
         key: keyedhash.Key,
 
-        pub fn hash(c: EntryContext, e: *Entry) u64 {
-            return c.key.hash(e.key);
+        pub fn hash(c: EntryContext, e: *Entry) u32 {
+            return @truncate(c.key.hash(e.key));
         }
-        pub fn eql(_: EntryContext, a: *Entry, b: *Entry) bool {
+        pub fn eql(_: EntryContext, a: *Entry, b: *Entry, _: usize) bool {
             return a == b;
         }
     };
@@ -625,10 +632,10 @@ pub const Limiter = struct {
     /// the lock).
     const HashedKey = struct {
         h: u64,
-        pub fn hash(k: HashedKey, _: []const u8) u64 {
-            return k.h;
+        pub fn hash(k: HashedKey, _: []const u8) u32 {
+            return @truncate(k.h);
         }
-        pub inline fn eql(_: HashedKey, key: []const u8, e: *Entry) bool {
+        pub inline fn eql(_: HashedKey, key: []const u8, e: *Entry, _: usize) bool {
             keyedhash.countCompare();
             return keyEql(key, e.key);
         }
@@ -654,8 +661,7 @@ pub const Limiter = struct {
     }
 
     pub fn deinit(l: *Limiter) void {
-        var it = l.map.keyIterator();
-        while (it.next()) |e| l.freeEntry(e.*);
+        for (l.map.keys()) |e| l.freeEntry(e);
         l.map.deinit(l.gpa);
         l.* = undefined;
     }
@@ -764,8 +770,7 @@ pub const Limiter = struct {
         lockSpin(&l.lock);
         defer l.lock.unlock();
         const old = l.config();
-        var it = l.map.keyIterator();
-        while (it.next()) |e| e.*.bucket.advanceAt(old, now_ns);
+        for (l.map.keys()) |e| e.bucket.advanceAt(old, now_ns);
         if (rate_per_s) |r| l.options.rate_per_s = r;
         if (burst) |b| l.options.burst = b;
         l.idle_ns = idleNs(l.options);
@@ -901,7 +906,7 @@ pub const Limiter = struct {
     }
 
     fn removeEntry(l: *Limiter, e: *Entry) void {
-        const removed = l.map.removeContext(e, .{ .key = l.hash_key });
+        const removed = l.map.swapRemoveContext(e, .{ .key = l.hash_key });
         std.debug.assert(removed);
         l.lru.remove(&e.node);
         l.freeEntry(e);
@@ -2605,8 +2610,7 @@ fn expectOnlyKey(l: *Limiter, want: []const u8) !void {
     lockSpin(&l.lock);
     defer l.lock.unlock();
     try testing.expectEqual(@as(usize, 1), l.map.count());
-    var it = l.map.keyIterator();
-    try testing.expectEqualStrings(want, it.next().?.*.key);
+    try testing.expectEqualStrings(want, l.map.keys()[0].key);
 }
 
 test "middleware: an empty API-key header or X-Real-IP value falls through to the next source, not to the empty key" {
@@ -2725,4 +2729,42 @@ test "Limiter hashes under Options.hash_key when one is given" {
     var l: Limiter = .init(std.testing.allocator, .{ .rate_per_s = 1, .burst = 1, .key = .forwarded_ip, .hash_key = key });
     defer l.deinit();
     try std.testing.expectEqualSlices(u8, &key.bytes, &l.hash_key.bytes);
+}
+
+/// The store's index, read as std lays it out for up to 256 slots: one
+/// (entry, distance) byte pair a slot, entry 0xff = empty. Returns the number
+/// of slots in use and the longest unbroken run of them, which bounds what a
+/// lookup of an absent key walks.
+fn indexRuns(l: *const Limiter) !struct { used: usize, longest: usize, slots: usize } {
+    const header = l.map.index_header.?;
+    try testing.expect(header.bit_index <= 8);
+    const slots = @as(usize, 1) << @intCast(header.bit_index);
+    const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+    var used: usize = 0;
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (0..2 * slots) |i| { // twice round: a run may wrap
+        if (pairs[2 * (i % slots)] == 0xff) {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        longest = @max(longest, run);
+        if (i < slots) used += 1;
+    }
+    return .{ .used = used, .longest = longest, .slots = slots };
+}
+
+test "Limiter: keys that come and go leave no dead slot in the store" {
+    // Every new key on a full store is a removal and an insert.
+    var l: Limiter = .init(testing.allocator, .{ .rate_per_s = 1, .burst = 1, .max_keys = 100, .ttl_ms = 0, .key = .forwarded_ip });
+    defer l.deinit();
+    var buf: [16]u8 = undefined;
+    for (0..10_000) |i| _ = l.allowAt(try std.mem.print(&buf, "k{d}", .{i}), 0);
+    try testing.expectEqual(@as(usize, 100), l.map.count());
+    const runs = try indexRuns(&l);
+    try testing.expectEqual(@as(usize, 100), runs.used);
+    try testing.expect(runs.longest < runs.slots / 2);
+    // The newest key is tracked, and known: its bucket is spent.
+    try testing.expect(!l.allowAt("k9999", 0).allowed);
 }

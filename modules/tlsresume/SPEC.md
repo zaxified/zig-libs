@@ -143,7 +143,10 @@ group, early-data limits, ...) after it without breaking `parse`.
   reusable unless the server enforces something from RFC 8446 §8 — this
   module's chosen shape is `replay.StrikeRegister`'s single-use strike
   register (§8.1), implemented with a bounded fail-closed eviction policy
-  (see `replay.zig`'s module doc); a server that
+  (see `replay.zig`'s module doc). Its cost stays flat as identifiers turn
+  over (2026-12-26): the register's map is rehashed in the eviction sweep, or
+  the removed entries' tombstones would make each new identifier walk the whole
+  table. A server that
   skips this by policy (accepting resumption PSKs multiple times, common
   for the NON-0-RTT case — RFC 8446 only mandates single-use enforcement
   for 0-RTT/early-data acceptance, §8) is not "wrong" per se, but the type
