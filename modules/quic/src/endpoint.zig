@@ -62,6 +62,33 @@ pub const WaitingId = packed struct(u64) { index: u32, generation: u32 };
 /// Handshakes that have not come to an end: how many, and what they hold in memory.
 pub const Load = struct { handshakes: u32, octets: u64 };
 
+/// Connection IDs of the caller's own layout, for a balancer in front of the servers that routes by
+/// them (draft-ietf-quic-load-balancers). Borrowed with `ctx` by `Config`, called on the thread of the
+/// endpoint. IDs of one connection must not be linkable by others (RFC 9000 §5.1): encrypting what
+/// names the server is the caller's work.
+pub const CidGenerator = struct {
+    ctx: ?*anyopaque = null,
+    /// Fills `out`, `Config.cid_len` octets, all of them. A result that is taken is asked for again,
+    /// `cid_tries` times, then the endpoint takes a random one (`Stats.cid_fallbacks`).
+    make: *const fn (ctx: ?*anyopaque, out: []u8, request: Request) void,
+    /// The worker that made an ID of this layout, null if none can be told. The octets are anybody's:
+    /// it must cope with every one. Without it, and with several workers, `make` has to put
+    /// `Request.steering_octet` first.
+    workerOf: ?*const fn (ctx: ?*anyopaque, cid: []const u8) ?u8 = null,
+
+    pub const Request = struct {
+        /// `Config.worker`.
+        worker: u8,
+        /// The first octet of an ID as the endpoint would make it: `worker ^ cid_mask`.
+        steering_octet: u8,
+        /// `Config.cid_len` fresh octets of the endpoint's generator.
+        random: []const u8,
+    };
+};
+
+/// How often a generator is asked for an ID that nobody has.
+pub const cid_tries = 8;
+
 /// Borrowed with everything in it until `deinit`.
 pub const Config = struct {
     /// What a connection gets that is accepted or begun without its own.
@@ -93,6 +120,9 @@ pub const Config = struct {
     worker: u8 = 0,
     workers: u16 = 1,
     cid_mask: u8 = 0,
+    /// Null, the default: connection IDs are random, the worker in the first octet. Needs `cid_len` 8
+    /// or more.
+    cid_generator: ?CidGenerator = null,
     keys: Keys = .{},
     /// Seconds since 1970 at `Instant` 0: tokens outlive a process. When it is wrong, clients that
     /// bring one are asked again or get a Retry, and nothing else.
@@ -133,6 +163,7 @@ pub const Config = struct {
         if (c.cid_len > types.max_cid_len or c.cid_len < 8) {
             if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
         }
+        if (c.cid_generator != null and c.cid_len == 0) return error.InvalidConfig;
         if (c.server and (c.versions.len == 0 or c.versions.len > connection.max_versions or c.max_waiting == 0 or
             // A datagram of a client is kept in one chunk.
             c.pool.chunk_size < c.connection.max_datagram)) return error.InvalidConfig;
@@ -247,6 +278,8 @@ pub const Stats = struct {
     handed_over: u64 = 0,
     /// Datagrams from another worker for no connection that is here.
     dropped_handed: u64 = 0,
+    /// `Config.cid_generator` gave `cid_tries` IDs in a row that were taken; a random one was used.
+    cid_fallbacks: u64 = 0,
     /// Initials tried with the keys of a new client, `Config.trials_per_second`, and those there was no
     /// trial left for.
     trials: u64 = 0,
@@ -729,13 +762,31 @@ pub const Endpoint = struct {
     /// The worker a connection ID names, if that is another one of the group.
     fn otherWorker(e: *const Endpoint, dcid: []const u8) ?u8 {
         if (e.cfg.workers == 1 or dcid.len != e.cfg.cid_len) return null;
-        const w = dcid[0] ^ e.cfg.cid_mask;
+        const w = if (e.cfg.cid_generator) |*g|
+            if (g.workerOf) |of| of(g.ctx, dcid) orelse return null else dcid[0] ^ e.cfg.cid_mask
+        else
+            dcid[0] ^ e.cfg.cid_mask;
         return if (w == e.cfg.worker or w >= e.cfg.workers) null else w;
     }
 
     /// A connection ID nobody has.
     fn drawCid(e: *Endpoint) Cid {
         var cid: Cid = .{ .len = e.cfg.cid_len };
+        if (e.cfg.cid_generator) |*g| {
+            for (0..cid_tries) |_| {
+                var fresh: [types.max_cid_len]u8 = undefined;
+                e.draw(fresh[0..cid.len]);
+                // Whatever `make` leaves out is zero, not what was on the stack.
+                @memset(&cid.buf, 0);
+                g.make(g.ctx, cid.buf[0..cid.len], .{
+                    .worker = e.cfg.worker,
+                    .steering_octet = e.cfg.worker ^ e.cfg.cid_mask,
+                    .random = fresh[0..cid.len],
+                });
+                if (e.findCid(cid.slice()) == null) return cid;
+            }
+            e.counters.cid_fallbacks += 1;
+        }
         while (true) {
             e.draw(cid.buf[0..cid.len]);
             if (e.cfg.workers != 1) cid.buf[0] = e.cfg.worker ^ e.cfg.cid_mask;

@@ -9,6 +9,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   connection ID, congestion and round trip anew, PATH_CHALLENGE, and back to the path before when nobody answers.
   `Stats.paths_followed`, `paths_validated` and `paths_failed` count a client's moves too.
   **BREAKING:** `quic.connection.Notice` has a member `migrated` (a `switch` over it needs the arm).
+- **2026-12-26** — **ADDED:** connection IDs of the caller's layout, for a balancer that routes by them:
+  `quic.endpoint.Config.cid_generator` (`quic.endpoint.CidGenerator`), `quic.endpoint.cid_tries`, `Stats.cid_fallbacks`.
+  Null by default: connection IDs are as before.
 - **2026-12-26** — **ADDED:** `quic.endpoint.Stats.established` (handshakes of a server that came to an end) and `token_clients`
   (accepted with the address proved by a NEW_TOKEN token).
 - **2026-12-26** — **ADDED:** a client's key log. `quic.connection.Config.client_key_log` takes a `tlsserver.KeyLog` and is given each

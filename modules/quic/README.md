@@ -79,6 +79,16 @@ while (e.next(now)) |h| {
 - **Several workers** on one port: each has its own endpoint, with `worker`, `workers` and the same `cid_mask`. The first
   octet of every connection ID names its worker, for a socket filter to steer by; what comes to the wrong one all
   the same is handed over once, also in the middle of a handshake, so workers may come and go.
+- **Behind a balancer** that routes by connection ID (QUIC-LB), make the IDs yourself:
+
+  ```zig
+  fn make(_: ?*anyopaque, out: []u8, r: quic.endpoint.CidGenerator.Request) void {
+      @memcpy(out, r.random);
+      out[0] = r.steering_octet; // or give `workerOf` and any layout
+      out[1] = my_server_id;     // encrypt what names the server: IDs must not be linkable
+  }
+  // .cid_generator = .{ .make = make },
+  ```
 - **Several connections of one client** in a day: keep the token of `Notice.new_token` and give it to the next `connect`.
 - Bounds, the order of calls with reasons, and what one connection costs: [`SPEC.md`](SPEC.md) § Endpoint. The last part of
   `example/main.zig` is a server and its clients.

@@ -382,3 +382,81 @@ test "endpoint: clients without connection IDs are followed wherever they go" {
         try testing.expect(followed > 0 and r.t.rebinds > 10);
     }
 }
+
+// ── connection IDs of the caller ────────────────────────────────────────────
+
+/// A layout of a balancer: a first octet of its own, then the worker, then fresh octets.
+fn balanced(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    @memcpy(out, request.random);
+    out[0] = 0x07;
+    out[1] = request.worker;
+}
+
+fn balancedWorker(_: ?*anyopaque, cid: []const u8) ?u8 {
+    return if (cid.len < 2 or cid[0] != 0x07) null else cid[1];
+}
+
+/// The endpoint's own layout, made by the caller.
+fn steered(_: ?*anyopaque, out: []u8, request: endpoint.CidGenerator.Request) void {
+    @memcpy(out, request.random);
+    out[0] = request.steering_octet;
+}
+
+/// Broken: the same ID every time.
+fn stuck(_: ?*anyopaque, out: []u8, _: endpoint.CidGenerator.Request) void {
+    @memset(out, 0x5a);
+}
+
+fn generated(generator: endpoint.CidGenerator, workers: u8) !struct { handed: u64, fallbacks: u64 } {
+    var o: town.Options = .{ .workers = workers, .clients = 3 };
+    o.server.cid_generator = generator;
+    var r: Rig = try .init(o);
+    defer r.deinit();
+    for (0..24) |i| _ = try r.t.connect(i % 3, .{ .octets = 3000, .rounds = 3 });
+    // In the middle of the requests, while the connections are there to be looked at.
+    try r.t.run(150 * ms);
+    var handed: u64 = 0;
+    var fallbacks: u64 = 0;
+    var seen: usize = 0;
+    for (r.t.hosts[0].workers, 0..) |*w, k| {
+        if (generator.workerOf == null) continue;
+        for (w.e.slots) |*s| if (s.c) |c| for (&c.local_ids.slots) |*id| if (id.state == .active) {
+            try testing.expectEqual(@as(?u8, @intCast(k)), generator.workerOf.?(null, id.cid.slice()));
+            seen += 1;
+        };
+    }
+    if (generator.workerOf != null) try testing.expect(seen >= 24);
+    try auditAll(&r);
+    try r.t.finish(60 * second);
+    try testing.expectEqual(@as(usize, 24), r.t.count(.done));
+    for (r.t.hosts[0].workers) |*w| {
+        handed += w.e.stats().handed_over;
+        fallbacks += w.e.stats().cid_fallbacks;
+    }
+    return .{ .handed = handed, .fallbacks = fallbacks };
+}
+
+test "endpoint: connection IDs of the caller's layout name their worker, wherever the socket put the datagram" {
+    // The kernel reads the first octet, which this layout does not use for the worker.
+    const x = try generated(.{ .make = balanced, .workerOf = balancedWorker }, 3);
+    try testing.expect(x.handed > 0);
+    try testing.expectEqual(@as(u64, 0), x.fallbacks);
+}
+
+test "endpoint: a generator that keeps the steering octet first needs no workerOf" {
+    const x = try generated(.{ .make = steered }, 3);
+    try testing.expectEqual(@as(u64, 0), x.handed);
+    try testing.expectEqual(@as(u64, 0), x.fallbacks);
+}
+
+test "endpoint: a generator that repeats itself is given up on, not waited for" {
+    const x = try generated(.{ .make = stuck }, 1);
+    try testing.expect(x.fallbacks > 0);
+}
+
+test "endpoint: a generator needs connection IDs" {
+    var cfg: endpoint.Config = .{ .connection = &.{}, .server = false, .cid_len = 0, .unix_at_zero = 0 };
+    try cfg.check();
+    cfg.cid_generator = .{ .make = stuck };
+    try testing.expectError(error.InvalidConfig, cfg.check());
+}
