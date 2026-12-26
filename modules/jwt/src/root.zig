@@ -1500,40 +1500,8 @@ pub fn jwkFromValue(
         // and this module simply never reads the private half either way.
         if (source == .network and (obj.get("d") != null or obj.get("priv") != null))
             return error.PrivFromNetwork;
-        if (std.mem.eql(u8, kty, "RSA")) {
-            // RFC 7518 §6.3.1: n, e as base64url big-endian integers.
-            const n = try jwkMaterial(arena, obj, "n");
-            const e = try jwkMaterial(arena, obj, "e");
-            break :blk Key.rsaFromModExp(n, e) catch return error.InvalidKeyMaterial;
-        }
-        if (std.mem.eql(u8, kty, "EC")) {
-            // RFC 7518 §6.2.1: crv + x, y — fixed-width big-endian coords.
-            // Curve support is checked *before* touching the material so an
-            // unsupported curve reports as such, not as a material error.
-            const crv = (try jwkString(obj, "crv")) orelse return error.MissingCrv;
-            if (std.mem.eql(u8, crv, "P-256")) {
-                const x = try jwkMaterial(arena, obj, "x");
-                const y = try jwkMaterial(arena, obj, "y");
-                if (x.len != 32 or y.len != 32) return error.InvalidKeyMaterial;
-                break :blk Key.ecdsaP256FromCoords(x[0..32].*, y[0..32].*) catch
-                    return error.InvalidKeyMaterial;
-            }
-            if (std.mem.eql(u8, crv, "P-384")) {
-                const x = try jwkMaterial(arena, obj, "x");
-                const y = try jwkMaterial(arena, obj, "y");
-                if (x.len != 48 or y.len != 48) return error.InvalidKeyMaterial;
-                break :blk Key.ecdsaP384FromCoords(x[0..48].*, y[0..48].*) catch
-                    return error.InvalidKeyMaterial;
-            }
-            if (std.mem.eql(u8, crv, "P-521")) {
-                const x = try jwkMaterial(arena, obj, "x");
-                const y = try jwkMaterial(arena, obj, "y");
-                if (x.len != 66 or y.len != 66) return error.InvalidKeyMaterial;
-                break :blk Key.ecdsaP521FromCoords(x[0..66].*, y[0..66].*) catch
-                    return error.InvalidKeyMaterial;
-            }
-            return error.UnsupportedCrv;
-        }
+        if (std.mem.eql(u8, kty, "RSA")) break :blk try jwkRsaKey(arena, obj);
+        if (std.mem.eql(u8, kty, "EC")) break :blk try jwkEcKey(arena, obj);
         if (std.mem.eql(u8, kty, "OKP")) {
             // RFC 8037 §2: crv + x (the raw public key bytes).
             const crv = (try jwkString(obj, "crv")) orelse return error.MissingCrv;
@@ -1603,7 +1571,47 @@ pub fn jwkFromValue(
     };
 }
 
-/// Optional JWK member that, when present, must be a JSON string.
+/// The `kty:"RSA"` key of `jwkFromValue`. A frame of its own, like `jwkEcKey` and `akpKey`: what
+/// builds a public key by value (an RSA modulus of up to 8192 bits, curve points) needs up to
+/// 20 KiB of stack, and inlined into `jwkFromValue` it pushes the decoder of an `oct` secret as
+/// far down, past `jwks_burn` in ReleaseFast for x86-64-v3 (2026-12-26).
+noinline fn jwkRsaKey(arena: std.mem.Allocator, obj: std.json.ObjectMap) JwkError!Key {
+    // RFC 7518 §6.3.1: n, e as base64url big-endian integers.
+    const n = try jwkMaterial(arena, obj, "n");
+    const e = try jwkMaterial(arena, obj, "e");
+    return Key.rsaFromModExp(n, e) catch return error.InvalidKeyMaterial;
+}
+
+/// The `kty:"EC"` key of `jwkFromValue`; its own frame as `jwkRsaKey`.
+noinline fn jwkEcKey(arena: std.mem.Allocator, obj: std.json.ObjectMap) JwkError!Key {
+    // RFC 7518 §6.2.1: crv + x, y — fixed-width big-endian coords.
+    // Curve support is checked *before* touching the material so an
+    // unsupported curve reports as such, not as a material error.
+    const crv = (try jwkString(obj, "crv")) orelse return error.MissingCrv;
+    if (std.mem.eql(u8, crv, "P-256")) {
+        const x = try jwkMaterial(arena, obj, "x");
+        const y = try jwkMaterial(arena, obj, "y");
+        if (x.len != 32 or y.len != 32) return error.InvalidKeyMaterial;
+        return Key.ecdsaP256FromCoords(x[0..32].*, y[0..32].*) catch
+            return error.InvalidKeyMaterial;
+    }
+    if (std.mem.eql(u8, crv, "P-384")) {
+        const x = try jwkMaterial(arena, obj, "x");
+        const y = try jwkMaterial(arena, obj, "y");
+        if (x.len != 48 or y.len != 48) return error.InvalidKeyMaterial;
+        return Key.ecdsaP384FromCoords(x[0..48].*, y[0..48].*) catch
+            return error.InvalidKeyMaterial;
+    }
+    if (std.mem.eql(u8, crv, "P-521")) {
+        const x = try jwkMaterial(arena, obj, "x");
+        const y = try jwkMaterial(arena, obj, "y");
+        if (x.len != 66 or y.len != 66) return error.InvalidKeyMaterial;
+        return Key.ecdsaP521FromCoords(x[0..66].*, y[0..66].*) catch
+            return error.InvalidKeyMaterial;
+    }
+    return error.UnsupportedCrv;
+}
+
 /// The `kty:"AKP"` key of `jwkFromValue` (RFC 9964 §5), expanded into the
 /// set's arena, which the `Key` borrows (a skipped key's storage is freed with
 /// the arena). Its own frame on purpose: std's `fromBytes` builds the expanded
@@ -1629,6 +1637,7 @@ noinline fn akpKey(arena: std.mem.Allocator, set: Alg, pub_bytes: []const u8) (J
     }
 }
 
+/// Optional JWK member that, when present, must be a JSON string.
 fn jwkString(obj: std.json.ObjectMap, name: []const u8) error{InvalidMember}!?[]const u8 {
     const v = obj.get(name) orelse return null;
     return switch (v) {

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix** (secrets, no API change; since the change of 2026-12-25, in no release): in ReleaseFast for x86-64-v3 `parseJwks` left about
+  100 bytes of its frames below the stack it overwrites, where an `oct` secret is decoded. RSA and EC keys are built in frames of their own now, so it stays well above.
 - **2026-12-25** — **NEW (additive):** `jwt.dpop`, DPoP (RFC 9449). Client: `createProof`, `authorizationValue`, `responseNonce`, `challengeWantsNonce`, `oauthErrorWantsNonce`, `NonceJar`, `thumbprint` (RFC 7638), `generateEs256`, `generateEd25519`.
   Server: `Verifier` (every check of §4.3 and the replay check; `Options.replay` has no default), `ReplayStore` and the bounded `MemoryReplayStore` (full refuses), `StatelessNonces`, `oauthErrorCode`, `boundThumbprint`, `writeChallenge`, and `Guard` with a `router` middleware, whose `origin` the consumer states; it answers 400 to a request-target with a `#` or a dot segment, and a `Request.url` with a `#` matches no proof.
   In `jwt` itself: `Header.raw` and `Header.param`, `jwkFromValue` and `JwkError` public, `Guard.verifyToken`, `Protect.covers`, `AuthorizationRequest.dpop_jkt`. `Guard` and `ResourceServer` behave as before and do not look at `cnf`.

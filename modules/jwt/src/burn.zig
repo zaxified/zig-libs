@@ -74,5 +74,7 @@ pub const mldsa_key_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, 
 /// ReleaseFast (2026-11-28), rounded up by ~11 %. It was 681 KiB while `Key`
 /// held ML-DSA keys by value (68 KB, about ten in `jwkFromValue`'s frame) and
 /// 91 KiB with them borrowed but the AKP branch inlined (`akpKey`); a 16 KiB
-/// burn leaves ~525 B unburned (residue rule).
+/// burn leaves ~525 B unburned (residue rule). In 2026-12 `jwkFromValue`'s own
+/// frame, 25 KiB with the RSA and EC keys built in it, went past the burn on
+/// x86-64-v3; with those in frames of their own it is 15.5 KiB (2026-12-26).
 pub const jwks_burn = 32 * 1024;
