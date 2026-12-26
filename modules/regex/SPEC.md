@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — Go 1.26 `regexp` refuses the 46 multi-word script names it documents (`\p{Old_Persian}`, `\p{SignWriting}`: an underscore or an inner capital); here they match their scripts (test `go oracle: crafted syntax cases and random patterns answer as Go regexp`, GO_DEFECT 46) (measured 2026-10-28) · feature — Rust's grammar, its bytes mode and `RegexSet` beside Go's whole API (Unicode `\b \w`, `\b{start}`, class set operations, `\p{scx=…}` and binary properties, non-UTF-8 haystacks, many patterns in one pass), none of which Go has; Rust has no POSIX leftmost-longest and no reader API (tests `rust oracle: the crate's answers to the Rust grammar`, `rust oracle: bytes mode (regex::bytes)`, `rust oracle: RegexSet`) (measured 2026-10-28) · feature — Unicode 18.0 classes and case folding where Go 1.26 has 15.0 and Rust `regex` 1.13.1 16.0: `\p{Lo}` matches U+323B0 (CJK Extension J) here, not in Go (test `go oracle: …`, UNICODE_VERSION 17) (measured 2026-10-28; count re-pinned 2026-11-13 on 18.0) · feature — compile-time compilation: `comptimeCompile` turns a bad pattern into a compile error and matches with no allocator, where Go's `MustCompile` panics at run time (test `fullMatch takes any way through, comptimeCompile matches compile`) (measured 2026-10-28)
 
-**Audit:** review 2026-11-02 · mutation 2026-11-27 (4993/5287, 294 eq) · src 810a76b9f4a35ccd
+**Audit:** review 2026-11-02 · mutation 2026-12-26 (5094/5393, 299 eq) · src 37aa04615cd0e1d2
 
 **Hardening:** fuzz 2026-10-28 (240,000 runs clean (REGEX_FUZZ), ReleaseSafe) · ct n/a — regex engine (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point, 2 MED fixed in `b2b6086e`)
 
@@ -381,6 +381,13 @@ Run with `scripts/modtest regex`; the interop lane re-takes the oracles with `zi
   (`-Dregex_unicode=go`, `huge_capacity`) not mutated. Expected values from documented semantics or from one of
   the module's independent engines (Pike VM, reader/set VM, `fullMatch`). New `src/mutation_delta_test.zig` and
   two inline tests. No production defect.
+- **Delta mutation 2026-12-26 (the required-literal prefilter and the dead-thread fix of the bytes Pike VM:
+  `Prefilter.lacks`, `analyze`, `requiredLiteral`, `shortestMatch`, `runSet`, `Matcher.find`, `captures`, `lacks`,
+  `runOnBytesText`):** 106 mutants, 101 killed, 5 equivalent, 0 open. Two tests added: they hold the work probes to
+  where the literal is looked for (from 64 bytes on, not in an anchored or Pike-only search) and to how far the bytes
+  Pike VM walks. Equivalent: a byte-mode range starting at `byte_base` itself cannot exist, and no code point past it
+  outside bytes mode; the compiler emits one `.match`, last; without `at_end` in the no-thread break the loop leaves
+  at its own end check.
 - **Source re-pin 2026-12-04 (no run; the UCD tables moved to `unitext`):** since the 2026-11-27 mutation run the production change under `src/` is the move of the two generated tables, `casefold.zig` and `unicode_tables.zig`, into `unitext` as `ucd_orbits.zig` and `ucd_ranges.zig` (the generator moved with them): `syntax.zig` now binds `casefold = unitext.ucd_orbits` and `full_tables = unitext.ucd_ranges`, and `root.zig` lists the `unitext` dependency. The data is byte-identical (a `diff` of each old file against its new home differs in the two header comment lines naming the generator), no logic changed, and a generated table has no mutant to run. Counts and their date are unchanged, the src hash moved. The Go-oracle and Unicode-class tests read the same tables through the new path.
 
 ## Performance

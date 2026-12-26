@@ -7231,6 +7231,64 @@ test "mutation B: the Pike VMs stop reading where no thread can start or be aliv
     try testing.expect(probe_counts.get(.pike_step) <= 4);
 }
 
+test "delta 2026-12-26: the required literal is looked for only where it saves work" {
+    const gpa = testing.allocator;
+    const q: []const u8 = &@as([200]u8, @splat('q'));
+    var re = try Regex.compile(gpa, "[a-q]{3}x");
+    defer re.deinit(gpa);
+    // Shorter than `need_from`: left to the engines.
+    probe_counts = .initFill(0);
+    try testing.expect(!re.isMatch(q[0..63]));
+    try testing.expectEqual(0, probe_counts.get(.need_scan));
+    try testing.expect(!re.isMatch(q[0..64]));
+    try testing.expectEqual(1, probe_counts.get(.need_scan));
+
+    var rb = try Regex.compileOptions(gpa, "[a-q]{3}x", .{ .syntax = .rust, .utf8 = false });
+    defer rb.deinit(gpa);
+    probe_counts = .initFill(0);
+    try testing.expect(!rb.isMatch(q));
+    try testing.expectEqual(1, probe_counts.get(.need_scan));
+
+    var m = try Matcher.init(gpa, &re);
+    defer m.deinit();
+    var groups: [1]?Span = undefined;
+    probe_counts = .initFill(0);
+    try testing.expect(!m.captures(q, 0, &groups));
+    try testing.expectEqual(1, probe_counts.get(.need_scan));
+    // An anchored search is over where its threads are: no scan of the text.
+    probe_counts = .initFill(0);
+    try testing.expectEqual(null, m.findAnchored(q, 0));
+    try testing.expectEqual(0, probe_counts.get(.need_scan));
+    // The Pike VM alone stays the reference the prefilters are compared with.
+    m.pike_only = true;
+    probe_counts = .initFill(0);
+    try testing.expectEqual(null, m.find(q, 0));
+    try testing.expectEqual(0, probe_counts.get(.need_scan));
+}
+
+test "delta 2026-12-26: the bytes Pike VM jumps to the next start, and only where one may start" {
+    const gpa = testing.allocator;
+    var re = try Regex.compileOptions(gpa, "a", .{ .syntax = .rust, .utf8 = false });
+    defer re.deinit(gpa);
+    var m = try Matcher.init(gpa, &re);
+    defer m.deinit();
+    m.pike_only = true;
+    var za: [1001]u8 = @splat('z');
+    za[1000] = 'a';
+    probe_counts = .initFill(0);
+    try testing.expectEqual(Span{ .start = 1000, .end = 1001 }, m.find(&za, 0).?);
+    try testing.expect(probe_counts.get(.pike_bytes_step) <= 5);
+    // Anchored, and a match of the whole text: a later start is of no use.
+    probe_counts = .initFill(0);
+    try testing.expectEqual(null, m.findAnchored(&za, 0));
+    try testing.expectEqual(0, probe_counts.get(.pike_bytes_skip));
+    try testing.expect(probe_counts.get(.pike_bytes_step) <= 3);
+    probe_counts = .initFill(0);
+    try testing.expect(!m.runOnBytes(&za, 0, true));
+    try testing.expectEqual(0, probe_counts.get(.pike_bytes_skip));
+    try testing.expect(probe_counts.get(.pike_bytes_step) <= 3);
+}
+
 test "mutation B: the Pike VMs' full-match mode takes a match only at the end of the text" {
     const gpa = testing.allocator;
     var re = try Regex.compile(gpa, "a+");
