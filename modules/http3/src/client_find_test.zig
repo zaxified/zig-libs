@@ -343,6 +343,51 @@ test "a WebSocket goes over HTTP/3 to a server that takes it there, and over HTT
     }
 }
 
+fn chat(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    const name = req.connect_protocol orelse return Origin.answer(req, rw);
+    try rw.upgrade(name);
+    const up = req.upgraded(rw).?;
+    try up.writer.print("{s} ", .{name});
+    try up.writer.flush();
+    while (true) {
+        _ = up.reader.stream(up.writer, .unlimited) catch return;
+        try up.writer.flush();
+    }
+}
+
+test "extended CONNECT of a protocol the server named: the handler sees it, one not named gets 501" {
+    var o: Origin = undefined;
+    try o.init(patient, .{ .http2 = .alpn() }, .{});
+    defer o.deinit();
+    var s: serve.Server = undefined;
+    var options = h.plain(chat, &o);
+    options.http.connect_protocols = &.{ "connect-udp", "Chat" };
+    try h.begin(&s, gpa, options);
+    defer s.deinit();
+    const port = s.address().getPort();
+    o.says("h3=\":{d}\"", .{port});
+    o.h3.learn(try .parse(o.url("localhost")), o.alt);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/t", .{o.server.boundAddress().getPort()});
+    {
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = "chat" } });
+        defer res.deinit();
+        try testing.expectEqual(200, res.status);
+        var up = res.upgraded().?;
+        try testing.expectEqualStrings("chat ", try up.reader().take(5));
+        try up.writer().writeAll("octets");
+        try up.flush();
+        try testing.expectEqualStrings("octets", try up.reader().take(6));
+        try testing.expect(up.finish(10_000));
+    }
+    for ([_][]const u8{ "other", "websocket" }) |name| {
+        var res = try o.http.request(.get, url, .{ .upgrade = .{ .protocol = name } });
+        defer res.deinit();
+        try testing.expectEqual(501, res.status);
+    }
+    try testing.expectEqual(1, o.h3.stats().connections_opened);
+}
+
 test "an alternative that cannot show to be the origin gets no request" {
     var o: Origin = undefined;
     try o.init(patient, .{}, .{});

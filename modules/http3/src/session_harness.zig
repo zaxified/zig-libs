@@ -27,6 +27,8 @@ pub const ok = [_]Field{field(":status", "200")};
 /// A stream as one end saw it.
 pub const Seen = struct {
     heads: u32 = 0,
+    /// The datagrams of it, '|' behind each.
+    datagrams: std.ArrayList(u8) = .empty,
     /// "name: value\n" of every head and trailer section.
     fields: std.ArrayList(u8) = .empty,
     body: std.ArrayList(u8) = .empty,
@@ -47,6 +49,7 @@ pub const Seen = struct {
     fn deinit(s: *Seen, gpa: std.mem.Allocator) void {
         s.fields.deinit(gpa);
         s.body.deinit(gpa);
+        s.datagrams.deinit(gpa);
     }
 };
 
@@ -209,6 +212,11 @@ pub fn Harness(comptime T: type) type {
                 .read_abandoned => |v| h.seen(side, v.id).abandoned = v.code,
                 .failed => |v| h.seen(side, v.id).failed = v.code,
                 .can_request => e.can_request += 1,
+                .datagram => |v| {
+                    const x = h.seen(side, v.id);
+                    try x.datagrams.appendSlice(h.gpa, v.payload);
+                    try x.datagrams.append(h.gpa, '|');
+                },
                 .goaway => |v| e.goaway = v,
                 .early_data_rejected => e.rejected = true,
                 .closed => |v| {

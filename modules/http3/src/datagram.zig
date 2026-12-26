@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT
+
+//! HTTP datagrams (RFC 9297) of one request, for whoever answers it or sent it: the handle `Datagrams`, and the
+//! queue behind it. `server.ServerConnection.datagramsOf`, `serve.Server.datagrams` and `client.Client.datagrams` give
+//! the handle. A datagram may be lost and may overtake another; what must arrive belongs on the stream, for instance in
+//! a DATAGRAM capsule (`capsule`), which is also the way when `maxSize` is null.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// The bounds of each direction of one request. A queue that is full gives up its oldest (received) or refuses
+/// (`send`). Memory is used by a request that has datagrams only.
+pub const Options = struct {
+    /// Datagrams held at once.
+    queue: u16 = 32,
+    /// Payload octets held at once.
+    octets: u32 = 64 * 1024,
+};
+
+pub const SendError = error{
+    /// The request or its connection is over, or our side of it is.
+    Closed,
+    /// No datagrams can be sent: the peer takes none, or has not said yet. A capsule on the stream is what is left.
+    Unsupported,
+    /// Longer than `maxSize`, or than the queue holds at all.
+    TooLarge,
+    /// The queue is full: drop it, which is as good, or try later.
+    QueueFull,
+    OutOfMemory,
+};
+
+pub const ReceiveError = error{
+    /// The connection or the request is gone.
+    Closed,
+    /// The wait was canceled.
+    Canceled,
+    /// The datagram is longer than the buffer. It stays.
+    BufferTooSmall,
+};
+
+/// The datagrams of one request. A value: copy it, keep it as long as the request lives (in a handler, until it
+/// returns; at a client, until the response's `deinit`).
+pub const Datagrams = struct {
+    ctx: *anyopaque,
+    id: u62,
+    table: *const Table,
+
+    pub const Table = struct {
+        maxSize: *const fn (ctx: *anyopaque, id: u62) ?usize,
+        send: *const fn (ctx: *anyopaque, id: u62, bytes: []const u8) SendError!void,
+        receive: *const fn (ctx: *anyopaque, id: u62, buf: []u8, wait: bool) ReceiveError!?[]u8,
+    };
+
+    /// The most `send` takes now, a hint: it follows the path. Null when none can be sent.
+    pub fn maxSize(d: Datagrams) ?usize {
+        return d.table.maxSize(d.ctx, d.id);
+    }
+
+    /// Copies `bytes`. It goes out when the connection has room for it, or never.
+    pub fn send(d: Datagrams, bytes: []const u8) SendError!void {
+        return d.table.send(d.ctx, d.id, bytes);
+    }
+
+    /// The oldest received, in `buf`; waits for one. Null: the peer ended its side of the request and none is left.
+    pub fn receive(d: Datagrams, buf: []u8) ReceiveError!?[]u8 {
+        return d.table.receive(d.ctx, d.id, buf, true);
+    }
+
+    /// `receive` that does not wait: null when there is none now.
+    pub fn tryReceive(d: Datagrams, buf: []u8) ReceiveError!?[]u8 {
+        return d.table.receive(d.ctx, d.id, buf, false);
+    }
+};
+
+/// A queue of copies, bounded in number and octets. The octets are wiped before they are freed.
+pub const Queue = struct {
+    items: std.Deque([]u8) = .empty,
+    octets: usize = 0,
+
+    pub fn len(q: *const Queue) usize {
+        return q.items.len;
+    }
+
+    pub fn fits(q: *const Queue, o: Options, n: usize) bool {
+        return q.items.len < o.queue and n <= o.octets and q.octets <= o.octets - n;
+    }
+
+    /// Copies `bytes` to the end. `error.Full`: there is no room.
+    pub fn push(q: *Queue, gpa: Allocator, o: Options, bytes: []const u8) error{ Full, OutOfMemory }!void {
+        if (!q.fits(o, bytes.len)) return error.Full;
+        const copy = try gpa.dupe(u8, bytes);
+        errdefer gpa.free(copy);
+        try q.items.pushBack(gpa, copy);
+        q.octets += copy.len;
+    }
+
+    /// As `push`, but the oldest make room. What can never fit is dropped.
+    pub fn pushDropping(q: *Queue, gpa: Allocator, o: Options, bytes: []const u8) void {
+        if (bytes.len > o.octets or o.queue == 0) return;
+        while (!q.fits(o, bytes.len)) q.drop(gpa);
+        // Without memory it is lost, as a datagram may be.
+        q.push(gpa, o, bytes) catch {};
+    }
+
+    pub fn front(q: *const Queue) ?[]u8 {
+        return q.items.front();
+    }
+
+    /// Takes the oldest out: the caller owns it, and gives it to `free` or back with `putBack`.
+    pub fn take(q: *Queue) ?[]u8 {
+        const item = q.items.popFront() orelse return null;
+        q.octets -= item.len;
+        return item;
+    }
+
+    /// In front again. It was in the queue a moment ago, so there is room in its memory.
+    pub fn putBack(q: *Queue, gpa: Allocator, item: []u8) void {
+        q.items.pushFront(gpa, item) catch return free(gpa, item);
+        q.octets += item.len;
+    }
+
+    pub fn free(gpa: Allocator, item: []u8) void {
+        std.crypto.secureZero(u8, item);
+        gpa.free(item);
+    }
+
+    pub fn drop(q: *Queue, gpa: Allocator) void {
+        free(gpa, q.take() orelse return);
+    }
+
+    /// The oldest into `buf`; null when there is none. One that does not fit stays.
+    pub fn read(q: *Queue, gpa: Allocator, buf: []u8) error{BufferTooSmall}!?[]u8 {
+        const item = q.front() orelse return null;
+        if (item.len > buf.len) return error.BufferTooSmall;
+        const out = buf[0..item.len];
+        @memcpy(out, item);
+        q.drop(gpa);
+        return out;
+    }
+
+    pub fn clear(q: *Queue, gpa: Allocator) void {
+        while (q.len() != 0) q.drop(gpa);
+    }
+
+    pub fn deinit(q: *Queue, gpa: Allocator) void {
+        q.clear(gpa);
+        q.items.deinit(gpa);
+        q.* = .{};
+    }
+};
+
+const testing = std.testing;
+
+test "a queue of datagrams holds what its bounds allow, gives up the oldest, and keeps one that does not fit the buffer" {
+    const gpa = testing.allocator;
+    var q: Queue = .{};
+    defer q.deinit(gpa);
+    const o: Options = .{ .queue = 3, .octets = 8 };
+    try q.push(gpa, o, "ab");
+    try q.push(gpa, o, "");
+    try testing.expectError(error.Full, q.push(gpa, o, "1234567"));
+    try q.push(gpa, o, "cd");
+    try testing.expectError(error.Full, q.push(gpa, o, ""));
+    // The oldest go until there is room.
+    q.pushDropping(gpa, o, "12345678");
+    try testing.expectEqual(1, q.len());
+    try testing.expectEqual(8, q.octets);
+    // Longer than all of it: dropped itself, and nothing else is.
+    q.pushDropping(gpa, o, "123456789");
+    try testing.expectEqual(1, q.len());
+    var small: [4]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, q.read(gpa, &small));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("12345678", (try q.read(gpa, &buf)).?);
+    try testing.expectEqual(@as(?[]u8, null), try q.read(gpa, &buf));
+    try q.push(gpa, o, "x");
+    try q.push(gpa, o, "y");
+    const first = q.take().?;
+    q.putBack(gpa, first);
+    try testing.expectEqualStrings("x", (try q.read(gpa, &buf)).?);
+    try testing.expectEqual(1, q.octets);
+}
+
+test "a queue of datagrams without memory stays as it was" {
+    for (0..2) |fail_at| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_at });
+        var q: Queue = .{};
+        defer q.deinit(failing.allocator());
+        try testing.expectError(error.OutOfMemory, q.push(failing.allocator(), .{}, "ab"));
+        try testing.expectEqual(0, q.len());
+        try testing.expectEqual(0, q.octets);
+    }
+}

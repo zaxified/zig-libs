@@ -408,6 +408,7 @@ const Feed = struct {
                 f.n += 1;
                 f.opened += 1;
             },
+            .room => {},
             .gone => |id| for (f.list[0..f.n], 0..) |s, i| {
                 if (s.id != id or s.events.ptr != d.ptr) continue;
                 f.n -= 1;
@@ -436,6 +437,116 @@ const Feed = struct {
         return f.n;
     }
 };
+
+/// One event stream, and what `on_detached` said of it.
+const Blocked = struct {
+    lock: std.Io.Mutex = .init,
+    events: ?http.mux.Detached = null,
+    id: u62 = 0,
+    rooms: u32 = 0,
+    gone: u32 = 0,
+    /// `room` after `gone`.
+    late: u32 = 0,
+
+    fn handler(_: *Request, rw: *ResponseWriter) anyerror!void {
+        var events: http.sse.EventStream = try .start(rw);
+        try events.send(.{ .retry = 1000, .data = null });
+        rw.detach();
+    }
+
+    fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, e: server.DetachedEvent) void {
+        const b: *Blocked = @ptrCast(@alignCast(ctx.?));
+        b.lock.lockUncancelable(io);
+        defer b.lock.unlock(io);
+        switch (e) {
+            .open => |id| {
+                b.events = d;
+                b.id = id;
+            },
+            .room => {
+                b.rooms += 1;
+                b.late += @intFromBool(b.gone != 0);
+            },
+            .gone => b.gone += 1,
+        }
+    }
+
+    const Seen = struct { open: bool, rooms: u32, gone: u32, late: u32 };
+
+    fn seen(b: *Blocked) Seen {
+        b.lock.lockUncancelable(io);
+        defer b.lock.unlock(io);
+        return .{ .open = b.events != null, .rooms = b.rooms, .gone = b.gone, .late = b.late };
+    }
+
+    fn push(b: *Blocked) http.mux.Detached.PushError!void {
+        const bytes: [2048]u8 = @splat('x');
+        try b.events.?.push(b.id, &bytes);
+        b.events.?.flush() catch {};
+    }
+
+    /// Pushes until the client's window and the server's buffer are full and stay so: a push says `WouldBlock`
+    /// and 200 ms bring no room. Gives how often `room` was told by then.
+    fn fill(b: *Blocked) !u32 {
+        for (0..10_000) |_| {
+            const before = b.seen().rooms;
+            b.push() catch |err| {
+                if (err != error.WouldBlock) return err;
+                var waited: u32 = 0;
+                while (b.seen().rooms == before) : (waited += 1) {
+                    if (waited == 200) return before;
+                    try io.sleep(.fromMilliseconds(1), .awake);
+                }
+            };
+        }
+        return error.NeverFull;
+    }
+};
+
+test "a detached response that was blocked hears of room once, and not after its end" {
+    for ([_]bool{ false, true }) |ends| {
+        var b: Blocked = .{};
+        var o = h.plain(Blocked.handler, &b);
+        o.http.on_detached = Blocked.onDetached;
+        o.http.on_detached_ctx = &b;
+        o.http.max_staged_stream = 4096;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, o);
+        defer s.deinit();
+        var c: Client = undefined;
+        try c.init(o.address);
+        defer c.deinit();
+        var calls = [1]Call{.{ .fields = h.request("GET", "/events"), .appetite = 100 }};
+        var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+        defer v.deinit();
+        try c.send(&v);
+        try h.wait(&b, struct {
+            fn f(x: *Blocked) bool {
+                return x.seen().open;
+            }
+        }.f);
+        const rooms = try b.fill();
+        if (ends) {
+            b.events.?.close(b.id);
+        } else {
+            c.change(&v, {}, struct {
+                fn f(_: void, x: *Visit) void {
+                    x.calls[0].appetite = std.math.maxInt(usize);
+                }
+            }.f);
+        }
+        const Until = struct { b: *Blocked, rooms: u32, ends: bool };
+        try h.wait(Until{ .b = &b, .rooms = rooms, .ends = ends }, struct {
+            fn f(u: Until) bool {
+                return if (u.ends) u.b.seen().gone == 1 else u.b.seen().rooms > u.rooms;
+            }
+        }.f);
+        if (!ends) try b.push();
+        try io.sleep(.fromMilliseconds(100), .awake);
+        try testing.expectEqual(rooms + @intFromBool(!ends), b.seen().rooms);
+        try testing.expectEqual(0, b.seen().late);
+    }
+}
 
 test "event streams hold no thread, and end with their client" {
     var feed: Feed = .{};
@@ -1224,7 +1335,7 @@ test "init gives back everything when memory ends" {
     try testing.expect(n > 10);
 }
 
-test "only the drivers of the engine know sockets, datagrams and the endpoint of QUIC" {
+test "only the drivers of the engine know sockets, UDP and the endpoint of QUIC" {
     // All but `user_engine.zig` (the server's) and `client_engine.zig`: each side has one. `carrier.zig` knows the
     // connection itself, which is its purpose, and nothing of how it is driven.
     const sources = [_]struct { name: []const u8, text: []const u8 }{
@@ -1238,8 +1349,11 @@ test "only the drivers of the engine know sockets, datagrams and the endpoint of
         .{ .name = "session.zig", .text = @embedFile("session.zig") },
         .{ .name = "transport.zig", .text = @embedFile("transport.zig") },
         .{ .name = "root.zig", .text = @embedFile("root.zig") },
+        .{ .name = "datagram.zig", .text = @embedFile("datagram.zig") },
+        .{ .name = "capsule.zig", .text = @embedFile("capsule.zig") },
     };
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "packet", "quic.Connection" };
+    // (HTTP datagrams of RFC 9297 are a matter of HTTP, and these files speak of them.)
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "UdpSocket", "packet", "quic.Connection" };
     for (sources) |source| for (words) |word| {
         if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
         var lines = std.mem.splitScalar(u8, source.text, '\n');

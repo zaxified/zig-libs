@@ -14,7 +14,7 @@ const Dir = transport.Dir;
 pub const Carrier = struct {
     c: *Connection,
 
-    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true };
+    pub const caps: transport.Caps = .{ .borrowed_write = true, .priorities = true, .per_stream_backpressure = true, .wide_error_codes = true, .datagrams = true };
     comptime {
         transport.assertTransport(Carrier);
     }
@@ -96,5 +96,21 @@ pub const Carrier = struct {
 
     pub fn keepAlive(t: *Carrier, on: bool) void {
         t.c.keepAlive(on);
+    }
+
+    pub fn sendDatagram(t: *Carrier, bytes: []const u8) transport.DatagramError!void {
+        return t.c.sendDatagram(bytes);
+    }
+
+    pub fn maxDatagramPayload(t: *const Carrier) ?usize {
+        return t.c.maxDatagramPayload();
+    }
+
+    pub fn peekDatagram(t: *const Carrier) ?[]const u8 {
+        return (t.c.peekDatagram() orelse return null).bytes;
+    }
+
+    pub fn consumeDatagram(t: *Carrier) void {
+        t.c.consumeDatagram();
     }
 };

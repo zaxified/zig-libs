@@ -628,7 +628,10 @@ pub const Peer = struct {
 /// The options of `h2_server` with every shared one from `o`.
 pub fn h2Options(o: mux.Options) h2_server.Options {
     var out: h2_server.Options = .{ .handler = o.handler };
-    inline for (@typeInfo(mux.Options).@"struct".field_names) |n| @field(out, n) = @field(o, n);
+    inline for (@typeInfo(mux.Options).@"struct".field_names) |n| {
+        if (comptime std.mem.eql(u8, n, "connect_protocols")) continue;
+        @field(out, n) = @field(o, n);
+    }
     return out;
 }
 

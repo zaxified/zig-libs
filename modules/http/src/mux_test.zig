@@ -1922,6 +1922,21 @@ test "mux: every form of `:protocol` (RFC 8441, 4; RFC 9220, 3)" {
             }
         };
     }
+    // Named protocols are taken as `websocket` is, whatever the case; the others are not, and `websocket`
+    // is not taken by being left out of the list.
+    for ([_]struct { []const u8, bool, ?[]const u8 }{
+        .{ "connect-udp", false, "connect-udp" },
+        .{ "Connect-UDP", true, "Connect-UDP" },
+        .{ "connect-ip", false, null },
+        .{ "websocket", false, null },
+        .{ "websocket", true, "websocket" },
+    }) |c| {
+        const got = try mux.checkHead(arena_state.allocator(), &.{ connect, .{ .name = ":protocol", .value = c[0] }, scheme, path, authority }, .{ .allow_connect = false, .websocket = c[1], .connect_protocols = &.{ "other", "connect-udp" }, .decode_gzip = false, .body_len = null, .needs_authority = true });
+        if (c[2]) |name| {
+            try testing.expectEqualStrings(name, got.ok.connect_protocol.?);
+            try testing.expectEqual(http.Method.get, got.ok.method);
+        } else try testing.expectEqual(@as(u16, 501), got.status);
+    }
     // A plain CONNECT stays what it was, whichever of the two is on.
     for ([_]bool{ false, true }) |allow_connect| {
         const got = try mux.checkHead(arena_state.allocator(), &.{ connect, authority }, .{ .allow_connect = allow_connect, .websocket = true, .decode_gzip = false, .body_len = null, .needs_authority = true });

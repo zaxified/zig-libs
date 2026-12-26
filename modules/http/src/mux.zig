@@ -677,9 +677,12 @@ pub const CheckedHead = struct {
 /// request that is answered without a handler.
 pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     allow_connect: bool,
-    /// Take an extended CONNECT for `websocket`. False: `:protocol` is an
-    /// unknown pseudo-header.
+    /// Take an extended CONNECT for `websocket`.
     websocket: bool = false,
+    /// Further `:protocol` names to take, each as `websocket` is taken; one in neither is answered 501. Without
+    /// this and without `websocket`, `:protocol` is an unknown pseudo-header. Compared without regard to case,
+    /// as protocol names of `Upgrade` are (RFC 9110 §7.8, which RFC 8441 and RFC 9220 take them from).
+    connect_protocols: []const []const u8 = &.{},
     /// `Content-Encoding: gzip` is decoded here; false refuses it.
     decode_gzip: bool,
     /// Octets of the whole body; null while it is still arriving.
@@ -731,7 +734,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
                 &scheme
             else if (std.mem.eql(u8, f.name, ":authority"))
                 &authority
-            else if (opts.websocket and std.mem.eql(u8, f.name, ":protocol"))
+            else if ((opts.websocket or opts.connect_protocols.len != 0) and std.mem.eql(u8, f.name, ":protocol"))
                 &protocol
             else {
                 malformed = true; // unknown/response pseudo-header (§8.3)
@@ -813,7 +816,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         // RFC 8441 §4: with CONNECT only, and then `:scheme`, `:path` and the
         // authority say what they say for a GET.
         if (method != .connect or scheme == null or path_full == null or authority == null or authority.?.len == 0) return .malformed;
-        if (!std.ascii.eqlIgnoreCase(p, "websocket")) return .{ .status = 501 };
+        if (!takenProtocol(p, opts.websocket, opts.connect_protocols)) return .{ .status = 501 };
         method = .get;
         method_token = method.token();
     }
@@ -894,6 +897,12 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
         .gzip = decode_gzip,
         .connect_protocol = protocol,
     } };
+}
+
+fn takenProtocol(p: []const u8, websocket: bool, named: []const []const u8) bool {
+    if (websocket and std.ascii.eqlIgnoreCase(p, "websocket")) return true;
+    for (named) |n| if (std.ascii.eqlIgnoreCase(p, n)) return true;
+    return false;
 }
 
 /// RFC 9113 §8.2.1 for one regular (non-pseudo) field: the name is a
@@ -992,6 +1001,9 @@ pub const Options = struct {
     stream_request: ?StreamRequestFn = null,
     allow_connect: bool = false,
     websocket: bool = false,
+    /// `checkHead.connect_protocols`: extended CONNECT of these names too. Borrowed for the connection. A session
+    /// whose options have no such field takes none.
+    connect_protocols: []const []const u8 = &.{},
     dispatcher: ?Dispatcher = null,
 };
 
@@ -1011,8 +1023,11 @@ fn checkTransport(comptime S: type) void {
         .{ "req_index", u32 },
     }) |f| checkField(who, S, f[0], f[1]);
     if (!@hasField(S, "opts")) @compileError(who ++ " has no field `opts`");
-    for (@typeInfo(Options).@"struct".field_names) |n|
+    for (@typeInfo(Options).@"struct".field_names) |n| {
+        // One a session may leave out: it takes "websocket" at most then.
+        if (std.mem.eql(u8, n, "connect_protocols") and !@hasField(@FieldType(S, "opts"), n)) continue;
         checkField(who ++ ".opts", @FieldType(S, "opts"), n, @FieldType(Options, n));
+    }
     const Id = S.StreamId;
     for (.{
         .{ "sendFields", fn (*S, Id, []const hpack.Field, bool) Sent },
@@ -1219,6 +1234,10 @@ pub fn Mux(comptime Session: type) type {
     return struct {
         const StreamId = Session.StreamId;
 
+        fn connectProtocols(s: *const Session) []const []const u8 {
+            return if (@hasField(@TypeOf(s.opts), "connect_protocols")) s.opts.connect_protocols else &.{};
+        }
+
         /// A handler has nothing to do until its peer moves: wait for that
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
@@ -1284,7 +1303,7 @@ pub fn Mux(comptime Session: type) type {
                 false) or (s.opts.allow_connect and isConnectFields(headers.fields)) or
                 // Also one that will be refused: its stream may never end.
                 namesProtocol(headers.fields);
-            const tunnel = s.opts.websocket and namesProtocol(headers.fields);
+            const tunnel = (s.opts.websocket or connectProtocols(s).len != 0) and namesProtocol(headers.fields);
             try s.jobs.put(s.gpa, id, .{
                 .id = id,
                 .headers = headers,
@@ -1780,6 +1799,7 @@ pub fn Mux(comptime Session: type) type {
             const rh = switch (checkHead(arena, req_headers.fields, .{
                 .allow_connect = s.opts.allow_connect,
                 .websocket = s.opts.websocket,
+                .connect_protocols = connectProtocols(s),
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
                 .body_len = if (streaming) null else buffered_body.len,
                 .needs_authority = Session.protocol == .h3,

@@ -38,6 +38,7 @@ const Shared = struct {
         switch (e) {
             .open => |id| s.opened.append(testing.allocator, id) catch @panic("memory"),
             .gone => s.gone += 1,
+            .room => {},
         }
     }
 };

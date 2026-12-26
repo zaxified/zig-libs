@@ -177,11 +177,13 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         w.streams = d;
         const p = w.byId(switch (e) {
-            .open, .gone => |id| id,
+            .open, .gone, .room => |id| id,
         }) orelse return w.fail(error.UnknownDetached);
         switch (e) {
             .open => p.open += 1,
             .gone => p.gone += 1,
+            // Never behind the end.
+            .room => if (p.gone != 0) w.fail(error.DetachedToldTwice),
         }
         if (p.open != 1 or p.gone > 1) w.fail(error.DetachedToldTwice);
     }

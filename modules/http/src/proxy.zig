@@ -460,6 +460,12 @@ pub const ProxyHandler = struct {
         // CONNECT asks for a tunnel to the authority it names, which is a
         // forward proxy's job; a reverse proxy has no request to relay.
         if (req.method == .connect) return self.fail(rw, req, error.MethodNotSupported, 501);
+        // An extended CONNECT of another protocol than WebSocket
+        // (`Server.Request.connect_protocol`) is nothing this proxy can carry to
+        // a backend: forwarded as the GET it looks like, its answer would be
+        // taken for an acceptance.
+        if (req.connect_protocol) |name| if (!std.ascii.eqlIgnoreCase(name, "websocket"))
+            return self.fail(rw, req, error.MethodNotSupported, 501);
         // Routing reads `%2e` as ordinary text; a backend that decodes it
         // would resolve the segment outside the routed prefix.
         if (hasEncodedDotSegment(req.target)) return self.fail(rw, req, error.EncodedDotSegment, 400);

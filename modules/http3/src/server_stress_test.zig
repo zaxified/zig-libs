@@ -49,6 +49,7 @@ const World = struct {
         defer w.mu.unlock();
         w.streams = d;
         switch (e) {
+            .room => {},
             .open => |id| for (&w.open, &w.pushed) |*o, *n| if (o.* == null) {
                 o.* = id;
                 n.* = 0;

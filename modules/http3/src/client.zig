@@ -15,6 +15,7 @@ const qpack = @import("qpack");
 const tlsclient = @import("tlsclient");
 const deadline = @import("deadline");
 const session = @import("session.zig");
+const datagram = @import("datagram.zig");
 const alt_svc = @import("alt_svc.zig");
 const exchange = @import("client_exchange.zig");
 const addresses = @import("client_addresses.zig");
@@ -44,6 +45,10 @@ pub const Options = struct {
     discovery: Discovery = .{},
     /// What the server may cost. `stuck_reader` is not read here: how long a body lies unread is the caller's affair.
     limits: session.Limits = .{},
+    /// HTTP datagrams (RFC 9297) for requests that upgrade (`RequestOptions.upgrade`, over HTTP/3, WebSocket
+    /// excepted): the server is told that we take them, and `Client.datagrams` gives them of a response. Null: none,
+    /// nothing is said of them.
+    datagrams: ?datagram.Options = null,
     /// Threads that drive connections, 1 to 256. One is enough for most.
     workers: u16 = 1,
     engine: Engine = .{ .user = .{} },
@@ -229,6 +234,7 @@ pub const Client = struct {
         c.sessions = .init(tickets, .{ .io = io, .mutex = &c.tickets_lock });
         var limits = options.limits;
         limits.stuck_reader = 0;
+        limits.datagrams = options.datagrams != null;
         try c.engine.user.init(gpa, io, &.{
             .options = &c.options,
             .ca = switch (options.tls.trust) {
@@ -247,6 +253,18 @@ pub const Client = struct {
             c.engine.user.deinit();
         }
         try c.engine.user.start();
+    }
+
+    /// The datagrams of the request behind `res`: an upgrade over HTTP/3, with `Options.datagrams`, that the server
+    /// accepted. Null otherwise (over TCP there are none: a capsule on the stream is the way, `capsule`). Good until
+    /// `res.deinit`.
+    pub fn datagrams(c: *const Client, res: *const http.Client.Response) ?datagram.Datagrams {
+        if (c.options.datagrams == null) return null;
+        const tunnel = res.conn.synthetic_tunnel orelse return null;
+        // A tunnel of this module, and not of another protocol's.
+        if (tunnel.end != &exchange.Exchange.endUpload) return null;
+        const x: *exchange.Exchange = @ptrCast(@alignCast(tunnel.ctx.?));
+        return x.datagramHandle();
     }
 
     fn check(o: *const Options) error{InvalidOptions}!void {
@@ -579,8 +597,9 @@ const Trip = struct {
         errdefer x.unref();
         const length: ?u64 = if (req.stream) |s| s.length else if (req.body) |b| b.len else null;
         x.has_body = req.stream != null and length != 0 or req.body != null and req.body.?.len != 0;
-        if (req.upgrade != null) {
+        if (req.upgrade) |up| {
             x.tunnel = true;
+            if (!std.ascii.eqlIgnoreCase(up.protocol, "websocket")) x.datagrams = c.options.datagrams;
             x.has_body = true;
             // Not one of a body: a tunnel may be silent for as long as it likes.
             x.read_timeout_ms = 0;
