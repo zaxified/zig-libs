@@ -210,10 +210,13 @@ fn monoNs() u64 {
 pub const Sessions = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    map: std.StringHashMapUnmanaged(*Session) = .empty,
+    /// Array hash maps (this and `by_tag`): clients open and end sessions for
+    /// as long as the server runs, and `swapRemove` leaves no tombstone
+    /// (`std.HashMap`'s fill the table until every miss walks all of it).
+    map: std.StringArrayHashMapUnmanaged(*Session) = .empty,
     /// Peer handle -> session, so `pushTag`/`hasTag` (once per notified peer)
     /// are O(1) instead of a scan of the whole table (sweep HS-5).
-    by_tag: std.AutoHashMapUnmanaged(u64, *Session) = .empty,
+    by_tag: std.AutoArrayHashMapUnmanaged(u64, *Session) = .empty,
     seq: u64 = 0,
     /// Ends of the touch-order list threaded through `Session.older`/`newer`.
     lru_oldest: ?*Session = null,
@@ -267,8 +270,7 @@ pub const Sessions = struct {
 
     pub fn deinit(self: *Sessions) void {
         lockSpin(&self.lock);
-        var it = self.map.valueIterator();
-        while (it.next()) |sp| self.freeSession(sp.*);
+        for (self.map.values()) |s| self.freeSession(s);
         self.map.deinit(self.gpa);
         self.by_tag.deinit(self.gpa);
         self.lock.unlock();
@@ -278,7 +280,7 @@ pub const Sessions = struct {
     fn freeSession(self: *Sessions, s: *Session) void {
         // A held `GET` ends (its owner finds the session gone and writes no more).
         if (s.held) |h| h.finish();
-        _ = self.by_tag.remove(s.tag);
+        _ = self.by_tag.swapRemove(s.tag);
         self.lruUnlink(s);
         for (s.events.items) |e| self.gpa.free(e.data);
         s.events.deinit(self.gpa);
@@ -407,7 +409,7 @@ pub const Sessions = struct {
         if (!self.canEvictIdle()) return null;
         const oldest = self.lru_oldest.?;
         const key = oldest.id;
-        const kv = self.map.fetchRemove(key) orelse return null;
+        const kv = self.map.fetchSwapRemove(key) orelse return null;
         const tag = kv.value.tag;
         self.freeSession(kv.value);
         return tag;
@@ -433,7 +435,7 @@ pub const Sessions = struct {
     fn destroy(self: *Sessions, id: []const u8) ?u64 {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        const kv = self.map.fetchRemove(id) orelse return null;
+        const kv = self.map.fetchSwapRemove(id) orelse return null;
         const tag = kv.value.tag;
         self.freeSession(kv.value);
         return tag;
@@ -7368,4 +7370,42 @@ test "events: a stream ended while its client is behind still says why, after wh
     }
     try testing.expectEqual(1, countOf(text, "\"id\":7,\"result\""));
     try waitFor(io, &listens, noListen);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "Sessions: sessions that come and go leave no dead slot in the registry" {
+    var s = Sessions.init(testing.allocator);
+    defer s.deinit();
+    var ids: [50][32]u8 = undefined;
+    for (0..2000) |i| {
+        const at = i % ids.len;
+        if (i >= ids.len) _ = s.destroy(&ids[at]).?;
+        const made = try s.create();
+        ids[at] = made.id[0..32].*;
+    }
+    try testing.expectEqual(@as(usize, 50), s.map.count());
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.map));
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.by_tag));
+    for (&ids) |*id| try testing.expect(s.exists(id));
 }

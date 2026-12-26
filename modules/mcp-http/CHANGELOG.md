@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **SECURITY, fix:** the session registry (by id and by peer handle) grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under its lock, and a stranger can cause it by opening and ending sessions. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **Fix (not in a release yet):** with `post_keepalive`, a cancelation of the request's task that came while it waited for the task that writes the comments was lost.
 - **2026-12-25** — **BEHAVIOURAL:** the last event of an SSE answer to a POST leaves together with the end of the response, in one write to the socket, not two. An answer that is one event and fits the server's response buffer has a `Content-Length` and is not chunked. (The answer to an `initialize` in the session era is flushed as before.)
 - **2026-12-25** — **Fix:** a 2026-07-28 SSE answer whose response could not be queued for want of memory after progress had gone out ended like a whole one; the stream breaks off now, as in the session era.
