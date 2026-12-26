@@ -6,7 +6,7 @@
 
 **Scope:** parity — fping v5.5 (Linux) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-19 (544/600, 56 eq) · src 0158e39e6fb1dca1
+**Audit:** review 2026-09-10 · mutation 2026-12-26 (559/615, 56 eq) · src 0a6a997c857649ad
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, ICMP_FUZZ) · ct n/a — ICMP ping/codec (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: max_inflight 0, ns saturation, bounded O(N log N) subnet pacing, callback re-entrancy, no spin under the in-flight cap, bounded step(), prepare reserves the queue; delta audit 65/68 + 3 eq)
 
@@ -149,6 +149,9 @@ can be opened. Run: `zig build test-icmp`.
   subsumes, defensive clamps, cost-only choices and state set to the same value elsewhere; the unobservable ones
   need CAP_NET_RAW / CAP_NET_ADMIN (RAW mode and its ident, forging a pending ICMP error, `SO_MARK`), more than
   1024 queued replies, a refused `getrandom` and similar.
+- **Delta mutation 2026-12-26** (fragmentation options, the destination address of a reply in `Socket` and
+  `pinger.zig`, a cancel kept pending in `IoSocket`): 15 mutants, all killed after one new test, 0 open.
+  Mutants were built in Debug, in a network namespace.
 
 ## What is deliberately not done
 
