@@ -54,10 +54,16 @@ inline fn sipRound(v: *[4]u64) void {
 
 /// SipHash-1-3 of a whole message: `Sip.toInt`'s value without the streaming
 /// state, which costs a short key (an address, a name) a third of its time.
-fn sipOneShot(key: *const [16]u8, msg: []const u8) u64 {
+/// With a `tag`, of the tag's eight octets (little-endian) and then the message.
+inline fn sipOneShot(key: *const [16]u8, tag: ?u64, msg: []const u8) u64 {
     const k0 = std.mem.readInt(u64, key[0..8], .little);
     const k1 = std.mem.readInt(u64, key[8..16], .little);
     var v: [4]u64 = .{ k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573 };
+    if (tag) |t| {
+        v[3] ^= t;
+        sipRound(&v);
+        v[0] ^= t;
+    }
     var rest = msg;
     while (rest.len >= 8) : (rest = rest[8..]) {
         const m = std.mem.readInt(u64, rest[0..8], .little);
@@ -65,7 +71,7 @@ fn sipOneShot(key: *const [16]u8, msg: []const u8) u64 {
         sipRound(&v);
         v[0] ^= m;
     }
-    var last: u64 = @as(u64, @truncate(msg.len)) << 56;
+    var last: u64 = @as(u64, @truncate(msg.len +% if (tag == null) @as(usize, 0) else 8)) << 56;
     if (rest.len != 0) {
         const n = rest.len;
         if (msg.len >= 8) {
@@ -192,7 +198,14 @@ pub const Key = struct {
 
     /// The hash of `bytes` under this key.
     pub fn hash(key: *const Key, bytes: []const u8) u64 {
-        return sipOneShot(&key.bytes, bytes);
+        return sipOneShot(&key.bytes, null, bytes);
+    }
+
+    /// The hash of `tag` (eight octets, little-endian) followed by `bytes`, for
+    /// a key that is a name inside a numbered group: what `hasher` gives for
+    /// the two parts, in one pass.
+    pub fn hashTagged(key: *const Key, tag: u64, bytes: []const u8) u64 {
+        return sipOneShot(&key.bytes, tag, bytes);
     }
 
     /// A streaming state under this key, for a context over a key of several
@@ -901,6 +914,17 @@ test "AutoMap draws a key and answers like a map" {
     try testing.expectEqual(@as(?u32, 1), m.get("abcd".*));
     try testing.expect(m.remove("abcd".*));
     try testing.expectEqual(@as(u32, 0), m.count());
+}
+
+test "the tagged one-shot is the hash of the tag's octets and the message, at every length" {
+    const key: Key = .{ .bytes = "0123456789abcdef".* };
+    var buf: [8 + 300]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i *% 167 +% 13);
+    for ([_]u64{ 0, 1, 0x0102030405060708, std.math.maxInt(u64) }) |tag| {
+        std.mem.writeInt(u64, buf[0..8], tag, .little);
+        for (0..buf.len - 8 + 1) |len|
+            try std.testing.expectEqual(Sip.toInt(buf[0 .. 8 + len], &key.bytes), key.hashTagged(tag, buf[8..][0..len]));
+    }
 }
 
 test "the one-shot agrees with std's SipHash-1-3 at every length" {

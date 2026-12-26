@@ -50,7 +50,7 @@
 const std = @import("std");
 const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
-const names = @import("names.zig");
+const index = @import("index.zig");
 const scan = @import("scan.zig");
 const value_mod = @import("value.zig");
 const write_mod = @import("write.zig");
@@ -225,12 +225,12 @@ pub const Document = struct {
     default_group: u32,
     /// Lookup index built by `parse` (in `arena`). A "group" is all sections
     /// of one name; its id is the index of its first section. `sec_next[i]` is
-    /// the next section of i's group (`none_section` at the end); `sec_set`
-    /// finds a group by name; `key_set` finds the last entry of a key in a group.
+    /// the next section of i's group (`none_section` at the end); `sec_index`
+    /// finds a group by name; `key_index` finds the last entry of a key in a group.
     index_key: keyedhash.Key,
     sec_next: []const u32,
-    sec_set: SecSet,
-    key_set: KeySet,
+    sec_index: index.Sections,
+    key_index: index.Keys,
 
     pub fn deinit(self: *Document) void {
         self.arena.deinit();
@@ -244,10 +244,9 @@ pub const Document = struct {
     /// each of a consumer's thousands of lookups cost milliseconds -- sweep IN-1).
     pub fn get(self: *const Document, section: []const u8, key: []const u8) ?[]const u8 {
         const g = self.group(section) orelse return null;
-        const kc = self.keyCtx();
-        if (self.key_set.getKeyAdapted(KeyQuery{ .group = g, .key = key }, kc)) |hit| return hit.entry.value;
+        if (self.key_index.get(&self.index_key, g, key)) |hit| return hit.entry.value;
         if (self.default_group == none_section or self.default_group == g) return null;
-        const hit = self.key_set.getKeyAdapted(KeyQuery{ .group = self.default_group, .key = key }, kc) orelse return null;
+        const hit = self.key_index.get(&self.index_key, self.default_group, key) orelse return null;
         return hit.entry.value;
     }
 
@@ -312,13 +311,12 @@ pub const Document = struct {
     /// a section or a key within a section named a second time. `parse` itself
     /// always accepts them (later wins); this is the check on top. O(entries).
     pub fn firstDuplicate(self: *const Document) ?Duplicate {
-        const kc = self.keyCtx();
         for (self.sections, 0..) |s, i| {
             const g = self.group(s.name).?;
             // `[DEFAULT]` may be repeated, in configparser too.
             if (g != i and g != self.default_group) return .{ .kind = .section, .name = s.name, .line = s.line };
             for (s.entries) |*e| {
-                const hit = self.key_set.getKeyAdapted(KeyQuery{ .group = g, .key = e.key }, kc).?;
+                const hit = self.key_index.get(&self.index_key, g, e.key).?;
                 if (hit.first != e) return .{ .kind = .key, .name = e.key, .line = e.line };
             }
         }
@@ -364,16 +362,15 @@ pub const Document = struct {
         in_default: bool = false,
 
         pub fn next(it: *MergedIterator) ?Entry {
-            const kc = it.doc.keyCtx();
             while (it.si != none_section) {
                 const s = it.doc.sections[it.si];
                 while (it.ei < s.entries.len) {
                     const e = &s.entries[it.ei];
                     it.ei += 1;
                     const scope = if (it.in_default) it.doc.default_group else it.g;
-                    const hit = it.doc.key_set.getKeyAdapted(KeyQuery{ .group = scope, .key = e.key }, kc).?;
+                    const hit = it.doc.key_index.get(&it.doc.index_key, scope, e.key).?;
                     if (hit.first != e) continue;
-                    if (it.in_default and it.doc.key_set.getKeyAdapted(KeyQuery{ .group = it.g, .key = e.key }, kc) != null) continue;
+                    if (it.in_default and it.doc.key_index.get(&it.doc.index_key, it.g, e.key) != null) continue;
                     var out = hit.entry.*;
                     out.key = e.key;
                     return out;
@@ -431,69 +428,11 @@ pub const Document = struct {
 
     /// Group id (index of the first section) of `section`, if any.
     fn group(self: *const Document, section: []const u8) ?u32 {
-        return self.sec_set.getKeyAdapted(section, self.secCtx());
-    }
-
-    fn secCtx(self: *const Document) SecCtx {
-        return .{ .sections = self.sections, .fold = self.case_insensitive_sections, .key = self.index_key };
-    }
-
-    fn keyCtx(self: *const Document) KeyCtx {
-        return .{ .fold = self.case_insensitive_keys, .key = self.index_key };
+        return self.sec_index.get(&self.index_key, self.sections, section);
     }
 };
 
 const none_section: u32 = std.math.maxInt(u32);
-
-const nameHash = names.hash;
-const nameEql = names.eql;
-
-/// Context of `SecSet`: stored keys are section indices (the first section of
-/// a group), lookups are by name.
-const SecCtx = struct {
-    sections: []const Section,
-    fold: bool,
-    key: keyedhash.Key,
-
-    fn nameOf(self: SecCtx, k: anytype) []const u8 {
-        return if (@TypeOf(k) == u32) self.sections[k].name else k;
-    }
-    pub fn hash(self: SecCtx, k: anytype) u64 {
-        return nameHash(self.key, 0, self.fold, self.nameOf(k));
-    }
-    pub fn eql(self: SecCtx, a: anytype, b: anytype) bool {
-        keyedhash.countCompare();
-        return nameEql(self.fold, self.nameOf(a), self.nameOf(b));
-    }
-};
-
-const SecSet = std.HashMapUnmanaged(u32, void, SecCtx, 80);
-
-/// A stored key of `KeySet`: the last entry of a key inside a group, and the
-/// first (`merged` and `firstDuplicate` need it).
-const KeyRef = struct { group: u32, entry: *const Entry, first: *const Entry };
-const KeyQuery = struct { group: u32, key: []const u8 };
-
-const KeyCtx = struct {
-    fold: bool,
-    key: keyedhash.Key,
-
-    fn parts(k: anytype) struct { u32, []const u8 } {
-        return if (@TypeOf(k) == KeyRef) .{ k.group, k.entry.key } else .{ k.group, k.key };
-    }
-    pub fn hash(self: KeyCtx, k: anytype) u64 {
-        const g, const key = parts(k);
-        return nameHash(self.key, g, self.fold, key);
-    }
-    pub fn eql(self: KeyCtx, a: anytype, b: anytype) bool {
-        keyedhash.countCompare();
-        const ga, const ka = parts(a);
-        const gb, const kb = parts(b);
-        return ga == gb and nameEql(self.fold, ka, kb);
-    }
-};
-
-const KeySet = std.HashMapUnmanaged(KeyRef, void, KeyCtx, 80);
 
 // ── parsing ──────────────────────────────────────────────────────────────────
 
@@ -569,40 +508,29 @@ pub fn parseDiag(gpa: Allocator, text: []const u8, opts: Options, info: *ErrorIn
     for (sections.items, out) |s, *o| o.* = .{ .name = s.name, .line = s.line, .entries = s.entries.items };
 
     // The lookup index (see `Document.sec_next`), built once, O(sections +
-    // entries) time and ~30 bytes per section/key of memory: pre-sized from
-    // the counts, no per-group containers.
+    // entries) time, pre-sized from the counts, no per-group
+    // containers. A key takes 48 to 96 bytes of it, a section 16 to 28.
     var n_entries: usize = 0;
     for (out) |sc| n_entries += sc.entries.len;
     if (out.len >= none_section or n_entries >= none_section) return error.OutOfMemory;
     // Per-document hash key (`keyedhash.Key.local`), so
     // the table layout cannot be computed from the file alone.
     const hash_key: keyedhash.Key = .local();
-    const sec_ctx: SecCtx = .{ .sections = out, .fold = opts.case_insensitive_sections, .key = hash_key };
-    const key_ctx: KeyCtx = .{ .fold = opts.case_insensitive_keys, .key = hash_key };
     const sec_next = try a.alloc(u32, out.len);
     const tail = try gpa.alloc(u32, out.len); // scratch: last section of a group, by group id
     defer gpa.free(tail);
-    var sec_set: SecSet = .empty;
-    try sec_set.ensureTotalCapacityContext(a, @intCast(out.len), sec_ctx);
-    var key_set: KeySet = .empty;
-    try key_set.ensureTotalCapacityContext(a, @intCast(n_entries), key_ctx);
+    var sec_index: index.Sections = try .init(a, out.len, opts.case_insensitive_sections);
+    var key_index: index.Keys = try .init(a, n_entries, opts.case_insensitive_keys);
     for (out, 0..) |sc, i| {
         const si: u32 = @intCast(i);
-        const gop = try sec_set.getOrPutContextAdapted(a, sc.name, sec_ctx, sec_ctx);
-        if (!gop.found_existing) gop.key_ptr.* = si;
-        const group = gop.key_ptr.*;
-        if (gop.found_existing) sec_next[tail[group]] = si;
-        tail[group] = si;
+        const g = sec_index.put(&hash_key, out, si);
+        if (g != si) sec_next[tail[g]] = si;
+        tail[g] = si;
         sec_next[si] = none_section;
-        for (sc.entries) |*e| {
-            const q: KeyQuery = .{ .group = group, .key = e.key };
-            const kg = try key_set.getOrPutContextAdapted(a, q, key_ctx, key_ctx);
-            // A later entry of the same key wins; the first stays known.
-            kg.key_ptr.* = .{ .group = group, .entry = e, .first = if (kg.found_existing) kg.key_ptr.first else e };
-        }
+        for (sc.entries) |*e| key_index.put(&hash_key, g, e);
     }
     var default_group = none_section;
-    if (opts.default_section) |ds| default_group = sec_set.getKeyAdapted(ds, sec_ctx) orelse none_section;
+    if (opts.default_section) |ds| default_group = sec_index.get(&hash_key, out, ds) orelse none_section;
     return .{
         .arena = arena_state,
         .sections = out,
@@ -612,8 +540,8 @@ pub fn parseDiag(gpa: Allocator, text: []const u8, opts: Options, info: *ErrorIn
         .default_group = default_group,
         .index_key = hash_key,
         .sec_next = sec_next,
-        .sec_set = sec_set,
-        .key_set = key_set,
+        .sec_index = sec_index,
+        .key_index = key_index,
     };
 }
 
@@ -689,6 +617,8 @@ test {
     _ = @import("api_test.zig");
     _ = @import("edit_fail_test.zig");
     _ = @import("editor.zig");
+    _ = @import("index.zig");
+    _ = @import("names.zig");
     _ = @import("oracle_ext_test.zig");
     _ = @import("value.zig");
     _ = @import("write.zig");

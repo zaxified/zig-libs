@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Rust side of `zig build bench-brotli` (modules/brotli/tools/bench.zig):
-// dropbox/rust-brotli 9.1.1, the reference since 2026-10-27 (google/brotli is
+// dropbox/rust-brotli 9.1.6, the reference since 2026-10-27 (google/brotli is
 // the fastest; owner: the two roles are two implementations). Same protocol
 // as tools/c_bench/foreign_bench.c: `<work dir> <workload>`, workloads
 //   c<Q>_<payload>   the whole payload compressed in one FINISH call at
@@ -74,7 +74,7 @@ fn compress(input: &[u8], q: u32, out: &mut [u8]) -> usize {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 3 { eprintln!("usage: foreign_rust <work dir> <workload>"); std::process::exit(2); }
-    eprintln!("dropbox/rust-brotli 9.1.1");
+    eprintln!("dropbox/rust-brotli 9.1.6");
     let w = a[2].as_str();
     if let Some(threads) = w.strip_prefix("multi") {
         // `multi<N> <file>`: compress_multi over N threads, quality 9, lgwin

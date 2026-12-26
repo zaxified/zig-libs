@@ -162,7 +162,7 @@ fn main() {
         }),
         ("parse_tokens", "jiff") => Box::new(|| {
             imf.iter()
-                .map(|s| jiff::fmt::strtime::parse(IMF_FMT, s).unwrap().to_datetime().unwrap().to_zoned(jiff::tz::TimeZone::UTC).unwrap().timestamp().as_second() as u64)
+                .map(|s| jiff::fmt::strtime::parse(IMF_FMT, s).unwrap().to_datetime().unwrap().to_zoned_datetime(jiff::tz::TimeZone::UTC).unwrap().timestamp().as_second() as u64)
                 .fold(0u64, u64::wrapping_add)
         }),
         ("parse_rfc3339", "humantime") => Box::new(|| {

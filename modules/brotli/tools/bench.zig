@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Comparative benchmark: `brotli` against dropbox/rust-brotli 9.1.1 (the
+//! Comparative benchmark: `brotli` against dropbox/rust-brotli 9.1.6 (the
 //! reference, `tools/foreign_rust`) and google/brotli's C library (the
 //! fastest, libbrotlienc / libbrotlidec), the program behind the
 //! `**Performance:**` line of the maturity card (CONVENTIONS.md §9, kept
@@ -416,7 +416,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.mem.trimEnd(u8, s.banner, "\n"), std.mem.trimEnd(u8, s.alt_banner, "\n"), s.worst_ref, s.best_ref, s.worst_fast orelse 0,
     });
     if (filters.len == 0 and !sizes)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× dropbox/rust-brotli 9.1.1 · fastest {d:.2}× google/brotli 1.2.0 (C, one-shot{s}) (measured <today>)\n", .{
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× dropbox/rust-brotli 9.1.6 · fastest {d:.2}× google/brotli 1.2.0 (C, one-shot{s}) (measured <today>)\n", .{
             s.best_ref, s.worst_ref, s.worst_fast orelse 0, if (jcc_safe) ", built from source; both sides JCC-padded" else "",
         });
     try w.flush();

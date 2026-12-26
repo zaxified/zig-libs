@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 // Rust side of `zig build bench-ini` (modules/ini/tools/bench.zig): times the
-// `configparser` crate 3.3.0 and `ini_core` 0.2.0 over the texts the Zig
+// `configparser` crate 3.3.1 and `ini_core` 0.2.0 over the texts the Zig
 // program writes into the directory given as the first argument, for the
 // workload named by the second. Prints one line: name, ns/op, result count
 // (tab-separated). See bench.zig for what each workload does.
@@ -161,6 +161,6 @@ fn main() {
         }),
         other => panic!("no workload {other}"),
     };
-    eprintln!("configparser 3.3.0 / ini_core 0.2.0 / rust-ini 0.21.3");
+    eprintln!("configparser 3.3.1 / ini_core 0.2.0 / rust-ini 0.21.3");
     println!("{name}\t{ns:.1}\t{count}");
 }

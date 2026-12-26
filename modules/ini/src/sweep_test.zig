@@ -144,7 +144,7 @@ test "hostile text: NUL bytes, CR-only line ends, continuation at EOF, bare sepa
 
 test "the lookup index adds ~nothing per distinct section: bytes allocated for a 1 MiB document (sweep RV-IN-1)" {
     // 1 MiB of `[sN]\nk=v\n`: ~81 500 distinct sections. Two bounds:
-    //  * the index itself, summed from its tables: ~39 bytes per section here;
+    //  * the index itself, summed from its tables: ~68 bytes per section here;
     //  * everything one parse allocates, as a gross ceiling. allocated_bytes
     //    is cumulative and the parse arena grows its chunks by 1.5x, so it is a
     //    STEP function of the document size, not a smooth one: measured in
@@ -163,8 +163,7 @@ test "the lookup index adds ~nothing per distinct section: bytes allocated for a
     var fa = testing.FailingAllocator.init(testing.allocator, .{});
     var d = try ini.parse(fa.allocator(), text.items, .{});
     defer d.deinit();
-    // Slots: SecSet is u32 + 1 metadata byte, KeySet is {u32 group, two pointers} = 24 + 1.
-    const index_bytes = d.sec_next.len * @sizeOf(u32) + d.sec_set.capacity() * 5 + d.key_set.capacity() * 25;
+    const index_bytes = std.mem.sliceAsBytes(d.sec_next).len + std.mem.sliceAsBytes(d.sec_index.slots).len + std.mem.sliceAsBytes(d.key_index.slots).len;
     try testing.expect(index_bytes <= 80 * d.sections.len);
     try testing.expect(fa.allocated_bytes <= 80_000_000);
     try testing.expectEqualStrings("v", d.get("s5000", "k").?);

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Faster lookups, no API change:** `Document.get` takes 44 % of its former time (go-ini v1.68.0, which made its own lookup constant-time, is the measure). Names are hashed in one pass instead of through SipHash's streaming state, and the index is a table of the module's own (`src/index.zig`) in place of two `std.HashMap`s. Hashing stays keyed. The index takes 48 to 96 bytes a key, was 31 to 62.
 - **2026-12-23** — **SECURITY, fix:** the section and key indexes were hashed with seeded Wyhash, which does not protect: some names collide under every seed and made `parse` and `Editor.init` cost the square of their number. They are keyed SipHash now (`keyedhash`, new dependency; the module is no longer `std` only). No API change.
 - **2026-12-08** — **Tests:** whole-module mutation run (555 mutants: 509 killed, 46 equivalent or unobservable). New `src/mutation_test.zig` pins the documented edges the run found untested (list tab trimming, locale lookup at 500 bytes, interpolation limits, `quote`, `Document.write` refusals, BOM, skipped bare-key tail, CRLF edges, anchor repair, indentation guard). No code change.
 

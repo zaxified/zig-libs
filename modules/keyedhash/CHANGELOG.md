@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDITIVE:** `Key.hashTagged(tag, bytes)`, the one-pass hash of a number and a name (a key inside a numbered group): what `Key.hasher` gives for the tag's eight octets and then the bytes.
 - **2026-12-23** — **ADDITIVE:** `StringArrayMap.swapRemove` and `fetchSwapRemove`.
 - **2026-12-23** — `Key.local` hands out (k0 + n, k1) from two words derived once per process, as Rust's `RandomState` does: a call costs a few nanoseconds, and a party who learns one key of a process knows the others.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `Key.hash` computes SipHash-1-3 in one pass instead of through `std`'s streaming state; the same value, about a third cheaper on short keys.

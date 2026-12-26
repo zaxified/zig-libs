@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 // Go side of `zig build bench-ini` (modules/ini/tools/bench.zig): times
-// gopkg.in/ini.v1 v1.67.3 over the texts the Zig program writes into the
+// gopkg.in/ini.v1 v1.68.0 over the texts the Zig program writes into the
 // directory given as the first argument, for the workload named by the second.
 // Prints one line: name, ns/op, result count (tab-separated). See bench.zig for
 // what each workload does and how the count is formed.
@@ -166,6 +166,6 @@ func main() {
 		die(fmt.Errorf("no workload %q", name))
 	}
 	ns, count := timeIt(f)
-	fmt.Fprintln(os.Stderr, "gopkg.in/ini.v1 v1.67.3")
+	fmt.Fprintln(os.Stderr, "gopkg.in/ini.v1 v1.68.0")
 	fmt.Printf("%s\t%.1f\t%d\n", name, ns, count)
 }

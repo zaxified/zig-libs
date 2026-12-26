@@ -14,6 +14,11 @@ const errors = @import("errors.zig");
 const shared = @import("shared_dictionary.zig");
 pub const SharedDictionary = shared.SharedDictionary;
 
+/// `step` is aligned to a cache line where the target allows a function
+/// alignment (wasm does not), for the reason at `encoder.zig`'s `find`: 16
+/// octets off a 32-byte line, decoding text was 10 % slower on the measuring host.
+const hot_align: u32 = if (@import("builtin").cpu.arch.isWasm()) 1 else 64;
+
 pub const BrotliError = errors.BrotliError;
 
 pub const Options = struct {
@@ -1101,7 +1106,7 @@ fn DecoderOf(comptime Sink: type) type {
         /// Decode until the stream ends or the output has no room
         /// (`Sink.room`); called again, it goes on where it stopped. One-shot
         /// sinks always have room: one call decodes everything.
-        fn step(self: *Self) Error!Progress {
+        fn step(self: *Self) align(hot_align) Error!Progress {
             while (true) switch (self.phase) {
                 .window => {
                     const wb = try decodeWindowBits(self.br, self.allow_large_window);

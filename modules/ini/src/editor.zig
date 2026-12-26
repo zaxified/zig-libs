@@ -73,7 +73,7 @@ const NameCtx = struct {
     fold: bool,
     key: keyedhash.Key,
     pub fn hash(c: NameCtx, s: []const u8) u64 {
-        return names.hash(c.key, 0, c.fold, s);
+        return names.hash(&c.key, null, c.fold, s);
     }
     pub fn eql(c: NameCtx, a: []const u8, b: []const u8) bool {
         keyedhash.countCompare();
@@ -103,7 +103,7 @@ const KeyCtx = struct {
     fold: bool,
     key: keyedhash.Key,
     pub fn hash(c: KeyCtx, k: GroupKey) u64 {
-        return names.hash(c.key, k.group, c.fold, k.key);
+        return names.hash(&c.key, k.group, c.fold, k.key);
     }
     pub fn eql(c: KeyCtx, a: GroupKey, b: GroupKey) bool {
         keyedhash.countCompare();

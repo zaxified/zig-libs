@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! Comparative benchmark: `ini` against go-ini (gopkg.in/ini.v1 v1.67.3, the
+//! Comparative benchmark: `ini` against go-ini (gopkg.in/ini.v1 v1.68.0, the
 //! reference: the fullest feature set, `tools/go_bench`), the Rust `configparser`
-//! crate 3.3.0 and the two pull parsers `ini_core` 0.2.0 (Rust, `tools/rust_bench`)
+//! crate 3.3.1 and the two pull parsers `ini_core` 0.2.0 (Rust, `tools/rust_bench`)
 //! and inih (C, `tools/c_bench.c`). The program behind the `**Performance:**`
 //! line of the maturity card (CONVENTIONS.md §9, kept instrument kind 3).
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-ini` runs it (always
 //! ReleaseFast); `zig build check-interop` compiles it. Needs go 1.26, cargo and
 //! `zig cc`, and the pinned sources in the module caches, fetched once with:
-//!     go mod download gopkg.in/ini.v1@v1.67.3 github.com/benhoyt/inih@r62
+//!     go mod download gopkg.in/ini.v1@v1.68.0 github.com/benhoyt/inih@r62
 //!     cargo fetch --manifest-path modules/ini/tools/rust_bench/Cargo.toml
 //! Run from the repository root. CPU-bound on texts this driver writes into
 //! `.zig-cache/bench-ini/` (the other sides read the same files); no file I/O
@@ -55,7 +55,7 @@ const bench = @import("benchkit");
 const ini = @import("ini");
 
 const ref_short = "go-ini";
-const ref_card = "go-ini v1.67.3";
+const ref_card = "go-ini v1.68.0";
 const bench_name = "bench-ini";
 const work_dir = ".zig-cache/bench-ini";
 const go_dir = "modules/ini/tools/go_bench";
