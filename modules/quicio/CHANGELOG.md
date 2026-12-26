@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `Worker.move` with `Move`, `Moved` and `MoveError`: a client's connections go on from another
+  socket (a new local address, the kernel's choice, or one of the caller's); `App.stayed` with `StayError` hears of those
+  that could not.
+- **2026-12-26** — **BEHAVIOURAL** (only after `move`): `Wait.fds[0]` of `advance` and `Group.turn` is an `epoll` instance
+  over the sockets, no longer the socket.
 - **2026-12-26** — **ADDED:** `Group.initSockets` with `InitSocketsError`, over sockets the caller made and closes;
   `App.nonQuic` with `NonQuic`, `Worker.sendNonQuic`, `SendError` and `Stats.non_quic` for datagrams on the port that are
   not QUIC (RFC 9443; `Config.grease` has to be false then).

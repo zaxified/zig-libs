@@ -98,7 +98,7 @@ while (true) switch (try g.turn(worker)) {
 ```
 
 - Wait for both descriptors by level; -1 means there is nothing to wait for. Both
-  numbers stay the same, the events of the first one change. Then call `turn`: it
+  numbers stay the same, unless you `move`; the events of the first one change. Then call `turn`: it
   need not know what happened, and to call it too early does no harm.
 - One thread may drive several workers, but a worker always has the same thread.
 - After its first turn a worker is driven until `.left` or an error. The others
@@ -141,6 +141,25 @@ several workers a datagram may come to any of them. **The source is not proved**
 do not send more to an address than it has sent, until your protocol has shown
 that the address receives. `sendNonQuic` works from any call of the App and from
 a `Task`, never waits, and says `WouldBlock` when the socket is full.
+
+## When the client's network changes
+
+```zig
+// On the worker's thread: in a `Task` or a call of the App, as `connect`.
+const done = try w.move(.{ .address = null }); // or a local address, or `.{ .socket = fd }`
+```
+
+Each client connection of the worker moves to the new socket, with what it has under way. `done.stayed` of them could
+not (handshake not confirmed, migration forbidden by the server, no spare connection ID, a server's connection); they
+stay where they are, and an App with `stayed(a, conn, c, why)` is told. Nothing moves by itself: the program has to
+know that its address changed. A new way that does not answer is given up and the connection goes back
+(`Notice.migrated` with `proved` false), while connections made meanwhile are on the new socket until you move again.
+The old socket is read until no connection needs it, then closed (one of yours is only let go). A move while two
+sockets are open drops one of them: the current one if nothing was proved on it, else the older one, whose
+connections that cannot leave are closed. A group with several workers on one port refuses (`SharedPort`).
+
+After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your
+own takes it from each turn's answer.
 
 ## The end
 

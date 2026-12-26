@@ -71,6 +71,11 @@ pub const Job = struct {
     /// The peer's address as the App sees it.
     shown: ?quic.Address = null,
     config_seen: ?struct { quic.Version, ?quic.Version } = null,
+    /// What `Notice.migrated` last said, how often one came with each outcome, and why a move left it.
+    migrated: ?quic.Address = null,
+    proofs: std.atomic.Value(u32) = .init(0),
+    failures: std.atomic.Value(u32) = .init(0),
+    stayed: ?root.StayError = null,
 
     pub const State = enum(u8) { waiting, open, settled, over, wrong, refused };
 
@@ -103,6 +108,8 @@ pub const Peer = struct {
     early: tlsserver.server.EarlyData = undefined,
     /// Does not say that it has finished with a connection.
     clings: bool = false,
+    /// Why a connection without a job did not move.
+    stayed_here: ?root.StayError = null,
     /// Every connection opened, and every `gone`.
     opened: std.atomic.Value(u32) = .init(0),
     /// The address of the last one that was opened.
@@ -152,6 +159,14 @@ pub const Peer = struct {
             j.resumed = n.connected.resumed;
             j.early = n.connected.early;
         };
+        if (n == .migrated) if (s.job) |j| {
+            j.migrated = n.migrated.local;
+            _ = (if (n.migrated.proved) &j.proofs else &j.failures).fetchAdd(1, .release);
+        };
+    }
+
+    pub fn stayed(p: *Peer, s: *Conn, _: *Connection, why: root.StayError) void {
+        if (s.job) |j| j.stayed = why else p.stayed_here = why;
     }
 
     pub fn incoming(p: *Peer, in: *const quic.endpoint.Incoming) root.Decision {

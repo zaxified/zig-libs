@@ -87,6 +87,7 @@ pub const StopOptions = struct {
 ///   proved: never answer with more than was sent (`Worker.sendNonQuic`). With this decl `Config.grease` has
 ///   to be false (RFC 9443 section 2), in `Options.endpoint` or `init` says `InvalidConfig`, and in what
 ///   `Accept` and `Connect` name, which are refused so.
+/// - `fn stayed(*App, *Conn, *quic.Connection, StayError) void`, if there is one: `Worker.move` could not move it.
 /// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
 ///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
 ///   Whoever makes it true posts a task.
