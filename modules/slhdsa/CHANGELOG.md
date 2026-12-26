@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Performance:** the six SHAKE sets hash four inputs at a time (`src/shake4.zig`: the four subtrees of each
+  XMSS and FORS tree in step, and verification's WOTS+ chains in four lanes). With AVX2 sign, verify and keygen take 0.27–0.33×
+  the time of OpenSSL 3.5.5 (were 0.85–0.89×); on plain x86-64 (SSE2) 0.86–0.96×. Signatures, keys and the API are
+  unchanged. The constant-time harness measures SHAKE-128f too.
 - **2026-12-25** — Fix: `Params.validate` called in a function body without `comptime` did not compile
   ("m must match its three digest slices").
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `signPrehash` / `signPrehashDigest`, SHA2-128f and SHAKE-128f (`src/stackprobe2_test.zig`). Clean. Test only.

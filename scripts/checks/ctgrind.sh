@@ -191,7 +191,7 @@ declare -A TARGETS=(
     # ── added 2026-09-09, A1 R2's first four ────────────────────────────────
     [p256]="comb sign secpt ecdh"
     [rsa]="crt crtbl crtcache noncrt keygen oaepnf pemenc pemdec"
-    [slhdsa]="seed prf"
+    [slhdsa]="seed prf shake-seed shake-prf"
     # ⚠ `falcon` is here against its own SPEC.md, which argued it should NOT
     # have a row because the red would only measure the sampler's deliberate
     # reject loop. The measurement says otherwise: 16 of 133 contexts are the
@@ -649,6 +649,8 @@ declare -A PATTERN=(
     [rsa/pemdec]='root[.]zig|asn1[.]zig|Reader[.]zig|burn[.]zig|ff[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig'
     [slhdsa/seed]='engine[.]zig|address[.]zig'
     [slhdsa/prf]='engine[.]zig|address[.]zig'
+    [slhdsa/shake-seed]='engine[.]zig|address[.]zig|shake4[.]zig'
+    [slhdsa/shake-prf]='engine[.]zig|address[.]zig|shake4[.]zig'
     [falcon/sign]='fpr[.]zig|gaussian[.]zig|sign[.]zig|codec[.]zig'
     [falcon/sign_expanded]='fpr[.]zig|gaussian[.]zig|sign[.]zig|codec[.]zig'
     # ── round 2, 2026-09-09 ────────────────────────────────────────────────
@@ -1162,6 +1164,8 @@ declare -A LABEL=(
     [rsa/pemdec]='rsa SecretKey.fromPem, d/dP/dQ/qInv content chars tainted'
     [slhdsa/seed]='slhdsa SK.seed'
     [slhdsa/prf]='slhdsa SK.prf'
+    [slhdsa/shake-seed]='slhdsa SHAKE SK.seed'
+    [slhdsa/shake-prf]='slhdsa SHAKE SK.prf'
     [falcon/sign]='falcon sign (fpr+sampler)'
     [falcon/sign_expanded]='falcon ExpandedSigningKey.signRandomized (expanded key tainted)'
     [bolt8/dh]='bolt8 dh+k256'

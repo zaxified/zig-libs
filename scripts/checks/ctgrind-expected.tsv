@@ -682,13 +682,20 @@ rsa	ReleaseFast	pemenc	1	0	6f319e27f56e4c16	c782967c3894b9d5
 # folded into checkWireFields' single verdict and constant for a valid key. That
 # verdict itself is declassified (the call's result). Witness: printing d.
 rsa	ReleaseFast	pemdec	1	2	de9e8c48b46b2c6c	2cb28867b78d48a6
-slhdsa	ReleaseFast	seed	1	4	960caaf9efdcbd42	e0fdde7f5c62a2d6
+slhdsa	ReleaseFast	seed	1	4	d991308c7d1f4041	e0fdde7f5c62a2d6
 # Zig 0.17.0 (2026-10-18): prf 8 -> 9, BENIGN (public by the scheme). The +1 is xmssPkFromSig's
 # auth-path direction test `(idx >> k) & 1` (engine.zig `xmssPkFromSig`) at a fourth address (loop unrolled).
 # idx_leaf/idx_tree come from H_msg(R, ...) and R is part of the signature: tainting SK.prf taints
 # them only as the harness doc says (an honest consequence, not a secret the signature hides).
 # Signing is not constant-time hardened (SPEC.md); seed 4 SAME.
-slhdsa	ReleaseFast	prf	1	9	960caaf9efdcbd42	e0fdde7f5c62a2d6
+slhdsa	ReleaseFast	prf	1	9	d991308c7d1f4041	e0fdde7f5c62a2d6
+# The SHAKE walks (shake4.zig, 2026-12-26), read from --stacks; all BENIGN, public by the scheme:
+#  shake-seed 4 — the loop that takes a WOTS+ chain to its digit and on to the top (`WotsLeaves.at`), twice
+#    each: the digits are those of the signed value (a tree root), which the signature determines.
+#  shake-prf 29 — the same digits, and the FORS indices and leaf index from H_msg(R, ...), R being part of the
+#    signature: which lane and level is written to the signature (`laneOf`, `tree`, `storeLane`'s lane number).
+slhdsa	ReleaseFast	shake-seed	1	4	eb3cc2c4b3e15954	cbd4e7160f4f76e2
+slhdsa	ReleaseFast	shake-prf	1	29	eb3cc2c4b3e15954	cbd4e7160f4f76e2
 falcon	ReleaseFast	sign	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
 falcon	ReleaseFast	sign_expanded	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
 bls12_381	ReleaseFast	field	1	1	df10ed371b1360c8	c1e8a3c184eada53
