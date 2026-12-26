@@ -682,7 +682,8 @@ Boundaries no test reaches because they need an input too large to build:
 
 ## Backlog / deferred
 
-None open.
+- **`FsStorage.initMmap` does not compile for 32-bit Linux.** The mapping table counts a file's known length in a 64-bit atomic
+  (`maps[h].known`), which x86 and arm32 lack at their baseline; plain `init` compiles. Size: S. (found 2026-12-26)
 
 ## Roadmap
 
