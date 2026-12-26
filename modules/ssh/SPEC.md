@@ -922,6 +922,9 @@ for the message.
 
 ## Backlog / deferred
 
+- **A host key put together by hand can stop the server** (2026-12-25): `HostKey.signBody` panics when signing fails, which
+  an Ed25519 `KeyPair` whose public half does not belong to its secret half can bring about. Keys that the module loads are
+  checked; a pair built by the caller is not. Check it once when the server takes the key. Size: S.
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 ## Roadmap
 

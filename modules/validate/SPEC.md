@@ -217,9 +217,9 @@ decoded struct; bad query param → 400).
 
 ## Backlog / deferred
 
-- **`cidrv4` with host bits set.** go-playground accepts `10.0.0.1/8` since commit a2209a974 (#1741, 2026-12-21,
-  unreleased at v10.30.6); ours requires a network address, as go did before. Follow or not is a behaviour
-  decision for the next re-survey. Size S.
+- *BOUNCED (waits-external):* **`cidrv4` with host bits set.** Waits for the go-playground release that has it. go-playground accepts `10.0.0.1/8` since commit a2209a974 (#1741, 2026-12-21,
+  unreleased at v10.30.6); ours requires a network address, as go did before. Decided by the
+  owner 2026-12-26: follow once it is released. BEHAVIOURAL. Size S.
 
 ## Anchoring
 

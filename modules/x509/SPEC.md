@@ -593,6 +593,7 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 
 ## Backlog / deferred
 
-- **Composite ML-DSA signatures and keys (RFC 10073, 2026-11).** `algorithm.zig` names ML-DSA and SLH-DSA
+- *BOUNCED (waits-external):* **Composite ML-DSA signatures and keys (RFC 10073, 2026-11).** Waits for a reference that
+  ships them; none does (checked 2026-12-26). `algorithm.zig` names ML-DSA and SLH-DSA
   only, so a certificate with a composite OID is refused. Add the composite OIDs here and in `keycodec` once a
   reference implementation (OpenSSL or Go) ships them, so there is something to test against. Size: large.

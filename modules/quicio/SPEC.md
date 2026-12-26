@@ -375,6 +375,8 @@ that: see the CHANGELOG.
 
 ## Backlog / deferred
 
+- **`udpio.sendMany` for the answers of one turn** (2026-12-25): `Worker.turn` makes one system call for each datagram that
+  is not part of a GSO run. Measure first. Size: S.
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.
 - **Room for `sendNonQuic` again**: after `WouldBlock` the App tries by its own clock; a hook would need `POLLOUT` asked
   for while QUIC is not blocked.

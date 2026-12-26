@@ -344,7 +344,8 @@ over both the captured net-snmp datagrams and a live authPriv reply. Every one i
 
 ## Backlog / deferred
 
-None open.
+- **`V3Receiver`: no ctgrind row and no stack probe of its own** (2026-12-25). Its USM primitives have both; the path from
+  a received notification through them was judged by reading. Size: S.
 
 ## Roadmap
 
