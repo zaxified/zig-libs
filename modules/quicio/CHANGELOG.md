@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix** (in `Worker.move`, not yet released): several moves in a row closed a connection that had a good
+  path; a failed move could leave one on a socket already closed, or send from another address than the App was told; a
+  worker that takes clients and had moved to a wildcard answered from the listener; a kept batch and the close of a
+  connection left from the wrong socket; a broken socket of a move ended a worker that takes clients; `App.stayed` could
+  be given a connection that was not open yet.
 - **2026-12-26** — **Fix:** one worker on a socket of the caller's with `SO_REUSEPORT` attached the steering filter to a port
   it did not own, and connections of others stalled. It is attached only for several workers that share the port.
 - **2026-12-26** — **Fix:** packets of a worker's last turn were missing in `Stats`; one call of `stats` could show

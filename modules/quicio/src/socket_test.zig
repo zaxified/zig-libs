@@ -535,3 +535,44 @@ test "what arrives in a worker's last turn is in its figures" {
     try testing.expect(after.messages > before.messages);
     try testing.expect(after.packets_received > before.packets_received);
 }
+
+// ── answers of a worker that has moved ──────────────────────────────────────
+
+test "a mixed worker that has moved to a wildcard answers from the port it was asked at" {
+    var other: Other = .{ .peer = undefined };
+    try other.peer.init();
+    var g: Other.Server = undefined;
+    g.init(testing.allocator, io, (&other)[0..1], Other.options()) catch |err| return switch (err) {
+        error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no loopback here", .{}),
+        else => err,
+    };
+    defer g.deinit();
+    _ = try g.workers[0].move(.{ .address = null });
+    const new = g.workers[0].socket.address().getPort();
+    var sock = try udp();
+    defer sock.close(io);
+    try sock.send(io, .{ .to = &.{ .ip4 = .loopback(new) }, .data = "\x00\x01stun" });
+    for (0..2000) |_| {
+        _ = try g.turn(0);
+        if (other.seen.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var datagrams: [1]udpio.Datagram = undefined;
+    var controls: [1]udpio.Batch.Control = undefined;
+    var buffer: [2048]u8 = undefined;
+    const got = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.expectEqual(new, got[0].from.getPort());
+
+    // And an answer of the endpoint's own: Version Negotiation.
+    var unknown: [1200]u8 = @splat(0);
+    unknown[0..15].* = .{ 0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
+    try sock.send(io, .{ .to = &.{ .ip4 = .loopback(new) }, .data = &unknown });
+    for (0..2000) |_| {
+        _ = try g.turn(0);
+        if (g.stats(0).sends != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    for (0..10) |_| _ = try g.turn(0);
+    const reply = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.expectEqual(new, reply[0].from.getPort());
+}

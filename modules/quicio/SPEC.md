@@ -130,7 +130,11 @@ after a failed proof, needs nothing else. At most two sockets: the current one (
 which is closed when no client connection is proved only there. A server worker keeps its listener for good. With two
 sockets the thread waits on an `epoll` instance, so that `Wait` keeps its two descriptors; a worker that never moves has
 none. A GSO batch, the datagram kept after a full socket and ECN belong to the socket they were built for. quinn's
-`Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back.
+`Endpoint::rebind` drops the old socket at once; keeping it is what lets a failed move go back. Before a newest socket is replaced, a connection with an
+unproved attempt on it gives it up (`Connection.abandonMigration`), so that several moves in a row do not cost it its
+path; one that falls back to a socket given up since moves on to an open one or is closed, and nothing leaves by a socket
+its label does not name (RFC 9000 section 9.5). At a wildcard a socket is told by its port. Datagrams received and not yet
+looked at are dropped at a move, and a handshake under way stays until the next one.
 
 ## What is not QUIC
 

@@ -379,11 +379,72 @@ test "move: a download under way and the next request go on from another socket,
         defer res.deinit();
         const body = res.reader();
         try body.discardAll(1000);
-        try r.h3.move(null);
+        try testing.expectEqual(client.Moved{ .moved = 1 }, try r.h3.move(null));
         try testing.expectEqual(Site.big - 1000, try body.discardRemaining());
     }
     // A second move, with nothing under way.
-    try r.h3.move(null);
+    _ = try r.h3.move(null);
     try r.expect("/hello", "Hello over HTTP/3\n");
     try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+// ── moves ───────────────────────────────────────────────────────────────────
+
+test "move: a body on its way up goes on across two moves, whole and in order" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    const Up = struct {
+        r: *Rig,
+        got: [40]u8 = undefined,
+        len: usize = 0,
+        err: ?anyerror = null,
+        fn main(x: *@This()) void {
+            x.go() catch |err| {
+                x.err = err;
+            };
+        }
+        fn go(x: *@This()) !void {
+            var source: Octets = .{ .left = 20 << 20 };
+            var res = try x.r.http.request(.post, x.r.url("/count"), .{ .body_stream = .{ .reader = &source.reader, .length = 20 << 20 } });
+            defer res.deinit();
+            const body = try res.readAllAlloc(gpa, 40);
+            defer gpa.free(body);
+            @memcpy(x.got[0..body.len], body);
+            x.len = body.len;
+        }
+    };
+    var up: Up = .{ .r = &r };
+    const t = try std.Thread.spawn(.{}, Up.main, .{&up});
+    {
+        defer t.join();
+        for ([_]usize{ 1 << 20, 6 << 20 }) |n| {
+            try h.wait(@as(struct { *Rig, usize }, .{ &r, n }), struct {
+                fn f(x: struct { *Rig, usize }) bool {
+                    return x[0].site.read.load(.acquire) > x[1];
+                }
+            }.f);
+            _ = try r.h3.move(null);
+        }
+    }
+    if (up.err) |err| return err;
+    try testing.expectEqualStrings("20971520 true", up.got[0..up.len]);
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}
+
+test "move: a download survives several moves in a row, as events of one network change bring them" {
+    for (1..7) |n| {
+        var r: Rig = undefined;
+        try r.init(ch.plain, .{}, null);
+        defer r.deinit();
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        // Every connection ID of the server's is here.
+        try io.sleep(.fromMilliseconds(100), .awake);
+        for (0..n) |_| _ = try r.h3.move(null);
+        const rest = try body.discardRemaining();
+        try testing.expectEqual(Site.big - 1000, rest);
+    }
 }

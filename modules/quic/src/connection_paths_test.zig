@@ -1509,6 +1509,31 @@ test "migrate: again before the proof keeps the proved path to return to, until 
     try c.migrate(d.now, home);
 }
 
+test "migrate: an attempt is given up at once, and the path before is in use as it was" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try testing.expect(!c.abandonMigration(d.now));
+    const theirs = inUse(c);
+    try c.migrate(d.now, host(0));
+    const attempt = inUse(c);
+    try testing.expect(c.abandonMigration(d.now));
+    try testing.expect(c.path.local.eql(&home));
+    try testing.expectEqual(theirs, inUse(c));
+    try testing.expect(c.remote_ids.cidOf(attempt) == null);
+    try testing.expect(outcome(c) == null);
+    try expectOnePath(c);
+    // The next attempt takes another ID, and ends as any.
+    try d.wait(100 * ms);
+    try c.migrate(d.now, host(1));
+    try testing.expect(inUse(c) != attempt);
+    d.outside = host(1);
+    try d.settle();
+    try testing.expect(outcome(c).?.proved);
+}
+
 test "migrate: what is refused, and that nothing changes then" {
     {
         var b: Bench = try .init(plain, null);

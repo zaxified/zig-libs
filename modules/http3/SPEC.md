@@ -972,6 +972,9 @@ over a kernel's QUIC sockets has to answer these.
 - **Client: what is learned outlives the process** only if the caller keeps `alt-svc` values for `learn`; tickets have a
   cache that can be handed in, address tokens (NEW_TOKEN) are not kept.
 - **Client: repeats of idempotent requests** on a connection that breaks. An interceptor of `http.Client` can do it today.
+- **Client: a connection that stayed at a move** is still in the pool and gets new requests; on a network that has gone they
+  wait for `silence_ms`. It needs `quicio` to say which stayed, and the pool to retire them. A handshake under way at a
+  move is not moved when it is confirmed, only by the next `move`. Size: S.
 - **Client: notice a change of network** by itself. `Client.move` (2026-12-26) is for a program that is told; nothing
   watches the routes.
 - **A server over sockets the caller made**, and `quicio`'s hook for what is not QUIC on the port: `quicio` has both,

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (`Client.move`, not yet released):** it returns `Moved`, how many connections moved and stayed.
 - **2026-12-26** — **ADDED (`Client`): `move`** with `MoveError`: after a change of network the HTTP/3 connections and the
   requests under way go on from another socket.
 - **2026-12-26** — **BREAKING** for an exhaustive `switch` in `server.Options.on_detached`: `server.DetachedEvent` has

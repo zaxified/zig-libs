@@ -323,3 +323,252 @@ test "moves that are refused" {
     one.stop(.{});
     try testing.expectError(error.Closing, w.move(.{ .address = null }));
 }
+
+// ── moves in a row, and on sockets given up ─────────────────────────────────
+
+/// A server and a client that this thread drives by turns.
+const Hand = struct {
+    server: *Group,
+    client: *Group,
+
+    fn both(x: Hand, n: usize) !void {
+        for (0..n) |_| {
+            _ = try x.server.turn(0);
+            _ = try x.client.turn(0);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
+    const Seen = struct { from: u16, dcid: [8]u8 };
+
+    /// What waits at the server's socket, by port and connection ID, the first datagram of each message.
+    fn waiting(x: Hand, out: []Seen) ![]Seen {
+        const S = struct {
+            var datagrams: [16]udpio.Datagram = undefined;
+            var controls: [16]udpio.Batch.Control = undefined;
+            var buffer: [16 << 16]u8 = undefined;
+        };
+        var n: usize = 0;
+        while (true) {
+            const got = try x.server.workers[0].socket.tryReceive(.init(&S.datagrams, &S.controls, &S.buffer));
+            if (got.len == 0) return out[0..n];
+            for (got) |d| if (d.data.len > 9 and d.data[0] & 0x80 == 0 and n < out.len) {
+                out[n] = .{ .from = d.from.getPort(), .dcid = d.data[1..9].* };
+                n += 1;
+            };
+        }
+    }
+};
+
+test "a batch the full socket did not take does not leave from another address when that socket goes" {
+    try skipIfNoSecond();
+    var apps: [2]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    var server: Group = undefined;
+    try app.make(&server, testing.allocator, apps[0..1], .{ .address = ip4(1), .endpoint = app.endpoint(true), .close_ns = 0 });
+    defer server.deinit();
+    var job: Job = .{ .remote = server.address(), .octets = 100, .stay = true };
+    var client: Group = undefined;
+    try app.make(&client, testing.allocator, apps[1..2], .{ .address = ip4(1), .endpoint = app.endpoint(false), .close_ns = 0 });
+    defer client.deinit();
+    const x: Hand = .{ .server = &server, .client = &client };
+    try testing.expect(client.post(0, &job.task));
+    try x.both(300);
+    try testing.expectEqual(Job.State.settled, job.state.load(.acquire));
+    try testing.expectEqual(@as(usize, 8), server.workers[0].cfg.cid_len);
+
+    const w = &client.workers[0];
+    var seen: [64]Hand.Seen = undefined;
+    // To B, which is asked about; the server stands still.
+    try testing.expectEqual(@as(u32, 1), (try w.move(.{ .address = ip4(2) })).moved);
+    const b = w.socket.address().getPort();
+    _ = try client.turn(0);
+    try io.sleep(.fromMilliseconds(5), .awake);
+    const first = try x.waiting(&seen);
+    try testing.expect(first.len != 0 and first[0].from == b);
+    const old = first[0].dcid;
+    // The next challenge finds B full.
+    w.socket.again_faults = 1;
+    for (0..3000) |_| {
+        if (w.kept != null) break;
+        _ = try client.turn(0);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(w.kept != null);
+    _ = try w.move(.{ .address = ip4(3) });
+    const c = w.socket.address().getPort();
+    _ = try client.turn(0);
+    try io.sleep(.fromMilliseconds(5), .awake);
+    var linked: usize = 0;
+    for (try x.waiting(&seen)) |s| {
+        linked += @intFromBool(s.from == c and std.mem.eql(u8, &s.dcid, &old));
+    }
+    try testing.expectEqual(@as(usize, 0), linked);
+}
+
+test "a connection that cannot leave the socket given up says so from there" {
+    try skipIfNoSecond();
+    var apps: [2]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    var server: Group = undefined;
+    try app.make(&server, testing.allocator, apps[0..1], .{ .address = ip4(1), .endpoint = app.endpoint(true), .close_ns = 0 });
+    defer server.deinit();
+    var job: Job = .{ .remote = server.address(), .octets = 100, .stay = true };
+    var client: Group = undefined;
+    try app.make(&client, testing.allocator, apps[1..2], .{ .address = ip4(1), .endpoint = app.endpoint(false), .close_ns = 0 });
+    defer client.deinit();
+    const x: Hand = .{ .server = &server, .client = &client };
+    // On B from the start, for A has nobody: then to C, before its handshake is confirmed by B's server.
+    const w = &client.workers[0];
+    try testing.expect(client.post(0, &job.task));
+    try x.both(300);
+    _ = try w.move(.{ .address = ip4(2) });
+    try x.both(300);
+    try testing.expect(w.prior == null);
+    var other: Job = .{ .remote = server.address(), .octets = 100, .stay = true };
+    try testing.expect(client.post(0, &other.task));
+    try x.both(300);
+    const b = w.socket.address().getPort();
+    // As if this one had stayed on B, and the first were proved on the next socket.
+    w.e.get(w.entries[other.link.slot].?.h).?.peer_no_migration = true;
+    _ = try w.move(.{ .address = ip4(3) });
+    try x.both(300);
+    try testing.expect(w.prior != null);
+    var seen: [64]Hand.Seen = undefined;
+    _ = try x.waiting(&seen);
+    _ = try w.move(.{ .address = null });
+    _ = try client.turn(0);
+    _ = try client.turn(0);
+    try io.sleep(.fromMilliseconds(5), .awake);
+    var from_b: usize = 0;
+    for (try x.waiting(&seen)) |s| {
+        from_b += @intFromBool(s.from == b);
+    }
+    try testing.expect(from_b != 0);
+}
+
+/// Turns of all groups until `done(ctx)`, or false after `most` rounds.
+fn turnUntil(groups: []const *Group, most: usize, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !bool {
+    for (0..most) |_| {
+        if (done(ctx)) return true;
+        for (groups) |g| _ = try g.turn(0);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return done(ctx);
+}
+
+fn never(_: void) bool {
+    return false;
+}
+
+test "a worker that takes clients, on wildcards: a handshake under way stays, and a new connection works" {
+    var apps: [2]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    var o: root.Options = .{ .address = .{ .ip4 = .unspecified(0) }, .endpoint = app.endpoint(true), .close_ns = 0 };
+    var middle: Group = undefined;
+    try app.make(&middle, testing.allocator, apps[0..1], o);
+    defer middle.deinit();
+    o.address = ip4(1);
+    var far: Group = undefined;
+    try app.make(&far, testing.allocator, apps[1..2], o);
+    defer far.deinit();
+    const groups = [_]*Group{ &middle, &far };
+    var early: Job = .{ .remote = far.address(), .octets = 100_000, .stay = true };
+    var late: Job = .{ .remote = far.address(), .octets = 100_000, .stay = true };
+    try testing.expect(middle.post(0, &early.task));
+    // Its first flight is out, and the answer waits.
+    _ = try middle.turn(0);
+    _ = try middle.turn(0);
+    _ = try far.turn(0);
+    _ = try far.turn(0);
+    const w = &middle.workers[0];
+    try testing.expectEqual(root.Moved{ .stayed = 1 }, try w.move(.{ .address = null }));
+    try testing.expectEqual(@as(?root.StayError, error.HandshakeNotConfirmed), early.stayed);
+    try testing.expect(middle.post(0, &late.task));
+    for ([_]*Job{ &early, &late }) |j| try testing.expect(try turnUntil(&groups, 5000, j, settled));
+    const c = w.e.get(w.entries[early.link.slot].?.h).?;
+    try testing.expectEqual(@as(u64, 0), c.stats.paths_followed + c.stats.dropped_address);
+    // And the one that stayed moves with the next.
+    try testing.expectEqual(root.Moved{ .moved = 2 }, try w.move(.{ .address = null }));
+    try testing.expect(try turnUntil(&groups, 5000, &early, proofSeen));
+    try testing.expect(try turnUntil(&groups, 5000, &late, proofSeen));
+    try testing.expectEqual(@as(u32, 2), early.proofs.load(.acquire) + late.proofs.load(.acquire));
+}
+
+test "at a worker that takes clients a failed second move leaves the connection on the listener, as the App is told" {
+    try skipIfNoSecond();
+    var dead = try deaf(ip4(3));
+    defer dead.close(io);
+    var apps: [2]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    const o: root.Options = .{ .address = ip4(1), .endpoint = app.endpoint(true), .close_ns = 0 };
+    var middle: Group = undefined;
+    try app.make(&middle, testing.allocator, apps[0..1], o);
+    defer middle.deinit();
+    var far: Group = undefined;
+    try app.make(&far, testing.allocator, apps[1..2], o);
+    defer far.deinit();
+    const groups = [_]*Group{ &middle, &far };
+    var job: Job = .{ .remote = far.address(), .octets = 100, .stay = true };
+    try testing.expect(middle.post(0, &job.task));
+    try testing.expect(try turnUntil(&groups, 5000, &job, settled));
+    _ = try turnUntil(&groups, 200, {}, never);
+    const w = &middle.workers[0];
+    const a = w.socket.address();
+    _ = try w.move(.{ .address = ip4(2) });
+    const b = w.socket.address();
+    try testing.expect(try turnUntil(&groups, 5000, &job, proofSeen));
+    _ = try turnUntil(&groups, 200, {}, never);
+    _ = try w.move(.{ .socket = dead.net.handle });
+    try testing.expect(try turnUntil(&groups, 10_000, &job, struct {
+        fn f(j: *Job) bool {
+            return j.failures.load(.acquire) != 0;
+        }
+    }.f));
+    _ = try turnUntil(&groups, 1000, {}, never);
+    const far_entry = for (far.workers[0].entries) |slot| {
+        if (slot) |x| break x;
+    } else return error.Gone;
+    // B went with the second move: the connection is on the listener, the App knows, and the peer hears it there.
+    const remote = far.workers[0].e.get(far_entry.h).?.path.remote.getPort();
+    try testing.expect(b.getPort() != a.getPort());
+    try testing.expect(job.migrated.?.eql(&a));
+    try testing.expectEqual(a.getPort(), remote);
+}
+
+test "a connection that fails to leave a socket already closed is told, not left without one" {
+    try skipIfNoSecond();
+    var dead = try deaf(ip4(3));
+    defer dead.close(io);
+    var apps: [2]app.Peer = undefined;
+    for (&apps) |*a| try a.init();
+    var server: Group = undefined;
+    try app.make(&server, testing.allocator, apps[0..1], .{ .address = ip4(1), .endpoint = app.endpoint(true), .close_ns = 0 });
+    defer server.deinit();
+    var jobs: [2]Job = undefined;
+    for (&jobs) |*j| j.* = .{ .remote = server.address(), .octets = 100, .stay = true };
+    var client: Group = undefined;
+    try app.make(&client, testing.allocator, apps[1..2], .{ .address = ip4(1), .endpoint = app.endpoint(false), .close_ns = 0 });
+    defer client.deinit();
+    const groups = [_]*Group{ &server, &client };
+    for (&jobs) |*j| try testing.expect(client.post(0, &j.task));
+    for (&jobs) |*j| try testing.expect(try turnUntil(&groups, 5000, j, settled));
+    _ = try turnUntil(&groups, 200, {}, never);
+    const w = &client.workers[0];
+    // The first one stays on A, as if it had no connection ID; the second is proved on B.
+    const first = w.e.get(w.entries[jobs[0].link.slot].?.h).?;
+    first.peer_no_migration = true;
+    _ = try w.move(.{ .address = ip4(2) });
+    try testing.expect(try turnUntil(&groups, 5000, &jobs[1], proofSeen));
+    first.peer_no_migration = false;
+    _ = try turnUntil(&groups, 200, {}, never);
+    // A goes, both try C, and nobody hears them.
+    try testing.expectEqual(root.Moved{ .moved = 2 }, try w.move(.{ .socket = dead.net.handle }));
+    _ = try turnUntil(&groups, 8000, &jobs[0], proofSeen);
+    try testing.expect(jobs[0].failures.load(.acquire) != 0);
+    _ = try turnUntil(&groups, 500, {}, never);
+    if (jobs[0].state.load(.acquire) == .over) return;
+    const label = first.path.local;
+    const has = label.eql(&w.socket.address()) or (w.prior != null and label.eql(&w.prior.?.socket.address()));
+    try testing.expect(has);
+}

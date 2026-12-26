@@ -226,13 +226,16 @@ pub const Engine = struct {
     }
 
     /// `Client.move`, one worker after the other.
-    pub fn move(e: *Engine, to: ?Address) client.MoveError!void {
+    pub fn move(e: *Engine, to: ?Address) client.MoveError!client.Moved {
         var result: client.MoveError!void = {};
+        var sum: client.Moved = .{};
         for (0..e.apps.len) |i| {
             var m: Mover = .{ .io = e.io, .to = to };
             if (!e.group.post(i, &m.task)) return error.Closing;
             // A task that was taken is run.
             m.done.waitUncancelable(e.io);
+            sum.moved += m.moved.moved;
+            sum.stayed += m.moved.stayed;
             m.result catch |err| {
                 result = switch (err) {
                     error.OptionUnsupported, error.NotUdpSocket, error.NotBound, error.Connected, error.InvalidSocket, error.SharedPort => error.Unexpected,
@@ -240,7 +243,8 @@ pub const Engine = struct {
                 };
             };
         }
-        return result;
+        try result;
+        return sum;
     }
 
     const Mover = struct {
@@ -248,11 +252,12 @@ pub const Engine = struct {
         io: Io,
         to: ?Address,
         result: quicio.MoveError!void = {},
+        moved: quicio.Moved = .{},
         done: Io.Event = .unset,
 
         fn run(task: *Group.Task, w: *Group.Worker) void {
             const m: *Mover = @fieldParentPtr("task", task);
-            if (w.move(.{ .address = m.to })) |_| {} else |err| m.result = err;
+            if (w.move(.{ .address = m.to })) |x| m.moved = x else |err| m.result = err;
             m.done.set(m.io);
         }
     };
