@@ -260,9 +260,14 @@ needs three, and RFC 9114 section 6.2 asks for room beside them for streams of t
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 
-`stats` may be asked from any thread. Beside connections and requests it has the figures of the transport, summed over the
-workers and growing for as long as the server lives: packets and octets both ways, `packets_lost`, `handshakes`,
-`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `datagrams_dropped` (a socket buffer that was too small).
+`stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
+workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
+(lost to a socket buffer that was too small).
+
+`host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
+restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
+the start. Whoever has it can end every connection.
 
 ## In a loop of your own
 

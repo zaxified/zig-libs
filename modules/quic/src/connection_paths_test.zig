@@ -14,6 +14,10 @@ const frame = @import("frame.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const ids = @import("connection_ids.zig");
+const outbound = @import("connection_send.zig");
+const proof = @import("sim/proof.zig");
+const inbound = @import("connection_receive.zig");
+const transport_params = @import("transport_params.zig");
 const unit = @import("connection_unit_test.zig");
 const Bench = unit.Bench;
 const Connection = connection.Connection;
@@ -1380,4 +1384,491 @@ test "paths: a new port when only the server knows that the handshake is over" {
     d.outside = port(1);
     try d.wait(5000 * ms);
     try testing.expect(d.client().state == .confirmed and at(d.server(), port(1)) and d.server().path.validated);
+}
+
+// ── moving by our own will ──────────────────────────────────────────────────
+
+/// The sequence number of the peer's connection ID that `c` sends to.
+fn inUse(c: *const Connection) u62 {
+    return c.remote_ids.slots[c.remote_ids.current].seq;
+}
+
+/// What came of `migrate`, past whatever else the connection says.
+fn outcome(c: *Connection) ?@FieldType(connection.Notice, "migrated") {
+    while (c.notice()) |n| if (n == .migrated) return n.migrated;
+    return null;
+}
+
+test "migrate: the client takes a new address at once, with connection IDs that are new on both sides" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    unit.drain(s);
+    c.recovery.current.rtt.smoothed = 7 * ms;
+    const theirs = inUse(c);
+    const ours = inUse(s);
+    d.outside = host(0);
+    try c.migrate(d.now, host(0));
+    // §9.5 and §9.4: another ID, and nothing known of the path.
+    try testing.expect(inUse(c) != theirs and c.recovery.current.rtt.smoothed != 7 * ms);
+    try testing.expect(c.path.local.eql(&host(0)) and !c.path.validated and c.validation.ends_at != null);
+    try testing.expect(c.notice() == null);
+    // The first datagram says where it comes from, and moves the server.
+    const t = c.transmit(d.now, &d.out, 1).?;
+    try testing.expect(t.local.eql(&host(0)) and t.len >= paths.full_size);
+    d.arrive(d.outside, d.out[0..t.len]);
+    try testing.expect(at(s, host(0)) and inUse(s) != ours);
+    _ = try request(d, 3000);
+    try d.settle();
+    const got = outcome(c).?;
+    try testing.expect(got.proved and got.local.eql(&host(0)));
+    try testing.expect(c.path.validated and s.path.validated);
+    try expectOnePath(c);
+    try expectOnePath(s);
+    try testing.expect(c.remote_ids.cidOf(theirs) == null);
+    try testing.expectEqual(@as(u64, 1), c.stats.paths_followed);
+    try testing.expectEqual(@as(u64, 1), c.stats.paths_validated);
+    try testing.expectEqual(@as(u64, 0), c.stats.glitches + s.stats.glitches);
+    const stream = (try s.acceptStream(.bidi)).?;
+    try testing.expectEqual(@as(usize, 3000), try read(s, stream));
+}
+
+test "migrate: a socket whose address the client does not know keeps its label" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    d.outside = port(1);
+    const theirs = inUse(c);
+    try c.migrate(d.now, c.path.local);
+    try testing.expect(inUse(c) != theirs);
+    _ = try request(d, 100);
+    try d.settle();
+    try testing.expect(outcome(c).?.proved and at(d.server(), port(1)));
+    try testing.expectEqual(@as(u64, 1), c.stats.paths_validated);
+}
+
+test "migrate: when nobody answers at the new path, the old one is taken again and what was sent is sent again" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    unit.drain(c);
+    const before = c.path.local;
+    const theirs = inUse(c);
+    const window = c.recovery.current.congestion.window();
+    try c.migrate(d.now, host(0));
+    _ = try request(d, 3000);
+    for (0..200) |_| {
+        _ = try d.send(0);
+        d.lose(1);
+        if (c.validation.ends_at == null) break;
+        d.now = @max(d.now, c.nextTimeout().?);
+        c.handleTimeout(d.now);
+    } else return error.ValidationDoesNotEnd;
+    const got = outcome(c).?;
+    try testing.expect(!got.proved and got.local.eql(&before) and c.path.local.eql(&before));
+    try testing.expectEqual(theirs, inUse(c));
+    try testing.expectEqual(window, c.recovery.current.congestion.window());
+    try testing.expectEqual(@as(u64, 1), c.stats.paths_failed);
+    try expectOnePath(c);
+    try d.wait(2000 * ms);
+    try testing.expect(c.state == .confirmed and s.state == .confirmed);
+    const stream = (try s.acceptStream(.bidi)).?;
+    try testing.expectEqual(@as(usize, 3000), try read(s, stream));
+}
+
+test "migrate: again before the proof keeps the proved path to return to, until no connection ID is left" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    var n: u8 = 0;
+    const last = while (n < 16) : (n += 1) {
+        c.migrate(d.now, host(n)) catch |err| {
+            try testing.expectEqual(error.NoConnectionId, err);
+            break host(n - 1);
+        };
+        const fallback = c.side_paths.?.slots[c.side_paths.?.fallback.?].?;
+        try testing.expect(fallback.local.eql(&home));
+    } else return error.NeverOutOfIds;
+    try testing.expectEqual(@as(u8, ids.max_remote - 1), n);
+    try testing.expect(c.path.local.eql(&last));
+    d.outside = last;
+    try d.settle();
+    try testing.expect(outcome(c).?.proved);
+    try expectOnePath(c);
+    // The server has given new ones for those retired.
+    try d.wait(100 * ms);
+    try c.migrate(d.now, home);
+}
+
+test "migrate: what is refused, and that nothing changes then" {
+    {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        try testing.expectError(error.HandshakeNotConfirmed, b.d.client().migrate(b.d.now, host(0)));
+    }
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const c = b.d.client();
+    unit.drain(c);
+    try testing.expectError(error.NotClient, b.d.server().migrate(b.d.now, host(0)));
+    const id = inUse(c);
+
+    c.peer_no_migration = true;
+    try testing.expectError(error.Disabled, c.migrate(b.d.now, host(0)));
+    c.peer_no_migration = false;
+
+    const gpa = c.gpa;
+    c.gpa = testing.failing_allocator;
+    try testing.expectError(error.OutOfMemory, c.migrate(b.d.now, host(0)));
+    c.gpa = gpa;
+
+    var spare: [ids.max_remote]bool = undefined;
+    for (&c.remote_ids.slots, 0..) |*x, i| {
+        spare[i] = x.used;
+        x.used = i == c.remote_ids.current;
+    }
+    try testing.expectError(error.NoConnectionId, c.migrate(b.d.now, host(0)));
+    for (&c.remote_ids.slots, 0..) |*x, i| x.used = spare[i];
+
+    try testing.expect(c.path.local.eql(&home) and inUse(c) == id and c.notice() == null);
+    try expectOnePath(c);
+    c.close(0, "");
+    try testing.expectError(error.Closed, c.migrate(b.d.now, host(0)));
+}
+
+test "migrate: the server's disable_active_migration is remembered" {
+    for ([_]bool{ false, true }) |said| {
+        var b: Bench = try .init(plain, null);
+        defer b.deinit();
+        const c = b.d.client();
+        const them = b.d.server().local_cid;
+        c.remote_ids.slots[0].cid = them;
+        const p: transport_params.Parameters = .{ .initial_source_connection_id = them, .original_destination_connection_id = c.original_dcid, .disable_active_migration = said };
+        var buf: [512]u8 = undefined;
+        const n = try transport_params.write(&buf, &p, .server, null);
+        const sink: inbound.Sink = .{ .c = c };
+        sink.peerParameters(buf[0..n]);
+        try testing.expectEqual(said, c.peer_no_migration);
+    }
+}
+
+test "migrate: a connection that has been idle longer than a proof takes moves all the same" {
+    for ([_]u64{ 0, 2000, 5000, 20_000 }) |idle| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        unit.drain(c);
+        // Nothing to send, nothing comes, no timer is due: the connection's clock stands still.
+        d.now += idle * ms;
+        try c.migrate(d.now, host(0));
+        d.outside = host(0);
+        // As `Endpoint.next` does it: what is due first, then the turn.
+        if (c.nextTimeout()) |t| if (t <= d.now) c.handleTimeout(d.now);
+        try d.settle();
+        try testing.expect(outcome(c).?.proved);
+    }
+}
+
+test "migrate: a PATH_CHALLENGE is answered on the path it came on (RFC 9000 8.2.2)" {
+    // A socket for each path, then one socket on a wildcard, whose label never changes. And the question to the
+    // old address read before the one to the new, then after it, when the path is proved and the old one gone.
+    for ([_]Address{ host(0), home }) |label| for ([_]bool{ true, false }) |old_first| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        try c.migrate(d.now, label);
+        const first = c.transmit(d.now, &d.out, 1).?;
+        d.arrive(host(0), d.out[0..first.len]);
+        try testing.expect(at(s, host(0)));
+        var bufs: [2][2048]u8 = undefined;
+        var got: [2]?[]u8 = .{ null, null };
+        while (s.transmit(d.now, &d.out, 1)) |x| {
+            const i: usize = if (x.remote.eql(&home)) 0 else 1;
+            if (got[i] != null) continue;
+            @memcpy(bufs[i][0..x.len], d.out[0..x.len]);
+            got[i] = bufs[i][0..x.len];
+        }
+        const at_old: connection.Datagram = .{ .local = home, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = got[0].? };
+        const at_new: connection.Datagram = .{ .local = label, .remote = netmod.server_addr, .ecn = quic.Ecn.not_ect, .bytes = got[1].? };
+        if (old_first) {
+            // It has an answer of its own, which leaves from where it was asked.
+            c.receive(d.now, at_old);
+            const kept = c.side_paths.?.slots[c.side_paths.?.fallback.?].?;
+            try testing.expect(kept.answer != null and c.path.answer == null);
+            const old = c.transmit(d.now, &d.out, 1).?;
+            try testing.expect(old.local.eql(&home));
+            d.arrive(home, d.out[0..old.len]);
+            c.receive(d.now, at_new);
+            try testing.expect(c.path.answer != null);
+        } else {
+            c.receive(d.now, at_new);
+            const for_new = c.path.answer.?;
+            c.receive(d.now, at_old);
+            try testing.expectEqualSlices(u8, &for_new, &c.path.answer.?);
+        }
+        // The server takes the answer of the new path at once.
+        d.outside = host(0);
+        try d.settle();
+        try testing.expect(c.path.validated and s.path.validated);
+    };
+}
+
+/// NEW_CONNECTION_ID `first` to `last` of the server, everything below 4 retired (RFC 9000 §5.1.2).
+fn replaceIds(d: *Duo, first: u8, last: u8) !void {
+    const n = d.server().local_ids.len;
+    var frames: [4]frame.Frame = undefined;
+    var cids: [4][20]u8 = undefined;
+    var k: usize = 0;
+    var seq = first;
+    while (seq <= last) : (seq += 1) {
+        cids[k] = @splat(0xa0 + seq);
+        frames[k] = .{ .new_connection_id = .{ .sequence = seq, .retire_prior_to = 4, .cid = cids[k][0..n], .reset_token = @splat(seq) } };
+        k += 1;
+    }
+    try d.attack(1, frames[0..k], .{});
+}
+
+/// Every timer of the client until its proof is over, whatever it sends is lost.
+fn deadEnd(d: *Duo) !void {
+    const c = d.client();
+    for (0..200) |_| {
+        _ = try d.send(0);
+        d.lose(1);
+        if (c.isOver() or c.validation.ends_at == null) return;
+        d.now = @max(d.now, c.nextTimeout().?);
+        c.handleTimeout(d.now);
+    }
+    return error.ValidationDoesNotEnd;
+}
+
+test "migrate: the server replaces all its connection IDs during the proof: the path before gets a new one" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try replaceIds(d, 4, 7);
+    try deadEnd(d);
+    try testing.expect(!c.isOver() and c.path.local.eql(&home));
+    const got = outcome(c).?;
+    try testing.expect(!got.proved and got.local.eql(&home));
+    try expectOnePath(c);
+}
+
+test "migrate: no connection ID is left for the path before and the new one is dead: the end, said in full" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try replaceIds(d, 4, 4);
+    try testing.expect(c.side_paths != null and !c.isOver());
+    // No unused one: it cannot move on either, and nothing changes.
+    try testing.expectError(error.NoConnectionId, c.migrate(d.now, host(1)));
+    try deadEnd(d);
+    try testing.expect(c.isOver() and c.closed == .path_lost);
+    const got = outcome(c).?;
+    try testing.expect(!got.proved and got.local.eql(&home));
+}
+
+test "migrate: a second one after that does not return to the path that was never proved" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    unit.drain(c);
+    try c.migrate(d.now, host(0));
+    try replaceIds(d, 4, 4);
+    try replaceIds(d, 5, 6);
+    try c.migrate(d.now, host(1));
+    try deadEnd(d);
+    try testing.expect(!c.isOver() and c.path.local.eql(&home));
+    try testing.expect(!outcome(c).?.proved);
+    try testing.expect(outcome(c) == null);
+    try expectOnePath(c);
+}
+
+test "conn: the spin bit is another one for another connection ID of the peer (RFC 9000 17.4)" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    var ones: usize = 0;
+    var id: [8]u8 = @splat(0);
+    for (0..64) |i| {
+        id[0] = @intCast(i);
+        ones += @intFromBool(outbound.spinOf(c, &id));
+    }
+    try testing.expect(ones > 8 and ones < 56);
+    // And it is what goes out: the one bit of the first octet that nothing protects.
+    _ = try request(d, 10);
+    const t = c.transmit(d.now, &d.out, 1).?;
+    try testing.expectEqual(outbound.spinOf(c, c.remote_ids.cid().slice()), d.out[0..t.len][0] & 0x20 != 0);
+}
+
+/// Two connections over a network that delays, reorders and loses, datagrams routed by `Transmit.local`; it
+/// also notes which address each connection ID was seen from.
+const Wire = struct {
+    const Flying = struct { at: u64, to: u1, local: Address, remote: Address, bytes: []u8, ecn: quic.Ecn };
+    d: *Duo,
+    rng: std.Random,
+    flying: std.ArrayList(Flying) = .empty,
+    alive: [4]bool,
+    loss: u8,
+    /// Which address a connection ID was used from, by either end.
+    seen: [2]std.AutoHashMapUnmanaged([20]u8, Address) = @splat(.empty),
+    linked: [2]usize = .{ 0, 0 },
+    out: [65536]u8 = undefined,
+
+    fn index(a: Address) usize {
+        if (a.eql(&home)) return 0;
+        return 1 + @as(usize, a.ip4.bytes[3] - 150);
+    }
+
+    fn pump(w: *Wire, from: u1) !void {
+        const c = w.d.ends[from].c;
+        const gpa = testing.allocator;
+        while (try proof.transmit(c, w.d.now, &w.out, 8)) |t| {
+            var pos: usize = 0;
+            while (pos < t.len) : (pos += t.segment_size) {
+                const part = w.out[pos..@min(t.len, pos + t.segment_size)];
+                const mine = if (from == 0) t.local else t.remote;
+                if (part[0] & 0x80 == 0) {
+                    const n = w.d.ends[from ^ 1].c.local_ids.len;
+                    var key: [20]u8 = @splat(0);
+                    @memcpy(key[0..n], part[1..][0..n]);
+                    const e = try w.seen[from].getOrPut(gpa, key);
+                    if (!e.found_existing) e.value_ptr.* = mine else if (!e.value_ptr.eql(&mine)) w.linked[from] += 1;
+                }
+                if (!w.alive[index(mine)] or w.rng.uintLessThan(u8, 100) < w.loss) continue;
+                const delay = (10 + w.rng.uintLessThan(u64, 50)) * ms;
+                try w.flying.append(gpa, .{ .at = w.d.now + delay, .to = from ^ 1, .local = if (from == 0) netmod.server_addr else mine, .remote = if (from == 0) mine else netmod.server_addr, .bytes = try gpa.dupe(u8, part), .ecn = t.ecn });
+            }
+        }
+    }
+
+    fn step(w: *Wire, end: u64) !void {
+        try w.pump(0);
+        try w.pump(1);
+        var next = end;
+        var which: ?usize = null;
+        for (w.flying.items, 0..) |*f, i| if (f.at < next) {
+            next = f.at;
+            which = i;
+        };
+        for (&w.d.ends) |*e| if (e.c.nextTimeout()) |t| if (@max(t, w.d.now) < next) {
+            next = @max(t, w.d.now);
+            which = null;
+        };
+        w.d.now = @max(w.d.now, next);
+        if (which) |i| {
+            const f = w.flying.swapRemove(i);
+            defer testing.allocator.free(f.bytes);
+            w.d.ends[f.to].receive(w.d.now, .{ .local = f.local, .remote = f.remote, .ecn = f.ecn, .bytes = f.bytes });
+        } else for (&w.d.ends) |*e| if (e.c.nextTimeout()) |t| if (t <= w.d.now) e.c.handleTimeout(w.d.now);
+    }
+
+    fn deinit(w: *Wire) void {
+        for (w.flying.items) |f| testing.allocator.free(f.bytes);
+        w.flying.deinit(testing.allocator);
+        for (&w.seen) |*m| m.deinit(testing.allocator);
+    }
+};
+
+test "migrate: a client that moves again and again, over a network that loses and reorders" {
+    var bad: usize = 0;
+    var proved: usize = 0;
+    var failed: usize = 0;
+    var superseded: usize = 0;
+    for (0..16) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rng = prng.random();
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        const d = b.d;
+        const c = d.client();
+        const s = d.server();
+        unit.drain(c);
+        unit.drain(s);
+        const w = try testing.allocator.create(Wire);
+        defer testing.allocator.destroy(w);
+        w.* = .{ .d = d, .rng = rng, .alive = @splat(true), .loss = @intCast(seed % 3 * 5) };
+        defer w.deinit();
+        const total = 150_000;
+        const id = try c.openStream(.bidi);
+        var sent = [2]usize{ 0, 0 };
+        var got = [2]usize{ 0, 0 };
+        var stream: ?quic.StreamId = null;
+        var open = false;
+        var home_of: usize = 0;
+        const start = d.now;
+        var move_at = d.now + 100 * ms;
+        var moves: usize = 0;
+        var wrong: ?[]const u8 = null;
+        const chunk: [1000]u8 = @splat('x');
+        while (d.now - start < 90_000 * ms) {
+            if (sent[0] < total) sent[0] += c.write(id, chunk[0..@min(chunk.len, total - sent[0])]) catch 0;
+            if (stream == null) stream = try s.acceptStream(.bidi);
+            if (stream) |x| {
+                got[0] += read(s, x) catch 0;
+                if (sent[1] < total) sent[1] += s.write(x, chunk[0..@min(chunk.len, total - sent[1])]) catch 0;
+            }
+            got[1] += read(c, id) catch 0;
+            while (c.notice()) |n| if (n == .migrated) {
+                if (!open) wrong = "a notice too many";
+                open = false;
+                if (n.migrated.proved) {
+                    proved += 1;
+                    home_of = Wire.index(n.migrated.local);
+                } else {
+                    failed += 1;
+                    if (Wire.index(n.migrated.local) != home_of) wrong = "back to another path";
+                }
+            };
+            while (c.event()) |_| {}
+            while (s.notice()) |_| {}
+            while (s.event()) |_| {}
+            if (c.isOver() or s.isOver()) {
+                wrong = if (c.isOver()) @tagName(c.closed) else @tagName(s.closed);
+                break;
+            }
+            if (d.now >= move_at and moves < 12) {
+                const to = rng.uintLessThan(u8, 3);
+                w.alive[1 + @as(usize, to)] = 1 + @as(usize, to) == home_of or rng.uintLessThan(u8, 10) < 7;
+                if (c.migrate(d.now, host(to))) {
+                    superseded += @intFromBool(open);
+                    open = true;
+                    moves += 1;
+                } else |err| if (err != error.NoConnectionId) return err;
+                move_at = d.now + rng.uintLessThan(u64, if (seed % 2 == 0) 600 else 5000) * ms;
+            }
+            if (got[0] == total and got[1] == total and moves == 12 and !open) break;
+            try w.step(d.now + 20 * ms);
+        }
+        if (open) wrong = "no notice";
+        if (got[0] != total or got[1] != total) wrong = wrong orelse "not everything arrived";
+        if (c.stats.glitches + s.stats.glitches > 200) wrong = wrong orelse "glitches";
+        if (wrong != null or w.linked[0] + w.linked[1] != 0) {
+            bad += 1;
+            std.debug.print("seed {d}: {s}, linked {any}\n", .{ seed, wrong orelse "ok", w.linked });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+    // Every way a move can end was taken.
+    try testing.expect(proved > 0 and failed > 0 and superseded > 0);
 }

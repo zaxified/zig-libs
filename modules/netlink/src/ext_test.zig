@@ -303,6 +303,67 @@ test "kinds: macvlan, ipvlan, vrf, bond round-trip" {
     try testing.expectEqual(@as(u8, 1), b.lacp_rate);
 }
 
+test "kinds: every bond option alone opens the nest, has the kernel's attribute and width, and reads back" {
+    const gpa = testing.allocator;
+    // Attribute numbers and widths from linux/if_link.h and `bond_policy` (drivers/net/bonding/bond_netlink.c, v7.3).
+    const rows = .{
+        .{ "miimon", 3, 4 },              .{ "updelay", 4, 4 },           .{ "downdelay", 5, 4 },
+        .{ "primary", 11, 4 },            .{ "primary_reselect", 12, 1 }, .{ "fail_over_mac", 13, 1 },
+        .{ "xmit_hash_policy", 14, 1 },   .{ "resend_igmp", 15, 4 },      .{ "num_peer_notif", 16, 1 },
+        .{ "all_slaves_active", 17, 1 },  .{ "min_links", 18, 4 },        .{ "lp_interval", 19, 4 },
+        .{ "packets_per_slave", 20, 4 },  .{ "lacp_rate", 21, 1 },        .{ "ad_select", 22, 1 },
+        .{ "ad_actor_sys_prio", 24, 2 },  .{ "ad_user_port_key", 25, 2 }, .{ "tlb_dynamic_lb", 27, 1 },
+        .{ "peer_notif_delay", 28, 4 },   .{ "lacp_active", 29, 1 },      .{ "coupled_control", 32, 1 },
+        .{ "broadcast_neighbor", 33, 1 }, .{ "lacp_strict", 34, 1 },
+    };
+    inline for (rows) |row| {
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(gpa);
+        var b: e.Bond = .{};
+        const T = @typeInfo(@TypeOf(@field(b, row[0]))).optional.child;
+        const v: T = if (T == bool) true else 1;
+        @field(b, row[0]) = v;
+        try e.encodeBond(gpa, &list, b);
+        const d = try dataOf(list.items);
+        var want: [8]u8 = @splat(0);
+        const native = @import("builtin").cpu.arch.endian();
+        std.mem.writeInt(u16, want[0..2], 4 + row[2], native);
+        std.mem.writeInt(u16, want[2..4], row[1], native);
+        switch (row[2]) {
+            1 => want[4] = 1,
+            2 => std.mem.writeInt(u16, want[4..6], 1, native),
+            else => std.mem.writeInt(u32, want[4..8], 1, native),
+        }
+        try testing.expectEqualSlices(u8, &want, d);
+        const got = (try e.parseKindInfo("bond", d)).bond;
+        try testing.expectEqual(v, @field(got, row[0]));
+        // Nothing else moved.
+        var only: e.BondInfo = .{};
+        @field(only, row[0]) = v;
+        try testing.expectEqual(only, got);
+    }
+}
+
+test "kinds: a single netkit device has no peer settings" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const bad = [_]e.Netkit{
+        .{ .pairing = .single, .peer = "p" },          .{ .pairing = .single, .scrub = .none },
+        .{ .pairing = .single, .peer_scrub = .none },  .{ .pairing = .single, .peer_policy = .forward },
+        .{ .pairing = .single, .policy = .blackhole },
+    };
+    for (bad) |n| try testing.expectError(error.InvalidKindData, e.encodeNetkit(gpa, &list, n));
+    try testing.expectEqual(@as(usize, 0), list.items.len);
+    try e.encodeNetkit(gpa, &list, .{ .pairing = .single, .policy = .forward, .headroom = 8 });
+    const n = (try e.parseKindInfo("netkit", try dataOf(list.items))).netkit;
+    try testing.expectEqual(@as(u32, 1), n.pairing);
+    try testing.expectEqual(@as(u16, 8), n.headroom);
+    list.clearRetainingCapacity();
+    try e.encodeNetkit(gpa, &list, .{ .pairing = .pair, .peer = "p", .policy = .blackhole });
+    try testing.expectEqual(@as(u32, 0), (try e.parseKindInfo("netkit", try dataOf(list.items))).netkit.pairing);
+}
+
 test "kinds: gre sets GRE_KEY with a key, ipip, geneve and raw round-trip" {
     const gpa = testing.allocator;
     var list: std.ArrayList(u8) = .empty;

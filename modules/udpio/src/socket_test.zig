@@ -1393,3 +1393,66 @@ test "errors: without the option an unconnected socket hears nothing, and wrap f
     const unused = Socket.wrap(on.net, .{ .syscalls = false });
     try testing.expectError(error.OptionUnsupported, unused.takeErrors(&out));
 }
+
+/// A bare socket of the kind a caller of `adopt` has made: `0` for no `bind`.
+fn rawSocket(family: u32, type_: u32, bound: bool) !linux.fd_t {
+    const rc = linux.socket(family, type_ | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return testkit.skip("no such socket here", .{});
+    const fd: linux.fd_t = @intCast(rc);
+    if (bound) {
+        var name: linux.sockaddr.in = .{ .port = 0, .addr = 0 };
+        if (linux.errno(linux.bind(fd, @ptrCast(&name), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.TestUnexpectedResult;
+    }
+    return fd;
+}
+
+test "adopt: a socket of the caller's reads as one of bind, also with what it was left with" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    // What would break receiving or sending, left on by whoever made it.
+    for ([_][3]u32{
+        .{ linux.SOL.IP, linux.IP.RECVERR, 1 },
+        .{ linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 1 },
+        .{ linux.IPPROTO.UDP, linux.UDP.SEGMENT, 3 },
+    }) |o| _ = linux.setsockopt(fd, @intCast(o[0]), o[1], std.mem.asBytes(&o[2]), 4);
+    var server = try Socket.adopt(fd, .{});
+    defer server.close(io);
+    try testing.expect(portOf(server.address()) != 0);
+    try testing.expect(!server.errors);
+    var client = try bind(ip4(1, 0), .{});
+    defer client.close(io);
+
+    const to = ip4(2, portOf(server.address()));
+    try client.send(io, .{ .to = &to, .data = "ping", .ecn = .ect0 });
+    var area: Area(4, 2048) = .{};
+    const got = try server.receive(io, area.batch(), patience);
+    try testing.expectEqualStrings("ping", got[0].data);
+    try testing.expectEqualDeep(ip4(2, 0), got[0].meta.local.?);
+    try testing.expectEqual(root.Ecn.ect0, got[0].meta.ecn.?);
+    try testing.expectEqual(@as(?i96, null), if (got[0].meta.timestamp) |t| t.nanoseconds else null);
+    // One datagram, not pieces of three octets.
+    try server.send(io, .{ .to = &got[0].from, .data = "pong-and-more", .source = got[0].meta.local });
+    var reply: Area(4, 2048) = .{};
+    const back = try client.receive(io, reply.batch(), patience);
+    try testing.expectEqualStrings("pong-and-more", back[0].data);
+    try testing.expectEqualDeep(to, back[0].from);
+}
+
+test "adopt: what is no UDP socket to serve on is refused, and stays open" {
+    try testing.expectError(error.NotUdpSocket, Socket.adopt(-1, .{}));
+    const stream = try rawSocket(linux.AF.INET, linux.SOCK.STREAM, true);
+    defer _ = linux.close(stream);
+    try testing.expectError(error.NotUdpSocket, Socket.adopt(stream, .{}));
+    const unix = try rawSocket(linux.AF.UNIX, linux.SOCK.DGRAM, false);
+    defer _ = linux.close(unix);
+    try testing.expectError(error.NotUdpSocket, Socket.adopt(unix, .{}));
+    const unbound = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, false);
+    defer _ = linux.close(unbound);
+    try testing.expectError(error.NotBound, Socket.adopt(unbound, .{}));
+    const connected = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    defer _ = linux.close(connected);
+    var peer: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, 9), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(connected, &peer, @sizeOf(linux.sockaddr.in))));
+    try testing.expectError(error.Connected, Socket.adopt(connected, .{}));
+    // Refused, not closed.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(connected, linux.F.GETFD, 0)));
+}

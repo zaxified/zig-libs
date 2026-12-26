@@ -332,8 +332,8 @@ pub const Subject = struct {
             .signature_needed => return .signature_needed,
             .new_token => |t| return .{ .new_token = t },
             .path_changed => |a| return .{ .path_changed = a },
-            // The simulation's story does not send datagrams.
-            .datagram_room => {},
+            // The simulation's story does not send datagrams, and its clients are moved by a NAT only.
+            .datagram_room, .migrated => {},
         };
         return switch (s.c.event() orelse return null) {
             .early_data_rejected => .early_data_rejected,

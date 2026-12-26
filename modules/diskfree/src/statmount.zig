@@ -462,6 +462,76 @@ test "mountOf: rows with every option kind come out as the file spells them" {
     try testing.expectError(error.UseTable, entryFrom(gpa, &buf));
 }
 
+test "mountOf: the error for a path the kernel refuses is the same from both sources" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &path_buf);
+    try tmp.dir.symLink(io, "loop", "loop", .{});
+    try tmp.dir.createDir(io, "shut", .fromMode(0));
+    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o700), .{}) catch {};
+
+    const Case = struct { suffix: []const u8, want: anyerror };
+    for ([_]Case{
+        .{ .suffix = "/loop", .want = error.SymLinkLoop },
+        .{ .suffix = "/" ++ @as([300]u8, @splat('n')), .want = error.NameTooLong },
+        .{ .suffix = "/shut/in", .want = error.AccessDenied },
+    }) |case| {
+        // Root passes the closed directory.
+        if (case.want == error.AccessDenied and linux.getuid() == 0) continue;
+        const path = try std.mem.concat(gpa, u8, &.{ path_buf[0..n], case.suffix });
+        defer gpa.free(path);
+        try testing.expectError(case.want, mountOf(gpa, io, path));
+        try testing.expectError(case.want, fromTable(gpa, io, path));
+    }
+    try testing.expectError(error.NotDir, mountOf(gpa, io, "/proc/self/status/x"));
+    try testing.expectError(error.NotDir, fromTable(gpa, io, "/proc/self/status/x"));
+}
+
+test "mountOf: atime modes, propagation and the sizes the kernel reports" {
+    const gpa = testing.allocator;
+    var buf: [1024]u8 align(@alignOf(Statmount)) = @splat(0);
+    const sm: *Statmount = @ptrCast(&buf);
+    sm.size = @sizeOf(Statmount) + 1;
+    sm.mask = want.all;
+    sm.supported_mask = want.all;
+    const good = sm.*;
+
+    const Case = struct { attr: u64 = 0, propagation: u64 = 0, master: u64 = 0, from: u64 = 0, options: []const u8, fields: []const u8 };
+    for ([_]Case{
+        .{ .attr = 0x20, .options = "rw", .fields = "" },
+        .{ .master = 3, .options = "rw,relatime", .fields = "master:3" },
+        .{ .master = 3, .from = 3, .options = "rw,relatime", .fields = "master:3" },
+        .{ .propagation = 0x20000, .options = "rw,relatime", .fields = "unbindable" },
+    }) |case| {
+        sm.* = good;
+        sm.mnt_attr = case.attr;
+        sm.mnt_propagation = case.propagation;
+        sm.mnt_master = case.master;
+        sm.propagate_from = case.from;
+        const e = try entryFrom(gpa, &buf);
+        defer e.free(gpa);
+        try testing.expectEqualStrings(case.options, e.options);
+        try testing.expectEqualStrings(case.fields, e.optional_fields);
+    }
+
+    sm.* = good;
+    sm.mnt_attr = 0x30; // two atime modes at once
+    try testing.expectError(error.UseTable, entryFrom(gpa, &buf));
+    for ([_]u32{ 100, buf.len + 1 }) |size| {
+        sm.* = good;
+        sm.size = size;
+        try testing.expectError(error.UseTable, entryFrom(gpa, &buf));
+    }
+    for ([_]u64{ want.supported_mask, want.mnt_root }) |missing| {
+        sm.* = good;
+        sm.mask = want.all & ~missing;
+        try testing.expectError(error.UseTable, entryFrom(gpa, &buf));
+    }
+}
+
 test "mountOf: every allocation failure is OutOfMemory and leaks nothing" {
     const io = testing.io;
     for ([_]bool{ false, true }) |table| {
@@ -530,6 +600,18 @@ fn childFixture(dir: [*:0]const u8) !void {
         defer e.free(gpa);
         if (std.mem.find(u8, e.super_options, "low\\040er") == null or
             std.mem.find(u8, e.super_options, "\\054ma") == null) return error.WrongOptions;
+    }
+
+    // A detached copy of a mount has an id that is in no table.
+    const detached = linux.syscall3(.open_tree, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr("a"), 1); // OPEN_TREE_CLONE
+    if (linux.errno(detached) == .SUCCESS) {
+        defer _ = linux.close(@intCast(detached));
+        var fd_buf: [32]u8 = undefined;
+        const by_fd = try std.mem.print(&fd_buf, "/proc/self/fd/{d}", .{detached});
+        if (try fromTable(gpa, io, by_fd)) |e| {
+            e.free(gpa);
+            return error.FoundDetached;
+        }
     }
 
     const Case = struct { path: []const u8, source: []const u8, root: []const u8 };

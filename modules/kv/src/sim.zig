@@ -205,7 +205,11 @@ pub const SimStorage = struct {
         /// `LOCK_SH`): any number at once, never together with `lock_holder`.
         /// All ours -- a foreign process is modeled as an exclusive holder.
         shared_holders: std.ArrayListUnmanaged(Storage.Handle) = .empty,
+        /// One-byte locks (`Storage.lockByte`), one entry per byte and handle.
+        byte_locks: std.ArrayListUnmanaged(ByteLock) = .empty,
     };
+
+    const ByteLock = struct { holder: Storage.Handle, at: u64, kind: Storage.LockKind };
 
     /// splitmix64 step (public-domain, S. Vigna) — the harness's only PRNG.
     fn splitmix(state: *u64) u64 {
@@ -226,6 +230,7 @@ pub const SimStorage = struct {
             self.clearUnsynced(f);
             f.unsynced_writes.deinit(self.gpa);
             f.shared_holders.deinit(self.gpa);
+            f.byte_locks.deinit(self.gpa);
             self.gpa.destroy(f);
         }
         self.all_files.deinit(self.gpa);
@@ -356,6 +361,7 @@ pub const SimStorage = struct {
                 if (owner != foreign_holder) f.lock_holder = null;
             }
             f.shared_holders.clearRetainingCapacity();
+            f.byte_locks.clearRetainingCapacity();
         }
         switch (self.crash_mode) {
             // The dying OS flushed the directory too.
@@ -497,6 +503,9 @@ pub const SimStorage = struct {
         .syncDir = vSyncDir,
         .tryLockExclusive = vTryLockExclusive,
         .tryLockShared = vTryLockShared,
+        .lockByte = vLockByte,
+        .unlockByte = vUnlockByte,
+        .firstLockedByte = vFirstLockedByte,
         .allocate = vAllocate,
         // The simulator makes no difference between `fdatasync` and `fsync`:
         // for the bytes they promise the same, and the size — the metadata
@@ -808,6 +817,48 @@ pub const SimStorage = struct {
         return true;
     }
 
+    /// `F_OFD_SETLK` on one byte. Never waits: the one thread that could let
+    /// the lock go is this one, so `.wait` answers false as `.no_wait` does.
+    /// Not an injection point, and no media state: a crash at a lock call is a
+    /// crash at the side effect before or after it.
+    fn vLockByte(ctx: *anyopaque, h: Storage.Handle, at: u64, kind: Storage.LockKind, _: Storage.LockWait) Storage.Error!bool {
+        const self = cast(ctx);
+        if (self.crashed) return error.Crashed;
+        if (self.lock_unsupported) return error.LockUnsupported;
+        if (kind == .exclusive and self.handle_read_only.items[h]) return error.AccessDenied;
+        const f = self.fileOf(h);
+        var mine: ?*ByteLock = null;
+        for (f.byte_locks.items) |*l| {
+            if (l.at != at) continue;
+            if (l.holder == h) mine = l else if (kind == .exclusive or l.kind == .exclusive) return false;
+        }
+        if (mine) |l| l.kind = kind else f.byte_locks.append(self.gpa, .{ .holder = h, .at = at, .kind = kind }) catch return error.OutOfMemory;
+        return true;
+    }
+
+    fn vUnlockByte(ctx: *anyopaque, h: Storage.Handle, at: u64) Storage.Error!void {
+        const self = cast(ctx);
+        if (self.crashed) return error.Crashed;
+        if (self.lock_unsupported) return error.LockUnsupported;
+        const f = self.fileOf(h);
+        for (f.byte_locks.items, 0..) |l, i| if (l.at == at and l.holder == h) {
+            _ = f.byte_locks.swapRemove(i);
+            return;
+        };
+    }
+
+    fn vFirstLockedByte(ctx: *anyopaque, h: Storage.Handle, at: u64, len: u64) Storage.Error!?u64 {
+        const self = cast(ctx);
+        if (self.crashed) return error.Crashed;
+        if (self.lock_unsupported) return error.LockUnsupported;
+        var first: ?u64 = null;
+        for (self.fileOf(h).byte_locks.items) |l| {
+            if (l.holder == h or l.at < at or l.at - at >= len) continue;
+            first = @min(first orelse l.at, l.at);
+        }
+        return first;
+    }
+
     fn vClose(ctx: *anyopaque, h: Storage.Handle) void {
         const self = cast(ctx);
         if (h >= self.handles.items.len) return;
@@ -820,6 +871,10 @@ pub const SimStorage = struct {
                 _ = f.shared_holders.swapRemove(i);
                 break;
             };
+            var i: usize = 0;
+            while (i < f.byte_locks.items.len) {
+                if (f.byte_locks.items[i].holder == h) _ = f.byte_locks.swapRemove(i) else i += 1;
+            }
         }
         self.handles.items[h] = null;
     }

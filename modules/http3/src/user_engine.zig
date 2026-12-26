@@ -269,6 +269,8 @@ pub const Engine = struct {
     quic_tls: tlsserver.server.Quic,
     early: tlsserver.server.EarlyData,
     loops: bool,
+    /// Derived from `Options.host_key`, where there is one; the endpoints borrow them.
+    keys: struct { token: [32]u8, reset: [32]u8 } = undefined,
     /// With `Driver.loops`: how many workers loops have, and the two marks. `wait` sleeps on it.
     attached: std.atomic.Value(u32) = .init(0),
     group: Group,
@@ -296,6 +298,14 @@ pub const Engine = struct {
             .loops = o.driver == .loops,
             .group = undefined,
         };
+        errdefer std.crypto.secureZero(u8, std.mem.asBytes(&e.keys));
+        if (o.host_key) |secret| {
+            const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+            var prk = Hkdf.extract("zig-libs http3 host key", secret);
+            defer std.crypto.secureZero(u8, &prk);
+            Hkdf.expand(&e.keys.token, "address token", prk);
+            Hkdf.expand(&e.keys.reset, "stateless reset", prk);
+        }
         errdefer gpa.free(e.apps);
         const s = &e.config.streams;
         s.max_streams_bidi = o.http.limits.max_streams_bidi;
@@ -340,7 +350,14 @@ pub const Engine = struct {
 
         e.group.init(gpa, io, e.apps, .{
             .address = o.address,
-            .endpoint = .{ .connection = &e.config, .server = true, .max_connections = n.max, .unix_at_zero = 0 },
+            .endpoint = .{
+                .connection = &e.config,
+                .server = true,
+                .max_connections = n.max,
+                .unix_at_zero = 0,
+                // What is null the group draws.
+                .keys = if (o.host_key == null) .{} else .{ .token = &e.keys.token, .reset = &e.keys.reset },
+            },
             .recv_buffer = o.engine.user.receive_buffer,
             .send_buffer = o.engine.user.send_buffer,
             .ip6_only = o.ip6_only,
@@ -354,6 +371,7 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.group.deinit();
+        std.crypto.secureZero(u8, std.mem.asBytes(&e.keys));
         for (e.apps) |*a| {
             std.debug.assert(a.leaving == null);
             std.crypto.secureZero(u8, std.mem.asBytes(&a.random));
@@ -461,13 +479,27 @@ pub const Engine = struct {
         ended catch return error.NetworkFailed;
     }
 
-    pub const Counts = struct { open: u64, opened: u64, transport: quicio.Stats };
+    pub const Counts = struct { open: u64, opened: u64, transport: serve.Traffic };
 
     pub fn counts(e: *const Engine) Counts {
         var c: Counts = .{ .open = 0, .opened = 0, .transport = .{} };
         for (e.apps, 0..) |*a, i| {
             const w = e.group.stats(i);
-            inline for (@typeInfo(quicio.Stats).@"struct".field_names) |name| @field(c.transport, name) += @field(w, name);
+            const t = &c.transport;
+            t.sent += w.packets_sent;
+            t.received += w.packets_received;
+            t.lost += w.packets_lost;
+            t.octets_sent += w.octets_sent;
+            t.octets_received += w.octets_received;
+            t.handshakes += w.accepted;
+            t.handshakes_done += w.established;
+            t.handshakes_refused += w.refusals;
+            t.retries += w.retries;
+            t.resets += w.resets;
+            t.bad_tokens += w.bad_tokens;
+            t.token_handshakes += w.token_clients;
+            t.kernel_drops += w.kernel_drops;
+            t.no_room += w.dropped_full;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

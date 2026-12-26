@@ -253,6 +253,7 @@ const App = struct {
     }
 
     pub fn drive(a: *App, s: *Conn, _: *quic.Connection, now: quic.Instant) quicio.Turn {
+        if (a.client.frozen.load(.acquire)) _ = a.client.stood.fetchAdd(1, .release);
         while (a.client.frozen.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
         a.client.lock.lockUncancelable(io);
         defer a.client.lock.unlock(io);
@@ -424,6 +425,8 @@ pub const Client = struct {
     lock: Io.Mutex = .init,
     /// Its worker stands still: nothing is sent and nothing read.
     frozen: std.atomic.Value(bool) = .init(false),
+    /// How often it has come to a stand.
+    stood: std.atomic.Value(u32) = .init(0),
     /// The last one a server gave for the next visit. Once: nobody reads it while another comes.
     token: [128]u8 = undefined,
     token_len: std.atomic.Value(u32) = .init(0),

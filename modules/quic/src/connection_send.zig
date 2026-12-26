@@ -337,7 +337,7 @@ fn writeHeaderTo(c: *Connection, dcid: []const u8, buf: []u8, level: Level, pn: 
         .dcid = dcid,
         .pn = pn,
         .pn_len = pn_len,
-        .spin = c.spin,
+        .spin = spinOf(c, dcid),
         .key_phase = c.keys.write_phase != 0,
         .fixed_bit = fixed_bit,
     }) catch null;
@@ -356,6 +356,12 @@ fn writeHeaderTo(c: *Connection, dcid: []const u8, buf: []u8, level: Level, pn: 
         .pn_len = pn_len,
         .fixed_bit = fixed_bit,
     }) catch null;
+}
+
+/// The spin bit does not spin here. It is then a random value for each connection ID (RFC 9000 §17.4), or it
+/// would tell an observer that two IDs are one connection.
+pub fn spinOf(c: *const Connection, dcid: []const u8) bool {
+    return c.spin != (std.hash.Wyhash.hash(c.spin_salt, dcid) & 1 != 0);
 }
 
 fn crypto(c: *Connection, o: *Open, payload: []u8, space: recovery_mod.Space) void {

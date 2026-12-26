@@ -41,6 +41,29 @@ pub const RunError = error{
     SocketFailed,
 };
 
+/// A datagram that is not QUIC, as `App.nonQuic` gets it.
+pub const NonQuic = struct {
+    /// The address it was sent to, with the socket's port; for a reply's `from`.
+    local: Address,
+    /// Where it says it comes from. Nothing has shown that it does.
+    remote: Address,
+    ecn: quic.Ecn,
+    /// Borrowed until the call returns.
+    data: []const u8,
+};
+
+/// What `Worker.sendNonQuic` can say: that of `udpio`'s `trySend`, which never waits.
+pub const SendError = udpio.TrySendError;
+
+/// Whether `bytes` is one datagram that is not QUIC (RFC 9443): without the fixed bit (RFC 9000 section
+/// 17.2) and no long header, which has it set in every QUIC v1 and v2 packet; and no Version Negotiation,
+/// whose other bits are random. Only good while no peer is allowed to clear the fixed bit (RFC 9287).
+fn isNonQuic(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes[0] & 0x40 != 0) return false;
+    if (bytes[0] & 0x80 == 0) return true;
+    return !(bytes.len >= 5 and std.mem.allEqual(u8, bytes[1..5], 0));
+}
+
 /// A client that is taken. What it points to is borrowed until `App.gone` for its connection has returned, or
 /// `App.unopened`.
 pub const Accept = struct {
@@ -109,9 +132,9 @@ pub const Link = struct {
         if (l.marks.mark(l.slot)) l.signal.ring();
     }
 
-    /// `wake` with the type of a callback. `link` is a `*Link`.
+    /// `wake` with the type of a callback. `link` is a `*Link`, or null, which does nothing.
     pub fn wakeOpaque(link: ?*anyopaque) void {
-        wake(@ptrCast(@alignCast(link.?)));
+        if (link) |l| wake(@ptrCast(@alignCast(l)));
     }
 };
 
@@ -137,6 +160,8 @@ pub const Stats = struct {
     handed_out: u64 = 0,
     handed_lost: u64 = 0,
     handed_in: u64 = 0,
+    /// Datagrams that were not QUIC and went to `App.nonQuic`.
+    non_quic: u64 = 0,
     /// Clients the App took, that got no connection: no memory; the endpoint is full; what the App gave
     /// is no valid configuration; nothing they sent could be read, or they were gone.
     no_memory: u64 = 0,
@@ -160,11 +185,12 @@ pub const Stats = struct {
     retries: u64 = 0,
     resets: u64 = 0,
     bad_tokens: u64 = 0,
+    dropped_full: u64 = 0,
 };
 
 /// The members of `Stats` that are summed from connections, and those copied from the endpoint.
 const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" };
-const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "refusals", "retries", "resets", "bad_tokens" };
+const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "refusals", "retries", "resets", "bad_tokens", "dropped_full" };
 
 /// What the workers of a group have in common.
 pub const Shared = struct {
@@ -199,6 +225,8 @@ pub const Setup = struct {
     receive_slots: u16,
     /// 0: datagrams are not handed over.
     handed: u32,
+    /// Instead of binding `address`: a socket of the caller's, ready, and not to be closed here.
+    adopted: ?udpio.Socket = null,
 };
 
 pub fn Worker(comptime App: type) type {
@@ -212,6 +240,8 @@ pub fn Worker(comptime App: type) type {
         now: Instant = 1,
 
         socket: udpio.Socket,
+        /// False: the caller made it, and closes it.
+        owned: bool,
         /// The socket's address is a wildcard: each send names the address it leaves from.
         wildcard: bool,
         reach: Reach,
@@ -248,8 +278,11 @@ pub fn Worker(comptime App: type) type {
         /// What ended it.
         failed: ?RunError = null,
         counts: Stats = .{},
+        /// The endpoint's counts at the end; the endpoint is gone then.
+        final: quic.endpoint.Stats = undefined,
 
         const Self = @This();
+        const takes_others = @hasDecl(App, "nonQuic");
 
         pub const Task = struct {
             /// Runs on the worker's thread, between turns. The task is the caller's again from here on.
@@ -283,8 +316,10 @@ pub fn Worker(comptime App: type) type {
         /// In place: the endpoint and every `Link` point into it.
         pub fn init(w: *Self, gpa: Allocator, shared: *Shared, peers: []Self, app: *App, s: *const Setup) StartError!void {
             try step();
-            var socket = try udpio.Socket.bind(shared.io, s.address, s.socket);
-            errdefer socket.close(shared.io);
+            // Before anything is allocated for what it says.
+            try s.endpoint.check();
+            var socket = s.adopted orelse try udpio.Socket.bind(shared.io, s.address, s.socket);
+            errdefer if (s.adopted == null) socket.close(shared.io);
             try step();
             var signal: Signal = try .init();
             errdefer signal.deinit();
@@ -312,7 +347,8 @@ pub fn Worker(comptime App: type) type {
                 .app = app,
                 .index = s.index,
                 .socket = socket,
-                .wildcard = isWildcard(&s.address),
+                .owned = s.adopted == null,
+                .wildcard = isWildcard(&socket.address()),
                 .reach = .of(&socket),
                 .signal = signal,
                 .marks = marks,
@@ -343,7 +379,7 @@ pub fn Worker(comptime App: type) type {
             gpa.free(w.entries);
             w.marks.deinit(gpa);
             w.signal.deinit();
-            w.socket.close(w.shared.io);
+            if (w.owned) w.socket.close(w.shared.io);
             w.* = undefined;
         }
 
@@ -406,12 +442,13 @@ pub fn Worker(comptime App: type) type {
 
         /// The App loses its connections. What it still waits for comes by tasks.
         fn clear(w: *Self) void {
+            // From here on `connect` is refused, also when nobody has said `stop`.
+            w.phase = .emptying;
             for (w.entries) |*slot| if (slot.*) |entry| {
                 if (!entry.done) w.app.gone(&entry.conn);
                 w.gpa.destroy(entry);
                 slot.* = null;
             };
-            w.phase = .emptying;
         }
 
         /// What is left goes: tasks, connections, the endpoint, and what users sent.
@@ -421,6 +458,7 @@ pub fn Worker(comptime App: type) type {
             runAll(w, w.tasks.close());
             w.clear();
             w.publish();
+            w.final = w.e.stats();
             w.e.deinit();
             secureZero(u8, w.in);
             // `phase` is this thread's; that it is over, others may ask.
@@ -663,6 +701,36 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn take(w: *Self, batch: *Batch) void {
+            // What another worker handed over is QUIC: it was looked at there.
+            if (takes_others and !batch.handed and w.sift(batch)) return;
+            w.feed(batch);
+        }
+
+        /// If some of the datagrams of `batch` are not QUIC, a GRO run is split: those go to the App, the
+        /// others to the endpoint one by one. False: none is, and `batch` was not touched.
+        fn sift(w: *Self, batch: *const Batch) bool {
+            const step_ = if (batch.segment_size == 0) batch.bytes.len else batch.segment_size;
+            var at: usize = 0;
+            while (at < batch.bytes.len) : (at += step_) {
+                if (isNonQuic(batch.bytes[at..@min(at + step_, batch.bytes.len)])) break;
+            } else return false;
+            at = 0;
+            while (at < batch.bytes.len) : (at += step_) {
+                const d = batch.bytes[at..@min(at + step_, batch.bytes.len)];
+                if (!isNonQuic(d)) {
+                    var one: Batch = batch.*;
+                    one.bytes = d;
+                    one.segment_size = 0;
+                    w.feed(&one);
+                } else if (batch.remote.getPort() != 0) {
+                    w.count("non_quic", 1);
+                    w.app.nonQuic(w, &.{ .local = batch.local, .remote = batch.remote, .ecn = batch.ecn, .data = d });
+                }
+            }
+            return true;
+        }
+
+        fn feed(w: *Self, batch: *Batch) void {
             var reply: [quic.endpoint.max_reply]u8 = undefined;
             while (w.e.receive(w.now, batch, &reply)) |outcome| switch (outcome) {
                 .reply => |t| w.answer(&t, &reply),
@@ -693,6 +761,10 @@ pub fn Worker(comptime App: type) type {
 
         fn accept(w: *Self, id: quic.endpoint.WaitingId, how: Accept) void {
             defer w.e.ignore(id);
+            if (w.greases(how.config)) {
+                w.unopened(how.arg);
+                return w.count("invalid_config", 1);
+            }
             // First: once the client has a connection, there must be a place for it here.
             const entry = w.gpa.create(Entry) catch {
                 w.unopened(how.arg);
@@ -709,6 +781,11 @@ pub fn Worker(comptime App: type) type {
                 };
             };
             w.admit(entry, h, how.arg);
+        }
+
+        /// A peer may then clear the fixed bit, by which `App.nonQuic` is told from QUIC (RFC 9443 section 2).
+        fn greases(w: *const Self, config: ?*const quic.connection.Config) bool {
+            return takes_others and (config orelse w.cfg.connection).grease;
         }
 
         fn unopened(w: *Self, arg: ?*anyopaque) void {
@@ -748,7 +825,8 @@ pub fn Worker(comptime App: type) type {
         /// On this worker's thread: from a `Task` or a call of the App. `App.open` gets `arg`, inside
         /// this call.
         pub fn connect(w: *Self, o: Connect, arg: ?*anyopaque) ConnectError!void {
-            if (!w.takesNew()) return error.Closing;
+            if (!w.takesNew() or w.phase == .emptying or w.phase == .left) return error.Closing;
+            if (w.greases(o.config)) return error.InvalidConfig;
             const remote = w.reach.to(o.remote) orelse return error.AddressFamilyUnsupported;
             const entry = try w.gpa.create(Entry);
             errdefer w.gpa.destroy(entry);
@@ -898,6 +976,21 @@ pub fn Worker(comptime App: type) type {
             return n;
         }
 
+        /// One datagram that is not for QUIC, from this worker's socket: on this worker's thread, from a
+        /// `Task` or a call of the App. It never waits: a full socket is `error.WouldBlock`, and the datagram is
+        /// not sent. `from`: the `local` of what it answers, or null for the kernel's choice; a socket on one
+        /// address sends from that whatever is said. Never send more to an address than it has sent unless
+        /// something has shown that it receives there.
+        pub fn sendNonQuic(w: *Self, to: Address, from: ?Address, data: []const u8) SendError!void {
+            const remote = w.reach.to(to) orelse return error.AddressFamilyUnsupported;
+            var source: ?Address = null;
+            if (from) |a| if (w.wildcard and !isWildcard(&a)) {
+                source = w.reach.to(a) orelse return error.AddressFamilyUnsupported;
+            };
+            _ = try w.socket.trySend(.{ .to = &remote, .data = data, .source = source });
+            w.count("sends", 1);
+        }
+
         // ── counts ──────────────────────────────────────────────────────────
 
         /// What this connection's counters grew by since the last time.
@@ -932,7 +1025,9 @@ pub fn Worker(comptime App: type) type {
         }
 
         /// The endpoint's counts; on this worker's thread only.
+        /// After the worker has left, what they were then.
         pub fn endpointStats(w: *Self) quic.endpoint.Stats {
+            if (w.phase == .left) return w.final;
             return w.e.stats();
         }
 

@@ -14,9 +14,9 @@ const Shared = worker_mod.Shared;
 const Address = quic.Address;
 
 pub const Options = struct {
-    /// Port 0: the kernel chooses, and `Group.address` tells. A port somebody has is `AddressInUse`, also if
-    /// it is another group's.
-    address: Address,
+    /// What `init` binds, and needs; `initSockets` wants null. Port 0: the kernel chooses, and `Group.address`
+    /// tells. A port somebody has is `AddressInUse`, also if it is another group's.
+    address: ?Address = null,
     /// What each worker's endpoint gets; `max_connections` and the loads are for each of them. `worker`,
     /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn.
     /// Borrowed is what it points to, until `Group.deinit`.
@@ -32,7 +32,7 @@ pub const Options = struct {
     /// hundred datagrams, which many clients that come at once overflow (`Stats.kernel_drops`).
     recv_buffer: ?u31 = 4 << 20,
     send_buffer: ?u31 = null,
-    /// `IPV6_V6ONLY`; null keeps the system's default.
+    /// `IPV6_V6ONLY`; null keeps the system's default. Null with `initSockets`: it cannot be changed after `bind`.
     ip6_only: ?bool = null,
     /// Batches of datagrams for one system call.
     gro: bool = true,
@@ -50,6 +50,14 @@ pub const Options = struct {
 };
 
 pub const InitError = worker_mod.StartError || error{EntropyUnavailable};
+
+/// What `initSockets` can say in addition.
+pub const InitSocketsError = InitError || error{
+    /// A descriptor is no UDP socket over IPv4 or IPv6, has no port, or has a peer (`connect(2)`).
+    NotUdpSocket,
+    NotBound,
+    Connected,
+};
 
 pub const StopOptions = struct {
     /// Connections may go on for so long, to end what they have begun.
@@ -73,6 +81,12 @@ pub const StopOptions = struct {
 ///   `drive`.
 /// - `fn unopened(*App, arg: ?*anyopaque) void`, if there is one: a client that `incoming` accepted got no
 ///   connection (`Stats` counts why). For each accepted client either this is called or `open`.
+/// - `fn nonQuic(*App, *Worker, *const NonQuic) void`, if there is one: a datagram on the socket that is not
+///   QUIC (STUN and its like, RFC 9443: first octet 0x00 to 0x3f, or 0x80 to 0xbf without version 0), and may
+///   come to any worker of a shared port. TURN channel data (0x40 to 0x4f) is not told apart. The source is not
+///   proved: never answer with more than was sent (`Worker.sendNonQuic`). With this decl `Config.grease` has
+///   to be false (RFC 9443 section 2), in `Options.endpoint` or `init` says `InvalidConfig`, and in what
+///   `Accept` and `Connect` name, which are refused so.
 /// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
 ///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
 ///   Whoever makes it true posts a task.
@@ -99,10 +113,39 @@ pub fn Group(comptime App: type) type {
         /// In place, and never moved. Binds the sockets, so that clients which come before `start` wait
         /// in the kernel. `apps`: one for each worker. After an error nothing is left.
         pub fn init(g: *Self, gpa: Allocator, io: Io, apps: []App, o: Options) InitError!void {
+            if (o.address == null) return error.InvalidConfig;
+            g.setUp(gpa, io, apps, null, o) catch |err| return switch (err) {
+                // Only of sockets of the caller's.
+                error.NotUdpSocket, error.NotBound, error.Connected => unreachable,
+                else => |e| e,
+            };
+        }
+
+        /// As `init`, over sockets the caller has made and bound (socket activation, another network namespace,
+        /// `SO_MARK` or `SO_BINDTODEVICE`, a port bound before a privilege was given up), one for each worker:
+        /// `sockets[i]` is that of `apps[i]`. One socket cannot serve several workers. The caller keeps them and
+        /// closes them after `deinit`, also after an error here.
+        ///
+        /// What QUIC needs is set on each (`udpio.Socket.adopt`: local address and ECN of each datagram, no
+        /// fragments, GRO and GSO as `o` says, its buffer sizes, the drop counter; the error queue, timestamps
+        /// and `UDP_SEGMENT` off). Other options stay. `o.address` and `o.ip6_only` are to be null.
+        ///
+        /// Each is UDP, bound and not connected, and no socket twice. Several with `shared_port` have one
+        /// address and `SO_REUSEPORT`; without it, ports of their own. With `steering` `.auto` the group's filter
+        /// is attached to their `SO_REUSEPORT` group, in place of one the caller had: give them in the order
+        /// they were bound, or packets go to another worker and are handed on. A caller with a filter of its
+        /// own says `.off`.
+        pub fn initSockets(g: *Self, gpa: Allocator, io: Io, apps: []App, sockets: []const std.posix.fd_t, o: Options) InitSocketsError!void {
+            if (o.address != null or o.ip6_only != null or sockets.len != apps.len) return error.InvalidConfig;
+            return g.setUp(gpa, io, apps, sockets, o);
+        }
+
+        fn setUp(g: *Self, gpa: Allocator, io: Io, apps: []App, sockets: ?[]const std.posix.fd_t, o: Options) InitSocketsError!void {
             const n = apps.len;
             if (n == 0 or n > 256 or o.receive_slots == 0 or o.receive_slots > udpio.batch_max or
-                (n > 1 and !o.shared_port and o.address.getPort() != 0) or
+                (sockets == null and n > 1 and !o.shared_port and o.address.?.getPort() != 0) or
                 (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
+            if (@hasDecl(App, "nonQuic") and o.endpoint.connection.grease) return error.InvalidConfig;
             g.* = .{
                 .gpa = gpa,
                 .shared = .{
@@ -127,18 +170,12 @@ pub fn Group(comptime App: type) type {
             errdefer gpa.free(g.workers);
 
             const together = n > 1 and o.shared_port;
+            var adopted: [256]udpio.Socket = undefined;
+            if (sockets) |fds| try adopt(adopted[0..n], fds, o);
             var setup: worker_mod.Setup = .{
                 .index = 0,
-                .address = o.address,
-                .socket = .{
-                    .ip6_only = o.ip6_only,
-                    .gro = o.gro,
-                    .gso = o.gso,
-                    // Not a choice: the search for the path's MTU would find nothing else out.
-                    .dont_fragment = .probe,
-                    .recv_buffer = o.recv_buffer,
-                    .send_buffer = o.send_buffer,
-                },
+                .address = o.address orelse adopted[0].address(),
+                .socket = socketOptions(o),
                 .endpoint = o.endpoint,
                 .receive_slots = o.receive_slots,
                 .handed = if (together) o.handed else 0,
@@ -154,10 +191,11 @@ pub fn Group(comptime App: type) type {
             errdefer for (g.workers[0..made]) |*w| w.deinit();
             for (g.workers, apps, 0..) |*w, *app, i| {
                 setup.index = @intCast(i);
+                if (sockets != null) setup.adopted = adopted[i];
                 e.worker = if (together) @intCast(i) else 0;
                 try w.init(gpa, &g.shared, g.workers, app, &setup);
                 made += 1;
-                if (!together) continue;
+                if (!together or sockets != null) continue;
                 // Shared only from here on. A port that is shared when it is bound may be one that others of
                 // the same user share already, also if the kernel chose it, and one filter would steer
                 // for both.
@@ -174,7 +212,43 @@ pub fn Group(comptime App: type) type {
             } else |_| {};
         }
 
-        /// Stops at once what still runs, and closes the sockets. Connections that are open hear of it, as
+        /// The caller's sockets, made ready, and checked to be usable together.
+        fn adopt(out: []udpio.Socket, fds: []const std.posix.fd_t, o: Options) InitSocketsError!void {
+            var cookies: [256]u64 = undefined;
+            // Each by itself first, so that what a descriptor is is said before what does not fit together.
+            for (out, fds) |*s, fd| s.* = try udpio.Socket.adopt(fd, socketOptions(o));
+            for (out, fds, 0..) |*s, fd, i| {
+                var len: linux.socklen_t = @sizeOf(u64);
+                if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.COOKIE, std.mem.asBytes(&cookies[i]), &len)) != .SUCCESS)
+                    return error.Unexpected;
+                if (std.mem.findScalar(u64, cookies[0..i], cookies[i]) != null) return error.InvalidConfig;
+                for (out[0..i]) |*other| {
+                    const a = s.address();
+                    const b = other.address();
+                    if (if (o.shared_port) !a.eql(&b) else a.getPort() == b.getPort()) return error.InvalidConfig;
+                }
+                if (o.shared_port and out.len > 1) {
+                    var on: u32 = 0;
+                    var on_len: linux.socklen_t = @sizeOf(u32);
+                    _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&on), &on_len);
+                    if (on == 0) return error.InvalidConfig;
+                }
+            }
+        }
+
+        fn socketOptions(o: Options) udpio.Options {
+            return .{
+                .ip6_only = o.ip6_only,
+                .gro = o.gro,
+                .gso = o.gso,
+                // Not a choice: the search for the path's MTU would find nothing else out.
+                .dont_fragment = .probe,
+                .recv_buffer = o.recv_buffer,
+                .send_buffer = o.send_buffer,
+            };
+        }
+
+        /// Stops at once what still runs, and closes the sockets that `init` bound. Connections that are open hear of it, as
         /// after `stop(.{})`. The caller sees to it that nothing of the group is in use any more: each `run`,
         /// `turn`, `stop`, `post` and `Link.wake` has RETURNED, and a signal handler that calls `stop` is removed.
         /// A worker whose last `turn` did not say `.left` is ended here: see `end`.
@@ -202,6 +276,8 @@ pub fn Group(comptime App: type) type {
         /// A thread for each worker. Once. After an error all is stopped, and `deinit` is next.
         pub fn start(g: *Self) StartError!void {
             if (g.started) return error.AlreadyStarted;
+            // A loop of the caller's has it.
+            for (g.workers) |*w| if (w.entered) return error.AlreadyStarted;
             g.started = true;
             for (g.threads, g.workers, 1..) |*t, *w, i| t.* = g.spawn(w, i) catch |err| {
                 g.stop(.{});
@@ -220,10 +296,17 @@ pub fn Group(comptime App: type) type {
             w.run() catch {};
         }
 
+        /// Panics, in every build mode: `worker` is out of range, or a thread of `start` drives it.
+        fn undriven(g: *Self, worker: usize) *Worker {
+            if (worker >= g.workers.len) @panic("quicio: no such worker");
+            if (g.threads[worker] != null) @panic("quicio: the worker has a thread of start");
+            return &g.workers[worker];
+        }
+
         /// In place of `start`, for each worker once and all at the same time, on threads of the caller:
-        /// returns when the group has stopped.
+        /// returns when the group has stopped. `worker` is less than `apps.len`, and `start` was not called.
         pub fn run(g: *Self, worker: usize) worker_mod.RunError!void {
-            return g.workers[worker].run();
+            return g.undriven(worker).run();
         }
 
         /// In place of `start` and `run`, for a loop of the caller's that has other things to do as well: one turn of
@@ -234,7 +317,7 @@ pub fn Group(comptime App: type) type {
         /// driven until `.left` or an error, which mean the same (`wait` has the error of the group). A loop that cannot
         /// wait any more calls `stop`, and then this without waiting.
         pub fn turn(g: *Self, worker: usize) worker_mod.RunError!worker_mod.Next {
-            return g.workers[worker].advance();
+            return g.undriven(worker).advance();
         }
 
         /// Any thread, also a signal handler, and as often as you like: the earliest end holds. Before
@@ -245,7 +328,7 @@ pub fn Group(comptime App: type) type {
         }
 
         /// Until every thread of `start` has ended, because of `stop` or of the error returned. It
-        /// does not stop anything itself. One thread; again is allowed.
+        /// does not stop anything itself. One thread, and none of the workers'; again is allowed.
         pub fn wait(g: *Self) worker_mod.RunError!void {
             g.join();
             const code = g.shared.failure.load(.acquire);
@@ -259,11 +342,16 @@ pub fn Group(comptime App: type) type {
             };
         }
 
+        fn at(g: *Self, worker: usize) *Worker {
+            if (worker >= g.workers.len) @panic("quicio: no such worker");
+            return &g.workers[worker];
+        }
+
         /// Any thread: `task.func` runs on that worker's thread, in the order of the calls of one thread.
         /// False: the worker has left, and `task` was not taken. One that was taken is run, whatever
-        /// happens; when its worker never ran, by `deinit`.
+        /// happens; when its worker never ran, by `deinit`. Not the same `task` again before it has run.
         pub fn post(g: *Self, worker: usize, task: *Task) bool {
-            const w = &g.workers[worker];
+            const w = g.at(worker);
             if (!w.tasks.push(task)) return false;
             w.signal.ring();
             return true;
@@ -291,6 +379,7 @@ pub fn Group(comptime App: type) type {
 
         /// Any thread.
         pub fn stats(g: *const Self, worker: usize) worker_mod.Stats {
+            if (worker >= g.workers.len) @panic("quicio: no such worker");
             return g.workers[worker].stats();
         }
     };

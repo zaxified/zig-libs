@@ -923,6 +923,8 @@ test "tunnels and stop: one that ends within the grace ends in order, one that d
         }.f);
         stopper.join();
         try r.client.join(&v);
+        // A handler may still be on its way out when the client has heard the end.
+        try reached(&r.site.left, 1);
         try testing.expectEqual(@as(u32, @intFromBool(!ends)), r.site.failed.load(.acquire));
         if (ends) {
             try testing.expectEqual(.whole, calls[0].end);
@@ -1351,7 +1353,7 @@ test "only the drivers of the engine know sockets, UDP and the endpoint of QUIC"
         .{ .name = "capsule.zig", .text = @embedFile("capsule.zig") },
     };
     // (HTTP datagrams of RFC 9297 are a matter of HTTP, and these files speak of them.)
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagrams_sent", "UdpSocket", "packet", "quic.Connection" };
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "UdpSocket", "packet", "quic.Connection" };
     for (sources) |source| for (words) |word| {
         if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
         var lines = std.mem.splitScalar(u8, source.text, '\n');
@@ -1359,8 +1361,6 @@ test "only the drivers of the engine know sockets, UDP and the endpoint of QUIC"
             const at = std.mem.findPos(u8, line, 0, word) orelse continue;
             // What a comment says is free.
             if (std.mem.find(u8, line[0..at], "//") != null) continue;
-            // The figures an operator graphs are named after what they count.
-            if (std.mem.eql(u8, source.name, "serve.zig") and std.mem.find(u8, line, "packets_") != null) continue;
             std.debug.print("{s}: {s}\n", .{ source.name, line });
             return error.SeamCrossed;
         }
@@ -1389,7 +1389,7 @@ test "server: the transport's figures count what happened, and keep what closed 
     try h.begin(&s, testing.allocator, options);
     defer s.deinit();
     const before = s.stats();
-    try testing.expectEqual(0, before.packets_sent + before.octets_received + before.handshakes + before.retries);
+    try testing.expectEqual(0, before.transport.sent + before.transport.octets_received + before.transport.handshakes + before.transport.retries);
     var c: Client = undefined;
     try c.init(s.address());
     defer c.deinit();
@@ -1406,13 +1406,13 @@ test "server: the transport's figures count what happened, and keep what closed 
             }
         }.f);
         const now = s.stats();
-        try testing.expectEqual(n, now.handshakes);
-        try testing.expectEqual(n, now.handshakes_done);
+        try testing.expectEqual(n, now.transport.handshakes);
+        try testing.expectEqual(n, now.transport.handshakes_done);
         // One for each datagram of a ClientHello that needs more than one.
-        try testing.expect(now.retries > last.retries);
-        try testing.expect(now.packets_sent > last.packets_sent and now.packets_received > last.packets_received);
+        try testing.expect(now.transport.retries > last.transport.retries);
+        try testing.expect(now.transport.sent > last.transport.sent and now.transport.received > last.transport.received);
         // An Initial is padded to 1200 octets, and the answer has a certificate in it.
-        try testing.expect(now.octets_received - last.octets_received >= 1200 and now.octets_sent - last.octets_sent > 500);
+        try testing.expect(now.transport.octets_received - last.transport.octets_received >= 1200 and now.transport.octets_sent - last.transport.octets_sent > 500);
         last = now;
     }
 
@@ -1421,8 +1421,166 @@ test "server: the transport's figures count what happened, and keep what closed 
     var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
     defer v.deinit();
     try c.run(&v);
+    try h.wait(&s, struct {
+        fn f(x: *serve.Server) bool {
+            return x.stats().transport.handshakes_refused >= 1;
+        }
+    }.f);
     const refused = s.stats();
-    try testing.expect(refused.handshakes_refused >= 1);
-    try testing.expectEqual(2, refused.handshakes);
-    try testing.expectEqual(0, refused.bad_tokens);
+    try testing.expectEqual(2, refused.transport.handshakes);
+    try testing.expectEqual(0, refused.transport.bad_tokens);
+}
+
+/// Throws away what waits in the client's socket: what a server said that the client never heard.
+fn lose(c: *Client) void {
+    var buf: [2048]u8 = undefined;
+    const fd = c.group.workers[0].socket.net.handle;
+    while (std.os.linux.errno(std.os.linux.recvfrom(fd, &buf, buf.len, std.os.linux.MSG.DONTWAIT, null, null)) == .SUCCESS) {}
+}
+
+test "server: with the same host key a restarted server resets an old client at once, with another it cannot" {
+    for ([_]bool{ true, false }) |same| {
+        var site: Site = .{};
+        var key: [32]u8 = @splat(0x4b);
+        var options = h.plain(Site.handler, &site);
+        options.host_key = &key;
+        var first: serve.Server = undefined;
+        try h.begin(&first, testing.allocator, options);
+        var alive = true;
+        defer if (alive) first.deinit();
+        const address = first.address();
+
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        // The idle timeout is how a client learns it without a reset: longer than the test waits where the
+        // reset has to come, short where it cannot, to end the run.
+        const asks: quic.connection.Config = .{ .keep_alive_ms = 50, .idle_timeout_ms = if (same) 60_000 else 10_000 };
+        var c: Client = undefined;
+        var v: Visit = .{ .client = &c, .remote = address, .calls = &calls, .config = &asks, .stay = true };
+        defer v.deinit();
+        try c.init(address);
+        defer c.deinit();
+        try c.send(&v);
+        try c.until(&v, {}, struct {
+            fn f(_: void, x: *Visit) bool {
+                return x.calls[0].end == .whole;
+            }
+        }.f);
+
+        // The client stands still while its server goes, and does not hear the farewell.
+        c.frozen.store(true, .release);
+        // A turn of its own brings it there: the keep-alive.
+        try reached(&c.stood, 1);
+        first.stop(.{ .grace_ns = 0 });
+        try first.wait();
+        first.deinit();
+        alive = false;
+        lose(&c);
+
+        if (!same) key = @splat(0x4c);
+        options.address = address;
+        var second: serve.Server = undefined;
+        try h.begin(&second, testing.allocator, options);
+        defer second.deinit();
+        c.frozen.store(false, .release);
+        if (same) {
+            try c.join(&v);
+            try testing.expectEqual(.lost, std.meta.activeTag(v.closed.?));
+            // A worker writes its figures after it has sent.
+            try h.wait(&second, struct {
+                fn f(x: *serve.Server) bool {
+                    return x.stats().transport.resets >= 1;
+                }
+            }.f);
+        } else {
+            // It is answered, and does not believe it.
+            try h.wait(&second, struct {
+                fn f(x: *serve.Server) bool {
+                    return x.stats().transport.resets >= 3;
+                }
+            }.f);
+            try testing.expectEqual(.open, v.state.load(.acquire));
+            try c.join(&v);
+        }
+    }
+}
+
+test "server: with the same host key a restarted server takes the token of before, with another it does not" {
+    var site: Site = .{};
+    var key: [32]u8 = @splat(0x4b);
+    var options = h.plain(Site.handler, &site);
+    options.host_key = &key;
+    var token: [128]u8 = undefined;
+    var token_len: usize = 0;
+    var address = options.address;
+    var c: Client = undefined;
+    var began = false;
+    defer if (began) c.deinit();
+    for ([_]enum { first, same, other }{ .first, .same, .other }) |run| {
+        if (run == .other) key = @splat(0x4c);
+        options.address = address;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, options);
+        defer s.deinit();
+        address = s.address();
+        if (!began) {
+            try c.init(address);
+            began = true;
+        }
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &c, .remote = address, .calls = &calls, .token = token[0..token_len], .stay = run == .first };
+        defer v.deinit();
+        try c.send(&v);
+        if (run == .first) {
+            try c.until(&v, &c, struct {
+                fn f(x: *Client, _: *Visit) bool {
+                    return x.token_len.load(.acquire) != 0;
+                }
+            }.f);
+            token_len = c.token_len.load(.acquire);
+            @memcpy(token[0..token_len], c.token[0..token_len]);
+            c.leave(&v);
+        }
+        try c.join(&v);
+        try testing.expectEqual(.whole, calls[0].end);
+        try testing.expectEqual(@as(u64, @intFromBool(run == .same)), s.stats().transport.token_handshakes);
+        s.stop(.{ .grace_ns = 0 });
+        try s.wait();
+    }
+}
+
+test "server: a client that finds no place shows in the figures" {
+    var site: Site = .{};
+    var options = h.plain(Site.handler, &site);
+    options.connections.max = 1;
+    options.workers = 1;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, options);
+    defer s.deinit();
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    var first = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &first, .stay = true };
+    defer v.deinit();
+    try c.send(&v);
+    try c.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.calls[0].end == .whole;
+        }
+    }.f);
+    var other: Client = undefined;
+    try other.init(s.address());
+    defer other.deinit();
+    var second = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    const asks: quic.connection.Config = .{ .handshake_timeout_ms = 2000 };
+    var late: Visit = .{ .client = &other, .remote = s.address(), .calls = &second, .config = &asks };
+    defer late.deinit();
+    const before = s.stats();
+    try other.run(&late);
+    const after = s.stats();
+    c.leave(&v);
+    try c.join(&v);
+    // Not refused: it was told nothing.
+    try testing.expectEqual(before.transport.handshakes_refused, after.transport.handshakes_refused);
+    try testing.expect(after.transport.no_room > before.transport.no_room);
 }

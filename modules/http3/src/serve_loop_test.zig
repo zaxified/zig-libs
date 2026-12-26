@@ -28,6 +28,8 @@ const Loop = struct {
     seats: [2]Seat = @splat(.{}),
     entered: std.atomic.Value(u32) = .init(0),
     over: std.atomic.Value(u32) = .init(0),
+    /// With a `Gate`: handlers say on whose connection they are.
+    gated: bool = false,
     /// Handlers that wait go on.
     open: std.atomic.Value(bool) = .init(false),
     waits: std.atomic.Value(u32) = .init(0),
@@ -108,6 +110,8 @@ const Loop = struct {
         const l: *Loop = @ptrCast(@alignCast(req.context.?));
         _ = l.entered.fetchAdd(1, .release);
         defer _ = l.over.fetchAdd(1, .release);
+        const t = if (l.gated) Gate.hold(l.s, req) else null;
+        defer Gate.release(t);
         if (std.mem.eql(u8, req.path, "/big")) {
             for (0..256) |i| {
                 var part: [4096]u8 = undefined;
@@ -292,7 +296,8 @@ test "one thread drives two workers and runs the handlers of both, and a stop le
     r.loop.open.store(true, .release);
     // On another thread than the loop's: it is where both have left.
     try r.s.wait();
-    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    // `wait` returns from within the last turn, before the loop has counted it.
+    try reached(&r.loop.left, 2);
     try r.client.join(&v);
     try testing.expectEqualStrings("late", late[0].body.items);
     try testing.expectEqual(@as(u64, 0), r.s.stats().connections);
@@ -304,7 +309,7 @@ test "a worker has left when its last handler has returned, though the connectio
     var r: Rig = undefined;
     try r.init(&gate);
     defer r.deinit();
-    gate.over = &r.loop.over;
+    r.loop.gated = true;
     var calls = [_]Call{.{ .fields = h.request("GET", "/slow") }};
     var v = r.visit(&calls);
     defer v.deinit();
@@ -324,7 +329,7 @@ test "a worker has left when its last handler has returned, though the connectio
     try testing.expectEqual(@as(u32, 0), gate.gone.load(.acquire));
     r.loop.open.store(true, .release);
     try r.s.wait();
-    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    try reached(&r.loop.left, 2);
     try testing.expectEqual(@as(u32, 0), r.loop.stragglers.load(.acquire));
     try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
     try testing.expectEqual(@as(u32, 0), gate.soon.load(.acquire));
@@ -337,15 +342,26 @@ const Gate = struct {
     proved: std.atomic.Value(u32) = .init(0),
     accepted: std.atomic.Value(u32) = .init(0),
     gone: std.atomic.Value(u32) = .init(0),
-    /// `gone` came while a handler ran, by `over`.
+    /// `gone` came while a handler of that connection ran.
     soon: std.atomic.Value(u32) = .init(0),
-    over: ?*std.atomic.Value(u32) = null,
     mode: std.atomic.Value(Mode) = .init(.accept),
     base: tlsserver.Config = own_tls,
     wrong: std.atomic.Value(bool) = .init(false),
 
     const Mode = enum(u8) { accept, accept_bare, refuse, prove, ignore };
-    const Token = struct { tls: tlsserver.Config, gone: bool = false };
+    const Token = struct { tls: tlsserver.Config, gone: bool = false, handlers: std.atomic.Value(u32) = .init(0) };
+
+    /// A handler is at work on its connection from here to `release`.
+    fn hold(s: *const serve.Server, req: *const Request) ?*Token {
+        const p = s.peerOf(req) orelse return null;
+        const t: *Token = @ptrCast(@alignCast(p.token orelse return null));
+        _ = t.handlers.fetchAdd(1, .acq_rel);
+        return t;
+    }
+
+    fn release(t: ?*Token) void {
+        if (t) |x| _ = x.handlers.fetchSub(1, .acq_rel);
+    }
 
     /// Not the server's choice by itself, so it shows whose configuration was used.
     const own_tls: tlsserver.Config = blk: {
@@ -382,11 +398,14 @@ const Gate = struct {
     fn goneFn(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void {
         const g: *Gate = @ptrCast(@alignCast(ctx.?));
         if (worker > 1) g.wrong.store(true, .release);
-        if (g.over) |n| if (n.load(.acquire) == 0) {
-            _ = g.soon.fetchAdd(1, .release);
-        };
         if (token) |x| {
             const t: *Token = @ptrCast(@alignCast(x));
+            // Kept for the handler, so that it is this count that fails and not its `release`.
+            if (t.handlers.load(.acquire) != 0) {
+                _ = g.soon.fetchAdd(1, .release);
+                _ = g.gone.fetchAdd(1, .release);
+                return;
+            }
             if (t.gone) @panic("gone twice");
             t.gone = true;
             testing.allocator.destroy(t);
@@ -503,6 +522,13 @@ test "gone: once for every accepted client, whatever its end is" {
         }
         try reached(&gate.gone, 1);
         c.frozen.store(false, .release);
+        switch (end) {
+            .client_drops_request, .client_silent, .server_stops => {
+                c.leave(&v);
+                try c.join(&v);
+            },
+            else => {},
+        }
         try testing.expectEqual(@as(u32, 1), gate.accepted.load(.acquire));
         try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
         try testing.expectEqual(@as(u64, if (end == .junk) 0 else 1), s.stats().connections_opened);
@@ -703,11 +729,14 @@ const Threads = struct {
 
 /// A handler that waits for somebody.
 const Slow = struct {
+    s: *const serve.Server = undefined,
     entered: std.atomic.Value(u32) = .init(0),
     over: std.atomic.Value(u32) = .init(0),
 
     fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
         const x: *Slow = @ptrCast(@alignCast(req.context.?));
+        const t = Gate.hold(x.s, req);
+        defer Gate.release(t);
         _ = x.entered.fetchAdd(1, .release);
         defer _ = x.over.fetchAdd(1, .release);
         const part: [4096]u8 = @splat('x');
@@ -721,7 +750,6 @@ test "deinit with an attached worker that nobody drives any more, and one that n
     var gate: Gate = .{};
     defer gate.deinit();
     var slow: Slow = .{};
-    gate.over = &slow.over;
     var o = h.plain(Slow.handler, &slow);
     o.driver = .loops;
     o.workers = 2;
@@ -732,11 +760,16 @@ test "deinit with an attached worker that nobody drives any more, and one that n
         error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
         else => err,
     };
+    slow.s = &s;
     var there = true;
     defer if (there) s.deinit();
     try s.attach(0, .{});
     // One of sixteen comes to worker 0, by its port.
     var clients: [16]Client = undefined;
+    var visits: [clients.len]Visit = undefined;
+    var sent = false;
+    // After the clients are gone: until then their threads write into the visits.
+    defer if (sent) for (&visits) |*v| v.deinit();
     var made: usize = 0;
     defer for (clients[0..made]) |*c| c.deinit();
     for (&clients) |*c| {
@@ -744,9 +777,8 @@ test "deinit with an attached worker that nobody drives any more, and one that n
         made += 1;
     }
     var calls: [clients.len][1]Call = @splat(.{.{ .fields = h.request("GET", "/"), .appetite = 10_000 }});
-    var visits: [clients.len]Visit = undefined;
     for (&visits, &calls, &clients) |*v, *own, *c| v.* = .{ .client = c, .remote = s.address(), .calls = own };
-    defer for (&visits) |*v| v.deinit();
+    sent = true;
     for (&visits) |*v| try v.client.send(v);
     const began = s.now();
     while (slow.entered.load(.acquire) == 0) {
@@ -792,6 +824,9 @@ test "admission: a token of an earlier visit proves nothing, whoever saw it can 
     for ([_]*const [8]u8{ "aaaaaaaa", "bbbbbbbb", "cccccccc" }) |id| try forge(p.s.address(), token, id);
     try reached(&gate.asked, asked + 3);
     try testing.expectEqual(@as(u32, 0), gate.proved.load(.acquire));
+    // The client's thread writes into `v` until the visit is over.
+    p.client.leave(&v);
+    try p.client.join(&v);
 }
 
 test "admission: the address of a client of IPv4 at a socket for both families" {
@@ -859,7 +894,14 @@ test "wait: a server whose loops have not come yet has not stopped" {
     const other = try std.Thread.spawn(.{}, Late.stops, .{&late});
     defer other.join();
     try s.wait();
-    try testing.expect(late.left.load(.acquire));
+    // `stops` calls `stop` only once the loop has attached: a `wait` that returned at once is here before that.
+    try testing.expect(late.attached.load(.acquire));
+    // As above: it may have yet to say so.
+    try h.wait(&late, struct {
+        fn f(x: *Late) bool {
+            return x.left.load(.acquire);
+        }
+    }.f);
 }
 
 test "a socket that breaks under one of two workers of a loop ends the server, and wait says so" {
@@ -882,7 +924,7 @@ test "a socket that breaks under one of two workers of a loop ends the server, a
     r.loop.open.store(true, .release);
     // Nobody calls `stop`.
     try testing.expectError(error.NetworkFailed, r.s.wait());
-    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    try reached(&r.loop.left, 2);
     try testing.expectEqual(@as(u32, 0), r.loop.stragglers.load(.acquire));
     try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
 }

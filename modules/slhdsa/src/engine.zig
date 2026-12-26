@@ -17,6 +17,7 @@ const params = @import("params.zig");
 const address = @import("address.zig");
 const burn = @import("burn.zig");
 const prehash = @import("prehash.zig");
+const shake4 = @import("shake4.zig");
 
 const Address = address.Address;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -97,6 +98,10 @@ pub fn SlhDsa(comptime P: params.Params) type {
         const xmss_sig_len = wots_sig_len + hp * n;
         const fors_sig_len = fors_k * (1 + fors_a) * n;
         const ht_sig_len = d * xmss_sig_len;
+
+        /// SHAKE has no hardware instructions to beat, so its trees and chains
+        /// are walked four hashes at a time; SHA-2 stays one at a time.
+        const Batch = if (P.hash == .shake) shake4.Batch(P) else void;
 
         const tree_bits = P.h - P.hp;
         const tree_mask: u64 = if (tree_bits == 64)
@@ -208,11 +213,12 @@ pub fn SlhDsa(comptime P: params.Params) type {
             },
             .shake => struct {
                 base: Shake256,
+                pk_seed: [n]u8,
 
                 fn init(pk_seed: [n]u8) @This() {
                     var st = Shake256.init(.{});
                     st.update(&pk_seed);
-                    return .{ .base = st };
+                    return .{ .base = st, .pk_seed = pk_seed };
                 }
 
                 /// F/H/T_l/PRF (§11.1) are all one function:
@@ -368,7 +374,9 @@ pub fn SlhDsa(comptime P: params.Params) type {
             const digits = wotsDigits(msg);
             var chain_adrs = adrs;
             var tmp: [wots_sig_len]u8 = undefined;
-            for (0..wots_len) |i| {
+            if (Batch != void) {
+                Batch.init(&th.pk_seed, adrs).wotsTops(sig, &digits, &tmp);
+            } else for (0..wots_len) |i| {
                 chain_adrs.setChain(@intCast(i));
                 tmp[i * n ..][0..n].* = chainF(
                     th,
@@ -442,6 +450,13 @@ pub fn SlhDsa(comptime P: params.Params) type {
 
         // ── §7 hypertree ──────────────────────────────────────────────────
 
+        /// Algorithm 10 by the four-way walk, which also finds the tree's root
+        /// (Algorithm 11 on the result).
+        fn xmssSignRoot(th: Thash, msg: [n]u8, sk_seed: [n]u8, idx: u32, adrs: Address, out: *[xmss_sig_len]u8) [n]u8 {
+            const digits = wotsDigits(msg);
+            return Batch.init(&th.pk_seed, adrs).xmssSign(&digits, &sk_seed, idx, out);
+        }
+
         /// Algorithm 12: chain of d XMSS signatures bottom layer -> top.
         fn htSign(th: Thash, msg: [n]u8, sk_seed: [n]u8, idx_tree_in: u64, idx_leaf_in: u32, out: *[ht_sig_len]u8) void {
             var idx_tree = idx_tree_in;
@@ -452,12 +467,14 @@ pub fn SlhDsa(comptime P: params.Params) type {
                 adrs.setLayer(@intCast(j));
                 adrs.setTree(idx_tree);
                 const sig_part = out[j * xmss_sig_len ..][0..xmss_sig_len];
-                xmssSign(th, root, sk_seed, idx_leaf, adrs, sig_part);
-                if (j < d - 1) {
-                    root = xmssPkFromSig(th, idx_leaf, sig_part, root, adrs);
-                    idx_leaf = @intCast(idx_tree & leaf_mask);
-                    idx_tree >>= hp;
+                if (Batch != void) {
+                    root = xmssSignRoot(th, root, sk_seed, idx_leaf, adrs, sig_part);
+                } else {
+                    xmssSign(th, root, sk_seed, idx_leaf, adrs, sig_part);
+                    if (j < d - 1) root = xmssPkFromSig(th, idx_leaf, sig_part, root, adrs);
                 }
+                idx_leaf = @intCast(idx_tree & leaf_mask);
+                idx_tree >>= hp;
             }
         }
 
@@ -530,11 +547,37 @@ pub fn SlhDsa(comptime P: params.Params) type {
             }
         }
 
+        /// Algorithm 16, returning the FORS public key (Algorithm 17 on the
+        /// result).
+        fn forsSignPk(th: Thash, md: *const [md_len]u8, sk_seed: [n]u8, adrs: Address, out: *[fors_sig_len]u8) [n]u8 {
+            if (Batch != void) {
+                var indices: [fors_k]u32 = undefined;
+                base2b(md, P.a, &indices);
+                var roots: [fors_k * n]u8 = undefined;
+                Batch.init(&th.pk_seed, adrs).forsSign(&indices, &sk_seed, out, &roots);
+                return forsPk(th, &roots, adrs);
+            }
+            forsSign(th, md, sk_seed, adrs, out);
+            return forsPkFromSig(th, out, md, adrs);
+        }
+
+        /// T_k over the k tree roots.
+        fn forsPk(th: Thash, roots: *const [fors_k * n]u8, adrs: Address) [n]u8 {
+            var pk_adrs = adrs;
+            pk_adrs.setTypeAndClear(.fors_roots);
+            pk_adrs.setKeyPair(adrs.getKeyPair());
+            return th.h(pk_adrs, &.{roots});
+        }
+
         /// Algorithm 17: recompute the FORS public key from a signature.
         fn forsPkFromSig(th: Thash, sig: *const [fors_sig_len]u8, md: *const [md_len]u8, adrs: Address) [n]u8 {
             var indices: [fors_k]u32 = undefined;
             base2b(md, P.a, &indices);
             var roots: [fors_k * n]u8 = undefined;
+            if (Batch != void) {
+                Batch.init(&th.pk_seed, adrs).forsRoots(sig, &indices, &roots);
+                return forsPk(th, &roots, adrs);
+            }
             var node_adrs = adrs;
             for (0..fors_k) |i| {
                 const off = i * (1 + fors_a) * n;
@@ -554,10 +597,7 @@ pub fn SlhDsa(comptime P: params.Params) type {
                 }
                 roots[i * n ..][0..n].* = node;
             }
-            var pk_adrs = adrs;
-            pk_adrs.setTypeAndClear(.fors_roots);
-            pk_adrs.setKeyPair(adrs.getKeyPair());
-            return th.h(pk_adrs, &.{&roots}); // T_k
+            return forsPk(th, &roots, adrs);
         }
 
         // ── §9/§10 SLH-DSA ────────────────────────────────────────────────
@@ -566,7 +606,10 @@ pub fn SlhDsa(comptime P: params.Params) type {
             const th = Thash.init(pk_seed.*);
             var adrs: Address = .{};
             adrs.setLayer(d - 1);
-            const root = xmssNode(th, sk_seed.*, 0, hp, adrs);
+            const root = if (Batch != void)
+                Batch.init(pk_seed, adrs).xmssRoot(sk_seed)
+            else
+                xmssNode(th, sk_seed.*, 0, hp, adrs);
             @memcpy(&out.sk.seed, sk_seed);
             @memcpy(&out.sk.prf, sk_prf);
             @memcpy(&out.sk.pk.seed, pk_seed);
@@ -617,8 +660,7 @@ pub fn SlhDsa(comptime P: params.Params) type {
             adrs.setKeyPair(idx_leaf);
 
             const sig_fors = out[n..][0..fors_sig_len];
-            forsSign(th, md, sk.seed, adrs, sig_fors);
-            const pk_fors = forsPkFromSig(th, sig_fors, md, adrs);
+            const pk_fors = forsSignPk(th, md, sk.seed, adrs, sig_fors);
             htSign(th, pk_fors, sk.seed, idx_tree, idx_leaf, out[n + fors_sig_len ..][0..ht_sig_len]);
         }
 
@@ -781,6 +823,58 @@ test "WOTS+ round-trip holds for the SHAKE and SHA2 category-3 hashes" {
         msg2[0] ^= 1;
         const other = S.wotsPkFromSig(th, &sig, msg2, adrs);
         try std.testing.expect(!std.mem.eql(u8, &pk, &other));
+    }
+}
+
+test "the four-way walks write what the one-at-a-time ones do" {
+    var prng = std.Random.DefaultPrng.init(0x51a4);
+    const rnd = prng.random();
+    // Every n; heights 3 and 4; FORS trees that fill the last group of four
+    // lanes with one tree (33) and with three (35).
+    inline for (.{ params.shake_128f, params.shake_192f, params.shake_256f }) |P| {
+        const S = SlhDsa(P);
+        var pk_seed: [S.n]u8 = undefined;
+        var sk_seed: [S.n]u8 = undefined;
+        rnd.bytes(&pk_seed);
+        rnd.bytes(&sk_seed);
+        const th = S.Thash.init(pk_seed);
+        var adrs: Address = .{};
+        adrs.setLayer(3);
+        adrs.setTree(rnd.int(u64));
+
+        const root = S.xmssNode(th, sk_seed, 0, S.hp, adrs);
+        try std.testing.expectEqual(root, S.Batch.init(&pk_seed, adrs).xmssRoot(&sk_seed));
+        for (0..@as(u32, 1) << S.hp) |leaf| {
+            // Digits at both ends of a chain too, more often than chance.
+            var msg: [S.n]u8 = undefined;
+            rnd.bytes(&msg);
+            for (&msg) |*b| switch (rnd.uintLessThan(u8, 4)) {
+                0 => b.* = 0x00,
+                1 => b.* = 0xff,
+                else => {},
+            };
+            var want: [S.xmss_sig_len]u8 = undefined;
+            var got: [S.xmss_sig_len]u8 = undefined;
+            S.xmssSign(th, msg, sk_seed, @intCast(leaf), adrs, &want);
+            try std.testing.expectEqual(root, S.xmssSignRoot(th, msg, sk_seed, @intCast(leaf), adrs, &got));
+            try std.testing.expectEqualSlices(u8, &want, &got);
+            try std.testing.expectEqual(root, S.xmssPkFromSig(th, @intCast(leaf), &got, msg, adrs));
+        }
+
+        adrs.setLayer(0);
+        adrs.setTypeAndClear(.fors_tree);
+        adrs.setKeyPair(5);
+        var md: [S.md_len]u8 = undefined;
+        rnd.bytes(&md);
+        var want: [S.fors_sig_len]u8 = undefined;
+        var got: [S.fors_sig_len]u8 = undefined;
+        S.forsSign(th, &md, sk_seed, adrs, &want);
+        const pk = S.forsSignPk(th, &md, sk_seed, adrs, &got);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+        try std.testing.expectEqual(pk, S.forsPkFromSig(th, &got, &md, adrs));
+        var roots: [S.fors_k * S.n]u8 = undefined;
+        for (0..S.fors_k) |i| roots[i * S.n ..][0..S.n].* = S.forsNode(th, sk_seed, @intCast(i), S.fors_a, adrs);
+        try std.testing.expectEqual(pk, S.forsPk(th, &roots, adrs));
     }
 }
 

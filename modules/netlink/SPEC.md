@@ -551,7 +551,13 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 
 ## Backlog / deferred
 
-- **Newer link attributes and bond options, on demand.** netlink-packet-route 0.34.0 / 1.0.0-rc1 (2026-11-15) adds bond `lacp_strict`, netkit peer pairing and the link's headroom, tailroom and pacing offload. Our `Bond` stops at `lacp_rate`, and headroom and tailroom are set for netkit only, not read from `Link`. Check the kernel version of each UAPI constant before adding it. Size: S. (audit 2026-12-25)
+- Bond link monitoring by ARP and NS (`arp_interval`, `arp_ip_target`, `arp_validate`, `ns_ip6_target`, `missed_max`) is not typed; `KindData.raw` can send it. Size: S, on demand.
+
+## Bond options, netkit single devices, link room (2026-12-26)
+
+`Bond` and `BondInfo` hold every scalar option of the kernel's `bond_policy` but the ones that go with ARP/NS monitoring, `use_carrier` (a no-op since Linux 6.18) and `ad_actor_system`; one table (`bond_attrs`) drives both directions, and a member missing from it does not compile. `Netkit.pairing = .single` makes a device without a peer (Linux 7.1). `Link` reads `headroom`, `tailroom` (6.18) and `max_pacing_offload_horizon` (6.13), null on an older kernel. A kernel ignores a kind attribute it does not know, so an option it is too old for has no effect and no error: read the link back when that matters.
+
+Evidence. Attribute numbers, widths and first kernel versions from the kernel's `if_link.h` and `bond_netlink.c` (v5.14 to v7.3). Live on 7.3 in a network namespace (netns test in `root.zig`): an 802.3ad bond with ten options, an active-backup bond with five, the kernel's refusal of an 802.3ad option in another mode, and a single netkit device with head- and tailroom, each read back.
 
 ## Tunnel extras (2026-12-14)
 
