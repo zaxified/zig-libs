@@ -18,6 +18,7 @@ pub const connectionOf = server.connectionOf;
 pub const serve = @import("serve.zig");
 pub const Server = serve.Server;
 pub const Admission = serve.Admission;
+pub const AddressCheck = serve.AddressCheck;
 pub const altSvc = serve.altSvc;
 pub const alt_svc_len = serve.alt_svc_len;
 /// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.

@@ -42,12 +42,14 @@ pub const Options = struct {
     connections: Connections = .{},
     /// Who gets a connection. Null: everybody there is room for.
     admission: ?Admission = null,
+    /// How clients prove their address, and how much goes there before. `Server.setAddressCheck` changes it.
+    address_check: AddressCheck = .{},
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
     /// One secret of the service, from which the keys of stateless resets and of address tokens (Retry and
     /// NEW_TOKEN) are derived, so that they survive a restart and are the same in every process behind one
-    /// address: after a restart an old client is told at once that its connection is gone, and a token of
+    /// address: after a restart an old client is told at its next request that its connection is gone, and a token of
     /// before is taken. Null: both keys are drawn at the start. **Whoever has it can end every connection
     /// and prove any address.** Draw it from a CSPRNG and use it for nothing else. Another secret (a
     /// rotation) makes old tokens worthless (their client is one with an unproved address again) and old
@@ -100,6 +102,10 @@ pub const Options = struct {
         /// three, and the rest is room for streams of types we do not know, which are refused (section 6.2 asks not
         /// to be tight here). Each one more is state for one more stream that a client may make us hold.
         max_streams_uni: u32 = 8,
+        /// A client may go on from another IP address, as a phone does that leaves the Wi-Fi. False: clients are told
+        /// not to, and from another address they are not heard, so they connect anew. For a server behind something
+        /// that spreads datagrams by address. Another port of the same address, a NAT that forgot, is followed anyway.
+        migration: bool = true,
     };
 
     /// Requests in the first flight of a client that comes back (0-RTT). Whoever records them can send them again:
@@ -122,8 +128,28 @@ pub const Options = struct {
             /// Asked of the system for each worker's socket; null keeps its default.
             receive_buffer: ?u31 = 4 << 20,
             send_buffer: ?u31 = null,
+            /// Many datagrams of a connection in one system call (GSO), where the kernel has it. False: one call for
+            /// each, which costs much of the speed, for drivers that do it badly.
+            gso: bool = true,
         },
     };
+};
+
+/// Anybody can write somebody else's address on a datagram, so an address counts as proved only when its client has shown
+/// that it receives there: by coming back from a Retry, which costs it a round trip, or by the end of the handshake, or, when
+/// its address changes, by answering a question there. Until then a server bounds what it sends to it.
+///
+/// The defaults are the way of RFC 9000. `.{ .retry_from = 0, .unproved_factor = 1 }`: every new client proves its address
+/// first, and nobody can make the server send more to an address than was sent in its name.
+pub const AddressCheck = struct {
+    /// From so many handshakes under way at a worker on a new client is sent a Retry; earlier when they have half of the
+    /// places of `Connections.max` that are left. 0: every new client, but one that brings a token of an earlier
+    /// visit (good for a day, from the same address): that spares it the round trip, and proves nothing.
+    retry_from: u32 = 1000,
+    /// How many times what came from an address goes there before it is proved, 1 to 3. Three is the most that RFC 9000
+    /// section 8.1 allows. Below that the headers of IP and UDP are counted too. Less costs time: a handshake without a Retry waits
+    /// for the client once or twice more when the certificates are long, and a new address is proved later.
+    unproved_factor: u8 = 3,
 };
 
 /// Decides about each new client before there is anything of a connection. All of it is called on the worker's
@@ -140,6 +166,13 @@ pub const Admission = struct {
     /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
     /// before `turn` returns. In `deinit` it is called on the thread of that, for workers that had not left.
     gone: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void = null,
+    /// For limits by address that do not cost everybody the round trip of a `.prove`: a client that was accepted with
+    /// `Client.proved` false has now proved the address in `client`, as a rule by the end of its handshake. From here on it can
+    /// be held against that address. At most once for each `.accept`, before `gone`, and before a request of it is taken that
+    /// was not early data; a client that goes elsewhere later is not told of again. `token` is that of `Accept`
+    /// and may be replaced: `gone` and `Peer.token` have the new one. False: its connection is closed with
+    /// H3_EXCESSIVE_LOAD, and `gone` comes as ever.
+    proved: ?*const fn (ctx: ?*anyopaque, worker: usize, client: *const Client, token: *?*anyopaque) bool = null,
 
     pub const Client = struct {
         /// At a socket for both families (`[::]`) a client of IPv4 is `::ffff:a.b.c.d`, an `.ip6`. A list of addresses has
@@ -297,6 +330,13 @@ pub const Traffic = struct {
     /// came with the token of an earlier connection (NEW_TOKEN).
     bad_tokens: u64 = 0,
     token_handshakes: u64 = 0,
+    /// Handshakes of clients that came back from a Retry with their address proved. A client is asked (`retries`)
+    /// once for each datagram of its first flight, and a forged address never comes back.
+    retry_handshakes: u64 = 0,
+    /// Octets of UDP payload that came from addresses not proved yet, and that were sent to such, answers without a
+    /// connection among them. What a server is worth to somebody who forges addresses is their ratio.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     /// Lost before they were read, because a socket's buffer was full.
     kernel_drops: u64 = 0,
     /// First contacts turned away without a word because there was no room: `Connections.max`, the line of
@@ -395,6 +435,7 @@ pub const Server = struct {
         const h = &o.http;
         if (h.datagrams) |d| if (d.queue == 0 or d.connection_octets == 0) return error.InvalidOptions;
         if (h.peer != null or h.wake != null or h.wake_ctx != null or h.draining != null or
+            o.address_check.unproved_factor == 0 or o.address_check.unproved_factor > 3 or
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {
             if (d.max_concurrent_handlers == 0) return error.InvalidOptions;
@@ -472,6 +513,14 @@ pub const Server = struct {
     pub fn datagrams(s: *const Server, req: *const http.Server.Request) ?datagram.Datagrams {
         switch (s.engine) {
             inline else => |*e| return e.datagramsOf(req),
+        }
+    }
+
+    /// Any thread, at any time, also before `start`: `Options.address_check` for the clients that come from now on. Those that
+    /// are in, or whose first datagram is, stay as they are. A factor below 1 counts as 1, one above 3 as 3.
+    pub fn setAddressCheck(s: *Server, how: AddressCheck) void {
+        switch (s.engine) {
+            inline else => |*e| e.setAddressCheck(how),
         }
     }
 

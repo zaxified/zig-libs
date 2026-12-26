@@ -5,7 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (`Server`): `Options.address_check`** (`http3.AddressCheck`: `retry_from`, `unproved_factor`) and `Server.setAddressCheck`, which changes it while the server runs: from how many handshakes
+  under way new clients prove their address first, or always, and whether an address gets 3, 2 or 1 times what came from it before. The defaults are as before.
+- **2026-12-26** — **ADDED (`Server`): `Admission.proved`,** told once when a client that was accepted with an unproved address has proved it; false ends the connection. Limits by address no longer need the round trip of `.prove`.
 - **2026-12-26** — **ADDED (server): `server.Options.request_idle_timeout`:** a connection without a request for so long is drained, whatever PINGs come. 0, off, by default.
+- **2026-12-26** — **ADDED (`Server`):** `Options.Connections.migration` and `Options.engine.user.gso`, both on as before; `stats().transport` has `retry_handshakes`, `unproved_octets_received`, `unproved_octets_sent`.
+- **2026-12-26** — **BEHAVIOURAL**, by `quic`: another port of a client's address has the ordinary limit during the handshake, a datagram of fewer than 43 octets gets no stateless reset, and a token for later visits is given only for a proved address.
 - **2026-12-26** — **ADDED (`Client.move`, not yet released):** it returns `Moved`, how many connections moved and stayed.
 - **2026-12-26** — **ADDED (`Client`): `move`** with `MoveError`: after a change of network the HTTP/3 connections and the
   requests under way go on from another socket.
@@ -24,7 +29,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   A handler sees `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways; a protocol not named
   gets 501. Empty by default. The client could ask for any name already (`RequestOptions.upgrade`).
 - **2026-12-26** — **ADDED (`Server`): `Options.host_key`,** one secret from which the keys of stateless resets and address
-  tokens are derived, so that after a restart old clients are reset at once and their tokens taken. Null (as before): drawn.
+  tokens are derived, so that after a restart old clients are reset at their next request and their tokens taken. Null (as before): drawn.
 - **2026-12-26** — **ADDED (`Server`): figures of the transport in `stats`:** `transport.sent`, `received`, `lost` (packets),
   `octets_sent`, `octets_received`, `handshakes`, `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `bad_tokens`,
   `token_handshakes`, `kernel_drops`, `no_room`. Sums over the workers that keep what closed connections did.

@@ -1268,6 +1268,17 @@ test "options that contradict themselves, and an address somebody has" {
                 o.http.draining = &never;
             }
         }.f,
+        // No address gets nothing, and none more than RFC 9000 allows.
+        struct {
+            fn f(o: *serve.Options) void {
+                o.address_check.unproved_factor = 0;
+            }
+        }.f,
+        struct {
+            fn f(o: *serve.Options) void {
+                o.address_check.unproved_factor = 4;
+            }
+        }.f,
         // Without tickets nobody comes back.
         struct {
             fn f(o: *serve.Options) void {
@@ -1301,6 +1312,33 @@ test "options that contradict themselves, and an address somebody has" {
 const never: std.atomic.Value(bool) = .init(false);
 const no_key: tlsserver.CertifiedKey = .{ .chain = &.{}, .key = null };
 const broken_tls: tlsserver.Config = .{ .certificate = .{ .fixed = &no_key }, .random = h.server_tls.random };
+
+test "server: what of the transport is switched, and that all of it is on when nothing is said" {
+    for ([_]bool{ true, false }) |on| {
+        var site: Site = .{};
+        var o = h.plain(Site.handler, &site);
+        if (!on) {
+            o.connections.migration = false;
+            o.engine.user.gso = false;
+        }
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, o);
+        defer s.deinit();
+        const e = &s.engine.user;
+        try testing.expectEqual(on, e.config.migration);
+        const w = &e.group.workers[0];
+        // On: if the kernel has it, as it has for receiving since Linux 5.0.
+        if (w.socket.gro or !on) try testing.expectEqual(on, w.socket.gso);
+        var c: Client = undefined;
+        try c.init(s.address());
+        defer c.deinit();
+        var calls = [_]Call{.{ .fields = h.request("GET", "/big") }};
+        var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+        defer v.deinit();
+        try c.run(&v);
+        try calls[0].status("200");
+    }
+}
 
 test "server: PINGs of a client do not hold off request_idle_timeout" {
     for ([_]bool{ true, false }) |on| {
@@ -1470,7 +1508,7 @@ fn lose(c: *Client) void {
     while (std.os.linux.errno(std.os.linux.recvfrom(fd, &buf, buf.len, std.os.linux.MSG.DONTWAIT, null, null)) == .SUCCESS) {}
 }
 
-test "server: with the same host key a restarted server resets an old client at once, with another it cannot" {
+test "server: with the same host key a restarted server resets an old client at its next request, with another it cannot" {
     for ([_]bool{ true, false }) |same| {
         var site: Site = .{};
         var key: [32]u8 = @splat(0x4b);
@@ -1482,7 +1520,8 @@ test "server: with the same host key a restarted server resets an old client at 
         defer if (alive) first.deinit();
         const address = first.address();
 
-        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        // The keep-alive alone is too small to be answered by a reset, so the client asks something.
+        var calls = [_]Call{ .{ .fields = h.request("GET", "/hello") }, .{ .fields = h.request("GET", "/hello"), .go = false } };
         // The idle timeout is how a client learns it without a reset: longer than the test waits where the
         // reset has to come, short where it cannot, to end the run.
         const asks: quic.connection.Config = .{ .keep_alive_ms = 50, .idle_timeout_ms = if (same) 60_000 else 10_000 };
@@ -1514,6 +1553,11 @@ test "server: with the same host key a restarted server resets an old client at 
         try h.begin(&second, testing.allocator, options);
         defer second.deinit();
         c.frozen.store(false, .release);
+        c.change(&v, {}, struct {
+            fn f(_: void, x: *Visit) void {
+                x.calls[1].go = true;
+            }
+        }.f);
         if (same) {
             try c.join(&v);
             try testing.expectEqual(.lost, std.meta.activeTag(v.closed.?));

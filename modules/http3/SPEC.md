@@ -417,7 +417,7 @@ A turn of a connection is 8 rounds or 256 KiB, then the worker goes to the next 
 
 **The seam.** Only `user_engine.zig` (the client's: `client_engine.zig`) imports `quicio`, and beside it only `carrier.zig` names a connection of `quic` (a test reads the sources). An engine
 gets a `Setup` (options, the finished `server.Options`, the guard against replays) and has `init`, `deinit`, `start`,
-`stop`, `wait`, `address` and `counts`, for loops `attach`, `turn`, `now` and `dismiss`, and `peerOf`; which one runs is a field, `Options.engine`, with one value today. An engine over
+`stop`, `wait`, `address`, `setAddressCheck` and `counts`, for loops `attach`, `turn`, `now` and `dismiss`, and `peerOf`; which one runs is a field, `Options.engine`, with one value today. An engine over
 sockets of the kernel, one for each connection, would bring another transport and another loop and find everything
 else as it is. That is not proven until there is one; the module's transport tests with a kernel's manners cover
 the part below.
@@ -435,7 +435,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 | What it does | Bound (default) | At the bound |
 |---|---|---|
 | many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
-| an address it does not have | QUIC: three octets for one until the address is validated | |
+| an address it does not have | `address_check`: at most three octets for one until the address is proved, or one for one, headers counted; from 1000 handshakes under way at a worker on, or always, a Retry first (`quic` SPEC, "Paths" and "Bounds") | nothing more is sent |
 | a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
@@ -509,6 +509,11 @@ amplification for it. So a gate that wants a proof gets a round trip from every 
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
 of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
 client takes the first. Accepted clients are asked about once: the second datagram finds the connection.
+
+**To count without the round trip** there is `Admission.proved`: told once, on the worker, when a client that was accepted with an unproved address has proved it and its handshake is over. It comes before the
+turn in which the connection takes its first request, so a refusal (H3_EXCESSIVE_LOAD) costs the server the handshake and no handler; only requests of early data may be served before. A client whose address changes in the
+middle of the handshake is told of when the new one is proved, at the latest when it is given up and the connection is back at the first (3 s, 6 s with a factor below 3), and may ask meanwhile. A later change is not told. The
+connection tests one flag a turn for it, set only where there is a `proved` to call.
 
 An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. A ticket is
 taken by its keys, name and suite and not by who checked its client's certificate, so configurations with different `client_auth` need
@@ -990,7 +995,7 @@ over a kernel's QUIC sockets has to answer these.
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
   to three public servers with ReleaseSafe, 2026-12-25).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
-- **A bound for one client address** of the server's own. `admission` lets the caller keep one (2026-12-26).
+- **A bound for one client address** of the server's own. `admission` lets the caller keep one, with `proved` also without a round trip (2026-12-26).
 - **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
   has and `quicio` does not hand on. Size: S to M, when somebody needs it.
 - **A least rate for answers.** A client that takes one octet every 59 s keeps a thread of the pool.

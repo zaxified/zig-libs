@@ -10,6 +10,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const workerpool = @import("workerpool");
 const serve = @import("serve.zig");
+const code = @import("error_code.zig");
 const h = @import("serve_harness.zig");
 const Baton = @import("baton.zig").Baton;
 const mux = http.mux;
@@ -827,6 +828,130 @@ test "admission: a token of an earlier visit proves nothing, whoever saw it can 
     // The client's thread writes into `v` until the visit is over.
     p.client.leave(&v);
     try p.client.join(&v);
+}
+
+/// Counts clients by address without a Retry: who is accepted is counted when `proved` says so.
+const Counter = struct {
+    /// What `gone` and a handler see in place of the token of `admit`.
+    var before: u8 = 0;
+    var after: u8 = 0;
+
+    ask: std.atomic.Value(bool) = .init(false),
+    stay: std.atomic.Value(bool) = .init(true),
+    told: std.atomic.Value(u32) = .init(0),
+    gone_before: std.atomic.Value(u32) = .init(0),
+    gone_after: std.atomic.Value(u32) = .init(0),
+    seen_after: std.atomic.Value(u32) = .init(0),
+    wrong: std.atomic.Value(u32) = .init(0),
+    server: ?*serve.Server = null,
+
+    fn f(x: *Counter, o: *serve.Options) void {
+        o.admission = .{ .ctx = x, .admit = admit, .proved = proved, .gone = gone };
+        o.http.handler = handler;
+        o.http.context = x;
+    }
+
+    fn admit(ctx: ?*anyopaque, _: usize, c: *const serve.Admission.Client) serve.Admission.Verdict {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        if (x.ask.load(.acquire) and !c.proved) return .prove;
+        return .{ .accept = .{ .token = &before } };
+    }
+
+    fn proved(ctx: ?*anyopaque, worker: usize, c: *const serve.Admission.Client, token: *?*anyopaque) bool {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        const right = worker < 2 and c.proved and c.address == .ip4 and c.address.ip4.bytes[0] == 127 and token.* == @as(?*anyopaque, &before);
+        if (!right) _ = x.wrong.fetchAdd(1, .release);
+        token.* = &after;
+        _ = x.told.fetchAdd(1, .release);
+        return x.stay.load(.acquire);
+    }
+
+    fn gone(ctx: ?*anyopaque, _: usize, token: ?*anyopaque) void {
+        const x: *Counter = @ptrCast(@alignCast(ctx.?));
+        _ = (if (token == @as(?*anyopaque, &after)) &x.gone_after else &x.gone_before).fetchAdd(1, .release);
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const x: *Counter = @ptrCast(@alignCast(req.context.?));
+        if (x.server.?.peerOf(req).?.token == @as(?*anyopaque, &after)) _ = x.seen_after.fetchAdd(1, .release);
+        try rw.writeAll("hello");
+    }
+
+    fn all(x: *Counter) [4]u32 {
+        return .{ x.told.load(.acquire), x.seen_after.load(.acquire), x.gone_after.load(.acquire), x.gone_before.load(.acquire) };
+    }
+};
+
+test "admission: told once that an address is proved, before the first request, and a client can be ended then" {
+    var x: Counter = .{};
+    var p: Plain = undefined;
+    try p.init(&x);
+    defer p.deinit();
+    x.server = &p.s;
+    // Accepted unproved, the same with several requests; asked for a proof first; and one too many.
+    const Case = struct { ask: bool, stay: bool, all: [4]u32 };
+    for ([_]Case{
+        .{ .ask = false, .stay = true, .all = .{ 1, 2, 1, 0 } },
+        .{ .ask = true, .stay = false, .all = .{ 1, 2, 1, 1 } },
+        .{ .ask = false, .stay = false, .all = .{ 2, 2, 2, 1 } },
+    }, 1..) |case, n| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ n, x.all() });
+        x.ask.store(case.ask, .release);
+        x.stay.store(case.stay, .release);
+        var calls = [_]Call{ .{ .fields = h.request("GET", "/hello") }, .{ .fields = h.request("GET", "/hello") } };
+        var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls };
+        defer v.deinit();
+        try p.client.run(&v);
+        const Ended = struct { x: *Counter, n: usize };
+        try h.wait(Ended{ .x = &x, .n = n }, struct {
+            fn f(e: Ended) bool {
+                return e.x.gone_after.load(.acquire) + e.x.gone_before.load(.acquire) == e.n;
+            }
+        }.f);
+        try testing.expectEqual(case.all, x.all());
+        if (case.ask or case.stay) {
+            for (&calls) |*c| try c.status("200");
+        } else {
+            for (&calls) |*c| try testing.expect(c.end != .whole);
+            try testing.expectEqual(code.excessive_load, v.closed.?.application);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), x.wrong.load(.acquire));
+}
+
+test "address check: options and setAddressCheck reach every worker, and the figures say who was asked and came back" {
+    const Set = struct {
+        check: serve.AddressCheck,
+        fn f(x: *const @This(), o: *serve.Options) void {
+            o.address_check = x.check;
+        }
+    };
+    const always: serve.AddressCheck = .{ .retry_from = 0, .unproved_factor = 1 };
+    for ([_]serve.AddressCheck{ .{}, always }) |first| {
+        var p: Plain = undefined;
+        try p.init(&Set{ .check = first });
+        defer p.deinit();
+        const e = &p.s.engine.user;
+        for (e.group.workers) |*w| try testing.expectEqual(first.unproved_factor, w.cfg.address_check.?.load(.monotonic).unproved_factor);
+        var came: u64 = 0;
+        for ([_]bool{ first.retry_from == 0, first.retry_from != 0 }) |asks| {
+            p.s.setAddressCheck(if (asks) always else .{});
+            const was = p.s.stats().transport;
+            var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+            var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls };
+            defer v.deinit();
+            try p.client.run(&v);
+            try calls[0].status("200");
+            came += @intFromBool(asks);
+            const now = p.s.stats().transport;
+            try testing.expectEqual(came, now.retry_handshakes);
+            try testing.expectEqual(asks, now.retries != was.retries);
+            const in = now.unproved_octets_received - was.unproved_octets_received;
+            const out = now.unproved_octets_sent - was.unproved_octets_sent;
+            try testing.expect(in >= 1200 and out > 0);
+            if (asks) try testing.expect(out < in) else try testing.expect(out <= 3 * in);
+        }
+    }
 }
 
 test "admission: the address of a client of IPv4 at a socket for both families" {

@@ -287,11 +287,24 @@ workers and growing for as long as the server lives: packets and octets both way
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
 (lost to a socket buffer that was too small).
 
+**Addresses that are forged.** UDP lets anybody write somebody else's address on a datagram. `address_check` says how the server meets that:
+
+| `address_check` | A new client | An address that is not proved gets |
+|---|---|---|
+| `.{}` | is asked for a proof (Retry) from 1000 handshakes under way at its worker on | at most 3 times what came from it (RFC 9000) |
+| `.{ .retry_from = 0, .unproved_factor = 1 }` | is always asked: one round trip more | never more than came from it, also after a change of address |
+
+`server.setAddressCheck(…)` changes it while the server runs, from any thread. `stats().transport` shows `unproved_octets_received`, `unproved_octets_sent`, `retries` (asked)
+and `retry_handshakes` (came back).
+
+**Other switches of the transport:** `connections.migration = false` where something in front spreads datagrams by address (a client that goes to another network connects anew),
+`engine.user.gso = false` for a network driver that is bad at batches.
+
 **A connection without a request.** `connections.idle_timeout_ms` is silence of the transport, and a client that sends PINGs is not silent. `http.request_idle_timeout`
 (nanoseconds, 0: off) ends a connection that has had no request for so long whatever else comes, with the two GOAWAYs of a stop. An open event stream or WebSocket is a request.
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
-restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
+restart, an old client learns at its next request that its connection is gone (a PING alone is too small to be answered), and its token is taken; without it both keys are drawn at
 the start. Whoever has it can end every connection.
 
 ## In a loop of your own
@@ -340,6 +353,24 @@ fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client)
 fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // once for each accepted one, after its last handler
 // Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
 ```
+
+That costs every client a round trip. Without it, accept everybody and count when the address is proved, as a rule at the end of the handshake:
+
+```zig
+fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    if (gate.banned(client.address)) return .ignore; // proved or not: no answer goes there
+    return .{ .accept = .{} };
+}
+// Before a request of it is taken (but one of early data). False: H3_EXCESSIVE_LOAD, and `gone` comes.
+fn proved(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client, token: *?*anyopaque) bool {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    token.* = gate.enter(client.address) orelse return false; // `gone` has null for who was never counted
+    return true;
+}
+```
+
+A client that came back from a `.prove` is proved when `admit` is asked, and `proved` is not called for it: count it there.
 
 A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
 client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
