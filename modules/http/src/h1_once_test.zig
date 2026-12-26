@@ -390,7 +390,7 @@ test "h1 once: through a forwarding proxy and through a tunnel over TLS the same
     for (tls_rows) |tls| for (std.enums.values(How)) |how| for ([_]http.Method{ .post, .put }) |method| {
         errdefer std.debug.print("tls {}, {t}, {t}\n", .{ tls, how, method });
         Count.hits.store(0, .release);
-        var server: Server = .init(io, testing.allocator, .{ .handler = Count.handle, .tls = if (tls) .{ .config = &cfg } else null });
+        var server: Server = .init(io, testing.allocator, .{ .handler = Count.handle, .tls = if (comptime !Server.tls_enabled) null else if (tls) .{ .config = &cfg } else null });
         defer server.deinit();
         server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
         const t = try std.Thread.spawn(.{}, Count.serve, .{&server});

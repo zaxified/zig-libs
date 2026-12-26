@@ -1843,6 +1843,7 @@ const Rig = struct {
     }
 
     fn start(r: *Rig, alpn: ?[]const []const u8) !void {
+        if (comptime !http.Server.tls_enabled) if (alpn != null) return error.SkipZigTest;
         r.threaded = .init(gpa, .{});
         errdefer r.threaded.deinit();
         const io = r.threaded.io();
@@ -1856,7 +1857,7 @@ const Rig = struct {
             try tlsserver.keys.CertKeyPair.fromPem(&r.pair, gpa, kv.cert_pem, kv.key_pem);
             r.identity = r.pair.certifiedKey();
             r.tls = .{ .certificate = .{ .fixed = &r.identity }, .random = undefined, .alpn_protocols = names };
-            o.tls = .{ .config = &r.tls };
+            if (comptime http.Server.tls_enabled) o.tls = .{ .config = &r.tls };
         }
         errdefer if (r.secure) r.pair.deinit(gpa);
         r.server = .init(io, gpa, o);

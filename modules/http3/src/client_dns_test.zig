@@ -164,10 +164,11 @@ test "the DNS says where HTTP/3 is: six first requests at once go there, after o
 
 test "names that no host has, and the DNS does: the owner of a record at another port than 443, and targets with _" {
     for ([_][]const u8{ "", "svc_1.localhost", "x-.localhost" }) |target| {
-        errdefer std.debug.print("target '{s}'\n", .{target});
         var b: Bench = undefined;
         try b.init(.{});
         defer b.deinit();
+        // Below `init`: a skip (no TLS in the build) is an error too, and would print.
+        errdefer std.debug.print("target '{s}'\n", .{target});
         var s: serve.Server = undefined;
         try h.begin(&s, gpa, h.plain(Origin.answer, null));
         defer s.deinit();

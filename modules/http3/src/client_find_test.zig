@@ -48,6 +48,7 @@ pub const Origin = struct {
 
     /// In place.
     pub fn init(o: *Origin, options: client.Options, tcp: http.Client.Options, outer: http.Client.Options) !void {
+        if (comptime !http.Server.tls_enabled) return error.SkipZigTest;
         o.* = .{ .tls = h.server_tls };
         o.tls.alpn_protocols = &.{ "h2", "http/1.1" };
         o.server = .init(io, gpa, .{ .handler = answer, .context = o, .addr = "127.0.0.1", .port = 0, .tls = .{ .config = &o.tls } });
