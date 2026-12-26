@@ -113,6 +113,18 @@ fn feedChunked(comptime S: type, src: *S, d: *Decoder, bytes: []const u8) Decode
     }
 }
 
+/// `section` through a `sectionReader` in random pieces, at once finished.
+fn readInPieces(comptime S: type, src: *S, d: *Decoder, stream_id: u62, section: []const u8) Decoder.ReadError!Decoder.Result {
+    var r = try d.sectionReader(stream_id, section.len);
+    defer r.deinit();
+    var at: usize = 0;
+    while (at < section.len) {
+        const n = @min(section.len - at, src.valueRangeAtMost(u8, 1, 24));
+        at += try r.feed(section[at..][0..n]);
+    }
+    return r.finish();
+}
+
 /// Damaged instruction streams: the same verdict and the same table however
 /// the octets are cut.
 fn encoderStreamHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
@@ -161,17 +173,22 @@ fn sectionHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     var r = try Recording.make(S, src, gpa, capacity);
     defer r.deinit(gpa);
     const limit: usize = if (src.value(bool)) 64 * 1024 else src.valueRangeAtMost(u16, 0, 300);
-    var d: Decoder = .init(gpa, .{
+    const options: Decoder.Options = .{
         .max_table_capacity = @intCast(capacity),
         .max_blocked_streams = src.valueRangeAtMost(u8, 0, 3),
         .max_field_section_size = limit,
         .max_blocked_bytes = src.valueRangeAtMost(u16, 0, 200),
         .max_decoder_stream_bytes = src.valueRangeAtMost(u8, 0, 40),
-    });
+    };
+    var d: Decoder = .init(gpa, options);
     defer d.deinit();
+    // A twin that reads every section in pieces must say the same.
+    var twin: Decoder = .init(gpa, options);
+    defer twin.deinit();
     // Some of the instructions, so that sections may block.
     const have = src.index(r.instructions.items.len + 1);
     d.feedEncoderStream(r.instructions.items[0..have]) catch {};
+    twin.feedEncoderStream(r.instructions.items[0..have]) catch {};
     var buf: [512]u8 = undefined;
     for (0..6) |stream| {
         var len: usize = 0;
@@ -181,7 +198,15 @@ fn sectionHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             @memcpy(buf[0..len], s[0..len]);
             len = damage(S, src, &buf, len);
         } else len = src.slice(buf[0..src.valueRangeAtMost(u8, 0, 40)]);
+        const again = readInPieces(S, src, &twin, @intCast(stream), buf[0..len]);
         const result = d.decodeSection(@intCast(stream), buf[0..len]) catch |err| {
+            // A whole decode looks for room in the decoder stream before it
+            // reads a line; the reader after it.
+            if (err != error.DecoderStreamBacklog) try testing.expectError(err, again) else if (again) |ok| {
+                var o = ok;
+                if (o == .fields) o.fields.deinit(gpa);
+                return error.TestUnexpectedResult;
+            } else |_| {}
             switch (err) {
                 error.OutOfMemory => return err,
                 error.FieldSectionTooLarge => driver.hit("section-too-large"),
@@ -189,18 +214,34 @@ fn sectionHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             }
             continue;
         };
+        var other = try again;
+        defer if (other == .fields) other.fields.deinit(gpa);
         switch (result) {
             .fields => |list| {
                 var l = list;
                 defer l.deinit(gpa);
+                try testing.expectEqual(l.fields.len, other.fields.fields.len);
+                for (l.fields, other.fields.fields) |x, y| {
+                    try testing.expectEqualStrings(x.name, y.name);
+                    try testing.expectEqualStrings(x.value, y.value);
+                }
                 driver.hit("section-decoded");
                 var size: usize = 0;
                 for (l.fields) |f| size += f.name.len + f.value.len + 32;
                 try testing.expect(size <= limit);
             },
-            .blocked => driver.hit("section-blocked"),
+            .blocked => |required| {
+                try testing.expectEqual(required, other.blocked);
+                driver.hit("section-blocked");
+            },
         }
-        if (src.valueRangeAtMost(u8, 0, 4) == 0) d.cancelStream(@intCast(src.index(8))) catch {};
+        if (src.valueRangeAtMost(u8, 0, 4) == 0) {
+            const id: u62 = @intCast(src.index(8));
+            d.cancelStream(id) catch {};
+            twin.cancelStream(id) catch {};
+        }
+        try testing.expectEqual(d.blocked_bytes, twin.blocked_bytes);
+        try testing.expectEqual(d.blockedCount(), twin.blockedCount());
     }
     d.feedEncoderStream(r.instructions.items[have..]) catch {};
     // A backlog keeps the section: drain below and leave it there.
@@ -266,9 +307,32 @@ fn checkEncoder(e: *const Encoder) !void {
         try testing.expect(s.min_ref < s.required);
     }
     var total: usize = 0;
-    var it = e.streams.valueIterator();
-    while (it.next()) |n| total += n.*;
+    var at_risk: u32 = 0;
+    var it = e.streams.iterator();
+    while (it.next()) |kv| {
+        total += kv.value_ptr.sections;
+        var max: u64 = 0;
+        for (e.sections.items) |s| if (s.stream_id == kv.key_ptr.*) {
+            max = @max(max, s.required);
+        };
+        // The stored maximum may be of an acknowledged section; then no
+        // section left is above the Known Received Count either.
+        if (kv.value_ptr.max_required > e.known_received) {
+            try testing.expectEqual(max, kv.value_ptr.max_required);
+            at_risk += 1;
+        } else try testing.expect(max <= e.known_received);
+    }
     try testing.expectEqual(e.sections.items.len, total);
+    try testing.expectEqual(at_risk, e.risk_streams);
+    var sum: u32 = 0;
+    for (0..e.risk.len) |i| sum += e.risk.at(i);
+    try testing.expectEqual(sum, e.risk_streams);
+    if (!e.min_ref_stale) {
+        var min: u64 = std.math.maxInt(u64);
+        for (e.sections.items) |s| min = @min(min, s.min_ref);
+        try testing.expectEqual(min, e.min_ref_cache);
+    }
+    if (e.risk_streams != 0) driver.hit("stream-at-risk");
 }
 
 // ── the model ───────────────────────────────────────────────────────────────
@@ -283,6 +347,7 @@ const Sent = struct {
     values: [max_fields][64]u8,
     lens: [max_fields]usize,
     sensitive: [max_fields]bool,
+    no_index: [max_fields]bool,
     n: usize,
 };
 
@@ -298,9 +363,13 @@ const Model = struct {
     sections: [streams]std.ArrayList(std.ArrayList(u8)) = @splat(.empty),
     expected: [streams]std.ArrayList(Sent) = @splat(.empty),
     ids: [streams]u62 = .{ 0, 4, 8, 12, 16, 20 },
+    /// The first section of a stream while it is read in pieces.
+    readers: [streams]?qpack.SectionReader = @splat(null),
+    offsets: [streams]usize = @splat(0),
     next_id: u62 = 24,
 
     fn deinit(m: *Model) void {
+        for (&m.readers) |*r| if (r.*) |*reader| reader.deinit();
         m.e.deinit();
         m.d.deinit();
         m.enc_wire.deinit(m.gpa);
@@ -326,11 +395,20 @@ const Model = struct {
             sent.lens[k] = f.value.len;
             @memcpy(sent.values[k][0..f.value.len], f.value);
             sent.sensitive[k] = f.sensitive;
+            sent.no_index[k] = src.valueRangeAtMost(u8, 0, 7) == 0;
         }
         for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k] };
         var section: std.ArrayList(u8) = .empty;
         errdefer section.deinit(m.gpa);
-        try m.e.encodeSection(m.ids[i], fields[0..sent.n], &section, &m.enc_wire);
+        // Often with little credit for the encoder stream.
+        const credit: usize = if (src.value(bool)) std.math.maxInt(usize) else src.valueRangeAtMost(u16, 0, 90);
+        const before = m.enc_wire.items.len;
+        try m.e.encodeSectionWith(m.ids[i], fields[0..sent.n], &section, &m.enc_wire, .{
+            .max_instruction_octets = credit,
+            .no_index = sent.no_index[0..sent.n],
+        });
+        try testing.expect(m.enc_wire.items.len - before <= credit);
+        if (m.enc_wire.items.len != before and credit != std.math.maxInt(usize)) driver.hit("model-credit-used");
         try m.expected[i].append(m.gpa, sent);
         try m.sections[i].append(m.gpa, section);
     }
@@ -350,13 +428,36 @@ const Model = struct {
         driver.hit("model-section");
     }
 
-    /// The stream's next section goes to the decoder unless it is blocked.
-    fn deliverSection(m: *Model, i: usize) !bool {
+    /// The stream's next section goes to the decoder unless it is blocked:
+    /// whole, or a piece at a time between the other deliveries.
+    fn deliverSection(m: *Model, comptime S: type, src: *S, i: usize) !bool {
         if (m.sections[i].items.len == 0) return false;
         for (m.d.blocked.items) |b| if (b.stream_id == m.ids[i]) return false;
+        const section = m.sections[i].items[0].items;
+        if (m.readers[i] == null) {
+            if (src.value(bool)) {
+                const result = try m.d.decodeSection(m.ids[i], section);
+                return m.arrived(i, result);
+            }
+            m.readers[i] = try m.d.sectionReader(m.ids[i], section.len);
+            m.offsets[i] = 0;
+        }
+        const r = &m.readers[i].?;
+        const at = m.offsets[i];
+        const n = @min(section.len - at, src.valueRangeAtMost(u8, 1, 8));
+        m.offsets[i] = at + try r.feed(section[at..][0..n]);
+        if (!r.done()) return true;
+        const result = try r.finish();
+        r.deinit();
+        m.readers[i] = null;
+        driver.hit("model-incremental");
+        return m.arrived(i, result);
+    }
+
+    fn arrived(m: *Model, i: usize, result: Decoder.Result) !bool {
         var s = m.sections[i].orderedRemove(0);
         defer s.deinit(m.gpa);
-        switch (try m.d.decodeSection(m.ids[i], s.items)) {
+        switch (result) {
             .fields => |l| try m.check(i, l),
             .blocked => driver.hit("model-blocked"),
         }
@@ -388,10 +489,22 @@ const Model = struct {
     /// Reset stream `i`: its sections are lost, the decoder says so, and the
     /// stream id is never used again.
     fn cancel(m: *Model, i: usize) !void {
+        var open = m.readers[i];
+        m.readers[i] = null;
+        defer if (open) |*r| r.deinit();
+        if (open) |*r| {
+            // The stream goes while its reader is open.
+            try m.d.cancelStream(m.ids[i]);
+            driver.hit("model-cancel-open");
+            if (r.done())
+                try testing.expectError(error.StreamCancelled, r.finish())
+            else
+                try testing.expectError(error.StreamCancelled, r.feed("x"));
+        }
         for (m.sections[i].items) |*s| s.deinit(m.gpa);
         m.sections[i].clearRetainingCapacity();
         m.expected[i].clearRetainingCapacity();
-        try m.d.cancelStream(m.ids[i]);
+        if (open == null) try m.d.cancelStream(m.ids[i]);
         m.ids[i] = m.next_id;
         m.next_id += 4;
         driver.hit("model-cancel");
@@ -416,7 +529,7 @@ fn modelHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     for (0..src.valueRangeAtMost(u16, 8, 160)) |_| {
         switch (src.valueRangeAtMost(u8, 0, 9)) {
             0, 1, 2 => try m.encode(S, src),
-            3, 4 => _ = try m.deliverSection(src.index(streams)),
+            3, 4 => _ = try m.deliverSection(S, src, src.index(streams)),
             5, 6 => _ = try m.deliverEncoder(S, src),
             7, 8 => _ = try m.deliverDecoder(S, src),
             else => if (src.valueRangeAtMost(u8, 0, 4) == 0) try m.cancel(src.index(streams)),
@@ -426,7 +539,7 @@ fn modelHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     // Drain: everything must arrive; nothing may stay blocked or unacked.
     while (true) {
         var moved = false;
-        for (0..streams) |i| moved = (try m.deliverSection(i)) or moved;
+        for (0..streams) |i| moved = (try m.deliverSection(S, src, i)) or moved;
         moved = (try m.deliverEncoder(S, src)) or moved;
         moved = (try m.deliverDecoder(S, src)) or moved;
         if (!moved) break;
@@ -436,6 +549,8 @@ fn modelHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         try testing.expectEqual(@as(usize, 0), m.expected[i].items.len);
     }
     try testing.expectEqual(@as(usize, 0), m.d.blockedCount());
+    try testing.expectEqual(@as(usize, 0), m.d.blocked_bytes);
+    try testing.expectEqual(@as(usize, 0), m.d.readers.items.len);
     try testing.expectEqual(@as(usize, 0), m.e.sections.items.len);
     try testing.expectEqual(m.e.table.insertCount(), m.d.insertCount());
     try testing.expectEqual(m.e.table.insertCount(), m.e.known_received);

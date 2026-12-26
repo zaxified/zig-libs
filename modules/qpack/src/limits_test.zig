@@ -1178,3 +1178,177 @@ test "the index forgets every entry an insert evicts" {
     try testing.expect(e.name_index.count() <= e.table.entries.len);
     try testing.expect(e.pair_index.count() <= e.table.entries.len);
 }
+
+test "a peer that acknowledges nothing makes no walk over the tracked sections" {
+    var e: Encoder = .init(gpa, .{ .max_unacked_sections = 4096 });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 2 }, &ins);
+    for (0..2000) |i| {
+        section.clearRetainingCapacity();
+        try e.encodeSection(@intCast(i), &.{.{ .name = "x-a", .value = "custom-value" }}, &section, &ins);
+    }
+    try testing.expectEqual(@as(usize, 0), e.scanned);
+    try testing.expectEqual(@as(u32, 2), e.risk_streams);
+    try testing.expectEqual(@as(usize, 2), e.sections.items.len);
+    // A stream already at risk may take more; the two acknowledgments clear it.
+    section.clearRetainingCapacity();
+    try e.encodeSection(0, &.{.{ .name = "x-a", .value = "custom-value" }}, &section, &ins);
+    try testing.expectEqual(@as(usize, 3), e.sections.items.len);
+    try e.feedDecoderStream(&.{0x80});
+    try testing.expectEqual(@as(u32, 0), e.risk_streams);
+}
+
+test "a field marked no_index is never inserted, referenced only where it already is" {
+    var e: Encoder = .init(gpa, .{ .huffman = .auto });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+    const skip: qpack.Field = .{ .name = "x-request-id", .value = "0123456789abcdef" };
+    const marked: Encoder.SectionOptions = .{ .no_index = &.{true} };
+    // Twice over: it never becomes worth inserting, and `insert` refuses it.
+    for (0..3) |i| {
+        section.clearRetainingCapacity();
+        ins.clearRetainingCapacity();
+        try e.encodeSectionWith(@intCast(i), &.{skip}, &section, &ins, marked);
+        try testing.expectEqual(@as(usize, 0), ins.items.len);
+    }
+    try testing.expectEqual(@as(u64, 0), e.table.insertCount());
+    try testing.expectEqual(@as(usize, 0), e.history_at); // nor remembered as seen
+    // A literal without the N bit: 001 0 for a literal name, value Huffman coded.
+    try testing.expectEqual(@as(u8, 0x20), section.items[2] & 0xf0);
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    var got = (try d.decodeSection(0, section.items)).fields;
+    defer got.deinit(gpa);
+    try testing.expect(!got.fields[0].sensitive);
+    // Once the table holds it (put there by an unmarked field), it is referenced.
+    section.clearRetainingCapacity();
+    ins.clearRetainingCapacity();
+    try e.encodeSection(9, &.{skip}, &section, &ins);
+    try testing.expectEqual(@as(u64, 1), e.table.insertCount());
+    section.clearRetainingCapacity();
+    ins.clearRetainingCapacity();
+    try e.encodeSectionWith(10, &.{skip}, &section, &ins, marked);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try testing.expectEqual(@as(usize, 3), section.items.len);
+}
+
+test "encoder stream credit: instructions fit it whole, 0 writes none, the section decodes" {
+    const fields = [_]qpack.Field{
+        .{ .name = ":authority", .value = "www.example.com" },
+        .{ .name = "x-custom", .value = "custom-value-that-is-long-enough" },
+        .{ .name = "cache-control", .value = "no-cache" },
+    };
+    // What one section needs without a limit.
+    var full: usize = 0;
+    {
+        var e: Encoder = .init(gpa, .{});
+        defer e.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+        const head = ins.items.len;
+        try e.encodeSection(0, &fields, &section, &ins);
+        full = ins.items.len - head;
+    }
+    for (0..full + 2) |credit| {
+        var e: Encoder = .init(gpa, .{});
+        defer e.deinit();
+        var d: Decoder = .init(gpa, .{});
+        defer d.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+        const head = ins.items.len;
+        try e.encodeSectionWith(0, &fields, &section, &ins, .{ .max_instruction_octets = credit });
+        try testing.expect(ins.items.len - head <= credit);
+        if (credit == 0) try testing.expectEqual(@as(u64, 0), e.table.insertCount());
+        if (credit >= full) try testing.expectEqual(full, ins.items.len - head);
+        try d.feedEncoderStream(ins.items);
+        try testing.expectEqual(e.table.insertCount(), d.insertCount());
+        var got = (try d.decodeSection(0, section.items)).fields;
+        defer got.deinit(gpa);
+        for (fields, got.fields) |w, g| {
+            try testing.expectEqualStrings(w.name, g.name);
+            try testing.expectEqualStrings(w.value, g.value);
+        }
+    }
+}
+
+test "encoder stream credit: a refresh by Duplicate needs credit too" {
+    var e: Encoder = .init(gpa, .{ .huffman = .never });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    // Room for two entries of 49, so the older one is draining at once.
+    try e.setPeerSettings(.{ .max_table_capacity = 100, .max_blocked_streams = 4 }, &ins);
+    _ = try e.insert(.{ .name = "x-a", .value = "12345678901234" }, &ins);
+    _ = try e.insert(.{ .name = "x-b", .value = "12345678901234" }, &ins);
+    ins.clearRetainingCapacity();
+    try e.feedDecoderStream(&.{0x02}); // both acknowledged, so the older may go
+    try e.encodeSectionWith(0, &.{.{ .name = "x-a", .value = "12345678901234" }}, &section, &ins, .{ .max_instruction_octets = 0 });
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try testing.expectEqual(@as(u64, 2), e.table.insertCount());
+    section.clearRetainingCapacity();
+    try e.feedDecoderStream(&.{0x80}); // stream 0 no longer holds the entry
+    try e.encodeSectionWith(4, &.{.{ .name = "x-a", .value = "12345678901234" }}, &section, &ins, .{ .max_instruction_octets = 1 });
+    try testing.expectEqual(@as(usize, 1), ins.items.len);
+    try testing.expectEqual(@as(u64, 3), e.table.insertCount());
+}
+
+/// Slots a lookup of an absent `key` walks: std's maps probe linearly until a
+/// free slot, and a removed entry leaves a slot that is not free.
+fn missProbes(comptime K: type, map: anytype, key: K) usize {
+    const cap = map.capacity();
+    const hash = (std.hash_map.AutoContext(K){}).hash(key);
+    var i: usize = @intCast(hash & (cap - 1));
+    var n: usize = 0;
+    while (n < cap and !map.metadata.?[i].isFree()) : (n += 1) i = (i + 1) & (cap - 1);
+    return n;
+}
+
+fn maxMissProbes(comptime K: type, map: anytype) usize {
+    var most: usize = 0;
+    for (0..2000) |i| most = @max(most, missProbes(K, map, @intCast(1_000_000 + i * 7919)));
+    return most;
+}
+
+test "a long churn leaves the encoder's maps short to probe" {
+    var e: Encoder = .init(gpa, .{ .max_table_capacity = 4096 });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+    var value: [16]u8 = undefined;
+    for (0..30_000) |i| {
+        const v = try std.fmt.bufPrint(&value, "{d}", .{i});
+        ins.clearRetainingCapacity();
+        try testing.expect(try e.insert(.{ .name = "x-churn", .value = v }, &ins));
+        try e.feedDecoderStream(&.{0x01});
+        // A stream of its own each time, acknowledged at once.
+        section.clearRetainingCapacity();
+        const id: u62 = @intCast(i * 4);
+        try e.encodeSection(id, &.{.{ .name = "x-churn", .value = v }}, &section, &ins);
+        var ack: [wire.max_int_len]u8 = undefined;
+        try e.feedDecoderStream(ack[0..wire.encodeInt(&ack, 0x80, 7, id)]);
+    }
+    // Under 130 entries live; without a rehash the walks near the capacity.
+    try testing.expect(maxMissProbes(u64, &e.pair_index) < 64);
+    try testing.expect(maxMissProbes(u64, &e.name_index) < 64);
+    if (e.streams.capacity() != 0) try testing.expect(maxMissProbes(u62, &e.streams) <= e.streams.capacity() / 2);
+}

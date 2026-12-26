@@ -36,10 +36,21 @@ pub const Decoder = struct {
     /// Blocked sections, ordered by Required Insert Count (one per stream).
     blocked: std.ArrayList(Blocked) = .empty,
     blocked_bytes: usize = 0,
+    /// The `SectionReader`s not yet finished, failed or freed.
+    readers: std.ArrayList(Open) = .empty,
+    reader_serial: u64 = 0,
     /// Section Acknowledgments and Stream Cancellations not yet taken.
     out: std.ArrayList(u8) = .empty,
     /// The Known Received Count the encoder will have once `out` is taken.
     known_received: u64 = 0,
+
+    const Open = struct {
+        serial: u64,
+        stream_id: u62,
+        /// The reader's Required Insert Count once its prefix said it blocks,
+        /// else 0. It blocks while this is above the insert count.
+        required: u64 = 0,
+    };
 
     pub const Options = struct {
         /// Table capacity we allow the peer; clamped to 1 MiB. Advertise
@@ -130,6 +141,7 @@ pub const Decoder = struct {
         wipe.release(d.gpa, &d.scratch);
         for (d.blocked.items) |b| wipe.free(d.gpa, b.body);
         d.blocked.deinit(d.gpa);
+        d.readers.deinit(d.gpa);
         d.out.deinit(d.gpa);
         d.* = undefined;
     }
@@ -279,33 +291,310 @@ pub const Decoder = struct {
 
     // ── field sections ──────────────────────────────────────────────────
 
-    /// Decode one complete encoded field section of `stream_id`.
-    pub fn decodeSection(d: *Decoder, stream_id: u62, section: []const u8) Error!Result {
-        for (d.blocked.items) |b| if (b.stream_id == stream_id) return error.StreamBlocked;
-        const ric = wire.decodeInt(section, 8) catch return error.DecompressionFailed;
+    /// The Required Insert Count and the Base of a section (4.5.1), and the
+    /// octets they took.
+    const Prefix = struct { required: u64, base: u64, len: usize };
+
+    /// `buf` is the start of a section of `avail` octets. `NeedMore`: `buf`
+    /// ends inside the prefix and the section does not.
+    fn sectionPrefix(d: *const Decoder, buf: []const u8, avail: u64) (Error || error{NeedMore})!Prefix {
+        const ric = wire.decodeInt(buf, 8) catch |e| return cut(e, buf.len, avail);
         const required = try d.requiredInsertCount(ric.value);
-        const rest = section[ric.len..];
-        const delta = wire.decodeInt(rest, 7) catch return error.DecompressionFailed;
+        const rest = buf[ric.len..];
+        const delta = wire.decodeInt(rest, 7) catch |e| return cut(e, buf.len, avail);
         const base = if (rest[0] & 0x80 == 0)
             std.math.add(u64, required, delta.value) catch return error.DecompressionFailed
         else blk: {
             if (required <= delta.value) return error.DecompressionFailed;
             break :blk required - delta.value - 1;
         };
-        const body = rest[delta.len..];
-        if (required <= d.table.insertCount())
-            return .{ .fields = try d.decodeBody(stream_id, required, base, body) };
+        return .{ .required = required, .base = base, .len = ric.len + delta.len };
+    }
 
-        if (d.blocked.items.len >= d.options.max_blocked_streams) return error.TooManyBlockedStreams;
+    fn cut(e: wire.IntError, len: usize, avail: u64) error{ NeedMore, DecompressionFailed } {
+        return if (e == error.Truncated and len < avail) error.NeedMore else error.DecompressionFailed;
+    }
+
+    /// Decode one complete encoded field section of `stream_id`.
+    pub fn decodeSection(d: *Decoder, stream_id: u62, section: []const u8) Error!Result {
+        for (d.blocked.items) |b| if (b.stream_id == stream_id) return error.StreamBlocked;
+        const pre = d.sectionPrefix(section, section.len) catch |e| switch (e) {
+            error.NeedMore => unreachable, // the whole section is here
+            else => |other| return other,
+        };
+        const body = section[pre.len..];
+        if (pre.required <= d.table.insertCount())
+            return .{ .fields = try d.decodeBody(stream_id, pre.required, pre.base, body) };
+
+        if (d.blockedCount() >= d.options.max_blocked_streams) return error.TooManyBlockedStreams;
         if (body.len > d.options.max_blocked_bytes - d.blocked_bytes) return error.BlockedBytesExceeded;
+        try d.block(stream_id, pre.required, pre.base, body);
+        d.blocked_bytes += body.len;
+        return .{ .blocked = pre.required };
+    }
+
+    /// Hold a copy of a blocked section's representations; the caller counts
+    /// them in `blocked_bytes`.
+    fn block(d: *Decoder, stream_id: u62, required: u64, base: u64, body: []const u8) Allocator.Error!void {
         try d.blocked.ensureUnusedCapacity(d.gpa, 1);
         const copy = try d.gpa.dupe(u8, body);
         var at = d.blocked.items.len;
         while (at > 0 and d.blocked.items[at - 1].required > required) at -= 1;
         d.blocked.insertAssumeCapacity(at, .{ .stream_id = stream_id, .required = required, .base = base, .body = copy });
-        d.blocked_bytes += copy.len;
-        return .{ .blocked = required };
     }
+
+    // ── a section as its octets arrive ──────────────────────────────────
+
+    /// Decode the section of `stream_id` as its octets arrive. `len` is the
+    /// section's length, known from the HEADERS or PUSH_PROMISE frame. The
+    /// result, the errors and the limits are those of `decodeSection` over the
+    /// whole section at the time the last octet is fed; an error may surface
+    /// before that, and one that a whole decode finds before another may not
+    /// be the first found (see the module's SPEC.md). Field lines are decoded
+    /// as they complete; only the line in progress is held, and nothing is
+    /// sized from a declared length. A blocked section is held and counted in
+    /// `max_blocked_bytes`. The reader points at the decoder, which must not
+    /// move or be deinitialised first; free it with `deinit`.
+    ///
+    /// A stream has one reader at a time (`StreamBlocked` otherwise). A reader
+    /// that blocks counts against `max_blocked_streams` until its entries are
+    /// there or it ends. `cancelStream` cancels it: `feed` and `finish` then
+    /// return `StreamCancelled`, and only `deinit` is left.
+    pub fn sectionReader(d: *Decoder, stream_id: u62, len: u64) error{ StreamBlocked, OutOfMemory }!SectionReader {
+        for (d.blocked.items) |b| if (b.stream_id == stream_id) return error.StreamBlocked;
+        for (d.readers.items) |o| if (o.stream_id == stream_id) return error.StreamBlocked;
+        try d.readers.append(d.gpa, .{ .serial = d.reader_serial, .stream_id = stream_id });
+        defer d.reader_serial += 1;
+        return .{
+            .serial = d.reader_serial,
+            .s = .{ .d = d, .body = &.{}, .required = 0, .base = 0 },
+            .stream_id = stream_id,
+            .len = len,
+            .left = len,
+        };
+    }
+
+    /// What a `SectionReader` returns.
+    pub const ReadError = Error || error{
+        /// The stream was cancelled (`cancelStream`) under the reader.
+        StreamCancelled,
+    };
+
+    pub const SectionReader = struct {
+        serial: u64,
+        /// The decoded fields so far.
+        s: Section,
+        stream_id: u62,
+        /// Octets of the section.
+        len: u64,
+        /// Octets not yet fed.
+        left: u64,
+        /// Octets of whole units (the prefix, field lines) behind us.
+        parsed: u64 = 0,
+        /// The start of a unit that a chunk cut.
+        partial: std.ArrayList(u8) = .empty,
+        /// Octets `partial` must reach before it is worth parsing again.
+        need: usize = 0,
+        /// The representations of a blocked section, counted in
+        /// `Decoder.blocked_bytes`.
+        held: std.ArrayList(u8) = .empty,
+        state: union(enum) { prefix, fields, blocked, failed: ReadError, finished } = .prefix,
+
+        pub fn deinit(r: *SectionReader) void {
+            r.drop();
+            r.* = undefined;
+        }
+
+        /// Whether every octet of the section has been fed.
+        pub fn done(r: *const SectionReader) bool {
+            return r.left == 0;
+        }
+
+        /// Take the next octets of the section and return how many of `bytes`
+        /// belong to it. After an error every call returns it again: cancel
+        /// the stream (or, for a QPACK error, close the connection).
+        pub fn feed(r: *SectionReader, bytes: []const u8) ReadError!usize {
+            switch (r.state) {
+                .failed => |e| return e,
+                .finished => return 0,
+                else => {},
+            }
+            if (r.open() == null) return r.fail(error.StreamCancelled);
+            const n: usize = @intCast(@min(bytes.len, r.left));
+            r.left -= n;
+            r.take(bytes[0..n]) catch |e| return r.fail(e);
+            return n;
+        }
+
+        /// The decoder's record of this reader; null once cancelled or ended.
+        fn open(r: *const SectionReader) ?usize {
+            for (r.s.d.readers.items, 0..) |o, i| if (o.serial == r.serial) return i;
+            return null;
+        }
+
+        fn fail(r: *SectionReader, e: ReadError) ReadError {
+            r.drop();
+            r.state = .{ .failed = e };
+            return e;
+        }
+
+        /// Free and wipe everything held, and give the reader's place back.
+        fn drop(r: *SectionReader) void {
+            if (r.open()) |i| _ = r.s.d.readers.swapRemove(i);
+            const gpa = r.s.d.gpa;
+            r.s.d.blocked_bytes -= r.held.items.len;
+            wipe.release(gpa, &r.held);
+            wipe.release(gpa, &r.partial);
+            wipe.release(gpa, &r.s.storage);
+            r.s.spans.clearAndFree(gpa);
+        }
+
+        fn take(r: *SectionReader, chunk: []const u8) Error!void {
+            const d = r.s.d;
+            if (r.state == .blocked and r.s.required <= d.table.insertCount()) {
+                // The entries have come: read what was held, and hold no more.
+                r.state = .fields;
+                var held = r.held;
+                r.held = .empty;
+                d.blocked_bytes -= held.items.len;
+                defer wipe.release(d.gpa, &held);
+                try r.parse(held.items);
+            }
+            return r.parse(chunk);
+        }
+
+        fn parse(r: *SectionReader, chunk: []const u8) Error!void {
+            const gpa = r.s.d.gpa;
+            var input = chunk;
+            while (true) {
+                if (r.state == .blocked) {
+                    try r.hold(r.partial.items);
+                    wipe.zero(r.partial.items);
+                    r.partial.clearRetainingCapacity();
+                    return r.hold(input);
+                }
+                var buf = input;
+                if (r.partial.items.len != 0) {
+                    const add = @min(r.need - r.partial.items.len, input.len);
+                    try wipe.ensureUnused(gpa, &r.partial, add);
+                    r.partial.appendSliceAssumeCapacity(input[0..add]);
+                    input = input[add..];
+                    if (r.partial.items.len < r.need) return;
+                    buf = r.partial.items;
+                } else if (input.len == 0) return;
+                const used = r.unit(buf) catch |e| switch (e) {
+                    error.NeedMore => {
+                        r.need = r.s.need;
+                        if (r.partial.items.len == 0) {
+                            try wipe.ensureUnused(gpa, &r.partial, input.len);
+                            r.partial.appendSliceAssumeCapacity(input);
+                            return;
+                        }
+                        continue;
+                    },
+                    else => |other| return other,
+                };
+                r.parsed += used;
+                if (r.partial.items.len == 0) {
+                    input = input[used..];
+                } else {
+                    // What `partial` collected ends with the unit, unless the
+                    // unit is the prefix of a section that has just blocked.
+                    const rest = r.partial.items.len - used;
+                    std.mem.copyForwards(u8, r.partial.items[0..rest], r.partial.items[used..]);
+                    wipe.zero(r.partial.items[rest..]);
+                    r.partial.items.len = rest;
+                }
+            }
+        }
+
+        /// The prefix or one field line at the start of `buf`; its length.
+        fn unit(r: *SectionReader, buf: []const u8) (Error || error{NeedMore})!usize {
+            const s = &r.s;
+            const avail = r.len - r.parsed;
+            if (r.state == .prefix) {
+                const pre = s.d.sectionPrefix(buf, avail) catch |e| {
+                    if (e == error.NeedMore) s.need = buf.len + 1;
+                    return e;
+                };
+                s.required = pre.required;
+                s.base = pre.base;
+                if (pre.required <= s.d.table.insertCount()) {
+                    r.state = .fields;
+                } else {
+                    if (s.d.blockedCount() >= s.d.options.max_blocked_streams) return error.TooManyBlockedStreams;
+                    r.state = .blocked;
+                    s.d.readers.items[r.open().?].required = pre.required;
+                }
+                return pre.len;
+            }
+            s.body = buf;
+            s.pos = 0;
+            s.avail = avail;
+            const mark = s.storage.items.len;
+            s.step() catch |e| {
+                if (e == error.NeedMore) {
+                    wipe.zero(s.storage.items[mark..]);
+                    s.storage.items.len = mark;
+                }
+                return e;
+            };
+            return s.pos;
+        }
+
+        /// Keep octets of a blocked section, within `max_blocked_bytes`.
+        fn hold(r: *SectionReader, bytes: []const u8) Error!void {
+            const d = r.s.d;
+            if (bytes.len > d.options.max_blocked_bytes - d.blocked_bytes) return error.BlockedBytesExceeded;
+            try wipe.ensureUnused(d.gpa, &r.held, bytes.len);
+            r.held.appendSliceAssumeCapacity(bytes);
+            d.blocked_bytes += bytes.len;
+        }
+
+        /// The section, once all of it was fed (`done`), as `decodeSection`
+        /// would return it now: the fields, or
+        /// `blocked`, after which the decoder holds it and `nextUnblocked`
+        /// returns it, and the reader is only to be freed. A section that is
+        /// not all there is `DecompressionFailed`.
+        ///
+        /// On `DecoderStreamBacklog` or `OutOfMemory` the reader keeps the
+        /// section: take the decoder stream (or free memory) and call again.
+        pub fn finish(r: *SectionReader) ReadError!Result {
+            const d = r.s.d;
+            switch (r.state) {
+                .failed => |e| return e,
+                .finished => unreachable, // one result per reader
+                else => {},
+            }
+            if (r.open() == null) return r.fail(error.StreamCancelled);
+            if (r.state == .prefix) return r.fail(error.DecompressionFailed);
+            if (r.left != 0) return r.fail(error.DecompressionFailed);
+            for (d.blocked.items) |b| if (b.stream_id == r.stream_id) return r.fail(error.StreamBlocked);
+            const required = r.s.required;
+            const fields: HeaderList = if (r.state == .fields) blk: {
+                if (required != 0 and d.out.items.len + wire.max_int_len > d.options.max_decoder_stream_bytes)
+                    return error.DecoderStreamBacklog;
+                break :blk try d.emit(r.stream_id, required, &r.s);
+            } else if (required <= d.table.insertCount())
+                d.decodeBody(r.stream_id, required, r.s.base, r.held.items) catch |e| switch (e) {
+                    error.DecoderStreamBacklog, error.OutOfMemory => return e,
+                    else => return r.fail(e),
+                }
+            else {
+                // The reader's own place becomes the section's.
+                if (d.blockedCount() > d.options.max_blocked_streams) return r.fail(error.TooManyBlockedStreams);
+                try d.block(r.stream_id, required, r.s.base, r.held.items);
+                // The octets stay counted: they are the decoder's now.
+                wipe.release(d.gpa, &r.held);
+                r.drop();
+                r.state = .finished;
+                return .{ .blocked = required };
+            };
+            r.drop();
+            r.state = .finished;
+            return .{ .fields = fields };
+        }
+    };
 
     /// The next blocked section whose entries have arrived, or null. Call
     /// after `feedEncoderStream`, until it returns null.
@@ -331,15 +620,23 @@ pub const Decoder = struct {
         return .{ .stream_id = b.stream_id, .result = result };
     }
 
-    /// Streams currently blocked.
+    /// Streams currently blocked: held sections and open readers that wait.
     pub fn blockedCount(d: *const Decoder) usize {
-        return d.blocked.items.len;
+        var n = d.blocked.items.len;
+        const count = d.table.insertCount();
+        for (d.readers.items) |o| n += @intFromBool(o.required > count);
+        return n;
     }
 
     /// The stream was reset or is no longer read (2.2.2.2): drops its blocked
-    /// section and queues a Stream Cancellation. On an error the section is
-    /// gone and the instruction is not queued: call again once there is room.
+    /// section, cancels its `SectionReader` and queues a Stream Cancellation.
+    /// On an error the section is gone and the instruction is not queued: call
+    /// again once there is room.
     pub fn cancelStream(d: *Decoder, stream_id: u62) error{ DecoderStreamBacklog, OutOfMemory }!void {
+        for (d.readers.items, 0..) |o, i| if (o.stream_id == stream_id) {
+            _ = d.readers.swapRemove(i);
+            break;
+        };
         for (d.blocked.items, 0..) |b, i| if (b.stream_id == stream_id) {
             d.blocked_bytes -= b.body.len;
             wipe.free(d.gpa, b.body);
@@ -401,16 +698,34 @@ pub const Decoder = struct {
 
     const Section = struct {
         d: *Decoder,
+        /// The section, or as much of it as is there.
         body: []const u8,
         pos: usize = 0,
+        /// Octets the section has from `body[0]` on: `body.len` when all of
+        /// it is there.
+        avail: u64 = 0,
+        /// Octets `body` must reach, after `NeedMore`.
+        need: usize = 0,
         required: u64,
         base: u64,
         storage: std.ArrayList(u8) = .empty,
         spans: std.ArrayList(Span) = .empty,
         size: usize = 0,
 
-        fn int(s: *Section, prefix_bits: u4) Error!u64 {
-            const v = wire.decodeInt(s.body[s.pos..], prefix_bits) catch return error.DecompressionFailed;
+        const StepError = Error || error{NeedMore};
+
+        /// `NeedMore` unless `body` holds `n` octets past `pos`.
+        fn want(s: *Section, n: usize) error{NeedMore}!void {
+            if (s.body.len - s.pos >= n) return;
+            s.need = s.pos + n;
+            return error.NeedMore;
+        }
+
+        fn int(s: *Section, prefix_bits: u4) StepError!u64 {
+            const v = wire.decodeInt(s.body[s.pos..], prefix_bits) catch |e| {
+                if (e == error.Truncated) s.need = s.body.len + 1;
+                return cut(e, s.body.len, s.avail);
+            };
             s.pos += v.len;
             return v.value;
         }
@@ -445,23 +760,34 @@ pub const Decoder = struct {
         }
 
         /// Decode a string literal onto `storage`, at most `limit` octets.
-        fn literal(s: *Section, prefix_bits: u4, limit: usize) Error!usize {
-            const head = wire.decodeStringHead(s.body[s.pos..], prefix_bits) catch return error.DecompressionFailed;
+        fn literal(s: *Section, prefix_bits: u4, limit: usize) StepError!usize {
+            const head = wire.decodeStringHead(s.body[s.pos..], prefix_bits) catch |e| {
+                if (e == error.Truncated) s.need = s.body.len + 1;
+                return cut(e, s.body.len, s.avail);
+            };
             s.pos += head.head_len;
-            if (head.len > s.body.len - s.pos) return error.DecompressionFailed;
-            const raw = s.body[s.pos..][0..@intCast(head.len)];
-            s.pos += raw.len;
+            if (head.len > s.avail - s.pos) return error.DecompressionFailed;
             if (!head.huffman) {
-                if (raw.len > limit) return error.FieldSectionTooLarge;
-                try s.copy(raw);
-                return raw.len;
+                if (head.len > limit) return error.FieldSectionTooLarge;
+                const len: usize = @intCast(head.len);
+                try s.want(len);
+                try s.copy(s.body[s.pos..][0..len]);
+                s.pos += len;
+                return len;
             }
+            // A symbol is at most 30 bits: this many coded octets decode to
+            // more than `limit`, so no more of a longer string is needed.
+            const enough: usize = @intCast(@min(head.len, @as(u64, limit) *| 4 +| 8));
+            try s.want(enough);
+            const raw = s.body[s.pos..][0..enough];
+            s.pos += enough;
             const space = @min(huffman.maxDecodedLen(raw.len), limit);
             try wipe.ensureUnused(s.d.gpa, &s.storage, space);
             const n = huffman.decode(s.storage.unusedCapacitySlice()[0..space], raw) catch |e| switch (e) {
                 error.InvalidHuffman => return error.DecompressionFailed,
                 error.NoSpaceLeft => return error.FieldSectionTooLarge,
             };
+            if (enough < head.len) return error.FieldSectionTooLarge;
             s.storage.items.len += n;
             return n;
         }
@@ -487,7 +813,7 @@ pub const Decoder = struct {
         }
 
         /// A literal value after a referenced name.
-        fn named(s: *Section, name: []const u8, sensitive: bool) Error!void {
+        fn named(s: *Section, name: []const u8, sensitive: bool) StepError!void {
             const limit = try s.room();
             if (name.len > limit) return error.FieldSectionTooLarge;
             const off = s.storage.items.len;
@@ -496,40 +822,48 @@ pub const Decoder = struct {
             try s.add(off, name.len, len, sensitive);
         }
 
+        /// Every field line of a section that is all here.
         fn run(s: *Section) Error!void {
-            while (s.pos < s.body.len) {
-                const first = s.body[s.pos];
-                if (first & 0x80 != 0) { // 1 T index(6+)
-                    const idx = try s.int(6);
-                    if (first & 0x40 != 0) {
-                        const e = try staticEntry(idx);
-                        try s.indexed(e.name, e.value);
-                    } else {
-                        const e = try s.entry(try s.relativeAbs(idx));
-                        try s.indexed(e.name(), e.value());
-                    }
-                } else if (first & 0x40 != 0) { // 01 N T index(4+), value
-                    const idx = try s.int(4);
-                    const name = if (first & 0x10 != 0)
-                        (try staticEntry(idx)).name
-                    else
-                        (try s.entry(try s.relativeAbs(idx))).name();
-                    try s.named(name, first & 0x20 != 0);
-                } else if (first & 0x20 != 0) { // 001 N H len(3+), name, value
-                    const limit = try s.room();
-                    const off = s.storage.items.len;
-                    const name_len = try s.literal(3, limit);
-                    const value_len = try s.literal(7, limit - name_len);
-                    try s.add(off, name_len, value_len, first & 0x10 != 0);
-                } else if (first & 0x10 != 0) { // 0001 index(4+)
-                    const idx = try s.int(4);
-                    const e = try s.entry(std.math.add(u64, s.base, idx) catch return error.DecompressionFailed);
+            while (s.pos < s.body.len) s.step() catch |e| switch (e) {
+                error.NeedMore => unreachable, // `avail` is `body.len`
+                else => |other| return other,
+            };
+        }
+
+        /// One field line at `pos`. On `NeedMore` nothing was added to
+        /// `spans` or `size`; `storage` may have grown.
+        fn step(s: *Section) StepError!void {
+            const first = s.body[s.pos];
+            if (first & 0x80 != 0) { // 1 T index(6+)
+                const idx = try s.int(6);
+                if (first & 0x40 != 0) {
+                    const e = try staticEntry(idx);
+                    try s.indexed(e.name, e.value);
+                } else {
+                    const e = try s.entry(try s.relativeAbs(idx));
                     try s.indexed(e.name(), e.value());
-                } else { // 0000 N index(3+), value
-                    const idx = try s.int(3);
-                    const e = try s.entry(std.math.add(u64, s.base, idx) catch return error.DecompressionFailed);
-                    try s.named(e.name(), first & 0x08 != 0);
                 }
+            } else if (first & 0x40 != 0) { // 01 N T index(4+), value
+                const idx = try s.int(4);
+                const name = if (first & 0x10 != 0)
+                    (try staticEntry(idx)).name
+                else
+                    (try s.entry(try s.relativeAbs(idx))).name();
+                try s.named(name, first & 0x20 != 0);
+            } else if (first & 0x20 != 0) { // 001 N H len(3+), name, value
+                const limit = try s.room();
+                const off = s.storage.items.len;
+                const name_len = try s.literal(3, limit);
+                const value_len = try s.literal(7, limit - name_len);
+                try s.add(off, name_len, value_len, first & 0x10 != 0);
+            } else if (first & 0x10 != 0) { // 0001 index(4+)
+                const idx = try s.int(4);
+                const e = try s.entry(std.math.add(u64, s.base, idx) catch return error.DecompressionFailed);
+                try s.indexed(e.name(), e.value());
+            } else { // 0000 N index(3+), value
+                const idx = try s.int(3);
+                const e = try s.entry(std.math.add(u64, s.base, idx) catch return error.DecompressionFailed);
+                try s.named(e.name(), first & 0x08 != 0);
             }
         }
     };
@@ -552,13 +886,17 @@ pub const Decoder = struct {
         // Refuse before the work: the acknowledgment must have room.
         if (required != 0 and d.out.items.len + wire.max_int_len > d.options.max_decoder_stream_bytes)
             return error.DecoderStreamBacklog;
-        var s: Section = .{ .d = d, .body = body, .required = required, .base = base };
+        var s: Section = .{ .d = d, .body = body, .avail = body.len, .required = required, .base = base };
         // The working buffers are the decoder's, lent to this section.
         std.mem.swap(std.ArrayList(u8), &s.storage, &d.field_storage);
         std.mem.swap(std.ArrayList(Span), &s.spans, &d.spans);
         defer d.giveBack(&s);
         try s.run();
+        return d.emit(stream_id, required, &s);
+    }
 
+    /// The list of what `s` decoded, and the Section Acknowledgment.
+    fn emit(d: *Decoder, stream_id: u62, required: u64, s: *const Section) Error!HeaderList {
         const fields = try d.gpa.alloc(Field, s.spans.items.len);
         errdefer d.gpa.free(fields);
         const buf = try d.gpa.dupe(u8, s.storage.items);

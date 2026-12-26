@@ -5,6 +5,26 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — Fix: a reader that started blocked stops counting against
+  `max_blocked_bytes` once its entries are there; a waiting reader counts
+  against `max_blocked_streams`; `cancelStream` cancels an open reader
+  (`StreamCancelled`); `sectionReader` may return `OutOfMemory`; a `no_index`
+  field is no longer copied by a Duplicate.
+- **2026-12-26** — Fix: after long churn the encoder's lookups walked most of
+  its maps (std keeps removed slots); they are rehashed now and then.
+- **2026-12-26** — `Decoder.sectionReader` / `SectionReader`: decode a field
+  section as its octets arrive, with the limits, errors and result of
+  `decodeSection`; only the line in progress is buffered. A reader that waits
+  for entries counts against the blocked-stream limit, and `cancelStream`
+  cancels an open reader.
+- **2026-12-26** — `Encoder.encodeSectionWith`: `SectionOptions` limits the
+  encoder stream octets written (RFC 9204 2.1.3 flow control, down to 0) and
+  marks fields that are never inserted into the dynamic table, without the
+  never-indexed bit.
+- **2026-12-26** — Performance: `Encoder.encodeSection` no longer walks every
+  unacknowledged section to count the streams at risk of blocking or to find
+  the oldest referenced entry, so a peer that never acknowledges costs nothing
+  extra per section.
 - **2026-12-23** — New module: QPACK field compression for HTTP/3 (RFC 9204),
   encoder and decoder, sans-I/O: static and dynamic table, both instruction
   streams in any chunking, blocked streams, limits and exact error codes.

@@ -4,6 +4,7 @@
 //! field sections, and reads the peer's decoder stream.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const static_table = @import("static_table.zig").table;
 const wire = @import("wire.zig");
@@ -59,16 +60,29 @@ pub const Encoder = struct {
     /// Field sections with dynamic references not yet acknowledged, oldest
     /// first.
     sections: std.ArrayList(Section) = .empty,
-    /// Number of entries of `sections` per stream.
-    streams: std.AutoHashMapUnmanaged(u62, u32) = .empty,
-    /// Scratch: the streams at risk of blocking.
-    at_risk: std.AutoHashMapUnmanaged(u62, void) = .empty,
+    /// Per stream: how many entries of `sections` and the highest Required
+    /// Insert Count among them.
+    streams: std.AutoHashMapUnmanaged(u62, Stream) = .empty,
+    /// Streams at risk of blocking (2.1.2): element i counts those whose
+    /// highest Required Insert Count is `known_received + 1 + i`. Its length
+    /// is at most the unacknowledged entries, none of which can be evicted.
+    risk: std.Deque(u32) = .empty,
+    /// The sum of `risk`.
+    risk_streams: u32 = 0,
+    /// Lowest `min_ref` of `sections` (maxInt when none), valid unless
+    /// `min_ref_stale`.
+    min_ref_cache: u64 = std.math.maxInt(u64),
+    min_ref_stale: bool = false,
+    /// Sections visited by walks over `sections` for `min_ref_cache`.
+    scanned: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Newest absolute index holding a hash of a (name, value) / a name.
     pair_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     name_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// Hashes of the fields recently encoded and not in the table: a field
     /// seen twice is worth a table entry once entries have to be evicted.
     history: [history_len]u64 = @splat(0),
+    /// Entries removed from each map since it was last rehashed.
+    removed: struct { pair: usize = 0, name: usize = 0, streams: usize = 0 } = .{},
     history_at: usize = 0,
     /// A decoder instruction cut by a chunk boundary.
     partial: [wire.max_int_len]u8 = undefined,
@@ -101,6 +115,8 @@ pub const Encoder = struct {
 
     /// The decoder's SETTINGS (RFC 9204 5).
     pub const PeerSettings = common.Settings;
+
+    const Stream = struct { sections: u32, max_required: u64 };
 
     const Section = struct {
         stream_id: u62,
@@ -136,7 +152,7 @@ pub const Encoder = struct {
         e.table.deinit(e.gpa);
         e.sections.deinit(e.gpa);
         e.streams.deinit(e.gpa);
-        e.at_risk.deinit(e.gpa);
+        e.risk.deinit(e.gpa);
         e.pair_index.deinit(e.gpa);
         e.name_index.deinit(e.gpa);
         e.* = undefined;
@@ -196,7 +212,8 @@ pub const Encoder = struct {
         if (e.options.policy == .static_only or e.table.capacity == 0) return error.NotEnabled;
         if (field.sensitive or (e.options.default_sensitive and common.isDefaultSensitive(field))) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
-        return (try e.tryInsert(field, limit, instructions)) != null;
+        var credit: usize = std.math.maxInt(usize);
+        return (try e.tryInsert(field, limit, instructions, &credit)) != null;
     }
 
     /// Duplicate the entry at encoder-stream relative index `index` (0 = the
@@ -206,7 +223,8 @@ pub const Encoder = struct {
         const count = e.table.insertCount();
         if (index >= count or e.table.get(count - 1 - index) == null) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
-        return (try e.tryDuplicate(count - 1 - index, limit, instructions)) != null;
+        var credit: usize = std.math.maxInt(usize);
+        return (try e.tryDuplicate(count - 1 - index, limit, instructions, &credit)) != null;
     }
 
     // ── decoder stream ──────────────────────────────────────────────────
@@ -232,40 +250,89 @@ pub const Encoder = struct {
             } else {
                 if (int.value == 0 or int.value > e.table.insertCount() - e.known_received)
                     return error.DecoderStreamError;
-                e.known_received += int.value;
+                e.advanceKnown(e.known_received + int.value);
             }
         }
     }
 
     fn sectionAck(e: *Encoder, stream_id: u62) DecoderStreamError!void {
-        const count = e.streams.getPtr(stream_id) orelse return error.DecoderStreamError;
+        const st = e.streams.getPtr(stream_id) orelse return error.DecoderStreamError;
         for (e.sections.items, 0..) |s, i| {
             if (s.stream_id != stream_id) continue;
-            e.known_received = @max(e.known_received, s.required);
+            e.advanceKnown(@max(e.known_received, s.required));
+            e.forgetMinRef(s.min_ref);
             _ = e.sections.orderedRemove(i);
             break;
         }
-        count.* -= 1;
-        if (count.* == 0) _ = e.streams.remove(stream_id);
+        st.sections -= 1;
+        // What is left of a stream never exceeds what was just acknowledged
+        // or still counts it: `advanceKnown` has taken it out of `risk`.
+        if (st.sections == 0) {
+            _ = e.streams.remove(stream_id);
+            tidy(&e.streams, &e.removed.streams);
+        }
     }
 
     fn cancel(e: *Encoder, stream_id: u62) void {
-        if (!e.streams.remove(stream_id)) return;
+        const st = e.streams.fetchRemove(stream_id) orelse return;
+        tidy(&e.streams, &e.removed.streams);
+        if (st.value.max_required > e.known_received) e.leaveRisk(st.value.max_required);
         var n: usize = 0;
         for (e.sections.items) |s| {
-            if (s.stream_id == stream_id) continue;
+            if (s.stream_id == stream_id) {
+                e.forgetMinRef(s.min_ref);
+                continue;
+            }
             e.sections.items[n] = s;
             n += 1;
         }
         e.sections.items.len = n;
     }
 
+    // ── streams at risk ─────────────────────────────────────────────────
+
+    /// The Known Received Count rises: the streams it covers are no longer at
+    /// risk. Costs the rise, which over a connection is the insert count.
+    fn advanceKnown(e: *Encoder, to: u64) void {
+        var by = to - e.known_received;
+        while (by != 0) : (by -= 1) e.risk_streams -= e.risk.popFront() orelse break;
+        e.known_received = to;
+    }
+
+    /// A stream whose highest Required Insert Count was `required` (above the
+    /// Known Received Count) no longer counts at that value.
+    fn leaveRisk(e: *Encoder, required: u64) void {
+        e.risk.atPtr(@intCast(required - e.known_received - 1)).* -= 1;
+        e.risk_streams -= 1;
+    }
+
+    /// Count a stream at `required` (above the Known Received Count); the
+    /// deque has room.
+    fn enterRisk(e: *Encoder, required: u64) void {
+        const at: usize = @intCast(required - e.known_received - 1);
+        while (e.risk.len <= at) e.risk.pushBackAssumeCapacity(0);
+        e.risk.atPtr(at).* += 1;
+        e.risk_streams += 1;
+    }
+
     // ── table bookkeeping ───────────────────────────────────────────────
 
-    fn sectionsMinRef(e: *const Encoder) u64 {
-        var min: u64 = std.math.maxInt(u64);
-        for (e.sections.items) |s| min = @min(min, s.min_ref);
-        return min;
+    fn forgetMinRef(e: *Encoder, min_ref: u64) void {
+        if (min_ref == e.min_ref_cache) e.min_ref_stale = true;
+    }
+
+    /// Lowest index any tracked section references. A walk only after a
+    /// section that held the minimum has gone, so a peer that acknowledges
+    /// nothing costs none.
+    fn sectionsMinRef(e: *Encoder) u64 {
+        if (e.min_ref_stale) {
+            var min: u64 = std.math.maxInt(u64);
+            for (e.sections.items) |s| min = @min(min, s.min_ref);
+            if (builtin.is_test) e.scanned += e.sections.items.len;
+            e.min_ref_cache = min;
+            e.min_ref_stale = false;
+        }
+        return e.min_ref_cache;
     }
 
     /// Entries below the returned absolute index may be evicted: acknowledged
@@ -281,13 +348,31 @@ pub const Encoder = struct {
         return std.hash.Wyhash.hash(name_hash, value);
     }
 
+    /// std's maps leave a tombstone where an entry was removed and never
+    /// rehash on their own, so after long churn a missed lookup walks most of
+    /// the map. Rehash in place once more than an eighth of the capacity has
+    /// been removed: O(1) amortised, and with std's 80 % load some slots (at
+    /// least about one in thirteen) stay free.
+    fn tidy(map: anytype, removed: *usize) void {
+        removed.* += 1;
+        if (removed.* <= map.capacity() / 8) return;
+        map.rehash(std.hash_map.AutoContext(@FieldType(@TypeOf(map.*).KV, "key")){});
+        removed.* = 0;
+    }
+
     fn evictOldest(e: *Encoder) void {
         const abs = e.table.dropped;
         const old = e.table.get(abs) orelse return;
         const nh = hashName(old.name());
         const ph = hashPair(nh, old.value());
-        if (e.name_index.get(nh) == abs) _ = e.name_index.remove(nh);
-        if (e.pair_index.get(ph) == abs) _ = e.pair_index.remove(ph);
+        if (e.name_index.get(nh) == abs) {
+            _ = e.name_index.remove(nh);
+            tidy(&e.name_index, &e.removed.name);
+        }
+        if (e.pair_index.get(ph) == abs) {
+            _ = e.pair_index.remove(ph);
+            tidy(&e.pair_index, &e.removed.pair);
+        }
         e.table.evictOldest(e.gpa);
     }
 
@@ -329,10 +414,13 @@ pub const Encoder = struct {
         return abs;
     }
 
-    /// Insert `f` if it fits; returns its absolute index.
-    fn tryInsert(e: *Encoder, f: Field, limit: u64, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    /// Insert `f` if it fits the table and its instruction fits `credit`
+    /// (which it then lowers); returns its absolute index.
+    fn tryInsert(e: *Encoder, f: Field, limit: u64, instructions: *std.ArrayList(u8), credit: *usize) Allocator.Error!?u64 {
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (!e.fits(size, limit)) return null;
+        // Huffman codes an octet in 5 bits at best: do not write what cannot fit.
+        if (f.value.len / 8 *| 5 >= credit.*) return null;
         try e.reserveIndex();
         // A name reference: static, else the newest entry of the name. A
         // decoder resolves it before it evicts, so the entry need not survive.
@@ -357,18 +445,39 @@ pub const Encoder = struct {
             try wire.appendString(e.gpa, instructions, 0x40, 5, f.name, e.options.huffman);
         }
         try wire.appendString(e.gpa, instructions, 0x00, 7, f.value, e.options.huffman);
+        if (!takeCredit(instructions, start, credit)) {
+            p.release(e.gpa);
+            return null;
+        }
         const abs = e.table.insertCount();
         e.add(p);
         return abs;
     }
 
-    fn tryDuplicate(e: *Encoder, abs: u64, limit: u64, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    /// Charge the instruction written from `start` on against `credit`, or
+    /// take it back if it is larger (RFC 9204 2.1.3: whole or not at all).
+    fn takeCredit(instructions: *std.ArrayList(u8), start: usize, credit: *usize) bool {
+        const len = instructions.items.len - start;
+        if (len > credit.*) {
+            instructions.shrinkRetainingCapacity(start);
+            return false;
+        }
+        credit.* -= len;
+        return true;
+    }
+
+    fn tryDuplicate(e: *Encoder, abs: u64, limit: u64, instructions: *std.ArrayList(u8), credit: *usize) Allocator.Error!?u64 {
         const old = e.table.get(abs) orelse return null;
         if (!e.fits(old.size(), limit)) return null;
         try e.reserveIndex();
         const p = try e.table.prepare(e.gpa, .{ .share = old.name_str }, .{ .share = old.value_str });
         errdefer p.release(e.gpa);
+        const start = instructions.items.len;
         try wire.appendInt(e.gpa, instructions, 0x00, 5, e.table.insertCount() - 1 - abs);
+        if (!takeCredit(instructions, start, credit)) {
+            p.release(e.gpa);
+            return null;
+        }
         const new = e.table.insertCount();
         e.add(p);
         return new;
@@ -388,6 +497,8 @@ pub const Encoder = struct {
         /// Lowest and one past the highest referenced by this one.
         own_min: u64 = std.math.maxInt(u64),
         required: u64 = 0,
+        /// Encoder stream octets the caller still has credit for.
+        credit: usize,
 
         fn usable(c: *const Ctx, e: *const Encoder, abs: u64) bool {
             return c.tracking and (c.blocking or abs < e.known_received);
@@ -405,14 +516,12 @@ pub const Encoder = struct {
 
     /// Whether `stream_id` may take a reference the decoder has not seen:
     /// it is at risk already, or another stream may be (2.1.2).
-    fn blockingAllowed(e: *Encoder, stream_id: u62) Allocator.Error!bool {
+    fn blockingAllowed(e: *const Encoder, stream_id: u62) bool {
         const peer = e.peer orelse return false;
         if (e.options.policy != .dynamic_blocking or peer.max_blocked_streams == 0) return false;
-        e.at_risk.clearRetainingCapacity();
-        for (e.sections.items) |s| if (s.required > e.known_received) {
-            try e.at_risk.put(e.gpa, s.stream_id, {});
-        };
-        return e.at_risk.contains(stream_id) or e.at_risk.count() < peer.max_blocked_streams;
+        if (e.risk_streams < peer.max_blocked_streams) return true;
+        const st = e.streams.get(stream_id) orelse return false;
+        return st.max_required > e.known_received;
     }
 
     /// Encode `fields` as one section of `stream_id`: the section is appended
@@ -429,12 +538,43 @@ pub const Encoder = struct {
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
+        return e.encodeSectionWith(stream_id, fields, section, instructions, .{});
+    }
+
+    /// What `encodeSectionWith` is told beyond the fields.
+    pub const SectionOptions = struct {
+        /// Append at most this many octets to `instructions`: what the
+        /// encoder stream's and the connection's flow control can still take,
+        /// after anything queued and not yet sent (RFC 9204 2.1.3).
+        /// Instructions are appended whole or not at all; where one does not
+        /// fit, the field is sent without inserting it, so with 0 nothing is
+        /// written and only entries already in the table are referred to. The
+        /// section stays decodable.
+        max_instruction_octets: usize = std.math.maxInt(usize),
+        /// Element i true: never insert `fields[i]` into the dynamic table,
+        /// for a value that will not repeat. It is still sent as a reference
+        /// where the static or dynamic table holds it, or its name, and unlike
+        /// `Field.sensitive` it sets no 'N' bit and keeps Huffman coding.
+        /// Fields past the end of the slice are not marked.
+        no_index: []const bool = &.{},
+    };
+
+    /// `encodeSection` with `SectionOptions`.
+    pub fn encodeSectionWith(
+        e: *Encoder,
+        stream_id: u62,
+        fields: []const Field,
+        section: *std.ArrayList(u8),
+        instructions: *std.ArrayList(u8),
+        options: SectionOptions,
+    ) Allocator.Error!void {
         const enabled = e.options.policy != .static_only and e.table.capacity != 0;
         var ctx: Ctx = .{
             .base = e.table.insertCount(),
-            .blocking = enabled and try e.blockingAllowed(stream_id),
+            .blocking = enabled and e.blockingAllowed(stream_id),
             .tracking = enabled and e.sections.items.len < e.options.max_unacked_sections,
             .min_ref = if (enabled) e.sectionsMinRef() else std.math.maxInt(u64),
+            .credit = options.max_instruction_octets,
         };
         if (ctx.tracking) {
             try e.sections.ensureUnusedCapacity(e.gpa, 1);
@@ -442,7 +582,10 @@ pub const Encoder = struct {
         }
         const start = section.items.len;
         errdefer section.shrinkRetainingCapacity(start);
-        for (fields) |f| try e.encodeField(&ctx, f, section, instructions);
+        for (fields, 0..) |f, i| {
+            const keep_out = i < options.no_index.len and options.no_index[i];
+            try e.encodeField(&ctx, f, keep_out, section, instructions);
+        }
 
         // The prefix goes in front of the representations (4.5.1).
         var prefix: [2 * wire.max_int_len]u8 = undefined;
@@ -459,13 +602,22 @@ pub const Encoder = struct {
             else
                 wire.encodeInt(rest, 0x80, 7, ctx.required - ctx.base - 1);
         }
+        if (ctx.required > e.known_received)
+            try e.risk.ensureTotalCapacity(e.gpa, @intCast(ctx.required - e.known_received));
         try section.insertSlice(e.gpa, start, prefix[0..n]);
 
         if (ctx.required != 0) {
             e.sections.appendAssumeCapacity(.{ .stream_id = stream_id, .required = ctx.required, .min_ref = ctx.own_min });
+            if (!e.min_ref_stale) e.min_ref_cache = @min(e.min_ref_cache, ctx.own_min);
             const gop = e.streams.getOrPutAssumeCapacity(stream_id);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            gop.value_ptr.* += 1;
+            if (!gop.found_existing) gop.value_ptr.* = .{ .sections = 0, .max_required = 0 };
+            const st = gop.value_ptr;
+            st.sections += 1;
+            if (ctx.required > st.max_required) {
+                if (st.max_required > e.known_received) e.leaveRisk(st.max_required);
+                if (ctx.required > e.known_received) e.enterRisk(ctx.required);
+                st.max_required = ctx.required;
+            }
         }
     }
 
@@ -473,6 +625,7 @@ pub const Encoder = struct {
         e: *Encoder,
         ctx: *Ctx,
         f: Field,
+        keep_out: bool,
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
@@ -486,7 +639,7 @@ pub const Encoder = struct {
         };
 
         if (e.options.policy != .static_only and e.table.capacity != 0) {
-            if (try e.dynamicRef(ctx, f, instructions)) |abs| {
+            if (try e.dynamicRef(ctx, f, keep_out, instructions)) |abs| {
                 ctx.use(abs);
                 return if (abs < ctx.base)
                     wire.appendInt(e.gpa, section, 0x80, 6, ctx.base - 1 - abs)
@@ -499,21 +652,24 @@ pub const Encoder = struct {
 
     /// The dynamic entry to send `f` as, inserting or duplicating one when that
     /// helps; null to send a literal.
-    fn dynamicRef(e: *Encoder, ctx: *Ctx, f: Field, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    fn dynamicRef(e: *Encoder, ctx: *Ctx, f: Field, keep_out: bool, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
         const t = &e.table;
         if (e.findPair(f)) |abs| {
             // An entry near the old end is refreshed by a Duplicate, so that
             // references do not pin it (2.1.1.1).
             const entry = t.get(abs).?;
             const older: usize = @intCast(entry.end - entry.size() - t.dropped_bytes);
-            if (older + (t.capacity - t.size) < t.capacity / 8 and t.capacity > 0) {
+            // A field kept out of the table is not copied either.
+            if (!keep_out and older + (t.capacity - t.size) < t.capacity / 8 and t.capacity > 0) {
                 // Do not let the copy evict what this section references.
-                if (try e.tryDuplicate(abs, ctx.limit(e), instructions)) |new| {
+                if (try e.tryDuplicate(abs, ctx.limit(e), instructions, &ctx.credit)) |new| {
                     if (ctx.usable(e, new)) return new;
                 }
             }
             return if (t.get(abs) != null and ctx.usable(e, abs)) abs else null;
         }
+        // Not to be inserted, nor remembered as seen.
+        if (keep_out) return null;
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (size > t.capacity - t.capacity / 4) return null;
         // While there is room, insert on first sight; once entries would have
@@ -524,7 +680,7 @@ pub const Encoder = struct {
             e.history_at = (e.history_at + 1) % history_len;
             return null;
         }
-        const abs = try e.tryInsert(f, ctx.limit(e), instructions) orelse return null;
+        const abs = try e.tryInsert(f, ctx.limit(e), instructions, &ctx.credit) orelse return null;
         return if (ctx.usable(e, abs)) abs else null;
     }
 
