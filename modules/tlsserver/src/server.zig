@@ -25,8 +25,9 @@
 //!   (`Config.server_suite_order`, `Config.server_order` or
 //!   `Config.prioritize_chacha`: the server's
 //!   first that the client offers);
-//! - **group** the client's first `supported_groups` entry the server
-//!   enables (`Config.server_order`: the server's first the client
+//! - **group** an enabled hybrid the client sent a share for
+//!   (`Config.prefer_hybrid`), else the client's first `supported_groups`
+//!   entry the server enables (`Config.server_order`: the server's first the client
 //!   supports; no `supported_groups` or no `key_share` at all is
 //!   `missing_extension`, RFC 8446 §9.2); without a share for it the
 //!   server sends a HelloRetryRequest naming it (no cookie, RFC 8446
@@ -524,8 +525,15 @@ pub const Config = struct {
     /// `server_order`).
     cipher_suites: []const record.CipherSuite = &default_cipher_suites,
     /// The groups the server enables, any of `supported_groups` (the
-    /// client's order decides, unless `server_order`).
+    /// client's order decides, unless `prefer_hybrid` or `server_order`).
     groups: []const u16 = &default_groups,
+    /// Take an enabled hybrid post-quantum group (`hybrid_groups`) the
+    /// client sent a share for ahead of the client's own order, so a client
+    /// that lists X25519 first and still sends an X25519MLKEM768 share gets
+    /// the hybrid. Never asks for a share, so it costs no
+    /// HelloRetryRequest. `false`: the client's order alone. `server_order`
+    /// goes before it.
+    prefer_hybrid: bool = true,
     /// Choose the cipher suite and the group in the order of
     /// `cipher_suites` and `groups` instead of the client's (BoringSSL
     /// `SSL_OP_CIPHER_SERVER_PREFERENCE`, which covers both; rustls
@@ -1303,6 +1311,9 @@ pub const supported_groups = default_groups ++ extra_groups ++ ffdhe_groups;
 /// BoringSSL) and the NIST hybrids SecP256r1MLKEM768 and SecP384r1MLKEM1024
 /// (draft-ietf-tls-ecdhe-mlkem; Go 1.26 and OpenSSL 3.5).
 pub const extra_groups = [_]u16{ kex.mlkem1024_group, kex.secp521r1_group, kex.secp256r1_mlkem768_group, kex.secp384r1_mlkem1024_group, kex.mlkem768_group, kex.mlkem512_group };
+/// The groups that pair a classical exchange with ML-KEM: what
+/// `Config.prefer_hybrid` looks for among the client's shares.
+pub const hybrid_groups = [_]u16{ kex.x25519_mlkem768_group, kex.secp256r1_mlkem768_group, kex.secp384r1_mlkem1024_group };
 /// The RFC 7919 groups, smallest first. Not in `default_groups`.
 pub const ffdhe_groups = [_]u16{ kex.ffdhe2048_group, kex.ffdhe3072_group, kex.ffdhe4096_group, kex.ffdhe6144_group, kex.ffdhe8192_group };
 
@@ -2954,7 +2965,7 @@ pub const Server = struct {
         }
         // RFC 8446 §9.2: supported_groups and key_share come together.
         const gs = ch.supportedGroups() orelse return error.MissingExtension;
-        var group: u16 = chooseGroup(cfg, gs) orelse return error.HandshakeFailure;
+        var group: u16 = chooseGroup(cfg, gs, ch.keyShares()) orelse return error.HandshakeFailure;
         // RFC 8446 §4.2.8: the second hello's share is for the group asked
         // for, whatever its supported_groups now prefer (rustls re-chooses).
         if (retried) group = self.group;
@@ -3358,11 +3369,21 @@ pub const Server = struct {
         return (g >= 0x0001 and g <= 0x0016) or (g >= 0x001a and g <= 0x001c) or g == 0xff01 or g == 0xff02;
     }
 
-    fn chooseGroup(cfg: *const Config, theirs: hello.U16Iter) ?u16 {
+    fn chooseGroup(cfg: *const Config, theirs: hello.U16Iter, shares: ?hello.KeyShareIter) ?u16 {
         if (cfg.server_order) {
             for (cfg.groups) |g| if (theirs.contains(g)) return g;
             return null;
         }
+        // Among several hybrid shares the client's first one. A share for a
+        // group the client does not list is refused by `findShare`, whatever
+        // is chosen here.
+        if (cfg.prefer_hybrid) if (shares) |s| {
+            var si = s;
+            while (si.next()) |e| {
+                if (std.mem.indexOfScalar(u16, &hybrid_groups, e.group) != null and
+                    std.mem.indexOfScalar(u16, cfg.groups, e.group) != null) return e.group;
+            }
+        };
         var it = theirs;
         while (it.next()) |g| if (std.mem.indexOfScalar(u16, cfg.groups, g) != null) return g;
         return null;
@@ -4926,6 +4947,50 @@ test "server_order: the suite and the group in the server's order, else the clie
     try testing.expectEqual(State.client_hello_retry, s.state);
     try testing.expectEqual(@as(u16, 0x0017), s.group);
     try testing.expect(s.usedHelloRetryRequest());
+}
+
+test "prefer_hybrid: a hybrid the client sent a share for goes before the client's order, and never costs a HelloRetryRequest" {
+    const x25519 = kex.x25519_group;
+    const hybrid = kex.x25519_mlkem768_group;
+    var prng = std.Random.DefaultPrng.init(1);
+    var kp: kex.KeyPair = undefined;
+    try kex.generate(hybrid, prng.random(), &kp);
+    const hybrid_share = kp.public[0..kp.public_len];
+    const all = [_]u16{ x25519, hybrid };
+    const Case = struct { cfg: Config, h: Hello, group: u16, hrr: bool = false };
+    const base: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
+    var off = base;
+    off.prefer_hybrid = false;
+    var classical = base;
+    classical.groups = &.{ x25519, kex.secp256r1_group };
+    var ordered = base;
+    ordered.groups = &all;
+    ordered.server_order = true;
+    const both: Hello = .{ .groups = &all, .shares = &.{ .{ x25519, "" }, .{ hybrid, hybrid_share } } };
+    for ([_]Case{
+        .{ .cfg = base, .h = both, .group = hybrid },
+        .{ .cfg = off, .h = both, .group = x25519 },
+        // Not enabled by the server.
+        .{ .cfg = classical, .h = both, .group = x25519 },
+        // The server's own order goes first.
+        .{ .cfg = ordered, .h = both, .group = x25519 },
+        // Listed without a share: not asked for.
+        .{ .cfg = base, .h = .{ .groups = &all }, .group = x25519 },
+        // The client's first group has no share, its hybrid has one.
+        .{ .cfg = base, .h = .{ .groups = &all, .shares = &.{.{ hybrid, hybrid_share }} }, .group = hybrid },
+        .{ .cfg = off, .h = .{ .groups = &all, .shares = &.{.{ hybrid, hybrid_share }} }, .group = x25519, .hrr = true },
+    }) |c| {
+        var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+        var out: [32 * 1024]u8 = undefined;
+        var s: Server = undefined;
+        try accept(&s, &c.cfg, &joiner, &out, c.h);
+        defer s.deinit();
+        try testing.expectEqual(c.group, s.group);
+        try testing.expectEqual(c.hrr, s.usedHelloRetryRequest());
+    }
+    // A hybrid share for a group the client does not list is still refused.
+    const r = try refuse(.{ .groups = &.{x25519}, .shares = &.{ .{ x25519, "" }, .{ hybrid, hybrid_share } } }, base);
+    try testing.expectEqual(error.IllegalParameter, r.err);
 }
 
 test "server_order: no group in common is a handshake_failure, never a HelloRetryRequest" {

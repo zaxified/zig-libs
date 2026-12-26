@@ -79,6 +79,9 @@ but gives a client that puts ChaCha20-Poly1305 first (no AES hardware) its ChaCh
 `.cipher_suites = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }` every
 other client gets AES-128. `.server_order = true` applies the server's order to the groups as well.
 
+**Key-exchange group.** An enabled hybrid post-quantum group the client sent a share for is taken first, whatever the client's
+order (`.prefer_hybrid = false` turns that off); otherwise the client's order decides. It never costs a HelloRetryRequest.
+
 **QUIC.** With `Config.quic` set, a QUIC stack drives a `Server` directly: `setQuicTransportParameters` (this connection's
 own parameters, before the first `quicFeed`), `quicFeed(level, crypto_data)`, `quicOutput` / `discardOutput`, and
 `quicSecret(direction, level)` after each call; packet keys come from `quic-crypto`. After `handshake_done`, with the output

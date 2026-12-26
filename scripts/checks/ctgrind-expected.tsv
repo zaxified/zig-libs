@@ -1666,9 +1666,9 @@ dtls	ReleaseFast	app12	1	3	866d5a91d5300cec	a30c6f8f370c5fa7
 # records decrypted under PSK-derived keys (inbound next/dispatch, alert
 # classify, installRx). None branches on STEK or resumption-secret octets.
 # 2026-11-01 (re-pin; --stacks diff against 1eb591f0): hs 28 -> 22, no increase. -4: std ecdsa finalizePrehashed / mem contexts of certverify.signEcdsaP256 (p256 `fromStd` now declassifies r/s, the published signature). -3 +1: std edwards25519/ed25519 contexts replaced by one in certverify.zig signEd25519 (Ed25519 signs on ct25519 since e62faa4f; verdicts at the key-consistency eql and the identity check of R). kex.generateNist -> generateNistAt is a rename (same 4 contexts). app: aesgcm frames re-inlined, still 8.
-tlsserver	ReleaseFast	hs	1	20	0cd7ecbc982f1652	18b712e147be54c3
+tlsserver	ReleaseFast	hs	1	20	afb5300641e7ad25	18b712e147be54c3
 # 2026-11-03 (re-pin from full CI 41622100028, counts only, not read by --stacks): tlsserver app 8 -> 7, down by one after chachapoly's short AEAD engine (no tlsserver source changed). Owner rule: no local ctgrind re-run.
-tlsserver	ReleaseFast	app	1	7	0cd7ecbc982f1652	ded7de421ed83ff8
+tlsserver	ReleaseFast	app	1	7	afb5300641e7ad25	ded7de421ed83ff8
 # 2026-10-22 — ticket 74 -> 75 (RFC 7250): the decrypted ticket's format octet now also names a
 # raw-key leaf (format 4: TicketFields.parse) and its type is compared with this hello's
 # (Resumable.accepts) — ticket metadata, class (a). Outputs re-pinned: the harness replays the
@@ -1680,7 +1680,7 @@ tlsserver	ReleaseFast	app	1	7	0cd7ecbc982f1652	ded7de421ed83ff8
 # 2026-12-25 — ticket 78 -> 81: +3 in TicketFields.parse, read with valgrind's stacks: the decrypted ticket's format octet
 # now also names an X.509 leaf (7, 8), which has eight octets of notAfter more -- the format, the length of the tail and
 # whether a leaf is there at all; class (a), ticket metadata.
-tlsserver	ReleaseFast	ticket	1	81	0cd7ecbc982f1652	915935a402728fb8
+tlsserver	ReleaseFast	ticket	1	81	afb5300641e7ad25	915935a402728fb8
 # 2026-10-22 — ech 384: the recorded Go ECH sessions (go-ech, go-ech-hrr) up to the first
 # flight with the ECH private key tainted. Read by stack (--stacks): 1 context below hpke is
 # std's X25519 identity verdict (curve25519.zig `ladder`, `x2.isZero()` on the decap result — the
@@ -1697,7 +1697,10 @@ tlsserver	ReleaseFast	ticket	1	81	0cd7ecbc982f1652	915935a402728fb8
 # 2026-11-15 — ech 384 -> 381 after `Protection.wipe` moved to a vector zeroize and the record_burn /
 # server_suite_order knobs landed (2810fced1); -3, matched by count, NOT read by --stacks (re-pinned from
 # full CI 43679781095's ctgrind lane, owner rule: ctgrind re-pins come from full CI). No increase on any row.
-tlsserver	ReleaseFast	ech	1	456	0cd7ecbc982f1652	c257fcbb1b68d8df
+# 2026-12-26 — ech 456 -> 459 (cpu=x86_64 442 -> 445), read by --stacks: `Server.chooseGroup` looks for a hybrid
+# among the key shares of the decrypted inner hello (`Config.prefer_hybrid`): the client's plaintext, public work as
+# the group choice before it. hs / app / ticket unchanged.
+tlsserver	ReleaseFast	ech	1	459	afb5300641e7ad25	c257fcbb1b68d8df
 # 2026-12-13: load, CertKeyPair.fromPem of PEM keys (see ssh ecload): per curve keycodec's three scans that are
 # false on every base64 character (row keycodec pem), its scalar range verdict, the key-to-leaf compare of public
 # keys and its result; P-256's identity verdict. The same on x86_64.
@@ -2703,8 +2706,8 @@ tlsclient	ReleaseFast	cv	1	23	d4f917eae397c36a	a92e71f50313cf2b	cpu=x86_64
 # Same class as the rows ct25519 x25519 and opaque *_x25519. No AES table lookup is among the five. The
 # printed result differs because without AES instructions the ClientHello lists ChaCha20-Poly1305 first.
 tlsclient	ReleaseFast	quic	1	5	1c59883609eab10c	3e455e7766f2856c	cpu=x86_64
-tlsserver	ReleaseFast	hs	1	22	0cd7ecbc982f1652	18b712e147be54c3	cpu=x86_64
-tlsserver	ReleaseFast	ech	1	442	0cd7ecbc982f1652	c257fcbb1b68d8df	cpu=x86_64
+tlsserver	ReleaseFast	hs	1	22	afb5300641e7ad25	18b712e147be54c3	cpu=x86_64
+tlsserver	ReleaseFast	ech	1	445	afb5300641e7ad25	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	c5614de4129d4449	40f18e84501394fa	cpu=x86_64
 wireguard	ReleaseFast	tunnel	1	14	c5614de4129d4449	8f458611fc103bea	cpu=x86_64
 tls13	ReleaseFast	x25519_shared	1	1	73dd832193b746be	d94c3e5680258153	cpu=x86_64

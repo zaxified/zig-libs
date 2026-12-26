@@ -132,7 +132,10 @@ alerts: compression must include null (`illegal_parameter`); an invalid SNI is
 `CertificateSelector` from the SNI (`access_denied` when none); the signature scheme is the key's
 first candidate the client offers (or, with `CertifiedKey.signature_schemes`, the first of
 those the key can make and the client offers); the suite is the client's first enabled one; the
-group is the client's first `supported_groups` entry the server enables (with
+group is an enabled hybrid (`hybrid_groups`) the client sent a share for (`Config.prefer_hybrid`,
+default on since 2026-12-26: post-quantum protection whenever it costs no round trip; rustls 0.23.49
+and BoringSSL went to the server's strength order, which may ask for a share), else
+the client's first `supported_groups` entry the server enables (with
 `Config.server_order`, suite and group go by the server's lists instead, BoringSSL
 `SSL_OP_CIPHER_SERVER_PREFERENCE`; `Config.server_suite_order` does that for the suite only,
 so the group still follows the client and costs no HelloRetryRequest, and
@@ -670,7 +673,8 @@ the padding length is not a secret the record layer protects (padding hides the 
 from the wire, not from the receiver's timing). The `hs`, `app`, `ticket` and `ech` ctgrind rows (`src/ctgrind_harness.zig`) run the handshake,
 the record layer, ticket handling and the decrypted ECH inner hello under tainted secrets. The `ech` row counts the
 second-hello check too (`helloDigest`, +75 contexts on 2026-11-21): branches on the decrypted inner hello's
-extension types and lengths, the client's plaintext the server parses anyway, not key material.
+extension types and lengths, the client's plaintext the server parses anyway, not key material. The
+search for a hybrid among its key shares (`prefer_hybrid`) added 3 of the same kind on 2026-12-26.
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, key state held in the caller's
 `Protection`, wiped by `Protection.wipe`. `init` / `initKeyIv` run under a 1 KiB burn (their
@@ -1123,8 +1127,6 @@ renewal's server handshake timed, as on the other sides. Not measured: ChaCha20-
 records (where the per-record burn weighs most).
 
 ## Backlog / deferred
-
-- **Key-exchange group preference.** `chooseGroup` follows the client's order unless `server_order` is set. rustls 0.23.49 (2026-12-11) and BoringSSL (2026-10-26) now prefer the server's strength order by default. Decide whether to make server preference (PQ hybrid first) the default and keep client order as the option; a changed default costs a HelloRetryRequest for some clients. Size: S. (audit 2026-12-25)
 
 ## Open
 
