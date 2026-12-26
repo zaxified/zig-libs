@@ -8,14 +8,16 @@
 //
 // Needs ajv@8.20.0 in bun's cache (`bun add ajv@8.20.0` once, anywhere); bun auto-installs
 // from the cache when no node_modules is in reach. No network.
+// The version is part of the name on purpose: a bare `ajv` means the newest release to bun, which
+// is not in the cache on the day it comes out (8.21.0, 2026-12-26).
 
 const fs = require("fs");
-const Ajv2020 = require("ajv/dist/2020");
+const Ajv2020 = require("ajv@8.20.0/dist/2020");
 
 // strict:false -- the exported schema carries annotations (`x-minBytes`, `x-custom`) that a
 // 2020-12 validator must ignore, and strict mode would refuse them as unknown keywords.
 const ajv = new Ajv2020({ strict: false, validateFormats: false });
-const out = [require("ajv/package.json").version];
+const out = [require("ajv@8.20.0/package.json").version];
 const cache = new Map();
 for (const line of fs.readFileSync(0, "utf8").split("\n")) {
   if (line === "") continue;

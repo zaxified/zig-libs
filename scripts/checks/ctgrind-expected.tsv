@@ -696,6 +696,9 @@ slhdsa	ReleaseFast	prf	1	9	d991308c7d1f4041	e0fdde7f5c62a2d6
 #    signature: which lane and level is written to the signature (`laneOf`, `tree`, `storeLane`'s lane number).
 slhdsa	ReleaseFast	shake-seed	1	4	eb3cc2c4b3e15954	cbd4e7160f4f76e2
 slhdsa	ReleaseFast	shake-prf	1	29	eb3cc2c4b3e15954	cbd4e7160f4f76e2
+# cpu=x86_64 (2026-12-26): 23, the same lines as above in fewer copies: `tree` (shake4.zig:219) once instead of
+#  four times, `storeLane` (:137) 8 instead of 11.
+slhdsa	ReleaseFast	shake-prf	1	23	eb3cc2c4b3e15954	cbd4e7160f4f76e2	cpu=x86_64
 falcon	ReleaseFast	sign	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
 falcon	ReleaseFast	sign_expanded	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
 bls12_381	ReleaseFast	field	1	1	df10ed371b1360c8	c1e8a3c184eada53
