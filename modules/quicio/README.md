@@ -79,6 +79,10 @@ For any thread:
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
 
+A worker number that is not below `apps.len` is a mistake of the program and
+panics, in every build mode; so does `run` or `turn` of a worker that has a
+thread of `start`.
+
 ## In a loop of your own
 
 If your threads have a loop already (a ring, an epoll instance, fibers), it can
@@ -101,6 +105,42 @@ while (true) switch (try g.turn(worker)) {
   leave together with it. If your loop cannot go on: `stop`, and then `turn`
   without waiting. If nobody is there any more: `deinit` ends the worker.
 - Every worker needs a loop: the kernel spreads clients over all of them.
+
+## A socket you made yourself
+
+For socket activation, another network namespace, `SO_MARK` or
+`SO_BINDTODEVICE`, or a port bound before you gave a privilege up:
+
+```zig
+try g.initSockets(gpa, io, &apps, &fds, .{ .endpoint = endpoint }); // `address` stays null
+```
+
+One socket for each worker; several workers on one port need several sockets
+bound to it with `SO_REUSEPORT`, in the order of the workers. Each is UDP, bound
+and not connected. quicio sets on them what QUIC needs (local address and ECN of
+each datagram, no fragments, GRO, GSO, buffers) and clears what would get in the
+way; other options stay. You close them, after `deinit` and also after an error.
+`steering = .auto` attaches quicio's filter in place of one of yours.
+
+## What is not QUIC on the same port
+
+STUN, DTLS or RTP beside HTTP/3: give the App a hook, and turn `grease` off in
+every `quic.connection.Config` (RFC 9443; `init` says `InvalidConfig` if not).
+
+```zig
+pub fn nonQuic(a: *App, w: *quicio.Group(App).Worker, d: *const quicio.NonQuic) void {
+    // `d.data` is borrowed. Answer from the same port:
+    w.sendNonQuic(d.remote, d.local, reply) catch {};
+}
+```
+
+It gets datagrams whose first octet is 0x00 to 0x3f, or 0x80 to 0xbf unless the
+four after it are zero (that is a Version Negotiation of QUIC's). TURN channel
+data (0x40 to 0x4f) cannot be told from QUIC and is not handed over. With
+several workers a datagram may come to any of them. **The source is not proved**:
+do not send more to an address than it has sent, until your protocol has shown
+that the address receives. `sendNonQuic` works from any call of the App and from
+a `Task`, never waits, and says `WouldBlock` when the socket is full.
 
 ## The end
 

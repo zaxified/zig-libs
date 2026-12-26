@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `Group.initSockets` with `InitSocketsError`, over sockets the caller made and closes;
+  `App.nonQuic` with `NonQuic`, `Worker.sendNonQuic`, `SendError` and `Stats.non_quic` for datagrams on the port that are
+  not QUIC (RFC 9443; `Config.grease` has to be false then).
+- **2026-12-26** — **BREAKING** (only for code that reads `Options.address` as an `Address`): it is `?Address` and may be
+  left out; `init` without one is `InvalidConfig`. A literal compiles as before.
+- **2026-12-26** — **Fix:** calls that ended the program or read freed memory: `Worker.endpointStats` and `Worker.connect`
+  after the worker has left (now the last counts, and `Closing`), `Link.wakeOpaque(null)` (does nothing). `init` checks
+  the endpoint's configuration before it allocates by it (`max_connections` of 2^32-1 asked for 32 GB).
+- **2026-12-26** — **BEHAVIOURAL:** `start` after a `turn` is `AlreadyStarted`; `run`, `turn`, `post` and `stats` with a
+  worker that is not there, and `run` or `turn` beside a thread of `start`, panic with a message in every build mode.
 - **2026-12-26** — **ADDED:** `Stats` has `packets_sent`, `packets_received`, `packets_lost`, `octets_sent`, `octets_received`
   (sums over all connections, closed ones too) and the endpoint's `accepted`, `established`, `token_clients`, `refusals`,
   `retries`, `resets`, `bad_tokens`, readable from any thread.
