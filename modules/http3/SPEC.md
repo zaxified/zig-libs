@@ -439,7 +439,9 @@ early data rather than forget a ticket.
 
 **Stop.** `stop` sets one flag and wakes every worker. New clients are refused; the connections drain ("Draining"), at
 most `grace_ns` (10 s); then the rest is closed with H3_NO_ERROR. A client that went without a word keeps the
-server for the whole grace if its last answer was never acknowledged.
+server for the whole grace if its last answer was never acknowledged. At the end each client that is there has a moment to
+hear of it, a second at the most; one that has closed itself, or has not finished its handshake, is not waited for
+(`quicio` SPEC, "Start and stop").
 
 **A dual-stack address** (`[::]`): clients of IPv4 show as `::ffff:a.b.c.d` in `Request.peer` and to `admission`.
 
@@ -462,6 +464,8 @@ a turn for each round in place of the calls, and that nobody can check.
 
 | What goes wrong | then |
 |---|---|
+| `wait` before the loops have come | it goes on: only a stop, or an error, ends it, and then the last attached worker's `.left`. After it `attach` says `Stopped` |
+| `turn` for a worker that is not attached | a panic, in every mode: it would reject every request, and `wait` would not know of it |
 | a worker without a loop | its clients get no answer; the others know nothing of it, also not at a stop |
 | a loop that stops calling before `.left` | the other workers stay in their last phase and `wait` waits. `stop` and `turn` without a wait end it in `grace_ns` and at most a second |
 | an error of a worker (socket) | the whole server stops, as with threads: `turn` goes on to `.left`, `wait` says `NetworkFailed` |
@@ -470,17 +474,23 @@ a turn for each round in place of the calls, and that nobody can check.
 
 ### Who is let in
 
-`Options.admission` is asked with the address of a client when its first packet is there and nothing is allocated for it. `proved`
-is `Incoming.validated` of `quic`: it came back from a Retry, or with a token of an earlier visit. Whoever counts by address (bans,
-connections for one address) has to count only proved ones, or anybody can use up the share of somebody else by writing that
-address on packets; `.prove` costs an honest client one round trip.
+`Options.admission` is asked with the address of a client when its first packet is there and nothing is made for it but a copy of
+that packet, which is gone with the verdict. Whoever counts by address (bans, connections for one address) has to count only
+proved ones, or anybody can use up the share of somebody else by writing that address on packets.
+
+**`proved` means now**: the client has just come back from a Retry (`Incoming.validated` is `.retry`), with the address and the port it
+was sent to. A token of an earlier visit is no proof. Whoever saw it can send it for a day, as often as they like and with a forged
+sender, and for IPv6 it is good for the whole /64; `quic` lets such a client off a Retry under load and keeps the limit against
+amplification for it. So a gate that wants a proof gets a round trip from every client, also from one that was there before.
 
 **One client may be asked about several times.** What waits for a verdict is found again by its next datagram; what was refused,
 sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
 of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
 client takes the first. Accepted clients are asked about once: the second datagram finds the connection.
 
-An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. The copy
+An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. A ticket is
+taken by its keys, name and suite and not by who checked its client's certificate, so configurations with different `client_auth` need
+different `tickets`. The copy
 with the engine's fields (ALPN, `quic`, `random`, `early_data`) lies in the connection's block. **`gone` is the end of both**: once
 for each `.accept`, after the last handler, and on every way out:
 

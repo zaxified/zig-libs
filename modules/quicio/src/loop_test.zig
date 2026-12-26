@@ -240,3 +240,61 @@ test "an accepted client that gets no connection is told to the App, once" {
     try testing.expectEqual(s.invalid_config + s.no_memory + s.too_many + s.junk, p.apps[0].unopened_count.load(.acquire));
     try testing.expectEqual(@as(u32, 0), p.opened(0));
 }
+
+/// What the client's worker stands still with, once the server has heard of the client.
+var stands: ?*app.Peer = null;
+
+fn freeze(_: *app.Peer) void {
+    stands.?.gate.store(false, .release);
+}
+
+test "a stop waits for a peer that is there, not for one that is gone or has not finished its handshake" {
+    for ([_]enum { closed, half_open, there }{ .closed, .half_open, .there }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var p: Pair = .{};
+        try p.init(.{ .close_ns = 3600 * second });
+        defer p.deinit();
+        const theirs = &p.apps[Pair.most];
+        defer theirs.gate.store(true, .release);
+        if (case == .half_open) {
+            stands = theirs;
+            p.apps[0].trap = freeze;
+        }
+        try p.client.start();
+        var jobs = [_]Job{.{ .remote = p.server.address(), .octets = 100, .stay = case == .there }};
+        try p.begin(&jobs);
+        const w = &p.server.workers[0];
+        const began = p.server.now();
+        while (true) {
+            if (p.server.now() - began > 20 * second) return error.Stuck;
+            const next = try p.server.turn(0);
+            if (switch (case) {
+                // It has read the close, and still has the place of the connection.
+                .closed => w.live == 1 and w.entries[firstOf(w)].?.done,
+                .half_open => p.opened(0) == 1 and next == .wait,
+                .there => jobs[0].state.load(.acquire) == .settled and next == .wait,
+            }) break;
+        }
+        p.server.stop(.{});
+        var waits: u32 = 0;
+        while (true) switch (try p.server.turn(0)) {
+            .again => {},
+            .wait => {
+                waits += 1;
+                if (case != .there) break;
+            },
+            .left => break,
+        };
+        try testing.expectEqual(case == .there, waits != 0);
+        try testing.expectEqual(@as(u32, 1), p.goneAt(0));
+        // It was told all the same.
+        theirs.gate.store(true, .release);
+        try p.wait(@as([]Job, &jobs), app.allOver);
+        try testing.expectEqual(@as(@TypeOf(jobs[0].closed.?), if (case == .closed) .local else .peer), jobs[0].closed.?);
+    }
+}
+
+fn firstOf(w: *Group.Worker) usize {
+    for (w.entries, 0..) |x, i| if (x != null) return i;
+    unreachable;
+}

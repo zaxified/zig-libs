@@ -255,17 +255,18 @@ try quick.init(gpa, io, .{
 try quick.attach(i, .{ .dispatcher = my_fibers.dispatcher() }); // an `http.mux.Dispatcher`, with `io` for fibers
 while (true) switch (quick.turn(i)) {
     .again => my_loop.yield(), // more to do: others first, then again
-    .wait => |w| my_loop.waitFor(&w.fds, w.until), // readiness by level, or the time on the clock of `quick.now()`
+    .wait => |w| my_loop.waitFor(&w.fds, quick.timeLeft(&w)), // readiness by level, or so many nanoseconds (null: no end)
     .left => break, // stopped: no connection and no handler of this worker is left
 };
 ```
 
 `turn` never blocks and does a few milliseconds of work at the most. It need not be told what ended the wait, and calling it too
-early does no harm. A descriptor of -1 is nothing to wait for. One thread may drive several workers. From `attach` on call it until
-`.left`, also after `stop`: the workers leave together. Then `wait` (which has the error, if one ended the server) and
-`deinit`.
+early does no harm. `w.until` is the same as a point in time, on the clock of `quick.now()`, which begins at `init`: a ring that is given it as
+CLOCK_MONOTONIC would never rest. A descriptor of -1 is nothing to wait for. One thread may drive several workers. From `attach` on call it until
+`.left`, also after `stop`: the workers leave together. `wait`, on another thread, returns when the server has stopped and every
+attached worker has left, and has the error, if one ended the server. Then, with the loops' threads joined, `deinit`.
 
-**Who gets a connection** is asked before anything is allocated, for threads and loops alike:
+**Who gets a connection** is asked before there is anything of it, for threads and loops alike:
 
 ```zig
 fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
@@ -273,14 +274,18 @@ fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client)
     // Anybody can write any address on a packet: count only those that have shown they receive there.
     if (!client.proved) return .prove;
     if (!gate.enter(client.address)) return .refuse;
-    const visit = gate.newVisit(client.address) catch return .refuse; // holds the certificate of today
+    const visit = gate.newVisit(client.address) catch { // holds the certificate of today
+        gate.leave(client.address); // `gone` is for accepted ones only
+        return .refuse;
+    };
     return .{ .accept = .{ .tls = &visit.tls, .token = visit } };
 }
 fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // once for each accepted one, after its last handler
 // Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
 ```
 
-A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`.
+A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`. On `[::]` a
+client of IPv4 has the address `::ffff:a.b.c.d`; ask a list of addresses for `std.Io.net.Ip4Address.fromAny(client.address)` too.
 In a handler `server.peerOf(req)` has that token, the name the client asked for (SNI), its certificate and the cipher suite.
 
 ## A server over your own transport
