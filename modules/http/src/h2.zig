@@ -915,6 +915,9 @@ pub const Connection = struct {
     /// PINGs of ours without an answer.
     pings_out: u32 = 0,
     assembling: ?Assembly = null,
+    /// Header blocks (of requests, responses and trailers) that arrived to
+    /// their end. Wraps.
+    blocks: u32 = 0,
     /// last_stream_id from a received / sent GOAWAY.
     goaway_recv: ?u31 = null,
     goaway_sent: ?u31 = null,
@@ -1563,6 +1566,19 @@ pub const Connection = struct {
         }
     }
 
+    /// The peer has begun a header block and not ended it: a part of its first
+    /// frame is here, or CONTINUATION is to follow. Nothing else can come on the
+    /// connection until it ends (§4.3). A part too short to say what frame it
+    /// is does not count, a part of the client's preface does.
+    pub fn blockBegun(c: *const Connection) bool {
+        if (c.assembling != null) return true;
+        const rest = c.recv_buf.items[c.recv_pos..];
+        if (c.preface_pending) return rest.len != 0;
+        if (rest.len < 4) return false;
+        const t = rest[3];
+        return t == @backingInt(FrameType.headers) or t == @backingInt(FrameType.continuation);
+    }
+
     fn handleFrame(
         c: *Connection,
         h: FrameHeader,
@@ -1576,6 +1592,7 @@ pub const Connection = struct {
             if (h.frame_type != .continuation or h.stream_id != a.stream_id)
                 return c.fail(.connection, h.stream_id, error.ProtocolError);
         }
+        if ((h.frame_type == .headers or h.frame_type == .continuation) and h.flags & Flags.end_headers != 0) c.blocks +%= 1;
         // §3.4: the peer's first frame must be its SETTINGS.
         var handshake_settings = false;
         if (c.first_settings_pending) {
