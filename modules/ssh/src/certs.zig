@@ -11,8 +11,8 @@
 //!     string    nonce
 //!     ....      the certified key's fields: what its plain blob carries
 //!               after its type string (ed25519: string pk; rsa: mpint e,
-//!               mpint n; ecdsa: string curve, string Q; mldsa44-ed25519:
-//!               string pk)
+//!               mpint n; ecdsa: string curve, string Q; mldsa44-ed25519
+//!               and mldsa87-p384: string pk)
 //!     uint64    serial
 //!     uint32    type (1 user, 2 host)
 //!     string    key id
@@ -58,6 +58,7 @@ const transport = @import("transport.zig");
 const server = @import("server.zig");
 const userauth = @import("userauth.zig");
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 
 const Cursor = messages.Cursor;
 const PublicKey = keys.PublicKey;
@@ -74,8 +75,9 @@ pub const CertType = enum(u32) {
 pub const time_infinity: u64 = std.math.maxInt(u64);
 
 /// Largest certificate blob `Certificate.parse` takes: room for a
-/// `ssh-mldsa44-ed25519` key certified by a `ssh-mldsa44-ed25519` CA (about
-/// 5.4 KiB) plus principals and options.
+/// `ssh-mldsa87-p384` key certified by a `ssh-mldsa87-p384` CA (about
+/// 10.3 KiB) plus principals and options. `userauth.max_key_blob_len` is
+/// smaller.
 pub const max_cert_blob_len = 16 * 1024;
 
 /// One certificate algorithm: the name negotiated in KEXINIT or named in a
@@ -90,9 +92,10 @@ pub const Algorithm = struct {
 
 /// The certificate algorithms this module verifies and signs with, in
 /// OpenSSH's preference order for certificates (`myproposal.h` 1.84: the
-/// hybrid leads the certificate half).
+/// hybrids lead the certificate half).
 pub const algorithms = [_]Algorithm{
     .{ .name = mldsa_cert_type, .cert_type = mldsa_cert_type, .plain = mldsa_ed25519.name, .kind = .mldsa44_ed25519 },
+    .{ .name = mldsa87_cert_type, .cert_type = mldsa87_cert_type, .plain = mldsa_p384.name, .kind = .mldsa87_p384 },
     .{ .name = "ssh-ed25519-cert-v01@openssh.com", .cert_type = "ssh-ed25519-cert-v01@openssh.com", .plain = "ssh-ed25519", .kind = .ed25519 },
     .{ .name = "ecdsa-sha2-nistp384-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp384-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp384", .kind = .ecdsa_p384 },
     .{ .name = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .cert_type = "ecdsa-sha2-nistp256-cert-v01@openssh.com", .plain = "ecdsa-sha2-nistp256", .kind = .ecdsa_p256 },
@@ -107,6 +110,8 @@ pub const algorithms = [_]Algorithm{
 /// that type string into the blob, and its `sshd` refuses the suffixed name
 /// ("Bad key types") as a `HostKeyAlgorithms` value.
 pub const mldsa_cert_type = "ssh-mldsa44-ed25519-cert";
+/// The certificate form of `ssh-mldsa87-p384`, named the same way.
+pub const mldsa87_cert_type = "ssh-mldsa87-p384-cert";
 const rsa_cert_type = "ssh-rsa-cert-v01@openssh.com";
 
 /// The algorithm names of `algorithms`, for `transport.supported_host_key_algorithms`.
@@ -234,7 +239,7 @@ pub const Certificate = struct {
         // The certified key's own fields, then its plain blob reassembled.
         const key_start = c.i;
         const n_fields: usize = switch (kind) {
-            .ed25519, .mldsa44_ed25519 => 1,
+            .ed25519, .mldsa44_ed25519, .mldsa87_p384 => 1,
             .rsa, .ecdsa_p256, .ecdsa_p384, .ecdsa_p521 => 2,
         };
         for (0..n_fields) |_| _ = c.string() catch return error.InvalidCertificate;
@@ -708,6 +713,7 @@ test "hybrid certificate type string is OpenSSH 10.6's (no -v01 suffix)" {
     // Expected value from OpenSSH 10.6p2 `ssh -Q key` / the type string
     // `ssh-keygen -s` writes; the interop lane checks it against a live sshd.
     try std.testing.expectEqualStrings("ssh-mldsa44-ed25519-cert", mldsa_cert_type);
+    try std.testing.expectEqualStrings("ssh-mldsa87-p384-cert", mldsa87_cert_type);
 }
 
 test "every key type has a certificate type, and each table name round-trips" {
@@ -793,16 +799,17 @@ test "sign then parse: every field read back, the key reassembled, the CA signat
     } else |e| try tt.expectEqual(error.InvalidCertificate, e);
 }
 
-test "every key type certifies and verifies, under ed25519, ecdsa and rsa CAs" {
+test "every key type certifies and verifies, under ed25519, ecdsa and ssh-mldsa87-p384 CAs" {
     const gpa = tt.allocator;
     var subjects = [_]server.HostKey{
         edKey(3),
         .{ .ecdsa_p256 = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(4)) catch unreachable },
         .{ .ecdsa_p384 = std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(5)) catch unreachable },
         .{ .mldsa44_ed25519 = try mldsa_ed25519.KeyPair.fromSeed(&@as([64]u8, @splat(6))) },
+        .{ .mldsa87_p384 = try mldsa_p384.KeyPair.fromSeed(&@splat(6)) },
     };
     defer std.crypto.secureZero(u8, std.mem.asBytes(&subjects));
-    const cas = [_]server.HostKey{ edKey(7), .{ .ecdsa_p256 = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(8)) catch unreachable } };
+    const cas = [_]server.HostKey{ edKey(7), .{ .ecdsa_p256 = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(8)) catch unreachable }, .{ .mldsa87_p384 = try mldsa_p384.KeyPair.fromSeed(&@splat(11)) } };
     for (&cas) |*ca| for (&subjects) |*s| {
         const sb = try s.publicBlob(gpa);
         defer gpa.free(sb);

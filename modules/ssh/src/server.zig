@@ -53,6 +53,7 @@ const Sha512 = std.crypto.hash.sha2.Sha512;
 const X25519 = std.crypto.dh.X25519;
 const MLKem768 = @import("mlkem").MLKem768;
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 const certs = @import("certs.zig");
 
 // ── small wire/hash helpers (mirror transport.zig privates) ─────────────────
@@ -141,6 +142,15 @@ pub const HostKey = union(enum) {
     /// type stays under 130 KiB); on a smaller stack it overflows instead of
     /// failing with an error.
     mldsa44_ed25519: mldsa_ed25519.KeyPair,
+    /// `ssh-mldsa87-p384`, the ML-DSA-87 + ECDSA P-384 composite
+    /// (`mldsa_p384.zig`): the ML-DSA seed, the ECDSA scalar and the
+    /// 2693-byte public key.
+    ///
+    /// **Stack:** as `mldsa44_ed25519`, but deeper: signing and loading each
+    /// zero 768 KiB (`burn.sign_mldsa87_burn`, `burn.load_mldsa87_burn`), so
+    /// a thread, fiber or `std.Io` task needs at least 1 MiB of free stack
+    /// (2 MiB in Debug). Verifying one takes 370 KiB (1.5 MiB in Debug).
+    mldsa87_p384: mldsa_p384.KeyPair,
 
     pub const RsaHash = enum { sha2_256, sha2_512 };
 
@@ -167,6 +177,7 @@ pub const HostKey = union(enum) {
             .ecdsa_p384 => "ecdsa-sha2-nistp384",
             .ecdsa_p521 => "ecdsa-sha2-nistp521",
             .mldsa44_ed25519 => mldsa_ed25519.name,
+            .mldsa87_p384 => mldsa_p384.name,
         };
     }
 
@@ -174,7 +185,7 @@ pub const HostKey = union(enum) {
         /// The container parsed structurally but names a key type this
         /// module does not load (only `ssh-rsa`, `ssh-ed25519`,
         /// `ecdsa-sha2-nistp256`/`-nistp384`/`-nistp521` and
-        /// `ssh-mldsa44-ed25519` — also covers an ecdsa container whose
+        /// `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` — also covers an ecdsa container whose
         /// curve is not the one its type names).
         UnsupportedKeyType,
     };
@@ -261,7 +272,11 @@ pub const HostKey = union(enum) {
             // Its own, deeper burn below this frame: the ML-DSA key
             // derivation runs far below the other parsers' depth, and every
             // other key type should not pay for zeroing it.
-            return burn.run(burn.load_mldsa_burn, FromOpenSSHError!void, parseMldsa44Ed25519Body, .{ &out.mldsa44_ed25519, bin, passphrase orelse "" });
+            return burn.run(burn.load_mldsa_burn, FromOpenSSHError!void, parseHybridBody, .{ mldsa_ed25519, &out.mldsa44_ed25519, bin, passphrase orelse "" });
+        }
+        if (std.mem.eql(u8, key_type, mldsa_p384.name)) {
+            out.* = .{ .mldsa87_p384 = undefined };
+            return burn.run(burn.load_mldsa87_burn, FromOpenSSHError!void, parseHybridBody, .{ mldsa_p384, &out.mldsa87_p384, bin, passphrase orelse "" });
         }
         return error.UnsupportedKeyType;
     }
@@ -279,8 +294,10 @@ pub const HostKey = union(enum) {
     ///     (RFC 5656 §3.1).
     ///   - mldsa44_ed25519: `string("ssh-mldsa44-ed25519") ||
     ///     string(mldsa_pk[1312] || ed25519_pk[32])` (1371 bytes).
+    ///   - mldsa87_p384: `string("ssh-mldsa87-p384") ||
+    ///     string(mldsa_pk[2592] || string(Q))` (2717 bytes).
     pub fn publicBlob(self: *const HostKey, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        var buf: [2048]u8 = undefined; // ssh-mldsa44-ed25519 K_S is 1371 bytes, rsa-8192 ~1049
+        var buf: [3072]u8 = undefined; // ssh-mldsa87-p384 K_S is 2717 bytes, rsa-8192 ~1049
         var w: std.Io.Writer = .fixed(&buf);
         switch (self.*) {
             .ed25519 => |*kp| {
@@ -318,6 +335,10 @@ pub const HostKey = union(enum) {
                 messages.writeString(&w, mldsa_ed25519.name) catch unreachable;
                 messages.writeString(&w, &kp.public_key) catch unreachable;
             },
+            .mldsa87_p384 => |*kp| {
+                messages.writeString(&w, mldsa_p384.name) catch unreachable;
+                messages.writeString(&w, &kp.public_key) catch unreachable;
+            },
         }
         return gpa.dupe(u8, w.buffered());
     }
@@ -350,17 +371,18 @@ pub const HostKey = union(enum) {
     pub fn signWithHash(self: *const HostKey, gpa: std.mem.Allocator, data: []const u8, rsa_hash: ?RsaHash) std.mem.Allocator.Error![]u8 {
         var buf: [sig_blob_buf_len]u8 = undefined;
         // std's ML-DSA keeps its expanded key, matrix and masking vectors on
-        // the stack: that one key type gets the deeper burn, so an ed25519 or
+        // the stack: the hybrid key types get deeper burns, so an ed25519 or
         // ecdsa signature does not pay for zeroing it.
         const blob = switch (self.*) {
             .mldsa44_ed25519 => burn.run(burn.sign_mldsa_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
+            .mldsa87_p384 => burn.run(burn.sign_mldsa87_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
             else => burn.run(burn.sign_burn, []const u8, signBody, .{ self, data, rsa_hash, &buf }),
         };
         return gpa.dupe(u8, blob);
     }
 
     pub const CheckError = error{
-        /// The private half does not give the stored public half (ed25519, ecdsa, the hybrid key), or its
+        /// The private half does not give the stored public half (ed25519, ecdsa, the hybrid keys), or its
         /// signature does not verify under it (rsa).
         InvalidPrivateKey,
         /// rsa only: no randomness to blind the trial signature.
@@ -374,12 +396,13 @@ pub const HostKey = union(enum) {
     ///
     /// A key that `fromOpenSSH` loaded passes; this is for one assembled by hand or read from somewhere else.
     ///
-    /// **Stack:** as loading the same key type (`HostKey.mldsa44_ed25519`: 512 KiB free).
+    /// **Stack:** as loading the same key type (see `HostKey.mldsa44_ed25519` and `mldsa87_p384`).
     // burn-arms-ok: `setFromSeed` in the hybrid arm burns its own frames, and `derived` is wiped.
     pub fn check(self: *const HostKey) CheckError!void {
         return switch (self.*) {
             // Burns its own frames, deeper than the others need (`setFromSeed`).
-            .mldsa44_ed25519 => |*kp| checkHybrid(kp),
+            .mldsa44_ed25519 => |*kp| checkHybrid(mldsa_ed25519, kp),
+            .mldsa87_p384 => |*kp| checkHybrid(mldsa_p384, kp),
             else => burn.run(burn.load_burn, CheckError!void, checkBody, .{self}),
         };
     }
@@ -410,7 +433,7 @@ pub const HostKey = union(enum) {
                 if (!std.mem.eql(u8, &derived.public_key.toUncompressedSec1(), &kp.public_key.toUncompressedSec1()))
                     return error.InvalidPrivateKey;
             },
-            .mldsa44_ed25519 => unreachable, // `check`
+            .mldsa44_ed25519, .mldsa87_p384 => unreachable, // `check`
         }
     }
 
@@ -422,16 +445,17 @@ pub const HostKey = union(enum) {
             return error.InvalidPrivateKey;
     }
 
-    fn checkHybrid(kp: *const mldsa_ed25519.KeyPair) CheckError!void {
-        var derived: mldsa_ed25519.KeyPair = undefined;
+    fn checkHybrid(comptime M: type, kp: *const M.KeyPair) CheckError!void {
+        var derived: M.KeyPair = undefined;
         defer derived.zeroize();
         derived.setFromSeed(&kp.seed) catch return error.InvalidPrivateKey;
         if (!std.mem.eql(u8, &derived.public_key, &kp.public_key)) return error.InvalidPrivateKey;
     }
 
-    /// The longest signature blob: `ssh-mldsa44-ed25519`'s
-    /// `string name || string(2484 bytes)` is 2511; rsa-8192's ~1044.
-    const sig_blob_buf_len = 2560;
+    /// The longest signature blob: `ssh-mldsa87-p384`'s
+    /// `string name || string(at most 4733 bytes)`; `ssh-mldsa44-ed25519`'s
+    /// is 2511, rsa-8192's ~1044.
+    const sig_blob_buf_len = 4 + mldsa_p384.name.len + 4 + mldsa_p384.max_signature_length;
 
     fn signBody(self: *const HostKey, data: []const u8, rsa_hash: ?RsaHash, buf: *[sig_blob_buf_len]u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
@@ -459,6 +483,7 @@ pub const HostKey = union(enum) {
                 writeEcdsaSig("ecdsa-sha2-nistp521", &sig.r, &sig.s, &w);
             },
             .mldsa44_ed25519 => |*kp| signHybrid(kp, data, &w),
+            .mldsa87_p384 => |*kp| signHybrid87(kp, data, &w),
         }
         return w.buffered();
     }
@@ -474,6 +499,16 @@ noinline fn signHybrid(kp: *const mldsa_ed25519.KeyPair, data: []const u8, w: *s
         @panic("ssh-mldsa44-ed25519 host-key signing failed on a validated key");
     messages.writeString(w, mldsa_ed25519.name) catch unreachable;
     messages.writeString(w, &sig) catch unreachable;
+}
+
+/// `string "ssh-mldsa87-p384" || string(mldsa_sig || mpint r || mpint s)`.
+/// `noinline` for `signHybrid`'s reason.
+noinline fn signHybrid87(kp: *const mldsa_p384.KeyPair, data: []const u8, w: *std.Io.Writer) void {
+    var buf: [mldsa_p384.max_signature_length]u8 = undefined;
+    const sig = kp.sign(data, &buf) catch
+        @panic("ssh-mldsa87-p384 host-key signing failed on a validated key");
+    messages.writeString(w, mldsa_p384.name) catch unreachable;
+    messages.writeString(w, sig) catch unreachable;
 }
 
 /// Signs through the sibling curve module `S` with the scalar of a std pair.
@@ -827,13 +862,24 @@ fn parseEcdsaBody(
 ///
 /// The key pair is written to `out`; on error `out` is zeroed.
 pub fn parseMldsa44Ed25519OpenSSH(out: *mldsa_ed25519.KeyPair, bin: []const u8, passphrase: []const u8) HostKey.FromOpenSSHError!void {
-    burn.run(burn.load_mldsa_burn, HostKey.FromOpenSSHError!void, parseMldsa44Ed25519Body, .{ out, bin, passphrase }) catch |e| {
+    burn.run(burn.load_mldsa_burn, HostKey.FromOpenSSHError!void, parseHybridBody, .{ mldsa_ed25519, out, bin, passphrase }) catch |e| {
         std.crypto.secureZero(u8, std.mem.asBytes(out));
         return e;
     };
 }
 
-fn parseMldsa44Ed25519Body(out: *mldsa_ed25519.KeyPair, bin: []const u8, passphrase: []const u8) HostKey.FromOpenSSHError!void {
+/// `parseMldsa44Ed25519OpenSSH` for `ssh-mldsa87-p384` (OpenSSH
+/// `ssh_mldsa87_p384_serialize_private`): the public key string is 2693
+/// bytes, the private one `mldsa_seed[32] || mpint d`. For the stack it needs
+/// see `HostKey.mldsa87_p384`.
+pub fn parseMldsa87P384OpenSSH(out: *mldsa_p384.KeyPair, bin: []const u8, passphrase: []const u8) HostKey.FromOpenSSHError!void {
+    burn.run(burn.load_mldsa87_burn, HostKey.FromOpenSSHError!void, parseHybridBody, .{ mldsa_p384, out, bin, passphrase }) catch |e| {
+        std.crypto.secureZero(u8, std.mem.asBytes(out));
+        return e;
+    };
+}
+
+fn parseHybridBody(comptime M: type, out: *M.KeyPair, bin: []const u8, passphrase: []const u8) HostKey.FromOpenSSHError!void {
     const hdr = try parseContainerHeader(bin);
     var dec_buf: [16 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &dec_buf);
@@ -847,11 +893,13 @@ fn parseMldsa44Ed25519Body(out: *mldsa_ed25519.KeyPair, bin: []const u8, passphr
     if (check1 != check2) return if (sec.encrypted) error.IncorrectPassphrase else error.InvalidOpenSSH;
 
     const keytype = cur.string() catch return error.InvalidOpenSSH;
-    if (!std.mem.eql(u8, keytype, mldsa_ed25519.name)) return error.UnsupportedKeyType;
+    if (!std.mem.eql(u8, keytype, M.name)) return error.UnsupportedKeyType;
     const pub_bytes = cur.string() catch return error.InvalidOpenSSH;
-    const seed_bytes = cur.string() catch return error.InvalidOpenSSH;
+    const private = cur.string() catch return error.InvalidOpenSSH;
     _ = cur.string() catch return error.InvalidOpenSSH; // comment
-    if (pub_bytes.len != mldsa_ed25519.public_length or seed_bytes.len != mldsa_ed25519.seed_length)
+    var seed: [M.seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    if (pub_bytes.len != M.public_length or !M.privateFromWire(&seed, private))
         return error.InvalidPrivateKey;
     const pad = cur.b[cur.i..];
     if (pad.len >= sec.block_len) return error.InvalidOpenSSH;
@@ -860,11 +908,11 @@ fn parseMldsa44Ed25519Body(out: *mldsa_ed25519.KeyPair, bin: []const u8, passphr
     }
 
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
-    out.setFromSeed(seed_bytes[0..mldsa_ed25519.seed_length]) catch return error.InvalidPrivateKey;
+    out.setFromSeed(&seed) catch return error.InvalidPrivateKey;
     if (!std.mem.eql(u8, &out.public_key, pub_bytes)) return error.InvalidPrivateKey;
-    var pb_buf: [2048]u8 = undefined;
+    var pb_buf: [3072]u8 = undefined;
     var pb_w: std.Io.Writer = .fixed(&pb_buf);
-    messages.writeString(&pb_w, mldsa_ed25519.name) catch unreachable;
+    messages.writeString(&pb_w, M.name) catch unreachable;
     messages.writeString(&pb_w, &out.public_key) catch unreachable;
     if (!std.mem.eql(u8, pb_w.buffered(), hdr.public_blob)) return error.InvalidPrivateKey;
 }
@@ -1004,8 +1052,9 @@ pub const ServerConfig = struct {
     /// configuration with `error.UnsupportedAlgorithm`; like `host_keys`
     /// they must outlive the transport. A certificate is sent as `K_S`, so a
     /// KEX reply carrying it must fit one packet frame
-    /// (`transport.max_write_payload`): a hybrid key certified by a hybrid CA
-    /// does not fit under `mlkem768x25519-sha256`.
+    /// (`transport.max_large_payload`): of any key type it does, up to about
+    /// 13 KiB (`certs` takes 16 KiB). One longer than that, by hundreds of
+    /// principals, ends each handshake in `error.PacketTooLarge`.
     host_certificates: []const HostCertificate = &.{},
     /// Our identification `softwareversion` (RFC 4253 §4.2) — same field
     /// name/shape as `transport.IdentificationString.softwareversion`.
@@ -1909,7 +1958,7 @@ fn checkHostKeyHalves(key: *const HostKey) transport.TransportError!void {
             r.public_key.e.toBytes(&b, .big) catch return error.UnsupportedAlgorithm;
             if (!std.mem.eql(u8, &a, &b)) return error.UnsupportedAlgorithm;
         },
-        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521, .mldsa44_ed25519 => {},
+        .ecdsa_p256, .ecdsa_p384, .ecdsa_p521, .mldsa44_ed25519, .mldsa87_p384 => {},
     }
 }
 
@@ -2193,6 +2242,7 @@ test "HostKey.check: every key type passes as loaded and fails with another key'
         fixture_ecdsa_p384_key,
         fixture_ecdsa_p521_key,
         vectors.mldsa44_ed25519_key,
+        vectors.mldsa87_p384_key,
     };
     for (texts) |text| {
         var key: HostKey = undefined;
@@ -2223,6 +2273,7 @@ test "HostKey.check: every key type passes as loaded and fails with another key'
                 kp.public_key = (try EcdsaP521.KeyPair.fromSecretKey(try EcdsaP521.SecretKey.fromBytes(scalar))).public_key;
             },
             .mldsa44_ed25519 => |*kp| kp.public_key[0] ^= 1,
+            .mldsa87_p384 => |*kp| kp.public_key[0] ^= 1,
         }
         try t.expectError(error.InvalidPrivateKey, bad.check());
     }
@@ -2548,12 +2599,52 @@ test "HostKey.fromOpenSSH: ssh-mldsa44-ed25519 (OpenSSH 10.6p2 ssh-keygen) loads
     try t.expectError(error.IncorrectPassphrase, HostKey.fromOpenSSH(&bad, vectors.mldsa44_ed25519_enc_key, null));
 }
 
+test "HostKey.fromOpenSSH: ssh-mldsa87-p384 (OpenSSH ssh-keygen) loads; K_S is the .pub blob; signatures verify" {
+    const t = std.testing;
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, vectors.mldsa87_p384_key, null);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hk));
+    try t.expectEqualStrings("ssh-mldsa87-p384", hk.algorithmName());
+    try hk.check();
+    const blob = try hk.publicBlob(t.allocator);
+    defer t.allocator.free(blob);
+    var line_buf: [2717]u8 = undefined;
+    const line = try @import("keys.zig").parseAuthorizedKeyLine(vectors.mldsa87_p384_pub_line, &line_buf);
+    try t.expectEqualSlices(u8, line.key.blob, blob);
+
+    const h = @as([32]u8, @splat(0x5D));
+    const sig_blob = try hk.sign(t.allocator, &h);
+    defer t.allocator.free(sig_blob);
+    try transport.verifySignature("ssh-mldsa87-p384", blob, sig_blob, &h);
+    var h2 = h;
+    h2[31] ^= 0x80;
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature("ssh-mldsa87-p384", blob, sig_blob, &h2));
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature("ssh-mldsa44-ed25519", blob, sig_blob, &h));
+    // The key string one byte short and one byte long.
+    for ([_]usize{ mldsa_p384.public_length - 1, mldsa_p384.public_length + 1 }) |n| {
+        var pk: [mldsa_p384.public_length + 1]u8 = @splat(0);
+        pk[0..mldsa_p384.public_length].* = hk.mldsa87_p384.public_key;
+        var buf: [3072]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try messages.writeString(&w, mldsa_p384.name);
+        try messages.writeString(&w, pk[0..n]);
+        try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature(mldsa_p384.name, w.buffered(), sig_blob, &h));
+    }
+
+    var enc: HostKey = undefined;
+    try HostKey.fromOpenSSH(&enc, vectors.mldsa87_p384_enc_key, vectors.mldsa44_ed25519_enc_passphrase);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&enc));
+    try t.expectEqualSlices(u8, &hk.mldsa87_p384.seed, &enc.mldsa87_p384.seed);
+    var bad: HostKey = undefined;
+    try t.expectError(error.IncorrectPassphrase, HostKey.fromOpenSSH(&bad, vectors.mldsa87_p384_enc_key, "not the passphrase"));
+}
+
 test "parseMldsa44Ed25519Body: a seed that does not derive the public key, and wrong field lengths, are refused; out is zeroed" {
     const t = std.testing;
     var bin_buf: [8192]u8 = undefined;
     const bin = try pemDecodeOpensshBlock(vectors.mldsa44_ed25519_key, &bin_buf);
     var kp: mldsa_ed25519.KeyPair = undefined;
-    try parseMldsa44Ed25519Body(&kp, bin, "");
+    try parseHybridBody(mldsa_ed25519, &kp, bin, "");
     const seed = kp.seed;
 
     // Locate the seed string in the plain section: it follows the second
@@ -2632,10 +2723,11 @@ test "transport.verifySignature: ssh-mldsa44-ed25519 refuses a key or signature 
 
 const MldsaContainerCase = struct {
     check2: u32 = 0x1122_3344,
-    keytype: []const u8 = mldsa_ed25519.name,
+    /// `M.name` unless set.
+    keytype: ?[]const u8 = null,
     /// The section's copy of the public key: as is, one byte flipped, or one byte too long.
     section_pub: enum { same, flipped, extra } = .same,
-    seed_len65: bool = false,
+    private_long: bool = false,
     comment_len: usize = 5,
     pad: []const u8 = "",
     container_pub_flipped: bool = false,
@@ -2643,30 +2735,31 @@ const MldsaContainerCase = struct {
 };
 
 /// A plain (`none`/`none`) openssh-key-v1 container for `kp`, laid out as
-/// `ssh_mldsa44_ed25519_serialize_private` does, with one deviation per `c`.
-fn mldsaContainer(buf: []u8, kp: *const mldsa_ed25519.KeyPair, c: MldsaContainerCase) []const u8 {
+/// `ssh_mldsa44_ed25519_serialize_private` (or `ssh_mldsa87_p384_…`) does, with one deviation per `c`.
+fn mldsaContainer(comptime M: type, buf: []u8, kp: *const M.KeyPair, c: MldsaContainerCase) []const u8 {
     var sec_buf: [4096]u8 = undefined;
     var sw: std.Io.Writer = .fixed(&sec_buf);
     if (!c.empty_section) {
         sw.writeInt(u32, 0x1122_3344, .big) catch unreachable;
         sw.writeInt(u32, c.check2, .big) catch unreachable;
-        messages.writeString(&sw, c.keytype) catch unreachable;
-        var pub_arr: [mldsa_ed25519.public_length + 1]u8 = @splat(0);
-        @memcpy(pub_arr[0..mldsa_ed25519.public_length], &kp.public_key);
-        if (c.section_pub == .flipped) pub_arr[mldsa_ed25519.public_length - 1] ^= 1;
-        messages.writeString(&sw, pub_arr[0 .. mldsa_ed25519.public_length + @intFromBool(c.section_pub == .extra)]) catch unreachable;
-        var seed_arr: [mldsa_ed25519.seed_length + 1]u8 = @splat(0);
-        @memcpy(seed_arr[0..mldsa_ed25519.seed_length], &kp.seed);
-        messages.writeString(&sw, seed_arr[0 .. mldsa_ed25519.seed_length + @intFromBool(c.seed_len65)]) catch unreachable;
+        messages.writeString(&sw, c.keytype orelse M.name) catch unreachable;
+        var pub_arr: [M.public_length + 1]u8 = @splat(0);
+        @memcpy(pub_arr[0..M.public_length], &kp.public_key);
+        if (c.section_pub == .flipped) pub_arr[M.public_length - 1] ^= 1;
+        messages.writeString(&sw, pub_arr[0 .. M.public_length + @intFromBool(c.section_pub == .extra)]) catch unreachable;
+        var priv_arr: [128]u8 = @splat(0);
+        var pw: std.Io.Writer = .fixed(&priv_arr);
+        M.writePrivate(&pw, &kp.seed) catch unreachable;
+        messages.writeString(&sw, priv_arr[4 .. pw.end + @intFromBool(c.private_long)]) catch unreachable;
         messages.writeString(&sw, "comment-text"[0..c.comment_len]) catch unreachable;
         sw.writeAll(c.pad) catch unreachable;
     }
 
-    var blob_buf: [2048]u8 = undefined;
+    var blob_buf: [3072]u8 = undefined;
     var bw: std.Io.Writer = .fixed(&blob_buf);
-    messages.writeString(&bw, mldsa_ed25519.name) catch unreachable;
+    messages.writeString(&bw, M.name) catch unreachable;
     var cpub = kp.public_key;
-    if (c.container_pub_flipped) cpub[mldsa_ed25519.public_length - 1] ^= 1;
+    if (c.container_pub_flipped) cpub[M.public_length - 1] ^= 1;
     messages.writeString(&bw, &cpub) catch unreachable;
 
     var w: std.Io.Writer = .fixed(buf);
@@ -2680,18 +2773,23 @@ fn mldsaContainer(buf: []u8, kp: *const mldsa_ed25519.KeyPair, c: MldsaContainer
     return w.buffered();
 }
 
-test "parseMldsa44Ed25519OpenSSH: every container guard refuses its own deviation, and out is zeroed on each" {
+test "the hybrid key parsers: every container guard refuses its own deviation, and out is zeroed on each" {
+    try containerGuards(mldsa_ed25519, parseMldsa44Ed25519OpenSSH);
+    try containerGuards(mldsa_p384, parseMldsa87P384OpenSSH);
+}
+
+fn containerGuards(comptime M: type, comptime parse: anytype) !void {
     const t = std.testing;
-    const kp = try mldsa_ed25519.KeyPair.fromSeed(&@as([64]u8, @splat(0x5A)));
+    const kp = try M.KeyPair.fromSeed(&@splat(0x5A));
     var buf: [8192]u8 = undefined;
 
     // Positive controls: no padding, and the 1..7 padding OpenSSH writes.
     {
-        var out: mldsa_ed25519.KeyPair = undefined;
-        try parseMldsa44Ed25519OpenSSH(&out, mldsaContainer(&buf, &kp, .{}), "");
+        var out: M.KeyPair = undefined;
+        try parse(&out, mldsaContainer(M, &buf, &kp, .{}), "");
         try t.expectEqualSlices(u8, &kp.seed, &out.seed);
         try t.expectEqualSlices(u8, &kp.public_key, &out.public_key);
-        try parseMldsa44Ed25519OpenSSH(&out, mldsaContainer(&buf, &kp, .{ .comment_len = 6, .pad = &.{ 1, 2, 3, 4, 5, 6, 7 } }), "");
+        try parse(&out, mldsaContainer(M, &buf, &kp, .{ .comment_len = 6, .pad = &.{ 1, 2, 3, 4, 5, 6, 7 } }), "");
         try t.expectEqualSlices(u8, &kp.seed, &out.seed);
     }
 
@@ -2700,17 +2798,17 @@ test "parseMldsa44Ed25519OpenSSH: every container guard refuses its own deviatio
         .{ .c = .{ .empty_section = true }, .want = error.InvalidOpenSSH }, // shorter than the two check ints
         .{ .c = .{ .check2 = 0x1122_3345 }, .want = error.InvalidOpenSSH }, // check ints differ
         .{ .c = .{ .keytype = "ssh-mldsa44-ed25518" }, .want = error.UnsupportedKeyType },
-        .{ .c = .{ .section_pub = .extra }, .want = error.InvalidPrivateKey }, // 1345-byte public key
-        .{ .c = .{ .seed_len65 = true }, .want = error.InvalidPrivateKey }, // 65-byte seed
+        .{ .c = .{ .section_pub = .extra }, .want = error.InvalidPrivateKey }, // one byte too many
+        .{ .c = .{ .private_long = true }, .want = error.InvalidPrivateKey }, // one byte after the private field
         .{ .c = .{ .comment_len = 6, .pad = &.{ 1, 2, 3, 4, 5, 6, 8 } }, .want = error.InvalidOpenSSH }, // padding byte wrong
         .{ .c = .{ .pad = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } }, .want = error.InvalidOpenSSH }, // a whole block of padding
         .{ .c = .{ .section_pub = .flipped }, .want = error.InvalidPrivateKey }, // section's key is not the seeds' key
         .{ .c = .{ .container_pub_flipped = true }, .want = error.InvalidPrivateKey }, // container's key is not the seeds' key
     };
     for (cases, 0..) |case, i| {
-        const bin = mldsaContainer(&buf, &kp, case.c);
-        var out: mldsa_ed25519.KeyPair = .{ .seed = @splat(0xEE), .public_key = @splat(0xEE) };
-        t.expectError(case.want, parseMldsa44Ed25519OpenSSH(&out, bin, "")) catch |e| {
+        const bin = mldsaContainer(M, &buf, &kp, case.c);
+        var out: M.KeyPair = .{ .seed = @splat(0xEE), .public_key = @splat(0xEE) };
+        t.expectError(case.want, parse(&out, bin, "")) catch |e| {
             std.debug.print("container case {d}\n", .{i});
             return e;
         };
@@ -2719,23 +2817,28 @@ test "parseMldsa44Ed25519OpenSSH: every container guard refuses its own deviatio
 
     // The body itself wipes `out` once the seeds were expanded and a later
     // comparison fails (its callers wipe too; this is the body's own guarantee).
-    var out: mldsa_ed25519.KeyPair = undefined;
-    try t.expectError(error.InvalidPrivateKey, parseMldsa44Ed25519Body(&out, mldsaContainer(&buf, &kp, .{ .container_pub_flipped = true }), ""));
+    var out: M.KeyPair = undefined;
+    try t.expectError(error.InvalidPrivateKey, parseHybridBody(M, &out, mldsaContainer(M, &buf, &kp, .{ .container_pub_flipped = true }), ""));
     try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
 }
 
-test "ssh-mldsa44-ed25519 host key through every KEX method: the reply buffers hold K_S and the 2.5 KiB signature" {
+test "a hybrid host key through every KEX method: the reply buffers hold K_S and the 2.5 and 4.7 KiB signatures" {
+    for ([_]HostKey{
+        .{ .mldsa44_ed25519 = try .fromSeed(&@splat(0x42)) },
+        .{ .mldsa87_p384 = try .fromSeed(&@splat(0x42)) },
+    }) |hk| try everyKex(&hk);
+}
+
+fn everyKex(hk: *const HostKey) !void {
     const t = std.testing;
-    var hk: HostKey = .{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x42))) };
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&hk));
     for (transport.kex_algorithms ++ transport.optional_kex_algorithms) |name| {
         const only = [_][]const u8{name};
-        const neg = selfConsistencyWith(&hk, .{ .kex = &only }, .{ .kex = &only }) catch |e| {
+        const neg = selfConsistencyWith(hk, .{ .kex = &only }, .{ .kex = &only }) catch |e| {
             std.debug.print("kex {s}: {t}\n", .{ name, e });
             return e;
         };
         try t.expectEqualStrings(name, neg.kex);
-        try t.expectEqualStrings(mldsa_ed25519.name, neg.host_key);
+        try t.expectEqualStrings(hk.algorithmName(), neg.host_key);
     }
 }
 
