@@ -381,29 +381,51 @@ fn serverOptions2() root.Options {
     return o;
 }
 
-test "calls on a worker that is no more" {
-    var peers: [2]Peer = undefined;
-    for (&peers) |*p| try p.init();
-    var server: Group = undefined;
-    try app.make(&server, testing.allocator, peers[0..1], serverOptions2());
-    defer server.deinit();
-    var client: Group = undefined;
-    try clientOf(&client, &peers[1]);
-    defer client.deinit();
-    try server.start();
-    try client.start();
-    var jobs = [_]Job{.{ .remote = server.address(), .octets = 100 }};
-    try transfer(&server, &client, &jobs);
-    server.stop(.{});
-    try server.wait();
-    // The endpoint is gone; its counts are not.
-    try testing.expectEqual(@as(u64, 1), server.workers[0].endpointStats().accepted);
-    // Nothing to connect with any more.
-    client.stop(.{});
-    try client.wait();
-    client.shared.stop_at.store(std.math.maxInt(u64), .release);
-    try testing.expectError(error.Closing, client.workers[0].connect(.{ .remote = server.address(), .tls = &app.client_tls }, null));
-    // A `Link` that was never given.
+/// A server and a client that have carried one transfer and stopped.
+const Spent = struct {
+    peers: [2]Peer = undefined,
+    server: Group = undefined,
+    client: Group = undefined,
+
+    fn init(x: *Spent) !void {
+        for (&x.peers) |*p| try p.init();
+        try app.make(&x.server, testing.allocator, x.peers[0..1], serverOptions2());
+        errdefer x.server.deinit();
+        try clientOf(&x.client, &x.peers[1]);
+        errdefer x.client.deinit();
+        try x.server.start();
+        try x.client.start();
+        var jobs = [_]Job{.{ .remote = x.server.address(), .octets = 100 }};
+        try transfer(&x.server, &x.client, &jobs);
+        x.client.stop(.{});
+        try x.client.wait();
+        x.server.stop(.{});
+        try x.server.wait();
+    }
+
+    fn deinit(x: *Spent) void {
+        x.client.deinit();
+        x.server.deinit();
+    }
+};
+
+test "after a worker has left, its endpoint's counts are those of the end" {
+    var x: Spent = .{};
+    try x.init();
+    defer x.deinit();
+    try testing.expectEqual(@as(u64, 1), x.server.workers[0].endpointStats().accepted);
+}
+
+test "after a worker has left, connect says Closing, also if nobody had said stop" {
+    var x: Spent = .{};
+    try x.init();
+    defer x.deinit();
+    // As after `end` of a worker alone: nothing but the phase speaks.
+    x.client.shared.stop_at.store(std.math.maxInt(u64), .release);
+    try testing.expectError(error.Closing, x.client.workers[0].connect(.{ .remote = x.server.address(), .tls = &app.client_tls }, null));
+}
+
+test "waking through no Link does nothing" {
     root.Link.wakeOpaque(null);
 }
 
