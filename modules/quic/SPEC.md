@@ -41,7 +41,7 @@ the project's public reputation, not read or measured.
 | loss recovery, NewReno / CUBIC with HyStart++, pacing, ECN, path MTU search (`congestion.zig:48`, `recovery.zig:188`) | done |
 | key update, keep-alive, idle and handshake timeouts, greasing (`connection.zig:87`, `:102`, `:1049`) | done |
 | server follows a client's new address, probes and validates it (`connection.zig:271`) | done |
-| DATAGRAM (RFC 9221) — off by default in ngtcp2, quiche, quic-go; on in quinn *(verified)* | done, off by default (`datagram.zig`; section "DATAGRAM") |
+| DATAGRAM (RFC 9221) — off by default in ngtcp2, quiche, quic-go; on in quinn *(verified)* | done, off by default (`datagram.zig`; section "Datagrams") |
 | qlog — off unless a sink is given: ngtcp2 `qlog_write`, quinn `qlog_sink`, quiche feature, quic-go `Tracer`; curl reads `QLOGDIR` *(verified)* | done, off unless a sink is given (`qlog.zig`); not recorded: Retry, Version Negotiation, dropped packets, key updates, path events |
 | the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath`; a client here keeps one path (`connection.zig:554` forbids the peer's move) | missing, **a user would notice** (M, client) |
 | statistics of a live connection (smoothed RTT, congestion window): ngtcp2 `get_conn_info`, quinn `rtt`/`stats`, quic-go `ConnectionStats`. `Stats` (`connection.zig:245`) has counters only, `inspect` (`:1155`) is for tests | missing, **a user would notice** (S, both) |
