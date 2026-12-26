@@ -21,6 +21,8 @@ the caller's, or that of a driver.
 | `quic.transport_params` | the TLS extension of §18, with `version_information` and `grease_quic_bit` |
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
 | `quic.streams` | the streams of one connection: states, reassembly, send buffer, flow control, limits, priorities (RFC 9218), events |
+| `quic.Connection.sendDatagram`, `peekDatagram` | unreliable datagrams (RFC 9221), off by default |
+| `quic.qlog` | what a connection does, as events for a sink or a qlog file |
 | `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `quic.recovery` | loss detection, probe timeouts, congestion control, pacing and ECN validation of a connection (RFC 9002), without I/O or a clock |
 | `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++ |
@@ -117,6 +119,40 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
   `early_data_rejected` every stream is gone and the request has to be sent again.
 - Bounds on what a peer can cost, the closing rules and the memory of a connection: [`SPEC.md`](SPEC.md)
   § Connection. The third part of `example/main.zig` is a whole program with both sides.
+
+## Datagrams
+
+```zig
+var config: quic.connection.Config = .{};
+config.datagrams.max_frame_size = 65535; // we take them; 0, the default: none
+
+// After `Notice.connected`:
+if (c.maxDatagramPayload()) |max| { // null: the peer takes none
+    c.sendDatagram(payload[0..@min(payload.len, max)]) catch |err| switch (err) {
+        error.QueueFull => {}, // drop it, or wait for `Notice.datagram_room`
+        error.Closed, error.Unsupported, error.TooLarge, error.OutOfMemory => return err,
+    };
+}
+// After `receive`:
+while (c.peekDatagram()) |d| : (c.consumeDatagram()) handle(d);
+```
+
+A datagram is sent once: not repeated when it is lost, delivered in any order or not at all, and held back like stream
+data by the congestion window, the pacer and the amplification limit. Both queues hold 64 KiB and 64 datagrams
+(`Config.datagrams`); a full send queue refuses, a full receive queue drops its oldest. During 0-RTT what was sent may be
+replayed. Behind an `Endpoint`, `wake` the connection after sending, as after a write.
+
+## qlog
+
+```zig
+var writer: quic.qlog.Writer = .init(&file_writer.interface); // one per connection; flush it yourself
+var config: quic.connection.Config = .{ .qlog = writer.sink() };
+```
+
+The file is `qlog_version` 0.3 as JSON text sequences, which [qvis](https://qvis.quictools.info) reads. A sink of your own gets
+`quic.qlog.Event`s with `Origin.odcid`, which tells the connections of a shared configuration apart (an `Endpoint` has one for all).
+No event holds a key, a token, a reset token or an octet of a stream, CRYPTO or datagram. Frames are told up to 32 a packet.
+The sink is called from inside the connection and must not call it back. Off (null) costs a branch.
 
 ## Errors, and what closes a connection
 

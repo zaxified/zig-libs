@@ -47,6 +47,7 @@ const Id = struct {
     const initial_source_connection_id = 0x0f;
     const retry_source_connection_id = 0x10;
     const version_information = 0x11;
+    const max_datagram_frame_size = 0x20;
     const grease_quic_bit = 0x2ab2;
 };
 
@@ -104,6 +105,8 @@ pub const Parameters = struct {
     retry_source_connection_id: ?Cid = null,
     version_information: ?VersionInformation = null,
     grease_quic_bit: bool = false,
+    /// RFC 9221 §3: the largest DATAGRAM frame taken, type and length included; 0: none at all.
+    max_datagram_frame_size: u62 = 0,
 };
 
 pub const Error = error{
@@ -141,6 +144,7 @@ pub fn parse(bytes: []const u8, sender: Side) Error!Parameters {
         const slot: ?u5 = switch (id) {
             0x00...0x11 => @intCast(id),
             Id.grease_quic_bit => 0x12,
+            Id.max_datagram_frame_size => 0x13,
             else => null,
         };
         if (slot) |s| {
@@ -193,6 +197,7 @@ pub fn parse(bytes: []const u8, sender: Side) Error!Parameters {
                 const chosen = std.mem.readInt(u32, try v.array(4), .big);
                 p.version_information = .{ .chosen = chosen, .available = v.rest() };
             },
+            Id.max_datagram_frame_size => p.max_datagram_frame_size = try integer(value),
             Id.grease_quic_bit => {
                 if (value.len != 0) return error.BadValue;
                 p.grease_quic_bit = true;
@@ -331,6 +336,7 @@ fn encode(out: *Out, p: *const Parameters, grease: ?Grease) Out.Error!void {
         try out.bytes(&chosen);
         try out.bytes(v.available);
     }
+    try number(out, Id.max_datagram_frame_size, p.max_datagram_frame_size, 0);
     if (p.grease_quic_bit) try blob(out, Id.grease_quic_bit, &.{});
     if (grease) |g| try blob(out, g.id(), g.value);
 }

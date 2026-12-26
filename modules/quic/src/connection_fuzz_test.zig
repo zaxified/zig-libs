@@ -73,6 +73,9 @@ const Label = enum {
     crypto_buffer_exceeded,
     key_update_error,
     tls_alert,
+    datagram_sent,
+    datagram_refused,
+    datagram_taken,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -382,6 +385,11 @@ const Run = struct {
     fn events(r: *Run, side: u1) !void {
         const c = r.end(side);
         const e = &r.ends[side];
+        while (c.peekDatagram()) |got| {
+            if (got.len > c.config.datagrams.max_frame_size) return error.DatagramTooLarge;
+            mark(.datagram_taken);
+            c.consumeDatagram();
+        }
         while (c.notice()) |n| switch (n) {
             .connected => |x| {
                 mark(.connected);
@@ -472,6 +480,12 @@ const Run = struct {
         const c = r.end(side);
         const e = &r.ends[side];
         if (e.closed) return;
+        if (src.index(5) == 0) {
+            var buf: [1500]u8 = @splat(@truncate(src.index(256)));
+            if (c.sendDatagram(buf[0..src.index(buf.len)])) {
+                mark(.datagram_sent);
+            } else |_| mark(.datagram_refused);
+        }
         if (e.n == 0 or src.index(6) == 0) {
             const id = c.openStream(if (src.index(3) == 0) .uni else .bidi) catch return;
             trace("{d} opens {d}", .{ side, @backingInt(id) });
@@ -528,7 +542,7 @@ const Run = struct {
         const id: StreamId = @fromBackingInt(small(src));
         const data = scratch[0..src.index(scratch.len)];
         src.bytes(data);
-        return switch (src.index(22)) {
+        return switch (src.index(23)) {
             0 => .ping,
             1, 2 => blk: {
                 const next = victim.recovery.spaces[2].next;
@@ -555,6 +569,7 @@ const Run = struct {
             18 => .{ .path_challenge = scratch[0..8].* },
             19 => .{ .path_response = scratch[0..8].* },
             20 => .handshake_done,
+            22 => .{ .datagram = .{ .data = data, .last = false } },
             else => if (src.index(4) != 0) .ping else if (src.value(bool))
                 .{ .connection_close = .{ .code = @fromBackingInt(small(src)), .reason = data } }
             else
@@ -608,6 +623,9 @@ const Run = struct {
             const c = e.c;
             const sums = c.inspect();
             if (sums.bytes_in_flight != sums.sent_sum) return error.InFlightDisagrees;
+            const d = &c.config.datagrams;
+            if (c.datagram_in.len() > d.recv.count or c.datagram_in.octets > d.recv.octets or
+                c.datagram_out.len() > d.send.count or c.datagram_out.octets > d.send.octets) return error.DatagramQueueOverBound;
             if (c.kept_count > connection.max_kept) return error.TooManyKept;
             if (c.nextTimeout() == null and !c.finished()) return error.NothingWaitedFor;
             if (r.count[side].live > max_live) return error.TooMuchMemory;
@@ -682,8 +700,18 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             .glitch_burst = if (src.index(4) == 0) 5 else 10_000,
             .algorithm = if (src.value(bool)) .cubic else .new_reno,
             .max_datagram = ([_]u16{ 1200, 1452, 1472, 1900 })[src.index(4)],
+            .datagrams = .{
+                .max_frame_size = ([_]u16{ 0, 100, 1300, 65535 })[src.index(4)],
+                .send = .{ .octets = ([_]u32{ 200, 65536 })[src.index(2)], .count = 8 },
+                .recv = .{ .octets = 65536, .count = ([_]u16{ 2, 64 })[src.index(2)] },
+            },
         },
     };
+    // qlog with a peer that says anything: the writer has to take it.
+    var scratch: [512]u8 = undefined;
+    var nowhere: std.Io.Writer.Discarding = .init(&scratch);
+    var writer: quic.qlog.Writer = .init(&nowhere.writer);
+    if (src.index(4) == 0) client.config.qlog = writer.sink();
     if (client.client_auth) mark(.client_auth);
     var server = client;
     server.retry_hello = src.index(8) == 0;

@@ -8,7 +8,8 @@
 //! (`writeStreamHeader`, `writeCryptoHeader`) and puts the data behind it itself; `maxStreamData`
 //! and `maxCryptoData` say how much of it fits.
 //!
-//! DATAGRAM (RFC 9221) is known only to be refused: this endpoint does not advertise it.
+//! DATAGRAM (RFC 9221) is read and written here; whether one may come is for the caller, who knows what
+//! was said in the transport parameters.
 
 const std = @import("std");
 const varint = @import("varint.zig");
@@ -47,6 +48,8 @@ pub const Kind = enum {
     /// CONNECTION_CLOSE of type 0x1d.
     application_close,
     handshake_done,
+    /// RFC 9221.
+    datagram,
 
     /// The lowest frame type of the kind, for the Frame Type field of CONNECTION_CLOSE (§19.19)
     /// when the frame was not received. A received one has its exact type in `Iterator.frameType`.
@@ -73,6 +76,7 @@ pub const Kind = enum {
             .connection_close => 0x1c,
             .application_close => 0x1d,
             .handshake_done => 0x1e,
+            .datagram => 0x30,
         };
     }
 };
@@ -165,6 +169,14 @@ pub const ConnectionClose = struct {
 
 pub const ApplicationClose = struct { code: u62, reason: []const u8 = &.{} };
 
+/// DATAGRAM (RFC 9221 §4).
+pub const Datagram = struct {
+    data: []const u8,
+    /// True when the frame has no Length field (type 0x30): the data runs to the end of the packet.
+    /// `parse` says which form it saw; a writer may set it only for the last frame of a packet.
+    last: bool = false,
+};
+
 pub const Frame = union(Kind) {
     /// Consecutive PADDING octets, as one value.
     padding: usize,
@@ -188,6 +200,7 @@ pub const Frame = union(Kind) {
     connection_close: ConnectionClose,
     application_close: ApplicationClose,
     handshake_done,
+    datagram: Datagram,
 
     /// Octets `write` takes for a frame it accepts.
     pub fn encodedLen(f: *const Frame) usize {
@@ -471,6 +484,11 @@ fn encode(f: *const Frame, out: *Out) WriteError!void {
             try out.bytes(c.reason);
         },
         .handshake_done => try out.byte(0x1e),
+        .datagram => |d| {
+            try out.byte(if (d.last) 0x30 else 0x31);
+            if (!d.last) try out.int(@intCast(d.data.len));
+            try out.bytes(d.data);
+        },
     }
 }
 
@@ -483,8 +501,6 @@ pub const Error = error{
     UnknownFrame,
     /// A frame type not in its shortest encoding: PROTOCOL_VIOLATION (§12.4 allows it).
     NonMinimalType,
-    /// A DATAGRAM frame, which was not negotiated: PROTOCOL_VIOLATION (RFC 9221 §3).
-    DatagramRefused,
     /// A field outside what §19 allows: FRAME_ENCODING_ERROR.
     FrameEncoding,
     /// A packet payload without any frame: PROTOCOL_VIOLATION (§12.4). Only `Iterator` and `parse`
@@ -496,7 +512,7 @@ pub const Error = error{
 pub fn code(err: Error) TransportError {
     return switch (err) {
         error.Truncated, error.UnknownFrame, error.FrameEncoding => .frame_encoding_error,
-        error.NonMinimalType, error.DatagramRefused, error.NoFrames => .protocol_violation,
+        error.NonMinimalType, error.NoFrames => .protocol_violation,
     };
 }
 
@@ -588,7 +604,8 @@ pub fn parse(buf: []const u8) Error!Parsed {
             break :blk .{ .application_close = .{ .code = c, .reason = reason } };
         },
         0x1e => .handshake_done,
-        0x30, 0x31 => return error.DatagramRefused,
+        0x30 => .{ .datagram = .{ .data = in.rest(), .last = true } },
+        0x31 => .{ .datagram = .{ .data = try in.bytes(try in.int()) } },
         else => return error.UnknownFrame,
     };
     return .{ .frame = f, .len = in.pos };
