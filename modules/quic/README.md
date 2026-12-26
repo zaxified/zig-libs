@@ -107,7 +107,7 @@ c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = d
 // then always the same four:
 while (c.transmit(now, &buf, 16)) |t| send(t.remote, buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
 const deadline = c.nextTimeout(); // call `handleTimeout` then
-while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token, path_changed, migrated
 while (c.event()) |e| ...         // streams, then `closed`, the last one
 ```
 
@@ -119,6 +119,20 @@ while (c.event()) |e| ...         // streams, then `closed`, the last one
   `early_data_rejected` every stream is gone and the request has to be sent again.
 - Bounds on what a peer can cost, the closing rules and the memory of a connection: [`SPEC.md`](SPEC.md)
   § Connection. The third part of `example/main.zig` is a whole program with both sides.
+
+## Migration
+
+A client whose network changed says so; the server follows, and if nobody answers there the client goes back:
+
+```zig
+c.migrate(new_local_address) catch |err| switch (err) {
+    error.HandshakeNotConfirmed, error.NoConnectionId => {}, // later
+    error.NotClient, error.Closed, error.Disabled, error.OutOfMemory => return err,
+};
+// `transmit` as always, from the new address. `Notice.migrated`: `proved`, or back at the one before.
+```
+
+With an `Endpoint`: `e.get(h).?.migrate(address)`, then `e.wake(h)`. → [`SPEC.md`](SPEC.md) § Moving by our own will.
 
 ## Datagrams
 

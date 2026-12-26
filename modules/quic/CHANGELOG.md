@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** a client moves by its own will. `quic.Connection.migrate` takes a new local address: a new
+  connection ID, congestion and round trip anew, PATH_CHALLENGE, and back to the path before when nobody answers.
+  `Stats.paths_followed`, `paths_validated` and `paths_failed` count a client's moves too.
+  **BREAKING:** `quic.connection.Notice` has a member `migrated` (a `switch` over it needs the arm).
 - **2026-12-26** — **ADDED:** `quic.endpoint.Stats.established` (handshakes of a server that came to an end) and `token_clients`
   (accepted with the address proved by a NEW_TOKEN token).
 - **2026-12-26** — **ADDED:** a client's key log. `quic.connection.Config.client_key_log` takes a `tlsserver.KeyLog` and is given each

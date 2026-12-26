@@ -552,6 +552,7 @@ pub const Sink = struct {
         }
 
         c.peer_active_cids = p.active_connection_id_limit;
+        c.peer_no_migration = p.disable_active_migration;
         c.peer_grease_bit = p.grease_quic_bit;
         if (p.max_idle_timeout_ms != 0) {
             const theirs = @as(u64, p.max_idle_timeout_ms) *| ms;

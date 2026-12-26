@@ -277,6 +277,9 @@ pub const Notice = union(enum) {
     path_changed: Address,
     /// `sendDatagram` said `QueueFull` and there is room again.
     datagram_room,
+    /// Client: what became of `migrate`. `proved`: the server answered at the new path. Else the
+    /// connection is back on the path it had before. `local` is the label of the path in use.
+    migrated: struct { local: Address, proved: bool },
 };
 
 pub const Stats = struct {
@@ -304,7 +307,8 @@ pub const Stats = struct {
     glitches: u64 = 0,
     /// Each update once, whoever began it.
     key_updates: u64 = 0,
-    /// Server: new addresses the connection went to, those that answered, those that did not.
+    /// New paths the connection went to (server: the peer's new addresses; client: `migrate`), those
+    /// that answered, those that did not.
     paths_followed: u64 = 0,
     paths_validated: u64 = 0,
     paths_failed: u64 = 0,
@@ -460,6 +464,10 @@ pub const Connection = struct {
     host_changed: bool = false,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,
+    /// Client: the server said `disable_active_migration`.
+    peer_no_migration: bool = false,
+    /// Client: what `Notice.migrated` says.
+    migration_proved: bool = false,
     /// The size in use, what `Config` and the peer allow, and the search between the two.
     max_datagram: u16 = mtu.least,
     largest: u16,
@@ -515,7 +523,7 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, _: u2 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, migrated: bool = false, _: u1 = 0 } = .{},
     /// DATAGRAM payloads that wait to be sent and to be taken.
     datagram_out: datagram.Queue = .{},
     datagram_in: datagram.Queue = .{},
@@ -1057,6 +1065,10 @@ pub const Connection = struct {
             c.datagram_room_unseen = false;
             return .datagram_room;
         }
+        if (c.notices.migrated) {
+            c.notices.migrated = false;
+            return .{ .migrated = .{ .local = c.path.local, .proved = c.migration_proved } };
+        }
         // The next address may be there before the last one was told, and is not proved yet.
         if (c.notices.path_changed and c.path.validated) {
             c.notices.path_changed = false;
@@ -1210,6 +1222,20 @@ pub const Connection = struct {
     /// Takes what `peekDatagram` gave away.
     pub fn consumeDatagram(c: *Connection) void {
         _ = c.datagram_in.dropOldest(c.gpa);
+    }
+
+    // ── paths ───────────────────────────────────────────────────────────────
+
+    pub const MigrateError = paths.MigrateError;
+
+    /// Client: from now on it sends from another local address (RFC 9000 §9). `local` is a label of the
+    /// caller, which `Transmit.local` gives back; it may be the one before, for a socket whose address
+    /// the client does not know. The path is used at once, with a connection ID of the server's that no
+    /// packet went to yet, and with congestion and round trip begun anew; PATH_CHALLENGE asks the server
+    /// there. `Notice.migrated` says what came of it. Call `transmit` after it. After an error nothing
+    /// has changed.
+    pub fn migrate(c: *Connection, local: Address) MigrateError!void {
+        return paths.migrate(c, local);
     }
 
     // ── facts ───────────────────────────────────────────────────────────────
