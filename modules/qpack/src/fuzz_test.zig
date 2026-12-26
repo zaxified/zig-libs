@@ -39,12 +39,7 @@ fn drawField(comptime S: type, src: *S, random: *[64]u8) Field {
         src.bytes(random[0..n]);
         value = random[0..n];
     }
-    return .{
-        .name = name,
-        .value = value,
-        .sensitive = src.valueRangeAtMost(u8, 0, 15) == 0,
-        .no_index = src.valueRangeAtMost(u8, 0, 7) == 0,
-    };
+    return .{ .name = name, .value = value, .sensitive = src.valueRangeAtMost(u8, 0, 15) == 0 };
 }
 
 fn drawPolicy(comptime S: type, src: *S) Encoder.Policy {
@@ -400,15 +395,18 @@ const Model = struct {
             sent.lens[k] = f.value.len;
             @memcpy(sent.values[k][0..f.value.len], f.value);
             sent.sensitive[k] = f.sensitive;
-            sent.no_index[k] = f.no_index;
+            sent.no_index[k] = src.valueRangeAtMost(u8, 0, 7) == 0;
         }
-        for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k], .no_index = sent.no_index[k] };
+        for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k] };
         var section: std.ArrayList(u8) = .empty;
         errdefer section.deinit(m.gpa);
         // Often with little credit for the encoder stream.
         const credit: usize = if (src.value(bool)) std.math.maxInt(usize) else src.valueRangeAtMost(u16, 0, 90);
         const before = m.enc_wire.items.len;
-        try m.e.encodeSectionBounded(m.ids[i], fields[0..sent.n], &section, &m.enc_wire, credit);
+        try m.e.encodeSectionWith(m.ids[i], fields[0..sent.n], &section, &m.enc_wire, .{
+            .max_instruction_octets = credit,
+            .no_index = sent.no_index[0..sent.n],
+        });
         try testing.expect(m.enc_wire.items.len - before <= credit);
         if (m.enc_wire.items.len != before and credit != std.math.maxInt(usize)) driver.hit("model-credit-used");
         try m.expected[i].append(m.gpa, sent);

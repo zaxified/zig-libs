@@ -210,7 +210,6 @@ pub const Encoder = struct {
     /// False when it does not fit without evicting an entry still needed.
     pub fn insert(e: *Encoder, field: Field, instructions: *std.ArrayList(u8)) TableError!bool {
         if (e.options.policy == .static_only or e.table.capacity == 0) return error.NotEnabled;
-        if (field.no_index) return false;
         if (field.sensitive or (e.options.default_sensitive and common.isDefaultSensitive(field))) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
         var credit: usize = std.math.maxInt(usize);
@@ -538,23 +537,35 @@ pub const Encoder = struct {
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
-        return e.encodeSectionBounded(stream_id, fields, section, instructions, std.math.maxInt(usize));
+        return e.encodeSectionWith(stream_id, fields, section, instructions, .{});
     }
 
-    /// `encodeSection` that appends at most `max_instruction_octets` to
-    /// `instructions`: what the encoder stream's and the connection's flow
-    /// control can still take, after anything queued and not yet sent
-    /// (RFC 9204 2.1.3). Instructions are appended whole or not at all; where
-    /// one does not fit, the field is sent without inserting it, so with 0 no
-    /// instruction is written and only entries already in the table are
-    /// referred to. The section stays decodable.
-    pub fn encodeSectionBounded(
+    /// What `encodeSectionWith` is told beyond the fields.
+    pub const SectionOptions = struct {
+        /// Append at most this many octets to `instructions`: what the
+        /// encoder stream's and the connection's flow control can still take,
+        /// after anything queued and not yet sent (RFC 9204 2.1.3).
+        /// Instructions are appended whole or not at all; where one does not
+        /// fit, the field is sent without inserting it, so with 0 nothing is
+        /// written and only entries already in the table are referred to. The
+        /// section stays decodable.
+        max_instruction_octets: usize = std.math.maxInt(usize),
+        /// Element i true: never insert `fields[i]` into the dynamic table,
+        /// for a value that will not repeat. It is still sent as a reference
+        /// where the static or dynamic table holds it, or its name, and unlike
+        /// `Field.sensitive` it sets no 'N' bit and keeps Huffman coding.
+        /// Fields past the end of the slice are not marked.
+        no_index: []const bool = &.{},
+    };
+
+    /// `encodeSection` with `SectionOptions`.
+    pub fn encodeSectionWith(
         e: *Encoder,
         stream_id: u62,
         fields: []const Field,
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
-        max_instruction_octets: usize,
+        options: SectionOptions,
     ) Allocator.Error!void {
         const enabled = e.options.policy != .static_only and e.table.capacity != 0;
         var ctx: Ctx = .{
@@ -562,7 +573,7 @@ pub const Encoder = struct {
             .blocking = enabled and e.blockingAllowed(stream_id),
             .tracking = enabled and e.sections.items.len < e.options.max_unacked_sections,
             .min_ref = if (enabled) e.sectionsMinRef() else std.math.maxInt(u64),
-            .credit = max_instruction_octets,
+            .credit = options.max_instruction_octets,
         };
         if (ctx.tracking) {
             try e.sections.ensureUnusedCapacity(e.gpa, 1);
@@ -570,7 +581,10 @@ pub const Encoder = struct {
         }
         const start = section.items.len;
         errdefer section.shrinkRetainingCapacity(start);
-        for (fields) |f| try e.encodeField(&ctx, f, section, instructions);
+        for (fields, 0..) |f, i| {
+            const keep_out = i < options.no_index.len and options.no_index[i];
+            try e.encodeField(&ctx, f, keep_out, section, instructions);
+        }
 
         // The prefix goes in front of the representations (4.5.1).
         var prefix: [2 * wire.max_int_len]u8 = undefined;
@@ -610,6 +624,7 @@ pub const Encoder = struct {
         e: *Encoder,
         ctx: *Ctx,
         f: Field,
+        keep_out: bool,
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
@@ -623,7 +638,7 @@ pub const Encoder = struct {
         };
 
         if (e.options.policy != .static_only and e.table.capacity != 0) {
-            if (try e.dynamicRef(ctx, f, instructions)) |abs| {
+            if (try e.dynamicRef(ctx, f, keep_out, instructions)) |abs| {
                 ctx.use(abs);
                 return if (abs < ctx.base)
                     wire.appendInt(e.gpa, section, 0x80, 6, ctx.base - 1 - abs)
@@ -636,7 +651,7 @@ pub const Encoder = struct {
 
     /// The dynamic entry to send `f` as, inserting or duplicating one when that
     /// helps; null to send a literal.
-    fn dynamicRef(e: *Encoder, ctx: *Ctx, f: Field, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    fn dynamicRef(e: *Encoder, ctx: *Ctx, f: Field, keep_out: bool, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
         const t = &e.table;
         if (e.findPair(f)) |abs| {
             // An entry near the old end is refreshed by a Duplicate, so that
@@ -652,7 +667,7 @@ pub const Encoder = struct {
             return if (t.get(abs) != null and ctx.usable(e, abs)) abs else null;
         }
         // Not to be inserted, nor remembered as seen.
-        if (f.no_index) return null;
+        if (keep_out) return null;
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (size > t.capacity - t.capacity / 4) return null;
         // While there is room, insert on first sight; once entries would have

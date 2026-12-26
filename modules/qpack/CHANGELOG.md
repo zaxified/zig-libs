@@ -10,10 +10,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-26** — `Decoder.sectionReader` / `SectionReader`: decode a field
   section as its octets arrive, with the limits, errors and result of
   `decodeSection`; only the line in progress is buffered.
-- **2026-12-26** — `Encoder.encodeSectionBounded`: encode with a limit on the
-  encoder stream octets written (RFC 9204 2.1.3 flow control), down to 0.
-- **2026-12-26** — `Field.no_index`: the encoder sends the field but never
-  inserts it into the dynamic table, without the never-indexed bit.
+- **2026-12-26** — `Encoder.encodeSectionWith`: `SectionOptions` limits the
+  encoder stream octets written (RFC 9204 2.1.3 flow control, down to 0) and
+  marks fields that are never inserted into the dynamic table, without the
+  never-indexed bit.
 - **2026-12-26** — Performance: `Encoder.encodeSection` no longer walks every
   unacknowledged section to count the streams at risk of blocking or to find
   the oldest referenced entry, so a peer that never acknowledges costs nothing
