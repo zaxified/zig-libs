@@ -1250,6 +1250,15 @@ pub const Connection = struct {
         return paths.migrate(c, local);
     }
 
+    /// Gives up a `migrate` that is not proved yet: the path before is in use again, at once and without a
+    /// `Notice`, and the connection IDs of the attempt are retired, never to be used from another address
+    /// (RFC 9000 section 9.5). False: there was nothing to give up, or the server has left no ID for the
+    /// path before. For an owner whose new way is about to go.
+    pub fn abandonMigration(c: *Connection, now: Instant) bool {
+        c.advance(now);
+        return paths.abandon(c);
+    }
+
     // ── facts ───────────────────────────────────────────────────────────────
 
     /// The application protocol; empty until known. At a client with 0-RTT that of the session it

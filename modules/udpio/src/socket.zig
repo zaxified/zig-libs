@@ -273,6 +273,8 @@ pub const Socket = struct {
     errors: bool = false,
     /// `Options.tx_timestamps`.
     stamps: bool = false,
+    /// What `adopt` found in `IP_TOS` and `IPV6_TCLASS`; sent beside each ECN mark.
+    dscp: control.Dscp = .{},
     /// Test seam: the errno the next `report_faults` send calls answer, as a
     /// pending ICMP report does.
     report_fault: if (builtin.is_test) linux.E else void = if (builtin.is_test) .CONNREFUSED else {},
@@ -413,7 +415,9 @@ pub const Socket = struct {
     /// but for `reuse_port` and `ip6_only`, which only `bind` time can set and which are ignored. Also cleared, when
     /// `opts` does not ask for them: the error queue, the kernel's timestamps and `UDP_SEGMENT`, and `UDP_GRO`
     /// without `gro`. Other options stay (`SO_MARK`, `SO_BINDTODEVICE`, filters); one that adds control messages
-    /// to what is received can truncate them. The socket stays the caller's to close, also after an error,
+    /// to what is received can truncate them. The DSCP in `IP_TOS` / `IPV6_TCLASS` is read once, here, and kept
+    /// on what is sent with an ECN mark. A receive or send buffer that is larger than `opts` would make it
+    /// stays as it is. The socket stays the caller's to close, also after an error,
     /// by which time some options may be set. To change nothing: `wrap`.
     pub fn adopt(fd: linux.fd_t, opts: Options) AdoptError!Socket {
         const type_ = getOption(fd, linux.SOL.SOCKET, linux.SO.TYPE) orelse return error.NotUdpSocket;
@@ -445,8 +449,17 @@ pub const Socket = struct {
         // A kernel without them has nothing to clear.
         _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT, 0) catch {};
         if (!opts.gro) _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 0) catch {};
-        const extras = try configure(fd, v6, opts);
+        var rest = opts;
+        rest.recv_buffer = null;
+        rest.send_buffer = null;
+        const extras = try configure(fd, v6, rest);
+        if (opts.recv_buffer) |n| try growBuffer(fd, v6, linux.SO.RCVBUF, n);
+        if (opts.send_buffer) |n| try growBuffer(fd, v6, linux.SO.SNDBUF, n);
         return .{
+            .dscp = .{
+                .ip4 = @truncate((getOption(fd, linux.SOL.IP, linux.IP.TOS) orelse 0) >> 2),
+                .ip6 = if (v6) @truncate((getOption(fd, linux.SOL.IPV6, linux.IPV6.TCLASS) orelse 0) >> 2) else 0,
+            },
             .net = .{ .handle = fd, .address = address_ },
             .gso = opts.gso and hasSegment(fd),
             .gro = extras.gro,
@@ -456,6 +469,22 @@ pub const Socket = struct {
             .errors = opts.recv_errors,
             .stamps = opts.tx_timestamps,
         };
+    }
+
+    /// Sets a buffer size unless the socket has more already: the kernel caps what is asked at
+    /// `rmem_max` / `wmem_max`, which would shrink a buffer that was forced past it with privilege. What
+    /// would be granted is asked of a socket made for the question.
+    fn growBuffer(fd: linux.fd_t, v6: bool, name: u32, n: u32) error{OptionUnsupported}!void {
+        const rc = linux.socket(if (v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) == .SUCCESS) {
+            const probe: linux.fd_t = @intCast(rc);
+            defer _ = linux.close(probe);
+            try setOption(probe, linux.SOL.SOCKET, name, n);
+            const granted = getOption(probe, linux.SOL.SOCKET, name);
+            const has = getOption(fd, linux.SOL.SOCKET, name);
+            if (granted != null and has != null and has.? >= granted.?) return;
+        }
+        try setOption(fd, linux.SOL.SOCKET, name, n);
     }
 
     pub fn close(s: *const Socket, io: Io) void {
@@ -843,7 +872,7 @@ pub const Socket = struct {
                     break;
                 };
                 // A control buffer is a multiple of the alignment long.
-                const ancillary = control.encodeControl(@alignCast(&buffers[n]), m) catch |err| {
+                const ancillary = control.encodeControl(@alignCast(&buffers[n]), s.marked(m)) catch |err| {
                     refused = err;
                     break;
                 };
@@ -905,6 +934,13 @@ pub const Socket = struct {
         return .{ .count = done };
     }
 
+    /// `m` with the socket's DSCP, where it names none.
+    fn marked(s: *const Socket, m: Outgoing) Outgoing {
+        var out = m;
+        if (out.dscp.ip4 == 0 and out.dscp.ip6 == 0) out.dscp = s.dscp;
+        return out;
+    }
+
     /// Whether `m` is one `sendmsg`: no segments, or segments GSO takes.
     fn whole(s: *const Socket, m: Outgoing) bool {
         const size: usize = m.segment_size;
@@ -916,7 +952,7 @@ pub const Socket = struct {
     /// One `sendmsg`; the errno, never EINTR.
     fn sendOne(s: *Socket, m: Outgoing) control.EncodeError!linux.E {
         var buffer: control.SendControl align(linux.cmsg_align) = undefined;
-        const ancillary = try control.encodeControl(&buffer, m);
+        const ancillary = try control.encodeControl(&buffer, s.marked(m));
         const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
         var name: SockAddr = undefined;
         var vector: std.posix.iovec_const = .{ .base = m.data.ptr, .len = m.data.len };
@@ -953,7 +989,7 @@ pub const Socket = struct {
         var one = m;
         one.segment_size = 0;
         var buffer: control.SendControl align(linux.cmsg_align) = undefined;
-        const ancillary = try control.encodeControl(&buffer, one);
+        const ancillary = try control.encodeControl(&buffer, s.marked(one));
         var name: SockAddr = undefined;
         const name_len = name.set(m.to.*);
         var headers: [batch_max]linux.mmsghdr = undefined;

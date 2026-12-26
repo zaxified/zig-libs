@@ -439,3 +439,140 @@ test "a configuration too large to be is refused before anything is allocated fo
     var g: Group = undefined;
     try testing.expectError(error.InvalidConfig, g.init(arena.allocator(), io, (&peer)[0..1], o));
 }
+
+/// RFC 9443 section 2, by the first octet, and Version Negotiation (RFC 8999) apart. It is the one place where
+/// this module reads a datagram.
+fn nonQuicHarness(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
+    var bytes: [32]u8 = undefined;
+    const d = bytes[0..src.slice(&bytes)];
+    const want = d.len != 0 and switch (d[0]) {
+        0x00...0x3f => true,
+        0x40...0x7f, 0xc0...0xff => false,
+        0x80...0xbf => d.len < 5 or std.mem.readInt(u32, d[1..5], .big) != 0,
+    };
+    try testing.expectEqual(want, @import("worker.zig").isNonQuic(d));
+    if (want) testkit.fuzz.driver.hit("other") else testkit.fuzz.driver.hit("quic");
+}
+
+fn fuzzNonQuic(_: void, smith: *testing.Smith) !void {
+    try nonQuicHarness(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: what is not QUIC, for any octets" {
+    try testing.fuzz({}, fuzzNonQuic, .{});
+}
+
+test "fuzz driver: QUICIO_FUZZ" {
+    try testkit.fuzz.driver.run(nonQuicHarness, .{ .prefix = "QUICIO_FUZZ", .name = "quicio-nonquic" });
+}
+
+// Groups of one worker each on one port, as processes that share it by SO_REUSEPORT: none of them owns the
+// group, so none may attach its filter. With the filter, about 7 in 256 connections would lose their packets.
+test "a single worker on an adopted socket leaves the port's filter alone" {
+    try app.needSteering();
+    const k = 8;
+    var fds: [k]linux.fd_t = undefined;
+    var bound: usize = 0;
+    defer for (fds[0..bound]) |fd| close(fd);
+    for (&fds, 0..) |*fd, i| {
+        fd.* = try socket(if (i == 0) 0 else portOf(fds[0]), true);
+        bound += 1;
+    }
+    var servers: [k]Peer = undefined;
+    for (&servers) |*p| try p.init();
+    var clients: [4]Peer = undefined;
+    for (&clients) |*p| try p.init();
+    var o = serverOptions();
+    o.endpoint.max_connections = 64;
+    var groups: [k]Group = undefined;
+    var made: usize = 0;
+    defer for (groups[0..made]) |*g| g.deinit();
+    for (&groups, 0..) |*g, i| {
+        try g.initSockets(testing.allocator, io, servers[i..][0..1], fds[i..][0..1], o);
+        made += 1;
+        try testing.expect(!g.steered());
+    }
+    var client: Group = undefined;
+    try app.make(&client, testing.allocator, &clients, .{ .address = app.any4, .endpoint = app.endpoint(false), .shared_port = false, .receive_slots = 1, .close_ns = 0 });
+    defer client.deinit();
+    for (&groups) |*g| try g.start();
+    try client.start();
+    var jobs: [32]Job = undefined;
+    for (&jobs, 0..) |*j, i| {
+        // More than one batch of the handshake carries.
+        j.* = .{ .remote = groups[0].address(), .octets = 40_000 };
+        try testing.expect(client.post(i % clients.len, &j.task));
+    }
+    var all: [k + 1]*Group = undefined;
+    for (&groups, all[0..k]) |*g, *p| p.* = g;
+    all[k] = &client;
+    try app.until(&all, @as([]Job, &jobs), app.allOver);
+    for (&jobs) |*j| try testing.expectEqual(j.octets, j.back);
+}
+
+test "what arrives in a worker's last turn is in its figures" {
+    var peers: [2]Peer = undefined;
+    for (&peers) |*p| try p.init();
+    var server: Group = undefined;
+    try app.make(&server, testing.allocator, peers[0..1], serverOptions2());
+    defer server.deinit();
+    var job: Job = .{ .remote = server.address(), .octets = 4000 };
+    var client: Group = undefined;
+    try clientOf(&client, &peers[1]);
+    defer client.deinit();
+    try client.start();
+    try testing.expect(client.post(0, &job.task));
+    while (server.stats(0).packets_sent == 0) {
+        _ = try server.turn(0);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // The client's answer to the handshake comes, and nobody looks.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const before = server.stats(0);
+    server.stop(.{});
+    while (try server.turn(0) != .left) {}
+    const after = server.stats(0);
+    try testing.expect(after.messages > before.messages);
+    try testing.expect(after.packets_received > before.packets_received);
+}
+
+// ── answers of a worker that has moved ──────────────────────────────────────
+
+test "a mixed worker that has moved to a wildcard answers from the port it was asked at" {
+    var other: Other = .{ .peer = undefined };
+    try other.peer.init();
+    var g: Other.Server = undefined;
+    g.init(testing.allocator, io, (&other)[0..1], Other.options()) catch |err| return switch (err) {
+        error.AddressUnavailable, error.AddressFamilyUnsupported => testkit.loopbackSkip("no loopback here", .{}),
+        else => err,
+    };
+    defer g.deinit();
+    _ = try g.workers[0].move(.{ .address = null });
+    const new = g.workers[0].socket.address().getPort();
+    var sock = try udp();
+    defer sock.close(io);
+    try sock.send(io, .{ .to = &.{ .ip4 = .loopback(new) }, .data = "\x00\x01stun" });
+    for (0..2000) |_| {
+        _ = try g.turn(0);
+        if (other.seen.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var datagrams: [1]udpio.Datagram = undefined;
+    var controls: [1]udpio.Batch.Control = undefined;
+    var buffer: [2048]u8 = undefined;
+    const got = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.expectEqual(new, got[0].from.getPort());
+
+    // And an answer of the endpoint's own: Version Negotiation.
+    var unknown: [1200]u8 = @splat(0);
+    unknown[0..15].* = .{ 0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0 };
+    try sock.send(io, .{ .to = &.{ .ip4 = .loopback(new) }, .data = &unknown });
+    for (0..2000) |_| {
+        _ = try g.turn(0);
+        if (g.stats(0).sends != 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    for (0..10) |_| _ = try g.turn(0);
+    const reply = try sock.receive(io, .init(&datagrams, &controls, &buffer), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try testing.expectEqual(new, reply[0].from.getPort());
+}

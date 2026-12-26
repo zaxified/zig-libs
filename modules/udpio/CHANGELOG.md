@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `Outgoing.dscp` with `Dscp`, and `Socket.dscp`. **Fix:** a DSCP the caller had set on an
+  adopted socket was lost on each datagram with an ECN mark, and `adopt` could shrink a buffer forced past the system's limit.
 - **2026-12-26** — **ADDITIVE:** `Socket.adopt` and `AdoptError`: a socket somebody else made and bound gets the options of
   `bind` (and loses those that would break receiving or sending); `wrap` still changes nothing.
 - **2026-12-25** — ADDITIVE: transmit timestamps (`Options.tx_timestamps`,

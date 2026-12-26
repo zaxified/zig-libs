@@ -391,6 +391,19 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     begin(c);
 }
 
+/// `Connection.abandonMigration`.
+pub fn abandon(c: *Connection) bool {
+    if (c.side != .client or c.isOver()) return false;
+    const s = c.side_paths orelse return false;
+    const i = s.fallback orelse return false;
+    refill(c);
+    // Nothing may go there with an ID that the server has retired, or with that of another path.
+    if (c.remote_ids.cidOf(s.slots[i].?.theirs) == null) return false;
+    back(c);
+    c.notices.migrated = false;
+    return true;
+}
+
 // ── from path to path ───────────────────────────────────────────────────────
 
 fn inUse(c: *const Connection) u62 {

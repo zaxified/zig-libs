@@ -5,6 +5,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix** (in `Worker.move`, not yet released): several moves in a row closed a connection that had a good
+  path; a failed move could leave one on a socket already closed, or send from another address than the App was told; a
+  worker that takes clients and had moved to a wildcard answered from the listener; a kept batch and the close of a
+  connection left from the wrong socket; a broken socket of a move ended a worker that takes clients; `App.stayed` could
+  be given a connection that was not open yet.
+- **2026-12-26** — **Fix:** one worker on a socket of the caller's with `SO_REUSEPORT` attached the steering filter to a port
+  it did not own, and connections of others stalled. It is attached only for several workers that share the port.
+- **2026-12-26** — **Fix:** packets of a worker's last turn were missing in `Stats`; one call of `stats` could show
+  `established` above `accepted`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the classifier of what is not QUIC is file-public for its fuzz
+  harness (`QUICIO_FUZZ`), and a private method was renamed for `check-hasdecl-pub`.
+- **2026-12-26** — **ADDED:** `Worker.move` with `Move`, `Moved` and `MoveError`: a client's connections go on from another
+  socket (a new local address, the kernel's choice, or one of the caller's); `App.stayed` with `StayError` hears of those
+  that could not.
+- **2026-12-26** — **BEHAVIOURAL** (only after `move`): `Wait.fds[0]` of `advance` and `Group.turn` is an `epoll` instance
+  over the sockets, no longer the socket.
 - **2026-12-26** — **ADDED:** `Group.initSockets` with `InitSocketsError`, over sockets the caller made and closes;
   `App.nonQuic` with `NonQuic`, `Worker.sendNonQuic`, `SendError` and `Stats.non_quic` for datagrams on the port that are
   not QUIC (RFC 9443; `Config.grease` has to be false then).

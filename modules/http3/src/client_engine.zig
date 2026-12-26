@@ -225,6 +225,43 @@ pub const Engine = struct {
         return &e.apps[@intCast(i)].pool.mailbox;
     }
 
+    /// `Client.move`, one worker after the other.
+    pub fn move(e: *Engine, to: ?Address) client.MoveError!client.Moved {
+        var result: client.MoveError!void = {};
+        var sum: client.Moved = .{};
+        for (0..e.apps.len) |i| {
+            var m: Mover = .{ .io = e.io, .to = to };
+            if (!e.group.post(i, &m.task)) return error.Closing;
+            // A task that was taken is run.
+            m.done.waitUncancelable(e.io);
+            sum.moved += m.moved.moved;
+            sum.stayed += m.moved.stayed;
+            m.result catch |err| {
+                result = switch (err) {
+                    error.OptionUnsupported, error.NotUdpSocket, error.NotBound, error.Connected, error.InvalidSocket, error.SharedPort => error.Unexpected,
+                    else => |x| x,
+                };
+            };
+        }
+        try result;
+        return sum;
+    }
+
+    const Mover = struct {
+        task: Group.Task = .{ .func = run },
+        io: Io,
+        to: ?Address,
+        result: quicio.MoveError!void = {},
+        moved: quicio.Moved = .{},
+        done: Io.Event = .unset,
+
+        fn run(task: *Group.Task, w: *Group.Worker) void {
+            const m: *Mover = @fieldParentPtr("task", task);
+            if (w.move(.{ .address = m.to })) |x| m.moved = x else |err| m.result = err;
+            m.done.set(m.io);
+        }
+    };
+
     /// Everything under way ends, and nothing begins any more. When it returns, no exchange is the engine's.
     pub fn finish(e: *Engine) void {
         e.group.stop(.{});

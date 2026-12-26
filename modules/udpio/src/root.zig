@@ -42,6 +42,7 @@ pub const segments_max = socket.segments_max;
 pub const payload_max = socket.payload_max;
 
 pub const Outgoing = control.Outgoing;
+pub const Dscp = control.Dscp;
 pub const Meta = control.Meta;
 pub const SockAddr = control.SockAddr;
 pub const Ecn = control.Ecn;

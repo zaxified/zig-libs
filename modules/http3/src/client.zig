@@ -143,6 +143,28 @@ pub const Options = struct {
 /// What `HttpsRecords.ask` fills in.
 pub const HttpsAnswer = https_records.Answer;
 
+/// What `Client.move` can say.
+pub const MoveError = error{
+    /// The client is being deinitialised.
+    Closing,
+    AccessDenied,
+    AddressInUse,
+    AddressUnavailable,
+    AddressFamilyUnsupported,
+    SystemResources,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    Unexpected,
+};
+
+/// What a `Client.move` did, over all workers.
+pub const Moved = struct {
+    /// Connections that are on their way to the new socket.
+    moved: u32 = 0,
+    /// Connections that stayed where they were, or were closed because they could not.
+    stayed: u32 = 0,
+};
+
 pub const InitError = error{
     /// What contradicts itself, or is out of range.
     InvalidOptions,
@@ -307,6 +329,19 @@ pub const Client = struct {
     /// For `http.Client.Options.round_tripper`. Any number of clients may have it.
     pub fn roundTripper(c: *Client) http.Client.RoundTripper {
         return .{ .ctx = c, .round_trip = roundTrip, .takes_addresses = true };
+    }
+
+    /// For a client whose network has changed: its HTTP/3 connections go on from another socket, bound to
+    /// `address`, or where the system chooses (null), and requests under way go on with them. Give a port of 0 where
+    /// `workers` is more than one. Nothing calls this by itself. A connection that may not move (handshake not yet
+    /// confirmed, the server has forbidden it, or it has no connection ID left for it) stays where it is, and one
+    /// whose new way does not answer goes back. Connections made from now on use the new socket. Connections over
+    /// TCP are not touched. Any thread but the client's own; it waits until its workers have done it. An error is
+    /// that of the first worker that could not; others may have moved. See `quicio.Worker.move`.
+    pub fn move(c: *Client, address: ?std.Io.net.IpAddress) MoveError!Moved {
+        if (!c.enter()) return error.Closing;
+        defer c.leave();
+        return c.engine.user.move(address);
     }
 
     /// What an origin says in `alt-svc`, for a caller that knows it from elsewhere, or remembers it from the last time.

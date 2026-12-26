@@ -98,7 +98,7 @@ while (true) switch (try g.turn(worker)) {
 ```
 
 - Wait for both descriptors by level; -1 means there is nothing to wait for. Both
-  numbers stay the same, the events of the first one change. Then call `turn`: it
+  numbers stay the same, unless you `move`; the events of the first one change. Then call `turn`: it
   need not know what happened, and to call it too early does no harm.
 - One thread may drive several workers, but a worker always has the same thread.
 - After its first turn a worker is driven until `.left` or an error. The others
@@ -119,8 +119,11 @@ One socket for each worker; several workers on one port need several sockets
 bound to it with `SO_REUSEPORT`, in the order of the workers. Each is UDP, bound
 and not connected. quicio sets on them what QUIC needs (local address and ECN of
 each datagram, no fragments, GRO, GSO, buffers) and clears what would get in the
-way; other options stay. You close them, after `deinit` and also after an error.
-`steering = .auto` attaches quicio's filter in place of one of yours.
+way; other options stay, the DSCP included, and a buffer you made larger is not
+shrunk. You close them, after `deinit` and also after an error. With several
+workers on one port `steering = .auto` attaches quicio's filter in place of one of
+yours: **the sockets you give must then be the whole `SO_REUSEPORT` group**, in the
+order you bound them; where another process shares the port, say `.off`.
 
 ## What is not QUIC on the same port
 
@@ -140,7 +143,30 @@ data (0x40 to 0x4f) cannot be told from QUIC and is not handed over. With
 several workers a datagram may come to any of them. **The source is not proved**:
 do not send more to an address than it has sent, until your protocol has shown
 that the address receives. `sendNonQuic` works from any call of the App and from
-a `Task`, never waits, and says `WouldBlock` when the socket is full.
+a `Task`, never waits, and says `WouldBlock` when the socket is full; nothing
+tells when there is room, so try again later by a timer or a task. A server that
+greased before should turn `grease` off seven days before it adds the hook: until
+then a client with a token may clear the fixed bit in its first packets (RFC 9287
+section 3.1).
+
+## When the client's network changes
+
+```zig
+// On the worker's thread: in a `Task` or a call of the App, as `connect`.
+const done = try w.move(.{ .address = null }); // or a local address, or `.{ .socket = fd }`
+```
+
+Each client connection of the worker moves to the new socket, with what it has under way. `done.stayed` of them could
+not (handshake not confirmed, migration forbidden by the server, no spare connection ID, a server's connection); they
+stay where they are, and an App with `stayed(a, conn, c, why)` is told. Nothing moves by itself: the program has to
+know that its address changed. A new way that does not answer is given up and the connection goes back
+(`Notice.migrated` with `proved` false), while connections made meanwhile are on the new socket until you move again.
+The old socket is read until no connection needs it, then closed (one of yours is only let go). A move while two
+sockets are open drops one of them: the current one if nothing was proved on it, else the older one, whose
+connections that cannot leave are closed. A group with several workers on one port refuses (`SharedPort`).
+
+After the first move `Wait.fds[0]` is another descriptor (an `epoll` instance that holds the sockets): a loop of your
+own takes it from each turn's answer.
 
 ## The end
 

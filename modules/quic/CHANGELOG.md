@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `Connection.abandonMigration` gives up a `migrate` that is not proved yet: the path before is
+  in use again, and the connection IDs of the attempt are retired.
 - **2026-12-26** — **Changed:** the spin bit, which does not spin, is now another random value for each connection ID of the peer
   (RFC 9000 §17.4), so that it does not link a connection across `migrate`.
 - **2026-12-26** — **ADDED:** a client moves by its own will. `quic.Connection.migrate` takes the time and a new local address: a new
