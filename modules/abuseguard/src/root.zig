@@ -85,6 +85,7 @@
 //!   bounded regardless.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const testkit = @import("testkit");
 const http = @import("http");
@@ -109,7 +110,7 @@ pub const meta = .{
     // connection task.
     .concurrency = .threadsafe,
     .model_after = "nginx limit_conn (concurrent-conn caps, zone semantics) + fail2ban (strike→ban escalation)",
-    .deps = .{ "http", "netaddr", "ratelimit", "router", "clock" },
+    .deps = .{ "http", "netaddr", "ratelimit", "router", "clock", "keyedhash" },
 };
 
 const Allocator = std.mem.Allocator;
@@ -146,6 +147,11 @@ pub const Options = struct {
     /// Max concurrent connections per client IP (nginx `limit_conn` shape);
     /// null = no per-IP cap. Must be ≥ 1 when set.
     max_conns_per_ip: ?u32 = 100,
+    /// The key of the store's SipHash (`keyedhash`): peer addresses must not
+    /// be able to collide on purpose. A `Guard` has no `Io`, so give it
+    /// `keyedhash.Key.random(io)` where you have one. Null =
+    /// `keyedhash.Key.local()` (read its limits there).
+    hash_key: ?keyedhash.Key = null,
     /// Max concurrent connections across all IPs (global load shedding),
     /// counted by the guard itself from its own admit/close bookkeeping —
     /// it mirrors `Server.activeConnections()` when the guard is the only
@@ -374,7 +380,10 @@ pub const Guard = struct {
     /// An array hash map, because addresses come and go for as long as the
     /// server runs: `swapRemove` leaves no tombstone, where `std.HashMap`'s
     /// fill the table until every new address walks all of it under `lock`.
-    map: std.AutoArrayHashMapUnmanaged(Key, *Entry) = .empty,
+    map: std.ArrayHashMapUnmanaged(Key, *Entry, keyedhash.AutoArrayContext(Key), true) = .empty,
+    /// The map's hash key (the addresses are the peers' to choose):
+    /// `Options.hash_key`, else drawn by `keyedhash.Key.local`.
+    hash_key: keyedhash.Key,
     /// Every entry is on exactly one of three LRU lists, by `whereOf`:
     /// no live connection and not banned (`idle`: sweep and first eviction
     /// choice), banned with no live connection (`idle_banned`: evicted only
@@ -455,7 +464,15 @@ pub const Guard = struct {
         if (o.ipv4_key_bits < 1 or o.ipv4_key_bits > 32) return error.InvalidOptions;
         if (o.greylist_ttl_growth < 1) return error.InvalidOptions;
         if (o.greylist_ttl_max_ms) |m| if (m < o.greylist_ttl_ms) return error.InvalidOptions;
-        return .{ .gpa = gpa, .options = options };
+        return .{ .gpa = gpa, .options = options, .hash_key = options.hash_key orelse .local() };
+    }
+
+    fn mapCtx(g: *const Guard) keyedhash.AutoArrayContext(Key) {
+        return .{ .key = g.hash_key };
+    }
+
+    fn lookup(g: *const Guard, key: Key) ?*Entry {
+        return g.map.getContext(key, g.mapCtx());
     }
 
     pub const InitError = error{InvalidOptions};
@@ -582,7 +599,7 @@ pub const Guard = struct {
     pub fn connClosed(g: *Guard, ip: netaddr.Ip) void {
         lockSpin(&g.lock);
         defer g.lock.unlock();
-        if (g.map.get(g.keyOf(ip))) |e| if (e.active_conns != 0) {
+        if (g.lookup(g.keyOf(ip))) |e| if (e.active_conns != 0) {
             e.active_conns -= 1;
             g.settle(e);
             g.total_conns -|= 1;
@@ -618,7 +635,7 @@ pub const Guard = struct {
     pub fn reconcile(g: *Guard, ip: netaddr.Ip, live: u32) void {
         lockSpin(&g.lock);
         defer g.lock.unlock();
-        const e = g.map.get(g.keyOf(ip)) orelse return;
+        const e = g.lookup(g.keyOf(ip)) orelse return;
         if (live < e.active_conns) {
             g.total_conns -|= e.active_conns - live;
         } else {
@@ -738,7 +755,7 @@ pub const Guard = struct {
         {
             lockSpin(&g.lock);
             defer g.lock.unlock();
-            const e = g.map.get(g.keyOf(ip)) orelse return;
+            const e = g.lookup(g.keyOf(ip)) orelse return;
             if ((e.banned or now_ns < e.greylisted_until_ns) and !g.isAllowed(ip))
                 pending.push(.{ .kind = .unbanned, .prefix = g.prefixOfKey(e.key) });
             e.banned = false;
@@ -806,7 +823,7 @@ pub const Guard = struct {
         lockSpin(&g.lock);
         defer g.lock.unlock();
         if (g.inPrefixBan(ip)) return true;
-        const e = g.map.get(g.keyOf(ip)) orelse return false;
+        const e = g.lookup(g.keyOf(ip)) orelse return false;
         return e.banned;
     }
 
@@ -815,7 +832,7 @@ pub const Guard = struct {
         const now_ns = g.options.clock.now();
         lockSpin(&g.lock);
         defer g.lock.unlock();
-        const e = g.map.get(g.keyOf(ip)) orelse return false;
+        const e = g.lookup(g.keyOf(ip)) orelse return false;
         return now_ns < e.greylisted_until_ns;
     }
 
@@ -967,7 +984,7 @@ pub const Guard = struct {
     pub fn connCount(g: *Guard, ip: netaddr.Ip) u32 {
         lockSpin(&g.lock);
         defer g.lock.unlock();
-        const e = g.map.get(g.keyOf(ip)) orelse return 0;
+        const e = g.lookup(g.keyOf(ip)) orelse return 0;
         return e.active_conns;
     }
 
@@ -1053,7 +1070,7 @@ pub const Guard = struct {
     /// or greylisted key queues an `.evicted` event into `pending` (null:
     /// `restore`, which sends none).
     fn getOrCreate(g: *Guard, key: Key, now_ns: u64, pending: ?*Pending) ?*Entry {
-        if (g.map.get(key)) |e| {
+        if (g.lookup(key)) |e| {
             const list = g.listOf(e.where);
             list.remove(&e.node);
             list.prepend(&e.node);
@@ -1076,7 +1093,7 @@ pub const Guard = struct {
         }
         const e = g.gpa.create(Entry) catch return null;
         e.* = .{ .key = key, .strikes_updated_ns = now_ns };
-        g.map.put(g.gpa, key, e) catch {
+        g.map.putContext(g.gpa, key, e, g.mapCtx()) catch {
             g.gpa.destroy(e);
             return null;
         };
@@ -1148,7 +1165,7 @@ pub const Guard = struct {
     }
 
     fn removeEntry(g: *Guard, e: *Entry) void {
-        const removed = g.map.swapRemove(e.key);
+        const removed = g.map.swapRemoveContext(e.key, g.mapCtx());
         std.debug.assert(removed);
         g.listOf(e.where).remove(&e.node);
         g.gpa.destroy(e);
@@ -4428,7 +4445,7 @@ test "an older clock reading than an entry's marks is harmless (a racing thread 
     tc2.ns.store(2000 * std.time.ns_per_ms, .monotonic);
     g2.record(ip, 1);
     try testing.expect(!g2.isGreylisted(ip));
-    try testing.expectEqual(@as(f64, 2), g2.map.get(g2.keyOf(ip)).?.strikes);
+    try testing.expectEqual(@as(f64, 2), g2.lookup(g2.keyOf(ip)).?.strikes);
 }
 
 test "getOrCreate: a failing map insert frees the fresh entry and answers store_full" {
@@ -4511,7 +4528,7 @@ test "record: the offense counter saturates; greylist growth saturates and never
     defer g.deinit();
     const ip = mkIp("192.0.2.1");
     g.record(ip, 1);
-    const e = g.map.get(g.keyOf(ip)).?;
+    const e = g.lookup(g.keyOf(ip)).?;
     try testing.expectEqual(@as(u32, 1), e.offenses);
     try testing.expectEqual(std.math.maxInt(u64), g.offenseTtlMs(2)); // 2^62 * 4 saturates
     e.offenses = std.math.maxInt(u32);
@@ -4698,4 +4715,24 @@ test "Guard: addresses that come and go leave no dead slot in the store" {
     }
     try testing.expectEqual(@as(usize, 100), g.map.count());
     try testing.expectEqual(g.map.count(), try slotsInUse(&g.map));
+}
+
+test "Guard: the peer store hashes under a key of its own" {
+    const ka: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    const kb: keyedhash.Key = .{ .bytes = @splat(0xa5) };
+    var a = try Guard.init(testing.allocator, .{ .hash_key = ka });
+    defer a.deinit();
+    var b = try Guard.init(testing.allocator, .{ .hash_key = kb });
+    defer b.deinit();
+    try testing.expectEqualSlices(u8, &ka.bytes, &a.hash_key.bytes);
+    const addr: Guard.Key = @splat(7);
+    try testing.expect(a.mapCtx().hash(addr) != b.mapCtx().hash(addr));
+    const e = a.getOrCreate(addr, 0, null).?;
+    try testing.expectEqual(e, a.lookup(addr).?);
+    // Without a key given, every guard draws its own.
+    var x = try Guard.init(testing.allocator, .{});
+    defer x.deinit();
+    var y = try Guard.init(testing.allocator, .{});
+    defer y.deinit();
+    try testing.expect(!std.mem.eql(u8, &x.hash_key.bytes, &y.hash_key.bytes));
 }
