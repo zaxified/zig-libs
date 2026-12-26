@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **BREAKING** for an exhaustive `switch` in `server.Options.on_detached`: `server.DetachedEvent` has
+  the new tag `room`, told after a `Detached.push` said `WouldBlock`, when the response has room for that push again.
 - **2026-12-26** — **ADDED: HTTP datagrams** (RFC 9297) for requests of extended CONNECT: `server.Options.datagrams` with
   `Server.datagrams(req)`, `client.Options.datagrams` with `Client.datagrams(&response)`, `http3.capsule` for the same over
   the stream, `error_code.datagram_error`. Off by default. **BREAKING** for who drives `session.Session` or writes a

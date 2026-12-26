@@ -55,7 +55,7 @@ the project's public reputation, not read or measured.
 | ORIGIN frame (RFC 9412) | missing, nobody would |
 | `:authority` checked against the certificate and 421 by the server | left to the handler, nobody would |
 | signing off the worker's thread (`quic` offers `signatureRequest`, not used) | missing, nobody would with ECDSA; RSA stalls the worker |
-| event "room again" for a detached response | missing, nobody would |
+| event "room again" for a detached response (`DetachedEvent.room`) | done |
 | client: migration to another network | missing, with `quic`'s |
 | client: race with TCP, repeats of idempotent requests, ICMP | missing, nobody would |
 
@@ -236,7 +236,7 @@ has to survive coming first (an event descriptor does).
 |---|---|---|
 | waiting | `.head`: a record and a job; without memory, above the bound, or with an id still in use: H3_REQUEST_REJECTED | a free handler (`max_concurrent_handlers`), with a collected body once it is whole; the dispatcher refuses: H3_REQUEST_REJECTED |
 | running | `spawn` | the handler returns: the end is staged, or `detach` |
-| detached | `ResponseWriter.detach`; `on_detached(.open)` | `Detached.close`, the peer, a clock, the connection: `on_detached(.gone)` once |
+| detached | `ResponseWriter.detach`; `on_detached(.open)` | `Detached.close`, the peer, a clock, the connection: `on_detached(.gone)` once; before that `.room` after each push that said `WouldBlock`, when it fits |
 | sending | the end is staged | the transport has the end |
 | delivering | `finish` | `.delivered`; the peer stops it; `delivery_timeout` |
 | gone | both directions over **and** the handler returned **and** `.gone` told | the record is freed |
@@ -987,7 +987,6 @@ over a kernel's QUIC sockets has to answer these.
   to take them from outside.
 - **Signatures of the handshake off the worker.** An RSA signature stands in the way of the worker's other connections.
 - **A server over QUIC sockets of the kernel**, a second `Options.Engine`, when a kernel has them.
-- **Detached responses: a push that waits.** `Detached.push` says `WouldBlock`; there is no event for "room again".
 - **A body without a copy:** `readBody` copies once; a borrowed slice needs a rule of the contract about how long it
   holds.
 - **Datagrams** (2026-12-26): no wait for room to send (`QueueFull` is the answer); no interoperability run against

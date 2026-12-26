@@ -61,6 +61,10 @@ pub const DetachedEvent = union(enum) {
     /// It is over: ended by `Detached.close`, by the peer, by a clock, or with the connection. Comes
     /// once for each `open`. A push may have found out before (`error.StreamGone`).
     gone: u62,
+    /// A push said `error.WouldBlock`, and there is room now for as many octets as it had: push again. Once for
+    /// that push, and for the latest one if several said it; a push of as much that succeeds meanwhile takes the
+    /// event away. Never after `gone`. Another push may take the room first.
+    room: u62,
 };
 
 /// The connection of a request, as `Detached.ptr` names it. A handler that leaves its answer open notes this and
@@ -260,6 +264,9 @@ pub fn ServerConnection(comptime T: type) type {
             /// `DetachedEvent.open` was told, `gone` was.
             told_open: bool = false,
             told_gone: bool = false,
+            /// The length of the last detached push that said `WouldBlock`, until it is told; 0: none. Guarded by
+            /// the gate.
+            wanted: u32 = 0,
 
             fn deinit(o: *Out, gpa: Allocator) void {
                 if (o.dg) |d| {
@@ -1327,6 +1334,8 @@ pub fn ServerConnection(comptime T: type) type {
                 c.gate.lock();
                 const open = o.detached;
                 const alive = !o.ended and !o.fin;
+                const fits = open and alive and o.wanted != 0 and o.wanted <= c.room(o);
+                if (fits) o.wanted = 0;
                 c.gate.unlock();
                 if (!open) continue;
                 if (!o.told_open) {
@@ -1336,7 +1345,7 @@ pub fn ServerConnection(comptime T: type) type {
                 if (!alive) {
                     o.told_gone = true;
                     hook(c.opts.on_detached_ctx, c.handle(), .{ .gone = o.id });
-                }
+                } else if (fits) hook(c.opts.on_detached_ctx, c.handle(), .{ .room = o.id });
             }
         }
 
@@ -1390,8 +1399,12 @@ pub fn ServerConnection(comptime T: type) type {
             defer c.gate.unlock();
             const o = c.openDetached(id) orelse return error.StreamGone;
             if (bytes.len > c.opts.max_staged_stream) return error.Overloaded;
-            if (bytes.len > c.room(o)) return error.WouldBlock;
+            if (bytes.len > c.room(o)) {
+                o.wanted = std.math.lossyCast(u32, bytes.len);
+                return error.WouldBlock;
+            }
             c.stage(o, bytes) catch return error.Overloaded;
+            if (bytes.len >= o.wanted) o.wanted = 0;
         }
 
         fn detachedClose(ptr: *anyopaque, id: u62) void {

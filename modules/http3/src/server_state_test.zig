@@ -61,6 +61,7 @@ const Probe = struct {
         (switch (e) {
             .open => |id| p.opened.append(testing.allocator, id),
             .gone => |id| p.gone.append(testing.allocator, id),
+            .room => {},
         }) catch @panic("memory");
     }
 

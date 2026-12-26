@@ -215,6 +215,9 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 }
 ```
 
+A push that said `error.WouldBlock` is answered by `.room` once there is room for as much again, so nothing has to be
+tried blindly.
+
 **WebSockets** (RFC 9220) are off. With `.http = .{ .websocket = true, … }` the handler of HTTP/1.1 takes them here too
 (`websocket.accept` of the module `websocket`, whose README has one program for all three protocols), and
 `websocket.connect` opens one through an `http.Client` with this module's client in it. Each holds one of the threads
