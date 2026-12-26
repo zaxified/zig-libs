@@ -1308,3 +1308,47 @@ test "encoder stream credit: a refresh by Duplicate needs credit too" {
     try testing.expectEqual(@as(usize, 1), ins.items.len);
     try testing.expectEqual(@as(u64, 3), e.table.insertCount());
 }
+
+/// Slots a lookup of an absent `key` walks: std's maps probe linearly until a
+/// free slot, and a removed entry leaves a slot that is not free.
+fn missProbes(comptime K: type, map: anytype, key: K) usize {
+    const cap = map.capacity();
+    const hash = (std.hash_map.AutoContext(K){}).hash(key);
+    var i: usize = @intCast(hash & (cap - 1));
+    var n: usize = 0;
+    while (n < cap and !map.metadata.?[i].isFree()) : (n += 1) i = (i + 1) & (cap - 1);
+    return n;
+}
+
+fn maxMissProbes(comptime K: type, map: anytype) usize {
+    var most: usize = 0;
+    for (0..2000) |i| most = @max(most, missProbes(K, map, @intCast(1_000_000 + i * 7919)));
+    return most;
+}
+
+test "a long churn leaves the encoder's maps short to probe" {
+    var e: Encoder = .init(gpa, .{ .max_table_capacity = 4096 });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+    var value: [16]u8 = undefined;
+    for (0..30_000) |i| {
+        const v = try std.fmt.bufPrint(&value, "{d}", .{i});
+        ins.clearRetainingCapacity();
+        try testing.expect(try e.insert(.{ .name = "x-churn", .value = v }, &ins));
+        try e.feedDecoderStream(&.{0x01});
+        // A stream of its own each time, acknowledged at once.
+        section.clearRetainingCapacity();
+        const id: u62 = @intCast(i * 4);
+        try e.encodeSection(id, &.{.{ .name = "x-churn", .value = v }}, &section, &ins);
+        var ack: [wire.max_int_len]u8 = undefined;
+        try e.feedDecoderStream(ack[0..wire.encodeInt(&ack, 0x80, 7, id)]);
+    }
+    // Under 130 entries live; without a rehash the walks near the capacity.
+    try testing.expect(maxMissProbes(u64, &e.pair_index) < 64);
+    try testing.expect(maxMissProbes(u64, &e.name_index) < 64);
+    if (e.streams.capacity() != 0) try testing.expect(maxMissProbes(u62, &e.streams) <= e.streams.capacity() / 2);
+}

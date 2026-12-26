@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — Fix: after long churn the encoder's lookups walked most of
+  its maps (std keeps removed slots); they are rehashed now and then.
 - **2026-12-26** — `Decoder.sectionReader` / `SectionReader`: decode a field
   section as its octets arrive, with the limits, errors and result of
   `decodeSection`; only the line in progress is buffered.

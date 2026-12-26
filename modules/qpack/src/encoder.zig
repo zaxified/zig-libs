@@ -81,6 +81,8 @@ pub const Encoder = struct {
     /// Hashes of the fields recently encoded and not in the table: a field
     /// seen twice is worth a table entry once entries have to be evicted.
     history: [history_len]u64 = @splat(0),
+    /// Entries removed from each map since it was last rehashed.
+    removed: struct { pair: usize = 0, name: usize = 0, streams: usize = 0 } = .{},
     history_at: usize = 0,
     /// A decoder instruction cut by a chunk boundary.
     partial: [wire.max_int_len]u8 = undefined,
@@ -266,11 +268,15 @@ pub const Encoder = struct {
         st.sections -= 1;
         // What is left of a stream never exceeds what was just acknowledged
         // or still counts it: `advanceKnown` has taken it out of `risk`.
-        if (st.sections == 0) _ = e.streams.remove(stream_id);
+        if (st.sections == 0) {
+            _ = e.streams.remove(stream_id);
+            tidy(&e.streams, &e.removed.streams);
+        }
     }
 
     fn cancel(e: *Encoder, stream_id: u62) void {
         const st = e.streams.fetchRemove(stream_id) orelse return;
+        tidy(&e.streams, &e.removed.streams);
         if (st.value.max_required > e.known_received) e.leaveRisk(st.value.max_required);
         var n: usize = 0;
         for (e.sections.items) |s| {
@@ -343,13 +349,30 @@ pub const Encoder = struct {
         return std.hash.Wyhash.hash(name_hash, value);
     }
 
+    /// std's maps leave a tombstone where an entry was removed and never
+    /// rehash on their own, so after long churn a missed lookup walks most of
+    /// the map. Rehash in place after an eighth of the capacity was removed:
+    /// O(1) amortised, and at least that many slots stay free.
+    fn tidy(map: anytype, removed: *usize) void {
+        removed.* += 1;
+        if (removed.* <= map.capacity() / 8) return;
+        map.rehash(std.hash_map.AutoContext(@FieldType(@TypeOf(map.*).KV, "key")){});
+        removed.* = 0;
+    }
+
     fn evictOldest(e: *Encoder) void {
         const abs = e.table.dropped;
         const old = e.table.get(abs) orelse return;
         const nh = hashName(old.name());
         const ph = hashPair(nh, old.value());
-        if (e.name_index.get(nh) == abs) _ = e.name_index.remove(nh);
-        if (e.pair_index.get(ph) == abs) _ = e.pair_index.remove(ph);
+        if (e.name_index.get(nh) == abs) {
+            _ = e.name_index.remove(nh);
+            tidy(&e.name_index, &e.removed.name);
+        }
+        if (e.pair_index.get(ph) == abs) {
+            _ = e.pair_index.remove(ph);
+            tidy(&e.pair_index, &e.removed.pair);
+        }
         e.table.evictOldest(e.gpa);
     }
 
