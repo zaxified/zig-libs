@@ -1043,7 +1043,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 
 | | Looked for, in this order | If none |
 |---|---|---|
-| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 22 octets or more with the fixed bit |
+| short header | 1. a connection ID of ours (without any: the peer's address) · 2. the last 16 octets as the reset token of a peer at this address · 3. a worker the first octet names | a stateless reset, for 43 octets or more with the fixed bit |
 | long header | 1. a connection ID of ours · 2. version: unknown and 1200 octets or more | Version Negotiation |
 | — Initial, 0-RTT | 3. (first Destination Connection ID, the client's address) | an Initial: 4. a worker the first octet names, if the packet does not open with keys from the connection ID it carries; else a new client. 0-RTT: dropped |
 | — Handshake | 3. a worker the first octet names | dropped |
@@ -1116,7 +1116,7 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 2 | Handshake and 1-RTT packets that wait for their keys | no way past the limits (a test): the server has the keys of the Handshake level as soon as the ClientHello is whole, and nobody can have made a packet with them before; 1-RTT is read with the client's Finished, and from then on the connection is no handshake but one like any other, within its flow control, also when one of these packets ends it at once | — |
 | 2 | real addresses | `max_connections` | CONNECTION_REFUSED for who has proved its address, within the rate; silence for others |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
-| 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than its cause, so at most 21 in a row; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
+| 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than anything that causes one, so one in a row at most; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
@@ -1146,10 +1146,9 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   a client may come back from the Retry of one to another.
 - **The reset token** of a connection ID is HMAC-SHA256 of it under `reset`, cut to 16 octets. A process that starts again with the same key can then reset
   what its predecessor had. Hosts may share that key only if every datagram of a living connection reaches its own host (RFC 9000 §21.11).
-- **A reset** has 39 to 42 octets, or one less than its cause if that has fewer than 43: a client that asks for little sends packets of about 35 octets, and
-  would hear nothing otherwise. RFC 9000 §10.3 asks for
-  exactly that length and names the price: such a reset is shorter than any real packet, so somebody who watches the path recognises it. Resets have a rate of their own, and two endpoints
-  that answer each other's end after 21 at most.
+- **A reset** has 39 to 42 octets, and a datagram of fewer than 43 has none (as in quic-go and nginx): so it is always shorter than its cause, looks like a real
+  packet to who watches the path, and never causes another one. The price: a client that sends only packets of about 35 octets, a PING or an ACK, does not hear from the reset that
+  its connection is gone. It hears with its next larger packet, or by its idle timer. Resets have a rate of their own.
 
 ### Choices
 

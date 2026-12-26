@@ -565,7 +565,7 @@ pub const Endpoint = struct {
         var noise: [answers.reset_most]u8 = undefined;
         e.draw(&noise);
         e.counters.resets += 1;
-        return answer(d.local, d.remote, answers.reset(reply, d.bytes.len, &token, &noise));
+        return answer(d.local, d.remote, answers.reset(reply, &token, &noise));
     }
 
     fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {

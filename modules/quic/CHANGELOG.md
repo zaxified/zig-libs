@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **BEHAVIOURAL**, `quic.Endpoint`: a datagram of fewer than 43 octets gets no stateless reset. Before, one of 22 or more
+  got one that was an octet shorter. A client that sends only such small packets learns by its idle timer that its connection is gone.
 - **2026-12-26** — **ADDED:** `Connection.abandonMigration` gives up a `migrate` that is not proved yet: the path before is
   in use again, and the connection IDs of the attempt are retired.
 - **2026-12-26** — **Changed:** the spin bit, which does not spin, is now another random value for each connection ID of the peer
