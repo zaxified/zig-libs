@@ -1250,3 +1250,63 @@ test "only the drivers of the engine know sockets, datagrams and the endpoint of
         }
     };
 }
+
+// ── what an operator graphs, and keys that survive a restart ────────────────
+
+/// Refuses the next client while `no` is set.
+const Door = struct {
+    no: std.atomic.Value(bool) = .init(false),
+
+    fn admit(ctx: ?*anyopaque, _: usize, client: *const serve.Admission.Client) serve.Admission.Verdict {
+        const d: *Door = @ptrCast(@alignCast(ctx.?));
+        if (d.no.load(.acquire)) return .refuse;
+        return if (client.proved) .{ .accept = .{} } else .prove;
+    }
+};
+
+test "server: the transport's figures count what happened, and keep what closed connections did" {
+    var site: Site = .{};
+    var door: Door = .{};
+    var options = h.plain(Site.handler, &site);
+    options.admission = .{ .ctx = &door, .admit = Door.admit };
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, options);
+    defer s.deinit();
+    const before = s.stats();
+    try testing.expectEqual(0, before.packets_sent + before.octets_received + before.handshakes + before.retries);
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+
+    var last: serve.Stats = before;
+    for (1..3) |n| {
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+        defer v.deinit();
+        try c.run(&v);
+        try h.wait(&s, struct {
+            fn f(x: *serve.Server) bool {
+                return x.stats().connections == 0;
+            }
+        }.f);
+        const now = s.stats();
+        try testing.expectEqual(n, now.handshakes);
+        try testing.expectEqual(n, now.handshakes_done);
+        // One for each datagram of a ClientHello that needs more than one.
+        try testing.expect(now.retries > last.retries);
+        try testing.expect(now.packets_sent > last.packets_sent and now.packets_received > last.packets_received);
+        // An Initial is padded to 1200 octets, and the answer has a certificate in it.
+        try testing.expect(now.octets_received - last.octets_received >= 1200 and now.octets_sent - last.octets_sent > 500);
+        last = now;
+    }
+
+    door.no.store(true, .release);
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls };
+    defer v.deinit();
+    try c.run(&v);
+    const refused = s.stats();
+    try testing.expect(refused.handshakes_refused >= 1);
+    try testing.expectEqual(2, refused.handshakes);
+    try testing.expectEqual(0, refused.bad_tokens);
+}

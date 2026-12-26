@@ -237,6 +237,10 @@ pub const Stats = struct {
     datagrams: u64 = 0,
     accepted: u64 = 0,
     connected: u64 = 0,
+    /// Among the accepted: those whose handshake came to an end, and those that brought the token of a
+    /// NEW_TOKEN frame of ours (of another connection) and so had their address proved by it.
+    established: u64 = 0,
+    token_clients: u64 = 0,
     /// `accept` found nothing in what had come.
     junk: u64 = 0,
     /// Datagrams for another worker.
@@ -978,6 +982,7 @@ pub const Endpoint = struct {
         }
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         const hash = w.hash;
+        const by_token = in.validated == .new_token;
         e.forget(id.index);
         if (c.stats.packets_received == 0) {
             e.counters.junk += 1;
@@ -993,6 +998,7 @@ pub const Endpoint = struct {
         e.half_open.handshakes += 1;
         e.half_open.octets += @intCast(@max(0, octets));
         e.counters.accepted += 1;
+        e.counters.token_clients += @intFromBool(by_token);
         return handleOf(e, i);
     }
 
@@ -1298,6 +1304,7 @@ pub const Endpoint = struct {
         if (!c.keys.has(.read, .application)) return;
         e.forgetLoad(s);
         if (c.isOver()) return;
+        e.counters.established += 1;
         e.giveToken(c);
     }
 

@@ -451,7 +451,7 @@ test "ports of their own: each worker has one, nothing is steered, and a fixed p
     for (&jobs) |*j| try testing.expectEqual(j.octets, j.back);
     for (0..3) |i| try testing.expectEqual(@as(u64, 0), g.stats(i).handed_out);
 
-    o.address.setPort(ports[0]);
+    o.address.?.setPort(ports[0]);
     var other: Group = undefined;
     try testing.expectError(error.InvalidConfig, other.init(testing.allocator, app.io, &apps, o));
 }

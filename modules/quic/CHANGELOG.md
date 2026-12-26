@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `quic.endpoint.Stats.established` (handshakes of a server that came to an end) and `token_clients`
+  (accepted with the address proved by a NEW_TOKEN token).
+- **2026-12-26** — **ADDED:** a client's key log. `quic.connection.Config.client_key_log` takes a `tlsserver.KeyLog` and is given each
+  traffic secret of a client's connection (RFC 9850; not the exporter secret). Whoever reads them reads the traffic. Null by default.
+- **2026-12-26** — **ADDED:** `quic.Connection.info`, the figures of a live connection (`quic.connection.Info`): round trip (null until
+  measured), congestion window, octets in flight, slow-start threshold, datagram size in use, and the counters of `Stats`.
 - **2026-12-26** — `peekDatagram` returns `ReceivedDatagram` (`bytes`, `early` for 0-RTT). A datagram that can never
   be sent is `TooLarge`, not queued; unsent ones are dropped when the connection closes or idles out. Metrics are told
   once per received packet, and every qlog record names its connection (`group_id`).

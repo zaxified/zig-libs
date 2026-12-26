@@ -168,6 +168,8 @@ pub const Visit = struct {
     tls: *const tlsclient.quic.Options = &client_tls,
     config: ?*const quic.connection.Config = null,
     limits: session.Limits = .{},
+    /// Of NEW_TOKEN from an earlier connection (`Client.token`).
+    token: []const u8 = "",
     /// Stays when all calls are over, until `Client.leave`.
     stay: bool = false,
     /// Unidirectional streams of a reserved type to open once the first call is over, as many as the server
@@ -196,7 +198,7 @@ pub const Visit = struct {
 
     fn start(t: *Group.Task, w: *Group.Worker) void {
         const v: *Visit = @fieldParentPtr("task", t);
-        w.connect(.{ .remote = v.remote, .tls = v.tls, .config = v.config }, v) catch v.state.store(.refused, .release);
+        w.connect(.{ .remote = v.remote, .tls = v.tls, .config = v.config, .token = v.token }, v) catch v.state.store(.refused, .release);
     }
 
     pub fn over(v: *const Visit) bool {

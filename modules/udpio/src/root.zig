@@ -29,6 +29,7 @@ pub const Batch = socket.Batch;
 pub const Datagram = socket.Datagram;
 pub const Segments = socket.Segments;
 pub const BindError = socket.BindError;
+pub const AdoptError = socket.AdoptError;
 pub const SendError = socket.SendError;
 pub const TrySendError = socket.TrySendError;
 pub const ReceiveError = socket.ReceiveError;

@@ -237,6 +237,10 @@ needs three, and RFC 9114 section 6.2 asks for room beside them for streams of t
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 
+`stats` may be asked from any thread. Beside connections and requests it has the figures of the transport, summed over the
+workers and growing for as long as the server lives: packets and octets both ways, `packets_lost`, `handshakes`,
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `datagrams_dropped` (a socket buffer that was too small).
+
 ## In a loop of your own
 
 A framework with an event loop on each core (a ring, epoll, fibers) drives the workers itself. With `.driver = .loops` the server

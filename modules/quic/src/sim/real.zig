@@ -144,6 +144,8 @@ pub const Setup = struct {
     retry_hello: bool = false,
     /// Server: how many NEW_TOKEN frames, one after the handshake.
     new_token: bool = false,
+    /// Server: `tlsserver.Config.key_log`.
+    key_log: ?tlsserver.KeyLog = null,
     /// Server: `World.ck_away`.
     key_away: bool = false,
     /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
@@ -240,6 +242,7 @@ pub const Subject = struct {
                 .alpn_protocols = &.{"sim"},
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,
+                .key_log = setup.key_log,
                 .tickets = if (setup.tickets) &w.tickets else null,
                 .early_data = if (setup.early) &w.early else null,
                 .client_auth = if (setup.client_auth) &held.client_auth else null,

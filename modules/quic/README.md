@@ -154,6 +154,21 @@ The file is `qlog_version` 0.3 as JSON text sequences, which [qvis](https://qvis
 No event holds a key, a token, a reset token or an octet of a stream, CRYPTO or datagram. Frames are told up to 32 a packet.
 The sink is called from inside the connection and must not call it back. Off (null) costs a branch.
 
+## Statistics of a connection
+
+```zig
+const i = connection.info(); // a copy; call it where you drive the connection
+if (i.rtt) |rtt| log.info("srtt {d} us, cwnd {d}, lost {d}", .{ rtt.smoothed / 1000, i.congestion_window, i.stats.packets_lost });
+```
+
+Times are nanoseconds, sizes octets, all of the path in use.
+
+## Key log
+
+To decrypt a capture, a client sets `Config.client_key_log`, a server `tlsserver.Config.key_log`; both are a
+`tlsserver.KeyLog` whose `formatLine` makes the line of an `SSLKEYLOGFILE`. **It hands out the keys of the
+connections**: nothing turns it on but the caller.
+
 ## Errors, and what closes a connection
 
 - **Headers are not authenticated.** A `packet.Error` means "drop the packet". `packet.Walker`

@@ -114,6 +114,20 @@ pub const BindError = error{
     Unexpected,
 };
 
+/// What `adopt` can say.
+pub const AdoptError = error{
+    /// No socket, or not one of UDP over IPv4 or IPv6.
+    NotUdpSocket,
+    /// It has no port yet: `bind` it first.
+    NotBound,
+    /// It has a peer (`connect(2)`), so it reaches nobody else.
+    Connected,
+    /// The kernel refused one of the options.
+    OptionUnsupported,
+    SystemResources,
+    Unexpected,
+};
+
 pub const SendError = error{
     AccessDenied,
     AddressFamilyMismatch,
@@ -330,8 +344,36 @@ pub const Socket = struct {
         if (opts.reuse_port) try setOption(fd, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1);
         const v6 = family == linux.AF.INET6;
         if (v6) if (opts.ip6_only) |only| try setOption(fd, linux.SOL.IPV6, linux.IPV6.V6ONLY, @intFromBool(only));
-        // The IPv4 options go on an IPv6 socket too: they govern the v4-mapped
-        // half of a dual stack.
+        const extras = try configure(fd, v6, opts);
+
+        var storage: SockAddr = undefined;
+        var len = storage.set(addr);
+        switch (linux.errno(linux.bind(fd, &storage.any, len))) {
+            .SUCCESS => {},
+            .ACCES, .PERM => return error.AccessDenied,
+            .ADDRINUSE => return error.AddressInUse,
+            .ADDRNOTAVAIL, .NODEV => return error.AddressUnavailable,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        len = @sizeOf(SockAddr);
+        if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        return .{
+            .net = .{ .handle = fd, .address = storage.get() },
+            .gso = opts.gso and hasSegment(fd),
+            .gro = extras.gro,
+            .drop_counter = extras.drop_counter,
+            .syscalls = true,
+            // `std.Io.Threaded` has no name for an ICMP refusal.
+            .own_wait = opts.recv_errors or opts.tx_timestamps,
+            .errors = opts.recv_errors,
+            .stamps = opts.tx_timestamps,
+        };
+    }
+
+    /// The options of `opts` that do not have to precede `bind`. `v6`: the socket is of family IPv6.
+    fn configure(fd: linux.fd_t, v6: bool, opts: Options) error{OptionUnsupported}!struct { drop_counter: bool, gro: bool } {
         if (opts.pktinfo) {
             try setOption(fd, linux.SOL.IP, linux.IP.PKTINFO, 1);
             if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVPKTINFO, 1);
@@ -363,28 +405,54 @@ pub const Socket = struct {
         // A kernel without GRO just receives one datagram at a time.
         var gro = false;
         if (opts.gro) gro = if (setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 1)) |_| true else |_| false;
+        return .{ .drop_counter = drop_counter, .gro = gro };
+    }
 
+    /// A UDP socket somebody else made and bound (socket activation, another network namespace, options
+    /// that need a privilege the program has given up), made ready as `bind` would have: `opts` are set on it,
+    /// but for `reuse_port` and `ip6_only`, which only `bind` time can set and which are ignored. Also cleared, when
+    /// `opts` does not ask for them: the error queue, the kernel's timestamps and `UDP_SEGMENT`, and `UDP_GRO`
+    /// without `gro`. Other options stay (`SO_MARK`, `SO_BINDTODEVICE`, filters); one that adds control messages
+    /// to what is received can truncate them. The socket stays the caller's to close, also after an error,
+    /// by which time some options may be set. To change nothing: `wrap`.
+    pub fn adopt(fd: linux.fd_t, opts: Options) AdoptError!Socket {
+        const type_ = getOption(fd, linux.SOL.SOCKET, linux.SO.TYPE) orelse return error.NotUdpSocket;
+        const family = getOption(fd, linux.SOL.SOCKET, linux.SO.DOMAIN) orelse return error.NotUdpSocket;
+        const protocol = getOption(fd, linux.SOL.SOCKET, linux.SO.PROTOCOL) orelse return error.NotUdpSocket;
+        if (type_ != linux.SOCK.DGRAM or protocol != linux.IPPROTO.UDP or
+            (family != linux.AF.INET and family != linux.AF.INET6)) return error.NotUdpSocket;
         var storage: SockAddr = undefined;
-        var len = storage.set(addr);
-        switch (linux.errno(linux.bind(fd, &storage.any, len))) {
-            .SUCCESS => {},
-            .ACCES, .PERM => return error.AccessDenied,
-            .ADDRINUSE => return error.AddressInUse,
-            .ADDRNOTAVAIL, .NODEV => return error.AddressUnavailable,
-            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-            .NOMEM => return error.SystemResources,
+        var len: linux.socklen_t = @sizeOf(SockAddr);
+        switch (linux.errno(linux.getpeername(fd, &storage.any, &len))) {
+            .SUCCESS => return error.Connected,
+            .NOTCONN => {},
+            .NOBUFS, .NOMEM => return error.SystemResources,
             else => return error.Unexpected,
         }
         len = @sizeOf(SockAddr);
         if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        const address_ = storage.get();
+        if (address_.getPort() == 0) return error.NotBound;
+        const v6 = family == linux.AF.INET6;
+        // Before `configure`, which turns on what is asked for.
+        if (!opts.recv_errors) {
+            try setOption(fd, linux.SOL.IP, linux.IP.RECVERR, 0);
+            if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVERR, 0);
+        }
+        if (!opts.tx_timestamps and !opts.rx_hardware_timestamps)
+            try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPING_OLD, 0);
+        if (!opts.timestamps) try setOption(fd, linux.SOL.SOCKET, linux.SO.TIMESTAMPNS_OLD, 0);
+        // A kernel without them has nothing to clear.
+        _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT, 0) catch {};
+        if (!opts.gro) _ = setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 0) catch {};
+        const extras = try configure(fd, v6, opts);
         return .{
-            .net = .{ .handle = fd, .address = storage.get() },
+            .net = .{ .handle = fd, .address = address_ },
             .gso = opts.gso and hasSegment(fd),
-            .gro = gro,
-            .drop_counter = drop_counter,
+            .gro = extras.gro,
+            .drop_counter = extras.drop_counter,
             .syscalls = true,
-            // `std.Io.Threaded` has no name for an ICMP refusal.
-            .own_wait = opts.recv_errors or opts.tx_timestamps,
+            .own_wait = opts.recv_errors or opts.tx_timestamps or needsOwnWait(fd),
             .errors = opts.recv_errors,
             .stamps = opts.tx_timestamps,
         };
