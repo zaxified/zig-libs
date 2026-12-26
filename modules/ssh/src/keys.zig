@@ -30,6 +30,7 @@ const transport = @import("transport.zig");
 const rsa = @import("rsa");
 const p521 = @import("p521");
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
@@ -47,6 +48,8 @@ pub const KeyType = enum {
     ecdsa_p521,
     /// `ssh-mldsa44-ed25519`, the ML-DSA-44 + Ed25519 composite.
     mldsa44_ed25519,
+    /// `ssh-mldsa87-p384`, the ML-DSA-87 + ECDSA P-384 composite.
+    mldsa87_p384,
 
     /// The key-type string inside the blob and in the second field of a
     /// `known_hosts` line (`ssh-rsa` for RSA, whatever hash signs with it).
@@ -58,6 +61,7 @@ pub const KeyType = enum {
             .ecdsa_p384 => "ecdsa-sha2-nistp384",
             .ecdsa_p521 => "ecdsa-sha2-nistp521",
             .mldsa44_ed25519 => mldsa_ed25519.name,
+            .mldsa87_p384 => mldsa_p384.name,
         };
     }
 
@@ -74,12 +78,15 @@ pub const KeyType = enum {
 
 /// Largest blob `PublicKey.parse` accepts: an RSA key at the `rsa` module's
 /// modulus cap (`string "ssh-rsa"`, `mpint e` of at most 4 bytes plus a sign
-/// byte, `mpint n` with its sign byte) or the 1371-byte `ssh-mldsa44-ed25519`
+/// byte, `mpint n` with its sign byte) or the 2717-byte `ssh-mldsa87-p384`
 /// blob, whichever is larger (RSA at the default 8192-bit cap: 1049).
-pub const max_blob_len = @max((4 + 7) + (4 + 5) + (4 + 1 + rsa.max_modulus_len), mldsa_blob_len);
+pub const max_blob_len = @max((4 + 7) + (4 + 5) + (4 + 1 + rsa.max_modulus_len), mldsa87_blob_len);
 
 /// `string "ssh-mldsa44-ed25519" || string(1344-byte composite key)`.
 pub const mldsa_blob_len = (4 + mldsa_ed25519.name.len) + (4 + mldsa_ed25519.public_length);
+
+/// `string "ssh-mldsa87-p384" || string(2693-byte composite key)`.
+pub const mldsa87_blob_len = (4 + mldsa_p384.name.len) + (4 + mldsa_p384.public_length);
 
 /// Length of `PublicKey.fingerprintSha256`'s result: `SHA256:` + 43.
 pub const fingerprint_sha256_len = 7 + 43;
@@ -136,15 +143,8 @@ pub const PublicKey = struct {
             .ecdsa_p256 => try parseEcdsa(EcdsaP256, "nistp256", &c),
             .ecdsa_p384 => try parseEcdsa(EcdsaP384, "nistp384", &c),
             .ecdsa_p521 => try parseEcdsa(EcdsaP521, "nistp521", &c),
-            .mldsa44_ed25519 => {
-                const pk = c.string() catch return error.InvalidKey;
-                if (pk.len != mldsa_ed25519.public_length) return error.InvalidKey;
-                // Every 1312-byte string decodes as an ML-DSA-44 key (FIPS
-                // 204 pkDecode has no invalid input); the Ed25519 half must
-                // be a canonical point.
-                const ed = pk[mldsa_ed25519.MlDsa44.PublicKey.encoded_length..][0..Ed25519.PublicKey.encoded_length];
-                _ = Ed25519.PublicKey.fromBytes(ed.*) catch return error.InvalidKey;
-            },
+            .mldsa44_ed25519 => try parseHybrid(mldsa_ed25519, &c),
+            .mldsa87_p384 => try parseHybrid(mldsa_p384, &c),
         }
         if (!c.atEnd()) return error.InvalidKey;
         return .{ .kind = kind, .blob = blob };
@@ -196,6 +196,11 @@ pub const PublicKey = struct {
         return out;
     }
 };
+
+fn parseHybrid(comptime M: type, c: *Cursor) ParseError!void {
+    const pk = c.string() catch return error.InvalidKey;
+    if (pk.len != M.public_length or !M.validPublic(pk[0..M.public_length])) return error.InvalidKey;
+}
 
 fn parseEcdsa(comptime E: type, comptime curve: []const u8, c: *Cursor) ParseError!void {
     const curve_name = c.string() catch return error.InvalidKey;
@@ -640,24 +645,28 @@ test "PublicKey.parse: a blob of exactly max_blob_len is parsed, one byte more i
 
 // ── ssh-mldsa44-ed25519 ─────────────────────────────────────────────────────
 
-test "ssh-mldsa44-ed25519: OpenSSH's own signature (ssh-keygen -Y sign) verifies; a changed message does not" {
+test "the ML-DSA hybrids: OpenSSH's own signatures (ssh-keygen -Y sign) verify; a changed message does not" {
+    try sshsigVerifies(.mldsa44_ed25519, hv.mldsa44_ed25519_sshsig, hv.mldsa44_ed25519_pub_line, hv.mldsa44_ed25519_sshsig_msg);
+    try sshsigVerifies(.mldsa87_p384, hv.mldsa87_p384_sshsig, hv.mldsa87_p384_pub_line, hv.mldsa87_p384_sshsig_msg);
+}
+
+fn sshsigVerifies(kind: KeyType, armored: []const u8, pub_line: []const u8, message: []const u8) !void {
     // SSHSIG (OpenSSH `PROTOCOL.sshsig`): "SSHSIG" || uint32 1 || string
     // publickey || string namespace || string reserved || string hash ||
     // string signature, over "SSHSIG" || string namespace || string reserved
     // || string hash || string H(message).
     const t = std.testing;
-    const armored = hv.mldsa44_ed25519_sshsig;
     const begin = "-----BEGIN SSH SIGNATURE-----\n";
     const end = "-----END SSH SIGNATURE-----";
     const body_end = std.mem.find(u8, armored, end).?;
-    var b64buf: [8192]u8 = undefined;
+    var b64buf: [12 * 1024]u8 = undefined;
     var n: usize = 0;
     for (armored[begin.len..body_end]) |ch| {
         if (ch == '\n') continue;
         b64buf[n] = ch;
         n += 1;
     }
-    var bin: [6144]u8 = undefined;
+    var bin: [9 * 1024]u8 = undefined;
     const bin_len = try b64.Decoder.calcSizeForSlice(b64buf[0..n]);
     try b64.Decoder.decode(bin[0..bin_len], b64buf[0..n]);
     try t.expectEqualStrings("SSHSIG", bin[0..6]);
@@ -672,10 +681,10 @@ test "ssh-mldsa44-ed25519: OpenSSH's own signature (ssh-keygen -Y sign) verifies
     try t.expectEqualStrings("sha512", hash_alg);
 
     const key = try PublicKey.parse(pk_blob);
-    try t.expectEqual(KeyType.mldsa44_ed25519, key.kind);
+    try t.expectEqual(kind, key.kind);
     // The key in the signature is the fixture's `.pub` key.
     var line_buf: [max_blob_len]u8 = undefined;
-    const line = try parseAuthorizedKeyLine(hv.mldsa44_ed25519_pub_line, &line_buf);
+    const line = try parseAuthorizedKeyLine(pub_line, &line_buf);
     try t.expect(line.key.eql(key));
     try t.expectEqualStrings("zig-ssh-kat", line.comment);
 
@@ -693,10 +702,10 @@ test "ssh-mldsa44-ed25519: OpenSSH's own signature (ssh-keygen -Y sign) verifies
             return w.buffered();
         }
     }.f;
-    try key.verify(sig, try signed(&signed_buf, namespace, reserved, hash_alg, hv.mldsa44_ed25519_sshsig_msg));
+    try key.verify(sig, try signed(&signed_buf, namespace, reserved, hash_alg, message));
     var other_buf: [256]u8 = undefined;
     try t.expectError(error.InvalidSignature, key.verify(sig, try signed(&other_buf, namespace, reserved, hash_alg, "another message\n")));
-    try t.expectError(error.InvalidSignature, key.verify(sig, try signed(&other_buf, "other-namespace", reserved, hash_alg, hv.mldsa44_ed25519_sshsig_msg)));
+    try t.expectError(error.InvalidSignature, key.verify(sig, try signed(&other_buf, "other-namespace", reserved, hash_alg, message)));
 }
 
 test "ssh-mldsa44-ed25519: PublicKey.parse refuses wrong lengths, trailing bytes and a non-canonical Ed25519 half" {
@@ -759,4 +768,28 @@ test "ssh-mldsa44-ed25519: a signature blob whose halves come from two keys is r
     defer gpa.free(short);
     std.mem.writeInt(u32, short[head - 4 ..][0..4], @intCast(short.len - head), .big);
     try t.expectError(error.InvalidSignature, key.verify(short, "data"));
+}
+
+test "ssh-mldsa87-p384: PublicKey.parse refuses wrong lengths, trailing bytes and a Q that is no uncompressed point" {
+    const t = std.testing;
+    var line_buf: [max_blob_len]u8 = undefined;
+    const good = (try parseAuthorizedKeyLine(hv.mldsa87_p384_pub_line, &line_buf)).key.blob;
+    try t.expectEqual(mldsa87_blob_len, good.len);
+    const pk = good[4 + mldsa_p384.name.len + 4 ..];
+    var body: [mldsa_p384.public_length + 1]u8 = @splat(0);
+    @memcpy(body[0..pk.len], pk);
+    var buf: [max_blob_len + 8]u8 = undefined;
+    for ([_]usize{ 0, pk.len - 1, pk.len + 1 }) |n| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try messages.writeString(&w, mldsa_p384.name);
+        try messages.writeString(&w, body[0..n]);
+        try t.expectError(error.InvalidKey, PublicKey.parse(w.buffered()));
+    }
+    // Q's length field, its form byte and its last byte.
+    for ([_]usize{ 2595, 2596, pk.len - 1 }) |pos| {
+        @memcpy(buf[0..good.len], good);
+        buf[good.len - pk.len + pos] ^= 1;
+        try t.expectError(error.InvalidKey, PublicKey.parse(buf[0..good.len]));
+    }
+    _ = try PublicKey.parse(good);
 }

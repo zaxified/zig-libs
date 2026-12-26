@@ -53,6 +53,12 @@ pub const sign_burn = 16 * 1024;
 /// not measured.
 pub const sign_mldsa_burn = 256 * 1024;
 
+/// `HostKey.sign` for `ssh-mldsa87-p384`: ML-DSA-87's matrix is 8x7 where
+/// ML-DSA-44's is 4x4. Dirtied 591 599 B (578 KiB) in ReleaseFast with a
+/// 16 KiB burn, probe frames included (`stackprobe_test.zig`, 2026-12-26), so
+/// 768 KiB leaves 33 % of margin.
+pub const sign_mldsa87_burn = 768 * 1024;
+
 /// `HostKey.fromOpenSSH` and the container parsers: the 16 KiB container and
 /// 24 KiB base64 buffers plus the key derivation dirtied 48.8 KiB (ed25519)
 /// and 52.6 KiB (ecdsa-p256) in ReleaseFast; ecdsa-p521 (the
@@ -70,6 +76,10 @@ pub const load_burn = 128 * 1024;
 /// (`stackprobe_test.zig`, 2026-12-04; found at `load_burn`), so 320 KiB
 /// leaves 26 % of margin.
 pub const load_mldsa_burn = 320 * 1024;
+
+/// `load_mldsa_burn` for `ssh-mldsa87-p384`: dirtied 626 543 B (612 KiB),
+/// measured as above, so 768 KiB leaves 25 % of margin.
+pub const load_mldsa87_burn = 768 * 1024;
 
 /// The six per-method KEX entry points (`transport.curve25519Kex`, …,
 /// `server.dhGroupKexServer`), one size per method: one size for all would
@@ -104,6 +114,9 @@ pub const install_burn = 8 * 1024;
 /// `writePacket` / `readPacket`: the plaintext buffer and the per-packet key
 /// material.
 pub const record_burn = 16 * 1024;
+/// `writePacket` with a payload over `transport.max_write_payload`: the
+/// 20 KiB frame (`transport.large_frame_len`) instead of the 8 KiB one.
+pub const record_large_burn = record_burn + 12 * 1024;
 
 /// `PasswordCheck.check`: the server's password hook runs one frame down, so
 /// its own frames (a hash, a constant-time compare, a lookup) are zeroed too.

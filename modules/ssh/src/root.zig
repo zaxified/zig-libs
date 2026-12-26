@@ -62,6 +62,9 @@ pub const knownhosts = @import("knownhosts.zig");
 /// (raw sign/verify and the seed-held key pair `HostKey.mldsa44_ed25519`
 /// carries).
 pub const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+/// `ssh-mldsa87-p384`, the ML-DSA-87 + ECDSA P-384 composite signature
+/// (`HostKey.mldsa87_p384`).
+pub const mldsa_p384 = @import("mldsa_p384.zig");
 pub const certs = @import("certs.zig");
 pub const agent = @import("agent.zig");
 /// The server's connection protocol in Go `x/crypto/ssh`'s shape: channels
@@ -92,7 +95,7 @@ pub const meta = .{
     // One Transport instance = one caller-owned connection with its own
     // sequence-number/cipher state; nothing shared/global.
     .concurrency = .single_owner,
-    .model_after = "RFC 4253/4251/4252/4254 + RFC 8731 (curve25519-sha256) + RFC 8332/8709/5656 + draft-miller-sshm-mldsa44-ed25519-composite-sigs (host+user key algorithms) + RFC 8308 (ext-info / server-sig-algs); design ref ringtailsoftware/misshod (MIT) shape only, no source copied",
+    .model_after = "RFC 4253/4251/4252/4254 + RFC 8731 (curve25519-sha256) + RFC 8332/8709/5656 + draft-ietf-sshm-composite-sigs (host+user key algorithms) + RFC 8308 (ext-info / server-sig-algs); design ref ringtailsoftware/misshod (MIT) shape only, no source copied",
     .deps = .{ "rsa", "montint", "aes192", "p256", "p384", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, // p256, p384: ECDH and the secret work of ECDSA host keys (std's can branch on the scalar); des: the legacy 3des-cbc opt-in (insecure_encryption_algorithms); netaddr: the `source-address` critical option's address and CIDR matching; mlkem: ML-KEM-768 of mlkem768x25519-sha256; keycodec: the host-key PEM block walk and its constant-time base64; aesgcm: aes{128,256}-gcm@openssh.com packets (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 };
 
@@ -136,6 +139,7 @@ test {
     _ = keys;
     _ = knownhosts;
     _ = mldsa_ed25519;
+    _ = mldsa_p384;
     _ = certs;
     _ = agent;
     _ = serverconn;
