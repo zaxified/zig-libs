@@ -23,6 +23,7 @@ pub const alt_svc_len = serve.alt_svc_len;
 /// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.
 pub const client = @import("client.zig");
 pub const Client = client.Client;
+pub const MoveError = client.MoveError;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{

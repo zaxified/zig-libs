@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (`Client`): `move`** with `MoveError`: after a change of network the HTTP/3 connections and the
+  requests under way go on from another socket.
 - **2026-12-26** — **ADDED (`Server`): `Options.host_key`,** one secret from which the keys of stateless resets and address
   tokens are derived, so that after a restart old clients are reset at once and their tokens taken. Null (as before): drawn.
 - **2026-12-26** — **ADDED (`Server`): figures of the transport in `stats`:** `transport.sent`, `received`, `lost` (packets),

@@ -369,3 +369,21 @@ test "a request body streamed over HTTP/3 goes through ProxyHandler, its length 
     }
     try r.expect("/", "GET none ");
 }
+
+test "move: a download under way and the next request go on from another socket, on the same connection" {
+    var r: Rig = undefined;
+    try r.init(ch.plain, .{}, null);
+    defer r.deinit();
+    {
+        var res = try r.http.request(.get, r.url("/big"), .{});
+        defer res.deinit();
+        const body = res.reader();
+        try body.discardAll(1000);
+        try r.h3.move(null);
+        try testing.expectEqual(Site.big - 1000, try body.discardRemaining());
+    }
+    // A second move, with nothing under way.
+    try r.h3.move(null);
+    try r.expect("/hello", "Hello over HTTP/3\n");
+    try testing.expectEqual(1, r.h3.stats().connections_opened);
+}

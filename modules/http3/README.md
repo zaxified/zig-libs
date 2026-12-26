@@ -87,6 +87,8 @@ HTTP/3: then it is a later one.) There is nothing else to call: `client` is an o
   apart: one where nobody answers over UDP costs its first request `fallback_ms`, goes over TCP for `broken_ms`, and takes HTTP/3
   from nobody else. A new such list each time costs `fallback_ms` each time.
 - `RequestOptions.interim` is told of 103 (Early Hints) and the like while the request waits, as over TCP.
+- `move(null)` after the machine's network has changed: HTTP/3 connections go on from a new socket, requests under way
+  with them. Nothing calls it by itself.
 - `learn` takes an `Alt-Svc` value that was kept from the last run; `stats` counts connections, fallbacks and repeats.
 
 ### Asking the DNS
