@@ -208,6 +208,23 @@ challenge to another address carries none.
 | a limit in the peer's parameters of 0, 1 or 2^62-1 | payload 0 or what one packet of ours holds; no arithmetic on it beyond a `min` |
 | datagrams to an unproved address | the three-times limit: nothing beyond what it allows leaves |
 
+## qlog
+
+`Config.qlog` is a sink (`qlog.Sink`); null, the default, costs a branch at each place. Events: `connection_started`,
+`state_updated`, `parameters_set` (both sides), `packet_sent`, `packet_received` (after the AEAD check and the duplicate
+check), `packet_lost`, `metrics_updated` (after an ACK frame and after a timer), `connection_closed`. Not told: Retry,
+Version Negotiation, dropped packets, key updates, paths and MTU search.
+
+- **No content.** A frame is its type and numbers (`FrameInfo`); CRYPTO, stream, datagram and new-token octets are
+  lengths, challenge data is left out, stateless reset tokens (also of a preferred address) are null before a sink
+  sees the parameters. Connection IDs and the peer's close reason are told: both are on the wire in the clear or are
+  meant to be read. `qlog.Writer` writes anything but printable ASCII of the reason as an escape.
+- **Format.** `qlog_version` 0.3, JSON-SEQ, `transport:`, `recovery:` and `connectivity:` names, as quic-go 0.60 writes
+  them; qvis reads this. draft-ietf-quic-qlog-quic-events renames them to `quic:` (ngtcp2 writes that), which we do not.
+- **Order.** Events are in the order of the connection's work; times are its `Instant`s in milliseconds, relative.
+  `connection_started` comes in `init` before the first ClientHello. A `packet_sent` is told before the packet is
+  protected, so one that then fails to be sealed or recorded was told all the same.
+
 ## Refusals and the codes they map to
 
 Packet headers are not authenticated: no `packet.Error` closes a connection, the packet is dropped.

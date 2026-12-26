@@ -18,6 +18,7 @@ const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const mtu = @import("connection_mtu.zig");
 const varint = @import("varint.zig");
+const qlog = @import("qlog.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 
@@ -127,6 +128,7 @@ const Builder = struct {
         }
         if (o.level != .application) packet.setLength(buf, o.head, o.payload + tag_len) catch return c.fail(.internal_error, null);
         const record = if (o.own.isEmpty()) o.own.stream else c.addOwn(o.own) catch return c.fail(.internal_error, null);
+        if (c.config.qlog) |*sink| tellSent(c, sink, o.level, o.pn, buf, o.head, o.payload);
         const n = c.keys.seal(o.level, buf, o.head, o.payload, o.pn) catch return c.fail(.internal_error, null);
         const space = o.level.space();
         c.recovery.packetSent(c.gpa, c.now, space, .{
@@ -152,6 +154,17 @@ const Builder = struct {
         } else c.silent +|= 1;
     }
 };
+
+/// Before the packet is protected, while its frames can be read.
+fn tellSent(c: *const Connection, sink: *const qlog.Sink, level: Level, pn: u62, buf: []const u8, head: packet.Written, payload: usize) void {
+    const kind: qlog.PacketType = switch (level) {
+        .initial => .initial,
+        .early => .zero_rtt,
+        .handshake => .handshake,
+        .application => .one_rtt,
+    };
+    qlog.tellPacket(sink, &c.qlogOrigin(), true, kind, pn, head.len + payload + tag_len, buf[head.len..][0..payload]);
+}
 
 /// Fills one datagram and returns its length, 0 when nothing goes out.
 fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
@@ -474,6 +487,7 @@ fn aside(c: *Connection, p: *paths.Path, out: []u8) ?connection.Transmit {
     if (p.answer) |data| n += (frame.Frame{ .path_response = data }).write(payload) catch return null;
     if (p.ask) n += (frame.Frame{ .path_challenge = paths.nextChallenge(c, p) }).write(payload[n..]) catch return null;
     @memset(payload[n..], 0);
+    if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = false, .record = .empty }) catch return null;
     p.answer = null;
@@ -494,6 +508,7 @@ fn search(c: *Connection, buf: []u8) ?connection.Transmit {
     const payload = buf[head.len .. buf.len - tag_len];
     @memset(payload, 0);
     _ = (@as(frame.Frame, .ping)).write(payload) catch return null;
+    if (c.config.qlog) |*sink| tellSent(c, sink, .application, pn, buf, head, payload.len);
     const len = c.keys.seal(.application, buf, head, payload.len, pn) catch return null;
     c.recovery.packetSent(c.gpa, c.now, space, .{ .number = pn, .size = @intCast(len), .ack_eliciting = true, .mtu_probe = true, .record = .empty }) catch return null;
     mtu.sent(c, @intCast(len), pn);
@@ -549,6 +564,7 @@ fn closing(c: *Connection, out: []u8) ?connection.Transmit {
         @memset(payload[n..][0..fill], 0);
         n += fill;
         if (level != .application) packet.setLength(buf, head, n + tag_len) catch continue;
+        if (c.config.qlog) |*sink| tellSent(c, sink, level, pn, buf, head, n);
         const len = c.keys.seal(level, buf, head, n, pn) catch continue;
         // Not followed: nobody answers it, and it must not need memory.
         c.recovery.packetSent(c.gpa, c.now, level.space(), .{

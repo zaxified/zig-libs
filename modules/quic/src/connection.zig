@@ -32,6 +32,7 @@ const outbound = @import("connection_send.zig");
 const burn = @import("burn.zig");
 const paths = @import("connection_paths.zig");
 const datagram = @import("datagram.zig");
+const qlog = @import("qlog.zig");
 const mtu = @import("connection_mtu.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
@@ -104,6 +105,9 @@ pub const Config = struct {
     handshake: handshake.Limits = .{},
     /// Unreliable datagrams (RFC 9221).
     datagrams: Datagrams = .{},
+    /// Told what each connection does (`quic.qlog`); null, the default: nothing is told. One sink
+    /// serves all connections: `qlog.Origin.odcid` says which.
+    qlog: ?qlog.Sink = null,
 
     /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
     /// `max_frame_size`.
@@ -518,6 +522,11 @@ pub const Connection = struct {
         errdefer c.release();
         c.token = try c.gpa.dupe(u8, o.token);
 
+        if (cfg.qlog) |*s| c.tell(s, .{ .connection_started = .{
+            .version = c.version.wire(),
+            .local_cid = c.local_cid,
+            .remote_cid = c.remote_ids.slots[c.remote_ids.current].cid,
+        } });
         var buf: [handshake.Handshake.max_parameters]u8 = undefined;
         const n = try c.encodeParameters(&buf, &o);
         var ticket: [resumption_len]u8 = undefined;
@@ -610,6 +619,12 @@ pub const Connection = struct {
             if (o.reset_token) |t| p.stateless_reset_token = t.*;
         }
         p.max_datagram_frame_size = cfg.datagrams.max_frame_size;
+        if (cfg.qlog) |*sink| {
+            var told = p;
+            told.stateless_reset_token = null;
+            told.preferred_address = null;
+            c.tell(sink, .{ .parameters_set = .{ .local = true, .parameters = &told } });
+        }
         const r = c.random();
         const grease: ?transport_params.Grease = if (cfg.grease) .{ .n = @truncate(r), .value = std.mem.asBytes(&r)[4..][0..@as(usize, @intCast(r >> 61 & 3))] } else null;
         return transport_params.write(buf, &p, c.side, grease) catch error.InvalidConfig;
@@ -630,6 +645,60 @@ pub const Connection = struct {
         c.peer_datagram = p.max_datagram_frame_size;
         c.events.bidi_available = c.events.bidi_available or p.initial_max_streams_bidi != 0;
         c.events.uni_available = c.events.uni_available or p.initial_max_streams_uni != 0;
+    }
+
+    // ── qlog ────────────────────────────────────────────────────────────────
+
+    /// Only where a sink is set.
+    pub fn qlogOrigin(c: *const Connection) qlog.Origin {
+        return .{ .odcid = c.original_dcid, .side = c.side, .now = c.now };
+    }
+
+    pub fn tell(c: *const Connection, sink: *const qlog.Sink, ev: qlog.Event) void {
+        sink.event(sink.ctx, &c.qlogOrigin(), &ev);
+    }
+
+    /// The round trip and the window of the path in use.
+    pub fn tellMetrics(c: *Connection) void {
+        const sink = &(c.config.qlog orelse return);
+        const p = c.recovery.path();
+        c.tell(sink, .{ .metrics_updated = .{
+            .min_rtt = p.rtt.min,
+            .smoothed_rtt = p.rtt.smoothed,
+            .latest_rtt = p.rtt.latest,
+            .rtt_variance = p.rtt.variance,
+            .congestion_window = p.congestion.window(),
+            .bytes_in_flight = p.in_flight,
+            .pto_count = c.recovery.probe_count,
+        } });
+    }
+
+    /// The state, told when it changes.
+    pub fn moveTo(c: *Connection, state: State) void {
+        if (c.state == state) return;
+        c.state = state;
+        if (c.config.qlog) |*sink| c.tell(sink, .{ .state_updated = switch (state) {
+            inline else => |s| @field(qlog.State, @tagName(s)),
+        } });
+    }
+
+    /// `closed` as it was just set.
+    fn tellClosed(c: *const Connection) void {
+        const sink = &(c.config.qlog orelse return);
+        const of = struct {
+            fn close(who: @TypeOf(@as(qlog.Closing, undefined).initiator), x: Close) qlog.Closing {
+                return .{ .initiator = who, .space = if (x.space == .transport) .transport else .application, .code = x.code, .reason = x.reason };
+            }
+        };
+        c.tell(sink, .{ .connection_closed = switch (c.closed) {
+            .local => |x| of.close(.local, x),
+            .peer => |x| of.close(.remote, x),
+            .idle_timeout => .{ .initiator = null, .trigger = .idle_timeout },
+            .handshake_timeout => .{ .initiator = null, .trigger = .handshake_timeout },
+            .path_lost => .{ .initiator = null, .trigger = .path_lost },
+            .stateless_reset => .{ .initiator = .remote, .trigger = .stateless_reset },
+            .version_mismatch => .{ .initiator = .remote, .trigger = .version_mismatch },
+        } });
     }
 
     /// Wipes every key and gives everything back; borrowed pieces are released.
@@ -719,7 +788,7 @@ pub const Connection = struct {
             .finished => return,
             .closing, .draining => {
                 c.closingClock();
-                if (c.over_at.? <= c.now) c.state = .finished;
+                if (c.over_at.? <= c.now) c.moveTo(.finished);
                 return;
             },
             .handshaking, .connected, .confirmed => {},
@@ -740,6 +809,7 @@ pub const Connection = struct {
         const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
         for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
         mtu.settle(c, if (due.probes[2] != 0) c.recovery.probe_count else 0);
+        c.tellMetrics();
         if (c.side == .client and due.probes[0] | due.probes[1] != 0 and c.keys.has(.write, .application)) {
             // RFC 9002 §6.2.4: another space is probed with it. The server may be done with the handshake
             // and have no keys for this probe. Then only a 1-RTT packet tells it that the client is at
@@ -836,8 +906,9 @@ pub const Connection = struct {
     }
 
     fn beginClosing(c: *Connection, why: Close) void {
-        c.state = .closing;
+        c.moveTo(.closing);
         c.closed = .{ .local = why };
+        c.tellClosed();
         c.events.closed = true;
         c.close_owed = true;
         c.dropKept();
@@ -856,8 +927,9 @@ pub const Connection = struct {
             c.closed = w;
             c.events.closed = true;
             c.dropKept();
+            c.tellClosed();
         }
-        c.state = .draining;
+        c.moveTo(.draining);
         c.closingClock();
     }
 
@@ -865,7 +937,8 @@ pub const Connection = struct {
     pub fn over(c: *Connection, why: Closed) void {
         c.closed = why;
         c.events.closed = true;
-        c.state = .finished;
+        c.tellClosed();
+        c.moveTo(.finished);
         c.dropKept();
     }
 
@@ -881,7 +954,7 @@ pub const Connection = struct {
     /// The handshake is confirmed (RFC 9001 §4.1.2).
     pub fn confirm(c: *Connection) void {
         if (c.state != .connected) return;
-        c.state = .confirmed;
+        c.moveTo(.confirmed);
         c.notices.confirmed = true;
         c.recovery.handshakeConfirmed(c.now);
         c.discard(.initial);
@@ -1231,6 +1304,11 @@ pub const Connection = struct {
         pub fn onLost(h: *const Settled, space: recovery_mod.Space, p: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
             const c = h.c;
             c.stats.packets_lost += 1;
+            if (c.config.qlog) |*sink| c.tell(sink, .{ .packet_lost = .{ .number = p.pn, .type = switch (space) {
+                .initial => .initial,
+                .handshake => .handshake,
+                .application => if (p.zero_rtt) .zero_rtt else .one_rtt,
+            } } });
             if (space == .application) mtu.onLost(c, p);
             return h.again(space, record);
         }

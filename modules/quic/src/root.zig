@@ -41,6 +41,7 @@ pub const recovery = @import("recovery.zig");
 pub const congestion = @import("congestion.zig");
 pub const ack_tracker = @import("ack_tracker.zig");
 pub const keys = @import("keys.zig");
+pub const qlog = @import("qlog.zig");
 pub const handshake = @import("handshake.zig");
 pub const connection = @import("connection.zig");
 pub const Connection = connection.Connection;
@@ -116,6 +117,7 @@ test {
     _ = connection;
     _ = @import("connection_ids.zig");
     _ = @import("datagram.zig");
+    _ = @import("qlog_test.zig");
     _ = @import("connection_datagram_test.zig");
     _ = @import("handshake_test.zig");
     _ = @import("connection_test.zig");

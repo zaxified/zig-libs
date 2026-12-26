@@ -20,6 +20,7 @@ const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const TransportError = @import("error_code.zig").TransportError;
 const mtu = @import("connection_mtu.zig");
+const qlog = @import("qlog.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 const Space = @import("recovery.zig").Space;
@@ -168,6 +169,15 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     }
     c.stats.packets_received += 1;
     c.heard = true;
+    if (c.config.qlog) |*sink| {
+        const told: qlog.PacketType = switch (level) {
+            .initial => .initial,
+            .early => .zero_rtt,
+            .handshake => .handshake,
+            .application => .one_rtt,
+        };
+        qlog.tellPacket(sink, &c.qlogOrigin(), false, told, o.pn, bytes.len, o.payload);
+    }
     c.idle_from = c.now;
     c.asked = false;
     c.alive_at = c.now;
@@ -387,6 +397,7 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
                 error.OutOfMemory => .internal_error,
             }, frame_type);
             mtu.settle(c, 0);
+            c.tellMetrics();
         },
         .crypto => |x| onCrypto(c, level, x.offset, x.data),
         .stream, .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {
@@ -530,6 +541,12 @@ pub const Sink = struct {
         // Its lists are borrowed from TLS, which lives longer.
         own.* = p;
         c.peer_params = own;
+        if (c.config.qlog) |*sink| {
+            var told = p;
+            told.stateless_reset_token = null;
+            told.preferred_address = null;
+            c.tell(sink, .{ .parameters_set = .{ .local = false, .parameters = &told } });
+        }
 
         c.peer_active_cids = p.active_connection_id_limit;
         c.peer_grease_bit = p.grease_quic_bit;
@@ -625,7 +642,7 @@ fn completed(c: *Connection) void {
     }
     if (c.early != .accepted) c.applyLimits(p);
     c.takeFacts(t) catch return c.fail(.internal_error, null);
-    c.state = .connected;
+    c.moveTo(.connected);
     c.notices.connected = true;
     c.gpa.destroy(p);
     c.peer_params = null;

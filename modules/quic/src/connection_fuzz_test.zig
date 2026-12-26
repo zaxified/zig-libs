@@ -707,6 +707,11 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             },
         },
     };
+    // qlog with a peer that says anything: the writer has to take it.
+    var scratch: [512]u8 = undefined;
+    var nowhere: std.Io.Writer.Discarding = .init(&scratch);
+    var writer: quic.qlog.Writer = .init(&nowhere.writer);
+    if (src.index(4) == 0) client.config.qlog = writer.sink();
     if (client.client_auth) mark(.client_auth);
     var server = client;
     server.retry_hello = src.index(8) == 0;

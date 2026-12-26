@@ -22,6 +22,7 @@ the caller's, or that of a driver.
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
 | `quic.streams` | the streams of one connection: states, reassembly, send buffer, flow control, limits, priorities (RFC 9218), events |
 | `quic.Connection.sendDatagram`, `peekDatagram` | unreliable datagrams (RFC 9221), off by default |
+| `quic.qlog` | what a connection does, as events for a sink or a qlog file |
 | `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `quic.recovery` | loss detection, probe timeouts, congestion control, pacing and ECN validation of a connection (RFC 9002), without I/O or a clock |
 | `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++ |
@@ -140,6 +141,18 @@ A datagram is sent once: not repeated when it is lost, delivered in any order or
 data by the congestion window, the pacer and the amplification limit. Both queues hold 64 KiB and 64 datagrams
 (`Config.datagrams`); a full send queue refuses, a full receive queue drops its oldest. During 0-RTT what was sent may be
 replayed. Behind an `Endpoint`, `wake` the connection after sending, as after a write.
+
+## qlog
+
+```zig
+var writer: quic.qlog.Writer = .init(&file_writer.interface); // one per connection; flush it yourself
+var config: quic.connection.Config = .{ .qlog = writer.sink() };
+```
+
+The file is `qlog_version` 0.3 as JSON text sequences, which [qvis](https://qvis.quictools.info) reads. A sink of your own gets
+`quic.qlog.Event`s with `Origin.odcid`, which tells the connections of a shared configuration apart (an `Endpoint` has one for all).
+No event holds a key, a token, a reset token or an octet of a stream, CRYPTO or datagram. Frames are told up to 32 a packet.
+The sink is called from inside the connection and must not call it back. Off (null) costs a branch.
 
 ## Errors, and what closes a connection
 
