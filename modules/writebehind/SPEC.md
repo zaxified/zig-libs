@@ -438,7 +438,7 @@ an over-long key, which overran `recover`'s key buffer, is refused by `jobqueue`
 
 ## Backlog / deferred
 
-Nothing open.
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). `MapSink.map`, `in_flight`, `orphans`, `tombstones` and `retry_at` (`src/root.zig:273`, `580`-`593`): the caller's keys, as many as are dirty, inserted and removed at every flush.
 
 ## Anchoring
 

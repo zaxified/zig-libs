@@ -372,6 +372,8 @@ the distinct keys of a map.
 
 ## Backlog / deferred
 
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). `Scheduler.last_sent` (`src/scheduler.zig:206`): LSP ids chosen by the neighbours, at most LSPs times interfaces, pruned at every `poll`; only a large area would notice.
+
 ## Anchoring
 
 **Anchor grade:** class A · oracle MIXED
