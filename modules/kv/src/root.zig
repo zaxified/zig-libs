@@ -6211,6 +6211,15 @@ fn canceledStoreOps(fs: *FsStorage) !void {
     try expectGet(&db, "a", "2");
     try expectGet(&db, "b", null);
     try expectGet(&db, "d", "4");
+
+    // Entries the store above does not reach on every path.
+    const st = fs.storage();
+    const h = try st.open("raw", .open_or_create);
+    defer st.close(h);
+    try testing.expect(try st.tryLockShared(h));
+    try st.writeAll(h, "x", 0);
+    try st.syncData(h);
+    try expectNames(try st.list(gpa, "raw"), &.{"raw"});
 }
 
 test "FsStorage: a pending cancel interrupts no operation and poisons nothing" {
@@ -6380,11 +6389,27 @@ test "byte locks: one contract for FsStorage and SimStorage" {
     try checkByteLocks(ss, sa, try ss.open("l", .open_or_create), try ss.open("l", .read_only));
     // A crash is the death of every holder.
     try testing.expect(try ss.lockByte(sa, 5, .exclusive, .no_wait));
+    try ss.syncDir(); // the name outlives the crash: the same file is reopened
     sim.ops_until_crash = 0;
     try testing.expectError(error.Crashed, ss.sync(sa));
     sim.reboot();
     const again = try ss.open("l", .open_or_create);
     try testing.expectEqual(null, try ss.firstLockedByte(again, 0, 100));
+    // The simulator refuses what the real backend refuses.
+    const sro = try ss.open("l", .read_only);
+    try testing.expectError(error.AccessDenied, ss.lockByte(sro, 7, .exclusive, .no_wait));
+    try testing.expectError(error.Unexpected, ss.mapShared(again, 4096)); // past the end
+    sim.lock_unsupported = true;
+    try testing.expectError(error.LockUnsupported, ss.lockByte(again, 1, .shared, .no_wait));
+    try testing.expectError(error.LockUnsupported, ss.unlockByte(again, 1));
+    try testing.expectError(error.LockUnsupported, ss.firstLockedByte(again, 0, 100));
+    sim.lock_unsupported = false;
+    sim.ops_until_crash = 0;
+    try testing.expectError(error.Crashed, ss.sync(again));
+    try testing.expectError(error.Crashed, ss.lockByte(again, 1, .shared, .no_wait));
+    try testing.expectError(error.Crashed, ss.unlockByte(again, 1));
+    try testing.expectError(error.Crashed, ss.firstLockedByte(again, 0, 100));
+    try testing.expectError(error.Crashed, ss.mapShared(again, 8));
 
     if (builtin.os.tag != .linux) return;
     var tmp = testing.tmpDir(.{});
@@ -6398,6 +6423,14 @@ test "byte locks: one contract for FsStorage and SimStorage" {
     try checkByteLocks(st, a, try st.open("l", .open_or_create), ro);
     try testing.expectError(error.AccessDenied, st.lockByte(ro, 7, .exclusive, .no_wait));
     try testing.expectEqual(@as(u64, 0), try st.size(a)); // stored nothing
+
+    // Offsets and lengths a kernel lock cannot name are refused, not wrapped.
+    const max: u64 = std.math.maxInt(i64);
+    try testing.expectError(error.Unexpected, st.lockByte(a, std.math.maxInt(u64), .shared, .no_wait));
+    try testing.expectError(error.Unexpected, st.lockByte(a, max, .shared, .no_wait));
+    try testing.expectError(error.Unexpected, st.firstLockedByte(a, 0, std.math.maxInt(u64)));
+    try testing.expect(try st.lockByte(a, max - 1, .shared, .no_wait));
+    try st.unlockByte(a, max - 1);
 }
 
 test "Storage.mapShared: a word stored through one handle is seen through another, FsStorage and SimStorage" {
@@ -6422,6 +6455,8 @@ test "Storage.mapShared: a word stored through one handle is seen through anothe
         try testing.expectEqual(@as(usize, 8192), ma.len);
         try testing.expectEqual(@as(usize, 4096), mb.len);
         try testing.expectEqual(@as(u8, 7), mb[4095]);
+        try st.writeAll(a, &.{9}, 100);
+        try testing.expectEqual(@as(u8, 9), ma[100]); // later writes show
         st.close(a); // the memory stays
         @atomicStore(u64, @as(*u64, @ptrCast(ma[64..72])), 0x1122, .release);
         try testing.expectEqual(@as(u64, 0x1122), @atomicLoad(u64, @as(*u64, @ptrCast(mb[64..72])), .acquire));
@@ -6432,6 +6467,12 @@ test "Storage.mapShared: a word stored through one handle is seen through anothe
     }
     // A backend that has none says so; a half-set pair is caught.
     var st = sim.storage();
+    var half = st.vtable.*;
+    half.unlockByte = null;
+    try testing.expect(!half.consistent());
+    half = st.vtable.*;
+    half.firstLockedByte = null;
+    try testing.expect(!half.consistent());
     var vt = st.vtable.*;
     vt.mapShared = null;
     try testing.expect(!vt.consistent());

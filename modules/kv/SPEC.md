@@ -8,7 +8,7 @@
 
 **Ahead:** feature — a read-only open beside a live writer in another process: kv's `Options.read_only` reads all 100 of 100 keys and, after `refresh`, the writer's later ones; rosedb, prologic/bitcask and nutsdb have no read-only open and refuse a second process (`directory is used by another process`, `database locked`, `the dir of db is locked`) (`tools/lead_probe`, probe P1) (measured 2026-10-25) · correctness — garbage appended to the active log (a write torn mid-record, 7 lengths × 20 seeds): kv opens with all 1000 keys and takes new writes in 140 of 140; rosedb v2.4.0 panics inside `Open` in 139 of 140 (`slice bounds out of range`, rosedblabs/wal segment.go:447), nutsdb refuses to open in 140 of 140 (`crc error`), prologic/bitcask without its close-time index file refuses in 140 of 140 (`unexpected EOF` / `key/value size is invalid`) (`tools/lead_probe`, probe P2) (measured 2026-10-25)
 
-**Audit:** review 2026-11-15 · mutation 2026-12-23 (777/828, 51 eq) · src edec3f6dd0f94c5c
+**Audit:** review 2026-11-15 · mutation 2026-12-27 (831/886, 55 eq) · src 71aa55788c3e023d
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — key-value store (keyword review, 2026-10-07) · panic 2026-10-29 (hostile manifest/hint/data files: next_file_id and v1-active manifests Corrupt, hint expiry/size checked, replay allocates after the CRC, FsStorage handles total)
 
@@ -628,6 +628,16 @@ VOPR is the model-based fuzz. No constant-time claim (a key-value store).
   is killed outside this module, by simio's kv pilot over a simulated file; two new tests.
 
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `c96fde558261dbbe` → `edec3f6dd0f94c5c`.
+
+**Delta mutation 2026-12-27** (byte locks, `mapShared`, the simulator's halves of both and the cancel
+protection of `FsStorage`), ReleaseSafe, schemata: 58 mutants, 54 killed (1 by hang), 4 equivalent or
+unobservable, 0 open. Equivalent: the cancel protection of `syncData` (a raw `fdatasync` is no cancelation
+point), the read-only refusal of `mapShared` (`mmap` refuses such a descriptor with the same error), the
+range check on what `F_OFD_GETLK` answers. Unobservable: the `LockUnsupported` errno arm (needs a file
+system that refuses OFD locks). New assertions in the existing tests: each byte-lock slot alone breaks
+`VTable.consistent`, offsets past what a kernel lock can name, a write after `mapShared` shows in the
+mapping, the simulator's refusals, a crash dropping byte locks on a file that survives it, and the direct
+`tryLockShared`, `syncData` and `list` calls under a pending cancel. Source → `71aa55788c3e023d`.
 
 **Keys chosen to collide.** The keydir hashes with keyed SipHash
 (`keyedhash`): a random key from `Storage.io`, else one drawn from `Key.local`
