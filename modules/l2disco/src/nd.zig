@@ -471,3 +471,10 @@ test "RA captive portal option (type 37, RFC 8910 §2.3): NUL padding is not par
     const empty = ra[0..16].* ++ [_]u8{ 37, 1 } ++ @as([6]u8, @splat(0));
     try testing.expectEqual(@as(?[]const u8, null), (try Message.parse(&empty)).captivePortal());
 }
+
+test "RA captive portal: an option before it is not taken for it" {
+    // Source link-layer address (type 1), then the captive portal option.
+    const ra = [_]u8{ 134, 0, 0, 0, 64, 0, 0x07, 0x08 } ++ @as([8]u8, @splat(0)) ++
+        [_]u8{ 1, 1, 2, 0, 0, 0, 0, 1 } ++ [_]u8{ 37, 1 } ++ "urn:ab".*;
+    try testing.expectEqualStrings("urn:ab", (try Message.parse(&ra)).captivePortal().?);
+}
