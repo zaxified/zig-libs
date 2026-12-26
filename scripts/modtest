@@ -2,7 +2,7 @@
 # Run ONE module's test lane with everything -- producer AND reader -- inside a
 # single capped cgroup, and print a bounded tail of the output.
 #
-#     scripts/modtest yaml                    # zig build test-yaml
+#     scripts/modtest yaml                    # zig build test-yaml, then run the module's example
 #     scripts/modtest yaml -Doptimize=ReleaseFast
 #     scripts/modtest --file probe.zig        # one-off `zig test FILE` (mutants)
 #     scripts/modtest --file probe.zig -OReleaseFast
@@ -447,6 +447,18 @@ fi
 # not read as a green build.
 rc=$?
 
+# ⛔ AN EXAMPLE THAT COMPILES IS NOT AN EXAMPLE THAT WORKS (2026-12-26). The sftp example took a piece longer than its
+# reader's buffer. It was compiled in every check of the module and run in none, until both `examples [net]` lanes of
+# a full CI went red. So the plain lane runs it as well: a second or two from the edit loop's compiler. Not with
+# arguments (a filter, a mode, a target: a part is the point). Its output is no stray stderr, hence a log of its own.
+example_rc=0
+if [[ "$mode" == lane && "$rc" == 0 && ${#build_args[@]} -eq 0 && -f "$REPO_ROOT/modules/$module/example/main.zig" ]]; then
+    timeout "$timeout_spec" \
+        "$compiler" build "run-example-$module" -j"$JOBS" --summary failures ${compiler_args[@]+"${compiler_args[@]}"} 2>&1 \
+        | head -c "$ZIGLIBS_MODTEST_LOG_MAX" > "$log.example"
+    example_rc=$?
+fi
+
 # If the watchdog already fired, let it FINISH its own sweep rather than killing
 # it mid-flight -- otherwise its TERM-then-KILL grace `sleep` is still alive when
 # the second sweep runs and gets reported as a stray, which is noise on top of a
@@ -527,6 +539,7 @@ fi
 if [[ "$mode" == lane && "$rc" == 0 && "$has_filter" == 0 ]] && grep -aqE "run test .*\([0-9]+ total\)" "$counts" 2>/dev/null; then
     dark_tests=$("$REPO_ROOT/scripts/lib/dark-tests.sh" --summary "$counts" "$module" 2>&1) && dark_tests="" || final_rc=1
 fi
+[[ "$example_rc" != 0 ]] && final_rc=1
 fuzz_block=""
 if [[ "$mode" == fuzz ]]; then
     # Read the maps only now: the sweep above has stopped anything that could
@@ -645,6 +658,10 @@ else
         echo "⛔ modtest $module: OK-but-stderr -> FAIL. A passing test wrote to stderr; every full CI lane" >&2
         echo "   fails on that. Print only on a failure. First lines:" >&2
         printf '%s\n' "$stderr_on_success" | sed 's/^/   | /' >&2
+    fi
+    if [[ "$example_rc" != 0 ]]; then
+        echo "⛔ modtest $module: the tests pass, the module's example does not (exit $example_rc) -> FAIL. Log $log.example:" >&2
+        tail -c 20000 "$log.example" | tail -n 25 | sed 's/^/   | /' >&2
     fi
     if [[ -n "$dark_tests" ]]; then
         echo "⛔ modtest $module: tests on disk that never ran -> FAIL. Name the file in root.zig's test {} block." >&2
