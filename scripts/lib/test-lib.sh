@@ -435,7 +435,9 @@ step() {
     # On a NONZERO exit nothing is filtered: the step is failing anyway and the
     # replay below must show everything, including the `error: the following
     # build command failed` line zig prints after the summary.
+    local kept_at=0
     if [[ -n "$_ZL_KEEP_OUT" ]]; then
+        if [[ -e "$_ZL_KEEP_OUT" ]]; then kept_at="$(( $(wc -c < "$_ZL_KEEP_OUT") ))"; fi
         cat "$out" "$err" >> "$_ZL_KEEP_OUT"
         if [[ $rc -eq 0 ]]; then
             local trimmed
@@ -480,6 +482,9 @@ step() {
         # never pass silently in CI or a work loop.
         rc=1
         echo "  $label ... OK-but-stderr -> treated as FAIL (${dur}s)"
+        # Its summary says `success` for every module, the one that printed too:
+        # kept, it would stamp that one green and the next run would skip it.
+        if [[ -n "$_ZL_KEEP_OUT" ]]; then truncate -s "$kept_at" "$_ZL_KEEP_OUT"; fi
     else
         echo "  $label ... FAIL (${dur}s)"
     fi
@@ -519,8 +524,15 @@ step() {
 # found the other five defects at once. The checks are independent and cost
 # seconds, so between `checks_begin` and `checks_end` a failing step is
 # recorded and the phase carries on; `checks_end` then names every failure and
-# stops the run before any module is built. Module steps keep failing fast --
-# after a red check, twenty minutes of tests would answer nothing.
+# stops the run before any module is built.
+#
+# ⭐ THE PHASES OF A LANE OF MODULES TOO (2026-12-26): `phases_begin` and
+# `phases_end`, around `test.sh modules` and `test.sh examples` (so every full
+# CI lane of both). A lane stopped at its first red phase and hid what was red
+# behind it: full CI 51870689389 failed on `quic` in the parallel phase, never
+# started the loopback one, and the leak `jwt` had there cost the next full run
+# (51897386786) to be seen. The local flows (`changed`, `all`) keep failing
+# fast: there one asks about one's own change, and the next run is a minute off.
 _ZL_KEEP_GOING=0
 _ZL_FAILED=()
 checks_begin() {
@@ -533,6 +545,21 @@ checks_end() {
     local f
     echo
     echo "  ${#_ZL_FAILED[@]} check(s) FAILED -- stopping before any module runs:"
+    for f in "${_ZL_FAILED[@]}"; do echo "    - $f"; done
+    summary
+    exit 1
+}
+
+phases_begin() { checks_begin; }
+# Ends the run when a phase was red. What the green modules proved is kept first
+# (`stamps_partial`, while the log of the phases is still there).
+phases_end() {
+    _ZL_KEEP_GOING=0
+    (( ${#_ZL_FAILED[@]} == 0 )) && return 0
+    local f
+    [[ -n "${_ZL_ON_FAIL:-}" ]] && "$_ZL_ON_FAIL"
+    echo
+    echo "  ${#_ZL_FAILED[@]} phase(s) FAILED:"
     for f in "${_ZL_FAILED[@]}"; do echo "    - $f"; done
     summary
     exit 1

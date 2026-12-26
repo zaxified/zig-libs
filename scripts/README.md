@@ -321,7 +321,10 @@ not a reason to set it.
 step is recorded and the rest still run; the phase then lists every failure and
 stops before any module is built. On 2026-09-15 stopping at the first one cost
 two full-gate attempts to surface two defects, and a manual pass found five more
-at once. Module steps still fail fast.
+at once. The phases of `test.sh modules` and `test.sh examples` (the full CI
+lanes) run to the end the same way since 2026-12-26: a lane that stopped at one
+red module hid another one until the next full run. `changed` and `all` still
+stop at the first red module step.
 
 ## Memory cap
 

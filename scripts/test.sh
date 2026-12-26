@@ -882,6 +882,9 @@ run_modules() {
     # leave this on, since a developer wants one command.
     (( ZL_RUN_EXAMPLES )) && run_examples_for "$mods"
 
+    # Before the log goes and before `dark_check`, which reads a green log only.
+    if (( _ZL_KEEP_GOING )); then phases_end; fi
+
     local log="$_ZL_KEEP_OUT"
     _ZL_KEEP_OUT=""
     # Every module of the set was a live one this lane skips (stamps can
@@ -2832,13 +2835,17 @@ cmd_modules() {
     for _a in "${EXTRA_ZIG_ARGS[@]}"; do
         [[ "$_a" == "-Doptimize=ReleaseFast" || "$_a" == "-Dprofile=small" ]] && _fast=1
     done
+    phases_begin   # every phase below runs; run_modules names all that failed
     if (( _fast )); then
         echo "modules: check-pubfn-reach skipped -- per-arch and profile-blind, the ReleaseSafe lane of this arch runs it"
     else
         step "check-pubfn-reach" zig build check-pubfn-reach ${SEL_ARGS[@]+"${SEL_ARGS[@]}"}
     fi
     step "build (all modules)" zig build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
+    # The tests run after a red phase above too, but nothing is stamped then: a
+    # stamp says the whole lane passed, and those two do not name their modules.
     _ZL_PARTIAL_MODS="$todo" _ZL_PARTIAL_LANE="$lane" _ZL_ON_FAIL=stamps_partial
+    if (( ${#_ZL_FAILED[@]} > 0 )); then _ZL_ON_FAIL=""; fi
     ZL_RUN_EXAMPLES=0 run_modules "$todo"
     _ZL_ON_FAIL=""
     stamps_record "$todo" "$lane"
@@ -2866,8 +2873,10 @@ cmd_examples() {
     fi
     stamps_narrow "$todo" "$(lane_modules)"  # the WHOLE lane: a split half must still narrow
     CAP_MODS="$todo" capability_check
+    phases_begin
     step "check-examples" zig build check-examples ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
     run_examples_for "$todo"
+    phases_end
     stamps_record "$todo" "$lane"
     summary
 }
