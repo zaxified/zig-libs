@@ -58,3 +58,8 @@ wide integers or inline asm: before it is merged, run its tests for arm64 once:
 
 `Dir.setFileOwner`, `connect` with a `timeout`, `net.Interface.name`; on Windows `Dir.setPermissions`, `setFilePermissions` and
 `setTimestamps`. They compile, then `@panic("TODO implement …")`. Before a new std.Io call: `rg 'TODO implement' <lib>/std/Io/Threaded.zig`.
+
+## `std.HashMap` slows down for ever under churn (0.17.1)
+
+A removed entry leaves a tombstone and the map never rehashes by itself: a long-lived map with turnover ends with no free slot, and every
+miss and insert walks all of it. Count removals and `rehash` (moves entries), or use `ArrayHashMap` + `swapRemove` (no tombstones).
