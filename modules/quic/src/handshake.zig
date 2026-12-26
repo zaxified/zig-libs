@@ -86,6 +86,8 @@ pub const Handshake = struct {
     params_given: bool = false,
     early_reported: bool = false,
     failed: bool = false,
+    /// Client: `connection.Config.client_key_log`, set before `start`.
+    key_log: ?tlsserver.KeyLog = null,
     /// The longest message taken from the peer.
     longest: u32 = 0,
     params_len: u16,
@@ -317,6 +319,7 @@ pub const Handshake = struct {
                 const suite = Suite.fromTls(h.suiteOf(level) orelse continue) orelse continue;
                 try sink.installSecret(dir, level, suite, secret);
                 h.given[@backingInt(dir)] |= mark;
+                h.logSecret(dir, level, secret);
             }
         }
         switch (h.engine) {
@@ -329,6 +332,23 @@ pub const Handshake = struct {
                 e.tls.discardOutput(o.data.len);
             },
         }
+    }
+
+    /// A client's secret to `key_log`, once: `given` says it was not there before. A server logs
+    /// through `tlsserver.Config.key_log`, which has the exporter secret as well.
+    fn logSecret(h: *const Handshake, dir: Direction, level: Level, secret: []const u8) void {
+        const k = h.key_log orelse return;
+        const e = switch (h.engine) {
+            .client => |e| e,
+            .server => return,
+        };
+        const label: tlsserver.KeyLog.Label = switch (level) {
+            .initial => return, // its keys are public
+            .early => .CLIENT_EARLY_TRAFFIC_SECRET,
+            .handshake => if (dir == .write) .CLIENT_HANDSHAKE_TRAFFIC_SECRET else .SERVER_HANDSHAKE_TRAFFIC_SECRET,
+            .application => if (dir == .write) .CLIENT_TRAFFIC_SECRET_0 else .SERVER_TRAFFIC_SECRET_0,
+        };
+        k.log(k.ctx, label, e.tls.clientRandom(), secret);
     }
 
     fn secretOf(h: *const Handshake, dir: Direction, level: Level) ?[]const u8 {

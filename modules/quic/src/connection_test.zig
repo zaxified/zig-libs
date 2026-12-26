@@ -7,6 +7,7 @@ const testing = std.testing;
 const testkit = @import("testkit");
 const quic = @import("root.zig");
 const real = @import("sim/real.zig");
+const tlsserver = @import("tlsserver");
 const rigmod = @import("sim/rig.zig");
 const profiles = @import("sim/profiles.zig");
 const netmod = @import("sim/net.zig");
@@ -586,4 +587,67 @@ test "connection: info gives nothing for the round trip before a sample, then wh
     try testing.expect(lost.stats.packets_lost != 0);
     try testing.expect(lost.slow_start_threshold != null);
     try testing.expectEqual(c.inspect().bytes_in_flight, lost.bytes_in_flight);
+}
+
+/// The lines of one end's key log, as the file would have them.
+const KeyLines = struct {
+    text: [2048]u8 = undefined,
+    len: usize = 0,
+    calls: usize = 0,
+
+    fn hook(k: *KeyLines) tlsserver.KeyLog {
+        return .{ .ctx = k, .log = add };
+    }
+
+    fn add(ctx: ?*anyopaque, label: tlsserver.KeyLog.Label, random: *const [32]u8, secret: []const u8) void {
+        const k: *KeyLines = @ptrCast(@alignCast(ctx.?));
+        k.calls += 1;
+        const line = tlsserver.KeyLog.formatLine(k.text[k.len..], label, random, secret) catch @panic("key log full");
+        k.len += line.len;
+    }
+
+    fn count(k: *const KeyLines, line: []const u8) usize {
+        var it = std.mem.splitScalar(u8, k.text[0..k.len], '\n');
+        var n: usize = 0;
+        while (it.next()) |l| n += @intFromBool(std.mem.eql(u8, l, line));
+        return n;
+    }
+};
+
+test "connection: the client's key log has the server's lines, each once, with and without 0-RTT" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var seed: u64 = 1;
+    // The first connection only gets the ticket; the second one has 0-RTT.
+    for ([_]usize{ 4, 5 }) |want| {
+        var client_log: KeyLines = .{};
+        var server_log: KeyLines = .{};
+        var client: Setup = .{ .world = w, .sessions = true, .early = true };
+        client.config.client_key_log = client_log.hook();
+        var server: Setup = .{ .world = w, .tickets = true, .early = true, .key_log = server_log.hook() };
+        // A server's connection does not read the client's hook.
+        var ignored: KeyLines = .{};
+        server.config.client_key_log = ignored.hook();
+        const d = try testing.allocator.create(Duo);
+        defer testing.allocator.destroy(d);
+        try d.init(testing.allocator, .{ .seed = seed, .client = client, .server = server });
+        defer d.deinit();
+        try d.connect();
+        try d.settle();
+        try testing.expectEqual(want, client_log.calls);
+        try testing.expectEqual(@as(usize, 0), ignored.calls);
+        // All but the exporter secret, which the client's TLS does not give out.
+        try testing.expectEqual(want + 1, server_log.calls);
+        var it = std.mem.splitScalar(u8, client_log.text[0..client_log.len], '\n');
+        var lines: usize = 0;
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            lines += 1;
+            try testing.expectEqual(@as(usize, 1), client_log.count(line));
+            try testing.expectEqual(@as(usize, 1), server_log.count(line));
+        }
+        try testing.expectEqual(want, lines);
+        w.now_ms += 1000;
+        seed += 1;
+    }
 }

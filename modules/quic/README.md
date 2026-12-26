@@ -163,6 +163,12 @@ if (i.rtt) |rtt| log.info("srtt {d} us, cwnd {d}, lost {d}", .{ rtt.smoothed / 1
 
 Times are nanoseconds, sizes octets, all of the path in use.
 
+## Key log
+
+To decrypt a capture, a client sets `Config.client_key_log`, a server `tlsserver.Config.key_log`; both are a
+`tlsserver.KeyLog` whose `formatLine` makes the line of an `SSLKEYLOGFILE`. **It hands out the keys of the
+connections**: nothing turns it on but the caller.
+
 ## Errors, and what closes a connection
 
 - **Headers are not authenticated.** A `packet.Error` means "drop the packet". `packet.Walker`

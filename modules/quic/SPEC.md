@@ -45,7 +45,7 @@ the project's public reputation, not read or measured.
 | qlog — off unless a sink is given: ngtcp2 `qlog_write`, quinn `qlog_sink`, quiche feature, quic-go `Tracer`; curl reads `QLOGDIR` *(verified)* | done, off unless a sink is given (`qlog.zig`); not recorded: Retry, Version Negotiation, dropped packets, key updates, path events |
 | the client moves by its own will: ngtcp2 `initiate_migration`, quinn `Endpoint::rebind`, quic-go `AddPath`; a client here keeps one path (`connection.zig:554` forbids the peer's move) | missing, **a user would notice** (M, client) |
 | statistics of a live connection: ngtcp2 `get_conn_info` (`ngtcp2_conn_info`), quinn `PathStats`, quic-go `ConnectionStats` | done: `Connection.info` — latest, minimum and smoothed RTT and variance in ns (null before the first sample), window, octets in flight, slow-start threshold, datagram size, the counters of `Stats`. Not counted: octets lost, congestion events |
-| key log (`SSLKEYLOGFILE`), so that a capture can be decrypted: quinn (rustls `KeyLog`) and quic-go (`KeyLogWriter`) have it on both sides *(inferred from their TLS libraries)*. Server: `tlsserver.Config.key_log`, reached through `Config.tls`. Client: `tlsclient.QuicClient` has the secrets, this module does not hand them out | server done; client missing, **a user would notice** (S) |
+| key log (`SSLKEYLOGFILE`, RFC 9850), so that a capture can be decrypted: quinn (rustls `KeyLog`) and quic-go (`KeyLogWriter`) have it on both sides *(inferred from their TLS libraries)* | done, off unless set. Server: `tlsserver.Config.key_log`, reached through `Config.tls`. Client: `Config.client_key_log`, the same type: early, handshake and first application secrets, each once, as its keys are installed. A client does not log `EXPORTER_SECRET` (`tlsclient.QuicClient` has no call that gives it); packets are decrypted without it |
 | connection IDs of the caller's format, for a load balancer that routes by them (QUIC-LB): ngtcp2 `get_new_connection_id`, quinn `ConnectionIdGenerator`, quic-go `ConnectionIDGenerator`. Ours carry one worker octet and a keyed hash (`endpoint.zig:89`-`:96`) | missing, **a user would notice** behind such a balancer (M, server) |
 | keying material exporter (RFC 5705) of a connection: quinn `export_keying_material`; `tlsclient.quic` and `tlsserver` have the call, `Connection` does not reach it | missing, nobody would (S, both) |
 | `preferred_address`: parsed (`transport_params.zig:100`), never offered, not acted on. No stack offers it without being configured *(verified)* | missing, nobody would |
@@ -1303,7 +1303,6 @@ not change.
 
 **For Scope `parity`** (survey 2026-12-26):
 
-- A key log of the client: its secrets handed to a caller's sink, off unless set (the server has `tlsserver.Config.key_log`) (S).
 - A client that moves by its own will: a new local address, path validation, a new connection ID (M).
 - Connection IDs made by the caller (length fixed), so that a balancer can route by them (M, server).
 

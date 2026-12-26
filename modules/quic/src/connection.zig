@@ -112,6 +112,14 @@ pub const Config = struct {
     /// serves all connections: `qlog.Origin.odcid` says which.
     qlog: ?qlog.Sink = null,
 
+    /// Hands the secrets of this end's connections, as a client, to the caller: whoever reads them
+    /// reads the traffic (RFC 9850, SSLKEYLOGFILE; its §1.1 says not in production). Null, the
+    /// default: nothing is handed out, and no environment variable turns it on. Called on the
+    /// thread that drives the connection, each secret once, when its keys are installed; the slice
+    /// is the TLS object's own and must not be kept. `tlsserver.KeyLog.formatLine` makes the
+    /// file's line. The exporter secret is not among them. A server ignores this: it logs through
+    /// `tlsserver.Config.key_log`.
+    client_key_log: ?tlsserver.KeyLog = null,
     /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
     /// `max_frame_size`.
     pub const Datagrams = struct {
@@ -569,6 +577,7 @@ pub const Connection = struct {
         first.* = @splat(.{});
         c.first_crypto = first;
         c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
+        c.tls.?.key_log = cfg.client_key_log;
         try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
         const sink: inbound.Sink = .{ .c = c };
         try c.tls.?.start(&sink);
