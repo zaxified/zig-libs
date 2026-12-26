@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Black-box driver around liblzma 5.8.1 (compiled from the pinned XZ Utils
+ * Black-box driver around liblzma 5.8.5 (compiled from the pinned XZ Utils
  * clone, see ../build-oracle.sh), for the differential tests.
  *
  *   lzref enc FORMAT SPEC CHECK in out   compress; FORMAT is xz | alone | raw1 | raw2

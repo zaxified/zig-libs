@@ -1,11 +1,11 @@
 # lzma
 
 LZMA1, LZMA2 and the `.xz` and `.lzma` containers in pure Zig: a **compressor that emits, byte for
-byte, what liblzma 5.8.1 (XZ Utils) emits** at the same preset, in all four framings, and a
+byte, what liblzma 5.8.5 (XZ Utils) emits** at the same preset, in all four framings, and a
 **streaming decompressor** with a dictionary cap, an output cap and typed errors. It is what ZIP
 method 14 (LZMA) and method 95 (XZ) carry.
 
-- **Model after:** XZ Utils liblzma 5.8.1 (0BSD). **Platform:** any. **Role:** codec.
+- **Model after:** XZ Utils liblzma 5.8.5 (0BSD). **Platform:** any. **Role:** codec.
   **Concurrency:** reentrant (every `Encoder` / `Decoder` is its own state). **Deps:** none
   (std-only, pure Zig — no C, no libc).
 - **Memory:** decoding holds the dictionary (what the header asks for, rounded up to 16 bytes; at
@@ -14,7 +14,7 @@ method 14 (LZMA) and method 95 (XZ) carry.
   (preset 1: 9 MiB, 3: 32 MiB, 6: 94 MiB, 9: 674 MiB — the numbers of `xz -v`).
 
 Provenance: the encoder (window, match finders, range encoder, fast and optimal parsers, LZMA2
-chunker, presets) is a translation of liblzma 5.8.1 (0BSD), decision for decision; the decoder is
+chunker, presets) is a translation of liblzma 5.8.5 (0BSD), decision for decision; the decoder is
 written from the format and checked against liblzma — see [NOTICE](NOTICE) for the file map and the
 licence, and [SPEC.md](SPEC.md) for the formats, the parity claim and its evidence.
 

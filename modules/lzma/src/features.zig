@@ -3,7 +3,7 @@
 //! The cases the differential tests use for the three features added after the
 //! first release: the RISC-V filter, preset dictionaries and sync-flush. Like
 //! `shapes.zig`, deterministic generators plus a table of cases, so the same
-//! bytes come out in `tools/interop.zig` (live against liblzma 5.8.1, the `xz`
+//! bytes come out in `tools/interop.zig` (live against liblzma 5.8.5, the `xz`
 //! program and Python), in `src/features_test.zig` (replayed against the frozen
 //! digests of `testdata/features.zig`) and in the fuzz harness.
 //!

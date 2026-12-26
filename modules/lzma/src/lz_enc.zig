@@ -345,6 +345,27 @@ pub const Mf = struct {
         };
     }
 
+    /// How far ahead `prefetch3` / `prefetch4` hash (`LZ_PF_OFF`). They read up to `pf_off` bytes past the
+    /// input: the zeroed `memcmplen_extra` bytes behind the window.
+    const pf_off = 4;
+    comptime {
+        std.debug.assert(pf_off <= memcmplen_extra);
+    }
+
+    /// `hash_3_prefetch` (liblzma 5.8.5): bring in the buckets of the position `pf_off` ahead. A hint only, the
+    /// output does not depend on it. The two-byte table is small enough to stay in the cache.
+    inline fn prefetch3(mf: *const Mf, cur: []const u8) void {
+        const h = hash3(cur[pf_off..], mf.hash_mask);
+        @prefetch(&mf.hash[fix_3_hash_size + h.h], .{});
+    }
+
+    /// `hash_4_prefetch`.
+    inline fn prefetch4(mf: *const Mf, cur: []const u8) void {
+        const h = hash4(cur[pf_off..], mf.hash_mask);
+        @prefetch(&mf.hash[fix_3_hash_size + h.h3], .{});
+        @prefetch(&mf.hash[fix_4_hash_size + h.h], .{});
+    }
+
     // ── hash chains ─────────────────────────────────────────────────────
 
     /// `hc_find_func`: returns the new match count.
@@ -385,6 +406,7 @@ pub const Mf = struct {
         const cur_match = mf.hash[fix_3_hash_size + h.h];
         mf.hash[h.h2] = pos;
         mf.hash[fix_3_hash_size + h.h] = pos;
+        mf.prefetch3(cur);
         var len_best: u32 = 2;
         var count: u32 = 0;
         if (delta2 < mf.cyclic_size and mf.buffer[cur_pos - delta2] == cur[0]) {
@@ -414,6 +436,7 @@ pub const Mf = struct {
                 const cur_match = mf.hash[fix_3_hash_size + h.h];
                 mf.hash[h.h2] = pos;
                 mf.hash[fix_3_hash_size + h.h] = pos;
+                mf.prefetch3(cur);
                 mf.son[mf.cyclic_pos] = cur_match;
                 mf.movePos();
             }
@@ -434,6 +457,7 @@ pub const Mf = struct {
         mf.hash[h.h2] = pos;
         mf.hash[fix_3_hash_size + h.h3] = pos;
         mf.hash[fix_4_hash_size + h.h] = pos;
+        mf.prefetch4(cur);
         var len_best: u32 = 1;
         var count: u32 = 0;
         if (delta2 < mf.cyclic_size and mf.buffer[cur_pos - delta2] == cur[0]) {
@@ -475,6 +499,7 @@ pub const Mf = struct {
                 mf.hash[h.h2] = pos;
                 mf.hash[fix_3_hash_size + h.h3] = pos;
                 mf.hash[fix_4_hash_size + h.h] = pos;
+                mf.prefetch4(cur);
                 mf.son[mf.cyclic_pos] = cur_match;
                 mf.movePos();
             }
@@ -621,6 +646,7 @@ pub const Mf = struct {
         const cur_match = mf.hash[fix_3_hash_size + h.h];
         mf.hash[h.h2] = pos;
         mf.hash[fix_3_hash_size + h.h] = pos;
+        mf.prefetch3(cur);
         var len_best: u32 = 2;
         var count: u32 = 0;
         if (delta2 < mf.cyclic_size and mf.buffer[cur_pos - delta2] == cur[0]) {
@@ -648,6 +674,7 @@ pub const Mf = struct {
                 const cur_match = mf.hash[fix_3_hash_size + h.h];
                 mf.hash[h.h2] = pos;
                 mf.hash[fix_3_hash_size + h.h] = pos;
+                mf.prefetch3(cur);
                 mf.btSkip(len_limit, pos, cur_pos, cur_match);
             }
             amount -= 1;
@@ -667,6 +694,7 @@ pub const Mf = struct {
         mf.hash[h.h2] = pos;
         mf.hash[fix_3_hash_size + h.h3] = pos;
         mf.hash[fix_4_hash_size + h.h] = pos;
+        mf.prefetch4(cur);
         var len_best: u32 = 1;
         var count: u32 = 0;
         if (delta2 < mf.cyclic_size and mf.buffer[cur_pos - delta2] == cur[0]) {
@@ -706,6 +734,7 @@ pub const Mf = struct {
                 mf.hash[h.h2] = pos;
                 mf.hash[fix_3_hash_size + h.h3] = pos;
                 mf.hash[fix_4_hash_size + h.h] = pos;
+                mf.prefetch4(cur);
                 mf.btSkip(len_limit, pos, cur_pos, cur_match);
             }
             amount -= 1;

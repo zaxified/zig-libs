@@ -4,6 +4,8 @@ The encoder in `src/` is a translation into Zig of C source from XZ Utils / libl
 (https://tukaani.org/xz/, git tag v5.8.1, commit a522a226545730551f7e7c2685fab27cf567746c of
 https://github.com/tukaani-project/xz). liblzma is under the BSD Zero Clause License (0BSD),
 checked from the clone's `COPYING` and the SPDX line of every file read.
+Later changes were taken from tag v5.8.5 (commit 4ff438ec456af147cd881dc2e168c7d555ef5b51, same licence): the
+stored-chunk fix, the hash prefetch of the match finders and the logic of the x86 converter (`src/filters.zig`).
 
 **Copyleft:** NONE-SHIPPED — liblzma is under the permissive BSD Zero Clause License (0BSD), read from the clone's `COPYING` and from the SPDX line of every file before any source was read.
 

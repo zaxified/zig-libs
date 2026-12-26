@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Comparative benchmark: `lzma` against liblzma 5.8.1 (the reference), the
+//! Comparative benchmark: `lzma` against liblzma 5.8.5 (the reference), the
 //! program behind the `**Performance:**` line of the maturity card
 //! (CONVENTIONS.md §9, kept instrument kind 3).
 //!
@@ -264,7 +264,7 @@ pub fn main(init: std.process.Init) !u8 {
     const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws.items, w);
     try w.print("reference: {s}\nworst ours/liblzma = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
     if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× liblzma 5.8.1 (C, one-shot) · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× liblzma 5.8.5 (C, one-shot) · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
     try w.flush();
     return 0;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // C side of `zig build bench-lzma` (modules/lzma/tools/bench.zig): times
-// liblzma 5.8.1 (compiled from the pinned clone together with this file) on
+// liblzma 5.8.5 (compiled from the pinned clone together with this file) on
 // the payloads the Zig program writes into the work directory (argv[1]).
 //
 //   lzbench <dir> enc<P>_<kind>   lzma_stream_encoder, preset P, CRC-64, into a

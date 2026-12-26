@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE (speed):** compression is 6 to 18 % faster (hash buckets are prefetched, as liblzma does since 5.8.5), most on binary data, and the x86 branch filter converts about 2.6 times as many bytes a second. The output bytes are the same; the reference they are compared with is liblzma 5.8.5 now.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** documented that `EncodeOptions.threads = 0` does not read a cgroup's CPU or memory limit (XZ Utils 5.8.5 does); a caller in a limited container passes the number.
 - **2026-12-25** — **Fix (encoder, data corruption):** a chunk that did not compress could be stored with more than 64 KiB in one LZMA2 stored chunk,
   whose size field holds at most 64 KiB: a panic in safe builds, a corrupt stream in ReleaseFast. Such a chunk is now stored as two, and the

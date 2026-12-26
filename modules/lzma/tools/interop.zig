@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Differential oracle against liblzma 5.8.1 (built from the pinned XZ Utils
+//! Differential oracle against liblzma 5.8.5 (built from the pinned XZ Utils
 //! clone by `build-oracle.sh`, driven as a black box through `c_oracle/lzref.c`),
 //! against the `xz` command-line program installed on the machine, and against
 //! Python's `lzma` module (liblzma as shipped).

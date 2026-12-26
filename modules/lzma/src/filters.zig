@@ -7,7 +7,7 @@
 //! into an absolute one on encode (so equal targets repeat and compress) and
 //! back on decode. Filter ids and property layouts are those of the
 //! xz-file-format specification section 5.3 (the converters follow the
-//! public-domain/0BSD `simple` filters of liblzma 5.8.1; the encoder output is
+//! public-domain/0BSD `simple` filters of liblzma 5.8.5; the encoder output is
 //! compared byte for byte with the `xz` program in `tools/interop.zig`).
 
 const std = @import("std");
@@ -108,7 +108,23 @@ pub const Filter = union(enum) {
 };
 
 fn test86(b: u8) bool {
-    return b == 0 or b == 0xFF;
+    return (b +% 1) & 0xFE == 0;
+}
+
+/// The next CALL (0xE8) or JMP (0xE9) opcode in `buf[from..end]`; when there is none `end`, or `from`
+/// if that lies behind it (a converted operand can reach past `end`). They are tens of bytes
+/// apart in code and rare elsewhere, so whole vectors are passed over at once.
+inline fn nextCall(buf: []const u8, from: usize, end: usize) usize {
+    const n = 16;
+    const V = @Vector(n, u8);
+    var i = from;
+    while (i + n <= end) : (i += n) {
+        const v: V = buf[i..][0..n].*;
+        const hit: u16 = @bitCast(v & @as(V, @splat(0xFE)) == @as(V, @splat(0xE8)));
+        if (hit != 0) return i + @ctz(hit);
+    }
+    while (i < end) : (i += 1) if (buf[i] & 0xFE == 0xE8) return i;
+    return i;
 }
 
 /// The running state of one filter.
@@ -118,7 +134,6 @@ const Stage = struct {
     now_pos: u32,
     // x86
     prev_mask: u32 = 0,
-    prev_pos: u32 = 0xFFFF_FFFB, // (uint32_t)-5
     // delta
     pos: u8 = 0,
     hist: [256]u8 = @splat(0),
@@ -165,59 +180,44 @@ const Stage = struct {
         return buf.len;
     }
 
+    /// `x86_code` as liblzma has it since 5.8.5. `prev_mask` holds which of the last three bytes were an opcode
+    /// that was left alone (bit 2 the nearest): this one's operand may overlap such a candidate's.
     fn x86(s: *Stage, buf: []u8, encode: bool) usize {
-        const allowed = [8]bool{ true, true, true, false, true, false, false, false };
-        const bit_number = [8]u5{ 0, 1, 2, 2, 3, 3, 3, 3 };
+        if (buf.len <= 4) return 0;
+        const end = buf.len - 4;
         var prev_mask = s.prev_mask;
-        var prev_pos = s.prev_pos;
-        if (buf.len < 5) return 0;
-        if (s.now_pos -% prev_pos > 5) prev_pos = s.now_pos -% 5;
-        const limit = buf.len - 5;
+        var prev: usize = 0;
         var i: usize = 0;
-        while (i <= limit) {
-            var b = buf[i];
-            if (b != 0xE8 and b != 0xE9) {
-                i += 1;
+        while (true) : (i += 1) {
+            i = nextCall(buf, i, end);
+            if (i >= end) break;
+            const gap = i - prev;
+            prev_mask = if (gap > 3) 0 else prev_mask >> @intCast(gap);
+            prev = i;
+            if (!test86(buf[i + 4]) or !(prev_mask == 0 or
+                (prev_mask <= 4 and prev_mask != 3 and !test86(buf[i + 1 + (prev_mask >> 1)]))))
+            {
+                prev_mask |= 1 << 3;
                 continue;
             }
-            const offset = s.now_pos +% @as(u32, @intCast(i)) -% prev_pos;
-            prev_pos = s.now_pos +% @as(u32, @intCast(i));
-            if (offset > 5) {
-                prev_mask = 0;
-            } else {
-                var k: u32 = 0;
-                while (k < offset) : (k += 1) {
-                    prev_mask &= 0x77;
-                    prev_mask <<= 1;
+            const operand = buf[i + 1 ..][0..4];
+            const next = s.now_pos +% @as(u32, @truncate(i)) +% 5;
+            const pc = if (encode) next else 0 -% next;
+            var dest = std.mem.readInt(u32, operand, .little) +% pc;
+            if (prev_mask != 0) {
+                const shift: u5 = @intCast((prev_mask & 6) << 2);
+                if (test86(@truncate(dest >> shift))) {
+                    dest ^= (@as(u32, 0x100) << shift) -% 1;
+                    dest +%= pc;
                 }
             }
-            b = buf[i + 4];
-            if (test86(b) and allowed[(prev_mask >> 1) & 7] and (prev_mask >> 1) < 0x10) {
-                var src: u32 = (@as(u32, b) << 24) | (@as(u32, buf[i + 3]) << 16) | (@as(u32, buf[i + 2]) << 8) | buf[i + 1];
-                var dest: u32 = undefined;
-                while (true) {
-                    const here = s.now_pos +% @as(u32, @intCast(i)) +% 5;
-                    dest = if (encode) src +% here else src -% here;
-                    if (prev_mask == 0) break;
-                    const bn = bit_number[(prev_mask >> 1) & 7];
-                    b = @truncate(dest >> (24 - @as(u5, bn) * 8));
-                    if (!test86(b)) break;
-                    src = dest ^ @as(u32, @truncate((@as(u64, 1) << (32 - @as(u6, bn) * 8)) - 1));
-                }
-                buf[i + 4] = ~(@as(u8, @truncate((dest >> 24) & 1)) -% 1);
-                buf[i + 3] = @truncate(dest >> 16);
-                buf[i + 2] = @truncate(dest >> 8);
-                buf[i + 1] = @truncate(dest);
-                i += 5;
-                prev_mask = 0;
-            } else {
-                i += 1;
-                prev_mask |= 1;
-                if (test86(b)) prev_mask |= 0x10;
-            }
+            dest &= 0x01FF_FFFF;
+            dest |= 0 -% (dest & 0x0100_0000);
+            std.mem.writeInt(u32, operand, dest, .little);
+            i += 4;
         }
-        s.prev_mask = prev_mask;
-        s.prev_pos = prev_pos;
+        const gap = i - prev;
+        s.prev_mask = if (gap > 3) 0 else prev_mask >> @intCast(gap);
         return i;
     }
 
@@ -617,4 +617,99 @@ test "property bytes round-trip and bad ones are refused" {
     try std.testing.expect(Filter.fromProps(0x0B, &.{}) != null); // RISC-V
     try std.testing.expect(!(Filter{ .delta = 0 }).valid());
     try std.testing.expect(!(Filter{ .delta = 257 }).valid());
+}
+
+/// The x86 converter as it was before 2026-12-26 (liblzma 5.8.1's shape), kept as the oracle of the one in use.
+const X86Before = struct { now_pos: u32, prev_mask: u32 = 0, prev_pos: u32 = 0xFFFF_FFFB };
+
+fn x86Before(s: *X86Before, buf: []u8, encode: bool) usize {
+    const allowed = [8]bool{ true, true, true, false, true, false, false, false };
+    const bit_number = [8]u5{ 0, 1, 2, 2, 3, 3, 3, 3 };
+    var prev_mask = s.prev_mask;
+    var prev_pos = s.prev_pos;
+    if (buf.len < 5) return 0;
+    if (s.now_pos -% prev_pos > 5) prev_pos = s.now_pos -% 5;
+    const limit = buf.len - 5;
+    var i: usize = 0;
+    while (i <= limit) {
+        var b = buf[i];
+        if (b != 0xE8 and b != 0xE9) {
+            i += 1;
+            continue;
+        }
+        const offset = s.now_pos +% @as(u32, @intCast(i)) -% prev_pos;
+        prev_pos = s.now_pos +% @as(u32, @intCast(i));
+        if (offset > 5) {
+            prev_mask = 0;
+        } else {
+            var k: u32 = 0;
+            while (k < offset) : (k += 1) {
+                prev_mask &= 0x77;
+                prev_mask <<= 1;
+            }
+        }
+        b = buf[i + 4];
+        if (test86(b) and allowed[(prev_mask >> 1) & 7] and (prev_mask >> 1) < 0x10) {
+            var src: u32 = (@as(u32, b) << 24) | (@as(u32, buf[i + 3]) << 16) | (@as(u32, buf[i + 2]) << 8) | buf[i + 1];
+            var dest: u32 = undefined;
+            while (true) {
+                const here = s.now_pos +% @as(u32, @intCast(i)) +% 5;
+                dest = if (encode) src +% here else src -% here;
+                if (prev_mask == 0) break;
+                const bn = bit_number[(prev_mask >> 1) & 7];
+                b = @truncate(dest >> (24 - @as(u5, bn) * 8));
+                if (!test86(b)) break;
+                src = dest ^ @as(u32, @truncate((@as(u64, 1) << (32 - @as(u6, bn) * 8)) - 1));
+            }
+            buf[i + 4] = ~(@as(u8, @truncate((dest >> 24) & 1)) -% 1);
+            buf[i + 3] = @truncate(dest >> 16);
+            buf[i + 2] = @truncate(dest >> 8);
+            buf[i + 1] = @truncate(dest);
+            i += 5;
+            prev_mask = 0;
+        } else {
+            i += 1;
+            prev_mask |= 1;
+            if (test86(b)) prev_mask |= 0x10;
+        }
+    }
+    s.prev_mask = prev_mask;
+    s.prev_pos = prev_pos;
+    return i;
+}
+
+test "x86: the same bytes and the same cuts as liblzma 5.8.1's converter" {
+    var prng = std.Random.DefaultPrng.init(0xE8E9);
+    const r = prng.random();
+    // Opcodes and sign bytes close together, and runs without any for the vector scan.
+    const dense = [_]u8{ 0xE8, 0xE9, 0xE8, 0, 0xFF, 0, 0xFF, 1, 0xFE, 0x7F };
+    var converted: usize = 0;
+    for (0..20_000) |_| {
+        var a: [96]u8 = undefined;
+        const len = r.uintAtMost(usize, a.len);
+        const gap = r.uintLessThan(u8, 40);
+        for (a[0..len]) |*x| x.* = if (r.uintLessThan(u8, 40) < gap) 0x90 else dense[r.uintLessThan(usize, dense.len)];
+        var b = a;
+        const plain = a;
+        const start: u32 = switch (r.uintLessThan(u8, 3)) {
+            0 => 0,
+            1 => r.int(u32),
+            else => 0 -% r.uintLessThan(u32, 128),
+        };
+        const encode = r.boolean();
+        var now: Stage = .init(.{ .x86 = .{ .start_offset = start } });
+        var before: X86Before = .{ .now_pos = start };
+        var p: usize = 0;
+        for (0..6) |_| {
+            const end = @min(len, p + r.uintAtMost(usize, 60));
+            const n = now.code(a[p..end], encode);
+            const m = x86Before(&before, b[p..end], encode);
+            before.now_pos +%= @intCast(m);
+            try std.testing.expectEqual(m, n);
+            p += n;
+        }
+        try std.testing.expectEqualSlices(u8, b[0..len], a[0..len]);
+        converted += @intFromBool(!std.mem.eql(u8, plain[0..len], a[0..len]));
+    }
+    try std.testing.expect(converted > 10_000);
 }

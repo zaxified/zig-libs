@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the liblzma 5.8.1 black-box driver `lzref` (tools/c_oracle/lzref.c) and
+# Builds the liblzma 5.8.5 black-box driver `lzref` (tools/c_oracle/lzref.c) and
 # the bench driver from the pinned XZ Utils clone. Needs: git (first run only)
 # and cc. Run from the repository root.
 #
@@ -10,8 +10,8 @@
 # sources are compiled directly with the macros its CMake would define.
 set -euo pipefail
 src="${LZMA_SRC:-.zig-cache/survey/lzma/xz}"
-tag=v5.8.1
-pin=a522a226545730551f7e7c2685fab27cf567746c
+tag=v5.8.5
+pin=4ff438ec456af147cd881dc2e168c7d555ef5b51
 if [ ! -d "$src" ]; then
     mkdir -p "$(dirname "$src")"
     git clone --depth 1 --branch "$tag" https://github.com/tukaani-project/xz.git "$src"

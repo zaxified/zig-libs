@@ -11,7 +11,7 @@ pub const meta = .{
     .platform = .any,
     .role = .codec,
     .concurrency = .reentrant,
-    .model_after = "XZ Utils liblzma 5.8.1 (0BSD); output checked against it",
+    .model_after = "XZ Utils liblzma 5.8.5 (0BSD); output checked against it",
     .deps = .{"crc64"},
 };
 
