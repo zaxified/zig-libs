@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (`Server`): a loop of the caller's can drive the workers.** `serve.Options.driver = .loops`, then `attach`, `turn` and
+  `now` in place of `start`: a turn never blocks and says what to wait for. Each worker may have a dispatcher of its own, whose
+  handlers may be fibers of the loop's thread. The server makes no thread then.
+- **2026-12-26** — **ADDED (`Server`): `serve.Options.admission`** is asked about each new client before it costs anything: accept (with a TLS
+  configuration and a token of its own), refuse, let it prove its address, ignore; and is told when nothing of an accepted
+  one is left. `Server.peerOf` tells a handler the name its client asked for, its certificate, cipher suite and that token.
+- **2026-12-26** — **BREAKING:** `serve.StartError` has `InvalidOptions`, for a server whose `driver` is `.loops`.
 - **2026-12-25** — **ADDED (`Server`):** a dispatcher of the caller hears of the end of each handler (`http.mux.Dispatcher.finished`).
 - **2026-12-25** — **BEHAVIOURAL, SECURITY (defence in depth, server):** a `:path` with a `#` in it is malformed (H3_MESSAGE_ERROR), as in
   `http`; `%23` is data.

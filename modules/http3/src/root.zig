@@ -17,6 +17,7 @@ pub const connectionOf = server.connectionOf;
 /// A server with sockets and threads: `Server` listens at a UDP port and runs the handlers of `http` over HTTP/3.
 pub const serve = @import("serve.zig");
 pub const Server = serve.Server;
+pub const Admission = serve.Admission;
 pub const altSvc = serve.altSvc;
 pub const alt_svc_len = serve.alt_svc_len;
 /// A client behind `http.Client`: `Client.roundTripper`, over HTTP/3 where the server has it and over TCP where not.
@@ -52,6 +53,7 @@ test {
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
     _ = @import("serve_uni_test.zig");
+    _ = @import("serve_loop_test.zig");
     _ = client;
     _ = @import("carrier.zig");
     _ = @import("client_exchange.zig");

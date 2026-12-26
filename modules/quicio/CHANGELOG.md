@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Group.turn` with loops of the caller's, and README and SPEC about it
+  ("In a loop of your own", "In somebody else's loop"); the declarations are those of the test's App.
+- **2026-12-26** — **ADDED: `Group.turn`**, one turn of a worker that never blocks and says what to wait for (`Next`, `Wait`), for a loop
+  of the caller's that has other things to do as well; `Group.run` and the threads of `start` are built on it. `Group.end`. `Accept`
+  takes the place of `quic.endpoint.Accept` in `Decision` and has an `arg` for `App.open`; an App may declare `unopened`
+  (an accepted client got no connection) and `idle` (what it still waits for before its worker may leave). A literal
+  `.{ .accept = .{ .tls = … } }` compiles as before.
+- **2026-12-26** — BEHAVIOURAL: when a group ends, a worker calls `App.gone` for what is left before it runs the last tasks, not after.
 - **2026-12-25** — BEHAVIOURAL, by `quic`: a `Config.max_datagram` above the MTU does not fail the connection any more, the
   probes of that size are lost and it goes on with smaller ones. Tests with an MTU of 1500, 1228 and 1227 octets;
   `zig build interop-quicio` has a case in which the port of the client changes again and again.

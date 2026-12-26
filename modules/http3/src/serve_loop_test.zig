@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: MIT
+
+//! `Server` driven by a loop of the caller's, and who is let in: `attach`, `turn`, `Options.admission`, `peerOf`.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const http = @import("http");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
+const workerpool = @import("workerpool");
+const serve = @import("serve.zig");
+const h = @import("serve_harness.zig");
+const Baton = @import("baton.zig").Baton;
+const mux = http.mux;
+const Call = h.Call;
+const Visit = h.Visit;
+const Client = h.Client;
+const Request = http.Server.Request;
+const ResponseWriter = http.Server.ResponseWriter;
+const io = h.io;
+const seconds = std.time.ns_per_s;
+
+/// One thread that has two workers and runs their handlers itself, in turn: what a framework with one ring and
+/// fibers for each core does. A handler that waits, or pauses, gives the thread back (`Baton`).
+const Loop = struct {
+    s: *serve.Server,
+    seats: [2]Seat = @splat(.{}),
+    entered: std.atomic.Value(u32) = .init(0),
+    over: std.atomic.Value(u32) = .init(0),
+    /// Handlers that wait go on.
+    open: std.atomic.Value(bool) = .init(false),
+    waits: std.atomic.Value(u32) = .init(0),
+    left: std.atomic.Value(u32) = .init(0),
+    /// How many handlers had not returned when a worker said that it left.
+    stragglers: std.atomic.Value(u32) = .init(0),
+    ended: std.atomic.Value(bool) = .init(false),
+    /// Requests of early data, and whether they saw the handshake end.
+    early: std.atomic.Value(u32) = .init(0),
+
+    const Seat = struct {
+        baton: Baton = .{ .gpa = testing.allocator },
+        spawned: std.atomic.Value(u32) = .init(0),
+        finished: std.atomic.Value(u32) = .init(0),
+
+        fn dispatcher(x: *Seat) mux.Dispatcher {
+            var d = x.baton.dispatcher();
+            d.ctx = x;
+            d.spawn = spawn;
+            d.finished = finish;
+            d.max_concurrent_handlers = 3;
+            return d;
+        }
+
+        fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
+            const x: *Seat = @ptrCast(@alignCast(ctx.?));
+            const d = x.baton.dispatcher();
+            if (!d.spawn(d.ctx, task)) return false;
+            _ = x.spawned.fetchAdd(1, .release);
+            return true;
+        }
+
+        fn finish(ctx: ?*anyopaque) void {
+            const x: *Seat = @ptrCast(@alignCast(ctx.?));
+            _ = x.finished.fetchAdd(1, .release);
+        }
+
+        fn ready(x: *const Seat) bool {
+            for (x.baton.runners.items) |r| if (r.runnable()) return true;
+            return false;
+        }
+    };
+
+    fn main(l: *Loop) void {
+        defer l.ended.store(true, .release);
+        for (&l.seats, 0..) |*x, i| l.s.attach(i, .{ .dispatcher = x.dispatcher() }) catch |err| std.debug.panic("attach: {t}", .{err});
+        var gone: [l.seats.len]bool = @splat(false);
+        while (true) {
+            var fds: [l.seats.len * 2]std.posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+            var until: ?u64 = null;
+            var again = false;
+            for (&l.seats, 0..) |*x, i| if (!gone[i]) {
+                switch (l.s.turn(i)) {
+                    .again => again = true,
+                    .wait => |w| {
+                        fds[i * 2 ..][0..2].* = w.fds;
+                        if (w.until) |t| until = @min(until orelse t, t);
+                    },
+                    .left => {
+                        gone[i] = true;
+                        _ = l.stragglers.fetchAdd(x.spawned.load(.monotonic) - x.finished.load(.monotonic), .monotonic);
+                        _ = l.left.fetchAdd(1, .release);
+                    },
+                }
+                // What they leave wakes their worker by its descriptor, for it sleeps now.
+                _ = x.baton.round();
+                again = again or x.ready();
+            };
+            if (gone[0] and gone[1]) return;
+            if (again) continue;
+            _ = l.waits.fetchAdd(1, .release);
+            const ms: i32 = if (until) |t| @intCast(@min(std.math.maxInt(i32), (t -| l.s.now() + h.ms - 1) / h.ms)) else -1;
+            _ = std.posix.poll(&fds, ms) catch |err| std.debug.panic("poll: {t}", .{err});
+        }
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const l: *Loop = @ptrCast(@alignCast(req.context.?));
+        _ = l.entered.fetchAdd(1, .release);
+        defer _ = l.over.fetchAdd(1, .release);
+        if (std.mem.eql(u8, req.path, "/big")) {
+            for (0..256) |i| {
+                var part: [4096]u8 = undefined;
+                for (&part, i * part.len..) |*b, at| b.* = h.octet(at);
+                try rw.writeAll(&part);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, req.path, "/count")) {
+            var n: usize = 0;
+            var buf: [3000]u8 = undefined;
+            while (true) {
+                const got = try req.reader().readSliceShort(&buf);
+                n += got;
+                if (got < buf.len) break;
+            }
+            return rw.writer().print("{d}", .{n});
+        }
+        if (std.mem.eql(u8, req.path, "/slow")) {
+            while (!l.open.load(.acquire)) l.pause();
+            return rw.writeAll("late");
+        }
+        if (std.mem.eql(u8, req.path, "/who")) {
+            const p = l.s.peerOf(req).?;
+            if (req.early_data and !p.handshake) {
+                if (p.server_name != null or p.certificate != null or p.cipher_suite != null) return error.TooEarly;
+                _ = l.early.fetchAdd(1, .release);
+                while (!l.s.peerOf(req).?.handshake) l.pause();
+            }
+            return describe(l.s.peerOf(req).?, rw);
+        }
+        try rw.writeAll("hello");
+    }
+
+    fn describe(p: serve.Peer, rw: *ResponseWriter) !void {
+        const leaf = p.certificate orelse "";
+        try rw.writer().print("{s} {d} {t} {}", .{ p.server_name orelse "-", leaf.len, p.cipher_suite.?, p.token != null });
+    }
+
+    /// Somebody else's turn, on the thread of the loop.
+    fn pause(l: *Loop) void {
+        for (&l.seats) |*x| if (x.baton.current != null) return x.baton.pause();
+        unreachable;
+    }
+};
+
+fn streams(_: ?*anyopaque, _: mux.RequestPreview) bool {
+    return true;
+}
+
+/// A server on such a loop, on a thread, and a client.
+const Rig = struct {
+    s: serve.Server = undefined,
+    loop: Loop = undefined,
+    client: Client = undefined,
+    thread: std.Thread = undefined,
+
+    fn init(r: *Rig, tweak: anytype) !void {
+        r.* = .{};
+        r.loop = .{ .s = &r.s };
+        var o = h.plain(Loop.handler, &r.loop);
+        o.http.stream_request = streams;
+        o.http.max_body_bytes = null;
+        o.driver = .loops;
+        o.workers = 2;
+        tweak.f(&o);
+        r.s.init(testing.allocator, io, o) catch |err| return switch (err) {
+            error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
+            else => err,
+        };
+        errdefer r.s.deinit();
+        try r.client.init(o.address);
+        errdefer r.client.deinit();
+        r.thread = try .spawn(.{}, Loop.main, .{&r.loop});
+    }
+
+    /// Ends what still runs, in whatever state a test left it.
+    fn deinit(r: *Rig) void {
+        r.loop.open.store(true, .release);
+        r.s.stop(.{ .grace_ns = 0 });
+        const began = r.s.now();
+        // A thread that does not end cannot be joined, and what it holds cannot be freed: the test stops here.
+        while (!r.loop.ended.load(.acquire)) : (io.sleep(.fromMilliseconds(1), .awake) catch {}) {
+            if (r.s.now() - began > 10 * seconds) r.stuck();
+        }
+        r.thread.join();
+        for (&r.loop.seats) |*x| x.baton.deinit();
+        r.client.deinit();
+        r.s.deinit();
+    }
+
+    /// What keeps the loop. It reads what is the loop's: that hangs, or goes round for nothing.
+    fn stuck(r: *Rig) noreturn {
+        std.debug.print("the loop did not end: {any}, waits {d}, left {d}\n", .{ r.s.stats(), r.loop.waits.load(.acquire), r.loop.left.load(.acquire) });
+        const engine = &r.s.engine.user;
+        const shared = &engine.group.shared;
+        std.debug.print("entered {d}, arrived {d}, stop_at {d}, now {d}\n", .{ shared.entered.load(.acquire), shared.arrived.load(.acquire), shared.stop_at.load(.acquire), r.s.now() });
+        for (engine.group.workers, engine.apps, &r.loop.seats, 0..) |*w, *a, *x, i| {
+            std.debug.print("worker {d}: {t}, live {d}, orphans {}, asked {}, ", .{ i, w.phase, w.live, a.leaving != null, a.asked.load(.acquire) });
+            std.debug.print("word {d}, owed {d}, handlers {d} of {d} over, {any}\n", .{ w.signal.word.load(.acquire), w.signal.owed, x.finished.load(.acquire), x.spawned.load(.acquire), w.stats() });
+            for (x.baton.runners.items) |y| std.debug.print("  runner: task {}, waits {}\n", .{ y.task != null, y.waits_on != null });
+        }
+        @panic("the loop did not end");
+    }
+
+    fn visit(r: *Rig, calls: []Call) Visit {
+        return .{ .client = &r.client, .remote = r.s.address(), .calls = calls };
+    }
+
+    fn entered(r: *Rig, n: u32) !void {
+        try reached(&r.loop.entered, n);
+    }
+};
+
+const as_it_is = struct {
+    fn f(_: *serve.Options) void {}
+};
+
+fn reached(counter: *std.atomic.Value(u32), n: u32) !void {
+    const Want = struct { counter: *std.atomic.Value(u32), n: u32 };
+    try h.wait(Want{ .counter = counter, .n = n }, struct {
+        fn f(w: Want) bool {
+            return w.counter.load(.acquire) >= w.n;
+        }
+    }.f);
+}
+
+test "one thread drives two workers and runs the handlers of both, and a stop lets them end" {
+    var r: Rig = undefined;
+    try r.init(as_it_is);
+    defer r.deinit();
+    // Each from a port of its own, or all of them would come to one worker.
+    var clients: [16]Client = undefined;
+    var made: usize = 0;
+    defer for (clients[0..made]) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.init(r.s.options.address);
+        made += 1;
+    }
+    var calls: [clients.len][4]Call = @splat(.{
+        .{ .fields = h.request("GET", "/hello") },
+        .{ .fields = h.request("POST", "/count"), .upload = 300_000 },
+        .{ .fields = h.request("GET", "/big") },
+        .{ .fields = h.request("GET", "/hello") },
+    });
+    var visits: [clients.len]Visit = undefined;
+    for (&visits, &calls, &clients) |*v, *own, *c| v.* = .{ .client = c, .remote = r.s.address(), .calls = own };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try v.client.send(v);
+    for (&visits) |*v| try v.client.join(v);
+    for (&calls) |*own| {
+        try testing.expectEqualStrings("hello", own[0].body.items);
+        try testing.expectEqualStrings("300000", own[1].body.items);
+        try testing.expectEqual(@as(usize, 1 << 20), own[2].body.items.len);
+        for (own[2].body.items, 0..) |b, i| if (b != h.octet(i)) return error.WrongOctet;
+        try testing.expectEqualStrings("hello", own[3].body.items);
+    }
+    var sum: u32 = 0;
+    for (&r.loop.seats) |*x| {
+        // Each worker's handlers went to its own.
+        try testing.expect(x.spawned.load(.acquire) != 0);
+        // An answer may be there before its handler is over.
+        try reached(&x.finished, x.spawned.load(.acquire));
+        sum += x.spawned.load(.acquire);
+    }
+    try testing.expectEqual(@as(u32, 64), sum);
+    try testing.expectEqual(@as(u64, 64), r.s.stats().requests);
+    try testing.expect(r.loop.waits.load(.acquire) != 0);
+
+    // One is at work when the server stops, and its answer goes out.
+    var late = [_]Call{.{ .fields = h.request("GET", "/slow") }};
+    var v = r.visit(&late);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(65);
+    r.s.stop(.{ .grace_ns = 60 * seconds });
+    try r.client.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.go_away != null;
+        }
+    }.f);
+    r.loop.open.store(true, .release);
+    // On another thread than the loop's: it is where both have left.
+    try r.s.wait();
+    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    try r.client.join(&v);
+    try testing.expectEqualStrings("late", late[0].body.items);
+    try testing.expectEqual(@as(u64, 0), r.s.stats().connections);
+}
+
+test "a worker has left when its last handler has returned, though the connection went before" {
+    var gate: Gate = .{};
+    defer gate.deinit();
+    var r: Rig = undefined;
+    try r.init(&gate);
+    defer r.deinit();
+    gate.over = &r.loop.over;
+    var calls = [_]Call{.{ .fields = h.request("GET", "/slow") }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(1);
+    r.s.stop(.{ .grace_ns = 0 });
+    try r.client.join(&v);
+    try h.wait(&r, struct {
+        fn f(x: *Rig) bool {
+            return x.s.stats().connections == 0;
+        }
+    }.f);
+    // The other worker may go. This one has to stay, for the handler is its thread's.
+    try reached(&r.loop.left, 1);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectEqual(@as(u32, 1), r.loop.left.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), gate.gone.load(.acquire));
+    r.loop.open.store(true, .release);
+    try r.s.wait();
+    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), r.loop.stragglers.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), gate.soon.load(.acquire));
+}
+
+/// Somebody who decides about clients. What a verdict points to is one block of memory, given back in `gone`:
+/// whoever used it later would find it overwritten.
+const Gate = struct {
+    asked: std.atomic.Value(u32) = .init(0),
+    proved: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    gone: std.atomic.Value(u32) = .init(0),
+    /// `gone` came while a handler ran, by `over`.
+    soon: std.atomic.Value(u32) = .init(0),
+    over: ?*std.atomic.Value(u32) = null,
+    mode: std.atomic.Value(Mode) = .init(.accept),
+    base: tlsserver.Config = own_tls,
+    wrong: std.atomic.Value(bool) = .init(false),
+
+    const Mode = enum(u8) { accept, accept_bare, refuse, prove, ignore };
+    const Token = struct { tls: tlsserver.Config, gone: bool = false };
+
+    /// Not the server's choice by itself, so it shows whose configuration was used.
+    const own_tls: tlsserver.Config = blk: {
+        var tls = h.server_tls;
+        tls.cipher_suites = &.{.aes_256_gcm_sha384};
+        break :blk tls;
+    };
+
+    fn f(g: *Gate, o: *serve.Options) void {
+        o.admission = .{ .ctx = g, .admit = admit, .gone = goneFn };
+    }
+
+    fn admit(ctx: ?*anyopaque, worker: usize, client: *const serve.Admission.Client) serve.Admission.Verdict {
+        const g: *Gate = @ptrCast(@alignCast(ctx.?));
+        _ = g.asked.fetchAdd(1, .release);
+        if (client.proved) _ = g.proved.fetchAdd(1, .release);
+        if (worker > 1 or client.address != .ip4) g.wrong.store(true, .release);
+        switch (g.mode.load(.acquire)) {
+            .refuse => return .refuse,
+            .ignore => return .ignore,
+            .prove => if (!client.proved) return .prove,
+            .accept_bare => {
+                _ = g.accepted.fetchAdd(1, .release);
+                return .{ .accept = .{} };
+            },
+            .accept => {},
+        }
+        const t = testing.allocator.create(Token) catch @panic("OOM");
+        t.* = .{ .tls = g.base };
+        _ = g.accepted.fetchAdd(1, .release);
+        return .{ .accept = .{ .tls = &t.tls, .token = t } };
+    }
+
+    fn goneFn(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void {
+        const g: *Gate = @ptrCast(@alignCast(ctx.?));
+        if (worker > 1) g.wrong.store(true, .release);
+        if (g.over) |n| if (n.load(.acquire) == 0) {
+            _ = g.soon.fetchAdd(1, .release);
+        };
+        if (token) |x| {
+            const t: *Token = @ptrCast(@alignCast(x));
+            if (t.gone) @panic("gone twice");
+            t.gone = true;
+            testing.allocator.destroy(t);
+        }
+        _ = g.gone.fetchAdd(1, .release);
+    }
+
+    fn all(g: *Gate) bool {
+        return g.gone.load(.acquire) == g.accepted.load(.acquire);
+    }
+
+    fn deinit(g: *Gate) void {
+        std.debug.assert(g.all() and !g.wrong.load(.acquire));
+    }
+};
+
+test "admission: accepted with a configuration of its own, bare, after a proof, refused, and not answered" {
+    var gate: Gate = .{};
+    defer gate.deinit();
+    var r: Rig = undefined;
+    try r.init(&gate);
+    defer r.deinit();
+    // `asked`: exactly for who is accepted at once, at the least for others. They are forgotten, and their first flight
+    // has a second datagram, for the key share is large.
+    const Case = struct { mode: Gate.Mode, text: ?[]const u8, asked: u32, proved: u32 };
+    for ([_]Case{
+        .{ .mode = .accept, .text = "localhost 0 aes_256_gcm_sha384 true", .asked = 1, .proved = 0 },
+        .{ .mode = .accept_bare, .text = "localhost 0 aes_128_gcm_sha256 false", .asked = 1, .proved = 0 },
+        .{ .mode = .prove, .text = "localhost 0 aes_256_gcm_sha384 true", .asked = 2, .proved = 1 },
+        .{ .mode = .refuse, .text = null, .asked = 1, .proved = 0 },
+    }) |case| {
+        errdefer std.debug.print("mode: {t}\n", .{case.mode});
+        gate.mode.store(case.mode, .release);
+        const asked = gate.asked.load(.acquire);
+        const proved = gate.proved.load(.acquire);
+        var calls = [_]Call{.{ .fields = h.request("GET", "/who") }};
+        var v = r.visit(&calls);
+        defer v.deinit();
+        try r.client.run(&v);
+        if (case.text) |text| {
+            try calls[0].status("200");
+            try testing.expectEqualStrings(text, calls[0].body.items);
+        } else {
+            try testing.expectEqual(Call.End.dropped, calls[0].end);
+            try testing.expect(v.closed != null);
+        }
+        const more = gate.asked.load(.acquire) - asked;
+        switch (case.mode) {
+            .accept, .accept_bare => try testing.expectEqual(case.asked, more),
+            else => try testing.expect(more >= case.asked),
+        }
+        try testing.expectEqual(proved + case.proved, gate.proved.load(.acquire));
+        try h.wait(&gate, Gate.all);
+    }
+    try testing.expectEqual(@as(u32, 3), gate.gone.load(.acquire));
+    gate.mode.store(.ignore, .release);
+    const asked = gate.asked.load(.acquire);
+    var calls = [_]Call{.{ .fields = h.request("GET", "/who") }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    // It tries again, and nobody says anything.
+    try reached(&gate.asked, asked + 2);
+    try testing.expect(!v.over());
+    try testing.expectEqual(@as(u32, 3), gate.accepted.load(.acquire));
+}
+
+test "gone: once for every accepted client, whatever its end is" {
+    const End = enum { client_closes, client_drops_request, client_silent, handshake_fails, junk, server_stops };
+    for ([_]serve.Options.Driver{ .loops, .threads }) |driver| for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("{t}, {t}\n", .{ driver, end });
+        var gate: Gate = .{};
+        defer gate.deinit();
+        const Own = struct {
+            gate: *Gate,
+            end: End,
+            fn f(own: @This(), o: *serve.Options) void {
+                own.gate.f(o);
+                if (own.end == .client_silent) o.connections.idle_timeout_ms = 200;
+            }
+        };
+        const own: Own = .{ .gate = &gate, .end = end };
+        var r: Rig = undefined;
+        var threads: Plain = undefined;
+        if (driver == .loops) try r.init(own) else try threads.init(own);
+        defer if (driver == .loops) r.deinit() else threads.deinit();
+        const s = if (driver == .loops) &r.s else &threads.s;
+        const c = if (driver == .loops) &r.client else &threads.client;
+
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = c, .remote = s.address(), .calls = &calls, .stay = end != .client_closes };
+        defer v.deinit();
+        var tls = h.client_tls;
+        if (end == .handshake_fails) {
+            tls.alpn_protocols = &.{"other"};
+            v.tls = &tls;
+        }
+        switch (end) {
+            .junk => try forge(s.address()),
+            .client_closes, .handshake_fails => try c.run(&v),
+            .client_drops_request => {
+                calls[0].fields = h.request("GET", "/big");
+                calls[0].reset_at = 100_000;
+                try c.send(&v);
+                try c.until(&v, {}, done);
+                c.leave(&v);
+            },
+            .client_silent, .server_stops => {
+                try c.send(&v);
+                try c.until(&v, {}, done);
+                try testing.expectEqual(@as(u32, 0), gate.gone.load(.acquire));
+                if (end == .client_silent) c.frozen.store(true, .release) else s.stop(.{ .grace_ns = 0 });
+            },
+        }
+        try reached(&gate.gone, 1);
+        c.frozen.store(false, .release);
+        try testing.expectEqual(@as(u32, 1), gate.accepted.load(.acquire));
+        try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
+        try testing.expectEqual(@as(u64, if (end == .junk) 0 else 1), s.stats().connections_opened);
+    };
+}
+
+fn done(_: void, v: *Visit) bool {
+    for (v.calls) |*c| if (c.end == .open) return false;
+    return true;
+}
+
+/// One packet that looks like the first of a client and that no key opens.
+fn forge(to: std.Io.net.IpAddress) !void {
+    var packet: [1200]u8 = @splat(0x5a);
+    // Initial of version 1, a destination ID of 8 octets, none of its own, no token, the rest is one packet.
+    const head = "\xc3\x00\x00\x00\x01\x08abcdefgh\x00\x00";
+    @memcpy(packet[0..head.len], head);
+    std.mem.writeInt(u16, packet[head.len..][0..2], 0x4000 | (packet.len - head.len - 2), .big);
+    const socket = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+    try socket.send(io, &to, &packet);
+}
+
+/// The same on the server's own threads.
+const Plain = struct {
+    s: serve.Server = undefined,
+    client: Client = undefined,
+
+    fn init(p: *Plain, tweak: anytype) !void {
+        var o = h.plain(handler, null);
+        o.workers = 2;
+        tweak.f(&o);
+        try h.begin(&p.s, testing.allocator, o);
+        errdefer p.s.deinit();
+        try p.client.init(o.address);
+    }
+
+    fn deinit(p: *Plain) void {
+        p.client.deinit();
+        p.s.deinit();
+    }
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const part: [4096]u8 = @splat('x');
+        if (std.mem.eql(u8, req.path, "/big")) for (0..256) |_| try rw.writeAll(&part);
+        if (std.mem.eql(u8, req.path, "/who")) return Loop.describe(asked_server.?.peerOf(req).?, rw);
+        try rw.writeAll("hello");
+    }
+
+    /// For the one test that asks it.
+    var asked_server: ?*serve.Server = null;
+};
+
+fn anybody(_: ?*const anyopaque, _: []const []const u8, _: i64) tlsserver.clientauth.VerifyError!void {}
+
+test "peerOf: the certificate of a client, asked for by a configuration of its own" {
+    const fixtures = tlsserver.test_client_fixtures;
+    const auth: tlsserver.ClientAuth = .{ .verifier = .{ .verify = anybody }, .mandatory = false, .clock = .{ .now_ms = milliseconds } };
+    var gate: Gate = .{};
+    defer gate.deinit();
+    gate.base.client_auth = &auth;
+    var p: Plain = undefined;
+    try p.init(&gate);
+    defer p.deinit();
+    Plain.asked_server = &p.s;
+    defer Plain.asked_server = null;
+    const key: tlsclient.Client.ClientAuth.PrivateKey = .{ .ed25519 = fixtures.ed25519_secret[0..32].* };
+    for ([_]bool{ true, false }) |with| {
+        var tls = h.client_tls;
+        if (with) tls.client_auth = .{ .certificate_chain = &.{&fixtures.ed25519_cert}, .key = &key };
+        var calls = [_]Call{.{ .fields = h.request("GET", "/who") }};
+        var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .tls = &tls };
+        defer v.deinit();
+        try p.client.run(&v);
+        try calls[0].status("200");
+        var buf: [100]u8 = undefined;
+        const text = try std.mem.print(&buf, "localhost {d} aes_256_gcm_sha384 true", .{if (with) fixtures.ed25519_cert.len else 0});
+        try testing.expectEqualStrings(text, calls[0].body.items);
+    }
+}
+
+fn milliseconds(_: ?*anyopaque) i64 {
+    return std.Io.Clock.real.now(io).toMilliseconds();
+}
+
+test "peerOf: a request of early data knows nothing before the handshake is over, and all of it then" {
+    var t: h.Tickets = undefined;
+    try t.init();
+    var gate: Gate = .{};
+    defer gate.deinit();
+    gate.base.tickets = &t.tickets;
+    const Own = struct {
+        gate: *Gate,
+        tls: *const tlsserver.Config,
+        fn f(own: @This(), o: *serve.Options) void {
+            own.gate.f(o);
+            o.tls = own.tls;
+            o.early_data = .{};
+        }
+    };
+    var r: Rig = undefined;
+    try r.init(Own{ .gate = &gate, .tls = &t.tls });
+    defer r.deinit();
+    var kept = [_]tlsclient.Client.ClientSession{.{}};
+    var cache: tlsclient.Client.SessionCache = .init(&kept, null);
+    defer cache.deinit();
+    var tls = h.client_tls;
+    tls.session_cache = &cache;
+    tls.early_data = true;
+    for (0..2) |round| {
+        var calls = [_]Call{.{ .fields = h.request("GET", "/who") }};
+        var v = r.visit(&calls);
+        defer v.deinit();
+        v.tls = &tls;
+        v.kept = &kept[0];
+        try r.client.run(&v);
+        try testing.expectEqual(round == 1, v.early);
+        try testing.expectEqualStrings("localhost 0 aes_256_gcm_sha384 true", calls[0].body.items);
+        // The handler has its first turn before the client can have answered.
+        try testing.expectEqual(@as(u32, @intCast(round)), r.loop.early.load(.acquire));
+    }
+}
+
+test "attach: what it refuses, and what a server for loops does not do" {
+    var pool: Threads = .{ .pool = try .init(testing.allocator, .{ .io = io, .n_workers = 2, .max_queued = 16 }) };
+    defer pool.pool.deinit();
+    var o = h.plain(Plain.handler, null);
+    var s: serve.Server = undefined;
+    try s.init(testing.allocator, io, o);
+    try testing.expectError(error.InvalidOptions, s.attach(0, .{ .dispatcher = pool.dispatcher() }));
+    s.deinit();
+    o.driver = .loops;
+    o.workers = 2;
+    // Not looked at.
+    o.handlers = .{ .threads = 0, .queued = 0, .per_connection = 0 };
+    try s.init(testing.allocator, io, o);
+    try testing.expect(s.pool == null);
+    try testing.expectError(error.InvalidOptions, s.start());
+    try testing.expectError(error.DispatcherRequired, s.attach(0, .{}));
+    try testing.expectError(error.InvalidOptions, s.attach(2, .{ .dispatcher = pool.dispatcher() }));
+    var none = pool.dispatcher();
+    none.max_concurrent_handlers = 0;
+    try testing.expectError(error.InvalidOptions, s.attach(0, .{ .dispatcher = none }));
+    // Nobody ever drove one of them: there is nothing to wait for.
+    try s.wait();
+    s.stop(.{});
+    try s.wait();
+    try s.attach(1, .{ .dispatcher = pool.dispatcher() });
+    try testing.expectError(error.AlreadyAttached, s.attach(1, .{ .dispatcher = pool.dispatcher() }));
+    // It was stopped before, so it leaves at once, and does not wait for the one without a loop.
+    var turns: u32 = 0;
+    while (s.turn(1) != .left) turns += 1;
+    try testing.expect(turns < 10);
+    try s.wait();
+    s.deinit();
+    o.http.dispatcher = pool.dispatcher();
+    try s.init(testing.allocator, io, o);
+    try s.attach(0, .{});
+    s.deinit();
+}
+
+const Threads = struct {
+    pool: *workerpool.WorkerPool,
+
+    fn dispatcher(t: *Threads) mux.Dispatcher {
+        return .{ .ctx = t, .spawn = spawn };
+    }
+
+    fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
+        const t: *Threads = @ptrCast(@alignCast(ctx.?));
+        t.pool.submit(.{ .func = task.func, .ctx = task.ctx }) catch return false;
+        return true;
+    }
+};
+
+/// A handler that waits for somebody.
+const Slow = struct {
+    entered: std.atomic.Value(u32) = .init(0),
+    over: std.atomic.Value(u32) = .init(0),
+
+    fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+        const x: *Slow = @ptrCast(@alignCast(req.context.?));
+        _ = x.entered.fetchAdd(1, .release);
+        defer _ = x.over.fetchAdd(1, .release);
+        const part: [4096]u8 = @splat('x');
+        while (true) try rw.writeAll(&part);
+    }
+};
+
+test "deinit with an attached worker that nobody drives any more, and one that never had a loop" {
+    var pool: Threads = .{ .pool = try .init(testing.allocator, .{ .io = io, .n_workers = 32, .max_queued = 64 }) };
+    defer pool.pool.deinit();
+    var gate: Gate = .{};
+    defer gate.deinit();
+    var slow: Slow = .{};
+    gate.over = &slow.over;
+    var o = h.plain(Slow.handler, &slow);
+    o.driver = .loops;
+    o.workers = 2;
+    o.http.dispatcher = pool.dispatcher();
+    gate.f(&o);
+    var s: serve.Server = undefined;
+    s.init(testing.allocator, io, o) catch |err| return switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => testkit.loopbackSkip("no such loopback here: {t}", .{err}),
+        else => err,
+    };
+    var there = true;
+    defer if (there) s.deinit();
+    try s.attach(0, .{});
+    // One of sixteen comes to worker 0, by its port.
+    var clients: [16]Client = undefined;
+    var made: usize = 0;
+    defer for (clients[0..made]) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.init(o.address);
+        made += 1;
+    }
+    var calls: [clients.len][1]Call = @splat(.{.{ .fields = h.request("GET", "/"), .appetite = 10_000 }});
+    var visits: [clients.len]Visit = undefined;
+    for (&visits, &calls, &clients) |*v, *own, *c| v.* = .{ .client = c, .remote = s.address(), .calls = own };
+    defer for (&visits) |*v| v.deinit();
+    for (&visits) |*v| try v.client.send(v);
+    const began = s.now();
+    while (slow.entered.load(.acquire) == 0) {
+        if (s.now() - began > 20 * seconds) return error.Stuck;
+        _ = s.turn(0);
+        io.sleep(.fromMicroseconds(100), .awake) catch {};
+    }
+    s.deinit();
+    there = false;
+    try testing.expectEqual(slow.entered.load(.acquire), slow.over.load(.acquire));
+    try testing.expect(gate.gone.load(.acquire) != 0);
+    try testing.expectEqual(@as(u32, 0), gate.soon.load(.acquire));
+    var told: u32 = 0;
+    for (&visits) |*v| if (v.state.load(.acquire) != .waiting) {
+        const x = v.client;
+        x.lock.lockUncancelable(io);
+        defer x.lock.unlock(io);
+        told += @intFromBool(v.closed != null);
+    };
+    // Whoever had an answer hears that it is over, a moment later at the most.
+    if (told == 0) try h.wait(@as([]Visit, &visits), struct {
+        fn f(all: []Visit) bool {
+            for (all) |*v| if (v.over()) return true;
+            return false;
+        }
+    }.f);
+}

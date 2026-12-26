@@ -237,6 +237,52 @@ needs three, and RFC 9114 section 6.2 asks for room beside them for streams of t
 Every bound and clock is a field of `serve.Options` or `server.Options`; [`SPEC.md`](SPEC.md) ("The whole server") has the
 threads, who frees what, and what one client can take from the others.
 
+## In a loop of your own
+
+A framework with an event loop on each core (a ring, epoll, fibers) drives the workers itself. With `.driver = .loops` the server
+makes no thread, neither for connections nor for handlers:
+
+```zig
+try quick.init(gpa, io, .{
+    .http = .{ .handler = hello },
+    .tls = &tls,
+    .address = try .parse("0.0.0.0", 443),
+    .driver = .loops,
+    .workers = cores, // one for each loop; every one needs its loop
+});
+
+// On the thread of loop `i`, for as long as the server runs:
+try quick.attach(i, .{ .dispatcher = my_fibers.dispatcher() }); // an `http.mux.Dispatcher`, with `io` for fibers
+while (true) switch (quick.turn(i)) {
+    .again => my_loop.yield(), // more to do: others first, then again
+    .wait => |w| my_loop.waitFor(&w.fds, w.until), // readiness by level, or the time on the clock of `quick.now()`
+    .left => break, // stopped: no connection and no handler of this worker is left
+};
+```
+
+`turn` never blocks and does a few milliseconds of work at the most. It need not be told what ended the wait, and calling it too
+early does no harm. A descriptor of -1 is nothing to wait for. One thread may drive several workers. From `attach` on call it until
+`.left`, also after `stop`: the workers leave together. Then `wait` (which has the error, if one ended the server) and
+`deinit`.
+
+**Who gets a connection** is asked before anything is allocated, for threads and loops alike:
+
+```zig
+fn admit(ctx: ?*anyopaque, worker: usize, client: *const http3.Admission.Client) http3.Admission.Verdict {
+    const gate: *Gate = @ptrCast(@alignCast(ctx.?));
+    // Anybody can write any address on a packet: count only those that have shown they receive there.
+    if (!client.proved) return .prove;
+    if (!gate.enter(client.address)) return .refuse;
+    const visit = gate.newVisit(client.address) catch return .refuse; // holds the certificate of today
+    return .{ .accept = .{ .tls = &visit.tls, .token = visit } };
+}
+fn gone(ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void { … } // once for each accepted one, after its last handler
+// Options: .admission = .{ .ctx = &gate, .admit = admit, .gone = gone }
+```
+
+A client that is not accepted is forgotten, so its next datagram is asked about anew: count in `.accept` and in `gone`.
+In a handler `server.peerOf(req)` has that token, the name the client asked for (SNI), its certificate and the cipher suite.
+
 ## A server over your own transport
 
 ```zig

@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const quic = @import("quic");
 const udpio = @import("udpio");
 const tlsclient = @import("tlsclient");
+const tlsserver = @import("tlsserver");
 const signal_mod = @import("signal.zig");
 const Handover = @import("handover.zig").Handover;
 const Address = quic.Address;
@@ -40,9 +41,19 @@ pub const RunError = error{
     SocketFailed,
 };
 
+/// A client that is taken. What it points to is borrowed until `App.gone` for its connection has returned, or
+/// `App.unopened`.
+pub const Accept = struct {
+    tls: *const tlsserver.Config,
+    /// Null: that of the endpoint.
+    config: ?*const quic.connection.Config = null,
+    /// What `App.open` is given, or `App.unopened`.
+    arg: ?*anyopaque = null,
+};
+
 /// What `App.incoming` says to a new client.
 pub const Decision = union(enum) {
-    accept: quic.endpoint.Accept,
+    accept: Accept,
     /// CONNECTION_REFUSED.
     refuse,
     /// It has to prove its address first. One that has done so and is sent back again is forgotten.
@@ -64,6 +75,24 @@ pub const Turn = union(enum) {
     /// The App has finished with the connection. `gone` follows at once. A connection that is not over is
     /// closed with code 0.
     done,
+};
+
+/// What a turn of a worker leaves to whoever drives it.
+pub const Next = union(enum) {
+    /// There is more to do: another turn, after others had theirs.
+    again,
+    /// Nothing until one of these is so. Then, or before, or for no reason: another turn.
+    wait: Wait,
+    /// The worker has left the group. There is nothing more to drive.
+    left,
+};
+
+pub const Wait = struct {
+    /// The socket, and how others wake the worker, for `poll` and its like, by level. -1: nothing to wait for
+    /// there. They stay the same descriptors, but what to wait for at the socket changes from turn to turn.
+    fds: [2]linux.pollfd,
+    /// The time to stop waiting at, on the clock of `Group.now`; it may be over. Null: none.
+    until: ?Instant,
 };
 
 /// How any thread gives a connection a turn. It may be copied; `wake` is allowed until `Group.deinit`,
@@ -194,8 +223,11 @@ pub fn Worker(comptime App: type) type {
         /// The one batch the socket did not take, or not all of it.
         kept: ?struct { t: Transmit, at: usize } = null,
 
-        phase: enum { open, draining, closing, leaving, left } = .open,
-        entered: std.atomic.Value(bool) = .init(false),
+        phase: enum { open, draining, closing, leaving, emptying, left } = .open,
+        /// It had a turn, and the others wait for it when they leave.
+        entered: bool = false,
+        /// What ended it.
+        failed: ?RunError = null,
         counts: Stats = .{},
 
         const Self = @This();
@@ -294,24 +326,49 @@ pub fn Worker(comptime App: type) type {
             w.* = undefined;
         }
 
-        /// For one that never ran: what is owed is done, as at the end of `run`. A group does it for all
-        /// of them before the first is destroyed, for tasks may post to any.
+        /// For one that never ran, or that nobody drives any more: what is owed is done, at once. A group does it
+        /// for all of them before the first is destroyed, for tasks may post to any.
         pub fn end(w: *Self) void {
-            if (w.phase != .left) w.leave();
+            if (w.phase == .left) return;
+            if (w.entered and w.phase != .leaving and w.phase != .emptying) w.farewell();
+            w.leave();
         }
 
         /// The thread of this worker, until the group stops.
         pub fn run(w: *Self) RunError!void {
-            _ = w.shared.entered.fetchAdd(1, .acq_rel);
-            defer w.leave();
-            w.loop() catch |err| {
-                _ = w.shared.failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .monotonic);
-                w.stop(0);
-                w.farewell();
-                // One that is leaving has said so before: twice, and the others would not wait for the last.
-                if (w.phase != .leaving) w.arrive();
-                return err;
+            while (true) switch (try w.advance()) {
+                .again => {},
+                .wait => |*x| w.block(x),
+                .left => return,
             };
+        }
+
+        /// One turn. It never blocks. After `.left` and after an error the worker has left.
+        pub fn advance(w: *Self) RunError!Next {
+            if (w.phase != .left) {
+                if (!w.entered) {
+                    w.entered = true;
+                    _ = w.shared.entered.fetchAdd(1, .acq_rel);
+                }
+                const next = w.round() catch |err| {
+                    w.fail(err);
+                    return .again;
+                };
+                if (next != .left) return next;
+                w.leave();
+            }
+            return w.failed orelse .left;
+        }
+
+        /// This worker cannot go on, and so the group ends.
+        fn fail(w: *Self, err: RunError) void {
+            w.failed = err;
+            _ = w.shared.failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .monotonic);
+            w.stop(0);
+            w.farewell();
+            // One that is leaving has said so before: twice, and the others would not wait for the last.
+            if (w.phase != .leaving) w.arrive();
+            w.clear();
         }
 
         /// For the whole group; any thread.
@@ -325,15 +382,22 @@ pub fn Worker(comptime App: type) type {
             for (w.peers) |*p| p.signal.ring();
         }
 
-        /// What is left goes: tasks, connections, the endpoint, and what users sent.
-        fn leave(w: *Self) void {
-            runAll(w, w.todo);
-            runAll(w, w.tasks.close());
+        /// The App loses its connections. What it still waits for comes by tasks.
+        fn clear(w: *Self) void {
             for (w.entries) |*slot| if (slot.*) |entry| {
                 if (!entry.done) w.app.gone(&entry.conn);
                 w.gpa.destroy(entry);
                 slot.* = null;
             };
+            w.phase = .emptying;
+        }
+
+        /// What is left goes: tasks, connections, the endpoint, and what users sent.
+        fn leave(w: *Self) void {
+            runAll(w, w.todo);
+            w.todo = null;
+            runAll(w, w.tasks.close());
+            w.clear();
             w.e.deinit();
             secureZero(u8, w.in);
             // `phase` is this thread's; that it is over, others may ask.
@@ -356,22 +420,35 @@ pub fn Worker(comptime App: type) type {
             }
         }
 
-        // ── the loop ────────────────────────────────────────────────────────
+        // ── a turn, and what follows it ─────────────────────────────────────
 
-        fn loop(w: *Self) RunError!void {
-            while (true) {
-                w.signal.take();
-                w.now = w.shared.now();
-                w.count("turns", 1);
-                w.flush();
-                var busy = try w.arrivals();
-                var marked = w.marks.takeAll();
-                while (marked.next()) |slot| if (w.entries[slot]) |entry| w.e.wake(entry.h);
-                if (w.runTasks()) busy = true;
-                if (w.phases()) return;
-                if (w.turns()) busy = true;
-                if (busy) w.look = true else try w.sleep();
+        fn round(w: *Self) RunError!Next {
+            w.signal.take();
+            w.now = w.shared.now();
+            w.count("turns", 1);
+            if (w.phase == .emptying) {
+                const more = w.runTasks();
+                if (w.empty()) return .left;
+                return if (more) .again else w.rest();
             }
+            w.flush();
+            var busy = try w.arrivals();
+            var marked = w.marks.takeAll();
+            while (marked.next()) |slot| if (w.entries[slot]) |entry| w.e.wake(entry.h);
+            if (w.runTasks()) busy = true;
+            if (w.phases()) {
+                w.clear();
+                return if (w.empty()) .left else .again;
+            }
+            if (w.turns()) busy = true;
+            if (!busy) return w.rest();
+            w.look = true;
+            return .again;
+        }
+
+        /// Whether the App lets go of a worker without connections.
+        fn empty(w: *Self) bool {
+            return if (@hasDecl(App, "idle")) w.app.idle() else true;
         }
 
         /// True: all workers have come this far, and this one leaves.
@@ -397,41 +474,58 @@ pub fn Worker(comptime App: type) type {
             return s.arrived.load(.acquire) >= s.entered.load(.acquire);
         }
 
-        fn sleep(w: *Self) RunError!void {
-            var until = w.e.nextTimeout();
-            if (w.phase == .draining) until = @min(until orelse Shared.never, w.shared.stop_at.load(.acquire));
-            const now = w.shared.now();
-            // The last connection went in this turn: nobody will wake it for the next phase.
-            switch (w.phase) {
-                .draining => if (w.live == 0) return,
-                .closing => if (w.e.closed(now)) return,
-                .open, .leaving, .left => {},
-            }
-            const deaf = now < w.deaf_until;
-            if (deaf) until = @min(until orelse Shared.never, w.deaf_until);
-            const left: ?u64 = if (until) |t| t -| now else null;
-            // Also if somebody rings again and again: what arrives has its turn.
-            w.look = true;
-            if (!w.signal.fallAsleep()) return;
-            w.count("sleeps", 1);
-            const in: i16 = if (deaf) 0 else linux.POLL.IN;
-            const events = in | if (w.e.blocked) @as(i16, linux.POLL.OUT) else 0;
-            var fds = [2]linux.pollfd{
-                // An error is reported whether asked for or not: then there would be no sleep.
-                .{ .fd = if (events == 0) -1 else w.socket.net.handle, .events = events, .revents = 0 },
+        /// Nothing is left to do: from here on whoever wants something writes to the eventfd. `.again` if somebody
+        /// did since the turn began.
+        fn rest(w: *Self) Next {
+            var x: Wait = .{ .fds = .{
+                .{ .fd = -1, .events = 0, .revents = 0 },
                 .{ .fd = w.signal.fd, .events = linux.POLL.IN, .revents = 0 },
-            };
-            var ts: linux.timespec = undefined;
-            if (left) |ns| ts = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
-            switch (linux.errno(linux.ppoll(&fds, fds.len, if (left != null) &ts else null, null))) {
-                .SUCCESS => {},
-                .INTR => return,
-                // Not for want of anything the caller gives; the next turn tries again.
-                .NOMEM => return w.shared.io.sleep(.fromMilliseconds(1), .awake) catch {},
-                else => return error.WaitRefused,
+            }, .until = null };
+            if (w.phase != .emptying) {
+                const now = w.shared.now();
+                x.until = w.e.nextTimeout();
+                // The last connection went in this turn: nobody will wake it for the next phase.
+                switch (w.phase) {
+                    .draining => {
+                        if (w.live == 0) return .again;
+                        x.until = @min(x.until orelse Shared.never, w.shared.stop_at.load(.acquire));
+                    },
+                    .closing => if (w.e.closed(now)) return .again,
+                    .open, .leaving, .emptying, .left => {},
+                }
+                const deaf = now < w.deaf_until;
+                if (deaf) x.until = @min(x.until orelse Shared.never, w.deaf_until);
+                const events = @as(i16, if (deaf) 0 else linux.POLL.IN) | if (w.e.blocked) @as(i16, linux.POLL.OUT) else 0;
+                // An error is reported whether asked for or not: then there would be no sleep.
+                if (events != 0) x.fds[0] = .{ .fd = w.socket.net.handle, .events = events, .revents = 0 };
             }
-            if (fds[1].revents != 0) w.signal.drain();
-            w.look = deaf or fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0;
+            // Also if somebody rings again and again: what arrives has its turn. And a loop of the caller's does
+            // not say what woke it.
+            w.look = true;
+            if (!w.signal.fallAsleep()) return .again;
+            w.count("sleeps", 1);
+            return .{ .wait = x };
+        }
+
+        /// The wait of a thread that has nothing else to do.
+        fn block(w: *Self, x: *const Wait) void {
+            var fds = x.fds;
+            var ts: linux.timespec = undefined;
+            if (x.until) |t| {
+                const left = t -| w.shared.now();
+                ts = .{ .sec = @intCast(left / std.time.ns_per_s), .nsec = @intCast(left % std.time.ns_per_s) };
+            }
+            switch (linux.errno(linux.ppoll(&fds, fds.len, if (x.until != null) &ts else null, null))) {
+                // Spares a look at a socket that has nothing.
+                .SUCCESS => w.look = fds[0].events & linux.POLL.IN == 0 or fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0,
+                .INTR => {},
+                // Not for want of anything the caller gives; the next turn tries again.
+                .NOMEM => w.shared.io.sleep(.fromMilliseconds(1), .awake) catch {},
+                else => {
+                    if (w.phase != .emptying) return w.fail(error.WaitRefused);
+                    w.shared.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                },
+            }
         }
 
         /// A share of the tasks, in the order they came, and one at least. True: others wait.
@@ -554,12 +648,16 @@ pub fn Worker(comptime App: type) type {
             w.e.ignore(id);
         }
 
-        fn accept(w: *Self, id: quic.endpoint.WaitingId, how: quic.endpoint.Accept) void {
+        fn accept(w: *Self, id: quic.endpoint.WaitingId, how: Accept) void {
             defer w.e.ignore(id);
             // First: once the client has a connection, there must be a place for it here.
-            const entry = w.gpa.create(Entry) catch return w.count("no_memory", 1);
-            const h = w.e.accept(w.now, id, how) catch |err| {
+            const entry = w.gpa.create(Entry) catch {
+                w.unopened(how.arg);
+                return w.count("no_memory", 1);
+            };
+            const h = w.e.accept(w.now, id, .{ .tls = how.tls, .config = how.config }) catch |err| {
                 w.gpa.destroy(entry);
+                w.unopened(how.arg);
                 return switch (err) {
                     error.OutOfMemory => w.count("no_memory", 1),
                     error.TooMany => w.count("too_many", 1),
@@ -567,7 +665,11 @@ pub fn Worker(comptime App: type) type {
                     error.Junk, error.Gone => w.count("junk", 1),
                 };
             };
-            w.admit(entry, h, null);
+            w.admit(entry, h, how.arg);
+        }
+
+        fn unopened(w: *Self, arg: ?*anyopaque) void {
+            if (@hasDecl(App, "unopened")) w.app.unopened(arg);
         }
 
         /// From the return of `stop` on it is no, though `phases` has not seen it yet.

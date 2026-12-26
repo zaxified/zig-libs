@@ -62,14 +62,19 @@ pub const StopOptions = struct {
 /// - `Conn`: what it keeps for each connection. It is made before `open` and stays where it is.
 /// - `fn incoming(*App, *const quic.endpoint.Incoming) Decision`: a new client.
 /// - `fn open(*App, *Conn, *quic.Connection, *Link, arg: ?*anyopaque) void` or an error: fill in `Conn`,
-///   which is undefined. `arg` is that of `connect`, null for a client that came. After an error the
-///   connection is closed, and nothing else of the App is called for it.
+///   which is undefined. `arg` is that of `connect`, or of `Accept`. After an error the connection is closed,
+///   and nothing else of the App is called for it.
 /// - `fn drive(*App, *Conn, *quic.Connection, now: Instant) Turn`: something has happened. Take the
 ///   events until null. Do not `transmit`.
 /// - `fn gone(*App, *Conn) void`: the last call. When it has returned nobody calls through the `Link` it
 ///   was given.
 /// - `fn notice(*App, *Conn, *quic.Connection, quic.connection.Notice) void`, if there is one: before
 ///   `drive`.
+/// - `fn unopened(*App, arg: ?*anyopaque) void`, if there is one: a client that `incoming` accepted got no
+///   connection (`Stats` counts why). For each accepted client either this is called or `open`.
+/// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
+///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
+///   Whoever makes it true posts a task.
 pub fn Group(comptime App: type) type {
     return struct {
         gpa: Allocator,
@@ -170,17 +175,25 @@ pub fn Group(comptime App: type) type {
 
         /// Stops at once what still runs, and closes the sockets. Connections that are open hear of it, as
         /// after `stop(.{})`. The caller sees to it that nothing of the group is in use any more: each `run`,
-        /// `stop`, `post` and `Link.wake` has RETURNED, and a signal handler that calls `stop` is removed.
+        /// `turn`, `stop`, `post` and `Link.wake` has RETURNED, and a signal handler that calls `stop` is removed.
+        /// A worker whose last `turn` did not say `.left` is ended here: see `end`.
         pub fn deinit(g: *Self) void {
-            g.stop(.{});
-            g.join();
-            // All of them first: a task that is run here may post to any worker.
-            for (g.workers) |*w| w.end();
+            g.end();
             for (g.workers) |*w| w.deinit();
             g.gpa.free(g.workers);
             g.gpa.free(g.threads);
             std.crypto.secureZero(u8, std.mem.asBytes(&g.keys));
             g.* = undefined;
+        }
+
+        /// Stops at once, waits for the threads of `start`, and ends each worker that has not left, on this
+        /// thread: one CONNECTION_CLOSE for each of its connections, `App.gone`, and the tasks. `App.idle` is not
+        /// asked. Nobody is inside `run` or `turn`, and nobody calls them again.
+        pub fn end(g: *Self) void {
+            g.stop(.{});
+            g.join();
+            // All of them before the first is destroyed: a task that is run here may post to any worker.
+            for (g.workers) |*w| w.end();
         }
 
         pub const StartError = std.Thread.SpawnError || error{AlreadyStarted};
@@ -210,6 +223,17 @@ pub fn Group(comptime App: type) type {
         /// returns when the group has stopped.
         pub fn run(g: *Self, worker: usize) worker_mod.RunError!void {
             return g.workers[worker].run();
+        }
+
+        /// In place of `start` and `run`, for a loop of the caller's that has other things to do as well: one turn of
+        /// a worker, bounded as SPEC.md says, that never blocks. What it returns is what the loop does next. Always
+        /// from the same thread, or with whatever makes one call see all of the one before; one thread may drive
+        /// several workers. It may be called at any time, and has to be called when a wait is over. From its
+        /// first turn on the other workers count on a worker: when the group stops they leave with it, so it is
+        /// driven until `.left` or an error, which mean the same (`wait` has the error of the group). A loop that cannot
+        /// wait any more calls `stop`, and then this without waiting.
+        pub fn turn(g: *Self, worker: usize) worker_mod.RunError!worker_mod.Next {
+            return g.workers[worker].advance();
         }
 
         /// Any thread, also a signal handler, and as often as you like: the earliest end holds. Before
