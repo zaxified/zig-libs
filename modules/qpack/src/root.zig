@@ -28,6 +28,7 @@ pub const isDefaultSensitive = common.isDefaultSensitive;
 
 const decoder = @import("decoder.zig");
 pub const Decoder = decoder.Decoder;
+pub const SectionReader = decoder.Decoder.SectionReader;
 pub const max_blocked_streams_limit = decoder.max_blocked_streams_limit;
 
 const encoder = @import("encoder.zig");
@@ -48,6 +49,7 @@ test {
     _ = @import("wipe.zig");
     _ = @import("rfc_test.zig");
     _ = @import("limits_test.zig");
+    _ = @import("section_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("vectors_test.zig");
 }
