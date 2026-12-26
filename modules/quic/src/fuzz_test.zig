@@ -250,6 +250,7 @@ const FrLabel = enum {
     connection_close,
     application_close,
     handshake_done,
+    datagram,
     unencodable,
     damaged_parsed,
     damaged_refused,
@@ -336,6 +337,7 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             .padding => .{ .padding = 1 + src.index(20) },
             .ping => .ping,
             .handshake_done => .handshake_done,
+            .datagram => .{ .datagram = .{ .data = slice, .last = false } },
             .ack => blk: {
                 // Built downwards from a random top.
                 var count: usize = 0;

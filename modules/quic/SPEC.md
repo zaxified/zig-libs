@@ -30,7 +30,7 @@ connection sends on one path, and a server follows its client to another.
 | [quiche](https://github.com/cloudflare/quiche) | Rust | BSD-2 | not recorded | — | `recv`/`send` transport with HTTP/3. |
 | [s2n-quic](https://github.com/aws/s2n-quic), msquic | Rust, C | Apache-2.0, MIT | not recorded | — | Whole transports with their own threading model. |
 
-**Where we are ahead:** nothing claimed. **Where we are behind:** a client does not migrate by its own will, no DATAGRAM, no BBR (→ Backlog).
+**Where we are ahead:** nothing claimed. **Where we are behind:** a client does not migrate by its own will, no BBR (→ Backlog).
 
 ## What this module is, and what it is not
 
@@ -178,6 +178,36 @@ with state (at most `max_streams_bidi` + `max_streams_uni` of the peer's, and th
 
 A pool may serve several connections of one thread; neither it nor the streams are thread-safe.
 
+## Datagrams (RFC 9221)
+
+Off until `Config.datagrams.max_frame_size` is set: the transport parameter is not sent and a DATAGRAM that comes closes
+the connection. Sending needs the peer's parameter alone. Frames are 0x30 and 0x31 (0x31 is what we write), in 0-RTT and
+1-RTT packets only, ack-eliciting, congestion controlled and paced, and never repeated: a packet with nothing but
+datagrams has an empty record. They go on the path in use, so the three-times limit of an unproved address holds; a
+challenge to another address carries none.
+
+- **Order with streams.** When datagrams and streams both wait, they take turns, packet by packet, which of them is put
+  in first; what is left of the packet goes to the other.
+- **Size.** `maxDatagramPayload` is the peer's limit and one packet of the path in use, taken with the longest packet
+  number. A queued datagram that no longer fits (the size of the path shrank, or the peer's connection ID grew) is
+  dropped and counted. An ACK that is not due yet leaves room for the datagram that waits, or with a peer that keeps
+  sending one of full size would never fit beside it.
+- **Bounds.** Each queue is bounded in octets and in number (`Config.datagrams.send`, `recv`; 64 KiB and 64). A full send
+  queue refuses (`QueueFull`, then `Notice.datagram_room`): the caller knows what to give up. A full receive queue drops its
+  oldest, because no flow control exists and RFC 9221 §5.3 allows dropping. Without memory the new one is dropped, the
+  connection is not closed: nothing was promised. Payloads are wiped before they are freed.
+- **0-RTT.** A client sends under the remembered limit; a server that accepts 0-RTT and now says less is a
+  PROTOCOL_VIOLATION (§3). The server's ticket carries the limit, so a server that lowered it refuses the 0-RTT. After a
+  refusal the send queue is emptied. What arrives early may be a replay.
+
+| Attack | Bound |
+|---|---|
+| a flood of datagrams that nobody takes | 64 of them and 64 KiB held, the rest replaces the oldest (counted) |
+| a flood of empty frames in one packet | the same count; each costs one allocation, no scan |
+| a DATAGRAM not offered, or over the limit | PROTOCOL_VIOLATION, also with a length field written longer than needed |
+| a limit in the peer's parameters of 0, 1 or 2^62-1 | payload 0 or what one packet of ours holds; no arithmetic on it beyond a `min` |
+| datagrams to an unproved address | the three-times limit: nothing beyond what it allows leaves |
+
 ## Refusals and the codes they map to
 
 Packet headers are not authenticated: no `packet.Error` closes a connection, the packet is dropped.
@@ -189,7 +219,7 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
 | packet payload without a frame | `NoFrames` | PROTOCOL_VIOLATION | §12.4 |
 | non-zero reserved bits, after the AEAD tag was checked | `ReservedBits` (`rules`) | PROTOCOL_VIOLATION | §17.2, §17.3.1 |
 | frame in a packet type or from a side that may not send it | `rules.allowed` false | PROTOCOL_VIOLATION (`rules.violation`) | §12.4 |
-| DATAGRAM, not negotiated | `DatagramRefused` | PROTOCOL_VIOLATION | RFC 9221 §3 |
+| DATAGRAM we did not offer to take, or longer than what we said | the connection's check | PROTOCOL_VIOLATION | RFC 9221 §3 |
 | a field outside §19, or a frame cut short | `FrameEncoding`, `Truncated` | FRAME_ENCODING_ERROR | §19 |
 | any fault of the transport parameters | `transport_params.Error` | TRANSPORT_PARAMETER_ERROR | §7.4, §18 |
 

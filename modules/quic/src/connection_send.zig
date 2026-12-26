@@ -17,6 +17,7 @@ const recovery_mod = @import("recovery.zig");
 const connection = @import("connection.zig");
 const paths = @import("connection_paths.zig");
 const mtu = @import("connection_mtu.zig");
+const varint = @import("varint.zig");
 const Connection = connection.Connection;
 const Level = keys_mod.Level;
 
@@ -196,7 +197,7 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
         if (o.level == .initial and o.eliciting and !c.path.began) paths.helloSent(c);
     }
     const at = b.end();
-    const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
+    const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and (c.streams.wantsWrite() or c.datagram_out.len() != 0)) whole.len else 0;
     b.seal(least);
     if (c.isOver()) return 0;
     if (c.path.asked != asked) paths.challenged(c, b.pos);
@@ -242,7 +243,12 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
 
     if (reads and c.recovery.ackPending(space)) {
         // Something is left for a PING, and for what a small datagram was begun for.
-        const rest: usize = if (level == .application and (c.path.ask or c.path.answer != null)) 19 else 1;
+        var rest: usize = if (level == .application and (c.path.ask or c.path.answer != null)) 19 else 1;
+        // An ACK that is not due yet leaves the room of the datagram that waits, or with a peer that keeps
+        // sending one as large as the packet would never fit.
+        if (level == .application and !ack_due) if (c.datagram_out.front()) |d| {
+            rest = @max(rest, datagramFrameLen(d.len));
+        };
         if (c.recovery.writeAck(c.now, space, payload[0..payload.len -| rest])) |w| {
             o.payload = w.len;
             o.acked = w.largest;
@@ -254,10 +260,15 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         if (level != .early) crypto(c, &o, payload, space);
         if (level == .application) ownFrames(b, &o, payload);
         if (level == .application or level == .early) {
+            // When both wait they take turns, so that neither is left out for good.
+            const datagrams_first = c.datagram_out.len() != 0 and (!c.datagram_turn or !c.streams.wantsWrite());
+            if (datagrams_first) datagramFrames(c, &o, payload, level);
             const w = try c.streams.writeFrames(payload[o.payload..], c.now, c.recovery.path().rtt.smoothed);
             o.payload += w.len;
             o.own.stream = w.record;
             if (w.len != 0) o.eliciting = true;
+            if (!datagrams_first) datagramFrames(c, &o, payload, level);
+            c.datagram_turn = datagrams_first;
         }
     }
     // A client's probe says always that it is where it comes from: what it repeats may be nothing but
@@ -288,7 +299,7 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
 /// Is there anything for a packet of this level but an ACK?
 fn hasData(c: *Connection, level: Level) bool {
     if (hasOwn(c, level)) return true;
-    return (level == .early or level == .application) and c.streams.wantsWrite();
+    return (level == .early or level == .application) and (c.streams.wantsWrite() or c.datagram_out.len() != 0);
 }
 
 /// The part of it that is not of the streams.
@@ -385,6 +396,51 @@ fn ownFrames(b: *Builder, o: *Open, payload: []u8) void {
     if (c.new_token_owed and put(o, payload, .{ .new_token = c.token })) {
         c.new_token_owed = false;
         o.own.new_token = true;
+    }
+}
+
+/// The octets a DATAGRAM frame with a Length field takes.
+fn datagramFrameLen(n: usize) usize {
+    return 1 + varint.len(@intCast(n)) + n;
+}
+
+/// The largest payload for a packet of `level` that has nothing else, on the path in use, for a peer that
+/// takes frames of `peer` octets.
+fn datagramRoom(c: *const Connection, level: Level) usize {
+    const dcid = c.remote_ids.slots[c.remote_ids.current].cid.len;
+    // First octet and the longest packet number; a long header also has a version, two connection IDs with
+    // their lengths, and two octets of Length.
+    const head: usize = if (level == .application) 1 + dcid + 4 else 1 + 4 + 1 + dcid + 1 + c.local_cid.len + 2 + 4;
+    const space = @as(usize, c.max_datagram) -| (head + tag_len);
+    const limit: usize = @intCast(@min(c.peer_datagram, space));
+    // The type, and the Length of what is left.
+    var n = limit -| 2;
+    while (n != 0 and datagramFrameLen(n) > limit) n -= 1;
+    return n;
+}
+
+pub fn maxDatagramPayload(c: *const Connection) usize {
+    return datagramRoom(c, if (c.keys.has(.write, .application)) .application else .early);
+}
+
+/// As many of the waiting datagrams as fit behind what the packet has. They are never sent again, so the
+/// packet's record does not know them.
+fn datagramFrames(c: *Connection, o: *Open, payload: []u8, level: Level) void {
+    while (c.datagram_out.front()) |data| {
+        if (data.len > datagramRoom(c, level)) {
+            // The path has become smaller, or the peer's connection ID longer: it would wait for ever.
+            _ = c.datagram_out.dropOldest(c.gpa);
+            c.stats.datagrams_dropped_send += 1;
+        } else {
+            if (datagramFrameLen(data.len) > payload.len - o.payload) return;
+            if (!put(o, payload, .{ .datagram = .{ .data = data } })) return;
+            _ = c.datagram_out.dropOldest(c.gpa);
+            c.stats.datagram_frames_sent += 1;
+        }
+        if (c.datagram_blocked and c.datagram_out.fits(c.config.datagrams.send, 0)) {
+            c.datagram_blocked = false;
+            c.notices.datagram_room = true;
+        }
     }
 }
 

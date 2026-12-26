@@ -209,3 +209,14 @@ test "version_information: the list is walked" {
     try testing.expectEqual(@as(?u32, 1), it.next());
     try testing.expectEqual(@as(?u32, null), it.next());
 }
+
+test "max_datagram_frame_size (RFC 9221 §3): absent is 0, and it is written only when set" {
+    var buf: [32]u8 = undefined;
+    const none = try tp.parse(buf[0..try tp.write(&buf, &.{}, .client, null)], .client);
+    try testing.expectEqual(@as(u62, 0), none.max_datagram_frame_size);
+    const n = try tp.write(&buf, &.{ .max_datagram_frame_size = 65535 }, .client, null);
+    try testing.expectEqualSlices(u8, &.{ 0x20, 4, 0x80, 0, 0xff, 0xff }, buf[0..n]);
+    try testing.expectEqual(@as(u62, 65535), (try tp.parse(buf[0..n], .client)).max_datagram_frame_size);
+    try testing.expectError(error.Duplicate, tp.parse(&.{ 0x20, 1, 5, 0x20, 1, 5 }, .client));
+    try testing.expectError(error.BadValue, tp.parse(&.{ 0x20, 2, 5, 0 }, .client));
+}

@@ -181,15 +181,15 @@ test "conn: a ticket's limits: no longer, no shorter, of the same form, none abo
     const h = b.d.server().tls.?;
     var data = h.resumption;
     const n = h.resumption_len;
-    try testing.expectEqual(@as(u8, 1), data[0]);
+    try testing.expectEqual(@as(u8, 2), data[0]);
     try testing.expect(check.accept(check.ctx, data[0..n]));
     try testing.expect(!check.accept(check.ctx, data[0 .. n - 1]));
     try testing.expect(!check.accept(check.ctx, data[0 .. n + 1]));
     try testing.expect(!check.accept(check.ctx, ""));
-    data[0] = 2;
-    try testing.expect(!check.accept(check.ctx, data[0..n]));
     data[0] = 1;
-    // Any of the six numbers by one.
+    try testing.expect(!check.accept(check.ctx, data[0..n]));
+    data[0] = 2;
+    // Any of the seven numbers by one.
     var at: usize = 8;
     while (at < n) : (at += 8) {
         data[at] +%= 1;
@@ -1160,7 +1160,8 @@ test "conn: every number of Config at its ends is refused or works" {
                 const at = &@field(field, name);
                 const I = switch (@typeInfo(F)) {
                     .int => F,
-                    .optional => |o| o.child,
+                    // An optional of anything but a number is left alone.
+                    .optional => |o| if (@typeInfo(o.child) == .int) o.child else continue,
                     .@"struct" => {
                         try all(F, base, at, cfg, count);
                         continue;

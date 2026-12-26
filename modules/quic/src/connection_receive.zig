@@ -214,6 +214,12 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
             return .authentic;
         }
         eliciting = eliciting or rules.ackEliciting(f);
+        // RFC 9221 §3: a DATAGRAM we did not offer to take, or one larger than we said.
+        if (f == .datagram and it.pos - it.last > c.config.datagrams.max_frame_size) {
+            @branchHint(.unlikely);
+            c.fail(rules.violation, it.frameType());
+            return .authentic;
+        }
         if (from != null) {
             @branchHint(.unlikely);
             probing = probing and rules.probing(f);
@@ -415,7 +421,22 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
         } }),
         .application_close => |x| c.drain(.{ .peer = .{ .space = .application, .code = x.code, .reason = c.keepReason(x.reason) } }),
         .handshake_done => c.confirm(),
+        .datagram => |d| onDatagram(c, d.data),
     }
+}
+
+/// Kept until the application takes it. No flow control exists, so when the queue is full the oldest
+/// gives way, and without memory the new one is lost: it was never promised to arrive.
+fn onDatagram(c: *Connection, data: []const u8) void {
+    const limits = c.config.datagrams.recv;
+    c.stats.datagram_frames_received += 1;
+    while (!c.datagram_in.fits(limits, data.len)) {
+        if (!c.datagram_in.dropOldest(c.gpa)) break;
+        c.stats.datagrams_dropped_receive += 1;
+    }
+    c.datagram_in.push(c.gpa, limits, data) catch {
+        c.stats.datagrams_dropped_receive += 1;
+    };
 }
 
 /// Each retired connection ID makes the endpoint issue another one.
@@ -579,6 +600,13 @@ fn earlyAnswer(c: *Connection, accepted: bool) void {
     c.early = .rejected;
     c.keys.discard(.early);
     c.streams.rejectEarlyData(&.{});
+    c.datagram_out.clear(c.gpa);
+    c.peer_datagram = 0;
+    // Who waits for room would wait for ever: there is nothing left that could leave.
+    if (c.datagram_blocked) {
+        c.datagram_blocked = false;
+        c.notices.datagram_room = true;
+    }
     c.recovery.rejectEarlyData(c.now, &Connection.Settled{ .c = c }) catch return c.fail(.internal_error, null);
     c.events = .{ .early_rejected = true };
 }
@@ -590,6 +618,9 @@ fn completed(c: *Connection) void {
     if (c.side == .client and c.early == .accepted) {
         const old = transport_params.parse(t.rememberedParameters() orelse "", .server) catch return c.fail(.internal_error, null);
         c.streams.acceptEarlyData(&old, p) catch return c.fail(.protocol_violation, crypto_frame);
+        // RFC 9221 §3: nor a smaller datagram.
+        if (p.max_datagram_frame_size < old.max_datagram_frame_size) return c.fail(.protocol_violation, crypto_frame);
+        c.peer_datagram = p.max_datagram_frame_size;
         if (p.active_connection_id_limit < old.active_connection_id_limit) return c.fail(.protocol_violation, crypto_frame);
     }
     if (c.early != .accepted) c.applyLimits(p);

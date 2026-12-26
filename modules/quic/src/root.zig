@@ -115,6 +115,8 @@ test {
     _ = handshake;
     _ = connection;
     _ = @import("connection_ids.zig");
+    _ = @import("datagram.zig");
+    _ = @import("connection_datagram_test.zig");
     _ = @import("handshake_test.zig");
     _ = @import("connection_test.zig");
     _ = @import("connection_unit_test.zig");

@@ -31,6 +31,7 @@ const inbound = @import("connection_receive.zig");
 const outbound = @import("connection_send.zig");
 const burn = @import("burn.zig");
 const paths = @import("connection_paths.zig");
+const datagram = @import("datagram.zig");
 const mtu = @import("connection_mtu.zig");
 const Pool = @import("pool.zig").Pool;
 const SendBuffer = @import("send_buffer.zig").SendBuffer;
@@ -101,6 +102,22 @@ pub const Config = struct {
     /// (RFC 9000 §18.1, RFC 9287), so that nothing on the way learns to rely on their absence.
     grease: bool = true,
     handshake: handshake.Limits = .{},
+    /// Unreliable datagrams (RFC 9221).
+    datagrams: Datagrams = .{},
+
+    /// DATAGRAM frames. Sending needs only that the peer takes them; receiving needs
+    /// `max_frame_size`.
+    pub const Datagrams = struct {
+        /// The largest DATAGRAM frame we take, type and length included, as the transport parameter
+        /// says it. 0, the default: none, and one that comes closes the connection. Else it has to
+        /// fit into `recv`.
+        max_frame_size: u16 = 0,
+        /// What waits to be taken by `peekDatagram`. When it is full the oldest is dropped: there
+        /// is no flow control for datagrams.
+        recv: datagram.Limits = .{ .octets = 64 * 1024, .count = 64 },
+        /// What waits to be sent. When it is full `sendDatagram` refuses.
+        send: datagram.Limits = .{ .octets = 64 * 1024, .count = 64 },
+    };
 
     /// `Connection.init` refuses what no connection can work with, and what no transport parameter can
     /// say. An endpoint asks at its start, before the first client comes.
@@ -113,6 +130,9 @@ pub const Config = struct {
             // Nothing could ever be written.
             s.send_stream_cap == 0 or (s.send_conn_cap == 0 and s.send_stream_share == 0) or
             !c.handshake.valid()) return error.InvalidConfig;
+        const d = &c.datagrams;
+        // A frame we say we take has to fit in the queue, or it would always be dropped.
+        if (d.max_frame_size != 0 and (d.recv.count == 0 or d.recv.octets < d.max_frame_size)) return error.InvalidConfig;
     }
 
     /// For `tlsserver.server.Quic.accept_early`: a ticket's 0-RTT is taken only if none of the limits
@@ -137,13 +157,13 @@ pub const Config = struct {
     /// The limits as a ticket carries them: a format octet and six numbers.
     fn resumption(c: *const Config, out: *[resumption_len]u8) void {
         const s = &c.streams;
-        out[0] = 1;
-        const limits = [6]u64{ s.max_data, s.stream_data_bidi_local, s.stream_data_bidi_remote, s.stream_data_uni, s.max_streams_bidi, s.max_streams_uni };
+        out[0] = 2;
+        const limits = [7]u64{ s.max_data, s.stream_data_bidi_local, s.stream_data_bidi_remote, s.stream_data_uni, s.max_streams_bidi, s.max_streams_uni, c.datagrams.max_frame_size };
         for (limits, 0..) |v, i| std.mem.writeInt(u64, out[1 + 8 * i ..][0..8], v, .big);
     }
 };
 
-const resumption_len = 1 + 6 * 8;
+const resumption_len = 1 + 7 * 8;
 
 pub const Options = struct {
     now: Instant,
@@ -240,6 +260,8 @@ pub const Notice = union(enum) {
     /// Server: the peer is at another address now, and has proved it. `peer` says it before that. An address that was the
     /// peer's before is told again only when another one was in between.
     path_changed: Address,
+    /// `sendDatagram` said `QueueFull` and there is room again.
+    datagram_room,
 };
 
 pub const Stats = struct {
@@ -278,6 +300,12 @@ pub const Stats = struct {
     mtu_probes: u64 = 0,
     mtu_probes_lost: u64 = 0,
     mtu_black_holes: u64 = 0,
+    /// DATAGRAM frames: taken in, sent, dropped because the receive queue was full (or there was no
+    /// memory), and dropped from the send queue because the path no longer carries them.
+    datagram_frames_received: u64 = 0,
+    datagram_frames_sent: u64 = 0,
+    datagrams_dropped_receive: u64 = 0,
+    datagrams_dropped_send: u64 = 0,
 };
 
 pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
@@ -446,7 +474,16 @@ pub const Connection = struct {
     early: enum { none, offered, accepted, rejected } = .none,
     facts: Facts = .{},
     received_token: []u8 = &.{},
-    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, _: u3 = 0 } = .{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, path_changed: bool = false, datagram_room: bool = false, _: u2 = 0 } = .{},
+    /// DATAGRAM payloads that wait to be sent and to be taken.
+    datagram_out: datagram.Queue = .{},
+    datagram_in: datagram.Queue = .{},
+    /// The peer's `max_datagram_frame_size`, or the remembered one while 0-RTT is offered; 0: it takes none.
+    peer_datagram: u62 = 0,
+    /// `sendDatagram` refused for lack of room.
+    datagram_blocked: bool = false,
+    /// Streams and datagrams both wait: whose turn it is to go first.
+    datagram_turn: bool = false,
     events: packed struct(u8) { early_rejected: bool = false, bidi_available: bool = false, uni_available: bool = false, closed: bool = false, closed_taken: bool = false, _: u3 = 0 } = .{},
 
     glitch: Bucket,
@@ -572,6 +609,7 @@ pub const Connection = struct {
             p.retry_source_connection_id = o.retry_scid;
             if (o.reset_token) |t| p.stateless_reset_token = t.*;
         }
+        p.max_datagram_frame_size = cfg.datagrams.max_frame_size;
         const r = c.random();
         const grease: ?transport_params.Grease = if (cfg.grease) .{ .n = @truncate(r), .value = std.mem.asBytes(&r)[4..][0..@as(usize, @intCast(r >> 61 & 3))] } else null;
         return transport_params.write(buf, &p, c.side, grease) catch error.InvalidConfig;
@@ -589,6 +627,7 @@ pub const Connection = struct {
     /// asked before or not.
     pub fn applyLimits(c: *Connection, p: *const transport_params.Parameters) void {
         c.streams.setPeerLimits(p);
+        c.peer_datagram = p.max_datagram_frame_size;
         c.events.bidi_available = c.events.bidi_available or p.initial_max_streams_bidi != 0;
         c.events.uni_available = c.events.uni_available or p.initial_max_streams_uni != 0;
     }
@@ -602,6 +641,8 @@ pub const Connection = struct {
     fn release(c: *Connection) void {
         std.crypto.secureZero(u8, &c.challenge_key);
         c.streams.deinit();
+        c.datagram_out.deinit(c.gpa);
+        c.datagram_in.deinit(c.gpa);
         c.releaseTls();
         if (c.peer_params) |p| c.gpa.destroy(p);
         c.crypto.deinit(c.pool);
@@ -776,6 +817,8 @@ pub const Connection = struct {
     pub fn close(c: *Connection, code: u62, reason: []const u8) void {
         if (c.events.closed_taken) return;
         c.streams.rejectEarlyData(&.{});
+        c.datagram_out.clear(c.gpa);
+        c.datagram_in.clear(c.gpa);
         c.events = .{ .closed = c.events.closed };
         if (!c.isOver()) c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
     }
@@ -881,6 +924,10 @@ pub const Connection = struct {
             c.notices.new_token = false;
             return .{ .new_token = c.received_token };
         }
+        if (c.notices.datagram_room) {
+            c.notices.datagram_room = false;
+            return .datagram_room;
+        }
         // The next address may be there before the last one was told, and is not proved yet.
         if (c.notices.path_changed and c.path.validated) {
             c.notices.path_changed = false;
@@ -973,6 +1020,58 @@ pub const Connection = struct {
 
     pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {
         c.streams.setPriority(id, p);
+    }
+
+    // ── datagrams (RFC 9221) ────────────────────────────────────────────────
+
+    pub const DatagramError = error{
+        /// The connection is closing or over.
+        Closed,
+        /// The peer takes no DATAGRAM frames, or has not said yet (before the handshake is done,
+        /// without 0-RTT).
+        Unsupported,
+        /// More than `maxDatagramPayload` now.
+        TooLarge,
+        /// The send queue is full (`Config.datagrams.send`); `Notice.datagram_room` follows.
+        QueueFull,
+        OutOfMemory,
+    };
+
+    /// The most octets `sendDatagram` takes now: what the peer's limit and one packet of the path in use
+    /// leave, the header and tag taken off. Null: datagrams cannot be sent. It changes with the path's
+    /// size, so it is a hint, not a promise.
+    pub fn maxDatagramPayload(c: *const Connection) ?usize {
+        if (c.isOver() or c.peer_datagram == 0) return null;
+        return outbound.maxDatagramPayload(c);
+    }
+
+    /// One datagram, sent once, in one packet: not repeated when it is lost, and delivered in any order
+    /// or not at all. Copied. It is held back like stream data by the congestion window, the pacer and,
+    /// on an address that is not proved, the amplification limit. While 0-RTT is offered it may go early
+    /// and be replayed, and is dropped if the server refuses 0-RTT.
+    pub fn sendDatagram(c: *Connection, bytes: []const u8) DatagramError!void {
+        if (c.isOver()) return error.Closed;
+        if (c.peer_datagram == 0) return error.Unsupported;
+        if (bytes.len > outbound.maxDatagramPayload(c)) return error.TooLarge;
+        c.datagram_out.push(c.gpa, c.config.datagrams.send, bytes) catch |err| switch (err) {
+            error.Full => {
+                c.datagram_blocked = true;
+                return error.QueueFull;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// The oldest datagram received and not yet consumed, without a copy; null when there is none. Valid
+    /// until the next `receive`, `consumeDatagram` or `close`. What `earlyData` says to be early may be
+    /// a replay.
+    pub fn peekDatagram(c: *const Connection) ?[]const u8 {
+        return c.datagram_in.front();
+    }
+
+    /// Takes what `peekDatagram` gave away.
+    pub fn consumeDatagram(c: *Connection) void {
+        _ = c.datagram_in.dropOldest(c.gpa);
     }
 
     // ── facts ───────────────────────────────────────────────────────────────

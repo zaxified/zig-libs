@@ -72,6 +72,8 @@ fn rule(kind: Kind) Rule {
         .connection_close => .{ .in = all, .ack_eliciting = false },
         .application_close => .{ .in = app, .ack_eliciting = false },
         .handshake_done => .{ .in = one, .only = .server },
+        // RFC 9221 §4.
+        .datagram => .{ .in = app },
     };
 }
 
@@ -129,7 +131,7 @@ test "table 3 of RFC 9000, row by row (I, 0, H, 1; RETIRE_CONNECTION_ID without 
         .{ .k = .new_connection_id, .pkts = "_0_1" },   .{ .k = .retire_connection_id, .pkts = "___1" },
         .{ .k = .path_challenge, .pkts = "_0_1" },      .{ .k = .path_response, .pkts = "___1" },
         .{ .k = .connection_close, .pkts = "I0H1" },    .{ .k = .application_close, .pkts = "_0_1" },
-        .{ .k = .handshake_done, .pkts = "___1" },
+        .{ .k = .handshake_done, .pkts = "___1" },      .{ .k = .datagram, .pkts = "_0_1" },
     };
     try testing.expectEqual(@typeInfo(Kind).@"enum".field_names.len, rows.len);
     for (rows) |row| {
