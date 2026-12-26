@@ -41,7 +41,8 @@ pub const Options = struct {
     receive_slots: u16 = 8,
     /// Datagrams from other workers that wait for one; the next ones are dropped.
     handed: u16 = 256,
-    /// How long peers have after `stop` and its grace to hear that it is over.
+    /// How long peers have after `stop` and its grace to hear that it is over, at most. It is not waited for those
+    /// that have said so themselves, nor for one whose handshake is not done: it is told once.
     close_ns: u64 = std.time.ns_per_s,
     /// What they hear. The reason is borrowed until `Group.deinit`.
     close_code: u62 = 0,

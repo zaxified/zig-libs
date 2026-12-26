@@ -465,13 +465,32 @@ pub fn Worker(comptime App: type) type {
                 w.phase = .closing;
                 w.e.close(w.now, s.close_ns, s.close_code, s.close_reason);
             }
-            if (w.phase == .closing and w.e.closed(w.now)) {
+            if (w.phase == .closing and w.told(w.now)) {
                 w.phase = .leaving;
                 w.arrive();
             }
             // Until then what arrives here for the others goes on to them. This one has not arrived before
             // `.leaving`, but has entered.
             return s.arrived.load(.acquire) >= s.entered.load(.acquire);
+        }
+
+        /// The closing phase is over: its time is, or waiting is of no use to anybody. The three probe timeouts of a
+        /// connection that ends (RFC 9000 section 10.2) are there to keep late packets from being answered, and the
+        /// socket is about to close. What is left of their use is that a CONNECTION_CLOSE that was lost is repeated when
+        /// the peer sends again. That is nothing for a peer that has said itself that it is over. And nothing for one in the
+        /// middle of its handshake: with no round trip measured it sends again after a second (RFC 9002 section 6.2.2),
+        /// which is all the time there is, and anybody can leave such a connection behind.
+        fn told(w: *Self, now: Instant) bool {
+            if (w.e.closed(now)) return true;
+            // First a turn for each: it sends its CONNECTION_CLOSE there, and its App sees the end.
+            if ((w.e.nextTimeout() orelse 1) == 0) return false;
+            for (w.entries) |slot| if (slot) |entry| {
+                const c = w.e.get(entry.h).?;
+                if (c.state == .draining or c.finished()) continue;
+                // These keys are the last a handshake brings.
+                if (w.e.blocked or c.keys.has(.read, .application)) return false;
+            };
+            return true;
         }
 
         /// Nothing is left to do: from here on whoever wants something writes to the eventfd. `.again` if somebody
@@ -490,7 +509,7 @@ pub fn Worker(comptime App: type) type {
                         if (w.live == 0) return .again;
                         x.until = @min(x.until orelse Shared.never, w.shared.stop_at.load(.acquire));
                     },
-                    .closing => if (w.e.closed(now)) return .again,
+                    .closing => if (w.told(now)) return .again,
                     .open, .leaving, .emptying, .left => {},
                 }
                 const deaf = now < w.deaf_until;

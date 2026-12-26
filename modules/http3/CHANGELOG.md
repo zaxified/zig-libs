@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **BEHAVIOURAL** (none of it in a release yet)**:** `Admission.Client.proved` is true only for a client that has just come back from a
+  `.prove`, not for one with a token of an earlier visit, which others can send too. With `Driver.loops`, `wait` returns only after a stop or
+  an error, also when no loop has attached yet; after it `attach` gives the new error `Stopped`. `turn` for a worker that is not
+  attached panics in every mode. A stop is faster when nobody is there any more (`quicio`).
+- **2026-12-26** — **ADDED (`Server`): `timeLeft`**, what is left of the `until` of a turn, for loops with relative timeouts.
 - **2026-12-26** — **ADDED (`Server`): a loop of the caller's can drive the workers.** `serve.Options.driver = .loops`, then `attach`, `turn` and
   `now` in place of `start`: a turn never blocks and says what to wait for. Each worker may have a dispatcher of its own, whose
   handlers may be fibers of the loop's thread. The server makes no thread then.

@@ -128,9 +128,12 @@ pub const Admission = struct {
     gone: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void = null,
 
     pub const Client = struct {
+        /// At a socket for both families (`[::]`) a client of IPv4 is `::ffff:a.b.c.d`, an `.ip6`. A list of addresses has
+        /// to be asked for what `Io.net.Ip4Address.fromAny` makes of it, or such a client gets past.
         address: Io.net.IpAddress,
-        /// It has shown that it receives at `address`, now or on an earlier visit. False: anybody may have
-        /// written that address on the packet, so nothing should be held against it.
+        /// It has just come back from a `.prove`, so it receives at `address`. False: anybody may have written that
+        /// address on the packet, so nothing should be held against it. False also for a client that brings a
+        /// token of an earlier visit: whoever saw it can use it for a day, from elsewhere.
         proved: bool,
     };
 
@@ -147,7 +150,9 @@ pub const Admission = struct {
 
     pub const Accept = struct {
         /// For this connection in place of `Options.tls`; the same fields are not read. Borrowed until `gone`.
-        /// One that cannot be served with ends the connection (`tlsserver.Config.check` finds it).
+        /// One that cannot be served with ends the connection (`tlsserver.Config.check` finds it). **Configurations
+        /// with different `client_auth` need different ticket keys** (`tickets`): a client that comes back with a ticket is not
+        /// checked again, whichever configuration it was given by.
         tls: ?*const tlsserver.Config = null,
         /// For `gone` and `Peer.token`.
         token: ?*anyopaque = null,
@@ -161,7 +166,8 @@ pub const Peer = struct {
     /// The name it asked for in the handshake (SNI), without a promise that it is the `:authority` of the
     /// request. Null: none, or `handshake` is false.
     server_name: ?[]const u8,
-    /// Its certificate, DER, checked as `tlsserver.Config.client_auth` says. Null: none, or `handshake` is false.
+    /// Its certificate, DER, checked as `tlsserver.Config.client_auth` says: now, or, if it came back with a ticket, on the
+    /// visit that gave the ticket and by the configuration of that. Null: none, or `handshake` is false.
     certificate: ?[]const u8,
     /// Always one of TLS 1.3, the only version there is here. Null while `handshake` is false.
     cipher_suite: ?tlsserver.record.CipherSuite,
@@ -183,6 +189,8 @@ pub const AttachError = error{
     InvalidOptions,
     /// Neither here nor in the options.
     DispatcherRequired,
+    /// The server has stopped and `wait` has returned.
+    Stopped,
 };
 
 /// What a turn leaves to its loop.
@@ -199,7 +207,9 @@ pub const Turn = union(enum) {
         /// For `poll` and its like, by level. -1: nothing to wait for there. What to wait for changes from one turn to
         /// the next, so a poll that is still armed from the last one is good only for the same `events`.
         fds: [2]std.posix.pollfd,
-        /// On the clock of `Server.now`, and maybe over already. Null: no such time.
+        /// Nanoseconds on the clock of `Server.now`, **which begins at the server's `init`**: not CLOCK_MONOTONIC, for which
+        /// it would be long over, and the loop would never rest. Maybe over already. Null: no such time.
+        /// `Server.timeLeft` gives what a relative wait takes.
         until: ?u64,
     };
 };
@@ -367,23 +377,32 @@ pub const Server = struct {
         d.ctx = seat;
         d.spawn = spawnAt;
         if (given.finished != null) d.finished = finishedAt;
+        errdefer seat.taken.store(false, .release);
         switch (s.engine) {
-            inline else => |*e| e.attach(worker, d),
+            inline else => |*e| try e.attach(worker, d),
         }
     }
 
     /// One turn of an attached worker: takes what has arrived, drives connections, sends. It never blocks, and is
-    /// bounded: some milliseconds, whatever comes. No handler runs in it, unless the dispatcher does that. Always the
+    /// bounded: some milliseconds, whatever comes. Only the few turns that end a worker go over all of its connections
+    /// at once. No handler runs in it, unless the dispatcher does that. Always the
     /// same thread. From `attach` on it has to be called until it says `.left`, or `wait` waits for ever and
     /// the other workers never leave. A loop that cannot wait any more calls `stop`, and then this without waiting.
     pub fn turn(s: *Server, worker: usize) Turn {
-        std.debug.assert(s.seats[worker].taken.load(.monotonic));
+        // Checked in every mode: such a worker would reject every request, and `wait` would not know of it.
+        if (worker >= s.seats.len or !s.seats[worker].taken.load(.monotonic)) @panic("http3.Server.turn: this worker is not attached");
         switch (s.engine) {
             inline else => |*e| return e.turn(worker),
         }
     }
 
-    /// Any thread: the clock of `Turn.Wait.until`, in nanoseconds.
+    /// How long a wait may last from now, in nanoseconds, for a loop whose timeouts are relative or on another clock. 0:
+    /// it is over. Null: no such time.
+    pub fn timeLeft(s: *const Server, w: *const Turn.Wait) ?u64 {
+        return (w.until orelse return null) -| s.now();
+    }
+
+    /// Any thread: the clock of `Turn.Wait.until`, in nanoseconds since `init`.
     pub fn now(s: *const Server) u64 {
         switch (s.engine) {
             inline else => |*e| return e.now(),
@@ -419,7 +438,9 @@ pub const Server = struct {
     }
 
     /// Until the server has stopped, because of `stop` or of the error, and no handler runs any more; with
-    /// `Driver.loops` until each attached worker has `.left`, so not on the thread of one that has not. A
+    /// `Driver.loops` until each attached worker has `.left`, so not on the thread of one that has not. That no loop
+    /// has attached yet does not end it; when it has returned none can any more, but one that still tries has to be over before
+    /// `deinit`. A
     /// handler that never returns keeps it waiting: nobody can end a thread from outside. It joins threads, so it
     /// is no cancelation point of `std.Io`: `stop` ends it. One thread; again is allowed.
     pub fn wait(s: *Server) error{NetworkFailed}!void {

@@ -119,9 +119,22 @@ before it. Datagrams that come between the two wait in the kernel.
 |---|---|---|
 | open | `stop` | |
 | draining | the grace is over, or the worker has no connection | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
-| closing | each connection is over, at most `close_ns` | a CONNECTION_CLOSE to each |
+| closing | no connection is left that waiting is of use to (below), at most `close_ns` | a CONNECTION_CLOSE to each |
 | leaving | all workers have come here | datagrams for the others are still handed over |
 | emptying | `App.idle` says true (without it: at once) | every `Conn` is `gone`; tasks run, the socket is not looked at |
+
+**What the closing phase waits for.** A connection that ends stays for three probe timeouts (RFC 9000 section 10.2), so that packets that
+come late are not taken for something new. The socket is closed right after, which section 10.2 names as a reason to be
+faster. What is left of the use: a CONNECTION_CLOSE that was lost is repeated when the peer sends again. So the phase waits for
+peers that are there, and not for
+
+- one that has closed itself (`draining`): nothing may be sent to it any more;
+- one whose handshake is not done. It hears of the end once. No round trip is measured then, so its three timeouts are three seconds and the
+  phase took the whole of `close_ns`, while the peer sends again after a second at the earliest: the repetition would come too late. Any client that begins
+  and goes away could hold up a stop so. If the one packet is lost, the peer finds out by its own handshake timeout, or from the port
+  that is closed.
+
+Each has a turn before: the packet leaves, and the App sees the end. A full socket is waited for.
 
 **`App.idle`** is for an App that has something on other threads or tasks which only its worker may put away: it posts a task
 when that is done. Without it the worker would be gone, `post` false, and nobody on the right thread. An error of a worker leads
