@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **SECURITY, fix:** the denial throttle store grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under the gate's lock, and a stranger can cause it by being denied under changing keys. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **NO CONSUMER-VISIBLE CHANGE:** follows `http.Method.query`: with only mutations protected a `QUERY` request (RFC 10008) still needs a credential, as when it was an extension method.
 - **2026-12-23** — **SECURITY, fix:** the throttle map was hashed with seeded Wyhash, which does not protect: some peer-chosen keys collide under every seed and made each denial scan all of them. It is keyed SipHash now (`keyedhash`, new dependency). `Options.throttle_seed` still pins the key. No API change.
 - **2026-11-21** — Behaviour change: `identityOf` reads the gate's own typed `router.Ctx` slot (`getTyped(Identity)`) instead of casting `ctx.data`, so a look-alike pointer in the raw slot is never taken for an `Identity` (it was undefined behaviour). The gate still also sets `ctx.data` (restored afterwards), so code that read the raw slot keeps working; `identityOf` of a request the gate did not attach to is null as before. A request that already carries four other typed values fails with `error.TypedSlotsFull`.

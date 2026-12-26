@@ -1077,13 +1077,16 @@ fn lockSpin(m: *std.atomic.Mutex) void {
 /// Guarded by the Gate's lock — no locking of its own.
 const Throttle = struct {
     /// Keyed by `Entry.key` (gpa-owned copies), hashed under `key`.
-    map: keyedhash.StringHashMap(*Entry) = .empty,
+    /// An array hash map: keys are evicted for as long as the gate runs, and
+    /// `swapRemove` leaves no tombstone (`std.HashMap`'s fill the table until
+    /// every new key walks all of it under the gate's lock).
+    map: std.ArrayHashMapUnmanaged([]const u8, *Entry, keyedhash.StringArrayContext, true) = .empty,
     /// Per-instance hash key (see `Gate.drawKey`); zero only in direct tests.
     key: keyedhash.Key = .{ .bytes = @splat(0) },
     /// Front = most recently seen; evictions pop the back.
     lru: std.DoublyLinkedList = .{},
 
-    fn ctx(t: *const Throttle) keyedhash.StringContext {
+    fn ctx(t: *const Throttle) keyedhash.StringArrayContext {
         return .{ .key = t.key };
     }
 
@@ -1097,10 +1100,9 @@ const Throttle = struct {
     };
 
     fn deinit(t: *Throttle, gpa: Allocator) void {
-        var it = t.map.valueIterator();
-        while (it.next()) |e| {
-            gpa.free(e.*.key);
-            gpa.destroy(e.*);
+        for (t.map.values()) |e| {
+            gpa.free(e.key);
+            gpa.destroy(e);
         }
         t.map.deinit(gpa);
         t.* = undefined;
@@ -1171,7 +1173,7 @@ const Throttle = struct {
     }
 
     fn removeEntry(t: *Throttle, gpa: Allocator, e: *Entry) void {
-        const removed = t.map.removeContext(e.key, t.ctx());
+        const removed = t.map.swapRemoveContext(e.key, t.ctx());
         std.debug.assert(removed);
         t.lru.remove(&e.node);
         gpa.free(e.key);
@@ -5124,4 +5126,35 @@ test "hash flooding: throttle keys that collide under any Wyhash seed stay cheap
     for (0..n) |i| _ = g.deniedDecision(collidingName(&buf, i));
     try testing.expectEqual(@as(usize, n), g.throttle.map.count());
     try testing.expect(keyedhash.test_compares < 4 * n);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "throttle: keys that come and go leave no dead slot in the store" {
+    var t: Throttle = .{};
+    defer t.deinit(testing.allocator);
+    var buf: [16]u8 = undefined;
+    for (0..10_000) |i| _ = t.decide(testing.allocator, try std.mem.print(&buf, "k{d}", .{i}), 0, std.time.ns_per_s, 100);
+    try testing.expectEqual(@as(usize, 100), t.map.count());
+    try testing.expectEqual(@as(usize, 100), try slotsInUse(&t.map));
 }
