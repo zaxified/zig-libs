@@ -1178,3 +1178,26 @@ test "the index forgets every entry an insert evicts" {
     try testing.expect(e.name_index.count() <= e.table.entries.len);
     try testing.expect(e.pair_index.count() <= e.table.entries.len);
 }
+
+test "a peer that acknowledges nothing makes no walk over the tracked sections" {
+    var e: Encoder = .init(gpa, .{ .max_unacked_sections = 4096 });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 2 }, &ins);
+    for (0..2000) |i| {
+        section.clearRetainingCapacity();
+        try e.encodeSection(@intCast(i), &.{.{ .name = "x-a", .value = "custom-value" }}, &section, &ins);
+    }
+    try testing.expectEqual(@as(usize, 0), e.scanned);
+    try testing.expectEqual(@as(u32, 2), e.risk_streams);
+    try testing.expectEqual(@as(usize, 2), e.sections.items.len);
+    // A stream already at risk may take more; the two acknowledgments clear it.
+    section.clearRetainingCapacity();
+    try e.encodeSection(0, &.{.{ .name = "x-a", .value = "custom-value" }}, &section, &ins);
+    try testing.expectEqual(@as(usize, 3), e.sections.items.len);
+    try e.feedDecoderStream(&.{0x80});
+    try testing.expectEqual(@as(u32, 0), e.risk_streams);
+}

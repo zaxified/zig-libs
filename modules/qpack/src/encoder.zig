@@ -4,6 +4,7 @@
 //! field sections, and reads the peer's decoder stream.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const static_table = @import("static_table.zig").table;
 const wire = @import("wire.zig");
@@ -59,10 +60,21 @@ pub const Encoder = struct {
     /// Field sections with dynamic references not yet acknowledged, oldest
     /// first.
     sections: std.ArrayList(Section) = .empty,
-    /// Number of entries of `sections` per stream.
-    streams: std.AutoHashMapUnmanaged(u62, u32) = .empty,
-    /// Scratch: the streams at risk of blocking.
-    at_risk: std.AutoHashMapUnmanaged(u62, void) = .empty,
+    /// Per stream: how many entries of `sections` and the highest Required
+    /// Insert Count among them.
+    streams: std.AutoHashMapUnmanaged(u62, Stream) = .empty,
+    /// Streams at risk of blocking (2.1.2): element i counts those whose
+    /// highest Required Insert Count is `known_received + 1 + i`. Its length
+    /// is at most the unacknowledged entries, none of which can be evicted.
+    risk: std.Deque(u32) = .empty,
+    /// The sum of `risk`.
+    risk_streams: u32 = 0,
+    /// Lowest `min_ref` of `sections` (maxInt when none), valid unless
+    /// `min_ref_stale`.
+    min_ref_cache: u64 = std.math.maxInt(u64),
+    min_ref_stale: bool = false,
+    /// Sections visited by walks over `sections` for `min_ref_cache`.
+    scanned: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Newest absolute index holding a hash of a (name, value) / a name.
     pair_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     name_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -102,6 +114,8 @@ pub const Encoder = struct {
     /// The decoder's SETTINGS (RFC 9204 5).
     pub const PeerSettings = common.Settings;
 
+    const Stream = struct { sections: u32, max_required: u64 };
+
     const Section = struct {
         stream_id: u62,
         /// Required Insert Count.
@@ -136,7 +150,7 @@ pub const Encoder = struct {
         e.table.deinit(e.gpa);
         e.sections.deinit(e.gpa);
         e.streams.deinit(e.gpa);
-        e.at_risk.deinit(e.gpa);
+        e.risk.deinit(e.gpa);
         e.pair_index.deinit(e.gpa);
         e.name_index.deinit(e.gpa);
         e.* = undefined;
@@ -232,40 +246,85 @@ pub const Encoder = struct {
             } else {
                 if (int.value == 0 or int.value > e.table.insertCount() - e.known_received)
                     return error.DecoderStreamError;
-                e.known_received += int.value;
+                e.advanceKnown(e.known_received + int.value);
             }
         }
     }
 
     fn sectionAck(e: *Encoder, stream_id: u62) DecoderStreamError!void {
-        const count = e.streams.getPtr(stream_id) orelse return error.DecoderStreamError;
+        const st = e.streams.getPtr(stream_id) orelse return error.DecoderStreamError;
         for (e.sections.items, 0..) |s, i| {
             if (s.stream_id != stream_id) continue;
-            e.known_received = @max(e.known_received, s.required);
+            e.advanceKnown(@max(e.known_received, s.required));
+            e.forgetMinRef(s.min_ref);
             _ = e.sections.orderedRemove(i);
             break;
         }
-        count.* -= 1;
-        if (count.* == 0) _ = e.streams.remove(stream_id);
+        st.sections -= 1;
+        // What is left of a stream never exceeds what was just acknowledged
+        // or still counts it: `advanceKnown` has taken it out of `risk`.
+        if (st.sections == 0) _ = e.streams.remove(stream_id);
     }
 
     fn cancel(e: *Encoder, stream_id: u62) void {
-        if (!e.streams.remove(stream_id)) return;
+        const st = e.streams.fetchRemove(stream_id) orelse return;
+        if (st.value.max_required > e.known_received) e.leaveRisk(st.value.max_required);
         var n: usize = 0;
         for (e.sections.items) |s| {
-            if (s.stream_id == stream_id) continue;
+            if (s.stream_id == stream_id) {
+                e.forgetMinRef(s.min_ref);
+                continue;
+            }
             e.sections.items[n] = s;
             n += 1;
         }
         e.sections.items.len = n;
     }
 
+    // ── streams at risk ─────────────────────────────────────────────────
+
+    /// The Known Received Count rises: the streams it covers are no longer at
+    /// risk. Costs the rise, which over a connection is the insert count.
+    fn advanceKnown(e: *Encoder, to: u64) void {
+        var by = to - e.known_received;
+        while (by != 0) : (by -= 1) e.risk_streams -= e.risk.popFront() orelse break;
+        e.known_received = to;
+    }
+
+    /// A stream whose highest Required Insert Count was `required` (above the
+    /// Known Received Count) no longer counts at that value.
+    fn leaveRisk(e: *Encoder, required: u64) void {
+        e.risk.atPtr(@intCast(required - e.known_received - 1)).* -= 1;
+        e.risk_streams -= 1;
+    }
+
+    /// Count a stream at `required` (above the Known Received Count); the
+    /// deque has room.
+    fn enterRisk(e: *Encoder, required: u64) void {
+        const at: usize = @intCast(required - e.known_received - 1);
+        while (e.risk.len <= at) e.risk.pushBackAssumeCapacity(0);
+        e.risk.atPtr(at).* += 1;
+        e.risk_streams += 1;
+    }
+
     // ── table bookkeeping ───────────────────────────────────────────────
 
-    fn sectionsMinRef(e: *const Encoder) u64 {
-        var min: u64 = std.math.maxInt(u64);
-        for (e.sections.items) |s| min = @min(min, s.min_ref);
-        return min;
+    fn forgetMinRef(e: *Encoder, min_ref: u64) void {
+        if (min_ref == e.min_ref_cache) e.min_ref_stale = true;
+    }
+
+    /// Lowest index any tracked section references. A walk only after a
+    /// section that held the minimum has gone, so a peer that acknowledges
+    /// nothing costs none.
+    fn sectionsMinRef(e: *Encoder) u64 {
+        if (e.min_ref_stale) {
+            var min: u64 = std.math.maxInt(u64);
+            for (e.sections.items) |s| min = @min(min, s.min_ref);
+            if (builtin.is_test) e.scanned += e.sections.items.len;
+            e.min_ref_cache = min;
+            e.min_ref_stale = false;
+        }
+        return e.min_ref_cache;
     }
 
     /// Entries below the returned absolute index may be evicted: acknowledged
@@ -405,14 +464,12 @@ pub const Encoder = struct {
 
     /// Whether `stream_id` may take a reference the decoder has not seen:
     /// it is at risk already, or another stream may be (2.1.2).
-    fn blockingAllowed(e: *Encoder, stream_id: u62) Allocator.Error!bool {
+    fn blockingAllowed(e: *const Encoder, stream_id: u62) bool {
         const peer = e.peer orelse return false;
         if (e.options.policy != .dynamic_blocking or peer.max_blocked_streams == 0) return false;
-        e.at_risk.clearRetainingCapacity();
-        for (e.sections.items) |s| if (s.required > e.known_received) {
-            try e.at_risk.put(e.gpa, s.stream_id, {});
-        };
-        return e.at_risk.contains(stream_id) or e.at_risk.count() < peer.max_blocked_streams;
+        if (e.risk_streams < peer.max_blocked_streams) return true;
+        const st = e.streams.get(stream_id) orelse return false;
+        return st.max_required > e.known_received;
     }
 
     /// Encode `fields` as one section of `stream_id`: the section is appended
@@ -432,7 +489,7 @@ pub const Encoder = struct {
         const enabled = e.options.policy != .static_only and e.table.capacity != 0;
         var ctx: Ctx = .{
             .base = e.table.insertCount(),
-            .blocking = enabled and try e.blockingAllowed(stream_id),
+            .blocking = enabled and e.blockingAllowed(stream_id),
             .tracking = enabled and e.sections.items.len < e.options.max_unacked_sections,
             .min_ref = if (enabled) e.sectionsMinRef() else std.math.maxInt(u64),
         };
@@ -459,13 +516,22 @@ pub const Encoder = struct {
             else
                 wire.encodeInt(rest, 0x80, 7, ctx.required - ctx.base - 1);
         }
+        if (ctx.required > e.known_received)
+            try e.risk.ensureTotalCapacity(e.gpa, @intCast(ctx.required - e.known_received));
         try section.insertSlice(e.gpa, start, prefix[0..n]);
 
         if (ctx.required != 0) {
             e.sections.appendAssumeCapacity(.{ .stream_id = stream_id, .required = ctx.required, .min_ref = ctx.own_min });
+            if (!e.min_ref_stale) e.min_ref_cache = @min(e.min_ref_cache, ctx.own_min);
             const gop = e.streams.getOrPutAssumeCapacity(stream_id);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            gop.value_ptr.* += 1;
+            if (!gop.found_existing) gop.value_ptr.* = .{ .sections = 0, .max_required = 0 };
+            const st = gop.value_ptr;
+            st.sections += 1;
+            if (ctx.required > st.max_required) {
+                if (st.max_required > e.known_received) e.leaveRisk(st.max_required);
+                if (ctx.required > e.known_received) e.enterRisk(ctx.required);
+                st.max_required = ctx.required;
+            }
         }
     }
 

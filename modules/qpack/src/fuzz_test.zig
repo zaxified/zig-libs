@@ -266,9 +266,32 @@ fn checkEncoder(e: *const Encoder) !void {
         try testing.expect(s.min_ref < s.required);
     }
     var total: usize = 0;
-    var it = e.streams.valueIterator();
-    while (it.next()) |n| total += n.*;
+    var at_risk: u32 = 0;
+    var it = e.streams.iterator();
+    while (it.next()) |kv| {
+        total += kv.value_ptr.sections;
+        var max: u64 = 0;
+        for (e.sections.items) |s| if (s.stream_id == kv.key_ptr.*) {
+            max = @max(max, s.required);
+        };
+        // The stored maximum may be of an acknowledged section; then no
+        // section left is above the Known Received Count either.
+        if (kv.value_ptr.max_required > e.known_received) {
+            try testing.expectEqual(max, kv.value_ptr.max_required);
+            at_risk += 1;
+        } else try testing.expect(max <= e.known_received);
+    }
     try testing.expectEqual(e.sections.items.len, total);
+    try testing.expectEqual(at_risk, e.risk_streams);
+    var sum: u32 = 0;
+    for (0..e.risk.len) |i| sum += e.risk.at(i);
+    try testing.expectEqual(sum, e.risk_streams);
+    if (!e.min_ref_stale) {
+        var min: u64 = std.math.maxInt(u64);
+        for (e.sections.items) |s| min = @min(min, s.min_ref);
+        try testing.expectEqual(min, e.min_ref_cache);
+    }
+    if (e.risk_streams != 0) driver.hit("stream-at-risk");
 }
 
 // ── the model ───────────────────────────────────────────────────────────────
