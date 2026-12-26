@@ -145,7 +145,8 @@ dependency of a widely consumed module (`set_build` is already well below Go).
 
 ## Backlog / deferred
 
-- **RFC 10076 as the default table, and learned known-local ULAs** (§3.3, from RA RIO/PIO): the default
+- *BOUNCED (waits-external):* **RFC 10076 as the default table, and learned known-local ULAs** (§3.3, from RA RIO/PIO).
+  Waits for glibc to switch its table: the default
   stays RFC 6724 because the order is checked against glibc `getaddrinfo`, which still has that table;
   a caller opts in with `PolicyTable`. Switch when glibc does. Learning the prefixes and rule 5.5 need
   next-hop state. Ref: RFC 10076. Size S (default) / M (learning).

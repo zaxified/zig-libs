@@ -442,6 +442,8 @@ What this module does **not** do, with the reason:
 
 ## Backlog / deferred
 
+- **More of the live run against netopeer2** (2026-12-25): the candidate datastore, a confirmed commit and `get-schema` have
+  not been tried against a foreign server. Size: S.
 Open survey findings; *What is deliberately not done* is the prose list of what is not done.
 - **`cert-to-name` (RFC 7407 § 2, RFC 7589 § 7)** — the user name a NETCONF *server* takes from
   the client's certificate (specified, san-rfc822-name, san-dns-name, san-ip-address,

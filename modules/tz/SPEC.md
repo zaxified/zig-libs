@@ -185,7 +185,7 @@ Consumer build options (CONVENTIONS §4.2), after chrono-tz's build-time zone fi
 
 ## Backlog / deferred
 
-- **The first tzdata release after 2026f.** eggert/tz main (2026-11-23) moves Greenland to -03/-02 from 2027-10-31 and
+- *BOUNCED (waits-external):* **The first tzdata release after 2026f.** Waits for that release. eggert/tz main (2026-11-23) moves Greenland to -03/-02 from 2027-10-31 and
   corrects Czech 1946/1949 and French 1916/1919 transitions. Regenerate with `scripts/gen/tz-gen` when it is released;
   the oracle in `tools/tzcode_posix.c` then goes to the same release. Size: S, value: middle. (audit 2026-12-25)
 

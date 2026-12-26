@@ -1300,7 +1300,7 @@ passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %)
 - **A refusal after `h2_upstream.Pool.begin` returned is the caller's** (2026-12-25): `complete` and `awaitHead` have no
   request to make again. `ProxyHandler`, which streams through them, fails the request. It could make one without a
   body again. Size: S.
-- **Lowercase proxy variables first.** Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
+- *BOUNCED (waits-external):* **Lowercase proxy variables first.** Waits for Go 1.28. Go 1.28 (draft) prefers `http_proxy` / `https_proxy` / `no_proxy` over the
   uppercase ones; `client_proxy.zig` asks uppercase first. Swap the order when Go 1.28 ships, keeping the CGI guard.
   Size: S. (audit 2026-12-25)
 - **A handler that reads its body on the connection's own task has no clock of its own** (2026-12-25): `h2_server` with
