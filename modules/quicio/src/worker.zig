@@ -86,7 +86,7 @@ pub const StayError = quic.Connection.MigrateError || error{
 /// Whether `bytes` is one datagram that is not QUIC (RFC 9443): without the fixed bit (RFC 9000 section
 /// 17.2) and no long header, which has it set in every QUIC v1 and v2 packet; and no Version Negotiation,
 /// whose other bits are random. Only good while no peer is allowed to clear the fixed bit (RFC 9287).
-fn isNonQuic(bytes: []const u8) bool {
+pub fn isNonQuic(bytes: []const u8) bool {
     if (bytes.len == 0 or bytes[0] & 0x40 != 0) return false;
     if (bytes[0] & 0x80 == 0) return true;
     return !(bytes.len >= 5 and std.mem.allEqual(u8, bytes[1..5], 0));
@@ -857,17 +857,17 @@ pub fn Worker(comptime App: type) type {
         fn accept(w: *Self, id: quic.endpoint.WaitingId, how: Accept) void {
             defer w.e.ignore(id);
             if (w.greases(how.config)) {
-                w.unopened(how.arg);
+                w.neverOpened(how.arg);
                 return w.count("invalid_config", 1);
             }
             // First: once the client has a connection, there must be a place for it here.
             const entry = w.gpa.create(Entry) catch {
-                w.unopened(how.arg);
+                w.neverOpened(how.arg);
                 return w.count("no_memory", 1);
             };
             const h = w.e.accept(w.now, id, .{ .tls = how.tls, .config = how.config }) catch |err| {
                 w.gpa.destroy(entry);
-                w.unopened(how.arg);
+                w.neverOpened(how.arg);
                 return switch (err) {
                     error.OutOfMemory => w.count("no_memory", 1),
                     error.TooMany => w.count("too_many", 1),
@@ -883,7 +883,7 @@ pub fn Worker(comptime App: type) type {
             return takes_others and (config orelse w.cfg.connection).grease;
         }
 
-        fn unopened(w: *Self, arg: ?*anyopaque) void {
+        fn neverOpened(w: *Self, arg: ?*anyopaque) void {
             if (@hasDecl(App, "unopened")) w.app.unopened(arg);
         }
 

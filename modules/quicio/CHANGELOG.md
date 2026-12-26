@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the classifier of what is not QUIC is file-public for its fuzz
+  harness (`QUICIO_FUZZ`), and a private method was renamed for `check-hasdecl-pub`.
 - **2026-12-26** — **ADDED:** `Worker.move` with `Move`, `Moved` and `MoveError`: a client's connections go on from another
   socket (a new local address, the kernel's choice, or one of the caller's); `App.stayed` with `StayError` hears of those
   that could not.

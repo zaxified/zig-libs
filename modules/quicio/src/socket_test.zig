@@ -439,3 +439,29 @@ test "a configuration too large to be is refused before anything is allocated fo
     var g: Group = undefined;
     try testing.expectError(error.InvalidConfig, g.init(arena.allocator(), io, (&peer)[0..1], o));
 }
+
+/// RFC 9443 section 2, by the first octet, and Version Negotiation (RFC 8999) apart. It is the one place where
+/// this module reads a datagram.
+fn nonQuicHarness(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
+    var bytes: [32]u8 = undefined;
+    const d = bytes[0..src.slice(&bytes)];
+    const want = d.len != 0 and switch (d[0]) {
+        0x00...0x3f => true,
+        0x40...0x7f, 0xc0...0xff => false,
+        0x80...0xbf => d.len < 5 or std.mem.readInt(u32, d[1..5], .big) != 0,
+    };
+    try testing.expectEqual(want, @import("worker.zig").isNonQuic(d));
+    if (want) testkit.fuzz.driver.hit("other") else testkit.fuzz.driver.hit("quic");
+}
+
+fn fuzzNonQuic(_: void, smith: *testing.Smith) !void {
+    try nonQuicHarness(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: what is not QUIC, for any octets" {
+    try testing.fuzz({}, fuzzNonQuic, .{});
+}
+
+test "fuzz driver: QUICIO_FUZZ" {
+    try testkit.fuzz.driver.run(nonQuicHarness, .{ .prefix = "QUICIO_FUZZ", .name = "quicio-nonquic" });
+}
