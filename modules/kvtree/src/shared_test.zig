@@ -912,6 +912,50 @@ test "shared: a read parked in any operation keeps its pin, whatever its own Db 
     }
 }
 
+test "shared: a begin parked in any operation is the only one of its Db" {
+    const Second = struct {
+        db: *Db,
+        ops: usize = 0,
+        fn hook(ctx: *anyopaque) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.ops += 1;
+            for ([_]bool{ false, true }) |wait| {
+                var t = (if (wait) s.db.begin() else s.db.tryBegin()) catch |e| {
+                    if (e == error.TxnInProgress) continue;
+                    return e;
+                };
+                t.rollback();
+                return error.TwoTransactions;
+            }
+            // A read meanwhile finds a version that this Db has not read yet.
+            if (try scanStamp(try s.db.cursor()) != 2) return error.NotTheNewest;
+        }
+    };
+    var sim = newSim();
+    defer sim.deinit();
+    var other = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer other.close();
+    try commitStamp(&other, 1);
+    var wrap: Hooked = .{ .inner = sim.storage(), .locks_park = false };
+    var db = try Db.open(testing.allocator, wrap.storage(), name, rw);
+    defer db.close();
+    try commitStamp(&other, 2);
+    var s: Second = .{ .db = &db };
+    wrap.ctx = &s;
+    wrap.hook = Second.hook;
+    var txn = try db.begin();
+    wrap.hook = null;
+    if (wrap.failed) |e| return e;
+    try testing.expect(s.ops >= 3); // both metas and the size
+    try testing.expectError(error.Locked, other.tryBegin());
+    txn.rollback();
+    // A begin that failed leaves nothing behind.
+    var held = try other.begin();
+    try testing.expectError(error.Locked, db.tryBegin());
+    held.rollback();
+    try commitStamp(&db, 3);
+}
+
 test "shared: a mark left by a writer that died in its commit hides nothing" {
     var sim = newSim();
     defer sim.deinit();

@@ -206,6 +206,8 @@ pub const Shared = struct {
         {
             // Every byte is written, not only the length set: a store into a
             // hole of a mapped file is a SIGBUS once the disk is full.
+            // Waits for another opener that is here now, blocking the thread:
+            // see `LockPolicy.shared` on two fibers.
             if (!try self.store.lockByte(self.lock, table_setup, .exclusive, .wait)) return false;
             defer self.store.unlockByte(self.lock, table_setup) catch {};
             if (try self.store.size(self.lock) < Table.len)
@@ -524,3 +526,53 @@ pub const Shared = struct {
         self.store.unlockByte(self.lock, unflushed + txn) catch {};
     }
 };
+
+test "pins of many reads, taken, kept, dropped and ended in any order: others see the oldest" {
+    const testing = std.testing;
+    for ([_]bool{ false, true }) |bytes_only| {
+        var sim = kv.SimStorage.init(testing.allocator);
+        defer sim.deinit();
+        sim.allow_overwrite = true;
+        sim.no_shared_memory = bytes_only;
+        var s: [2]Shared = undefined;
+        for (&s) |*x| {
+            x.* = .{ .store = sim.storage(), .lock = try sim.storage().open("l", .open_or_create) };
+            try testing.expect(try x.join(true, false));
+        }
+        defer for (&s) |*x| {
+            x.leave();
+            x.store.close(x.lock);
+        };
+        try testing.expectEqual(bytes_only or !Table.supported, s[0].slot == null);
+
+        var held: Shared.Held = .empty;
+        defer held.deinit(testing.allocator);
+        // Every read under way: its node, while it has one.
+        var trying: [6]?Shared.Trying = @splat(null);
+        var model: std.ArrayList(u64) = .empty; // what is kept
+        defer model.deinit(testing.allocator);
+        var prng: std.Random.DefaultPrng = .init(0x70696e73);
+        const r = prng.random();
+        for (0..20_000) |_| {
+            const i = r.uintLessThan(usize, trying.len);
+            if (trying[i]) |*t| {
+                if (r.boolean()) {
+                    try model.append(testing.allocator, t.txn);
+                    try s[0].keep(t, testing.allocator, &held);
+                } else s[0].drop(t, &held);
+                trying[i] = null;
+            } else if (model.items.len != 0 and r.uintLessThan(u8, 3) != 0) {
+                s[0].unpin(model.swapRemove(r.uintLessThan(usize, model.items.len)), &held);
+            } else {
+                trying[i] = @as(Shared.Trying, undefined);
+                try s[0].take(&trying[i].?, r.uintLessThan(u64, 8));
+            }
+            var oldest: ?u64 = null;
+            for (model.items) |x| oldest = @min(oldest orelse x, x);
+            for (trying) |t| if (t) |x| {
+                oldest = @min(oldest orelse x.txn, x.txn);
+            };
+            try testing.expectEqual(oldest, try s[1].oldestPin(100));
+        }
+    }
+}

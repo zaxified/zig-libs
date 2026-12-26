@@ -303,6 +303,8 @@ says why a second look at the metas, both of one instant, is all a reader needs.
   is on a list from before the second look until the version is recorded, and the
   opener's word, its byte locks and its own commit go by that list too. Until the
   review of 2026-12-26 another read ending meanwhile took such a pin away.
+  A `begin` between its checks and its transaction counts as the open one: the
+  writer lock belongs to the file and would let the same `Db` in twice.
 
 Proof (`src/shared_test.zig`): a reader run before every storage operation of a
 writer; bursts of 1 to 5 commits by two other writers between every two steps of

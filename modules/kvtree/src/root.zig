@@ -212,6 +212,11 @@ pub const Db = struct {
     /// caller contract; this is its enforcement — the same-process sibling of
     /// `Options.lock`'s cross-process `error.Locked`.
     in_txn: bool = false,
+    /// A `begin` is between its checks and its transaction: another fiber may
+    /// run while it reads the metas, and the writer lock, which belongs to the
+    /// file, would not stop this same `Db` from taking it twice. Apart from
+    /// `in_txn`, under which a read leaves `meta_rec` alone.
+    beginning: bool = false,
     /// `Options.read_only`: `begin` refuses, nothing is ever written.
     read_only: bool = false,
     /// `Options.lock == .shared`: the locks this opener holds beside others.
@@ -564,7 +569,8 @@ pub const Db = struct {
     /// Begin a read-write transaction: buffer put/del, then `commit` (atomic,
     /// via the Fable core) or `rollback`. Single-writer — one RW txn at a
     /// time, enforced: `error.TxnInProgress` if a previous `Txn` from this
-    /// `Db` has not yet been consumed, `error.CommitFailed` if this `Db` is
+    /// `Db` has not yet been consumed or is just being begun by another fiber,
+    /// `error.CommitFailed` if this `Db` is
     /// poisoned (see `Db.poisoned`) — in both cases nothing was opened or
     /// touched.
     ///
@@ -594,8 +600,10 @@ pub const Db = struct {
     fn beginWrite(self: *Db, wait: kv.Storage.LockWait) (BeginError || error{Locked})!Txn {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.CommitFailed;
-        if (self.in_txn) return error.TxnInProgress;
+        if (self.in_txn or self.beginning) return error.TxnInProgress;
         if (self.shared) |*sh| {
+            self.beginning = true;
+            defer self.beginning = false;
             if (!(sh.lockWriter(wait) catch |e| return beginError(e))) return error.Locked;
             errdefer sh.unlockWriter();
             // No commit is under way, so the newest meta is the base whether
@@ -747,6 +755,10 @@ pub const LockPolicy = enum {
     /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`. The start
     /// of `<path>.lock` holds the table of readers (16 KiB); a read-only
     /// opener that may not write it still works, with slower reads.
+    ///
+    /// Waiting for another `Db` blocks the thread, not the fiber: over a
+    /// `Storage` that suspends, two fibers of one thread do not `open` the
+    /// same store at the same time, nor `begin` on two of its `Db`s.
     ///
     /// When the newest version is damaged, `open` answers `error.Corrupt`
     /// and does not fall back to the one before it, as other processes may be
