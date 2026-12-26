@@ -492,6 +492,7 @@ pub const Engine = struct {
             t.bad_tokens += w.bad_tokens;
             t.token_handshakes += w.token_clients;
             t.kernel_drops += w.kernel_drops;
+            t.no_room += w.dropped_full;
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

@@ -894,6 +894,8 @@ test "wait: a server whose loops have not come yet has not stopped" {
     const other = try std.Thread.spawn(.{}, Late.stops, .{&late});
     defer other.join();
     try s.wait();
+    // `stops` calls `stop` only once the loop has attached: a `wait` that returned at once is here before that.
+    try testing.expect(late.attached.load(.acquire));
     // As above: it may have yet to say so.
     try h.wait(&late, struct {
         fn f(x: *Late) bool {

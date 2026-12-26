@@ -9,7 +9,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   tokens are derived, so that after a restart old clients are reset at once and their tokens taken. Null (as before): drawn.
 - **2026-12-26** — **ADDED (`Server`): figures of the transport in `stats`:** `transport.sent`, `received`, `lost` (packets),
   `octets_sent`, `octets_received`, `handshakes`, `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `bad_tokens`,
-  `token_handshakes`, `kernel_drops`. Sums over the workers that keep what closed connections did.
+  `token_handshakes`, `kernel_drops`, `no_room`. Sums over the workers that keep what closed connections did.
 - **2026-12-26** — **BEHAVIOURAL** (none of it in a release yet)**:** `Admission.Client.proved` is true only for a client that has just come back from a
   `.prove`, not for one with a token of an earlier visit, which others can send too. With `Driver.loops`, `wait` returns only after a stop or
   an error, also when no loop has attached yet; after it `attach` gives the new error `Stopped`. `turn` for a worker that is not

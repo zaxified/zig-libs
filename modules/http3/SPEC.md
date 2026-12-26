@@ -413,7 +413,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 
 | What it does | Bound (default) | At the bound |
 |---|---|---|
-| many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | refused |
+| many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
 | an address it does not have | QUIC: three octets for one until the address is validated | |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |

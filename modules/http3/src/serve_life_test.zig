@@ -1433,3 +1433,40 @@ test "server: with the same host key a restarted server takes the token of befor
         try s.wait();
     }
 }
+
+test "server: a client that finds no place shows in the figures" {
+    var site: Site = .{};
+    var options = h.plain(Site.handler, &site);
+    options.connections.max = 1;
+    options.workers = 1;
+    var s: serve.Server = undefined;
+    try h.begin(&s, testing.allocator, options);
+    defer s.deinit();
+    var c: Client = undefined;
+    try c.init(s.address());
+    defer c.deinit();
+    var first = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &first, .stay = true };
+    defer v.deinit();
+    try c.send(&v);
+    try c.until(&v, {}, struct {
+        fn f(_: void, x: *Visit) bool {
+            return x.calls[0].end == .whole;
+        }
+    }.f);
+    var other: Client = undefined;
+    try other.init(s.address());
+    defer other.deinit();
+    var second = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    const asks: quic.connection.Config = .{ .handshake_timeout_ms = 2000 };
+    var late: Visit = .{ .client = &other, .remote = s.address(), .calls = &second, .config = &asks };
+    defer late.deinit();
+    const before = s.stats();
+    try other.run(&late);
+    const after = s.stats();
+    c.leave(&v);
+    try c.join(&v);
+    // Not refused: it was told nothing.
+    try testing.expectEqual(before.transport.handshakes_refused, after.transport.handshakes_refused);
+    try testing.expect(after.transport.no_room > before.transport.no_room);
+}

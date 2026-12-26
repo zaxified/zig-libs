@@ -239,7 +239,8 @@ threads, who frees what, and what one client can take from the others.
 
 `stats` may be asked from any thread. Beside connections and requests it has the figures of the transport (`stats().transport`), summed over the
 workers and growing for as long as the server lives: packets and octets both ways, `lost`, `handshakes`,
-`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `kernel_drops` (lost to a socket buffer that was too small).
+`handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
+(lost to a socket buffer that was too small).
 
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
