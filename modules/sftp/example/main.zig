@@ -57,7 +57,8 @@ pub fn main() !void {
         try writer.interface.print(" {d} times.", .{2});
         try writer.interface.flush(); // the server has said yes to all of it
 
-        var read_buffer: [32]u8 = undefined;
+        // Long enough for the longest piece taken at once.
+        var read_buffer: [64]u8 = undefined;
         var reader: sftp.FileReader = undefined;
         try reader.init(&client, file, &read_buffer, .{});
         defer reader.deinit();
