@@ -99,7 +99,10 @@ free: ?*Slot = null,
 all: ?*Slot = null,
 created: u16 = 0,
 pool_waiters: u32 = 0,
-map: std.StringHashMapUnmanaged(*Entry) = .empty,
+/// An array hash map: names are evicted for as long as the cache lives, and
+/// `swapRemove` leaves no tombstone (`std.HashMap`'s fill the table until
+/// every uncached name walks all of it under `mutex`).
+map: std.StringArrayHashMapUnmanaged(*Entry) = .empty,
 /// Most / least recently used end of the intrusive list.
 head: ?*Entry = null,
 tail: ?*Entry = null,
@@ -1181,7 +1184,7 @@ fn dropPayload(e: *Entry) void {
 
 fn removeEntry(c: *CachingResolver, e: *Entry) void {
     c.unlink(e);
-    _ = c.map.remove(e.key);
+    _ = c.map.swapRemove(e.key);
     if (e.payload) |*p| p.deinit();
     c.gpa.free(e.key);
     c.gpa.destroy(e);
@@ -4072,4 +4075,38 @@ test "waiters of a cancelled lead ask the network themselves, and a newcomer is 
     defer f4.cancel(h.io);
     try waitForQueries(&h, 4); // an uncoalesced lookup is no flight to park behind
     try testing.expectEqual(@as(u32, 0), c.flight_waiters);
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "cache: names that come and go leave no dead slot in the table" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = try CachingResolver.init(testing.allocator, threaded.io(), .{}, .{ .max_entries = 100 });
+    defer c.deinit();
+    var buf: [32]u8 = undefined;
+    for (0..10_000) |i| _ = try c.insertEntry(try std.mem.print(&buf, "h{d}.example", .{i}));
+    try testing.expectEqual(@as(usize, 100), c.map.count());
+    try testing.expectEqual(@as(usize, 100), try slotsInUse(&c.map));
+    try testing.expect(c.map.get("h9999.example") != null);
 }
