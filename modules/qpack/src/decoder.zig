@@ -36,10 +36,21 @@ pub const Decoder = struct {
     /// Blocked sections, ordered by Required Insert Count (one per stream).
     blocked: std.ArrayList(Blocked) = .empty,
     blocked_bytes: usize = 0,
+    /// The `SectionReader`s not yet finished, failed or freed.
+    readers: std.ArrayList(Open) = .empty,
+    reader_serial: u64 = 0,
     /// Section Acknowledgments and Stream Cancellations not yet taken.
     out: std.ArrayList(u8) = .empty,
     /// The Known Received Count the encoder will have once `out` is taken.
     known_received: u64 = 0,
+
+    const Open = struct {
+        serial: u64,
+        stream_id: u62,
+        /// The reader's Required Insert Count once its prefix said it blocks,
+        /// else 0. It blocks while this is above the insert count.
+        required: u64 = 0,
+    };
 
     pub const Options = struct {
         /// Table capacity we allow the peer; clamped to 1 MiB. Advertise
@@ -130,6 +141,7 @@ pub const Decoder = struct {
         wipe.release(d.gpa, &d.scratch);
         for (d.blocked.items) |b| wipe.free(d.gpa, b.body);
         d.blocked.deinit(d.gpa);
+        d.readers.deinit(d.gpa);
         d.out.deinit(d.gpa);
         d.* = undefined;
     }
@@ -314,7 +326,7 @@ pub const Decoder = struct {
         if (pre.required <= d.table.insertCount())
             return .{ .fields = try d.decodeBody(stream_id, pre.required, pre.base, body) };
 
-        if (d.blocked.items.len >= d.options.max_blocked_streams) return error.TooManyBlockedStreams;
+        if (d.blockedCount() >= d.options.max_blocked_streams) return error.TooManyBlockedStreams;
         if (body.len > d.options.max_blocked_bytes - d.blocked_bytes) return error.BlockedBytesExceeded;
         try d.block(stream_id, pre.required, pre.base, body);
         d.blocked_bytes += body.len;
@@ -343,9 +355,18 @@ pub const Decoder = struct {
     /// sized from a declared length. A blocked section is held and counted in
     /// `max_blocked_bytes`. The reader points at the decoder, which must not
     /// move or be deinitialised first; free it with `deinit`.
-    pub fn sectionReader(d: *Decoder, stream_id: u62, len: u64) error{StreamBlocked}!SectionReader {
+    ///
+    /// A stream has one reader at a time (`StreamBlocked` otherwise). A reader
+    /// that blocks counts against `max_blocked_streams` until its entries are
+    /// there or it ends. `cancelStream` cancels it: `feed` and `finish` then
+    /// return `StreamCancelled`, and only `deinit` is left.
+    pub fn sectionReader(d: *Decoder, stream_id: u62, len: u64) error{ StreamBlocked, OutOfMemory }!SectionReader {
         for (d.blocked.items) |b| if (b.stream_id == stream_id) return error.StreamBlocked;
+        for (d.readers.items) |o| if (o.stream_id == stream_id) return error.StreamBlocked;
+        try d.readers.append(d.gpa, .{ .serial = d.reader_serial, .stream_id = stream_id });
+        defer d.reader_serial += 1;
         return .{
+            .serial = d.reader_serial,
             .s = .{ .d = d, .body = &.{}, .required = 0, .base = 0 },
             .stream_id = stream_id,
             .len = len,
@@ -353,7 +374,14 @@ pub const Decoder = struct {
         };
     }
 
+    /// What a `SectionReader` returns.
+    pub const ReadError = Error || error{
+        /// The stream was cancelled (`cancelStream`) under the reader.
+        StreamCancelled,
+    };
+
     pub const SectionReader = struct {
+        serial: u64,
         /// The decoded fields so far.
         s: Section,
         stream_id: u62,
@@ -370,7 +398,7 @@ pub const Decoder = struct {
         /// The representations of a blocked section, counted in
         /// `Decoder.blocked_bytes`.
         held: std.ArrayList(u8) = .empty,
-        state: union(enum) { prefix, fields, blocked, failed: Error, finished } = .prefix,
+        state: union(enum) { prefix, fields, blocked, failed: ReadError, finished } = .prefix,
 
         pub fn deinit(r: *SectionReader) void {
             r.drop();
@@ -385,26 +413,34 @@ pub const Decoder = struct {
         /// Take the next octets of the section and return how many of `bytes`
         /// belong to it. After an error every call returns it again: cancel
         /// the stream (or, for a QPACK error, close the connection).
-        pub fn feed(r: *SectionReader, bytes: []const u8) Error!usize {
+        pub fn feed(r: *SectionReader, bytes: []const u8) ReadError!usize {
             switch (r.state) {
                 .failed => |e| return e,
                 .finished => return 0,
                 else => {},
             }
+            if (r.open() == null) return r.fail(error.StreamCancelled);
             const n: usize = @intCast(@min(bytes.len, r.left));
             r.left -= n;
             r.take(bytes[0..n]) catch |e| return r.fail(e);
             return n;
         }
 
-        fn fail(r: *SectionReader, e: Error) Error {
+        /// The decoder's record of this reader; null once cancelled or ended.
+        fn open(r: *const SectionReader) ?usize {
+            for (r.s.d.readers.items, 0..) |o, i| if (o.serial == r.serial) return i;
+            return null;
+        }
+
+        fn fail(r: *SectionReader, e: ReadError) ReadError {
             r.drop();
             r.state = .{ .failed = e };
             return e;
         }
 
-        /// Free and wipe everything held.
+        /// Free and wipe everything held, and give the reader's place back.
         fn drop(r: *SectionReader) void {
+            if (r.open()) |i| _ = r.s.d.readers.swapRemove(i);
             const gpa = r.s.d.gpa;
             r.s.d.blocked_bytes -= r.held.items.len;
             wipe.release(gpa, &r.held);
@@ -414,6 +450,20 @@ pub const Decoder = struct {
         }
 
         fn take(r: *SectionReader, chunk: []const u8) Error!void {
+            const d = r.s.d;
+            if (r.state == .blocked and r.s.required <= d.table.insertCount()) {
+                // The entries have come: read what was held, and hold no more.
+                r.state = .fields;
+                var held = r.held;
+                r.held = .empty;
+                d.blocked_bytes -= held.items.len;
+                defer wipe.release(d.gpa, &held);
+                try r.parse(held.items);
+            }
+            return r.parse(chunk);
+        }
+
+        fn parse(r: *SectionReader, chunk: []const u8) Error!void {
             const gpa = r.s.d.gpa;
             var input = chunk;
             while (true) {
@@ -472,8 +522,9 @@ pub const Decoder = struct {
                 if (pre.required <= s.d.table.insertCount()) {
                     r.state = .fields;
                 } else {
-                    if (s.d.options.max_blocked_streams == 0) return error.TooManyBlockedStreams;
+                    if (s.d.blockedCount() >= s.d.options.max_blocked_streams) return error.TooManyBlockedStreams;
                     r.state = .blocked;
+                    s.d.readers.items[r.open().?].required = pre.required;
                 }
                 return pre.len;
             }
@@ -494,30 +545,29 @@ pub const Decoder = struct {
         /// Keep octets of a blocked section, within `max_blocked_bytes`.
         fn hold(r: *SectionReader, bytes: []const u8) Error!void {
             const d = r.s.d;
-            if (bytes.len > d.options.max_blocked_bytes - d.blocked_bytes) {
-                if (d.blocked.items.len >= d.options.max_blocked_streams) return error.TooManyBlockedStreams;
-                return error.BlockedBytesExceeded;
-            }
+            if (bytes.len > d.options.max_blocked_bytes - d.blocked_bytes) return error.BlockedBytesExceeded;
             try wipe.ensureUnused(d.gpa, &r.held, bytes.len);
             r.held.appendSliceAssumeCapacity(bytes);
             d.blocked_bytes += bytes.len;
         }
 
-        /// The section, once all of it was fed (`done`): the fields, or
+        /// The section, once all of it was fed (`done`), as `decodeSection`
+        /// would return it now: the fields, or
         /// `blocked`, after which the decoder holds it and `nextUnblocked`
         /// returns it, and the reader is only to be freed. A section that is
         /// not all there is `DecompressionFailed`.
         ///
         /// On `DecoderStreamBacklog` or `OutOfMemory` the reader keeps the
         /// section: take the decoder stream (or free memory) and call again.
-        pub fn finish(r: *SectionReader) Error!Result {
+        pub fn finish(r: *SectionReader) ReadError!Result {
             const d = r.s.d;
             switch (r.state) {
                 .failed => |e| return e,
                 .finished => unreachable, // one result per reader
-                .prefix => return r.fail(error.DecompressionFailed),
-                .fields, .blocked => {},
+                else => {},
             }
+            if (r.open() == null) return r.fail(error.StreamCancelled);
+            if (r.state == .prefix) return r.fail(error.DecompressionFailed);
             if (r.left != 0) return r.fail(error.DecompressionFailed);
             for (d.blocked.items) |b| if (b.stream_id == r.stream_id) return r.fail(error.StreamBlocked);
             const required = r.s.required;
@@ -531,7 +581,8 @@ pub const Decoder = struct {
                     else => return r.fail(e),
                 }
             else {
-                if (d.blocked.items.len >= d.options.max_blocked_streams) return r.fail(error.TooManyBlockedStreams);
+                // The reader's own place becomes the section's.
+                if (d.blockedCount() > d.options.max_blocked_streams) return r.fail(error.TooManyBlockedStreams);
                 try d.block(r.stream_id, required, r.s.base, r.held.items);
                 // The octets stay counted: they are the decoder's now.
                 wipe.release(d.gpa, &r.held);
@@ -569,15 +620,23 @@ pub const Decoder = struct {
         return .{ .stream_id = b.stream_id, .result = result };
     }
 
-    /// Streams currently blocked.
+    /// Streams currently blocked: held sections and open readers that wait.
     pub fn blockedCount(d: *const Decoder) usize {
-        return d.blocked.items.len;
+        var n = d.blocked.items.len;
+        const count = d.table.insertCount();
+        for (d.readers.items) |o| n += @intFromBool(o.required > count);
+        return n;
     }
 
     /// The stream was reset or is no longer read (2.2.2.2): drops its blocked
-    /// section and queues a Stream Cancellation. On an error the section is
-    /// gone and the instruction is not queued: call again once there is room.
+    /// section, cancels its `SectionReader` and queues a Stream Cancellation.
+    /// On an error the section is gone and the instruction is not queued: call
+    /// again once there is room.
     pub fn cancelStream(d: *Decoder, stream_id: u62) error{ DecoderStreamBacklog, OutOfMemory }!void {
+        for (d.readers.items, 0..) |o, i| if (o.stream_id == stream_id) {
+            _ = d.readers.swapRemove(i);
+            break;
+        };
         for (d.blocked.items, 0..) |b, i| if (b.stream_id == stream_id) {
             d.blocked_bytes -= b.body.len;
             wipe.free(d.gpa, b.body);

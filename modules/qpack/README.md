@@ -37,7 +37,7 @@ The caller owns the QUIC streams. Each side of a connection has one `Encoder`
 | a HEADERS frame in pieces | `Decoder.sectionReader(id, len)`, `feed` until `done`, `finish` | — |
 | after either of the two | `Decoder.writeDecoderStream` | its output, on your decoder stream |
 | octets of the peer's decoder stream | `Encoder.feedDecoderStream` | — |
-| a stream reset or abandoned | `Decoder.cancelStream` | (queued for `writeDecoderStream`) |
+| a stream reset or abandoned | `Decoder.cancelStream` (also cancels an open reader) | (queued for `writeDecoderStream`) |
 
 Advertise what `Decoder.settings` returns, not the values you passed: the
 options are clamped, and both ends count in the advertised capacity. With

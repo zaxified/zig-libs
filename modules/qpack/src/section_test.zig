@@ -20,9 +20,9 @@ const b2 = hex("3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f7061
 const Outcome = union(enum) {
     fields: qpack.HeaderList,
     blocked: u64,
-    failed: Decoder.Error,
+    failed: anyerror,
 
-    fn of(r: Decoder.Error!Decoder.Result) Outcome {
+    fn of(r: Decoder.ReadError!Decoder.Result) Outcome {
         const result = r catch |e| return .{ .failed = e };
         return switch (result) {
             .fields => |f| .{ .fields = f },
@@ -281,4 +281,141 @@ test "incremental: a full decoder stream keeps the section, and every allocation
         }
     };
     try testing.checkAllAllocationFailures(gpa, Fail.run, .{});
+}
+
+test "a no_index field the table holds is not inserted again by Duplicate" {
+    var e: Encoder = .init(gpa, .{ .huffman = .never });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    // Room for two entries of 49, so the older one is draining.
+    try e.setPeerSettings(.{ .max_table_capacity = 100, .max_blocked_streams = 4 }, &ins);
+    _ = try e.insert(.{ .name = "x-a", .value = "12345678901234" }, &ins);
+    _ = try e.insert(.{ .name = "x-b", .value = "12345678901234" }, &ins);
+    try e.feedDecoderStream(&.{0x02});
+    ins.clearRetainingCapacity();
+    try e.encodeSectionWith(0, &.{.{ .name = "x-a", .value = "12345678901234" }}, &section, &ins, .{ .no_index = &.{true} });
+    try testing.expectEqual(@as(u64, 2), e.table.insertCount());
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+}
+
+test "incremental: a reader that started blocked stops counting once its entries are there" {
+    const section = hex("050080c181");
+    const rest = hex("4a637573746f6d2d6b65790c637573746f6d2d76616c756502");
+    var d = try make(.{ .max_table_capacity = 220, .max_blocked_bytes = 2 }, &b2);
+    defer d.deinit();
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(section[0..2]); // the prefix: would block here
+    try d.feedEncoderStream(&rest); // the entries are all there now
+    // decodeSection at the time the last octet is fed gives the fields.
+    var whole = try make(.{ .max_table_capacity = 220, .max_blocked_bytes = 2 }, &b2);
+    defer whole.deinit();
+    try whole.feedEncoderStream(&rest);
+    var w = (try whole.decodeSection(4, &section)).fields;
+    w.deinit(gpa);
+    _ = try r.feed(section[2..]);
+    var got = (try r.finish()).fields;
+    got.deinit(gpa);
+}
+
+test "incremental: streams blocked in open readers count against max_blocked_streams" {
+    const section = hex("050080c181");
+    var d = try make(.{ .max_table_capacity = 220, .max_blocked_streams = 1 }, &b2);
+    defer d.deinit();
+    var r1 = try d.sectionReader(4, section.len);
+    defer r1.deinit();
+    var r2 = try d.sectionReader(8, section.len);
+    defer r2.deinit();
+    _ = try r1.feed(section[0..4]);
+    // whole sections: the second blocked stream is refused.
+    try testing.expectError(error.TooManyBlockedStreams, r2.feed(section[0..4]));
+}
+
+test "incremental: a cancelled stream is not acknowledged by its reader" {
+    var d = try make(.{ .max_table_capacity = 220 }, &b2);
+    defer d.deinit();
+    const section = hex("03811011");
+    var r = try d.sectionReader(4, section.len);
+    defer r.deinit();
+    _ = try r.feed(&section);
+    try d.cancelStream(4);
+    try testing.expectError(error.StreamCancelled, r.finish());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try d.writeDecoderStream(&out);
+    // The cancellation and the Insert Count Increment, no acknowledgment (84).
+    try testing.expectEqualSlices(u8, &.{ 0x44, 0x02 }, out.items);
+}
+
+test "incremental: every split, the inserts coming between any two pieces" {
+    // Three lines of RFC B.4 and a literal with a static name.
+    const section = hex("050080c181510361626300");
+    const rest = hex("4a637573746f6d2d6b65790c637573746f6d2d76616c756502");
+    const lines = section[0 .. section.len - 1];
+    for (0..lines.len + 1) |i| for (i..lines.len + 1) |j| for (0..4) |when| {
+        const pieces = [_][]const u8{ lines[0..i], lines[i..j], lines[j..] };
+        var d = try make(.{ .max_table_capacity = 220 }, &b2);
+        defer d.deinit();
+        var r = try d.sectionReader(4, lines.len);
+        defer r.deinit();
+        for (pieces, 0..) |piece, k| {
+            if (k == when) try d.feedEncoderStream(&rest);
+            _ = try r.feed(piece);
+            // Nothing stays counted once the entries are there and read.
+            if (when <= k and piece.len != 0) try testing.expectEqual(@as(usize, 0), d.blocked_bytes);
+        }
+        if (when == 3) try d.feedEncoderStream(&rest);
+        var got: Outcome = .of(r.finish());
+        defer got.deinit();
+
+        var whole = try make(.{ .max_table_capacity = 220 }, &b2);
+        defer whole.deinit();
+        try whole.feedEncoderStream(&rest);
+        var want: Outcome = .of(whole.decodeSection(4, lines));
+        defer want.deinit();
+        try testing.expect(want == .fields);
+        try Outcome.expect(want, got);
+        try testing.expectEqual(@as(usize, 0), d.blocked_bytes);
+        try testing.expectEqual(@as(usize, 0), d.blockedCount());
+        var a: std.ArrayList(u8) = .empty;
+        defer a.deinit(gpa);
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(gpa);
+        try d.writeDecoderStream(&a);
+        try whole.writeDecoderStream(&b);
+        try testing.expectEqualSlices(u8, b.items, a.items);
+    };
+}
+
+test "incremental: every end of a reader gives its blocked place back" {
+    const section = hex("050080c181");
+    var d = try make(.{ .max_table_capacity = 220, .max_blocked_streams = 1 }, &b2);
+    defer d.deinit();
+    for (0..4) |end| {
+        var r = try d.sectionReader(4, section.len);
+        _ = try r.feed(section[0..4]);
+        try testing.expectEqual(@as(usize, 1), d.blockedCount());
+        try testing.expectError(error.TooManyBlockedStreams, d.decodeSection(8, &section));
+        try testing.expectError(error.StreamBlocked, d.sectionReader(4, 3));
+        switch (end) {
+            0 => {}, // freed unfinished
+            1 => try testing.expectError(error.DecompressionFailed, r.finish()),
+            2 => {
+                try d.cancelStream(4);
+                try testing.expectError(error.StreamCancelled, r.feed(section[4..]));
+            },
+            else => {
+                _ = try r.feed(section[4..]);
+                try testing.expectEqual(@as(u64, 4), (try r.finish()).blocked);
+                try testing.expectEqual(@as(usize, 1), d.blockedCount());
+                try d.cancelStream(4);
+            },
+        }
+        r.deinit();
+        try testing.expectEqual(@as(usize, 0), d.blockedCount());
+        try testing.expectEqual(@as(usize, 0), d.blocked_bytes);
+    }
 }

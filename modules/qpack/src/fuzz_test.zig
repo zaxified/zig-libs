@@ -114,7 +114,7 @@ fn feedChunked(comptime S: type, src: *S, d: *Decoder, bytes: []const u8) Decode
 }
 
 /// `section` through a `sectionReader` in random pieces, at once finished.
-fn readInPieces(comptime S: type, src: *S, d: *Decoder, stream_id: u62, section: []const u8) Decoder.Error!Decoder.Result {
+fn readInPieces(comptime S: type, src: *S, d: *Decoder, stream_id: u62, section: []const u8) Decoder.ReadError!Decoder.Result {
     var r = try d.sectionReader(stream_id, section.len);
     defer r.deinit();
     var at: usize = 0;
@@ -489,14 +489,22 @@ const Model = struct {
     /// Reset stream `i`: its sections are lost, the decoder says so, and the
     /// stream id is never used again.
     fn cancel(m: *Model, i: usize) !void {
-        if (m.readers[i]) |*r| {
-            r.deinit();
-            m.readers[i] = null;
+        var open = m.readers[i];
+        m.readers[i] = null;
+        defer if (open) |*r| r.deinit();
+        if (open) |*r| {
+            // The stream goes while its reader is open.
+            try m.d.cancelStream(m.ids[i]);
+            driver.hit("model-cancel-open");
+            if (r.done())
+                try testing.expectError(error.StreamCancelled, r.finish())
+            else
+                try testing.expectError(error.StreamCancelled, r.feed("x"));
         }
         for (m.sections[i].items) |*s| s.deinit(m.gpa);
         m.sections[i].clearRetainingCapacity();
         m.expected[i].clearRetainingCapacity();
-        try m.d.cancelStream(m.ids[i]);
+        if (open == null) try m.d.cancelStream(m.ids[i]);
         m.ids[i] = m.next_id;
         m.next_id += 4;
         driver.hit("model-cancel");
@@ -541,6 +549,8 @@ fn modelHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         try testing.expectEqual(@as(usize, 0), m.expected[i].items.len);
     }
     try testing.expectEqual(@as(usize, 0), m.d.blockedCount());
+    try testing.expectEqual(@as(usize, 0), m.d.blocked_bytes);
+    try testing.expectEqual(@as(usize, 0), m.d.readers.items.len);
     try testing.expectEqual(@as(usize, 0), m.e.sections.items.len);
     try testing.expectEqual(m.e.table.insertCount(), m.d.insertCount());
     try testing.expectEqual(m.e.table.insertCount(), m.e.known_received);

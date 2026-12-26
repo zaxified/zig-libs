@@ -350,8 +350,9 @@ pub const Encoder = struct {
 
     /// std's maps leave a tombstone where an entry was removed and never
     /// rehash on their own, so after long churn a missed lookup walks most of
-    /// the map. Rehash in place after an eighth of the capacity was removed:
-    /// O(1) amortised, and at least that many slots stay free.
+    /// the map. Rehash in place once more than an eighth of the capacity has
+    /// been removed: O(1) amortised, and with std's 80 % load some slots (at
+    /// least about one in thirteen) stay free.
     fn tidy(map: anytype, removed: *usize) void {
         removed.* += 1;
         if (removed.* <= map.capacity() / 8) return;
@@ -658,7 +659,8 @@ pub const Encoder = struct {
             // references do not pin it (2.1.1.1).
             const entry = t.get(abs).?;
             const older: usize = @intCast(entry.end - entry.size() - t.dropped_bytes);
-            if (older + (t.capacity - t.size) < t.capacity / 8 and t.capacity > 0) {
+            // A field kept out of the table is not copied either.
+            if (!keep_out and older + (t.capacity - t.size) < t.capacity / 8 and t.capacity > 0) {
                 // Do not let the copy evict what this section references.
                 if (try e.tryDuplicate(abs, ctx.limit(e), instructions, &ctx.credit)) |new| {
                     if (ctx.usable(e, new)) return new;

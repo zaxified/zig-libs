@@ -100,10 +100,12 @@ Design points a reader cannot take from the code at once:
   length. The result, errors and limits are those of `decodeSection`, with two
   differences in precedence where a section has two faults: the decoder stream
   room is looked at when the last octet is in (`decodeSection` looks first),
-  and a field error can be reported before the rest has arrived. The Required
-  Insert Count is read when the prefix arrives, so a section that would block
-  there stays held even if its entries come while it is read; it is decoded at
-  `finish`.
+  and a field error can be reported before the rest has arrived. A section
+  that blocks is held until its entries are there; the next `feed` then reads
+  what was held and counts it no more, and `finish` answers as `decodeSection`
+  would at that moment. A reader that waits counts against
+  `max_blocked_streams`; the decoder keeps one small record per open reader, by
+  which `cancelStream` cancels it (`StreamCancelled`, no acknowledgment).
 
 ## Security
 
