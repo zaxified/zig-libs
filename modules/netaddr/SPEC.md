@@ -8,7 +8,7 @@
 
 **Ahead:** feature — RFC 6724 destination ordering (§6) and source selection (§5), which neither Go net/netip nor netipx exposes, checked against glibc `getaddrinfo`'s order and the Linux kernel's source choice on every ordered pair (tests `rfc6724 oracle: destination order as glibc gives it …`, `rfc6724 oracle: IPv6 source as the kernel chooses it`; `tools/rfc6724_oracle.py`) (measured 2026-10-25) · correctness — netipx v0.0.0-20260823151212 `RemoveFreePrefix` answers ok with an invalid prefix in 227 of the oracle's cases; ours never does (test `netip oracle: IPSetBuilder ops, Prefixes, Ranges, probes, RemoveFreePrefix, Overlaps, Equal`; `tools/go_netip_oracle`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (805/848, 43 eq) · src eaa2921089db9215
+**Audit:** review 2026-11-12 · mutation 2026-12-26 (822/866, 44 eq) · src 991d13492504eb33
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, NETADDR_FUZZ, round-trip oracle) · ct n/a — IP address types (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: no data-reachable panic; `IpSetBuilder` alternation O(n log n), `Zone.slice`/`AddrIterator.next` total, `IpSet.rangeAt` checked)
 
@@ -118,6 +118,10 @@ Run: `scripts/modtest netaddr`; the oracles are re-taken by `zig build interop-n
 - **Delta mutation 2026-11-25** (`isStrictZone`, `parseIpZonedStrict`, `parseAddrPortStrict`): 10 mutants, 9 killed, 1
   equivalent (the zone slice starting at the `%`: only an empty zone differs, and `parseIpZoned` refuses that itself),
   0 open.
+- **Delta mutation 2026-12-26** (caller-supplied policy tables and RFC 10076 in address selection): 18
+  mutants, 17 killed after new tests, 1 equivalent (`selectSource` reading `rfc10076` instead of `rfc6724`:
+  source selection reads labels only and both tables give every row the same label). Mutants were built in
+  Debug.
 
 ## Performance
 
