@@ -454,11 +454,13 @@ pub const Engine = struct {
         ended catch return error.NetworkFailed;
     }
 
-    pub const Counts = struct { open: u64, opened: u64 };
+    pub const Counts = struct { open: u64, opened: u64, transport: quicio.Stats };
 
     pub fn counts(e: *const Engine) Counts {
-        var c: Counts = .{ .open = 0, .opened = 0 };
-        for (e.apps) |*a| {
+        var c: Counts = .{ .open = 0, .opened = 0, .transport = .{} };
+        for (e.apps, 0..) |*a, i| {
+            const w = e.group.stats(i);
+            inline for (@typeInfo(quicio.Stats).@"struct".field_names) |name| @field(c.transport, name) += @field(w, name);
             // In this order: a connection is closed after it was opened.
             const closed = a.closed.load(.acquire);
             const opened = a.opened.load(.acquire);

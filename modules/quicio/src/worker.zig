@@ -145,7 +145,26 @@ pub const Stats = struct {
     junk: u64 = 0,
     /// `App.open` failed.
     open_failed: u64 = 0,
+    /// Sums over all connections, the closed ones too: `quic.connection.Stats` of the same name. Answers
+    /// without a connection (Retry, reset, refusal) are not among them.
+    packets_sent: u64 = 0,
+    packets_received: u64 = 0,
+    packets_lost: u64 = 0,
+    octets_sent: u64 = 0,
+    octets_received: u64 = 0,
+    /// Of the endpoint, as `quic.endpoint.Stats` has them; here any thread may read them.
+    accepted: u64 = 0,
+    established: u64 = 0,
+    token_clients: u64 = 0,
+    refusals: u64 = 0,
+    retries: u64 = 0,
+    resets: u64 = 0,
+    bad_tokens: u64 = 0,
 };
+
+/// The members of `Stats` that are summed from connections, and those copied from the endpoint.
+const of_connections = [_][]const u8{ "packets_sent", "packets_received", "packets_lost", "octets_sent", "octets_received" };
+const of_endpoint = [_][]const u8{ "accepted", "established", "token_clients", "refusals", "retries", "resets", "bad_tokens" };
 
 /// What the workers of a group have in common.
 pub const Shared = struct {
@@ -245,6 +264,8 @@ pub fn Worker(comptime App: type) type {
             done: bool = false,
             /// The connection is finished, and the App has had the turn it gets after that.
             last: bool = false,
+            /// What of its counters is in `counts`, in the order of `of_connections`.
+            counted: [of_connections.len]u64 = @splat(0),
             conn: App.Conn,
         };
 
@@ -354,6 +375,7 @@ pub fn Worker(comptime App: type) type {
                     w.fail(err);
                     return .again;
                 };
+                w.publish();
                 if (next != .left) return next;
                 w.leave();
             }
@@ -398,6 +420,7 @@ pub fn Worker(comptime App: type) type {
             w.todo = null;
             runAll(w, w.tasks.close());
             w.clear();
+            w.publish();
             w.e.deinit();
             secureZero(u8, w.in);
             // `phase` is this thread's; that it is over, others may ask.
@@ -417,6 +440,7 @@ pub fn Worker(comptime App: type) type {
             while (w.e.next(w.now)) |h| {
                 const c = w.e.get(h) orelse continue;
                 if (c.transmit(w.now, w.out, 1)) |t| _ = w.send(&t, w.out[0..t.len]) catch {};
+                if (w.entries[h.index]) |entry| w.account(entry, c);
             }
         }
 
@@ -799,17 +823,19 @@ pub fn Worker(comptime App: type) type {
             if (entry.done) {
                 c.close(0, "");
                 while (c.event()) |_| {}
-                if (c.finished()) return w.release(entry);
+                if (c.finished()) return w.release(entry, c);
             }
             if (w.e.blocked) {
                 w.e.hold(h);
             } else if (c.transmit(w.now, w.out, udpio.segments_max)) |t| {
                 if (w.sendBatch(&t)) w.e.wake(h) else w.e.hold(h);
             } else if (again) w.e.wake(h);
+            w.account(entry, c);
             w.e.rearm(h, also);
         }
 
-        fn release(w: *Self, entry: *Entry) void {
+        fn release(w: *Self, entry: *Entry, c: *const quic.Connection) void {
+            w.account(entry, c);
             w.entries[entry.h.index] = null;
             w.live -= 1;
             w.e.release(entry.h);
@@ -873,6 +899,20 @@ pub fn Worker(comptime App: type) type {
         }
 
         // ── counts ──────────────────────────────────────────────────────────
+
+        /// What this connection's counters grew by since the last time.
+        fn account(w: *Self, entry: *Entry, c: *const quic.Connection) void {
+            inline for (of_connections, &entry.counted) |name, *seen| {
+                const now = @field(c.stats, name);
+                if (now != seen.*) w.count(name, now - seen.*);
+                seen.* = now;
+            }
+        }
+
+        /// The endpoint's counters to where other threads read them.
+        fn publish(w: *Self) void {
+            inline for (of_endpoint) |name| store(&@field(w.counts, name), @field(w.e.counters, name));
+        }
 
         fn count(w: *Self, comptime name: []const u8, n: u64) void {
             const p = &@field(w.counts, name);

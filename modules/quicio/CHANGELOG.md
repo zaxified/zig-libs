@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** `Stats` has `packets_sent`, `packets_received`, `packets_lost`, `octets_sent`, `octets_received`
+  (sums over all connections, closed ones too) and the endpoint's `accepted`, `established`, `token_clients`, `refusals`,
+  `retries`, `resets`, `bad_tokens`, readable from any thread.
 - **2026-12-26** — **BEHAVIOURAL:** the end of a group no longer waits for peers that have closed themselves, nor for connections whose
   handshake is not done: those are told once. One client that had begun and gone away could hold a stop for all of `close_ns`.
 - **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Group.turn` with loops of the caller's, and README and SPEC about it
