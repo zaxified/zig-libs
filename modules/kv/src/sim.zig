@@ -679,6 +679,11 @@ pub const SimStorage = struct {
             @memset(f.content.items[old_file_len..end], 0);
         }
         @memcpy(f.content.items[start..end], bytes);
+        // The start of a file and its shared mapping are the same bytes.
+        if (f.shared_mem) |m| if (start < m.len) {
+            const n = @min(bytes.len, m.len - start);
+            @memcpy(m[start..][0..n], bytes[0..n]);
+        };
         // Track the write as un-synced (for `.reorder_unsynced` and for the
         // undo above). Overlapping ranges are fine: `undoUnsynced` walks them
         // in reverse.

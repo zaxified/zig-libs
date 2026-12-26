@@ -35,6 +35,13 @@
 //! metas and at `unflushed` again. The version to read is still T: done.
 //! Otherwise let go and try with the one it is.
 //!
+//! A read may be parked between any two looks, over a `Storage` that suspends,
+//! while other fibers read and commit on the same `Db`. So a pin still being
+//! confirmed is on a list of its own (`Trying`): the word and the byte of this
+//! opener stand for that list and for the versions it holds, and so does what
+//! its own commit takes for the oldest reader. The calls that lock a byte
+//! without waiting are taken not to suspend.
+//!
 //! **Why that is enough.** Commit T+1 never writes a page of version T
 //! (`core.commit` parks what it frees after its last allocation), so the first
 //! commit that could is T+2, and it asks for the lowest pin after T+1 was
@@ -168,6 +175,14 @@ pub const Shared = struct {
     slot: ?usize = null,
     /// What the slot says (`Table`).
     slot_word: u64 = 0,
+    /// The pins of reads that have not had their second look yet.
+    trying: ?*Trying = null,
+
+    /// Lives in the frame of the read. Not in `held`: a version there was seen
+    /// durable, this one maybe not.
+    const Trying = struct { txn: u64, next: ?*Trying };
+    /// The versions an opener reads, each as often as it is read.
+    pub const Held = std.ArrayList(u64);
 
     /// Announce this opener. False: someone holds the store in a mode, or by a
     /// protocol, that cannot share it. End with `leave`, after a failure too.
@@ -327,21 +342,28 @@ pub const Shared = struct {
         return try self.store.firstLockedByte(self.lock, unflushed + txn, 1) != null;
     }
 
-    /// Pin the version a read sees and return it. `held` are the versions this
-    /// opener pins already, each once or more.
-    pub fn pinNewest(self: *Shared, pager: *Pager, held: []const u64) Error!?Meta {
-        if (try self.pinQuick(pager, held)) |m| return m;
+    /// Pin the version a read sees, add it to `held` and return it; `unpin`
+    /// ends that. `held` are all the versions this opener has pinned.
+    pub fn pinNewest(self: *Shared, gpa: std.mem.Allocator, pager: *Pager, held: *Held) (Error || error{OutOfMemory})!?Meta {
+        if (try self.pinQuick(gpa, pager, held)) |m| return m;
         // The first guess is the newest meta, durable or not: the look after
         // the pin decides, and nearly always confirms it.
         var guess = (try metas(pager))[0] orelse return null;
         while (true) {
-            // Pinned here before means seen durable before.
-            if (std.mem.indexOfScalar(u64, held, guess.txn_id) != null) return guess;
-            try self.pin(guess.txn_id, held);
-            errdefer self.unpin(guess.txn_id, held);
+            if (contains(held, guess.txn_id)) {
+                // Pinned here before means seen durable before.
+                try held.append(gpa, guess.txn_id);
+                return guess;
+            }
+            var t: Trying = undefined;
+            try self.take(&t, guess.txn_id);
+            errdefer self.drop(&t, held);
             const m = try self.visible(pager) orelse return error.Corrupt;
-            if (m.txn_id == guess.txn_id) return m;
-            self.unpin(guess.txn_id, held);
+            if (m.txn_id == guess.txn_id) {
+                try self.keep(&t, gpa, held);
+                return m;
+            }
+            self.drop(&t, held);
             guess = m;
         }
     }
@@ -353,7 +375,7 @@ pub const Shared = struct {
     /// holds the same bytes again once it was written over (a version's number
     /// is in them), so slots equal in both looks did not change in between, and
     /// the start of the second look is the one instant, after the pin.
-    fn pinQuick(self: *Shared, pager: *Pager, held: []const u64) Error!?Meta {
+    fn pinQuick(self: *Shared, gpa: std.mem.Allocator, pager: *Pager, held: *Held) (Error || error{OutOfMemory})!?Meta {
         var first: Slots = undefined;
         try first.read(pager);
         if (!first.eql(&self.seen)) {
@@ -361,36 +383,95 @@ pub const Shared = struct {
             self.seen = first;
         }
         const guess = self.seen_metas[0] orelse return null;
-        // Pinned here before means seen durable before.
-        if (std.mem.indexOfScalar(u64, held, guess.txn_id) != null) return guess;
-        try self.pin(guess.txn_id, held);
-        errdefer self.unpin(guess.txn_id, held);
+        if (contains(held, guess.txn_id)) {
+            // Pinned here before means seen durable before.
+            try held.append(gpa, guess.txn_id);
+            return guess;
+        }
+        var t: Trying = undefined;
+        try self.take(&t, guess.txn_id);
+        errdefer self.drop(&t, held);
         var second: Slots = undefined;
         try second.read(pager);
         if (second.eql(&first) and (guess.txn_id == 0 or
-            (self.publishing != guess.txn_id and !try self.unflushedElsewhere(guess.txn_id)))) return guess;
-        self.unpin(guess.txn_id, held);
+            (self.publishing != guess.txn_id and !try self.unflushedElsewhere(guess.txn_id))))
+        {
+            try self.keep(&t, gpa, held);
+            return guess;
+        }
+        self.drop(&t, held);
         return null;
     }
 
-    /// Pin `txn` beside `held` without a second look: for a version that
-    /// cannot go, because the caller holds the writer lock on it.
-    pub fn pin(self: *Shared, txn: u64, held: []const u64) Storage.Error!void {
-        if (self.slot != null) return self.setSlot(@min(txn, oldestOf(held) orelse txn) + 1);
-        if (std.mem.indexOfScalar(u64, held, txn) != null) return;
-        // Nobody takes a pin exclusively, so it is never refused.
-        if (!try self.store.lockByte(self.lock, pins + txn, .shared, .no_wait)) return error.Unexpected;
+    /// Pin `txn` and add it to `held` without a second look: for a version
+    /// that cannot go, because the caller holds the writer lock on it.
+    pub fn pin(self: *Shared, gpa: std.mem.Allocator, txn: u64, held: *Held) (Storage.Error || error{OutOfMemory})!void {
+        var t: Trying = undefined;
+        try self.take(&t, txn);
+        errdefer self.drop(&t, held);
+        try self.keep(&t, gpa, held);
     }
 
-    /// `txn` is no longer read here; `held` are the versions that still are.
-    pub fn unpin(self: *Shared, txn: u64, held: []const u64) void {
-        if (self.slot != null) return self.setSlot(if (oldestOf(held)) |t| t + 1 else 0);
-        if (std.mem.indexOfScalar(u64, held, txn) != null) return;
+    /// One read of `txn`, which is in `held`, is over.
+    pub fn unpin(self: *Shared, txn: u64, held: *Held) void {
+        _ = held.swapRemove(std.mem.indexOfScalar(u64, held.items, txn) orelse return);
+        self.letGo(txn, held);
+    }
+
+    /// The oldest version of a read still at its second look: a commit of this
+    /// opener has to keep it as it keeps those in `held`.
+    pub fn oldestTrying(self: *const Shared) ?u64 {
+        var low: ?u64 = null;
+        var next = self.trying;
+        while (next) |t| : (next = t.next) low = @min(low orelse t.txn, t.txn);
+        return low;
+    }
+
+    fn contains(held: *const Held, txn: u64) bool {
+        return std.mem.indexOfScalar(u64, held.items, txn) != null;
+    }
+
+    fn take(self: *Shared, t: *Trying, txn: u64) Storage.Error!void {
+        if (self.slot != null) {
+            // Older ones only stay in place: `slot_word` is the oldest, plus one.
+            if (self.slot_word == 0 or txn + 1 < self.slot_word) self.setSlot(txn + 1);
+        } else {
+            // Nobody takes a pin exclusively, so it is never refused; and one
+            // this file has already, it just has.
+            if (!try self.store.lockByte(self.lock, pins + txn, .shared, .no_wait)) return error.Unexpected;
+        }
+        t.* = .{ .txn = txn, .next = self.trying };
+        self.trying = t;
+    }
+
+    fn unlink(self: *Shared, t: *Trying) void {
+        var at = &self.trying;
+        while (at.*.? != t) at = &at.*.?.next;
+        at.* = t.next;
+    }
+
+    /// The read has its version: from `trying` to `held`, pinned throughout.
+    fn keep(self: *Shared, t: *Trying, gpa: std.mem.Allocator, held: *Held) error{OutOfMemory}!void {
+        try held.append(gpa, t.txn);
+        self.unlink(t);
+    }
+
+    fn drop(self: *Shared, t: *Trying, held: *const Held) void {
+        self.unlink(t);
+        self.letGo(t.txn, held);
+    }
+
+    /// `txn` went from one of the lists: the word, or the byte, follows.
+    fn letGo(self: *Shared, txn: u64, held: *const Held) void {
+        var low = self.oldestTrying();
+        if (self.slot != null) {
+            for (held.items) |h| low = @min(low orelse h, h);
+            return self.setSlot(if (low) |x| x + 1 else 0);
+        }
+        var next = self.trying;
+        while (next) |t| : (next = t.next) if (t.txn == txn) return;
+        if (contains(held, txn)) return;
         self.store.unlockByte(self.lock, pins + txn) catch {};
-    }
-
-    fn oldestOf(held: []const u64) ?u64 {
-        return if (held.len == 0) null else std.mem.min(u64, held);
     }
 
     fn setSlot(self: *Shared, w: u64) void {

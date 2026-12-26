@@ -357,8 +357,10 @@ pub const Db = struct {
     fn openShared(gpa: Allocator, pager: *Pager, sh: *Shared, options: Options) OpenError!format.Meta {
         // The usual case: a store somebody finished creating. Checked like
         // any other `open` does, on a version pinned meanwhile.
-        while (try sh.pinNewest(pager, &.{})) |m| {
-            defer sh.unpin(m.txn_id, &.{});
+        var held: Shared.Held = .empty;
+        defer held.deinit(gpa);
+        while (try sh.pinNewest(gpa, pager, &held)) |m| {
+            defer sh.unpin(m.txn_id, &held);
             const file_pages = try pager.fileSizePages();
             if (!core.highWaterOk(m.high_water, file_pages)) {
                 // Too short for this version: damage, unless commits since
@@ -659,21 +661,19 @@ pub const Db = struct {
 
     /// The newest committed version, pinned until `releaseSnapshot`.
     fn pinNewest(self: *Db) GetError!Version {
-        // Room first: a pin taken must not fail to be recorded.
-        try self.open_snapshots.ensureUnusedCapacity(self.gpa, 1);
         if (self.shared) |*sh| {
-            const m = try sh.pinNewest(&self.pager, self.open_snapshots.items) orelse return error.Corrupt;
+            const m = try sh.pinNewest(self.gpa, &self.pager, &self.open_snapshots) orelse return error.Corrupt;
             // What bounds a page id read from a node. Not under an open write
             // transaction: the pager's is then that commit's own, and no other
-            // process can have moved the store on.
-            if (!self.in_txn) {
+            // process can have moved the store on. Nor back from a newer one,
+            // which another read had while this one was parked.
+            if (!self.in_txn and m.txn_id >= self.meta_rec.txn_id) {
                 self.pager.high_water = m.high_water;
                 self.meta_rec = m;
             }
-            self.open_snapshots.appendAssumeCapacity(m.txn_id);
             return .{ .root = m.root, .txn_id = m.txn_id };
         }
-        self.open_snapshots.appendAssumeCapacity(self.meta_rec.txn_id);
+        try self.open_snapshots.append(self.gpa, self.meta_rec.txn_id);
         return .{ .root = self.meta_rec.root, .txn_id = self.meta_rec.txn_id };
     }
 
@@ -690,17 +690,20 @@ pub const Db = struct {
     fn oldestReader(self: *const Db) u64 {
         var m: u64 = self.meta_rec.txn_id +| 1; // a forged `txn_id` of maxInt must not wrap
         for (self.open_snapshots.items) |t| m = @min(m, t);
+        if (self.shared) |*sh| if (sh.oldestTrying()) |t| {
+            m = @min(m, t);
+        };
         return m;
     }
 
     fn releaseSnapshot(self: *Db, txn_id: u64) void {
+        if (self.shared) |*sh| return sh.unpin(txn_id, &self.open_snapshots);
         for (self.open_snapshots.items, 0..) |t, i| {
             if (t == txn_id) {
                 _ = self.open_snapshots.swapRemove(i);
-                break;
+                return;
             }
-        } else return;
-        if (self.shared) |*sh| sh.unpin(txn_id, self.open_snapshots.items);
+        }
     }
 };
 
@@ -874,9 +877,7 @@ pub const Txn = struct {
             // The base cannot go while this transaction is open; the pin is
             // for a borrow that outlives it.
             const db = self.db;
-            try db.open_snapshots.ensureUnusedCapacity(db.gpa, 1);
-            try sh.pin(self.base.txn_id, db.open_snapshots.items);
-            db.open_snapshots.appendAssumeCapacity(self.base.txn_id);
+            try sh.pin(db.gpa, self.base.txn_id, &db.open_snapshots);
             return db.lendPinned(.{ .root = self.base.root, .txn_id = self.base.txn_id }, key);
         }
         return lookupRef(&self.db.pager, self.base.root, key);

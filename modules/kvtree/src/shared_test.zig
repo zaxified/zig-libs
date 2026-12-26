@@ -89,6 +89,11 @@ const Hooked = struct {
     /// A meta reaches the file in two steps, with an operation's gap between.
     split_meta: bool = false,
     lock_calls: usize = 0,
+    /// The hook runs before a call that locks, too.
+    locks_park: bool = true,
+    /// The hook runs after a `pread`, not before: the bytes are there, and the
+    /// fiber that asked for them has not been resumed yet.
+    after_pread: bool = false,
     /// The user may read the sidecar and not write it.
     sidecar_read_only: bool = false,
     /// Every write fails for want of space.
@@ -109,6 +114,10 @@ const Hooked = struct {
         self.before();
         return self;
     }
+    fn ofLock(ctx: *anyopaque) *Hooked {
+        const self: *Hooked = @ptrCast(@alignCast(ctx));
+        return if (self.locks_park) of(ctx) else self;
+    }
     fn vOpen(c: *anyopaque, p: []const u8, mode: Storage.OpenMode) Storage.Error!Storage.Handle {
         const self = of(c);
         if (self.sidecar_read_only and mode != .read_only and std.mem.endsWith(u8, p, ".lock")) return error.AccessDenied;
@@ -118,7 +127,11 @@ const Hooked = struct {
         return of(c).inner.size(h);
     }
     fn vPread(c: *anyopaque, h: Storage.Handle, buf: []u8, off: u64) Storage.Error!usize {
-        return of(c).inner.pread(h, buf, off);
+        const self: *Hooked = @ptrCast(@alignCast(c));
+        if (!self.after_pread) self.before();
+        const n = try self.inner.pread(h, buf, off);
+        if (self.after_pread) self.before();
+        return n;
     }
     fn vWriteAll(c: *anyopaque, h: Storage.Handle, bytes: []const u8, off: u64) Storage.Error!void {
         const self = of(c);
@@ -158,17 +171,17 @@ const Hooked = struct {
         return of(c).inner.tryLockShared(h);
     }
     fn vLockByte(c: *anyopaque, h: Storage.Handle, at: u64, kind: Storage.LockKind, wait: Storage.LockWait) Storage.Error!bool {
-        const self = of(c);
+        const self = ofLock(c);
         self.lock_calls += 1;
         return self.inner.lockByte(h, at, kind, wait);
     }
     fn vUnlockByte(c: *anyopaque, h: Storage.Handle, at: u64) Storage.Error!void {
-        const self = of(c);
+        const self = ofLock(c);
         self.lock_calls += 1;
         return self.inner.unlockByte(h, at);
     }
     fn vFirstLocked(c: *anyopaque, h: Storage.Handle, at: u64, len: u64) Storage.Error!?u64 {
-        const self = of(c);
+        const self = ofLock(c);
         self.lock_calls += 1;
         return self.inner.firstLockedByte(h, at, len);
     }
@@ -785,6 +798,118 @@ test "shared: a dead process's pin counts for nothing, and its slot is taken aga
     defer next.close();
     try testing.expectEqual(i, next.shared.?.slot.?);
     try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+}
+
+test "shared: an opener that joins leaves the table of the others as it is" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw); // slot 0
+    try commitStamp(&w, 1);
+    var r = try Db.open(testing.allocator, sim.storage(), name, ro); // slot 1
+    defer r.close();
+    var snap = try r.snapshot();
+    defer snap.release();
+    var third = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer third.close();
+    try testing.expectEqual(1, try third.shared.?.oldestPin(1000));
+    // The lowest slot is free again and taken again: those above still count.
+    w.close();
+    var again = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer again.close();
+    try testing.expectEqual(0, again.shared.?.slot.?);
+    try testing.expectEqual(1, try again.shared.?.oldestPin(1000));
+    try testing.expectEqual(1, try third.shared.?.oldestPin(1000));
+}
+
+/// What another fiber does on the same `Db` while a read of it is parked in
+/// one operation of its storage.
+const Meanwhile = struct {
+    r: *Db,
+    /// Another process.
+    w: *Db,
+    what: enum { get, keep, release_older, commit_here, commit_there },
+    at: usize,
+    op: usize = 0,
+    fired: bool = false,
+    stamp: u64,
+    older: ?root.Snapshot = null,
+    kept: ?root.Snapshot = null,
+
+    fn hook(ctx: *anyopaque) anyerror!void {
+        const s: *Meanwhile = @ptrCast(@alignCast(ctx));
+        defer s.op += 1;
+        if (s.op != s.at) return;
+        s.fired = true;
+        switch (s.what) {
+            .get => {},
+            .keep => s.kept = try s.r.snapshot(),
+            .release_older => {
+                s.older.?.release();
+                s.older = null;
+            },
+            // The second commit from here is the first that could take a page.
+            .commit_here => for (0..3) |_| try s.commit(s.r),
+            .commit_there => {
+                try s.commit(s.w);
+                const c = try s.r.snapshot();
+                s.kept = c;
+                try s.commit(s.w);
+            },
+        }
+        const v = (try s.r.get(testing.allocator, "k0001")).?;
+        defer testing.allocator.free(v);
+        if (try stampOf(v) != s.stamp) return error.NotTheNewest;
+    }
+    fn commit(s: *Meanwhile, db: *Db) !void {
+        s.stamp += 1;
+        try commitStamp(db, s.stamp);
+    }
+};
+
+test "shared: a read parked in any operation keeps its pin, whatever its own Db does meanwhile" {
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for ([_]@FieldType(Meanwhile, "what"){ .get, .keep, .release_older, .commit_here, .commit_there }) |what| {
+            for ([_]bool{ false, true }) |after| {
+                var fired: usize = 0;
+                for (0..40) |at| {
+                    var sim = newSim();
+                    defer sim.deinit();
+                    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+                    defer w.close();
+                    try commitStamp(&w, 1);
+                    var wrap: Hooked = .{ .inner = sim.storage(), .locks_park = false, .after_pread = after };
+                    var r = try Db.open(testing.allocator, wrap.storage(), name, rw);
+                    defer r.close();
+                    var m: Meanwhile = .{ .r = &r, .w = &w, .what = what, .at = at, .stamp = 2 };
+                    if (what == .release_older) m.older = try r.snapshot();
+                    defer if (m.older) |*o| o.release();
+                    try commitStamp(&w, 2);
+                    wrap.ctx = &m;
+                    wrap.hook = Meanwhile.hook;
+                    var s = try r.snapshot();
+                    defer s.release();
+                    wrap.hook = null;
+                    defer if (m.kept) |*k| k.release();
+                    if (wrap.failed) |e| return e;
+                    if (!m.fired) break;
+                    fired += 1;
+                    try testing.expectEqual(null, r.shared.?.trying);
+                    // The newest version this Db knows of is not taken back.
+                    if (m.kept) |k| try testing.expect(r.meta_rec.txn_id >= k.txn_id);
+                    // The other process sees the oldest of what is read here.
+                    const oldest = if (m.kept) |k| @min(k.txn_id, s.txn_id) else s.txn_id;
+                    try testing.expectEqual(oldest, try w.shared.?.oldestPin(1000));
+                    const stamp = try scanStamp(try s.cursor());
+                    for (1..8) |k| try commitStamp(if (k % 2 == 0) &w else &r, m.stamp + k);
+                    try testing.expectEqual(stamp, try scanStamp(try s.cursor()));
+                    try testing.expectEqual(m.stamp + 7, try scanStamp(try r.cursor()));
+                }
+                try testing.expect(fired >= 4); // both looks at both metas
+            }
+        }
+    }
 }
 
 test "shared: a mark left by a writer that died in its commit hides nothing" {

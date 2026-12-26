@@ -278,7 +278,9 @@ says why a second look at the metas, both of one instant, is all a reader needs.
   (`kv.Storage.mapShared`): one word for each of up to 255 openers, the oldest
   version it reads. A word counts only while its opener holds the lock of its
   slot, taken once at `open`, so there is nothing like LMDB's stale readers.
-- **A read makes no system call** on `FsStorage.initMmap`: store the pin, fence,
+- **A read makes no system call** on `FsStorage.initMmap`, but for a value in
+  overflow pages (`pread`), the first read after the file grew (it is mapped
+  anew) and one that meets a commit not yet durable (a lock query): store the pin, fence,
   look at both metas again. The writer fences between its last look at the metas
   and its look at the pins (argument in the header of `src/shared.zig`; the
   order rests on the fence, which no test on x86-64 can take away and see).
@@ -297,6 +299,10 @@ says why a second look at the metas, both of one instant, is all a reader needs.
   first. This also held for an `.exclusive` store reopened after a kill, and was
   missing there until 2026-12-26.
 - **A failed commit** poisons the `Db` that made it; the others go on.
+- **Reads of one `Db` beside each other**, over a `Storage` that suspends: a pin
+  is on a list from before the second look until the version is recorded, and the
+  opener's word, its byte locks and its own commit go by that list too. Until the
+  review of 2026-12-26 another read ending meanwhile took such a pin away.
 
 Proof (`src/shared_test.zig`): a reader run before every storage operation of a
 writer; bursts of 1 to 5 commits by two other writers between every two steps of
