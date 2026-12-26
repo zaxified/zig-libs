@@ -28,6 +28,11 @@
 //!   (`forsNeedles`).
 //! Windows with fewer than 8 distinct bytes are skipped.
 //!
+//! The vector hash engines hold their inputs interleaved, 4 or 8 bytes per
+//! lane, where no 16-byte window of a secret exists: for those frames the
+//! needles say nothing and the residue rule below, which looks at no
+//! content, is the check.
+//!
 //! ⛔ A zero is only readable next to the two controls in the same binary: a
 //! NEGATIVE control (a call that never sees a secret, must find 0) and a
 //! POSITIVE control (a call that parks a secret in a local, must find it).

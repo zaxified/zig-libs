@@ -336,6 +336,11 @@ pub const Storage = struct {
     /// again while another task spins on it. Null: the io-less spinlock.
     io: ?std.Io = null,
 
+    /// How a byte is locked (`lockByte`): `shared` with any number of other
+    /// shared holders, `exclusive` with none.
+    pub const LockKind = enum { shared, exclusive };
+    pub const LockWait = enum { no_wait, wait };
+
     /// Backend-scoped open-file token (an index, not an OS fd).
     pub const Handle = u32;
 
@@ -473,19 +478,30 @@ pub const Storage = struct {
         /// filesystem without `flock` gives. Defaulted for the same reason as
         /// `preadRef`; a decorator forwards it to its inner backend.
         tryLockShared: ?*const fn (ctx: *anyopaque, h: Handle) Error!bool = null,
+        /// Optional one-byte locks (`Storage.lockByte`, `unlockByte`,
+        /// `firstLockedByte`): all three or none. `null` (the default) is
+        /// `error.LockUnsupported`. A decorator that keeps its own copy of the
+        /// file's bytes must NOT forward them: a caller takes these to let
+        /// another process change the file under it.
+        lockByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64, kind: LockKind, wait: LockWait) Error!bool = null,
+        unlockByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64) Error!void = null,
+        firstLockedByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64, len: u64) Error!?u64 = null,
         /// Optional directory listing (`Storage.list`). `null` (the default)
         /// means this backend cannot list; a decorator whose inner backend
         /// cannot returns `null` from its own slot. Defaulted for the same
         /// reason as `preadRef`.
         list: ?*const fn (ctx: *anyopaque, gpa: Allocator, prefix: []const u8) Error!?Listing = null,
 
-        /// Self-check for a backend author: true iff `preadRef` and
+        /// Self-check for a backend author: true iff the three byte-lock
+        /// slots are set together, and `preadRef` and
         /// `releaseRef` are either both set or both null. `Storage.releaseRef`
         /// panics at the first borrow release if this is false — call this
         /// (e.g. in a test that builds your vtable) to catch the mistake at
         /// the vtable's own construction instead of at first use.
         pub fn consistent(vt: VTable) bool {
-            return (vt.preadRef == null) == (vt.releaseRef == null);
+            return (vt.preadRef == null) == (vt.releaseRef == null) and
+                (vt.lockByte == null) == (vt.unlockByte == null) and
+                (vt.lockByte == null) == (vt.firstLockedByte == null);
         }
     };
 
@@ -695,6 +711,39 @@ pub const Storage = struct {
         const f = s.vtable.tryLockShared orelse return error.LockUnsupported;
         return f(s.ctx, h);
     }
+
+    /// Lock the byte at offset `at` of `h`'s file (`F_OFD_SETLK`). The byte
+    /// need not exist: a lock past the end stores nothing. The lock belongs to
+    /// `h` like the whole-file ones: two handles on one file contend, `close`
+    /// and the holder's death release it, and the whole-file locks do not see
+    /// it (Linux). Taking a byte `h` already holds converts it and is not
+    /// counted: one `unlockByte` frees it. A shared lock needs a handle open
+    /// for reading, an exclusive one a handle open for writing.
+    ///
+    /// `false`: another handle holds it in a kind that excludes this one.
+    /// `.wait` blocks the calling THREAD until it is free, however long that
+    /// takes, and nothing cancels it; a backend that cannot wait (the
+    /// simulator) answers `false` then too. Offsets reach `maxInt(i64) - 1`.
+    ///
+    /// Advisory, local filesystems only, `error.LockUnsupported` from a
+    /// backend without it: `FsStorage` has it on Linux.
+    pub fn lockByte(s: Storage, h: Handle, at: u64, kind: LockKind, wait: LockWait) Error!bool {
+        const f = s.vtable.lockByte orelse return error.LockUnsupported;
+        return f(s.ctx, h, at, kind, wait);
+    }
+
+    /// Release `h`'s lock on the byte at `at`; nothing if it holds none.
+    pub fn unlockByte(s: Storage, h: Handle, at: u64) Error!void {
+        const f = s.vtable.unlockByte orelse return error.LockUnsupported;
+        return f(s.ctx, h, at);
+    }
+
+    /// The lowest byte in `at..at + len` that a handle OTHER than `h` holds
+    /// locked, in either kind; null when there is none.
+    pub fn firstLockedByte(s: Storage, h: Handle, at: u64, len: u64) Error!?u64 {
+        const f = s.vtable.firstLockedByte orelse return error.LockUnsupported;
+        return f(s.ctx, h, at, len);
+    }
 };
 
 /// Bytewise `a < b`, exactly `std.mem.order(u8, a, b) == .lt`, eight bytes per
@@ -848,6 +897,9 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
             .allocate = if (is_linux) vAllocate else null,
             .syncData = if (is_linux) vSyncData else null,
             .list = vList,
+            .lockByte = if (is_linux) vLockByte else null,
+            .unlockByte = if (is_linux) vUnlockByte else null,
+            .firstLockedByte = if (is_linux) vFirstLockedByte else null,
         };
 
         const vtable_mmap: Storage.VTable = if (!is_linux) vtable else blk: {
@@ -1162,6 +1214,65 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
             const before = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(before);
             return (try self.fileOf(h)).tryLock(self.io, .shared) catch |e| mapErr(e);
+        }
+
+        /// One `F_OFD_*` call on `len` bytes at `at`, straight to the syscall:
+        /// `std.Io.File` has only whole-file locks. `lk` comes back as the
+        /// kernel left it. False: refused, another file holds it.
+        fn fcntlLock(file: std.Io.File, cmd: i32, lk: *linux.Flock) Storage.Error!bool {
+            while (true) {
+                switch (linux.errno(linux.fcntl(file.handle, cmd, @intFromPtr(lk)))) {
+                    .SUCCESS => return true,
+                    .INTR => continue,
+                    .AGAIN, .ACCES => return false,
+                    // BADF: opened without the access the kind needs, or a
+                    // file of a simulated `Io`, which has no descriptor.
+                    .BADF => return error.AccessDenied,
+                    .INVAL, .NOLCK, .NOSYS, .OPNOTSUPP => return error.LockUnsupported,
+                    .IO => return error.InputOutput,
+                    .NOMEM => return error.OutOfMemory,
+                    else => return error.Unexpected,
+                }
+            }
+        }
+
+        fn flockOf(kind: i16, at: u64, len: u64) Storage.Error!linux.Flock {
+            const start = std.math.cast(i64, at) orelse return error.Unexpected;
+            const n = std.math.cast(i64, len) orelse return error.Unexpected;
+            _ = std.math.add(i64, start, n) catch return error.Unexpected;
+            // An OFD call wants `pid` zero.
+            return .{ .type = kind, .whence = linux.SEEK.SET, .start = start, .len = n, .pid = 0, ._unused = if (@FieldType(linux.Flock, "_unused") == void) {} else 0 };
+        }
+
+        fn vLockByte(ctx: *anyopaque, h: Storage.Handle, at: u64, kind: Storage.LockKind, wait: Storage.LockWait) Storage.Error!bool {
+            const file = try cast(ctx).fileOf(h);
+            var lk = try flockOf(if (kind == .shared) linux.F.RDLCK else linux.F.WRLCK, at, 1);
+            return fcntlLock(file, if (wait == .wait) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, &lk);
+        }
+
+        fn vUnlockByte(ctx: *anyopaque, h: Storage.Handle, at: u64) Storage.Error!void {
+            const file = try cast(ctx).fileOf(h);
+            var lk = try flockOf(linux.F.UNLCK, at, 1);
+            _ = try fcntlLock(file, linux.F.OFD_SETLK, &lk);
+        }
+
+        fn vFirstLockedByte(ctx: *anyopaque, h: Storage.Handle, at: u64, len: u64) Storage.Error!?u64 {
+            const file = try cast(ctx).fileOf(h);
+            var found: ?u64 = null;
+            var n = len;
+            // The kernel names SOME conflicting lock, not the lowest: ask
+            // again below each answer until nothing is there.
+            while (n > 0) {
+                var lk = try flockOf(linux.F.WRLCK, at, n);
+                if (!try fcntlLock(file, linux.F.OFD_GETLK, &lk)) return error.Unexpected;
+                if (lk.type == linux.F.UNLCK) break;
+                // It may begin before the range, and be several bytes merged.
+                const first = @max(at, std.math.cast(u64, lk.start) orelse 0);
+                if (first - at >= n) return error.Unexpected;
+                found = first;
+                n = first - at;
+            }
+            return found;
         }
     };
 }
@@ -6175,6 +6286,103 @@ test "FsStorage: the default handle table is exactly 64, not merely at least 8" 
     // The 65th handle is refused: the table is 64 wide, not 65 or unbounded.
     try testing.expectError(error.HandleTableFull, st.open("h64.bin", .open_or_create));
     for (handles) |h| st.close(h);
+}
+
+/// The byte-lock contract, on any backend: `a` and `b` are two handles of one
+/// file, `ro` a read-only one.
+fn checkByteLocks(st: Storage, a: Storage.Handle, b: Storage.Handle, ro: Storage.Handle) !void {
+    const far: u64 = 1 << 62; // past any file's end
+    // Exclusive excludes both kinds, per byte, and the holder may convert.
+    try testing.expect(try st.lockByte(a, far, .exclusive, .no_wait));
+    try testing.expect(!try st.lockByte(b, far, .exclusive, .no_wait));
+    try testing.expect(!try st.lockByte(ro, far, .shared, .no_wait));
+    try testing.expect(try st.lockByte(b, far + 1, .exclusive, .no_wait));
+    try testing.expect(try st.lockByte(a, far, .shared, .no_wait));
+    try testing.expect(try st.lockByte(ro, far, .shared, .no_wait));
+    try testing.expect(!try st.lockByte(a, far, .exclusive, .no_wait)); // `ro` shares it
+    // Asked of others only: `a` holds `far`, but so does `ro`.
+    try testing.expectEqual(far, (try st.firstLockedByte(a, far - 10, 20)).?);
+    try st.unlockByte(ro, far);
+    try testing.expectEqual(far + 1, (try st.firstLockedByte(a, far - 10, 20)).?);
+    try testing.expectEqual(null, try st.firstLockedByte(a, far - 10, 11));
+    try testing.expectEqual(far, (try st.firstLockedByte(b, far - 10, 20)).?);
+    // Taken twice, freed once.
+    try testing.expect(try st.lockByte(a, far, .shared, .no_wait));
+    try st.unlockByte(a, far);
+    try st.unlockByte(a, far); // holds nothing: no error
+    try testing.expect(try st.lockByte(ro, far, .shared, .no_wait));
+    try testing.expectEqual(far, (try st.firstLockedByte(a, far, 1)).?);
+    try st.unlockByte(ro, far);
+    // The lowest of many, whatever order they were taken in; neighbours that
+    // the kernel merges into one lock are still counted from the range.
+    for ([_]u64{ 70, 12, 13, 14, 90, 40 }) |d| try testing.expect(try st.lockByte(b, far + d, .shared, .no_wait));
+    try testing.expectEqual(far + 12, (try st.firstLockedByte(a, far + 2, 200)).?);
+    try testing.expectEqual(far + 13, (try st.firstLockedByte(a, far + 13, 200)).?);
+    try testing.expectEqual(far + 40, (try st.firstLockedByte(a, far + 15, 200)).?);
+    try testing.expectEqual(null, try st.firstLockedByte(a, far + 15, 25));
+    try testing.expectEqual(null, try st.firstLockedByte(a, far + 15, 0));
+    try st.unlockByte(b, far + 13); // out of the middle of a merged run
+    try testing.expectEqual(far + 14, (try st.firstLockedByte(a, far + 13, 200)).?);
+    // Apart from the whole-file lock, both ways.
+    try testing.expect(try st.tryLockExclusive(a));
+    try testing.expect(try st.lockByte(b, far + 300, .exclusive, .no_wait));
+    // Closing lets go of everything.
+    st.close(b);
+    try testing.expectEqual(null, try st.firstLockedByte(a, far, 1000));
+}
+
+test "byte locks: one contract for FsStorage and SimStorage" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const ss = sim.storage();
+    const sa = try ss.open("l", .open_or_create);
+    try checkByteLocks(ss, sa, try ss.open("l", .open_or_create), try ss.open("l", .read_only));
+    // A crash is the death of every holder.
+    try testing.expect(try ss.lockByte(sa, 5, .exclusive, .no_wait));
+    sim.ops_until_crash = 0;
+    try testing.expectError(error.Crashed, ss.sync(sa));
+    sim.reboot();
+    const again = try ss.open("l", .open_or_create);
+    try testing.expectEqual(null, try ss.firstLockedByte(again, 0, 100));
+
+    if (builtin.os.tag != .linux) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs = FsStorage.init(testing.io, tmp.dir);
+    const st = fs.storage();
+    const a = try st.open("l", .open_or_create);
+    defer st.close(a);
+    const ro = try st.open("l", .read_only);
+    defer st.close(ro);
+    try checkByteLocks(st, a, try st.open("l", .open_or_create), ro);
+    try testing.expectError(error.AccessDenied, st.lockByte(ro, 7, .exclusive, .no_wait));
+    try testing.expectEqual(@as(u64, 0), try st.size(a)); // stored nothing
+}
+
+test "byte locks: .wait returns once the holder lets go" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs = FsStorage.init(testing.io, tmp.dir);
+    const st = fs.storage();
+    const a = try st.open("l", .open_or_create);
+    defer st.close(a);
+    const b = try st.open("l", .open_or_create);
+    defer st.close(b);
+    try testing.expect(try st.lockByte(a, 9, .exclusive, .no_wait));
+    var got: std.atomic.Value(u32) = .init(0);
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(s: Storage, h: Storage.Handle, out: *std.atomic.Value(u32)) void {
+            const ok = s.lockByte(h, 9, .exclusive, .wait) catch false;
+            out.store(if (ok) 1 else 2, .release);
+        }
+    }.run, .{ st, b, &got });
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    const early = got.load(.acquire);
+    try st.unlockByte(a, 9);
+    t.join();
+    try testing.expectEqual(@as(u32, 0), early);
+    try testing.expectEqual(@as(u32, 1), got.load(.acquire));
 }
 
 test "Storage.VTable.consistent: catches a backend that sets preadRef without releaseRef" {

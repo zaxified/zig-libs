@@ -3409,3 +3409,39 @@ test "PolicyTable: a known-local ULA row beats GUA, whatever its place in the ro
     try testing.expectEqual(@as(?usize, 1), selectSourceTable(t, &candidates, mkIp("fd12:3456:789a::1")));
     try testing.expectEqual(Policy{ .precedence = 0, .label = 0 }, (PolicyTable{ .rows = &.{} }).policyOf(mkIp("::1")));
 }
+
+test "PolicyTable.policyOf: a row above 128 bits matches nothing, and the first of two equal rows wins" {
+    const host: PolicyTable.Row = .{ .prefix = mkIp("2001:db8::1").as16(), .bits = 200, .policy = .{ .precedence = 9, .label = 9 } };
+    try testing.expectEqual(Policy{ .precedence = 0, .label = 0 }, (PolicyTable{ .rows = &.{host} }).policyOf(mkIp("2001:db8::1")));
+    const first: PolicyTable.Row = .{ .prefix = mkIp("2001:db8::").as16(), .bits = 32, .policy = .{ .precedence = 7, .label = 7 } };
+    var second = first;
+    second.policy = .{ .precedence = 8, .label = 8 };
+    try testing.expectEqual(first.policy, (PolicyTable{ .rows = &.{ first, second } }).policyOf(mkIp("2001:db8::1")));
+}
+
+test "sortDestinations and sortDestinationsTable: each reads its own policy table" {
+    const Src = struct {
+        fn of(dst: Ip) ?Ip {
+            return if (dst == .v4) mkIp("192.0.2.2") else mkIp("fd00::2");
+        }
+    };
+    var dsts = [_]Ip{ mkIp("fd00::1"), mkIp("192.0.2.1") };
+    try sortDestinations(&dsts, Src.of);
+    try testing.expect(dsts[0].eql(mkIp("192.0.2.1"))); // RFC 6724: IPv4 (35) above ULA (3)
+    try sortDestinationsTable(.rfc10076, &dsts, Src.of);
+    try testing.expect(dsts[0].eql(mkIp("fd00::1"))); // RFC 10076: ULA (30) above IPv4 (20)
+}
+
+test "selectSourceTable: a label of the caller's table beats the longer prefix" {
+    // 2001:db8::2 shares more bits with the destination; only the table's label
+    // 20, on the destination and on 2001:db9::/32, puts the other one first.
+    var rows: [PolicyTable.rfc6724.rows.len + 2]PolicyTable.Row = undefined;
+    @memcpy(rows[0..PolicyTable.rfc6724.rows.len], PolicyTable.rfc6724.rows);
+    rows[rows.len - 2] = .{ .prefix = mkIp("2001:db9::").as16(), .bits = 32, .policy = .{ .precedence = 40, .label = 20 } };
+    rows[rows.len - 1] = .{ .prefix = mkIp("2001:db8::1").as16(), .bits = 128, .policy = .{ .precedence = 40, .label = 20 } };
+    const t: PolicyTable = .{ .rows = &rows };
+    const dst = mkIp("2001:db8::1");
+    try testing.expectEqual(@as(?usize, 1), selectSourceTable(t, &.{ mkIp("2001:db8::2"), mkIp("2001:db9::2") }, dst));
+    try testing.expectEqual(@as(?usize, 0), selectSourceTable(t, &.{ mkIp("2001:db9::2"), mkIp("2001:db8::2") }, dst));
+    try testing.expectEqual(@as(?usize, 0), selectSource(&.{ mkIp("2001:db8::2"), mkIp("2001:db9::2") }, dst));
+}

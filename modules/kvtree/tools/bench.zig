@@ -25,6 +25,8 @@
 //!                  bbolt NoSync=false)
 //!   update_txn_1k  the same, overwriting 1000 existing keys
 //!   bucket_get     like get_hit, the N keys living in bucket "b"
+//!   get_txn        20000 point gets, a snapshot / View / read transaction of its
+//!                  own for each: what beginning and ending a read costs
 //!   map_baseline   std.StringHashMap get vs Go map get over the same keys:
 //!                  a baseline of the language runtimes, INFO ONLY
 //! bbolt has no keys outside a bucket, so its rows all use bucket "b"; ours
@@ -37,7 +39,9 @@
 //! scan 3.32x bbolt; then a `pagecache.PageCache` holding the whole file in
 //! front of it -- gets 0.77-0.80x bbolt but 1.12-1.15x LMDB, scan 0.97-1.12x
 //! bbolt (a cache lookup, frequency note and pin per leaf).
-//! `BENCH_PAGECACHE=1` measures that shape again.
+//! `BENCH_PAGECACHE=1` measures that shape again. `BENCH_SHARED=1` opens ours
+//! `.shared` (several processes at once), which LMDB always is and bbolt cannot be:
+//! compare it with the LMDB column.
 //! Result count = hits + value bytes read (gets, scan), puts + value bytes
 //! written (write rows); it does not depend on how many ops a side ran.
 //! Each side times the same way (double the batch until it takes over 100 ms,
@@ -70,7 +74,7 @@ const ref_card = "go.etcd.io/bbolt v1.5.0";
 
 const net_base: ?[]const u8 = null;
 const info_only = [_][]const u8{"map_baseline"};
-const names = [_][]const u8{ "get_hit", "scan", "put_txn_1k", "update_txn_1k", "bucket_get", "map_baseline" };
+const names = [_][]const u8{ "get_hit", "scan", "put_txn_1k", "update_txn_1k", "bucket_get", "get_txn", "map_baseline" };
 
 const n_keys = 100_000;
 const val_len = 100;
@@ -86,6 +90,8 @@ const gpa = std.heap.smp_allocator;
 /// `BENCH_PAGECACHE=1`: the store on a `pagecache.PageCache` over plain
 /// `FsStorage` (the production shape until 2026-10-25) instead of mmap reads.
 var shape_pagecache = false;
+/// `BENCH_SHARED=1`: the store open to other processes.
+var shape_shared = false;
 
 const Data = struct {
     perm: []u32,
@@ -188,6 +194,21 @@ fn onceGet(l: *Live, bucket: bool) u64 {
     return sum;
 }
 
+fn onceGetTxn(l: *Live) u64 {
+    var sum: u64 = 0;
+    var out: [val_len]u8 = undefined;
+    for (0..get_n) |i| {
+        var snap = l.db.snapshot() catch @panic("snapshot");
+        defer snap.release();
+        var r = (snap.getRef(l.d.keys[l.d.perm[i]]) catch @panic("getRef")) orelse continue;
+        @memcpy(out[0..r.bytes.len], r.bytes);
+        sum += 1 + r.bytes.len;
+        r.release();
+    }
+    std.mem.doNotOptimizeAway(&out);
+    return sum;
+}
+
 fn onceScan(l: *Live) u64 {
     var snap = l.db.snapshot() catch @panic("snapshot");
     defer snap.release();
@@ -242,13 +263,14 @@ fn once(d: *const Data, l: ?*Live, w: usize) u64 {
         2 => onceWrite(l.?, false),
         3 => onceWrite(l.?, true),
         4 => onceGet(l.?, true),
+        5 => onceGetTxn(l.?),
         else => onceMap(d),
     };
 }
 
 /// One timed row on a freshly loaded store (`map_baseline` needs none).
 fn oursRow(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, d: *const Data, w: usize) !bench.Row {
-    if (w == 5) return bench.timeIt(io, .{ .fd = null }, once, .{ d, null, w }, true);
+    if (w == names.len - 1) return bench.timeIt(io, .{ .fd = null }, once, .{ d, null, w }, true);
     const file = try arena.print("kvtree-{s}.db", .{names[w]});
     const lock = try arena.print("{s}.lock", .{file});
     dir.deleteFile(io, file) catch {};
@@ -259,7 +281,7 @@ fn oursRow(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, d: *const Data
     pc.* = pagecache.PageCache.init(gpa, fs.storage(), .{ .max_pages = cache_pages });
     defer pc.deinit();
     const store = if (shape_pagecache) pc.storage() else fs.storage();
-    var l: Live = .{ .d = d, .db = try kvtree.Db.open(gpa, store, file, .{}) };
+    var l: Live = .{ .d = d, .db = try kvtree.Db.open(gpa, store, file, .{ .lock = if (shape_shared) .shared else .exclusive }) };
     try preload(&l, w == 4);
     const row = bench.timeIt(io, .{ .fd = null }, once, .{ d, &l, w }, true);
     l.db.close();
@@ -292,6 +314,8 @@ pub fn main(init: std.process.Init) !u8 {
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
     shape_pagecache = if (init.environ_map.get("BENCH_PAGECACHE")) |v| std.mem.eql(u8, v, "1") else false;
+
+    shape_shared = if (init.environ_map.get("BENCH_SHARED")) |v| std.mem.eql(u8, v, "1") else false;
 
     const d: Data = try setupData(arena);
 

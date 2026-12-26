@@ -3964,3 +3964,57 @@ test "PosixConnector: a socket connected to itself is a refused port, not an ope
     try testing.expectEqual(Status.refused, v.status);
     try testing.expectEqual(@as(?i32, @backingInt(tl.E.CONNREFUSED)), v.errno);
 }
+
+test "selfConnected: only a connect that met itself, both the address and the port equal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const S = struct {
+        /// A blocking stream socket bound to `addr`; `addr` gets the port.
+        fn bound(comptime A: type, addr: *A) !i32 {
+            const rc = linux.socket(addr.family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+            const fd: i32 = @intCast(rc);
+            errdefer _ = linux.close(fd);
+            var len: linux.socklen_t = @sizeOf(A);
+            if (linux.errno(linux.bind(fd, @ptrCast(addr), len)) != .SUCCESS) return error.SkipZigTest;
+            if (linux.errno(linux.getsockname(fd, @ptrCast(addr), &len)) != .SUCCESS) return error.SkipZigTest;
+            return fd;
+        }
+
+        /// `from` to `to` on one port: itself when they are one address.
+        fn check(comptime A: type, from: A, to: A) !void {
+            var there = to;
+            const listener = try bound(A, &there);
+            defer _ = linux.close(listener);
+            if (std.mem.eql(u8, std.mem.asBytes(&from), std.mem.asBytes(&to))) {
+                // Not listening: the connect can only meet itself.
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(listener, @ptrCast(&there), @sizeOf(A))));
+                try testing.expect(PosixConnector.selfConnected(listener));
+                return;
+            }
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(listener, 1)));
+            var here = from;
+            here.port = there.port;
+            const client = try bound(A, &here);
+            defer _ = linux.close(client);
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&there), @sizeOf(A))));
+            try testing.expect(!PosixConnector.selfConnected(client));
+        }
+    };
+    const In = linux.sockaddr.in;
+    const In6 = linux.sockaddr.in6;
+    const v4 = struct {
+        fn of(last: u8) In {
+            return .{ .port = 0, .addr = std.mem.bytesToValue(u32, &[4]u8{ 127, 0, 0, last }) };
+        }
+    };
+    const mapped = struct {
+        fn of(last: u8) In6 {
+            return .{ .port = 0, .flowinfo = 0, .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, last }, .scope_id = 0 };
+        }
+    };
+    try S.check(In, v4.of(1), v4.of(1));
+    try S.check(In, v4.of(1), v4.of(2));
+    try S.check(In6, mapped.of(1), mapped.of(1));
+    try S.check(In6, mapped.of(1), mapped.of(2));
+}
