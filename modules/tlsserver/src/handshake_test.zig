@@ -185,6 +185,9 @@ const ServerSide = struct {
     /// Signs for a certificate whose key is offloaded.
     offload_key: ?tls13.certverify.SecretKey = null,
     ech: ?*const server_mod.ech.Ech = null,
+    key_log: ?server_mod.KeyLog = null,
+    /// The client's key log (`tlsclient` only).
+    client_key_log: ?*ZlClient.SslKeyLog = null,
 };
 
 /// One handshake of client type `C` against the server, then a request, a
@@ -200,6 +203,7 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         .tickets = srv.tickets,
         .client_auth = srv.client_auth,
         .ech = srv.ech,
+        .key_log = srv.key_log,
     };
     const joiner = try gpa.alloc(u8, inbound.Joiner.bufferLen(inbound.default_max_message));
     defer gpa.free(joiner);
@@ -247,6 +251,7 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
         .request_ocsp = offer.request_ocsp,
         .request_scts = offer.request_scts,
         .ech_config_list = offer.ech_config_list,
+        .ssl_key_log = srv.client_key_log,
     }) else StdClient.init(&pipe.reader, &pipe.client_out, .{
         .host = .{ .explicit = "localhost" },
         .ca = .self_signed,
@@ -322,6 +327,254 @@ fn handshake(comptime C: type, gpa: std.mem.Allocator, ck: *const server_mod.Cer
 }
 
 const p256_chain = [_][]const u8{&certs.p256_cert};
+
+const KeyLog = server_mod.KeyLog;
+
+/// Every line the server's hook makes, and how often each label came.
+const LogSink = struct {
+    buf: [32 * KeyLog.max_line_len]u8 = undefined,
+    len: usize = 0,
+    counts: std.EnumArray(KeyLog.Label, usize) = .initFill(0),
+
+    fn keyLog(s: *LogSink) KeyLog {
+        return .{ .ctx = s, .log = take };
+    }
+
+    fn take(ctx: ?*anyopaque, label: KeyLog.Label, client_random: *const [32]u8, secret: []const u8) void {
+        const s: *LogSink = @ptrCast(@alignCast(ctx.?));
+        s.counts.getPtr(label).* += 1;
+        const line = KeyLog.formatLine(s.buf[s.len..], label, client_random, secret) catch @panic("key log sink full");
+        s.len += line.len;
+    }
+
+    fn text(s: *const LogSink) []const u8 {
+        return s.buf[0..s.len];
+    }
+
+    fn clear(s: *LogSink) void {
+        s.len = 0;
+        s.counts = .initFill(0);
+    }
+
+    /// The secret on `label`'s line, decoded into `out`.
+    fn secretOf(s: *const LogSink, label: KeyLog.Label, out: *[48]u8) ![]const u8 {
+        var lines = std.mem.tokenizeScalar(u8, s.text(), '\n');
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, ' ');
+            if (!std.mem.eql(u8, parts.first(), @tagName(label))) continue;
+            _ = parts.next();
+            return std.fmt.hexToBytes(out, parts.next().?);
+        }
+        return error.NoSuchLine;
+    }
+
+    /// Each label of a handshake once, the early secret when `early`.
+    fn expectOnce(s: *const LogSink, early: bool) !void {
+        for (std.enums.values(KeyLog.Label)) |label| {
+            const want: usize = if (label == .CLIENT_EARLY_TRAFFIC_SECRET and !early) 0 else 1;
+            try testing.expectEqual(want, s.counts.get(label));
+        }
+    }
+};
+
+test "KeyLog.formatLine: LABEL, client random, secret, newline (RFC 9850 §2)" {
+    var random: [32]u8 = undefined;
+    for (&random, 0..) |*b, i| b.* = @intCast(i);
+    var out: [KeyLog.max_line_len]u8 = undefined;
+    try testing.expectEqualStrings(
+        "EXPORTER_SECRET 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 00090a0f10a5ff\n",
+        try KeyLog.formatLine(&out, .EXPORTER_SECRET, &random, &.{ 0x00, 0x09, 0x0a, 0x0f, 0x10, 0xa5, 0xff }),
+    );
+    // Every octet value, against std's formatting.
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    var long: [700]u8 = undefined;
+    var want: [700]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.mem.print(&want, "EXPORTER_SECRET {x} {x}\n", .{ &random, &all }),
+        try KeyLog.formatLine(&long, .EXPORTER_SECRET, &random, &all),
+    );
+    const secret: [48]u8 = @splat(0xee);
+    const full = try KeyLog.formatLine(&out, .CLIENT_HANDSHAKE_TRAFFIC_SECRET, &random, &secret);
+    try testing.expectEqual(KeyLog.max_line_len, full.len);
+    try testing.expectError(error.NoSpaceLeft, KeyLog.formatLine(out[0 .. out.len - 1], .CLIENT_HANDSHAKE_TRAFFIC_SECRET, &random, &secret));
+}
+
+test "tlsclient ↔ Server: both sides log the same secrets, line by line; every label once, every suite, with a HelloRetryRequest" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
+        // secp521r1: the client has no share for it, so the server asks.
+        for ([_][]const u16{ &server_mod.default_groups, &.{tls13.kex.secp521r1_group} }, 0..) |groups, retry| {
+            var sink: LogSink = .{};
+            var client_buf: [8 * KeyLog.max_line_len]u8 = undefined;
+            var client_w: std.Io.Writer = .fixed(&client_buf);
+            var client_log: ZlClient.SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &client_w };
+            const o = try handshake(ZlClient, testing.allocator, &ck, .{ .suites = &.{suite}, .groups = groups, .key_log = sink.keyLog(), .client_key_log = &client_log }, .{});
+            defer testing.allocator.free(o.echoed);
+            try testing.expectEqual(retry == 1, o.retried);
+            try sink.expectOnce(false);
+            // tlsclient logs no exporter secret (`handshake` above compares
+            // the exporters' output); the rest of its lines are ours.
+            var theirs = std.mem.tokenizeScalar(u8, client_w.buffered(), '\n');
+            var n: usize = 0;
+            while (theirs.next()) |line| : (n += 1) {
+                var ours = std.mem.tokenizeScalar(u8, sink.text(), '\n');
+                while (ours.next()) |mine| {
+                    if (std.mem.eql(u8, mine, line)) break;
+                } else {
+                    std.debug.print("not ours: {s}\nours:\n{s}", .{ line, sink.text() });
+                    return error.LineMissing;
+                }
+            }
+            try testing.expectEqual(@as(usize, 4), n);
+            try testing.expectEqual(@as(usize, 5), std.mem.count(u8, sink.text(), "\n"));
+        }
+    }
+}
+
+test "tlsclient ↔ Server: with an offloaded signature every secret is logged once, the application ones after it" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const key: tls13.certverify.SecretKey = .{ .ecdsa_p256 = &fx.p256 };
+    var sb: [4]u16 = undefined;
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = null, .offload = .{ .schemes = schemesOf(key, &sb) } };
+    var sink: LogSink = .{};
+    const o = try handshake(ZlClient, testing.allocator, &ck, .{ .offload_key = key, .key_log = sink.keyLog() }, .{});
+    defer testing.allocator.free(o.echoed);
+    try testing.expectEqual(@as(usize, 1), o.signed);
+    try sink.expectOnce(false);
+}
+
+test "tlsclient ↔ Server: with Encrypted Client Hello accepted the key log is under the inner random" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    const private: [32]u8 = @splat(0x42);
+    const public = std.crypto.dh.X25519.recoverPublicKey(private);
+    var config_buf: [128]u8 = undefined;
+    const key: server_mod.ech.Key = .{ .config = try server_mod.ech.makeConfig(&config_buf, 7, &public, "public.example", 0), .private_key = &private };
+    const ech_cfg: server_mod.ech.Ech = .{ .keys = (&key)[0..1] };
+    var list: [130]u8 = undefined;
+    std.mem.writeInt(u16, list[0..2], @intCast(key.config.len), .big);
+    @memcpy(list[2..][0..key.config.len], key.config);
+
+    var sink: LogSink = .{};
+    var client_buf: [8 * KeyLog.max_line_len]u8 = undefined;
+    var client_w: std.Io.Writer = .fixed(&client_buf);
+    var client_log: ZlClient.SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &client_w };
+    const o = try handshake(ZlClient, testing.allocator, &ck, .{ .ech = &ech_cfg, .key_log = sink.keyLog(), .client_key_log = &client_log }, .{ .ech_config_list = list[0 .. 2 + key.config.len] });
+    defer testing.allocator.free(o.echoed);
+    try testing.expect(o.ech);
+    var theirs = std.mem.tokenizeScalar(u8, client_w.buffered(), '\n');
+    var n: usize = 0;
+    while (theirs.next()) |line| : (n += 1) try testing.expect(std.mem.find(u8, sink.text(), line) != null);
+    try testing.expectEqual(@as(usize, 4), n);
+}
+
+test "QUIC: the key log has the secrets both sides use, every label once, 0-RTT included; without a hook nothing" {
+    const QuicClient = @import("tlsclient").QuicClient;
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var tf: TicketFixture = undefined;
+    tf.init();
+    var strikes: tlsresume.replay.StrikeRegister = .init(testing.allocator, 16, 3600 * 1000);
+    defer strikes.deinit();
+    const early: server_mod.EarlyData = .{ .max_size = 0xffffffff, .replay = server_mod.strikeRegisterGuard(&strikes) };
+    const quic_cfg: server_mod.Quic = .{ .transport_parameters = "server parameters" };
+
+    const entries = try testing.allocator.alloc(ZlClient.ClientSession, 1);
+    defer testing.allocator.free(entries);
+    var cache: ZlClient.SessionCache = .init(entries, null);
+    defer cache.deinit();
+    var sink: LogSink = .{};
+    var prng = std.Random.DefaultPrng.init(0x10c);
+    var config: server_mod.Config = .{
+        .certificate = .{ .fixed = &ck },
+        .alpn_protocols = &.{"h3"},
+        .random = prng.random(),
+        .tickets = &tf.tickets,
+        .early_data = &early,
+        .quic = &quic_cfg,
+        .key_log = sink.keyLog(),
+    };
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [16 * 1024]u8 = undefined;
+    var client_in: [@import("tlsclient").quic.default_input_len]u8 = undefined;
+    var client_out: [32 * 1024]u8 = undefined;
+
+    // A full handshake, a 0-RTT resumption from its ticket, then one with no hook.
+    for (0..3) |round| {
+        if (round == 2) config.key_log = null;
+        sink.clear();
+        var server: Server = .init(&config, &joiner, &out);
+        defer server.deinit();
+        var entropy: [Client.Options.entropy_len]u8 = undefined;
+        prng.random().bytes(&entropy);
+        const options: @import("tlsclient").quic.Options = .{
+            .host = .{ .explicit = "localhost" },
+            .ca = .self_signed,
+            .alpn_protocols = &.{"h3"},
+            .transport_parameters = "client parameters",
+            .realtime_now = .{ .nanoseconds = @as(i96, tf.now_ms) * std.time.ns_per_ms },
+            .entropy = &entropy,
+            .session_cache = &cache,
+            .early_data = true,
+        };
+        var client: QuicClient = undefined;
+        try client.initInto(&options, .{ .in = &client_in, .out = client_out[0..QuicClient.outputLen(&options)] });
+        defer client.deinit();
+
+        // The client's secrets, taken while each is there.
+        var seen: [2][4][48]u8 = @splat(@splat(@splat(0)));
+        while (true) {
+            var idle = true;
+            for ([_]@import("tlsclient").quic.Direction{ .read, .write }) |dir| for (0..4) |l| {
+                if (client.secret(dir, @fromBackingInt(@intCast(l)))) |s| @memcpy(seen[@backingInt(dir)][l][0..s.len], s);
+            };
+            if (client.output()) |o| {
+                idle = false;
+                _ = try server.quicFeed(@fromBackingInt(@backingInt(o.level)), o.data);
+                client.discardOutput(o.data.len);
+            } else if (server.quicOutput()) |o| {
+                idle = false;
+                _ = try client.feed(@fromBackingInt(@backingInt(o.level)), o.data);
+                server.discardOutput(o.data.len);
+            }
+            if (idle) break;
+        }
+        try testing.expect(server.isConnected());
+        try testing.expectEqual(round != 0, server.isResumed());
+        try testing.expectEqual(round != 0, server.earlyDataAccepted());
+        if (round == 2) {
+            try testing.expectEqual(@as(usize, 0), sink.len);
+            continue;
+        }
+        try sink.expectOnce(round == 1);
+        const write = @backingInt(@import("tlsclient").quic.Direction.write);
+        const read = @backingInt(@import("tlsclient").quic.Direction.read);
+        const want = [_]struct { KeyLog.Label, []const u8 }{
+            .{ .CLIENT_EARLY_TRAFFIC_SECRET, &seen[write][1] },
+            .{ .CLIENT_HANDSHAKE_TRAFFIC_SECRET, &seen[write][2] },
+            .{ .SERVER_HANDSHAKE_TRAFFIC_SECRET, &seen[read][2] },
+            .{ .CLIENT_TRAFFIC_SECRET_0, &seen[write][3] },
+            .{ .SERVER_TRAFFIC_SECRET_0, &seen[read][3] },
+            .{ .EXPORTER_SECRET, &client.exporter },
+        };
+        for (want) |w| {
+            if (w[0] == .CLIENT_EARLY_TRAFFIC_SECRET and round == 0) continue;
+            var bytes: [48]u8 = undefined;
+            const got = try sink.secretOf(w[0], &bytes);
+            try testing.expect(!std.mem.allEqual(u8, got, 0));
+            try testing.expectEqualSlices(u8, w[1][0..got.len], got);
+        }
+        var head: [96]u8 = undefined;
+        const random = try std.mem.print(&head, " {x} ", .{client.clientRandom()});
+        try testing.expectEqual(std.mem.count(u8, sink.text(), "\n"), std.mem.count(u8, sink.text(), random));
+    }
+}
 
 test "std client ↔ Server: ECDSA P-256, every suite, the hybrid group" {
     var fx: Fixture = undefined;

@@ -87,6 +87,10 @@ own parameters, before the first `quicFeed`), `quicFeed(level, crypto_data)`, `q
 `quicSecret(direction, level)` after each call; packet keys come from `quic-crypto`. After `handshake_done`, with the output
 taken, the server can be released: `SPEC.md`, "Releasing a QUIC server", lists what to copy out first.
 
+**Key log (SSLKEYLOGFILE).** `.key_log = .{ .ctx = …, .log = … }` hands the caller every secret as it is derived
+(`KeyLog.formatLine` makes the line), so that a capture of TLS or QUIC can be decrypted: **these are the connection's keys**;
+off by default, and never turned on by an environment variable (`SPEC.md`, "Key log").
+
 The record layer alone (`tlsserver.record.Protection`: `init` from a traffic secret, `seal` and
 `open` in place) is shown in `example/main.zig`.
 

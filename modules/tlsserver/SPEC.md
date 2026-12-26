@@ -649,6 +649,29 @@ RFC 8446 §5, record layer over a byte stream:
   around it; `open` decrypts over the ciphertext and returns a slice of the same buffer. That is
   the layout the web-server consumer's zero-copy record codecs read and write.
 
+## Key log
+
+`Config.key_log` (null by default) is the server's side of SSLKEYLOGFILE, RFC 9850 ("The SSLKEYLOGFILE Format for TLS",
+July 2026). It hands out the connection's keys: RFC 9850 §1.1 says the mechanism MUST NOT be used in a production system
+and recommends conditional compilation for compiled software, so whether a program can set the hook at all is that
+program's decision. The module reads no environment variable, opens nothing and allocates nothing for it.
+
+| Label | Logged |
+|---|---|
+| `CLIENT_EARLY_TRAFFIC_SECRET` | when 0-RTT is taken |
+| `CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET` | with the server's first flight (after a HelloRetryRequest, the second hello's only) |
+| `CLIENT_TRAFFIC_SECRET_0`, `SERVER_TRAFFIC_SECRET_0`, `EXPORTER_SECRET` | with the server's Finished (with an offloaded key: in `provideSignature`), before the client's Finished is checked |
+
+The same for TLS records and `Config.quic`. The client random is that of the ClientHello the handshake is made with:
+the inner one with ECH accepted, the outer one otherwise (§2.1). The secret is a slice of the schedule's own memory, so
+the module makes no copy and its wipes are unchanged; the line and whatever else the hook writes are the caller's to
+wipe. The hook runs inside the handshake step's burn: what it leaves deeper than `burn.handshake_burn` stays.
+
+**Not done:** later generations after a KeyUpdate (RFC 9850 has no label for them; a reader derives them from `_0`, which
+is also how QUIC key updates are followed); `CLIENT_RANDOM` (TLS 1.2 is not spoken); `EARLY_EXPORTER_SECRET` (no early
+exporter); §2.3's `ECH_SECRET` and `ECH_CONFIG`, which a server *can* log and which only open the inner ClientHello;
+nothing from `deserialize` (no secret is derived there).
+
 ## Constant-time contract
 
 **Key loading** (`keys`, through `keycodec`): the private key's PEM body is
