@@ -3,14 +3,14 @@
 # The foreign peer of `tools/interop.zig`'s OpenSSH lane: `sshd`, `ssh` and
 # `ssh-keygen` built from OpenSSH portable at a PINNED commit, for the
 # algorithms no packaged OpenSSH has yet (`ssh-mldsa44-ed25519`, portable
-# 27eaaf0e0 / 8e964781e, 2026-09-02). Build tools and libraries come from
+# 27eaaf0e0 / 8e964781e, 2026-09-02; `ssh-mldsa87-p384`, fc6f26530, 2026-12-05). Build tools and libraries come from
 # Debian's signed archive (and its security suite: the base image already
 # carries security updates the release snapshot would downgrade), frozen at
 # snapshot 2026-12-03;
 # the source is GitHub's archive of the pinned commit, checked against its
 # SHA-256 before anything is unpacked. Build once (needs the network):
 #
-#   podman build -t localhost/zig-libs-openssh:7eb0ba1cb \
+#   podman build -t localhost/zig-libs-openssh:be00e0e67 \
 #       -f modules/ssh/tools/openssh.Containerfile modules/ssh/tools
 #
 # `tools/interop.zig` builds it when missing and checks `ssh -V` against the
@@ -19,12 +19,12 @@
 # `--with-mantype=man` (no nroff needed), `--with-privsep-path` (default
 # /var/empty, created here) and the default privsep user `sshd` (created
 # here); OpenSSL (libssl-dev) for the RSA/ECDSA/AES-GCM half of the menu.
-# ML-DSA-44 and ML-KEM-768 are OpenSSH's bundled libcrux code
+# ML-DSA-44, ML-DSA-87 and ML-KEM-768 are OpenSSH's bundled libcrux code
 # (`libcrux-mlkem-mldsa.c`), enabled by `defines.h` USE_MLDSA whenever the
 # compiler takes C99 declarations after code (gcc does).
 FROM docker.io/library/debian@sha256:dd324f2b5d8d63278a0ab2831193c0b2d192bc4d7f7a1879408fc51300546cdb
-ARG OPENSSH_COMMIT=7eb0ba1cbe23449ea2c52d8117f214a571b3af0c
-ARG OPENSSH_SHA256=acac7b790d9403191bb8cc7292a2387909d57023bd06ed98fe90daa08857fd6d
+ARG OPENSSH_COMMIT=be00e0e67f40230d5d3e3f66a9b4e03d058cfc84
+ARG OPENSSH_SHA256=7cbf2be860e6484811a16a140fc2f3fa727c7baf5332c0adfc4d56972ddb3cc0
 RUN printf '%s\n' \
       'Types: deb' \
       'URIs: http://snapshot.debian.org/archive/debian/20261203T000000Z' \

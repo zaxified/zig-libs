@@ -107,13 +107,14 @@ pub const max_service_len = 64;
 pub const max_password_len = 1024;
 /// A `hostbased` client host name (§9: an FQDN; DNS caps one at 253).
 pub const max_host_len = 255;
-/// 7 KiB holds any plain key blob this module can verify (an rsa-4096 blob is
-/// ~535 bytes, `ssh-mldsa44-ed25519` 1371) and an OpenSSH certificate of one
-/// (a hybrid key certified by a hybrid CA is about 5.4 KiB), while keeping
-/// the SSH_MSG_USERAUTH_PK_OK echo of it inside one `transport.writePacket`
-/// frame (`transport.max_write_payload`). Was 4 KiB before certificates.
-pub const max_key_blob_len = 7 * 1024;
-pub const max_signature_len = 4 * 1024;
+/// 12 KiB holds any plain key blob this module can verify (an rsa-4096 blob is
+/// ~535 bytes, `ssh-mldsa87-p384` 2717) and an OpenSSH certificate of one
+/// (a `ssh-mldsa87-p384` key certified by such a CA is about 10.3 KiB), while
+/// a request with that and the longest signature still fits one packet
+/// (`transport.max_large_payload`).
+pub const max_key_blob_len = 12 * 1024;
+/// A `ssh-mldsa87-p384` signature blob is at most 4757 bytes, an rsa-8192 one 1044.
+pub const max_signature_len = 5 * 1024;
 /// The longest banner a client accepts (SSH_MSG_USERAUTH_BANNER, §5.4).
 pub const max_banner_len = 8 * 1024;
 /// The longest banner `serveUserauth` sends (`AuthConfig.banner`): what one
@@ -3469,10 +3470,10 @@ test "delivered DoS-limit defaults are pinned to their documented values" {
     try t.expectEqual(@as(usize, 255), max_user_len);
     try t.expectEqual(@as(usize, 64), max_service_len);
     try t.expectEqual(@as(usize, 1024), max_password_len);
-    try t.expectEqual(@as(usize, 7 * 1024), max_key_blob_len);
+    try t.expectEqual(@as(usize, 12 * 1024), max_key_blob_len);
     // The PK_OK echo of the largest blob (longest algorithm name) fits one frame.
-    try t.expect(1 + 4 + "ecdsa-sha2-nistp521-cert-v01@openssh.com".len + 4 + max_key_blob_len <= transport.max_write_payload);
-    try t.expectEqual(@as(usize, 4 * 1024), max_signature_len);
+    try t.expect(1 + 4 + "ecdsa-sha2-nistp521-cert-v01@openssh.com".len + 4 + max_key_blob_len + 4 + max_signature_len + 512 <= transport.max_large_payload);
+    try t.expectEqual(@as(usize, 5 * 1024), max_signature_len);
     try t.expectEqual(@as(usize, 8 * 1024), max_banner_len);
     try t.expectEqual(@as(usize, 8098), max_sent_banner_len);
     try t.expectEqual(@as(u32, 6), (AuthConfig{}).max_attempts);
@@ -5190,7 +5191,7 @@ test "serveUserauth publickey: a signature made with another rsa-sha2 variant th
 test "serveUserauth publickey: key blob and signature length bounds" {
     const t = std.testing;
     const S = struct {
-        var buf: [8192]u8 = undefined;
+        var buf: [max_key_blob_len + max_signature_len + 256]u8 = undefined;
         var sink_buf: [16384]u8 = undefined;
         var blob: [max_key_blob_len + 1]u8 = undefined;
         var sig: [max_signature_len + 1]u8 = undefined;

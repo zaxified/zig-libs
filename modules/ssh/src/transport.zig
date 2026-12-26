@@ -35,6 +35,7 @@ const Sha512 = std.crypto.hash.sha2.Sha512;
 const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 const certs = @import("certs.zig");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -161,11 +162,13 @@ pub const kex_algorithms = [_][]const u8{
 /// only the certificate half of that list, among plain keys it follows
 /// Ed25519; portable 7eb0ba1cb, 2026-11-30, has not synced it yet and still
 /// lists the hybrid last):
-/// Ed25519, the ML-DSA-44/Ed25519 composite, then P-384 ahead of P-256 and
+/// Ed25519, the ML-DSA-44/Ed25519 composite, the ML-DSA-87/P-384 one right
+/// after it (where portable fc6f26530, 2026-12-05, put it), then P-384 ahead of P-256 and
 /// P-521, RSA last with SHA-512 ahead of SHA-256.
 pub const server_host_key_algorithms = [_][]const u8{
     "ssh-ed25519",
     mldsa_ed25519.name,
+    mldsa_p384.name,
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp521",
@@ -365,6 +368,7 @@ pub const ext_info_s = "ext-info-s";
 pub const public_key_algorithms = [_][]const u8{
     "ssh-ed25519",
     mldsa_ed25519.name,
+    mldsa_p384.name,
     "rsa-sha2-512",
     "rsa-sha2-256",
     "ecdsa-sha2-nistp256",
@@ -1196,16 +1200,27 @@ fn readPacketBody(r: *std.Io.Reader, cipher: *CipherState, buf: []u8) TransportE
     }
 }
 
-/// The packet buffer of `writePacket`: every packet this module sends is
-/// framed, encrypted and MACed in it, on the stack.
+/// The packet buffer of `writePacket` for a payload of up to
+/// `max_write_payload`, on the stack: the packet is framed, encrypted and
+/// MACed in it.
 pub const write_frame_len: usize = 8192;
 
-/// The largest payload `writePacket` frames under EVERY cipher and MAC this
-/// module implements: `write_frame_len` less the framing (length 4, padding
+/// The buffer for a longer one. Only a handshake sends such: a
+/// `ssh-mldsa87-p384` key and signature in one packet are 7.5 KiB, a
+/// certificate of such a key by such a CA with a signature is 15 KiB.
+pub const large_frame_len: usize = 20 * 1024;
+
+/// The largest payload `writePacket` frames in its small buffer under EVERY
+/// cipher and MAC this module implements (what channel data is cut to; the
+/// largest payload it takes at all is `max_large_payload`): `write_frame_len`
+/// less the framing (length 4, padding
 /// length 1, 4..19 bytes of padding to the block, a MAC or tag of up to 64
-/// bytes). One byte more overflows AES-CTR with hmac-sha2-512-etm; a longer
-/// payload may still fit a cheaper cipher, but nothing above this is promised.
+/// bytes). One byte more overflows AES-CTR with hmac-sha2-512-etm.
 pub const max_write_payload: usize = write_frame_len - 85;
+
+/// The largest payload `writePacket` frames under every cipher and MAC; a
+/// longer one may still fit a cheaper cipher, or is `error.PacketTooLarge`.
+pub const max_large_payload: usize = large_frame_len - 85;
 
 /// Write one binary packet (RFC 4253 §6.1) carrying `payload` to `w` under
 /// `cipher`'s state (computing padding, encrypting, appending the MAC as
@@ -1223,11 +1238,22 @@ pub fn writePacketUnflushed(w: *std.Io.Writer, cipher: *CipherState, entropy: En
     // The body's 8 KiB buffer holds the plaintext packet (a password in
     // userauth) and the cipher's per-packet key material: one frame down,
     // its stack zeroed after it.
-    return burn.run(burn.record_burn, TransportError!void, writePacketBody, .{ w, cipher, entropy, payload });
+    if (payload.len <= max_write_payload)
+        return burn.run(burn.record_burn, TransportError!void, writeFramed(write_frame_len), .{ w, cipher, entropy, payload });
+    return burn.run(burn.record_large_burn, TransportError!void, writeFramed(large_frame_len), .{ w, cipher, entropy, payload });
 }
 
-fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
-    var buf: [write_frame_len]u8 = undefined;
+/// `writePacketBody` with a frame buffer of `n` bytes.
+fn writeFramed(comptime n: usize) fn (*std.Io.Writer, *CipherState, Entropy, []const u8) TransportError!void {
+    return struct {
+        fn write(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
+            var buf: [n]u8 = undefined;
+            return writePacketBody(w, cipher, entropy, payload, &buf);
+        }
+    }.write;
+}
+
+fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8, buf: []u8) TransportError!void {
     // Checked before the per-cipher `pkt_len` casts below: a caller's payload
     // of 4 GiB or more would otherwise overflow the `u32` cast (a panic in safe
     // builds, UB in ReleaseFast) before the frame-size check could refuse it.
@@ -1631,6 +1657,7 @@ fn msgType(p: Packet) u8 {
 pub fn keyBlobTypeFor(algorithm: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, algorithm, "ssh-ed25519")) return "ssh-ed25519";
     if (std.mem.eql(u8, algorithm, mldsa_ed25519.name)) return mldsa_ed25519.name;
+    if (std.mem.eql(u8, algorithm, mldsa_p384.name)) return mldsa_p384.name;
     if (std.mem.eql(u8, algorithm, "rsa-sha2-256")) return "ssh-rsa";
     if (std.mem.eql(u8, algorithm, "rsa-sha2-512")) return "ssh-rsa";
     if (std.mem.eql(u8, algorithm, "ecdsa-sha2-nistp256")) return "ecdsa-sha2-nistp256";
@@ -1745,6 +1772,16 @@ pub fn verifySignature(key_type: []const u8, k_s: []const u8, sig_blob: []const 
         // the key type, deeper than the curve25519/DH/ECDH client KEX burns
         // (stack probe residue rule, 2026-12-05).
         @call(.never_inline, mldsa_ed25519.verify, .{ pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h }) catch
+            return error.HostKeyVerificationFailed;
+    } else if (std.mem.eql(u8, key_type, mldsa_p384.name)) {
+        // `string name || string(mldsa_pk || string Q)` and
+        // `string name || string(mldsa_sig || mpint r || mpint s)`.
+        var ksr = SliceReader{ .b = k_s };
+        _ = try ksr.string(); // type
+        const pk_bytes = try ksr.string();
+        if (pk_bytes.len != mldsa_p384.public_length) return error.HostKeyVerificationFailed;
+        // Its own frame, as above.
+        @call(.never_inline, mldsa_p384.verify, .{ pk_bytes[0..mldsa_p384.public_length], sig_bytes, h }) catch
             return error.HostKeyVerificationFailed;
     } else return error.UnsupportedAlgorithm;
 }
@@ -1933,7 +1970,7 @@ fn curve25519KexBody(
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
     // SSH_MSG_KEX_ECDH_REPLY.
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
 
@@ -2205,7 +2242,7 @@ fn ecdhNistKexBody(
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string Q_S || string sig.
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
     var cur = SliceReader{ .b = pkt.payload[1..] };
@@ -2554,7 +2591,7 @@ fn dhGroupKexBody(
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
     // SSH_MSG_KEXDH_REPLY: byte || string K_S || mpint f || string sig.
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
     var cur = SliceReader{ .b = pkt.payload[1..] };
@@ -2852,7 +2889,7 @@ fn dhGexKexBody(
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
     // SSH_MSG_KEX_DH_GEX_REPLY: byte || string K_S || mpint f || string sig.
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != msg_kex_dh_gex_reply) return error.KexFailed;
     var cur = SliceReader{ .b = pkt.payload[1..] };
@@ -2989,7 +3026,7 @@ fn mlkem768x25519KexBody(
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string S || string sig.
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
     var cur = SliceReader{ .b = pkt.payload[1..] };
@@ -3196,7 +3233,7 @@ fn mlkemNistKexBody(
     messages.writeString(&iw, &cinit) catch return error.KexFailed;
     try writePacket(w, ciphers.w, entropy, iw.buffered());
 
-    var buf: [16384]u8 = undefined;
+    var buf: [large_frame_len]u8 = undefined; // the reply: K_S (a certificate) and a signature
     const pkt = try readKexPacket(r, ciphers, &buf);
     if (msgType(pkt) != @backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY)) return error.KexFailed;
     var cur = SliceReader{ .b = pkt.payload[1..] };
@@ -4522,7 +4559,7 @@ test "server-sig-algs names exactly what the verifier accepts" {
     // extension exists to prevent, one algorithm further along. The list is
     // spelled out rather than derived from `keyBlobTypeFor` so that adding a
     // branch there without adding the name here fails HERE.
-    const verifiable = [_][]const u8{ "ssh-ed25519", "ssh-mldsa44-ed25519", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
+    const verifiable = [_][]const u8{ "ssh-ed25519", "ssh-mldsa44-ed25519", "ssh-mldsa87-p384", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
     try t.expectEqual(verifiable.len, public_key_algorithms.len);
     for (verifiable) |name| {
         try t.expect(pickFirst(&public_key_algorithms, &.{name}) != null);
@@ -6846,11 +6883,11 @@ fn testCiphers() [5]CipherState {
     };
 }
 
-test "writePacket: max_write_payload fits every cipher and MAC; one byte more overflows the costliest" {
+test "writePacket: max_write_payload fits the small frame, max_large_payload the large one, under every cipher and MAC; one byte more overflows the costliest" {
     const t = std.testing;
     const S = struct {
-        var payload: [max_write_payload + 1]u8 = @splat(0x42);
-        var out: [write_frame_len + 64]u8 = undefined;
+        var payload: [max_large_payload + 1]u8 = @splat(0x42);
+        var out: [large_frame_len + 64]u8 = undefined;
     };
     // Plaintext, chacha20-poly1305 and AES-GCM, then every AES-CTR key size
     // with every MAC, encrypt-and-MAC and encrypt-then-MAC.
@@ -6862,6 +6899,11 @@ test "writePacket: max_write_payload fits every cipher and MAC; one byte more ov
         var w: std.Io.Writer = .fixed(&S.out);
         try writePacket(&w, &c, .os, S.payload[0..max_write_payload]);
         try t.expect(w.buffered().len <= write_frame_len);
+        for ([_]usize{ max_write_payload + 1, max_large_payload }) |n| {
+            w = .fixed(&S.out);
+            try writePacket(&w, &c, .os, S.payload[0..n]);
+            try t.expect(w.buffered().len <= large_frame_len);
+        }
     }
     // Encrypt-then-MAC with hmac-sha2-512 is the costliest at the edge: one
     // byte over the maximum it needs 19 bytes of padding and overflows.
@@ -6871,7 +6913,7 @@ test "writePacket: max_write_payload fits every cipher and MAC; one byte more ov
         var w: std.Io.Writer = .fixed(&S.out);
         try writePacket(&w, &c, .os, S.payload[0..max_write_payload]);
         var w2: std.Io.Writer = .fixed(&S.out);
-        try t.expectError(error.PacketTooLarge, writePacket(&w2, &c, .os, S.payload[0 .. max_write_payload + 1]));
+        try t.expectError(error.PacketTooLarge, writePacket(&w2, &c, .os, S.payload[0 .. max_large_payload + 1]));
     }
     try t.expectEqual(@as(usize, 8107), max_write_payload);
 }
@@ -6970,11 +7012,11 @@ test "readPacket: packet_length bounds are judged before the MAC, and an exact b
     }
 }
 
-test "writePacket: a packet fills the 8 KiB frame exactly, one byte more is PacketTooLarge" {
+test "writePacket: a packet fills the large frame exactly, one byte more is PacketTooLarge" {
     // RFC 4253 §6: padding to the cipher's block (8, or 16 for AES), at least
     // four bytes; the frame is length ‖ packet ‖ MAC/tag.
     const t = std.testing;
-    const frame = 8192;
+    const frame = large_frame_len;
     var payload: [frame]u8 = @splat(0x61);
     var out: [frame + 128]u8 = undefined;
     for (testCiphers()) |cs| {
@@ -7128,6 +7170,7 @@ test "server_host_key_algorithms: the client's preference is OpenSSH's order for
     const want = [_][]const u8{
         "ssh-ed25519",
         "ssh-mldsa44-ed25519",
+        "ssh-mldsa87-p384",
         "ecdsa-sha2-nistp384",
         "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp521",
@@ -7860,9 +7903,9 @@ test "installCipher: an unknown cipher name is UnsupportedAlgorithm and the slot
 }
 
 test "writePacket: a payload larger than the frame is PacketTooLarge before any length cast (no-panic sweep)" {
-    // Larger than `write_frame_len` under every cipher arm: the up-front
+    // Larger than `large_frame_len` under every cipher arm: the up-front
     // check refuses it; nothing is written.
-    var big: [write_frame_len + 1]u8 = @splat(0);
+    var big: [large_frame_len + 1]u8 = @splat(0);
     var out: [16]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
     var c: CipherState = .{ .none = .{} };

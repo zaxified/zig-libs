@@ -1786,6 +1786,7 @@ test "live: a real ssh client is refused by a source-address its address does no
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 
 const HybridLoopback = struct {
+    want: []const u8,
     port: u16,
     user_key: *const server.HostKey,
     seen_host_key_type: [32]u8 = undefined,
@@ -1820,7 +1821,7 @@ const HybridLoopback = struct {
             .host = "127.0.0.1",
         });
         defer t.deinit();
-        self.negotiated_ok = std.mem.eql(u8, t.negotiated.?.host_key, mldsa_ed25519.name);
+        self.negotiated_ok = std.mem.eql(u8, t.negotiated.?.host_key, self.want);
         try userauth.authenticate(&t, gpa, "alice", self.user_key);
     }
 };
@@ -1838,7 +1839,7 @@ const HybridGate = struct {
     }
 };
 
-fn hybridLoopback(host_keys: []const server.HostKey, user_key: *const server.HostKey, authorized: []const u8) !struct {
+fn hybridLoopback(want: []const u8, host_keys: []const server.HostKey, user_key: *const server.HostKey, authorized: []const u8) !struct {
     client_err: ?anyerror,
     host_key_type_ok: bool,
     negotiated_ok: bool,
@@ -1852,7 +1853,7 @@ fn hybridLoopback(host_keys: []const server.HostKey, user_key: *const server.Hos
     var port: u16 = 0;
     var listener = try listenLoopback(io, &port);
     defer listener.deinit(io);
-    var c: HybridLoopback = .{ .port = port, .user_key = user_key };
+    var c: HybridLoopback = .{ .want = want, .port = port, .user_key = user_key };
     const th = try std.Thread.spawn(.{}, HybridLoopback.run, .{ &c, io });
     var joined = false;
     defer if (!joined) th.join();
@@ -1873,9 +1874,9 @@ fn hybridLoopback(host_keys: []const server.HostKey, user_key: *const server.Hos
     joined = true;
     return .{
         .client_err = c.err,
-        .host_key_type_ok = std.mem.eql(u8, c.seen_host_key_type[0..c.seen_len], mldsa_ed25519.name),
+        .host_key_type_ok = std.mem.eql(u8, c.seen_host_key_type[0..c.seen_len], want),
         .negotiated_ok = c.negotiated_ok,
-        .algorithm_ok = std.mem.eql(u8, gate.algorithm[0..gate.algorithm_len], mldsa_ed25519.name),
+        .algorithm_ok = std.mem.eql(u8, gate.algorithm[0..gate.algorithm_len], want),
         .server = r,
     };
 }
@@ -1893,7 +1894,7 @@ test "loopback: a hybrid host key is negotiated and verified, a hybrid user key 
     const blob = try user.publicBlob(gpa);
     defer gpa.free(blob);
 
-    const r = try hybridLoopback(&.{ p384, hybrid_host }, &user, blob);
+    const r = try hybridLoopback(mldsa_ed25519.name, &.{ p384, hybrid_host }, &user, blob);
     if (r.client_err) |e| {
         std.debug.print("hybrid loopback: client {t}, server {any}\n", .{ e, r.server });
         return e;
@@ -1908,9 +1909,23 @@ test "loopback: a hybrid host key is negotiated and verified, a hybrid user key 
 
     // Teeth: a hybrid user key the server does not authorize is refused.
     const stranger = server.HostKey{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x62))) };
-    const refused = try hybridLoopback(&.{hybrid_host}, &stranger, blob);
+    const refused = try hybridLoopback(mldsa_ed25519.name, &.{hybrid_host}, &stranger, blob);
     try t.expect(refused.client_err != null);
     try t.expect(std.meta.isError(refused.server));
+}
+
+test "loopback: a ssh-mldsa87-p384 host key and user key; the exchange and the request are longer than the small packet frame" {
+    const t = std.testing;
+    const host = server.HostKey{ .mldsa87_p384 = try .fromSeed(&@splat(0x63)) };
+    const p384 = server.HostKey{ .ecdsa_p384 = try std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(0x38)) };
+    var user: server.HostKey = undefined;
+    try user.fromOpenSSH(@import("hostkey_vectors.zig").mldsa87_p384_key, null);
+    const blob = try user.publicBlob(t.allocator);
+    defer t.allocator.free(blob);
+    const r = try hybridLoopback("ssh-mldsa87-p384", &.{ p384, host }, &user, blob);
+    if (r.client_err) |e| return e;
+    _ = try r.server;
+    try t.expect(r.host_key_type_ok and r.negotiated_ok and r.algorithm_ok);
 }
 
 // ── OpenSSH certificates: our client <-> our server ────────────────────────

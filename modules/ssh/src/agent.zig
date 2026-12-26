@@ -27,6 +27,7 @@ const transport = @import("transport.zig");
 const connection = @import("connection.zig");
 const certs = @import("certs.zig");
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const mldsa_p384 = @import("mldsa_p384.zig");
 const burn = @import("burn.zig");
 const rsa = @import("rsa");
 
@@ -428,14 +429,18 @@ fn encodePrivateKey(w: *std.Io.Writer, key: *const userauth.AuthKey, certificate
         },
         // OpenSSH 10.6 `ssh_mldsa44_ed25519_serialize_private`: `string pk(1344)` (left out
         // under a certificate) then `string sk(64)`, sk = mldsa_seed || ed25519_seed.
-        .mldsa44_ed25519 => |*kp| {
-            if (!cert) {
-                try messages.writeString(w, mldsa_ed25519.name);
-                try messages.writeString(w, &kp.public_key);
-            }
-            try messages.writeString(w, &kp.seed);
-        },
+        .mldsa44_ed25519 => |*kp| try encodeHybrid(mldsa_ed25519, w, kp, cert),
+        // `ssh_mldsa87_p384_serialize_private`: the same shape, sk = mldsa_seed || mpint d.
+        .mldsa87_p384 => |*kp| try encodeHybrid(mldsa_p384, w, kp, cert),
     }
+}
+
+fn encodeHybrid(comptime M: type, w: *std.Io.Writer, kp: *const M.KeyPair, cert: bool) std.Io.Writer.Error!void {
+    if (!cert) {
+        try messages.writeString(w, M.name);
+        try messages.writeString(w, &kp.public_key);
+    }
+    try M.writePrivate(w, &kp.seed);
 }
 
 fn encodeEcdsa(w: *std.Io.Writer, name: []const u8, curve: []const u8, kp: anytype, cert: bool) std.Io.Writer.Error!void {
@@ -874,6 +879,31 @@ test "add: ssh-mldsa44-ed25519 as OpenSSH 10.6 encodes it (string pk(1344), stri
         try tt.expectEqualSlices(u8, &seed, try cur.string());
         try tt.expectEqualStrings("c", try cur.string());
         try tt.expectEqual(cur.b.len, cur.i);
+    }
+}
+
+test "add: ssh-mldsa87-p384 in the draft's private encoding; under a certificate only the private field" {
+    const seed: [mldsa_p384.seed_length]u8 = @splat(0x31);
+    const mk: userauth.AuthKey = .{ .mldsa87_p384 = try mldsa_p384.KeyPair.fromSeed(&seed) };
+    const sent = try tt.allocator.alloc(u8, 16 * 1024);
+    defer tt.allocator.free(sent);
+    const want_sk = @as([32]u8, @splat(0x31)) ++ [_]u8{ 0, 0, 0, 48 } ++ @as([48]u8, @splat(0x31));
+    const ca = testKey(0x27);
+    const blob = try mk.publicBlob(tt.allocator);
+    defer tt.allocator.free(blob);
+    const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user, .principals = &.{"p"} }, &ca, null);
+    defer tt.allocator.free(cert);
+    for ([_]?[]const u8{ null, cert }) |certificate| {
+        var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
+        var w: std.Io.Writer = .fixed(sent);
+        var c = Client.init(&r, &w);
+        try c.add(tt.allocator, &mk, .{ .certificate = certificate, .comment = "pq" });
+        var cur = Cursor{ .b = w.buffered()[5..] };
+        try tt.expectEqualStrings(if (certificate != null) "ssh-mldsa87-p384-cert" else "ssh-mldsa87-p384", try cur.string());
+        try tt.expectEqualSlices(u8, certificate orelse &mk.mldsa87_p384.public_key, try cur.string());
+        try tt.expectEqualSlices(u8, &want_sk, try cur.string());
+        try tt.expectEqualStrings("pq", try cur.string());
+        try tt.expect(cur.atEnd());
     }
 }
 
