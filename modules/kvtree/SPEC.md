@@ -433,7 +433,7 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Backlog / deferred
 
-- **Readers in other processes beside a writer** (accepted by the owner 2026-12-26: a competitor has it, so we add it). redb 4.5.0 (2026-11-05), the other copy-on-write B-tree compared here, ships it: one writer with any number of read-only processes (byte-range locks). LMDB has had it from the start (its reader table); bbolt, whose model is followed so far, has not. `Options.read_only` (`src/root.zig`) takes a shared lock that excludes a writer. Ours needs a cross-process reader table feeding the reclaim gate. Size: L. (audit 2026-12-25)
+- **Several processes over one store** (accepted by the owner 2026-12-26; scope follows the field). LMDB and redb 4.5.0 (`MultiWriter`) let any number of processes write, one write transaction at a time, beside any number of readers, each new read seeing the newest commit; bbolt, whose model is followed so far, has not. Ours: `Options.lock = .shared`, byte-range locks as the writer lock and the reader table, no format change. In work. Size: L. (audit 2026-12-25)
 
 ## Anchoring
 

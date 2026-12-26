@@ -12,7 +12,7 @@
 
 **Hardening:** fuzz 2026-10-28 (240,000 runs clean (REGEX_FUZZ), ReleaseSafe) · ct n/a — regex engine (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point, 2 MED fixed in `b2b6086e`)
 
-**Performance:** ref 0.00–0.65× Go regexp go1.26 · fastest 0.04–10.93× Rust regex 1.13.1 (measured 2026-11-24)
+**Performance:** ref 0.00–0.68× Go regexp go1.26 · fastest 649× zig-utils/zig-regex v0.5.5 (`fwd_wide`, a pattern whose required last byte is not in the text; 88× on `fwd_mid`, 4.05× `rev_cls`, 1.97× `teddy40`, else 0.00–1.00×); 0.04–10.68× Rust regex 1.13.1 (measured 2026-12-26, bench shield)
 
 **Known defects:** none recorded
 
@@ -31,8 +31,8 @@ documentation and API metadata were read — no foreign source.
 | [PCRE2](https://github.com/PCRE2Project/pcre2) | C | BSD-3-Clause WITH PCRE2-exception | 1.4k | 10.49 (2026-09-28) | Backtracking: backreferences, lookaround, recursion — and no linear-time guarantee. |
 | [tiehuis/zig-regex](https://github.com/tiehuis/zig-regex) | Zig | MIT | 251 | no release (push 2026-01) | Pike VM with captures; allocator at compile, no UTF-8, no comptime, no flags or named groups documented. |
 | [mnemnion/mvzr](https://github.com/mnemnion/mvzr) | Zig | MIT | 140 | v0.3.12 (2026-06-05) | Zero allocation and comptime, but a backtracker (not linear; "not for attacker-controlled patterns"), `.` is one byte, no flags; captures per its README absent. |
-| [quangdn42/regex.zig](https://github.com/quangdn42/regex.zig) | Zig | MIT OR Apache-2.0 | 33 | no release (push 2026-09) | Closest design: Pike VM, RE2-style syntax, flags, lazy, POSIX classes, find/replace/split. Allocates; captures valid only until the next search; `\p` planned; no comptime documented. |
-| [zig-utils/zig-regex](https://github.com/zig-utils/zig-regex) | Zig | MIT | 32 | v0.2.1 (push 2026-09) | NFA + backtracking hybrid with lookaround and backreferences (linear only without them); allocates everywhere. |
+| [quangdn42/regex.zig](https://github.com/quangdn42/regex.zig) | Zig | MIT OR Apache-2.0 | 33 | v0.3.0 (2026-12) | Closest design: Pike VM, RE2-style syntax, flags, lazy, POSIX classes, find/replace/split. Allocates; captures valid only until the next search; `\p` planned; no comptime documented. |
+| [zig-utils/zig-regex](https://github.com/zig-utils/zig-regex) | Zig | MIT | 32 | v0.5.5 (2026-12) | NFA + backtracking hybrid with lookaround and backreferences (linear only without them); allocates everywhere. |
 | [alexnask/ctregex.zig](https://github.com/alexnask/ctregex.zig) | Zig | none (no LICENSE) | 157 | push 2023-08 (dead) | Comptime matcher, few classes, no find; pre-0.12 Zig. |
 
 **Go `regexp` API, one by one** (closed 2026-10-07; every row answered against Go by the oracle):
@@ -82,12 +82,11 @@ names, counts to 100,000, its nest limit); `regex::bytes` → `.utf8 = false`; `
 `find_at`/`captures_at` → `Matcher.find`/`captures` with `from`; RE2's `ANCHOR_START` /
 regex-automata's `Input::anchored` → `Matcher.findAnchored`/`capturesAnchored`; `Regex::new` → `compileOptions`,
 no `RegexBuilder` knobs beyond `Options`. Not here (each with its reason under *What is deliberately not done*): RE2's `ANCHOR_BOTH` (= `fullMatch` of the rest; Rust has none), RE2's Latin-1 mode (bytes
-mode covers non-UTF-8 text), `FilteredRE2` and `PossibleMatchRange` (niche, nobody else). **Head-to-head with quangdn42/regex.zig** (the build-tool consumer's engine, commit `a22a2e68`, both through
-their public APIs, re-run 2026-10-07 night after the backtracker, the literal prefilter, the DFA and
-the window, x86-64 ReleaseFast, same answers on every case): per row with the pattern compiled per
-call (the build-tool consumer's REGEX_MATCH / REGEX_EXTRACT, nine template patterns × eight memo rows) ours/quangd =
-0.27 (0.19–0.40 per case); precompiled find-all over 83 KiB = 0.09 overall (0.02–0.55; the former
-loss `#([0-9]+)` 1.80 is now 0.55).
+mode covers non-UTF-8 text), `FilteredRE2` and `PossibleMatchRange` (niche, nobody else). **Head-to-head with the other Zig engines** (re-run 2026-12-26 on `bench-regex`'s 23 workloads, all through
+their public APIs, x86-64 ReleaseFast, bench shield; same number of matches wherever both compile the pattern): against quangdn42/regex.zig v0.3.0 (`f665847c`; the build-tool consumer's
+engine) ours / theirs = 0.00–0.87, one loss, `[A-Z]+XYZ$` on 26 bytes, 1.59; it does not parse the `\p` row.
+Against zig-utils/zig-regex v0.5.5 (`594e1ee6`) 0.00–1.00 but for the four rows on the Performance line: it looks for a literal
+every match must contain before it runs an engine (see Backlog).
 
 ## What this module is, and what it is not
 
@@ -441,10 +440,12 @@ Consumer build options (CONVENTIONS §4.2), after Rust `regex-syntax`'s `unicode
 
 Open items.
 
-- **Re-run the head-to-head against current quangdn42/regex.zig and zig-utils/zig-regex** (their main up to
-  2026-12-16 and v0.3.0 to v0.5.0: large performance waves in PikeVM rows, first-byte skip, SIMD prefilters, DFA
-  self-loop acceleration; commit titles read 2026-12-25). The card was measured 2026-11-24, against quangdn42 at
-  `a22a2e68`. Size M.
+- **A required-literal check before the engines (found 2026-12-26 by the head-to-head).** `[čřšžťďň].{9}x` over 1 MiB
+  without an `x`: 14.7 ms here, 23 µs in zig-utils/zig-regex v0.5.5, 1.96 ms in Rust regex. When every match must contain a byte or literal
+  that is neither its prefix nor its suffix class, look for it first (`memchr`/`memmem` from the current start) and answer "no
+  match" without it; when it is there, the last occurrence bounds the search. The two other losses are `[A-Z]+XYZ$` on 26 bytes
+  (295 ns; Rust 28, zig-regex 80, quangdn42 203: reverse search from the `$`) and forty six-byte literals (`teddy40`, 115 against 60 µs).
+  Size M.
 - *BOUNCED (waits-external):* **The next Unicode version** — unitext's `tools/ucd_gen/fetch.sh <v>` and `ranges_gen.py --ucd data/<v> -out src`; re-run the Go replay
   (its UNICODE_VERSION count moves) and check new binary properties or property values against regex-syntax once it carries
   that version.

@@ -10,11 +10,15 @@
 //! and the one an application using a system TLS stack would call. The card
 //! line names it as such.
 //!
+//! The candidate for the fastest in the field is RustCrypto's `slh-dsa` 0.2.0
+//! (`tools/rust_bench`), which hashes FORS and WOTS+ several inputs at a time.
+//!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-slhdsa` runs it (always
 //! ReleaseFast); `zig build check-interop` compiles it. Needs `zig` on PATH (it
 //! builds `tools/c_bench/foreign_bench.c` with `zig cc -O3 -march=native`) and
 //! the system OpenSSL >= 3.5 (`libcrypto.so.3`, path below or `LIBCRYPTO_SO`;
-//! no headers needed). Run from the repository root.
+//! no headers needed), and `cargo` (the crates in `tools/rust_bench/Cargo.lock`,
+//! fetched once, built `--offline`). Run from the repository root.
 //!
 //! Workloads: for the parameter sets SHA2-128s, SHA2-128f, SHA2-192s,
 //! SHA2-256s, SHAKE-128s and SHAKE-128f (the sizes/families a certificate or
@@ -34,7 +38,7 @@
 //! are ours/theirs by user-mode cycles when both sides count them (they do not
 //! move with the clock), else by wall time. Before timing anything OpenSSL's
 //! deterministic signature of every set must equal ours byte for byte, and
-//! OpenSSL must accept ours. Arguments filter workloads by substring (no card
+//! OpenSSL must accept ours; RustCrypto likewise. Arguments filter workloads by substring (no card
 //! line then).
 
 const std = @import("std");
@@ -99,6 +103,23 @@ fn once(x: *Ctx) usize {
     unreachable;
 }
 
+/// `cargo build --release --locked --offline` of `tools/rust_bench`, for this CPU.
+fn buildRust(init: std.process.Init) ![]const u8 {
+    const arena = init.arena.allocator();
+    var env = try init.environ_map.clone(arena);
+    try env.put("RUSTFLAGS", "-C target-cpu=native");
+    std.debug.print("{s}: building the RustCrypto side ...\n", .{bench_name});
+    const res = try std.process.run(arena, init.io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", "modules/slhdsa/tools/rust_bench/Cargo.toml", "--target-dir", work_dir ++ "/rust-target" },
+        .environ_map = &env,
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, res.stderr });
+        return error.CargoFailed;
+    }
+    return work_dir ++ "/rust-target/release/slhdsa_rust_bench";
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -133,7 +154,9 @@ pub fn main(init: std.process.Init) !u8 {
     const so = init.environ_map.get("LIBCRYPTO_SO") orelse default_so;
     const exe = try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/slhdsa/tools/c_bench/foreign_bench.c", &.{so});
 
-    // Interop before timing: OpenSSL accepts ours and signs identically.
+    const rust = try buildRust(init);
+
+    // Interop before timing: OpenSSL and RustCrypto accept ours and sign identically.
     inline for (Sets, 0..) |S, i| {
         try bench.foreignOnce(arena, io, bench_name, exe, abs, try arena.print("interop/{s}", .{set_names[i]}));
         const theirs = try dir.readFileAlloc(io, try arena.print("ossl_sig_{s}.bin", .{set_names[i]}), arena, .limited(1 << 20));
@@ -142,21 +165,22 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         }
         _ = S;
+        try bench.foreignOnce(arena, io, bench_name, rust, abs, try arena.print("interop/{s}", .{set_names[i]}));
     }
 
     var ws: std.ArrayList(Work) = .empty;
     for (set_names, 0..) |sn, i| inline for (.{ Kind.sign, Kind.verify, Kind.keygen }) |k| {
         const name = try arena.print("{s}/{s}", .{ sn, @tagName(k) });
-        try ws.append(arena, .{ .name = name, .op = .{ .kind = k, .set = i }, .ref = name });
+        try ws.append(arena, .{ .name = name, .op = .{ .kind = k, .set = i }, .ref = name, .alt = name, .alt_exe = 1 });
     };
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, ctx, once, ws.items, w);
-    try w.print("reference: {s}\nworst ours/OpenSSL = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
+    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ exe, rust }, .abs = abs, .filters = filters, .rounds = rounds }, ctx, once, ws.items, w);
+    try w.print("reference: {s}\nworst ours/OpenSSL = {d:.3} (best {d:.3}); worst ours/fastest = {?d:.3}\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref, s.worst_fast });
     if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> SLH-DSA · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> SLH-DSA · fastest {?d:.2}× (faster of OpenSSL and RustCrypto slh-dsa 0.2.0 per row) (measured <today>)\n", .{ s.best_ref, s.worst_ref, s.worst_fast });
     try w.flush();
     return 0;
 }
