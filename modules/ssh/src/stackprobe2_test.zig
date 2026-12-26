@@ -97,10 +97,17 @@ fn peerMain(i: usize) void {
     server.serverHandshake(&t, fba.allocator(), .{ .host_keys = (&host_key)[0..1] }) catch {};
 }
 
+/// The probe drops what the call returns, and a handshake that failed leaves no key to look for.
+var connect_failed: ?transport.TransportError = null;
+
 fn connectOnce(out: *transport.Transport, gpa: std.mem.Allocator) transport.TransportError!void {
     const i = next_pair;
     next_pair += 1;
-    return transport.connectInto(out, &me_r[i].interface, &me_w[i].interface, gpa, accept_any);
+    conn_fba.reset(); // each handshake begins with all of it
+    return transport.connectInto(out, &me_r[i].interface, &me_w[i].interface, gpa, accept_any) catch |err| {
+        connect_failed = err;
+        return err;
+    };
 }
 
 test "STACKPROBE: no session key residue after transport.connectInto" {
@@ -129,6 +136,7 @@ test "STACKPROBE: no session key residue after transport.connectInto" {
     try connectOnce(&conn, conn_fba.allocator()); // the ciphers `cipherKeys` looks at
     var keys: [4][]const u8 = undefined;
     _ = try P.run("connectInto", connectOnce, .{ &conn, conn_fba.allocator() }, cipherKeys(&conn, &keys), .{});
+    if (connect_failed) |err| return err;
 }
 
 /// The keys of both directions of `t`. Not the whole `CipherState`: what a smaller
