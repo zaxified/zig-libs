@@ -8,9 +8,9 @@
 
 **Audit:** review 2026-10-30 · mutation 2026-12-15 (119/130, 11 eq) · src 35a354b1f2046d35
 
-**Hardening:** fuzz 2026-10-13 (200,000 runs clean, P384_FUZZ, 8 jobs × 25,000, every reach label hit) · ct 2026-10-13 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file; positive control `vartime` flags 11) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
+**Hardening:** fuzz 2026-12-26 (100,000 runs clean on the s2n-bignum paths, P384_FUZZ, 4 jobs × 25,000; 200,000 on 2026-10-13) · ct 2026-12-26 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file, native and `cpu=x86_64`; positive control `vartime` flags 9) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
 
-**Performance:** ref 0.40–0.58× OpenSSL 3.5.5 (measured 2026-12-05) · fastest 1.76× AWS-LC main `6cdb0f20` (verify; keygen 1.70×, sign 1.50×, ECDH 1.11×; against AWS-LC 5.5.0, aws-lc-sys 0.44.0: 0.58–1.13×) (measured 2026-12-26, bench shield)
+**Performance:** ref 0.15–0.28× OpenSSL 3.5.5 (sign, verify, ECDH) · fastest 0.99× AWS-LC main `6cdb0f20` (verify; keygen 0.92×, sign 0.96×, ECDH 0.77×; against AWS-LC 5.5.0, aws-lc-sys 0.44.0: 0.35–0.72×) (measured 2026-12-26, bench shield)
 
 **Known defects:** none recorded
 
@@ -27,15 +27,15 @@ and `openssl speed` / Go's own `go test -bench` only, RustCrypto and aws-lc by t
 | [openssl/openssl](https://github.com/openssl/openssl) — **reference** | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29); measured 3.5.5 | ECDH, ECDSA over any digest, PKCS#8/SPKI/PEM keys in the same library. Measured on the author's host (2026-10-13, three alternating rounds): ECDH 424–446 µs, sign 257–264 µs, verify 595–609 µs — this module 0.95–1.00×, 0.60–0.61×, 0.82–0.84× (*Performance*). |
 | [Go `crypto/ecdh` + `crypto/ecdsa`](https://pkg.go.dev/crypto/ecdsa) `P384()` | Go | BSD-3-Clause | 139k | go1.27.2; measured go1.26.0 | ECDH, ECDSA with RFC 6979 when `rand` is nil (docs), constant-time private-key operations (docs); keys through `crypto/x509`. Go's own benchmarks on the same host (2026-10-13, 3 runs): sign 305–315 µs, verify 868–876 µs, key generation 181–186 µs — this module 0.51×, 0.58×, 0.59×. (`BenchmarkECDH` 774–785 µs is not comparable: what it times per op is not stated in its docs.) |
 | [RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) `p384` | Rust | Apache-2.0 OR MIT | 878 | crate 0.14.0 (2026-07-08); pushed 2026-10-05 | ECDH and ECDSA behind features, PKCS#8/SPKI/PEM codecs, hash-to-curve (README); README warns it was never audited. Not measured. |
-| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | Likely the **fastest** P-384 in the field (s2n-bignum kernels with formal proofs) — measured 2026-12-05 (`zig build bench-p384`): ours/aws-lc keygen 0.79, ECDH 1.10, sign 0.57, verify 0.89. |
+| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | The **fastest** P-384 in the field (s2n-bignum kernels with formal proofs). Its main branch has run s2n-bignum's complete scalar multiplications since 2026-12-22, and so does this module: ours/theirs keygen 0.92, ECDH 0.77, sign 0.96, verify 0.99 (*Performance*). |
 | Zig `std.crypto.ecc.P384` + `sign.ecdsa` | Zig | MIT | — | Zig 0.16.0 | Portable fiat-crypto field, complete formulas and a generic windowed ladder, no base table. Same host, same bench (`bench.zig`, 2026-10-13): ECDH 1140–1167 µs, sign 1293–1311 µs, verify 2391–2456 µs — this module 0.37×, 0.12×, 0.21×. std's deterministic nonces are not RFC 6979 (it mixes a zero noise block in), so its signatures differ from ours and from OpenSSL's. |
 
-**Where we are ahead:** of Zig `std` by 2.7–8× on every operation, with the same `limbs`
-representation (`Fe` converts one to one) and std's API shape; at or below OpenSSL 3.5.5 on every
-measured operation and about twice Go's speed on the same host; RFC 6979 signatures byte-identical
-to OpenSSL's; ctgrind-checked secret paths and a dead-stack burn. **Where we are behind:** no
-ECDH 1.10× aws-lc (the only row behind it; keygen/sign/verify are ahead, *Performance*); no hash-to-curve in this module (RFC 9380 P384_XMD:SHA-384_SSWU — RustCrypto has it; `voprf` carries its own
-built on `Fe`; → *What is deliberately not done*); asm only on amd64 with ADX, BMI2 and AVX (elsewhere the portable product, ~1.4× slower field).
+**Where we are ahead:** of Zig `std` by 10–35× (ECDH, verify, sign), with the same `limbs`
+representation (`Fe` converts one to one) and std's API shape; 3.5–6.5× faster than OpenSSL 3.5.5 on every
+measured operation and level with or ahead of AWS-LC, the fastest; RFC 6979 signatures byte-identical
+to OpenSSL's; ctgrind-checked secret paths and a dead-stack burn. **Where we are behind:**
+no hash-to-curve in this module (RFC 9380 P384_XMD:SHA-384_SSWU — RustCrypto has it; `voprf` carries its own
+built on `Fe`; → *What is deliberately not done*); asm only on amd64 (elsewhere the portable product and this module's own ladders).
 Key codecs (PKCS#8/SPKI/PEM) deliberately live with the consumers, as in `p521`.
 
 ## What this module is, and what it is not
@@ -101,6 +101,29 @@ Renes–Costello–Batina complete formulas (a = −3); the scalar loops run in 
   `02/03‖X` and std's `00` identity encoding; coordinates must be < p and on the curve
   (cofactor 1). Key decoders refuse the identity.
 
+**s2n-bignum scalar multiplications** (2026-12-26) — on x86-64 with the LLVM backend the three
+items above are AWS s2n-bignum's routines, proved correct in HOL Light upstream and taken under MIT-0
+(`src/s2n_p384.zig`, generated by `tools/port_s2n_p384.py`, which checks the sources' SHA-256;
+`NOTICE`). `group.zig`'s `Backend` picks them at compile time; the code described above serves
+every other target and is what the tests compare them with.
+
+| Call | Routine | Needs | What it does |
+|---|---|---|---|
+| `mulBaseCtUnburned` (key derivation, nonce commitment) | `p384_jscalarmulbase` | BMI2, ADX, AVX2 | signed multi-comb, 8 blocks of 7 teeth, 46 KiB table: 6 doublings, 57 additions |
+| the same | `p384_jscalarmulbase_alt` | any x86-64 | the same with SSE2 table scans |
+| `mul`, ECDH | `p384_jscalarmul` | BMI2, ADX | signed 5-bit windows, 16-entry affine table |
+| `mulPublic`, verification | `p384_jscalarmuldouble_VARIABLE_TIME` (`_alt` on any x86-64) | BMI2, ADX | both scalars over one run of doublings |
+
+The `jscalar` forms work on plain values, outside the Montgomery domain, and are the ones AWS-LC
+calls. Their `montjscalar` twins would save the conversion at both ends (`Fe.toPlain`/`fromPlain`,
+one product per coordinate) but were slower in the same bench: keygen 34.5 against 29.1 µs, verify
+153.7 against 120.3 µs. `p384_jscalarmul_alt` is not taken (14,000 lines): without BMI2 and ADX
+`mul` runs the ladder above. `base_table.zig` is not linked where the s2n-bignum comb is. The
+routines need a point on the curve; every decoder here checks it, and `P384`'s public fields set by
+hand are the caller's responsibility. An optimized build with Valgrind requests (ctgrind) runs this
+module's own code for *public* scalars, since memcheck cannot name the frames of branches inside the
+asm; the secret paths are the same in every build.
+
 **ECDH** — SP 800-56A §5.7.1.2: x of d·Q, 48 bytes big-endian; d in [1, n − 1]
 (`NonCanonical` above, `IdentityElement` for 0); Q validated, compressed or uncompressed.
 
@@ -128,7 +151,11 @@ intermediate of those computations.
 (`keygen`), `generateDeterministicInto` + `signPrehashedInto` (`sign`, std's HMAC-SHA-384 counted
 as ours), `ecdhInto` (`ecdh`): 0 in-file contexts, ReleaseFast, CPU skylake — which has ADX, so
 the asm field is the one measured. The positive control `vartime` (a tainted scalar into
-`mulPublic`) reports 11 in-file.
+`mulPublic`) reports 9 in-file.
+
+On that CPU the three secret-scalar multiplications are s2n-bignum's: their only jumps are loop counters
+and calls, every table lookup reads its whole row, signs and selects are `cmov`s or masks. The rows hold
+on `cpu=x86_64` too, where the `_alt` comb and this module's ladder run (2026-12-26).
 
 `Fe.cMov` (every constant-time select) builds its mask through an optimization barrier
 (`blackBox`), as p256 and p521 do: the bare `0 -% c` form compiled to a jump on `c` at ReleaseFast
@@ -222,14 +249,25 @@ generate/fromSecretKey/sign/ecdh/mul in ReleaseFast: green.
 
 `bench.zig` (`P384_BENCH=1`, ReleaseFast) times keygen, ECDH, sign and verify, compared by hand with
 `openssl speed ecdsap384 ecdhp384` on the same host; the card's Performance line carries the current
-figures (the card is authoritative). The speed comes from the amd64 field core
-(reduction by p's shape, a dedicated square, the same core for the scalar field), the fixed-base comb,
-independent products written next to each other in the Jacobian formulas (the core overlaps one block's
-tail with the next block's head only when the next does not wait for it), and the ECDSA x-check without
-an affine conversion (`xEqualsDoubleBasePublic`). Dropped: `*m` operands instead of pointer registers
-plus a `memory` clobber (Zig 0.17 passes the address of a slot holding the pointer; the products came out
-wrong). `zig build bench-p384` (`tools/bench.zig`, ours in-process against `tools/rust_bench`: AWS-LC 5.5.0 through aws-lc-sys 0.44.0 `EC_KEY`/`ECDSA_do_sign`/`ECDH_compute_key`, pinned like hpke's, built offline with cargo; interop gate first: its verifier takes our signature, ours takes its, ECDH secrets equal) puts keygen at 0.79, ECDH 1.10, sign 0.57 (ours RFC 6979, theirs a random nonce), verify 0.89 times aws-lc's time (median of 7 interleaved runs, pinned to one shielded core, user-mode cycles, 2026-12-05; run-to-run spread 2–5 %, keygen 75 % from one outlier run, median stable). What remains against aws-lc is the per-product cost of the asm blocks and the rest of ECDH (its two field
-inversions now run as safegcd).
+figures (the card is authoritative). The speed of the scalar multiplications is s2n-bignum's (*Algorithm*);
+around them, and on other targets, it comes from the amd64 field core (reduction by p's shape, a dedicated
+square, the same core for the scalar field), the fixed-base comb, independent products written next to each
+other in the Jacobian formulas (the core overlaps one block's tail with the next block's head only when the
+next does not wait for it), and the ECDSA x-check without an affine conversion (`xEqualsDoubleBasePublic`).
+Dropped: `*m` operands instead of pointer registers plus a `memory` clobber (Zig 0.17 passes the address of
+a slot holding the pointer; the products came out wrong).
+
+Medians of three alternating rounds on one shielded core, 2026-12-26, in µs. AWS-LC main is a Release build of
+`6cdb0f20` measured by its `bssl speed`; the other columns are `zig build bench-p384` (AWS-LC 5.5.0 through
+aws-lc-sys 0.44.0; interop gate first: its verifier takes our signature, ours takes its, ECDH secrets equal)
+and `openssl speed`. Ours signs with RFC 6979 nonces, theirs with random ones.
+
+| | before | now | AWS-LC main | AWS-LC 5.5.0 | OpenSSL 3.5.5 |
+|---|--:|--:|--:|--:|--:|
+| key generation | 49.0 | 29.4 | 32.0 | 64.9 | — |
+| sign | 55.0 | 37.4 | 38.9 | 105 | 243 |
+| verify | 196 | 122 | 123 | 214 | 550 |
+| ECDH | 174 | 112 | 144 | 154 | 402 |
 
 ## What is deliberately not done
 
@@ -244,6 +282,7 @@ inversions now run as safegcd).
   (key generation on `mulCt(basePoint, s)`), a ReleaseSmall key-generation probe shrank 197 424 → 140 080 B, a gain of
   57 344 B — under the ~100 KB a knob has to save (CONVENTIONS §4.2 practice), because the table's 119 808 bytes are
   partly paid back by the variable-base code that replaces it.
+  Since 2026-12-26 an x86-64 build links s2n-bignum's 46 KiB table instead, so there is less to save.
   Recorded again 2026-12-05 (consumer build-option plan close-out): no knob; the 2026-11-21 figures stand (the probe that produced them was a disposable patched copy, not kept).
 - **Hash-to-curve (RFC 9380 `P384_XMD:SHA-384_SSWU_RO_`) as a point API here.** The reference, OpenSSL 3.5.5, has none, nor
   do std and Go's `crypto/ecdh`; the collection's RFC 9380 hashing to the NIST curves lives with its consumer, `voprf`
@@ -256,9 +295,8 @@ inversions now run as safegcd).
 
 ## Backlog / deferred
 
-- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p384_montjdouble`/`p384_montjadd`, `bignum_montmul_p384`/`bignum_montsqr_p384`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
-- **Port s2n-bignum's new P-384 scalar multiplications (judged 2026-12-26: do it).** aws-lc main (PR 3944, 2026-12-22, s2n-bignum 662afc22) has complete, verified P-384 scalar multiplications (variable point, base comb, double) for x86-64 and aarch64. `bssl speed` of a Release build of `6cdb0f20` against `bench-p384` on the same shielded core: ours / theirs keygen 49.0 / 28.9 µs, sign 55.0 / 36.7 µs, verify 195.9 / 111.0 µs, ECDH 157.1 / 141.4 µs. Three rows leave P1 (1.25×). Port under MIT-0: `p384_montjscalarmulbase` with its table (keygen, sign) and `p384_montjscalarmuldouble_VARIABLE_TIME` (verify, public inputs only), `_alt` forms where BMI2/ADX is missing; `p384_montjscalarmul` only if ECDH gains from it (their ECDH did not move from 5.5.0). Size: M to L. (audit 2026-12-25)
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `arm/p384/p384_jscalarmul.S`, `p384_jscalarmulbase.S`, `p384_jscalarmuldouble_VARIABLE_TIME.S` and their `_alt` twins, the ones the x86-64 port took (`tools/port_s2n_p384.py` adapted). Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 
 ## Roadmap
 
-- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* ECDH is the one row behind aws-lc's s2n-bignum code (1.10×, spread 2.6 %, inside P1's 1.25×; measured 2026-12-05); the arm64 path above would be measured on the CI's arm64 runners.
+- The arm64 path above would be measured on the CI's arm64 runners (from the backlog, 2026-12-16).

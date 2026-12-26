@@ -82,6 +82,17 @@ pub const Fe = struct {
         return A.fromMont(a.limbs);
     }
 
+    /// The value in [0, p) as six little-endian words, outside the Montgomery
+    /// domain: what `s2n_p384.zig`'s routines take and return.
+    pub fn toPlain(a: Fe) Limbs {
+        return a.fromMont();
+    }
+
+    /// The element of a canonical value (`toPlain`'s inverse).
+    pub fn fromPlain(v: Limbs) Fe {
+        return (Fe{ .limbs = v }).mul(.{ .limbs = A.R2 });
+    }
+
     /// Encode as 48 bytes (value in [0, p)).
     pub fn toBytes(a: Fe, endian: std.builtin.Endian) [encoded_length]u8 {
         const l = a.fromMont();
