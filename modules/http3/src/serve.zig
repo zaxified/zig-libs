@@ -44,6 +44,16 @@ pub const Options = struct {
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
+    /// One secret of the service, from which the keys of stateless resets and of address tokens (Retry and
+    /// NEW_TOKEN) are derived, so that they survive a restart and are the same in every process behind one
+    /// address: after a restart an old client is told at once that its connection is gone, and a token of
+    /// before is taken. Null: both keys are drawn at the start. **Whoever has it can end every connection
+    /// and prove any address.** Draw it from a CSPRNG and use it for nothing else. Another secret (a
+    /// rotation) makes old tokens worthless (their client is one with an unproved address again) and old
+    /// connections wait for their idle timeout. Processes may share it only if every datagram of a living
+    /// connection reaches its own process: another one would reset it (RFC 9000 section 21.11).
+    /// Read by `init` only, and not kept.
+    host_key: ?*const [32]u8 = null,
 
     pub const Driver = enum {
         /// `start` makes a thread for each worker, and without `http.dispatcher` a pool for handlers.
@@ -256,30 +266,34 @@ pub const Stats = struct {
     /// Handlers that run, and requests that wait for a thread; 0 with the caller's dispatcher.
     running: usize,
     waiting: usize,
-    // Of the transport, summed over the workers; they only grow. A worker writes them at its turns, so a
-    // sum read meanwhile may be a turn behind in some of them. There is no round trip time here: it is one
-    // connection's (RFC 9002), and a sum or a mean of them says nothing.
-    /// Packets and octets of UDP payload of all connections, closed ones too. Answers without a connection
-    /// (Retry, stateless reset, refusal) are not among them. `packets_lost` is by loss recovery's verdict.
-    packets_sent: u64,
-    packets_received: u64,
-    packets_lost: u64,
-    octets_sent: u64,
-    octets_received: u64,
+    transport: Traffic,
+};
+
+/// Figures of the transport, summed over the workers; they only grow. A worker writes them at its turns, so a
+/// sum read meanwhile may be a turn behind in some of them. There is no round trip time here: it is one
+/// connection's (RFC 9002), and a sum or a mean of them says nothing.
+pub const Traffic = struct {
+    /// Packets of all connections, closed ones too, and their octets of UDP payload. Answers without a
+    /// connection (Retry, stateless reset, refusal) are not among them. `lost` is by loss recovery's verdict.
+    sent: u64 = 0,
+    received: u64 = 0,
+    lost: u64 = 0,
+    octets_sent: u64 = 0,
+    octets_received: u64 = 0,
     /// Handshakes begun, and those that came to an end.
-    handshakes: u64,
-    handshakes_done: u64,
+    handshakes: u64 = 0,
+    handshakes_done: u64 = 0,
     /// CONNECTION_REFUSED and INVALID_TOKEN said to a client: `Admission`, `Connections.max`, a bad token.
-    handshakes_refused: u64,
+    handshakes_refused: u64 = 0,
     /// Retry packets sent, stateless resets sent.
-    retries: u64,
-    resets: u64,
+    retries: u64 = 0,
+    resets: u64 = 0,
     /// Among the refused: those with a Retry token that did not open or was out of date. Handshakes that
     /// came with the token of an earlier connection (NEW_TOKEN).
-    bad_tokens: u64,
-    token_handshakes: u64,
-    /// Datagrams the kernel dropped because a socket's buffer was full.
-    datagrams_dropped: u64,
+    bad_tokens: u64 = 0,
+    token_handshakes: u64 = 0,
+    /// Lost before they were read, because a socket's buffer was full.
+    kernel_drops: u64 = 0,
 };
 
 /// What an engine is given. Everything in it outlives the engine.
@@ -365,6 +379,7 @@ pub const Server = struct {
                 try s.engine.user.init(gpa, io, &setup);
             },
         }
+        s.options.host_key = null;
     }
 
     fn check(o: *const Options) error{InvalidOptions}!void {
@@ -500,19 +515,7 @@ pub const Server = struct {
             inline else => |*e| e.counts(),
         };
         return .{
-            .packets_sent = c.transport.packets_sent,
-            .packets_received = c.transport.packets_received,
-            .packets_lost = c.transport.packets_lost,
-            .octets_sent = c.transport.octets_sent,
-            .octets_received = c.transport.octets_received,
-            .handshakes = c.transport.accepted,
-            .handshakes_done = c.transport.established,
-            .handshakes_refused = c.transport.refusals,
-            .retries = c.transport.retries,
-            .resets = c.transport.resets,
-            .bad_tokens = c.transport.bad_tokens,
-            .token_handshakes = c.transport.token_clients,
-            .datagrams_dropped = c.transport.kernel_drops,
+            .transport = c.transport,
             .connections = c.open,
             .connections_opened = c.opened,
             .requests = s.requests.load(.monotonic),
