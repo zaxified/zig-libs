@@ -43,7 +43,7 @@ const Pair = struct {
 };
 
 fn expectNext(c: *Connection, want: []const u8) !void {
-    try testing.expectEqualStrings(want, c.peekDatagram() orelse return error.NoDatagram);
+    try testing.expectEqualStrings(want, (c.peekDatagram() orelse return error.NoDatagram).bytes);
     c.consumeDatagram();
 }
 
@@ -71,7 +71,7 @@ test "datagrams: both ways, in order, and only the side that offers is sent to" 
     try expectNext(s, "one");
     try expectNext(s, "");
     try expectNext(s, "three");
-    try testing.expectEqual(@as(?[]const u8, null), s.peekDatagram());
+    try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), s.peekDatagram());
     try expectNext(c, "back");
     try testing.expectEqual(@as(u64, 3), c.stats.datagram_frames_sent);
     try testing.expectEqual(@as(u64, 3), s.stats.datagram_frames_received);
@@ -107,7 +107,7 @@ test "datagrams: the largest payload fits one packet, one octet more is refused,
         const before = c.stats.datagrams_sent;
         try p.d.settle();
         try testing.expect(c.stats.datagrams_sent > before);
-        try testing.expectEqual(max, p.d.server().peekDatagram().?.len);
+        try testing.expectEqual(max, p.d.server().peekDatagram().?.bytes.len);
         try testing.expectEqual(@as(?quic.TransportError, null), p.d.fault(1));
     }
 }
@@ -163,7 +163,7 @@ test "datagrams: a full receive queue gives up the oldest" {
     try testing.expectEqual(@as(u64, 16), s.stats.datagrams_dropped_receive);
     var want: u32 = 16;
     while (s.peekDatagram()) |d| : (want += 1) {
-        try testing.expectEqual(want, std.mem.readInt(u32, d[0..4], .big));
+        try testing.expectEqual(want, std.mem.readInt(u32, d.bytes[0..4], .big));
         s.consumeDatagram();
     }
     try testing.expectEqual(@as(u32, 80), want);
@@ -177,7 +177,7 @@ test "datagrams: what is lost is not sent again" {
     _ = try p.d.send(0);
     p.d.lose(1);
     try p.d.wait(5_000 * ms);
-    try testing.expectEqual(@as(?[]const u8, null), p.d.server().peekDatagram());
+    try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), p.d.server().peekDatagram());
     try testing.expectEqual(@as(u64, 1), c.stats.datagram_frames_sent);
     try testing.expect(c.stats.packets_lost != 0);
     try testing.expectEqual(@as(u64, 0), c.inspect().bytes_in_flight);
@@ -228,7 +228,7 @@ test "datagrams: under loss what arrives is a part of what was sent, in order, a
                 s.consume(id, r.bytes.len);
             } else |_| {}
             while (s.peekDatagram()) |got| {
-                const n = std.mem.readInt(u32, got[0..4], .big);
+                const n = std.mem.readInt(u32, got.bytes[0..4], .big);
                 try testing.expect(n >= next_at_least and n < sent);
                 next_at_least = n + 1;
                 received += 1;
@@ -280,7 +280,7 @@ test "datagrams: one that no longer fits the path is dropped, not waited for" {
     try p.d.settle();
     try testing.expectEqual(@as(u64, 1), c.stats.datagrams_dropped_send);
     try expectNext(p.d.server(), "small");
-    try testing.expectEqual(@as(?[]const u8, null), p.d.server().peekDatagram());
+    try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), p.d.server().peekDatagram());
 }
 
 test "datagrams: after close nothing is taken or sent" {
@@ -325,9 +325,18 @@ test "datagrams: 0-RTT under the remembered limit, dropped when the server refus
         try d.connect();
         try testing.expectEqual(case.early, c.early);
         switch (case.early) {
-            .accepted => try expectNext(d.server(), "early"),
+            .accepted => {
+                // Read after the handshake, when `earlyData` says no: the mark stays with the datagram.
+                try testing.expect(!d.server().earlyData());
+                try testing.expect(d.server().peekDatagram().?.early);
+                try expectNext(d.server(), "early");
+                try c.sendDatagram("late");
+                try d.settle();
+                try testing.expect(!d.server().peekDatagram().?.early);
+                try expectNext(d.server(), "late");
+            },
             else => {
-                try testing.expectEqual(@as(?[]const u8, null), d.server().peekDatagram());
+                try testing.expectEqual(@as(?Connection.ReceivedDatagram, null), d.server().peekDatagram());
                 // After the handshake the server's own limit holds.
                 try testing.expect(c.maxDatagramPayload() != null);
             },
@@ -364,4 +373,134 @@ test "datagrams: one as large as the packet gets out though an ACK is always wai
     try c.sendDatagram(bytes[0..max]);
     _ = try d.send(0);
     try testing.expectEqual(@as(u64, 1), c.stats.datagram_frames_sent);
+}
+
+test "datagrams: a peer that takes frames of 1 octet or less is sent none" {
+    for ([_]u16{ 0, 1 }) |size| {
+        const p = try Pair.init(.{ 65535, size });
+        defer p.deinit();
+        const c = p.d.client();
+        try testing.expectEqual(@as(?usize, null), c.maxDatagramPayload());
+        try testing.expectError(error.Unsupported, c.sendDatagram(""));
+        try p.d.settle();
+        try testing.expectEqual(@as(?quic.TransportError, null), p.d.fault(1));
+    }
+}
+
+test "datagrams: a transmit buffer smaller than the path's size does not wedge the queue" {
+    const p = try Pair.init(.{ 65535, 65535 });
+    defer p.deinit();
+    const c = p.d.client();
+    // As after a successful MTU search.
+    c.max_datagram = 1452;
+    const big: [1500]u8 = @splat('b');
+    try c.sendDatagram(big[0..c.maxDatagramPayload().?]);
+    try c.sendDatagram("small");
+    var out: [1200]u8 = undefined;
+    var i: usize = 0;
+    while (i < 20) : (i += 1) _ = c.transmit(c.now + i * 100 * ms, &out, 1);
+    try testing.expectEqual(@as(usize, 0), c.datagram_out.len());
+    try testing.expectEqual(@as(u64, 1), c.stats.datagrams_dropped_send);
+    try testing.expectEqual(@as(u64, 1), c.stats.datagram_frames_sent);
+    try testing.expect(c.maxDatagramPayload().? < 1200);
+}
+
+/// A client that may queue so much.
+fn sendLimited(d: *Duo, w: *World, send: @import("datagram.zig").Limits) !void {
+    var s = setup(w, 65535);
+    s.config.datagrams.send = send;
+    try d.init(testing.allocator, .{ .client = s, .server = setup(w, 65535) });
+    errdefer d.deinit();
+    try d.connect();
+    while (d.client().notice()) |_| {}
+}
+
+test "datagrams: what the send queue can never hold is too large, not a full queue" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    const big: [500]u8 = @splat('b');
+    {
+        try sendLimited(d, w, .{ .octets = 100, .count = 64 });
+        defer d.deinit();
+        const c = d.client();
+        try testing.expectEqual(@as(?usize, 100), c.maxDatagramPayload());
+        try testing.expectError(error.TooLarge, c.sendDatagram(&big));
+        try c.sendDatagram(big[0..100]);
+    }
+    try sendLimited(d, w, .{ .octets = 100, .count = 0 });
+    defer d.deinit();
+    try testing.expectEqual(@as(?usize, null), d.client().maxDatagramPayload());
+    try testing.expectError(error.TooLarge, d.client().sendDatagram(""));
+}
+
+test "datagrams: room made by dropping is said though nothing is sent" {
+    const p = try Pair.init(.{ 65535, 65535 });
+    defer p.deinit();
+    const c = p.d.client();
+    while (c.notice()) |_| {}
+    c.max_datagram = 1452;
+    const big: [1300]u8 = @splat('b');
+    while (c.sendDatagram(&big)) {} else |e| try testing.expectEqual(error.QueueFull, e);
+    // The path shrinks: all of them are dropped, and no datagram leaves.
+    c.max_datagram = 1200;
+    try testing.expectEqual(@as(?quic.connection.Transmit, null), c.transmit(c.now, &p.d.out, 1));
+    try testing.expectEqual(@as(usize, 0), c.datagram_out.len());
+    try testing.expectEqual(@as(?u64, c.now), c.nextTimeout());
+    // What an endpoint does then: the timer, and the notices.
+    c.handleTimeout(c.now);
+    try testing.expect(c.nextTimeout().? > c.now);
+    try testing.expectEqual(quic.connection.Notice.datagram_room, c.notice().?);
+}
+
+test "datagrams: what was not sent is wiped when the peer closes or nothing is heard" {
+    for ([_]bool{ true, false }) |by_peer| {
+        const p = try Pair.init(.{ 65535, 65535 });
+        defer p.deinit();
+        const d = p.d;
+        const c = d.client();
+        try d.server().sendDatagram("received");
+        _ = try d.send(1);
+        try d.deliver(0);
+        try c.sendDatagram("never leaves");
+        if (by_peer) {
+            d.server().close(0, "");
+            _ = try d.send(1);
+            try d.deliver(0);
+        } else {
+            c.handleTimeout(c.now + 100_000 * ms);
+        }
+        try testing.expect(c.isOver());
+        try testing.expectEqual(@as(usize, 0), c.datagram_out.len());
+        // What had arrived can still be read.
+        try expectNext(c, "received");
+    }
+}
+
+test "qlog: a packet full of ACK frames makes one metrics record" {
+    const Count = struct {
+        metrics: usize = 0,
+        fn take(ctx: ?*anyopaque, _: *const quic.qlog.Origin, ev: *const quic.qlog.Event) void {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ev.* == .metrics_updated) x.metrics += 1;
+        }
+    };
+    var count: Count = .{};
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var s = setup(w, 0);
+    s.config.qlog = .{ .ctx = &count, .event = Count.take };
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = setup(w, 0), .server = s });
+    defer d.deinit();
+    try d.connect();
+    var raw: [1000]u8 = undefined;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 5) raw[i..][0..5].* = .{ 0x02, 0x00, 0x00, 0x00, 0x00 };
+    count.metrics = 0;
+    try d.attack(0, &.{}, .{ .raw = &raw });
+    try testing.expectEqual(@as(usize, 1), count.metrics);
+    try testing.expectEqual(@as(?quic.TransportError, null), d.fault(1));
 }

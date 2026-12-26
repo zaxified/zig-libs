@@ -214,6 +214,7 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
     // Of a packet from another address: only frames that move nobody, and what it asks there.
     var probing = true;
     var question: ?[8]u8 = null;
+    var acked = false;
     var it: frame.Iterator = .init(o.payload);
     while (it.next() catch |err| {
         c.fail(frame.code(err), it.frameType());
@@ -238,9 +239,12 @@ fn onPacketFrom(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagra
                 continue;
             }
         }
+        acked = acked or f == .ack;
         onFrame(c, &f, it.frameType(), level, used);
         if (c.isOver()) return .authentic;
     }
+    // Once for the packet: a peer may put hundreds of ACK frames into one.
+    if (acked) c.tellMetrics();
     // Recorded after its frames, so that nothing is acknowledged that was not processed. This cannot
     // fail; `.discarded` when a frame ended the space.
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);
@@ -397,7 +401,6 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
                 error.OutOfMemory => .internal_error,
             }, frame_type);
             mtu.settle(c, 0);
-            c.tellMetrics();
         },
         .crypto => |x| onCrypto(c, level, x.offset, x.data),
         .stream, .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked, .stream_data_blocked, .streams_blocked => {
@@ -432,20 +435,20 @@ fn onFrame(c: *Connection, f: *const frame.Frame, frame_type: u62, level: Level,
         } }),
         .application_close => |x| c.drain(.{ .peer = .{ .space = .application, .code = x.code, .reason = c.keepReason(x.reason) } }),
         .handshake_done => c.confirm(),
-        .datagram => |d| onDatagram(c, d.data),
+        .datagram => |d| onDatagram(c, d.data, level == .early),
     }
 }
 
 /// Kept until the application takes it. No flow control exists, so when the queue is full the oldest
 /// gives way, and without memory the new one is lost: it was never promised to arrive.
-fn onDatagram(c: *Connection, data: []const u8) void {
+fn onDatagram(c: *Connection, data: []const u8, early: bool) void {
     const limits = c.config.datagrams.recv;
     c.stats.datagram_frames_received += 1;
     while (!c.datagram_in.fits(limits, data.len)) {
         if (!c.datagram_in.dropOldest(c.gpa)) break;
         c.stats.datagrams_dropped_receive += 1;
     }
-    c.datagram_in.push(c.gpa, limits, data) catch {
+    c.datagram_in.push(c.gpa, limits, data, early) catch {
         c.stats.datagrams_dropped_receive += 1;
     };
 }

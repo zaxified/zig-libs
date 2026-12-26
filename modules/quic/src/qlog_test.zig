@@ -48,7 +48,7 @@ fn parse(gpa: std.mem.Allocator, file: []const u8, name: []const u8) !usize {
             try testing.expectEqualStrings("JSON-SEQ", top.get("qlog_format").?.string);
             continue;
         }
-        try testing.expect(top.get("time") != null and top.get("data").?.object.count() != 0);
+        try testing.expect(top.get("group_id") != null and top.get("time") != null and top.get("data").?.object.count() != 0);
         if (std.mem.eql(u8, top.get("name").?.string, name)) found += 1;
     }
     return found;
@@ -138,4 +138,37 @@ test "qlog: a packet with more frames than are told says how many are left out" 
     qlog.tellPacket(&sink, &.{ .odcid = .{}, .side = .client, .now = 0 }, false, .one_rtt, 1, 120, &pings);
     try testing.expectEqual(@as(usize, qlog.max_frames), count.frames);
     try testing.expectEqual(@as(usize, 100 - qlog.max_frames), count.omitted);
+}
+
+test "qlog: a sink never sees a stateless reset token" {
+    const Seen = struct {
+        parameters: usize = 0,
+        tokens: usize = 0,
+        fn take(ctx: ?*anyopaque, _: *const qlog.Origin, ev: *const qlog.Event) void {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ev.* != .parameters_set) return;
+            x.parameters += 1;
+            const p = ev.parameters_set.parameters;
+            if (p.stateless_reset_token != null or p.preferred_address != null) x.tokens += 1;
+        }
+    };
+    var seen: [2]Seen = .{ .{}, .{} };
+    const gpa = testing.allocator;
+    const w: *World = try .create(gpa);
+    defer w.destroy();
+    var client: Setup = .{ .world = w };
+    var server = client;
+    client.config.qlog = .{ .ctx = &seen[0], .event = Seen.take };
+    server.config.qlog = .{ .ctx = &seen[1], .event = Seen.take };
+    const d = try gpa.create(Duo);
+    defer gpa.destroy(d);
+    try d.init(gpa, .{ .client = client, .server = server });
+    defer d.deinit();
+    try d.connect();
+    // The server has a token (the client's copy of its parameters holds it), and neither sink is told.
+    try testing.expect(d.client().remote_ids.first().?.token != null);
+    for (seen) |x| {
+        try testing.expectEqual(@as(usize, 2), x.parameters);
+        try testing.expectEqual(@as(usize, 0), x.tokens);
+    }
 }

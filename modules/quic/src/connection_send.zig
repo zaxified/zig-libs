@@ -56,6 +56,7 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
     // Less room makes smaller datagrams, never none while there is any for the smallest.
     const size: usize = @min(c.max_datagram, out.len);
     if (size < min_padded) return null;
+    c.transmit_room = @intCast(@min(out.len, std.math.maxInt(u16)));
     const ecn = c.recovery.ecnToSend();
     var len: usize = 0;
     var n: u16 = 0;
@@ -260,7 +261,7 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         // An ACK that is not due yet leaves the room of the datagram that waits, or with a peer that keeps
         // sending one as large as the packet would never fit.
         if (level == .application and !ack_due) if (c.datagram_out.front()) |d| {
-            rest = @max(rest, datagramFrameLen(d.len));
+            rest = @max(rest, datagramFrameLen(d.bytes.len));
         };
         if (c.recovery.writeAck(c.now, space, payload[0..payload.len -| rest])) |w| {
             o.payload = w.len;
@@ -424,7 +425,7 @@ fn datagramRoom(c: *const Connection, level: Level) usize {
     // First octet and the longest packet number; a long header also has a version, two connection IDs with
     // their lengths, and two octets of Length.
     const head: usize = if (level == .application) 1 + dcid + 4 else 1 + 4 + 1 + dcid + 1 + c.local_cid.len + 2 + 4;
-    const space = @as(usize, c.max_datagram) -| (head + tag_len);
+    const space = @as(usize, @min(c.max_datagram, c.transmit_room)) -| (head + tag_len);
     const limit: usize = @intCast(@min(c.peer_datagram, space));
     // The type, and the Length of what is left.
     var n = limit -| 2;
@@ -439,9 +440,12 @@ pub fn maxDatagramPayload(c: *const Connection) usize {
 /// As many of the waiting datagrams as fit behind what the packet has. They are never sent again, so the
 /// packet's record does not know them.
 fn datagramFrames(c: *Connection, o: *Open, payload: []u8, level: Level) void {
-    while (c.datagram_out.front()) |data| {
-        if (data.len > datagramRoom(c, level)) {
-            // The path has become smaller, or the peer's connection ID longer: it would wait for ever.
+    while (c.datagram_out.front()) |item| {
+        const data = item.bytes;
+        const dropped = data.len > datagramRoom(c, level);
+        if (dropped) {
+            // The path or the caller's buffer has become smaller, or the peer's connection ID longer: it
+            // would wait for ever, and everything behind it.
             _ = c.datagram_out.dropOldest(c.gpa);
             c.stats.datagrams_dropped_send += 1;
         } else {
@@ -453,6 +457,7 @@ fn datagramFrames(c: *Connection, o: *Open, payload: []u8, level: Level) void {
         if (c.datagram_blocked and c.datagram_out.fits(c.config.datagrams.send, 0)) {
             c.datagram_blocked = false;
             c.notices.datagram_room = true;
+            if (dropped) c.datagram_room_unseen = true;
         }
     }
 }

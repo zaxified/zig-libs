@@ -134,7 +134,7 @@ if (c.maxDatagramPayload()) |max| { // null: the peer takes none
     };
 }
 // After `receive`:
-while (c.peekDatagram()) |d| : (c.consumeDatagram()) handle(d);
+while (c.peekDatagram()) |d| : (c.consumeDatagram()) handle(d.bytes, d.early); // early: may be a replay
 ```
 
 A datagram is sent once: not repeated when it is lost, delivered in any order or not at all, and held back like stream
