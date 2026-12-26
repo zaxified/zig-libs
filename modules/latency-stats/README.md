@@ -31,7 +31,8 @@ error); design references HdrHistogram_c (BSD-2-Clause/CC0), HdrHistogram Java
 (CC0-1.0/BSD-2) and the Rust `hdrhistogram` crate (MIT OR Apache-2.0). Source
 read, 2026-11-02, permissive licences, nothing copied: HdrHistogram_c
 `hdr_histogram_log.c` (the V2 byte layout of `wire.zig`) and the Rust crate's
-`add` (the merge-into-empty copy). `tools/` carries the bench harnesses: its
+`add` (the merge-into-empty copy); 2026-12-26: HdrHistogram_c
+`hdr_packed_histogram.c` (sorted indices, counts of one adaptive width). `tools/` carries the bench harnesses: its
 `go_bench/go.mod`, `go.sum` and `rust_bench/Cargo.lock` were generated on
 2026-11-02 by `go mod tidy` / `cargo generate-lockfile` against
 `hdrhistogram-go` v1.4.0 and `hdrhistogram` 7.6.0 (no data files are committed).
@@ -82,6 +83,20 @@ var back = try ls.wire.decode(gpa, bytes, .{ .max_counts = 1 << 20 }); // hostil
 ```
 
 After `wire.decode`, `min()` and `max()` are the bounds of the lowest and highest non-empty counts slot, not the exact recorded extremes (the wire carries counts only); every other query matches the encoded histogram.
+
+Thousands of histograms with a few distinct values each: `PackedHistogram`, whose memory follows the populated slots.
+
+```zig
+var p = try ls.PackedHistogram.init(gpa, .{ .highest = 3_600_000_000_000 }); // no allocation yet
+defer p.deinit();
+try p.record(rtt_ns);              // can need memory; then nothing has changed
+_ = p.valueAtPercentile(99);       // every query as on Histogram, same answers
+try total_packed.add(&p);
+var dense = try p.toHistogram(gpa); // for linear / logarithmic / percentiles, recordCorrected
+try ls.wire.encodeCompressedPacked(&p, gpa, writer); // the same bytes as dense; read with decodePacked
+```
+
+A record is a binary search, and the first one of a slot moves those behind it: when most slots end up in use, the dense one is faster and hardly larger.
 
 `Histogram.countsLen(opts)` says what a configuration costs (8 bytes a slot) before `init` allocates it.
 
