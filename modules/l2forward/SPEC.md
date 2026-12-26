@@ -401,7 +401,7 @@ loops. Unknown I-SIDs, full tables and short input come back as errors or refusa
 
 ## Backlog / deferred
 
-None open.
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). The FDB (`src/root.zig:403`, removals at aging and unlearning): keys are MAC addresses the hosts choose, up to `max_macs_per_isid` (8192) per I-SID, on the data path.
 
 ## Roadmap
 

@@ -371,7 +371,10 @@ pub const Guard = struct {
     /// 16-byte mapped form (`netaddr.Ip.as16`), which unifies IPv4 with
     /// IPv4-mapped IPv6 and a v6 /64 with its subscriber — one client, one
     /// entry.
-    map: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
+    /// An array hash map, because addresses come and go for as long as the
+    /// server runs: `swapRemove` leaves no tombstone, where `std.HashMap`'s
+    /// fill the table until every new address walks all of it under `lock`.
+    map: std.AutoArrayHashMapUnmanaged(Key, *Entry) = .empty,
     /// Every entry is on exactly one of three LRU lists, by `whereOf`:
     /// no live connection and not banned (`idle`: sweep and first eviction
     /// choice), banned with no live connection (`idle_banned`: evicted only
@@ -458,8 +461,7 @@ pub const Guard = struct {
     pub const InitError = error{InvalidOptions};
 
     pub fn deinit(g: *Guard) void {
-        var it = g.map.valueIterator();
-        while (it.next()) |e| g.gpa.destroy(e.*);
+        for (g.map.values()) |e| g.gpa.destroy(e);
         g.map.deinit(g.gpa);
         g.prefix_bans.deinit(g.gpa);
         g.* = undefined;
@@ -1146,7 +1148,7 @@ pub const Guard = struct {
     }
 
     fn removeEntry(g: *Guard, e: *Entry) void {
-        const removed = g.map.remove(e.key);
+        const removed = g.map.swapRemove(e.key);
         std.debug.assert(removed);
         g.listOf(e.where).remove(&e.node);
         g.gpa.destroy(e);
@@ -4660,4 +4662,40 @@ test "mutation 2026-11-25: hooks key an IPv6 peer by its own address (ipOf keeps
     hookState(&g, p1, .closed);
     try testing.expectEqual(@as(u32, 0), g.connCount(mkIp("2001:db8:1::1")));
     try testing.expectEqual(@as(u32, 1), g.connCount(mkIp("2001:db8:2::1")));
+}
+
+/// Slots of a std map's table that are not empty. A removed key must leave
+/// none behind: `std.HashMap` keeps a tombstone there (its `metadata`), which
+/// every later lookup walks over. An array hash map small enough for byte
+/// slots is read through its index header: (entry, distance) pairs, entry
+/// 0xff = empty; with no index yet it is searched linearly.
+fn slotsInUse(map: anytype) !usize {
+    var n: usize = 0;
+    if (comptime @hasField(@TypeOf(map.*), "metadata")) {
+        for (0..map.capacity()) |i| {
+            if (!map.metadata.?[i].isFree()) n += 1;
+        }
+    } else {
+        const header = map.index_header orelse return map.count();
+        try testing.expect(header.bit_index <= 8);
+        const pairs = @as([*]const u8, @ptrCast(header)) + @sizeOf(@TypeOf(header.*));
+        for (0..@as(usize, 1) << @intCast(header.bit_index)) |i| {
+            if (pairs[2 * i] != 0xff) n += 1;
+        }
+    }
+    return n;
+}
+
+test "Guard: addresses that come and go leave no dead slot in the store" {
+    var g = try Guard.init(testing.allocator, .{ .max_tracked_ips = 100 });
+    defer g.deinit();
+    for (0..10_000) |i| {
+        var key: Guard.Key = @splat(0);
+        std.mem.writeInt(u32, key[0..4], @intCast(i), .little);
+        // Held, so that the idle sweep keeps it and the store fills up.
+        const e = g.getOrCreate(key, 0, null).?;
+        e.strikes = 1;
+    }
+    try testing.expectEqual(@as(usize, 100), g.map.count());
+    try testing.expectEqual(g.map.count(), try slotsInUse(&g.map));
 }

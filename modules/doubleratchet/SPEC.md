@@ -290,7 +290,7 @@ its own; killed by the dead-stack probe of `olm`, which runs this code deeper (x
 
 ## Backlog / deferred
 
-Nothing open.
+- **A `std.HashMap` here slows down under churn** (noted 2026-12-26, read from the code, not measured): std leaves a tombstone where an entry was removed and never rehashes (`.claude/rules/zig-pitfalls.md`). The skipped-key table `mkskipped` (`src/ratchet.zig:499`): the peer chooses which counters are skipped, at most `max_skip_store` (2000) keys. The fix is NOT a plain `rehash`, which would move message keys and leave copies behind: build a new table and wipe the old one, as `reserveSkippedWiping` does.
 
 ## Roadmap
 

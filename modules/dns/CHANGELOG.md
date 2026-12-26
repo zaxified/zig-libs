@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **SECURITY, fix:** `CachingResolver`'s table grew slower without limit under churn: `std.HashMap` leaves a tombstone for every removed key and never rehashes, so in time each lookup that found nothing walked the whole table under its mutex, and a stranger can cause it by having new names looked up. It is an array hash map with `swapRemove` now, which leaves nothing behind. No API or behaviour change.
 - **2026-12-25** — **Fix, BEHAVIOURAL:** `OutOfMemory` while reading the hosts file is returned by `lookupIp`/`reverse`; it was taken for no file, so the name went to DNS although the file may have had it.
 - **2026-12-25** — **Fix, BEHAVIOURAL:** a cancel that arrives while `Resolver` reads `resolv.conf` or the hosts file is `error.Canceled`. Before, the read was taken for an unreadable file: the glibc defaults (`127.0.0.1`) were loaded and KEPT, or the hosts file was skipped, the query went to the network and the request was gone. A canceled re-check of `resolv.conf` keeps the loaded copy; a canceled DoT entropy read is `Canceled`, not `TlsFailed`. Since release `2026-08-14`.
 - **2026-12-25** — **BEHAVIOURAL:** `lookupIp` answers `localhost` and `*.localhost` itself (127.0.0.1 and ::1, as `Options.family` allows) when /etc/hosts has no entry, instead of asking DNS with the search list (RFC 6761 §6.3). `resolve` and the typed lookups are unchanged.
