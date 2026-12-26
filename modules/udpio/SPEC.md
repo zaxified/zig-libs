@@ -115,6 +115,10 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   `decodeError` answers null for one. The loopback gives software stamps, which the tests read; hardware stamps have
   not been seen.
 - A group member that closes gives its index to the last member (`socket(7)`); tested.
+- `adopt` is `bind` without the `socket` and `bind` calls, for a descriptor of the caller's: the options that may follow
+  `bind` are set, and `IP_RECVERR`, `SO_TIMESTAMPING`, `SO_TIMESTAMPNS`, `UDP_SEGMENT` and (without `gro`) `UDP_GRO` are
+  cleared unless asked for, because an error queue nobody empties keeps a poll busy, extra control messages can truncate
+  the wanted ones and `UDP_SEGMENT` cuts plain sends. Refused: not UDP over IPv4 or IPv6, no port, a peer. The caller closes.
 - A socket wrapped with `.syscalls = false` uses `std.Io` operations only, for simulated `Io`s and fiber runtimes.
 
 ## Threat model / out of scope
