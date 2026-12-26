@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **BUG FIX:** in bytes mode (`.utf8 = false`) `find`, `captures` and the calls built on them could miss a match, or return a
+  later one, when a thread had died at an assertion just before the prefilter moved on: `((?:\Ba.|)\b\x00)` with `.longest` on
+  `zabb\x00` found nothing. Mostly with `.longest = true`; otherwise only where the Pike VM answers. `isMatch` was right throughout.
 - **2026-12-26** — **Performance:** a literal every match must contain is looked for before an engine runs (`Prefilter.need`), so a text
   without it is answered at the speed of `memchr`: `[čřšžťďň].{9}x` over 1 MiB without an `x` 14.7 ms -> 23 µs. Same matches; no API change
   (`Prefilter` gains two defaulted fields).
