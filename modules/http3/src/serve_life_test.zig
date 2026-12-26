@@ -812,6 +812,8 @@ test "tunnels and stop: one that ends within the grace ends in order, one that d
         }.f);
         stopper.join();
         try r.client.join(&v);
+        // A handler may still be on its way out when the client has heard the end.
+        try reached(&r.site.left, 1);
         try testing.expectEqual(@as(u32, @intFromBool(!ends)), r.site.failed.load(.acquire));
         if (ends) {
             try testing.expectEqual(.whole, calls[0].end);
