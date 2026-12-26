@@ -607,7 +607,9 @@ fn privatePeer() u64 {
 pub const Listens = struct {
     gpa: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    map: std.AutoHashMapUnmanaged(u64, *Held) = .empty,
+    /// An array hash map: streams open and close for as long as the server
+    /// runs, and `swapRemove` leaves no tombstone.
+    map: std.AutoArrayHashMapUnmanaged(u64, *Held) = .empty,
     /// The sink's writer and its routing state: used only inside
     /// `mcp.Server.notify*`, which run under `Transport.lock`.
     feed: std.Io.Writer = .{ .vtable = &.{ .drain = feedDrain }, .buffer = &.{} },
@@ -640,8 +642,7 @@ pub const Listens = struct {
     pub fn finishAll(self: *Listens) void {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        var it = self.map.valueIterator();
-        while (it.next()) |h| h.*.finish();
+        for (self.map.values()) |h| h.finish();
     }
 
     fn add(self: *Listens, peer: u64, held: *Held) error{OutOfMemory}!void {
@@ -653,7 +654,7 @@ pub const Listens = struct {
     fn remove(self: *Listens, peer: u64) void {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        _ = self.map.remove(peer);
+        _ = self.map.swapRemove(peer);
     }
 
     fn heldOf(self: *Listens, peer: u64) ?*Held {
@@ -7408,4 +7409,18 @@ test "Sessions: sessions that come and go leave no dead slot in the registry" {
     try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.map));
     try testing.expectEqual(@as(usize, 50), try slotsInUse(&s.by_tag));
     for (&ids) |*id| try testing.expect(s.exists(id));
+}
+
+test "Listens: streams that open and close leave no dead slot in the registry" {
+    var l = Listens.init(testing.allocator);
+    defer l.deinit();
+    var held: Held = undefined; // only its address is stored
+    for (0..2000) |i| {
+        if (i >= 50) l.remove(i - 50);
+        try l.add(i, &held);
+    }
+    try testing.expectEqual(@as(usize, 50), l.count());
+    try testing.expectEqual(@as(usize, 50), try slotsInUse(&l.map));
+    try testing.expect(l.heldOf(1999) != null);
+    try testing.expect(l.heldOf(1949) == null);
 }
