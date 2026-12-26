@@ -152,6 +152,12 @@ pub const Options = struct {
     delivery_timeout: u64 = 300 * second,
     /// Requests of the connection, after which it drains.
     max_requests: u32 = 10_000,
+    /// How long the connection may be without a request before it drains, whatever else the client sends: PINGs, which
+    /// hold off an idle timeout of the transport, change nothing here. A request is one from its first octet until
+    /// nothing of it is left, so an open stream of events, a WebSocket or an answer that is not all delivered holds
+    /// the connection. Also for a client that never asks. A request that comes while the connection says farewell (see
+    /// `goaway_grace`) is still served. 0: for ever.
+    request_idle_timeout: u64 = 0,
     /// Between the two GOAWAYs of a drain, and between its end and the close: the contract of the
     /// transport shows no round trip time.
     goaway_grace: u64 = 1 * second,
@@ -345,6 +351,8 @@ pub fn ServerConnection(comptime T: type) type {
         admitted: u32 = 0,
         phase: Phase = .serving,
         phase_since: u64 = 0,
+        /// With `request_idle_timeout`: since when there has been no request.
+        idle_since: ?u64 = null,
         begun: bool = false,
         /// The transport was asked to keep the connection (`keepAlive`).
         kept_alive: bool = false,
@@ -699,6 +707,9 @@ pub fn ServerConnection(comptime T: type) type {
             const retiring = c.sweep();
             c.is_idle.store(c.outs.items.len == 0 and c.gate.inflight == 0, .release);
             c.attentive = c.left or retiring or c.phase != .serving;
+            if (c.opts.request_idle_timeout != 0) {
+                if (c.outs.items.len != 0 or c.session.live() != 0) c.idle_since = null else if (c.idle_since == null) c.idle_since = c.now;
+            }
             const more = !c.left and (c.look or c.want.load(.monotonic));
             // Woken already, in a sense: the caller comes back by itself.
             c.attended = more;
@@ -1330,7 +1341,11 @@ pub fn ServerConnection(comptime T: type) type {
                     const at = c.phase_since +| c.opts.goaway_grace;
                     best = @min(best orelse at, at);
                 },
-                else => {},
+                .serving => if (c.idle_since) |t| {
+                    const at = t +| c.opts.request_idle_timeout;
+                    best = @min(best orelse at, at);
+                },
+                .final, .closing => {},
             }
             return if (best) |b| @max(b, c.now) else null;
         }
@@ -1348,13 +1363,19 @@ pub fn ServerConnection(comptime T: type) type {
             c.enter(.announced);
         }
 
+        /// It has been without a request for too long. What came in this turn counts as one.
+        fn overdue(c: *const Self) bool {
+            const since = c.idle_since orelse return false;
+            return c.now >= since +| c.opts.request_idle_timeout and c.outs.items.len == 0 and c.session.live() == 0;
+        }
+
         fn drainStep(c: *Self, q: *T) bool {
             switch (c.phase) {
                 .serving => {
                     c.gate.lock();
                     const asked_for = c.drain_asked or c.gate.closing;
                     c.gate.unlock();
-                    if (!asked_for) if (!(c.opts.draining orelse return false).load(.monotonic)) return false;
+                    if (!asked_for and !c.overdue()) if (!(c.opts.draining orelse return false).load(.monotonic)) return false;
                     c.beginDrain(q);
                 },
                 .announced => {

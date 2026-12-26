@@ -332,7 +332,8 @@ deadlines are its own. A client that takes one octet every 59 s keeps its respon
 
 **Draining.** `drain()`, `Options.draining`, a handler's `connection: close` or `max_requests`: a GOAWAY that rejects
 nothing; after `goaway_grace` (1 s) the final one; when every response is over, `goaway_grace` again and the close.
-The contract shows no round trip time, hence the constant.
+The contract shows no round trip time, hence the constant. `request_idle_timeout` (off by default) begins the same: when no request stream has been open for so long, from the first turn on.
+A request that comes in the turn in which the time is over calls it off; one that comes later is served, and the connection ends all the same.
 
 **The peer's address** is asked for once, when the connection is first driven, and every request shows the same one. A
 handler may take it for where the connection was begun: with early data, or before the path was validated, the address
@@ -435,6 +436,7 @@ when the last one is out: `App.idle` of `quicio`), and `wait`.
 |---|---|---|
 | many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | no answer (`transport.no_room`); refused with a token |
 | an address it does not have | QUIC: three octets for one until the address is validated | |
+| a connection it keeps with PINGs and does not use | `http.request_idle_timeout`, off | drained |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
 | slow handlers | `handlers.per_connection` 8 of 32 threads: four connections can have all of them | its others wait in the connection |

@@ -1302,6 +1302,38 @@ const never: std.atomic.Value(bool) = .init(false);
 const no_key: tlsserver.CertifiedKey = .{ .chain = &.{}, .key = null };
 const broken_tls: tlsserver.Config = .{ .certificate = .{ .fixed = &no_key }, .random = h.server_tls.random };
 
+test "server: PINGs of a client do not hold off request_idle_timeout" {
+    for ([_]bool{ true, false }) |on| {
+        var site: Site = .{};
+        var o = h.plain(Site.handler, &site);
+        // Far longer than the test: only the other limit can end the connection.
+        o.connections.idle_timeout_ms = 120_000;
+        if (on) o.http.request_idle_timeout = 200 * h.ms;
+        var s: serve.Server = undefined;
+        try h.begin(&s, testing.allocator, o);
+        defer s.deinit();
+        var c: Client = undefined;
+        try c.init(s.address());
+        defer c.deinit();
+        const pings: quic.connection.Config = .{ .keep_alive_ms = 10, .idle_timeout_ms = 120_000 };
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &c, .remote = s.address(), .calls = &calls, .config = &pings, .stay = true };
+        defer v.deinit();
+        try c.send(&v);
+        if (on) {
+            try c.join(&v);
+            try testing.expect(v.go_away != null);
+            try testing.expectEqual(code.no_error, v.closed.?.application);
+        } else {
+            try io.sleep(.fromMilliseconds(500), .awake);
+            try testing.expect(!v.over());
+            c.leave(&v);
+            try c.join(&v);
+        }
+        try calls[0].status("200");
+    }
+}
+
 test "a server that never started, and one that was stopped before, end" {
     var s: serve.Server = undefined;
     try s.init(testing.allocator, io, h.plain(Site.handler, null));

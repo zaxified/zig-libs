@@ -1373,6 +1373,95 @@ test "a drain: two GOAWAYs, what runs finishes, then the close" {
     };
 }
 
+test "a connection without a request drains after request_idle_timeout, and not a moment before" {
+    const limit = 5 * second;
+    inline for (both) |T| for ([_]bool{ false, true }) |asks| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.request_idle_timeout = limit;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        // The harness lets some time pass with each turn.
+        r.h.tick = 0;
+        r.h.now = 1000 * second;
+        try r.run();
+        const client = r.h.end(.client);
+        if (asks) {
+            // It has that long again after each request.
+            for (0..3) |_| {
+                try r.wait(limit - 1);
+                const id = try r.request(&get, true);
+                try r.run();
+                try testing.expectEqualStrings("ok", r.seen(id).body.items);
+            }
+        }
+        // It says when it wants to be driven for that.
+        try testing.expectEqual(@as(?u64, r.h.now + limit), r.conn.nextDeadline());
+        try r.wait(limit - 1);
+        try testing.expect(client.goaway == null and r.conn.phase == .serving);
+        try r.wait(1);
+        try testing.expectEqual(@as(?u62, std.math.maxInt(u62) - 3), client.goaway);
+        // Politely: who asks in this moment is served, and that does not call it off.
+        r.h.ses(.client).goaway_received = null;
+        const late = try r.request(&get, true);
+        try r.run();
+        try testing.expectEqualStrings("ok", r.seen(late).body.items);
+        try r.wait(second);
+        try testing.expect(client.goaway.? < 100 and client.closed == null);
+        try r.wait(second);
+        if (T == StreamsTransport) try testing.expectEqual(code.no_error, client.closed.?.application);
+        try testing.expect(client.closed != null);
+        try testing.expectEqual(server.Turn.done, r.turn_was);
+        try r.empty();
+    };
+}
+
+test "without request_idle_timeout a connection without a request stays, and asks for no turn" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = p.options() });
+        defer r.deinit();
+        const id = try r.request(&get, true);
+        try r.run();
+        try testing.expect(r.seen(id).ended);
+        try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+        try r.wait(1_000_000 * second);
+        try testing.expect(r.h.end(.client).goaway == null and r.conn.phase == .serving);
+    }
+}
+
+test "an open stream of events and a request that has begun hold off request_idle_timeout" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.request_idle_timeout = 5 * second;
+        o.limits.body_timeout = 0;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        const events = try r.request(&to("/events"), true);
+        for (0..100) |_| try r.wait(5 * second);
+        const client = r.h.end(.client);
+        try testing.expect(client.goaway == null and !r.seen(events).ended);
+        // From its end on.
+        p.streams.?.close(p.opened.items[0]);
+        try r.run();
+        const upload = try r.request(&post, false);
+        for (0..20) |_| try r.wait(5 * second);
+        try testing.expect(client.goaway == null);
+        try r.send(upload, "all", true);
+        try r.run();
+        try testing.expect(r.seen(upload).ended and client.goaway == null);
+        try r.wait(5 * second);
+        try testing.expect(client.goaway != null);
+    }
+}
+
 test "a drain ends though a client goes on with an upload that was answered early" {
     // The answer itself ends the connection, or somebody else does.
     inline for (both) |T| for ([_]bool{ true, false }) |by_answer| {

@@ -287,6 +287,9 @@ workers and growing for as long as the server lives: packets and octets both way
 `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `no_room` (arrivals left unanswered because `connections.max` or another bound was full), `kernel_drops`
 (lost to a socket buffer that was too small).
 
+**A connection without a request.** `connections.idle_timeout_ms` is silence of the transport, and a client that sends PINGs is not silent. `http.request_idle_timeout`
+(nanoseconds, 0: off) ends a connection that has had no request for so long whatever else comes, with the two GOAWAYs of a stop. An open event stream or WebSocket is a request.
+
 `host_key` is one secret from which the keys of stateless resets and address tokens are derived. With the same one after a
 restart, an old client learns at once that its connection is gone, and its token is taken; without it both keys are drawn at
 the start. Whoever has it can end every connection.

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (server): `server.Options.request_idle_timeout`:** a connection without a request for so long is drained, whatever PINGs come. 0, off, by default.
 - **2026-12-26** — **ADDED (`Client.move`, not yet released):** it returns `Moved`, how many connections moved and stayed.
 - **2026-12-26** — **ADDED (`Client`): `move`** with `MoveError`: after a change of network the HTTP/3 connections and the
   requests under way go on from another socket.
