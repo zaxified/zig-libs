@@ -1047,3 +1047,15 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+test "Conn: a pong that cannot be written is the read's error while we have not closed" {
+    var in: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer in.deinit();
+    try frame.writeFrame(&in.writer, .{ .opcode = .ping, .payload = "p", .mask_key = .{ 1, 2, 3, 4 } });
+    var r_in = pipe(&in);
+    var room: [1]u8 = undefined; // not even the pong's header
+    var out: std.Io.Writer = .fixed(&room);
+    var msg: [16]u8 = undefined;
+    var server: Conn = try .init(.server, &r_in, &out, &msg, .{});
+    try testing.expectError(error.WriteFailed, server.readMessage());
+}
