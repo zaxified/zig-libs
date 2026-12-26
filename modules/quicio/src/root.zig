@@ -41,5 +41,6 @@ test {
     _ = @import("echo_test.zig");
     _ = @import("group_test.zig");
     _ = @import("stop_test.zig");
+    _ = @import("loop_test.zig");
     _ = @import("netns_test.zig");
 }

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** tests of `Group.turn` with loops of the caller's, and README and SPEC about it
+  ("In a loop of your own", "In somebody else's loop"); the declarations are those of the test's App.
 - **2026-12-26** — **ADDED: `Group.turn`**, one turn of a worker that never blocks and says what to wait for (`Next`, `Wait`), for a loop
   of the caller's that has other things to do as well; `Group.run` and the threads of `start` are built on it. `Group.end`. `Accept`
   takes the place of `quic.endpoint.Accept` in `Decision` and has an `arg` for `App.open`; an App may declare `unopened`

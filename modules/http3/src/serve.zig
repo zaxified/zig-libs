@@ -116,8 +116,11 @@ pub const Options = struct {
 /// thread, by several workers at once, and must not block.
 pub const Admission = struct {
     ctx: ?*anyopaque = null,
-    /// Asked once for each first packet of a client that comes, so again when it comes back from a `.prove`. Not
-    /// asked once the server stops, nor for clients the server turns away itself (too many handshakes).
+    /// Asked for each first datagram of a client that the server does not know. After `.accept` it knows it. After
+    /// any other verdict it has forgotten it: the rest of its first flight (which is two datagrams with a
+    /// post-quantum key share), what it sends again, and its return from a `.prove` are asked about anew. So
+    /// count what you accept, not the questions. Not asked once the server stops, nor for clients the server turns
+    /// away itself (too many handshakes).
     admit: *const fn (ctx: ?*anyopaque, worker: usize, client: *const Client) Verdict,
     /// Exactly once for each `.accept`: neither the connection nor a handler of it is there any more, and
     /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
@@ -136,7 +139,7 @@ pub const Admission = struct {
         /// It is told so at once.
         refuse,
         /// It has to come back with proof that it receives at its address, which costs it a round trip and the
-        /// server no memory. One that is `proved` already is forgotten.
+        /// server no memory. One that has just come back with it is forgotten.
         prove,
         /// It hears nothing.
         ignore,

@@ -53,6 +53,7 @@ test {
     _ = @import("serve_test.zig");
     _ = @import("serve_life_test.zig");
     _ = @import("serve_uni_test.zig");
+    _ = @import("serve_loop_test.zig");
     _ = client;
     _ = @import("carrier.zig");
     _ = @import("client_exchange.zig");

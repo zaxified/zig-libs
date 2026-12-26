@@ -19,13 +19,14 @@
 ## What this module is, and what it is not
 
 What stands between `quic.Endpoint`, which knows no sockets, and a program: sockets, threads, sleep and wake, start and
-stop. It parses nothing and keeps no protocol state. `quic` does not depend on it: a framework with an event loop or a
-ring of its own takes `quic.Endpoint` alone.
+stop. It parses nothing and keeps no protocol state. `quic` does not depend on it. A framework with an event loop or a
+ring of its own drives the workers itself, by `Group.turn` (below, "In somebody else's loop"); it need not write them again
+over `quic.Endpoint`.
 
 **Threads of its own, not tasks of `std.Io`.** A worker waits for its socket to have something, for its socket to have
 room, for a wake and for a time, all at once. `std.Io` has no such wait: it would take three tasks and a lock around the
 endpoint, and a switch between them for every datagram. So a worker blocks in one `ppoll(2)`. `Io` is used for the clock,
-for randomness and to close sockets, and `Group.run` lets the caller bring the threads.
+for randomness and to close sockets. `Group.run` lets the caller bring the threads, `Group.turn` the wait as well.
 
 ## Who owns what
 
@@ -82,6 +83,32 @@ share of 5 holds, so it costs its worker time and nobody a turn.
 from 0 to *asleep*: it fails if somebody rang since the turn began. Both are read-modify-write operations on one word, so one
 of them comes first, and in both orders the worker has another turn. What is left before `ring` is seen after `take`.
 
+## In somebody else's loop
+
+`Worker.advance` is one turn: all of "A turn of a worker", and if nothing is left to do the worker is put to *asleep* and says
+what would end the sleep (`Wait`). `Worker.run`, the thread's loop, is `advance` and one `ppoll` of just that, so there is
+one truth, and `Group.turn` gives the same to a loop of the caller's. What such a loop has to know:
+
+| It | then |
+|---|---|
+| wakes because of a descriptor or the time | another turn. It need not say which it was: `take` finds out by itself whether the eventfd was written |
+| comes late, between the turn and its wait | nothing is lost: from *asleep* on whoever rings writes the eventfd, and that stays readable |
+| calls earlier, for no reason, or never waits | a turn as any other. It finds the word at *asleep* and takes it. It costs one receive that brings nothing |
+| waits by level (`poll`, `epoll`) | right. By edge it would miss what a turn left in the socket on purpose, its share being over: but then the turn said `again` |
+| keeps a poll armed over a turn | good only for the same events: `POLLOUT` comes and goes with a full socket, `POLLIN` pauses for 10 ms after a failed receive |
+| waits longer than `until` | connections find out late about loss and silence, their Apps about their own times |
+| does not come back at all | its clients get no answer, and at a stop the other workers do not leave |
+
+**What is written is read.** Whoever rings first after *asleep* writes the eventfd, once, but between the two it may be
+preempted. A turn that sees *asleep and pending* therefore counts one write as owed (`Signal.owed`) and reads until it has come.
+If it only read once, a late write would stay in the eventfd and end every later sleep at once.
+
+**The one more look at the socket.** A thread of the group looks at the socket after a sleep only if `ppoll` said so. A loop
+of the caller's does not say, so the turn always looks: after a wake by the eventfd or the time one `recvmmsg` finds nothing.
+
+**One thread, several workers.** They share nothing that a thread holds, so one thread may drive all of a group, in any order.
+A worker counts among those the others wait for from its first turn on; one that never had a turn is ended by `deinit`.
+
 ## Start and stop
 
 `init` draws the keys, binds in the order of the workers (the first one resolves port 0, and shares the port when it has
@@ -94,10 +121,16 @@ before it. Datagrams that come between the two wait in the kernel.
 | draining | the grace is over, or the worker has no connection | `Group.draining` is true and each connection gets a turn to see it; new clients are refused, `connect` gives `Closing` |
 | closing | each connection is over, at most `close_ns` | a CONNECTION_CLOSE to each |
 | leaving | all workers have come here | datagrams for the others are still handed over |
+| emptying | `App.idle` says true (without it: at once) | every `Conn` is `gone`; tasks run, the socket is not looked at |
+
+**`App.idle`** is for an App that has something on other threads or tasks which only its worker may put away: it posts a task
+when that is done. Without it the worker would be gone, `post` false, and nobody on the right thread. An error of a worker leads
+through this phase too.
 
 `stop` may be called from any thread and from a signal handler, before `start` (the threads end as soon as they begin) and
 again (the earliest end holds). `wait` without a `stop` waits until somebody stops the group or an error does. `deinit`
-stops what still runs and waits for it. All calls of other threads have to have returned before `deinit`, and a signal handler
+stops what still runs and waits for it; a worker that a loop of the caller's has given up is ended on the thread of `deinit`,
+with one CONNECTION_CLOSE for each connection and without asking `App.idle`. All calls of other threads have to have returned before `deinit`, and a signal handler
 that calls `stop` has to be removed: `stop`, `post` and `wake` ring a worker as their last step, and it may be gone by then
 (README, "The end"). **The bound of a stop is `grace_ns + close_ns` and what the App's `gone` takes**, the
 one part that cannot be bounded here: a function that does not return cannot be ended.
@@ -116,6 +149,7 @@ A connection that is finished holds its place until the App says `.done`, or for
 | a failed receive | counted; unless it is about something sent, the socket is not listened to for 10 ms |
 | `accept`: junk, gone, too many, no memory, an invalid configuration | that client is forgotten, each reason has a count, the worker goes on |
 | `App.open` fails | the connection is closed with INTERNAL_ERROR; `gone` is not called |
+| a client the App accepted gets no connection | `App.unopened`, with the `arg` of its `Accept`: so for each `accept` there is one `open` or one `unopened` |
 | `connect` to an address of a family the socket never reaches | `AddressFamilyUnsupported`, at once |
 | another socket has the port, that of another group too | `init`: `AddressInUse`, see "One group for a port" |
 | `ppoll` refused; the descriptor is no socket; a hundred failed receives in a row | the worker tells each of its peers, whatever became of the send to another; the whole group closes, `wait` returns the error |
@@ -240,6 +274,9 @@ dropped.
 - **Start and stop**: each step of the start fails once and nothing is left; stop under load, twice, before the start,
   without a wait; tasks that post tasks while `deinit` runs them; a socket that breaks, also of a worker that waits for the
   others already; a worker that may not wait any more, with a full socket and without; what clients sent is searched in every block given back.
+- **A loop of the caller's** (`loop_test`): one thread drives two workers with `poll`, with one `epoll` instance by level, and without
+  ever waiting, with no limit on a wait but what the workers say; at rest it takes no turn; an App that is not idle; a loop that
+  gives up, and a worker that never had one. In `signal_test` a waker that stands still before its write.
 - **A private network namespace**: a full socket (a slow `tbf` queue: loopback itself never fills a send buffer), loss and
   reordering by `netem`, a `Config.max_datagram` above the MTU (its probes are lost, the connection works), an MTU of
   exactly the 1228 octets that QUIC needs, and one below it. These skip by name where namespaces are not permitted.

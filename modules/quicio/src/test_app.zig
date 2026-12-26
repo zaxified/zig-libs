@@ -112,6 +112,11 @@ pub const Peer = struct {
     restless: bool = false,
     turns: std.atomic.Value(u32) = .init(0),
     gone_count: std.atomic.Value(u32) = .init(0),
+    /// Accepted clients that got no connection.
+    unopened_count: std.atomic.Value(u32) = .init(0),
+    /// It still waits for something, and its worker must not leave.
+    busy: std.atomic.Value(bool) = .init(false),
+    asked: std.atomic.Value(u32) = .init(0),
     /// Of the connections that are over: packets that came twice, and paths on which ECN works.
     duplicates: std.atomic.Value(u64) = .init(0),
     ecn_capable: std.atomic.Value(u32) = .init(0),
@@ -157,7 +162,7 @@ pub const Peer = struct {
             .retry => if (in.validated == .no) .retry else .{ .accept = .{ .tls = &p.tls } },
             .accept_broken => blk: {
                 p.tls.quic = null;
-                break :blk .{ .accept = .{ .tls = &p.tls } };
+                break :blk .{ .accept = .{ .tls = &p.tls, .arg = p } };
             },
             .ignore => .ignore,
         };
@@ -213,6 +218,16 @@ pub const Peer = struct {
     pub fn gone(p: *Peer, s: *Conn) void {
         _ = p.gone_count.fetchAdd(1, .monotonic);
         if (s.job) |j| if (j.state.load(.monotonic) != .wrong) j.state.store(.over, .release);
+    }
+
+    pub fn unopened(p: *Peer, arg: ?*anyopaque) void {
+        std.debug.assert(arg == null or arg.? == @as(*anyopaque, p));
+        _ = p.unopened_count.fetchAdd(1, .release);
+    }
+
+    pub fn idle(p: *Peer) bool {
+        _ = p.asked.fetchAdd(1, .release);
+        return !p.busy.load(.acquire);
     }
 
     /// When it wants its next turn.
@@ -473,6 +488,81 @@ pub const Pair = struct {
 
     pub fn goneAt(p: *const Pair, worker: usize) u32 {
         return p.apps[worker].gone_count.load(.acquire);
+    }
+};
+
+/// A thread with one loop that drives all workers of a group in turn, as somebody would who has other things to
+/// do as well. Its waits have no other end than those the workers name.
+pub const Loop = struct {
+    group: *Group,
+    how: How,
+    /// It gives up its workers after so many rounds.
+    rounds: usize = std.math.maxInt(usize),
+    waits: std.atomic.Value(u32) = .init(0),
+    ended: std.atomic.Value(bool) = .init(false),
+    err: ?root.RunError = null,
+
+    pub const How = enum {
+        poll,
+        /// Its descriptors stay in one epoll instance, by level.
+        epoll,
+        /// It never waits.
+        busy,
+    };
+    const most = 4;
+
+    pub fn main(l: *Loop) void {
+        defer l.ended.store(true, .release);
+        l.drive() catch |err| {
+            l.err = err;
+        };
+    }
+
+    pub fn over(l: *Loop) bool {
+        return l.ended.load(.acquire);
+    }
+
+    fn drive(l: *Loop) root.RunError!void {
+        const n = l.group.workers.len;
+        const ep: linux.fd_t = @intCast(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+        defer _ = linux.close(ep);
+        var watched: [most * 2]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+        var left: [most]bool = @splat(false);
+        for (0..l.rounds) |_| {
+            var fds: [most * 2]linux.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+            var before: ?quic.Instant = null;
+            var again = false;
+            var some = false;
+            for (0..n) |i| if (!left[i]) switch (try l.group.turn(i)) {
+                .again => {
+                    again = true;
+                    some = true;
+                },
+                .wait => |w| {
+                    some = true;
+                    fds[i * 2 ..][0..2].* = w.fds;
+                    if (w.until) |t| before = @min(before orelse t, t);
+                },
+                .left => left[i] = true,
+            };
+            if (!some) return;
+            if (again or l.how == .busy) continue;
+            _ = l.waits.fetchAdd(1, .release);
+            const ms: i32 = if (before) |t| @intCast(@min(std.math.maxInt(i32), (t -| l.group.now() + std.time.ns_per_ms - 1) / std.time.ns_per_ms)) else -1;
+            if (l.how == .poll) {
+                _ = linux.poll(&fds, fds.len, ms);
+                continue;
+            }
+            for (&watched, &fds) |*old, new| {
+                if (old.fd == new.fd and old.events == new.events) continue;
+                var e: linux.epoll_event = .{ .events = @intCast(new.events), .data = .{ .u64 = 0 } };
+                if (old.fd != -1) _ = linux.epoll_ctl(ep, linux.EPOLL.CTL_DEL, old.fd, null);
+                if (new.fd != -1) std.debug.assert(linux.errno(linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, new.fd, &e)) == .SUCCESS);
+                old.* = new;
+            }
+            var events: [1]linux.epoll_event = undefined;
+            _ = linux.epoll_wait(ep, &events, 1, ms);
+        }
     }
 };
 

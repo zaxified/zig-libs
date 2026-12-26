@@ -359,11 +359,13 @@ at the shared port and connections of its own.
 | of the pool (`handlers.threads`, 32) | one handler at a time | touches a transport: it leaves octets and wakes the worker (`quicio.Link`) |
 | the caller's | `start`, `stop`, `wait`, `stats` | |
 
+That is `Options.driver` `.threads`. "In a loop of the caller's" has the other way.
+
 A turn of a connection is 8 rounds or 256 KiB, then the worker goes to the next one.
 
 **The seam.** Only `user_engine.zig` (the client's: `client_engine.zig`) imports `quicio`, and beside it only `carrier.zig` names a connection of `quic` (a test reads the sources). An engine
 gets a `Setup` (options, the finished `server.Options`, the guard against replays) and has `init`, `deinit`, `start`,
-`stop`, `wait`, `address` and `counts`; which one runs is a field, `Options.engine`, with one value today. An engine over
+`stop`, `wait`, `address` and `counts`, for loops `attach`, `turn`, `now` and `dismiss`, and `peerOf`; which one runs is a field, `Options.engine`, with one value today. An engine over
 sockets of the kernel, one for each connection, would bring another transport and another loop and find everything
 else as it is. That is not proven until there is one; the module's transport tests with a kernel's manners cover
 the part below.
@@ -373,13 +375,14 @@ what a handler touches is in a block of its own (`Peer`). When the connection go
 a handler ends, every step fails, `on_detached` hears `gone`. If a handler still runs, the block goes on a list of the
 worker, and the last handler's wake asks the worker to look there. The head of `user_engine.zig` says which access of a
 handler is its last, and why the block is not freed before; a test lets connections die under their handlers with an
-allocator that overwrites what is freed. A handler that never returns keeps its thread, its block, and `wait`.
+allocator that overwrites what is freed. A handler that never returns keeps its thread, its block, its worker (which leaves
+when the last one is out: `App.idle` of `quicio`), and `wait`.
 
 **What one client can take from the others**, beyond "Bounds of the server":
 
 | What it does | Bound (default) | At the bound |
 |---|---|---|
-| many connections | `connections.max` 10 000 for each worker; no bound for one address (backlog) | refused |
+| many connections | `connections.max` 10 000 for each worker; for one address what `admission` says, else no bound | refused |
 | an address it does not have | QUIC: three octets for one until the address is validated | |
 | a handshake that stays half; silence | 10 s; 30 s | closed |
 | unidirectional streams | `connections.max_streams_uni` 8 at once, at least 3, given back as they end; a stream of an unknown type is refused (STOP_SENDING, a glitch), one that never says its type stays. In QUIC: about 256 octets of state each, its octets inside the connection window, and at worst 1 000 ranges behind gaps (some 43 KiB) | the client waits |
@@ -407,7 +410,61 @@ early data rather than forget a ticket.
 most `grace_ns` (10 s); then the rest is closed with H3_NO_ERROR. A client that went without a word keeps the
 server for the whole grace if its last answer was never acknowledged.
 
-**A dual-stack address** (`[::]`): clients of IPv4 show as `::ffff:a.b.c.d` in `Request.peer`.
+**A dual-stack address** (`[::]`): clients of IPv4 show as `::ffff:a.b.c.d` in `Request.peer` and to `admission`.
+
+### In a loop of the caller's
+
+`Options.driver = .loops`: no thread is made. Each worker is `attach`ed once and then driven by `turn`, which is one turn of
+`quicio` and never blocks (`quicio` SPEC, "In somebody else's loop", has the rules of waiting, and why no wake is lost).
+Each may have a dispatcher of its own; requests are counted for all of them.
+
+**Handlers on the loop's own thread.** With `Dispatcher.io` they may be fibers there: the gate of a connection then parks. `turn`
+holds it for moments, and a handler never while it waits, so on one thread nobody waits for it at all. The handlers'
+memory belongs to that thread too, which is why a worker says `.left` only when none of its handlers runs any more, and why
+nothing of them is put away in `wait`.
+
+**What a wake costs then.** A handler that leaves something while its worker rests writes to the eventfd (one system call), the loop
+is woken by it, and the turn reads it and looks at the socket once for nothing: four system calls for one round of all handlers that ran
+between two turns, not for each. A worker that said `again` is not at rest, and a wake costs a swap of one word. That the waker
+is on the same thread is not used: it would take a rule for loops ("after others ran, `turn` before you wait") that costs
+a turn for each round in place of the calls, and that nobody can check.
+
+| What goes wrong | then |
+|---|---|
+| a worker without a loop | its clients get no answer; the others know nothing of it, also not at a stop |
+| a loop that stops calling before `.left` | the other workers stay in their last phase and `wait` waits. `stop` and `turn` without a wait end it in `grace_ns` and at most a second |
+| an error of a worker (socket) | the whole server stops, as with threads: `turn` goes on to `.left`, `wait` says `NetworkFailed` |
+| `deinit` before `.left`, nobody in `turn` | the worker is ended there: a CONNECTION_CLOSE to each client, then its handlers are waited for |
+| `stop` before the first `turn` | the first turns end it |
+
+### Who is let in
+
+`Options.admission` is asked with the address of a client when its first packet is there and nothing is allocated for it. `proved`
+is `Incoming.validated` of `quic`: it came back from a Retry, or with a token of an earlier visit. Whoever counts by address (bans,
+connections for one address) has to count only proved ones, or anybody can use up the share of somebody else by writing that
+address on packets; `.prove` costs an honest client one round trip.
+
+**One client may be asked about several times.** What waits for a verdict is found again by its next datagram; what was refused,
+sent to prove itself or ignored is forgotten, and that costs the server no memory. The usual first flight is two datagrams, for the key share
+of X25519MLKEM768 does not fit into one, so `.prove` and `.refuse` come to two questions and two answers, of which the
+client takes the first. Accepted clients are asked about once: the second datagram finds the connection.
+
+An accepted client may bring a `tlsserver.Config` (a certificate that was changed while the server runs) and a token. The copy
+with the engine's fields (ALPN, `quic`, `random`, `early_data`) lies in the connection's block. **`gone` is the end of both**: once
+for each `.accept`, after the last handler, and on every way out:
+
+| The client | `gone` comes from |
+|---|---|
+| got no block (no memory) | `App.incoming`, at once |
+| got no connection: junk, too many handshakes, an invalid configuration, no memory | `App.unopened` |
+| had a connection: closed by either side, silent, refused by TLS, cut off by a stop | the block's end, `App.free` |
+
+QUIC and TLS do not use the configuration after `App.gone`: the connection is over by then or is destroyed without another
+packet, and an object of TLS that is destroyed does not read it.
+
+`peerOf` copies name and certificate when the handshake ends, for the connection may go before a handler that reads them. No
+memory for the copy ends the connection: a handler could not tell a client without a certificate from one it was not told of. A
+request of early data may run before that; it sees `handshake` false.
 
 ## The client
 
@@ -698,6 +755,10 @@ over TCP, as if it had not been early ("Sent or not").
   (`serve_harness`). Bodies larger than every window, trailers, 103, answers in pieces, event streams left open, handlers
   that block, full pools, clients that give up, fall silent or go, stop with and without grace, two workers, 0-RTT. They
   wait for what they need; `HTTP3_PATIENCE=<seconds>` (20) only ends a test that is stuck. Skipped without loopback.
+- `serve_loop_test`: two workers on one thread that polls four descriptors and runs all handlers itself, through a small scheduler
+  with `Dispatcher.io` (`baton`); a stop with a handler at work, and one whose connection went first; every verdict of `admission`,
+  and `gone` once for six ends of a client, with loops and with threads (what a verdict points to is freed there); `peerOf` with
+  a certificate, without, and in early data; loops that never came or went away.
 - `zig build interop-http3` ([`tools/interop.zig`](tools/interop.zig)): quic-go v0.60.0 (get, 20 MB down, 5 MB up with a
   trailer, 200 requests at once, 0-RTT, 103 and trailers, a download given up, an event stream left, the same handler over
   all three protocols by `alt-svc`), ngtcp2's client with nghttp3 (three requests) and curl with quiche 0.22 (a GET, 1 MB
@@ -857,7 +918,9 @@ over a kernel's QUIC sockets has to answer these.
   other connections wait meanwhile (some 400 ms in a Debug build; a whole request with a new connection took 37 to 117 ms
   to three public servers with ReleaseSafe, 2026-12-25).
 - **Client over QUIC sockets of the kernel**, a second `Options.Engine`.
-- **A bound for one client address**, and a hook that sees a client before its connection is accepted.
+- **A bound for one client address** of the server's own. `admission` lets the caller keep one (2026-12-26).
+- **`admission` decides at once** (2026-12-26). One that has to ask somebody else first would need a client that waits, which `quic.Endpoint`
+  has and `quicio` does not hand on. Size: S to M, when somebody needs it.
 - **A least rate for answers.** A client that takes one octet every 59 s keeps a thread of the pool.
 - **Several hosts behind one address:** stateless reset and address tokens have keys of one process; `quicio` would have
   to take them from outside.

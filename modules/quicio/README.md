@@ -79,6 +79,29 @@ For any thread:
 | `Group.post(worker, task)` | runs a function on a worker's thread; false: not taken, and yours to free |
 | `Group.stop`, `draining`, `now`, `stats`, `address` | |
 
+## In a loop of your own
+
+If your threads have a loop already (a ring, an epoll instance, fibers), it can
+drive the workers instead of `start`. `turn` never blocks, does a bounded share
+of what there is, and says what to wait for:
+
+```zig
+while (true) switch (try g.turn(worker)) {
+    .again => others.run(), // more to do: let others have their turn, then again
+    .wait => |w| _ = try std.posix.poll(&w.fds, …until w.until, on the clock of g.now()…),
+    .left => break, // the group has stopped
+};
+```
+
+- Wait for both descriptors by level; -1 means there is nothing to wait for. Both
+  numbers stay the same, the events of the first one change. Then call `turn`: it
+  need not know what happened, and to call it too early does no harm.
+- One thread may drive several workers, but a worker always has the same thread.
+- After its first turn a worker is driven until `.left` or an error. The others
+  leave together with it. If your loop cannot go on: `stop`, and then `turn`
+  without waiting. If nobody is there any more: `deinit` ends the worker.
+- Every worker needs a loop: the kernel spreads clients over all of them.
+
 ## The end
 
 `stop`, `post` and `Link.wake` still touch the group after what they do can be
