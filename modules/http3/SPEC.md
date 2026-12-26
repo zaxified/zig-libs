@@ -39,7 +39,7 @@ the project's public reputation, not read or measured.
 |---|---|
 | requests and responses, streamed bodies, trailers, interim answers, both sides (`src/session.zig:803`, `src/client.zig:407`) | done |
 | priorities (RFC 9218), GOAWAY and graceful stop (`src/session.zig:1424`, `src/serve.zig:239`, `src/server.zig:140`) | done |
-| classic CONNECT and WebSocket by extended CONNECT (`src/server.zig:100`, `:103`) | done |
+| classic CONNECT, WebSocket and any protocol the server names by extended CONNECT (`server.Options.connect_protocols`) | done |
 | 0-RTT with replay guard and 425, `Alt-Svc`, HTTPS records, fallback to TCP (`src/serve.zig:83`, `:334`, `src/client.zig:114`, `:123`) | done |
 | QPACK dynamic table (`src/session.zig:70`, off by default as nghttp3's decoder) | done, opt-in |
 | bounds on a hostile peer: resets, glitches, stuck readers (`src/session.zig:97`, `:99`) | done |
@@ -48,7 +48,6 @@ the project's public reputation, not read or measured.
 | who is on the connection, for a handler: server name, client certificate (quic-go `r.TLS`): `Server.peerOf` | done |
 | qlog: `quic.Config.qlog` is there, `Options` do not reach it | missing here, nobody would who has a capture and the key log (S, both) |
 | HTTP datagrams (RFC 9297): quic-go `SendDatagram`/`ReceiveDatagram`, quiche `h3` | missing, **a user would notice** who builds MASQUE or WebTransport (M, both; after `quic` DATAGRAM) |
-| extended CONNECT of another protocol than WebSocket: only `websocket` turns the setting on (`src/server.zig:322`); the client already sends any `Upgrade.protocol` | missing, **a user would notice**, the same users (S, server) |
 | keys for stateless reset and address tokens from outside (nginx `quic_host_key`, quic-go `StatelessResetKey`): `Options` (`src/serve.zig`) have none, so after a restart old clients wait for their idle timeout | missing, **a user would notice** (S, server) |
 | what the server counts (quic-go has it per connection) | done: `Server.stats` sums over the workers packets, octets, losses, handshakes begun, done and refused, Retry and reset packets, tokens and datagrams the kernel dropped, closed connections included. No round trip time: it is one connection's; a handler has no call for its own (the connection lives on the worker's thread) |
 | congestion control, datagram size, QUIC version as options (quic-go `QUICConfig`) (`src/serve.zig:57`) | missing, nobody would |
@@ -361,6 +360,11 @@ head 11 to 15 %).
 7. Early data: a request whose method is not safe gets 425 without a handler (`early_unsafe`, `.serve` leaves it to the
    application); the others are served with `Request.early_data` set. A replay has to be found by whoever accepts the
    connection.
+
+**Extended CONNECT** (RFC 9220): `Options.websocket` for WebSockets, `Options.connect_protocols` for protocols the
+server names (`connect-udp`, one of its own); both off by default. A named one is a tunnel as a WebSocket is: the
+handler sees `Request.connect_protocol`, answers with `ResponseWriter.upgrade`, and reads and writes through
+`Request.upgraded`; one that is not named is 501. Test `extended CONNECT of a protocol the server named…`.
 
 **WebSockets** (RFC 9220, `Options.websocket`, off by default). The rules of `:protocol` and of the handler's answer are in
 `http.mux`, one text for HTTP/2 and here (`http` SPEC, "Extended CONNECT for WebSockets"). What this side adds:

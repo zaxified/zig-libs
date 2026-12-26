@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED (server): extended CONNECT of any protocol the server names** (RFC 9220): `server.Options.connect_protocols`.
+  A handler sees `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways; a protocol not named
+  gets 501. Empty by default. The client could ask for any name already (`RequestOptions.upgrade`).
 - **2026-12-26** — **ADDED (`Server`): figures of the transport in `stats`:** `packets_sent`, `packets_received`, `packets_lost`,
   `octets_sent`, `octets_received`, `handshakes`, `handshakes_done`, `handshakes_refused`, `retries`, `resets`, `bad_tokens`,
   `token_handshakes`, `datagrams_dropped`. Sums over the workers that keep what closed connections did.

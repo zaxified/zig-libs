@@ -220,6 +220,11 @@ fn onDetached(ctx: ?*anyopaque, d: http.mux.Detached, event: http3.server.Detach
 `websocket.connect` opens one through an `http.Client` with this module's client in it. Each holds one of the threads
 above, of which a connection may have 8.
 
+**Other protocols of extended CONNECT** (RFC 9220) are named: `.http = .{ .connect_protocols = &.{"chat"}, … }`. The
+handler finds the name in `req.connect_protocol`, accepts with `try rw.upgrade("chat")` and has both directions of the
+stream from `req.upgraded(rw).?`; a protocol that is not named gets 501. A client asks by
+`.upgrade = .{ .protocol = "chat" }` of `http.Client`.
+
 **0-RTT** is off. With `.early_data = .{}` (and `tls.tickets`) a client that comes back may send requests in its first
 flight, which anybody who recorded them can send again: GET, HEAD, OPTIONS, TRACE and QUERY are served and marked
 (`Request.early_data`), others get 425 and come again after the handshake. The server itself remembers used

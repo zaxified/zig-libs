@@ -101,6 +101,10 @@ pub const Options = struct {
     /// Take WebSockets (RFC 9220): the client is told so, and an extended CONNECT reaches the handler as the
     /// GET it is over HTTP/1.1, with `Request.connect_protocol` set. Each holds a handler while it is open.
     websocket: bool = false,
+    /// Further protocols of an extended CONNECT (RFC 9220) to take, as `websocket` takes "websocket": the handler sees
+    /// `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways by
+    /// `Request.upgraded`. A protocol not named here is answered 501. Compared without case (`http.mux`). Borrowed.
+    connect_protocols: []const []const u8 = &.{},
     /// A request that came as early data (0-RTT), with a method that is not safe: anybody who recorded it can
     /// send it again. `.refuse`: 425 Too Early, no handler sees it, and the client sends it once more after the
     /// handshake (RFC 8470 section 5.2). `.serve`: like any other, and the handler asks
@@ -319,7 +323,7 @@ pub fn ServerConnection(comptime T: type) type {
             // Both clocks are kept here, where it is known what the handler does.
             limits.stuck_reader = 0;
             limits.body_timeout = 0;
-            limits.connect_protocol = options.websocket;
+            limits.connect_protocol = options.websocket or options.connect_protocols.len != 0;
             c.* = .{
                 .gpa = gpa,
                 .gate = .init(options.dispatcher),
