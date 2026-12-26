@@ -4,8 +4,8 @@
 //! address is proved, and lies in memory taken for that time.
 //!
 //! A server goes to a new address with the first packet that is authentic, has the highest number so
-//! far and says more than a probe does. It sends there at most three times what came from there, and
-//! asks with PATH_CHALLENGE. The answer ends that, and the path before is forgotten. Without an answer
+//! far and says more than a probe does. It sends there at most three times what came from there (or less:
+//! `Options.unproved_factor`), and asks with PATH_CHALLENGE. The answer ends that, and the path before is forgotten. Without an answer
 //! it goes back to the path before, or to nobody. A packet from the path before brings it back at once:
 //! so the peer wins against somebody who copies its packets and sends them from elsewhere (§9.3.3).
 //!
@@ -19,6 +19,7 @@ const recovery_path = @import("recovery_path.zig");
 const connection = @import("connection.zig");
 const mtu = @import("connection_mtu.zig");
 const burn = @import("burn.zig");
+const packet_number = @import("packet_number.zig");
 const Connection = connection.Connection;
 const Address = types.Address;
 const Instant = types.Instant;
@@ -34,20 +35,33 @@ pub const free_moves = 8;
 const initial_timeout = 999 * std.time.ns_per_ms;
 /// Datagrams that prove that the path carries QUIC (RFC 9000 §8.2.1).
 pub const full_size = 1200;
-/// The smallest datagram that asks: three times the smallest packet of a client pays for it.
+/// The smallest datagram that asks: three times the smallest packet of a client pays for it. With a smaller
+/// factor `askSize` counts the octets.
 pub const challenge_size = 72;
+/// RFC 9000 §8.1: no address gets more than so many times what came from it before it is proved.
+pub const max_factor = 3;
+/// A path is given up after so many probe timeouts. With a smaller factor a client that has little to say pays
+/// for the question with its second or third packet only, which come by its own probe timeout.
+const patience = 3;
+const patience_low = 6;
 
 pub const Path = struct {
     /// Where its first datagram came to.
     local: Address,
     remote: Address,
     /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
-    /// most three times what it received.
+    /// most `factor` times what it received.
     validated: bool,
+    /// `Options.unproved_factor`.
+    factor: u8 = max_factor,
+    /// What each datagram counts beside its payload. The RFC's limit is one of payloads; below it this is one of
+    /// octets on the wire, or many small datagrams would come back for a large one.
+    overhead: u8 = 0,
     /// A client's: its server's address is the one it has had, so there is no limit before the proof either.
     trusted: bool = false,
     /// The connection began here, so its first Initial packets went here.
     began: bool = false,
+    /// Until the proof, `overhead` included.
     received: u64 = 0,
     sent: u64 = 0,
     /// The newest PATH_CHALLENGE that came here, not answered yet.
@@ -63,17 +77,51 @@ pub const Path = struct {
     /// there `Remote.current` says it.
     theirs: u62 = 0,
 
-    /// Octets that may leave now.
+    /// The payload of a datagram that may leave now.
     pub fn budget(p: *const Path) u64 {
         if (p.validated or p.trusted) return std.math.maxInt(u64);
-        return p.received *| 3 -| p.sent;
+        return p.received *| p.factor -| p.sent -| p.overhead;
     }
 
-    /// So many octets left.
-    pub fn count(p: *Path, n: usize) void {
-        p.sent +|= n;
+    /// A datagram of so many octets came from here.
+    pub fn heard(p: *Path, c: *Connection, n: usize) void {
+        if (p.validated or p.trusted) return;
+        p.received +|= n + p.overhead;
+        c.stats.unproved_octets_received += n;
+    }
+
+    /// One left.
+    pub fn count(p: *Path, c: *Connection, n: usize) void {
+        if (p.validated or p.trusted) return;
+        p.sent +|= n + p.overhead;
+        c.stats.unproved_octets_sent += n;
+    }
+
+    /// Where the peer is said to be since `d`.
+    fn fresh(c: *const Connection, d: *const connection.Datagram) Path {
+        const overhead = overheadOf(c.path.factor, &d.remote);
+        return .{ .local = d.local, .remote = d.remote, .validated = false, .factor = c.path.factor, .overhead = overhead, .received = d.bytes.len + overhead };
     }
 };
+
+pub fn overheadOf(factor: u8, remote: *const Address) u8 {
+    return if (factor == max_factor) 0 else types.headerOctets(remote);
+}
+
+/// The smallest datagram with a PATH_CHALLENGE or an answer to one that may go to `p`, under a connection ID of `dcid_len`
+/// octets.
+pub fn askSize(c: *Connection, p: *const Path, dcid_len: usize) usize {
+    if (p.factor == max_factor) return challenge_size;
+    const space: @import("recovery.zig").Space = .application;
+    const pn = c.recovery.nextPacketNumber(space) catch return challenge_size;
+    const pn_len: usize = packet_number.encodedLen(pn, c.recovery.largestAcked(space)) catch 4;
+    return 1 + dcid_len + pn_len + 9 + 16;
+}
+
+/// The same for the path in use.
+pub fn askSizeHere(c: *Connection) usize {
+    return askSize(c, &c.path, c.remote_ids.slots[c.remote_ids.current].cid.len);
+}
 
 /// What a connection has beside the path in use, while there is anything.
 pub const Side = struct {
@@ -119,7 +167,7 @@ pub const Validation = struct {
 pub fn admit(c: *Connection, d: *const connection.Datagram) bool {
     // RFC 9000 §9: a client drops what comes from an address its server does not have.
     if (c.side == .client or c.state == .closing) return false;
-    if (known(c, &d.remote)) |p| p.received +|= d.bytes.len;
+    if (known(c, &d.remote)) |p| p.heard(c, d.bytes.len) else c.stats.unproved_octets_received += d.bytes.len;
     return true;
 }
 
@@ -339,7 +387,7 @@ pub fn migrate(c: *Connection, local: Address) MigrateError!void {
     var before = c.path;
     before.theirs = inUse(c);
     before.ask = false;
-    c.path = .{ .local = local, .remote = before.remote, .validated = false, .trusted = true };
+    c.path = .{ .local = local, .remote = before.remote, .validated = false, .trusted = true, .factor = before.factor };
     _ = c.remote_ids.use(seq);
     // §9.4: whether our host is another one now cannot be seen from here, so everything begins anew.
     // While a move is open there is a fallback, so an unproved path never becomes one.
@@ -461,7 +509,8 @@ fn probed(c: *Connection, d: *const connection.Datagram, used: ?u62) ?*Path {
     const s = sideOf(c) orelse return null;
     const i = freeSlot(c, s);
     take(c, seq);
-    s.slots[i] = .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len, .theirs = seq };
+    s.slots[i] = Path.fresh(c, d);
+    s.slots[i].?.theirs = seq;
     c.paths_changed +%= 1;
     return &s.slots[i].?;
 }
@@ -488,7 +537,7 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
 
     var before = c.path;
     before.theirs = inUse(c);
-    c.path = if (found) |i| s.?.slots[i].? else .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len };
+    c.path = if (found) |i| s.?.slots[i].? else Path.fresh(c, d);
     if (found) |i| s.?.slots[i] = null;
     c.path.ours = used;
     _ = c.remote_ids.use(seq.?);
@@ -568,7 +617,7 @@ fn sameHost(a: *const Address, b: *const Address) bool {
 
 // ── the proof ───────────────────────────────────────────────────────────────
 
-// While an address is unproved, and the limit of three times leaves enough for a challenge, a timer runs that sends one:
+// While an address is unproved, and the limit leaves enough for a challenge, a timer runs that sends one:
 // the pause after the challenge before, or, for one that window or pacer hold back, the probe timeout. Its peer may wait
 // in silence, and then nothing else ever would. So the octets of the challenges to come are spent on nothing else, and
 // only the limit itself may stop the probe timeout, never what is kept back or a full window. `sim/proof.zig` holds
@@ -580,7 +629,7 @@ pub fn begin(c: *Connection) void {
     c.path.asked = 0;
     c.path.ask = c.state == .confirmed;
     if (!c.path.ask) return;
-    const long = 3 * @max(c.recovery.probeTimeout(), initial_timeout);
+    const long = @as(u64, if (c.path.factor == max_factor) patience else patience_low) * @max(c.recovery.probeTimeout(), initial_timeout);
     c.validation.ends_at = c.now +| long;
     c.validation.until = c.now +| 2 * long;
     urge(c);

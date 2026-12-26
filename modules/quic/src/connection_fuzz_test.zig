@@ -6,7 +6,7 @@
 //!   any kind behind its real keys, or an allocator that gives out. In part of them the client's address
 //!   changes at any time, somebody copies its datagrams and sends them from elsewhere, and the path carries
 //!   less than it did, or marks and bleaches ECN. After each step the sums of
-//!   recovery agree, a server keeps to three times what it got from each address, memory stays in its bound
+//!   recovery agree, a server keeps to its limit for each address, memory stays in its bound
 //!   and something is always waited for. While both ends are honest neither finds a fault in the other, every octet
 //!   arrives as it was written, and after the last fault everything written arrives. At the end both
 //!   are over, with one `closed` each.
@@ -131,7 +131,8 @@ const homes = [_]Address{ api.address(100, 50000), api.address(100, 50001), api.
 /// Whose address somebody else writes on datagrams. Nobody there ever answers.
 const victims = [_]Address{ api.address(230, 4444), api.address(230, 4445), api.address(231, 4444) };
 
-/// UDP payload that came from one address, and that went there while it was not proved.
+/// Octets that came from one address, and that went there while it was not proved: of payloads, and with a factor
+/// below 3 with their headers.
 const Account = struct {
     in: u64 = 0,
     out: u64 = 0,
@@ -150,6 +151,8 @@ const Run = struct {
     starving: bool,
     lent: usize = 0,
     accounts: [homes.len + victims.len]Account = @splat(.{}),
+    /// `connection.Options.unproved_factor` of the server.
+    factor: u8,
     /// The server's handshake was over once: from then on only a PATH_CHALLENGE asks.
     settled: bool = false,
     /// The client's address changes; its datagrams are copied.
@@ -160,6 +163,11 @@ const Run = struct {
 
     fn end(r: *Run, side: u1) *Connection {
         return r.d.ends[side].c;
+    }
+
+    /// Of IPv4 and UDP, where they count.
+    fn headers(r: *const Run) usize {
+        return if (r.factor == 3) 0 else 28;
     }
 
     fn account(r: *Run, a: *const Address) !*Account {
@@ -185,8 +193,8 @@ const Run = struct {
             if (from == 1) {
                 const a = try r.account(&t.remote);
                 r.settled = r.settled or c.state == .confirmed;
-                if (!a.read) a.out += t.len;
-                if (a.out > 3 * a.in) {
+                if (!a.read) a.out += t.len + r.headers() * (std.math.divCeil(usize, t.len, t.segment_size) catch unreachable);
+                if (a.out > r.factor * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
                 }
@@ -198,7 +206,7 @@ const Run = struct {
 
     /// `outside`: the address of the client on it.
     fn arrive(r: *Run, to: u1, bytes: []u8, outside: Address, ecn: quic.Ecn) !void {
-        if (to == 1) (try r.account(&outside)).in += bytes.len;
+        if (to == 1) (try r.account(&outside)).in += bytes.len + r.headers();
         trace("{d} ms: {d} gets {d} octets, first {x}", .{ r.d.now / ms, to, bytes.len, if (bytes.len == 0) 0 else bytes[0] });
         const e = &r.d.ends[to];
         const own = e.c.path.local;
@@ -703,6 +711,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     var server = client;
     server.retry_hello = src.index(8) == 0;
     if (server.retry_hello) mark(.hello_retry);
+    server.unproved_factor = 1 + @as(u8, @intCast(src.index(3)));
     const seed = src.value(u32);
     if (src.index(3) == 0 and !server.retry_hello) {
         client.sessions = true;
@@ -729,6 +738,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .hostile = kind < 4,
         .starving = kind == 4,
         .moving = src.index(3) != 0,
+        .factor = server.unproved_factor,
     };
     if (src.index(3) == 0) r.width = 1200 + src.index(300);
     for (&r.count, &r.failing) |*c, *f| c.* = .{ .child = f.allocator() };

@@ -62,6 +62,18 @@ pub const WaitingId = packed struct(u64) { index: u32, generation: u32 };
 /// Handshakes that have not come to an end: how many, and what they hold in memory.
 pub const Load = struct { handshakes: u32, octets: u64 };
 
+/// How a server treats an address that has not proved itself, as one value that may change while endpoints
+/// run: `Config.address_check`.
+pub const AddressCheck = packed struct(u64) {
+    /// As `Config.retry_from.handshakes`. 0: every new client has to prove its address first.
+    retry_from: u32 = 1000,
+    /// As `Config.unproved_factor`. What is out of its range counts as the nearest that is not.
+    unproved_factor: u8 = paths.max_factor,
+    _: u24 = 0,
+
+    pub const Shared = std.atomic.Value(AddressCheck);
+};
+
 /// Connection IDs of the caller's own layout, for a balancer in front of the servers that routes by
 /// them (draft-ietf-quic-load-balancers). Borrowed with `ctx` by `Config`, called on the thread of the
 /// endpoint. IDs of one connection must not be linkable by others (RFC 9000 §5.1): encrypting what
@@ -106,12 +118,21 @@ pub const Config = struct {
     max_connections: u32 = 10_000,
     max_waiting: u16 = 64,
     /// Server: from here on a client has to prove its address with a Retry, or earlier: when handshakes
-    /// have half of the places of `max_connections` that finished ones leave. The octets are a limit for
+    /// have half of the places of `max_connections` that finished ones leave. 0 handshakes: always, which costs
+    /// each new client a round trip. One that brings a token of an earlier visit (NEW_TOKEN) is spared, and has the
+    /// limit of `unproved_factor` like any that proved nothing. The octets are a limit for
     /// 0-RTT data: a packet of it for a handshake not yet finished is dropped, and its client sends it
     /// again, when handshakes could then hold more than that. It is asked for the worst a packet can do,
     /// some 770,000 octets, and also for those that came before their ClientHello, up to four, so a small
     /// limit here takes no 0-RTT at all.
     retry_from: Load = .{ .handshakes = 1000, .octets = 32 << 20 },
+    /// Server: `connection.Options.unproved_factor` of each client: how many times what came from an address goes
+    /// there before it is proved, 1 to 3.
+    unproved_factor: u8 = paths.max_factor,
+    /// Server: then `retry_from.handshakes` and `unproved_factor` are those of this value and not the ones above. It is
+    /// read once for each first contact of a client, so its owner may store another one at any time, on any
+    /// thread, for all endpoints that share it. Clients that are in keep what they came in with.
+    address_check: ?*const AddressCheck.Shared = null,
     /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
     /// may be passed by what they still need: SPEC.md, "What handshakes hold".
     drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
@@ -161,6 +182,7 @@ pub const Config = struct {
     pub fn check(c: *const Config) error{InvalidConfig}!void {
         try c.connection.check();
         if (c.max_connections == 0 or c.max_connections > 1 << 24 or
+            c.unproved_factor == 0 or c.unproved_factor > paths.max_factor or
             c.workers == 0 or c.workers > 256 or c.worker >= c.workers or
             (c.keys.token == null and (c.workers != 1 or c.keys.token_before != null)) or
             @max(c.answers_per_second, c.retries_per_second, c.trials_per_second) > std.time.ns_per_s) return error.InvalidConfig;
@@ -272,10 +294,17 @@ pub const Stats = struct {
     datagrams: u64 = 0,
     accepted: u64 = 0,
     connected: u64 = 0,
-    /// Among the accepted: those whose handshake came to an end, and those that brought the token of a
-    /// NEW_TOKEN frame of ours (of another connection) and so had their address proved by it.
+    /// Among the accepted: those whose handshake came to an end, those that brought the token of a
+    /// NEW_TOKEN frame of ours (of another connection), and those that came back from a Retry, which proved
+    /// their address. `retries` says how many were asked to.
     established: u64 = 0,
     token_clients: u64 = 0,
+    retry_clients: u64 = 0,
+    /// UDP payload from addresses that proved nothing, for no connection that is here, and what they were
+    /// answered (`retries`, `negotiations`, `resets`, `refusals`). The connections count their own: `connection.Stats`
+    /// has the same two.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     /// `accept` found nothing in what had come.
     junk: u64 = 0,
     /// Datagrams for another worker.
@@ -400,6 +429,7 @@ const Waiting = struct {
     prev: u32 = none,
     hash: u32 = undefined,
     incoming: Incoming = undefined,
+    factor: u8 = undefined,
     count: u8 = 0,
     kept: [max_waiting_datagrams]struct { chunk: [*]u8, len: u32, ecn: types.Ecn } = undefined,
 };
@@ -544,6 +574,7 @@ pub const Endpoint = struct {
     fn short(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
         const n = e.cfg.cid_len;
         if (d.bytes.len < 1 + @as(usize, n)) {
+            e.counters.unproved_octets_received += d.bytes.len;
             e.counters.dropped_malformed += 1;
             return null;
         }
@@ -554,6 +585,7 @@ pub const Endpoint = struct {
             if (e.findReset(e.routes.ofReset(tail, &d.remote), tail, &d.remote)) |i| return e.feed(now, i, d);
         }
         if (!handed) if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
+        e.counters.unproved_octets_received += d.bytes.len;
         // Without the fixed bit it may be another protocol on this port.
         if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
             e.counters.dropped_unknown += 1;
@@ -565,15 +597,20 @@ pub const Endpoint = struct {
         var noise: [answers.reset_most]u8 = undefined;
         e.draw(&noise);
         e.counters.resets += 1;
-        return answer(d.local, d.remote, answers.reset(reply, &token, &noise));
+        return e.answer(d.local, d.remote, answers.reset(reply, &token, &noise));
     }
 
     fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, handed: bool, reply: *[max_reply]u8) ?Outcome {
+        // Taken back below where it is a connection's here or at another worker, which counts it.
+        e.counters.unproved_octets_received += d.bytes.len;
         const h = Invariant.read(d.bytes) orelse {
             e.counters.dropped_malformed += 1;
             return null;
         };
-        if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| return e.feed(now, i, d);
+        if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| {
+            e.counters.unproved_octets_received -= d.bytes.len;
+            return e.feed(now, i, d);
+        };
         // Nobody new comes in this way, and nobody is answered.
         if (handed) {
             e.counters.dropped_handed += 1;
@@ -592,7 +629,7 @@ pub const Endpoint = struct {
             }
             if (!e.allowed(&e.negotiations, now, e.cfg.answers_per_second)) return null;
             e.counters.negotiations += 1;
-            return answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
+            return e.answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
         }
         const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch {
             e.counters.dropped_malformed += 1;
@@ -603,18 +640,29 @@ pub const Endpoint = struct {
                 const hash = e.routes.ofFirst(h.dcid, &d.remote);
                 if (e.findFirst(hash, h.dcid, &d.remote)) |ref| switch (ref.row) {
                     .waiting => {
-                        e.keep(&e.waiting[ref.slot], d);
+                        const w = &e.waiting[ref.slot];
+                        if (w.incoming.validated == .retry) e.counters.unproved_octets_received -= d.bytes.len;
+                        e.keep(w, d);
                         return null;
                     },
-                    else => return e.feed(now, ref.slot, d),
+                    else => {
+                        e.counters.unproved_octets_received -= d.bytes.len;
+                        return e.feed(now, ref.slot, d);
+                    },
                 };
                 if (p == .initial) {
-                    if (e.otherWorker(h.dcid)) |w| if (e.followsAnswer(now, d, &p.initial)) return e.handOver(w, d);
+                    if (e.otherWorker(h.dcid)) |w| if (e.followsAnswer(now, d, &p.initial)) {
+                        e.counters.unproved_octets_received -= d.bytes.len;
+                        return e.handOver(w, d);
+                    };
                     return e.firstContact(now, hash, d, &p.initial, reply);
                 }
             },
             // It is addressed to a connection ID that a server made, so the octet means something.
-            .handshake => if (e.otherWorker(h.dcid)) |w| return e.handOver(w, d),
+            .handshake => if (e.otherWorker(h.dcid)) |w| {
+                e.counters.unproved_octets_received -= d.bytes.len;
+                return e.handOver(w, d);
+            },
             else => {},
         }
         e.counters.dropped_unknown += 1;
@@ -913,6 +961,7 @@ pub const Endpoint = struct {
             .retry => |original| {
                 in.validated = .retry;
                 in.original_dcid = original;
+                e.counters.unproved_octets_received -= d.bytes.len;
             },
             .new_token => in.validated = .new_token,
             .bad_retry => {
@@ -931,7 +980,8 @@ pub const Endpoint = struct {
             e.counters.dropped_full += 1;
             return null;
         }
-        if (in.validated == .no and e.reached(e.retryFrom())) {
+        const check: AddressCheck = if (e.cfg.address_check) |x| x.load(.monotonic) else .{ .retry_from = e.cfg.retry_from.handshakes, .unproved_factor = e.cfg.unproved_factor };
+        if (in.validated == .no and e.reached(e.retryFrom(check.retry_from))) {
             return .{ .reply = e.retryTo(now, &in, reply) orelse return null };
         }
         if (e.waiting_free == none) {
@@ -944,7 +994,7 @@ pub const Endpoint = struct {
         const k = e.waiting_free;
         const w = &e.waiting[k];
         e.waiting_free = w.next;
-        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in };
+        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in, .factor = std.math.clamp(check.unproved_factor, 1, paths.max_factor) };
         if (e.line.last == none) e.line.first = k else e.waiting[e.line.last].next = k;
         e.line.last = k;
         e.waiting_count += 1;
@@ -957,11 +1007,11 @@ pub const Endpoint = struct {
         return .{ .incoming = .{ .index = k, .generation = w.generation } };
     }
 
-    /// `Config.retry_from`, but clients that proved nothing never get more than half of the places that
+    /// From when on a Retry is sent: but clients that proved nothing never get more than half of the places that
     /// connections past their handshake leave.
-    fn retryFrom(e: *const Endpoint) Load {
+    fn retryFrom(e: *const Endpoint, handshakes: u32) Load {
         const places = e.cfg.max_connections - (e.used - e.half_open.handshakes);
-        return .{ .handshakes = @min(e.cfg.retry_from.handshakes, places / 2), .octets = e.cfg.retry_from.octets };
+        return .{ .handshakes = @min(handshakes, places / 2), .octets = e.cfg.retry_from.octets };
     }
 
     /// Clients that wait count as handshakes: accepted all at once, they are.
@@ -1030,15 +1080,18 @@ pub const Endpoint = struct {
             // A token of NEW_TOKEN can be used again by whoever saw it, from its address (RFC 9000 §8.1.4): it
             // spares the Retry, and the limit against amplification stays.
             .address_validated = in.validated == .retry,
+            .unproved_factor = w.factor,
             .reset_token = &token,
         });
         for (w.kept[0..w.count]) |x| {
             const bytes = x.chunk[0..x.len];
+            // The connection counts it from here on.
+            if (in.validated != .retry) e.counters.unproved_octets_received -= x.len;
             e.feedHalfOpen(c, now, e.half_open.octets + (e.inUse() -| before), &.{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
         }
         const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
         const hash = w.hash;
-        const by_token = in.validated == .new_token;
+        const by = in.validated;
         e.forget(id.index);
         if (c.stats.packets_received == 0) {
             e.counters.junk += 1;
@@ -1054,7 +1107,8 @@ pub const Endpoint = struct {
         e.half_open.handshakes += 1;
         e.half_open.octets += @intCast(@max(0, octets));
         e.counters.accepted += 1;
-        e.counters.token_clients += @intFromBool(by_token);
+        e.counters.token_clients += @intFromBool(by == .new_token);
+        e.counters.retry_clients += @intFromBool(by == .retry);
         return handleOf(e, i);
     }
 
@@ -1088,7 +1142,9 @@ pub const Endpoint = struct {
         if (!e.allowed(&e.refusals, now, e.cfg.answers_per_second)) return null;
         e.counters.refusals += 1;
         const own = e.drawCid();
-        return answer(in.local, in.remote, answers.close(reply, in.version, &in.dcid, &in.scid, &own, code)).reply;
+        const said = answers.close(reply, in.version, &in.dcid, &in.scid, &own, code);
+        if (in.validated == .retry) return replyTo(in.local, in.remote, said);
+        return e.answer(in.local, in.remote, said).reply;
     }
 
     fn retryTo(e: *Endpoint, now: Instant, in: *const Incoming, reply: *[max_reply]u8) ?Transmit {
@@ -1099,7 +1155,7 @@ pub const Endpoint = struct {
         e.draw(&nonce);
         var token: [token_mod.retry_len]u8 = undefined;
         token_mod.sealRetry(&token, e.tokenKeys().now, &nonce, &in.remote, &scid, &in.dcid, e.unix(now));
-        return answer(in.local, in.remote, answers.retry(reply, in.version, &in.dcid, &in.scid, &scid, &token, @truncate(e.random()))).reply;
+        return e.answer(in.local, in.remote, answers.retry(reply, in.version, &in.dcid, &in.scid, &scid, &token, @truncate(e.random()))).reply;
     }
 
     fn allowed(e: *Endpoint, b: *Bucket, now: Instant, per_second: u32) bool {
@@ -1108,8 +1164,14 @@ pub const Endpoint = struct {
         return yes;
     }
 
-    fn answer(local: Address, remote: Address, bytes: []u8) Outcome {
-        return .{ .reply = .{ .local = local, .remote = remote, .ecn = .not_ect, .len = bytes.len, .segment_size = @intCast(bytes.len) } };
+    /// To an address that proved nothing.
+    fn answer(e: *Endpoint, local: Address, remote: Address, bytes: []const u8) Outcome {
+        e.counters.unproved_octets_sent += bytes.len;
+        return .{ .reply = replyTo(local, remote, bytes) };
+    }
+
+    fn replyTo(local: Address, remote: Address, bytes: []const u8) Transmit {
+        return .{ .local = local, .remote = remote, .ecn = .not_ect, .len = bytes.len, .segment_size = @intCast(bytes.len) };
     }
 
     // ── connections ─────────────────────────────────────────────────────────

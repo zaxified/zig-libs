@@ -88,7 +88,7 @@ fn Run(comptime S: type) type {
         handles_n: usize = 0,
         ids: [16]struct { w: *Worker, id: endpoint.WaitingId } = undefined,
         ids_n: usize = 0,
-        saved: [6]struct { from: Address, to: Address, len: usize, bytes: [1500]u8 } = undefined,
+        saved: [6]struct { from: Address, to: Address, proves: bool, len: usize, bytes: [1500]u8 } = undefined,
         saved_n: usize = 0,
 
         fn worker(r: *Self) *Worker {
@@ -171,10 +171,14 @@ fn Run(comptime S: type) type {
                     const x = &r.saved[r.saved_n % r.saved.len];
                     x.from = f.from;
                     x.to = f.to;
+                    x.proves = f.proves;
                     x.len = f.bytes.len;
                     @memcpy(x.bytes[0..x.len], f.bytes);
                     // Or it comes from elsewhere, and only from there.
-                    if (r.src.index(4) == 0) f.from = r.anyone();
+                    if (r.src.index(4) == 0) {
+                        f.from = r.anyone();
+                        f.proves = false;
+                    }
                     r.saved_n += 1;
                 }
             }
@@ -194,7 +198,14 @@ fn Run(comptime S: type) type {
                 if (h.address.eql(&x.to)) break h;
             } else &r.t.hosts[0]; // an answer to somebody who is nobody
             const w = &h.workers[r.src.index(h.workers.len)];
-            try r.arrive(w, if (r.src.index(4) == 0) r.anyone() else x.from, bytes[0..len], 0);
+            const from = if (r.src.index(4) == 0) r.anyone() else x.from;
+            if (r.t.book) |*b| {
+                if (h != &r.t.hosts[0]) {
+                    // It may be the first that its client hears of the server.
+                    if (x.from.eql(&r.t.hosts[0].address)) (try b.page(&x.to)).heard = true;
+                } else if (x.proves and from.eql(&x.from)) (try b.page(&from)).proved = true;
+            }
+            try r.arrive(w, from, bytes[0..len], 0);
         }
 
         /// Calls no turn asked for.
@@ -298,6 +309,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .spare_connections = @intCast(src.index(3)),
         .pool = .{ .max_free = @intCast(src.index(4)) },
         .unix_at_zero = if (src.index(8) == 0) @bitCast(src.value(u64)) else 1_797_984_000,
+        .unproved_factor = 1 + @as(u8, @intCast(src.index(3))),
     };
     const client: endpoint.Config = .{
         .connection = undefined,
@@ -325,6 +337,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .wide = ([_]u16{ 0, 500, 1000 })[src.index(3)],
         .keeps_batch = src.index(2) == 0,
         .minds_timers = src.index(2) == 0,
+        .book = true,
         .allocators = .{ r.failing[0].allocator(), r.failing[1].allocator() },
     });
     defer t.deinit();
@@ -386,6 +399,7 @@ pub fn fuzzEndpoint(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                         const f = &t.air.items[src.index(t.air.items.len)];
                         if (!f.to.eql(&t.hosts[0].address) or f.bytes.len == 0 or f.bytes[0] & 0x80 != 0) continue;
                         f.from = r.anyone();
+                        f.proves = false;
                         break;
                     }
                     try t.run(4000 * ms);

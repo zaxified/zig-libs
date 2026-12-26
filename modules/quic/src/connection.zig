@@ -211,6 +211,12 @@ pub const Options = struct {
     token: []const u8 = "",
     /// Server: a token has proved the client's address (RFC 9000 §8.1).
     address_validated: bool = false,
+    /// Server: how many times what came from an address may go there before the peer has proved that it is there, 1 to
+    /// 3, at the start and after each change of its address. 3 is the limit of RFC 9000 §8.1. With 1, or 2, the headers
+    /// of IP and UDP count too, so with 1 nobody gets more octets than were sent in his name. The price: a handshake
+    /// with more than a datagram of certificates takes one more round trip (none after a Retry), and a client that
+    /// moves waits longer for its data.
+    unproved_factor: u8 = paths.max_factor,
     /// Server: the reset token of `local_cid` (RFC 9000 §10.3).
     reset_token: ?*const [16]u8 = null,
 };
@@ -288,6 +294,9 @@ pub const Stats = struct {
     datagrams_sent: u64 = 0,
     octets_received: u64 = 0,
     octets_sent: u64 = 0,
+    /// Among them, at a server: from and to addresses that were not proved at that moment.
+    unproved_octets_received: u64 = 0,
+    unproved_octets_sent: u64 = 0,
     packets_received: u64 = 0,
     packets_sent: u64 = 0,
     /// Packets that were lost, by the verdict of recovery.
@@ -570,7 +579,8 @@ pub const Connection = struct {
         const side: Side = o.tls;
         const cfg = o.config;
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
-        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions) return error.InvalidConfig;
+        if (o.token.len > max_token or o.given_up == o.version or o.versions.len > max_versions or
+            o.unproved_factor == 0 or o.unproved_factor > paths.max_factor) return error.InvalidConfig;
         try cfg.check();
         burn.run(burn.init_burn, void, begin, .{ c, &o });
         errdefer c.release();
@@ -620,7 +630,7 @@ pub const Connection = struct {
             }),
             .streams = .init(o.pool, side, cfg.streams),
             .keys = .init(o.pool.gpa, o.version),
-            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .began = true },
+            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated, .factor = o.unproved_factor, .overhead = paths.overheadOf(o.unproved_factor, &o.remote), .began = true },
             .challenge_key = undefined,
             .moves_from = o.now,
             .largest = cfg.max_datagram,
@@ -1278,6 +1288,12 @@ pub const Connection = struct {
     /// a replay (RFC 8470).
     pub fn earlyData(c: *const Connection) bool {
         return c.state == .handshaking and (c.early == .accepted or c.early == .offered);
+    }
+
+    /// The peer has shown that it receives where it is now, and the handshake is over: a server may count it as
+    /// a client of that address. A later change of address makes it false until the new one is proved.
+    pub fn addressProved(c: *const Connection) bool {
+        return c.path.validated and c.state != .handshaking;
     }
 
     /// Server: the name the client asked for, from the end of the handshake on.

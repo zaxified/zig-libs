@@ -768,6 +768,20 @@ nothing. The path stays with the copy until one of three things: the next packet
 the old address at once, because that answer acknowledges; or the end of the proof, 3 s, or 6 s if he goes on. A peer that receives is back after one round trip, one that is
 silent after that time, and what went elsewhere is said again. A copy that arrives after its packet does nothing at all. The same for a port as for a host.
 
+**A smaller limit.** `Options.unproved_factor` (at an endpoint `Config.unproved_factor`) is how many times what came from an address goes there before it has
+proved itself: 3, what §8.1 allows, or 2 or 1. It holds for the address of the handshake and for each later one. What follows from less than 3:
+
+- *Headers count* (28 octets for IPv4, 48 for IPv6, each way), or many small datagrams would be more than one large one. At 3 payloads count, as in the RFC.
+- *The question is as small as it can be:* first octet, connection ID, number, PATH_CHALLENGE and tag, 35 octets for a connection ID of 8, so that the smallest packets of a
+  client pay for it, if not the first then the second. §8.2.1 and §8.2.2 want 1200, "unless the limit does not permit": then an address is asked again for a full datagram once it is
+  proved, as at 3. An answer to a question of the peer goes before our own when only one is paid for.
+- *A proof has 6 probe timeouts* and not 3, for the peer has to speak more often.
+- *A handshake still ends.* An Initial of 1200 octets pays for one datagram of 1200 with the ServerHello in it. A flight that needs more waits for the client's first Handshake packet, an ACK as a rule,
+  which proves the address: one round trip. If what it needs for that is lost, the client's timer (RFC 9002 §6.2.2.1) has it send 1200 octets again and again. After a Retry nothing waits: it has proved the address before.
+- *Slower is a peer that only listens.* If its NAT gives it another port and its one packet does not pay for a question, it is asked with its next.
+
+`amplification_test.zig` has seven kinds of handshake at 1 and 2, with and without loss and with a change of port or host at every 10 ms of it, all to their end, and the boundary of each rule to an octet.
+
 **During the handshake** nobody can answer a challenge, and RFC 9000 §9 lets no client move by its own will. A NAT asks
 nobody, so the server follows here too, on Initial packets until it drops their keys, and on Handshake packets.
 
@@ -1118,7 +1132,14 @@ refusal. The table looks up whole IDs and the reset token is a keyed hash of the
 | 31 | guess names | 16 octets of HMAC-SHA256, compared in constant time; 64 random bits in a connection ID; a token of 128 bits of tag; and the peer's address must be right | — |
 | — | Initials that name one worker and are junk | tried within `trials_per_second`; there a search in the table, and no place among those that wait | they count where they arrive, as new clients |
 | — | names that collide in the table | SipHash under a key drawn for each endpoint | — |
-| — | amplification | every answer without a connection is under a third of the 1200 octets it needs, a reset shorter than its cause | — |
+| — | amplification | every answer without a connection is smaller than what caused it, headers included; a connection sends at most `unproved_factor` times what came (3, or down to 1) | silence |
+
+**What an address has to prove, and when, as one value.** `Config.address_check` points to an `AddressCheck` (`retry_from`, `unproved_factor`) that endpoints of all threads share and
+its owner may store anew at any time. It is loaded once for each first contact of a client, whose factor is kept with it until `accept`; what is in stays as it is, and no packet of a connection looks at it. With
+`retry_from` 0 and a factor of 1 every new client comes back from a Retry before anything of it is kept, and **no address ever gets more octets than came in its name**. A client with a NEW_TOKEN token is spared the
+Retry (its host was proved within the day), and has the limit of 1 all the same.
+
+**What the operator sees:** `Stats.unproved_octets_received` and `unproved_octets_sent`, of the endpoint for what is of no connection and of each connection for its own; `retries` (asked) and `retry_clients` (came back).
 
 The rates allow a tenth of a second's worth at once. Retry has its own, 10,000 a second: with the 100 of the others the defence would lock out the clients
 it is there for. Trials have theirs, so that a flood cannot take the Retries away with them, or the other way round.
@@ -1203,6 +1224,9 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
   In a town whose NATs forget their clients a connection may also end by its idle timeout, but only if at four
   moments at least an answer in 1-RTT went to an address it no longer had: a NAT that forgets every 100 ms can do that, because the client asks ever more rarely.
   In the 10,000 with NATs 1,299 handshakes ended in silence, 1,181 for a limit and 118 for what was lost, and 13 connections by the idle timeout.
+- **A book of the towns' own** (`sim/book.zig`): for each address the octets and datagrams that came and went on the wire. It asks the server for nothing: an address is proved when a datagram
+  arrives that its client sent after it had heard the server there. Every town, 200 seeds of the fuzz harness in the default run and a flood of everything a forger can send are held to it, at factors of 1, 2 and 3; the simulation rig keeps the same book for one connection.
+  Both have a run with the limit taken away, which has to be found out (`amplification_test.zig`).
 - **Rules** one by one with datagrams moved by hand (`endpoint_rules_test.zig`, `endpoint_load_test.zig`), parts against a model or a second implementation (`endpoint_parts_test.zig`), and an allocator that fails at each step of `init`, admission and
   `connect`.
 - **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.
@@ -1253,8 +1277,8 @@ switch) and by an adversary (`adversary.zig`) that runs one script per transport
    long_thin, short_fast, bufferbloat, blackout, rebind, marked, everything), or a `net.Profile` of your own.
 3. A workload that needs a capability a subject does not declare must be skipped by the test with a counted
    message (`Rig.supports`); `run` asserts it.
-4. Invariants after every event: in flight equals the sum over sent packets (with `inspect`); at most three
-   times the received octets to an unvalidated client address; every octet read is the octet written; allocations
+4. Invariants after every event: in flight equals the sum over sent packets (with `inspect`); at most `unproved_factor`
+   times the received octets to an unvalidated client address (`book.zig`); every octet read is the octet written; allocations
    under `alloc_bound` (the peak, not what is held now); `event` and `transmit` end within `calls_max`;
    `nextTimeout` is in the future or is handled; no stall longer than `stall_us` while data is expected. At the end:
    all data arrived or a close was reported, both ends say `closed` within `close_within_us` of the close, no

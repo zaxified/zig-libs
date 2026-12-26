@@ -30,7 +30,7 @@ pub const new_token_seconds = 24 * 60 * 60;
 pub const skew_seconds = 5;
 
 /// The first octet of a token of ours.
-const Kind = enum(u8) { retry = 1, new_token = 2 };
+pub const Kind = enum(u8) { retry = 1, new_token = 2 };
 
 const head_len = 1 + Aead.nonce_length;
 const retry_body = 8 + 1 + types.max_cid_len;

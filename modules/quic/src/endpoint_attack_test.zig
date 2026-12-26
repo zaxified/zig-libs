@@ -12,7 +12,6 @@ const packet = @import("packet.zig");
 const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
 const routes = @import("endpoint_routes.zig");
-const answers = @import("endpoint_answers.zig");
 const token = @import("token.zig");
 const duo = @import("sim/duo.zig");
 const town = @import("sim/town.zig");

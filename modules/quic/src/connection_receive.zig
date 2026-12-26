@@ -47,7 +47,7 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     if (c.state == .finished) return;
     c.stats.datagrams_received += 1;
     c.stats.octets_received += d.bytes.len;
-    if (from == null) c.path.received +|= d.bytes.len;
+    if (from == null) c.path.heard(c, d.bytes.len);
     if (c.state == .draining) return;
     if (c.refuse_early and from == null) c.stats.dropped_early += dropEarly(c);
 

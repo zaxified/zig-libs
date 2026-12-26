@@ -970,6 +970,21 @@ test "paths: an old packet moves nobody" {
     try testing.expectEqual(null, s.side_paths);
 }
 
+test "paths: an address is proved for the caller when the handshake is over, and again after a change" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const s = d.server();
+    try testing.expect(!s.addressProved());
+    try d.connect();
+    try testing.expect(s.addressProved());
+    d.arrive(port(1), try d.forge(0, &.{.ping}, .{ .pad_to = 1200 }));
+    try testing.expect(!s.addressProved());
+    d.outside = port(1);
+    try d.wait(3000 * ms);
+    try testing.expect(s.addressProved());
+}
+
 test "paths: noise from anywhere costs a counter" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();

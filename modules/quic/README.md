@@ -73,6 +73,13 @@ while (e.next(now)) |h| {
 
 - **Many clients at once.** Up to 1,000 handshakes come in at once, or half of the places in `max_connections` that finished ones leave; then a
   client proves its address with a Retry first; from 4,000 on nobody new is answered. The same holds for the memory of handshakes, 32 and 128 MiB, which is measured. All in `Config`.
+- **Forged addresses.** Before a client has shown that it receives at its address, at most three times what came from there goes there (RFC 9000). For less set
+  `unproved_factor` to 2 or 1, and `retry_from.handshakes` to 0 to have every new client prove its address first, for a round trip. Both can be changed while endpoints run:
+
+  ```zig
+  var check: quic.endpoint.AddressCheck.Shared = .init(.{}); // Config: .address_check = &check
+  check.store(.{ .retry_from = 0, .unproved_factor = 1 }, .monotonic); // any thread; for clients that come from now on
+  ```
 - **Keys.** `Config.keys` has one for tokens and one for stateless resets. Give them if clients shall come back to another
   host or after a restart; without them the endpoint draws its own. Hosts share `reset` only if each datagram of a
   connection reaches its own host.

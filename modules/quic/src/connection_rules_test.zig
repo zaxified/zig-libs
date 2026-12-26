@@ -682,8 +682,10 @@ test "conn: both ends count the same datagrams, octets and packets" {
         try testing.expectEqual(ours.datagrams_sent, theirs.datagrams_received);
         try testing.expectEqual(ours.octets_sent, theirs.octets_received);
         try testing.expectEqual(ours.packets_sent, theirs.packets_received);
-        try testing.expectEqual(ours.octets_sent, d.ends[i].c.path.sent);
     }
+    // For the limit only what went before the proof is counted, and at a client nothing is.
+    try testing.expect(d.server().path.sent != 0 and d.server().path.sent < d.server().stats.octets_sent);
+    try testing.expectEqual(@as(u64, 0), d.client().path.sent);
 }
 
 test "conn: a single datagram is a segment of its own length" {
@@ -1270,11 +1272,11 @@ test "conn: a close goes out under every key there is, in one datagram" {
     defer x.deinit();
     const c = x.d.client();
     c.close(1, "");
-    const sent = c.path.sent;
+    const sent = c.stats.octets_sent;
     const packets = c.stats.packets_sent;
     const t = c.transmit(x.d.now, &x.d.out, 1).?;
     try testing.expectEqual(@as(usize, 1200), t.len);
-    try testing.expectEqual(sent + 1200, c.path.sent);
+    try testing.expectEqual(sent + 1200, c.stats.octets_sent);
     // Initial, Handshake and 1-RTT.
     try testing.expectEqual(packets + 3, c.stats.packets_sent);
     const got = x.d.server().stats.packets_received;

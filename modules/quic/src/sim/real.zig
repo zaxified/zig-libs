@@ -156,6 +156,10 @@ pub const Setup = struct {
     client_cid_len: u8 = 8,
     /// Client: stops the timer of RFC 9002 §6.2.2.1 as early as the RFC lets it, as others do.
     impatient: bool = false,
+    /// Server: `connection.Options.unproved_factor`.
+    unproved_factor: u8 = 3,
+    /// Server: the limit for addresses that proved nothing is taken away. A test has to find it out.
+    unlimited: bool = false,
     /// Server: the client comes back from our Retry.
     retry_scid: ?Cid = null,
     /// Server: a token has proved the address, as after a Retry.
@@ -264,9 +268,11 @@ pub const Subject = struct {
             .original_dcid = original,
             .retry_scid = setup.retry_scid,
             .address_validated = setup.retry_scid != null or setup.proved,
+            .unproved_factor = setup.unproved_factor,
             .reset_token = if (s.side == .server) &token else null,
         });
         if (setup.impatient) c.recovery.patient = false;
+        if (setup.unlimited) c.path.trusted = true;
         return .{ .gpa = gpa, .c = c, .pool = pool, .held = held, .seed = s.seed, .begin = c.early == .offered };
     }
 

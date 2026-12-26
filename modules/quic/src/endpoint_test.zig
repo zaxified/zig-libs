@@ -82,6 +82,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
             .server = true,
             .max_connections = if (tight) 1 + random.uintLessThan(u32, 30) else 400,
             .max_waiting = if (tight) 1 + random.uintLessThan(u16, 4) else 64,
+            .unproved_factor = 1 + more.random().uintLessThan(u8, 3),
             .retry_from = if (random.boolean()) .{ .handshakes = random.uintLessThan(u32, 10), .octets = Pick.of(random, u64, &.{ 1 << 20, 1 << 21, 1 << 22 }) } else .{ .handshakes = 1000, .octets = 32 << 20 },
             .drop_from = if (tight) .{ .handshakes = 5 + random.uintLessThan(u32, 30), .octets = 1 << 20 } else .{ .handshakes = 4000, .octets = 128 << 20 },
             .cid_len = Pick.of(random, u8, &.{ 8, 8, 12, 20 }),
@@ -103,6 +104,7 @@ fn anyTown(w: *real.World, t: *Town, seed: u64, sums: *Sums) !void {
         .wide = Pick.of(random, u16, &.{ 0, 500, 1000 }),
         .keeps_batch = random.boolean(),
         .minds_timers = random.boolean(),
+        .book = true,
     });
     defer t.deinit();
     // `<seed>,<client>`: what became of its handshake.

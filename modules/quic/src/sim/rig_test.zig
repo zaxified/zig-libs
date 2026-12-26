@@ -435,6 +435,19 @@ test "rig: the 3x limit is exact, per client address, over what arrived there" {
     try talk(error.Amplification, .{ .second = 100, .second_us = 60_000, .answers = .{ 200, 301 } }, &port);
 }
 
+test "rig: with a factor below 3 the headers count too" {
+    const road: net.Profile = .{ .name = "road", .up = .{}, .down = .{} };
+    const Case = struct { factor: u8, most: u16 };
+    for ([_]Case{ .{ .factor = 1, .most = 100 }, .{ .factor = 2, .most = 2 * 128 - 28 }, .{ .factor = 3, .most = 300 } }) |x| {
+        for ([_]u16{ x.most, x.most + 1 }) |size| {
+            const t: Talk = .{ .answers = .{ size, 0 } };
+            var res = try Wire.run(testing.allocator, .{ .profile = &road, .unproved_factor = x.factor, .client_app = false, .server_app = false, .client_ctx = &t, .server_ctx = &t });
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(@as(?anyerror, if (size == x.most) null else error.Amplification), res.violation);
+        }
+    }
+}
+
 test "rig: the calls after one input are counted exactly, and nonsense from transmit is refused" {
     const road: net.Profile = .{ .name = "road", .up = .{}, .down = .{} };
     try talkWithin(null, .{ .events = 5 }, &road, 5);

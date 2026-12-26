@@ -139,6 +139,8 @@ test {
     _ = @import("endpoint_fuzz_test.zig");
     _ = @import("endpoint_stackprobe_test.zig");
     _ = @import("sim/toy.zig");
+    _ = @import("sim/book.zig");
+    _ = @import("amplification_test.zig");
     _ = @import("sim/run_test.zig");
     _ = @import("sim/net_test.zig");
     _ = @import("sim/scripts_test.zig");

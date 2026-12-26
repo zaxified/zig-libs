@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED:** how much goes to an address before it is proved: `quic.endpoint.Config.unproved_factor` and `quic.connection.Options.unproved_factor`, 1 to
+  3 times what came from there (3, the default, is RFC 9000 §8.1 as before; below it the IP and UDP headers count). `quic.endpoint.AddressCheck` and `Config.address_check`: this and
+  the number of handshakes from which a Retry is sent, as one value that may change while endpoints run. `retry_from.handshakes` 0 asks every new client.
+- **2026-12-26** — **ADDED:** `quic.Connection.addressProved`: the handshake is over and the address in use is proved.
+- **2026-12-26** — **ADDED:** `Stats.unproved_octets_received` and `unproved_octets_sent` of a connection and of an endpoint, `quic.endpoint.Stats.retry_clients`.
+- **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the simulated networks and the fuzz harness keep a book of their own of what went to addresses that proved nothing.
 - **2026-12-26** — **Fix**, `quic.Connection`: during the handshake another port of a host that had proved itself had no limit. It has
   the one of any address that is not proved (three times what came from it, RFC 9000 §8.1) and is asked after the handshake.
 - **2026-12-26** — **Fix**, `quic.Endpoint`: a NEW_TOKEN token names an address only when it is proved. A copy of the client's last handshake
