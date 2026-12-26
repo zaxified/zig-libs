@@ -35,27 +35,25 @@ _ = crc32.backend();                           // .pclmul / .armv8 / .table
 `AT_HWCAP` on Linux arm64), once, unless the build target already guarantees
 it — so a binary built for baseline x86-64 still folds with PCLMULQDQ on a
 CPU that has it. The instructions are inline assembly, which Zig 0.16 emits
-whatever the target's feature set (measured on 0.16, not re-checked on 0.17). Inputs under 32 bytes use the table,
+whatever the target's feature set (measured on 0.16, not re-checked on 0.17). Inputs under 8 bytes use the table,
 which is as fast there.
 
 ## Speed
 
 MB/s, best of 7, ReleaseFast, pinned to one core of the development notebook
 (2026-09-28, i7-7920HQ: SSE4.2, PCLMULQDQ, AVX2; a loaded machine, so the
-ratios are the point):
+ratios are the point; the `.pclmul` figures of 16 and 64 bytes are of 2026-12-26):
 
 | bytes | std `Crc32` | `.table` | `.pclmul` |
 |---:|---:|---:|---:|
-| 16 | 836 | 2 959 | 2 928 (table) |
-| 32 | 639 | 2 887 | 6 172 |
-| 64 | 525 | 2 614 | 8 213 |
-| 180 | 460 | 1 899 | 6 960 |
+| 16 | 836 | 2 959 | 5 160 |
+| 64 | 525 | 2 614 | 12 800 |
 | 1 KiB | 447 | 1 899 | 22 909 |
 | 16 KiB | 450 | 1 915 | 24 679 |
 | 1 MiB | 451 | 1 918 | 22 145 |
 
 A build for baseline x86-64 (run-time detection) measured the same within
-noise (7.9 GB/s at 64 B, 22.9 at 1 KiB, 22.7 at 16 KiB). The arm64 path has
+noise (22.9 GB/s at 1 KiB, 22.7 at 16 KiB). The arm64 path has
 been verified under `qemu-aarch64` only, which says nothing about its speed.
 
 Provenance: original work of the zig-libs authors (MIT). The polynomial and

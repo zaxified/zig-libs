@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // C side of `zig build bench-crc32` (modules/crc32/tools/bench.zig): times
-// zlib's `crc32_z` (the system zlib, linked with -lz) over the buffers the Zig
+// a zlib's `crc32_z` (the library bench.zig links: zlib, or zlib-ng in its
+// zlib-compatible build) over the buffers the Zig
 // program writes into the directory given as the only argument. One line per
 // workload: name, ns/op, the CRC (the result count the Zig side compares).
 // Timing matches the Zig side: double the batch until it takes over 100 ms,
@@ -23,8 +24,8 @@ static volatile unsigned long sink;
 
 int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "usage: zlib_bench <work dir>\n"); return 2; }
-    const char *names[] = { "crc_64", "crc_1k", "crc_64k", "crc_1m" };
-    const size_t sizes[] = { 64, 1024, 65536, 1 << 20 };
+    const char *names[] = { "crc_5", "crc_12", "crc_16", "crc_31", "crc_64", "crc_1k", "crc_64k", "crc_1m" };
+    const size_t sizes[] = { 5, 12, 16, 31, 64, 1024, 65536, 1 << 20 };
     char path[4096];
     snprintf(path, sizeof path, "%s/data.bin", argv[1]);
     FILE *f = fopen(path, "rb");
@@ -32,7 +33,7 @@ int main(int argc, char **argv) {
     unsigned char *data = malloc(1 << 20);
     if (fread(data, 1, 1 << 20, f) != 1 << 20) { fprintf(stderr, "short data.bin\n"); return 1; }
     fclose(f);
-    for (int w = 0; w < 4; w++) {
+    for (int w = 0; w < 8; w++) {
         size_t n = 1;
         for (;;) {
             double t = now_ns();

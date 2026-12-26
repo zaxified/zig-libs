@@ -28,8 +28,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	names := []string{"crc_64", "crc_1k", "crc_64k", "crc_1m"}
-	sizes := []int{64, 1024, 65536, 1 << 20}
+	names := []string{"crc_5", "crc_16", "crc_31", "crc_64", "crc_1k", "crc_64k", "crc_1m"}
+	sizes := []int{5, 16, 31, 64, 1024, 65536, 1 << 20}
 	for w, name := range names {
 		buf := data[:sizes[w]]
 		n := 1

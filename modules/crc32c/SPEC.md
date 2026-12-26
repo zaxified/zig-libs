@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, CRC32C_FUZZ) · ct n/a — checksum only (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: nothing to fix; edge cases pinned)
 
-**Performance:** ref 0.62–0.91× Go hash/crc32 Castagnoli go1.26 · fastest 0.71–1.00× (faster of Go and google/crc32c 1.1.2 per row) (measured 2026-12-11)
+**Performance:** ref 0.39–0.99× Go hash/crc32 Castagnoli go1.26 · fastest 0.59–1.00× (fastest of Go, google/crc32c 1.1.2 and the Rust crc32c crate 0.6.9 per row; inputs of 5 B to 1 MiB) (measured 2026-12-26, bench shield)
 
 **Known defects:** none recorded
 
@@ -24,7 +24,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 |---|---|---|--:|---|---|
 | [Go `hash/crc32`](https://pkg.go.dev/hash/crc32) — **reference** | Go | BSD-3-Clause *(Go stdlib; inferred)* | — | Go stdlib | Castagnoli table, SSE4.2 / ARMv8 acceleration, `Update`, `hash.Hash32`. No combine. We match it and add `combine` and a backend query. |
 | [google/crc32c](https://github.com/google/crc32c) | C++ | BSD-3-Clause | 517 | 1.1.2 tag (push 2025-04) | Runtime dispatch, `Extend`. CMake/C++ dependency, no combine *(inferred from README)*. |
-| [zowens/crc32c](https://github.com/zowens/crc32c) | Rust | MIT OR Apache-2.0 (LICENSE-MIT + LICENSE-APACHE present) | 56 | v0.6.8 (push 2026-02) | SSE4.2 (runtime cpuid) and aarch64 crc; README shows one-shot only, `crc32c_append` *(inferred)*. |
+| [zowens/crc32c](https://github.com/zowens/crc32c) | Rust | MIT OR Apache-2.0 (LICENSE-MIT + LICENSE-APACHE present) | 56 | v0.6.9 (2026-11-02, measured 2026-12-26: never the fastest) | SSE4.2 (runtime cpuid) and aarch64 crc; README shows one-shot only, `crc32c_append` *(inferred)*. |
 | [srijs/rust-crc32fast](https://github.com/srijs/rust-crc32fast) | Rust | MIT OR Apache-2.0 | 338 | v1.5.2 (push 2026-09) | IEEE polynomial only (not CRC-32C); has `combine`. Different polynomial. |
 | [Zig `std.hash.crc`](https://ziglang.org/documentation/master/std/#std.hash.crc) | Zig | MIT | — | Zig std | `Crc32Iscsi` bytewise table only, ~0.45 GB/s (README measurement, Zig 0.16); no combine. Zig 0.17 renamed it `@"CRC-32/ISCSI"` and uses a hardware `Crc32c.zig` on builds with the x86-64 `crc32` feature (not re-measured here). |
 
@@ -167,6 +167,4 @@ self-hosted backend, and arm64 (unaffected), keep the plain loop.
 
 ## Backlog / deferred
 
-- **Re-bench short inputs against the current zowens/crc32c crate, if short-input speed matters.** Its commit
-  9c3554ab5 (title read 2026-12-25) inlines the SSE4.2 loops; the card compares against Go and google/crc32c only.
-  Size S.
+- None.

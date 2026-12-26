@@ -1,29 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! Comparative benchmark: `crc32` against zlib's `crc32_z` (the reference) and
-//! Go's `hash/crc32` (hardware-accelerated; a candidate for the fastest in the
-//! field), the program behind the `**Performance:**` line of the maturity card
+//! Comparative benchmark: `crc32` against zlib's `crc32_z` (the reference)
+//! and the field: zlib-ng, Rust's `crc32fast` and Go's `hash/crc32`, the
+//! program behind the `**Performance:**` line of the maturity card
 //! (CONVENTIONS.md §9, kept instrument kind 3).
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-crc32` runs it (always
-//! ReleaseFast); `zig build check-interop` compiles it. Needs `zig` on PATH
-//! (it builds `tools/c_bench/zlib_bench.c` with `zig cc` against the system
-//! zlib: `zlib.h` + `libz.so`) and go 1.26.0 (standard library only). Run
-//! from the repository root.
+//! ReleaseFast); `zig build check-interop` compiles it. Needs `zig`, go 1.26.0
+//! (standard library only) and `cargo` (the crate in
+//! `tools/rust_bench/Cargo.lock`, fetched once) on PATH. Run from the
+//! repository root. The two C libraries are built from source first:
 //!
-//! One op = one CRC of a 64 B / 1 KiB / 64 KiB / 1 MiB slice of the same
-//! random buffer (`.zig-cache/bench-crc32/data.bin`, fixed seed). Every side
-//! doubles the batch until it takes over 100 ms and keeps the best of five,
-//! and reports the CRC itself, which must agree. The card's `ref` is the worst
-//! ratio against zlib. Go is printed beside it but is NOT recorded as the
-//! fastest: zlib-ng and crc32fast (not measured here) are the candidates.
+//!     git clone --depth 1 --branch v1.4 https://github.com/madler/zlib .zig-cache/foreign/zlib14
+//!     (cd .zig-cache/foreign/zlib14 && CFLAGS="-O3 -march=native" ./configure --static && make libz.a)
+//!     git clone --depth 1 --branch 2.4.0-rc2 https://github.com/zlib-ng/zlib-ng .zig-cache/foreign/zlibng
+//!     (cd .zig-cache/foreign/zlibng && CFLAGS="-O3 -march=native" ./configure --static --zlib-compat && make libz.a)
+//!
+//! One op = one CRC of a 5 B / 12 B / 16 B / 31 B / 64 B / 1 KiB / 64 KiB / 1 MiB slice of
+//! the same random buffer (`.zig-cache/bench-crc32/data.bin`, fixed seed). Every
+//! side doubles the batch until it takes over 100 ms and keeps the best of
+//! five, and reports the CRC itself, which must agree. The card's `ref` is the
+//! worst ratio against zlib, `fastest` against the fastest side per row.
 
 const std = @import("std");
 const crc32 = @import("crc32");
 
 const work_dir = ".zig-cache/bench-crc32";
-const names = [_][]const u8{ "crc_64", "crc_1k", "crc_64k", "crc_1m" };
-const sizes = [_]usize{ 64, 1024, 65536, 1 << 20 };
+const names = [_][]const u8{ "crc_5", "crc_12", "crc_16", "crc_31", "crc_64", "crc_1k", "crc_64k", "crc_1m" };
+const sizes = [_]usize{ 5, 12, 16, 31, 64, 1024, 65536, 1 << 20 };
 
 const Row = struct { ns: f64, count: u64 };
 
@@ -71,6 +75,21 @@ fn foreign(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     return rows;
 }
 
+/// `cargo build --release --locked --offline` of `tools/rust_bench`, for this CPU.
+fn buildRust(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![]const u8 {
+    var renv = try env.clone(arena);
+    try renv.put("RUSTFLAGS", "-C target-cpu=native");
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", "modules/crc32/tools/rust_bench/Cargo.toml", "--target-dir", work_dir ++ "/rust-target" },
+        .environ_map = &renv,
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("bench-crc32: cargo build failed:\n{s}\n", .{res.stderr});
+        return error.ForeignSideFailed;
+    }
+    return work_dir ++ "/rust-target/release/crc32_rust_bench";
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -90,40 +109,51 @@ pub fn main(init: std.process.Init) !u8 {
     try env.put("GOPROXY", "off");
     try env.put("GOFLAGS", "-mod=readonly");
 
-    std.debug.print("bench-crc32: building the zlib side ...\n", .{});
-    const exe = try arena.print("{s}/zlib_bench", .{abs});
-    const cc = try std.process.run(arena, io, .{
-        .argv = &.{ "zig", "cc", "-O3", "-march=native", "modules/crc32/tools/c_bench/zlib_bench.c", "-lz", "-o", exe },
-        .environ_map = &env,
-    });
-    if (cc.term != .exited or cc.term.exited != 0) {
-        std.debug.print("bench-crc32: zig cc failed (needs zlib.h and libz):\n{s}\n", .{cc.stderr});
-        return 1;
+    const sides = [_][]const u8{ "zlib", "zlib-ng", "crc32fast", "go" };
+    var results: [sides.len]std.StringHashMapUnmanaged(Row) = undefined;
+    for ([_][]const u8{ "zlib14", "zlibng" }, results[0..2]) |lib, *out| {
+        std.debug.print("bench-crc32: {s} ...\n", .{lib});
+        const src = try arena.print(".zig-cache/foreign/{s}", .{lib});
+        const exe = try arena.print("{s}/{s}_bench", .{ abs, lib });
+        const cc = try std.process.run(arena, io, .{
+            .argv = &.{ "zig", "cc", "-O3", "-march=native", "-I", src, "modules/crc32/tools/c_bench/zlib_bench.c", try arena.print("{s}/libz.a", .{src}), "-o", exe },
+            .environ_map = &env,
+        });
+        if (cc.term != .exited or cc.term.exited != 0) {
+            std.debug.print("bench-crc32: zig cc failed (is {s}/libz.a built? the recipe is in bench.zig):\n{s}\n", .{ src, cc.stderr });
+            return 1;
+        }
+        out.* = foreign(arena, io, &env, &.{ exe, abs }, null) catch return 1;
     }
-    std.debug.print("bench-crc32: zlib ...\n", .{});
-    const zlib = foreign(arena, io, &env, &.{ exe, abs }, null) catch return 1;
+    std.debug.print("bench-crc32: Rust crc32fast ...\n", .{});
+    results[2] = foreign(arena, io, &env, &.{ buildRust(arena, io, &env) catch return 1, abs }, null) catch return 1;
     std.debug.print("bench-crc32: Go hash/crc32 ...\n", .{});
-    const go = foreign(arena, io, &env, &.{ "go", "run", ".", abs }, "modules/crc32/tools/go_bench") catch return 1;
+    results[3] = foreign(arena, io, &env, &.{ "go", "run", ".", abs }, "modules/crc32/tools/go_bench") catch return 1;
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    try w.print("{s:<8} {s:>12} {s:>12} {s:>12} {s:>9} {s:>8}  crc\n", .{ "workload", "ours ns/op", "zlib ns/op", "go ns/op", "ours/zlib", "ours/go" });
-    var worst: f64 = 0;
-    var best: f64 = std.math.inf(f64);
-    var worst_go: f64 = 0;
+    try w.print("{s:<8} {s:>11}", .{ "ns/op", "ours" });
+    for (sides) |side| try w.print(" {s:>11}", .{side});
+    try w.print(" {s:>9} {s:>8}\n", .{ "ours/zlib", "/fast" });
+    var ref: [2]f64 = .{ std.math.inf(f64), 0 };
+    var fast: [2]f64 = .{ std.math.inf(f64), 0 };
     var mismatch = false;
     for (names, sizes) |name, size| {
         const ours = timeIt(io, data[0..size]);
-        const z = zlib.get(name) orelse return error.MissingRow;
-        const g = go.get(name) orelse return error.MissingRow;
-        const r = ours.ns / z.ns;
-        worst = @max(worst, r);
-        best = @min(best, r);
-        worst_go = @max(worst_go, ours.ns / g.ns);
-        const same = ours.count == z.count and ours.count == g.count;
-        if (!same) mismatch = true;
-        try w.print("{s:<8} {d:>12.1} {d:>12.1} {d:>12.1} {d:>9.2} {d:>8.2}  {x:0>8}{s}\n", .{ name, ours.ns, z.ns, g.ns, r, ours.ns / g.ns, ours.count, if (same) "" else " ≠" });
+        try w.print("{s:<8} {d:>11.1}", .{ name, ours.ns });
+        var quickest = std.math.inf(f64);
+        for (results) |rows| {
+            const r = rows.get(name) orelse return error.MissingRow;
+            quickest = @min(quickest, r.ns);
+            if (r.count != ours.count) mismatch = true;
+            try w.print(" {d:>11.1}", .{r.ns});
+        }
+        const r = ours.ns / results[0].get(name).?.ns;
+        const f = ours.ns / quickest;
+        ref = .{ @min(ref[0], r), @max(ref[1], r) };
+        fast = .{ @min(fast[0], f), @max(fast[1], f) };
+        try w.print(" {d:>9.2} {d:>8.2}\n", .{ r, f });
         try w.flush();
     }
     if (mismatch) {
@@ -131,8 +161,7 @@ pub fn main(init: std.process.Init) !u8 {
         try w.flush();
         return 1;
     }
-    try w.print("\nworst ours/zlib = {d:.2} (best {d:.2}); worst ours/go = {d:.2}\n", .{ worst, best, worst_go });
-    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× zlib crc32_z · fastest ? (measured <today>)\n", .{ best, worst });
+    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× zlib 1.4 crc32_z · fastest {d:.2}–{d:.2}× (fastest of zlib, zlib-ng 2.4.0-rc2, crc32fast 1.5.6 and Go per row) (measured <today>)\n", .{ ref[0], ref[1], fast[0], fast[1] });
     try w.flush();
     return 0;
 }

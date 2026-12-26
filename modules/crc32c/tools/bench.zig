@@ -9,7 +9,7 @@
 //! ReleaseFast); `zig build check-interop` compiles it. Needs go 1.26.0
 //! (standard library only). Run from the repository root.
 //!
-//! One op = one CRC of a 64 B / 1 KiB / 64 KiB / 1 MiB slice of the same
+//! One op = one CRC of a 5 B / 16 B / 31 B / 64 B / 1 KiB / 64 KiB / 1 MiB slice of the same
 //! random buffer (`.zig-cache/bench-crc32c/data.bin`, fixed seed). Both sides
 //! double the batch until it takes over 100 ms and keep the best of five, and
 //! report the CRC itself, which must agree. The field, through
@@ -24,6 +24,8 @@
 //!     # HAVE_BUILTIN_PREFETCH, HAVE_MM_PREFETCH = 1, every other switch 0
 //!     zig c++ -O3 -march=native -shared -fPIC -Iinclude -Igen -o libcrc32c.so \
 //!       src/crc32c.cc src/crc32c_portable.cc src/crc32c_sse42.cc
+//! - the Rust `crc32c` crate 0.6.9 (zowens), `tools/rust_bench` (its
+//!   `Cargo.lock`, fetched once).
 //! - Abseil's CRC-32C engine (`absl::ComputeCrc32c`, the successor of
 //!   google/crc32c) from the system `libabsl_crc32c` (`ABSL_CRC32C_SO` /
 //!   `ABSL_CRC32C_SYM` override the Debian path and mangled name). Debian builds
@@ -36,8 +38,8 @@ const benchkit = @import("benchkit");
 
 const work_dir = ".zig-cache/bench-crc32c";
 const default_google = ".zig-cache/foreign/google-crc32c/libcrc32c.so";
-const names = [_][]const u8{ "crc_64", "crc_1k", "crc_64k", "crc_1m" };
-const sizes = [_]usize{ 64, 1024, 65536, 1 << 20 };
+const names = [_][]const u8{ "crc_5", "crc_16", "crc_31", "crc_64", "crc_1k", "crc_64k", "crc_1m" };
+const sizes = [_]usize{ 5, 16, 31, 64, 1024, 65536, 1 << 20 };
 
 const Row = struct { ns: f64, count: u64 };
 
@@ -85,6 +87,21 @@ fn foreign(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     return rows;
 }
 
+/// `cargo build --release --locked --offline` of `tools/rust_bench`, for this CPU.
+fn buildRust(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![]const u8 {
+    var renv = try env.clone(arena);
+    try renv.put("RUSTFLAGS", "-C target-cpu=native");
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", "modules/crc32c/tools/rust_bench/Cargo.toml", "--target-dir", work_dir ++ "/rust-target" },
+        .environ_map = &renv,
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("bench-crc32c: cargo build failed:\n{s}\n", .{res.stderr});
+        return error.ForeignSideFailed;
+    }
+    return work_dir ++ "/rust-target/release/crc32c_rust_bench";
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -123,10 +140,13 @@ pub fn main(init: std.process.Init) !u8 {
         break :blk null;
     };
 
+    std.debug.print("bench-crc32c: Rust crc32c crate ...\n", .{});
+    const rust = foreign(arena, io, &env, &.{ buildRust(arena, io, &env) catch return 1, abs }, null) catch return 1;
+
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    try w.print("{s:<8} {s:>12} {s:>12} {s:>12} {s:>12} {s:>8} {s:>8}  crc\n", .{ "workload", "ours ns/op", "go ns/op", "google ns/op", "absl ns/op", "ours/go", "/fast" });
+    try w.print("{s:<8} {s:>12} {s:>12} {s:>12} {s:>12} {s:>12} {s:>8} {s:>8}  crc\n", .{ "workload", "ours ns/op", "go ns/op", "google ns/op", "rust ns/op", "absl ns/op", "ours/go", "/fast" });
     var worst: f64 = 0;
     var best: f64 = std.math.inf(f64);
     var fworst: f64 = 0;
@@ -136,16 +156,17 @@ pub fn main(init: std.process.Init) !u8 {
         const ours = timeIt(io, data[0..size]);
         const g = go.get(name) orelse return error.MissingRow;
         const a = absl.get(name) orelse return error.MissingRow;
+        const c = rust.get(name) orelse return error.MissingRow;
         const r = ours.ns / g.ns;
         const gg: ?Row = if (google) |m| m.get(name) orelse return error.MissingRow else null;
-        const fr = ours.ns / @min(g.ns, if (gg) |x| x.ns else g.ns);
+        const fr = ours.ns / @min(g.ns, c.ns, if (gg) |x| x.ns else g.ns);
         worst = @max(worst, r);
         best = @min(best, r);
         fworst = @max(fworst, fr);
         fbest = @min(fbest, fr);
-        const same = ours.count == g.count and ours.count == a.count and (gg == null or ours.count == gg.?.count);
+        const same = ours.count == g.count and ours.count == a.count and ours.count == c.count and (gg == null or ours.count == gg.?.count);
         if (!same) mismatch = true;
-        try w.print("{s:<8} {d:>12.1} {d:>12.1} {d:>12.1} {d:>12.1} {d:>8.2} {d:>8.2}  {x:0>8}{s}\n", .{ name, ours.ns, g.ns, if (gg) |x| x.ns else 0, a.ns, r, fr, ours.count, if (same) "" else " ≠" });
+        try w.print("{s:<8} {d:>12.1} {d:>12.1} {d:>12.1} {d:>12.1} {d:>12.1} {d:>8.2} {d:>8.2}  {x:0>8}{s}\n", .{ name, ours.ns, g.ns, if (gg) |x| x.ns else 0, c.ns, a.ns, r, fr, ours.count, if (same) "" else " ≠" });
         try w.flush();
     }
     if (mismatch) {
@@ -154,7 +175,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
     try w.print("\nworst ours/go = {d:.2} (best {d:.2}); worst ours/fastest = {d:.2} (best {d:.2})\n", .{ worst, best, fworst, fbest });
-    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× Go hash/crc32 Castagnoli · fastest {d:.2}–{d:.2}× (faster of Go and google/crc32c 1.1.2, per row) (measured <today>)\n", .{ best, worst, fbest, fworst });
+    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× Go hash/crc32 Castagnoli · fastest {d:.2}–{d:.2}× (fastest of Go, google/crc32c 1.1.2 and the crc32c crate 0.6.9, per row) (measured <today>)\n", .{ best, worst, fbest, fworst });
     try w.flush();
     return 0;
 }

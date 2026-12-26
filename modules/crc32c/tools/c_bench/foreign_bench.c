@@ -84,9 +84,9 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    static const char *names[] = {"crc_64", "crc_1k", "crc_64k", "crc_1m"};
-    static const size_t sizes[] = {64, 1024, 65536, 1 << 20};
-    for (int w = 0; w < 4; w++) {
+    static const char *names[] = {"crc_5", "crc_16", "crc_31", "crc_64", "crc_1k", "crc_64k", "crc_1m"};
+    static const size_t sizes[] = {5, 16, 31, 64, 1024, 65536, 1 << 20};
+    for (int w = 0; w < 7; w++) {
         size_t n = 1;
         for (;;) {
             double t = now_ns();

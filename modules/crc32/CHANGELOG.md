@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Faster on short inputs and tails, no API change** (x86-64): the last 1 to 15 bytes are folded instead of going through the table, inputs of 8 to 31 bytes use the kernel too, and the final reduction is Barrett's without table look-ups. A call of 31 bytes takes 4.3 ns, was 15.6; of 16 bytes 3.1, was 6.4; of 64 bytes 5.0, was 7.4. The kernel needs SSSE3 beside PCLMULQDQ (every CPU with the latter has it).
 - **2026-12-25** — **ADDITIVE:** `Crc32.len`, the number of bytes passed to `update`, so two streaming states can be joined with `combine` without counting the second one outside.
 - **2026-11-16** — `combineGen(len)` / `combineOp(a, b, op)` (zlib `crc32_combine_gen` / `crc32_combine_op`): the
   `x^(8n) mod P` operator computed once for many equal-length joins. A zero operator returns `b` instead of looping.

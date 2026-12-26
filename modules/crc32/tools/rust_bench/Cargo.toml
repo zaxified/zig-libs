@@ -1,0 +1,12 @@
+[package]
+name = "crc32_rust_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crc32fast = "=1.5.6"
+
+[profile.release]
+lto = true
+codegen-units = 1

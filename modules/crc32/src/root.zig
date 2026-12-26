@@ -156,13 +156,17 @@ var detected: std.atomic.Value(u8) = .init(0);
 /// the run-time-dispatched path exists only when the target guarantees
 /// PCLMULQDQ anyway; LLVM assembles it for any x86_64 target.
 const pclmul_emittable = builtin.cpu.arch == .x86_64 and
-    (builtin.zig_backend != .stage2_x86_64 or std.Target.x86.featureSetHas(builtin.cpu.features, .pclmul));
+    (builtin.zig_backend != .stage2_x86_64 or pclmul_static);
+
+/// The build target guarantees what the PCLMULQDQ path uses.
+const pclmul_static = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .pclmul, .ssse3 });
 
 /// The backend the build target guarantees, when it guarantees one.
 fn staticBackend() ?Backend {
     const cpu = builtin.cpu;
     return switch (cpu.arch) {
-        .x86_64 => if (std.Target.x86.featureSetHas(cpu.features, .pclmul)) .pclmul else if (pclmul_emittable) null else .table,
+        .x86_64 => if (pclmul_static) .pclmul else if (pclmul_emittable) null else .table,
         .aarch64 => if (std.Target.aarch64.featureSetHas(cpu.features, .crc)) .armv8 else null,
         else => .table,
     };
@@ -190,7 +194,9 @@ fn cpuidPclmul() bool {
         : [_] "{eax}" (@as(u32, 1)),
           [_] "{ecx}" (@as(u32, 0)),
     );
-    return (ecx >> 1) & 1 == 1; // CPUID.01H:ECX.PCLMULQDQ[bit 1]
+    // CPUID.01H:ECX.PCLMULQDQ[bit 1] and .SSSE3[bit 9] (`pshufb`): no CPU has
+    // the first without the second, a hypervisor may still say so.
+    return ecx & 0x202 == 0x202;
 }
 
 fn hwcapCrc32() bool {
@@ -301,12 +307,6 @@ fn tableUpdate(reg: u32, bytes: []const u8) u32 {
     return c;
 }
 
-/// c·x^32 mod P: the register after four zero bytes, from register `c`.
-fn zeros4(c: u32) u32 {
-    return tables[3][c & 0xff] ^ tables[2][(c >> 8) & 0xff] ^
-        tables[1][(c >> 16) & 0xff] ^ tables[0][c >> 24];
-}
-
 // ── x86-64: PCLMULQDQ folding ───────────────────────────────────────────────
 //
 // Conventions. A 16-byte block loaded little-endian into an xmm register has
@@ -332,44 +332,71 @@ fn zeros4(c: u32) u32 {
 // the constant pair multiplies L (imm 0x00), the high qword H (imm 0x11).
 //
 // The message is folded into one block X standing for the whole input, whose
-// register is X·x³² mod P. Two more multiplies bring it to 64 bits, with
-// constants stored as rev32(x^e mod P) << 32 (K~ = x^e mod P exactly, degree
-// ≤ 31, so each product lands in fewer bits):
+// register is X·x³² mod P. One more fold, of L alone, leaves 96 bits (message
+// bits 64…127 and the 32 zero bits that x³² appends):
 //
-//     W = x·L~·(x⁹⁵ mod P) + H~·x³²      degree ≤ 95, bits 32…127
-//     V = x·Wlo~·(x⁶³ mod P) + Whi        degree ≤ 63, the high qword
+//     W = x·L~·x¹²⁷ + H~      (L times the high fold constant)
 //
-// and V = V₁·x³² + V₀ gives the register as (V₁·x³² mod P) + V₀ — four table
-// lookups (`zeros4`).
+// and a Barrett reduction takes them to 32 without a table: with
+// µ = ⌊x⁹⁵ / P⌋ (degree 63, 64 bits, so the estimate of the quotient is exact
+// for these inputs), T = (W·µ) truncated is the quotient and T·P + W has the
+// register in its top 32 bits. (Libdeflate and Linux end their kernels so.)
+//
+// A tail of n = 1…15 bytes after the block X does not go through the table:
+// the 16 + n bytes X ‖ tail are two blocks again, the first n of them with
+// 16 − n zero bytes in front (zeros in front of a message change nothing in a
+// register of zero, and X already carries the incoming one) and the last 16,
+// so one more fold by 128 bits joins them. An input of 8…15 bytes is one such
+// zero-fronted block by itself.
 
 /// Below this many bytes the table is as fast as the folding kernel, whose
 /// fixed cost is the final reduction (measured, see SPEC.md).
-const pclmul_min = 32;
+const pclmul_min = 8;
 
 /// K with K~ ≡ x^e (fold constant form).
 fn foldK(e: u64) u64 {
     return @as(u64, xPow(e - 31)) << 1;
 }
 
-/// K with K~ = x^e mod P (reduction constant form).
-fn reduceK(e: u64) u64 {
-    return @as(u64, xPow(e)) << 32;
+/// ⌊x⁹⁵ / P⌋, reflected: the coefficient of x^(63−i) is bit i.
+fn barrettMu() u64 {
+    const p: u64 = @as(u64, 1) << 32 | @bitReverse(poly);
+    var rem: u64 = 0;
+    var q: u64 = 0;
+    for (0..96) |step| {
+        rem = rem << 1 | @intFromBool(step == 0);
+        q <<= 1;
+        if (rem >> 32 != 0) {
+            rem ^= p;
+            q |= 1;
+        }
+    }
+    return @bitReverse(q);
 }
 
 /// Fold constants as consecutive 16-byte pairs: fold by 512 bits (four
-/// lanes), by 128 bits (one lane), and the two reduction steps.
+/// lanes), by 128 bits (one lane), and µ and P (33 bits, reflected) of the
+/// Barrett reduction.
 const fold_consts: [6]u64 align(16) = .{
     foldK(63 + 512), foldK(512 - 1),
     foldK(63 + 128), foldK(128 - 1),
-    reduceK(95),     reduceK(63),
+    barrettMu(),     @as(u64, poly) << 1 | 1,
 };
 
 fn pclmulUpdate(reg: u32, bytes: []const u8) u32 {
     if (bytes.len < pclmul_min) return tableUpdate(reg, bytes);
     const V = @Vector(2, u64);
+    if (bytes.len < 16) {
+        // The message ends at the block's end; `reg` goes into its first four
+        // bytes, which may lie on both sides of the block's middle.
+        const n: u6 = @intCast(bytes.len);
+        const first = std.mem.readInt(u64, bytes[0..8], .little) ^ reg;
+        const last = std.mem.readInt(u64, bytes[n - 8 ..][0..8], .little);
+        if (n == 8) return reduce(.{ 0, first });
+        return reduce(.{ first << (8 * (16 - n)), last ^ (@as(u64, reg) >> (8 * (n - 8))) });
+    }
     const k512: V = fold_consts[0..2].*;
     const k128: V = fold_consts[2..4].*;
-    const kred: V = fold_consts[4..6].*;
     var p = bytes;
     // The running register enters as an XOR into the first four bytes.
     var x0 = load(p[0..16]) ^ V{ reg, 0 };
@@ -390,13 +417,33 @@ fn pclmulUpdate(reg: u32, bytes: []const u8) u32 {
         x0 = foldInto(x0, k128, x3);
     }
     while (p.len >= 16) : (p = p[16..]) x0 = foldInto(x0, k128, load(p[0..16]));
-    // 128 → 96 bits: W = x·L~·(x⁹⁵ mod P) + H~·x³² (H moved to bits 32…95).
-    const h = x0[1];
-    const w = X86.clmul(0x00, x0, kred) ^ V{ h << 32, h >> 32 };
-    // 96 → 64 bits: V = x·Wlo~·(x⁶³ mod P) + Whi, the high qword.
-    const v = X86.clmul(0x10, w, kred)[1] ^ w[1];
-    const c = zeros4(@truncate(v)) ^ @as(u32, @truncate(v >> 32));
-    return tableUpdate(c, p);
+    if (p.len != 0) {
+        const up: @Vector(16, u8) = shift_masks[p.len..][0..16].*;
+        const down: @Vector(16, u8) = shift_masks[16 + p.len ..][0..16].*;
+        const end: @Vector(16, u8) = @bitCast(load(bytes[bytes.len - 16 ..][0..16]));
+        const front = up >= @as(@Vector(16, u8), @splat(0x80));
+        const rest = @select(u8, front, X86.shuffle(@bitCast(x0), down), end);
+        x0 = foldInto(@bitCast(X86.shuffle(@bitCast(x0), up)), k128, @bitCast(rest));
+    }
+    return reduce(x0);
+}
+
+/// `pshufb` masks: 16 octets from offset n move a block up by 16 − n octets
+/// (its first n go to the end), from offset 16 + n down by n; the rest is 0.
+const shift_masks: [48]u8 = blk: {
+    var t: [48]u8 = @splat(0x80);
+    for (0..16) |i| t[16 + i] = i;
+    break :blk t;
+};
+
+/// The register of a folded block: X·x³² mod P.
+inline fn reduce(x: @Vector(2, u64)) u32 {
+    const V = @Vector(2, u64);
+    const k128: V = fold_consts[2..4].*;
+    const barrett: V = fold_consts[4..6].*;
+    const w = X86.clmul(0x10, x, k128) ^ V{ x[1], 0 };
+    const t = X86.clmul(0x10, X86.clmul(0x00, w, barrett), barrett) ^ w;
+    return @truncate(t[1]);
 }
 
 inline fn load(b: *const [16]u8) @Vector(2, u64) {
@@ -419,6 +466,15 @@ const X86 = struct {
             : [a] "=x" (-> @Vector(2, u64)),
             : [_] "0" (a),
               [k] "x" (k),
+        );
+    }
+
+    /// `pshufb` (SSSE3), legacy encoding and register operands likewise.
+    inline fn shuffle(a: @Vector(16, u8), mask: @Vector(16, u8)) @Vector(16, u8) {
+        return asm ("pshufb %[m], %[a]"
+            : [a] "=x" (-> @Vector(16, u8)),
+            : [_] "0" (a),
+              [m] "x" (mask),
         );
     }
 };
@@ -788,8 +844,9 @@ test "the folding constants are the powers of x they claim to be" {
         try testing.expectEqual(@as(u64, xPowSlow(e - 31)) << 1, fold_consts[i]);
         try testing.expect(fold_consts[i] >> 33 == 0 and fold_consts[i] & 1 == 0);
     }
-    try testing.expectEqual(@as(u64, xPowSlow(95)) << 32, fold_consts[4]);
-    try testing.expectEqual(@as(u64, xPowSlow(63)) << 32, fold_consts[5]);
+    // The Barrett pair as Intel's paper and libdeflate print it.
+    try testing.expectEqual(@as(u64, 0xb4e5b025f7011641), fold_consts[4]);
+    try testing.expectEqual(@as(u64, 0x1db710641), fold_consts[5]);
     for (0..64) |e| try testing.expectEqual(xPowSlow(e), xPow(e));
     try testing.expectEqual(xPowSlow(8 * 1000), xPow8n(1000));
 }
@@ -898,6 +955,5 @@ test "the shift tables are the zero-byte operator they claim to be" {
         const r: u32 = if (i < 32) @as(u32, 1) << @intCast(i) else prng.random().int(u32);
         try testing.expectEqual(tableUpdate(r, &zeros), shift(&shift_long, r));
         try testing.expectEqual(tableUpdate(r, zeros[0..short_block]), shift(&shift_short, r));
-        try testing.expectEqual(tableUpdate(r, zeros[0..4]), zeros4(r));
     }
 }
