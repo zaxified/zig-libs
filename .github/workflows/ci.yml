@@ -795,8 +795,8 @@ jobs:
           # AVX-512 host, and the pool also has Zen 3, which has none.
           #
           # ⭐ SHARDED BY PRIMARY LIB, added 2026-09-18. Each `modules` lane
-          # and each amd64 `examples` lane is three jobs: `crypto`, `net`, and
-          # the other four libs together (75 / 74 / 81 modules). `-Dgroup`
+          # and each `examples` lane is several jobs: `crypto`, `net`, and
+          # the other four libs (75 / 74 / 81 modules on that day). `-Dgroup`
           # narrows `zig build`, `check-pubfn-reach`, `check-examples` and
           # test.sh's module list by `libs[0]` (build.zig, `lane_modules`).
           # Why: compiling is the lane. On the 2026-09-02 tag `build (all
@@ -804,6 +804,16 @@ jobs:
           # the tests 213 s, and the A1 campaign has grown both since, against
           # a 90-minute cap. Dependencies in another group are compiled again
           # in each shard that needs them; that is cheap next to the split.
+          #
+          # ⭐ SPLIT AGAIN 2026-12-26, not given more time. The other four libs had
+          # grown to 124 modules (crypto 100, net 94), and the one unsharded arm64
+          # `examples` job to all 318. A run whose waves re-keyed nearly every module
+          # and whose `rest` caches were evicted built for 4488 s before its first
+          # test and was cancelled at 90 minutes; the arm64 examples were cancelled
+          # at 60 (full CI 51870689389). So `modules` splits them in two -- `web`
+          # (web + os, 58) and `data` (format + storage, 66) -- and arm64 examples
+          # are sharded like amd64's. A cold run has to fit: cold is what a wave
+          # over the base modules makes of every lane.
           #
           # ⚠ THE SHARDS OF ONE LANE MUST COVER EVERY MODULE. "Choose the
           # lanes" below checks that per `base`, against module-graph, so a new
@@ -813,10 +823,12 @@ jobs:
           # the root step tests just it, so the other shards would repeat it.
           lanes+=('{"name":"modules ReleaseSafe amd64 [crypto]","base":"modules ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe -Dgroup=crypto","cmd":"modules","cachekey":"mod-relsafe-crypto","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
           lanes+=('{"name":"modules ReleaseSafe amd64 [net]","base":"modules ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe -Dgroup=net","cmd":"modules","cachekey":"mod-relsafe-net","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":true,"timeout":90,"skip_live":""}')
-          lanes+=('{"name":"modules ReleaseSafe amd64 [rest]","base":"modules ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe -Dgroup=web -Dgroup=format -Dgroup=storage -Dgroup=os","cmd":"modules","cachekey":"mod-relsafe-rest","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
+          lanes+=('{"name":"modules ReleaseSafe amd64 [web]","base":"modules ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe -Dgroup=web -Dgroup=os","cmd":"modules","cachekey":"mod-relsafe-web","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
+          lanes+=('{"name":"modules ReleaseSafe amd64 [data]","base":"modules ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe -Dgroup=format -Dgroup=storage","cmd":"modules","cachekey":"mod-relsafe-data","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
           lanes+=('{"name":"modules ReleaseFast amd64 [crypto]","base":"modules ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=crypto","cmd":"modules","cachekey":"mod-relfast-crypto","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
           lanes+=('{"name":"modules ReleaseFast amd64 [net]","base":"modules ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=net","cmd":"modules","cachekey":"mod-relfast-net","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":true,"timeout":90,"skip_live":""}')
-          lanes+=('{"name":"modules ReleaseFast amd64 [rest]","base":"modules ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=web -Dgroup=format -Dgroup=storage -Dgroup=os","cmd":"modules","cachekey":"mod-relfast-rest","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
+          lanes+=('{"name":"modules ReleaseFast amd64 [web]","base":"modules ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=web -Dgroup=os","cmd":"modules","cachekey":"mod-relfast-web","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
+          lanes+=('{"name":"modules ReleaseFast amd64 [data]","base":"modules ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=format -Dgroup=storage","cmd":"modules","cachekey":"mod-relfast-data","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":90,"skip_live":""}')
           # ⭐ A PINNED CPU WITHOUT SVE ON EVERY arm64 LANE (2026-11-02). `native`
           # on this pool (CPU part 0xd49, Neoverse N2) lets LLVM use SVE, and
           # std.mem.count became `ptrue p0.s` before the loop + `cnt z2.s, p0/m`
@@ -854,7 +866,8 @@ jobs:
           # it in a minute. The skip prints a line every time it happens.
           lanes+=('{"name":"modules ReleaseSafe arm64 [crypto]","base":"modules ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=crypto","cmd":"modules","cachekey":"mod-relsafe-crypto","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":90,"skip_live":"opcua"}')
           lanes+=('{"name":"modules ReleaseSafe arm64 [net]","base":"modules ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=net","cmd":"modules","cachekey":"mod-relsafe-net","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":true,"timeout":90,"skip_live":"opcua"}')
-          lanes+=('{"name":"modules ReleaseSafe arm64 [rest]","base":"modules ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=web -Dgroup=format -Dgroup=storage -Dgroup=os","cmd":"modules","cachekey":"mod-relsafe-rest","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":90,"skip_live":"opcua"}')
+          lanes+=('{"name":"modules ReleaseSafe arm64 [web]","base":"modules ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=web -Dgroup=os","cmd":"modules","cachekey":"mod-relsafe-web","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":90,"skip_live":"opcua"}')
+          lanes+=('{"name":"modules ReleaseSafe arm64 [data]","base":"modules ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=format -Dgroup=storage","cmd":"modules","cachekey":"mod-relsafe-data","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":90,"skip_live":"opcua"}')
           # BOTH release modes run the examples, and that is deliberate: the two
           # catch different classes and both are documented here. ReleaseFast is
           # where `qrscan`'s uninitialised perspective terms showed (Debug and
@@ -900,7 +913,9 @@ jobs:
           lanes+=('{"name":"examples ReleaseFast amd64 [crypto]","base":"examples ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=crypto","cmd":"examples","cachekey":"ex-relfast-crypto","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
           lanes+=('{"name":"examples ReleaseFast amd64 [net]","base":"examples ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=net","cmd":"examples","cachekey":"ex-relfast-net","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
           lanes+=('{"name":"examples ReleaseFast amd64 [rest]","base":"examples ReleaseFast amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseFast -Dgroup=web -Dgroup=format -Dgroup=storage -Dgroup=os","cmd":"examples","cachekey":"ex-relfast-rest","cache":true,"runner":"ubuntu-26.04","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
-          lanes+=('{"name":"examples ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe","cmd":"examples","cachekey":"ex-relsafe-all","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
+          lanes+=('{"name":"examples ReleaseSafe arm64 [crypto]","base":"examples ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=crypto","cmd":"examples","cachekey":"ex-relsafe-crypto","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
+          lanes+=('{"name":"examples ReleaseSafe arm64 [net]","base":"examples ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=net","cmd":"examples","cachekey":"ex-relsafe-net","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
+          lanes+=('{"name":"examples ReleaseSafe arm64 [rest]","base":"examples ReleaseSafe arm64","args":"-Dcpu=neoverse_n2 -Doptimize=ReleaseSafe -Dgroup=web -Dgroup=format -Dgroup=storage -Dgroup=os","cmd":"examples","cachekey":"ex-relsafe-rest","cache":true,"runner":"ubuntu-26.04-arm","peers":"tests","tc":false,"timeout":60,"skip_live":""}')
           # ⭐ THE ONE LANE THAT RE-TAKES THE ANCHORS, added 2026-09-06 —
           # and until it existed, NOTHING anywhere ran `zig build interop-<m>`.
           # The migration that day moved six interop programs out of the modules
