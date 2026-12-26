@@ -458,12 +458,11 @@ pub const Connection = struct {
     /// New addresses followed since `moves_from`.
     moves: u8 = 0,
     moves_from: Instant,
-    /// Server: Initial packets went to another host than the first, so whoever makes a Handshake packet
-    /// may have read them there.
-    hello_spread: bool = false,
-    /// Server: they went to another address than the first, if only to another port of its host.
+    /// Server: Initial packets went to another address than the first, if only to another port of its host, so
+    /// whoever makes a Handshake packet may have read them there.
     hello_moved: bool = false,
-    /// The peer has proved that it is at another host now. The endpoint takes it back.
+    /// The peer has proved that it is at another host now, or its handshake was over before it had proved any: the
+    /// endpoint owes it a token for the address it proves. The endpoint takes it back.
     host_changed: bool = false,
     /// Counts with every change of an address, or of the connection ID that goes with it.
     paths_changed: u32 = 0,

@@ -771,15 +771,13 @@ silent after that time, and what went elsewhere is said again. A copy that arriv
 **During the handshake** nobody can answer a challenge, and RFC 9000 §9 lets no client move by its own will. A NAT asks
 nobody, so the server follows here too, on Initial packets until it drops their keys, and on Handshake packets.
 
-- *A Handshake packet proves the host that the Initial packets went to*, and no other: only who read them can make it
-  (§8.1). One that comes from another host may be a copy, and proves nothing. If Initial packets went to two hosts, it proves
-  neither. If they went to two ports of one, it proves the host and neither port: they may have been read at the other one, and many clients share a host. Then the
-  first port is asked after the handshake like any other. That costs a client whose port changed and changed back one round trip in which it gets at most three times what it sent.
-- *During the handshake the limit is one of hosts, not of ports.* The limit protects others from being flooded. A host that
-  has proved itself is free of it at each of its ports; what somebody could aim at is another port of his own address, with
-  the rest of one handshake. §8.1.3 lets tokens do the same. Many clients behind one address share it, and in IPv6 the whole
-  address counts, not a prefix. When the handshake is over a new port is asked like a new address, and the limit holds.
-- *To another host* three times what came from there is all there is until the handshake is over.
+- *A Handshake packet proves the address that the Initial packets went to*, and no other: only who read them can make it
+  (§8.1). One that comes from elsewhere may be a copy, and proves nothing. If Initial packets went to two addresses, it proves
+  neither, also when the two are ports of one host: they may have been read at the other one, and many clients share a host. Then the
+  first one is asked after the handshake like any other. That costs a client whose port changed and changed back one round trip in which it gets at most three times what it sent.
+- *To any other address*, another port of a proved host too, three times what came from there is all there is until the
+  handshake is over. (Until 2026-12-26 a proved host was free of the limit at each of its ports. That was more than the RFC
+  allows, and behind one address there are many who are not the client.)
 - The first address, or one that a Retry token has proved, stays the one to go back to.
 - *When a Handshake packet proves nothing* the rest of the handshake is short of octets at each loss. With 7 KB of certificates, over 200 seeds for each of seven ways to get there,
   every handshake ends well with up to 5 % loss, 1 of 1400 does not with 10 %, and 8 of 1400 with 20 %; when nobody copies and nothing moves, none of 200 fails at either (→ *Backlog*).
@@ -1283,8 +1281,7 @@ fingerprint switched off): 149 killed, 2 equivalent (both cost-only, extra timer
 
 - Amplification is judged from the wire, loosely: a datagram of the client that left after it had heard the
   server from that address validates the address when it arrives. A subject that validates an address too early
-  inside that grey zone of RFC 9000 §8.1 passes; `connection_paths_test.zig` has the unit tests for that. A host that has
-  proved itself is free of the limit at every port until the server's handshake is over.
+  inside that grey zone of RFC 9000 §8.1 passes; `connection_paths_test.zig` has the unit tests for that.
 - After a change of the client's port or address a server cannot reach a client that has nothing to send. The toy
   client keeps sending pings for this, a real one has `keep_alive_ms` in these runs.
 - Only 1-RTT packets are decoded in the failure output.

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix**, `quic.Connection`: during the handshake another port of a host that had proved itself had no limit. It has
+  the one of any address that is not proved (three times what came from it, RFC 9000 §8.1) and is asked after the handshake.
 - **2026-12-26** — **Fix**, `quic.Endpoint`: a NEW_TOKEN token names an address only when it is proved. A copy of the client's last handshake
   packet, sent from elsewhere, got one for that address before; now the token waits for the proof.
 - **2026-12-26** — **BEHAVIOURAL**, `quic.Endpoint`: a datagram of fewer than 43 octets gets no stateless reset. Before, one of 22 or more

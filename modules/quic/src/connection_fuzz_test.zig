@@ -138,14 +138,7 @@ const Account = struct {
     /// The client was there and has read what only an address can answer that receives: a PATH_CHALLENGE, or a datagram of the
     /// handshake. What the server believes is not asked, or a proof it only imagines would pass.
     read: bool = false,
-    hello: bool = false,
 };
-
-fn sameHost(a: Address, b: Address) bool {
-    var x = a;
-    x.setPort(b.getPort());
-    return x.eql(&b);
-}
 
 const Run = struct {
     d: *duo.Duo,
@@ -157,7 +150,7 @@ const Run = struct {
     starving: bool,
     lent: usize = 0,
     accounts: [homes.len + victims.len]Account = @splat(.{}),
-    /// The server's handshake was over once. Until then the host of a client that has read some of it has no limit at any port.
+    /// The server's handshake was over once: from then on only a PATH_CHALLENGE asks.
     settled: bool = false,
     /// The client's address changes; its datagrams are copied.
     moving: bool = false,
@@ -192,10 +185,7 @@ const Run = struct {
             if (from == 1) {
                 const a = try r.account(&t.remote);
                 r.settled = r.settled or c.state == .confirmed;
-                const loose = !r.settled and for (homes ++ victims, &r.accounts) |x, *y| {
-                    if (y.hello and sameHost(x, t.remote)) break true;
-                } else false;
-                if (!loose and !a.read) a.out += t.len;
+                if (!a.read) a.out += t.len;
                 if (a.out > 3 * a.in) {
                     std.debug.print("{f}: {d} octets in, {d} out; the server counts {d} and {d}, {t}\n", .{ t.remote, a.in, a.out, c.path.received, c.path.sent, c.state });
                     return error.Amplification;
@@ -275,10 +265,7 @@ const Run = struct {
     fn hears(r: *Run, there: *const Address, question: ?[8]u8, packets: u64) void {
         const a = r.account(there) catch return;
         const c = r.end(0);
-        if (c.stats.packets_received != packets and !r.settled) {
-            a.hello = true;
-            a.read = true;
-        }
+        if (c.stats.packets_received != packets and !r.settled) a.read = true;
         const new = c.path.answer orelse return;
         if (question == null or !std.mem.eql(u8, &new, &question.?)) a.read = true;
     }
@@ -753,7 +740,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     // Most runs begin where the handshake ends.
     if (src.index(4) != 0) try d.wait(100 * ms);
     const heard = d.client().stats.packets_received != 0;
-    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .read = heard, .hello = heard };
+    r.accounts[0] = .{ .in = d.server().path.received, .out = d.server().path.sent, .read = heard };
     // What came of 0-RTT is heard before anything is asked of the streams.
     for ([_]u1{ 0, 1 }) |x| try r.events(x);
     // Few connections survive the first forged packet: some first come to have streams.

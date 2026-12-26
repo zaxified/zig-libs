@@ -263,8 +263,6 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             received: u64 = 0,
             sent: u64 = 0,
             validated: bool = false,
-            /// A datagram from this host, at any port, came after it had received one.
-            host_proved: bool = false,
         };
 
         /// What this rig can ask of both ends.
@@ -429,7 +427,6 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 const p = try r.pathOf(got.remote);
                 p.received += got.bytes.len;
                 if (got.after_rx) p.validated = true;
-                if (got.host_rx) r.proveHost(got.remote);
             }
             // The subject may decrypt in place; a duplicate has its own copy.
             const dgram = .{ .local = got.local, .remote = got.remote, .ecn = got.ecn, .bytes = got.bytes };
@@ -439,14 +436,6 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                     try r.settle(n, sim);
                 },
                 else => unreachable, // unreachable: two nodes
-            }
-        }
-
-        fn proveHost(r: *Self, addr: api.Address) void {
-            for (r.paths.items) |*p| {
-                var a = p.addr;
-                a.setPort(addr.getPort());
-                if (api.sameAddress(a, addr)) p.host_proved = true;
             }
         }
 
@@ -536,8 +525,7 @@ pub fn Rig(comptime C: type, comptime S: type) type {
             if (node == server_node) {
                 // RFC 9000 §8.1, judged from the wire: at most three times what came from there.
                 const p = try r.pathOf(remote);
-                // During the handshake the limit is one of hosts, not of ports.
-                if (!p.host_proved or r.apps[server_node].connected) p.sent += bytes.len;
+                p.sent += bytes.len;
                 if (!p.validated and p.sent > 3 * p.received) return error.Amplification;
             }
         }

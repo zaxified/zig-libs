@@ -44,8 +44,7 @@ pub const Path = struct {
     /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
     /// most three times what it received.
     validated: bool,
-    /// Its host has shown that, at another port, and the handshake is not over: no limit until it is.
-    /// At a client always: its server's address is the one it has had.
+    /// A client's: its server's address is the one it has had, so there is no limit before the proof either.
     trusted: bool = false,
     /// The connection began here, so its first Initial packets went here.
     began: bool = false,
@@ -70,9 +69,9 @@ pub const Path = struct {
         return p.received *| 3 -| p.sent;
     }
 
-    /// So many octets left. Those that were free of the limit do not count later either.
+    /// So many octets left.
     pub fn count(p: *Path, n: usize) void {
-        if (!p.trusted) p.sent +|= n;
+        p.sent +|= n;
     }
 };
 
@@ -153,23 +152,15 @@ pub fn resetSource(c: *Connection, before: bool) ?Source {
 }
 
 /// Server: a Handshake packet came, from the path in use or from `from`. Only who read our Initial can
-/// make it (RFC 9000 §8.1). While those went to one host, it proves that host, and while they went to one
-/// address, that address. A packet that somebody on the way copied proves nothing of the host it is sent
-/// from.
-///
-/// For the rest of the handshake a proved host is free of the limit at every port. The limit protects
-/// others from being flooded; what could be aimed at here is another port of who has proved itself, with
-/// what is left of one handshake. A token that names a host and no port allows the same (§8.1.3). After the
-/// handshake a new port is asked like a new host.
+/// make it (RFC 9000 §8.1). While those went to one address, it proves that address, and no other: not that
+/// of a packet that somebody on the way copied, and not another port of the same host, where somebody else
+/// may be. Those have the limit of any address until the handshake is over, and are asked then.
 pub fn onHandshakePacket(c: *Connection, from: ?*const connection.Datagram) void {
-    if (c.hello_spread) return;
+    // It may have been read at another address, and what comes from the first one now be a copy.
+    if (c.hello_moved) return;
     const first = origin(c) orelse return;
     const remote = if (from) |d| d.remote else c.path.remote;
-    if (!sameHost(&first.remote, &remote)) return;
-    // It may have been read at another port, and what comes from the first one now be a copy.
-    if (!c.hello_moved and first.remote.eql(&remote)) first.validated = true;
-    first.trusted = true;
-    if (sameHost(&c.path.remote, &remote)) c.path.trusted = true;
+    if (first.remote.eql(&remote)) first.validated = true;
 }
 
 /// The path the connection began on. During the handshake it is the one in use, or the one to go back to.
@@ -180,29 +171,9 @@ pub fn origin(c: *Connection) ?*Path {
     return if (p.began) p else null;
 }
 
-/// An Initial packet that wants an answer went to another address than the first ones. Is there more than one
-/// host now that has our keys?
-pub fn helloSent(c: *Connection) void {
-    c.hello_moved = true;
-    const first = origin(c) orelse return;
-    if (!sameHost(&first.remote, &c.path.remote)) c.hello_spread = true;
-}
-
-/// The handshake is over, and with it the freedom of a host.
+/// The handshake is over, and a peer can answer.
 pub fn handshakeOver(c: *Connection) void {
-    c.path.trusted = false;
-    if (c.side_paths) |s| for (&s.slots) |*slot| if (slot.*) |*p| {
-        p.trusted = false;
-    };
     if (!c.path.validated) begin(c);
-}
-
-/// Is the handshake under way, and has the host of `remote` proved itself in it?
-fn hostProved(c: *Connection, remote: *const Address) bool {
-    if (c.state != .handshaking) return false;
-    if ((c.path.validated or c.path.trusted) and sameHost(&c.path.remote, remote)) return true;
-    const first = origin(c) orelse return false;
-    return (first.validated or first.trusted) and sameHost(&first.remote, remote);
 }
 
 /// A packet of the peer came from another address than the one in use, and all of it was processed.
@@ -515,13 +486,11 @@ fn move(c: *Connection, d: *const connection.Datagram, used: ?u62) bool {
     }
     c.moves += 1;
 
-    const trusted = hostProved(c, &d.remote);
     var before = c.path;
     before.theirs = inUse(c);
     c.path = if (found) |i| s.?.slots[i].? else .{ .local = d.local, .remote = d.remote, .validated = false, .received = d.bytes.len };
     if (found) |i| s.?.slots[i] = null;
     c.path.ours = used;
-    c.path.trusted = trusted;
     _ = c.remote_ids.use(seq.?);
 
     // Where the connection began is worth a return before it is proved: a copy of a packet may have

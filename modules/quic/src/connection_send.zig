@@ -208,7 +208,7 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
         if (o.level == .handshake) handshake_sent = true;
         // §14.1: a client's Initial always, a server's when it wants an ACK.
         if (o.level == .initial and (c.side == .client or o.eliciting)) b.pad = true;
-        if (o.level == .initial and o.eliciting and !c.path.began) paths.helloSent(c);
+        if (o.level == .initial and o.eliciting and !c.path.began) c.hello_moved = true;
     }
     const at = b.end();
     const least: usize = if (b.pad) @min(min_padded, b.buf.len) else if (whole.len - at <= small_rest and b.buf.len == whole.len and (c.streams.wantsWrite() or c.datagram_out.len() != 0)) whole.len else 0;
