@@ -172,7 +172,8 @@ that thread call `stop`: then there is only that thread to wait for.
 - **`recv_buffer`** asks for 4 MiB, and the kernel gives what
   `net.core.rmem_max` allows, on many systems 208 KiB: about a hundred
   datagrams. Look at `Stats.kernel_drops`.
-- **`stop` takes as long as `grace_ns + close_ns`**, and what `gone` takes: an
+- **`stop` takes as long as `grace_ns + close_ns`** at the most (less when no
+  peer is there any more, SPEC "Start and stop"), and what `gone` takes: an
   App that waits in `gone` holds the thread, and nothing here can end it.
 - **A fatal error of one worker stops the group.** Its socket would go on
   getting its share of all new clients, and nobody would answer them. `wait`

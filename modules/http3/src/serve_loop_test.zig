@@ -485,7 +485,7 @@ test "gone: once for every accepted client, whatever its end is" {
             v.tls = &tls;
         }
         switch (end) {
-            .junk => try forge(s.address()),
+            .junk => try forge(s.address(), "", "abcdefgh"),
             .client_closes, .handshake_fails => try c.run(&v),
             .client_drops_request => {
                 calls[0].fields = h.request("GET", "/big");
@@ -514,13 +514,17 @@ fn done(_: void, v: *Visit) bool {
     return true;
 }
 
-/// One packet that looks like the first of a client and that no key opens.
-fn forge(to: std.Io.net.IpAddress) !void {
+/// One packet that looks like the first of a client and that no key opens, from a socket that never reads.
+fn forge(to: std.Io.net.IpAddress, token: []const u8, id: *const [8]u8) !void {
     var packet: [1200]u8 = @splat(0x5a);
-    // Initial of version 1, a destination ID of 8 octets, none of its own, no token, the rest is one packet.
-    const head = "\xc3\x00\x00\x00\x01\x08abcdefgh\x00\x00";
-    @memcpy(packet[0..head.len], head);
-    std.mem.writeInt(u16, packet[head.len..][0..2], 0x4000 | (packet.len - head.len - 2), .big);
+    var n: usize = 0;
+    // Initial of version 1, a destination ID of 8 octets, none of its own, the token, the rest is one packet.
+    const long = [2]u8{ @intCast(0x40 | token.len >> 8), @truncate(token.len) };
+    for ([_][]const u8{ "\xc3\x00\x00\x00\x01\x08", id, "\x00", &long, token }) |x| {
+        @memcpy(packet[n..][0..x.len], x);
+        n += x.len;
+    }
+    std.mem.writeInt(u16, packet[n..][0..2], @intCast(0x4000 | (packet.len - n - 2)), .big);
     const socket = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
     defer socket.close(io);
     try socket.send(io, &to, &packet);
@@ -646,10 +650,16 @@ test "attach: what it refuses, and what a server for loops does not do" {
     var none = pool.dispatcher();
     none.max_concurrent_handlers = 0;
     try testing.expectError(error.InvalidOptions, s.attach(0, .{ .dispatcher = none }));
-    // Nobody ever drove one of them: there is nothing to wait for.
-    try s.wait();
+    if (testkit.child.supported) for ([_]usize{ 0, 2 }) |worker| {
+        const end = try testkit.child.run(turned, .{ &s, worker }, .{ .limit_ms = 20_000 });
+        try testing.expectEqual(testkit.child.Outcome{ .signaled = @backingInt(std.posix.SIG.ABRT) }, end);
+    };
+    try testing.expectEqual(null, s.timeLeft(&.{ .fds = undefined, .until = null }));
+    try testing.expectEqual(0, s.timeLeft(&.{ .fds = undefined, .until = 1 }));
+    const hour = s.now() + 3600 * seconds;
+    try testing.expect(s.timeLeft(&.{ .fds = undefined, .until = hour }).? > 3000 * seconds);
+    try testing.expect(s.timeLeft(&.{ .fds = undefined, .until = hour }).? <= 3600 * seconds);
     s.stop(.{});
-    try s.wait();
     try s.attach(1, .{ .dispatcher = pool.dispatcher() });
     try testing.expectError(error.AlreadyAttached, s.attach(1, .{ .dispatcher = pool.dispatcher() }));
     // It was stopped before, so it leaves at once, and does not wait for the one without a loop.
@@ -657,11 +667,24 @@ test "attach: what it refuses, and what a server for loops does not do" {
     while (s.turn(1) != .left) turns += 1;
     try testing.expect(turns < 10);
     try s.wait();
+    try testing.expectError(error.Stopped, s.attach(0, .{ .dispatcher = pool.dispatcher() }));
+    try s.wait();
+    s.deinit();
+    // Nobody ever drove one of them, and nobody will: a stop is enough.
+    try s.init(testing.allocator, io, o);
+    s.stop(.{});
+    try s.wait();
     s.deinit();
     o.http.dispatcher = pool.dispatcher();
     try s.init(testing.allocator, io, o);
     try s.attach(0, .{});
     s.deinit();
+}
+
+/// What a child does that must not come back.
+fn turned(s: *serve.Server, worker: usize) u8 {
+    _ = s.turn(worker);
+    return 0;
 }
 
 const Threads = struct {
@@ -750,4 +773,206 @@ test "deinit with an attached worker that nobody drives any more, and one that n
             return false;
         }
     }.f);
+}
+
+test "admission: a token of an earlier visit proves nothing, whoever saw it can send it" {
+    var gate: Gate = .{};
+    defer gate.deinit();
+    var p: Plain = undefined;
+    try p.init(&gate);
+    defer p.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &p.client, .remote = p.s.address(), .calls = &calls, .stay = true };
+    defer v.deinit();
+    try p.client.send(&v);
+    try reached(&p.client.token_len, 1);
+    gate.mode.store(.refuse, .release);
+    const asked = gate.asked.load(.acquire);
+    const token = p.client.token[0..p.client.token_len.load(.acquire)];
+    for ([_]*const [8]u8{ "aaaaaaaa", "bbbbbbbb", "cccccccc" }) |id| try forge(p.s.address(), token, id);
+    try reached(&gate.asked, asked + 3);
+    try testing.expectEqual(@as(u32, 0), gate.proved.load(.acquire));
+}
+
+test "admission: the address of a client of IPv4 at a socket for both families" {
+    const Seen = struct {
+        address: ?std.Io.net.IpAddress = null,
+        fn admit(ctx: ?*anyopaque, _: usize, c: *const serve.Admission.Client) serve.Admission.Verdict {
+            const x: *@This() = @ptrCast(@alignCast(ctx.?));
+            x.address = c.address;
+            return .{ .accept = .{} };
+        }
+        fn f(x: *@This(), o: *serve.Options) void {
+            o.admission = .{ .ctx = x, .admit = admit };
+            o.address = .{ .ip6 = .unspecified(0) };
+            o.ip6_only = false;
+            o.workers = 1;
+        }
+    };
+    var seen: Seen = .{};
+    var p: Plain = undefined;
+    try p.init(&seen);
+    defer p.deinit();
+    var c: Client = undefined;
+    try c.init(.{ .ip4 = .loopback(0) });
+    defer c.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+    var v: Visit = .{ .client = &c, .remote = .{ .ip4 = .loopback(p.s.address().getPort()) }, .calls = &calls };
+    defer v.deinit();
+    try c.run(&v);
+    try testing.expect(seen.address.? == .ip6);
+    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, std.Io.net.Ip4Address.fromAny(seen.address.?).?.bytes);
+}
+
+/// A loop that comes when the server is already waited for.
+const Late = struct {
+    s: *serve.Server,
+    pool: *Threads,
+    attached: std.atomic.Value(bool) = .init(false),
+    left: std.atomic.Value(bool) = .init(false),
+
+    fn main(x: *Late) void {
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+        x.s.attach(0, .{ .dispatcher = x.pool.dispatcher() }) catch |err| std.debug.panic("attach: {t}", .{err});
+        x.attached.store(true, .release);
+        while (x.s.turn(0) != .left) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        x.left.store(true, .release);
+    }
+
+    fn stops(x: *Late) void {
+        while (!x.attached.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+        x.s.stop(.{ .grace_ns = 0 });
+    }
+};
+
+test "wait: a server whose loops have not come yet has not stopped" {
+    var pool: Threads = .{ .pool = try .init(testing.allocator, .{ .io = io, .n_workers = 2, .max_queued = 16 }) };
+    defer pool.pool.deinit();
+    var o = h.plain(Plain.handler, null);
+    o.driver = .loops;
+    var s: serve.Server = undefined;
+    try s.init(testing.allocator, io, o);
+    defer s.deinit();
+    var late: Late = .{ .s = &s, .pool = &pool };
+    const loop = try std.Thread.spawn(.{}, Late.main, .{&late});
+    defer loop.join();
+    const other = try std.Thread.spawn(.{}, Late.stops, .{&late});
+    defer other.join();
+    try s.wait();
+    try testing.expect(late.left.load(.acquire));
+}
+
+test "a socket that breaks under one of two workers of a loop ends the server, and wait says so" {
+    const linux = std.os.linux;
+    var gate: Gate = .{};
+    defer gate.deinit();
+    var r: Rig = undefined;
+    try r.init(&gate);
+    defer r.deinit();
+    var calls = [_]Call{.{ .fields = h.request("GET", "/slow") }};
+    var v = r.visit(&calls);
+    defer v.deinit();
+    try r.client.send(&v);
+    try r.entered(1);
+    const other: linux.fd_t = @intCast(linux.eventfd(1, linux.EFD.CLOEXEC));
+    defer _ = linux.close(other);
+    const w = &r.s.engine.user.group.workers[0];
+    _ = linux.dup2(other, w.socket.net.handle);
+    w.signal.ring();
+    r.loop.open.store(true, .release);
+    // Nobody calls `stop`.
+    try testing.expectError(error.NetworkFailed, r.s.wait());
+    try testing.expectEqual(@as(u32, 2), r.loop.left.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), r.loop.stragglers.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), gate.gone.load(.acquire));
+}
+
+/// The allocator of tests, but the `at`th allocation from now fails.
+const Short = struct {
+    n: std.atomic.Value(usize) = .init(0),
+    at: std.atomic.Value(usize) = .init(never),
+    hit: std.atomic.Value(bool) = .init(false),
+
+    const never = std.math.maxInt(usize);
+
+    fn arm(x: *Short, at: usize) void {
+        x.at.store(never, .release);
+        x.n.store(0, .release);
+        x.hit.store(false, .release);
+        x.at.store(at, .release);
+    }
+
+    fn allocator(x: *Short) std.mem.Allocator {
+        return .{ .ptr = x, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const x: *Short = @ptrCast(@alignCast(ctx));
+        if (x.n.fetchAdd(1, .acq_rel) == x.at.load(.acquire)) {
+            x.hit.store(true, .release);
+            return null;
+        }
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, a, len, ra);
+    }
+
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, a, len, ra);
+    }
+
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
+
+test "memory that ends anywhere in a visit: gone once for each accepted client, and no handler without the facts" {
+    const Blind = struct {
+        s: serve.Server = undefined,
+        blind: std.atomic.Value(u32) = .init(0),
+        fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
+            const x: *@This() = @ptrCast(@alignCast(req.context.?));
+            if (!x.s.peerOf(req).?.handshake) _ = x.blind.fetchAdd(1, .release);
+            try rw.writeAll("hello");
+        }
+    };
+    var gate: Gate = .{};
+    var short: Short = .{};
+    var x: Blind = .{};
+    var o = h.plain(Blind.handler, &x);
+    gate.f(&o);
+    try h.begin(&x.s, short.allocator(), o);
+    var there = true;
+    defer if (there) x.s.deinit();
+    var whole: u32 = 0;
+    var places: usize = 0;
+    while (true) : (places += 1) {
+        var c: Client = undefined;
+        try c.init(o.address);
+        defer c.deinit();
+        short.arm(places);
+        var calls = [_]Call{.{ .fields = h.request("GET", "/hello") }};
+        var v: Visit = .{ .client = &c, .remote = x.s.address(), .calls = &calls };
+        defer v.deinit();
+        try c.send(&v);
+        // Or until it is clear that nobody tells it anything: then it is given up.
+        for (0..500) |_| {
+            if (v.over()) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        whole += @intFromBool(v.over() and calls[0].end == .whole);
+        const hit = short.hit.load(.acquire);
+        short.arm(Short.never);
+        c.group.stop(.{});
+        try c.group.wait();
+        if (!hit) break;
+        try testing.expect(places < 500);
+    }
+    x.s.deinit();
+    there = false;
+    try testing.expect(places > 10 and whole != 0);
+    try testing.expectEqual(gate.accepted.load(.acquire), gate.gone.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), x.blind.load(.acquire));
 }

@@ -112,7 +112,8 @@ const App = struct {
     pub fn incoming(a: *App, in: *const quic.endpoint.Incoming) quicio.Decision {
         var how: serve.Admission.Accept = .{};
         if (a.admission) |x| {
-            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated != .no };
+            // Not `.new_token`: whoever saw that token can send it for a day, with the address on the packet that it is for.
+            const client: serve.Admission.Client = .{ .address = in.remote, .proved = in.validated == .retry };
             switch (x.admit(x.ctx, a.index, &client)) {
                 .accept => |y| how = y,
                 .refuse => return .refuse,
@@ -266,10 +267,15 @@ pub const Engine = struct {
     config: quic.connection.Config,
     quic_tls: tlsserver.server.Quic,
     early: tlsserver.server.EarlyData,
-    io: Io,
-    /// Workers that loops have, for `wait`, which sleeps on it.
+    loops: bool,
+    /// With `Driver.loops`: how many workers loops have, and the two marks. `wait` sleeps on it.
     attached: std.atomic.Value(u32) = .init(0),
     group: Group,
+
+    /// In `attached`. The group stops, by `stop` or by an error.
+    const stopping: u32 = 1 << 31;
+    /// `wait` has returned, or is about to: nobody attaches any more.
+    const over: u32 = 1 << 30;
 
     /// In place.
     pub fn init(e: *Engine, gpa: Allocator, io: Io, setup: *const serve.Setup) serve.InitError!void {
@@ -286,7 +292,7 @@ pub const Engine = struct {
             },
             .quic_tls = .{ .transport_parameters = "" },
             .early = undefined,
-            .io = io,
+            .loops = o.driver == .loops,
             .group = undefined,
         };
         errdefer gpa.free(e.apps);
@@ -364,10 +370,14 @@ pub const Engine = struct {
     }
 
     /// Before the worker's first turn.
-    pub fn attach(e: *Engine, worker: usize, d: http.mux.Dispatcher) void {
+    pub fn attach(e: *Engine, worker: usize, d: http.mux.Dispatcher) error{Stopped}!void {
+        var n = e.attached.load(.acquire);
+        while (true) {
+            if (n & over != 0) return error.Stopped;
+            n = e.attached.cmpxchgWeak(n, n + 1, .acq_rel, .acquire) orelse break;
+        }
         e.apps[worker].dispatcher = d;
         e.apps[worker].attached = true;
-        _ = e.attached.fetchAdd(1, .acq_rel);
     }
 
     pub fn turn(e: *Engine, worker: usize) serve.Turn {
@@ -387,10 +397,16 @@ pub const Engine = struct {
     fn release(e: *Engine, a: *App) void {
         if (!a.attached) return;
         a.attached = false;
-        const io = e.io;
         const word = &e.attached.raw;
+        // A worker leaves only then. After an error nobody has said so yet.
+        _ = e.attached.fetchOr(stopping, .acq_rel);
         _ = e.attached.fetchSub(1, .acq_rel);
-        io.futexWake(u32, word, std.math.maxInt(u32));
+        wakeAll(word);
+    }
+
+    /// The system's futex and no `Io` of the caller's: `stop` may be called by a signal handler.
+    fn wakeAll(word: *const u32) void {
+        http.mux.Gate.futexIo().futexWake(u32, word, std.math.maxInt(u32));
     }
 
     /// Ends the workers that loops have left alone.
@@ -417,14 +433,17 @@ pub const Engine = struct {
 
     pub fn stop(e: *Engine, grace_ns: u64) void {
         e.group.stop(.{ .grace_ns = grace_ns });
+        if (e.loops and e.attached.fetchOr(stopping, .acq_rel) & stopping == 0) wakeAll(&e.attached.raw);
     }
 
     pub fn wait(e: *Engine) error{NetworkFailed}!void {
-        while (true) {
+        // Loops that have not come yet are not told from loops that will not, so it takes a stop to end this.
+        if (e.loops) while (true) {
             const n = e.attached.load(.acquire);
-            if (n == 0) break;
-            e.io.futexWaitUncancelable(u32, &e.attached.raw, n);
-        }
+            if (n & ~over == stopping) {
+                if (e.attached.cmpxchgWeak(n, n | over, .acq_rel, .acquire) == null) break;
+            } else http.mux.Gate.futexIo().futexWaitUncancelable(u32, &e.attached.raw, n);
+        };
         const ended = e.group.wait();
         // Only of workers that `dismiss` ended: the others stay until the last handler is out.
         for (e.apps) |*a| while (a.leaving) |p| {

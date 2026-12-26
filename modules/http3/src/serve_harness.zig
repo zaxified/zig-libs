@@ -230,6 +230,10 @@ const App = struct {
     }
 
     pub fn notice(a: *App, s: *Conn, _: *quic.Connection, n: quic.connection.Notice) void {
+        if (n == .new_token) {
+            @memcpy(a.client.token[0..n.new_token.len], n.new_token);
+            a.client.token_len.store(@intCast(n.new_token.len), .release);
+        }
         if (n != .connected) return;
         a.client.lock.lockUncancelable(io);
         defer a.client.lock.unlock(io);
@@ -418,6 +422,9 @@ pub const Client = struct {
     lock: Io.Mutex = .init,
     /// Its worker stands still: nothing is sent and nothing read.
     frozen: std.atomic.Value(bool) = .init(false),
+    /// The last one a server gave for the next visit. Once: nobody reads it while another comes.
+    token: [128]u8 = undefined,
+    token_len: std.atomic.Value(u32) = .init(0),
     apps: [1]App = undefined,
     group: Group = undefined,
 
