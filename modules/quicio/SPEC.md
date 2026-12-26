@@ -117,8 +117,10 @@ A worker counts among those the others wait for from its first turn on; one that
 with `Transport.Conn`; everything else stays the caller's, as does the descriptor: it is never closed here. Checked: UDP
 over IPv4 or IPv6, bound, not connected, no socket twice (`SO_COOKIE`), and for several workers one address with
 `SO_REUSEPORT`, or with `shared_port = false` a port each. One socket is one worker: whoever of two read a datagram of one
-first flight would begin a handshake of its own. The filter indexes the sockets by the order they were bound; another
-order costs a hand-over and nothing else.
+first flight would begin a handshake of its own. The filter indexes all sockets of the port's `SO_REUSEPORT` group by the
+order they were bound. It is attached only for several workers that share the port, and then the sockets given must be that
+whole group (else `.off`): another order costs a hand-over and nothing else, but a socket that was not given gets the
+packets of connections that are not its own.
 
 ## A client that moves
 
@@ -138,7 +140,9 @@ are random). That is RFC 9443's table: 0x00 to 0x3f (STUN, ZRTP, DTLS) and 0x80 
 short header and TURN's channel data alike and stays QUIC's. A GRO run of one flow can hold both kinds: it is split, and
 the QUIC datagrams of it go to the endpoint one by one. It holds only while no peer may clear the fixed bit (RFC 9287), so
 with the hook `Config.grease` has to be false (RFC 9443 section 2): `init`, `Accept.config` and `Connect.config` are
-refused otherwise. An App without the hook has none of this.
+refused otherwise. An App without the hook has none of this. The check sees the present only: a token of the last seven
+days lets a client clear the bit in its first packets (RFC 9287 section 3.1), so `grease` is turned off that long before the
+hook is added.
 
 ## Start and stop
 
@@ -368,6 +372,8 @@ that: see the CHANGELOG.
 ## Backlog / deferred
 
 - **Deciding about a client later**: `incoming` answers at once. For an App that has to ask somebody else first.
+- **Room for `sendNonQuic` again**: after `WouldBlock` the App tries by its own clock; a hook would need `POLLOUT` asked
+  for while QUIC is not blocked.
 - **One socket of the caller's for several workers** (socket activation hands over one): refused, the datagrams of one
   handshake would reach two workers. It would need one worker to receive for all.
 - **Hand-over in batches**: a GRO run that belongs to another worker is copied and announced datagram by datagram.

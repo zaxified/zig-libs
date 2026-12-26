@@ -86,7 +86,9 @@ pub const StopOptions = struct {
 ///   come to any worker of a shared port. TURN channel data (0x40 to 0x4f) is not told apart. The source is not
 ///   proved: never answer with more than was sent (`Worker.sendNonQuic`). With this decl `Config.grease` has
 ///   to be false (RFC 9443 section 2), in `Options.endpoint` or `init` says `InvalidConfig`, and in what
-///   `Accept` and `Connect` name, which are refused so.
+///   `Accept` and `Connect` name, which are refused so. A server that did grease before has clients with a
+///   token of the last seven days that may still clear the bit in their first packets (RFC 9287 section 3.1):
+///   switch `grease` off that long before the hook is added.
 /// - `fn stayed(*App, *Conn, *quic.Connection, StayError) void`, if there is one: `Worker.move` could not move it.
 /// - `fn idle(*App) bool`, if there is one: may the worker leave? Asked when the group has stopped and the
 ///   last `gone` was called, and after each turn from then on: until it says true tasks are run, and nothing else.
@@ -132,10 +134,14 @@ pub fn Group(comptime App: type) type {
         /// and `UDP_SEGMENT` off). Other options stay. `o.address` and `o.ip6_only` are to be null.
         ///
         /// Each is UDP, bound and not connected, and no socket twice. Several with `shared_port` have one
-        /// address and `SO_REUSEPORT`; without it, ports of their own. With `steering` `.auto` the group's filter
-        /// is attached to their `SO_REUSEPORT` group, in place of one the caller had: give them in the order
-        /// they were bound, or packets go to another worker and are handed on. A caller with a filter of its
-        /// own says `.off`.
+        /// address and `SO_REUSEPORT`; without it, ports of their own.
+        ///
+        /// With `steering` `.auto` and several workers on one port the group's filter is attached to their
+        /// `SO_REUSEPORT` group, in place of one the caller had. The sockets given then have to be **the whole
+        /// group**, in the order they were bound: the filter picks a socket by that order among all that share
+        /// the port, so with a socket of another process in the group connections stall. Another order only
+        /// costs a hand-over. Where others share the port, or the caller has a filter of its own, say `.off`.
+        /// One worker, or `shared_port` off: nothing is attached.
         pub fn initSockets(g: *Self, gpa: Allocator, io: Io, apps: []App, sockets: []const std.posix.fd_t, o: Options) InitSocketsError!void {
             if (o.address != null or o.ip6_only != null or sockets.len != apps.len) return error.InvalidConfig;
             return g.setUp(gpa, io, apps, sockets, o);
@@ -208,7 +214,7 @@ pub fn Group(comptime App: type) type {
                 setup.socket.reuse_port = true;
             }
             // The kernel takes it from two sockets on. Refused: the hand-over does it alone.
-            if (o.steering == .auto) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
+            if (o.steering == .auto and together) if (g.workers[0].socket.attachCidSteering(.{ .xor = mask[0] })) |_| {
                 g.steers = true;
             } else |_| {};
         }

@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **Fix:** one worker on a socket of the caller's with `SO_REUSEPORT` attached the steering filter to a port
+  it did not own, and connections of others stalled. It is attached only for several workers that share the port.
+- **2026-12-26** — **Fix:** packets of a worker's last turn were missing in `Stats`; one call of `stats` could show
+  `established` above `accepted`.
 - **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the classifier of what is not QUIC is file-public for its fuzz
   harness (`QUICIO_FUZZ`), and a private method was renamed for `check-hasdecl-pub`.
 - **2026-12-26** — **ADDED:** `Worker.move` with `Move`, `Moved` and `MoveError`: a client's connections go on from another

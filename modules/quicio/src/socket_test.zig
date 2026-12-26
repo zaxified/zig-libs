@@ -465,3 +465,73 @@ test "fuzz: what is not QUIC, for any octets" {
 test "fuzz driver: QUICIO_FUZZ" {
     try testkit.fuzz.driver.run(nonQuicHarness, .{ .prefix = "QUICIO_FUZZ", .name = "quicio-nonquic" });
 }
+
+// Groups of one worker each on one port, as processes that share it by SO_REUSEPORT: none of them owns the
+// group, so none may attach its filter. With the filter, about 7 in 256 connections would lose their packets.
+test "a single worker on an adopted socket leaves the port's filter alone" {
+    try app.needSteering();
+    const k = 8;
+    var fds: [k]linux.fd_t = undefined;
+    var bound: usize = 0;
+    defer for (fds[0..bound]) |fd| close(fd);
+    for (&fds, 0..) |*fd, i| {
+        fd.* = try socket(if (i == 0) 0 else portOf(fds[0]), true);
+        bound += 1;
+    }
+    var servers: [k]Peer = undefined;
+    for (&servers) |*p| try p.init();
+    var clients: [4]Peer = undefined;
+    for (&clients) |*p| try p.init();
+    var o = serverOptions();
+    o.endpoint.max_connections = 64;
+    var groups: [k]Group = undefined;
+    var made: usize = 0;
+    defer for (groups[0..made]) |*g| g.deinit();
+    for (&groups, 0..) |*g, i| {
+        try g.initSockets(testing.allocator, io, servers[i..][0..1], fds[i..][0..1], o);
+        made += 1;
+        try testing.expect(!g.steered());
+    }
+    var client: Group = undefined;
+    try app.make(&client, testing.allocator, &clients, .{ .address = app.any4, .endpoint = app.endpoint(false), .shared_port = false, .receive_slots = 1, .close_ns = 0 });
+    defer client.deinit();
+    for (&groups) |*g| try g.start();
+    try client.start();
+    var jobs: [32]Job = undefined;
+    for (&jobs, 0..) |*j, i| {
+        // More than one batch of the handshake carries.
+        j.* = .{ .remote = groups[0].address(), .octets = 40_000 };
+        try testing.expect(client.post(i % clients.len, &j.task));
+    }
+    var all: [k + 1]*Group = undefined;
+    for (&groups, all[0..k]) |*g, *p| p.* = g;
+    all[k] = &client;
+    try app.until(&all, @as([]Job, &jobs), app.allOver);
+    for (&jobs) |*j| try testing.expectEqual(j.octets, j.back);
+}
+
+test "what arrives in a worker's last turn is in its figures" {
+    var peers: [2]Peer = undefined;
+    for (&peers) |*p| try p.init();
+    var server: Group = undefined;
+    try app.make(&server, testing.allocator, peers[0..1], serverOptions2());
+    defer server.deinit();
+    var job: Job = .{ .remote = server.address(), .octets = 4000 };
+    var client: Group = undefined;
+    try clientOf(&client, &peers[1]);
+    defer client.deinit();
+    try client.start();
+    try testing.expect(client.post(0, &job.task));
+    while (server.stats(0).packets_sent == 0) {
+        _ = try server.turn(0);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // The client's answer to the handshake comes, and nobody looks.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const before = server.stats(0);
+    server.stop(.{});
+    while (try server.turn(0) != .left) {}
+    const after = server.stats(0);
+    try testing.expect(after.messages > before.messages);
+    try testing.expect(after.packets_received > before.packets_received);
+}

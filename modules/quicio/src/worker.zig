@@ -495,6 +495,8 @@ pub fn Worker(comptime App: type) type {
             // From here on `connect` is refused, also when nobody has said `stop`.
             w.phase = .emptying;
             for (w.entries) |*slot| if (slot.*) |entry| {
+                // What came in the last turn, and what was answered.
+                if (w.e.get(entry.h)) |c| w.account(entry, c);
                 if (!entry.done) w.app.gone(&entry.conn);
                 w.gpa.destroy(entry);
                 slot.* = null;
@@ -1250,7 +1252,7 @@ pub fn Worker(comptime App: type) type {
 
         /// One datagram that is not for QUIC, from this worker's socket: on this worker's thread, from a
         /// `Task` or a call of the App. It never waits: a full socket is `error.WouldBlock`, and the datagram is
-        /// not sent. `from`: the `local` of what it answers, or null for the kernel's choice; a socket on one
+        /// not sent, and nothing says when there is room again: try later, by a timer or a task. `from`: the `local` of what it answers, or null for the kernel's choice; a socket on one
         /// address sends from that whatever is said. Never send more to an address than it has sent unless
         /// something has shown that it receives there.
         pub fn sendNonQuic(w: *Self, to: Address, from: ?Address, data: []const u8) SendError!void {
@@ -1288,13 +1290,19 @@ pub fn Worker(comptime App: type) type {
         }
 
         fn store(p: *u64, x: u64) void {
-            @atomicStore(u64, p, x, .monotonic);
+            @atomicStore(u64, p, x, .release);
         }
 
         /// Any thread, until `Group.deinit`.
         pub fn stats(w: *const Self) Stats {
             var s: Stats = undefined;
-            inline for (@typeInfo(Stats).@"struct".field_names) |name| @field(s, name) = @atomicLoad(u64, &@field(w.counts, name), .monotonic);
+            // Read in the opposite order of writing, so that a count is never ahead of one that was written
+            // before it: `established` is not above `accepted`.
+            const names = @typeInfo(Stats).@"struct".field_names;
+            inline for (0..names.len) |i| {
+                const name = names[names.len - 1 - i];
+                @field(s, name) = @atomicLoad(u64, &@field(w.counts, name), .acquire);
+            }
             return s;
         }
 

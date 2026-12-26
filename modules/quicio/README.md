@@ -119,8 +119,11 @@ One socket for each worker; several workers on one port need several sockets
 bound to it with `SO_REUSEPORT`, in the order of the workers. Each is UDP, bound
 and not connected. quicio sets on them what QUIC needs (local address and ECN of
 each datagram, no fragments, GRO, GSO, buffers) and clears what would get in the
-way; other options stay. You close them, after `deinit` and also after an error.
-`steering = .auto` attaches quicio's filter in place of one of yours.
+way; other options stay, the DSCP included, and a buffer you made larger is not
+shrunk. You close them, after `deinit` and also after an error. With several
+workers on one port `steering = .auto` attaches quicio's filter in place of one of
+yours: **the sockets you give must then be the whole `SO_REUSEPORT` group**, in the
+order you bound them; where another process shares the port, say `.off`.
 
 ## What is not QUIC on the same port
 
@@ -140,7 +143,11 @@ data (0x40 to 0x4f) cannot be told from QUIC and is not handed over. With
 several workers a datagram may come to any of them. **The source is not proved**:
 do not send more to an address than it has sent, until your protocol has shown
 that the address receives. `sendNonQuic` works from any call of the App and from
-a `Task`, never waits, and says `WouldBlock` when the socket is full.
+a `Task`, never waits, and says `WouldBlock` when the socket is full; nothing
+tells when there is room, so try again later by a timer or a task. A server that
+greased before should turn `grease` off seven days before it adds the hook: until
+then a client with a token may clear the fixed bit in its first packets (RFC 9287
+section 3.1).
 
 ## When the client's network changes
 

@@ -241,10 +241,13 @@ test "a server that said disable_active_migration: the connection stays, and its
     try testing.expectEqual(open + 2, app.descriptors());
     try end(p, &job);
     try app.quiet(&p.client);
+    // The connection is closing for a while yet, and the socket stays as long.
     var look: Mover = .{};
-    try look.post(&p.client, 0);
-    try app.quiet(&p.client);
-    try look.post(&p.client, 0);
+    for (0..2000) |_| {
+        try look.post(&p.client, 0);
+        if (!look.two) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
     try testing.expect(!look.two);
     try testing.expectEqual(open + 1, app.descriptors());
 }

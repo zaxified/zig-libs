@@ -1456,3 +1456,42 @@ test "adopt: what is no UDP socket to serve on is refused, and stays open" {
     // Refused, not closed.
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(connected, linux.F.GETFD, 0)));
 }
+
+test "adopt: the caller's DSCP is on what is sent with an ECN mark, and larger buffers stay" {
+    const fd = try rawSocket(linux.AF.INET, linux.SOCK.DGRAM, true);
+    const tos: u32 = 0xb8;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setsockopt(fd, linux.SOL.IP, linux.IP.TOS, std.mem.asBytes(&tos), 4)));
+    const large: u32 = 1 << 20;
+    var before: [2]u32 = @splat(0);
+    for (&before, [_]u32{ linux.SO.RCVBUF, linux.SO.SNDBUF }) |*had, name| {
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, name, std.mem.asBytes(&large), 4);
+        var len: linux.socklen_t = 4;
+        _ = linux.getsockopt(fd, linux.SOL.SOCKET, name, std.mem.asBytes(had), &len);
+    }
+    var sender = try Socket.adopt(fd, .{ .recv_buffer = 4096, .send_buffer = 4096 });
+    defer sender.close(io);
+    for (before, [_]u32{ linux.SO.RCVBUF, linux.SO.SNDBUF }) |had, name| {
+        var has: u32 = 0;
+        var len: linux.socklen_t = 4;
+        _ = linux.getsockopt(fd, linux.SOL.SOCKET, name, std.mem.asBytes(&has), &len);
+        try testing.expectEqual(had, has);
+    }
+
+    var receiver = try bind(ip4(1, 0), .{});
+    defer receiver.close(io);
+    const to = ip4(1, portOf(receiver.address()));
+    try sender.send(io, .{ .to = &to, .data = "marked", .ecn = .ect0 });
+    var area: Area(1, 2048) = .{};
+    const b = area.batch();
+    _ = try receiver.receive(io, b, patience);
+    // struct cmsghdr { size_t len; int level; int type; } and the octet.
+    const c = &b.controls[0].bytes;
+    var at: usize = 0;
+    const got = while (at + 16 < c.len) {
+        const len = std.mem.readInt(usize, c[at..][0..@sizeOf(usize)], .native);
+        if (std.mem.readInt(i32, c[at + 8 ..][0..4], .native) == linux.SOL.IP and std.mem.readInt(i32, c[at + 12 ..][0..4], .native) == linux.IP.TOS) break c[at + 16];
+        if (len == 0) return error.NoTos;
+        at += std.mem.alignForward(usize, len, 8);
+    } else return error.NoTos;
+    try testing.expectEqual(@as(u8, 0xb8) | @backingInt(root.Ecn.ect0), got);
+}
