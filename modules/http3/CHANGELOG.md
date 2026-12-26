@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-26** — **ADDED: HTTP datagrams** (RFC 9297) for requests of extended CONNECT: `server.Options.datagrams` with
+  `Server.datagrams(req)`, `client.Options.datagrams` with `Client.datagrams(&response)`, `http3.capsule` for the same over
+  the stream, `error_code.datagram_error`. Off by default. **BREAKING** for who drives `session.Session` or writes a
+  transport: the event union has the new tag `datagram` (with `session.Limits.datagrams`), `transport.Caps` has
+  `datagrams`, false by default, and with it four functions to implement.
 - **2026-12-26** — **ADDED (server): extended CONNECT of any protocol the server names** (RFC 9220): `server.Options.connect_protocols`.
   A handler sees `Request.connect_protocol`, accepts with `ResponseWriter.upgrade` and has the stream both ways; a protocol not named
   gets 501. Empty by default. The client could ask for any name already (`RequestOptions.upgrade`).

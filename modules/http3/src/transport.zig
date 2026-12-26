@@ -22,6 +22,10 @@
 //! peer(*const T) ?Address
 //! earlyData(*const T) bool
 //! keepAlive(*T, bool) void
+//! sendDatagram(*T, []const u8) DatagramError!void                     // only with caps.datagrams
+//! maxDatagramPayload(*const T) ?usize                                 // only with caps.datagrams
+//! peekDatagram(*const T) ?[]const u8                                  // only with caps.datagrams
+//! consumeDatagram(*T) void                                            // only with caps.datagrams
 //! ```
 //!
 //! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
@@ -93,6 +97,14 @@
 //!   time. One that is gone is `lost` as ever. False: back to what it did before. A hint; a transport that has
 //!   no such limit does nothing.
 //!
+//! **Datagrams** (RFC 9221), with `caps.datagrams`: unreliable, not ordered with streams or each other, and
+//! announced by no event: after input the owner asks, a session in `next`.
+//! - `sendDatagram`: copies, sends once or not at all. `Unsupported`: the peer takes none, or has not said yet.
+//!   `QueueFull`: try again after input, or drop it, which is as good.
+//! - `maxDatagramPayload`: the most `sendDatagram` takes now, a hint; null when none can be sent.
+//! - `peekDatagram`: the oldest not consumed, valid until the next call; null when there is none. What came before a
+//!   close is given after it. `consumeDatagram` takes it.
+//!
 //! **A stream id is dead** once reading ended (FIN consumed, `stream_reset` taken, `stopSending`) and
 //! writing ended (`stream_done` or `stop_sending` taken, `reset`). Calls on it are harmless.
 //!
@@ -131,6 +143,9 @@ pub const Caps = struct {
     /// gives it with `fitCode`; a received code that did not fit may read as any other, so a session
     /// uses codes for its choice of answer and never relies on them.
     wide_error_codes: bool,
+    /// The four functions for datagrams exist. False, the default: a session neither offers nor sends HTTP
+    /// datagrams over it.
+    datagrams: bool = false,
 };
 
 /// RFC 9218. A hint.
@@ -184,6 +199,7 @@ pub const ReadError = error{ UnknownStream, Reset };
 /// `Finished`: after our `finish` or `reset`. `Stopped`: the peer asked for it.
 pub const WriteError = error{ UnknownStream, Finished, Stopped, OutOfMemory };
 pub const FinishError = error{ UnknownStream, Finished, Stopped };
+pub const DatagramError = error{ Closed, Unsupported, TooLarge, QueueFull, OutOfMemory };
 
 /// H3_NO_ERROR.
 const no_error: u62 = 0x100;
@@ -215,6 +231,12 @@ const required = [_]Need{
     .{ .name = "keepAlive", .args = &.{bool}, .result = void },
 };
 const borrowed: Need = .{ .name = "writeBorrowed", .args = &.{ StreamId, []const u8, Release }, .result = WriteError!usize };
+const datagram_functions = [_]Need{
+    .{ .name = "sendDatagram", .args = &.{[]const u8}, .result = DatagramError!void },
+    .{ .name = "maxDatagramPayload", .result = ?usize },
+    .{ .name = "peekDatagram", .result = ?[]const u8 },
+    .{ .name = "consumeDatagram", .result = void },
+};
 
 /// A compile error that names what is missing or wrong, unless `T` meets the contract.
 pub fn assertTransport(comptime T: type) void {
@@ -230,6 +252,7 @@ pub fn contractError(comptime T: type) ?[]const u8 {
         if (@TypeOf(T.caps) != Caps) return name ++ ".caps is not a `Caps`";
         for (required) |need| if (functionError(T, need)) |message| return message;
         if (T.caps.borrowed_write) if (functionError(T, borrowed)) |message| return message;
+        if (T.caps.datagrams) for (datagram_functions) |need| if (functionError(T, need)) |message| return message;
         return null;
     }
 }

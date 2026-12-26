@@ -1222,7 +1222,7 @@ test "init gives back everything when memory ends" {
     try testing.expect(n > 10);
 }
 
-test "only the drivers of the engine know sockets, datagrams and the endpoint of QUIC" {
+test "only the drivers of the engine know sockets, UDP and the endpoint of QUIC" {
     // All but `user_engine.zig` (the server's) and `client_engine.zig`: each side has one. `carrier.zig` knows the
     // connection itself, which is its purpose, and nothing of how it is driven.
     const sources = [_]struct { name: []const u8, text: []const u8 }{
@@ -1236,8 +1236,11 @@ test "only the drivers of the engine know sockets, datagrams and the endpoint of
         .{ .name = "session.zig", .text = @embedFile("session.zig") },
         .{ .name = "transport.zig", .text = @embedFile("transport.zig") },
         .{ .name = "root.zig", .text = @embedFile("root.zig") },
+        .{ .name = "datagram.zig", .text = @embedFile("datagram.zig") },
+        .{ .name = "capsule.zig", .text = @embedFile("capsule.zig") },
     };
-    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagram", "Datagram", "packet", "quic.Connection" };
+    // (HTTP datagrams of RFC 9297 are a matter of HTTP, and these files speak of them.)
+    const words = [_][]const u8{ "@import(\"quicio\")", "@import(\"udpio\")", "Endpoint", "datagrams_sent", "UdpSocket", "packet", "quic.Connection" };
     for (sources) |source| for (words) |word| {
         if (std.mem.eql(u8, source.name, "carrier.zig") and std.mem.eql(u8, word, "quic.Connection")) continue;
         var lines = std.mem.splitScalar(u8, source.text, '\n');
@@ -1245,6 +1248,8 @@ test "only the drivers of the engine know sockets, datagrams and the endpoint of
             const at = std.mem.findPos(u8, line, 0, word) orelse continue;
             // What a comment says is free.
             if (std.mem.find(u8, line[0..at], "//") != null) continue;
+            // The figures an operator graphs are named after what they count.
+            if (std.mem.eql(u8, source.name, "serve.zig") and std.mem.find(u8, line, "packets_") != null) continue;
             std.debug.print("{s}: {s}\n", .{ source.name, line });
             return error.SeamCrossed;
         }

@@ -24,6 +24,10 @@ pub const alt_svc_len = serve.alt_svc_len;
 pub const client = @import("client.zig");
 pub const Client = client.Client;
 pub const error_code = @import("error_code.zig");
+/// HTTP datagrams (RFC 9297), and the capsules that carry the same over the stream of a request.
+pub const datagram = @import("datagram.zig");
+pub const Datagrams = datagram.Datagrams;
+pub const capsule = @import("capsule.zig");
 
 pub const meta = .{
     .doc = "HTTP/3 (RFC 9114): a client behind http.Client with TCP as the way back, a server for the handlers of http, and a session for either side over any QUIC transport that meets a compile-time contract.",
@@ -41,6 +45,8 @@ test {
     _ = @import("transport_test.zig");
     _ = session;
     _ = error_code;
+    _ = datagram;
+    _ = capsule;
     _ = server;
     _ = @import("server_test.zig");
     _ = @import("server_state_test.zig");
@@ -64,6 +70,7 @@ test {
     _ = @import("client_test.zig");
     _ = @import("client_life_test.zig");
     _ = @import("client_find_test.zig");
+    _ = @import("client_datagram_test.zig");
     _ = @import("client_dns_test.zig");
     _ = @import("client_pool_test.zig");
     _ = @import("client_trailer_test.zig");

@@ -6,6 +6,7 @@
 //! kernel's is one more member of `Options.Engine` and `Server.engine`.
 
 const std = @import("std");
+const datagram = @import("datagram.zig");
 const http = @import("http");
 const tlsserver = @import("tlsserver");
 const tlsresume = @import("tlsresume");
@@ -439,6 +440,14 @@ pub const Server = struct {
         const connection = server.connectionOf(req) orelse return null;
         switch (s.engine) {
             inline else => |*e| return e.peerOf(connection),
+        }
+    }
+
+    /// For a handler of this server, about its own request: the HTTP datagrams (RFC 9297) of an extended CONNECT of a
+    /// protocol in `Options.http.connect_protocols`, when `Options.http.datagrams` asks for them. Null otherwise.
+    pub fn datagrams(s: *const Server, req: *const http.Server.Request) ?datagram.Datagrams {
+        switch (s.engine) {
+            inline else => |*e| return e.datagramsOf(req),
         }
     }
 

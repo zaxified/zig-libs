@@ -212,7 +212,8 @@ test "an error code that does not fit in 32 bits becomes H3_NO_ERROR" {
 }
 
 test "no name of the contract speaks of how octets travel" {
-    const banned = [_][]const u8{ "datagram", "packet", "timer", "timeout", "socket", "endpoint", "udp" };
+    // ("datagram" is not one of them: HTTP datagrams of RFC 9297 are part of the contract.)
+    const banned = [_][]const u8{ "packet", "timer", "timeout", "socket", "endpoint", "udp" };
     const Names = struct {
         fn check(comptime list: []const [:0]const u8) !void {
             inline for (list) |name| for (banned) |word| {
