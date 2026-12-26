@@ -808,18 +808,18 @@ What is left are clients that stop that timer as early as the RFC lets them. For
 (`Setup.impatient`), which still has our probe in 1-RTT; it is no foreign one. The address changes at 0.5 to 49.5 ms, a round
 trip of 20 ms, 200 runs each; what failed ended by the handshake timeout of 10 s:
 
-| Change | Client's timer | Certificates | Loss 0 | 1 % | 5 % |
-|---|---|---|--:|--:|--:|
-| port | either | short | 0 | 0 | 0 |
-| port | ours | 4.5 KB more | 0 | 0 | 0 |
-| port | RFC 9002 | 4.5 KB more | 0 | 1 | 2 |
-| host | either | short | 0 | 0 | 0 |
-| host | ours | 4.5 KB more | 0 | 0 | 0 |
-| host | RFC 9002 | 4.5 KB more | 84 | 83 | 84 |
+| Change | Client's timer | Certificates | Factor | Loss 0 | 1 % | 5 % |
+|---|---|---|---|--:|--:|--:|
+| port or host | either | short | 3 or 1 | 0 | 0 | 0 |
+| port or host | ours | 4.5 KB more | 3 or 1 | 0 | 0 | 0 |
+| port | RFC 9002 | 4.5 KB more | 3 | 86 | 85 | 83 |
+| host | RFC 9002 | 4.5 KB more | 3 | 86 | 85 | 85 |
+| port or host | RFC 9002 | 4.5 KB more | 1 | 174 | 175 | 177 |
 
-The last line is the limit of this design: a server with more to say than three times what comes, and a client that has said
-all it had. The one and the two were traced: a datagram of the server is lost just before the port changes. The client has
-nothing to repeat and no timer, so it says nothing from its new port; the server repeats what is missing to the old one.
+Measured on 2026-12-27, the first address not proved by a Retry. The last three lines are the limit of this design: a server
+with more to say than the factor times what comes, and a client that has said all it had. The line of the port was 0, 1 and 2
+while a proved host was free of the limit at each of its ports: that is the price of the limit there. It is paid by a client
+whose NAT changes its port within the handshake, and only when the certificates are long.
 
 **The challenge** is SipHash-2-4 of a counter, under a key of the connection drawn from its seed. A keyed hash of 64 bits,
 used as the pseudorandom function it was made to be: whoever has seen any number of challenges guesses the next with a

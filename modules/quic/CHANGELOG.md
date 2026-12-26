@@ -14,6 +14,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-26** — **NO CONSUMER-VISIBLE CHANGE:** the simulated networks and the fuzz harness keep a book of their own of what went to addresses that proved nothing.
 - **2026-12-26** — **Fix**, `quic.Connection`: during the handshake another port of a host that had proved itself had no limit. It has
   the one of any address that is not proved (three times what came from it, RFC 9000 §8.1) and is asked after the handshake.
+  The price: with long certificates a client that stops its timer as early as RFC 9002 lets it, and whose NAT changes its port during
+  the handshake, may not finish it (85 of 200 such runs, as after a change of host; SPEC, "Paths").
 - **2026-12-26** — **Fix**, `quic.Endpoint`: a NEW_TOKEN token names an address only when it is proved. A copy of the client's last handshake
   packet, sent from elsewhere, got one for that address before; now the token waits for the proof.
 - **2026-12-26** — **BEHAVIOURAL**, `quic.Endpoint`: a datagram of fewer than 43 octets gets no stateless reset. Before, one of 22 or more
