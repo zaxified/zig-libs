@@ -36,11 +36,22 @@ pub const Options = struct {
     ip6_only: ?bool = null,
     /// Threads that drive connections, 1 to 256. Each has its own connections.
     workers: u16 = 1,
+    driver: Driver = .threads,
     handlers: Handlers = .{},
     connections: Connections = .{},
+    /// Who gets a connection. Null: everybody there is room for.
+    admission: ?Admission = null,
     /// Null: none is taken.
     early_data: ?EarlyData = null,
     engine: Engine = .{ .user = .{} },
+
+    pub const Driver = enum {
+        /// `start` makes a thread for each worker, and without `http.dispatcher` a pool for handlers.
+        threads,
+        /// Loops of the caller's: `attach` and `turn` take the place of `start`. The server makes no thread at all, so
+        /// handlers need a dispatcher, `http.dispatcher` or one for each worker (`Attach`); `handlers` is not read.
+        loops,
+    };
 
     /// The server's own pool. Not used with `http.dispatcher`.
     pub const Handlers = struct {
@@ -101,6 +112,95 @@ pub const Options = struct {
     };
 };
 
+/// Decides about each new client before there is anything of a connection. All of it is called on the worker's
+/// thread, by several workers at once, and must not block.
+pub const Admission = struct {
+    ctx: ?*anyopaque = null,
+    /// Asked once for each first packet of a client that comes, so again when it comes back from a `.prove`. Not
+    /// asked once the server stops, nor for clients the server turns away itself (too many handshakes).
+    admit: *const fn (ctx: ?*anyopaque, worker: usize, client: *const Client) Verdict,
+    /// Exactly once for each `.accept`: neither the connection nor a handler of it is there any more, and
+    /// nothing of the verdict is used from here on. Also when the client got no connection after all, which may be
+    /// before `turn` returns. In `deinit` it is called on the thread of that, for workers that had not left.
+    gone: ?*const fn (ctx: ?*anyopaque, worker: usize, token: ?*anyopaque) void = null,
+
+    pub const Client = struct {
+        address: Io.net.IpAddress,
+        /// It has shown that it receives at `address`, now or on an earlier visit. False: anybody may have
+        /// written that address on the packet, so nothing should be held against it.
+        proved: bool,
+    };
+
+    pub const Verdict = union(enum) {
+        accept: Accept,
+        /// It is told so at once.
+        refuse,
+        /// It has to come back with proof that it receives at its address, which costs it a round trip and the
+        /// server no memory. One that is `proved` already is forgotten.
+        prove,
+        /// It hears nothing.
+        ignore,
+    };
+
+    pub const Accept = struct {
+        /// For this connection in place of `Options.tls`; the same fields are not read. Borrowed until `gone`.
+        /// One that cannot be served with ends the connection (`tlsserver.Config.check` finds it).
+        tls: ?*const tlsserver.Config = null,
+        /// For `gone` and `Peer.token`.
+        token: ?*anyopaque = null,
+    };
+};
+
+/// What is known of the client of a request beside `Request.peer`. The slices are good as long as the handler runs.
+pub const Peer = struct {
+    /// Of `Admission.Accept`.
+    token: ?*anyopaque,
+    /// The name it asked for in the handshake (SNI), without a promise that it is the `:authority` of the
+    /// request. Null: none, or `handshake` is false.
+    server_name: ?[]const u8,
+    /// Its certificate, DER, checked as `tlsserver.Config.client_auth` says. Null: none, or `handshake` is false.
+    certificate: ?[]const u8,
+    /// Always one of TLS 1.3, the only version there is here. Null while `handshake` is false.
+    cipher_suite: ?tlsserver.record.CipherSuite,
+    /// The handshake is over. False only for a request that came as early data and is served before that: then
+    /// nothing is known of the client yet.
+    handshake: bool,
+};
+
+/// How a worker is driven by a loop of the caller's.
+pub const Attach = struct {
+    /// Who runs the handlers of this worker's connections. With `io` they may be fibers of the loop's own
+    /// thread. Null: `Options.http.dispatcher`.
+    dispatcher: ?mux.Dispatcher = null,
+};
+
+pub const AttachError = error{
+    AlreadyAttached,
+    /// The server has `Options.driver` `.threads` or no such worker, or the dispatcher lets no handler run.
+    InvalidOptions,
+    /// Neither here nor in the options.
+    DispatcherRequired,
+};
+
+/// What a turn leaves to its loop.
+pub const Turn = union(enum) {
+    /// There is more to do: `turn` again, after others had theirs.
+    again,
+    /// Nothing until one of the descriptors is ready or it is `until`; then `turn` again. No need to say which it was,
+    /// and earlier does no harm.
+    wait: Wait,
+    /// The server has stopped, and this worker has no connection and no handler any more. There is no further `turn`.
+    left,
+
+    pub const Wait = struct {
+        /// For `poll` and its like, by level. -1: nothing to wait for there. What to wait for changes from one turn to
+        /// the next, so a poll that is still armed from the last one is good only for the same `events`.
+        fds: [2]std.posix.pollfd,
+        /// On the clock of `Server.now`, and maybe over already. Null: no such time.
+        until: ?u64,
+    };
+};
+
 pub const InitError = error{
     /// What contradicts itself, or is out of range. Also what `tls` cannot serve with.
     InvalidOptions,
@@ -118,7 +218,14 @@ pub const InitError = error{
     Unexpected,
 };
 
-pub const StartError = error{ AlreadyStarted, OutOfMemory, SystemResources, Unexpected };
+pub const StartError = error{
+    AlreadyStarted,
+    /// `Options.driver` is `.loops`.
+    InvalidOptions,
+    OutOfMemory,
+    SystemResources,
+    Unexpected,
+};
 
 pub const StopOptions = struct {
     /// How long requests may go on. Also with nothing to do a connection takes two times `goaway_grace`
@@ -153,11 +260,19 @@ pub const Server = struct {
     http: server.Options,
     pool: ?*workerpool.WorkerPool = null,
     dispatcher: mux.Dispatcher,
+    /// With `Driver.loops`: one for each worker.
+    seats: []Seat = &.{},
     replay: ?Replay = null,
     draining: std.atomic.Value(bool) = .init(false),
     requests: std.atomic.Value(u64) = .init(0),
     rejected: std.atomic.Value(u64) = .init(0),
     engine: union(enum) { user: UserEngine },
+
+    const Seat = struct {
+        s: *Server,
+        dispatcher: mux.Dispatcher = undefined,
+        taken: std.atomic.Value(bool) = .init(false),
+    };
 
     /// In place, and never moved: `s` is used by the threads. `gpa` has to be safe for threads. Binds the
     /// address, so that clients who come before `start` wait. After an error nothing is left.
@@ -181,8 +296,15 @@ pub const Server = struct {
         };
         errdefer if (s.replay) |*r| r.seen.deinit();
 
+        if (options.driver == .loops) {
+            s.seats = try gpa.alloc(Seat, options.workers);
+            @memset(s.seats, .{ .s = s });
+        }
+        errdefer gpa.free(s.seats);
+
         const h = options.handlers;
-        s.dispatcher = options.http.dispatcher orelse blk: {
+        // Without threads: in the place of one that `attach` brings.
+        s.dispatcher = options.http.dispatcher orelse if (options.driver == .loops) mux.Dispatcher{ .spawn = never } else blk: {
             s.pool = workerpool.WorkerPool.init(gpa, .{ .io = io, .n_workers = h.threads, .max_queued = h.queued }) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.ThreadsUnavailable,
@@ -214,14 +336,63 @@ pub const Server = struct {
             o.workers == 0 or o.workers > 256 or o.connections.max == 0 or o.connections.max_streams_uni < 3) return error.InvalidOptions;
         if (h.dispatcher) |d| {
             if (d.max_concurrent_handlers == 0) return error.InvalidOptions;
+        } else if (o.driver == .loops) {
+            // `attach` sees to it.
         } else if (o.handlers.threads == 0 or o.handlers.per_connection == 0 or o.handlers.queued == 0) return error.InvalidOptions;
         if (o.early_data) |e| if (o.tls.tickets == null or (e.replay == null and e.remembered == 0)) return error.InvalidOptions;
     }
 
     /// Once. After an error `deinit` is next.
     pub fn start(s: *Server) StartError!void {
+        if (s.options.driver != .threads) return error.InvalidOptions;
         switch (s.engine) {
             inline else => |*e| try e.start(),
+        }
+    }
+
+    /// With `Driver.loops`, once for each worker: from here on a loop of the caller's drives it by `turn`. On the
+    /// thread of that loop. Every worker needs one: the system deals clients out to all of them, and those that come to
+    /// a worker nobody drives wait for nothing.
+    pub fn attach(s: *Server, worker: usize, o: Attach) AttachError!void {
+        if (worker >= s.seats.len) return error.InvalidOptions;
+        const given = o.dispatcher orelse s.options.http.dispatcher orelse return error.DispatcherRequired;
+        if (given.max_concurrent_handlers == 0) return error.InvalidOptions;
+        const seat = &s.seats[worker];
+        if (seat.taken.swap(true, .acq_rel)) return error.AlreadyAttached;
+        seat.dispatcher = given;
+        var d = given;
+        d.ctx = seat;
+        d.spawn = spawnAt;
+        if (given.finished != null) d.finished = finishedAt;
+        switch (s.engine) {
+            inline else => |*e| e.attach(worker, d),
+        }
+    }
+
+    /// One turn of an attached worker: takes what has arrived, drives connections, sends. It never blocks, and is
+    /// bounded: some milliseconds, whatever comes. No handler runs in it, unless the dispatcher does that. Always the
+    /// same thread. From `attach` on it has to be called until it says `.left`, or `wait` waits for ever and
+    /// the other workers never leave. A loop that cannot wait any more calls `stop`, and then this without waiting.
+    pub fn turn(s: *Server, worker: usize) Turn {
+        std.debug.assert(s.seats[worker].taken.load(.monotonic));
+        switch (s.engine) {
+            inline else => |*e| return e.turn(worker),
+        }
+    }
+
+    /// Any thread: the clock of `Turn.Wait.until`, in nanoseconds.
+    pub fn now(s: *const Server) u64 {
+        switch (s.engine) {
+            inline else => |*e| return e.now(),
+        }
+    }
+
+    /// For a handler of this server, about its own request: who is at the other end. Null for a request over another
+    /// protocol. What arrives over HTTP/3 has to come from this server.
+    pub fn peerOf(s: *const Server, req: *const http.Server.Request) ?Peer {
+        const connection = server.connectionOf(req) orelse return null;
+        switch (s.engine) {
+            inline else => |*e| return e.peerOf(connection),
         }
     }
 
@@ -244,7 +415,8 @@ pub const Server = struct {
         }
     }
 
-    /// Until the server has stopped, because of `stop` or of the error, and no handler runs any more. A
+    /// Until the server has stopped, because of `stop` or of the error, and no handler runs any more; with
+    /// `Driver.loops` until each attached worker has `.left`, so not on the thread of one that has not. A
     /// handler that never returns keeps it waiting: nobody can end a thread from outside. It joins threads, so it
     /// is no cancelation point of `std.Io`: `stop` ends it. One thread; again is allowed.
     pub fn wait(s: *Server) error{NetworkFailed}!void {
@@ -254,9 +426,14 @@ pub const Server = struct {
     }
 
     /// Stops at once what still runs, and waits as `wait` does. Every call of `stop` on other threads has
-    /// returned before, and a signal handler that calls it is removed.
+    /// returned before, and a signal handler that calls it is removed. With `Driver.loops` nobody is inside `turn` or
+    /// calls it again: a worker that has not `.left` is ended here, its clients hear of it, and its handlers are
+    /// waited for, so they must be able to end without the loop.
     pub fn deinit(s: *Server) void {
         s.stop(.{ .grace_ns = 0 });
+        if (s.options.driver == .loops) switch (s.engine) {
+            inline else => |*e| e.dismiss(),
+        };
         s.wait() catch {};
         // No handler has anything of a connection any more. Its thread may still be on the way out of the
         // job, and that touches the pool alone.
@@ -265,6 +442,7 @@ pub const Server = struct {
             inline else => |*e| e.deinit(),
         }
         if (s.replay) |*r| r.seen.deinit();
+        s.gpa.free(s.seats);
         s.* = undefined;
     }
 
@@ -286,9 +464,27 @@ pub const Server = struct {
     /// `Dispatcher.spawn` of every connection: counts, and passes on.
     fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
         const s: *Server = @ptrCast(@alignCast(ctx.?));
-        const taken = s.dispatcher.spawn(s.dispatcher.ctx, task);
+        return s.pass(&s.dispatcher, task);
+    }
+
+    fn pass(s: *Server, d: *const mux.Dispatcher, task: mux.Task) bool {
+        const taken = d.spawn(d.ctx, task);
         _ = (if (taken) &s.requests else &s.rejected).fetchAdd(1, .monotonic);
         return taken;
+    }
+
+    fn spawnAt(ctx: ?*anyopaque, task: mux.Task) bool {
+        const seat: *Seat = @ptrCast(@alignCast(ctx.?));
+        return seat.s.pass(&seat.dispatcher, task);
+    }
+
+    fn finishedAt(ctx: ?*anyopaque) void {
+        const seat: *Seat = @ptrCast(@alignCast(ctx.?));
+        seat.dispatcher.finished.?(seat.dispatcher.ctx);
+    }
+
+    fn never(_: ?*anyopaque, _: mux.Task) bool {
+        return false;
     }
 
     fn finished(ctx: ?*anyopaque) void {

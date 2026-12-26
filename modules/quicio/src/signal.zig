@@ -16,6 +16,8 @@ const Allocator = std.mem.Allocator;
 pub const Signal = struct {
     word: Value(u32) align(std.atomic.cache_line) = .init(0),
     fd: linux.fd_t,
+    /// The worker's: how much was written to the eventfd, or is about to be, less what was read.
+    owed: i64 = 0,
 
     const pending = 1;
     const asleep = 2;
@@ -45,9 +47,12 @@ pub const Signal = struct {
         _ = linux.write(s.fd, std.mem.asBytes(&one), 8);
     }
 
-    /// The worker, before it looks at what others left.
+    /// The worker, before it looks at what others left. It need not know what ended its sleep, or whether it slept.
     pub fn take(s: *Signal) void {
-        _ = s.word.swap(0, .acq_rel);
+        // Whoever rang first after `fallAsleep` writes, once. It may not have come that far: then what it writes
+        // ends the next sleep, and is read after that. If it stayed there no sleep would ever last.
+        if (s.word.swap(0, .acq_rel) == asleep | pending) s.owed += 1;
+        if (s.owed > 0) s.drain();
     }
 
     /// The worker, when it has nothing to do. False: somebody rang since `take`, look again.
@@ -55,10 +60,10 @@ pub const Signal = struct {
         return s.word.cmpxchgStrong(0, asleep, .acq_rel, .acquire) == null;
     }
 
-    /// The worker, when the eventfd is what woke it.
+    /// The worker: takes what was written to the eventfd, if anything was. `take` does it when it has to.
     pub fn drain(s: *Signal) void {
         var n: u64 = undefined;
-        _ = linux.read(s.fd, std.mem.asBytes(&n), 8);
+        if (linux.errno(linux.read(s.fd, std.mem.asBytes(&n), 8)) == .SUCCESS) s.owed -= @intCast(n);
     }
 };
 

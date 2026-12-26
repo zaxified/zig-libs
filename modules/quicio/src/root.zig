@@ -12,7 +12,10 @@ pub const StopOptions = group.StopOptions;
 pub const InitError = group.InitError;
 pub const RunError = worker.RunError;
 pub const Decision = worker.Decision;
+pub const Accept = worker.Accept;
 pub const Turn = worker.Turn;
+pub const Next = worker.Next;
+pub const Wait = worker.Wait;
 pub const Link = worker.Link;
 pub const Stats = worker.Stats;
 
