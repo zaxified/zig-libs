@@ -284,7 +284,7 @@ Run with `scripts/modtest aescbc`; the deterministic fuzz drivers run as `AESCBC
 
 ## Backlog / deferred
 
-- **VAES decryption path.** OpenSSL 4.1.0 (2026-10-23, PR 30902) adds AVX-512 + VAES AES-CBC decryption, 3.5 to 3.8 times faster from 1024 bytes; we decrypt eight 128-bit blocks at a time, and the 1.02 times ratio was measured against 3.5.5. Add a run-time dispatched 256/512-bit path if a VAES host is available (the development CPU has none), else record that the ratio falls against OpenSSL 4.1 on such CPUs. Size: L. (audit 2026-12-25)
+- *BOUNCED (waits-external):* **VAES decryption path.** OpenSSL 4.1.0 (2026-10-23, PR 30902) adds AVX-512 + VAES AES-CBC decryption, 3.5 to 3.8 times faster from 1024 bytes; we decrypt eight 128-bit blocks at a time, and the 1.02 times ratio was measured against 3.5.5. Add a run-time dispatched 256/512-bit path if a VAES host is available (the development CPU has none), else record that the ratio falls against OpenSSL 4.1 on such CPUs. Size: L. Waits for a machine to measure on (owner 2026-12-26). The development CPU has AVX2 only, and the arm64 lanes do not run x86 code. GitHub's amd64 runners can check correctness (run 51939316447 had EPYC 7763 with VAES, EPYC 9V74 / 9V45 and Xeon 8370C / 6973P with AVX-512 too), but the CPU a job gets is chance, so such a test must print whether the new path ran; speed is not measured there. (audit 2026-12-25)
 
 Done 2026-12-09: the keyed CTS context (`CtsEncryptor`/`CtsDecryptor`, key schedule once, one message + IV per call).
 

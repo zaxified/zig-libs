@@ -692,7 +692,7 @@ over a socket, see `mcp-http`'s SPEC (28 checks, 0 failed, 2026-12-25). Not anch
 
 ## Backlog / deferred
 
-- **Re-decide the tasks extension.** SEP-2663 is final and typescript-sdk 2.6.0 (2026-12-17) ships it as experimental
+- *BOUNCED (waits-external):* **The tasks extension: wait until the reference stops calling it experimental** (owner 2026-12-26). SEP-2663 is final and typescript-sdk 2.6.0 (2026-12-17) ships it as experimental
   `ext/tasks` (a tool returns a task the client polls). Without it a long tool call here needs the request held open.
   Size M.
 - **Webhook delivery of events** (`events/subscribe`, `events/unsubscribe`; typescript-sdk 2.6.0 has it). Poll and push

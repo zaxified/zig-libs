@@ -425,7 +425,6 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 ## What is deliberately not done
 
 - **Batching of concurrent writers** (bbolt's `DB.Batch`): rejected. A `Db` is `single_owner` by design, one `Txn` already is one fsync for any number of writes, and the many-writers case belongs to the caller's serializer (`Lock` around the `Db`, or `writebehind`, which batches).
-- **Readers while a writer holds the store** (LMDB's reader table): not built. bbolt's model is the one followed (`Options.read_only`, a shared lock, several readers and no writer at the same time); LMDB's would need a cross-process reader table feeding the reclaim gate. New since this decision: redb (4.5.0 of 2026-11-05 and later) ships cross-process read-only openers beside a writer, using byte-range locks; reconsider only on the owner's word (audit 2026-12-25).
 - **`Tx.WriteTo` to an arbitrary byte stream:** not built; a caller copies to a temp path with `copyTo` and streams that file.
 - **Overflow keys:** keys stay inline (LMDB does the same): a separator is a copy of a key, and a branch that had to chase overflow chains to route a lookup would pay a page read per comparison. A key whose cell does not fit is `EntryTooLarge`.
 - **In-place compaction** (moving live pages down so a free page BELOW a live one can leave the file too): not built. `copyTo` plus swapping the copy in compacts offline, the way bbolt's `Compact` does (LMDB's `mdb_copy -c` likewise); the lowest-page-first allocation makes live pages drift down on their own as commits rewrite them, so a store that keeps writing ends up with a free tail, and a store that stops writing keeps its holes.
@@ -434,7 +433,7 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Backlog / deferred
 
-- **Readers in other processes beside a writer: the refusal has a new fact against it (owner decision).** redb 4.5.0 (2026-11-05), the other copy-on-write B-tree compared here, ships it: one writer with any number of read-only processes (byte-range locks). *What is deliberately not done* refuses it because bbolt's model is followed; `Options.read_only` (`src/root.zig`) takes a shared lock that excludes a writer. Ours would need a cross-process reader table feeding the reclaim gate. Size: L. (audit 2026-12-25)
+- **Readers in other processes beside a writer** (accepted by the owner 2026-12-26: a competitor has it, so we add it). redb 4.5.0 (2026-11-05), the other copy-on-write B-tree compared here, ships it: one writer with any number of read-only processes (byte-range locks). LMDB has had it from the start (its reader table); bbolt, whose model is followed so far, has not. `Options.read_only` (`src/root.zig`) takes a shared lock that excludes a writer. Ours needs a cross-process reader table feeding the reclaim gate. Size: L. (audit 2026-12-25)
 
 ## Anchoring
 

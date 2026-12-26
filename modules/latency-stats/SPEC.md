@@ -143,8 +143,7 @@ Rejected with a reason; the reference is HdrHistogram_c unless stated.
 - **V0/V1 decoding, the interval-log text format (`#[StartTime...]` lines), Go's packed and
   windowed histograms.** Legacy or tooling formats; V2 is what current writers produce, and
   `decode` answers `error.Unsupported` for V0/V1 cookies.
-  New since this decision (audit 2026-12-25): the reference itself now ships a packed histogram (HdrHistogram_c 0.12.0, #150;
-  its figure for 1000 histograms of 10 buckets is 188 MB dense against 144 KB), so "legacy or tooling" no longer covers it.
+  A packed histogram in memory is another matter: the reference ships one since 0.12.0, see *Backlog*.
 - **Exponential histograms / DDSketch / t-digest, windowing and decay.** A different algorithm
   family (see *Threat model*).
 - **A module-level cap on `Histogram.init`'s memory.** `init` stays uncapped; `countsLen` and
@@ -196,7 +195,7 @@ HdrHistogram implementations.
 
 ## Backlog / deferred
 
-- **Packed (sparse) histogram: the refusal has a new fact against it.** The reference now ships it (HdrHistogram_c 0.12.0, 2026-10, #150): storage grows with the populated buckets, same V2 wire format (its figure: 1000 histograms of 10 buckets, 188 MB dense against 144 KB). *What is deliberately not done* refuses it as Go's legacy or tooling format; `Histogram` (`src/root.zig`) is dense. A `PackedHistogram` with the same index math and V2 encode and decode. Size: L. (audit 2026-12-25)
+- **Packed (sparse) histogram** (accepted by the owner 2026-12-26, to be built later). The reference ships it (HdrHistogram_c 0.12.0, 2026-10, #150): storage grows with the populated buckets, same V2 wire format (its figure: 1000 histograms of 10 buckets, 188 MB dense against 144 KB). `Histogram` (`src/root.zig`) is dense. A `PackedHistogram` with the same index math and V2 encode and decode. Size: L. (audit 2026-12-25)
 
 ## Anchoring
 

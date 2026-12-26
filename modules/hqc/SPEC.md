@@ -433,13 +433,14 @@ permutation's limit.
 
 ## Backlog / deferred
 
-- *BOUNCED (waits-external):* **Follow the standard once NIST publishes HQC (draft FIPS).** Upstream `next-release` already differs from
+- *BOUNCED (waits-external):* **Follow the standard once NIST publishes the final HQC standard.** Upstream `next-release` already differs from
   `v5.0.0` in sampler and GF(2^8) polynomial (see *Spec version*), and liboqs will move with it; a consumer that
   interoperates with liboqs after that point needs the new bytes. Effort: moderate (constants and sampler, plus new
   KATs), pure Zig, fits CONVENTIONS §2. Blocked on the published standard/tag, not on us.
   New 2026-12-16: the specification v5.1 is tagged (v5.1.1) and liboqs main carries it, with a 32-byte private key for all
-  sets, so current liboqs no longer interoperates with our bytes; the NIST draft FIPS has still not been seen. Owner
-  decision: move to v5.1.1 with new KATs now, or keep waiting. (audit 2026-12-25)
+  sets, so current liboqs no longer interoperates with our bytes; the NIST draft FIPS has still not been seen. Decided by
+  the owner 2026-12-26: v5.1.1 is skipped; the module moves once, to the FINAL NIST standard (not a draft), because every move
+  changes keys and ciphertexts and `timelock_envelope` files sealed before it no longer open.
 
 ## Anchoring
 
