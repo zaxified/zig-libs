@@ -4,7 +4,7 @@
 //!
 //! `Encoder` and `Decoder` each own their dynamic table. The caller moves
 //! bytes: encoder stream and decoder stream instructions (in chunks of any
-//! size) and whole encoded field sections.
+//! size) and encoded field sections, whole or as they arrive.
 
 const std = @import("std");
 
