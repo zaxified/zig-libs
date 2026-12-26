@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Fuzz harnesses, three of them, run by testkit's driver:
+//! Fuzz harnesses, four of them, run by testkit's driver:
 //!
 //!  - `latency-stats-wire`: `wire.decode`, the one parser of untrusted bytes.
 //!    A histogram (any `lowest`, huge counts too, so 5-9 byte varints occur) is
@@ -17,6 +17,9 @@
 //!  - `latency-stats-add`: `add` (copy into empty, vector add, saturating
 //!    add) leaves `min`/`max` in non-empty slots and the total equal to the
 //!    saturating sum.
+//!  - `latency-stats-packed`: a `PackedHistogram` and a dense one through the
+//!    same records, adds, resets, conversions and decodes; every query of the
+//!    two must agree. The wire harness decodes what it accepts packed too.
 //!
 //! Driver: `LATENCY_STATS_FUZZ=<runs>[,<first seed>]` (`_ONLY` selects).
 
@@ -26,6 +29,8 @@ const fuzz_driver = @import("testkit").fuzz.driver;
 const root = @import("root.zig");
 const wire = root.wire;
 const Histogram = root.Histogram;
+const PackedHistogram = root.PackedHistogram;
+const packed_test = @import("packed_test.zig");
 
 const maxU = std.math.maxInt(u64);
 
@@ -48,6 +53,10 @@ const Label = enum {
     add_copy,
     add_plain,
     add_saturated,
+    packed_checked,
+    packed_widened,
+    packed_saturated,
+    packed_hostile,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -181,6 +190,11 @@ fn decodeChecked(gpa: std.mem.Allocator, bytes: []const u8) wire.DecodeError!voi
     k = 0;
     while (pc.next()) |_| : (k += 1) if (k > 2000) break;
     mark(.iterated_hostile);
+    // The same bytes are the same histogram packed.
+    var p = try wire.decodePacked(gpa, bytes, small);
+    defer p.deinit();
+    packed_test.expectSameQuick(&p, &d) catch @panic("packed decode differs from the dense one");
+    mark(.packed_hostile);
 }
 
 // ── recordCorrectedCount ────────────────────────────────────────────────────
@@ -262,6 +276,57 @@ fn harnessAdd(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     if (a.total_count == maxU) mark(.add_saturated) else if (before == 0) mark(.add_copy) else mark(.add_plain);
 }
 
+// ── PackedHistogram ─────────────────────────────────────────────────────────
+
+fn harnessPacked(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const highs = [_]u64{ 2000, 1_000_000, maxU };
+    const cfg: root.HistogramOptions = .{
+        .lowest = lowests[src.index(lowests.len)],
+        .highest = highs[src.index(highs.len)],
+        .sigfigs = src.valueRangeAtMost(u8, 1, 2),
+    };
+    var h: [2]Histogram = undefined;
+    var p: [2]PackedHistogram = undefined;
+    for (0..2) |i| {
+        h[i] = try .init(gpa, cfg);
+        p[i] = try .init(gpa, cfg);
+    }
+    defer for (0..2) |i| {
+        h[i].deinit();
+        p[i].deinit();
+    };
+    for (0..1 + src.index(60)) |_| {
+        const i = src.index(2);
+        switch (src.index(12)) {
+            0 => {
+                const j = src.index(2); // into itself, too
+                try h[i].add(&h[j]);
+                try p[i].add(&p[j]);
+            },
+            1 => {
+                h[i].reset();
+                p[i].reset();
+            },
+            2 => {
+                const q = try PackedHistogram.fromHistogram(gpa, &h[i]);
+                p[i].deinit();
+                p[i] = q;
+            },
+            else => {
+                const v = src.valueRangeAtMost(u64, 0, maxU) >> @intCast(src.index(64));
+                const n = src.valueRangeAtMost(u64, 0, maxU) >> @intCast(src.index(64));
+                h[i].recordCount(v, n);
+                const w = p[i].width;
+                try p[i].recordCount(v, n);
+                if (w != p[i].width) mark(.packed_widened);
+            },
+        }
+        if (h[i].total_count == maxU) mark(.packed_saturated);
+    }
+    for (0..2) |i| try packed_test.expectSameQuick(&p[i], &h[i]);
+    mark(.packed_checked);
+}
+
 // ── driver and in-suite reach ───────────────────────────────────────────────
 
 test "fuzz driver: LATENCY_STATS_FUZZ" {
@@ -269,12 +334,13 @@ test "fuzz driver: LATENCY_STATS_FUZZ" {
         .{ harnessWire, .{ .prefix = "LATENCY_STATS_FUZZ", .name = "latency-stats-wire" } },
         .{ harnessCorrected, .{ .prefix = "LATENCY_STATS_FUZZ", .name = "latency-stats-corrected" } },
         .{ harnessAdd, .{ .prefix = "LATENCY_STATS_FUZZ", .name = "latency-stats-add" } },
+        .{ harnessPacked, .{ .prefix = "LATENCY_STATS_FUZZ", .name = "latency-stats-packed" } },
     });
 }
 
 test "fuzz harnesses: 800 seeds in every test run, and they get everywhere" {
     counts = @splat(0);
-    inline for (.{ harnessWire, harnessCorrected, harnessAdd }, .{ "wire", "corrected", "add" }) |hn, name| {
+    inline for (.{ harnessWire, harnessCorrected, harnessAdd, harnessPacked }, .{ "wire", "corrected", "add", "packed" }) |hn, name| {
         for (0..800) |seed| {
             var prng = std.Random.DefaultPrng.init(seed);
             var rng: fuzz_driver.Rng = .{ .r = prng.random() };
