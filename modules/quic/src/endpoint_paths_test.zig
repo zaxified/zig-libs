@@ -237,6 +237,35 @@ test "endpoint: a client that proved another host gets a token for it, with anot
     try testing.expect(!r.clientOf(n).isOver());
 }
 
+test "endpoint: a token names an address that was proved, never one from where the handshake only seemed to end" {
+    var r: Rig = try .init(.{ .client_connection = patient });
+    defer r.deinit();
+    const e = r.server();
+    const h = &r.t.hosts[1];
+    const home = h.outside;
+    var other = home;
+    other.ip4.bytes[2] = 77;
+    const n = try r.t.connect(0, .{ .stay = true });
+    // The client has read what the server says, and its Finished is on the way. Somebody writes another address on it.
+    while (!r.clientOf(n).keys.has(.write, .application)) try r.t.run(ms);
+    for (r.t.air.items) |*f| if (f.from.eql(&home)) {
+        f.from = other;
+    };
+    const c = only(e);
+    while (c.state == .handshaking) try r.t.run(ms);
+    try testing.expect(c.path.remote.eql(&other) and !c.path.validated);
+    try testing.expect(!c.new_token_owed and c.token.len == 0);
+    // Its next word comes from where it is. That is proved, and then there is a token.
+    try r.t.run(2 * second);
+    try testing.expect(c.path.remote.eql(&home) and c.path.validated and h.token_len != 0);
+    // It is good there, and the other address has none.
+    r.t.server().cfg.retry_from.handshakes = 0;
+    const m = try r.t.connect(0, .{ .token = true });
+    try r.t.run(2 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[m]);
+    try testing.expectEqual(@as(u64, 0), e.stats().retries);
+}
+
 test "endpoint: a client whose address changes between the two datagrams of its ClientHello gets through, and what it left behind ends by its timer" {
     for ([_]u8{ 1, 3 }) |workers| {
         var r: Rig = try .init(.{ .workers = workers });

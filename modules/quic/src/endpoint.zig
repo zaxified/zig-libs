@@ -855,7 +855,8 @@ pub const Endpoint = struct {
             if (e.findReset(hash, x.token, x.remote) == null) e.addRow(i, row, hash);
         }
         // A token names the host: the one the client has is no good for its next connection from here.
-        if (c.host_changed) {
+        // Only the proof of an address says that the client is there: who copies its packets has the path until then.
+        if (c.host_changed and c.path.validated) {
             c.host_changed = false;
             e.giveToken(c);
         }
@@ -1360,7 +1361,8 @@ pub const Endpoint = struct {
         e.forgetLoad(s);
         if (c.isOver()) return;
         e.counters.established += 1;
-        e.giveToken(c);
+        // The last packet of the handshake may be a copy that came from elsewhere, or have come from another port.
+        if (c.path.validated) e.giveToken(c) else c.host_changed = true;
     }
 
     /// For the next connection of this client, from the host it is at.

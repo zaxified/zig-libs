@@ -1132,7 +1132,8 @@ it is there for. Trials have theirs, so that a flood cannot take the Retries awa
   its port and the connection ID the Retry gave out. XChaCha and not AES-GCM, because hosts share the key and draw nonces on their own: 192 bits
   are enough for that for ever, 96 end at 2^32 tokens.
 - **Retry: 10 s; NEW_TOKEN: 24 h.** One NEW_TOKEN token goes to each client after its handshake, and one more each time it has proved another host: the one
-  before names the host it left. A new port needs none.
+  before names the host it left. A new port needs none. Each names an address that was proved: where the handshake ended at one that was
+  not, because the last packet was a copy or came from another port, the token waits for the proof of an address.
 - **The address in a NEW_TOKEN token** is a whole IPv4 address, also when a socket for both families writes it as `::ffff:a.b.c.d`, or the first 64 bits of an IPv6
   address, because clients change the rest (RFC 8981). In a Retry token it is the whole address and the port.
 - **NEW_TOKEN tokens can be used again** within their day, from the same address. No memory is kept to forbid it, so a copy is good for
