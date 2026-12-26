@@ -17,6 +17,12 @@ pub const Field = struct {
     /// Decoder: set when the peer set the 'N' bit, so that an intermediary
     /// keeps it.
     sensitive: bool = false,
+    /// Encoder: never insert this field into the dynamic table, for a value
+    /// that will not repeat. It is still sent as a reference where the static
+    /// or dynamic table already holds it, or its name, and unlike `sensitive`
+    /// it sets no 'N' bit and keeps Huffman coding. The decoder leaves it
+    /// false (nothing on the wire says it).
+    no_index: bool = false,
 };
 
 /// A decoded field section. Owns every name and value.

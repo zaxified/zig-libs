@@ -208,6 +208,7 @@ pub const Encoder = struct {
     /// False when it does not fit without evicting an entry still needed.
     pub fn insert(e: *Encoder, field: Field, instructions: *std.ArrayList(u8)) TableError!bool {
         if (e.options.policy == .static_only or e.table.capacity == 0) return error.NotEnabled;
+        if (field.no_index) return false;
         if (field.sensitive or (e.options.default_sensitive and common.isDefaultSensitive(field))) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
         return (try e.tryInsert(field, limit, instructions)) != null;
@@ -580,6 +581,8 @@ pub const Encoder = struct {
             }
             return if (t.get(abs) != null and ctx.usable(e, abs)) abs else null;
         }
+        // Not to be inserted, nor remembered as seen.
+        if (f.no_index) return null;
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (size > t.capacity - t.capacity / 4) return null;
         // While there is room, insert on first sight; once entries would have

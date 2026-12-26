@@ -39,7 +39,12 @@ fn drawField(comptime S: type, src: *S, random: *[64]u8) Field {
         src.bytes(random[0..n]);
         value = random[0..n];
     }
-    return .{ .name = name, .value = value, .sensitive = src.valueRangeAtMost(u8, 0, 15) == 0 };
+    return .{
+        .name = name,
+        .value = value,
+        .sensitive = src.valueRangeAtMost(u8, 0, 15) == 0,
+        .no_index = src.valueRangeAtMost(u8, 0, 7) == 0,
+    };
 }
 
 fn drawPolicy(comptime S: type, src: *S) Encoder.Policy {
@@ -306,6 +311,7 @@ const Sent = struct {
     values: [max_fields][64]u8,
     lens: [max_fields]usize,
     sensitive: [max_fields]bool,
+    no_index: [max_fields]bool,
     n: usize,
 };
 
@@ -349,8 +355,9 @@ const Model = struct {
             sent.lens[k] = f.value.len;
             @memcpy(sent.values[k][0..f.value.len], f.value);
             sent.sensitive[k] = f.sensitive;
+            sent.no_index[k] = f.no_index;
         }
-        for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k] };
+        for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k], .no_index = sent.no_index[k] };
         var section: std.ArrayList(u8) = .empty;
         errdefer section.deinit(m.gpa);
         try m.e.encodeSection(m.ids[i], fields[0..sent.n], &section, &m.enc_wire);

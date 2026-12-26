@@ -1201,3 +1201,41 @@ test "a peer that acknowledges nothing makes no walk over the tracked sections" 
     try e.feedDecoderStream(&.{0x80});
     try testing.expectEqual(@as(u32, 0), e.risk_streams);
 }
+
+test "a field marked no_index is never inserted, referenced only where it already is" {
+    var e: Encoder = .init(gpa, .{ .huffman = .auto });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+    const skip: qpack.Field = .{ .name = "x-request-id", .value = "0123456789abcdef", .no_index = true };
+    // Twice over: it never becomes worth inserting, and `insert` refuses it.
+    for (0..3) |i| {
+        section.clearRetainingCapacity();
+        ins.clearRetainingCapacity();
+        try e.encodeSection(@intCast(i), &.{skip}, &section, &ins);
+        try testing.expectEqual(@as(usize, 0), ins.items.len);
+    }
+    try testing.expect(!try e.insert(skip, &ins));
+    try testing.expectEqual(@as(u64, 0), e.table.insertCount());
+    try testing.expectEqual(@as(usize, 0), e.history_at); // nor remembered as seen
+    // A literal without the N bit: 001 0 for a literal name, value Huffman coded.
+    try testing.expectEqual(@as(u8, 0x20), section.items[2] & 0xf0);
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    var got = (try d.decodeSection(0, section.items)).fields;
+    defer got.deinit(gpa);
+    try testing.expect(!got.fields[0].sensitive and !got.fields[0].no_index);
+    // Once the table holds it (put there by an unmarked field), it is referenced.
+    section.clearRetainingCapacity();
+    ins.clearRetainingCapacity();
+    try e.encodeSection(9, &.{.{ .name = skip.name, .value = skip.value }}, &section, &ins);
+    try testing.expectEqual(@as(u64, 1), e.table.insertCount());
+    section.clearRetainingCapacity();
+    ins.clearRetainingCapacity();
+    try e.encodeSection(10, &.{skip}, &section, &ins);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try testing.expectEqual(@as(usize, 3), section.items.len);
+}
