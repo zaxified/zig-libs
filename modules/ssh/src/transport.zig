@@ -162,6 +162,10 @@ pub const kex_algorithms = [_][]const u8{
 /// only the certificate half of that list, among plain keys it follows
 /// Ed25519; portable 7eb0ba1cb, 2026-11-30, has not synced it yet and still
 /// lists the hybrid last):
+/// Verifying a composite is std's ML-DSA on the stack, about 130 KiB for
+/// ML-DSA-44 and 370 KiB for ML-DSA-87 (over 1.5 MiB in Debug), and it is the
+/// server that says which key it has: a client on a smaller stack leaves
+/// those names out of `Algorithms.host_keys`.
 /// Ed25519, the ML-DSA-44/Ed25519 composite, the ML-DSA-87/P-384 one right
 /// after it (where portable fc6f26530, 2026-12-05, put it), then P-384 ahead of P-256 and
 /// P-521, RSA last with SHA-512 ahead of SHA-256.

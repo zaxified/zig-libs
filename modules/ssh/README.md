@@ -22,7 +22,7 @@ as the server. No `@panic` stubs remain in this module.
   ECDSA P-384), both OpenSSH's, on std's ML-DSA,
   rsa-sha2-256/512 (via the `rsa` module) and ecdsa-sha2-nistp256 / -nistp384 /
   -nistp521 — the same set as user keys (a hybrid host key needs about 512 KiB of free stack for signing and
-  loading, an ssh-mldsa87-p384 one 1 MiB, so fibers and small-stack threads serving one must be sized for it; loading an RSA key needs about
+  loading, an ssh-mldsa87-p384 one 1 MiB, and verifying the latter, as a client of a server that has one, 370 KiB, so fibers and small-stack threads serving one must be sized for it; loading an RSA key needs about
   630 KiB). Once a handshake completes, `Transport.negotiated`
   reports the negotiated KEX/host-key/cipher/MAC wire names (both roles) —
   diagnostics parity with `ssh -v`'s negotiation banner. **Key re-exchange**

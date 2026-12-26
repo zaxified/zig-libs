@@ -148,7 +148,8 @@ pub const HostKey = union(enum) {
     ///
     /// **Stack:** as `mldsa44_ed25519`, but deeper: signing and loading each
     /// zero 768 KiB (`burn.sign_mldsa87_burn`, `burn.load_mldsa87_burn`), so
-    /// a thread, fiber or `std.Io` task needs at least 1 MiB of free stack.
+    /// a thread, fiber or `std.Io` task needs at least 1 MiB of free stack
+    /// (2 MiB in Debug). Verifying one takes 370 KiB (1.5 MiB in Debug).
     mldsa87_p384: mldsa_p384.KeyPair,
 
     pub const RsaHash = enum { sha2_256, sha2_512 };
@@ -1051,8 +1052,9 @@ pub const ServerConfig = struct {
     /// configuration with `error.UnsupportedAlgorithm`; like `host_keys`
     /// they must outlive the transport. A certificate is sent as `K_S`, so a
     /// KEX reply carrying it must fit one packet frame
-    /// (`transport.max_large_payload`): the largest, an
-    /// `ssh-mldsa87-p384` key certified by a CA of that type, does.
+    /// (`transport.max_large_payload`): of any key type it does, up to about
+    /// 13 KiB (`certs` takes 16 KiB). One longer than that, by hundreds of
+    /// principals, ends each handshake in `error.PacketTooLarge`.
     host_certificates: []const HostCertificate = &.{},
     /// Our identification `softwareversion` (RFC 4253 §4.2) — same field
     /// name/shape as `transport.IdentificationString.softwareversion`.

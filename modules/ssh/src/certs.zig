@@ -11,8 +11,8 @@
 //!     string    nonce
 //!     ....      the certified key's fields: what its plain blob carries
 //!               after its type string (ed25519: string pk; rsa: mpint e,
-//!               mpint n; ecdsa: string curve, string Q; mldsa44-ed25519:
-//!               string pk)
+//!               mpint n; ecdsa: string curve, string Q; mldsa44-ed25519
+//!               and mldsa87-p384: string pk)
 //!     uint64    serial
 //!     uint32    type (1 user, 2 host)
 //!     string    key id

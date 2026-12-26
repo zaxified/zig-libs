@@ -428,6 +428,25 @@ noinline fn callSetFromSeed() void {
     std.mem.doNotOptimizeAway(&kp_sink);
 }
 
+var kp87_sink: mldsa_p384.KeyPair = undefined;
+var kp87_seed: [mldsa_p384.seed_length]u8 = undefined;
+
+noinline fn callSetFromSeed87() void {
+    kp87_sink.setFromSeed(&kp87_seed) catch unreachable;
+    std.mem.doNotOptimizeAway(&kp87_sink);
+}
+
+var frame_cipher: transport.CipherState = undefined;
+var frame_payload: [transport.max_large_payload]u8 = undefined;
+var frame_out: [transport.large_frame_len + 64]u8 = undefined;
+
+/// A payload past `max_write_payload`, so in the 20 KiB frame.
+noinline fn callWriteLarge() void {
+    var w: std.Io.Writer = .fixed(&frame_out);
+    transport.writePacket(&w, &frame_cipher, .os, &frame_payload) catch unreachable;
+    std.mem.doNotOptimizeAway(&frame_out);
+}
+
 noinline fn callFromOpenSSH() void {
     HostKey.fromOpenSSH(&hk_sink, cur_text, null) catch unreachable;
     std.mem.doNotOptimizeAway(&hk_sink);
@@ -749,6 +768,24 @@ test "STACKPROBE: no key, nonce or CRT residue on the dead stack after host-key 
             else
                 try runProbe("HostKey.fromOpenSSH ssh-mldsa87-p384", callFromOpenSSH, &n);
         }
+        var n: Needles = .{};
+        try hybrid87Needles(&n, kp, null);
+        n.sort();
+        kp87_seed = kp.seed;
+        bad += try runProbe("mldsa_p384.KeyPair.setFromSeed", callSetFromSeed87, &n);
+    }
+
+    // ── a plaintext in the large packet frame ──
+    {
+        for (&frame_payload, 0..) |*b, i| b.* = @truncate(i *% 167 +% (i >> 8) *% 31);
+        const key = caseSeed(9);
+        leak_src = key;
+        frame_cipher = .{ .chacha20_poly1305 = .{ .key_main = key, .key_header = caseSeed(10), .sequence_number = 3 } };
+        var n: Needles = .{};
+        n.addBoth("packet key", &key);
+        n.addImage("plaintext", frame_payload[0..4096]);
+        n.sort();
+        bad += try runProbe("transport.writePacket, large frame", callWriteLarge, &n);
     }
 
     // ── rsa: the fixture, both signature hashes ──

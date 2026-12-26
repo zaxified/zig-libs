@@ -8,8 +8,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-26** — **ADDITIVE:** `ssh-mldsa87-p384` (ML-DSA-87 + ECDSA P-384, draft-ietf-sshm-composite-sigs-04, OpenSSH's encoding)
   as host, user, CA, certificate and agent key: `HostKey.mldsa87_p384`, `HostKey.fromOpenSSH`, `keys.KeyType.mldsa87_p384`,
   `certs.mldsa87_cert_type`, module `mldsa_p384`. A `switch` over `HostKey` or `KeyType` without `else` needs the new arm.
-  Signing or loading such a key takes 1 MiB of free stack.
+  Signing or loading such a key takes 1 MiB of free stack (2 MiB in Debug). `keys.max_blob_len` grows to 2717 bytes, and the buffers sized by it.
 - **2026-12-26** — **BEHAVIOURAL:** `ssh-mldsa87-p384` is in the default host-key and `server-sig-algs` lists, after `ssh-mldsa44-ed25519`.
+  **Verifying one takes 370 KiB of stack:** a client or server on small stacks (fibers, threads under 512 KiB) takes the name out of `Algorithms`.
   `transport.writePacket` takes payloads up to `max_large_payload` (20 KiB frame; before, over 8 KiB was `error.PacketTooLarge`), so a
   hybrid host certificate from a hybrid CA now completes the handshake. `userauth.max_key_blob_len` 7 -> 12 KiB and
   `max_signature_len` -> 5 KiB.

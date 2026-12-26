@@ -404,7 +404,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   ML-DSA-87 is std's (deterministic, as above), P-384 this collection's `p384` with RFC 6979 nonces. A `d` outside
   [1, n - 1], an `r` or `s` that is negative or over 48 bytes, trailing bytes and a `Q` off the curve are refused.
   **Stack:** signing dirtied 591 599 B and loading 626 543 B (ReleaseFast, 2026-12-26), each burned to 768 KiB, so a
-  caller needs at least 1 MiB of free stack.
+  caller needs at least 1 MiB of free stack. Verifying takes 365 KiB of it (std alone; ML-DSA-44: 124 KiB) and is public data
+  only, so it is not burned; a client meets it when the server's key is of this type, which the default list allows: one on a
+  smaller stack drops the name from `Algorithms.host_keys`. Debug builds need about twice as much and more (verify over 1.5 MiB).
   **Sizes:** its KEX reply does not fit the 8 KiB write frame. `writePacket` frames a payload over
   `max_write_payload` in a 20 KiB buffer (`large_frame_len`, `max_large_payload`); smaller ones, every data packet
   among them, keep the small frame and its stack. The client's KEX reply buffers are 20 KiB too, `userauth`
@@ -460,7 +462,8 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   channel and binds it with `is_forwarding = 1`; the live test does the same.
   Size bound: a certificate travels inside one packet. The largest, an `ssh-mldsa87-p384` key certified by a
   CA of that type (about 10 KiB), fits a publickey request (`max_key_blob_len`, 12 KiB) and a KEX reply next to
-  its signature and the ML-KEM share (about 16 of 20 KiB); both are in the podman lane.
+  its signature and the ML-KEM share (about 16 of 20 KiB); both are in the podman lane. A host certificate over about 13 KiB
+  (hundreds of principals; `certs` takes 16) does not fit the reply: `PacketTooLarge` at each handshake.
 
 ## Threat model / out of scope
 
