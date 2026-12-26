@@ -2084,7 +2084,7 @@ p521	ReleaseFast	mul	1	0	8cbb333acb3c3a41	7bcb91b4acac23e9	cpu=x86_64
 # `addMixed` selected on the (secret) table point's isZero and LLVM branched on
 # it — the comb now uses `addMixedComplete` from a valid default entry
 # (tlsclient's P-384 comb had the same finding on std's addMixed, 2026-10-11).
-# `vartime` is the POSITIVE CONTROL (11 in-file: wNAF and Jacobian branches).
+# `vartime` is the POSITIVE CONTROL (wNAF and Jacobian branches).
 # 2026-12-26: x86-64 scalar multiplications are s2n-bignum's (s2n_p384.zig). Counts unchanged (0 in-file,
 # native and cpu=x86_64); `mul` prints raw projective limbs, so its result digest follows the routine: the
 # baseline CPU keeps the module's own ladder and the old digest. An optimized build with Valgrind requests
