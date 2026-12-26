@@ -3560,3 +3560,28 @@ test "a section names a part of the file: written, quoted from its own source, s
     for (want, list.items.items) |line, got| try testing.expectEqual(line, got.line.?);
     try testing.expectEqualStrings("b", list.items.items[2].section.?);
 }
+
+test "a finding with no section sorts after one with a section, whichever came first" {
+    var list: Diagnostics = .init(testing.allocator);
+    defer list.deinit();
+    for ([_]struct { ?[]const u8, u32 }{ .{ "a", 1 }, .{ null, 2 } }) |c| {
+        try list.append(.{ .path = "", .file = "f", .section = c[0], .line = c[1], .severity = .info, .code = "", .message = "" });
+    }
+    list.sortByPosition();
+    try testing.expectEqual(@as(u32, 1), list.items.items[0].line.?);
+    try testing.expectEqual(@as(u32, 2), list.items.items[1].line.?);
+}
+
+test "section: a fix in another file does not take it, a section without a file keeps its colon, a lone source must match it" {
+    var buf: [256]u8 = undefined;
+    const other: Diagnostic = .{ .path = "", .section = "s", .line = 1, .col = 2, .severity = .@"error", .code = "", .message = "m", .fix = .{ .file = "other", .line = 3, .col = 4, .replacement = "x" } };
+    try testing.expectEqualStrings(
+        "s:1:2: error: m; fix: insert \"x\" at other:3:4\n",
+        try renderToString(&buf, other, .{ .style = .short }),
+    );
+    const d: Diagnostic = .{ .path = "", .section = "s", .line = 1, .col = 1, .severity = .@"error", .code = "", .message = "m" };
+    const wrong = [_]Source{.{ .file = "f", .section = "t", .text = "other text\n" }};
+    const snip = try renderToString(&buf, d, .{ .style = .snippet, .sources = &wrong });
+    try testing.expect(std.mem.find(u8, snip, "s:1:1") != null);
+    try testing.expect(std.mem.find(u8, snip, "other text") == null);
+}

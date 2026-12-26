@@ -1547,3 +1547,22 @@ test "deflate handshake: client offer and response verification" {
     defer testing.allocator.free(bad);
     try testing.expectError(error.UnexpectedExtension, verifyResponseWith(try h1.ResponseHead.parse(bad), key, .{ .permessage_deflate = true }));
 }
+
+test "acceptExtended: version 13 only, and no header twice" {
+    const ok = try h1.RequestHead.parse("GET /chat HTTP/1.1\r\nHost: h\r\nSec-WebSocket-Version: 13\r\n");
+    _ = try acceptExtended(ok, .{});
+    const old = try h1.RequestHead.parse("GET /chat HTTP/1.1\r\nHost: h\r\nSec-WebSocket-Version: 8\r\n");
+    try testing.expectError(error.UnsupportedVersion, acceptExtended(old, .{}));
+    const twice = try h1.RequestHead.parse("GET /chat HTTP/1.1\r\nHost: h\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n");
+    try testing.expectError(error.DuplicateHeader, acceptExtended(twice, .{}));
+}
+
+test "verifyExtended: any 2xx, and no subprotocol twice" {
+    inline for (.{ "101 Switching Protocols", "199 X", "300 Multiple Choices" }) |status| {
+        const head = try h1.ResponseHead.parse("HTTP/1.1 " ++ status ++ "\r\n\r\n");
+        try testing.expectError(error.UnexpectedStatus, verifyExtended(head, .{}));
+    }
+    _ = try verifyExtended(try h1.ResponseHead.parse("HTTP/1.1 299 X\r\n\r\n"), .{});
+    const twice = try h1.ResponseHead.parse("HTTP/1.1 200 OK\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
+    try testing.expectError(error.DuplicateHeader, verifyExtended(twice, .{ .protocols = &.{"chat"} }));
+}

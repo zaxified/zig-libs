@@ -163,17 +163,24 @@ fn echoHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyer
         const n = try req.reader().discardRemaining();
         return rw.writer().print("{d}", .{n});
     }
+    if (std.mem.eql(u8, req.path, "/moved")) {
+        rw.setStatus(302);
+        try rw.setHeader("Location", "/ws");
+        return rw.writeAll("");
+    }
     if (!std.mem.startsWith(u8, req.path, "/ws")) return rw.writeAll("plain");
     const ws = over_http.accept(req, rw, .{
         .protocols = &.{"echo"},
         .origins = &.{"https://good.example"},
         .permessage_deflate = true,
+        .deflate_takeover = if (std.mem.eql(u8, req.path, "/ws/takeover")) .{ .server = true, .client = true } else .{},
     }) catch |err| switch (err) {
         error.OriginNotAllowed => return rw.writeError(403, "origin"),
         else => return rw.writeError(400, "not a WebSocket"),
     };
     _ = rig.taken.fetchAdd(1, .release);
     errdefer _ = rig.broken.fetchAdd(1, .release);
+    if (std.mem.eql(u8, req.path, "/ws/takeover")) return; // only the answer is looked at
     if (std.mem.eql(u8, req.path, "/ws/hold")) try rig.go.wait(rig.threaded.io());
     if (std.mem.eql(u8, req.path, "/ws/quiet")) try rig.threaded.io().sleep(.fromMilliseconds(quiet_for_ms), .awake);
 
@@ -188,6 +195,7 @@ fn echoHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyer
     var c = try conn.Conn.init(.server, reader, ws.writer(), message, .{
         .deflate = if (packed_state) |p| p.options(ws.deflate.?) else null,
     });
+    if (std.mem.eql(u8, req.path, "/ws/protocol")) try c.writeMessage(.text, ws.protocol orelse "none");
     if (std.mem.eql(u8, req.path, "/ws/bye")) try c.close(1001, "server goes");
     while (true) {
         const m = c.readMessage() catch |err| switch (err) {
@@ -615,6 +623,77 @@ test "every transport: a handler that does not read stops its own client, not th
             const got = try held.c.readMessage();
             try testing.expectEqualSlices(u8, big, got.payload);
             try held.bye();
+        }
+    }.case);
+}
+
+test "every transport: accept hands the handler the agreed subprotocol" {
+    try overEvery(.{}, struct {
+        fn case(rig: *Rig) anyerror!void {
+            var caller: Caller = undefined;
+            try caller.open(rig, "/ws/protocol", .{ .protocols = &.{"echo"} });
+            defer caller.deinit();
+            const got = try caller.c.readMessage();
+            try testing.expectEqualStrings("echo", got.payload);
+            try caller.bye();
+        }
+    }.case);
+}
+
+test "every transport: connect refuses a handshake field, follows no redirect and asks the destination filter" {
+    try overEvery(.{}, struct {
+        fn case(rig: *Rig) anyerror!void {
+            try testing.expectError(error.InvalidHeader, over_http.connect(&rig.client, rig.url("/ws"), .{
+                .headers = &.{.{ .name = "Sec-WebSocket-Version", .value = "13" }},
+            }));
+            var status: u16 = 0;
+            try testing.expectError(error.UnexpectedStatus, over_http.connect(&rig.client, rig.url("/moved"), .{ .status = &status }));
+            try testing.expectEqual(@as(u16, 302), status);
+            const Refuse = struct {
+                fn allow(_: ?*anyopaque, _: http.Url, _: http.Url) bool {
+                    return false;
+                }
+            };
+            try testing.expectError(error.RedirectRefused, over_http.connect(&rig.client, rig.url("/ws"), .{
+                .destination_filter = .{ .allow = Refuse.allow },
+            }));
+            try testing.expectEqual(@as(usize, 0), rig.taken.load(.acquire));
+        }
+    }.case);
+}
+
+test "every transport: an upper-case scheme, and the takeover asked for is what both sides agree on" {
+    try overEvery(.{}, struct {
+        fn case(rig: *Rig) anyerror!void {
+            var url_buf: [64]u8 = undefined;
+            const low = rig.url("/ws/takeover");
+            const upper = try std.mem.print(&url_buf, "{s}", .{low});
+            const scheme_len = std.mem.findScalar(u8, upper, ':').?;
+            for (upper[0..scheme_len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
+            var ws = try over_http.connect(&rig.client, upper, .{
+                .permessage_deflate = true,
+                .deflate_takeover = .{ .server = true, .client = true },
+            });
+            defer ws.deinit();
+            try testing.expectEqual(false, ws.deflate.?.server_no_context_takeover);
+            try testing.expectEqual(false, ws.deflate.?.client_no_context_takeover);
+        }
+    }.case);
+}
+
+test "every transport: the :protocol name of an extended CONNECT is compared without case" {
+    try overEvery(.{}, struct {
+        fn case(rig: *Rig) anyerror!void {
+            // HTTP/1.1 has no `:protocol`.
+            if (rig.proto() == .http1_1) return;
+            for ([_][]const u8{"WebSocket"}) |name| {
+                var res = try rig.client.request(.get, rig.httpUrl("/ws"), .{
+                    .headers = &.{.{ .name = "Sec-WebSocket-Version", .value = "13" }},
+                    .upgrade = .{ .protocol = name },
+                });
+                defer res.deinit();
+                try testing.expectEqual(@as(u16, 200), res.status);
+            }
         }
     }.case);
 }

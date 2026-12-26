@@ -6,7 +6,7 @@
 
 **Scope:** parity — libpcap 1.10.6 on Linux (live capture incl. an opt-in `TPACKET_V3` or `TPACKET_V2` ring; the `pcap_compile` filter language incl. `vlan`, offline and in the live ancillary form alone and combined, over Ethernet, Linux cooked v1 and v2, raw IP, DLT_NULL, DLT_LOOP and DLT_PPP; classic pcap + pcapng savefiles). Also `inbound`, `outbound`, `ifindex`, `pppoed`, and `mpls` / `pppoes`, alone and combined with IP, IPv6 and what rides on them (`mpls` as a label stack, `pppoes` once); also `geneve [vni]` (Ethernet); every other libpcap feature a Linux user would notice is rejected with a reason or deferred (see "What is deliberately not done" and Backlog) (surveyed 2026-11-04; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-13 (1535/1632, 97 eq) · src 6dfbfef7e995f8bd
+**Audit:** review 2026-10-04 · mutation 2026-12-26 (1545/1642, 97 eq) · src 40c634f1a8fc31b2
 
 **Hardening:** fuzz 2026-11-04 (200,000 runs per harness, ReleaseSafe test binary run directly in `unshare -rn`, `runs=200000` lines seen on all 10 harnesses, all 144 tests, final code; the filter harness drives every link and both vlan forms and reaches the run-time vlan form and the new links, asserted) · ct n/a — raw sockets (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: filter compile stack overflow on long and/or chains (leaf cap; a loop for left-deep chains and parser nesting 16 since 2026-11-04, the deepest accepted inputs compile in a 64 KiB stack, tested), run jump saturation, cmsg/pcap totality, ifname NUL; delta audit 32/36 + 4 eq); 2026-11-04 sweep entries for every link, both vlan forms, `runLive` and `Link.fromDlt`
 
@@ -153,6 +153,9 @@ Root-free tests (pure helpers, `sockaddr_ll` decode, BPF encoding, struct ABI si
   pass over the same text counts at least two more leaves for the first `vlan` and has already refused it; and
   `saw_vlan` has no reader in that pass. The cap stays as a guard.
 - **Delta mutation 2026-12-13** (the LLC, OSI and legacy Ethernet words of 794e2af5f: `legacyWord`, `Parser.legacy`, `bare`, `sapType`, `lengthField`, `llc`, the new `etherProtoName` rows, the `ether src host` form, the DECnet protocol maps): 130 mutants, 128 killed, 2 equivalent, 0 open. One per guard and operator class; every value in the oracle rows, the control-field forms and the IS-IS PDU lists was moved once. The first pass left 16 alive. Closed by oracle rows from `tcpdump -r` (`&&` and `||` after a bare word and after `llc`, `ether proto 1500` against `1501` with two frames whose length field is 0x05dc and 0x05dd and DSAP 0xdc), by `pppoes` and `geneve` over `stp`, `ether proto 5` and `llc` (libpcap builds other programs; refused here), and by a test of `pppoes and decnet` against the program `tcpdump -d` prints (PPP protocol 0x27). Three mutants of the first pass were not mutants: a table at file scope is comptime, so a switch there never fires (the NLPID names `clnp`, `esis`, `isis`); they were moved to the use. Equivalent: `iso proto \\` and an 8-byte `llc` type word fail with the same error on both arms.
+- **Delta mutation 2026-12-26** (`Stats.if_drops`: the baseline at `open`, the bound index, the sysfs read):
+  10 mutants, all killed after new tests, 0 open. Mutants were built in Debug, in user, network and mount
+  namespaces (the counter is read from sysfs).
 - **Bench:** `zig build bench-rawsock` (`tools/bench.zig`, `tools/c_bench.c`, `tools/go_bench`, `tools/rust_bench`) against libpcap built from source, gopacket's `pcapgo` and the Rust `pcap-file` crate; the figures are the card's `**Performance:**` line.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 

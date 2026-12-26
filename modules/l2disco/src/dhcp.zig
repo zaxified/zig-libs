@@ -1622,3 +1622,16 @@ test "DHCP: overloaded file and sname fill the typed fields the options field le
     plain[108..][0..file.len].* = file;
     try testing.expectEqual(@as(?MessageType, null), (try Message.parse(plain[0..plain_len])).message_type);
 }
+
+test "DHCP overload: a typed option of the wrong length is skipped, the ones after it are read" {
+    var buf: [400]u8 = undefined;
+    var b = try Builder.init(&buf, .{ .op = .boot_reply, .xid = 6 });
+    try b.addOption(@backingInt(OptionCode.option_overload), &.{1});
+    const len = (try b.finish(.{})).len;
+    // Server id of 2 bytes, then the message type.
+    const file = [_]u8{ 54, 2, 7, 9, 53, 1, 5, 255 };
+    buf[108..][0..file.len].* = file;
+    const m = try Message.parse(buf[0..len]);
+    try testing.expectEqual(MessageType.ack, m.message_type.?);
+    try testing.expectEqual(@as(?[4]u8, null), m.server_id);
+}

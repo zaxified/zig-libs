@@ -6,7 +6,7 @@
 
 **Scope:** parity — GNU coreutils df 9.12 (surveyed 2026-11-02)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-13 (275/286, 11 eq) · src 9bb30dfd19a2ce08
+**Audit:** review 2026-10-04 · mutation 2026-12-26 (327/343, 16 eq) · src 53fe71798842059e
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DISKFREE_FUZZ) · ct n/a — statvfs reporting (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: OutOfMemory propagates instead of "no data" / a short table; delta audit 14/14)
 
@@ -433,6 +433,11 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
   `**Performance:**` line.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-12-13 of `fstatfs`** (`statfs.run` for a descriptor, the `fstatfs` call, the descriptor's conversion to the syscall argument, `mapErrno`'s `.BADF` row; added after the 2026-11-19 run): 7 mutants, 6 killed, 1 unobservable, 0 open. They are: `.BADF` mapped to `Unexpected` and to `IoError`, the descriptor taken as its absolute value (`-1` would become standard output), the `fstatfs` and the `statfs` call swapped, and the kernel's error ignored. The unobservable one is `fstatfs64` swapped for `statfs64` in the 32-bit branch, which is not compiled for a 64-bit target; it needs a 32-bit build run under an emulator or on a 32-bit host. Expected values are the documented errors of `fstatfs(2)`; no test was added.
+- **Delta mutation 2026-12-26** (`statmount.zig`, the super-options split in `mountinfo.zig`, the autofs skip
+  in `table.zig`): 57 mutants, 52 killed after new tests, 5 equivalent or unobservable (`AT_NO_AUTOMOUNT`
+  needs an autofs mount point, and a `statx` without the unique id an older kernel; the buffer limit and the
+  requested `supported_mask` only decide whether the table is read instead; an offset at the end of the
+  strings ends in the same error). Mutants were built in Debug.
 - **Source re-pin 2026-12-04 (no run):** since the 2026-11-19 mutation run the only change under `src/` is `sweep_test.zig`: its local one-failure allocator is replaced by `testkit.fuzz.OnceFailing` with `.decline_resize = true` (the same "every grow and shrink goes through alloc" behaviour). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Survivor triage 2026-12-04:** the one open survivor of the 2026-11-19 run (the old id 214, `readTable` handing no mount tree on, which could only be seen on a live table with a covered mount) is closed. The tail of `readTable` is now the private `ownedFromInfos(gpa, infos, truncated, opts, query)`, so a test feeds it parsed mountinfo with a covered mount and a fake query; the mutant (`o.tree = null`) re-run through schemata is killed (`FAIL (TestExpectedEqual)`), and the new test (`readTable tail: the mount tree is supplied ...`) pins the covered mount, the truncation flag and the row device. The re-run is a delta of 1 killed mutant over a survivor already counted: 268/279 (10 eq) becomes 269/279 (10 eq), 0 open. No other production line changed (the split moves `readTable`'s body unchanged).
 - Not mutated: the kernel-ABI struct declarations, their `comptime` size/offset assertions, the `St.*` constants and the `family` constant (compile-time, a runtime switch cannot reach them; the `familyFor` prongs and every `toUsage` arm are mutated and pinned by tests that run all families on any host), `tokenOffset`, the `|` joins of `unescapeOctal`'s three octal digits (disjoint bit fields, `+` is the same value) and printing.

@@ -596,3 +596,9 @@ test "super_options is the rest of the line, unescaped spaces included (WSL2 9p)
     try testing.expectEqualStrings("rw,dirsync,aname=drvfs;path=C:\\Program Files;uid=1000,trans=fd", entries[0].super_options);
     try testing.expectEqualStrings("C:\\", entries[0].mount_source);
 }
+
+test "a row whose super_options are only spaces is malformed and skipped" {
+    const entries = try parseMountinfo(testing.allocator, "1 0 0:1 / /a rw - ext4 /dev/a  \t \n");
+    defer freeAll(testing.allocator, entries);
+    try testing.expectEqual(@as(usize, 0), entries.len);
+}

@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — the reference's tcp prober resolves a name, keeps ONE address of the preferred family (ip6 by default) and dials only it: blackbox_exporter 0.26.0 reports `localhost:P` down (`probe_success 0` after its 2 s timeout, log `Resolved target address ip=::1` … `dial tcp6 [::1]:P: i/o timeout`) while the service answers on 127.0.0.1:P, the IPv6 path being a black hole (control `127.0.0.1:P`: `probe_success 1`; `tools/blackbox_probe/run.sh`, Ubuntu's 0.26.0-2 package); `PosixConnector` races the resolved addresses RFC 8305 style and reports up, with the winning connect as the RTT (tests "race: a black-holed first address does not starve a listening second one (RFC 8305)", "race: the reported RTT is the winning connect, not the wait behind a black hole") (measured 2026-10-23)
 
-**Audit:** review 2026-11-11 · mutation 2026-11-25 (199/224, 25 eq) · src 1783f2ea5c5c4ca8
+**Audit:** review 2026-11-11 · mutation 2026-12-26 (211/239, 28 eq) · src fd8f0481c37cb7a5
 
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — TCP/ICMP probing (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: poll-timeout round-up saturates; `monoNs` total on a failed `clock_gettime`; `probeMany` attempts capped by `max_attempts`)
@@ -272,6 +272,10 @@ probing, banner grabbing, TLS/protocol handshakes, port-range sweeping, IPv6 zon
   `IpAddress.parse` refuses (both strict; needs a differential fuzz), more than `max_addresses` results (needs a
   resolver that returns them). Two mutants are killed only by `simio`'s probe pilot. New test: a zero budget passes no
   timeout, a host name std refuses is `.error`.
+- **Delta mutation 2026-12-26** (the name resolution time in `Result`, the self-connect check): 15 mutants,
+  12 killed, one new test, 3 equivalent or unobservable (a failed connect has no peer; both ends of one socket
+  have one family; a non-blocking connect does not complete synchronously on Linux), 0 open. Mutants were
+  built in Debug.
 
 ## Backlog / deferred
 

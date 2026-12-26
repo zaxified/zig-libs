@@ -2743,6 +2743,7 @@ test "F5 fix: Socket.stats() reports a real packet count (needs CAP_NET_RAW + ne
     // the fix; a real, positive, kernel-reported count is the measurement.
     const after = try cap.stats();
     try testing.expect(after.packets >= 1);
+    try testing.expectEqual(@as(u32, 0), after.drops); // a few frames fill no queue
 }
 
 test "readSysfsCounter: a number with its newline, and nothing else" {
@@ -3417,4 +3418,60 @@ test "mutation 2026-11-27: setRcvTimeout stores seconds and the millisecond rema
     try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, @ptrCast(&tv), &len)));
     try testing.expectEqual(@as(@TypeOf(tv.sec), 2), tv.sec);
     try testing.expectEqual(@as(@TypeOf(tv.usec), 40_000), tv.usec);
+}
+
+test "readIfDropped reads rx_dropped, not another file of the interface" {
+    const lo = ifaceByName("lo") catch return error.SkipZigTest;
+    const counter = readSysfsCounter("/sys/class/net/lo/statistics/rx_dropped") orelse
+        return testkit.skip("rawsock rx_dropped: sysfs has no lo", .{});
+    try testing.expectEqual(@as(?u64, counter), readIfDropped("lo", lo));
+}
+
+/// A TUN device without packet information: a write that is neither IPv4 nor
+/// IPv6 is refused and counted in `rx_dropped`, which gives the counter a
+/// value on demand. Null without `CAP_NET_ADMIN` or `/dev/net/tun`.
+fn testTun(name: []const u8) ?i32 {
+    const rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    var req: [40]u8 align(8) = @splat(0);
+    @memcpy(req[0..name.len], name);
+    std.mem.writeInt(u16, req[16..18], 0x1001, builtin.cpu.arch.endian()); // IFF_TUN | IFF_NO_PI
+    if (linux.errno(linux.ioctl(fd, 0x400454ca, @intFromPtr(&req))) != .SUCCESS) { // TUNSETIFF
+        _ = linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn testTunDrop(fd: i32, times: usize) void {
+    const junk: [20]u8 = @splat(0);
+    for (0..times) |_| _ = linux.write(fd, &junk, junk.len);
+}
+
+test "stats: if_drops counts the interface's drops since open (needs `unshare -rnm` with sysfs mounted)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const name = "rsdrop0";
+    const tun = testTun(name) orelse return testkit.skip("rawsock if_drops live: cannot create a TUN device", .{});
+    defer _ = linux.close(tun);
+    const index = ifaceByName(name) catch return error.SkipZigTest;
+    // Bring it up: SIOCSIFFLAGS with IFF_UP.
+    const ctl: i32 = @intCast(linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(ctl);
+    var up: [40]u8 align(8) = @splat(0);
+    @memcpy(up[0..name.len], name);
+    std.mem.writeInt(u16, up[16..18], 1, builtin.cpu.arch.endian());
+    if (linux.errno(linux.ioctl(ctl, 0x8914, @intFromPtr(&up))) != .SUCCESS) return error.SkipZigTest;
+    testTunDrop(tun, 3);
+    const earlier = readIfDropped(name, index) orelse
+        return testkit.skip("rawsock if_drops live: sysfs shows another network namespace", .{});
+    if (earlier == 0) return testkit.skip("rawsock if_drops live: the TUN writes were not counted", .{});
+    var sock = Socket.open(test_ethertype, .{ .iface = name }) catch |e| switch (e) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return e,
+    };
+    defer sock.close();
+    try testing.expectEqual(@as(?u64, 0), (try sock.stats()).if_drops);
+    testTunDrop(tun, 5);
+    try testing.expectEqual(@as(?u64, 5), (try sock.stats()).if_drops);
 }

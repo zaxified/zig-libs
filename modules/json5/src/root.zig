@@ -4813,3 +4813,8 @@ test "parseFromSlice: an object over max_object_members, or a document over the 
     // After a nested object closes, the outer one goes on from its own count.
     try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, "{a:1,b:2,c:{z:1},d:4}", .{ .max_object_members = 3 }));
 }
+
+test "lines: a CR as the last byte and U+2028 as the first one end a line" {
+    try std.testing.expectEqual(@as(usize, 2), lineOf("a\r", 2));
+    try std.testing.expectEqual(@as(usize, 2), lineOf("\u{2028}x", 4));
+}
