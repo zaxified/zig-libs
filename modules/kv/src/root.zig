@@ -341,6 +341,10 @@ pub const Storage = struct {
     pub const LockKind = enum { shared, exclusive };
     pub const LockWait = enum { no_wait, wait };
 
+    /// What `mapShared` returns: page-aligned on a real file, always aligned
+    /// for a 64-bit atomic.
+    pub const SharedMemory = []align(8) u8;
+
     /// Backend-scoped open-file token (an index, not an OS fd).
     pub const Handle = u32;
 
@@ -486,6 +490,11 @@ pub const Storage = struct {
         lockByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64, kind: LockKind, wait: LockWait) Error!bool = null,
         unlockByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64) Error!void = null,
         firstLockedByte: ?*const fn (ctx: *anyopaque, h: Handle, at: u64, len: u64) Error!?u64 = null,
+        /// Optional writable shared mapping (`Storage.mapShared`,
+        /// `unmapShared`): both or neither. `null` (the default) means this
+        /// backend has none, and `mapShared` answers null.
+        mapShared: ?*const fn (ctx: *anyopaque, h: Handle, len: usize) Error!SharedMemory = null,
+        unmapShared: ?*const fn (ctx: *anyopaque, mem: SharedMemory) void = null,
         /// Optional directory listing (`Storage.list`). `null` (the default)
         /// means this backend cannot list; a decorator whose inner backend
         /// cannot returns `null` from its own slot. Defaulted for the same
@@ -493,15 +502,16 @@ pub const Storage = struct {
         list: ?*const fn (ctx: *anyopaque, gpa: Allocator, prefix: []const u8) Error!?Listing = null,
 
         /// Self-check for a backend author: true iff the three byte-lock
-        /// slots are set together, and `preadRef` and
-        /// `releaseRef` are either both set or both null. `Storage.releaseRef`
+        /// slots are set together, the two of `mapShared` likewise, and
+        /// `preadRef` and `releaseRef` are either both set or both null. `Storage.releaseRef`
         /// panics at the first borrow release if this is false — call this
         /// (e.g. in a test that builds your vtable) to catch the mistake at
         /// the vtable's own construction instead of at first use.
         pub fn consistent(vt: VTable) bool {
             return (vt.preadRef == null) == (vt.releaseRef == null) and
                 (vt.lockByte == null) == (vt.unlockByte == null) and
-                (vt.lockByte == null) == (vt.firstLockedByte == null);
+                (vt.lockByte == null) == (vt.firstLockedByte == null) and
+                (vt.mapShared == null) == (vt.unmapShared == null);
         }
     };
 
@@ -744,6 +754,24 @@ pub const Storage = struct {
         const f = s.vtable.firstLockedByte orelse return error.LockUnsupported;
         return f(s.ctx, h, at, len);
     }
+
+    /// The first `len` bytes of `h`'s file as memory shared with every process
+    /// that maps them, readable and writable: a word stored in it is seen by
+    /// the others without a system call (use atomics). For coordination beside
+    /// byte locks, not for data: nothing is synced, and what a crash leaves of
+    /// it is undefined. `h` must be open for writing and the file at least
+    /// `len` bytes long, all of them written before: a store into a hole, or
+    /// past an end someone cut, is a SIGBUS. Null: the backend cannot (only
+    /// `FsStorage` on Linux and `SimStorage` can). The memory outlives `h`;
+    /// give it back with `unmapShared`.
+    pub fn mapShared(s: Storage, h: Handle, len: usize) Error!?SharedMemory {
+        const f = s.vtable.mapShared orelse return null;
+        return try f(s.ctx, h, len);
+    }
+
+    pub fn unmapShared(s: Storage, mem: SharedMemory) void {
+        s.vtable.unmapShared.?(s.ctx, mem);
+    }
 };
 
 /// Bytewise `a < b`, exactly `std.mem.order(u8, a, b) == .lt`, eight bytes per
@@ -900,6 +928,8 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
             .lockByte = if (is_linux) vLockByte else null,
             .unlockByte = if (is_linux) vUnlockByte else null,
             .firstLockedByte = if (is_linux) vFirstLockedByte else null,
+            .mapShared = if (is_linux) vMapShared else null,
+            .unmapShared = if (is_linux) vUnmapShared else null,
         };
 
         const vtable_mmap: Storage.VTable = if (!is_linux) vtable else blk: {
@@ -1248,6 +1278,17 @@ pub fn FsStorageCapacity(comptime max_handles: usize) type {
             const file = try cast(ctx).fileOf(h);
             var lk = try flockOf(if (kind == .shared) linux.F.RDLCK else linux.F.WRLCK, at, 1);
             return fcntlLock(file, if (wait == .wait) linux.F.OFD_SETLKW else linux.F.OFD_SETLK, &lk);
+        }
+
+        fn vMapShared(ctx: *anyopaque, h: Storage.Handle, len: usize) Storage.Error!Storage.SharedMemory {
+            const self = cast(ctx);
+            const file = try self.fileOf(h);
+            if (self.read_only[h]) return error.AccessDenied;
+            return std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, file.handle, 0) catch |e| mapErr(e);
+        }
+
+        fn vUnmapShared(_: *anyopaque, mem: Storage.SharedMemory) void {
+            std.posix.munmap(@alignCast(mem));
         }
 
         fn vUnlockByte(ctx: *anyopaque, h: Storage.Handle, at: u64) Storage.Error!void {
@@ -6357,6 +6398,47 @@ test "byte locks: one contract for FsStorage and SimStorage" {
     try checkByteLocks(st, a, try st.open("l", .open_or_create), ro);
     try testing.expectError(error.AccessDenied, st.lockByte(ro, 7, .exclusive, .no_wait));
     try testing.expectEqual(@as(u64, 0), try st.size(a)); // stored nothing
+}
+
+test "Storage.mapShared: a word stored through one handle is seen through another, FsStorage and SimStorage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs = FsStorage.init(testing.io, tmp.dir);
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    for ([_]Storage{ sim.storage(), fs.storage() }) |st| {
+        try testing.expect(st.vtable.consistent());
+        const a = try st.open("m", .open_or_create);
+        const b = try st.open("m", .open_or_create);
+        defer st.close(b);
+        try st.writeAll(a, &@as([8192]u8, @splat(7)), 0);
+        const ma = (try st.mapShared(a, 8192)) orelse {
+            try testing.expect(@import("builtin").os.tag != .linux);
+            st.close(a);
+            continue;
+        };
+        const mb = (try st.mapShared(b, 4096)).?;
+        defer st.unmapShared(mb);
+        try testing.expectEqual(@as(usize, 8192), ma.len);
+        try testing.expectEqual(@as(usize, 4096), mb.len);
+        try testing.expectEqual(@as(u8, 7), mb[4095]);
+        st.close(a); // the memory stays
+        @atomicStore(u64, @as(*u64, @ptrCast(ma[64..72])), 0x1122, .release);
+        try testing.expectEqual(@as(u64, 0x1122), @atomicLoad(u64, @as(*u64, @ptrCast(mb[64..72])), .acquire));
+        st.unmapShared(ma);
+        const ro = try st.open("m", .read_only);
+        defer st.close(ro);
+        try testing.expectError(error.AccessDenied, st.mapShared(ro, 4096));
+    }
+    // A backend that has none says so; a half-set pair is caught.
+    var st = sim.storage();
+    var vt = st.vtable.*;
+    vt.mapShared = null;
+    try testing.expect(!vt.consistent());
+    vt.unmapShared = null;
+    try testing.expect(vt.consistent());
+    st.vtable = &vt;
+    try testing.expectEqual(null, try st.mapShared(0, 8));
 }
 
 test "byte locks: .wait returns once the holder lets go" {

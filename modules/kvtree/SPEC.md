@@ -271,10 +271,21 @@ That is LMDB's and redb 4.5.0 `MultiWriter`'s model (bbolt has neither). Opt-in:
 `.exclusive` stays the default. `src/shared.zig` is the protocol, and its header
 says why a second look at the metas, both of one instant, is all a reader needs.
 
-- **No format change, no reader file.** The writer lock, the reader table and
-  the "not durable yet" mark are one-byte locks far past the end of
-  `<path>.lock` (`kv.Storage.lockByte`, `F_OFD_SETLK`). The kernel drops a dead
-  process's locks, so there is nothing like LMDB's stale readers to clean.
+- **No format change, no stale reader.** The writer lock and the "not durable
+  yet" mark are one-byte locks far past the end of `<path>.lock`
+  (`kv.Storage.lockByte`, `F_OFD_SETLK`), which the kernel drops with their
+  process. The readers are a table in the first 16 KiB of that file, mapped
+  (`kv.Storage.mapShared`): one word for each of up to 255 openers, the oldest
+  version it reads. A word counts only while its opener holds the lock of its
+  slot, taken once at `open`, so there is nothing like LMDB's stale readers.
+- **A read makes no system call** on `FsStorage.initMmap`: store the pin, fence,
+  look at both metas again. The writer fences between its last look at the metas
+  and its look at the pins (argument in the header of `src/shared.zig`; the
+  order rests on the fence, which no test on x86-64 can take away and see).
+- **Openers without a slot** pin with byte locks, and every commit asks for
+  those too: the 256th, and a read-only one that may not write the sidecar or
+  finds the disk full. A backend or CPU without the table (32-bit) is a protocol
+  generation of its own and does not share a store with one that has it.
 - **A commit** asks for the lowest pinned version and gives `reclaimGate` the
   lower of that and its own snapshots. The freelist is read from the file by
   every commit anyway, so a second writer needs no reload step.
@@ -294,11 +305,12 @@ commit after a killed writer, over 24 orders of what reached the disk; an open
 while another process cuts the free end off the file; a writer stopped at any
 operation, its meta half written too, while a reader takes its steps; three
 writing and three reading processes, one of each killed, with no update lost.
-Each guard of the protocol (13) was switched off in turn on 2026-12-26 and turned a
-test red.
+All of it runs with the table and on byte locks alone. Each guard of the lock protocol
+(13) was switched off in turn on 2026-12-26, before the table was added, and turned a test red.
 
 Limits: Linux and a local filesystem; no caching backend (`pagecache` answers
-`error.LockUnsupported`); a `Db` does not cross `fork`; `begin` blocks its thread
+`error.LockUnsupported`); a `Db` does not cross `fork`; the sidecar
+must not be cut or replaced while the store is open (SIGBUS, as for a mapped data file); `begin` blocks its thread
 while it waits (`tryBegin` does not); a `read_only` opener built before
 2026-12-26 is not noticed by `.shared` ones, so all processes of a shared store
 need this version. A commit whose writer died before fsync #2, or whose fsync #2
@@ -468,7 +480,7 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Performance
 
-`zig build bench-kvtree` (`tools/bench.zig`, `BENCH_ROUNDS=<n>`) measures get, scan, 1000-put and 1000-update commits, bucket get and a get in a transaction of its own against go.etcd.io/bbolt (`tools/go_bench`) and the host's liblmdb (`tools/lmdb_bench`); the card's `**Performance:**` line carries the figures and is authoritative. The production shape is mmap reads (`kv.FsStorage.initMmap`, owner's choice; the injectable seam stays and the fault-model tests keep running on `SimStorage`); `BENCH_SHARED=1` opens ours `.shared`, on 2026-12-26: gets, scan and commits as in the default mode (0.81–1.17× the fastest), a read transaction per get (`get_txn`) 3.1 µs against 0.51 µs for LMDB and 1.3 µs for bbolt, which cannot share; redb 4.5.0 took 5.5 µs in `MultiWriter` and 4.6 in `SingleWriter` on the same data (see Backlog). `BENCH_PAGECACHE=1` measures the `pagecache`-in-front shape (the one for a bounded RAM budget: a cache lookup, a frequency note and a pin per page). The in-node binary search prefetches both possible next probes. Pager commits sync data with `Storage.syncData` (fdatasync, as bbolt) and key comparison is `format.orderKeys` (eight bytes per step, also in the commit fold).
+`zig build bench-kvtree` (`tools/bench.zig`, `BENCH_ROUNDS=<n>`) measures get, scan, 1000-put and 1000-update commits, bucket get and a get in a transaction of its own against go.etcd.io/bbolt (`tools/go_bench`) and the host's liblmdb (`tools/lmdb_bench`); the card's `**Performance:**` line carries the figures and is authoritative. The production shape is mmap reads (`kv.FsStorage.initMmap`, owner's choice; the injectable seam stays and the fault-model tests keep running on `SimStorage`); `BENCH_SHARED=1` opens ours `.shared`, on 2026-12-26: gets and scan 0.84–0.90× the fastest, a read transaction per get (`get_txn`) 0.58 µs against 0.55 µs for LMDB (1.06×) and 1.3 µs for bbolt, which cannot share; 3.1 µs with byte locks alone, which is what an opener without a table slot still pays; redb 4.5.0 took 5.5 µs in `MultiWriter` and 4.6 in `SingleWriter` on the same data. `BENCH_PAGECACHE=1` measures the `pagecache`-in-front shape (the one for a bounded RAM budget: a cache lookup, a frequency note and a pin per page). The in-node binary search prefetches both possible next probes. Pager commits sync data with `Storage.syncData` (fdatasync, as bbolt) and key comparison is `format.orderKeys` (eight bytes per step, also in the commit fold).
 
 ## What is deliberately not done
 
@@ -481,7 +493,6 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Backlog / deferred
 
-- **A reader table in shared memory for `.shared`.** Beginning and ending a read costs three `fcntl` calls, 3.1 µs with the get in it: half of redb `MultiWriter`'s, 5.7 times LMDB's, whose readers write a slot of a mapped file. Design: slots in the mapped `<path>.lock`, each valid only while its byte lock is held (taken once per open `Db`), so a dead process still leaves no stale reader; a pin is a store, a fence and a second look at the mapped metas, no system call. `unflushed` becomes a word next to them. Needs a writable mapping in `kv.Storage` and a new protocol generation. Only many tiny read transactions gain; a `Snapshot` over many gets costs the same as LMDB's today. Size: M. (found 2026-12-26)
 
 ## Anchoring
 

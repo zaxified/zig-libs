@@ -250,17 +250,24 @@ pub const Db = struct {
         errdefer gpa.free(lock_path);
 
         var lock_file: ?kv.Storage.Handle = null;
+        var lock_writable = true;
         if (options.lock != .none) {
             // A reader takes an existing sidecar read-only (a reader may not
             // be able to write the directory); one that was never created --
             // a store written by `copyTo` and not opened since -- is created.
-            const lh = if (options.read_only)
+            // A `.shared` reader would rather write it: its pins are cheaper then.
+            const lh = if (!options.read_only)
+                try store.open(lock_path, .open_or_create)
+            else if (options.lock == .shared)
+                store.open(lock_path, .open_or_create) catch |e| blk: {
+                    lock_writable = false;
+                    break :blk store.open(lock_path, .read_only) catch return e;
+                }
+            else
                 store.open(lock_path, .read_only) catch |e| switch (e) {
                     error.FileNotFound => try store.open(lock_path, .open_or_create),
                     else => return e,
-                }
-            else
-                try store.open(lock_path, .open_or_create);
+                };
             lock_file = lh;
         }
         errdefer if (lock_file) |lh| store.close(lh);
@@ -269,9 +276,10 @@ pub const Db = struct {
             if (!held) return error.Locked;
         }
         var shared: ?Shared = null;
+        errdefer if (shared) |*sh| sh.leave();
         if (options.lock == .shared) {
             shared = .{ .store = store, .lock = lock_file.? };
-            if (!try shared.?.join()) return error.Locked;
+            if (!try shared.?.join(lock_writable, options.read_only)) return error.Locked;
         } else if (options.lock == .exclusive and options.read_only) {
             if (!try shared_mod.joinPlainReader(store, lock_file.?)) return error.Locked;
         }
@@ -350,7 +358,7 @@ pub const Db = struct {
         // The usual case: a store somebody finished creating. Checked like
         // any other `open` does, on a version pinned meanwhile.
         while (try sh.pinNewest(pager, &.{})) |m| {
-            defer sh.unpin(m.txn_id);
+            defer sh.unpin(m.txn_id, &.{});
             const file_pages = try pager.fileSizePages();
             if (!core.highWaterOk(m.high_water, file_pages)) {
                 // Too short for this version: damage, unless commits since
@@ -380,6 +388,7 @@ pub const Db = struct {
     pub fn close(self: *Db) void {
         self.commit_scratch.deinit();
         self.pager.store.close(self.pager.handle);
+        if (self.shared) |*sh| sh.leave();
         if (self.lock_file) |lh| self.pager.store.close(lh);
         self.gpa.free(self.lock_path);
         self.open_snapshots.deinit(self.gpa);
@@ -460,8 +469,8 @@ pub const Db = struct {
     /// Look up `key` in the newest committed version. Caller frees the result.
     ///
     /// With `.shared` that is the newest version any process has committed as
-    /// of this call, pinned for its length (a few system calls): many reads
-    /// that belong together are cheaper, and consistent, in a `Snapshot`.
+    /// of this call, pinned for its length: many reads that belong together
+    /// are cheaper, and consistent, in a `Snapshot`.
     pub fn get(self: *Db, gpa: Allocator, key: []const u8) GetError!?[]u8 {
         if (self.shared == null) return lookup(&self.pager, self.meta_rec.root, gpa, key);
         const v = try self.pinNewest();
@@ -691,9 +700,7 @@ pub const Db = struct {
                 break;
             }
         } else return;
-        // The file holds one lock per version, however many reads share it.
-        if (self.shared) |*sh|
-            if (std.mem.indexOfScalar(u64, self.open_snapshots.items, txn_id) == null) sh.unpin(txn_id);
+        if (self.shared) |*sh| sh.unpin(txn_id, self.open_snapshots.items);
     }
 };
 
@@ -734,7 +741,9 @@ pub const LockPolicy = enum {
     /// (`error.Locked`). A process that dies leaves nothing behind to clean
     /// up. Needs a backend with byte locks, `kv.FsStorage` on Linux and a
     /// local filesystem, and none that caches pages (`pagecache`): others
-    /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`.
+    /// answer `error.LockUnsupported`. Do not use a `Db` across `fork`. The start
+    /// of `<path>.lock` holds the table of readers (16 KiB); a read-only
+    /// opener that may not write it still works, with slower reads.
     ///
     /// When the newest version is damaged, `open` answers `error.Corrupt`
     /// and does not fall back to the one before it, as other processes may be
@@ -866,7 +875,7 @@ pub const Txn = struct {
             // for a borrow that outlives it.
             const db = self.db;
             try db.open_snapshots.ensureUnusedCapacity(db.gpa, 1);
-            try sh.pin(self.base.txn_id);
+            try sh.pin(self.base.txn_id, db.open_snapshots.items);
             db.open_snapshots.appendAssumeCapacity(self.base.txn_id);
             return db.lendPinned(.{ .root = self.base.root, .txn_id = self.base.txn_id }, key);
         }

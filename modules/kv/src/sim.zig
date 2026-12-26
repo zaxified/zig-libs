@@ -147,6 +147,8 @@ pub const SimStorage = struct {
     /// FUSE/network mounts). The store must refuse to open rather than run
     /// unprotected.
     lock_unsupported: bool = false,
+    /// Model a backend without `Storage.mapShared`. Set it before `storage`.
+    no_shared_memory: bool = false,
 
     /// A byte-range written to a file since its last durability barrier.
     /// A byte-range written since the last durability barrier, plus what it
@@ -207,6 +209,11 @@ pub const SimStorage = struct {
         shared_holders: std.ArrayListUnmanaged(Storage.Handle) = .empty,
         /// One-byte locks (`Storage.lockByte`), one entry per byte and handle.
         byte_locks: std.ArrayListUnmanaged(ByteLock) = .empty,
+        /// `Storage.mapShared`'s memory, one block for every handle: the
+        /// file's bytes as of the first mapping, and from then on apart from
+        /// them (`pread` does not see it). A crash leaves it as it is, which
+        /// is the worst a real file may hold afterwards.
+        shared_mem: ?[]align(8) u8 = null,
     };
 
     const ByteLock = struct { holder: Storage.Handle, at: u64, kind: Storage.LockKind };
@@ -231,6 +238,7 @@ pub const SimStorage = struct {
             f.unsynced_writes.deinit(self.gpa);
             f.shared_holders.deinit(self.gpa);
             f.byte_locks.deinit(self.gpa);
+            if (f.shared_mem) |m| self.gpa.free(m);
             self.gpa.destroy(f);
         }
         self.all_files.deinit(self.gpa);
@@ -241,7 +249,7 @@ pub const SimStorage = struct {
 
     /// The `Storage` interface view of this simulator.
     pub fn storage(self: *SimStorage) Storage {
-        return .{ .ctx = self, .vtable = &vtable };
+        return .{ .ctx = self, .vtable = if (self.no_shared_memory) &vtable_unmapped else &vtable };
     }
 
     /// Clear the crashed flag so the "machine" can be booted again. The
@@ -506,6 +514,8 @@ pub const SimStorage = struct {
         .lockByte = vLockByte,
         .unlockByte = vUnlockByte,
         .firstLockedByte = vFirstLockedByte,
+        .mapShared = vMapShared,
+        .unmapShared = vUnmapShared,
         .allocate = vAllocate,
         // The simulator makes no difference between `fdatasync` and `fsync`:
         // for the bytes they promise the same, and the size — the metadata
@@ -513,6 +523,13 @@ pub const SimStorage = struct {
         // persists too. What `fdatasync` really skips (times) is not modelled.
         .syncData = vSync,
         .list = vList,
+    };
+
+    const vtable_unmapped: Storage.VTable = blk: {
+        var vt = vtable;
+        vt.mapShared = null;
+        vt.unmapShared = null;
+        break :blk vt;
     };
 
     /// The volatile namespace, as a running process's `readdir` sees it: a
@@ -858,6 +875,24 @@ pub const SimStorage = struct {
         }
         return first;
     }
+
+    /// A second mapping must not be longer than the first. Mapping past the
+    /// file's end is refused here, where the kernel would raise SIGBUS later.
+    fn vMapShared(ctx: *anyopaque, h: Storage.Handle, len: usize) Storage.Error!Storage.SharedMemory {
+        const self = cast(ctx);
+        if (self.crashed) return error.Crashed;
+        if (self.handle_read_only.items[h]) return error.AccessDenied;
+        const f = self.fileOf(h);
+        if (f.content.items.len < len) return error.Unexpected;
+        if (f.shared_mem == null) {
+            const m = self.gpa.alignedAlloc(u8, .@"8", len) catch return error.OutOfMemory;
+            @memcpy(m, f.content.items[0..len]);
+            f.shared_mem = m;
+        }
+        return f.shared_mem.?[0..len];
+    }
+
+    fn vUnmapShared(_: *anyopaque, _: Storage.SharedMemory) void {}
 
     fn vClose(ctx: *anyopaque, h: Storage.Handle) void {
         const self = cast(ctx);

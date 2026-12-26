@@ -88,6 +88,11 @@ const Hooked = struct {
     lose_sync: ?usize = null,
     /// A meta reaches the file in two steps, with an operation's gap between.
     split_meta: bool = false,
+    lock_calls: usize = 0,
+    /// The user may read the sidecar and not write it.
+    sidecar_read_only: bool = false,
+    /// Every write fails for want of space.
+    no_space: bool = false,
 
     fn before(self: *Hooked) void {
         self.ops += 1;
@@ -105,7 +110,9 @@ const Hooked = struct {
         return self;
     }
     fn vOpen(c: *anyopaque, p: []const u8, mode: Storage.OpenMode) Storage.Error!Storage.Handle {
-        return of(c).inner.open(p, mode);
+        const self = of(c);
+        if (self.sidecar_read_only and mode != .read_only and std.mem.endsWith(u8, p, ".lock")) return error.AccessDenied;
+        return self.inner.open(p, mode);
     }
     fn vSize(c: *anyopaque, h: Storage.Handle) Storage.Error!u64 {
         return of(c).inner.size(h);
@@ -115,6 +122,7 @@ const Hooked = struct {
     }
     fn vWriteAll(c: *anyopaque, h: Storage.Handle, bytes: []const u8, off: u64) Storage.Error!void {
         const self = of(c);
+        if (self.no_space) return error.NoSpaceLeft;
         if (!self.split_meta or off >= 2 * root.page_size) return self.inner.writeAll(h, bytes, off);
         const half = 40; // inside the record
         try self.inner.writeAll(h, bytes[0..half], off);
@@ -150,13 +158,19 @@ const Hooked = struct {
         return of(c).inner.tryLockShared(h);
     }
     fn vLockByte(c: *anyopaque, h: Storage.Handle, at: u64, kind: Storage.LockKind, wait: Storage.LockWait) Storage.Error!bool {
-        return of(c).inner.lockByte(h, at, kind, wait);
+        const self = of(c);
+        self.lock_calls += 1;
+        return self.inner.lockByte(h, at, kind, wait);
     }
     fn vUnlockByte(c: *anyopaque, h: Storage.Handle, at: u64) Storage.Error!void {
-        return of(c).inner.unlockByte(h, at);
+        const self = of(c);
+        self.lock_calls += 1;
+        return self.inner.unlockByte(h, at);
     }
     fn vFirstLocked(c: *anyopaque, h: Storage.Handle, at: u64, len: u64) Storage.Error!?u64 {
-        return of(c).inner.firstLockedByte(h, at, len);
+        const self = of(c);
+        self.lock_calls += 1;
+        return self.inner.firstLockedByte(h, at, len);
     }
     const vtable: Storage.VTable = .{
         .open = vOpen,
@@ -175,14 +189,31 @@ const Hooked = struct {
         .unlockByte = vUnlockByte,
         .firstLockedByte = vFirstLocked,
     };
+    fn vMapShared(c: *anyopaque, h: Storage.Handle, len: usize) Storage.Error!Storage.SharedMemory {
+        return (try of(c).inner.mapShared(h, len)).?;
+    }
+    fn vUnmapShared(c: *anyopaque, mem: Storage.SharedMemory) void {
+        of(c).inner.unmapShared(mem);
+    }
+    const vtable_mapped: Storage.VTable = blk: {
+        var vt = vtable;
+        vt.mapShared = vMapShared;
+        vt.unmapShared = vUnmapShared;
+        break :blk vt;
+    };
     fn storage(self: *Hooked) Storage {
-        return .{ .ctx = self, .vtable = &vtable };
+        return .{ .ctx = self, .vtable = if (self.inner.vtable.mapShared == null) &vtable else &vtable_mapped };
     }
 };
+
+/// The tests over a simulator run twice: with the reader table, and on a
+/// backend that has only the byte locks.
+var table_on = true;
 
 fn newSim() kv.SimStorage {
     var sim = kv.SimStorage.init(testing.allocator);
     sim.allow_overwrite = true;
+    sim.no_shared_memory = !table_on;
     return sim;
 }
 
@@ -235,32 +266,36 @@ const Onlooker = struct {
 };
 
 test "shared: a reader in another process, run before every operation of a writer, sees whole acknowledged versions" {
-    for (0..4) |seed| {
-        var sim = newSim();
-        defer sim.deinit();
-        var wrap: Hooked = .{ .inner = sim.storage() };
-        var w = try Db.open(testing.allocator, wrap.storage(), name, rw);
-        defer w.close();
-        try commitStamp(&w, 1);
-        var r = try Db.open(testing.allocator, sim.storage(), name, ro);
-        defer r.close();
-        // Every other time it is the writer's own `Db` that reads, from
-        // another task: a file does not see its own locks.
-        var eye: Onlooker = .{ .db = if (seed % 2 == 0) &r else &w, .writer = &wrap, .rng = .init(seed), .acked = 1 };
-        defer eye.release();
-        wrap.ctx = &eye;
-        wrap.hook = Onlooker.hook;
-        defer wrap.hook = null;
-        for (2..40) |stamp| {
-            eye.durable_at = wrap.synced + 2;
-            try commitStamp(&w, stamp);
-            eye.acked = stamp;
-            eye.durable_at = std.math.maxInt(usize);
-            if (wrap.failed) |e| return e;
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for (0..4) |seed| {
+            var sim = newSim();
+            defer sim.deinit();
+            var wrap: Hooked = .{ .inner = sim.storage() };
+            var w = try Db.open(testing.allocator, wrap.storage(), name, rw);
+            defer w.close();
+            try commitStamp(&w, 1);
+            var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+            defer r.close();
+            // Every other time it is the writer's own `Db` that reads, from
+            // another task: a file does not see its own locks.
+            var eye: Onlooker = .{ .db = if (seed % 2 == 0) &r else &w, .writer = &wrap, .rng = .init(seed), .acked = 1 };
+            defer eye.release();
+            wrap.ctx = &eye;
+            wrap.hook = Onlooker.hook;
+            defer wrap.hook = null;
+            for (2..40) |stamp| {
+                eye.durable_at = wrap.synced + 2;
+                try commitStamp(&w, stamp);
+                eye.acked = stamp;
+                eye.durable_at = std.math.maxInt(usize);
+                if (wrap.failed) |e| return e;
+            }
+            try testing.expectEqual(@as(u64, 39), eye.seen);
+            // Reuse went on beside the pins: without it 38 commits take 500 pages.
+            try testing.expect(sim.fileContent(name).?.len / root.page_size < 250);
         }
-        try testing.expectEqual(@as(u64, 39), eye.seen);
-        // Reuse went on beside the pins: without it 38 commits take 500 pages.
-        try testing.expect(sim.fileContent(name).?.len / root.page_size < 250);
     }
 }
 
@@ -288,72 +323,80 @@ const Burst = struct {
 };
 
 test "shared: commits of two other processes between any steps of a read never tear it" {
-    const Kind = enum { cursor, get, snapshot };
-    for ([_]Kind{ .cursor, .get, .snapshot }) |kind| for ([_]usize{ 1, 2, 3, 5 }) |count| {
-        var first: usize = 0;
-        var done = false;
-        while (!done) : (first += 1) {
-            // A second burst some steps later catches the read's retry.
-            for ([_]usize{ 1, 3, 1000 }) |gap| {
-                var sim = newSim();
-                defer sim.deinit();
-                var a = try Db.open(testing.allocator, sim.storage(), name, rw);
-                defer a.close();
-                var b = try Db.open(testing.allocator, sim.storage(), name, rw);
-                defer b.close();
-                for (1..5) |s| try commitStamp(if (s % 2 == 0) &b else &a, s);
-                var wrap: Hooked = .{ .inner = sim.storage() };
-                var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
-                defer r.close();
-                var burst: Burst = .{ .writers = .{ &a, &b }, .stamp = 4, .at = .{ first, first + gap }, .count = count };
-                wrap.ctx = &burst;
-                wrap.hook = Burst.hook;
-                const got = switch (kind) {
-                    .cursor => try scanStamp(try r.cursor()),
-                    .snapshot => blk: {
-                        var s = try r.snapshot();
-                        defer s.release();
-                        const x = try scanStamp(try s.cursor());
-                        try testing.expectEqual(x, try scanStamp(try s.cursor()));
-                        break :blk x;
-                    },
-                    .get => blk: {
-                        const v = (try r.get(testing.allocator, "k0031")).?;
-                        defer testing.allocator.free(v);
-                        break :blk try stampOf(v);
-                    },
-                };
-                wrap.hook = null;
-                if (wrap.failed) |e| return e;
-                try testing.expect(got >= 4 and got <= burst.stamp);
-                try testing.expectEqual(burst.stamp, try scanStamp(try r.cursor()));
-                try testing.expectEqual(@as(usize, 0), r.open_snapshots.items.len);
-                if (burst.fired == 0) done = true;
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        const Kind = enum { cursor, get, snapshot };
+        for ([_]Kind{ .cursor, .get, .snapshot }) |kind| for ([_]usize{ 1, 2, 3, 5 }) |count| {
+            var first: usize = 0;
+            var done = false;
+            while (!done) : (first += 1) {
+                // A second burst some steps later catches the read's retry.
+                for ([_]usize{ 1, 3, 1000 }) |gap| {
+                    var sim = newSim();
+                    defer sim.deinit();
+                    var a = try Db.open(testing.allocator, sim.storage(), name, rw);
+                    defer a.close();
+                    var b = try Db.open(testing.allocator, sim.storage(), name, rw);
+                    defer b.close();
+                    for (1..5) |s| try commitStamp(if (s % 2 == 0) &b else &a, s);
+                    var wrap: Hooked = .{ .inner = sim.storage() };
+                    var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
+                    defer r.close();
+                    var burst: Burst = .{ .writers = .{ &a, &b }, .stamp = 4, .at = .{ first, first + gap }, .count = count };
+                    wrap.ctx = &burst;
+                    wrap.hook = Burst.hook;
+                    const got = switch (kind) {
+                        .cursor => try scanStamp(try r.cursor()),
+                        .snapshot => blk: {
+                            var s = try r.snapshot();
+                            defer s.release();
+                            const x = try scanStamp(try s.cursor());
+                            try testing.expectEqual(x, try scanStamp(try s.cursor()));
+                            break :blk x;
+                        },
+                        .get => blk: {
+                            const v = (try r.get(testing.allocator, "k0031")).?;
+                            defer testing.allocator.free(v);
+                            break :blk try stampOf(v);
+                        },
+                    };
+                    wrap.hook = null;
+                    if (wrap.failed) |e| return e;
+                    try testing.expect(got >= 4 and got <= burst.stamp);
+                    try testing.expectEqual(burst.stamp, try scanStamp(try r.cursor()));
+                    try testing.expectEqual(@as(usize, 0), r.open_snapshots.items.len);
+                    if (burst.fired == 0) done = true;
+                }
             }
-        }
-        try testing.expect(first > 6); // the steps of the pin itself were among them
-    };
+            try testing.expect(first > 6); // the steps of the pin itself were among them
+        };
+    }
 }
 
 test "shared: the two metas are read as of one instant, whatever is committed between the reads" {
-    for ([_]usize{ 1, 2, 3, 4 }) |count| for (0..5) |at| {
-        var sim = newSim();
-        defer sim.deinit();
-        var a = try Db.open(testing.allocator, sim.storage(), name, rw);
-        defer a.close();
-        for (1..5) |s| try commitStamp(&a, s);
-        var wrap: Hooked = .{ .inner = sim.storage() };
-        var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
-        defer r.close();
-        // Twice, so that the second look at the first slot is overtaken too.
-        var burst: Burst = .{ .writers = .{ &a, &a }, .stamp = 4, .at = .{ at, at + 2 }, .count = count };
-        wrap.ctx = &burst;
-        wrap.hook = Burst.hook;
-        const m = try shared.Shared.metas(&r.pager);
-        wrap.hook = null;
-        if (wrap.failed) |e| return e;
-        try testing.expectEqual(m[0].?.txn_id, m[1].?.txn_id + 1);
-    };
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for ([_]usize{ 1, 2, 3, 4 }) |count| for (0..5) |at| {
+            var sim = newSim();
+            defer sim.deinit();
+            var a = try Db.open(testing.allocator, sim.storage(), name, rw);
+            defer a.close();
+            for (1..5) |s| try commitStamp(&a, s);
+            var wrap: Hooked = .{ .inner = sim.storage() };
+            var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
+            defer r.close();
+            // Twice, so that the second look at the first slot is overtaken too.
+            var burst: Burst = .{ .writers = .{ &a, &a }, .stamp = 4, .at = .{ at, at + 2 }, .count = count };
+            wrap.ctx = &burst;
+            wrap.hook = Burst.hook;
+            const m = try shared.Shared.metas(&r.pager);
+            wrap.hook = null;
+            if (wrap.failed) |e| return e;
+            try testing.expectEqual(m[0].?.txn_id, m[1].?.txn_id + 1);
+        };
+    }
 }
 
 /// A writing process that stands still between any two of its operations, for
@@ -424,47 +467,51 @@ const Stepper = struct {
 };
 
 test "shared: a read beside a commit stopped at any operation, its meta half written too, is whole and not stale" {
-    if (builtin.single_threaded) return error.SkipZigTest;
-    for (0..40) |seed| {
-        var sim = newSim();
-        defer sim.deinit();
-        var st: Stepper = .{
-            .io = testing.io,
-            .wrap = .{ .inner = sim.storage(), .split_meta = true },
-            .rng = .init(seed),
-        };
-        var w = try Db.open(testing.allocator, st.wrap.storage(), name, rw);
-        defer w.close();
-        for (1..4) |s| try commitStamp(&w, s);
-        st.acked = 3;
-        var wrap: Hooked = .{ .inner = sim.storage() };
-        var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
-        defer r.close();
-        st.wrap.ctx = &st;
-        st.wrap.hook = Stepper.pause;
-        const thread = try std.Thread.spawn(.{}, Stepper.run, .{ &st, &w });
-        defer thread.join();
-        defer st.finish();
-        wrap.ctx = &st;
-        wrap.hook = Stepper.hook;
-        defer wrap.hook = null;
-        for (0..40) |i| {
-            const acked = st.acked;
-            st.reader_op = 0;
-            errdefer std.debug.print("seed {d}, read {d}, after commit {d}\n", .{ seed, i, acked });
-            const got = if (i % 8 != 0) blk: {
-                const v = (try r.get(testing.allocator, "k0031")).?;
-                defer testing.allocator.free(v);
-                break :blk try stampOf(v);
-            } else blk: {
-                var s = try r.snapshot();
-                defer s.release();
-                const x = try scanStamp(try s.cursor());
-                try testing.expectEqual(x, try scanStamp(try s.cursor()));
-                break :blk x;
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        if (builtin.single_threaded) return error.SkipZigTest;
+        for (0..40) |seed| {
+            var sim = newSim();
+            defer sim.deinit();
+            var st: Stepper = .{
+                .io = testing.io,
+                .wrap = .{ .inner = sim.storage(), .split_meta = true },
+                .rng = .init(seed),
             };
-            if (wrap.failed) |e| return e;
-            try testing.expect(got >= acked and got <= st.acked + 1);
+            var w = try Db.open(testing.allocator, st.wrap.storage(), name, rw);
+            defer w.close();
+            for (1..4) |s| try commitStamp(&w, s);
+            st.acked = 3;
+            var wrap: Hooked = .{ .inner = sim.storage() };
+            var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
+            defer r.close();
+            st.wrap.ctx = &st;
+            st.wrap.hook = Stepper.pause;
+            const thread = try std.Thread.spawn(.{}, Stepper.run, .{ &st, &w });
+            defer thread.join();
+            defer st.finish();
+            wrap.ctx = &st;
+            wrap.hook = Stepper.hook;
+            defer wrap.hook = null;
+            for (0..40) |i| {
+                const acked = st.acked;
+                st.reader_op = 0;
+                errdefer std.debug.print("seed {d}, read {d}, after commit {d}\n", .{ seed, i, acked });
+                const got = if (i % 8 != 0) blk: {
+                    const v = (try r.get(testing.allocator, "k0031")).?;
+                    defer testing.allocator.free(v);
+                    break :blk try stampOf(v);
+                } else blk: {
+                    var s = try r.snapshot();
+                    defer s.release();
+                    const x = try scanStamp(try s.cursor());
+                    try testing.expectEqual(x, try scanStamp(try s.cursor()));
+                    break :blk x;
+                };
+                if (wrap.failed) |e| return e;
+                try testing.expect(got >= acked and got <= st.acked + 1);
+            }
         }
     }
 }
@@ -487,165 +534,333 @@ const Shrink = struct {
 };
 
 test "shared: open while another process cuts the end off the file" {
-    for ([_]root.Options{ rw, ro }) |opts| {
-        var at: usize = 0;
-        while (true) : (at += 1) {
-            var sim = newSim();
-            defer sim.deinit();
-            // This one never cuts: its last version sits in low pages and
-            // still counts the free ones up to the old end.
-            var a = try Db.open(testing.allocator, sim.storage(), name, .{ .lock = .shared, .shrink_min_pages = 0 });
-            defer a.close();
-            var kb: [8]u8 = undefined;
-            var txn = try a.begin();
-            for (0..400) |i| try txn.put(keyOf(&kb, i), &@as([val_len]u8, @splat('g')));
-            try txn.commit();
-            var del = try a.begin();
-            for (0..400) |i| try del.del(keyOf(&kb, i));
-            try del.commit();
-            for (0..3) |_| try a.put("x", "y");
-            var c = try Db.open(testing.allocator, sim.storage(), name, rw);
-            defer c.close();
-            const before = sim.fileContent(name).?.len;
-            var wrap: Hooked = .{ .inner = sim.storage() };
-            var cut: Shrink = .{ .db = &c, .at = at };
-            wrap.ctx = &cut;
-            wrap.hook = Shrink.hook;
-            var b = try Db.open(testing.allocator, wrap.storage(), name, opts);
-            defer b.close();
-            wrap.hook = null;
-            if (wrap.failed) |e| return e;
-            if (!cut.fired) break;
-            try testing.expect(sim.fileContent(name).?.len < before / 2);
-            const x = (try b.get(testing.allocator, "x")).?;
-            defer testing.allocator.free(x);
-            try testing.expectEqualStrings("y", x);
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for ([_]root.Options{ rw, ro }) |opts| {
+            var at: usize = 0;
+            while (true) : (at += 1) {
+                var sim = newSim();
+                defer sim.deinit();
+                // This one never cuts: its last version sits in low pages and
+                // still counts the free ones up to the old end.
+                var a = try Db.open(testing.allocator, sim.storage(), name, .{ .lock = .shared, .shrink_min_pages = 0 });
+                defer a.close();
+                var kb: [8]u8 = undefined;
+                var txn = try a.begin();
+                for (0..400) |i| try txn.put(keyOf(&kb, i), &@as([val_len]u8, @splat('g')));
+                try txn.commit();
+                var del = try a.begin();
+                for (0..400) |i| try del.del(keyOf(&kb, i));
+                try del.commit();
+                for (0..3) |_| try a.put("x", "y");
+                var c = try Db.open(testing.allocator, sim.storage(), name, rw);
+                defer c.close();
+                const before = sim.fileContent(name).?.len;
+                var wrap: Hooked = .{ .inner = sim.storage() };
+                var cut: Shrink = .{ .db = &c, .at = at };
+                wrap.ctx = &cut;
+                wrap.hook = Shrink.hook;
+                var b = try Db.open(testing.allocator, wrap.storage(), name, opts);
+                defer b.close();
+                wrap.hook = null;
+                if (wrap.failed) |e| return e;
+                if (!cut.fired) break;
+                try testing.expect(sim.fileContent(name).?.len < before / 2);
+                const x = (try b.get(testing.allocator, "x")).?;
+                defer testing.allocator.free(x);
+                try testing.expectEqualStrings("y", x);
+            }
+            try testing.expect(at > 8);
         }
-        try testing.expect(at > 8);
     }
 }
 
 test "shared: power lost at any operation of a commit never undoes what another process has read" {
-    for ([_]kv.CrashMode{ .lose_unsynced, .keep_unsynced, .torn_tail, .reorder_unsynced }) |mode| {
-        var at: usize = 0;
-        while (true) : (at += 1) {
-            var sim = newSim();
-            defer sim.deinit();
-            sim.crash_mode = mode;
-            sim.reorder_seed = at *% 77;
-            var wrap: Hooked = .{ .inner = sim.storage() };
-            var w = try Db.open(testing.allocator, wrap.storage(), name, rw);
-            defer w.close();
-            for (1..6) |s| try commitStamp(&w, s);
-            var r = try Db.open(testing.allocator, sim.storage(), name, ro);
-            defer r.close();
-            var eye: Onlooker = .{ .db = &r, .writer = &wrap, .rng = .init(at), .acked = 5, .durable_at = wrap.synced + 2 };
-            defer eye.release();
-            wrap.ctx = &eye;
-            wrap.hook = Onlooker.hook;
-            defer wrap.hook = null;
-            sim.ops_until_crash = at;
-            const res = commitStamp(&w, 6);
-            wrap.hook = null;
-            if (sim.crashed) {
-                sim.reboot();
-            } else {
-                try res;
-                sim.ops_until_crash = null;
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for ([_]kv.CrashMode{ .lose_unsynced, .keep_unsynced, .torn_tail, .reorder_unsynced }) |mode| {
+            var at: usize = 0;
+            while (true) : (at += 1) {
+                var sim = newSim();
+                defer sim.deinit();
+                sim.crash_mode = mode;
+                sim.reorder_seed = at *% 77;
+                var wrap: Hooked = .{ .inner = sim.storage() };
+                var w = try Db.open(testing.allocator, wrap.storage(), name, rw);
+                defer w.close();
+                for (1..6) |s| try commitStamp(&w, s);
+                var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+                defer r.close();
+                var eye: Onlooker = .{ .db = &r, .writer = &wrap, .rng = .init(at), .acked = 5, .durable_at = wrap.synced + 2 };
+                defer eye.release();
+                wrap.ctx = &eye;
+                wrap.hook = Onlooker.hook;
+                defer wrap.hook = null;
+                sim.ops_until_crash = at;
+                const res = commitStamp(&w, 6);
+                wrap.hook = null;
+                if (sim.crashed) {
+                    sim.reboot();
+                } else {
+                    try res;
+                    sim.ops_until_crash = null;
+                }
+                if (wrap.failed) |e| if (e != error.Crashed) return e;
+                var again = try Db.open(testing.allocator, sim.storage(), "s.kvt", rw);
+                defer again.close();
+                const s = try scanStamp(try again.cursor());
+                try testing.expect(s >= eye.seen and (s == 5 or s == 6));
+                if (res) |_| break else |_| {}
             }
-            if (wrap.failed) |e| if (e != error.Crashed) return e;
-            var again = try Db.open(testing.allocator, sim.storage(), "s.kvt", rw);
-            defer again.close();
-            const s = try scanStamp(try again.cursor());
-            try testing.expect(s >= eye.seen and (s == 5 or s == 6));
-            if (res) |_| break else |_| {}
+            try testing.expect(at > 5);
         }
-        try testing.expect(at > 5);
     }
 }
 
 test "a commit after a writer killed before its last fsync survives power loss, shared and exclusive" {
-    for ([_]root.LockPolicy{ .exclusive, .shared }) |lock| for (0..24) |seed| {
-        const opts: root.Options = .{ .lock = lock, .shrink_min_pages = 1 };
-        var at: usize = 0;
-        while (true) : (at += 1) {
-            var sim = newSim();
-            defer sim.deinit();
-            sim.crash_mode = if (seed == 0) .lose_unsynced else .reorder_unsynced;
-            sim.reorder_seed = seed *% 0x9e3779b97f4a7c15 +% at;
-            {
-                var wrap: Hooked = .{ .inner = sim.storage() };
-                var w = try Db.open(testing.allocator, wrap.storage(), name, opts);
-                for (1..6) |s| try commitStamp(&w, s);
-                wrap.lose_sync = wrap.syncs + 2; // version 6's meta: written, not synced
-                try testing.expectError(error.CommitFailed, commitStamp(&w, 6));
-                w.close(); // only closes its files, as a kill would
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        for ([_]root.LockPolicy{ .exclusive, .shared }) |lock| for (0..24) |seed| {
+            const opts: root.Options = .{ .lock = lock, .shrink_min_pages = 1 };
+            var at: usize = 0;
+            while (true) : (at += 1) {
+                var sim = newSim();
+                defer sim.deinit();
+                sim.crash_mode = if (seed == 0) .lose_unsynced else .reorder_unsynced;
+                sim.reorder_seed = seed *% 0x9e3779b97f4a7c15 +% at;
+                {
+                    var wrap: Hooked = .{ .inner = sim.storage() };
+                    var w = try Db.open(testing.allocator, wrap.storage(), name, opts);
+                    for (1..6) |s| try commitStamp(&w, s);
+                    wrap.lose_sync = wrap.syncs + 2; // version 6's meta: written, not synced
+                    try testing.expectError(error.CommitFailed, commitStamp(&w, 6));
+                    w.close(); // only closes its files, as a kill would
+                }
+                var next = try Db.open(testing.allocator, sim.storage(), name, opts);
+                try testing.expectEqual(@as(u64, 6), try scanStamp(try next.cursor()));
+                sim.ops_until_crash = at;
+                const res = commitStamp(&next, 7);
+                next.close();
+                if (sim.crashed) sim.reboot() else {
+                    try res;
+                    break;
+                }
+                var again = try Db.open(testing.allocator, sim.storage(), name, opts);
+                defer again.close();
+                const s = try scanStamp(try again.cursor());
+                try testing.expect(s >= 5 and s <= 7);
             }
-            var next = try Db.open(testing.allocator, sim.storage(), name, opts);
-            try testing.expectEqual(@as(u64, 6), try scanStamp(try next.cursor()));
-            sim.ops_until_crash = at;
-            const res = commitStamp(&next, 7);
-            next.close();
-            if (sim.crashed) sim.reboot() else {
-                try res;
-                break;
-            }
-            var again = try Db.open(testing.allocator, sim.storage(), name, opts);
-            defer again.close();
-            const s = try scanStamp(try again.cursor());
-            try testing.expect(s >= 5 and s <= 7);
-        }
-        try testing.expect(at > 5);
-    };
+            try testing.expect(at > 5);
+        };
+    }
 }
 
 test "shared: one write transaction at a time, and it builds on what others committed" {
-    var sim = newSim();
-    defer sim.deinit();
-    var a = try Db.open(testing.allocator, sim.storage(), name, rw);
-    defer a.close();
-    var b = try Db.open(testing.allocator, sim.storage(), name, rw);
-    defer b.close();
-    var ta = try a.begin();
-    try ta.put("x", "1");
-    try testing.expectError(error.Locked, b.tryBegin());
-    // The simulator cannot wait: `begin` says so instead of going ahead.
-    try testing.expectError(error.Storage, b.begin());
-    try testing.expectEqual(null, try b.get(testing.allocator, "x"));
-    try ta.commit();
-    var tb = try b.begin();
-    const x = (try tb.get(testing.allocator, "x")).?;
-    defer testing.allocator.free(x);
-    try testing.expectEqualStrings("1", x);
-    try tb.put("y", "2");
-    tb.rollback(); // lets go too
-    try b.put("y", "3");
-    const y = (try a.get(testing.allocator, "y")).?;
-    defer testing.allocator.free(y);
-    try testing.expectEqualStrings("3", y);
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var a = try Db.open(testing.allocator, sim.storage(), name, rw);
+        defer a.close();
+        var b = try Db.open(testing.allocator, sim.storage(), name, rw);
+        defer b.close();
+        var ta = try a.begin();
+        try ta.put("x", "1");
+        try testing.expectError(error.Locked, b.tryBegin());
+        // The simulator cannot wait: `begin` says so instead of going ahead.
+        try testing.expectError(error.Storage, b.begin());
+        try testing.expectEqual(null, try b.get(testing.allocator, "x"));
+        try ta.commit();
+        var tb = try b.begin();
+        const x = (try tb.get(testing.allocator, "x")).?;
+        defer testing.allocator.free(x);
+        try testing.expectEqualStrings("1", x);
+        try tb.put("y", "2");
+        tb.rollback(); // lets go too
+        try b.put("y", "3");
+        const y = (try a.get(testing.allocator, "y")).?;
+        defer testing.allocator.free(y);
+        try testing.expectEqualStrings("3", y);
+    }
 }
 
 test "shared: a writer gives back the end of a file another process has grown" {
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var a = try Db.open(testing.allocator, sim.storage(), name, rw);
+        defer a.close();
+        var b = try Db.open(testing.allocator, sim.storage(), name, rw);
+        defer b.close();
+        var kb: [8]u8 = undefined;
+        var txn = try b.begin();
+        for (0..400) |i| try txn.put(keyOf(&kb, i), &@as([val_len]u8, @splat('g')));
+        try txn.commit();
+        try testing.expect(sim.fileContent(name).?.len > 25 * root.page_size);
+        var del = try b.begin();
+        for (0..400) |i| try del.del(keyOf(&kb, i));
+        try del.commit();
+        // `a` only ever writes low pages: it has to look how long the file is.
+        for (0..4) |_| try a.put("x", "y");
+        try testing.expect(sim.fileContent(name).?.len <= 12 * root.page_size);
+        const x = (try b.get(testing.allocator, "x")).?;
+        defer testing.allocator.free(x);
+        try testing.expectEqualStrings("y", x);
+    }
+}
+
+test "shared: a read costs no byte-lock call with the reader table, and three without" {
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+        defer w.close();
+        try commitStamp(&w, 1);
+        var wrap: Hooked = .{ .inner = sim.storage() };
+        var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
+        defer r.close();
+        try commitStamp(&w, 2);
+        const before = wrap.lock_calls;
+        const v = (try r.get(testing.allocator, "k0001")).?;
+        defer testing.allocator.free(v);
+        try testing.expectEqual(@as(u64, 2), try stampOf(v));
+        try testing.expectEqual(@as(usize, if (table) 0 else 3), wrap.lock_calls - before);
+    }
+}
+
+test "shared: one word per opener says its oldest version, and goes with the last read" {
     var sim = newSim();
     defer sim.deinit();
-    var a = try Db.open(testing.allocator, sim.storage(), name, rw);
-    defer a.close();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+    defer r.close();
+    try commitStamp(&w, 1); // version 1
+    var s1 = try r.snapshot();
+    var s1b = try r.snapshot();
+    try commitStamp(&w, 2);
+    var s2 = try r.snapshot();
+    try testing.expectEqual(1, try w.shared.?.oldestPin(1000));
+    s1.release();
+    try testing.expectEqual(1, try w.shared.?.oldestPin(1000));
+    s1b.release();
+    try testing.expectEqual(2, try w.shared.?.oldestPin(1000));
+    // A version newer than the caller's is not its business.
+    try testing.expectEqual(null, try w.shared.?.oldestPin(1));
+    s2.release();
+    try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+    // One's own word is not another opener's.
+    var own = try w.snapshot();
+    defer own.release();
+    try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+    try testing.expectEqual(2, try r.shared.?.oldestPin(1000));
+}
+
+test "shared: a dead process's pin counts for nothing, and its slot is taken again" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    try commitStamp(&w, 1);
+    var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+    const i = r.shared.?.slot.?;
+    var snap = try r.snapshot();
+    const word = r.shared.?.table.?.slot(i);
+    try testing.expectEqual(1, try w.shared.?.oldestPin(1000));
+    snap.release();
+    r.close();
+    try testing.expectEqual(@as(u64, 0), word.*);
+    // A process that is killed closes its files and stores nothing.
+    word.* = 2;
+    try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+    var next = try Db.open(testing.allocator, sim.storage(), name, ro);
+    defer next.close();
+    try testing.expectEqual(i, next.shared.?.slot.?);
+    try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+}
+
+test "shared: a mark left by a writer that died in its commit hides nothing" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    for (1..4) |s| try commitStamp(&w, s);
+    var r = try Db.open(testing.allocator, sim.storage(), name, ro);
+    defer r.close();
+    const mark: *u64 = @ptrCast(@alignCast(w.shared.?.table.?.mem.ptr));
+    try testing.expectEqual(@as(u64, 0), mark.*);
+    mark.* = 3;
+    try testing.expectEqual(@as(u64, 3), try scanStamp(try r.cursor()));
+    // With the lock it does: version 3 is not durable yet.
+    try testing.expect(try w.pager.store.lockByte(w.lock_file.?, shared.unflushed + 3, .exclusive, .no_wait));
+    try testing.expectEqual(@as(u64, 2), try scanStamp(try r.cursor()));
+}
+
+test "shared: openers past the last slot, and readers that may not write the sidecar, are waited for too" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer w.close();
+    try commitStamp(&w, 1);
+    const lh = try sim.storage().open(name ++ ".lock", .open_or_create);
+    defer sim.storage().close(lh);
+    for (0..shared.Table.n_slots) |i| _ = try sim.storage().lockByte(lh, shared.slots + i, .exclusive, .no_wait);
+    var late = try Db.open(testing.allocator, sim.storage(), name, rw);
+    defer late.close();
+    try testing.expectEqual(null, late.shared.?.slot);
+    try testing.expect(late.shared.?.table != null); // it writes, so it has to see the pins
+
+    var wrap: Hooked = .{ .inner = sim.storage(), .sidecar_read_only = true };
+    var poor = try Db.open(testing.allocator, wrap.storage(), name, ro);
+    defer poor.close();
+    try testing.expectEqual(null, poor.shared.?.table);
+
+    for ([_]*Db{ &late, &poor }) |db| {
+        const stamp = try scanStamp(try db.cursor());
+        var snap = try db.snapshot();
+        try testing.expectEqual(snap.txn_id, try w.shared.?.oldestPin(1000));
+        for (0..6) |k| try commitStamp(&w, stamp + 1 + k);
+        try testing.expectEqual(stamp, try scanStamp(try snap.cursor()));
+        snap.release();
+        try testing.expectEqual(null, try w.shared.?.oldestPin(1000));
+        try testing.expectEqual(stamp + 6, try scanStamp(try db.cursor()));
+    }
+}
+
+test "shared: a full disk stops a writer's open, and a reader does without the table" {
+    var sim = newSim();
+    defer sim.deinit();
+    var made = try Db.open(testing.allocator, sim.storage(), name, .{});
+    try made.put("a", "1");
+    made.close();
+    var wrap: Hooked = .{ .inner = sim.storage(), .no_space = true };
+    try testing.expectError(error.NoSpaceLeft, Db.open(testing.allocator, wrap.storage(), name, rw));
+    var r = try Db.open(testing.allocator, wrap.storage(), name, ro);
+    defer r.close();
+    const v = (try r.get(testing.allocator, "a")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("1", v);
+}
+
+test "shared: an opener without the table and one with it do not share a store" {
+    var sim = newSim();
+    defer sim.deinit();
+    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+    sim.no_shared_memory = true;
+    try testing.expectError(error.Locked, Db.open(testing.allocator, sim.storage(), name, ro));
+    w.close();
     var b = try Db.open(testing.allocator, sim.storage(), name, rw);
     defer b.close();
-    var kb: [8]u8 = undefined;
-    var txn = try b.begin();
-    for (0..400) |i| try txn.put(keyOf(&kb, i), &@as([val_len]u8, @splat('g')));
-    try txn.commit();
-    try testing.expect(sim.fileContent(name).?.len > 25 * root.page_size);
-    var del = try b.begin();
-    for (0..400) |i| try del.del(keyOf(&kb, i));
-    try del.commit();
-    // `a` only ever writes low pages: it has to look how long the file is.
-    for (0..4) |_| try a.put("x", "y");
-    try testing.expect(sim.fileContent(name).?.len <= 12 * root.page_size);
-    const x = (try b.get(testing.allocator, "x")).?;
-    defer testing.allocator.free(x);
-    try testing.expectEqualStrings("y", x);
+    sim.no_shared_memory = false;
+    try testing.expectError(error.Locked, Db.open(testing.allocator, sim.storage(), name, rw));
 }
 
 test "shared: who may open beside whom" {
@@ -709,18 +924,22 @@ test "shared: refused where the backend has no byte locks" {
 }
 
 test "shared: a damaged newest version is Corrupt, and an exclusive open goes back" {
-    var sim = newSim();
-    defer sim.deinit();
-    var w = try Db.open(testing.allocator, sim.storage(), name, rw);
-    for (1..6) |s| try commitStamp(&w, s);
-    const top = w.meta_rec;
-    w.close();
-    sim.flipByte(name, @as(usize, top.root) * root.page_size); // its kind
-    try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, rw));
-    try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, ro));
-    var back = try Db.open(testing.allocator, sim.storage(), name, .{});
-    defer back.close();
-    try testing.expectEqual(@as(u64, 4), try scanStamp(try back.cursor()));
+    defer table_on = true;
+    for ([_]bool{ true, false }) |table| {
+        table_on = table;
+        var sim = newSim();
+        defer sim.deinit();
+        var w = try Db.open(testing.allocator, sim.storage(), name, rw);
+        for (1..6) |s| try commitStamp(&w, s);
+        const top = w.meta_rec;
+        w.close();
+        sim.flipByte(name, @as(usize, top.root) * root.page_size); // its kind
+        try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, rw));
+        try testing.expectError(error.Corrupt, Db.open(testing.allocator, sim.storage(), name, ro));
+        var back = try Db.open(testing.allocator, sim.storage(), name, .{});
+        defer back.close();
+        try testing.expectEqual(@as(u64, 4), try scanStamp(try back.cursor()));
+    }
 }
 
 test "shared: a borrowed value keeps its page while other processes commit" {
@@ -818,7 +1037,7 @@ test "shared: real processes, killed while writing and reading, lose no update a
         pid.* = @intCast(@as(isize, @bitCast(forked)));
         if (pid.* == 0) {
             // Never back into the test runner.
-            _ = linux.syscall1(.alarm, 30);
+            _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
             const r = if (i < n_writers) writerChild(std.heap.page_allocator, tmp.dir, board, i) else readerChild(std.heap.page_allocator, tmp.dir, board, i - n_writers);
             r catch |e| linux.exit_group(if (e == error.TornRead) 3 else if (e == error.WentBack or e == error.SnapshotMoved) 4 else 5);
             linux.exit_group(0);
