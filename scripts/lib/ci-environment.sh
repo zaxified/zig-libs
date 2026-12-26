@@ -664,7 +664,8 @@ echo "::group::interop: Go module caches (jwt tracecontext websocket validate jw
 # Every GOPROXY=off oracle with a `require` must be on this list.
 for gomod in modules/jwt/tools/go_oracle modules/tracecontext/tools/go_oracle \
              modules/websocket/tools/go_oracle modules/validate/tools/go_formats \
-             modules/jwe/tools/gojose modules/accesslog/tools/go_logfmt; do
+             modules/jwe/tools/gojose modules/accesslog/tools/go_logfmt \
+             modules/grpc/tools/go_peer; do
     (cd "$gomod" && GOTOOLCHAIN=go1.26.0 go mod download >/dev/null 2>&1) \
         && echo "go modules $gomod: OK" || echo "go modules $gomod: download failed"
 done
@@ -676,13 +677,16 @@ echo "::group::interop: cargo registry (diagnostics regex), UCD (regex), pip pin
 # 0.8.11's extracted source from the registry, which the preceding
 # `rust_regex_oracle` build produces.
 for crate in modules/diagnostics/tools/codespan_bench modules/regex/tools/rust_regex_oracle \
-             modules/regex/tools/rust_unicode modules/http/tools/rust_fast_bench; do
+             modules/regex/tools/rust_unicode modules/http/tools/rust_fast_bench \
+             modules/ssh/tools/russh_kex; do
     cargo fetch --locked --manifest-path "$crate/Cargo.toml" >/dev/null 2>&1 \
         && echo "cargo fetch $crate: OK" || echo "cargo fetch $crate: failed"
 done
 # http's h1parsers phase runs hyper's verdicts from `h1_verdicts`; built here,
-# where cargo is known to run (the interop program's own `cargo build` died with
-# FileNotFound on the 2026-11-24 full lane), so the phase finds the binary.
+# so the phase finds the binary. (The program's own `cargo build` died with FileNotFound on
+# the 2026-11-24 full lane, ssh's on 2026-12-26: `std.Io.Threaded` without `.environ` looks for
+# a program in /usr/local/bin, /bin and /usr/bin only, and the runner's cargo is in ~/.cargo/bin.
+# The interop programs hand their environment over since then.)
 if needs http; then
 cargo build --release --offline --bin h1_verdicts \
     --manifest-path modules/http/tools/rust_fast_bench/Cargo.toml >/dev/null 2>&1 \
@@ -760,7 +764,23 @@ mkdir -p .zig-cache/interop-http3
     && echo "http3's quic-go peer: OK" || { echo "http3's quic-go peer: build failed"; tail -20 /tmp/h3go.log; }
 podman pull -q ghcr.io/ngtcp2/ngtcp2-interop@sha256:4ffcf6e6f5acaf0dd1c84fd44ff34f33740a48db5c62bfb07f3b6bdaa2f8853a >/dev/null 2>&1 \
     && echo "ngtcp2 image (http3): OK" || echo "ngtcp2 image (http3): pull failed"
+# curl for the server's program, nginx and caddy for the client's: the programs pull nothing.
+for image in docker.io/alpine/curl-http3@sha256:49bb1ade77c0ed9eb21e1b59fabc167665b2fb786c262c7e66c69409168255e8 \
+             docker.io/library/nginx@sha256:667473807103639a0aca5b49534a216d2b64f0fb868aaa801f023da0cdd781c7 \
+             docker.io/library/caddy@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d; do
+    podman pull -q "$image" >/dev/null 2>&1 && echo "${image%%@*}: OK" || echo "${image%%@*}: pull failed"
+done
 else not_needed http3; fi
+# jwt: jose under Node, for the client's program (tools/dpop_oracle).
+if needs jwt; then
+podman pull -q docker.io/library/node@sha256:1e2a191da7ef812346099744c3eabe9206ad21fdde53e9c2f5d2eaa76aeb60e0 >/dev/null 2>&1 \
+    && echo "node image (jwt): OK" || echo "node image (jwt): pull failed"
+else not_needed jwt; fi
+# snmp: net-snmp's trap sender and daemon, built from tools/netsnmp.
+if needs snmp; then
+podman build -q -t localhost/zig-libs-netsnmp modules/snmp/tools/netsnmp >/tmp/netsnmp.log 2>&1 \
+    && echo "net-snmp image: OK" || { echo "net-snmp image: build failed"; tail -20 /tmp/netsnmp.log; }
+else not_needed snmp; fi
 # fontsubset: tools/oracle.py is run by the SYSTEM python3 and imports fontTools
 # (woff2 needs brotli too).
 if needs fontsubset; then

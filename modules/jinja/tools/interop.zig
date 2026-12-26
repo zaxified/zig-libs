@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     defer if (da.deinit() == .leak) @panic("leak");
     const gpa = da.allocator();
 
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
     defer threaded.deinit();
     const io = threaded.io();
 

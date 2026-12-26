@@ -1198,7 +1198,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     defer arena.deinit();
     const gpa = arena.allocator();
 
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = init.environ });
     defer threaded.deinit();
     const io = threaded.io();
 
