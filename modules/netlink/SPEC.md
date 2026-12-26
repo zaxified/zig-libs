@@ -6,7 +6,7 @@
 
 **Scope:** parity — iproute2 `ip`/`bridge` (rtnetlink) (surveyed 2026-11-02; every substantial feature of vishvananda/netlink, rust-netlink and `ip route|link|addr|rule|nexthop` is built, rejected with a reason or owned by a sibling, see *What is deliberately not done*; new releases re-read 2026-12-25)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-25 (1936/1951, 15 eq) · src c84f2a5e21456cc3
+**Audit:** review 2026-10-04 · mutation 2026-12-26 (1984/1999, 15 eq) · src 59d6eba665d91e53
 
 **Hardening:** fuzz 2026-11-03 (NETLINK_FUZZ=200000 per harness, 7 harnesses incl. the new `netlink-ext` and `netlink-lookup`, ReleaseSafe, clean, every REACH label hit in that run's log; harness bodies from 2026-10-09 otherwise unchanged) · ct n/a — netlink codec (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: DONE errno fails the dump, DUMP_INTR drains then re-sends under a fresh seq (owned copy), `max_dump_records` on produced items, oversize datagram dropped, `checkedMessageLen`; delta audit 27/27)
 
@@ -578,6 +578,12 @@ Delta mutation with schemata over the code added for `RTA_VIA`/`RTA_SRC`, `RTA_E
 ## Mutation record (2026-12-13, the VF read side: `buildLinkVfGetRequest`, `linkVfs`, `parseVfList`)
 
 Delta mutation with schemata over `buildLinkVfGetRequest` (11 mutants: flags, type, sequence number, ifindex, the `IFLA_EXT_MASK` type and both mask bits, the name check and attribute, the header length), the reply loop of `Socket.linkVfs` (now the private `linkVfsOver`, driven by a scripted transport; 25 mutants: sequence number, send, the message budget and its counter, the four receive-error mappings, pid/seq filters, the `RTM_NEWLINK` branch and its 16-byte floor, the payload offset, OutOfMemory vs malformed, the ERROR/DONE/OVERRUN/NOOP/other arms, the extended-ACK capture, the two state resets of `linkVfs`) and `parseVfList` / `VfList.deinit` / the VF iterator's ethertype rule (21 mutants): 57 mutants, 55 killed at once (5 of them by a hang: a request the kernel never answers in the live netns test, or a loop counter that no longer counts), 2 alive and then killed, 0 open. The two survivors were the resets of `last_errno` and `ext_ack_len` at the start of `linkVfs`: a test on a `Socket` with no descriptor (the send fails after the reset) now holds both. Expected values of the new tests come from the UAPI or from iproute2 6.15.0's `ip -d link show` output for the frozen kernel reply, not from this module's output; the limit test builds 4097 empty `IFLA_VF_INFO` (4 bytes each, so they fit one 16-bit attribute length) because a real VF entry is at least 16 bytes and `max_vfs` could not be reached with those. Mutant table and verdicts: kept by the wave's coordinator (not in the repository).
+
+**Delta mutation 2026-12-26** (bond options, single netkit devices, link head- and tailroom and pacing horizon, the
+  dump request builder: `encodeBond`, the bond and netkit branches of `parseKindInfo`, `encodeNetkit`, the three new
+  arms of `parseLink`, `dumpRequest` and its caller): 48 mutants, 48 killed, 0 equivalent, 0 open, one only after a
+  new assertion (a pacing horizon of neither width stays null, not 0). Not mutated: the attribute numbers of the bond
+  table and constants (comptime; the per-option byte test pins each) and the rest of `parseLink`.
 
 ## Anchoring
 
