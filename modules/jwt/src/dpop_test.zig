@@ -583,6 +583,14 @@ test "createProof: every algorithm round-trips through the verifier; the header 
     try testing.expectError(error.UnacceptableAlg, dpop.Verifier.verify(&v, gpa, .{ .fields = &.{try mint(arena, .{ .es384 = &p384 }, .{ .alg = "ES384" })}, .method = "GET", .url = url, .binding = .none }, now));
 }
 
+test "thumbprint: an RSA key below 2048 bits has none" {
+    var small: jwt.rsa.KeyPair = undefined;
+    var csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(9)));
+    try jwt.rsa.generate(&small, csprng.random(), 1024, 65537);
+    defer small.secret_key.deinit();
+    try testing.expectError(error.InvalidKey, dpop.thumbprint(.{ .rs256 = &small }));
+}
+
 test "RFC 9964 Appendix A: the ML-DSA thumbprints are the published key ids" {
     inline for (.{ jwt.MlDsa44, jwt.MlDsa65, jwt.MlDsa87 }, .{ "ml_dsa_44", "ml_dsa_65", "ml_dsa_87" }, 0..) |S, tag, i| {
         var kp: S.KeyPair = undefined;
@@ -729,10 +737,14 @@ test "normalizeUrl: RFC 3986 §6.2.2 and §6.2.3" {
         try testing.expectEqualStrings(c[1], try dpop.normalizeUrl(&again, got));
     }
     for ([_][]const u8{
-        "",                "e/a",              "ftp://e/",         "https://",                                  "https:///a",     "https://u@e/",
-        "https://e/%",     "https://e/%4",     "https://e/%4g",    "https://e/ a",                              "https://e/\xc3", "https://e/%2e%2e/a",
-        "https://e/a/%2E", "https://e/a/.%2e", "https://e:99999/", &@as([dpop.max_url_len + 1]u8, @splat('a')),
+        "",               "e/a",             "ftp://e/",         "https://",         "https:///a",                                "https://u@e/",
+        "https://e/%",    "https://e/%4",    "https://e/%4g",    "https://e/ a",     "https://e/\xc3",                            "https://e/%2e%2e/a",
+        "https://e/\x7f", "https://e/a/%2E", "https://e/a/.%2e", "https://e:99999/", &@as([dpop.max_url_len + 1]u8, @splat('a')),
     }) |bad| try testing.expectError(error.InvalidUrl, dpop.normalizeUrl(&buf, bad));
+    // One past the limit is refused, well formed or not.
+    var over: [dpop.max_url_len + 1]u8 = @splat('a');
+    @memcpy(over[0.."https://e/".len], "https://e/");
+    try testing.expectError(error.InvalidUrl, dpop.normalizeUrl(&buf, &over));
     // The longest URL fits the buffer.
     var long: [dpop.max_url_len]u8 = @splat('a');
     @memcpy(long[0.."https://e/".len], "https://e/");
@@ -985,6 +997,7 @@ test "Guard: nonces, from the first refusal to the next one with a 200" {
     try Site.expect(old, "200", null);
     try testing.expect(std.mem.find(u8, old, "DPoP-Nonce: " ++ "") != null);
     try testing.expect(std.mem.find(u8, old, &nonces.current(now)) != null);
+    try testing.expect(std.mem.find(u8, old, "Cache-Control: no-store") != null);
 }
 
 test "Guard: a path prefix the proxy strips; origins that are none; realm" {
@@ -1019,6 +1032,214 @@ test "writeChallenge: every parameter; oauthErrorCode" {
     try testing.expectEqualStrings("use_dpop_nonce", dpop.oauthErrorCode(error.NonceMismatch).?);
     try testing.expectEqualStrings("invalid_dpop_proof", dpop.oauthErrorCode(error.Replayed).?);
     try testing.expectEqual(null, dpop.oauthErrorCode(error.ReplayStoreFull));
+}
+
+// ── edges the delta mutation run of 2026-12-26 asked for ────────────────────
+
+test "createProof: htm is the method given and iat the time given" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var kp: jwt.EcdsaP256Sha256.KeyPair = undefined;
+    const key = try es256(&kp, 7);
+    const proof = try dpop.createProof(arena_state.allocator(), testing.io, key, .{ .method = "PATCH", .url = url, .now_s = now });
+    var t = try jwt.parse(gpa, proof);
+    defer t.deinit();
+    try testing.expectEqualStrings("PATCH", t.claims.claimStr("htm").?);
+    try testing.expectEqual(now, t.claims.iat.?);
+}
+
+test "RFC 9449 §8, §9: stray quotes, tabs, other errors, and the edges of the character sets" {
+    try testing.expect(!dpop.challengeWantsNonce("DPoP , \"error=use_dpop_nonce\""));
+    try testing.expect(dpop.challengeWantsNonce("DPoP error\t= \"use_dpop_nonce\""));
+    var err = try jwt.parseOAuthError(gpa, "{\"error\":\"invalid_grant\"}");
+    defer err.deinit();
+    try testing.expect(!dpop.oauthErrorWantsNonce(&err));
+    const head = try http.h1.ResponseHead.parse("HTTP/1.1 200 OK\r\nDPoP-Nonce: a!b\r\n\r\n");
+    try testing.expectEqualStrings("a!b", dpop.responseNonce(&head).?);
+    const v = try dpop.authorizationValue(gpa, "a+b/c==");
+    defer gpa.free(v);
+    try testing.expectEqualStrings("DPoP a+b/c==", v);
+}
+
+test "StatelessNonces: a step of 0 counts as 1, times before 1970 floor, deinit wipes the key" {
+    var n: dpop.StatelessNonces = undefined;
+    n.init(&@as([32]u8, @splat(3)), 0);
+    const cur = n.current(10);
+    try testing.expectEqual(@as(?i64, 11), n.check(&cur, 10));
+    n.init(&@as([32]u8, @splat(3)), 10);
+    try testing.expect(!std.mem.eql(u8, &n.current(-1), &n.current(1)));
+    n.deinit();
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &n.key);
+}
+
+test "§4.3 check 8: an empty method matches no proof, not even one with an empty htm" {
+    var b: Bench = undefined;
+    try b.init(.{ .replay = .unchecked });
+    defer b.deinit();
+    const p = try b.proof(.{ .claims = "{\"jti\":\"id-1\",\"htm\":\"\",\"htu\":\"" ++ url ++ "\",\"iat\":1800000000}" });
+    try testing.expectError(error.MethodMismatch, b.verifier.verify(gpa, .{ .fields = &.{p}, .method = "", .url = url, .binding = .none }, now));
+}
+
+test "§11.1: with time = .nonce a proof is remembered as long as its nonce passes" {
+    var nonces: dpop.StatelessNonces = undefined;
+    nonces.init(&@as([32]u8, @splat(3)), 100);
+    defer nonces.deinit();
+    var store: dpop.MemoryReplayStore = try .init(gpa, testing.io, 4);
+    defer store.deinit();
+    var b: Bench = undefined;
+    try b.init(.{ .replay = .{ .store = store.store() }, .nonces = &nonces, .time = .nonce });
+    defer b.deinit();
+    const p = try b.proof(.{ .claims = try claimsWithNonce(b.arena.allocator(), &nonces.current(now), now) });
+    const req: dpop.Request = .{ .fields = &.{p}, .method = "GET", .url = url, .binding = .none };
+    _ = try b.verifier.verify(gpa, req, now);
+    try testing.expectError(error.Replayed, b.verifier.verify(gpa, req, now + 150));
+}
+
+test "§11.1: the store is told the time, so expired proofs make room" {
+    var store: dpop.MemoryReplayStore = try .init(gpa, testing.io, 1);
+    defer store.deinit();
+    var b: Bench = undefined;
+    try b.init(.{ .replay = .{ .store = store.store() } });
+    defer b.deinit();
+    const first = try b.proof(.{});
+    _ = try b.verifier.verify(gpa, .{ .fields = &.{first}, .method = "GET", .url = url, .binding = .none }, now);
+    const later = try b.proof(.{ .claims = "{\"jti\":\"id-2\",\"htm\":\"GET\",\"htu\":\"" ++ url ++ "\",\"iat\":1800001000}" });
+    _ = try b.verifier.verify(gpa, .{ .fields = &.{later}, .method = "GET", .url = url, .binding = .none }, now + 1000);
+}
+
+test "§4.3: a jwk that names Ed25519, and RSA integers padded with a zero octet" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ed = try jwt.Ed25519.KeyPair.generateDeterministic(@splat(5));
+    const v = try dpop.Verifier.init(.{ .replay = .unchecked, .algs = &.{ .EdDSA, .RS256 } });
+    const req = struct {
+        fn of(p: *const []const u8) dpop.Request {
+            return .{ .fields = p[0..1], .method = "GET", .url = url, .binding = .none };
+        }
+    };
+    const named: []const u8 = try mint(arena, .{ .ed25519 = &ed }, .{ .alg = "EdDSA", .jwk_more = ",\"alg\":\"Ed25519\"" });
+    _ = try v.verify(gpa, req.of(&named), now);
+
+    const rsa = try arena.create(jwt.rsa.KeyPair);
+    try v7520.keyPair(rsa);
+    const key: jwt.SigningKey = .{ .rs256 = rsa };
+    var jwk: std.Io.Writer.Allocating = .init(arena);
+    try dpop.writePublicJwk(&jwk.writer, key);
+    const plain = jwk.written();
+    const good: []const u8 = try mint(arena, key, .{ .alg = "RS256", .jwk = plain });
+    _ = try v.verify(gpa, req.of(&good), now);
+    const padded_e = try std.mem.replaceOwned(u8, arena, plain, "\"AQAB\"", "\"AAEAAQ\"");
+    const bad_e: []const u8 = try mint(arena, key, .{ .alg = "RS256", .jwk = padded_e });
+    try testing.expectError(error.InvalidJwk, v.verify(gpa, req.of(&bad_e), now));
+    const at = std.mem.find(u8, plain, "\"n\":\"").? + 5;
+    const end = std.mem.findScalarPos(u8, plain, at, '"').?;
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    var raw: [513]u8 = undefined;
+    raw[0] = 0;
+    const len = try dec.calcSizeForSlice(plain[at..end]);
+    try dec.decode(raw[1..][0..len], plain[at..end]);
+    var n_text: [700]u8 = undefined;
+    const padded_n = try arena.print("{s}{s}{s}", .{ plain[0..at], b64.encode(&n_text, raw[0 .. len + 1]), plain[end..] });
+    const bad_n: []const u8 = try mint(arena, key, .{ .alg = "RS256", .jwk = padded_n });
+    try testing.expectError(error.InvalidJwk, v.verify(gpa, req.of(&bad_n), now));
+}
+
+test "boundThumbprint: a jkt of the wrong length is not a binding" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var kp: jwt.EcdsaP256Sha256.KeyPair = undefined;
+    const key = try es256(&kp, 7);
+    const token = try jwt.encodeJson(arena_state.allocator(), "{\"cnf\":{\"jkt\":\"short\"}}", key, .{});
+    var t = try jwt.parse(gpa, token);
+    defer t.deinit();
+    try testing.expectError(error.InvalidConfirmation, dpop.boundThumbprint(t.claims));
+}
+
+test "Guard: a realm with a line break or a NUL is refused" {
+    var s: Site = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    for ([_][]const u8{ "a\rb", "a\nb", "a\x00b" }) |realm|
+        try testing.expectError(error.InvalidRealm, dpop.Guard.init(gpa, .{ .tokens = &s.tokens, .verifier = &s.verifier, .origin = "https://e", .realm = realm }));
+}
+
+test "Guard: spaces after the scheme, the proved key, Bearer on any path, a long query" {
+    var s: Site = undefined;
+    try s.init(.{ .bearer = .unbound_tokens });
+    defer s.deinit();
+    const tok = try s.boundToken();
+    try Site.expect(try s.send("GET /things/7", "Authorization: DPoP   {s}\r\nDPoP: {s}\r\n", .{ tok, try s.proof(tok, null) }), "200", null);
+    const unbound = try s.token(",\"scope\":\"read\"", .{});
+    try s.router.get("/files/*rest", echoPath);
+    s.router.normalize_path = .off;
+    try Site.expect(try s.send("GET /files/../x", "Authorization: Bearer {s}\r\n", .{unbound}), "200", null);
+
+    var long: [dpop.max_url_len]u8 = @splat('q');
+    const arena = s.arena.allocator();
+    for ([_][]const u8{ "/things/7", "http://internal:8080/things/7" }) |target| {
+        const line = try arena.print("GET {s}?{s}", .{ target, &long });
+        try Site.expect(try s.send(line, "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, try s.proof(tok, null) }), "200", null);
+    }
+}
+
+var probe_guard: *dpop.Guard = undefined;
+var probe_jkt: ?dpop.HashText = null;
+var probe_restored: ?bool = null;
+var probe_sentinel: u8 = 0;
+
+fn probeAuthenticate(ctx: *router.Ctx) anyerror!void {
+    var outcome = try probe_guard.authenticate(gpa, ctx.req);
+    switch (outcome) {
+        .granted => |*a| {
+            probe_jkt = a.jkt;
+            a.deinit();
+            try ctx.res.writeAll("in");
+        },
+        .denied => |*d| try d.write(ctx.res),
+    }
+}
+
+fn probeOuter(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+    ctx.data = &probe_sentinel;
+    try next.run(ctx);
+    probe_restored = ctx.data == @as(?*anyopaque, &probe_sentinel) and ctx.getTyped(jwt.Identity) == null;
+}
+
+test "Guard: the granted access names the key the client proved; the middleware leaves the context as it was" {
+    var s: Site = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const tok = try s.boundToken();
+    const line = "Authorization: DPoP {s}\r\nDPoP: {s}\r\n";
+
+    s.router.deinit();
+    s.router = .init(gpa);
+    probe_guard = &s.guard;
+    try s.router.get("/things/:id", probeAuthenticate);
+    probe_jkt = null;
+    try Site.expect(try s.send("GET /things/7", line, .{ tok, try s.proof(tok, null) }), "200", null);
+    const want = try dpop.thumbprint(.{ .es256 = &s.client_kp });
+    try testing.expectEqualStrings(&want, &probe_jkt.?);
+
+    s.router.deinit();
+    s.router = .init(gpa);
+    try s.router.use(.{ .run = probeOuter });
+    try s.router.use(s.guard.middleware());
+    try s.router.get("/things/:id", Site.handler);
+    probe_restored = null;
+    try Site.expect(try s.send("GET /things/7", line, .{ tok, try s.proof(tok, null) }), "200", null);
+    try testing.expectEqual(@as(?bool, true), probe_restored);
+}
+
+test "Guard: an absolute-form target without a path is the origin's prefix itself" {
+    var s: Site = undefined;
+    try s.init(.{ .origin = "https://api.example.com/p" });
+    defer s.deinit();
+    try s.router.get("/", echoPath);
+    const tok = try s.boundToken();
+    const proof = try dpop.createProof(s.arena.allocator(), testing.io, .{ .es256 = &s.client_kp }, .{ .method = "GET", .url = "https://api.example.com/p/", .now_s = now, .access_token = tok });
+    try Site.expect(try s.send("GET http://internal:8080", "Authorization: DPoP {s}\r\nDPoP: {s}\r\n", .{ tok, proof }), "200", null);
 }
 
 // ── allocation failures ─────────────────────────────────────────────────────

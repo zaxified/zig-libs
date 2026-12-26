@@ -5924,6 +5924,43 @@ test "JWKS: a key whose key_ops lacks verify is not selected" {
     }
 }
 
+test "JWKS: an EC coordinate one octet too long skips the key, either coordinate, every curve" {
+    var p256: EcdsaP256Sha256.KeyPair = undefined;
+    var p384: EcdsaP384Sha384.KeyPair = undefined;
+    var p521: EcdsaP521Sha512.KeyPair = undefined;
+    try EcdsaP256Sha256.KeyPair.generateDeterministicInto(&p256, &@splat(5));
+    try EcdsaP384Sha384.KeyPair.generateDeterministicInto(&p384, &@splat(5));
+    try EcdsaP521Sha512.KeyPair.generateDeterministicInto(&p521, &@splat(5));
+    try checkCoordinateLengths("P-256", &p256.public_key.toUncompressedSec1());
+    try checkCoordinateLengths("P-384", &p384.public_key.toUncompressedSec1());
+    try checkCoordinateLengths("P-521", &p521.public_key.toUncompressedSec1());
+}
+
+/// The key of `sec1` (0x04, x, y) parses; with a zero octet after either coordinate it is skipped.
+fn checkCoordinateLengths(crv: []const u8, sec1: []const u8) !void {
+    const n = (sec1.len - 1) / 2;
+    for ([_][2]usize{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 } }) |more| {
+        var x: [67]u8 = @splat(0);
+        var y: [67]u8 = @splat(0);
+        @memcpy(x[0..n], sec1[1..][0..n]);
+        @memcpy(y[0..n], sec1[1 + n ..][0..n]);
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        var x_buf: [90]u8 = undefined;
+        var y_buf: [90]u8 = undefined;
+        const json = try testing.allocator.print("{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}]}}", .{
+            crv,
+            enc.encode(&x_buf, x[0 .. n + more[0]]),
+            enc.encode(&y_buf, y[0 .. n + more[1]]),
+        });
+        defer testing.allocator.free(json);
+        var jwks = try parseJwks(testing.allocator, json);
+        defer jwks.deinit();
+        const whole = more[0] == 0 and more[1] == 0;
+        try testing.expectEqual(@as(usize, @intFromBool(whole)), jwks.keys.len);
+        if (!whole) try testing.expectEqual(JwkSkipReason.invalid_key, jwks.skipped[0].reason);
+    }
+}
+
 test "JWKS: RFC 7517 A.1 example set parses into typed keys" {
     // RFC 7517 Appendix A.1 — two public keys: an EC P-256 encryption key
     // and an RSA signature key.
