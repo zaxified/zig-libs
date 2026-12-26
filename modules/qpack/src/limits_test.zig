@@ -1239,3 +1239,72 @@ test "a field marked no_index is never inserted, referenced only where it alread
     try testing.expectEqual(@as(usize, 0), ins.items.len);
     try testing.expectEqual(@as(usize, 3), section.items.len);
 }
+
+test "encoder stream credit: instructions fit it whole, 0 writes none, the section decodes" {
+    const fields = [_]qpack.Field{
+        .{ .name = ":authority", .value = "www.example.com" },
+        .{ .name = "x-custom", .value = "custom-value-that-is-long-enough" },
+        .{ .name = "cache-control", .value = "no-cache" },
+    };
+    // What one section needs without a limit.
+    var full: usize = 0;
+    {
+        var e: Encoder = .init(gpa, .{});
+        defer e.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+        const head = ins.items.len;
+        try e.encodeSection(0, &fields, &section, &ins);
+        full = ins.items.len - head;
+    }
+    for (0..full + 2) |credit| {
+        var e: Encoder = .init(gpa, .{});
+        defer e.deinit();
+        var d: Decoder = .init(gpa, .{});
+        defer d.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 4 }, &ins);
+        const head = ins.items.len;
+        try e.encodeSectionBounded(0, &fields, &section, &ins, credit);
+        try testing.expect(ins.items.len - head <= credit);
+        if (credit == 0) try testing.expectEqual(@as(u64, 0), e.table.insertCount());
+        if (credit >= full) try testing.expectEqual(full, ins.items.len - head);
+        try d.feedEncoderStream(ins.items);
+        try testing.expectEqual(e.table.insertCount(), d.insertCount());
+        var got = (try d.decodeSection(0, section.items)).fields;
+        defer got.deinit(gpa);
+        for (fields, got.fields) |w, g| {
+            try testing.expectEqualStrings(w.name, g.name);
+            try testing.expectEqualStrings(w.value, g.value);
+        }
+    }
+}
+
+test "encoder stream credit: a refresh by Duplicate needs credit too" {
+    var e: Encoder = .init(gpa, .{ .huffman = .never });
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    // Room for two entries of 49, so the older one is draining at once.
+    try e.setPeerSettings(.{ .max_table_capacity = 100, .max_blocked_streams = 4 }, &ins);
+    _ = try e.insert(.{ .name = "x-a", .value = "12345678901234" }, &ins);
+    _ = try e.insert(.{ .name = "x-b", .value = "12345678901234" }, &ins);
+    ins.clearRetainingCapacity();
+    try e.feedDecoderStream(&.{0x02}); // both acknowledged, so the older may go
+    try e.encodeSectionBounded(0, &.{.{ .name = "x-a", .value = "12345678901234" }}, &section, &ins, 0);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try testing.expectEqual(@as(u64, 2), e.table.insertCount());
+    section.clearRetainingCapacity();
+    try e.feedDecoderStream(&.{0x80}); // stream 0 no longer holds the entry
+    try e.encodeSectionBounded(4, &.{.{ .name = "x-a", .value = "12345678901234" }}, &section, &ins, 1);
+    try testing.expectEqual(@as(usize, 1), ins.items.len);
+    try testing.expectEqual(@as(u64, 3), e.table.insertCount());
+}

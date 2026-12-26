@@ -360,7 +360,12 @@ const Model = struct {
         for (0..sent.n) |k| fields[k] = .{ .name = sent.names[k], .value = sent.values[k][0..sent.lens[k]], .sensitive = sent.sensitive[k], .no_index = sent.no_index[k] };
         var section: std.ArrayList(u8) = .empty;
         errdefer section.deinit(m.gpa);
-        try m.e.encodeSection(m.ids[i], fields[0..sent.n], &section, &m.enc_wire);
+        // Often with little credit for the encoder stream.
+        const credit: usize = if (src.value(bool)) std.math.maxInt(usize) else src.valueRangeAtMost(u16, 0, 90);
+        const before = m.enc_wire.items.len;
+        try m.e.encodeSectionBounded(m.ids[i], fields[0..sent.n], &section, &m.enc_wire, credit);
+        try testing.expect(m.enc_wire.items.len - before <= credit);
+        if (m.enc_wire.items.len != before and credit != std.math.maxInt(usize)) driver.hit("model-credit-used");
         try m.expected[i].append(m.gpa, sent);
         try m.sections[i].append(m.gpa, section);
     }

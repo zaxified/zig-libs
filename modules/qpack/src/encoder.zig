@@ -211,7 +211,8 @@ pub const Encoder = struct {
         if (field.no_index) return false;
         if (field.sensitive or (e.options.default_sensitive and common.isDefaultSensitive(field))) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
-        return (try e.tryInsert(field, limit, instructions)) != null;
+        var credit: usize = std.math.maxInt(usize);
+        return (try e.tryInsert(field, limit, instructions, &credit)) != null;
     }
 
     /// Duplicate the entry at encoder-stream relative index `index` (0 = the
@@ -221,7 +222,8 @@ pub const Encoder = struct {
         const count = e.table.insertCount();
         if (index >= count or e.table.get(count - 1 - index) == null) return false;
         const limit = e.evictLimit(e.sectionsMinRef());
-        return (try e.tryDuplicate(count - 1 - index, limit, instructions)) != null;
+        var credit: usize = std.math.maxInt(usize);
+        return (try e.tryDuplicate(count - 1 - index, limit, instructions, &credit)) != null;
     }
 
     // ── decoder stream ──────────────────────────────────────────────────
@@ -389,10 +391,13 @@ pub const Encoder = struct {
         return abs;
     }
 
-    /// Insert `f` if it fits; returns its absolute index.
-    fn tryInsert(e: *Encoder, f: Field, limit: u64, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    /// Insert `f` if it fits the table and its instruction fits `credit`
+    /// (which it then lowers); returns its absolute index.
+    fn tryInsert(e: *Encoder, f: Field, limit: u64, instructions: *std.ArrayList(u8), credit: *usize) Allocator.Error!?u64 {
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (!e.fits(size, limit)) return null;
+        // Huffman codes an octet in 5 bits at best: do not write what cannot fit.
+        if (f.value.len / 8 *| 5 >= credit.*) return null;
         try e.reserveIndex();
         // A name reference: static, else the newest entry of the name. A
         // decoder resolves it before it evicts, so the entry need not survive.
@@ -417,18 +422,39 @@ pub const Encoder = struct {
             try wire.appendString(e.gpa, instructions, 0x40, 5, f.name, e.options.huffman);
         }
         try wire.appendString(e.gpa, instructions, 0x00, 7, f.value, e.options.huffman);
+        if (!takeCredit(instructions, start, credit)) {
+            p.release(e.gpa);
+            return null;
+        }
         const abs = e.table.insertCount();
         e.add(p);
         return abs;
     }
 
-    fn tryDuplicate(e: *Encoder, abs: u64, limit: u64, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
+    /// Charge the instruction written from `start` on against `credit`, or
+    /// take it back if it is larger (RFC 9204 2.1.3: whole or not at all).
+    fn takeCredit(instructions: *std.ArrayList(u8), start: usize, credit: *usize) bool {
+        const len = instructions.items.len - start;
+        if (len > credit.*) {
+            instructions.shrinkRetainingCapacity(start);
+            return false;
+        }
+        credit.* -= len;
+        return true;
+    }
+
+    fn tryDuplicate(e: *Encoder, abs: u64, limit: u64, instructions: *std.ArrayList(u8), credit: *usize) Allocator.Error!?u64 {
         const old = e.table.get(abs) orelse return null;
         if (!e.fits(old.size(), limit)) return null;
         try e.reserveIndex();
         const p = try e.table.prepare(e.gpa, .{ .share = old.name_str }, .{ .share = old.value_str });
         errdefer p.release(e.gpa);
+        const start = instructions.items.len;
         try wire.appendInt(e.gpa, instructions, 0x00, 5, e.table.insertCount() - 1 - abs);
+        if (!takeCredit(instructions, start, credit)) {
+            p.release(e.gpa);
+            return null;
+        }
         const new = e.table.insertCount();
         e.add(p);
         return new;
@@ -448,6 +474,8 @@ pub const Encoder = struct {
         /// Lowest and one past the highest referenced by this one.
         own_min: u64 = std.math.maxInt(u64),
         required: u64 = 0,
+        /// Encoder stream octets the caller still has credit for.
+        credit: usize,
 
         fn usable(c: *const Ctx, e: *const Encoder, abs: u64) bool {
             return c.tracking and (c.blocking or abs < e.known_received);
@@ -487,12 +515,31 @@ pub const Encoder = struct {
         section: *std.ArrayList(u8),
         instructions: *std.ArrayList(u8),
     ) Allocator.Error!void {
+        return e.encodeSectionBounded(stream_id, fields, section, instructions, std.math.maxInt(usize));
+    }
+
+    /// `encodeSection` that appends at most `max_instruction_octets` to
+    /// `instructions`: what the encoder stream's and the connection's flow
+    /// control can still take, after anything queued and not yet sent
+    /// (RFC 9204 2.1.3). Instructions are appended whole or not at all; where
+    /// one does not fit, the field is sent without inserting it, so with 0 no
+    /// instruction is written and only entries already in the table are
+    /// referred to. The section stays decodable.
+    pub fn encodeSectionBounded(
+        e: *Encoder,
+        stream_id: u62,
+        fields: []const Field,
+        section: *std.ArrayList(u8),
+        instructions: *std.ArrayList(u8),
+        max_instruction_octets: usize,
+    ) Allocator.Error!void {
         const enabled = e.options.policy != .static_only and e.table.capacity != 0;
         var ctx: Ctx = .{
             .base = e.table.insertCount(),
             .blocking = enabled and e.blockingAllowed(stream_id),
             .tracking = enabled and e.sections.items.len < e.options.max_unacked_sections,
             .min_ref = if (enabled) e.sectionsMinRef() else std.math.maxInt(u64),
+            .credit = max_instruction_octets,
         };
         if (ctx.tracking) {
             try e.sections.ensureUnusedCapacity(e.gpa, 1);
@@ -575,7 +622,7 @@ pub const Encoder = struct {
             const older: usize = @intCast(entry.end - entry.size() - t.dropped_bytes);
             if (older + (t.capacity - t.size) < t.capacity / 8 and t.capacity > 0) {
                 // Do not let the copy evict what this section references.
-                if (try e.tryDuplicate(abs, ctx.limit(e), instructions)) |new| {
+                if (try e.tryDuplicate(abs, ctx.limit(e), instructions, &ctx.credit)) |new| {
                     if (ctx.usable(e, new)) return new;
                 }
             }
@@ -593,7 +640,7 @@ pub const Encoder = struct {
             e.history_at = (e.history_at + 1) % history_len;
             return null;
         }
-        const abs = try e.tryInsert(f, ctx.limit(e), instructions) orelse return null;
+        const abs = try e.tryInsert(f, ctx.limit(e), instructions, &ctx.credit) orelse return null;
         return if (ctx.usable(e, abs)) abs else null;
     }
 
